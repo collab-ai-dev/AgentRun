@@ -1513,6 +1513,22 @@ EOF
   chmod 0755 "${config_dir}"/consumer-{remote,control}-{kill,start}.sh
 }
 
+op_remote_pid_script() { # the command the bench reads the consumer's remote process's ID with:
+  # the process that holds the record lock of its run directory, else the one that listens on its
+  # metrics port; its peak memory and threads around each burst are read from /proc by that ID
+  local run="${mount_dir}/consumer/run"
+  cat > "${config_dir}/consumer-remote-pid.sh" <<EOF
+#!/usr/bin/env bash
+pid=\$(fuser '${run}/remote.lock' 2> /dev/null | tr -s ' ' '\n' | grep -E '^[0-9]+\$' | head -n 1)
+if [[ -z \${pid} ]]; then
+  pid=\$(ss -ltnpH 'sport = :${remote_metrics[consumer]##*:}' 2> /dev/null | grep -oE 'pid=[0-9]+' | head -n 1 | cut -d= -f2)
+fi
+[[ -n \${pid} ]] || exit 1
+echo "\${pid}"
+EOF
+  chmod 0755 "${config_dir}/consumer-remote-pid.sh"
+}
+
 op_before_burst_file() { # the command each burst runs first: --before-burst's, then with
   # --drop-caches-before-burst every relevant filesystem written back and the page cache dropped,
   # so each burst meets its templates cold
@@ -1554,7 +1570,8 @@ op_bench_args() { # <label> <tag> <realization> <memory> <guest MiB>: fills benc
     --mem-mib "${mem}"
     --fill-memory-mib "$(op_fill_memory "${mem}")"
     --fill-disk-mib "${fill_disk_mib}"
-    --rootfs "$([[ ${realization} == any ]] && echo served || echo "${realization}")"
+    --rootfs "${realization}"
+    --remote-pid-command "${config_dir}/consumer-remote-pid.sh"
     --concurrency "${concurrency}"
     --checkpoints "${checkpoints}"
     --cell "${label}"
@@ -1625,9 +1642,10 @@ op_bench_args() { # <label> <tag> <realization> <memory> <guest MiB>: fills benc
   if (( remote_kill )); then
     bench_args+=(--remote-kill "${config_dir}/consumer-remote-kill.sh" --remote-start "${config_dir}/consumer-remote-start.sh")
   fi
-  if (( control_kill )); then
+  if (( control_kill || verify_control_outage )); then
     bench_args+=(--control-kill "${config_dir}/consumer-control-kill.sh" --control-start "${config_dir}/consumer-control-start.sh")
   fi
+  (( ! verify_control_outage )) || bench_args+=(--verify-control-outage)
   (( ! restart_fresh )) || bench_args+=(--restart-fresh)
   [[ -z ${restarts} ]] || bench_args+=(--restarts "${restarts}")
   # The outage inspections, the warm-stock bursts and the cold captures are refused up front as not
@@ -1646,11 +1664,11 @@ op_headline() { # <report>: the cell's figures straight out of its report
     def ms: if . == null then "-" else ((. / 100 | round) / 10 | tostring) end;
     def rank($q): sort | if length == 0 then null else .[([([(($q * length) | ceil), 1] | max), length] | min) - 1] end;
     [ (.bursts // []) as $bursts
-      | ([$bursts[] | select(.ok > 0) | .burst_wall_us]) as $walls
-      | ([$bursts[] | .restores.samples_us[]?]) as $each
-      | "\($bursts | length) burst(s): wall p50 \($walls | rank(0.5) | ms) ms, p99 \($walls | rank(0.99) | ms) ms; each restore p50 \($each | rank(0.5) | ms) p99 \($each | rank(0.99) | ms); failed \([$bursts[].failed] | add // 0)",
+      | "\(.samples // ($bursts | length)) burst(s): wall p50 \(.restore_us.p50 | ms) ms, p99 \(.restore_us.p99 | ms) ms; each restore p50 \(.burst_restore_us.p50 | ms) p99 \(.burst_restore_us.p99 | ms); failed \([$bursts[].failed] | add // 0)",
+      (select((.usable_us.count // 0) > 0) | "each usable p50 \(.usable_us.p50 | ms) p99 \(.usable_us.p99 | ms)"),
       (select(.warm_restore_us != null) | "warm restore \(.warm_restore_us | ms) ms"),
-      (select((.placed_usable.count // 0) > 0) | "usable p50 \(.placed_usable.p50_us | ms) p99 \(.placed_usable.p99_us | ms), the last after \(.placed_usable.max_us | ms) ms")
+      (select((.placed_usable_us.count // 0) > 0) | "placed usable p50 \(.placed_usable_us.p50 | ms) p99 \(.placed_usable_us.p99 | ms), the last after \(.placed_usable_us.max | ms) ms"),
+      (select(.control_outage != null) | "control outage down \(.control_outage.down_ms | round) ms, \(.control_outage.failures | length) failure(s)")
     ] | join("; ")' "$1" 2> /dev/null
 }
 
@@ -1818,12 +1836,13 @@ run_cell() { # <source> <realization> <memory backend> <guest MiB> <rtt> <loss>
 # ---- the tables -------------------------------------------------------------------------------
 write_tables() {
   tables_written=1
-  # Each column from what the bench's report writes: a reported burst (warmups are not reported) is
-  # a sample; restore_us is the burst's wall, its slowest restore (burst_wall_us); burst_restore_us
-  # is every restore of every reported burst (restores.samples_us); the warm restore is one sample
-  # (warm_restore_us); the usable figures are the placed creates' (placed_usable); a restart column
-  # is the median span its process was down (restarts[].down_ms). Percentiles are nearest-rank, as
-  # the report's own.
+  # Each column from the summary the bench's report writes: a reported burst (warmups are not
+  # reported) is a sample (samples); restore_us is the bursts' walls, each its slowest restore;
+  # burst_restore_us is every restore of every reported burst; usable_us every restore's time to its
+  # guest's first answer; read_back_us every read-back; the warm restore is one sample
+  # (warm_restore_us); the placed usable figures are the placed creates' (placed_usable_us); a
+  # restart column is the median span its process was down (restarts[].down_ms). Percentiles are
+  # nearest-rank, as the report's own.
   python3 -I - "${report_dir}/cells" > "${report_dir}/populations.tsv" <<'PY'
 import json, math, os, sys
 
@@ -1851,13 +1870,14 @@ def down_ms(values):
     return "-" if middle is None else f"{middle:.1f}"
 
 
-def population(doc, key, field):
+def summary(doc, key, field):
     value = doc.get(key)
     return value.get(field) if isinstance(value, dict) and value.get("count") else None
 
 
 columns = [
     "cell", "samples", "restore_us_p50", "restore_us_p99", "burst_restore_us_p50", "burst_restore_us_p99",
+    "usable_us_p50", "usable_us_p99", "read_back_us_p50", "read_back_us_p99",
     "warm_restore_us_p50", "warm_restore_us_p99", "placed_usable_us_p50", "placed_usable_us_p99",
     "usable_last_us", "remote_restart_ms", "control_restart_ms", "quiet", "tag",
 ]
@@ -1872,8 +1892,6 @@ for name in sorted(os.listdir(cells)):
     except (OSError, ValueError):
         continue
     bursts = [burst for burst in doc.get("bursts") or [] if isinstance(burst, dict)]
-    walls = [burst.get("burst_wall_us") for burst in bursts if burst.get("ok")]
-    each = [us for burst in bursts for us in ((burst.get("restores") or {}).get("samples_us") or [])]
     warm = doc.get("warm_restore_us")
     down = {}
     for restart in doc.get("restarts") or []:
@@ -1887,16 +1905,20 @@ for name in sorted(os.listdir(cells)):
         pass
     row = [
         str(doc.get("cell") or tag).replace("\t", " "),
-        figure(len(bursts)),
-        figure(rank(walls, 0.50)),
-        figure(rank(walls, 0.99)),
-        figure(rank(each, 0.50)),
-        figure(rank(each, 0.99)),
+        figure(doc.get("samples", len(bursts))),
+        figure(summary(doc, "restore_us", "p50")),
+        figure(summary(doc, "restore_us", "p99")),
+        figure(summary(doc, "burst_restore_us", "p50")),
+        figure(summary(doc, "burst_restore_us", "p99")),
+        figure(summary(doc, "usable_us", "p50")),
+        figure(summary(doc, "usable_us", "p99")),
+        figure(summary(doc, "read_back_us", "p50")),
+        figure(summary(doc, "read_back_us", "p99")),
         figure(warm),
         figure(warm),
-        figure(population(doc, "placed_usable", "p50_us")),
-        figure(population(doc, "placed_usable", "p99_us")),
-        figure(population(doc, "placed_usable", "max_us")),
+        figure(summary(doc, "placed_usable_us", "p50")),
+        figure(summary(doc, "placed_usable_us", "p99")),
+        figure(summary(doc, "placed_usable_us", "max")),
         down_ms(down.get("remote")),
         down_ms(down.get("control")),
         quiet,
@@ -2031,7 +2053,6 @@ inspection_lacks="it reads each capture's or outage's VMM, root writer, memory a
   && acc_unported "--capture-mode, --capture-cgroup and --capture-consumer-cgroup" "${inspection_lacks}"
 (( verify_disk_outage )) && acc_unported "--verify-disk-outage" "${inspection_lacks}"
 [[ -n ${outage_cgroup} ]] && (( ! verify_disk_outage )) && acc_unported "--outage-cgroup ${outage_cgroup}" "${inspection_lacks}"
-(( verify_control_outage )) && acc_unported "--verify-control-outage" "${inspection_lacks}"
 (( verify_flat_outage )) && acc_unported "--verify-flat-outage" "${inspection_lacks}"
 (( verify_missing_outage )) && acc_unported "--verify-missing-outage" "${inspection_lacks}"
 [[ -z ${warm_burst} ]] && (( ! warm_outage )) \
@@ -2234,7 +2255,8 @@ fi
 
 # ---- the node files and the host ---------------------------------------------------------------
 for node in "${nodes[@]}"; do node_config "${node}" "${rootfs_sources[0]}"; done
-(( ! remote_kill && ! control_kill )) || op_outage_scripts
+(( ! remote_kill && ! control_kill && ! verify_control_outage )) || op_outage_scripts
+op_remote_pid_script
 
 # ---- the nodes ---------------------------------------------------------------------------------
 op_nodes_start "${rootfs_sources[0]}"
@@ -2243,15 +2265,8 @@ op_nodes_start "${rootfs_sources[0]}"
 for rootfs_source in "${rootfs_sources[@]}"; do
   [[ ${rootfs_source} == "${nodes_source}" ]] || op_nodes_restart "${rootfs_source}"
   for realization in "${realizations[@]}"; do
-    # Any realization of a remote root is served, its only one; an image's could be either, and
-    # the bench's restores name one.
-    if [[ ${realization} == any && ${rootfs_source} != remote ]]; then
-      if [[ ${unported_backends} != *" realization-any "* ]]; then
-        unported_backends+="realization-any "
-        acc_unported "rootfs=${rootfs_source} realization=any" "the bench's restores name one realization (its --rootfs served or assembled), never the list a node would choose from"
-      fi
-      continue
-    fi
+    # Any realization lets the node choose from both, as an API server's create asks; a remote
+    # root is always served, its only one.
     if [[ ${rootfs_source} == remote && ${realization} == assembled ]]; then
       acc_note "rootfs=remote realization=${realization}: a remote root is always served; skipped"
       continue

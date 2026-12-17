@@ -1470,6 +1470,19 @@ fn restart_network_process() -> Outcome {
     })
 }
 
+/// The remote process's reads answered on a ring thread.
+const RING_READS: &str = "agentrun_remote_ublk_reads_total{path=\"ring\"}";
+
+/// A re-read of the guest's root past its page cache: the caches dropped, then every file of the
+/// root's system directories read whole.
+const RE_READ: &str = "sync; echo 3 > /proc/sys/vm/drop_caches; \
+     tar cf - /bin /sbin /lib /usr 2>/dev/null | wc -c";
+
+/// The remote process's ring-thread reads, 0 where it counts none yet; its scrape must answer.
+fn ring_reads(node: &Node) -> Result<f64, String> {
+    Ok(node.remote_metrics()?.value(RING_READS).unwrap_or(0.0))
+}
+
 fn restart_remote_process() -> Outcome {
     let mut node = node()?;
     let client = node.client()?;
@@ -1489,12 +1502,33 @@ fn restart_remote_process() -> Outcome {
                 .is_ok_and(|metrics| metrics.0.contains("agentrun_remote_"))
         },
     )?;
+    // The adopted guest's root reads are served by the restarted process, on its ring threads:
+    // reads past the guest's dropped page cache move its ring count. Only a real backend serves
+    // a guest's root through the remote process's devices.
+    let ring_before = if crate::real::is_real() {
+        Some(ring_reads(&node)?)
+    } else {
+        None
+    };
     node.block_on(async {
         let (code, _) = exec(&client, &id, &["/bin/sh", "-c", "true"]).await?;
         ensure!(
             code == 0,
             "exec after the remote process restarted answered {code}"
         );
+        if let Some(before) = ring_before {
+            let (code, out) = exec(&client, &id, &["/bin/sh", "-c", RE_READ]).await?;
+            ensure!(
+                code == 0,
+                "the guest's re-read of its root answered {code}: {out}"
+            );
+            let after = ring_reads(&node)?;
+            ensure!(
+                after > before,
+                "the restarted remote process counted no read of the adopted guest's root on its \
+                 ring threads ({RING_READS} {before} before the re-read, {after} after)"
+            );
+        }
         let fresh = id_of(&create_running(&client).await?)?;
         let paused = pause(&client, &fresh, json!({})).await?;
         ensure!(

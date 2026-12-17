@@ -55,7 +55,8 @@ pub(crate) fn run(args: &Args) -> Result<BenchReport, Error> {
         simulated_vmm: cases.iter().any(|case| case.simulated_vmm()),
         attested_exclusive: args.exclusive_host,
         pressure_readable,
-        // No baseline of pressure stall exists yet, so nothing proves the stall stayed within one.
+        // The codec cases keep no baseline of pressure stall, and a stall no baseline bounds does
+        // not count against the run.
         stall_within_baseline: None,
         other_runs_seen: !other_runs.start.is_empty() || !other_runs.end.is_empty(),
     });

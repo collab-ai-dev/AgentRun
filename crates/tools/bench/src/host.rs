@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// The machine a run measured on.
@@ -167,7 +167,7 @@ pub fn meminfo_total(meminfo: &str) -> Option<u64> {
 
 /// One line of a pressure stall file: the share of time stalled over 10, 60 and 300 s, in
 /// percent, and the total stall in microseconds.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct StallLine {
     pub avg10: f64,
     pub avg60: f64,
@@ -176,14 +176,14 @@ pub struct StallLine {
 }
 
 /// One pressure stall file: time some tasks stalled, and time all non-idle tasks stalled.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Stall {
     pub some: StallLine,
     pub full: Option<StallLine>,
 }
 
 /// The host's CPU and I/O pressure stall at one moment.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Pressure {
     pub cpu: Option<Stall>,
     pub io: Option<Stall>,
@@ -242,6 +242,47 @@ pub fn stall_ratio(start: Option<&Stall>, end: Option<&Stall>, wall_us: u64) -> 
     let (start, end) = (start?, end?);
     let stalled = end.some.total_us.checked_sub(start.some.total_us)?;
     (wall_us > 0).then(|| stalled as f64 / wall_us as f64)
+}
+
+/// The change of `some total=` over a run's wall time, in parts per million.
+pub fn stall_ppm(start: Option<&Stall>, end: Option<&Stall>, wall_us: u64) -> Option<u64> {
+    stall_ratio(start, end, wall_us).map(|ratio| (ratio * 1_000_000.0).round() as u64)
+}
+
+/// The CPU and I/O stall of a run, in parts per million of its wall time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StallPpm {
+    pub cpu: u64,
+    pub io: u64,
+}
+
+impl StallPpm {
+    /// The stall between two readings `wall_us` apart; `None` unless both files read at both.
+    pub fn between(start: Option<&Pressure>, end: Option<&Pressure>, wall_us: u64) -> Option<Self> {
+        let (start, end) = (start?, end?);
+        Some(Self {
+            cpu: stall_ppm(start.cpu.as_ref(), end.cpu.as_ref(), wall_us)?,
+            io: stall_ppm(start.io.as_ref(), end.io.as_ref(), wall_us)?,
+        })
+    }
+}
+
+/// `MemAvailable` of `/proc/meminfo`, in bytes.
+pub fn meminfo_available(meminfo: &str) -> Option<u64> {
+    let kib: u64 = cpuinfo_field(meminfo, "MemAvailable")?
+        .trim_end_matches("kB")
+        .trim()
+        .parse()
+        .ok()?;
+    kib.checked_mul(1024)
+}
+
+/// The host's available memory now, in bytes; `None` where the host has no `/proc/meminfo`.
+pub fn mem_available() -> Option<u64> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    read_text("/proc/meminfo").and_then(|text| meminfo_available(&text))
 }
 
 /// A process of another run seen on the host.

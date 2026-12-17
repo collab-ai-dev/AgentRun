@@ -756,7 +756,16 @@ impl Node {
             host.run_workload(Arc::clone(&workload) as _);
             Host::Sim(host)
         };
-        let runtime = Runtime::new(&format!("node-{}", setup.name), 2)?;
+        // A real node's processes run apart: its runtime hosts the harness's clients, a burst's
+        // thousand among them, so it has a worker a host CPU (at least 2, at most 64).
+        let threads = if crate::real::is_real() {
+            std::thread::available_parallelism()
+                .map_or(2, std::num::NonZeroUsize::get)
+                .clamp(2, 64)
+        } else {
+            2
+        };
+        let runtime = Runtime::new(&format!("node-{}", setup.name), threads)?;
         let node = Node {
             setup,
             _dir: dir,
@@ -1148,6 +1157,18 @@ impl Node {
             } else {
                 30
             }))
+            .build()
+            .map_err(|e| e.to_string())
+    }
+
+    /// The tenant's client of the node that sends each call once, each bounded by `timeout`: no
+    /// retry turns a retryable refusal into a later answer, so a burst counts every refusal it
+    /// met.
+    pub fn client_once(&self, timeout: Duration) -> Result<agentrun_sdk::Client, String> {
+        agentrun_sdk::Client::builder(format!("http://{}", self.api))
+            .token(TENANT_TOKEN)
+            .request_timeout(timeout)
+            .retry_policy(agentrun_sdk::RetryPolicy::NONE)
             .build()
             .map_err(|e| e.to_string())
     }

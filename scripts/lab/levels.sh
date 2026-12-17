@@ -103,7 +103,7 @@ fi
 if [ -n "${AGENTRUN_DENSITY_BATCH:-}" ]; then
   run density --level density --vcpus 2 --mem-mib 2048 \
     --batch-size "$AGENTRUN_DENSITY_BATCH" \
-    --warmup "${AGENTRUN_DENSITY_SAMPLES:-3}" \
+    --samples "${AGENTRUN_DENSITY_SAMPLES:-3}" \
     --density-settle-secs "${AGENTRUN_DENSITY_SETTLE_SECS:-20}"
 fi
 

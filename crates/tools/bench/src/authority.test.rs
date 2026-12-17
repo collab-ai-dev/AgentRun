@@ -69,10 +69,6 @@ fn each_unproven_quiet_makes_a_run_shared() {
             ..base
         },
         Conditions {
-            stall_within_baseline: None,
-            ..base
-        },
-        Conditions {
             other_runs_seen: true,
             ..base
         },
@@ -82,6 +78,18 @@ fn each_unproven_quiet_makes_a_run_shared() {
         assert!(!decision.authority.is_authoritative());
         assert_eq!(decision.reasons.len(), 1, "{conditions:?}");
     }
+}
+
+#[test]
+fn a_host_no_baseline_bounds_yet_can_be_exclusive() {
+    // A baseline is built from exclusive runs, so the first runs of a host must be able to be
+    // exclusive before any baseline holds its stall.
+    let decision = decide(&Conditions {
+        stall_within_baseline: None,
+        ..quiet_attested_linux()
+    });
+    assert_eq!(decision.authority, Authority::Exclusive);
+    assert!(decision.reasons.is_empty());
 }
 
 #[test]

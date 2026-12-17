@@ -45,6 +45,122 @@ fn the_reference_run_is_accepted_with_its_defaults() {
     assert_eq!(args.producer_start, "boot");
     assert_eq!(args.source_profile, "unspecified");
     assert_eq!(args.consumer_remote_metrics, "http://127.0.0.1:2677");
+    assert_eq!((args.warmup, args.samples), (1, 30));
+    assert_eq!(
+        args.checkpoint_count(),
+        16,
+        "every restore of a burst has a checkpoint of its own"
+    );
+    assert_eq!(
+        args.memory_fill_mib(),
+        1024,
+        "half the guest, at most 1024 MiB"
+    );
+    assert_eq!(args.realizations(), ["served", "assembled"]);
+    assert_eq!(args.wire_backend(), "firecracker");
+    assert_eq!(args.placed_base, "flat");
+    assert!(args.burst_usable());
+}
+
+#[test]
+fn the_fill_defaults_to_half_a_small_guest() {
+    let mut argv = base();
+    argv.extend_from_slice(&["--mem-mib", "512"]);
+    let args = OriginArgs::try_parse_from(argv).unwrap();
+    args.check().unwrap();
+    assert_eq!(args.memory_fill_mib(), 256);
+    let mut argv = base();
+    argv.extend_from_slice(&["--fill-memory-mib", "1024"]);
+    OriginArgs::try_parse_from(argv).unwrap().check().unwrap();
+}
+
+#[test]
+fn a_realization_and_a_backend_are_named_as_the_node_s_wire_names_them() {
+    for (rootfs, wanted) in [
+        ("served", &["served"][..]),
+        ("assembled", &["assembled"][..]),
+        ("any", &["served", "assembled"][..]),
+    ] {
+        let mut argv = base();
+        argv.extend_from_slice(&["--rootfs", rootfs]);
+        let args = OriginArgs::try_parse_from(argv).unwrap();
+        args.check().unwrap();
+        assert_eq!(args.realizations(), wanted, "{rootfs}");
+    }
+    let mut argv = base();
+    argv.extend_from_slice(&["--vmm-backend", "cloud-hypervisor"]);
+    let args = OriginArgs::try_parse_from(argv).unwrap();
+    args.check().unwrap();
+    assert_eq!(args.wire_backend(), "cloud-hv");
+    assert_eq!(
+        refusal(&["--rootfs", "overlay"]),
+        "--rootfs is one of served, assembled, any"
+    );
+}
+
+#[test]
+fn the_placed_creates_and_the_verifications_name_what_they_need() {
+    for (extra, refused) in [
+        (
+            &["--placed-creates", "8"][..],
+            "--placed-creates are sent over the consumer's placement channel, which needs --consumer-placement and --consumer-node-id",
+        ),
+        (
+            &["--placed-creates", "8", "--placed-base", "warm"][..],
+            "--placed-base is one of flat, full, hot, head",
+        ),
+        (
+            &[
+                "--placed-creates",
+                "8",
+                "--consumer-placement",
+                "127.0.0.1:3672",
+                "--consumer-node-id",
+                "node-b",
+                "--aio-usable",
+            ][..],
+            "--aio-usable follows each placed guest until its business service answers its template's id, which needs --business-id and --consumer-token-file",
+        ),
+        (
+            &["--verify-control-outage"][..],
+            "--verify-control-outage kills the consumer's control process, which needs --control-kill and --control-start",
+        ),
+        (
+            &[
+                "--verify-control-outage",
+                "--control-kill",
+                "k",
+                "--control-start",
+                "s",
+                "--producer-builds-unfilled",
+            ][..],
+            "--verify-recapture and --verify-control-outage compare each guest's fill with its producer's, which --producer-builds-unfilled does not write",
+        ),
+    ] {
+        assert_eq!(refusal(extra), refused, "{extra:?}");
+    }
+    let mut argv = base();
+    argv.extend_from_slice(&[
+        "--placed-creates",
+        "8",
+        "--placed-base",
+        "head",
+        "--consumer-placement",
+        "127.0.0.1:3672",
+        "--consumer-node-id",
+        "node-b",
+        "--aio-usable",
+        "--business-id",
+        "0",
+        "--verify-control-outage",
+        "--control-kill",
+        "k",
+        "--control-start",
+        "s",
+        "--remote-pid-command",
+        "cat /run/remote.pid",
+    ]);
+    OriginArgs::try_parse_from(argv).unwrap().check().unwrap();
 }
 
 #[test]
@@ -129,6 +245,7 @@ fn every_listed_flag_is_named() {
         "warm_outage",
         "host_memory",
         "remote_cpu_command",
+        "remote_pid_command",
         "remote_kill",
         "remote_start",
         "control_kill",
@@ -140,6 +257,7 @@ fn every_listed_flag_is_named() {
         "outage_cgroup",
         "verify_flat_outage",
         "verify_missing_outage",
+        "verify_control_outage",
         "outage_creates",
         "local_template",
         "publish_beside_mib",
@@ -188,8 +306,12 @@ fn the_flags_interlock_as_their_refusals_say() {
             "--verify-recapture runs after a flat burst with --concurrency above one",
         ),
         (
-            &["--fill-memory-mib", "1024"][..],
-            "--fill-memory-mib must leave the guest some memory of its own",
+            &["--fill-memory-mib", "1025"][..],
+            "--fill-memory-mib must leave the guest at least half its memory",
+        ),
+        (
+            &["--fill-memory-mib", "0"][..],
+            "--fill-memory-mib must write something for a restore to read",
         ),
         (
             &["--restart-fresh"][..],

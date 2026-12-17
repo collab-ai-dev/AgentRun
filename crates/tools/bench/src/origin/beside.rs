@@ -1,15 +1,18 @@
 //! What runs beside the burst on the consumer: an archive published while the restores run,
 //! local guests created while the remote process is down, the cycler's restore-checkpoint-publish
-//! cycles, and the recapture of a guest the burst restored.
+//! cycles, and the recapture of a guest the burst restored, with a restore of the recapture that
+//! must hold the producer's fill.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::levels::node::create_request;
+use agentrun_identity::Uuid;
 use serde_json::json;
 
 use crate::origin::args::OriginArgs;
 use crate::origin::error::{self, Result};
+use crate::origin::report::RecaptureReport;
 use crate::origin::steps::{self, Checkpoint, Endpoint};
 
 /// The local source a consumer guest boots.
@@ -62,6 +65,7 @@ pub async fn checkpoint_of(
         sealed,
         published,
         report: crate::origin::report::CheckpointReport::default(),
+        fill_digest: None,
     })
 }
 
@@ -152,7 +156,7 @@ pub async fn cycles(
     for _ in 0..args.cycles {
         let start = Instant::now();
         let planned = steps::plan(args, std::slice::from_ref(&current), instance, 1)?;
-        let restores = steps::burst(cycler, &planned, false).await?;
+        let restores = steps::burst(cycler, &planned, false, false).await?;
         if let Some(reason) = restores.iter().find_map(|restore| restore.reason.clone()) {
             return Err(error::check("a cycler restore", reason));
         }
@@ -161,7 +165,7 @@ pub async fn cycles(
             let public = cycler.public()?;
             let id = agentrun_sdk::SandboxId::parse(&sandbox)
                 .map_err(|error| error::node("a cycled guest", error))?;
-            for command in steps::fill_commands(args.fill_memory_mib, 0) {
+            for command in steps::fill_commands(args.memory_fill_mib(), 0) {
                 public
                     .exec(&id, &command, None)
                     .await
@@ -176,15 +180,18 @@ pub async fn cycles(
     Ok((times, made))
 }
 
-/// After a flat burst, one restored guest is checkpointed and published again: answers how long
-/// that took, and the checkpoint for its release.
+/// After a flat burst, one restored guest is checkpointed and published again; then a guest is
+/// restored from that checkpoint, and its fill must hold `wanted`, the digest of the producer's.
+/// Answers the report and the checkpoint, for its release.
 pub async fn recapture(
-    consumer: &Endpoint,
+    consumer: &Arc<Endpoint>,
     args: &OriginArgs,
+    instance: Uuid,
     restored: &(String, String),
-) -> Result<(Duration, Checkpoint)> {
+    wanted: Option<String>,
+) -> Result<(RecaptureReport, Checkpoint)> {
     let start = Instant::now();
-    let made = checkpoint_of(
+    let mut made = checkpoint_of(
         consumer,
         &restored.0,
         &restored.1,
@@ -192,5 +199,32 @@ pub async fn recapture(
         Duration::from_secs(args.fill_wait_secs),
     )
     .await?;
-    Ok((start.elapsed(), made))
+    made.fill_digest = wanted.clone();
+    let mut report = RecaptureReport {
+        recapture_ms: start.elapsed().as_secs_f64() * 1000.0,
+        wanted: wanted.clone(),
+        ..RecaptureReport::default()
+    };
+    let planned = steps::plan(args, std::slice::from_ref(&made), instance, 1)?;
+    let restores = steps::burst(consumer, &planned, false, false).await?;
+    let sandbox = planned[0].sandbox.clone();
+    match restores.first() {
+        Some(restore) if restore.ok => {
+            report.restore_us = u64::try_from(restore.span().as_micros()).unwrap_or(u64::MAX);
+            let answers = steps::fill_digests(consumer, std::slice::from_ref(&sandbox)).await?;
+            report.held = answers.first().and_then(|answer| answer.clone().ok());
+            report.mismatch = steps::digest_mismatches(&[(sandbox.clone(), wanted)], &answers)
+                .into_iter()
+                .next();
+        }
+        Some(restore) => {
+            report.mismatch = Some(format!(
+                "the recapture's restore failed: {}",
+                restore.reason.clone().unwrap_or_default()
+            ));
+        }
+        None => report.mismatch = Some("the recapture's restore answered nothing".to_owned()),
+    }
+    steps::kill_all(consumer, &[(sandbox, planned[0].tenant.clone())]).await;
+    Ok((report, made))
 }

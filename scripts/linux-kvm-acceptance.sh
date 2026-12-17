@@ -29,7 +29,7 @@
 # AGENTRUN_CLOUD_HYPERVISOR, AGENTRUN_CLOUD_HYPERVISOR_KERNEL); --report-dir to
 # AGENTRUN_ACCEPTANCE_DIR. The levels read AGENTRUN_TEMPLATE [acceptance], AGENTRUN_SAMPLES [30],
 # AGENTRUN_EXEC_SAMPLES [AGENTRUN_SAMPLES], AGENTRUN_POOL_SIZE [4], AGENTRUN_BASELINES
-# [crates/tools/bench/baselines: a directory of <level>.json, or one file every level is judged
+# [crates/tools/bench/baselines: a directory of baseline files, or one file every level is judged
 # by], AGENTRUN_EXCLUSIVE_HOST, AGENTRUN_COMMIT,
 # AGENTRUN_BURST_CONCURRENCY [AGENTRUN_BURST_SAMPLES=256] and AGENTRUN_DENSITY_BATCH
 # [AGENTRUN_DENSITY_SAMPLES=3, AGENTRUN_DENSITY_SETTLE_SECS=20].
@@ -339,11 +339,10 @@ level() { # <name> <bench flags...>: one level to <name>.json, judged by its bas
   local name="$1" status=0
   shift
   local -a judge=()
-  # A baseline file holds every level of every host key; a directory holds one per level.
-  if [[ -f "${baselines}" ]]; then
+  # A baseline file, or a directory of them read as one: the bench picks the level's entry by
+  # its host key, and judges nothing where it holds none.
+  if [[ -e "${baselines}" ]]; then
     judge=(--baselines "${baselines}")
-  elif [[ -f "${baselines}/${name}.json" ]]; then
-    judge=(--baselines "${baselines}/${name}.json")
   fi
   "${bench}" "${common[@]}" "$@" ${judge[@]+"${judge[@]}"} --output "${report_dir}/${name}.json" \
     > "${report_dir}/${name}.log" 2>&1 || status=$?
@@ -397,7 +396,7 @@ if [[ -n "${AGENTRUN_BURST_CONCURRENCY:-}" ]]; then
 fi
 if [[ -n "${AGENTRUN_DENSITY_BATCH:-}" ]]; then
   level density --level density --vcpus 2 --mem-mib 2048 --batch-size "${AGENTRUN_DENSITY_BATCH}" \
-    --warmup "${AGENTRUN_DENSITY_SAMPLES:-3}" --density-settle-secs "${AGENTRUN_DENSITY_SETTLE_SECS:-20}"
+    --samples "${AGENTRUN_DENSITY_SAMPLES:-3}" --density-settle-secs "${AGENTRUN_DENSITY_SETTLE_SECS:-20}"
 fi
 ported_step "the sandboxed-exec level" "${report_dir}/sandboxed-exec.log" \
   "${bench}" "${common[@]}" --level sandboxed-exec --samples "${samples}" --output "${report_dir}/sandboxed-exec.json"

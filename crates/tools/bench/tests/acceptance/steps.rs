@@ -106,6 +106,31 @@ pub async fn exec(client: &Client, id: &SandboxId, argv: &[&str]) -> Result<(i64
     ))
 }
 
+/// Opens `count` connections in `client`'s pool before a burst starts its clock: `count` calls
+/// released at once from behind a barrier, so each takes a connection of its own, which then
+/// stays idle in the pool for the burst's requests. Answers how many of the calls answered.
+pub async fn open_connections(client: &Client, count: usize) -> usize {
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(count));
+    let mut calls = tokio::task::JoinSet::new();
+    for _ in 0..count {
+        let (client, barrier) = (client.clone(), std::sync::Arc::clone(&barrier));
+        calls.spawn(async move {
+            barrier.wait().await;
+            client
+                .list_templates(&agentrun_sdk::PageQuery::default())
+                .await
+                .is_ok()
+        });
+    }
+    let mut answered = 0;
+    while let Some(call) = calls.join_next().await {
+        if matches!(call, Ok(true)) {
+            answered += 1;
+        }
+    }
+    answered
+}
+
 /// The children of a fork: a standalone node answers them; a cell answers the fork's operation,
 /// whose result names them once it succeeds, waited for up to `bound`.
 pub async fn fork_children(

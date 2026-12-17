@@ -48,7 +48,9 @@ pub struct Conditions {
     pub attested_exclusive: bool,
     /// The CPU and I/O pressure stall could be read at the start and at the end.
     pub pressure_readable: bool,
-    /// Whether the stall stayed within the baseline's; `None` when no baseline holds one.
+    /// Whether the stall stayed within the baseline's; `None` when no baseline of this host and
+    /// level holds one yet, which leaves nothing to exceed: the first exclusive runs of a host are
+    /// what its baseline is built from.
     pub stall_within_baseline: Option<bool>,
     /// Another VMM, node or bench ran on the host at the start or at the end.
     pub other_runs_seen: bool,
@@ -61,7 +63,8 @@ pub struct Decision {
     pub reasons: Vec<&'static str>,
 }
 
-/// Decides the authority. A condition that cannot be proven counts against the run.
+/// Decides the authority. A condition that cannot be proven counts against the run; a stall
+/// no baseline bounds yet is not such a condition.
 pub fn decide(conditions: &Conditions) -> Decision {
     let mut reasons = Vec::new();
     if conditions.debug_build {
@@ -91,10 +94,8 @@ pub fn decide(conditions: &Conditions) -> Decision {
     if !conditions.pressure_readable {
         reasons.push("no pressure stall information could be read");
     }
-    match conditions.stall_within_baseline {
-        Some(true) => {}
-        Some(false) => reasons.push("the pressure stall exceeded the baseline's"),
-        None => reasons.push("no baseline holds a pressure stall for this host"),
+    if conditions.stall_within_baseline == Some(false) {
+        reasons.push("the pressure stall exceeded the baseline's");
     }
     if conditions.other_runs_seen {
         reasons.push("another VMM, node or bench ran on the host");

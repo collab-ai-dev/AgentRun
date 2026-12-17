@@ -63,3 +63,118 @@ fn a_remote_scrape_merges_beside_the_control_s() {
     assert_eq!(merged["b"], 2.0);
     assert_eq!(merged["agentrun_remote_reads_total"], 4.0);
 }
+
+const AROUND_BEFORE: &str = r#"
+agentrun_phase_duration_seconds_sum{phase="restore"} 1.0
+agentrun_phase_duration_seconds_count{phase="restore"} 10
+agentrun_phase_duration_seconds_sum{phase="readiness"} 0.5
+agentrun_phase_duration_seconds_count{phase="readiness"} 10
+agentrun_operation_duration_seconds_sum{operation="sandbox_restore"} 2.0
+agentrun_operation_duration_seconds_count{operation="sandbox_restore"} 10
+agentrun_process_pool_claims_total{jail="jailed",outcome="hit"} 7
+agentrun_process_pool_claims_total{jail="jailed",outcome="miss"} 2
+"#;
+
+const AROUND_AFTER: &str = r#"
+agentrun_phase_duration_seconds_sum{phase="restore"} 1.012
+agentrun_phase_duration_seconds_count{phase="restore"} 11
+agentrun_phase_duration_seconds_sum{phase="readiness"} 0.5
+agentrun_phase_duration_seconds_count{phase="readiness"} 10
+agentrun_phase_duration_seconds_sum{phase="agent_connect"} 0.003
+agentrun_phase_duration_seconds_count{phase="agent_connect"} 1
+agentrun_operation_duration_seconds_sum{operation="sandbox_restore"} 2.02
+agentrun_operation_duration_seconds_count{operation="sandbox_restore"} 11
+agentrun_process_pool_claims_total{jail="jailed",outcome="hit"} 8
+agentrun_process_pool_claims_total{jail="jailed",outcome="miss"} 2
+"#;
+
+fn close(got: Option<std::time::Duration>, ms: f64) -> bool {
+    got.is_some_and(|got| (got.as_secs_f64() * 1000.0 - ms).abs() < 1e-6)
+}
+
+#[test]
+fn a_named_phase_is_read_from_its_phase_or_its_operation() {
+    let (before, after) = (parse(AROUND_BEFORE), parse(AROUND_AFTER));
+    let named = |name: &str| {
+        SNAPSHOT_PHASES
+            .iter()
+            .find(|phase| phase.name == name)
+            .copied()
+            .unwrap()
+    };
+    assert!(close(
+        named_phase(&before, &after, &named("vm_start")),
+        12.0
+    ));
+    assert!(close(
+        named_phase(&before, &after, &named("agent_connect")),
+        3.0
+    ));
+    assert!(close(named_phase(&before, &after, &named("total")), 20.0));
+    assert_eq!(
+        named_phase(&before, &after, &named("agent_ready")),
+        None,
+        "a phase that did not run between the scrapes is not read"
+    );
+}
+
+#[test]
+fn the_named_phases_are_the_reference_s() {
+    let names: Vec<&str> = SNAPSHOT_PHASES.iter().map(|phase| phase.name).collect();
+    assert_eq!(
+        names,
+        [
+            "vm_start",
+            "agent_connect",
+            "agent_handshake",
+            "agent_ready",
+            "total"
+        ]
+    );
+    let names: Vec<&str> = TEMPLATE_PHASES.iter().map(|phase| phase.name).collect();
+    assert_eq!(names, ["vm_start", "agent_ready"]);
+    assert_eq!(TEMPLATE_PHASES[0].source, PhaseSource::Phase("boot"));
+}
+
+#[test]
+fn a_boot_is_attributed_to_the_pool_that_served_it() {
+    let (before, after) = (parse(AROUND_BEFORE), parse(AROUND_AFTER));
+    assert_eq!(pool_served(Some(&before), Some(&after)), PoolServed::Hit);
+    let missed = parse(
+        r#"agentrun_process_pool_claims_total{jail="jailed",outcome="hit"} 7
+agentrun_process_pool_claims_total{jail="jailed",outcome="miss"} 3"#,
+    );
+    assert_eq!(pool_served(Some(&before), Some(&missed)), PoolServed::Miss);
+    let both = parse(
+        r#"agentrun_process_pool_claims_total{jail="jailed",outcome="hit"} 8
+agentrun_process_pool_claims_total{jail="jailed",outcome="miss"} 3"#,
+    );
+    assert_eq!(pool_served(Some(&before), Some(&both)), PoolServed::Mixed);
+    assert_eq!(
+        pool_served(Some(&before), Some(&before)),
+        PoolServed::Unattributed
+    );
+    assert_eq!(pool_served(None, Some(&after)), PoolServed::Unread);
+    assert_eq!(PoolServed::Unattributed.as_str(), "unattributed");
+}
+
+#[test]
+fn a_delta_sums_the_series_of_one_label() {
+    let (before, after) = (parse(AROUND_BEFORE), parse(AROUND_AFTER));
+    assert_eq!(delta(&before, &after, POOL_CLAIMS, None), 1.0);
+    assert_eq!(
+        delta(&before, &after, POOL_CLAIMS, Some(("outcome", "miss"))),
+        0.0
+    );
+    assert_eq!(total(&after, POOL_CLAIMS), 10.0);
+}
+
+#[test]
+fn phases_add_up_over_creates() {
+    let mut sum = BTreeMap::new();
+    let one = phases(&parse(BEFORE), &parse(AFTER));
+    add_phases(&mut sum, one.clone());
+    add_phases(&mut sum, one);
+    assert_eq!(sum["vmm_restore"].count, 2.0);
+    assert!((sum["vmm_restore"].total_ms - 500.0).abs() < 1e-9);
+}

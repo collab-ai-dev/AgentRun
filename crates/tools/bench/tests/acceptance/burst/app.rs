@@ -1,17 +1,18 @@
-//! The application arm of the burst: the kit's twenty application templates, the gateway's ping
-//! and the business service's id through the node's ingress (bounded HTTP/1.1 calls), each
-//! guest's own mark, and the page cache the node's files start each burst with.
+//! The application arm of the burst: the kit's twenty application templates, the gateway's ping,
+//! a command through the image's shell service and the business service's id through the node's
+//! ingress (HTTP/1.1 calls framed by their length), each guest's own mark and facts, and the page
+//! cache the node's files start each burst with.
 
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agentrun_sdk::Client;
 use agentrun_sdk::data_plane::DataPlaneTarget;
 use bytes::Bytes;
-use http_body_util::{BodyExt as _, Empty};
+use http_body_util::{BodyExt as _, Full};
 use hyper_util::rt::TokioIo;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::real::Backend;
 
@@ -113,8 +114,12 @@ impl Kit {
     }
 }
 
-/// How long one call of a guest's service may take, its connection included.
-pub const CALL: Duration = Duration::from_secs(10);
+/// The bound the image's shell service is given to run a command, in seconds.
+const SHELL_TIMEOUT_SECS: u64 = 10;
+/// The command a guest's shell service runs to show it is usable, and the line it answers. The
+/// answer is computed, so a terminal's echo of the command never reads as its output.
+const SHELL_COMMAND: &str = "echo $((6 * 7))";
+const SHELL_ANSWER: &str = "42";
 
 /// A failure's class: the status and code of an answer, else what failed, with nothing of the
 /// one sandbox in it, so failures of a burst count by class.
@@ -127,13 +132,16 @@ pub fn class_of(error: &agentrun_sdk::Error) -> String {
 
 /// One HTTP/1.1 request to guest `port` of `target`'s sandbox, on its loopback, through the
 /// node's ingress, on a stream of its own: the status and the body. The answer is framed by its
-/// length, so the call never waits for the guest's close, and it ends within [`CALL`].
+/// length, so the call never waits for the guest's close. A call is bounded only by its step's
+/// `deadline`: a timeout shorter than the step would make the step measure its own retries.
 pub async fn call(
     client: &Client,
     target: &mut DataPlaneTarget,
     port: u16,
     method: &str,
     path: &str,
+    body: Option<String>,
+    deadline: Instant,
 ) -> Result<(u16, Bytes), String> {
     let exchange = async {
         let stream = client
@@ -141,17 +149,21 @@ pub async fn call(
             .await
             .map_err(|error| format!("port {port}: {}", class_of(&error)))?;
         let (mut sender, connection) =
-            hyper::client::conn::http1::handshake::<_, Empty<Bytes>>(TokioIo::new(stream))
+            hyper::client::conn::http1::handshake::<_, Full<Bytes>>(TokioIo::new(stream))
                 .await
                 .map_err(|error| format!("the HTTP handshake failed: {error}"))?;
         tokio::spawn(async move {
             let _ = connection.await;
         });
-        let request = hyper::Request::builder()
+        let mut request = hyper::Request::builder()
             .method(method)
             .uri(path)
-            .header(hyper::header::HOST, "localhost")
-            .body(Empty::new())
+            .header(hyper::header::HOST, "localhost");
+        if body.is_some() {
+            request = request.header(hyper::header::CONTENT_TYPE, "application/json");
+        }
+        let request = request
+            .body(Full::new(Bytes::from(body.unwrap_or_default())))
             .map_err(|error| format!("building {method} {path}: {error}"))?;
         let response = sender
             .send_request(request)
@@ -166,11 +178,13 @@ pub async fn call(
             .to_bytes();
         Ok((status, answer))
     };
-    match tokio::time::timeout(CALL, exchange).await {
+    let left = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(1));
+    match tokio::time::timeout(left, exchange).await {
         Ok(answer) => answer,
         Err(_) => Err(format!(
-            "{method} {path} had no answer within {} s",
-            CALL.as_secs()
+            "{method} {path} had no answer within the step's bound"
         )),
     }
 }
@@ -180,11 +194,127 @@ pub async fn ping(
     client: &Client,
     target: &mut DataPlaneTarget,
     gateway_port: u16,
+    deadline: Instant,
 ) -> Result<(), String> {
-    match call(client, target, gateway_port, "GET", "/v1/ping").await? {
+    match call(
+        client,
+        target,
+        gateway_port,
+        "GET",
+        "/v1/ping",
+        None,
+        deadline,
+    )
+    .await?
+    {
         (200, _) => Ok(()),
         (status, _) => Err(format!("the gateway's ping answered {status}")),
     }
+}
+
+/// A command through the image's shell service, `POST /v1/shell/exec` on the gateway, answers
+/// its computed line with exit code 0.
+pub async fn shell(
+    client: &Client,
+    target: &mut DataPlaneTarget,
+    gateway_port: u16,
+    deadline: Instant,
+) -> Result<(), String> {
+    let body = json!({"command": SHELL_COMMAND, "timeout": SHELL_TIMEOUT_SECS}).to_string();
+    match call(
+        client,
+        target,
+        gateway_port,
+        "POST",
+        "/v1/shell/exec",
+        Some(body),
+        deadline,
+    )
+    .await?
+    {
+        (200, body) => shell_answered(&body),
+        (status, _) => Err(format!("the shell service answered {status}")),
+    }
+}
+
+/// The first value of `key` anywhere in a JSON document, depth first.
+fn find<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    match value {
+        Value::Object(map) => map
+            .get(key)
+            .or_else(|| map.values().find_map(|item| find(item, key))),
+        Value::Array(items) => items.iter().find_map(|item| find(item, key)),
+        _ => None,
+    }
+}
+
+/// The shell service's answer to the usable command: `success` true, an exit code of 0 (or a
+/// completed status where it names none), and the computed line among the output's lines. A
+/// terminal's echo of the command may come along with the output: only a line that is exactly
+/// the answer counts.
+pub fn shell_answered(body: &[u8]) -> Result<(), String> {
+    let document: Value = serde_json::from_slice(body)
+        .map_err(|_| "the shell service answered no JSON".to_owned())?;
+    if document
+        .get("success")
+        .is_some_and(|success| success != &json!(true))
+    {
+        return Err("the shell service answered success false".to_owned());
+    }
+    let data = document.get("data").unwrap_or(&document);
+    let code = match find(data, "exit_code").and_then(Value::as_i64) {
+        Some(code) => code,
+        None => match find(data, "status").and_then(Value::as_str) {
+            Some("completed" | "success" | "ok") => 0,
+            _ => -1,
+        },
+    };
+    if code != 0 {
+        return Err(format!("the shell service's command exited {code}"));
+    }
+    let output = find(data, "output")
+        .or_else(|| find(data, "stdout"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if output
+        .lines()
+        .any(|line| unescaped(line).trim() == SHELL_ANSWER)
+    {
+        Ok(())
+    } else {
+        Err("the shell service's output holds no line of the command's answer".to_owned())
+    }
+}
+
+/// `line` without a terminal's control sequences: its CSI and OSC sequences and its other
+/// control characters but tabs.
+fn unescaped(line: &str) -> String {
+    let mut plain = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            match chars.next() {
+                Some('[') => {
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    for c in chars.by_ref() {
+                        if c == '\u{7}' {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if !c.is_control() || c == '\t' {
+            plain.push(c);
+        }
+    }
+    plain
 }
 
 /// The id the business service answers.
@@ -192,47 +322,66 @@ pub async fn business_id(
     client: &Client,
     target: &mut DataPlaneTarget,
     business_port: u16,
+    deadline: Instant,
 ) -> Result<String, String> {
-    match call(client, target, business_port, "GET", "/").await? {
+    match call(client, target, business_port, "GET", "/", None, deadline).await? {
         (200, body) => Ok(String::from_utf8_lossy(&body).trim().to_owned()),
         (status, _) => Err(format!("the business service answered {status}")),
     }
 }
 
-/// The command that writes a guest's own mark.
-pub fn write_mark(mark: u64) -> Vec<String> {
+/// The command that writes a mark naming the guest's sandbox, `mark`, into its `/dev/shm`, then
+/// reads the guest's facts: its CPUs, its memory in KiB and its clock in seconds.
+pub fn write_mark(mark: &str) -> Vec<String> {
     vec![
         "sh".to_owned(),
         "-c".to_owned(),
-        format!("echo {mark} > {MARK}"),
+        format!(
+            "printf '%s\\n' '{mark}' > {MARK} && nproc && awk '/^MemTotal:/ {{print $2}}' /proc/meminfo && date +%s"
+        ),
     ]
 }
 
-/// The command that reads a guest's mark back with two numbers of the guest's own: its first
-/// process's start time and its uptime in seconds.
+/// A guest's facts as its mark's write reads them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Facts {
+    pub cpus: u64,
+    pub mem_kib: u64,
+    pub clock_secs: u64,
+}
+
+/// The facts of a mark's write: exactly three non-empty lines of digits, or none.
+pub fn parse_facts(text: &str) -> Option<Facts> {
+    let lines = lines_of(text);
+    let [cpus, mem_kib, clock_secs] = lines.as_slice() else {
+        return None;
+    };
+    Some(Facts {
+        cpus: cpus.parse().ok()?,
+        mem_kib: mem_kib.parse().ok()?,
+        clock_secs: clock_secs.parse().ok()?,
+    })
+}
+
+/// The command that reads a guest's mark back.
 pub fn read_mark() -> Vec<String> {
-    vec![
-        "sh".to_owned(),
-        "-c".to_owned(),
-        format!("cat {MARK}; cut -d' ' -f22 /proc/1/stat; cut -d. -f1 /proc/uptime"),
-    ]
+    vec!["cat".to_owned(), MARK.to_owned()]
 }
 
-/// The three numbers of a mark read: exactly three non-empty lines of digits, or none.
-pub fn parse_mark(text: &str) -> Option<[u64; 3]> {
-    let lines: Vec<&str> = text
-        .lines()
+/// The mark a read shows: exactly one non-empty line, or none.
+pub fn parse_mark(text: &str) -> Option<String> {
+    match lines_of(text).as_slice() {
+        [mark] => Some((*mark).to_owned()),
+        _ => None,
+    }
+}
+
+/// The non-empty lines of `text`, trimmed.
+fn lines_of(text: &str) -> Vec<&str> {
+    text.lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
-        .collect();
-    if lines.len() != 3 {
-        return None;
-    }
-    let mut numbers = [0u64; 3];
-    for (slot, line) in numbers.iter_mut().zip(lines) {
-        *slot = line.parse().ok()?;
-    }
-    Some(numbers)
+        .collect()
 }
 
 /// Every regular file under `roots`.
@@ -319,28 +468,39 @@ pub fn flat_images(data_dirs: &[PathBuf]) -> Vec<(PathBuf, Value)> {
 }
 
 /// Reads each flat image's first reads back in: answers the images and the bytes read. No image
-/// to warm is a fault: the arm would run cold and say it ran warm.
+/// to warm is a fault: the arm would run cold and say it ran warm. So is an entry whose runs do
+/// not parse, an image that does not open, a run read short, and a warming that read no byte,
+/// each named.
 pub fn read_first(data_dirs: &[PathBuf]) -> Result<(usize, u64), String> {
     let images = flat_images(data_dirs);
     if images.is_empty() {
         return Err("no flat memory image of the templates to warm".to_owned());
     }
     let mut read = 0u64;
+    let mut buffer = vec![0u8; 1 << 20];
     for (dir, entry) in &images {
-        let Some((path, runs)) = read_first_runs(dir, entry) else {
-            continue;
-        };
-        let Ok(file) = std::fs::File::open(&path) else {
-            continue;
-        };
-        let mut buffer = vec![0u8; 1 << 20];
+        let (path, runs) = read_first_runs(dir, entry).ok_or_else(|| {
+            format!(
+                "{}: the entry names no image or first reads it can read",
+                dir.display()
+            )
+        })?;
+        let file = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         for (offset, len) in runs {
             let mut left = len;
             let mut at = offset;
             while left > 0 {
                 let want = usize::try_from(left.min(buffer.len() as u64)).unwrap_or(buffer.len());
                 match file.read_at(&mut buffer[..want], at) {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => {
+                        return Err(format!(
+                            "{}: the first read at {offset} of {len} bytes ends at {at}, past the image's end",
+                            path.display()
+                        ));
+                    }
+                    Err(error) => {
+                        return Err(format!("{}: reading at {at}: {error}", path.display()));
+                    }
                     Ok(got) => {
                         read += got as u64;
                         left -= got as u64;
@@ -349,6 +509,12 @@ pub fn read_first(data_dirs: &[PathBuf]) -> Result<(usize, u64), String> {
                 }
             }
         }
+    }
+    if read == 0 {
+        return Err(format!(
+            "the first reads of {} flat images hold no byte",
+            images.len()
+        ));
     }
     Ok((images.len(), read))
 }

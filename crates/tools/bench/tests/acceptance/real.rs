@@ -1478,6 +1478,28 @@ impl RealHost {
             .collect()
     }
 
+    /// The stock of empty VMMs: how many VMM processes run no VM, and the memory their cgroup
+    /// leaves are charged, in bytes.
+    pub fn stock(&self) -> (usize, u64) {
+        let now = SystemTime::now();
+        let stocked: Vec<BackendId> = self
+            .vmm_processes()
+            .into_iter()
+            .filter(|backend| !hosts_a_vm(&self.system_dir, *backend, now))
+            .collect();
+        let bytes = stocked
+            .iter()
+            .filter_map(|vmm| {
+                std::fs::read_to_string(self.leaf(*vmm).join("memory.current"))
+                    .ok()?
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            })
+            .sum();
+        (stocked.len(), bytes)
+    }
+
     /// The VMM's cgroup leaf: `<cgroup>/vms/<backend_id>`.
     pub fn leaf(&self, vmm: BackendId) -> PathBuf {
         self.cgroup.join("vms").join(vmm.to_string())

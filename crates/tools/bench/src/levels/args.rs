@@ -1,20 +1,57 @@
 //! The levels bench's flags: their names, types, defaults and the refusals of a bad mix.
+//!
+//! The defaults are the reference bench's: 3 warm-up and 30 measured samples, 2 vCPUs and
+//! 2,048 MiB, a 60 s create timeout, the native network on every create, a warm stock of 4 that
+//! may take 30 s to fill. A level's own defaults: `supply` sends batches of 20, `density` one
+//! batch of 16 a sample over 3 samples, `arrival` scans 25, 50, 100, 200 and 400 takes a second.
 
 use std::path::PathBuf;
 
 use clap::{ArgAction, Parser, ValueEnum};
 
-/// A level of the bench.
+/// A level of the bench. The short names are the report's; the reference's long names are
+/// accepted as aliases.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Level {
+    /// A take of warm stock.
     Warm,
+    /// A restore of a snapshot; with `--concurrency` above one, a closed-loop burst.
     Snapshot,
+    /// A boot of the template that takes no stock; with `--concurrency` above one, a burst.
     Template,
+    /// An exec round trip in one guest.
     Exec,
+    /// Synchronous batches of creates, in sandboxes a second.
+    #[value(alias = "template-batch-supply-rate")]
     Supply,
+    /// The host's available memory each idle sandbox gives up.
+    #[value(alias = "host-resident-density")]
     Density,
+    /// Takes of warm stock at fixed offered rates.
+    #[value(alias = "warm-fixed-arrival-rate-scan")]
     Arrival,
+    /// Restores of one snapshot up to the sample count, none torn down until all are built.
+    #[value(alias = "snapshot-fanout")]
+    Fanout,
+    /// An exec at the sandbox level of confinement.
+    SandboxedExec,
+    /// An exec round trip through the data plane's ingress.
+    DataPlaneExecRtt,
+    /// A take of a cell's warm stock.
+    ManagedCellWarm,
+    /// A restore placed through a cell.
+    ManagedCellSnapshot,
+    /// A boot placed through a cell.
+    ManagedCellTemplate,
+    /// A filesystem device's lifecycle.
+    VirtioFsLifecycle,
+    /// A rollback with its memory on disk.
+    ResumeLocalMemory,
+    /// A rollback whose memory a pager serves.
+    ResumePagedMemory,
+    /// The first outbound packet after a restore into another slot.
+    SnapshotRestoreFirstOutboundPacket,
 }
 
 impl Level {
@@ -28,9 +65,95 @@ impl Level {
             Level::Supply => "supply",
             Level::Density => "density",
             Level::Arrival => "arrival",
+            Level::Fanout => "fanout",
+            Level::SandboxedExec => "sandboxed-exec",
+            Level::DataPlaneExecRtt => "data-plane-exec-rtt",
+            Level::ManagedCellWarm => "managed-cell-warm",
+            Level::ManagedCellSnapshot => "managed-cell-snapshot",
+            Level::ManagedCellTemplate => "managed-cell-template",
+            Level::VirtioFsLifecycle => "virtio-fs-lifecycle",
+            Level::ResumeLocalMemory => "resume-local-memory",
+            Level::ResumePagedMemory => "resume-paged-memory",
+            Level::SnapshotRestoreFirstOutboundPacket => "snapshot-restore-first-outbound-packet",
+        }
+    }
+
+    /// Why this build cannot run the level; `None` for a level it runs.
+    pub const fn unported(self) -> Option<&'static str> {
+        match self {
+            Level::Warm
+            | Level::Snapshot
+            | Level::Template
+            | Level::Exec
+            | Level::Supply
+            | Level::Density
+            | Level::Arrival
+            | Level::Fanout => None,
+            Level::SandboxedExec => {
+                Some("the node's exec request names no confinement level to run the command at")
+            }
+            Level::DataPlaneExecRtt => Some(
+                "the round trip goes through the public ingress under a connect ticket, which this bench neither issues nor carries",
+            ),
+            Level::ManagedCellWarm | Level::ManagedCellSnapshot | Level::ManagedCellTemplate => {
+                Some(
+                    "a managed level counts the cell's refused creates by placement outcome, which the cell's API answers do not name",
+                )
+            }
+            Level::VirtioFsLifecycle => Some(
+                "a filesystem device's cold plug, busy unmount and rebind are not routes of the node's public API",
+            ),
+            Level::ResumeLocalMemory | Level::ResumePagedMemory => Some(
+                "a rollback's faulted pages are not attributed to it by the remote process's metrics",
+            ),
+            Level::SnapshotRestoreFirstOutboundPacket => Some(
+                "the first outbound packet needs a packet witness on the host's side of the guest's slot",
+            ),
+        }
+    }
+
+    /// The level's design goal for its p50, in milliseconds; `None` for a level with no target.
+    pub const fn target_ms(self) -> Option<f64> {
+        match self {
+            Level::Warm => Some(1.0),
+            Level::Snapshot | Level::Fanout => Some(50.0),
+            Level::Template => Some(500.0),
+            Level::Exec => Some(1.5),
+            _ => None,
+        }
+    }
+
+    /// The level's measured samples when `--samples` names none.
+    pub const fn default_samples(self) -> u32 {
+        match self {
+            Level::Density => DENSITY_SAMPLES,
+            _ => SAMPLES,
+        }
+    }
+
+    /// The creates a batch sends at once when `--batch-size` names none; `None` for a level of
+    /// no batches.
+    pub const fn default_batch_size(self) -> Option<u32> {
+        match self {
+            Level::Supply => Some(SUPPLY_BATCH),
+            Level::Density => Some(DENSITY_BATCH),
+            _ => None,
         }
     }
 }
+
+/// The measured samples of a level.
+pub const SAMPLES: u32 = 30;
+/// The measured batches of the density level: three, reporting the p50.
+pub const DENSITY_SAMPLES: u32 = 3;
+/// The supply level's batch.
+pub const SUPPLY_BATCH: u32 = 20;
+/// The density level's batch.
+pub const DENSITY_BATCH: u32 = 16;
+/// The arrival level's offered rates, takes a second.
+pub const ARRIVAL_RATES: &str = "25,50,100,200,400";
+/// The only guest shape whose density counts: 2 vCPUs and 2,048 MiB.
+pub const DENSITY_SHAPE: (u32, u64) = (2, 2048);
 
 /// `agentrun-bench --level <level>`: one level against one node.
 #[derive(Clone, Debug, Parser, serde::Serialize)]
@@ -53,7 +176,7 @@ pub struct LevelArgs {
     #[arg(long)]
     pub token_file: Option<PathBuf>,
     /// How long one create may take before the run aborts.
-    #[arg(long, default_value_t = 120)]
+    #[arg(long, default_value_t = 60)]
     pub create_timeout_secs: u64,
     /// The node's admin bearer, for its admin routes.
     #[arg(long)]
@@ -75,12 +198,12 @@ pub struct LevelArgs {
     /// The template every create boots or restores.
     #[arg(long, default_value = "acceptance")]
     pub template: String,
-    /// Unmeasured rounds before the samples.
+    /// Unmeasured rounds (batches for `density` and `supply`) before the samples.
     #[arg(long, default_value_t = 3)]
     pub warmup: u32,
-    /// Measured rounds.
-    #[arg(long, default_value_t = 30)]
-    pub samples: u32,
+    /// Measured rounds: 30, or 3 batches for `density`.
+    #[arg(long)]
+    pub samples: Option<u32>,
     /// Each guest's vCPUs.
     #[arg(long, default_value_t = 2)]
     pub vcpus: u32,
@@ -105,16 +228,19 @@ pub struct LevelArgs {
     /// Where the fs levels export a guest's files.
     #[arg(long)]
     pub export_path: Option<String>,
-    /// Creates sent at once by a density batch.
-    #[arg(long, default_value_t = 16)]
-    pub batch_size: u32,
+    /// Creates sent at once by a batch: 20 for `supply`, 16 for `density`.
+    #[arg(long)]
+    pub batch_size: Option<u32>,
     /// A running sandbox the exec level runs in, in place of one it creates.
     #[arg(long)]
     pub sandbox: Option<String>,
-    /// A snapshot the snapshot level restores, in place of one it takes.
+    /// The snapshot the snapshot and fanout levels restore: `startup` (the snapshot level's own)
+    /// the template's startup snapshot, `take` (the fanout level's own) a checkpoint the level
+    /// takes itself, anything else an artifact id.
     #[arg(long)]
     pub from_snapshot: Option<String>,
-    /// Requests kept in flight at once.
+    /// Requests kept in flight at once: above one, `snapshot` and `template` run a closed-loop
+    /// burst.
     #[arg(long, default_value_t = 1)]
     pub concurrency: u32,
     /// A template whose creates are kept in flight beside the measured ones.
@@ -123,14 +249,14 @@ pub struct LevelArgs {
     /// How many creates of `--origin-template` are kept in flight.
     #[arg(long, default_value_t = 0)]
     pub origin_concurrency: u32,
-    /// The sleep between density batches.
+    /// The sleep before a density batch, and its guests' idle before the reading.
     #[arg(long, default_value_t = 20)]
     pub density_settle_secs: u64,
-    /// The arrival level's rates, creates a second, strictly increasing: `1,2,4`.
+    /// The arrival level's offered rates, takes a second, strictly increasing.
     #[arg(long)]
     pub arrival_rates: Option<String>,
     /// How long the warm stock may take to fill.
-    #[arg(long, default_value_t = 300)]
+    #[arg(long, default_value_t = 30)]
     pub pool_wait_secs: u64,
     /// Where the JSON report goes; standard output when absent.
     #[arg(long)]
@@ -141,7 +267,7 @@ pub struct LevelArgs {
     /// Renders a stored report as text and runs nothing.
     #[arg(long)]
     pub report_only: Option<PathBuf>,
-    /// A baseline file the run is compared with.
+    /// A baseline file, or a directory of them, the run is judged by.
     #[arg(long)]
     pub baselines: Option<PathBuf>,
     /// The operator attests the host runs nothing else.
@@ -157,14 +283,20 @@ pub struct LevelArgs {
     #[arg(long)]
     pub sandbox_user: Option<String>,
     /// How long a restored guest's network probe may take.
-    #[arg(long, default_value_t = 10)]
+    #[arg(long, default_value_t = 90)]
     pub nic_probe_budget_secs: u64,
     /// The tag of a filesystem the fs levels mount.
     #[arg(long)]
     pub fs_tag: Option<String>,
     /// How long the fs levels hold a filesystem busy.
-    #[arg(long, default_value_t = 0)]
+    #[arg(long, default_value_t = 60)]
     pub fs_busy_hold_secs: u64,
+    /// The p50 the level aims at, in milliseconds, in place of its design goal.
+    #[arg(long)]
+    pub target_ms: Option<f64>,
+    /// Fails a run whose p50 misses its target.
+    #[arg(long)]
+    pub require_target: bool,
 }
 
 impl LevelArgs {
@@ -173,17 +305,32 @@ impl LevelArgs {
         if self.report_only.is_some() {
             return Ok(());
         }
-        if self.samples == 0 {
+        if let Some(why) = self.level.unported() {
+            return Err(format!(
+                "not yet ported: --level {}: {why}",
+                self.level.as_str()
+            ));
+        }
+        if self.samples() == 0 {
             return Err("--samples must be greater than zero".to_owned());
         }
         if self.concurrency == 0 {
             return Err("--concurrency must be greater than zero".to_owned());
         }
-        if self.batch_size == 0 {
-            return Err("--batch-size must be greater than zero".to_owned());
-        }
         if self.pool_size == 0 {
             return Err("--pool-size must be greater than zero".to_owned());
+        }
+        if self.create_timeout_secs == 0 {
+            return Err("--create-timeout-secs must be greater than zero".to_owned());
+        }
+        match (self.level.default_batch_size(), self.batch_size) {
+            (None, Some(_)) => {
+                return Err("--batch-size belongs to --level supply and --level density".to_owned());
+            }
+            (Some(_), Some(0)) => {
+                return Err("--batch-size must be greater than zero".to_owned());
+            }
+            _ => {}
         }
         if self.token.is_some() == self.token_file.is_some() {
             return Err(
@@ -211,13 +358,28 @@ impl LevelArgs {
         if self.exec_argv.is_empty() {
             return Err("--exec-argv names the command the exec level runs".to_owned());
         }
+        if self.concurrency > 1 {
+            if !matches!(self.level, Level::Snapshot | Level::Template) {
+                return Err(
+                    "--concurrency above one is the burst of --level snapshot or --level template"
+                        .to_owned(),
+                );
+            }
+            if self.samples() < self.concurrency {
+                return Err(
+                    "a burst sends at least --concurrency samples: raise --samples".to_owned(),
+                );
+            }
+        }
         match self.level {
             Level::Arrival => {
-                let text = self
-                    .arrival_rates
-                    .as_deref()
-                    .ok_or("--arrival-rates must not be empty")?;
-                parse_rates(text)?;
+                parse_rates(self.arrival_rates.as_deref().unwrap_or(ARRIVAL_RATES))?;
+                if self.control_token.is_none() && self.control_token_file.is_none() {
+                    return Err(
+                        "--level arrival reads each rate's takes from the node's metrics: name --control-token or --control-token-file"
+                            .to_owned(),
+                    );
+                }
             }
             _ if self.arrival_rates.is_some() => {
                 return Err("--arrival-rates belongs to --level arrival".to_owned());
@@ -227,15 +389,51 @@ impl LevelArgs {
         if self.sandbox.is_some() && self.level != Level::Exec {
             return Err("--sandbox names the guest of --level exec".to_owned());
         }
-        if self.from_snapshot.is_some() && self.level != Level::Snapshot {
-            return Err("--from-snapshot names the snapshot of --level snapshot".to_owned());
+        if self.from_snapshot.is_some() && !matches!(self.level, Level::Snapshot | Level::Fanout) {
+            return Err(
+                "--from-snapshot names the snapshot of --level snapshot or --level fanout"
+                    .to_owned(),
+            );
+        }
+        if let Some(target) = self.target_ms
+            && !(target.is_finite() && target > 0.0)
+        {
+            return Err("--target-ms is a positive number of milliseconds".to_owned());
+        }
+        if self.require_target && self.target().is_none() {
+            return Err(format!(
+                "--require-target: --level {} has no target; name one with --target-ms",
+                self.level.as_str()
+            ));
         }
         Ok(())
     }
 
-    /// The arrival level's rates.
+    /// The level's measured samples: `--samples`, else the level's default.
+    pub fn samples(&self) -> u32 {
+        self.samples.unwrap_or(self.level.default_samples())
+    }
+
+    /// The creates a batch of the level sends at once: `--batch-size`, else the level's default.
+    pub fn batch(&self) -> u32 {
+        self.batch_size
+            .or(self.level.default_batch_size())
+            .unwrap_or(1)
+    }
+
+    /// The level's target p50, in milliseconds: `--target-ms`, else the level's design goal.
+    pub fn target(&self) -> Option<f64> {
+        self.target_ms.or(self.level.target_ms())
+    }
+
+    /// The arrival level's rates: `--arrival-rates`, else the reference's scan.
     pub fn rates(&self) -> Result<Vec<f64>, String> {
-        parse_rates(self.arrival_rates.as_deref().unwrap_or_default())
+        parse_rates(self.arrival_rates.as_deref().unwrap_or(ARRIVAL_RATES))
+    }
+
+    /// Whether the run's guests are the one shape whose density counts.
+    pub fn density_counts(&self) -> bool {
+        (self.vcpus, self.mem_mib) == DENSITY_SHAPE
     }
 }
 

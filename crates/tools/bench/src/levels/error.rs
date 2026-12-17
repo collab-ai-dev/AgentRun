@@ -8,7 +8,7 @@ use snafu::{Location, Snafu};
 
 /// The run passed, within its baseline where one was named.
 pub const EXIT_PASSED: u8 = 0;
-/// A level regressed past its baseline's tolerance.
+/// A level's metric was slower than its baseline's band, or missing.
 pub const EXIT_REGRESSED: u8 = 1;
 /// The flags were refused.
 pub const EXIT_USAGE: u8 = 2;
@@ -16,6 +16,8 @@ pub const EXIT_USAGE: u8 = 2;
 pub const EXIT_FAILED: u8 = 3;
 /// `--require-authoritative`, and the run does not count.
 pub const EXIT_NOT_AUTHORITATIVE: u8 = 4;
+/// `--require-target`, and the level's p50 missed its target.
+pub const EXIT_TARGET_MISSED: u8 = 5;
 
 /// An error that ends a levels run.
 #[agentrun_error::stack_trace_debug]
