@@ -34,7 +34,7 @@ pub struct Seen {
 /// How the mock answers the hello.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hello {
-    /// `hello_ack` at wire 1.3, then `ready`.
+    /// `hello_ack` at the current wire, then `ready`.
     Ready,
     /// `hello_ack` at another major, then an `unsupported` error.
     OtherMajor,
@@ -458,7 +458,9 @@ where
     match hello {
         Hello::Ready => {
             agent
-                .json(json!({"op": "hello_ack", "wire": "1.3", "agent": "mock-agent/1"}))
+                .json(json!({"op": "hello_ack",
+                    "wire": agentrun_guest_wire::GuestWireVersion::CURRENT.to_string(),
+                    "agent": "mock-agent/1"}))
                 .await;
             agent
                 .json(json!({"op": "ready",
