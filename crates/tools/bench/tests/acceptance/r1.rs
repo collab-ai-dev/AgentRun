@@ -1574,7 +1574,11 @@ async fn until_ready(client: &Client, count: u64) -> Outcome {
 }
 
 fn warm_take_burst() -> Outcome {
-    let node = node()?;
+    // Four stock of two vCPUs fit the warm share of what the node sells whatever the host's CPUs.
+    let mut setup = crate::node::NodeSetup::standalone("node-a");
+    setup.extra = crate::node::sim_room();
+    let mut node = Node::new(setup)?;
+    node.start()?;
     let client = node.client()?;
     node.block_on(async {
         set_profile(&client, 4).await?;

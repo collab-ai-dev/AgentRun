@@ -29,7 +29,7 @@ use agentrun_sdk::models::{CreateSandboxRequest, WarmProfileRequest};
 use serde_json::{Value, json};
 
 use crate::ensure;
-use crate::node::{Node, TEMPLATE};
+use crate::node::{Node, NodeSetup, TEMPLATE};
 use crate::runner::Outcome;
 use crate::steps::{Ctx, code_of, id_of, model};
 
@@ -747,7 +747,12 @@ fn level_density(node: &Node, settings: &Settings, report: &mut Value) -> Outcom
 /// keeps it.
 pub fn measure_levels() -> Outcome {
     let settings = Settings::from_env()?;
-    let node = Node::standalone("node-a")?;
+    // The density level holds a batch of idle sandboxes at once and the warm level its stock:
+    // the node admits them whatever the host's CPUs and `/tmp`.
+    let mut setup = NodeSetup::standalone("node-a");
+    setup.extra = crate::node::sim_room();
+    let mut node = Node::new(setup)?;
+    node.start()?;
     let mut levels = serde_json::Map::new();
     let started = host_state();
     let mut failures = Vec::new();

@@ -595,6 +595,22 @@ pub fn merge_node_file(base: &str, extra: &str) -> Result<String, String> {
     toml::to_string(&merged).map_err(|error| format!("the merged node file: {error}"))
 }
 
+/// Node-file lines with which a node over the simulated backend admits the sandboxes a scenario
+/// starts on it whatever the host: the most CPU and disk factors, and no CPU kept for the host.
+/// The simulated backend's guests take no CPU and their disks are sparse placeholders, so these
+/// bound only how many sandboxes the ledger admits; a host of few CPUs (the node keeps one, and
+/// its own processes' requests, from what it sells) or whose `/tmp`, where the nodes' directories
+/// are, is a small tmpfs would otherwise refuse them for capacity the scenario does not test.
+/// Over a real backend the node's own factors stand: its guests take what the node sells.
+pub fn sim_room() -> String {
+    if crate::real::is_real() {
+        String::new()
+    } else {
+        "\n[capacity.cpu]\novercommit = 32\nreserved = 0\n[capacity.disk]\novercommit = 16\n"
+            .to_owned()
+    }
+}
+
 fn merge_table(base: &mut toml::Table, extra: toml::Table) {
     for (key, value) in extra {
         match (base.get_mut(&key), value) {

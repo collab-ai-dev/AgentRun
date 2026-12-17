@@ -915,6 +915,46 @@ fn a_diff_with_no_chain_plan_is_refused_retryably_and_keeps_its_row() {
 }
 
 #[test]
+fn a_fetched_closure_of_a_held_diff_restores_from_the_memory_its_import_laid_out() {
+    // A running handoff's target imports the closure whose manifest still names the diff its
+    // source captured over the rounds: the import laid the whole chain out as the closure's
+    // memory, so the target's restore runs from it and is never refused as a diff over rounds.
+    let node = FakeNode::new();
+    let mut remote = node.publish_remote();
+    let origin = node.dir.path().join("origin");
+    let published = std::fs::read_dir(&origin)
+        .unwrap()
+        .flatten()
+        .next()
+        .unwrap()
+        .path();
+    crate::testing::FakeDriver::mark_diff(&published);
+    let prefix = published
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    remote.files = node.remote.publish_dir(&published, &prefix);
+
+    let id = sandbox();
+    let created = node
+        .engine()
+        .create_from_remote(node.remote_request(id, &remote), remote.clone())
+        .unwrap();
+    assert_eq!(created.sandbox.state(), NodeState::Running);
+    assert_eq!(restores(&node), 1);
+    // The laid-out closure is the source's diff by its manifest, and fetched.
+    let record =
+        crate::entry::create::load_checkpoint(&node.engine().core, &remote.artifact_id).unwrap();
+    let directory = std::path::Path::new(&record.directory);
+    assert!(crate::entry::remote::is_fetched_closure(directory));
+    assert!(crate::entry::rounds::is_diff_over_rounds(
+        &node.engine().core,
+        directory
+    ));
+}
+
+#[test]
 fn a_failed_archived_restore_leaves_the_sandbox_archived() {
     let node = FakeNode::new();
     let (id, artifact) = archived(&node);

@@ -3084,7 +3084,14 @@ fn v12() -> Outcome {
     };
 
     crate::real::needs_sim("the scenario reads the node's engine in process")?;
-    let mut cell = cell(2, 1)?;
+    // (d)'s target may already hold (a)'s paused sandbox and (c)'s source: its ledger admits the
+    // move's room beside them whatever the host's CPUs and `/tmp`.
+    let mut cell = Cell::new(&CellSetup {
+        nodes: 2,
+        replicas: 1,
+        node: crate::node::sim_room(),
+        ..CellSetup::default()
+    })?;
     // A step the remote process does not answer is asked again after a second, not fifteen.
     for at in 0..cell.nodes.len() {
         cell.nodes[at].configuration.publication.retry_after_secs = 1;

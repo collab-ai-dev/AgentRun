@@ -1122,13 +1122,14 @@ impl<D: Driver + 'static> Engine<D> {
         // A published closure the remote process serves is the chain its record names. A
         // checkpoint captured over such a closure carries the record too, but its memory is its
         // own: its chain is not the closure's.
-        let fetched = crate::entry::remote::is_fetched_closure(&directory)
-            .then(|| served_chain(&directory))
-            .flatten();
+        let is_closure = crate::entry::remote::is_fetched_closure(&directory);
+        let fetched = is_closure.then(|| served_chain(&directory)).flatten();
         // A running handoff's held capture taken after rounds holds only the pages written since
         // their last set: its memory is whole only over the chain its publication sealed over
-        // the rounds, never from its own file. A fetched closure is never one.
-        let over_rounds = fetched.is_none()
+        // the rounds, never from its own file. A fetched closure is never one, though its
+        // manifest still names the diff its source captured: its import laid the whole chain
+        // out, as the device its served record names or as the file the chain stands for.
+        let over_rounds = !is_closure
             && (self.pending_parent(artifact_id)?.is_some()
                 || crate::entry::rounds::is_diff_over_rounds(core, &directory));
         // The plan of the checkpoint's memory: a flat image of its whole chain where the node

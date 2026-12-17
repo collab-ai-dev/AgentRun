@@ -1270,7 +1270,14 @@ fn cell_snapshot() -> Outcome {
 }
 
 fn cell_fork() -> Outcome {
-    let cell = lifecycle_cell()?;
+    // Without publication every child restores on its parent's node: nine sandboxes on one node,
+    // which its ledger admits whatever the host's CPUs and `/tmp`.
+    let cell = Cell::new(&CellSetup {
+        nodes: 3,
+        replicas: 2,
+        node: crate::node::sim_room(),
+        ..CellSetup::default()
+    })?;
     let client = cell.client(0)?;
     cell.block_on(async {
         let id = id_of(&create_running(&client).await?)?;
@@ -1451,7 +1458,13 @@ fn replica_loss() -> Outcome {
     // Two bursts of eight creates, one on each replica.
     const BURST: usize = 8;
     crate::real::needs_cpus(2 * BURST)?;
-    let mut cell = cell(3, 2)?;
+    // The bursts' sixteen sandboxes fit the nodes' ledgers whatever the host's CPUs and `/tmp`.
+    let mut cell = Cell::new(&CellSetup {
+        nodes: 3,
+        replicas: 2,
+        node: crate::node::sim_room(),
+        ..CellSetup::default()
+    })?;
     let surviving = cell.client(0)?;
     // The dead replica's callers keep what an ambiguous answer lists, so the check can find it.
     let doomed = agentrun_sdk::Client::builder(format!("http://{}", cell.replicas[1].address))
