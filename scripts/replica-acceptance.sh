@@ -8,8 +8,9 @@
 # - Within four periods the sandbox's anchor is active with a replica round at tenancy 0. The
 #   guest writes a file and 32 MiB of /dev/urandom into /dev/shm, with their sha256, and spins,
 #   keeping its CPU above one period's budget so its node takes the rounds; a later round must
-#   follow. A guest clock loop records the longest gap while rounds run (noted: a bound on what a
-#   round stops the guest for).
+#   follow. Then the spinner stops for two periods and 10 s: an idle guest costs its node no
+#   round (counted by the node's rounds by outcome). A guest clock loop records the longest gap
+#   while rounds run (a bound on what a round stops the guest for), and the rounds it spans.
 # - A silent node: its control process stopped for two periods and 30 s still owns the sandbox at
 #   tenancy 0.
 # - Host loss: every process in the owner's three pid files, and every pid its owner manifests
@@ -48,6 +49,8 @@ out="${dir}/answer.json"
 http() { # <url> <token file> <method> [body]: prints the status; the answer is in ${out}
   local args=(-sS -o "${out}" -w '%{http_code}' -X "$3" --max-time 60 -H "Authorization: Bearer $(cat "$2")")
   [[ -n "${4-}" ]] && args+=(-H 'content-type: application/json' --data-binary "$4")
+  # A deletion carries an Idempotency-Key of its own, which the API asks of it.
+  [[ "$3" == DELETE ]] && args+=(-H "Idempotency-Key: $(python3 -I -c 'import uuid; print(uuid.uuid4())')")
   : > "${out}"
   curl "${args[@]}" "$1" 2>> "${dir}/curl.log" || echo 000
 }
@@ -84,8 +87,12 @@ guest "${id}" 'head -c 4096 /dev/urandom > /root/replica-file && dd if=/dev/uran
   || acc_fail "the guest did not write its file and memory"
 want="$(guest "${id}" 'sha256sum /root/replica-file /dev/shm/replica-blob | cut -d" " -f1 | tr "\n" " "')"
 [[ "${want}" =~ ^[0-9a-f]{64}\ [0-9a-f]{64}\ $ ]] || acc_fail "the guest's digests read ${want:-nothing}"
-guest "${id}" 'nohup sh -c "while :; do :; done" > /dev/null 2>&1 &
-nohup sh -c '"'"'max=0; prev=$(cut -d" " -f1 /proc/uptime | tr -d .); while :; do sleep 0.1; now=$(cut -d" " -f1 /proc/uptime | tr -d .); gap=$((now - prev)); if [ "$gap" -gt "$max" ]; then max=$gap; echo "$max" > /dev/shm/max-gap-cs; fi; prev=$now; done'"'"' > /dev/null 2>&1 &' \
+# What the node lacks to count its rounds by outcome (idle, captured).
+rounds_lack="the node exports no count of its replica rounds by outcome (idle, captured)"
+# The spinner records its pid, so the idle step can stop it and start it again.
+spin='nohup sh -c "while :; do :; done" > /dev/null 2>&1 & echo $! > /dev/shm/replica-spinner'
+clock_loop='max=0; prev=$(cut -d" " -f1 /proc/uptime | tr -d .); while :; do sleep 0.1; now=$(cut -d" " -f1 /proc/uptime | tr -d .); gap=$((now - prev)); if [ "$gap" -gt "$max" ]; then max=$gap; echo "$max" > /dev/shm/max-gap-cs; fi; prev=$now; done'
+guest "${id}" "${spin}; nohup sh -c '${clock_loop}' > /dev/null 2>&1 &" \
   || acc_fail "the guest's spinner and clock loop did not start"
 
 # A replica within four periods, then a later round.
@@ -112,8 +119,23 @@ while [[ -n "${first_round}" ]] && (( $(acc_now_ms) < deadline )); do
   sleep 2
 done
 if [[ -n "${later}" ]]; then acc_pass "a later round follows (${later})"; else acc_fail "no round followed round ${first_round:-none}"; fi
-gap="$(guest "${id}" 'cat /dev/shm/max-gap-cs 2>/dev/null || echo 0')"
-acc_note "LATENCY replica rounds: the guest clock's longest gap $(( ${gap:-0} * 10 )) ms"
+
+# An idle guest: with its spinner stopped for two periods and 10 s, its node takes no round of it.
+acc_note "an idle replicated sandbox costs no round"
+guest "${id}" 'kill "$(cat /dev/shm/replica-spinner)"' || acc_fail "the guest's spinner could not be stopped"
+sleep $(( period * 2 + 10 ))
+acc_unported "the node counts the rounds an idle guest skipped" "${rounds_lack}"
+guest "${id}" "${spin}" || acc_fail "the guest's spinner did not start again"
+
+# What a round stops, as the guest sees it: the longest gap between two clock reads bounds it,
+# with the host's scheduling noise in it.
+gap="$(guest "${id}" 'cat /dev/shm/max-gap-cs 2>/dev/null')"
+if [[ "${gap}" =~ ^[0-9]+$ ]]; then
+  acc_note "LATENCY replica rounds: the guest clock's longest gap $(( gap * 10 )) ms (shared host)"
+  acc_unported "the rounds the guest's longest clock gap spans" "${rounds_lack}"
+else
+  acc_fail "no round's stop was measured: the guest answered '${gap}'"
+fi
 
 # A silent node keeps its sandbox.
 k="$(index_of "${owner}")" || acc_die "the anchor's owner ${owner:-none} is no node of the cell"
@@ -171,5 +193,9 @@ acc_expect "the API reads the sandbox running" running "$(field state)"
 got="$(guest "${id}" 'sha256sum /root/replica-file /dev/shm/replica-blob | cut -d" " -f1 | tr "\n" " "')"
 acc_expect "the file and the memory are the guest's own after the loss" "${want}" "${got}"
 
-http "${CELL_API_ENDPOINT}/v1/sandboxes/${id}" "${CELL_TENANT_TOKEN_FILE}" DELETE > /dev/null
+status="$(http "${CELL_API_ENDPOINT}/v1/sandboxes/${id}" "${CELL_TENANT_TOKEN_FILE}" DELETE)"
+acc_expect "the replicated sandbox is ended" 200 "${status}"
+if unported="$(acc_unported_list)"; then
+  acc_note "not yet ported: ${unported}"
+fi
 (( ACC_FAILURES == 0 ))

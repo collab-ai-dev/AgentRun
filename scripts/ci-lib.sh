@@ -9,14 +9,14 @@
 #                 the host, the scheduling priority it started at, start and end, every gate
 #   summary.txt   a timestamped line per gate, then the RESULT line
 #
-# A gate's status is its command's exit status alone; a gate that cannot run here is a SKIP that
-# says why, and a SKIP is listed in the RESULT line so a green run never hides one.
+# A gate's status is its command's exit status alone. A run fails closed: a gate that cannot run
+# here (a tool or target the host lacks), a gate a run leaves out by default, and a gate this tree
+# cannot run yet are each a FAIL that says why; only a gate --skip names is a SKIP, and a SKIP is
+# listed in the RESULT line so a green run never hides one.
 set -euo pipefail
 export LC_ALL=C
 
 CI_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-# The gates of scripts/verify.py that a run may leave out by name; every other gate must run.
-CI_SKIPPABLE="cargo-deny e2b-conformance doc-commands store-postgres"
 
 CI_OUT=
 CI_SUMMARY=/dev/null
@@ -25,6 +25,28 @@ CI_FAILED=0
 CI_SKIPPED=0
 CI_PASSED=0
 CI_STARTED_MS=0
+CI_UNPORTED=()
+
+# The gates of other targets: each a clippy run of the crates the workspace builds for a target the
+# node never runs on, as "<target>|<package> <package>...". A gate is listed where the tree has
+# every one of its crates.
+CI_TARGET_GATES=(
+    "x86_64-pc-windows-gnu|agentrun-windows-agent agentrun-windows-desktop"
+    "wasm32-unknown-unknown|agentrun-desktop-web"
+)
+
+# The gates this tree cannot run yet, as "<gate>|<what is missing>". Each fails by name, so a run
+# never passes without them; a gate leaves this list when what it checks is built.
+CI_UNPORTED_GATES=(
+    "generated-typescript|this tree generates no TypeScript client of its control-plane, sandbox or agent-wire contracts, so no compiler checks one"
+    "generated-python|this tree generates no Python client of its control-plane, sandbox or agent-wire contracts, so none is compiled"
+    "no-re-exports|scripts/verify.py's code-rules gate has no rule against a crate re-exporting another's items"
+    "sentry-view-matrix|this tree holds no census of the sentry's calls and mount rules, and no check of its matrix"
+    "windows-image|this tree has no Windows image preparation, and so no offline evidence of it to check"
+    "macos-image|this tree has no macOS image recipe (OpenCore fit, Setup Assistant choice, login file)"
+    "docs-tree|no check of this tree reads the documentation tree's links, layout, headers, record IDs or generated indexes"
+    "doc-script-commands|scripts/verify.py's doc-commands gate checks the commands of the binaries a page documents, not the flags and arguments of the scripts it documents"
+)
 
 # The wall clock in milliseconds, from bash's own clock (a coreutils `date` may ignore %3N).
 ci_now_ms() {
@@ -60,6 +82,7 @@ ci_out_init() {
     CI_FAILED=0
     CI_SKIPPED=0
     CI_PASSED=0
+    CI_UNPORTED=()
     CI_STARTED_MS=$(ci_now_ms)
 }
 
@@ -91,11 +114,85 @@ ci_step() {
     return 0
 }
 
-# ci_skip <gate> <why>
+# ci_skip <gate> <why>: a gate --skip names; the only way a gate is left out without failing.
 ci_skip() {
     CI_SKIPPED=$((CI_SKIPPED + 1))
     printf '%s\tSKIP\t0\t-\n' "$1" >> "${CI_TSV}"
     ci_line "SKIP $1: $2"
+}
+
+# _ci_failed_without_run <gate> <text>: a FAIL row for a gate whose command never ran, with the
+# text as its log.
+_ci_failed_without_run() {
+    local log
+    log="${CI_OUT}/$(ci_log_name "$1")"
+    printf '%s\n' "$2" > "${log}"
+    CI_FAILED=$((CI_FAILED + 1))
+    printf '%s\tFAIL\t0\t%s\n' "$1" "$(basename "${log}")" >> "${CI_TSV}"
+    ci_line "FAIL $1: $2"
+}
+
+# ci_not_run <gate> <why>: a gate that did not run, though --skip does not name it: a failure,
+# since nothing left out counts as passed.
+ci_not_run() {
+    _ci_failed_without_run "$1" "not run: $2 (--skip $1 leaves it out)"
+}
+
+# ci_unported <gate> <why>: a gate this tree cannot run yet: a failure naming what is missing.
+ci_unported() {
+    CI_UNPORTED+=("$1")
+    _ci_failed_without_run "$1" "not yet ported: $1: $2"
+}
+
+# ci_unported_why <gate>: what a gate of CI_UNPORTED_GATES lacks; status 1 for any other gate.
+ci_unported_why() {
+    local entry
+    for entry in "${CI_UNPORTED_GATES[@]}"; do
+        if [ "${entry%%|*}" = "$1" ]; then
+            printf '%s\n' "${entry#*|}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# ci_target_packages <target>: the packages of a target gate, one per line; status 1 for no such
+# gate.
+ci_target_packages() {
+    local entry
+    for entry in "${CI_TARGET_GATES[@]}"; do
+        if [ "${entry%%|*}" = "$1" ]; then
+            printf '%s\n' ${entry#*|}
+            return 0
+        fi
+    done
+    return 1
+}
+
+# ci_has_package <tree> <package>: whether the tree's workspace has a crate of that name.
+ci_has_package() {
+    grep -qs "^name = \"$2\"" "$1"/crates/*/*/Cargo.toml
+}
+
+# ci_gates <tree>: every gate of the tree, in the order a run takes them: verify's own as
+# verify:<gate>, the derived state's Redis suite, the other targets' clippy as clippy:<target>,
+# then the gates the tree cannot run yet.
+ci_gates() {
+    local tree=$1 gate entry package complete
+    while IFS= read -r gate; do
+        printf 'verify:%s\n' "${gate}"
+    done < <(ci_verify_gates "${tree}")
+    echo derived-redis
+    for entry in "${CI_TARGET_GATES[@]}"; do
+        complete=1
+        for package in ${entry#*|}; do
+            ci_has_package "${tree}" "${package}" || complete=0
+        done
+        [ "${complete}" -eq 1 ] && printf 'clippy:%s\n' "${entry%%|*}"
+    done
+    for entry in "${CI_UNPORTED_GATES[@]}"; do
+        printf '%s\n' "${entry%%|*}"
+    done
 }
 
 # ci_last_line <log>: the last line of a log that is not blank, for a FAIL line.
@@ -142,14 +239,6 @@ ci_priority_problem() {
 # ci_verify_gates <tree>: every gate of the tree's scripts/verify.py, in its order.
 ci_verify_gates() {
     python3 "$1/scripts/verify.py" --list | sed 's/ (skippable)$//'
-}
-
-ci_is_skippable() {
-    local gate
-    for gate in ${CI_SKIPPABLE}; do
-        [ "${gate}" = "$1" ] && return 0
-    done
-    return 1
 }
 
 # ci_json_write <tree>: ci.json from the table and the run's facts.
@@ -204,7 +293,9 @@ PY
 ci_result() {
     local what=$1
     if [ "${CI_FAILED}" -gt 0 ]; then
-        ci_line "RESULT ${CI_FAILED} ${what}(s) failed, ${CI_PASSED} passed, ${CI_SKIPPED} skipped; report in ${CI_OUT}"
+        local unported=""
+        [ "${#CI_UNPORTED[@]}" -eq 0 ] || unported=" (not yet ported: ${CI_UNPORTED[*]})"
+        ci_line "RESULT ${CI_FAILED} ${what}(s) failed${unported}, ${CI_PASSED} passed, ${CI_SKIPPED} skipped; report in ${CI_OUT}"
         return 1
     fi
     ci_line "RESULT ci passed: ${CI_PASSED} ${what}(s), ${CI_SKIPPED} skipped; report in ${CI_OUT}"

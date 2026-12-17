@@ -4,369 +4,291 @@
 #
 #   - Guest memory faults: the span between handle_userfault's entry and its return, which is what
 #     the guest waited whoever resolved the fault. The kernel's first, non-waiting try
-#     (FAULT_FLAG_RETRY_NOWAIT) returns at once: it is counted apart, never as a latency.
-#   - Served disk reads: those a VMM thread issued on a ublk device and the node's remote process
-#     completed. Reads that complete anywhere else (the tools drive, a local file) are not counted.
-#     The remote process's own prefault reads are timed the same way and reported apart, as
-#     `prefault`.
+#     (FAULT_FLAG_RETRY_NOWAIT) returns at once: it is counted apart (`nowait`), never as a latency.
+#   - Served disk reads: those a VMM thread issued and the node's remote process completed (a ublk
+#     device's). The remote process's own prefault reads are timed the same way and reported
+#     apart, as `prefault`.
 #
-# The node's VMMs are sampled once a second (by comm and by the node directory they work under), so
-# a latency of a VMM that is not the node's is counted apart too; the quiet-host gate of the cold
-# cell is what keeps those away.
+# A task is the node's VMM when its cgroup lies in the node's cgroup tree, one to three levels
+# down: the tree holds vms/, each VMM's group under it, and the vcpus/ group of its vCPU threads
+# under that. The filter compares cgroup inodes, so a VMM of another node is never counted.
 #
-# Output in --out DIR: trace.bt (the program), bpftrace.json (its maps), latency.tsv and
-# latency.json (count, p50, p90, p99 and max in microseconds for fault, read and prefault), and
-# `ready` once the probes are attached. Ends at --stop-file's appearance, after --duration seconds,
-# or on SIGINT/SIGTERM.
-set -euo pipefail
+# Every event is one line of the trace, so the figures are exact: the events, p50, p90, p99, p999
+# and max in microseconds (nearest rank), and the MiB a read kind moved.
+#
+# Sourced, the file defines the library and runs nothing:
+#   trace_require                                     the host has what tracing needs
+#   trace_start <directory> <tag> <cgroup tree> <pid of the node's remote process>
+#                                                     attaches the probes; back once they are
+#   trace_stop <directory> <tag>                      detaches them; writes <tag>.latency.tsv
+#   trace_table <directory> <tag> <table>             appends the tag's rows to the table, under
+#                                                     "cell kind events nowait p50_us p90_us
+#                                                     p99_us p999_us max_us read_mib"
+# Run, it is the command line at its end, for one trace by hand.
+
+trace_require() {
+  if declare -F acc_require_host > /dev/null; then
+    acc_require_host bpftrace python3
+    return
+  fi
+  [[ $(uname -s) == Linux ]] || { echo "trace-latency: it traces the kernel: Linux only" >&2; return 1; }
+  (( EUID == 0 )) || { echo "trace-latency: it attaches probes: run it as root" >&2; return 1; }
+  local tool
+  for tool in bpftrace python3; do
+    command -v "${tool}" > /dev/null || { echo "trace-latency: it needs ${tool}" >&2; return 1; }
+  done
+}
+
+# A kernfs node's parent member: later kernels name it __parent.
+_trace_parent_member() {
+  if bpftrace -lv 'struct kernfs_node' 2> /dev/null | grep -qE '[*[:space:]]__parent;'; then
+    echo __parent
+  else
+    echo parent
+  fi
+}
+
+# _trace_launch <directory> <tag> <kind>: starts the kind's program; status 0 once its probes are
+# attached, 1 if it ended or did not attach within 60 s.
+_trace_launch() {
+  local directory=$1 tag=$2 kind=$3 pid waited=0
+  : > "${directory}/${tag}.${kind}.out"
+  # Many reads are in flight at once in a burst: the default 4096 keys of a map would drop them.
+  BPFTRACE_MAP_KEYS_MAX=1048576 BPFTRACE_MAX_MAP_KEYS=1048576 \
+    bpftrace -f json -o "${directory}/${tag}.${kind}.out" "${directory}/${tag}.${kind}.bt" \
+    2> "${directory}/${tag}.${kind}.err" &
+  pid=$!
+  echo "${pid}" > "${directory}/${tag}.${kind}.pid"
+  while (( waited < 600 )); do
+    kill -0 "${pid}" 2> /dev/null || return 1
+    grep -q '"attached_probes"' "${directory}/${tag}.${kind}.out" 2> /dev/null && return 0
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+  return 1
+}
+
+# _trace_end <directory> <tag> <kind>: interrupts the kind's program and waits for it.
+_trace_end() {
+  local directory=$1 tag=$2 kind=$3 pid waited=0
+  [[ -f ${directory}/${tag}.${kind}.pid ]] || return 0
+  pid=$(cat "${directory}/${tag}.${kind}.pid")
+  if kill -0 "${pid}" 2> /dev/null; then
+    kill -INT "${pid}" 2> /dev/null
+    while kill -0 "${pid}" 2> /dev/null && (( waited < 1200 )); do sleep 0.1; waited=$((waited + 1)); done
+    if kill -0 "${pid}" 2> /dev/null; then
+      kill -KILL "${pid}" 2> /dev/null
+      echo "the ${kind} trace did not end within 120 s of its interrupt" >> "${directory}/${tag}.notes"
+    fi
+  fi
+  wait "${pid}" 2> /dev/null
+  rm -f "${directory}/${tag}.${kind}.pid"
+}
+
+trace_start() {
+  local directory=$1 tag=$2 tree=$3 remote_pid=${4:-0} id parent kn inside
+  [[ -n ${directory} && -n ${tag} ]] || { echo "trace_start <directory> <tag> <cgroup tree> <remote pid>" >&2; return 1; }
+  [[ ${remote_pid} =~ ^[0-9]+$ ]] || { echo "trace_start: ${remote_pid} is no process ID" >&2; return 1; }
+  id=$(stat -c %i "${tree}" 2> /dev/null) || { echo "trace_start: no cgroup tree ${tree}" >&2; return 1; }
+  parent=$(_trace_parent_member)
+  kn="((struct task_struct *)curtask)->cgroups->dfl_cgrp->kn"
+  inside="(${kn}->${parent}->id == ${id} || ${kn}->${parent}->${parent}->id == ${id} || ${kn}->${parent}->${parent}->${parent}->id == ${id})"
+  mkdir -p "${directory}" || return 1
+  rm -f "${directory}/${tag}.notes"
+  cat > "${directory}/${tag}.fault.bt" <<EOF
+kprobe:handle_userfault
+/${inside}/
+{
+  @started[tid] = nsecs;
+  @flags[tid] = ((struct vm_fault *)arg0)->flags;
+}
+kretprobe:handle_userfault
+/@started[tid]/
+{
+  printf("F %d %d\n", (nsecs - @started[tid]) / 1000, @flags[tid]);
+  delete(@started[tid]);
+  delete(@flags[tid]);
+}
+END
+{
+  clear(@started);
+  clear(@flags);
+}
+EOF
+  cat > "${directory}/${tag}.read.bt" <<EOF
+tracepoint:block:block_rq_issue
+/(${inside} || pid == ${remote_pid}) && strncmp(args->rwbs, "R", 1) == 0/
+{
+  @issued[args->dev, args->sector] = nsecs;
+  @prefault[args->dev, args->sector] = (pid == ${remote_pid}) ? 1 : 0;
+}
+tracepoint:block:block_rq_complete
+/@issued[args->dev, args->sector]/
+{
+  if (pid == ${remote_pid}) {
+    printf("B %d %d %d\n", (nsecs - @issued[args->dev, args->sector]) / 1000, args->nr_sector, @prefault[args->dev, args->sector]);
+  }
+  delete(@issued[args->dev, args->sector]);
+  delete(@prefault[args->dev, args->sector]);
+}
+END
+{
+  clear(@issued);
+  clear(@prefault);
+}
+EOF
+  # Attached before the cell starts, or its first faults go untimed.
+  if ! _trace_launch "${directory}" "${tag}" read; then
+    echo "trace_start: bpftrace did not attach the read probes: $(head -c 300 "${directory}/${tag}.read.err")" >&2
+    _trace_end "${directory}" "${tag}" read
+    return 1
+  fi
+  if ! _trace_launch "${directory}" "${tag}" fault; then
+    # A kernel whose handle_userfault cannot be probed, or whose BTF lacks struct vm_fault.
+    _trace_end "${directory}" "${tag}" fault
+    echo "handle_userfault could not be traced, so memory faults go untimed: $(head -c 300 "${directory}/${tag}.fault.err" | tr '\n' ' ')" \
+      | tee -a "${directory}/${tag}.notes" >&2
+  fi
+}
+
+trace_stop() {
+  local directory=$1 tag=$2
+  _trace_end "${directory}" "${tag}" fault
+  _trace_end "${directory}" "${tag}" read
+  python3 -I - "${directory}" "${tag}" <<'PY'
+import json, math, os, sys
+
+directory, tag = sys.argv[1:3]
+spans = {"fault": [], "read": [], "prefault": []}
+sectors = {"read": 0, "prefault": 0}
+nowait = 0
+lost = 0
+
+
+def events(kind):
+    """The printed lines of one program's output, and the events the kernel's buffer dropped."""
+    global lost
+    try:
+        handle = open(os.path.join(directory, f"{tag}.{kind}.out"), encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    with handle:
+        for line in handle:
+            if not line.startswith("{"):
+                continue
+            try:
+                item = json.loads(line)
+            except ValueError:
+                continue
+            if item.get("type") == "lost_events" and isinstance(item.get("data"), dict):
+                lost += int(item["data"].get("events", 0))
+            elif item.get("type") == "printf":
+                yield from str(item.get("data", "")).splitlines()
+
+
+for text in events("fault"):
+    parts = text.split()
+    if len(parts) == 3 and parts[0] == "F" and parts[1].isdigit() and parts[2].lstrip("-").isdigit():
+        # FAULT_FLAG_RETRY_NOWAIT: the first try returns at once, and is no latency.
+        if int(parts[2]) & 8:
+            nowait += 1
+        else:
+            spans["fault"].append(int(parts[1]))
+for text in events("read"):
+    parts = text.split()
+    if len(parts) == 4 and parts[0] == "B" and all(part.isdigit() for part in parts[1:]):
+        kind = "prefault" if parts[3] == "1" else "read"
+        spans[kind].append(int(parts[1]))
+        sectors[kind] += int(parts[2])
+
+
+def rank(values, q):
+    return values[min(len(values), max(1, math.ceil(q * len(values)))) - 1]
+
+
+rows = []
+for kind in ("fault", "read", "prefault"):
+    values = sorted(spans[kind])
+    row = [kind, str(len(values)), str(nowait) if kind == "fault" else "-"]
+    if values:
+        row += [str(rank(values, q)) for q in (0.50, 0.90, 0.99, 0.999)] + [str(values[-1])]
+    else:
+        row += ["-"] * 5
+    row.append(f"{sectors[kind] * 512 / (1 << 20):.1f}" if kind in sectors else "-")
+    rows.append(row)
+with open(os.path.join(directory, f"{tag}.latency.tsv"), "w", encoding="utf-8") as handle:
+    handle.write("kind\tevents\tnowait\tp50_us\tp90_us\tp99_us\tp999_us\tmax_us\tread_mib\n")
+    for row in rows:
+        handle.write("\t".join(row) + "\n")
+if lost:
+    with open(os.path.join(directory, f"{tag}.notes"), "a", encoding="utf-8") as handle:
+        handle.write(f"the kernel's buffer dropped {lost} event(s): the figures miss them\n")
+    print(f"trace-latency: {tag}: {lost} event(s) dropped", file=sys.stderr)
+PY
+}
+
+trace_table() {
+  local directory=$1 tag=$2 table=$3
+  [[ -f ${directory}/${tag}.latency.tsv ]] || return 1
+  [[ -s ${table} ]] || printf 'cell\tkind\tevents\tnowait\tp50_us\tp90_us\tp99_us\tp999_us\tmax_us\tread_mib\n' > "${table}"
+  awk -F '\t' -v OFS='\t' -v cell="${tag//$'\t'/ }" 'NR > 1 { print cell, $0 }' "${directory}/${tag}.latency.tsv" >> "${table}"
+}
+
+# ---- the command line -------------------------------------------------------------------------
+[[ ${BASH_SOURCE[0]} == "$0" ]] || return 0
+
+set -uo pipefail
 export LC_ALL=C
 
 usage() {
   cat >&2 <<'EOF'
-usage: scripts/trace-latency.sh --out DIR --node-dir DIR [--remote-pid PID] [--stop-file FILE]
-         [--duration SECS] [--no-userfault]
+usage: scripts/trace-latency.sh --out DIR --cgroup DIR [--remote-pid PID] [--tag TAG]
+         [--stop-file FILE] [--duration SECS]
 
-  --out DIR         where the program, its maps and the latency tables go
-  --node-dir DIR    the node's system directory: a VMM working under it is the node's
+  --out DIR         where the programs, their events and TAG.latency.tsv go
+  --cgroup DIR      the node's cgroup tree (/sys/fs/cgroup/agentrun-<node id>-<8 hex>)
   --remote-pid PID  the node's remote process; without it no served read is timed
+  --tag TAG         the trace's name in the directory [trace]
   --stop-file FILE  end once this file exists
   --duration SECS   end after this long
-  --no-userfault    leave handle_userfault untraced (a kernel without its BTF types)
 EOF
   exit 2
 }
 
 out=""
-node_dir=""
-remote_pid=""
+cgroup=""
+remote_pid=0
+tag=trace
 stop_file=""
 duration=""
-userfault=1
 need() { [[ $# -ge 2 && -n $2 ]] || { echo "$1 needs a value" >&2; usage; }; }
 while (( $# > 0 )); do
   case $1 in
     -h|--help) usage ;;
     --out) need "$@"; out=$2; shift 2 ;;
-    --node-dir) need "$@"; node_dir=$2; shift 2 ;;
+    --cgroup) need "$@"; cgroup=$2; shift 2 ;;
     --remote-pid) need "$@"; remote_pid=$2; shift 2 ;;
+    --tag) need "$@"; tag=$2; shift 2 ;;
     --stop-file) need "$@"; stop_file=$2; shift 2 ;;
     --duration) need "$@"; duration=$2; shift 2 ;;
-    --no-userfault) userfault=0; shift ;;
     *) echo "unknown argument: $1" >&2; usage ;;
   esac
 done
 [[ -n ${out} ]] || { echo "--out is required" >&2; usage; }
-[[ -n ${node_dir} ]] || { echo "--node-dir is required" >&2; usage; }
-[[ -z ${remote_pid} || ${remote_pid} =~ ^[1-9][0-9]*$ ]] || { echo "--remote-pid takes a process ID" >&2; usage; }
-[[ -z ${duration} || ${duration} =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "--duration takes seconds" >&2; usage; }
-[[ -n ${stop_file} || -n ${duration} ]] || echo "trace-latency.sh: neither --stop-file nor --duration: ends on SIGINT" >&2
-[[ $(uname -s) == Linux ]] || { echo "trace-latency.sh traces the kernel: Linux only" >&2; exit 2; }
-(( EUID == 0 )) || { echo "trace-latency.sh attaches probes: run it as root" >&2; exit 2; }
-command -v bpftrace > /dev/null || { echo "trace-latency.sh needs bpftrace" >&2; exit 2; }
-mkdir -p "${out}"
-rm -f "${out}/ready"
+[[ -n ${cgroup} ]] || { echo "--cgroup is required" >&2; usage; }
+[[ ${remote_pid} =~ ^[0-9]+$ ]] || { echo "--remote-pid takes a process ID" >&2; usage; }
+[[ -z ${duration} || ${duration} =~ ^[0-9]+$ ]] || { echo "--duration takes whole seconds" >&2; usage; }
+[[ -n ${stop_file} || -n ${duration} ]] || echo "trace-latency: neither --stop-file nor --duration: ends on SIGINT" >&2
+trace_require || exit 2
 
-# The ublk block devices' major: a request's dev_t in a tracepoint is major << 20 | minor.
-ublk_major=$(awk '/^Block devices:/ { block = 1; next } block && $2 == "ublkb" { print $1; exit }' /proc/devices)
-if [[ -z ${ublk_major} ]]; then
-  echo "trace-latency.sh: no ublk block device is registered; served reads go untimed" >&2
-  ublk_major=0
-fi
-
-# program <with userfault>: the bpftrace program. $1 is the remote process, $2 the ublk major.
-program() {
-  local vmm='(strncmp(curtask->group_leader->comm, "firecracker", 11) == 0 || strncmp(curtask->group_leader->comm, "cloud-hyperviso", 15) == 0)'
-  cat <<EOF
-BEGIN { printf("tracing\\n"); }
-EOF
-  if (( $1 )); then
-    cat <<EOF
-
-// A guest memory fault: what the guest waited, whoever resolved it.
-kprobe:handle_userfault /${vmm}/
-{
-  @uf_start[tid] = nsecs;
-  @uf_flags[tid] = ((struct vm_fault *)arg0)->flags;
-}
-
-kretprobe:handle_userfault /@uf_start[tid]/
-{
-  \$us = (nsecs - @uf_start[tid]) / 1000;
-  // FAULT_FLAG_RETRY_NOWAIT: the first try returns at once, and is no latency.
-  if (@uf_flags[tid] & 8) {
-    @fault_nowait = count();
-  } else {
-    @fault_lin = lhist(\$us, 0, 10000, 10);
-    @fault_log = hist(\$us);
-    @fault_pids[pid] = count();
-  }
-  delete(@uf_start[tid]);
-  delete(@uf_flags[tid]);
-}
-EOF
-  fi
-  cat <<EOF
-
-// A read queued on a ublk device by a VMM thread, or by the remote process itself (a prefault).
-tracepoint:block:block_bio_queue /(args->dev >> 20) == \$2 && strncmp(args->rwbs, "R", 1) == 0/
-{
-  if (pid == \$1) {
-    @bio_start[args->dev, args->sector] = nsecs;
-    @bio_pid[args->dev, args->sector] = pid;
-  } else if (${vmm}) {
-    @bio_start[args->dev, args->sector] = nsecs;
-    @bio_pid[args->dev, args->sector] = pid;
-  }
-}
-
-// Its completion: counted only when the node's remote process completes it.
-tracepoint:block:block_rq_complete /(args->dev >> 20) == \$2 && @bio_start[args->dev, args->sector]/
-{
-  \$us = (nsecs - @bio_start[args->dev, args->sector]) / 1000;
-  \$issuer = @bio_pid[args->dev, args->sector];
-  if (pid == \$1) {
-    if (\$issuer == \$1) {
-      @prefault_lin = lhist(\$us, 0, 10000, 10);
-      @prefault_log = hist(\$us);
-    } else {
-      @read_lin = lhist(\$us, 0, 10000, 10);
-      @read_log = hist(\$us);
-      @read_pids[\$issuer] = count();
-    }
-  } else {
-    @read_elsewhere = count();
-  }
-  delete(@bio_start[args->dev, args->sector]);
-  delete(@bio_pid[args->dev, args->sector]);
-}
-
-END
-{
-  clear(@bio_start);
-  clear(@bio_pid);
-EOF
-  if (( $1 )); then
-    echo '  clear(@uf_start);'
-    echo '  clear(@uf_flags);'
-  fi
-  echo '}'
-}
-program 1 > "${out}/trace.bt"
-program 0 > "${out}/trace-reads.bt"
-
-exec python3 -I - "${out}" "$(realpath -m "${node_dir}")" "${remote_pid:-0}" "${ublk_major}" "${stop_file}" \
-  "${duration}" "${userfault}" <<'PY'
-import json
-import math
-import os
-import signal
-import subprocess
-import sys
-import time
-
-out, node_dir, remote, major, stop_file, duration, userfault = sys.argv[1:8]
-duration = float(duration) if duration else None
-stopping = False
-
-
-def stop(*_):
-    global stopping
-    stopping = True
-
-
-signal.signal(signal.SIGTERM, stop)
-signal.signal(signal.SIGINT, stop)
-# Many reads are in flight at once in a burst: the default 4096 keys of a map would drop them.
-env = dict(os.environ, BPFTRACE_MAP_KEYS_MAX="1048576", BPFTRACE_MAX_MAP_KEYS="1048576")
-raw = os.path.join(out, "bpftrace.json")
-
-
-def launch(program):
-    with open(raw, "w", encoding="utf-8"):
-        pass
-    log = open(os.path.join(out, "bpftrace.log"), "w", encoding="utf-8")
-    return subprocess.Popen(
-        ["bpftrace", "-f", "json", "-o", raw, os.path.join(out, program), remote, major],
-        stdout=log, stderr=subprocess.STDOUT, env=env,
-    )
-
-
-def attached(process, limit=60):
-    deadline = time.monotonic() + limit
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            return False
-        try:
-            with open(raw, encoding="utf-8") as handle:
-                text = handle.read()
-        except OSError:
-            text = ""
-        if "tracing" in text or "attached_probes" in text:
-            return True
-        time.sleep(0.2)
-    return False
-
-
-notes = []
-program = "trace.bt" if userfault == "1" else "trace-reads.bt"
-process = launch(program)
-if not attached(process) and program == "trace.bt":
-    # A kernel whose handle_userfault cannot be probed, or whose BTF lacks struct vm_fault.
-    if process.poll() is None:
-        process.send_signal(signal.SIGINT)
-        process.wait(timeout=30)
-    notes.append("handle_userfault could not be traced: memory faults go untimed (bpftrace.log)")
-    program = "trace-reads.bt"
-    process = launch(program)
-    attached(process)
-if process.poll() is not None:
-    print("trace-latency.sh: bpftrace did not attach; see bpftrace.log", file=sys.stderr)
-    sys.exit(1)
-with open(os.path.join(out, "ready"), "w", encoding="utf-8") as handle:
-    handle.write(f"{program}\n")
-
-
-def node_vmms(known):
-    """The VMM processes working under the node's directory, sampled now."""
-    for name in os.listdir("/proc"):
-        if not name.isdigit() or int(name) in known:
-            continue
-        try:
-            with open(f"/proc/{name}/comm", encoding="utf-8") as handle:
-                comm = handle.read().strip()
-        except OSError:
-            continue
-        if not (comm.startswith("firecracker") or comm.startswith("cloud-hyperviso")):
-            continue
-        mine = False
-        for link in ("cwd", "root"):
-            try:
-                target = os.readlink(f"/proc/{name}/{link}")
-            except OSError:
-                continue
-            mine = mine or target == node_dir or target.startswith(node_dir + "/")
-        try:
-            with open(f"/proc/{name}/cmdline", "rb") as handle:
-                mine = mine or node_dir.encode() in handle.read()
-        except OSError:
-            pass
-        known[int(name)] = mine
-
-
-known = {}
-start = time.monotonic()
-while not stopping:
-    node_vmms(known)
-    if stop_file and os.path.exists(stop_file):
-        break
-    if duration is not None and time.monotonic() - start >= duration:
-        break
-    if process.poll() is not None:
-        notes.append("bpftrace ended before the trace was stopped")
-        break
-    time.sleep(1)
-node_vmms(known)
-if process.poll() is None:
-    process.send_signal(signal.SIGINT)
-    try:
-        process.wait(timeout=120)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        notes.append("bpftrace did not print its maps within 120 s")
-
-maps = {}
-with open(raw, encoding="utf-8") as handle:
-    for line in handle:
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            item = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(item.get("data"), dict):
-            for name, value in item["data"].items():
-                if name.startswith("@"):
-                    maps[name] = value
-
-
-def buckets(value):
-    """(low, high, count) of a printed histogram, keyed or not."""
-    if isinstance(value, dict):
-        merged = []
-        for part in value.values():
-            merged.extend(buckets(part))
-        return merged
-    found = []
-    for bucket in value or []:
-        if isinstance(bucket, dict):
-            found.append((bucket.get("min"), bucket.get("max"), int(bucket.get("count", 0))))
-    return found
-
-
-def total(value):
-    if isinstance(value, dict):
-        return sum(total(part) for part in value.values())
-    return int(value or 0)
-
-
-def ranked(rows, rank):
-    seen = 0
-    for low, high, count in sorted(rows, key=lambda row: (row[0] if row[0] is not None else -1)):
-        seen += count
-        if seen >= rank:
-            return high if high is not None else low
-    return None
-
-
-def figures(kind):
-    linear, log = buckets(maps.get(f"@{kind}_lin")), buckets(maps.get(f"@{kind}_log"))
-    count = sum(row[2] for row in log) or sum(row[2] for row in linear)
-    result = {"count": count}
-    if not count:
-        return result
-    inside = [row for row in linear if row[1] is not None and row[0] is not None]
-    for name, fraction in (("p50_us", 0.50), ("p90_us", 0.90), ("p99_us", 0.99)):
-        rank = max(1, math.ceil(fraction * count))
-        # The linear histogram has 10 us buckets to 10 ms; past it the log2 one answers.
-        result[name] = ranked(inside, rank) if sum(row[2] for row in inside) >= rank else ranked(log, rank)
-    result["max_us"] = max((row[1] if row[1] is not None else row[0]) for row in log if row[2]) if log else None
-    return result
-
-
-def split(name):
-    """Counts by process: the node's VMMs' and any other's."""
-    value = maps.get(name) or {}
-    mine = other = 0
-    if isinstance(value, dict):
-        for pid, count in value.items():
-            if known.get(int(pid)):
-                mine += int(count)
-            else:
-                other += int(count)
-    return mine, other
-
-
-summary = {"program": program, "notes": notes, "node_dir": node_dir, "remote_pid": int(remote)}
-for kind in ("fault", "read", "prefault"):
-    summary[kind] = figures(kind)
-summary["fault_nowait"] = total(maps.get("@fault_nowait"))
-summary["read_elsewhere"] = total(maps.get("@read_elsewhere"))
-summary["fault_node"], summary["fault_other_vmms"] = split("@fault_pids")
-summary["read_node"], summary["read_other_vmms"] = split("@read_pids")
-summary["node_vmms_seen"] = sum(1 for mine in known.values() if mine)
-with open(os.path.join(out, "latency.json"), "w", encoding="utf-8") as handle:
-    json.dump(summary, handle, indent=2, sort_keys=True)
-    handle.write("\n")
-with open(os.path.join(out, "latency.tsv"), "w", encoding="utf-8") as handle:
-    handle.write("kind\tcount\tp50_us\tp90_us\tp99_us\tmax_us\n")
-    for kind in ("fault", "read", "prefault"):
-        row = summary[kind]
-        handle.write("\t".join([kind] + [str(row.get(key, "-")) for key in ("count", "p50_us", "p90_us", "p99_us", "max_us")]) + "\n")
-    handle.write(f"fault_nowait\t{summary['fault_nowait']}\t-\t-\t-\t-\n")
-    handle.write(f"read_elsewhere\t{summary['read_elsewhere']}\t-\t-\t-\t-\n")
-    handle.write(f"other_vmms\t{summary['fault_other_vmms'] + summary['read_other_vmms']}\t-\t-\t-\t-\n")
-for note in notes:
-    print(f"trace-latency.sh: {note}", file=sys.stderr)
-print(f"trace-latency.sh: latency.tsv in {out}")
-PY
+stopping=0
+trap 'stopping=1' INT TERM
+trace_start "${out}" "${tag}" "${cgroup}" "${remote_pid}" || exit 1
+started=${SECONDS}
+while (( ! stopping )); do
+  [[ -z ${stop_file} || ! -e ${stop_file} ]] || break
+  [[ -z ${duration} ]] || (( SECONDS - started < duration )) || break
+  sleep 0.2
+done
+trace_stop "${out}" "${tag}"
+echo "trace-latency: ${tag}.latency.tsv in ${out}"

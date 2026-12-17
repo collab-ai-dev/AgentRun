@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # The workspace gates of one tree, each run apart and each recorded, so one failure hides none of
-# the others: every gate of scripts/verify.py as its own step, then the derived state's tests
-# against a Redis server of the run's own on loopback.
+# the others: every gate of scripts/verify.py as its own step, the derived state's tests against a
+# Redis server of the run's own on loopback, clippy of the crates built for other targets (the
+# Windows guest's for x86_64-pc-windows-gnu, the browser desktop's for wasm32-unknown-unknown),
+# then the gates this tree cannot run yet, each failing by name.
 #
 # usage: scripts/ci.sh [--tree DIR] [--out DIR] [--only GATE,...] [--skip GATE,...]
 #                      [--with GATE,...] [--jobs N] [--list]
@@ -9,10 +11,11 @@
 #   --tree DIR     the checkout whose gates run (default: the one holding this script)
 #   --out DIR      the result directory (default <tree>/target/ci/<UTC date-time>)
 #   --only LIST    run only these gates (names as --list prints them)
-#   --skip LIST    leave these gates out; each prints a SKIP line
-#   --with LIST    also run these gates, which a run leaves out by default: verify's skippable
-#                  gates (cargo-deny e2b-conformance doc-commands store-postgres) and
-#                  verify:upstream-tests, which builds the VMMs' own tests and makes TAP devices
+#   --skip LIST    leave these gates out; each prints a SKIP line, the one way to leave a gate
+#                  out without failing the run
+#   --with LIST    also run these gates, which a run leaves out by default: verify:upstream-tests,
+#                  which builds the VMMs' own tests and makes TAP devices. Left out and not named
+#                  by --skip, it fails the run as not run
 #   --jobs N       cargo's build jobs (CARGO_BUILD_JOBS)
 #   --list         print the gates in order and exit
 #
@@ -23,8 +26,11 @@
 # Nothing here touches the host's network: a runner may run it beside drills that hold native
 # planes. The privileged suites, which make and tear down network state, are linux-suites.sh's.
 #
-# The result directory is read by scripts/check-ci.sh. Exit 0 when every gate that ran passed,
-# 1 when any failed, 2 on a usage error or a refused start.
+# The run fails closed: a gate that cannot run on this host (no redis, no postgres, a target or
+# tool not installed) fails unless --skip names it, and so does a gate left out by default.
+#
+# The result directory is read by scripts/check-ci.sh. Exit 0 when every gate passed or was named
+# by --skip, 1 when any failed, 2 on a usage error or a refused start.
 set -euo pipefail
 export LC_ALL=C
 
@@ -66,14 +72,10 @@ if [ -n "${jobs}" ]; then
     export CARGO_BUILD_JOBS="${jobs}"
 fi
 
-# The gates, in order: verify's own, each as verify:<gate>, then the derived state's Redis suite.
-mapfile -t verify_gates < <(ci_verify_gates "${tree}")
-[ "${#verify_gates[@]}" -gt 0 ] || ci_die "scripts/verify.py --list named no gate"
-gates=()
-for gate in "${verify_gates[@]}"; do
-    gates+=("verify:${gate}")
-done
-gates+=("derived-redis")
+# The gates, in order: verify's own, each as verify:<gate>, the derived state's Redis suite, the
+# other targets' clippy, then the gates this tree cannot run yet.
+mapfile -t gates < <(ci_gates "${tree}")
+[ "${#gates[@]}" -gt 1 ] && [[ "${gates[0]}" == verify:* ]] || ci_die "scripts/verify.py --list named no gate"
 
 if [ "${list}" -eq 1 ]; then
     printf '%s\n' "${gates[@]}"
@@ -98,15 +100,11 @@ for given in ${only//,/ } ${skip//,/ } ${with//,/ }; do
     [ "${known}" -eq 1 ] || ci_die "${given} is not a gate (see --list)"
 done
 
-# Left out unless asked for: verify's skippable gates, and the upstream tests, whose VMM test
-# suites make TAP devices on the host (host network state; that is the privileged suites' part).
+# Left out unless asked for: the upstream tests, whose VMM test suites make TAP devices on the host
+# (host network state; that is the privileged suites' part). Left out, it fails the run unless
+# --skip names it.
 default_out() {
-    local gate=$1
-    case "${gate}" in
-        verify:upstream-tests) return 0 ;;
-        verify:*) ci_is_skippable "${gate#verify:}" ;;
-        *) return 1 ;;
-    esac
+    [ "$1" = verify:upstream-tests ]
 }
 
 problem=$(ci_priority_problem)
@@ -159,6 +157,27 @@ run_derived_redis() {
     return "${status}"
 }
 
+# clippy of the crates a target builds, with every warning an error.
+run_target_clippy() { # <target> <package>...
+    local target=$1
+    shift
+    local -a packages=()
+    local package
+    for package in "$@"; do
+        packages+=(-p "${package}")
+    done
+    (cd "${tree}" && cargo clippy --locked "${packages[@]}" --all-targets --target "${target}" -- -D warnings)
+}
+
+# target_missing <target>: why the host cannot build for the target; nothing when it can.
+target_missing() {
+    command -v cargo > /dev/null 2>&1 || { echo "cargo is not on PATH"; return; }
+    if command -v rustup > /dev/null 2>&1; then
+        (cd "${tree}" && rustup target list --installed 2>/dev/null) | grep -qx "$1" \
+            || echo "the toolchain has no $1 target installed (rustup target add $1)"
+    fi
+}
+
 for gate in "${gates[@]}"; do
     if [ -n "${only}" ] && ! in_list "${gate}" "${only}"; then
         continue
@@ -168,7 +187,7 @@ for gate in "${gates[@]}"; do
         continue
     fi
     if default_out "${gate}" && ! in_list "${gate}" "${with}" && ! in_list "${gate}" "${only}"; then
-        ci_skip "${gate}" "left out unless named with --with"
+        ci_not_run "${gate}" "left out unless named with --with"
         continue
     fi
     case "${gate}" in
@@ -177,12 +196,24 @@ for gate in "${gates[@]}"; do
             ;;
         derived-redis)
             if ! command -v redis-server > /dev/null 2>&1 || ! command -v redis-cli > /dev/null 2>&1; then
-                ci_skip "${gate}" "redis-server and redis-cli are not both installed"
+                ci_not_run "${gate}" "redis-server and redis-cli are not both installed"
             elif ! command -v cargo > /dev/null 2>&1; then
-                ci_skip "${gate}" "cargo is not on PATH"
+                ci_not_run "${gate}" "cargo is not on PATH"
             else
                 ci_step "${gate}" run_derived_redis
             fi
+            ;;
+        clippy:*)
+            missing=$(target_missing "${gate#clippy:}")
+            if [ -n "${missing}" ]; then
+                ci_not_run "${gate}" "${missing}"
+            else
+                mapfile -t target_packages < <(ci_target_packages "${gate#clippy:}")
+                ci_step "${gate}" run_target_clippy "${gate#clippy:}" "${target_packages[@]}"
+            fi
+            ;;
+        *)
+            ci_unported "${gate}" "$(ci_unported_why "${gate}")"
             ;;
     esac
 done

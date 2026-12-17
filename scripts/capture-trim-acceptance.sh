@@ -148,6 +148,9 @@ teardown() {
   acc_close_backings "${mount_dir}/run"
   acc_stop_checked node-remote
   acc_stop_checked node-net
+  acc_check_exit_log node
+  acc_check_exit_log node-remote
+  acc_check_exit_log node-net
   [[ -d "${mount_dir}/config" ]] && cp -r "${mount_dir}/config" "${report_dir}/" 2>/dev/null
   acc_scratch_destroy "${firecracker}"
   acc_cgroup_tree_destroy "${report_dir}/node.log"
@@ -497,15 +500,23 @@ delta_bytes() {
   fi
 }
 
-# A pause and a resume of ${sandbox} on a served disk: a row of served.tsv. Waits up to 10 s for
-# the cut to be exported as a new hold. The delta's bytes in ${recorded}.
+# A pause and a resume of ${sandbox} on a served disk: the trim the pause ran, a row of
+# served.tsv, and a failed step where the pause logged no trim. Waits up to 10 s for the cut to be
+# exported as a new hold. The delta's bytes in ${recorded}, 0 when no delta was found.
 served_record() { # <step> <workload bytes>
-  local step="$1" workload="$2" before i delta writer devices
+  local step="$1" workload="$2" before trims i delta writer devices trim_bytes trim_us
   recorded=0
+  trims="$(trims_logged)"
   before="$(newest_hold)"
   if ! tenant pause "${sandbox}" >> "${report_dir}/cli.log" 2>&1; then
     acc_fail "${step}: the pause failed"
     return 1
+  fi
+  read -r trim_bytes trim_us <<< "$(last_trim)"
+  if (( $(trims_logged) > trims )); then
+    acc_pass "${step}: the pause trimmed ${trim_bytes} bytes in ${trim_us} us"
+  else
+    acc_fail "${step}: the pause logged no trim"
   fi
   for (( i = 0; i < 20; i++ )); do
     [[ "$(newest_hold)" != "${before}" ]] && break
@@ -516,18 +527,19 @@ served_record() { # <step> <workload bytes>
   devices="$(served_devices)"
   acc_note "${step}: the writer holds ${writer} bytes over ${devices} device(s); the cut sealed ${delta} bytes"
   succeeds "${step}: resume" tenant resume "${sandbox}"
-  printf '%s\t%s\t%s\t%s\t%s\n' "${step}" "${workload}" "${writer}" "${devices}" "${delta}" \
-    >> "${report_dir}/served.tsv"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "${step}" "${workload}" "${trim_bytes}" "${trim_us}" "${writer}" \
+    "${delta}" "${devices}" >> "${report_dir}/served.tsv"
   [[ "${delta}" =~ ^[0-9]+$ ]] && recorded="${delta}"
   return 0
 }
 
-# A workload that came and went costs the served disk less than a tenth of what it wrote.
+# A workload that came and went costs the served disk more than nothing (the capture sealed a
+# delta) and less than a tenth of what it wrote.
 expect_small_delta() { # <what> <delta bytes> <written bytes>
-  if (( $2 * 10 < $3 )); then
-    acc_pass "$1: the delta holds $2 bytes, less than a tenth of the $3 written"
+  if (( $2 > 0 && $2 * 10 < $3 )); then
+    acc_pass "$1: the delta holds $(( $2 >> 10 )) KiB, more than none and less than a tenth of the $3 bytes written"
   else
-    acc_fail "$1: the delta holds $2 bytes, not less than a tenth of the $3 written"
+    acc_fail "$1: the delta holds $2 bytes for $3 written: more than none and less than a tenth was expected"
   fi
 }
 
@@ -540,7 +552,7 @@ if (( ! served )); then
   acc_wait_overlay_decoded "${report_dir}/node.log" \
     || { acc_note "the trimmed overlay was never decoded: a byte count would be wrong"; exit 1; }
 fi
-create "a boot of the grown template" --template trimmed
+create "a boot of the grown template" --template trimmed --vcpus 1 --mem-mib 1024
 sandbox="${created}"
 [[ -n "${sandbox}" ]] || acc_die "no sandbox to measure"
 root_free_kib="$(in_guest "${sandbox}" 'df -k / | tail -n 1' | awk '{print $4}')"
@@ -550,7 +562,9 @@ root_free_kib="$(in_guest "${sandbox}" 'df -k / | tail -n 1' | awk '{print $4}')
   || acc_die "the template image carries no python3 or no fstrim"
 
 if (( served )); then
-  printf 'step\tworkload_bytes\twriter_bytes\tdevices\tdelta_bytes\n' > "${report_dir}/served.tsv"
+  printf 'step\tworkload_bytes\ttrim_bytes\ttrim_us\twriter_bytes\tdelta_bytes\tdevices\n' \
+    > "${report_dir}/served.tsv"
+  last_trim > /dev/null
   devices="$(served_devices)"
   (( devices > 0 )) || acc_die "no root backing serves the template: it was not served"
   acc_note "the template is served through ${devices} device(s)"

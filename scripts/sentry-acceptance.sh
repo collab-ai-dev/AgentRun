@@ -178,6 +178,9 @@ teardown() {
   acc_close_backings "${mount_dir}/run"
   acc_stop_checked node-remote
   acc_stop_checked node-net
+  acc_check_exit_log node
+  acc_check_exit_log node-remote
+  acc_check_exit_log node-net
   [[ -d "${mount_dir}/config" ]] && cp -r "${mount_dir}/config" "${report_dir}/" 2>/dev/null
   acc_scratch_destroy "${vmm_binary}"
   acc_cgroup_tree_destroy "${report_dir}/node.log"
@@ -513,7 +516,7 @@ print("made")
 '
 
 # ---------------------------------------------------------------------------------------------
-create "a boot of the sentry template" --template acceptance
+create "a boot of the sentry template" --template acceptance --vcpus 1 --mem-mib 1024
 id="${created}"
 
 acc_note "1. a guest built with the sentry"
@@ -652,9 +655,9 @@ supervision_why="the agentrun CLI's sandbox exec has no --name or --restart opti
 # The agent refuses any confinement but the sentry's; no client here can ask for one.
 acc_unported "a hardened command is refused" "${confinement_why}"
 acc_unported "a bubblewrap sandbox is refused" "${confinement_why}"
-acc_unported "start flaky" "${supervision_why}"
+acc_unported "start flaky, supervised with restart on-failure" "${supervision_why}"
 acc_unported "a failing command is started again" "${supervision_why}"
-acc_unported "start bystander" "${supervision_why}"
+acc_unported "start bystander, supervised with restart on-failure" "${supervision_why}"
 acc_unported "a second command runs beside it" "${supervision_why}"
 
 acc_note "7. an OOM kill, a pause, and a startup snapshot"

@@ -113,6 +113,9 @@ operation_wait() { # <operation id> <secs>: polls until the operation ends; prin
   echo "${state:-unread}"
 }
 
+template_reads_lack="the API server counts no template reads by where they were answered (catalog, store)"
+generation_lack="the API server announces no template generation through Redis and subscribes to none"
+
 generation() { # the store's template generation
   local out="${dir}/policies.json"
   [[ "$(curl -sS -o "${out}" -w '%{http_code}' --max-time 30 \
@@ -235,8 +238,11 @@ acc_pass "the sandbox domain's names resolve to loopback (${resolved})"
 # Five templates from one publish
 
 reg="${dir}/registration.json"
+# The encoder's report lies beside the objects directory, where the overlay root was encoded.
+manifest="$(acc_overlay_digest "${CELL_TEMPLATE_OBJECTS}")"
+[[ -n "${manifest}" ]] || acc_die "the overlay root of ${CELL_TEMPLATE_OBJECTS} names no manifest digest"
 "${CELL_REMOTE_IMAGE_BIN}" publish --dir "${CELL_TEMPLATE_OBJECTS}" --origin "${CELL_ORIGIN_CONFIG}" \
-  --manifest "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["manifest_digest"])' "${CELL_TEMPLATE_OBJECTS}/encode.json")" \
+  --manifest "${manifest}" \
   --backend "${ACC_TEMPLATE_BACKEND:-firecracker}" > "${reg}" 2>> "${dir}/remote-image.log" \
   || acc_die "the template image was not published: $(tail -2 "${dir}/remote-image.log" | tr '\n' ' ')"
 
@@ -259,7 +265,8 @@ PY
   status="$(curl -sS -o "${dir}/${name}-put.json" -w '%{http_code}' -X PUT --max-time 60 \
     -H "Authorization: Bearer $(cat "${CELL_TENANT_TOKEN_FILE}")" -H 'content-type: application/json' \
     --data-binary "@${body}" "${api}/v1/templates/${CELL_TENANT_ID}/${name}" 2>> "${dir}/curl.log")"
-  if [[ "${status}" =~ ^20[01]$ ]]; then
+  # Each name is new to the run's tenant: its first version is created.
+  if [[ "${status}" == 201 ]]; then
     acc_pass "the template ${CELL_TENANT_ID}/${name} is registered"
   else
     acc_fail "the template ${CELL_TENANT_ID}/${name} answered ${status}: $(head -c 300 "${dir}/${name}-put.json")"
@@ -270,6 +277,7 @@ PY
 generation_before="$(generation)" || generation_before=""
 [[ "${generation_before}" =~ ^[0-9]+$ ]] \
   || acc_die "the store's policy snapshot names no template generation: $(head -c 300 "${dir}/policies.json" 2>/dev/null)"
+acc_unported "the API server follows the generation announced through Redis" "${generation_lack}"
 registered=1
 # `base` is the template the SDK creates when it names none.
 register e2b "$(start_of true)" || registered=0
@@ -290,6 +298,8 @@ if [[ "${generation_after}" =~ ^[0-9]+$ ]] && (( generation_after > generation_b
 else
   acc_fail "the store's template generation did not rise within 10 s (${generation_before}, then ${generation_after:-unread})"
 fi
+acc_unported "the API server announced the store's generation through Redis" "${generation_lack}"
+acc_unported "and a subscriber heard it announced" "${generation_lack}"
 
 # Each start is ready only on its own drive: one create of each must be.
 for name in e2b e2b-start; do
@@ -406,6 +416,7 @@ if [[ -s "${dir}/conformance.tsv" ]]; then
 fi
 summary="$(grep -E '^e2b conformance: [0-9]+ of [0-9]+ cases passed' "${dir}/conformance.out" | tail -1)"
 [[ -n "${summary}" ]] && acc_note "${summary}"
+acc_unported "the API server resolved the suite's template reads from its catalog" "${template_reads_lack}"
 if (( rows == 0 )); then
   acc_fail "the conformance suite recorded no case (exit ${suite_status}): $(cat "${dir}/conformance.out" "${dir}/conformance.err" | tail -3 | tr '\n' ' ')"
 elif (( suite_status != 0 && failed_rows == 0 )); then
@@ -704,5 +715,8 @@ measured "${dir}/inline" "an inline policy's cost through the facade" \
 
 left="$(live "${drill_run}")"
 [[ "${left}" == 0 ]] || acc_note "the drill's measures left ${left} sandboxes; they are ended"
+if unported="$(acc_unported_list)"; then
+  acc_note "not yet ported: ${unported}"
+fi
 (( ACC_FAILURES == 0 )) && exit 0
 exit 1

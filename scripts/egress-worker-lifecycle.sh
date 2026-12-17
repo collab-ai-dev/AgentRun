@@ -391,6 +391,10 @@ worker_resource_population() {
   fi
 
   profile="${AGENTRUN_EGRESS_BUILD_PROFILE:-unspecified}"
+  # Each sample reads every worker's metrics socket beside its management socket, so each fails
+  # until a worker serves one.
+  acc_unported "the 50-guest workers' metrics are read beside their management sockets" \
+    "an egress worker serves no metrics socket: its sessions, flows and buffers are not exported"
   scripts/egress-worker-resources.sh "${mount_dir}/node" "${report_dir}/workers-idle-50" "${profile}" \
     > "${report_dir}/workers-idle-50.jsonl" || acc_fail "full-worker resource sampling failed"
   if scripts/egress-worker-flow-resources.sh "${bin}/agentrun" "${endpoint}" "${secrets}/tenant-token" \

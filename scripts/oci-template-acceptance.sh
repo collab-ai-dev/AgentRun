@@ -140,6 +140,9 @@ teardown() {
   acc_close_backings "${mount_dir}/run"
   acc_stop_checked node-remote
   acc_stop_checked node-net
+  acc_check_exit_log node
+  acc_check_exit_log node-remote
+  acc_check_exit_log node-net
   [[ -d "${mount_dir}/config" ]] && cp -r "${mount_dir}/config" "${report_dir}/" 2>/dev/null
   acc_scratch_destroy "${firecracker}"
   acc_cgroup_tree_destroy "${report_dir}/node.log"
@@ -371,7 +374,7 @@ for i in "${!oci_names[@]}"; do
   name="${oci_names[$i]}"
   [[ -n "${manifests[$i]}" ]] || continue
   started=$(acc_now_ms)
-  created=$(tenant create --template "${name}" -o json 2>> "${report_dir}/cli.log")
+  created=$(tenant create --template "${name}" --vcpus 1 --mem-mib 512 -o json 2>> "${report_dir}/cli.log")
   printf '%s\n' "${created}" > "${report_dir}/${name}.create.json"
   id=$(printf '%s' "${created}" | sandbox_id)
   if [[ -z "${id}" ]]; then

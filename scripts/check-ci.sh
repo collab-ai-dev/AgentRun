@@ -9,8 +9,9 @@
 #   --result DIR        a result directory of ci.sh (default: the newest under <tree>/target/ci)
 #   --tree DIR          the checkout the result must be of (default: the one holding this script)
 #   --commit SHA        the commit the result must name (default: the tree's HEAD)
-#   --require LIST      gates that must have passed although a run leaves them out by default
-#   --allow-skip LIST   gates whose SKIP is accepted beyond those a run leaves out by default
+#   --require LIST      gates that must have passed: a SKIP of one fails even where
+#                       --allow-skip names it
+#   --allow-skip LIST   gates whose SKIP (a run's --skip) is accepted; no other SKIP is
 #   --allow-dirty       accept a run of a tree that differed from its commit, provided the tree
 #                       holds today exactly what it held then
 #   --any-os            accept a run on another system than Linux (where the Linux-gated tests
@@ -84,6 +85,33 @@ fail() {
     printf 'FAIL %s\n' "$*"
     failures=$((failures + 1))
 }
+
+# The library ci.sh records its gates with fails a gate it cannot run yet: a gate planted here as
+# not yet ported must be a FAIL that names it, and must fail the run's result. Otherwise no FAIL
+# below would mean what it says.
+planted() {
+    local scratch
+    scratch=$(mktemp -d)
+    (
+        ci_out_init "${scratch}" > /dev/null
+        ci_unported planted "nothing runs it" > /dev/null
+        if ci_result gate > /dev/null; then
+            echo "a run with a gate not yet ported passed"
+        elif ! grep -qx "planted	FAIL	0	$(ci_log_name planted)" "${CI_TSV}"; then
+            echo "the gate not yet ported is no FAIL in the run's table"
+        elif ! grep -qx "not yet ported: planted: nothing runs it" "${CI_OUT}/$(ci_log_name planted)"; then
+            echo "the gate not yet ported does not say so in its log"
+        elif ! grep -q "(not yet ported: planted)" "${CI_SUMMARY}"; then
+            echo "the run's RESULT does not name the gate not yet ported"
+        fi
+    ) 2>&1
+    rm -rf "${scratch}"
+}
+if planted_wrong=$(planted) && [ -z "${planted_wrong}" ]; then
+    pass "a gate not yet ported fails the run and is named by it"
+else
+    fail "the CI library lets a gate not yet ported through: ${planted_wrong:-it did not run}"
+fi
 in_list() { # <name> <comma list>
     local item
     IFS=, read -r -a items <<<"$2"
@@ -148,13 +176,9 @@ if [ -n "${max_age}" ]; then
     fi
 fi
 
-# Every gate the tree has today: each must have run and passed, or be a skip the run may make.
-mapfile -t verify_gates < <(ci_verify_gates "${tree}")
-expected=()
-for gate in "${verify_gates[@]}"; do
-    expected+=("verify:${gate}")
-done
-expected+=("derived-redis")
+# Every gate the tree has today: each must have run and passed, or be a skip accepted here. A gate
+# the tree cannot run yet failed in the run and fails here: nothing is accepted in its place.
+mapfile -t expected < <(ci_gates "${tree}")
 declare -A status_of=()
 while IFS=$'\t' read -r name status _secs log; do
     status_of["${name}"]="${status}"
@@ -169,18 +193,19 @@ PY
 )
 for gate in "${expected[@]}"; do
     status=${status_of["${gate}"]:-}
-    by_default=0
-    case "${gate}" in
-        verify:upstream-tests) by_default=1 ;;
-        verify:*) ci_is_skippable "${gate#verify:}" && by_default=1 ;;
-    esac
     case "${status}" in
         ok) pass "${gate}" ;;
-        FAIL) fail "${gate} failed; see ${result}/$(ci_log_name "${gate}")" ;;
+        FAIL)
+            if why=$(ci_unported_why "${gate}"); then
+                fail "not yet ported: ${gate}: ${why}"
+            else
+                fail "${gate} failed; see ${result}/$(ci_log_name "${gate}")"
+            fi
+            ;;
         SKIP)
             if in_list "${gate}" "${require}"; then
                 fail "${gate} was skipped, and --require names it"
-            elif [ "${by_default}" -eq 1 ] || in_list "${gate}" "${allow_skip}"; then
+            elif in_list "${gate}" "${allow_skip}"; then
                 pass "${gate} skipped (accepted)"
             else
                 fail "${gate} was skipped; it must run (or name it with --allow-skip)"

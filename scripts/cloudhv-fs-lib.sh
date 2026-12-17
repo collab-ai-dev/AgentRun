@@ -12,6 +12,11 @@
 #
 # The mount is declared as a whole create request, because the command line names no mount.
 #
+# The steps carry the reference drill's names, so the two summaries line up step by step; the
+# checks this drill adds keep names of their own, marked `fs:` (the owner manifest after the
+# resume, the delete's 15 s bound, no VMM directory left by a refused create). A provider that does
+# not come up stops the drill, as a missing precondition does.
+#
 # Steps:
 #   - a cold boot with the socket: the guest reads the provider's file and writes one the
 #     provider sees;
@@ -123,7 +128,7 @@ fs_refused() {
     [[ "${listing}" == "${before}" ]] && break
     sleep 0.25
   done
-  acc_expect "${label}: no VMM directory is left" "${before:-none}" "${listing:-none}"
+  acc_expect "fs: ${label}: no VMM directory is left" "${before:-none}" "${listing:-none}"
 }
 
 fs_drill() {
@@ -137,16 +142,13 @@ fs_drill() {
   # A cold boot with the socket.
   content="provider-$(acc_uuid_v7)"
   printf '%s\n' "${content}" > "${fs_shared}/from-provider"
-  if ! fs_backend_start; then
-    acc_fail "fs: the provider's socket ${fs_sock} did not appear"
-    return 1
-  fi
+  fs_backend_start || acc_die "the provider's socket ${fs_sock} did not appear"
   fs_request "${fs_dir}/create.json" "${fs_sock}"
-  chv_create "fs boot with the socket" --request "${fs_dir}/create.json" || return 1
+  chv_create "a cold boot with the socket" --request "${fs_dir}/create.json" || return 1
   id="${chv_id}"
-  acc_expect "fs boot: the guest reads the provider's file" "${content}" "$(guest "${id}" cat /mnt/shared/from-provider)"
-  succeeds "fs boot: the guest writes a file" guest "${id}" sh -c "echo guest-${id} > /mnt/shared/from-guest && sync"
-  acc_expect "fs boot: the provider sees the guest's file" "guest-${id}" "$(cat "${fs_shared}/from-guest" 2>/dev/null)"
+  acc_expect "the guest reads the provider's file" "${content}" "$(guest "${id}" cat /mnt/shared/from-provider)"
+  succeeds "the guest writes a file" guest "${id}" sh -c "echo guest-${id} > /mnt/shared/from-guest && sync"
+  acc_expect "the provider sees the guest's file" "guest-${id}" "$(cat "${fs_shared}/from-guest" 2>/dev/null)"
 
   # A guest process holds the mount, and a pause is asked.
   acc_start fs-holder "${report_dir}/fs-holder.log" "${bin}/agentrun" --endpoint "${endpoint}" \
@@ -160,37 +162,37 @@ fs_drill() {
     sleep 0.25
   done
   if (( held )); then
-    acc_pass "fs: a guest process holds the mount"
+    acc_pass "a guest process holds the mount"
   else
-    acc_fail "fs: no guest process came to hold the mount"
+    acc_fail "no guest process came to hold the mount"
   fi
   status=0
   answer="$(tenant pause "${id}" 2>&1)" || status=$?
   printf '== pause with the mount held\n%s\n' "${answer}" >> "${report_dir}/cli.log"
   if (( status == 0 )); then
-    acc_fail "fs: a pause with the mount held was not refused"
+    acc_fail "a pause with the mount held was not refused"
     tenant resume "${id}" >> "${report_dir}/cli.log" 2>&1
   elif grep -qi busy <<< "${answer}"; then
-    acc_pass "fs: the pause is refused while a guest process holds the mount (busy)"
+    acc_pass "the pause is refused while a guest process holds the mount (busy)"
   else
-    acc_fail "fs: the pause was refused, but not as busy: $(tail -n 1 <<< "${answer}")"
+    acc_fail "the pause was refused, but not as busy: $(tail -n 1 <<< "${answer}")"
   fi
-  acc_expect "fs: the filesystem stays usable after the refused pause" "${content}" \
+  acc_expect "the filesystem stays usable after the refused pause" "${content}" \
     "$(guest "${id}" cat /mnt/shared/from-provider)"
 
   # The holder is killed and the pause asked again.
   guest "${id}" sh -c "${FS_KILL_HOLDERS}" > /dev/null
   acc_stop fs-holder
-  succeeds "fs: an idle filesystem detaches before its VM is captured (the pause is taken)" tenant pause "${id}"
+  succeeds "an idle filesystem detaches before its VM is captured (the pause is taken)" tenant pause "${id}"
 
   # A fresh backend, the host's file rewritten, then a resume.
   later="provider-later-$(acc_uuid_v7)"
   printf '%s\n' "${later}" > "${fs_shared}/from-provider"
-  fs_backend_start || acc_fail "fs: the fresh provider's socket did not appear"
-  succeeds "fs: the VM restores and mounts through a fresh provider" tenant resume "${id}"
-  acc_expect "fs: external content does not roll back with the VM" "${later}" \
+  fs_backend_start || acc_die "the fresh provider's socket did not appear"
+  succeeds "the VM restores and mounts through a fresh provider" tenant resume "${id}"
+  acc_expect "external content does not roll back with the VM" "${later}" \
     "$(guest "${id}" cat /mnt/shared/from-provider)"
-  acc_expect "fs: the guest's earlier write is still in the provider" "guest-${id}" \
+  acc_expect "the guest's earlier write is still in the provider" "guest-${id}" \
     "$(guest "${id}" cat /mnt/shared/from-guest)"
 
   # The provider is killed, and the sandbox deleted while a read is submitted to it.
@@ -210,9 +212,9 @@ fs_drill() {
   sleep 1
   version="$(fs_exec_bounded 15 "${id}" cat /proc/version)"
   if [[ "${version}" == Linux* ]]; then
-    acc_pass "fs: an exec outside the failed mount stays responsive"
+    acc_pass "an exec outside the failed mount stays responsive"
   else
-    acc_fail "fs: an exec outside the failed mount did not answer within 15 s"
+    acc_fail "an exec outside the failed mount did not answer within 15 s"
   fi
   started="$(acc_now_ms)"
   status=0
@@ -233,29 +235,29 @@ fs_drill() {
     sleep 0.25
   done
   if (( gone )); then
-    acc_pass "fs: the run directory and the VMM are gone"
+    acc_pass "the run directory and the VMM are gone"
   else
-    acc_fail "fs: the run directory ${run_dir} or the VMM ${vmm_pid} is left"
+    acc_fail "the run directory ${run_dir} or the VMM ${vmm_pid} is left"
   fi
   if [[ -S "${fs_sock}" ]]; then
-    acc_pass "fs: the provider-owned socket inode survives"
+    acc_pass "the provider-owned socket inode survives"
   else
-    acc_fail "fs: the provider-owned socket ${fs_sock} is gone"
+    acc_fail "the provider-owned socket ${fs_sock} is gone"
   fi
-  acc_expect "fs: the provider's data survives" "guest-${id}" "$(cat "${fs_shared}/from-guest" 2>/dev/null)"
+  acc_expect "the provider's data survives" "guest-${id}" "$(cat "${fs_shared}/from-guest" 2>/dev/null)"
   acc_stop fs-reader
 
   # A create naming an absent socket.
   before="$(fs_vms_listing)"
   rm -f "${fs_dir}/absent.sock"
   fs_request "${fs_dir}/absent.json" "${fs_dir}/absent.sock"
-  fs_refused "fs: a create naming an absent socket" "${fs_dir}/absent.json" "${before}"
+  fs_refused "a create naming an absent socket" "${fs_dir}/absent.json" "${before}"
 
   # A create naming a socket with no listener: an inode alone is no proof of a backend.
   before="$(fs_vms_listing)"
   rm -f "${fs_dir}/silent.sock"
   python3 -I -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${fs_dir}/silent.sock" \
-    || acc_fail "fs: cannot make a socket inode with no listener"
+    || acc_die "cannot make a socket inode with no listener"
   fs_request "${fs_dir}/silent.json" "${fs_dir}/silent.sock"
-  fs_refused "fs: a create naming a socket with no listener is refused at attach" "${fs_dir}/silent.json" "${before}"
+  fs_refused "a create naming a socket with no listener is refused at attach" "${fs_dir}/silent.json" "${before}"
 }

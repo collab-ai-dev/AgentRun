@@ -5,25 +5,34 @@
 # usage: scripts/regression.sh [--tree DIR] [--drills all|NAME,...] [--lanes N] [--kvm-slot 0|auto]
 #          [--envd BIN] [--e2b-python PATH] [--suites]
 #          [--probe-v4 HOST:PORT] [--probe-v6 [ADDR]:PORT] [--dns-resolver ADDR:PORT]
-#          [--firecracker BINARY] [--kernel VMLINUX] [--tools IMAGE] [--rootfs IMAGE]
-#          [--cloud-hypervisor BINARY] [--cloud-hypervisor-kernel BZIMAGE]
+#          [--firecracker BINARY] [--kernel VMLINUX] [--busybox BIN] [--bwrap BIN] [--tools IMAGE]
+#          [--rootfs IMAGE] [--cloud-hypervisor BINARY] [--cloud-hypervisor-kernel KERNEL]
 #          [--report-dir DIR] [--scratch-dir DIR] [--mount-root DIR] [--oci-cache DIR]
 #          [--no-build] [--prepare-host]
 #
 #   --tree DIR            the checkout whose binaries and drills are tested (default this one)
 #   --drills all|NAME,... the drills to run (default all); `ci` and `suites` name those items
 #   --lanes N             drills at once (default 3)
-#   --kvm-slot 0|auto     the plane linux-kvm's node takes (default 0)
+#   --kvm-slot 0|auto     the native plane linux-kvm's node takes: auto (the default), the first
+#                         free one, or a number to insist on that plane and stop where it is held
 #   --envd BIN            the e2b daemon (with BIN.manifest beside it) the e2b drills' tools drive
 #                         carries; without it those drills are skipped
 #   --e2b-python PATH     a Python holding the qualified e2b SDK (AGENTRUN_E2B_PYTHON)
 #   --suites              also run the privileged Linux suites, last and alone
 #   --probe-v4, --probe-v6, --dns-resolver   reachable endpoints for the nodes' network probes
-#   --firecracker, --kernel, --tools, --rootfs   the published runtime pair, the tools drive and
-#                         the template image every drill takes
+#   --firecracker, --kernel, --rootfs   the published runtime pair and the template image every
+#                         drill takes
+#   --busybox BIN         a static busybox the tools drives are built with, from the tree, so the
+#                         guest agent tested is the tree's
+#   --bwrap BIN           a static bwrap (scripts/guest/build-bubblewrap.sh) every tools drive
+#                         carries; without it build-tools-drive.sh builds one, which fetches the
+#                         pinned bubblewrap release
+#   --tools IMAGE         a prepared tools drive, used only without --busybox
 #   --cloud-hypervisor    a published Cloud Hypervisor; without it, one is built (once, lazily,
 #                         only if a selected drill's name holds `cloudhv`) beside --firecracker
-#   --cloud-hypervisor-kernel   the Cloud Hypervisor recipe's kernel (its own, not Firecracker's)
+#   --cloud-hypervisor-kernel   the Cloud Hypervisor recipe's kernel (its own, not Firecracker's);
+#                         without it, the one prepare-agentrun-runtime.sh published beside --kernel
+#                         at the same pin. Without either, every cloudhv drill fails
 #   --report-dir DIR      the report (default <scratch>/report)
 #   --scratch-dir DIR     where drills' images and the run's work go, on a real disk
 #                         (default ${AGENTRUN_SCRATCH:-/var/tmp}/agentrun-regression.<time>)
@@ -36,7 +45,7 @@
 #                         (agentrund --setup-host); off by default
 #
 # Every input flag defaults to its runtime profile variable (AGENTRUN_FIRECRACKER, AGENTRUN_KERNEL,
-# AGENTRUN_TOOLS, AGENTRUN_ROOTFS, AGENTRUN_PROBE_V4, AGENTRUN_PROBE_V6, AGENTRUN_DNS_RESOLVER,
+# AGENTRUN_BUSYBOX, AGENTRUN_BWRAP, AGENTRUN_TOOLS, AGENTRUN_ROOTFS, AGENTRUN_PROBE_V4, AGENTRUN_PROBE_V6, AGENTRUN_DNS_RESOLVER,
 # AGENTRUN_CLOUD_HYPERVISOR, AGENTRUN_CLOUD_HYPERVISOR_KERNEL, AGENTRUN_E2B_PYTHON). The deployment's
 # own keys (AGENTRUN_CONFIG, _DATA_DIR, _ARTIFACT_ROOT, _ENDPOINT, _TEMPLATE, the token files) name
 # another deployment's node and are unset for every item. AGENTRUN_AIO_IMAGE names the AIO image
@@ -152,7 +161,7 @@ usage() {
 tree="${self_tree}"
 drills=all
 lanes=3
-kvm_slot=0
+kvm_slot=auto
 envd=""
 e2b_python="${AGENTRUN_E2B_PYTHON:-}"
 suites=0
@@ -162,6 +171,8 @@ dns_resolver="${AGENTRUN_DNS_RESOLVER:-}"
 firecracker="${AGENTRUN_FIRECRACKER:-}"
 kernel="${AGENTRUN_KERNEL:-}"
 tools="${AGENTRUN_TOOLS:-}"
+busybox="${AGENTRUN_BUSYBOX:-}"
+bwrap="${AGENTRUN_BWRAP:-}"
 rootfs="${AGENTRUN_ROOTFS:-}"
 cloud_hv="${AGENTRUN_CLOUD_HYPERVISOR:-}"
 cloud_hv_kernel="${AGENTRUN_CLOUD_HYPERVISOR_KERNEL:-}"
@@ -186,6 +197,8 @@ while (( $# > 0 )); do
     --firecracker) firecracker="${2:-}"; shift 2 || usage ;;
     --kernel) kernel="${2:-}"; shift 2 || usage ;;
     --tools) tools="${2:-}"; shift 2 || usage ;;
+    --busybox) busybox="${2:-}"; shift 2 || usage ;;
+    --bwrap) bwrap="${2:-}"; shift 2 || usage ;;
     --rootfs) rootfs="${2:-}"; shift 2 || usage ;;
     --cloud-hypervisor) cloud_hv="${2:-}"; shift 2 || usage ;;
     --cloud-hypervisor-kernel) cloud_hv_kernel="${2:-}"; shift 2 || usage ;;
@@ -223,9 +236,13 @@ if (( suites )); then
   [[ " ${selected[*]} " == *" suites "* ]] || selected+=(suites)
 fi
 (( ${#selected[@]} > 0 )) || usage
-for value in firecracker kernel tools rootfs probe_v4 probe_v6 dns_resolver; do
+for value in firecracker kernel rootfs probe_v4 probe_v6 dns_resolver; do
   [[ -n "${!value}" ]] || { echo "regression.sh: --${value//_/-} is required (or its AGENTRUN_ variable)" >&2; usage; }
 done
+[[ -n "${busybox}" || -n "${tools}" ]] \
+  || { echo "regression.sh: --busybox (the tools drive is built from the tree) or --tools is required" >&2; usage; }
+[[ -z "${busybox}" || -f "${busybox}" ]] || { echo "regression.sh: --busybox ${busybox} is not a file" >&2; usage; }
+[[ -z "${bwrap}" || -f "${bwrap}" ]] || { echo "regression.sh: --bwrap ${bwrap} is not a file" >&2; usage; }
 acc_args_checked
 
 stamp="$(printf '%(%Y%m%d-%H%M%S)T' -1)"
@@ -352,9 +369,31 @@ reg_ab_runtime() {
   export AGENTRUN_RUNTIME_ENV="${profile}"
   firecracker="${AGENTRUN_FIRECRACKER}"
   kernel="${AGENTRUN_KERNEL}"
+  # The tree's own Cloud Hypervisor recipe kernel, where its profile names one.
+  if grep -q '^AGENTRUN_CLOUD_HYPERVISOR_KERNEL=' "${profile}"; then
+    cloud_hv_kernel="${AGENTRUN_CLOUD_HYPERVISOR_KERNEL}"
+  fi
   acc_note "${tree}'s runtime: ${firecracker} and ${kernel} (profile ${profile})"
 }
 (( ab )) && reg_ab_runtime
+
+# The tools drive every drill boots: with --busybox, built from the tree under test (its own guest
+# agent, the busybox and bwrap given), so the agent tested is the tree's; --tools is used only
+# without --busybox.
+tool_args=()
+if [[ -n "${busybox}" ]]; then
+  tool_args=(--busybox "$(readlink -f "${busybox}")")
+  [[ -n "${bwrap}" ]] && tool_args+=(--bwrap "$(readlink -f "${bwrap}")")
+  [[ -f "${tree}/scripts/guest/build-tools-drive.sh" ]] || acc_die "${tree} has no scripts/guest/build-tools-drive.sh to build its tools drive with"
+  [[ -z "${tools}" ]] || acc_note "NOTE --tools ${tools} is not used: the tools drive is built from ${tree} with --busybox"
+  tools="${scratch_dir}/tools/tools.erofs"
+  mkdir -p "$(dirname "${tools}")"
+  acc_note "building ${tree}'s tools drive into ${tools}"
+  (cd "${tree}" && bash scripts/guest/build-tools-drive.sh --arch "$(uname -m)" --out "${tools}" "${tool_args[@]}") \
+    > "${report_dir}/tools.log" 2>&1 \
+    || acc_die "the tools drive did not build: $(tail -2 "${report_dir}/tools.log" | paste -sd ' ' -)"
+fi
+[[ -f "${tools}" ]] || acc_die "the tools drive ${tools} does not exist"
 
 selected_has() { # <substring>: whether a selected item's name holds it
   local item
@@ -380,9 +419,26 @@ if selected_has cloudhv; then
       cloud_hv=""
     fi
   fi
-  [[ -n "${ch_missing}" || -n "${cloud_hv_kernel}" ]] \
-    || ch_missing="no Cloud Hypervisor kernel: name its recipe's bzImage with --cloud-hypervisor-kernel"
-  [[ -n "${ch_missing}" ]] && acc_note "NOTE every cloudhv drill is missing: ${ch_missing}"
+  if [[ -z "${ch_missing}" && -z "${cloud_hv_kernel}" ]]; then
+    # The Cloud Hypervisor recipe's kernel prepare-agentrun-runtime.sh published beside the
+    # Firecracker one, at the pin the Firecracker kernel names.
+    ch_pins=()
+    ch_tag="$(cat "${kernel}.source-tag" 2>/dev/null)"
+    ch_commit="$(cat "${kernel}.source-commit" 2>/dev/null)"
+    ch_line="$(sed -n 's/^kernel\([0-9]*\.[0-9]*\)-.*/\1/p' <<< "${ch_tag}")"
+    [[ -n "${ch_tag}" && -n "${ch_commit}" && -n "${ch_line}" ]] \
+      && ch_pins=(--source-tag "${ch_tag}" --source-commit "${ch_commit}" --version "${ch_line}")
+    cloud_hv_kernel="$("${tree}/scripts/guest/build-kernel.sh" --recipe "cloud-hypervisor-$(uname -m)" \
+      ${ch_pins[@]+"${ch_pins[@]}"} --out "$(dirname "$(dirname "$(readlink -f "${kernel}")")")" --no-build \
+      2> "${report_dir}/cloud-hypervisor-kernel.log" | tail -1)" || cloud_hv_kernel=""
+    if [[ -n "${cloud_hv_kernel}" && -f "${cloud_hv_kernel}" ]]; then
+      acc_note "the cloudhv drills take the Cloud Hypervisor recipe's kernel ${cloud_hv_kernel}"
+    else
+      cloud_hv_kernel=""
+      ch_missing="no Cloud Hypervisor kernel: none is published beside ${kernel} ($(tail -1 "${report_dir}/cloud-hypervisor-kernel.log")); prepare-agentrun-runtime.sh publishes one, or name it with --cloud-hypervisor-kernel"
+    fi
+  fi
+  [[ -n "${ch_missing}" ]] && acc_note "NOTE every cloudhv drill fails: ${ch_missing}"
 fi
 
 # The e2b drills' tools drive: the envd binary checked against its manifest, then a drive built
@@ -406,7 +462,7 @@ if selected_has e2b; then
     tools_envd="${scratch_dir}/tools-envd/tools.erofs"
     mkdir -p "$(dirname "${tools_envd}")"
     if ! (cd "${tree}" && bash scripts/guest/build-tools-drive.sh --arch "$(uname -m)" --out "${tools_envd}" \
-      --envd "${envd}" --envd-version "$(manifest_value envd_version)" \
+      ${tool_args[@]+"${tool_args[@]}"} --envd "${envd}" --envd-version "$(manifest_value envd_version)" \
       --envd-commit "$(manifest_value envd_commit)") > "${report_dir}/tools-envd.log" 2>&1; then
       e2b_skip=""
       tools_envd=""
@@ -631,7 +687,12 @@ reg_run_item() {
   local image="${scratch_dir}/images/${item}.img" mount="${mount_root}/$(reg_tag "${item}")"
   local drill_report="${report_dir}/${item}"
   case "${item}" in
-    ci) REG_ARGV=(bash "${tree}/${script}" --tree "${tree}" --out "${report_dir}/ci") ;;
+    ci)
+      REG_ARGV=(bash "${tree}/${script}" --tree "${tree}" --out "${report_dir}/ci")
+      # The upstream VMM tests make TAP devices, and ci.sh runs beside drills that hold native
+      # planes: they are left out by name, which ci.sh reports as a skip.
+      grep -qs -- '--with LIST' "${tree}/${script}" && REG_ARGV+=(--skip verify:upstream-tests)
+      ;;
     suites) REG_ARGV=(bash "${tree}/${script}" --tree "${tree}" --out "${report_dir}/suites") ;;
     *)
       mkdir -p "${drill_report}"

@@ -128,6 +128,9 @@ vms_dir="${data_dir}/vms"
 # scores of the two classes; the write timed on a best-effort disk; the kernel command line.
 account_base=1879048192
 ls_oom=500  be_oom=900  rate_mib=40
+# The best-effort class's disk ceiling, the class drill's own: per vCPU, with its burst.
+be_disk_mib_per_sec=8  be_burst_secs=1
+no_disk_ceiling="the cloud-hv backend applies no class rate, and agentrund --check refuses classes.best_effort.limits.disk_mib_per_sec on it"
 boot_args="console=off reboot=k panic=1 i8042.dumbkbd no_timer_check noreplace-smp raid=noautodetect audit=0 quiet"
 
 host_tools=(curl openssl python3 fuser ss mount df)
@@ -298,6 +301,8 @@ acc_toml_set "${node_toml}" vmm.cloud_hv kernel "\"$(readlink -f "${kernel}")\""
 acc_toml_set "${node_toml}" vmm.cloud_hv boot_args "\"${boot_args}\""
 acc_toml_set "${node_toml}" vmm tools_drive "\"$(readlink -f "${tools}")\""
 acc_toml_set "${node_toml}" snapshot mode '"full"'
+acc_unported "set the best-effort disk ceiling of ${be_disk_mib_per_sec} MiB/s per vCPU, ${be_burst_secs} s burst" \
+  "${no_disk_ceiling}"
 # No stock: claim 6 means something only when no VMM waits ready.
 acc_toml_set "${node_toml}" pool.process low_watermark 0
 acc_toml_set "${node_toml}" pool.process high_watermark 0
@@ -437,6 +442,8 @@ expect_guest() {
   mounts="$(guest "${id}" cat /proc/mounts)"
   tools_opts="$(awk '$2 == "/run/agentrun-tools" { o = $4 } END { print o }' <<< "${mounts}")"
   acc_expect "${label}: the tools mount is read-only" ro "$(chv_access "${tools_opts}")"
+  acc_unported "${label}: the tools drive shares its immutable store inode" \
+    "a standalone node boots vmm.tools_drive in place and keeps no immutable store copy of it; its tools store holds the drives a managed template version pins, not the configured one"
   root="$(awk '$2 == "/" { r = $1 " " $3 } END { print r }' <<< "${mounts}")"
   acc_expect "${label}: the guest's root is an overlay" "overlay overlay" "${root}"
   echoed="$(guest "${id}" sh -c "echo ${id} > /root/acceptance && cat /root/acceptance")"
@@ -545,8 +552,7 @@ chv_disk_rate() {
   else
     acc_fail "${label}: the ${rate_mib} MiB write did not complete"
   fi
-  acc_unported "${label}: the best-effort disk ceiling" \
-    "the cloud-hv backend applies no class rate, and agentrund --check refuses classes.best_effort.limits.disk_mib_per_sec on it"
+  acc_unported "${label}: its disk is held to its class's ceiling" "${no_disk_ceiling}"
 }
 
 # chv_vmms_on_mount: the Cloud Hypervisor processes that hold the scratch mount.
@@ -571,14 +577,11 @@ else
   acc_fail "the template's startup snapshot was not prepared: $(head -c 300 "${report_dir}/startup.json")"
 fi
 
-# The tools drive the node boots.
-acc_unported "the VMM boots an immutable store copy of the tools drive" \
-  "a standalone node boots vmm.tools_drive in place and keeps no immutable store copy of it; its tools store holds the drives a managed template version pins, not the configured one"
 
 # 2-4. A boot and a restore of each class.
 ls_boot="" ls_restore=""
 for class in latency-sensitive best-effort; do
-  if chv_create "${class} boot" --template acceptance --warm never --vcpus 2 --mem-mib 512 --class "${class}"; then
+  if chv_create "${class} boot" --template acceptance --warm never --vcpus 1 --mem-mib 512 --class "${class}"; then
     [[ "${class}" == best-effort ]] || ls_boot="${chv_id}"
     expect_guest "${class} boot" "${chv_id}"
     expect_vmm "${class} boot" "${chv_id}" "${class}"

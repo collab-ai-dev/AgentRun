@@ -15,7 +15,10 @@
 #     reaches it and AGENTRUN_ADMIN_TOKEN_FILE, AGENTRUN_TENANT_TOKEN_FILE and
 #     AGENTRUN_CONTROL_TOKEN_FILE are its credentials. The file must name the exact immutable
 #     pair checked here, and exactly one running agentrund must have started from it since it
-#     last changed. This is how a drill hands its own node over, and how a lab node is measured.
+#     last changed. This is how a drill hands its own node over, and how a lab node is measured:
+#     `eval "$(sudo scripts/acceptance-env.sh ...)"` prepares that node and prints these exports
+#     (AGENTRUN_TEMPLATE_MANIFEST too). The run asks the node's own doctor, reads its info and
+#     puts its template again through the admin route before the levels.
 #   - on a node of its own otherwise: one native plane claimed (ACC_SLOT, 0 or auto), a scratch
 #     filesystem at --mount (image --image, default 16G), the node file built from
 #     deploy/agentrund.example.toml by editing keys, its three processes started and, at the end,
@@ -26,9 +29,14 @@
 # AGENTRUN_CLOUD_HYPERVISOR, AGENTRUN_CLOUD_HYPERVISOR_KERNEL); --report-dir to
 # AGENTRUN_ACCEPTANCE_DIR. The levels read AGENTRUN_TEMPLATE [acceptance], AGENTRUN_SAMPLES [30],
 # AGENTRUN_EXEC_SAMPLES [AGENTRUN_SAMPLES], AGENTRUN_POOL_SIZE [4], AGENTRUN_BASELINES
-# [crates/tools/bench/baselines], AGENTRUN_EXCLUSIVE_HOST, AGENTRUN_COMMIT,
+# [crates/tools/bench/baselines: a directory of <level>.json, or one file every level is judged
+# by], AGENTRUN_EXCLUSIVE_HOST, AGENTRUN_COMMIT,
 # AGENTRUN_BURST_CONCURRENCY [AGENTRUN_BURST_SAMPLES=256] and AGENTRUN_DENSITY_BATCH
 # [AGENTRUN_DENSITY_SAMPLES=3, AGENTRUN_DENSITY_SETTLE_SECS=20].
+#
+# Before the levels, unless --no-build: every test target of the workspace compiles, with warnings
+# denied (the Linux-only suites compile nowhere else). A node handed over is asked for its own
+# doctor report first.
 #
 # It measures latency, so it refuses to start beside another node and warns when one appeared
 # before it ended. Steps the tree keeps but cannot take yet fail by name (not yet ported): the
@@ -153,6 +161,32 @@ if (( existing )); then
   acc_require_file AGENTRUN_ADMIN_TOKEN_FILE "${admin_token}"
   acc_require_file AGENTRUN_TENANT_TOKEN_FILE "${tenant_token}"
   acc_require_file AGENTRUN_CONTROL_TOKEN_FILE "${control_token}"
+  if "${bin}/agentrund" --doctor --config "${node_config}" > "${report_dir}/node-doctor.log" 2>&1; then
+    acc_pass "agentrund --doctor accepts the node's host"
+  else
+    acc_fail "agentrund --doctor refuses the node's host: $(tail -2 "${report_dir}/node-doctor.log" | paste -sd ' ' -)"
+  fi
+  # The node's info, and its template put through the admin route: the manifest
+  # AGENTRUN_TEMPLATE_MANIFEST names (scripts/acceptance-env.sh exports it), or the one the
+  # running node's file names for the template, put again as the same content.
+  template="${AGENTRUN_TEMPLATE:-acceptance}"
+  manifest="${AGENTRUN_TEMPLATE_MANIFEST:-$(acc_toml_get "${node_config}" "template.artifacts.${template}.remote_rootfs" manifest_path "")}"
+  [[ -n "${manifest}" && -s "${manifest}" ]] \
+    || acc_die "no remote rootfs manifest for the template ${template}: set AGENTRUN_TEMPLATE_MANIFEST"
+  status="$(acc_http GET "${endpoint}/v1/info" "${admin_token}" "" "${report_dir}/info.json")"
+  if [[ "${status}" == 200 ]]; then
+    acc_pass "the node's info ($(python3 -I -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d.get("node_id") or d.get("version") or "read")' "${report_dir}/info.json" 2>/dev/null || echo read))"
+  else
+    acc_fail "GET /v1/info answered ${status}: $(head -c 300 "${report_dir}/info.json" 2>/dev/null)"
+  fi
+  status="$(acc_http PUT "${endpoint}/v1/templates/${template}" "${admin_token}" \
+    "{\"backend\": \"${ACC_TEMPLATE_BACKEND:-firecracker}\", \"rootfs\": {\"path\": \"${manifest}\"}, \"mounts\": []}" \
+    "${report_dir}/template-put.json")"
+  if [[ "${status}" =~ ^20[0-9]$ ]]; then
+    acc_pass "the template ${template} is put from ${manifest} (${status})"
+  else
+    acc_fail "PUT /v1/templates/${template} answered ${status}: $(head -c 300 "${report_dir}/template-put.json" 2>/dev/null)"
+  fi
   # The node is its caller's; another node on the host is the caller's to judge.
   if ! acc_alone "at start"; then
     while IFS= read -r other; do acc_note "WARN not alone on this host at start: ${other}"; done < <(acc_host_others)
@@ -305,7 +339,12 @@ level() { # <name> <bench flags...>: one level to <name>.json, judged by its bas
   local name="$1" status=0
   shift
   local -a judge=()
-  [[ -f "${baselines}/${name}.json" ]] && judge=(--baselines "${baselines}/${name}.json")
+  # A baseline file holds every level of every host key; a directory holds one per level.
+  if [[ -f "${baselines}" ]]; then
+    judge=(--baselines "${baselines}")
+  elif [[ -f "${baselines}/${name}.json" ]]; then
+    judge=(--baselines "${baselines}/${name}.json")
+  fi
   "${bench}" "${common[@]}" "$@" ${judge[@]+"${judge[@]}"} --output "${report_dir}/${name}.json" \
     > "${report_dir}/${name}.log" 2>&1 || status=$?
   case "${status}" in
@@ -339,6 +378,16 @@ ported_step() {
   fi
 }
 
+# Every test target compiles, the Linux-only ones included, before anything is measured.
+if (( ! no_build )); then
+  if cargo test --locked --workspace --no-run --config 'build.rustflags=["-Dwarnings"]' \
+    > "${report_dir}/test-build.log" 2>&1; then
+    acc_pass "every test target of the workspace compiles"
+  else
+    acc_fail "the workspace's test targets do not compile: $(grep -m1 -E '^error' "${report_dir}/test-build.log" || tail -1 "${report_dir}/test-build.log")"
+  fi
+fi
+
 level template --level template --samples "${samples}"
 level snapshot --level snapshot --samples "${samples}"
 level warm --level warm --samples "${samples}"
@@ -365,8 +414,11 @@ for what in confinement exec transfer; do
   fi
 done
 
-# The address-space switcher's self-tests, on the runtime's own kernel.
-if [[ -x scripts/aspace-selftests.sh ]]; then
+# The address-space switcher's self-tests, on the runtime's own kernel. A PVM host runs the PVM
+# recipe's guest kernel, which carries no switcher.
+if [[ -d /sys/module/kvm_pvm ]]; then
+  acc_note "SKIP the address-space switcher's self-tests: the PVM guest kernel carries no switcher"
+elif [[ -x scripts/aspace-selftests.sh ]]; then
   ported_step "the address-space switcher's self-tests" "${report_dir}/aspace-selftests.log" \
     scripts/aspace-selftests.sh --firecracker "${firecracker}" --kernel "${kernel}"
 else

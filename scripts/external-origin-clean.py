@@ -27,6 +27,8 @@ import xml.etree.ElementTree as ET
 
 RUN_PREFIX = re.compile(r"run-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8,}/")
 TIMEOUT = 30
+# The names of virtual-host addressing: the node configuration's, and the short one.
+VIRTUAL_HOST = ("virtual_host", "virtual")
 
 
 def refuse(why):
@@ -52,12 +54,13 @@ class Store:
         if not self.key_id or not self.secret:
             refuse("AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY are not both set")
         host = url.netloc
-        if addressing == "virtual":
+        if addressing in VIRTUAL_HOST:
+            addressing = "virtual_host"
             self.host, self.base = f"{bucket}.{host}", url.path.rstrip("/")
         elif addressing == "path":
             self.host, self.base = host, f"{url.path.rstrip('/')}/{quote(bucket)}"
         else:
-            refuse(f"addressing {addressing!r} is neither path nor virtual")
+            refuse(f"addressing {addressing!r} is neither path nor virtual_host")
         kind = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
         port = url.port
         connect_host = url.hostname if addressing == "path" else f"{bucket}.{url.hostname}"

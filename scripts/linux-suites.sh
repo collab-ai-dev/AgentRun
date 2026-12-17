@@ -2,7 +2,10 @@
 # The privileged Linux suites of one tree, run last and alone: every test that needs root or a
 # kernel feature (scripts/privileged-tests.sh: ublk, userfaultfd, nf_tables and network
 # namespaces, cgroup v2, the VMM binaries, EROFS mounts, the host probes, then the engine's tests
-# on ext4, XFS and btrfs), and then a check that they left the host as they found it.
+# on ext4, XFS and btrfs), then the named suites (native network, native admission, guest network
+# init, remote-block, remote-device, the pager, the allocator and the rest, one row each, so the
+# report compares suite by suite with the reference's; a named suite this tree cannot run yet fails
+# as not yet ported), and then a check that they left the host as they found it.
 #
 # usage: scripts/linux-suites.sh [--tree DIR] [--out DIR] [--allow-skips] [--load-modules]
 #
@@ -167,6 +170,85 @@ if [ "${rows}" -eq 0 ]; then
 elif [ "${status}" -ne 0 ] && [ "${failures}" -eq 0 ]; then
     row privileged-tests FAIL "exited ${status}: $(tail -1 "${log}")"
 fi
+
+# The named suites, a row each, so the report compares suite by suite with the reference's run of
+# the same table: "<name>|<cargo test targets>|<libtest arguments>", or "<name>|-|<what is
+# missing>" for a suite this tree cannot run yet, which fails as not yet ported. A suite whose
+# targets are one of the privileged suites above takes that suite's verdict; every other runs here
+# with its ignored tests included, built as the calling user and run as root.
+named_suites=(
+    "native network|-p agentrun-net --test kernel|--test-threads 4"
+    "native admission|-p agentrun-egress --test interception|--test-threads 2"
+    "native flow transfer|-|no test carries an egress worker's real sockets on a real kernel (an allowed TCP flow kept, a pending UDP flow fenced)"
+    "guest network init|-p agentrun-linux-agent --lib net::|--test-threads 1"
+    "guest file transfers|-p agentrun-agent-core --test transfers|--test-threads 1"
+    "agentrund lib|-p agentrun-node -p agentrun-daemon --lib|--test-threads 32"
+    "remote-block|-p agentrun-layer-codec|--test-threads 32"
+    "remote-device|-p agentrun-ublk|--test-threads 1"
+    "remote lib|-p agentrun-remote --lib|--test-threads 8"
+    "remote-memory lib|-p agentrun-pager --lib|--test-threads 32"
+    "remote-memory pager|-p agentrun-pager --test paging|--test-threads 8"
+    "artifact-range|-p agentrun-remote-reads|--test-threads 32"
+    "node pager|-|the remote process opens no userfaultfd memory backing (the pager is built and off; a memory backing needs a memory device), so no backing is armed for the VMM it names"
+    "pager takeover|-|with no userfaultfd memory backing, no replacement remote process takes a guest's fault descriptor over from its VMM"
+    "memory device|-p agentrun-daemon --test remote_reads restore|--test-threads 1"
+    "rootfs backing|-p agentrun-remote --test restart|--test-threads 4"
+    "publication|-p agentrun-publication --test publish|--test-threads 4"
+    "fill|-p agentrun-daemon --test remote_reads the_node_stores_fills_and_flattens_through_the_remote_process|--test-threads 4"
+    "cross-node create|-|no test creates a sandbox over a remote root on a real kernel (a device started for it, handed to the guest, given back when it dies)"
+    "allocator|-p agentrun-allocator --lib|--test-threads 1"
+)
+# The privileged suites' verdicts, by "<package>|<target>|<filter>".
+declare -A privileged=()
+while IFS=$'\t' read -r name verdict detail; do
+    case "${name}" in *"|"*) privileged["${name}"]="${verdict}	${detail}" ;; esac
+done < "${table}"
+host_triple=$(rustc -vV 2> /dev/null | sed -n 's/^host: //p')
+[ -n "${host_triple}" ] || suites_die "cannot read the host triple from rustc"
+runner_words=("\"sudo\"" "\"-n\"" "\"/usr/bin/env\"")
+while IFS= read -r name; do
+    value="${!name}"
+    value="${value//\\/\\\\}"
+    value="${value//\"/\\\"}"
+    runner_words+=("\"${name}=${value}\"")
+done < <(compgen -e | grep -E '^(AGENTRUN_|RUST_BACKTRACE$|RUST_LOG$|TMPDIR$)' || true)
+runner="target.${host_triple}.runner=[$(IFS=,; echo "${runner_words[*]}")]"
+for suite in "${named_suites[@]}"; do
+    IFS='|' read -r name targets extra <<< "${suite}"
+    if [ "${targets}" = - ]; then
+        row "${name}" FAIL "not yet ported: ${name}: ${extra}"
+        continue
+    fi
+    read -r -a words <<< "${targets}"
+    # One package and one test target the privileged suites ran: their verdict.
+    if [ "${#words[@]}" -eq 4 ] && [ "${words[0]}" = -p ] && [ "${words[2]}" = --test ]; then
+        known="${privileged["${words[1]}|--test ${words[3]}|"]:-}"
+        if [ -n "${known}" ]; then
+            row "${name}" "${known%%	*}" "as the privileged suite ${words[1]} --test ${words[3]}: ${known#*	}"
+            continue
+        fi
+    fi
+    suite_log="${out}/suite-${name// /-}.log"
+    line "running ${name}: cargo test ${targets} -- --include-ignored ${extra}"
+    suite_status=0
+    # shellcheck disable=SC2086
+    (cd "${tree}" && cargo test --locked --config "${runner}" ${targets} -- --include-ignored --nocapture ${extra}) \
+        > "${suite_log}" 2>&1 || suite_status=$?
+    # Every `test result:` line, because one invocation can produce several binaries and a suite
+    # passes only if all of them do.
+    passed=$(sed -n 's/^test result: ok\. \([0-9]*\) passed.*/\1/p' "${suite_log}" | awk '{s += $1} END {print s + 0}')
+    failed_results=$(grep -c '^test result: FAILED' "${suite_log}" || true)
+    skips=$(grep -c 'skipped:' "${suite_log}" || true)
+    if [ "${suite_status}" -ne 0 ] || [ "${failed_results}" -gt 0 ]; then
+        row "${name}" FAIL "exit ${suite_status}: $(grep -v '^[[:space:]]*$' "${suite_log}" | tail -1 | cut -c1-200)"
+    elif [ "${passed}" -eq 0 ]; then
+        row "${name}" FAIL "no test ran"
+    elif [ "${skips}" -gt 0 ] && [ "${allow_skips}" -eq 0 ]; then
+        row "${name}" FAIL "${skips} skipped (${passed} passed)"
+    else
+        row "${name}" ok "${passed} passed, ${skips} skipped"
+    fi
+done
 
 # What the suites left behind: anything on the host after them that was not there before. Network
 # namespaces, nft tables, ublk devices and loop devices are root's alone and fail the run; links,

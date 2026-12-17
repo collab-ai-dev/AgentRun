@@ -190,6 +190,164 @@ directory() { # <name> <dir> <socket-depth>
 directory data-dir "${data_dir}" 1
 directory artifact-root "${artifact_root}" 0
 
+# The nearest directory of a path that exists.
+existing() { # <path>
+    local probe=$1
+    while [ ! -e "${probe}" ] && [ "${probe}" != / ]; do
+        probe=$(dirname "${probe}")
+    done
+    printf '%s\n' "${probe}"
+}
+
+# The data directory and the artifact store share hard links: an artifact is linked into a
+# node's images, never copied. Where both exist and this account writes both, a real link is
+# made and removed; otherwise their filesystems are compared.
+storage_links() {
+    local data artifacts
+    data=$(existing "${data_dir}")
+    artifacts=$(existing "${artifact_root}")
+    if [ "$(stat -c %d "${data}" 2>/dev/null)" != "$(stat -c %d "${artifacts}" 2>/dev/null)" ]; then
+        record FAIL storage-links "${data_dir} and ${artifact_root} are on different filesystems: no hard link joins them"
+        return
+    fi
+    if [ "${data}" != "${data_dir}" ] || [ "${artifacts}" != "${artifact_root}" ] \
+        || [ ! -w "${data_dir}" ] || [ ! -w "${artifact_root}" ]; then
+        record PASS storage-links "one filesystem (not linked: the directories are not both there and writable)"
+        return
+    fi
+    local probe
+    probe=$(mktemp "${data_dir}/.doctor-link.XXXXXX" 2>/dev/null) || {
+        record FAIL storage-links "${data_dir} takes no new file"
+        return
+    }
+    if ln "${probe}" "${artifact_root}/$(basename "${probe}")" 2>/dev/null; then
+        record PASS storage-links "a file of ${data_dir} links into ${artifact_root}"
+    else
+        record FAIL storage-links "a file of ${data_dir} does not link into ${artifact_root} (a bind mount between them?)"
+    fi
+    rm -f "${probe}" "${artifact_root}/$(basename "${probe}")"
+}
+
+if [ "${os}" = Linux ]; then
+    # The EROFS images the node and the image tools write need erofs-utils 1.9.4.
+    if command -v mkfs.erofs > /dev/null 2>&1; then
+        erofs_version=$(mkfs.erofs -V 2>&1 | head -1 | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1 || true)
+        if [ -n "${erofs_version}" ] && [ "$(printf '%s\n1.9.4\n' "${erofs_version}" | sort -V | head -1)" = 1.9.4 ]; then
+            record PASS erofs-utils "mkfs.erofs ${erofs_version}"
+        else
+            record FAIL erofs-utils "mkfs.erofs ${erofs_version:-of no version}: 1.9.4 or later is needed"
+        fi
+    else
+        record FAIL erofs-utils "mkfs.erofs is not installed: erofs-utils 1.9.4 or later is needed"
+    fi
+
+    storage_links
+
+    # A coarse screen only: the soft-dirty bits a snapshot's dirty pages are read from.
+    if [ -e /proc/self/clear_refs ]; then
+        record PASS soft-dirty "/proc/self/clear_refs is there"
+    else
+        record FAIL soft-dirty "no /proc/self/clear_refs: the kernel tracks no soft-dirty pages"
+    fi
+
+    # Every VM creation builds KVM's NX-huge-page recovery thread and waits for it, behind an RCU
+    # grace period: on a large host it is over half of a snapshot restore. Only the literal
+    # `never` stops the thread (`N` turns the mitigation off and still builds it); on a CPU that
+    # iTLB multihit can reach the thread is the mitigation, so there is nothing to advise.
+    nx_huge_pages=$(cat /sys/module/kvm/parameters/nx_huge_pages 2>/dev/null || true)
+    multihit=$(cat /sys/devices/system/cpu/vulnerabilities/itlb_multihit 2>/dev/null || true)
+    if [ -z "${nx_huge_pages}" ]; then
+        :
+    elif [ "${nx_huge_pages}" = never ]; then
+        record PASS nx-huge-pages "kvm.nx_huge_pages=never: no recovery thread per VM"
+    elif [ "${multihit}" = "Not affected" ]; then
+        record WARN nx-huge-pages "every VM creation waits for an NX-huge-page recovery thread (kvm.nx_huge_pages=${nx_huge_pages}) that does no work on this CPU (itlb_multihit: Not affected); agentrund --setup-host installs nx_huge_pages=never for the next load of kvm"
+    else
+        record PASS nx-huge-pages "kvm.nx_huge_pages=${nx_huge_pages} is this CPU's mitigation (itlb_multihit: ${multihit:-unknown})"
+    fi
+
+    # Which KVM: a PVM host runs its guests as page-table-isolated processes, under a kernel of
+    # its own, and Meltdown's state says what isolation the host kernel pays for.
+    meltdown=$(cat /sys/devices/system/cpu/vulnerabilities/meltdown 2>/dev/null || echo unknown)
+    if [ -d /sys/module/kvm_pvm ]; then
+        record WARN kvm-pvm "kvm_pvm is loaded: guests need a PVM guest kernel and their numbers are not hardware virtualization's (meltdown: ${meltdown})"
+    else
+        kvm_module=none
+        for module in kvm_intel kvm_amd kvm; do
+            if [ -d "/sys/module/${module}" ]; then kvm_module=${module}; break; fi
+        done
+        record PASS kvm-pvm "no kvm_pvm; KVM is ${kvm_module} (meltdown: ${meltdown})"
+    fi
+
+    # A forward chain of another table whose policy drops: a packet must pass every base chain of
+    # its hook, so it drops guest traffic the hub's own chains accept.
+    if command -v nft > /dev/null 2>&1 && nft list tables > /dev/null 2>&1; then
+        dropping=$(nft list ruleset 2>/dev/null | awk '
+            /^table / { table = $2 " " $3 }
+            /^[[:space:]]*chain / { chain = $2 }
+            /hook forward/ && /policy drop/ { if (table !~ / ar_/) print table "/" chain }
+        ' | paste -sd ' ' - || true)
+        if [ -n "${dropping}" ]; then
+            record WARN foreign-forward "a forward chain of another table drops by policy: ${dropping}; guest traffic forwarded by this host stops there unless it accepts it"
+        else
+            record PASS foreign-forward "no foreign forward chain drops by policy"
+        fi
+    fi
+
+    # The kernel limits agentrund --setup-host raises and keeps (its sysctl file): a node meets
+    # the kernel's own below them. A warning, not a failure: the node checks what its
+    # configuration needs at its start.
+    for setting in vm.max_map_count:1048576 \
+        net.ipv4.neigh.default.gc_thresh2:16384 net.ipv4.neigh.default.gc_thresh3:32768 \
+        net.ipv6.neigh.default.gc_thresh2:65536 net.ipv6.neigh.default.gc_thresh3:131072; do
+        key=${setting%%:*}
+        recommended=${setting##*:}
+        value=$(cat "/proc/sys/${key//.//}" 2>/dev/null || true)
+        if ! [[ "${value}" =~ ^[0-9]+$ ]]; then
+            record WARN "${key}" "unreadable"
+        elif [ "${value}" -lt "${recommended}" ]; then
+            if [ "${key}" = vm.max_map_count ]; then
+                record WARN "${key}" "${value} maps a guest of at most $(( value > 1024 ? (value - 1024) / 4096 : 0 )) GiB privately; ${recommended} is what agentrund --setup-host sets (or: sysctl -w ${key}=${recommended})"
+            else
+                record WARN "${key}" "${value} is below the ${recommended} the node's sysctl file sets (agentrund --setup-host)"
+            fi
+        else
+            record PASS "${key}" "${value}"
+        fi
+    done
+
+    # The ublk device limit: every served disk and memory device of a restore burst is one.
+    recommended_ublks=8192
+    ublks_max=$(cat /sys/module/ublk_drv/parameters/ublks_max 2>/dev/null || true)
+    if [[ "${ublks_max}" =~ ^[0-9]+$ ]]; then
+        if [ "${ublks_max}" -lt "${recommended_ublks}" ]; then
+            record WARN ublks-max "ublk_drv's ublks_max is ${ublks_max}, below ${recommended_ublks}: a burst of restores meets device refusals (agentrund --setup-host installs ublks_max=${recommended_ublks} for the next load of ublk_drv)"
+        else
+            record PASS ublks-max "${ublks_max}"
+        fi
+    elif grep -qs "ublks_max=${recommended_ublks}" /etc/modprobe.d/agentrun-ublk.conf; then
+        record PASS ublks-max "ublk_drv is not loaded; it loads with ublks_max=${recommended_ublks}"
+    else
+        record WARN ublks-max "ublk_drv is not loaded and no modprobe file raises its limit of 64 devices (agentrund --setup-host)"
+    fi
+
+    # The files that keep networkd and udev's programs off the node's links and disks.
+    if [ -x /usr/lib/systemd/systemd-networkd ] || [ -x /lib/systemd/systemd-networkd ]; then
+        if [ -f /etc/systemd/network/10-agentrun-uplink.network ]; then
+            record PASS networkd "the uplink is unmanaged"
+        else
+            record WARN networkd "networkd is installed and no /etc/systemd/network/10-agentrun-uplink.network leaves the uplink alone (agentrund --setup-host)"
+        fi
+    else
+        record PASS networkd "networkd is not installed"
+    fi
+    if [ -f /etc/udev/rules.d/59-agentrun.rules ]; then
+        record PASS udevd "the node's udev rules are installed"
+    else
+        record WARN udevd "no /etc/udev/rules.d/59-agentrun.rules: udev probes and watches every ublk disk and uplink (agentrund --setup-host)"
+    fi
+fi
+
 # The host accounts the units run as.
 sysusers="${root}/deploy/systemd/agentrun.sysusers.conf"
 if [ -f "${sysusers}" ]; then

@@ -764,7 +764,9 @@ teardown() {
 }
 
 # ---------------------------------------------------------------------------------------------
-# The steps. A step returns non-zero only when what follows cannot run without it.
+# The steps, run top to bottom: a failed check fails the run and the steps after it still run. A
+# step returns non-zero only when it ends early; the run dies only where what follows has nothing
+# to read (no published checkpoint, no restored guest).
 
 booted="" restored="" first_sums=""
 
@@ -1000,7 +1002,10 @@ step_6() {
   # The next daemon adopts a guest that never stopped being served.
   acc_expect "step 6: the next daemon adopts the same VMM" "${vmm}" "$(vmm_pid "${restored}")"
   expect_sums "step 6: the guest reads back everything" "${first_sums}" "${restored}"
-  (( served_disk )) && expect_disk "step 6: the disk reads back past the page cache" "${restored}"
+  if (( served_disk )); then
+    expect_disk "step 6: the disk reads back past the page cache" "${restored}"
+  fi
+  return 0
 }
 
 step_7() {
@@ -1014,7 +1019,13 @@ step_7() {
 }
 
 run_steps() {
-  step_1 && step_2 && step_3 && step_4 && step_5 && step_6 && step_7
+  step_1 || acc_die "step 1 published no checkpoint, which every later step restores"
+  step_2 || acc_die "step 2 ended early: every later step reads the guest it restores, through its remote process"
+  step_3
+  step_4
+  step_5
+  step_6
+  step_7
 }
 
 # ---------------------------------------------------------------------------------------------

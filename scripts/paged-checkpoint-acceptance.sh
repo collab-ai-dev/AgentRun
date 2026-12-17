@@ -954,9 +954,14 @@ teardown() {
 }
 
 # ---------------------------------------------------------------------------------------------
-# The steps. A step returns non-zero only when what follows cannot run without it.
+# The steps, run top to bottom: a failed check fails the run and the steps after it still run. A
+# step returns non-zero when it ends early; the run dies only where what follows has nothing to
+# read (no published checkpoint, no restored guest).
 
 first="" first_sums="" cache_expected="" restored="" restored5=""
+# What the node lacks for a restore's memory map to be read: a step that reads it fails as not yet
+# ported, naming this.
+restore_map_unlogged="the node logs no line naming how a restore mapped its memory (image, part, device)"
 third_sums="" fourth_sums="" fifth_sums=""
 extra_guests=()
 
@@ -1222,6 +1227,8 @@ step_8() {
   gaps=$(awk 'NF { t = $1 + 0; if (n++) { g = t - p; if (g > m) m = g; if (g > 0.05) over++ } p = t }
     END { printf "longest %.2f, gaps over 0.05: %d, ticks: %d", m, over, n }' "${report_dir}/ticks.txt")
   acc_note "step 8: ${gaps}"
+  acc_unported "step 8: no stop measured a pager journal on a device" \
+    "the node measures no pager's removal journal and logs no line of one: its memory backings are devices"
   publish online-5 || return 1
   release online-5
   copy=$(restore online-5) || return 1
@@ -1311,7 +1318,7 @@ step_12() {
   acc_expect "step 12: one memory backing: a device of the generations over the image" 1 \
     "$(sandbox_backings "${copy}")"
   acc_unported "step 12: the restore maps the image as its base and a device of the generations over it" \
-    "the node logs no line naming how a restore mapped its memory (image, part, device)"
+    "${restore_map_unlogged}"
   expect_all "step 12: it reads back everything" "${third_sums}" "${copy}"
   await_count_above "step 12: a maintenance pass fills the part behind it" "${node_log}" \
     "a filled memory part is built" "${parts}" 120
@@ -1341,7 +1348,7 @@ step_13() {
   acc_expect "step 13: no memory backing serves the restore" 0 "$(memory_backings)"
   await_value "step 13: the restore holds one lease" 1 20 leases
   acc_unported "step 13: the restore maps the image and the part's filled copy" \
-    "the node logs no line naming how a restore mapped its memory (image, part, device)"
+    "${restore_map_unlogged}"
   expect_all "step 13: it reads back everything" "${third_sums}" "${restored5}"
   rewrite "${restored5}"
   rewrite "${restored5}"
@@ -1369,6 +1376,7 @@ step_14() {
   copy=$(restore fourth) || return 1
   await_value "step 14: the restore holds one lease on the image" 1 20 leases
   acc_expect "step 14: a device of the generations serves it over the image" 1 "$(sandbox_backings "${copy}")"
+  acc_unported "step 14: it maps the template's image and a part device" "${restore_map_unlogged}"
   expect_all "step 14: it reads back everything" "${fourth_sums}" "${copy}"
   await_count_above "step 14: the part is filled behind it" "${node_log}" \
     "a filled memory part is built" "${parts}" 120
@@ -1390,6 +1398,7 @@ step_14() {
   expect_all "step 14: it reads back what it wrote over the part" "${fifth_sums}" "${resumed}"
   await_value "step 14: the filled copy maps in the part's place: no device serves it" 0 30 \
     sandbox_backings "${resumed}"
+  acc_unported "step 14: it maps the part's filled copy, with no device" "${restore_map_unlogged}"
   # One more restore, after deleting the whole-chain image the node decoded meanwhile.
   chain=$(jq -r '.memory_chain.document_digest // empty' "${ops}/fourth.published.json")
   hex="${chain#sha256:}"
@@ -1404,6 +1413,7 @@ step_14() {
   copy=$(restore fourth) || return 1
   acc_expect "step 14: the next restore maps the image and the filled copy: no device serves it" 0 \
     "$(sandbox_backings "${copy}")"
+  acc_unported "step 14: it maps the image and the filled copy" "${restore_map_unlogged}"
   expect_all "step 14: it reads back everything" "${fourth_sums}" "${copy}"
   extra_guests=("${resumed}" "${copy}")
 }
@@ -1544,19 +1554,29 @@ step_18() {
 }
 
 run_steps() {
-  local whole=1
-  step_1 || return 1
-  step_2 || whole=0
-  step_3 || whole=0
-  step_4 || whole=0
-  step_5 && step_6 && step_7 && step_8 && step_9 && step_10 || return 1
-  if (( ! layered )); then
-    (( whole )) && completed=1
-    return 0
+  step_1 || acc_die "step 1 published no checkpoint, which the later steps restore"
+  step_2
+  step_3
+  step_4
+  step_5
+  [[ -n ${restored} ]] || acc_die "step 5 restored no guest, which steps 6 to 10 read"
+  step_6
+  step_7
+  step_8
+  step_9
+  step_10
+  if (( layered )); then
+    step_11
+    step_12
+    step_13
+    [[ -n ${restored5} ]] || acc_die "step 13 restored no guest, which steps 14 to 18 read"
+    step_14
+    step_15
+    step_16
+    step_17
+    step_18
   fi
-  step_11 && step_12 && step_13 && step_14 && step_15 && step_16 && step_17 && step_18 || return 1
-  (( whole )) && completed=1
-  return 0
+  completed=1
 }
 
 # ---------------------------------------------------------------------------------------------
