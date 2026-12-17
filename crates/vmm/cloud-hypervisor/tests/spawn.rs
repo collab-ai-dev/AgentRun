@@ -5,6 +5,10 @@
 //! leaf, a network namespace, a Landlock ruleset and an account of its own; its leaf's controls;
 //! its exit through its pidfd.
 //!
+//! The static binary runs the node's plan with a busybox applet's words for the VMM's arguments
+//! (a multi-call binary picks its program by its first word, where the node's plan names the
+//! VMM); the Cloud Hypervisor binary, where one is named, runs the node's plan unaltered.
+//!
 //! Needs Linux (cgroup v2, Landlock, network namespaces), root (an account above the caller's, a
 //! cgroup of its own, a namespace) and a static binary to run in the VMM's place (busybox from
 //! `busybox-static`, or `AGENTRUN_TEST_STATIC_BINARY`): the ruleset grants the binary alone, so
@@ -13,7 +17,6 @@
 #[cfg(target_os = "linux")]
 #[test]
 fn a_spawned_vmm_runs_jailed_in_its_leaf_and_its_exit_is_seen() {
-    use std::ffi::OsString;
     use std::fs;
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -119,19 +122,23 @@ fn a_spawned_vmm_runs_jailed_in_its_leaf_and_its_exit_is_seen() {
         kvm_gid,
         core_dumps: false,
     };
-    let command = VmmCommand {
-        binary: binary.clone(),
-        args: vec![OsString::from("sleep"), OsString::from("60")],
-        cwd: run_dir.path().to_path_buf(),
-    };
+    let command = VmmCommand::new(&binary, &run_dir);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
         .build()
         .unwrap();
     let host = LinuxHost::new(&netns, runtime.handle().clone()).unwrap();
-    let spawned = host
-        .spawn(&SpawnRequest {
+    // The binary in the VMM's place is a multi-call busybox: it runs the applet its program
+    // name (the first word of the argument list) names. Its spawn is the node's plan with the
+    // applet's words for the VMM's arguments, run as the host runs its own plan.
+    let spawn_applet = |request: &SpawnRequest<'_>, words: &[&str]| {
+        let mut plan = host.plan(request).unwrap();
+        plan.argv = words.iter().map(|word| (*word).to_owned()).collect();
+        host.spawn_planned(request, &plan).unwrap()
+    };
+    let spawned = spawn_applet(
+        &SpawnRequest {
             backend_id,
             run_dir: &run_dir,
             leaf: &leaf,
@@ -142,8 +149,9 @@ fn a_spawned_vmm_runs_jailed_in_its_leaf_and_its_exit_is_seen() {
             make_dirs: &[],
             account,
             nofile: 2048,
-        })
-        .unwrap();
+        },
+        &["sleep", "60"],
+    );
     let pid = spawned.process.pid();
     let field = |name: &str| -> String {
         fs::read_to_string(format!("/proc/{pid}/status"))
@@ -277,17 +285,10 @@ fn a_spawned_vmm_runs_jailed_in_its_leaf_and_its_exit_is_seen() {
             readable(&own[0].join("drive-0.cow"));
             let planned = plan_ruleset(&settings, &run_dir, &own, None).unwrap();
             let target = if of_other { &other } else { &own[0] };
-            let command = VmmCommand {
-                binary: binary.clone(),
-                args: vec![
-                    OsString::from("cat"),
-                    target.join("drive-0.cow").into_os_string(),
-                ],
-                cwd: run_dir.path().to_path_buf(),
-            };
+            let command = VmmCommand::new(&binary, &run_dir);
             let leaf = tree.leaf(backend_id);
-            let spawned = host
-                .spawn(&SpawnRequest {
+            let spawned = spawn_applet(
+                &SpawnRequest {
                     backend_id,
                     run_dir: &run_dir,
                     leaf: &leaf,
@@ -298,8 +299,9 @@ fn a_spawned_vmm_runs_jailed_in_its_leaf_and_its_exit_is_seen() {
                     make_dirs: &planned.make_dirs,
                     account,
                     nofile: 2048,
-                })
-                .unwrap();
+                },
+                &["cat", target.join("drive-0.cow").to_str().unwrap()],
+            );
             let status = spawned
                 .process
                 .exit()
