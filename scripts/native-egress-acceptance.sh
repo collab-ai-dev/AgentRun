@@ -651,6 +651,18 @@ PY
 audit_records() { # <sandbox> <decision> <protocol> [name]
   python3 -c "${audit_program}" "${audit_file}" "$@"
 }
+# The DNS flows the node's egress workers allowed, read from each worker's metrics socket beside
+# its management socket.
+egress_dns_allowed() {
+  local sock n total=0
+  for sock in "${mount_dir}/run"/net/e/*/management.sock; do
+    [[ -S "${sock}" ]] || continue
+    n="$(curl --max-time 5 -sS --fail --unix-socket "${sock%.sock}.metrics" http://localhost/metrics 2> /dev/null \
+      | awk '/^agentrun_egress_flows_total\{/ && /"dns"/ && /"allowed"/ { s += $NF } END { printf "%d", s }')"
+    total=$(( total + ${n:-0} ))
+  done
+  echo "${total}"
+}
 udp_received() {
   if [[ -f "${report_dir}/udp-received.log" ]]; then wc -l < "${report_dir}/udp-received.log"; else echo 0; fi
 }
@@ -1498,7 +1510,12 @@ expect_bound "the guest is bound in the node's table while it runs" 1
 gateway_check "${first}: its gateway is a permanent neighbour" "${first}"
 egress "at boot" "${first}"
 transport_check "guest SSH, MySQL/TLS and QUIC probes at boot" "${first}" protocol-boot.log
-acc_unported "the node's resolver allowed the guest's lookups" "no egress worker serves its counts: agentrun_egress_flows_total is registered with no metrics endpoint"
+dns_allowed="$(egress_dns_allowed)"
+if (( dns_allowed > 0 )); then
+  acc_pass "the node's resolver allowed the guest's lookups (${dns_allowed} DNS flows allowed)"
+else
+  acc_fail "no egress worker counts an allowed DNS flow (agentrun_egress_flows_total)"
+fi
 
 # The audit.
 for _ in $(seq 20); do

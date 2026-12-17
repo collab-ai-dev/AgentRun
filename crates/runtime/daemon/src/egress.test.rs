@@ -7,7 +7,7 @@ use agentrun_identity::Uuid;
 use agentrun_node_config::NodeConfiguration;
 use tokio_util::sync::CancellationToken;
 
-use super::{WorkerUnit, run, version_of};
+use super::{WorkerUnit, metrics_socket, run, version_of};
 use crate::command::{Command, parse};
 use crate::start::RunMode;
 use crate::testkit::{node_file, notified, short_dir, wait_for};
@@ -160,9 +160,50 @@ fn a_worker_binds_its_socket_is_ready_and_stops() {
     });
     wait_for(&socket, "READY=1");
     assert!(std::os::unix::net::UnixStream::connect(&management).is_ok());
+    // Its metrics are served beside the management socket, private to its account.
+    let metrics = dir.path().join("e").join("m.metrics");
+    assert_eq!(metrics_socket(&management), metrics);
+    let mode = std::os::unix::fs::PermissionsExt::mode(
+        &std::fs::metadata(&metrics).unwrap().permissions(),
+    );
+    assert_eq!(mode & 0o777, 0o600);
+    let scraped = scrape(&metrics);
+    assert!(scraped.starts_with("HTTP/1.1 200"), "{scraped}");
+    assert!(scraped.contains("agentrun_egress_admissions"), "{scraped}");
+    assert!(
+        scraped.contains("agentrun_log_events_dropped_total"),
+        "{scraped}"
+    );
     stop.cancel();
     wait_for(&socket, "STOPPING=1");
     running.join().unwrap().unwrap();
+}
+
+/// `GET /metrics` over the Unix socket `path`: the whole answer, head and body.
+fn scrape(path: &Path) -> String {
+    use std::io::{Read as _, Write as _};
+    let mut stream = std::os::unix::net::UnixStream::connect(path).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    answer
+}
+
+#[test]
+fn a_metrics_socket_takes_the_management_socket_s_name() {
+    assert_eq!(
+        metrics_socket(Path::new("/run/agentrun/net/e/a/management.sock")),
+        PathBuf::from("/run/agentrun/net/e/a/management.metrics")
+    );
+    assert_eq!(
+        metrics_socket(Path::new("/run/agentrun/net/e/a/n")),
+        PathBuf::from("/run/agentrun/net/e/a/n.metrics")
+    );
 }
 
 #[test]

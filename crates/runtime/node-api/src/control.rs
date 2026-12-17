@@ -2487,6 +2487,7 @@ async fn template_targets<D: Driver + 'static>(
 ) -> Response {
     let result = (|| {
         let push: internal::TemplateTargetPush = decode(&body)?;
+        let files = crate::tools_push::PushedFiles::of(&push);
         let (answer, chains, templates) = {
             let mut targets = shared.targets.lock();
             let answer = targets.accept(push, shared.owner.backend, &shared.settings.origins)?;
@@ -2518,6 +2519,18 @@ async fn template_targets<D: Driver + 'static>(
                 Some(Arc::clone(&shared.startups)),
             );
             shared.templates.push(Arc::new(puller), &templates);
+        }
+        // A node that reads an origin holds the pushed tools, kernels and toolkit images ahead
+        // of any start, and lets go of those nothing keeps; one that reads none boots only what
+        // its pool holds.
+        if !shared.settings.origins.is_empty() {
+            let set = files.set(
+                &templates,
+                crate::tools_push::GuestArchitecture::host(),
+                shared.owner.backend,
+            );
+            let holder = crate::tools_push::EngineHolder::new(shared.engine.clone());
+            shared.tools.push(Arc::new(holder), set);
         }
         Ok(json(StatusCode::OK, &answer))
     })();

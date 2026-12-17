@@ -133,6 +133,7 @@ dependencies = [
  "clap",
  "crc32c",
  "hex",
+ "http",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -152,6 +153,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "tonic",
+ "tower",
  "tracing-subscriber",
 ]
 

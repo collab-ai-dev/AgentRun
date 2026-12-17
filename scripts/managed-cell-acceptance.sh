@@ -3435,8 +3435,27 @@ section_metrics() {
     acc_unported "the network process's /metrics: its routes and its control connection" \
       "agentrund's network process has no gauge of its routes or of its connection to the control process"
   done
-  acc_unported "an egress worker's /metrics" \
-    "agentrund's egress workers serve no metrics socket beside their management socket (net/e/<worker>/n.metrics)"
+  # Each egress worker serves its metrics on a private socket beside its management socket
+  # (net/e/<worker>/management.metrics); one worker of each node is read.
+  local sock workers=0
+  for (( k = 0; k < nodes; k++ )); do
+    [[ -f "$(pid_file_of "$(node_stem "$k")")" ]] || continue
+    for sock in "$(node_run "$k")"/net/e/*/management.sock; do
+      [[ -S "${sock}" ]] || continue
+      workers=$(( workers + 1 ))
+      file="${work}/egress-${k}.prom"
+      if curl --max-time 5 -sS --fail --unix-socket "${sock%.sock}.metrics" \
+        http://localhost/metrics -o "${file}" 2> "${file}.err"; then
+        acc_pass "$(node_stem "$k")'s egress worker serves its metrics beside its management socket"
+        scrape_check "$(node_stem "$k")'s egress worker" "${file}" agentrun_egress_admissions \
+          agentrun_egress_flows_open agentrun_egress_flows_total agentrun_log_events_dropped_total
+      else
+        acc_fail "$(node_stem "$k")'s egress worker's metrics at ${sock%.sock}.metrics did not read: $(tail -1 "${file}.err")"
+      fi
+      break
+    done
+  done
+  (( workers > 0 )) || acc_note "SKIP an egress worker's /metrics: no node runs an egress worker"
   file="${work}/store.prom"
   status="$(mc_http "${file}" GET "${store_url}/internal/v1/metrics" "${secrets}/store-scraper-token")"
   status_is "the store's metrics answer the scraper's token" 200 "${status}"
@@ -5000,8 +5019,16 @@ section_replicas() {
     status="$(create_on "${k}" "${secrets}/tenant-extra-token")"
     status_is "replica ${k} places the appended tenant's create" 201 "${status}"
     id="$(field sandbox_id)"
-    [[ -n "${id}" ]] && mc_http "${work}/extra-kill.json" DELETE "$(replica_url "${k}")/v1/sandboxes/${id}" \
-      "${secrets}/tenant-extra-token" > /dev/null
+    if [[ -n "${id}" ]]; then
+      # Another tenant's sandbox is absent, never denied: the cell's tenant reads it as 404.
+      status="$(mc_http "${work}/foreign.json" GET "$(replica_url "${k}")/v1/sandboxes/${id}" "${secrets}/tenant-token")"
+      status_is "replica ${k} answers another tenant's sandbox 404" 404 "${status}"
+      status="$(mc_http "${work}/foreign.json" POST "$(replica_url "${k}")/v1/sandboxes/${id}:pause" \
+        "${secrets}/tenant-token" '{"retention":"node_local"}')"
+      status_is "replica ${k} answers a pause of another tenant's sandbox 404" 404 "${status}"
+      mc_http "${work}/extra-kill.json" DELETE "$(replica_url "${k}")/v1/sandboxes/${id}" \
+        "${secrets}/tenant-extra-token" > /dev/null
+    fi
   done
   for k in 1 2; do
     boot="${mount_dir}/api-boot.json"

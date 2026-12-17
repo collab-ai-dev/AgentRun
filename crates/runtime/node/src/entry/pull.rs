@@ -753,7 +753,7 @@ fn served_image(
 
 /// Holds each file of the tools pool `pool` names under `data`, fetched from `origin` through
 /// `remote` before `deadline_ms`; a file held already is not fetched again.
-fn hold_pool(
+pub(crate) fn hold_pool(
     remote: &dyn crate::subsystems::RemoteStore,
     data: &Path,
     origin: &str,

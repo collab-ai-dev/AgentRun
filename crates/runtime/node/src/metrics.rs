@@ -79,6 +79,22 @@ pub enum TemplateTargetState {
     Failed,
 }
 
+/// How one round of a sandbox's replica ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "outcome")]
+pub enum ReplicaOutcome {
+    /// The round captured a checkpoint of the guest.
+    Captured,
+    /// The guest was idle: the round captured nothing.
+    Idle,
+    /// The round's capture or publication failed.
+    Failed,
+    /// The cell committed the round's checkpoint as the replica.
+    Committed,
+    /// The cell refused the round's checkpoint: stale, superseded, or the sandbox gone.
+    Refused,
+}
+
 /// 14 edges from 10 µs to 10 s.
 pub const LANE_WAIT_EDGES: [f64; 14] = [
     0.000_01, 0.000_025, 0.000_05, 0.000_1, 0.000_25, 0.000_5, 0.001, 0.002_5, 0.01, 0.05, 0.25,
@@ -119,6 +135,8 @@ pub struct EngineMetrics {
     pub own_pause_failures_total: Counter,
     /// Own pauses waiting for their retry.
     pub own_pause_waiting: Gauge,
+    /// Replica rounds, by how each ended.
+    pub replica_rounds_total: Counter<ReplicaOutcome, { ReplicaOutcome::CARDINALITY }>,
     /// Launches waiting for their VMM's exit before they are released.
     pub launch_release_waiting: Gauge,
     /// Launches admitted on the launch ledger.

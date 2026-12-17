@@ -33,6 +33,7 @@ use crate::entry::publish::{JobPhase, PublicationKind, PublicationOrder};
 use crate::entry::{Mutation, SnapshotRequest};
 use crate::error::{Result, StoreSnafu};
 use crate::kp;
+use crate::metrics::{METRICS, ReplicaOutcome};
 use crate::subsystems::{ReplicaAnswer, ReplicaRound};
 
 /// The table a replica's record is encoded for.
@@ -250,6 +251,7 @@ impl<D: Driver + 'static> Engine<D> {
                 }
                 if !self.busy(&entry, &mut record) {
                     report.skipped += 1;
+                    count_round(ReplicaOutcome::Idle);
                     row.next_at_ms = now.saturating_add(period_ms(&record));
                     return self.write_replica(&row, &record);
                 }
@@ -268,12 +270,14 @@ impl<D: Driver + 'static> Engine<D> {
                 let captured = self.snapshot_inner(row.sandbox_id, mutation, artifact);
                 if let Err(error) = captured {
                     tracing::info!(sandbox = %row.sandbox_id, %error, "a replica round's capture failed; the last replica stays");
+                    count_round(ReplicaOutcome::Failed);
                     row.flight_artifact = None;
                     row.next_at_ms = now.saturating_add(period_ms(&record));
                     return self.write_replica(&row, &record);
                 }
                 record.cpu_mark_usec = self.cpu_usec(&row.sandbox_id);
                 report.captured += 1;
+                count_round(ReplicaOutcome::Captured);
                 let publication = OperationId::new_create();
                 record.publication = Some(publication);
                 record.stage = ReplicaStage::Publishing;
@@ -312,6 +316,7 @@ impl<D: Driver + 'static> Engine<D> {
                     }
                     Some(JobPhase::Failed | JobPhase::Cancelled) | None => {
                         tracing::info!(sandbox = %row.sandbox_id, "a replica round's publication failed; the last replica stays");
+                        count_round(ReplicaOutcome::Failed);
                         self.drop_replica_checkpoint(artifact);
                         row.flight_artifact = None;
                         record.stage = ReplicaStage::Idle;
@@ -408,6 +413,7 @@ impl<D: Driver + 'static> Engine<D> {
         record.stage = ReplicaStage::Idle;
         record.backoff_ms = 0;
         row.next_at_ms = now.saturating_add(period_ms(record));
+        count_round(outcome_of(answer));
         match answer {
             ReplicaAnswer::Committed => {
                 report.committed += 1;
@@ -578,6 +584,22 @@ impl<D: Driver + 'static> Engine<D> {
             / 1_000;
         // The mark stays where it was while the use adds up over skipped periods.
         now.saturating_sub(mark) >= budget
+    }
+}
+
+/// Counts a round that ended as `outcome`.
+fn count_round(outcome: ReplicaOutcome) {
+    METRICS.replica_rounds_total.with(outcome).inc();
+}
+
+/// How a round the cell answered `answer` ended: committed, or refused.
+pub(crate) fn outcome_of(answer: ReplicaAnswer) -> ReplicaOutcome {
+    match answer {
+        ReplicaAnswer::Committed => ReplicaOutcome::Committed,
+        ReplicaAnswer::Stale
+        | ReplicaAnswer::Pending
+        | ReplicaAnswer::Superseded
+        | ReplicaAnswer::Deleted => ReplicaOutcome::Refused,
     }
 }
 

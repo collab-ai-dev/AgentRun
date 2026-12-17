@@ -258,9 +258,10 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
     let layered = core.assembly.memory_layers(input.sandbox, input.generation);
     // A part the run maps from its device until a filled copy is held: its chain is wanted by
     // the build, which fills the copy the next restore maps.
-    if let Some(part) = core
+    let part_device = core
         .assembly
-        .memory_part_device(input.sandbox, input.generation)
+        .memory_part_device(input.sandbox, input.generation);
+    if let Some(part) = &part_device
         && core.parts.find(part.chain, part.first, part.last).is_none()
     {
         core.flat_builds
@@ -311,6 +312,21 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
             lineage: &laid.memory.lineage,
         },
     };
+    let mapped = guard.mapped();
+    tracing::info!(
+        sandbox = %input.sandbox,
+        memory = %memory_map(
+            mapped.is_some(),
+            mapped.is_some_and(|image| image.part.is_some()),
+            part_device.is_some(),
+            device.is_some(),
+            layered
+                .as_ref()
+                .is_some_and(|layered| !layered.layers.is_empty()),
+        ),
+        image = %mapped.map(|image| image.id.to_string()).unwrap_or_default(),
+        "a restore's memory is mapped"
+    );
     // The image's first reads are read ahead while the VMM loads, by the driver, gated there.
     if let Some(mapped) = guard
         .mapped()
@@ -491,3 +507,31 @@ pub(crate) fn end_after_failure<D: Driver + 'static>(
         }
     }
 }
+
+/// How a restore maps its memory, as its line names it: a flat image with the filled part of the
+/// chain's newer generations laid over it (`image+part`), with a device of those generations over
+/// it (`image+part-device`) or alone (`image`); a device of a part alone (`part-device`); the
+/// checkpoint's layers over the closure's device (`layers+device`), the device (`device`), the
+/// layers over their base (`layers`); else the checkpoint's own memory file (`file`).
+pub(crate) fn memory_map(
+    image: bool,
+    filled_part: bool,
+    part_device: bool,
+    device: bool,
+    layers: bool,
+) -> &'static str {
+    match (image, filled_part, part_device, device, layers) {
+        (true, true, _, _, _) => "image+part",
+        (true, false, true, _, _) => "image+part-device",
+        (true, false, false, _, _) => "image",
+        (false, _, true, _, _) => "part-device",
+        (false, _, false, true, true) => "layers+device",
+        (false, _, false, true, false) => "device",
+        (false, _, false, false, true) => "layers",
+        (false, _, false, false, false) => "file",
+    }
+}
+
+#[cfg(test)]
+#[path = "mod.test.rs"]
+mod tests;

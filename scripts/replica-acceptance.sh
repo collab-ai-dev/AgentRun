@@ -8,9 +8,11 @@
 # - Within four periods the sandbox's anchor is active with a replica round at tenancy 0. The
 #   guest writes a file and 32 MiB of /dev/urandom into /dev/shm, with their sha256, and spins,
 #   keeping its CPU above one period's budget so its node takes the rounds; a later round must
-#   follow. Then the spinner stops for two periods and 10 s: an idle guest costs its node no
-#   round (counted by the node's rounds by outcome). A guest clock loop records the longest gap
-#   while rounds run (a bound on what a round stops the guest for), and the rounds it spans.
+#   follow. Then the spinner stops: after a period and 30 s to settle, two more periods take no
+#   round of it, and its node counts the rounds it skipped as idle
+#   (agentrun_replica_rounds_total{outcome="idle"}). A guest clock loop records the longest gap
+#   while rounds run (a bound on what a round stops the guest for), and the rounds captured
+#   meanwhile ({outcome="captured"}).
 # - A silent node: its control process stopped for two periods and 30 s still owns the sandbox at
 #   tenancy 0.
 # - Host loss: every process in the owner's three pid files, and every pid its owner manifests
@@ -34,6 +36,8 @@ source scripts/acceptance-lib.sh
 read -r -a names <<< "${CELL_NODE_NAMES}"
 read -r -a uids <<< "${CELL_NODE_UIDS}"
 read -r -a pid_files <<< "${CELL_NODE_PID_FILES}"
+read -r -a metrics_urls <<< "${CELL_NODE_METRICS}"
+read -r -a control_tokens <<< "${CELL_NODE_CONTROL_TOKEN_FILES:-${CELL_NODE_CONTROL_TOKEN_FILE}}"
 read -r -a system_dirs <<< "${CELL_NODE_SYSTEM_DIRS:-${CELL_NODE_DATA_DIRS}}"
 nodes=${#names[@]}
 (( nodes >= 2 )) || acc_die "host loss needs at least two nodes"
@@ -69,6 +73,18 @@ guest() { # <id> <shell command>: its standard output
   AGENTRUN_TOKEN="$(cat "${CELL_TENANT_TOKEN_FILE}")" "${CELL_AGENTRUN_BIN}" --endpoint "${CELL_API_ENDPOINT}" \
     sandbox exec "$1" -- sh -c "$2" 2>> "${dir}/guest.log"
 }
+rounds() { # <outcome> [node index]: the replica rounds the node (else every node) counted so
+  local k n from=0 to="${nodes}" total=0 token
+  [[ -n "${2-}" ]] && { from="$2"; to=$(( $2 + 1 )); }
+  for (( k = from; k < to; k++ )); do
+    token="${control_tokens[k]:-${CELL_NODE_CONTROL_TOKEN_FILE}}"
+    n="$(curl -sS --max-time 10 ${CELL_CA_FILE:+--cacert "${CELL_CA_FILE}"} \
+        -H "Authorization: Bearer $(cat "${token}")" "${metrics_urls[k]}" 2>> "${dir}/curl.log" \
+      | awk -v want="outcome=\"$1\"" '/^agentrun_replica_rounds_total\{/ && index($0, want) { s += $NF } END { printf "%d", s }')"
+    total=$(( total + ${n:-0} ))
+  done
+  echo "${total}"
+}
 index_of() { # <node id>
   local k
   for (( k = 0; k < nodes; k++ )); do [[ "${names[k]}" == "$1" ]] && { echo "$k"; return 0; }; done
@@ -87,13 +103,13 @@ guest "${id}" 'head -c 4096 /dev/urandom > /root/replica-file && dd if=/dev/uran
   || acc_fail "the guest did not write its file and memory"
 want="$(guest "${id}" 'sha256sum /root/replica-file /dev/shm/replica-blob | cut -d" " -f1 | tr "\n" " "')"
 [[ "${want}" =~ ^[0-9a-f]{64}\ [0-9a-f]{64}\ $ ]] || acc_fail "the guest's digests read ${want:-nothing}"
-# What the node lacks to count its rounds by outcome (idle, captured).
-rounds_lack="the node exports no count of its replica rounds by outcome (idle, captured)"
 # The spinner records its pid, so the idle step can stop it and start it again.
 spin='nohup sh -c "while :; do :; done" > /dev/null 2>&1 & echo $! > /dev/shm/replica-spinner'
 clock_loop='max=0; prev=$(cut -d" " -f1 /proc/uptime | tr -d .); while :; do sleep 0.1; now=$(cut -d" " -f1 /proc/uptime | tr -d .); gap=$((now - prev)); if [ "$gap" -gt "$max" ]; then max=$gap; echo "$max" > /dev/shm/max-gap-cs; fi; prev=$now; done'
 guest "${id}" "${spin}; nohup sh -c '${clock_loop}' > /dev/null 2>&1 &" \
   || acc_fail "the guest's spinner and clock loop did not start"
+# The rounds every node captured before the clock loop ran.
+captured_before="$(rounds captured)"
 
 # A replica within four periods, then a later round.
 round_of() { anchor "$1"; [[ "$(field state)" == active ]] && field replica.round; }
@@ -120,11 +136,26 @@ while [[ -n "${first_round}" ]] && (( $(acc_now_ms) < deadline )); do
 done
 if [[ -n "${later}" ]]; then acc_pass "a later round follows (${later})"; else acc_fail "no round followed round ${first_round:-none}"; fi
 
-# An idle guest: with its spinner stopped for two periods and 10 s, its node takes no round of it.
+# The rounds captured while the guest's clock loop ran, on every node.
+captured_during=$(( $(rounds captured) - captured_before ))
+
+# An idle guest: once its spinner stopped and a period and 30 s settled the round its last busy
+# period owed (its capture and its commit), two more periods take no round of it, and its node
+# counts them idle.
 acc_note "an idle replicated sandbox costs no round"
+owner_index="$(index_of "${owner}")" || owner_index=""
 guest "${id}" 'kill "$(cat /dev/shm/replica-spinner)"' || acc_fail "the guest's spinner could not be stopped"
-sleep $(( period * 2 + 10 ))
-acc_unported "the node counts the rounds an idle guest skipped" "${rounds_lack}"
+sleep $(( period + 30 ))
+idle_round="$(round_of "${id}")"
+idle_before="$(rounds idle "${owner_index}")"
+sleep $(( period * 2 ))
+acc_expect "an idle guest's replica takes no round in two periods" "${idle_round:-none}" "$(round_of "${id}" || true)"
+idle_after="$(rounds idle "${owner_index}")"
+if (( idle_after > idle_before )); then
+  acc_pass "its node counts the rounds the idle guest skipped (${idle_before} -> ${idle_after} idle)"
+else
+  acc_fail "its node counted no idle round in two periods (${idle_before} -> ${idle_after})"
+fi
 guest "${id}" "${spin}" || acc_fail "the guest's spinner did not start again"
 
 # What a round stops, as the guest sees it: the longest gap between two clock reads bounds it,
@@ -132,7 +163,11 @@ guest "${id}" "${spin}" || acc_fail "the guest's spinner did not start again"
 gap="$(guest "${id}" 'cat /dev/shm/max-gap-cs 2>/dev/null')"
 if [[ "${gap}" =~ ^[0-9]+$ ]]; then
   acc_note "LATENCY replica rounds: the guest clock's longest gap $(( gap * 10 )) ms (shared host)"
-  acc_unported "the rounds the guest's longest clock gap spans" "${rounds_lack}"
+  if (( captured_during > 0 )); then
+    acc_pass "the longest clock gap spans ${captured_during} captured round(s)"
+  else
+    acc_fail "no round was captured while the guest's clock loop ran"
+  fi
 else
   acc_fail "no round's stop was measured: the guest answered '${gap}'"
 fi

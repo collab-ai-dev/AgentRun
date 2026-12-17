@@ -384,6 +384,17 @@ impl<S: ByteSource> DeviceSource<S> {
                     data_page,
                 } => {
                     let (fetch, _) = self.readers.get(generation).ok_or_else(past)?;
+                    // A raw generation's packed pages are the device's pages: they are read in
+                    // place, with no buffer between.
+                    if let PageFetch::Raw { object } = fetch {
+                        reader
+                            .read(object, data_page * PAGE_SIZE, here, kind)
+                            .await
+                            .context(crate::error::ReadSnafu { generation })?;
+                        out = rest;
+                        device_page += n;
+                        continue;
+                    }
                     let mut filled = 0u64;
                     let read = fetch
                         .fetch(generation, reader, data_page, n, kind, |at, piece| {

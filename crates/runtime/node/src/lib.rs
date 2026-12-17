@@ -60,6 +60,7 @@ pub use engine::{
     random_bytes,
 };
 pub use entry::encode::{EncodeRecord, SelectedObject, SelectedRecord};
+pub use entry::pushed_tools;
 pub use entry::{
     ARTIFACT_PLACEHOLDER, ArchiveOwner, ArchivePlan, ArchiveReport, ArchiveStage, ArchivedLease,
     CancelOutcome, CarriedFile, Command, CondemnationMode, CreateOutcome, CreateRequest,
@@ -94,8 +95,8 @@ pub use entry::{RootHolding, RootImage, RootShape, StartupHolding};
 pub use error::{EngineError, RECOVERING_RETRY_AFTER, Result, refusal_code};
 pub use kp::{Crash, Point};
 pub use metrics::{
-    EngineMetrics, METRICS, NodePhases, OperationLabel, PHASES, PhaseLabel, StartupFillState,
-    TemplateTargetState, Timeline, timeline,
+    EngineMetrics, METRICS, NodePhases, OperationLabel, PHASES, PhaseLabel, ReplicaOutcome,
+    StartupFillState, TemplateTargetState, Timeline, timeline,
 };
 pub use placement::{
     ActorEvent, ActorSettings, OfferClaim, OfferView, PlacementActor, Redeemed, TicketEnd,

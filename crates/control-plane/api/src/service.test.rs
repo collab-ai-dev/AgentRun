@@ -165,3 +165,145 @@ fn a_source_s_host_is_its_authority_without_user_or_port() {
     assert_eq!(source_host("no-scheme/x"), None);
     assert_eq!(source_host("https:///x"), None);
 }
+
+fn code_of<T: std::fmt::Debug>(result: Result<T>) -> agentrun_error::PublicCode {
+    result
+        .unwrap_err()
+        .public_code(agentrun_error::OperationKind::Other)
+}
+
+#[test]
+fn a_resume_above_the_tenant_s_ceilings_is_invalid() {
+    assert!(check_size_ceiling(8, 4096, None, None).is_ok());
+    assert!(check_size_ceiling(8, 4096, Some(8), Some(4096)).is_ok());
+    assert_eq!(
+        code_of(check_size_ceiling(8, 4096, Some(9), None)),
+        agentrun_error::PublicCode::InvalidRequest
+    );
+    assert_eq!(
+        code_of(check_size_ceiling(8, 4096, None, Some(4097))),
+        agentrun_error::PublicCode::InvalidRequest
+    );
+}
+
+#[test]
+fn a_resume_owes_a_resize_only_where_the_sandbox_runs_at_another_size() {
+    let resources = internal::ResourceRequest {
+        vcpus: 2,
+        mem_mib: 1024,
+        disk_mib: 4096,
+    };
+    assert_eq!(resize_owed(&resources, None, None), None);
+    assert_eq!(resize_owed(&resources, Some(2), Some(1024)), None);
+    assert_eq!(
+        resize_owed(&resources, None, Some(1536)),
+        Some(public::ResizeRequest {
+            vcpus: Some(2),
+            mem_mib: Some(1536)
+        }),
+        "the resize names the whole target"
+    );
+    assert_eq!(
+        resize_owed(&resources, Some(4), None),
+        Some(public::ResizeRequest {
+            vcpus: Some(4),
+            mem_mib: Some(1024)
+        })
+    );
+}
+
+#[test]
+fn the_retried_resume_s_resize_is_one_operation() {
+    let resume = OperationId::mutation(tenant(), &sandbox().to_string(), "key-1");
+    assert_eq!(
+        OperationId::resume_resize(resume),
+        OperationId::resume_resize(resume)
+    );
+    assert_ne!(OperationId::resume_resize(resume), resume);
+}
+
+fn spec(mode: internal::MemResizeMode) -> internal::SandboxRestoreSpec {
+    internal::SandboxRestoreSpec {
+        resources: internal::ResourceRequest {
+            vcpus: 2,
+            mem_mib: 1024,
+            disk_mib: 4096,
+        },
+        vcpus_max: Some(4),
+        mem_resize: Some(internal::MemResize {
+            mode,
+            max_mib: 2048,
+        }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn an_archived_resume_s_size_is_checked_against_its_restore() {
+    use agentrun_error::PublicCode::{InvalidRequest, LifecycleConflict};
+    use internal::MemResizeMode::{Grow, GrowAndShrink};
+    use internal::ResumeMode::{ColdBoot, MemoryRestore};
+    let shrinkable = spec(GrowAndShrink);
+    let growable = spec(Grow);
+    assert!(!check_archived_size(&growable, MemoryRestore, None, None).unwrap());
+    assert!(!check_archived_size(&growable, MemoryRestore, Some(2), Some(1024)).unwrap());
+    assert!(check_archived_size(&growable, MemoryRestore, None, Some(1536)).unwrap());
+    assert!(check_archived_size(&shrinkable, MemoryRestore, None, Some(512)).unwrap());
+    assert_eq!(
+        code_of(check_archived_size(
+            &growable,
+            MemoryRestore,
+            None,
+            Some(512)
+        )),
+        LifecycleConflict,
+        "a memory restore shrinks only a grow_and_shrink boot"
+    );
+    assert_eq!(
+        code_of(check_archived_size(
+            &shrinkable,
+            MemoryRestore,
+            Some(4),
+            Some(512)
+        )),
+        InvalidRequest,
+        "a memory restore grows and shrinks apart"
+    );
+    assert_eq!(
+        code_of(check_archived_size(
+            &growable,
+            MemoryRestore,
+            None,
+            Some(2176)
+        )),
+        LifecycleConflict
+    );
+    assert_eq!(
+        code_of(check_archived_size(&growable, MemoryRestore, Some(5), None)),
+        LifecycleConflict
+    );
+    assert_eq!(
+        code_of(check_archived_size(&growable, MemoryRestore, Some(0), None)),
+        LifecycleConflict
+    );
+    let fixed = internal::SandboxRestoreSpec {
+        vcpus_max: None,
+        mem_resize: None,
+        ..spec(Grow)
+    };
+    assert_eq!(
+        code_of(check_archived_size(&fixed, MemoryRestore, Some(3), None)),
+        LifecycleConflict
+    );
+    assert_eq!(
+        code_of(check_archived_size(&fixed, ColdBoot, None, Some(1152))),
+        LifecycleConflict
+    );
+    // A cold boot takes a smaller memory, and a mixed size, on the 128 MiB steps below the
+    // maximum.
+    assert!(check_archived_size(&growable, ColdBoot, Some(4), Some(640)).unwrap());
+    assert_eq!(
+        code_of(check_archived_size(&growable, ColdBoot, None, Some(600))),
+        InvalidRequest
+    );
+}

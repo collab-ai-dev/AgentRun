@@ -1,8 +1,9 @@
 //! An egress worker (`agentrund egress --settings FILE --id UUID --socket PATH`): a confined
 //! child of the worker supervisor, run as a transient systemd service under the network account.
 //! It serves one group's admissions from `agentrun-egress` on a current-thread runtime with at
-//! most six blocking threads, binds its management socket, sends `READY=1`, and feeds its
-//! watchdog while its runtime turns.
+//! most six blocking threads, binds its management socket and, beside it, its metrics socket
+//! ([`metrics_socket`], mode 0600), sends `READY=1`, and feeds its watchdog while its runtime
+//! turns.
 //!
 //! [`WorkerUnit`] is the transient unit the supervisor starts a group as (`systemd-run` with the
 //! worker's properties), and [`WorkerLauncher`] the way it starts and stops one. The engine's
@@ -118,6 +119,42 @@ pub fn bind_management(path: &Path) -> Result<tokio::net::UnixListener> {
     Ok(listener)
 }
 
+/// The worker's registry: its families and the log events it dropped.
+static REGISTRY: agentrun_metrics::Registry = agentrun_metrics::Registry::new();
+
+/// The metrics socket beside the management socket `socket`: its name with the extension
+/// `metrics` (`management.sock` serves its metrics at `management.metrics`).
+pub fn metrics_socket(socket: &Path) -> PathBuf {
+    socket.with_extension("metrics")
+}
+
+/// Binds `GET /metrics` at the private socket `path` and serves it until its token is cancelled.
+/// None where the socket cannot bind: a worker's admissions never wait on its metrics.
+async fn serve_metrics(path: &Path) -> Option<(CancellationToken, tokio::task::JoinHandle<()>)> {
+    REGISTRY.register_collection(&agentrun_egress::METRICS);
+    REGISTRY.register(&agentrun_telemetry::LOG_EVENTS_DROPPED);
+    let address = agentrun_telemetry::MetricsAddress::Unix(path.to_path_buf());
+    match agentrun_telemetry::MetricsListener::bind(address, &REGISTRY).await {
+        Ok(listener) => {
+            let stop = CancellationToken::new();
+            let cancelled = stop.clone();
+            let served = tokio::spawn(async move {
+                if let Err(error) = listener
+                    .serve(async move { cancelled.cancelled().await })
+                    .await
+                {
+                    tracing::warn!(%error, "the metrics socket ended");
+                }
+            });
+            Some((stop, served))
+        }
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "the worker serves no metrics");
+            None
+        }
+    }
+}
+
 /// Runs the worker of group `id` until `stop`, or a stop signal where `mode` follows them.
 pub fn run(
     settings_path: &Path,
@@ -190,6 +227,7 @@ pub fn run(
 
         progress.enter("bind the management socket");
         let listener = bind_management(socket)?;
+        let metrics = serve_metrics(&metrics_socket(socket)).await;
 
         progress.enter("send READY=1");
         manager.ready(&format!("group {worker_name} serves"));
@@ -237,6 +275,10 @@ pub fn run(
         progress.enter("stop");
         manager.stopping("the group's flows end");
         watchdog.cancel();
+        if let Some((stop, served)) = metrics {
+            stop.cancel();
+            let _ = served.await;
+        }
         Ok(())
     })
 }

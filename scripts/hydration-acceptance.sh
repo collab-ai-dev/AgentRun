@@ -945,12 +945,23 @@ step_5() {
   else
     acc_fail "step 5: with no origin, the untouched memory streamed and read back differ: ${fresh:-no answer}"
   fi
-  acc_unported "step 5: how the restore mapped its memory (a filled part or a device)" \
-    "the node logs no line naming how a restore mapped its memory; the drill can only branch on whether a backing serves it"
-  # A part filled before the restore maps with no device: no process serves it.
+  # The node's line names how the restore mapped its memory: a filled part (or an image) with no
+  # device, which no process serves, or a device a backing serves.
+  local mapped
+  mapped=$(acc_log_plain "${node_log}" | grep -F "a restore's memory is mapped" | grep -F "${restored}" \
+    | tail -n 1 | grep -oE 'memory="?[a-z+-]+' | tail -n 1 | sed -E 's/^memory="?//')
   if [[ $(sandbox_backings "${restored}") == 0 ]]; then
-    acc_note "step 5: no memory backing serves the guest: its filled part maps with no device"
+    if [[ ${mapped} == image || ${mapped} == image+part ]]; then
+      acc_pass "step 5: the restore mapped its memory with no device (${mapped}): no backing serves the guest"
+    else
+      acc_fail "step 5: no backing serves the guest, but its restore's line names ${mapped:-no mapping}"
+    fi
   else
+    if [[ ${mapped} == *device* ]]; then
+      acc_pass "step 5: the restore mapped its memory from a device (${mapped})"
+    else
+      acc_fail "step 5: a backing serves the guest, but its restore's line names ${mapped:-no mapping}"
+    fi
     pager=$(pager_pid "${restored}")
     if [[ -n ${pager} ]]; then
       kill -KILL "${pager}"

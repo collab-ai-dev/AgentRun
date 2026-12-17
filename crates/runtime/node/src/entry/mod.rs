@@ -38,6 +38,7 @@ mod probe;
 pub(crate) mod publish;
 pub(crate) mod publish_template;
 pub(crate) mod pull;
+pub mod pushed_tools;
 mod reads;
 pub(crate) mod recorder;
 mod register;

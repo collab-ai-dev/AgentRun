@@ -208,15 +208,17 @@ async fn an_archived_pause_answers_its_operation_and_its_events() {
             &[("idempotency-key", "arch-1")],
         )
         .await;
-    assert_eq!(
-        paused.status,
-        StatusCode::OK,
-        "the fake node pauses locally: {}",
-        paused.body
-    );
     let operation =
         agentrun_identity::OperationId::mutation(cell.tenant(), &id.to_string(), "arch-1");
     let operation = operation.uuid();
+    assert_eq!(
+        paused.status,
+        StatusCode::ACCEPTED,
+        "a node that answers the record still leaves an archived pause to its operation: {}",
+        paused.body
+    );
+    assert_eq!(paused.body["operation_id"], operation.to_string());
+    assert_eq!(paused.body["kind"], "pause");
     let read = cell
         .call(
             Method::GET,

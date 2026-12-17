@@ -1124,6 +1124,17 @@ impl CreateBoundary {
         Ok(class)
     }
 
+    /// The limits `class` gives a sandbox of `vcpus` vCPUs that asks none: each ceiling of the
+    /// class per vCPU.
+    pub(crate) fn class_limits(
+        &self,
+        class: &internal::SandboxClass,
+        vcpus: u32,
+    ) -> Result<internal::SandboxLimits> {
+        let class: public::SandboxClass = same_shape("class", class)?;
+        self.limits(&class, vcpus, None)
+    }
+
     fn limits(
         &self,
         class: &public::SandboxClass,

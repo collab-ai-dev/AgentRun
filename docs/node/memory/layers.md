@@ -128,6 +128,12 @@ writes becomes the VMM's private copy; nothing writes the base or a layer. Every
 on the node shares the base's page cache. A restore reads no hole of a layer and needs no other
 process when its base and layers are local.
 
+Each restore logs one line at `info`, `a restore's memory is mapped`, with the sandbox, the flat image it maps (if
+any) and `memory`: `image+part` (a flat image with the filled part of the chain's newer generations laid over it),
+`image+part-device` (a flat image with a device of those generations over it), `image`, `part-device`,
+`layers+device` (the checkpoint's layers over the closure's device), `device`, `layers`, or `file` (the checkpoint's
+own memory file).
+
 A restore may advise how the kernel reads the base: `random` while at least `burst_restores_at`
 restores of the driver are unanswered, `normal` after the burst, for wholly local memory; a memory that
 devices serve takes the advice by device ([The memory device as a source](#the-memory-device-as-a-source)). Both
