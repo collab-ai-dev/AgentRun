@@ -396,7 +396,11 @@ fn each_shard_offers_its_own_image_of_a_chain_and_a_restore_maps_its_own_shards(
         Some(roots[1].as_path())
     );
     assert_eq!(catalog.root_for(&first.join("x")), Some(roots[0].as_path()));
-    assert_eq!(catalog.root_for(Path::new("/elsewhere")), None);
+    // A path in no data directory is the first's: a build always has a root.
+    assert_eq!(
+        catalog.root_for(Path::new("/elsewhere")),
+        Some(roots[0].as_path())
+    );
     let pages = 4096u64;
     let name = agentrun_artifact_format::empty_bitmap_name(pages).to_string();
     let empty = GenerationNames {
@@ -439,5 +443,60 @@ fn each_shard_offers_its_own_image_of_a_chain_and_a_restore_maps_its_own_shards(
     assert_eq!(
         again.offer_in(generations, &roots[1]).unwrap().id,
         in_second
+    );
+}
+
+#[test]
+fn an_image_is_made_and_offered_in_the_data_directory_of_what_it_realizes() {
+    let dir = tempfile::tempdir().unwrap();
+    // A second data directory inside the first.
+    let first = dir.path().join("data");
+    let second = first.join("disk-2");
+    let catalog = FlatCatalog::open(&[first.clone(), second.clone()]).unwrap();
+    catalog.reconcile();
+    let roots = catalog.roots().to_vec();
+    // The innermost data directory holding a checkpoint names its root; a path in none, the
+    // first.
+    assert_eq!(
+        catalog.root_for(&first.join("snapshots").join("s1")),
+        Some(roots[0].as_path())
+    );
+    assert_eq!(
+        catalog.root_for(&second.join("snapshots").join("s2")),
+        Some(roots[1].as_path())
+    );
+    assert_eq!(
+        catalog.root_for(Path::new("/elsewhere")),
+        Some(roots[0].as_path())
+    );
+    // A data directory is no root: nothing is staged under it.
+    assert!(catalog.stage_in(&second).is_err());
+    // One image of the chain in each root, each offered only in its own.
+    let generations = chain("x", 2);
+    let mut ids = Vec::new();
+    for root in &roots {
+        let (id, staged) = catalog.stage_in(root).unwrap();
+        write_image_in(&staged, id, generations.clone(), 1);
+        assert_eq!(catalog.install(&staged).unwrap(), Installed::Offered(id));
+        assert!(
+            catalog
+                .view()
+                .iter()
+                .any(|image| image.id == id && image.dir.starts_with(root))
+        );
+        ids.push(id);
+    }
+    assert_ne!(ids[0], ids[1]);
+    for (root, id) in roots.iter().zip(&ids) {
+        assert_eq!(catalog.offer_in(&generations, root).unwrap().id, *id);
+    }
+    // A checkpoint reached through a link to its data directory is found by canonical path.
+    let checkpoint = second.join("snapshots").join("s3");
+    fs::create_dir_all(&checkpoint).unwrap();
+    let link = dir.path().join("linked");
+    std::os::unix::fs::symlink(&second, &link).unwrap();
+    assert_eq!(
+        catalog.root_for(&link.join("snapshots").join("s3")),
+        Some(roots[1].as_path())
     );
 }

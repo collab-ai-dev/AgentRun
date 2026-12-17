@@ -157,11 +157,12 @@ fn a_start_binds_its_network_and_names_its_registered_snapshot() {
         start.options.start.as_ref().unwrap()["argv"],
         json!(["/app"])
     );
+    // The same restore with a warm specification builds stock, restored from the checkpoint.
     let mut warm = serde_json::to_value(&startup).unwrap();
     warm["start"]["warm"] = json!({"key": "k"});
-    if let Ok(warm) = serde_json::from_value::<internal::NodeWorkload>(warm) {
-        assert!(workload_start(&warm, Some(&resources()), attempt(), MAX, true).is_err());
-    }
+    let warm: internal::NodeWorkload = serde_json::from_value(warm).unwrap();
+    let built = workload_start(&warm, Some(&resources()), attempt(), MAX, true).unwrap();
+    assert_eq!(built.warm.unwrap().key, "k");
 
     // A boot of a registered version carries its start to the engine.
     let boot = workload(|w| {
@@ -517,6 +518,110 @@ fn a_boot_that_names_warm_stock_builds_it() {
     assert!(workload_start(&empty, Some(&resources()), attempt(), MAX, false).is_err());
 }
 
+/// The workload the API places to build stock of a restore profile: a startup restore of a
+/// registered template's ready checkpoint, under the profile's frozen key, open under its network.
+fn stock_build_workload(edit: impl FnOnce(&mut Value)) -> internal::NodeWorkload {
+    workload(|w| {
+        w["start"] = json!({
+            "kind": "restore_startup_registered",
+            "registered": {
+                "runtime": {},
+                "artifact_id": "art1-t0a1b2c3-fedcba9876543210fedcba9876543210",
+                "manifest_digest": format!("sha256:{}", "c".repeat(64)),
+                "origin": "o",
+                "backend": "firecracker",
+                "startups": [],
+                "level": "head",
+                "flat_disk": false,
+                "flat_memory": false,
+            },
+            "source": {
+                "kind": "ready",
+                "ready": {
+                    "artifact_id": "art1-t0a1b2c3-0123456789abcdef0123456789abcdef",
+                    "kind": "snapshot",
+                    "manifest_digest": format!("sha256:{}", "a".repeat(64)),
+                    "tenant_id": tenant().as_str(),
+                    "compatibility_fingerprint": "f",
+                    "cpu_template": "t2",
+                    "restore_format": {"family": "firecracker", "revision": 1},
+                    "agent_wire": "1.0",
+                    "boot_fingerprint": format!("sha256:{}", "b".repeat(64)),
+                    "ready_revision": 1,
+                    "object_url": "origin://o/roots/sha256:00.01",
+                    "object_access_expires_at": 0,
+                },
+            },
+            "warm": {
+                "key": "frozen:sha256:0123",
+                "frozen": true,
+                "network_open": true,
+            },
+        });
+        edit(w);
+    })
+}
+
+#[test]
+fn a_registered_startup_restore_with_warm_parses_as_a_stock_build() {
+    let start = workload_start(
+        &stock_build_workload(|_| {}),
+        Some(&resources()),
+        attempt(),
+        MAX,
+        true,
+    )
+    .unwrap();
+    let build = start.warm.unwrap();
+    assert_eq!(build.key, "frozen:sha256:0123");
+    assert!(build.frozen);
+    assert!(build.network_open);
+    assert!(matches!(
+        start.registered,
+        Some(Registered::Snapshot(_, Some(_)))
+    ));
+    let StartSource::Checkpoint { artifact_id } = &start.create.source else {
+        panic!("a startup restore of a registered template names its checkpoint");
+    };
+    assert_eq!(
+        artifact_id.to_string(),
+        "art1-t0a1b2c3-0123456789abcdef0123456789abcdef"
+    );
+    assert!(start.create.vcpus_resize.is_none() && start.create.mem_resize.is_none());
+    // Stock is built with no request mount, and under a key of 1 to 240 bytes.
+    let mounted = stock_build_workload(|w| {
+        w["start"]["mounts"] = json!([{
+            "name": "data",
+            "guest_path": "/data",
+            "source": {"kind": "ephemeral", "size_bytes": 67_108_864, "fs": "ext4"},
+            "snapshot_policy": "excluded"
+        }]);
+    });
+    assert!(matches!(
+        workload_start(&mounted, Some(&resources()), attempt(), MAX, true),
+        Err(NodeApiError::Invalid { .. })
+    ));
+    let empty = stock_build_workload(|w| w["start"]["warm"]["key"] = json!(""));
+    assert!(matches!(
+        workload_start(&empty, Some(&resources()), attempt(), MAX, true),
+        Err(NodeApiError::Invalid { .. })
+    ));
+}
+
+#[test]
+fn a_node_local_startup_restore_with_warm_builds_stock() {
+    let local = workload(|w| {
+        w["start"] = json!({
+            "kind": "restore_startup_local",
+            "template_ref": "t0a1b2c3/base:1",
+            "warm": {"key": "restore:k"},
+        });
+    });
+    let start = workload_start(&local, Some(&resources()), attempt(), MAX, false).unwrap();
+    assert_eq!(start.warm.unwrap().key, "restore:k");
+    assert!(matches!(start.create.source, StartSource::Startup { .. }));
+}
+
 #[test]
 fn a_native_start_binds_its_network_in_the_catalog_under_its_effective_digest() {
     let catalog = PolicyCatalog::in_memory();
@@ -709,4 +814,29 @@ fn a_public_create_that_names_no_network_takes_the_node_default() {
     };
     native_node.set_default_network(None).unwrap();
     assert!(native_node.default_network.is_some());
+}
+
+#[test]
+fn a_live_filesystem_s_hold_budget_is_kept_within_its_bound() {
+    let live_fs = |budget: Option<u32>| {
+        let mut live_fs = internal::NodeLiveFs::new(
+            internal::NodeLiveFsDelivery::Nfs,
+            internal::NodeLiveFsCapture::RemountOnResume,
+        );
+        live_fs.hold_budget_ms = budget;
+        live_fs
+    };
+    let kept = super::live_mounts(None, Some(&live_fs(Some(30_000)))).unwrap();
+    assert_eq!(kept.hold_budget_ms, Some(30_000));
+    assert_eq!(
+        super::live_mounts(None, Some(&live_fs(None)))
+            .unwrap()
+            .hold_budget_ms,
+        None,
+        "an absent budget is the node's"
+    );
+    for refused in [0, 600_001] {
+        let error = super::live_mounts(None, Some(&live_fs(Some(refused)))).unwrap_err();
+        assert!(error.to_string().contains("hold_budget_ms"), "{error}");
+    }
 }

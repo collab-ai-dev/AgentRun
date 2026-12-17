@@ -210,7 +210,7 @@ The sandbox record in `body`:
 | `warm` | The warm key, `ready_at`, frozen or running |
 | `hooks`, `application`, `environment` | The hooks the guest holds, the application start, the environment epoch and revision with delivery acknowledgements |
 | `backend_id` | The VMM's ID while a VM may exist; kept on a quarantined row |
-| `end_reason`, `ended_here` | Set by the end. `ended_here` is true when the node ended the run by a kill, or at its deadline with no archive commit sent; it is unset for an end by which the sandbox left the node (an archive commit, a handoff), so owner resolution follows the anchor ([control-plane/anchors.md](../control-plane/anchors.md#owner-resolution)) |
+| `end_reason`, `ended_here` | Set by the end. `ended_here` is true when the node ended the run by a kill, or at its deadline with no archive commit sent; it is unset for an end by which the sandbox left the node (an archive commit, a handoff), and for an archived restore whose run failed before it ran here (the sandbox stays archived on the checkpoint it restored from), so owner resolution follows the anchor ([control-plane/anchors.md](../control-plane/anchors.md#owner-resolution)) |
 | `served_from`, `timing` | The create's answer fields |
 | `template_identity` | The template's content identity, frozen at the create, since a name can be registered again |
 | `agent_wire` | The agent's wire version: the node's own at a create or a disk boot, the checkpoint's at a memory restore; every later checkpoint records it |

@@ -1330,7 +1330,11 @@ impl<D: Driver + 'static> Engine<D> {
         );
         let key = decoded_name(&root.upper.1);
         let home = held_image(&shards, &root.upper.1).map_or_else(
-            || core.homes.home(&key, &shards, &|dir| room.has_room(dir)),
+            || {
+                core.homes.home(&key, &shards, &|dir| {
+                    (room.has_room(dir), room.used_ppm(dir))
+                })
+            },
             Path::to_path_buf,
         );
         let decoded = decode_homed(&shards, &home, dir, &root.upper.1).and_then(|upper| {

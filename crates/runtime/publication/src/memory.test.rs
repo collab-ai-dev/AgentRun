@@ -846,3 +846,25 @@ fn a_round_carries_the_recorded_order_of_the_chain_it_extends() {
     .unwrap();
     assert_eq!(round.document.document().prefetch, order);
 }
+
+#[test]
+fn layers_over_carry_the_recorded_order_of_the_chain_they_extend() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let disk = crate::testkit::DISK;
+    let parent = lineage(&checkpoint, &store, disk, Compression::Lz4).unwrap();
+    let order = vec![
+        PageRun {
+            first_page: 2,
+            pages: 3,
+        },
+        PageRun {
+            first_page: 9,
+            pages: 1,
+        },
+    ];
+    let parent = with_prefetch(&store, parent.identity(), order.clone()).unwrap();
+    let memory = layers_over(root.path(), &store, parent.identity(), disk, artifact()).unwrap();
+    assert_eq!(memory.document.document().prefetch, order);
+}

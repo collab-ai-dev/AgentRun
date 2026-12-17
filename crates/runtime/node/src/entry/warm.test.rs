@@ -269,6 +269,103 @@ fn stock_restored_from_a_checkpoint_owes_its_hook_to_the_take() {
 }
 
 #[test]
+fn restored_stock_from_a_published_checkpoint_is_taken_and_runs_its_owed_hook() {
+    let node = FakeNode::with(
+        TemplateHooks {
+            before_checkpoint: false,
+            after_restore: true,
+        },
+        |_| {},
+    );
+    let engine = node.engine();
+    let remote = node.publish_remote();
+    assert!(remote.after_restore);
+    let key = "restore:published:none.1:latency_sensitive:unlimited";
+    let build = super::StockBuild {
+        key: key.to_owned(),
+        network_open: false,
+        frozen: false,
+    };
+    let id = sandbox();
+    let built = engine
+        .build_stock_from_published(
+            node.remote_request(id, &remote),
+            build.clone(),
+            remote.clone(),
+            Vec::new(),
+            crate::StartOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(built.sandbox.state(), NodeState::Warm);
+    assert_eq!(built.served_from, ServedFrom::Snapshot);
+    assert_eq!(
+        node.remote
+            .fetches
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the closure is fetched once"
+    );
+    let ran = |node: &FakeNode| {
+        node.guest
+            .script
+            .lock()
+            .hooks
+            .iter()
+            .filter(|(sandbox, point, _)| *sandbox == id && *point == HookPoint::AfterRestore)
+            .count()
+    };
+    assert_eq!(ran(&node), 0, "a build owes the hook");
+    assert!(engine.get(id).unwrap().entry().record.after_restore_owed);
+    // A second build on the node that now holds the checkpoint fetches nothing.
+    let second = sandbox();
+    engine
+        .build_stock_from_published(
+            node.remote_request(second, &remote),
+            build,
+            remote.clone(),
+            Vec::new(),
+            crate::StartOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        node.remote
+            .fetches
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert_eq!(engine.warm_index().list().len(), 2);
+    let taken = engine.take(take(key)).unwrap();
+    let taken_id = taken.sandbox.sandbox_id();
+    let hooks = node
+        .guest
+        .script
+        .lock()
+        .hooks
+        .iter()
+        .filter(|(sandbox, point, _)| *sandbox == taken_id && *point == HookPoint::AfterRestore)
+        .count();
+    assert_eq!(hooks, 1, "the take runs it once");
+    assert!(!taken.sandbox.entry().record.after_restore_owed);
+    // Stock is never built with a request mount, nor resizable.
+    let mut resizable = node.remote_request(sandbox(), &remote);
+    resizable.vcpus_resize = Some(agentrun_domain::VcpusResize::new(4).unwrap());
+    assert!(matches!(
+        engine.build_stock_from_published(
+            resizable,
+            super::StockBuild {
+                key: key.to_owned(),
+                network_open: false,
+                frozen: false,
+            },
+            remote,
+            Vec::new(),
+            crate::StartOptions::default(),
+        ),
+        Err(EngineError::InvalidRequest { .. })
+    ));
+}
+
+#[test]
 fn a_profile_refills_its_stock() {
     let node = FakeNode::new();
     let engine = node.engine();

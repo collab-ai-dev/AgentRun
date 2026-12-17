@@ -118,7 +118,13 @@ impl<D: Driver + 'static> Engine<D> {
             if cleared > 0 {
                 tracing::info!(cleared, "unfinished flat memory builds were removed");
             }
-            for (chain, image) in crate::entry::publish::own_images(core) {
+            // So is every startup image whose recording ended: a stop between its record and its
+            // link, or a recording that ended before the reconcile, left it unlinked.
+            let recorded = crate::entry::recorder::recorded_images(core);
+            for (chain, image) in crate::entry::publish::own_images(core)
+                .into_iter()
+                .chain(recorded)
+            {
                 if link_image(core, chain, &image) == Linked::Offered {
                     report.linked += 1;
                 }
@@ -164,7 +170,16 @@ fn build_one<D: Driver + 'static>(
         return Step::Waiting;
     };
     let generations = GenerationNames::of_chain(&document);
-    let offer = core.flat.offer(&generations);
+    // The image is made in the data directory of the checkpoint it realizes, the first where
+    // none is named: a restore maps only an image of its own checkpoint's.
+    let root = match wanted.beside.as_deref() {
+        Some(checkpoint) => core.flat.root_for(checkpoint),
+        None => core.flat.roots().first().map(PathBuf::as_path),
+    };
+    let Some(root) = root.map(Path::to_path_buf) else {
+        return Step::Waiting;
+    };
+    let offer = core.flat.offer_in(&generations, &root);
     if offer
         .as_ref()
         .is_some_and(|offer| offer.generations == generations.len())
@@ -189,9 +204,6 @@ fn build_one<D: Driver + 'static>(
     }
     let memory = document.total_pages().saturating_mul(PAGE_SIZE);
     let bytes = image_bytes(&document).min(memory);
-    let Some(root) = core.flat.roots().first() else {
-        return Step::Waiting;
-    };
     let marks = core.settings.disk_watermarks;
     let need = Need {
         staging: 0,
@@ -202,14 +214,14 @@ fn build_one<D: Driver + 'static>(
             .collect(),
     };
     // Held until the image is installed or its staging removed.
-    let _charge = match core.ledger.background(root, &need) {
+    let _charge = match core.ledger.background(&root, &need) {
         Ok(charge) => charge,
         Err(refused) => {
             tracing::debug!(chain = %wanted.chain, %refused, "a flat memory build waits for room");
             return Step::Waiting;
         }
     };
-    let (id, staged) = match core.flat.stage() {
+    let (id, staged) = match core.flat.stage_in(&root) {
         Ok(staged) => staged,
         Err(error) => {
             tracing::warn!(%error, "a flat memory image was not staged");
@@ -235,7 +247,7 @@ fn build_one<D: Driver + 'static>(
         step
     };
     METRICS.flat_memory_decoding.inc();
-    let flattened = flatten_watched(core, &job, root, marks, stop);
+    let flattened = flatten_watched(core, &job, &root, marks, stop);
     METRICS.flat_memory_decoding.dec();
     match flattened {
         Ok(FlattenEnd::Flattened { .. }) => {}

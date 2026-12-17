@@ -86,6 +86,29 @@ fn request_class<D: Driver + 'static>(core: &Core<D>, directory: &std::path::Pat
     })
 }
 
+/// The warm specification of a build of stock, booted or restored: a key, no request mount, and
+/// never resizable. Frozen stock never opens its egress; a take does.
+fn stock_spec(
+    create: &CreateRequest,
+    build: StockBuild,
+    options: &StartOptions,
+) -> Result<WarmSpec> {
+    if build.key.is_empty() {
+        return Err(EngineError::invalid("a warm key is not empty"));
+    }
+    if !options.mounts.is_empty() {
+        return Err(EngineError::invalid("stock is built with no request mount"));
+    }
+    if create.vcpus_resize.is_some() || create.mem_resize.is_some() {
+        return Err(EngineError::invalid("stock is never resizable"));
+    }
+    Ok(WarmSpec {
+        key: build.key,
+        network_open: build.network_open && !build.frozen,
+        frozen: build.frozen,
+    })
+}
+
 /// The most picks a take makes before it answers `no_warm`.
 const MOST_PICKS: usize = 3;
 
@@ -286,24 +309,28 @@ impl<D: Driver + 'static> Engine<D> {
         pull: Option<crate::entry::TemplatePull>,
         options: StartOptions,
     ) -> Result<CreateOutcome> {
-        if build.key.is_empty() {
-            return Err(EngineError::invalid("a warm key is not empty"));
-        }
-        if !options.mounts.is_empty() {
-            return Err(EngineError::invalid("stock is built with no request mount"));
-        }
-        if create.vcpus_resize.is_some() || create.mem_resize.is_some() {
-            return Err(EngineError::invalid("stock is never resizable"));
-        }
-        let spec = WarmSpec {
-            key: build.key,
-            network_open: build.network_open && !build.frozen,
-            frozen: build.frozen,
-        };
+        let spec = stock_spec(&create, build, &options)?;
         match pull {
             Some(pull) => self.create_pulling_as(create, pull, Some(&spec), None, options),
             None => self.create_with(&create, Some(&spec), None, &options),
         }
+    }
+
+    /// Builds stock as `build` says by a restore of the published checkpoint `remote` (a
+    /// registered template's startup checkpoint): the node that holds it restores it as it lies,
+    /// any other fetches its closure first. The stock owes the checkpoint's `after_restore` hook
+    /// to its take. Stock is built with no request mount, is never resizable, and redeems no
+    /// offer.
+    pub fn build_stock_from_published(
+        &self,
+        create: CreateRequest,
+        build: StockBuild,
+        remote: crate::RemoteCheckpoint,
+        disks: Vec<crate::RemoteDisk>,
+        options: StartOptions,
+    ) -> Result<CreateOutcome> {
+        let spec = stock_spec(&create, build, &options)?;
+        self.create_from_published_as(create, remote, disks, Some(&spec), None, options)
     }
 
     /// Takes warm stock, in the take's fixed order.
@@ -754,6 +781,8 @@ impl<D: Driver + 'static> Engine<D> {
                 }
             });
         }
+        // The stock's SDK daemon, ready since its build, is watched from the take on.
+        crate::envd::after_running(core, &committed);
         Ok(CreateOutcome {
             sandbox: self.view(committed),
             served_from: ServedFrom::Warm,

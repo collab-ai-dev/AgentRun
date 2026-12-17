@@ -430,13 +430,51 @@ fn a_restore_reads_each_overlay_image_from_this_node_s_decoded_store() {
         direct: Vec::new(),
         transport: agentrun_vmm_ir::OverlayTransport::Block,
     });
-    localize_overlay(overlay.as_mut(), &[own.path().to_path_buf()]);
+    let left = localize_overlay(overlay.as_mut(), &[own.path().to_path_buf()]);
+    assert_eq!(left, [1]);
     let images = overlay.unwrap().images;
     assert_eq!(images[0].path.as_path(), decoded.join(name));
     assert_eq!(
         images[1].path.as_str(),
         "/var/lib/source/system/decoded/sha256-00.img"
     );
+}
+
+#[test]
+fn localize_overlay_reports_an_image_it_cannot_find_here() {
+    let own = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let decoded = second.path().join("decoded");
+    fs::create_dir_all(&decoded).unwrap();
+    fs::write(decoded.join("sha256-11.img"), b"").unwrap();
+    let image = |path: &str| agentrun_vmm_ir::ImageFile {
+        path: agentrun_vmm_ir::HostPath::new(path).unwrap(),
+        digest: agentrun_identity::ObjectDigest::from_bytes([7; 32]),
+        size_bytes: 10 * MIB,
+    };
+    let alias = own.path().join("vms/ch-1/image-2.device");
+    let mut overlay = Some(agentrun_vmm_ir::OverlayStack {
+        images: vec![
+            // Decoded in the second data directory, the template's home here.
+            image("/var/lib/source/system/decoded/sha256-11.img"),
+            // In no data directory's decoded store: another node's file.
+            image("/var/lib/source/system/decoded/sha256-22.img"),
+            // A device that serves the image, aliased in the run's directory: this node's.
+            image(alias.to_str().unwrap()),
+            // An image a template names outside any decoded store stays as it was.
+            image("/srv/templates/lower-0.erofs"),
+            image("/var/lib/source/system/decoded/sha256-33.img"),
+        ],
+        direct: Vec::new(),
+        transport: agentrun_vmm_ir::OverlayTransport::Pmem,
+    });
+    let dirs = [own.path().to_path_buf(), second.path().to_path_buf()];
+    assert_eq!(localize_overlay(overlay.as_mut(), &dirs), [1, 4]);
+    let images = overlay.unwrap().images;
+    assert_eq!(images[0].path.as_path(), decoded.join("sha256-11.img"));
+    assert_eq!(images[2].path.as_path(), alias);
+    assert_eq!(images[3].path.as_str(), "/srv/templates/lower-0.erofs");
+    assert!(localize_overlay(None, &dirs).is_empty());
 }
 
 #[test]

@@ -375,18 +375,12 @@ impl Inner {
                 } else {
                     None
                 };
-                // A layered memory with a device under it (a part device over the empty base) is a
-                // device's memory: it takes no advice.
-                let device_under = std::iter::once(*base)
-                    .chain(layers.iter().map(PathBuf::as_path))
-                    .any(|path| {
-                        fs::metadata(path).is_ok_and(|meta| {
-                            std::os::unix::fs::FileTypeExt::is_block_device(&meta.file_type())
-                        })
-                    });
+                // Local files only where no block device serves the base or a layer (a part
+                // device over the empty base): a memory a device serves takes no advice.
+                let local_files = local_files(base, layers);
                 (
                     StagedMemory::Linked(base),
-                    !device_under,
+                    local_files,
                     MemoryState::Layered {
                         base: HostPath::from_path(base).map_err(|error| {
                             DriverError::unsupported("restore", error.to_string())
@@ -451,6 +445,8 @@ impl Inner {
                 start.deadline,
             )?;
             laps.lap(StartStep::Claim);
+            // A display device maps a file that exists, of its size.
+            self.make_framebuffer(&taken, &description)?;
             // Staged in the VM's delta directory, in the checkpoint's shard, so every link stays
             // on one filesystem; the run directory only where the VM has none.
             let delta_dir = self
@@ -480,6 +476,9 @@ impl Inner {
                         )
                     })
                     .collect(),
+                // The layout names this node's file of each pmem image: its decoded copy or the
+                // device that serves it, both inside this VMM's jail.
+                pmem: translate::pmem_configs(&layout),
                 nics: translate::nic_configs(&description)
                     .into_iter()
                     .map(|(nic, queues)| crate::restore::NicRewrite {
@@ -1773,3 +1772,20 @@ pub(crate) struct PreparedRestore {
     pub(crate) owner: agentrun_vmm_ir::OwnerManifest,
     pub(crate) advised: bool,
 }
+
+/// Whether a layered memory is local files alone: no block device serves its base or a layer.
+fn local_files(base: &Path, layers: &[PathBuf]) -> bool {
+    !std::iter::once(base)
+        .chain(layers.iter().map(PathBuf::as_path))
+        .any(is_block_device)
+}
+
+/// Whether `path` names a block device, following links.
+fn is_block_device(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt as _;
+    fs::metadata(path).is_ok_and(|meta| meta.file_type().is_block_device())
+}
+
+#[cfg(test)]
+#[path = "ops.test.rs"]
+mod tests;

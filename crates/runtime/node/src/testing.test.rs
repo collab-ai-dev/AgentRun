@@ -154,6 +154,8 @@ struct HostState {
     returned_slots: Vec<u64>,
     /// The processes a start gave back.
     given_back: Vec<BackendId>,
+    /// The TAP queues each running VMM holds, which a restarted node takes back.
+    tap_queues: usize,
 }
 
 /// The fake host: its VMMs outlive every engine built over it.
@@ -182,6 +184,11 @@ impl FakeHost {
     /// The processes a start gave back so far.
     pub fn given_back(&self) -> Vec<BackendId> {
         self.state.lock().given_back.clone()
+    }
+
+    /// Every running VMM holds `queues` TAP queues, which a restarted node takes back.
+    pub fn hold_tap_queues(&self, queues: usize) {
+        self.state.lock().tap_queues = queues;
     }
 
     /// Every VMM uses `usec` more CPU time.
@@ -757,6 +764,16 @@ impl Driver for FakeDriver {
 
     fn exit_fd<'a>(&self, _vm: &'a FakeVm) -> Option<BorrowedFd<'a>> {
         None
+    }
+
+    fn tap_queues(&self, vm: &FakeVm) -> agentrun_vmm_driver::Result<Vec<std::os::fd::OwnedFd>> {
+        let state = self.host.state.lock();
+        if !state.procs.contains_key(&vm.backend_id) {
+            return Ok(Vec::new());
+        }
+        Ok((0..state.tap_queues)
+            .map(|_| std::os::fd::OwnedFd::from(tempfile::tempfile().unwrap()))
+            .collect())
     }
 
     fn vm_usage(&self, vm: &FakeVm) -> Option<agentrun_vmm_driver::VmUsage> {
@@ -1535,6 +1552,14 @@ pub struct Script {
     pub commands: Vec<(SandboxId, Vec<String>)>,
     /// How every command ends; none exits 0.
     pub command_end: Option<crate::subsystems::CommandEnd>,
+    /// Every start of an SDK daemon: the sandbox, its key and the metadata document served.
+    pub envd_launches: Vec<(SandboxId, String, String)>,
+    /// Every initialization of an SDK daemon: the sandbox and its body.
+    pub envd_inits: Vec<(SandboxId, String)>,
+    /// Guests whose SDK daemon refuses its initialization (401).
+    pub envd_refuses: Vec<SandboxId>,
+    /// Every watch of an SDK daemon: the sandbox and its execution.
+    pub envd_watches: Vec<(SandboxId, u64)>,
 }
 
 /// A fake guest's diagnostic sample of sequence `seq`, taken by the timer.
@@ -2260,6 +2285,65 @@ impl GuestAgent for FakeGuest {
             hooks: None,
         })
     }
+
+    fn launch_envd(
+        &self,
+        target: &GuestTarget,
+        key: &str,
+        document: &str,
+        _request: &agentrun_guest_wire::operations::ExecRequest,
+        _bound: Duration,
+    ) -> Result<crate::subsystems::EnvdLaunch, GuestError> {
+        if !self.host.answers(target.backend_id) {
+            return Err(GuestError::Unanswered {
+                reason: "the guest is silent".into(),
+            });
+        }
+        self.script.lock().envd_launches.push((
+            target.sandbox_id,
+            key.to_owned(),
+            document.to_owned(),
+        ));
+        Ok(crate::subsystems::EnvdLaunch::Running(7))
+    }
+
+    fn initialize_envd(
+        &self,
+        target: &GuestTarget,
+        _port: u16,
+        body: &str,
+        _bound: Duration,
+    ) -> Result<crate::subsystems::HttpAnswer, GuestError> {
+        if !self.host.answers(target.backend_id) {
+            return Err(GuestError::Unanswered {
+                reason: "the guest is silent".into(),
+            });
+        }
+        let mut script = self.script.lock();
+        script.envd_inits.push((target.sandbox_id, body.to_owned()));
+        let status = if script.envd_refuses.contains(&target.sandbox_id) {
+            401
+        } else {
+            204
+        };
+        Ok(crate::subsystems::HttpAnswer {
+            status,
+            excerpt: String::new(),
+        })
+    }
+
+    fn watch_envd(
+        &self,
+        target: &GuestTarget,
+        execution: u64,
+        _ended: Box<dyn FnOnce(crate::subsystems::EnvdWatchEnd) + Send>,
+    ) -> Result<(), GuestError> {
+        self.script
+            .lock()
+            .envd_watches
+            .push((target.sandbox_id, execution));
+        Ok(())
+    }
 }
 
 /// One export table addition: the admission's epoch and mark, and the entries.
@@ -2306,6 +2390,12 @@ pub struct FakeNetwork {
     pub pooled_takes: Mutex<Vec<(SandboxId, u64, u64)>>,
     /// Whether a run refuses a pooled process's slot (it holds one already).
     pub refuse_pooled: std::sync::atomic::AtomicBool,
+    /// Every VMM launch told: the sandbox, its run and the VMM.
+    pub launched: Mutex<Vec<(SandboxId, u64, BackendId)>>,
+    /// Every VMM exit told: the sandbox, its run and the VMM.
+    pub exited: Mutex<Vec<(SandboxId, u64, BackendId)>>,
+    /// Every set of TAP queues taken back from an adopted VMM: the sandbox, its run and how many.
+    pub taken_back: Mutex<Vec<(SandboxId, u64, usize)>>,
 }
 
 impl FakeNetwork {
@@ -2373,6 +2463,25 @@ impl crate::subsystems::NetworkPlane for FakeNetwork {
     fn release(&self, sandbox: SandboxId) -> Result<(), BoxError> {
         self.held.lock().remove(&sandbox);
         Ok(())
+    }
+
+    fn vmm_launched(&self, sandbox: SandboxId, generation: u64, backend: BackendId) {
+        self.launched.lock().push((sandbox, generation, backend));
+    }
+
+    fn vmm_exited(&self, sandbox: SandboxId, generation: u64, backend: BackendId) {
+        self.exited.lock().push((sandbox, generation, backend));
+    }
+
+    fn take_back_queues(
+        &self,
+        sandbox: SandboxId,
+        generation: u64,
+        queues: Vec<std::os::fd::OwnedFd>,
+    ) {
+        self.taken_back
+            .lock()
+            .push((sandbox, generation, queues.len()));
     }
 
     fn admit(&self, admission: &crate::subsystems::EgressAdmission) -> Result<(), BoxError> {
@@ -4524,6 +4633,8 @@ pub fn shared_directory(dir: &Path) -> agentrun_mounts::Declaration {
         snapshot_policy: agentrun_mounts::declaration::SnapshotPolicy::Excluded,
         device_profile: None,
         cache: None,
+        cache_secs: None,
+        cache_lookups: None,
     })
     .unwrap()
 }
@@ -4543,6 +4654,8 @@ pub fn live_mount(name: &str, path: &str, volume: &str) -> agentrun_mounts::Decl
         snapshot_policy: agentrun_mounts::declaration::SnapshotPolicy::Excluded,
         device_profile: None,
         cache: None,
+        cache_secs: None,
+        cache_lookups: None,
     })
     .unwrap()
 }
@@ -4553,6 +4666,7 @@ pub fn mounted(mounts: Vec<agentrun_mounts::Declaration>) -> crate::StartOptions
         mounts: crate::subsystems::LiveMounts {
             mounts,
             live_fs: None,
+            hold_budget_ms: None,
         },
         ..crate::StartOptions::default()
     }

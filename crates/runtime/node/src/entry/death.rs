@@ -70,6 +70,9 @@ impl<D: Driver + 'static> Engine<D> {
         }
         core.release_exit(&exit);
         core.release_outlived(&exit.backend_id);
+        // Told whatever the row: the run may have ended and its row gone already.
+        core.network
+            .vmm_exited(exit.sandbox, exit.generation.0, exit.backend_id);
         let Ok(_lock) = core.lock(exit.sandbox, Access::Recovery) else {
             return;
         };

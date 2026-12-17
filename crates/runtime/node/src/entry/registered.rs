@@ -357,35 +357,38 @@ pub(crate) fn decoded_path(data_dir: &Path, document: &DiskChainDocument) -> Pat
 ///
 /// Every data directory `dirs` names is looked in, in order: a template's images are decoded in
 /// its home, which may be any of them.
-pub(crate) fn localize_overlay(overlay: Option<&mut OverlayStack>, dirs: &[std::path::PathBuf]) {
+///
+/// Answers the index of each image left in another node's decoded store: a file this node's VMM
+/// is not let read. An image under one of `dirs` (a device that serves it, aliased in the run's
+/// directory) is this node's, and one a template names outside any decoded store is left as
+/// named, as before.
+pub(crate) fn localize_overlay(
+    overlay: Option<&mut OverlayStack>,
+    dirs: &[std::path::PathBuf],
+) -> Vec<usize> {
     let Some(overlay) = overlay else {
-        return;
+        return Vec::new();
     };
-    for image in &mut overlay.images {
-        let Some(name) = image.path.as_path().file_name() else {
-            continue;
-        };
-        if image.path.as_path().is_file()
-            && dirs
-                .iter()
-                .any(|dir| image.path.as_path().starts_with(dir.join("decoded")))
-        {
+    let mut left = Vec::new();
+    for (index, image) in overlay.images.iter_mut().enumerate() {
+        let path = image.path.as_path();
+        if path.is_file() && dirs.iter().any(|dir| path.starts_with(dir.join("decoded"))) {
             continue;
         }
-        let Some(local) = dirs
-            .iter()
-            .map(|dir| dir.join("decoded").join(name))
-            .find(|local| local.is_file())
-        else {
-            continue;
-        };
-        if local.as_path() == image.path.as_path() {
-            continue;
-        }
-        if let Ok(path) = HostPath::from_path(&local) {
-            image.path = path;
+        let foreign = !dirs.iter().any(|dir| path.starts_with(dir))
+            && path.parent().and_then(Path::file_name) == Some(std::ffi::OsStr::new("decoded"));
+        let local = path.file_name().and_then(|name| {
+            dirs.iter()
+                .map(|dir| dir.join("decoded").join(name))
+                .find(|local| local.is_file())
+        });
+        match local.as_deref().map(HostPath::from_path) {
+            Some(Ok(local)) => image.path = local,
+            _ if foreign => left.push(index),
+            _ => {}
         }
     }
+    left
 }
 
 /// Points a restored run's tools drive at this node's tools pool: a checkpoint names the image

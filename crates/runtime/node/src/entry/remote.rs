@@ -389,6 +389,21 @@ impl<D: Driver + 'static> Engine<D> {
         offer: Option<OperationId>,
         options: StartOptions,
     ) -> Result<CreateOutcome> {
+        self.create_from_published_as(request, remote, disks, None, offer, options)
+    }
+
+    /// A restore of a published checkpoint, as a create or, where `warm` names it, as stock: the
+    /// node that holds the checkpoint restores it as it lies, any other fetches its closure
+    /// first.
+    pub(crate) fn create_from_published_as(
+        &self,
+        request: CreateRequest,
+        remote: RemoteCheckpoint,
+        disks: Vec<RemoteDisk>,
+        warm: Option<&crate::entry::warm::WarmSpec>,
+        offer: Option<OperationId>,
+        options: StartOptions,
+    ) -> Result<CreateOutcome> {
         let core = &self.core;
         core.check_alive()?;
         let StartSource::Checkpoint { artifact_id } = &request.source else {
@@ -403,10 +418,10 @@ impl<D: Driver + 'static> Engine<D> {
         }
         if self.holds_checkpoint(artifact_id) {
             self.core.disk_settling.recall(&remote, &disks);
-            return self.create_with(&request, None, offer, &options);
+            return self.create_with(&request, warm, offer, &options);
         }
         let sealing = self.fetch_unheld(&request, &remote, &disks, options.roots)?;
-        let created = self.create_with(&request, None, offer, &options);
+        let created = self.create_with(&request, warm, offer, &options);
         drop(sealing);
         created
     }

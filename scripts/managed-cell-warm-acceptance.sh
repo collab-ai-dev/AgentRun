@@ -582,17 +582,14 @@ section_stock() {
   acc_expect "a boot profile at ${vcpus} vCPUs and ${mem} MiB is set" 200 "${status}"
 
   # The controller resolves a failed profile again each round: a snapshot_not_ready recorded well
-  # after the checkpoint was ready is the resolution's own answer, not a stale one.
+  # after the checkpoint was ready is the resolution's own answer, not a stale one. It ends the
+  # wait early, and it is a failure: a ready startup checkpoint is kept warm.
   wait_profile warm-snap "d['ready'] >= 2 or ((d.get('last_failure') or {}).get('reason') == 'snapshot_not_ready' and (d.get('last_failure') or {}).get('at', 0) >= $(( startup_ms + 20000 )))" 180
   snap_ready="$(field 'd.get("ready")')"
   numeric "${snap_ready}" || snap_ready=0
-  reason="$(field '(d.get("last_failure") or {}).get("reason")')"
   if (( snap_ready >= 2 )); then
     acc_pass "the snapshot profile reaches 2"
     acc_unported "the snapshot profile's stock is spread over the nodes that hold the least of it" "${stock_lack}"
-  elif [[ "${state}" == succeeded && "${reason}" == snapshot_not_ready ]]; then
-    acc_unported "snapshot stock" \
-      "the API server resolves every restore source to snapshot_not_ready and covers no restore create with a profile, so a startup checkpoint is never kept warm"
   else
     acc_fail "the snapshot profile holds ${snap_ready} of 2: $(profile_reads)"
   fi

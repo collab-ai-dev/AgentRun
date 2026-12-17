@@ -2,10 +2,13 @@
 //! everything that follows their VMs, spread over the node's data directories instead of all
 //! standing in the first.
 //!
-//! A template's home is the shard with room and the fewest snapshot bytes. The homing of a disk
-//! is kept a while or until the disk is decoded there, so registrations that race land on one
-//! home. Ties go to the shard the disk's score ranks first, which spreads templates over a fresh
-//! node where every reading is zero. An image a shard already holds is read in place.
+//! A template's home is the shard with room and the lowest score: its snapshot bytes plus, for
+//! each template homed there and not yet decoded, the node's mean snapshot size. Where no shard
+//! has room, it is the least used shard. The homing of a disk is kept a while or until the disk
+//! is decoded there, so registrations that race land on one home, and templates that arrive
+//! together spread. Ties go to the shard fewer templates arrive at, then to the one the disk's
+//! score ranks first, which spreads templates over a fresh node where every reading is zero. An
+//! image a shard already holds is read in place.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -19,22 +22,26 @@ pub(crate) const HOMING_FOR: Duration = Duration::from_secs(30 * 60);
 /// The directory of a data directory's decoded images.
 const DECODED: &str = "decoded";
 
-/// A shard's snapshot bytes, measured at `at`.
+/// A shard's snapshots, measured at `at`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Snapshots {
     /// The bytes its snapshots and holds take on disk.
     pub bytes: u64,
+    /// The snapshots it holds: the entries of its `snapshots/`.
+    pub count: u64,
     /// When they were measured.
     pub at: Instant,
 }
 
-/// A shard as a home is chosen among them: its data directory, whether it has room, and its
-/// snapshot bytes.
+/// A shard as a home is chosen among them: its data directory, whether it has room, how used
+/// its filesystem is (none where unmeasured), and its snapshots' bytes and count.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ShardReading {
     pub dir: PathBuf,
     pub room: bool,
+    pub used_ppm: Option<u64>,
     pub snapshots: u64,
+    pub count: u64,
 }
 
 /// The homes of the templates being decoded, and each shard's snapshot bytes as last measured.
@@ -57,13 +64,14 @@ impl TemplateHomes {
     }
 
     /// The home of the image `disk` among the data directories `dirs`: its kept homing, else
-    /// the [`lightest`] shard, which it is then homed in. Snapshot bytes are measured outside
-    /// the homing lock: a directory walk under it would hold every registration behind it.
+    /// the [`lightest`] shard, which it is then homed in. `room` answers whether a directory's
+    /// filesystem has room, and how used it is. Snapshot bytes are measured outside the homing
+    /// lock: a directory walk under it would hold every registration behind it.
     pub(crate) fn home(
         &self,
         disk: &str,
         dirs: &[PathBuf],
-        room: &dyn Fn(&Path) -> bool,
+        room: &dyn Fn(&Path) -> (bool, Option<u64>),
     ) -> PathBuf {
         let Some(first) = dirs.first() else {
             return PathBuf::new();
@@ -77,10 +85,16 @@ impl TemplateHomes {
         }
         let readings: Vec<ShardReading> = dirs
             .iter()
-            .map(|dir| ShardReading {
-                dir: dir.clone(),
-                room: room(dir),
-                snapshots: self.snapshots(dir, now),
+            .map(|dir| {
+                let (has_room, used_ppm) = room(dir);
+                let snapshots = self.snapshots(dir, now);
+                ShardReading {
+                    dir: dir.clone(),
+                    room: has_room,
+                    used_ppm,
+                    snapshots: snapshots.bytes,
+                    count: snapshots.count,
+                }
             })
             .collect();
         let mut homing = self.homing.lock();
@@ -108,8 +122,8 @@ impl TemplateHomes {
             .map(|(home, _)| home.clone())
     }
 
-    /// The snapshot bytes of `dir`: the kept measurement while it is fresh, else measured now.
-    fn snapshots(&self, dir: &Path, now: Instant) -> u64 {
+    /// The snapshots of `dir`: the kept measurement while it is fresh, else measured now.
+    fn snapshots(&self, dir: &Path, now: Instant) -> Snapshots {
         let kept = self
             .measured
             .lock()
@@ -117,11 +131,11 @@ impl TemplateHomes {
             .copied()
             .filter(|kept| now.saturating_duration_since(kept.at) < self.keep);
         if let Some(kept) = kept {
-            return kept.bytes;
+            return kept;
         }
         let measured = measure(dir);
         self.measured.lock().insert(dir.to_path_buf(), measured);
-        measured.bytes
+        measured
     }
 }
 
@@ -137,37 +151,55 @@ pub(crate) fn holds(dir: &Path, name: &str, size: u64) -> bool {
     std::fs::metadata(dir.join(DECODED).join(name)).is_ok_and(|meta| meta.len() == size)
 }
 
-/// The home among `shards`: of those with room (of all, where none has room), the fewest
-/// snapshot bytes, then the fewest homings `arriving` at it, then the highest score for `key`.
+/// The home among `shards`: of those with room, the lowest score (its snapshot bytes plus the
+/// node's mean snapshot size for each homing `arriving` at it), then the fewest homings, then
+/// the highest rank for `key`. Where no shard has room, the [`least_used`].
 pub(crate) fn lightest(shards: &[ShardReading], arriving: &[&Path], key: &[u8]) -> PathBuf {
-    let with_room = shards.iter().any(|shard| shard.room);
-    let homings = |dir: &Path| arriving.iter().filter(|home| **home == dir).count();
+    let (bytes, count) = shards.iter().fold((0u64, 0u64), |(bytes, count), shard| {
+        (
+            bytes.saturating_add(shard.snapshots),
+            count.saturating_add(shard.count),
+        )
+    });
+    let mean = bytes.checked_div(count).unwrap_or(0);
     shards
         .iter()
-        .filter(|shard| shard.room || !with_room)
-        .min_by(|a, b| {
-            a.snapshots
-                .cmp(&b.snapshots)
-                .then_with(|| homings(&a.dir).cmp(&homings(&b.dir)))
-                .then_with(|| {
-                    agentrun_chains::shards::score(&b.dir, key)
-                        .cmp(&agentrun_chains::shards::score(&a.dir, key))
-                })
-                .then_with(|| a.dir.cmp(&b.dir))
+        .filter(|shard| shard.room)
+        .map(|shard| {
+            let coming = arriving.iter().filter(|home| **home == shard.dir).count();
+            let coming = u64::try_from(coming).unwrap_or(u64::MAX);
+            let score = shard.snapshots.saturating_add(coming.saturating_mul(mean));
+            let rank = agentrun_chains::shards::score(&shard.dir, key);
+            (score, coming, std::cmp::Reverse(rank), &shard.dir)
         })
-        .map(|shard| shard.dir.clone())
+        .min()
+        .map(|(_, _, _, dir)| dir.clone())
+        .unwrap_or_else(|| least_used(shards))
+}
+
+/// The shard of `shards` whose filesystem is the least used: an unmeasured one after every
+/// measured one, the first of equals.
+fn least_used(shards: &[ShardReading]) -> PathBuf {
+    shards
+        .iter()
+        .enumerate()
+        .min_by_key(|(at, shard)| (shard.used_ppm.unwrap_or(u64::MAX), *at))
+        .map(|(_, shard)| shard.dir.clone())
         .unwrap_or_default()
 }
 
-/// The snapshot bytes of the data directory `dir`: what its snapshots and its delta root's holds
-/// take on disk, links not followed.
+/// The snapshots of the data directory `dir`: what its snapshots and its delta root's holds
+/// take on disk, links not followed, and how many snapshots it holds.
 pub(crate) fn measure(dir: &Path) -> Snapshots {
-    let mut bytes = walk(&dir.join("snapshots"));
+    let snapshots = dir.join("snapshots");
+    let mut bytes = walk(&snapshots);
     if let Ok(root) = agentrun_chains::DataDirectory::open(dir).and_then(|data| data.delta_root()) {
         bytes = bytes.saturating_add(walk(&root.holds()));
     }
+    let count = std::fs::read_dir(&snapshots).map_or(0, |entries| entries.flatten().count());
     Snapshots {
         bytes,
+        count: u64::try_from(count).unwrap_or(u64::MAX),
         at: Instant::now(),
     }
 }

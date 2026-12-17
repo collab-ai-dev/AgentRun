@@ -186,6 +186,35 @@ pub(crate) fn offer_recorded<D: Driver + 'static>(
     tracing::debug!(%artifact, %chain, ?linked, "a startup checkpoint's image is offered");
 }
 
+/// Every startup checkpoint whose recording ended, by its recorded chain, with its memory image:
+/// a link of the image the first build pass makes again where a stop or an unreconciled catalog
+/// left it unmade.
+pub(crate) fn recorded_images<D: Driver + 'static>(
+    core: &crate::engine::Core<D>,
+) -> Vec<(ChainIdentity, std::path::PathBuf)> {
+    let rows = match core.store.node().read(|view| view.artifacts()) {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(%error, "the startups' recorded images were not read");
+            return Vec::new();
+        }
+    };
+    rows.iter()
+        .filter_map(|row| {
+            let text = core
+                .store
+                .node()
+                .read(|view| view.metadata(&recorded_key(row.artifact_id)))
+                .ok()??;
+            let chain = ChainIdentity::parse(&text).ok()?;
+            let checkpoint = crate::entry::create::checkpoint_of_row(row).ok()?;
+            let directory = Path::new(&checkpoint.directory);
+            let layout = core.driver.memory_image(directory).ok()??;
+            Some((chain, directory.join(layout.image)))
+        })
+        .collect()
+}
+
 impl<D: Driver + 'static> Engine<D> {
     /// Records the order a first restore of the startup checkpoint `artifact` of the build
     /// `operation` reads its memory in, where this node records one, the recorder running under

@@ -235,6 +235,8 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) disk_used_ppm: std::sync::atomic::AtomicU64,
     pub(crate) restore_gate: RestoreGates,
     pub(crate) chores: Chores,
+    /// The SDK daemons the node watches, and the replacements due.
+    pub(crate) envd: Arc<crate::envd::EnvdWatches>,
     pub(crate) unrecorded: UnrecordedKills,
     pub(crate) unrecorded_at_start: Mutex<Vec<UnrecordedKill>>,
     pub(crate) phase: Mutex<Phase>,
@@ -437,6 +439,7 @@ impl<D: Driver + 'static> Engine<D> {
             disk_used_ppm: std::sync::atomic::AtomicU64::new(0),
             restore_gate: RestoreGates::new(restore_gate),
             chores: Chores::new(),
+            envd: Arc::new(crate::envd::EnvdWatches::new()),
             unrecorded,
             unrecorded_at_start: Mutex::new(entries),
             phase: Mutex::new(Phase::Inventory),
@@ -787,6 +790,26 @@ impl<D: Driver + 'static> Engine<D> {
         *self.core.phase.lock() = Phase::Stopping;
         self.core.lanes.close();
         self.core.chores.stop();
+        self.core.envd.stop();
+    }
+
+    /// Stops the engine as [`Engine::halt`] does, once it cancels every create and restore in
+    /// flight, then waits until no call holds a place of a lane or `until` passes: a call still
+    /// running when the runtime shuts down would find its timers gone. Its VMMs run on. Answers
+    /// the calls still in flight. It blocks: run it off the runtime's workers.
+    pub fn halt_and_drain(&self, until: std::time::Instant) -> usize {
+        let cancelled = self.core.attempts.cancel_all();
+        if cancelled > 0 {
+            tracing::info!(cancelled, "the stop cancelled the starts in flight");
+        }
+        self.halt();
+        loop {
+            let busy = self.core.lanes.busy();
+            if busy == 0 || std::time::Instant::now() >= until {
+                return busy;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     /// Whether the engine runs.
@@ -1226,6 +1249,8 @@ impl<D: Driver + 'static> Core<D> {
     ) {
         let backend_id = vm.backend_id();
         self.assembly.launched(sandbox, generation, backend_id);
+        // Told before the exit's watch is armed, so the network hears of the exit after it.
+        self.network.vmm_launched(sandbox, generation.0, backend_id);
         let guards::Handover {
             lease,
             reservation,
@@ -1253,10 +1278,34 @@ impl<D: Driver + 'static> Core<D> {
                 core.chores.push(Exit {
                     sandbox,
                     backend_id,
+                    generation,
                     status,
                 });
             }
         });
+    }
+
+    /// Records the launch of a VMM adopted at a restart, as [`Core::launched`] does, and takes
+    /// back for its run's network a copy of each TAP queue it holds: the stopped process's own
+    /// copies closed with it. A queue not taken back costs only its detach at the VMM's exit.
+    pub(crate) fn launched_adopted(
+        self: &Arc<Self>,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+        vm: &D::Vm,
+    ) {
+        let backend_id = vm.backend_id();
+        self.launched(sandbox, generation, vm, self.adopted(backend_id));
+        match self.driver.tap_queues(vm) {
+            Ok(queues) if queues.is_empty() => {}
+            Ok(queues) => self.network.take_back_queues(sandbox, generation.0, queues),
+            Err(error) => tracing::warn!(
+                %sandbox,
+                %backend_id,
+                %error,
+                "the TAP queues of an adopted VMM were not taken back; its exit detaches them"
+            ),
+        }
     }
 
     /// Releases what an exited VMM held: its launch ledger lease, its host memory reservation,

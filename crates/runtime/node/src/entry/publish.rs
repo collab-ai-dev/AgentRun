@@ -1990,6 +1990,21 @@ pub(crate) fn published_memory_chain<D: Driver + 'static>(
     job.record.encoded.as_ref()?.memory_chain
 }
 
+/// The chain the node's publication of `artifact` took as sealed for its checkpoint's memory
+/// file, as its job records it from the job's first write: for a held capture taken after
+/// rounds, the rounds' chain with the capture's diff as its newest generation. None where no
+/// job of it is written or its memory plan is not a sealed chain.
+pub(crate) fn sealed_chain<D: Driver + 'static>(
+    core: &Core<D>,
+    artifact: &ArtifactId,
+) -> Option<agentrun_identity::ChainIdentity> {
+    let job = read_job(core, artifact).ok()??;
+    match &job.record.encode.memory {
+        Some(agentrun_publication::MemoryPlan::Sealed { chain, .. }) => Some(*chain),
+        _ => None,
+    }
+}
+
 /// The chain the node's publication of `artifact` made of its checkpoint's own memory image, as
 /// [`own_image`] reads it: none for any other publication, and before its encode.
 pub(crate) fn own_chain<D: Driver + 'static>(

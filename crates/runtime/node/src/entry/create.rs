@@ -65,6 +65,8 @@ struct Admitted<'a> {
     environment: parking_lot::Mutex<Option<crate::entry::environment::EnvironmentView>>,
     /// What a boot over the run's disks starts again, which the running commit records.
     boot: parking_lot::Mutex<Option<crate::entry::disk_pause::BootRecord>>,
+    /// The SDK daemon's run the start brought up, which the running commit records.
+    envd: parking_lot::Mutex<Option<crate::envd::EnvdRun>>,
 }
 
 /// How a start that may have a VM failed.
@@ -622,7 +624,55 @@ impl<D: Driver + 'static> Engine<D> {
                 return Err(self.end_failed(admitted, live, error));
             }
         }
+        // A start whose template runs the SDK daemon brings it up last: a create whose daemon
+        // does not come up fails.
+        if let Some(mut run) = crate::envd::EnvdRun::of(&admitted.entry.record) {
+            let Some(target) = target_of(core, &admitted.entry, &live) else {
+                return Err(self.end_failed(
+                    admitted,
+                    live,
+                    EngineError::invalid("a started row names no execution"),
+                ));
+            };
+            let template = admitted
+                .entry
+                .record
+                .start
+                .template_version
+                .as_deref()
+                .unwrap_or_default();
+            if let Err(error) = crate::envd::bring_up(
+                core.guest.as_ref(),
+                &target,
+                &mut run,
+                template,
+                Some(&environment),
+                deadline,
+            ) {
+                return Err(self.end_failed(admitted, live, error));
+            }
+            *admitted.envd.lock() = Some(run);
+        }
         Ok(live)
+    }
+
+    /// Records in `record` the SDK daemon's run a start asks for: its own start where it
+    /// carries one, else the start of the node-configured template it names.
+    fn envd_of(
+        &self,
+        sandbox: agentrun_identity::SandboxId,
+        options: &StartOptions,
+        template: Option<&str>,
+        record: &mut SandboxRecord,
+    ) -> Result<()> {
+        let start = options
+            .start
+            .clone()
+            .or_else(|| template.and_then(|reference| self.template_start(reference)));
+        if let Some(run) = crate::envd::EnvdRun::for_start(sandbox, start.as_ref())? {
+            run.write(record)?;
+        }
+        Ok(())
     }
 
     /// A row for this ID answers from the row: a `running` or `warm` row of the same create is
@@ -776,6 +826,7 @@ impl<D: Driver + 'static> Engine<D> {
         record.archive_after_secs = options.archive_after_secs;
         record.replica_period_secs = options.replica_period_secs;
         record.role = options.role;
+        self.envd_of(sandbox, options, Some(&template.reference), &mut record)?;
         record.diagnostics = options.diagnostics.as_ref().and_then(|ask| {
             crate::entry::diagnostics::DiagnosticsSection::of(
                 ask,
@@ -1057,6 +1108,10 @@ impl<D: Driver + 'static> Engine<D> {
         let fetched = crate::entry::remote::is_fetched_closure(&directory)
             .then(|| served_chain(&directory))
             .flatten();
+        // A running handoff's held capture taken after rounds holds only the pages written since
+        // their last set: its memory is whole only over the chain its publication sealed over
+        // the rounds, never from its own file. A fetched closure is never one.
+        let over_rounds = fetched.is_none() && self.pending_parent(artifact_id)?.is_some();
         // The plan of the checkpoint's memory: a flat image of its whole chain where the node
         // holds one, leased before the admission. A checkpoint creates restore from is a base:
         // one restored with no image is wanted by the build.
@@ -1067,6 +1122,13 @@ impl<D: Driver + 'static> Engine<D> {
             // A checkpoint whose publication made a chain of its own image is that chain: its
             // restores map the image the publication linked, and read its first reads ahead.
             .or_else(|| crate::entry::publish::own_chain(core, &artifact_id))
+            // A diff over rounds is the chain its publication sealed: the rounds' generations
+            // and the diff as the newest.
+            .or_else(|| {
+                over_rounds
+                    .then(|| crate::entry::publish::sealed_chain(core, &artifact_id))
+                    .flatten()
+            })
             // A served closure's restores map an image decoded here, where one is.
             .or(fetched);
         // The part an inbound running handoff's rounds filled is sealed before the plan.
@@ -1090,11 +1152,30 @@ impl<D: Driver + 'static> Engine<D> {
         if let Some(chain) = chain
             && flat.as_ref().is_none_or(|offer| offer.remote.is_some())
         {
-            core.flat_builds.note(chain, request.sandbox_id.tenant());
+            core.flat_builds
+                .note_beside(chain, request.sandbox_id.tenant(), &directory);
         }
         // A held chain over a part whose base was a device maps an image of the generations
         // below the part in the device's place, where one is offered.
         let flat = flat.or_else(|| core.plan_under_part(&directory));
+        // A diff over rounds with no image of its chain would answer zeros for every page it
+        // does not hold: the restore is refused before anything is admitted or a VMM taken, and
+        // retryably, as the build makes the image the chain is wanted for above.
+        if over_rounds && flat.is_none() {
+            return Err(EngineError::ArtifactUnavailable {
+                what: match chain {
+                    Some(chain) => format!(
+                        "the memory of checkpoint {artifact_id} is a diff over its rounds' chain \
+                         {chain}, of which this node holds no image yet"
+                    ),
+                    None => format!(
+                        "the memory of checkpoint {artifact_id} is a diff over its rounds, whose \
+                         chain is not encoded yet"
+                    ),
+                },
+                location: snafu::location!(),
+            });
+        }
         let Some(saved) = crate::restore::describe(core, &directory) else {
             return Err(EngineError::ArtifactUnavailable {
                 what: format!("the files of checkpoint {artifact_id} are gone"),
@@ -1156,6 +1237,12 @@ impl<D: Driver + 'static> Engine<D> {
         record.archive_after_secs = options.archive_after_secs;
         record.replica_period_secs = options.replica_period_secs;
         record.role = options.role;
+        self.envd_of(
+            sandbox,
+            options,
+            checkpoint.template.as_deref(),
+            &mut record,
+        )?;
         record.diagnostics = options.diagnostics.as_ref().and_then(|ask| {
             crate::entry::diagnostics::DiagnosticsSection::of(
                 ask,
@@ -1491,6 +1578,7 @@ impl<D: Driver + 'static> Engine<D> {
                     options,
                     environment: parking_lot::Mutex::new(None),
                     boot: parking_lot::Mutex::new(None),
+                    envd: parking_lot::Mutex::new(None),
                 })
             }
             Admit::Cancelled => Err(EngineError::Cancelled {
@@ -1631,11 +1719,14 @@ impl<D: Driver + 'static> Engine<D> {
         Ok(())
     }
 
-    /// A start whose VM was proven ended: the row ends with the start's cause.
+    /// A start whose VM was proven ended: the row ends with the start's cause. An archived
+    /// restore's run never ran here: its row ends as the archive's commit left it, not ended
+    /// here, so the sandbox stays archived on the checkpoint it restored from.
     fn end_start(&self, admitted: &Admitted<'_>, cause: &EngineError) -> Result<()> {
         let core = &self.core;
         let reason = crate::engine::ErrorRecord::of(cause).code;
-        let draft = ended_draft(&admitted.entry, Some(&reason), true, core.now_ms())?;
+        let ended_here = admitted.options.archived.is_none();
+        let draft = ended_draft(&admitted.entry, Some(&reason), ended_here, core.now_ms())?;
         core.commit(
             &admitted.operation,
             WriterUse::Step,
@@ -1711,6 +1802,9 @@ impl<D: Driver + 'static> Engine<D> {
         if let Some(boot) = admitted.boot.lock().take() {
             boot.write(&mut draft.record)?;
         }
+        if let Some(run) = admitted.envd.lock().take() {
+            run.write(&mut draft.record)?;
+        }
         if let Some(warm) = warm {
             // Stock: `warm` with no business deadline, its readiness recorded.
             draft.state = NodeState::Warm;
@@ -1746,6 +1840,10 @@ impl<D: Driver + 'static> Engine<D> {
                 core.host_memory.guest_ready(reservation);
             }
         });
+        // A running sandbox's daemon is watched; stock's is watched once taken.
+        if entry.state == NodeState::Running {
+            crate::envd::after_running(core, &entry);
+        }
         if let Some(warm) = warm {
             let charge = core.with_book(|book| book.charge_of(&entry));
             core.stock
@@ -1849,6 +1947,10 @@ impl<D: Driver + 'static> Engine<D> {
         draft.record.served_from = Some(served_from);
         draft.record.timing = section(&timing)?;
         draft.record.after_restore_owed = admitted.entry.record.after_restore;
+        // The captured guest holds its daemon ready: the take routes it at once.
+        if let Some(run) = admitted.envd.lock().take() {
+            run.write(&mut draft.record)?;
+        }
         draft.record.snapshot = Some(agentrun_node_store::SnapshotRecord {
             artifact_id: ArtifactId::archive(sandbox, admitted.entry.record.tenancy.0, operation),
             directory: directory.display().to_string(),

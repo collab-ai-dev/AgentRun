@@ -222,7 +222,30 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
     if let Some(limits) = input.limits {
         spec.limits = limits;
     }
-    crate::entry::registered::localize_overlay(spec.overlay.as_mut(), &core.settings.shard_dirs());
+    let unwind = |error: EngineError| {
+        if let Err(unwound) = core.assembly.unwind(input.sandbox, input.generation) {
+            tracing::warn!(sandbox = %input.sandbox, %unwound, "an unwound restore's layout was not given back");
+        }
+        RestoreFailure::NotStarted(error)
+    };
+    // An image left in another node's decoded store is one this node's VMM may not read: the
+    // restore is refused before the VMM is asked, so the cell moves on to another node.
+    let left = crate::entry::registered::localize_overlay(
+        spec.overlay.as_mut(),
+        &core.settings.shard_dirs(),
+    );
+    if let Some(index) = left.first() {
+        return Err(unwind(EngineError::ArtifactUnavailable {
+            what: format!(
+                "the checkpoint's overlay image {index} is not decoded on this node ({} of {} left)",
+                left.len(),
+                spec.overlay
+                    .as_ref()
+                    .map_or(0, |overlay| overlay.images.len())
+            ),
+            location: snafu::location!(),
+        }));
+    }
     crate::entry::registered::localize_tools(&mut spec.tools, &core.settings.data_dir);
     let description = VmDescription::new(spec)
         .map_err(|error| not_started(EngineError::invalid(error.to_string())))?;
@@ -230,12 +253,6 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
         .identity
         .sign_claim(input.sandbox, Some(input.tenant), input.generation.0)
         .map_err(not_started)?;
-    let unwind = |error: EngineError| {
-        if let Err(unwound) = core.assembly.unwind(input.sandbox, input.generation) {
-            tracing::warn!(sandbox = %input.sandbox, %unwound, "an unwound restore's layout was not given back");
-        }
-        RestoreFailure::NotStarted(error)
-    };
     let seed = seed(core).map_err(unwind)?;
     timeline.lap(PhaseLabel::RootfsDeviceOrder);
     let layered = core.assembly.memory_layers(input.sandbox, input.generation);
@@ -246,7 +263,8 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
         .memory_part_device(input.sandbox, input.generation)
         && core.parts.find(part.chain, part.first, part.last).is_none()
     {
-        core.flat_builds.note(part.chain, input.sandbox.tenant());
+        core.flat_builds
+            .note_beside(part.chain, input.sandbox.tenant(), input.checkpoint);
     }
     // A served closure's memory is the remote process's memory device, which the VMM maps.
     let device = match core.assembly.memory_device(input.sandbox, input.generation) {

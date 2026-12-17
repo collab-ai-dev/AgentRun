@@ -106,6 +106,9 @@ pub struct EngineMetrics {
     pub restores_held_peak: Gauge,
     /// Restores the gate refused.
     pub restores_refused_total: Counter,
+    /// Restores whose memory device, opened beside their disks, was not the one their layout
+    /// maps: the early one was closed and the right one opened.
+    pub memory_open_reopened_total: Counter,
     /// Runs a VMM's death ended, by reason.
     pub vmm_deaths_total: Counter<DeathReason, { DeathReason::CARDINALITY }>,
     /// Probes of guest agents, by outcome.

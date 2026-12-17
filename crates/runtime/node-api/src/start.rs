@@ -313,6 +313,19 @@ fn stock_build(
 /// The most bytes of a warm key.
 const WARM_KEY_MAX_BYTES: usize = 240;
 
+/// The longest hold before a pause a live filesystem may ask, in milliseconds.
+const HOLD_BUDGET_MAX_MS: u32 = 600_000;
+
+/// A live filesystem's hold budget, checked: 1 ms to 600 s.
+fn hold_budget(budget: Option<u32>) -> Result<Option<u32>> {
+    match budget {
+        Some(ms) if !(1..=HOLD_BUDGET_MAX_MS).contains(&ms) => Err(NodeApiError::invalid(
+            "live_fs.hold_budget_ms is 1 to 600000",
+        )),
+        budget => Ok(budget),
+    }
+}
+
 /// The live mounts a start declares: its mounts bound by the engine's mount plane and the
 /// capture policy of its live filesystem.
 pub(crate) fn live_mounts(
@@ -333,12 +346,17 @@ pub(crate) fn live_mounts(
             "at most {MAX_MOUNTS} mounts"
         )));
     }
+    let hold_budget_ms = hold_budget(live_fs.and_then(|live_fs| live_fs.hold_budget_ms))?;
     let live_fs = live_fs
         .map(|live_fs| {
             same_shape::<_, LiveFsCapture>("a live filesystem capture", &live_fs.capture)
         })
         .transpose()?;
-    Ok(LiveMounts { mounts, live_fs })
+    Ok(LiveMounts {
+        mounts,
+        live_fs,
+        hold_budget_ms,
+    })
 }
 
 /// What a start's network is bound with: whether the node runs a native network, and the
@@ -726,16 +744,18 @@ pub(crate) fn workload_start(
                 restore.toolkit_mounts.as_ref(),
                 restore.export_path.as_ref(),
             );
-            refuse_some(&restore.warm, "warm stock of a startup checkpoint")?;
+            // A restore is never resizable; stock restored from it owes its hook to the take.
+            let mounts = live_mounts(restore.mounts.as_ref(), restore.live_fs.as_ref())?;
+            let warm = stock_build(restore.warm.as_ref(), &mounts, false)?;
             (
                 StartSource::Startup {
                     template: restore.template_ref.clone(),
                 },
                 None,
                 None,
-                live_mounts(restore.mounts.as_ref(), restore.live_fs.as_ref())?,
+                mounts,
                 None,
-                None,
+                warm,
             )
         }
         // A registered template's startup checkpoint is a published checkpoint of its owner:
@@ -745,20 +765,21 @@ pub(crate) fn workload_start(
                 restore.toolkit_mounts.as_ref(),
                 restore.export_path.as_ref(),
             );
-            refuse_some(&restore.warm, "warm stock of a startup checkpoint")?;
             application = start_of(restore.application.as_ref())?;
+            let mounts = live_mounts(restore.mounts.as_ref(), restore.live_fs.as_ref())?;
+            let warm = stock_build(restore.warm.as_ref(), &mounts, false)?;
             (
                 StartSource::Checkpoint {
                     artifact_id: descriptor_artifact(&restore.source)?,
                 },
                 None,
                 None,
-                live_mounts(restore.mounts.as_ref(), restore.live_fs.as_ref())?,
+                mounts,
                 Some(Registered::Snapshot(
                     Box::new(restore.source.clone()),
                     Some(Box::new(restore.registered.clone())),
                 )),
-                None,
+                warm,
             )
         }
     };
@@ -980,12 +1001,17 @@ pub(crate) fn public_live_mounts(
         .iter()
         .map(|mount| same_shape::<_, Declaration>("a mount declaration", mount))
         .collect::<Result<Vec<_>>>()?;
+    let hold_budget_ms = hold_budget(live_fs.and_then(|live_fs| live_fs.hold_budget_ms))?;
     let live_fs = live_fs
         .map(|live_fs| {
             same_shape::<_, LiveFsCapture>("a live filesystem capture", &live_fs.capture)
         })
         .transpose()?;
-    Ok(LiveMounts { mounts, live_fs })
+    Ok(LiveMounts {
+        mounts,
+        live_fs,
+        hold_budget_ms,
+    })
 }
 
 /// The engine's start of a standalone public create, on a node with native networking where

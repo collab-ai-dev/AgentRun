@@ -6,11 +6,29 @@ use std::time::Duration;
 use super::{HOMING_FOR, ShardReading, TemplateHomes, held_in, holds, lightest, measure};
 
 fn reading(dir: &str, room: bool, snapshots: u64) -> ShardReading {
+    counted(dir, snapshots, u64::from(snapshots > 0), room, None)
+}
+
+/// A shard of `snapshots` bytes in `count` snapshots, whose filesystem is `used_ppm` used.
+fn counted(
+    dir: &str,
+    snapshots: u64,
+    count: u64,
+    room: bool,
+    used_ppm: Option<u64>,
+) -> ShardReading {
     ShardReading {
         dir: PathBuf::from(dir),
         room,
+        used_ppm,
         snapshots,
+        count,
     }
+}
+
+/// A judge that every directory has room in, unmeasured.
+fn roomy(_: &Path) -> (bool, Option<u64>) {
+    (true, None)
 }
 
 #[test]
@@ -33,9 +51,67 @@ fn the_home_is_the_shard_with_room_and_the_fewest_snapshot_bytes() {
         lightest(&even, &[first.as_path()], b"disk"),
         PathBuf::from(other)
     );
-    // Where no shard has room, all are weighed.
-    let full = [reading("/d0", false, 5), reading("/d1", false, 1)];
-    assert_eq!(lightest(&full, &[], b"disk"), PathBuf::from("/d1"));
+    // Where no shard has room, the least used filesystem, an unmeasured one last.
+    let full = [
+        counted("/d0", 0, 0, false, None),
+        counted("/d1", 1, 1, false, Some(990_000)),
+        counted("/d2", 5, 1, false, Some(970_000)),
+    ];
+    assert_eq!(lightest(&full, &[], b"disk"), PathBuf::from("/d2"));
+    let unmeasured = [
+        counted("/d0", 5, 1, false, None),
+        counted("/d1", 1, 1, false, None),
+    ];
+    assert_eq!(lightest(&unmeasured, &[], b"disk"), PathBuf::from("/d0"));
+}
+
+#[test]
+fn a_template_homed_and_not_decoded_counts_as_a_snapshot_of_the_mean_size() {
+    // A mean of 333 bytes: d1 holds 200 fewer, and one template arriving there outweighs it.
+    let shards = [
+        counted("/d0", 600, 1, true, None),
+        counted("/d1", 400, 2, true, None),
+    ];
+    let d1 = Path::new("/d1");
+    assert_eq!(lightest(&shards, &[], b"k"), PathBuf::from("/d1"));
+    assert_eq!(lightest(&shards, &[d1], b"k"), PathBuf::from("/d0"));
+    // Equal scores go to the shard fewer templates arrive at.
+    let shards = [
+        counted("/d0", 0, 0, true, None),
+        counted("/d1", 0, 0, true, None),
+    ];
+    let d0 = Path::new("/d0");
+    assert_eq!(lightest(&shards, &[d0], b"k"), PathBuf::from("/d1"));
+    assert_eq!(lightest(&shards, &[d0, d1, d1], b"k"), PathBuf::from("/d0"));
+    // A shard with no room is passed over, however light.
+    let shards = [
+        counted("/d0", 900, 3, true, Some(100_000)),
+        counted("/d1", 0, 0, false, Some(960_000)),
+    ];
+    assert_eq!(lightest(&shards, &[], b"k"), PathBuf::from("/d0"));
+}
+
+#[test]
+fn templates_arriving_together_go_to_different_shards() {
+    let root = tempfile::tempdir().unwrap();
+    let dirs: Vec<PathBuf> = (0..2).map(|n| root.path().join(format!("d{n}"))).collect();
+    // Snapshots of 64 KiB and 96 KiB: a gap below the mean snapshot size.
+    for (dir, sizes) in dirs
+        .iter()
+        .zip([vec![64usize << 10], vec![32 << 10, 64 << 10]])
+    {
+        for (n, size) in sizes.into_iter().enumerate() {
+            let snapshot = dir.join("snapshots").join(format!("s{n}"));
+            std::fs::create_dir_all(&snapshot).unwrap();
+            std::fs::write(snapshot.join("memory"), vec![1u8; size]).unwrap();
+        }
+    }
+    let homes = TemplateHomes::new(Duration::from_secs(10));
+    let first = homes.home("upper.img", &dirs, &roomy);
+    assert_eq!(first, dirs[0], "the lighter shard");
+    // No decode between them: the next disk goes to the other shard.
+    let second = homes.home("other.img", &dirs, &roomy);
+    assert_eq!(second, dirs[1]);
 }
 
 #[test]
@@ -57,20 +133,20 @@ fn a_homing_is_kept_until_its_disk_is_decoded() {
         std::fs::create_dir_all(dir).unwrap();
     }
     let homes = TemplateHomes::new(Duration::from_secs(10));
-    let home = homes.home("upper.img", &dirs, &|_| true);
+    let home = homes.home("upper.img", &dirs, &roomy);
     assert!(dirs.contains(&home));
     // Filling the home's snapshots does not move a disk homed already.
     std::fs::create_dir_all(home.join("snapshots")).unwrap();
     std::fs::write(home.join("snapshots").join("big"), vec![1u8; 1 << 16]).unwrap();
-    assert_eq!(homes.home("upper.img", &dirs, &|_| true), home);
+    assert_eq!(homes.home("upper.img", &dirs, &roomy), home);
     // A second disk arriving meanwhile goes to the other shard.
-    let second = homes.home("lower.img", &dirs, &|_| true);
+    let second = homes.home("lower.img", &dirs, &roomy);
     assert_ne!(second, home);
     homes.decoded("upper.img");
     homes.decoded("lower.img");
     // Once decoded the disk is homed again, by the readings kept one sweep interval: still
     // equal, so by its arrivals and score.
-    assert!(dirs.contains(&homes.home("upper.img", &dirs, &|_| true)));
+    assert!(dirs.contains(&homes.home("upper.img", &dirs, &roomy)));
     assert!(HOMING_FOR >= Duration::from_secs(60));
 }
 
@@ -79,10 +155,10 @@ fn a_node_of_one_shard_homes_everything_there() {
     let homes = TemplateHomes::new(Duration::from_secs(10));
     let dirs = [PathBuf::from("/only")];
     assert_eq!(
-        homes.home("x.img", &dirs, &|_| false),
+        homes.home("x.img", &dirs, &|_| (false, None)),
         PathBuf::from("/only")
     );
-    assert_eq!(homes.home("x.img", &[], &|_| true), PathBuf::new());
+    assert_eq!(homes.home("x.img", &[], &roomy), PathBuf::new());
 }
 
 #[test]

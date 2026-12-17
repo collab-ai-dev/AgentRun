@@ -339,16 +339,7 @@ pub fn vm_config(description: &VmDescription, with: &Translation<'_>) -> Result<
             )
         })
         .collect();
-    let pmem = layout
-        .pmem()
-        .iter()
-        .map(|slot| PmemConfig {
-            id: pmem_id(slot.index),
-            file: slot.path.as_path().to_path_buf(),
-            size: slot.size_bytes,
-            discard_writes: true,
-        })
-        .collect();
+    let pmem = pmem_configs(&layout);
     let fs = spec
         .filesystems
         .iter()
@@ -418,6 +409,21 @@ pub fn vm_config(description: &VmDescription, with: &Translation<'_>) -> Result<
         display,
         input,
     })
+}
+
+/// Each pmem device of a VM, at this node's path of its image: a boot and a restore name the same
+/// devices. Every one is a read-only lower: writes stay in the VMM's private copy.
+pub fn pmem_configs(layout: &DeviceLayout) -> Vec<PmemConfig> {
+    layout
+        .pmem()
+        .iter()
+        .map(|slot| PmemConfig {
+            id: pmem_id(slot.index),
+            file: slot.path.as_path().to_path_buf(),
+            size: slot.size_bytes,
+            discard_writes: true,
+        })
+        .collect()
 }
 
 /// The writable drives of a VM that the local COW engine serves, with the writer each link

@@ -285,6 +285,14 @@ fn body(api: &support::FakeApi, endpoint: &str) -> Value {
 // ---- create
 
 #[test]
+fn a_vm_with_no_pidfd_has_no_tap_queues_to_take() {
+    let node = node();
+    let description = node.linux();
+    let vm = node.create(&description).unwrap();
+    assert!(node.driver.tap_queues(&vm).unwrap().is_empty());
+}
+
+#[test]
 fn a_boot_creates_boots_and_moves_its_sockets() {
     let node = node();
     let description = node.linux();

@@ -25,9 +25,9 @@ use agentrun_node::{
     ApplicationRestartRequest, ArchiveOwner, ArchivePlan, ArchivedLease, CancelOutcome,
     CondemnationMode, CreateOutcome, CreateRequest, DiscardOutcome, Engine, EnvironmentChange,
     EnvironmentUpdate, FenceOutcome, JobPhase, KillOutcome, LaneKind, Mutation, PatchRequest,
-    PauseRequest, PublicationKind, PublicationOrder, PublicationStatus, ResizeRequest,
-    RestoreStatus, ResumeRequest, RollbackRequest, SandboxView, StartOptions, StartSource,
-    TakeRequest, WarmKillOutcome,
+    PauseRequest, PublicationKind, PublicationOrder, PublicationStatus, RemoteCheckpoint,
+    RemoteDisk, ResizeRequest, RestoreStatus, ResumeRequest, RollbackRequest, SandboxView,
+    StartOptions, StartSource, TakeRequest, WarmKillOutcome,
 };
 use agentrun_node_store::{NodeState, OperationPhase};
 use agentrun_vmm_driver::Driver;
@@ -448,8 +448,27 @@ pub(crate) fn start_workload<D: Driver + 'static>(
                     options.start.as_ref(),
                 )?
             }
-            Some(Registered::Snapshot(..)) => {
-                return Err(NodeApiError::invalid("warm stock is built by a boot"));
+            // Stock restored from a registered template's startup checkpoint: the node that
+            // holds it restores it as it lies, any other fetches it as a restore does.
+            Some(Registered::Snapshot(source, template)) => {
+                let StartSource::Checkpoint { artifact_id } = &create.source else {
+                    return Err(NodeApiError::invalid("a restore names its checkpoint"));
+                };
+                if engine.holds_artifact(artifact_id) {
+                    return Ok(engine.build_stock(create, build, None, options)?);
+                }
+                let mut create = create;
+                let (remote, disks) = published_restore(
+                    engine,
+                    resolver,
+                    &source,
+                    template.as_deref(),
+                    &mut create,
+                    &options,
+                )?;
+                return Ok(
+                    engine.build_stock_from_published(create, build, remote, disks, options)?
+                );
             }
         };
         return Ok(engine.build_stock(create, build, pull, options)?);
@@ -479,49 +498,61 @@ pub(crate) fn start_workload<D: Driver + 'static>(
             {
                 return Ok(engine.create_placed(create, offer, options)?);
             }
-            let started = std::time::Instant::now();
-            let (remote, disks) = resolver_of(resolver)?
-                .checkpoint(&source, create.sandbox_id, deadline_of(create.budget))
-                .context(crate::error::ResolveSnafu {
-                    what: "a published snapshot",
-                })?;
-            // The checkpoint lies over its template's images and tools image: a node that does
-            // not hold the template holds its tools image and maps each image from the device
-            // that serves it while the template's pull runs in the background, where it serves
-            // the images; otherwise it pulls the template first, within the start's budget.
             let mut create = create;
-            let mut remote = remote;
-            if let Some(template) = template {
-                let reference = template.artifact_id.clone();
-                let left = create.budget.saturating_sub(started.elapsed());
-                if let Some(pull) =
-                    registered_pull(engine, resolver, &template, &reference, left, None)?
-                {
-                    let left = create.budget.saturating_sub(started.elapsed());
-                    if engine.serve_images_for_restore(
-                        &pull,
-                        remote.served.as_mut(),
-                        &options,
-                        left,
-                    )? {
-                        engine.pull_in_background(pull, crate::distribution::PULL_BUDGET);
-                    } else {
-                        engine.pull_for_restore(&pull, left)?;
-                    }
-                    create.budget = create.budget.saturating_sub(started.elapsed());
-                    if create.budget.is_zero() {
-                        return Err(NodeApiError::from(
-                            agentrun_node::EngineError::BudgetExhausted {
-                                what: "the template's pull spent the attempt's budget".to_owned(),
-                                location: snafu::location!(),
-                            },
-                        ));
-                    }
-                }
-            }
+            let (remote, disks) = published_restore(
+                engine,
+                resolver,
+                &source,
+                template.as_deref(),
+                &mut create,
+                &options,
+            )?;
             Ok(engine.create_from_published_with(create, remote, disks, offer, options)?)
         }
     }
+}
+
+/// Resolves the published checkpoint `source` names for a restore on a node that does not hold
+/// it, and readies its template within the start's budget, which it spends: the checkpoint lies
+/// over its template's images and tools image, so a node that does not hold the template holds
+/// its tools image and maps each image from the device that serves it while the template's pull
+/// runs in the background, where it serves the images; otherwise it pulls the template first.
+fn published_restore<D: Driver + 'static>(
+    engine: &Engine<D>,
+    resolver: Option<&dyn ArtifactResolver>,
+    source: &internal::AuthorizedArtifactDescriptor,
+    template: Option<&internal::RegisteredTemplateRef>,
+    create: &mut CreateRequest,
+    options: &StartOptions,
+) -> Result<(RemoteCheckpoint, Vec<RemoteDisk>)> {
+    let started = std::time::Instant::now();
+    let (mut remote, disks) = resolver_of(resolver)?
+        .checkpoint(source, create.sandbox_id, deadline_of(create.budget))
+        .context(crate::error::ResolveSnafu {
+            what: "a published snapshot",
+        })?;
+    if let Some(template) = template {
+        let reference = template.artifact_id.clone();
+        let left = create.budget.saturating_sub(started.elapsed());
+        if let Some(pull) = registered_pull(engine, resolver, template, &reference, left, None)? {
+            let left = create.budget.saturating_sub(started.elapsed());
+            if engine.serve_images_for_restore(&pull, remote.served.as_mut(), options, left)? {
+                engine.pull_in_background(pull, crate::distribution::PULL_BUDGET);
+            } else {
+                engine.pull_for_restore(&pull, left)?;
+            }
+            create.budget = create.budget.saturating_sub(started.elapsed());
+            if create.budget.is_zero() {
+                return Err(NodeApiError::from(
+                    agentrun_node::EngineError::BudgetExhausted {
+                        what: "the template's pull spent the attempt's budget".to_owned(),
+                        location: snafu::location!(),
+                    },
+                ));
+            }
+        }
+    }
+    Ok((remote, disks))
 }
 
 async fn query<D: Driver + 'static>(State(shared): State<Arc<Shared<D>>>, body: Bytes) -> Response {
