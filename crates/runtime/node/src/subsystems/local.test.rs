@@ -2334,3 +2334,156 @@ fn a_guest_with_a_live_filesystem_restores_its_image_by_a_copy_with_no_layer() {
         "its next capture is a whole image"
     );
 }
+
+#[test]
+fn concurrent_starts_of_one_size_share_one_base_of_holes() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(16));
+    let starts: Vec<_> = (0..16)
+        .map(|_| {
+            let data = data.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                super::holes(&data, 1 << 30)
+            })
+        })
+        .collect();
+    let made: Vec<PathBuf> = starts
+        .into_iter()
+        .map(|start| start.join().unwrap().unwrap())
+        .collect();
+    assert!(made.iter().all(|path| *path == made[0]), "{made:?}");
+    let inodes: std::collections::BTreeSet<u64> = made
+        .iter()
+        .map(|path| fs::metadata(path).unwrap().ino())
+        .collect();
+    assert_eq!(inodes.len(), 1, "one base, made once");
+    assert_eq!(fs::metadata(&made[0]).unwrap().len(), 1 << 30);
+    let staged: Vec<String> = fs::read_dir(data.join("decoded"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".holes-"))
+        .collect();
+    assert!(staged.is_empty(), "{staged:?}");
+    // A file of another size at the name is refused, not used or replaced.
+    let wrong = data.join("decoded").join("holes-8192.img");
+    fs::write(&wrong, b"short").unwrap();
+    assert!(super::holes(&data, 8_192).is_err());
+    assert_eq!(fs::metadata(&wrong).unwrap().len(), 5);
+}
+
+#[test]
+fn boots_over_holes_spread_over_the_shards_each_over_holes_of_its_own() {
+    let (fixture, _disk) = sharded();
+    let assembly = &fixture.assembly;
+    let mut shards = std::collections::BTreeSet::new();
+    for n in 1..=16 {
+        let id = sandbox();
+        let spec = fixture.boot_of(TEMPLATE, id, 1, Some(backend(n))).unwrap();
+        let placed = assembly.run_data_dir(id, ExecutionGeneration(1)).unwrap();
+        let run = assembly.run_dir(id, ExecutionGeneration(1));
+        let base = fs::read_link(run.join(base_name(root_drive(&spec)))).unwrap();
+        assert_eq!(base.parent().unwrap(), placed.join("decoded"), "{base:?}");
+        assert!(
+            base.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("holes-"),
+            "{base:?}"
+        );
+        shards.insert(placed);
+    }
+    assert_eq!(
+        shards.len(),
+        2,
+        "16 boots over holes spread over both shards"
+    );
+}
+
+#[test]
+fn a_boot_is_tied_by_its_disk_base_and_a_base_of_holes_ties_nothing() {
+    let (fixture, _disk) = sharded();
+    let assembly = &fixture.assembly;
+    let mut free = std::collections::BTreeSet::new();
+    for n in 1..=16 {
+        let tied = sandbox();
+        fixture.boot_of(DECODED, tied, 1, Some(backend(n))).unwrap();
+        assert_eq!(
+            assembly.run_data_dir(tied, ExecutionGeneration(1)),
+            Some(fixture.data("data-2")),
+            "a boot over a base decoded in data-2 runs there"
+        );
+        let over_holes = sandbox();
+        fixture
+            .boot_of(TEMPLATE, over_holes, 1, Some(backend(100 + n)))
+            .unwrap();
+        free.insert(
+            assembly
+                .run_data_dir(over_holes, ExecutionGeneration(1))
+                .unwrap(),
+        );
+    }
+    assert_eq!(
+        free.len(),
+        2,
+        "a boot over holes is placed by its key alone"
+    );
+}
+
+#[test]
+fn a_run_named_over_its_process_replaces_what_an_earlier_start_left_at_its_name() {
+    let fixture = fixture();
+    let assembly = &fixture.assembly;
+    let root = assembly.shards().first();
+    let id = sandbox();
+    let path = root.vms().join(format!("{id}.g1"));
+    // A link an earlier start left, to the directory of another process.
+    root.vm(&backend(7).to_string()).unwrap();
+    std::os::unix::fs::symlink(backend(7).to_string(), &path).unwrap();
+    let vm = assembly
+        .fresh_run(root, id, ExecutionGeneration(1), Some(backend(8)))
+        .unwrap();
+    assert_eq!(
+        fs::read_link(&path).unwrap(),
+        PathBuf::from(backend(8).to_string())
+    );
+    assert_eq!(vm.path(), root.vms().join(backend(8).to_string()));
+    // A chain directory of its own an earlier start left, with what it held.
+    fs::remove_file(&path).unwrap();
+    let stale = root.vm(&format!("{id}.g1")).unwrap();
+    fs::write(stale.path().join("w0"), b"left").unwrap();
+    assembly
+        .fresh_run(root, id, ExecutionGeneration(1), Some(backend(9)))
+        .unwrap();
+    assert_eq!(
+        fs::read_link(&path).unwrap(),
+        PathBuf::from(backend(9).to_string())
+    );
+    assert!(root.vms().join(backend(9).to_string()).is_dir());
+}
+
+#[test]
+fn layout_laps_print_each_step_in_order() {
+    let mut laps = super::LayoutLaps::new();
+    laps.lap("a");
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    laps.lap("b");
+    let printed = laps.to_string();
+    let steps: Vec<(&str, u128)> = printed
+        .split(' ')
+        .map(|step| {
+            let (name, us) = step.split_once('=').unwrap();
+            (name, us.strip_suffix("us").unwrap().parse().unwrap())
+        })
+        .collect();
+    assert_eq!(
+        steps.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+        ["a", "b"],
+        "{printed}"
+    );
+    assert!(steps[1].1 >= 2_000, "{printed}");
+}

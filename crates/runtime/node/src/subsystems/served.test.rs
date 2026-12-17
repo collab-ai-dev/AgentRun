@@ -706,3 +706,44 @@ fn a_run_s_images_are_served_beside_its_disk_or_by_a_backing_of_their_own() {
     );
     assert!(!runs.holds(sandbox(), generation));
 }
+
+#[test]
+fn a_memory_open_the_layout_does_not_map_is_closed_when_the_right_one_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let backings = Arc::new(FakeBackings {
+        dir: dir.path().to_path_buf(),
+        ..FakeBackings::default()
+    });
+    let runs = ServedRuns::new(Arc::clone(&backings) as Arc<dyn ServedBackings>);
+    let generation = ExecutionGeneration(5);
+    let closure = closure();
+    // The open sent beside the disks answers, and the layout then opens another device.
+    let early = runs
+        .send_memory(sandbox(), generation, &closure, Playback::default(), None)
+        .unwrap()
+        .unwrap()
+        .wait()
+        .unwrap();
+    let reopened_before = crate::metrics::METRICS.memory_open_reopened_total.value();
+    let mapped = runs
+        .open_memory(sandbox(), generation, &closure, Playback::default(), None)
+        .unwrap()
+        .unwrap();
+    assert_ne!(early.node, mapped.node);
+    assert_eq!(runs.memory_node(sandbox(), generation), Some(mapped.node));
+    // The early device closed at once; the run stands on the second alone.
+    assert_eq!(
+        *backings.closed.lock(),
+        vec![(BackingKind::Memory, 5, Some(1))]
+    );
+    assert!(crate::metrics::METRICS.memory_open_reopened_total.value() > reopened_before);
+    // The run's close closes the device it maps.
+    runs.close_run(sandbox(), generation.0);
+    assert_eq!(
+        *backings.closed.lock(),
+        vec![
+            (BackingKind::Memory, 5, Some(1)),
+            (BackingKind::Memory, 5, Some(2)),
+        ]
+    );
+}

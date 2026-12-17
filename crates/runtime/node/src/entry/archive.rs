@@ -237,13 +237,29 @@ impl Archive {
     }
 }
 
-/// Where the archive of `sandbox` stands at `now_ms`; none where it has no archive row.
-pub(crate) fn archive_standing<D: Driver + 'static>(
+/// Where the archive of each sandbox that has one stands at `now_ms`, read at once.
+pub(crate) fn archive_standings<D: Driver + 'static>(
     core: &Core<D>,
-    sandbox: &SandboxId,
     now_ms: i64,
-) -> Result<Option<ArchiveStanding>> {
-    Ok(read_archive(core, sandbox)?.map(|archive| archive.standing(now_ms)))
+) -> Result<ahash::AHashMap<SandboxId, ArchiveStanding>> {
+    core.store
+        .node()
+        .read(|view| view.archives())
+        .context(StoreSnafu)?
+        .iter()
+        .map(|row| Ok((row.sandbox_id, Archive::of(row)?.standing(now_ms))))
+        .collect()
+}
+
+/// The sandbox whose archive left the kept copy `copy`, as its body names it.
+pub(crate) fn kept_copy_sandbox(copy: &KeptCopyRow) -> Option<SandboxId> {
+    copy.body
+        .decode::<serde_json::Value>("kept_copies")
+        .ok()?
+        .get("sandbox_id")?
+        .as_str()?
+        .parse()
+        .ok()
 }
 
 /// Sets the delayed archive of `sandbox` due now, so the next pass of the archives starts it:
@@ -978,35 +994,56 @@ impl<D: Driver + 'static> Engine<D> {
             }
         };
         kept.into_iter()
-            .filter(|copy| self.remove_kept_copy(copy.artifact_id))
+            .filter(|copy| self.remove_kept_copy(copy))
             .count()
     }
 
-    /// Removes the kept copy of `artifact`: its checkpoint, then its record. Answers whether it
-    /// went.
-    pub(crate) fn remove_kept_copy(&self, artifact: ArtifactId) -> bool {
+    /// Removes the kept copy `copy`: its record, then its checkpoint's files. A copy is passed
+    /// over while its sandbox has an attempt in flight or its lock is taken (an unarchive may
+    /// restore from it), or while a live row stands on it or started from it. Answers whether
+    /// it went, files and all; files a failure leaves belong to no record, and the sweep of
+    /// unclaimed checkpoints takes them.
+    pub(crate) fn remove_kept_copy(&self, copy: &KeptCopyRow) -> bool {
         let core = &self.core;
+        let artifact = copy.artifact_id;
+        let sandbox = kept_copy_sandbox(copy);
+        if sandbox.is_some_and(|sandbox| core.attempts.running(&sandbox)) {
+            return false;
+        }
+        let _lock = match sandbox {
+            Some(sandbox) => match core.locks.try_acquire(sandbox) {
+                Some(lock) => Some(lock),
+                None => return false,
+            },
+            None => None,
+        };
+        let named = core.store.live_rows().iter().any(|entry| {
+            entry.record.checkpoint() == Some(&artifact)
+                || entry.record.start.checkpoint.as_ref() == Some(&artifact)
+        });
+        if named {
+            return false;
+        }
         let directory = crate::entry::create::load_checkpoint(core, &artifact)
             .ok()
             .map(|record| std::path::PathBuf::from(record.directory));
-        if let Some(directory) = &directory
-            && let Err(error) =
-                crate::entry::capture::remove_checkpoint(core, OperationId::new_create(), directory)
-        {
-            tracing::warn!(%error, "a kept copy's checkpoint was not removed");
-            return false;
-        }
-        match core
+        if let Err(error) = core
             .store
             .node()
             .write(WriterUse::StepRecords, |txn| txn.delete_artifact(&artifact))
         {
-            Ok(_) => true,
-            Err(error) => {
-                tracing::warn!(%error, "a kept copy's record was not removed");
-                false
-            }
+            tracing::warn!(%artifact, %error, "a kept copy's record was not removed");
+            return false;
         }
+        if let Some(directory) = &directory
+            && let Err(error) =
+                crate::entry::capture::remove_checkpoint(core, OperationId::new_create(), directory)
+        {
+            tracing::warn!(%artifact, %error,
+                "a kept copy's files were not removed; the sweep of unclaimed checkpoints takes them");
+            return false;
+        }
+        true
     }
 }
 

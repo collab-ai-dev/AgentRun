@@ -277,3 +277,10 @@ fn the_device_plane_s_control_workers_and_mark_directory_have_their_defaults() {
         vec!["pool.ublk.mark_directory"]
     );
 }
+
+#[test]
+fn the_metrics_listener_is_an_ip_address_and_port() {
+    let r: RemoteSettings = toml::from_str("metrics_listen = \"[::1]:9100\"").unwrap();
+    assert_eq!(r.metrics_listen.to_string(), "[::1]:9100");
+    assert!(toml::from_str::<RemoteSettings>("metrics_listen = \"localhost:9100\"").is_err());
+}

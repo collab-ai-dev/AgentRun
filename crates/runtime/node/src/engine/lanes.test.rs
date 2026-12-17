@@ -51,3 +51,40 @@ async fn a_closed_lane_refuses_and_a_panic_is_answered() {
     let closed = lanes.run(LaneKind::Reads, || 1).await;
     assert!(matches!(closed, Err(LaneError::Closed { .. })));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_closed_lane_counts_its_calls_in_flight_until_they_return() {
+    let lanes = Arc::new(Lanes::new(LaneBounds {
+        reads: 2,
+        mutations: 1,
+        starts: 1,
+        background: 1,
+    }));
+    assert_eq!(lanes.busy(), 0);
+    let (entered, running) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let call = {
+        let lanes = Arc::clone(&lanes);
+        tokio::spawn(async move {
+            lanes
+                .run(LaneKind::Starts, move || {
+                    entered.send(()).unwrap();
+                    held.recv().unwrap();
+                })
+                .await
+        })
+    };
+    tokio::task::spawn_blocking(move || running.recv().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(lanes.busy(), 1);
+    lanes.close();
+    assert_eq!(
+        lanes.busy(),
+        1,
+        "a call in flight holds its place past the close"
+    );
+    release.send(()).unwrap();
+    call.await.unwrap().unwrap();
+    assert_eq!(lanes.busy(), 0);
+}

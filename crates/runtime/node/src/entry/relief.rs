@@ -1,24 +1,28 @@
 //! The relief of a filesystem the disk guard could not bring down. The kept copies of committed
 //! archives go first on each filesystem above `evict_above`. Then, on each filesystem whose own
 //! reading is above `high_above`, what paused sandboxes hold there is freed toward `evict_to`,
-//! coldest pause first: their delayed archives are brought forward, and then frozen stock and,
-//! on a managed node, pauses that archive nowhere are deleted.
+//! coldest pause first: their delayed archives are brought forward, and then, on a managed node
+//! only, frozen stock and pauses that archive nowhere are deleted. A standalone node deletes
+//! nothing.
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agentrun_identity::{ArtifactId, OperationId, SandboxId};
 use agentrun_node_store::{NodeState, SandboxEntry};
 use agentrun_vmm_driver::Driver;
+use ahash::{AHashMap, AHashSet};
+use snafu::ResultExt;
 
 use crate::engine::{Core, Engine, StockClaim};
-use crate::entry::archive::{ArchiveStanding, archive_standing, bring_forward};
+use crate::entry::archive::{ArchiveStanding, archive_standings, bring_forward};
 use crate::entry::delete::{drop_checkpoint, publication_owed};
 use crate::entry::end_run;
+use crate::entry::publish::JobPhase;
 use crate::entry::warm::is_frozen_stock;
-use crate::error::Result;
+use crate::error::{Result, StoreSnafu};
 use crate::flat::{DiskReading, DiskWatermarks, eviction_need};
 use crate::metrics::METRICS;
 
@@ -63,7 +67,8 @@ pub(crate) enum Standing {
     Delayed,
     /// Its archive is under way: what it holds is covered.
     UnderWay,
-    /// Frozen warm stock, which no caller owns: deleted on any node.
+    /// Frozen warm stock, which no caller owns and no other row names: deleted on a managed
+    /// node, before any tenant's pause.
     FrozenStock,
     /// A pause that archives nowhere, that no other row names and whose publication owes no
     /// work: deleted on a managed node.
@@ -76,9 +81,11 @@ pub(crate) enum Standing {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Pause {
     pub sandbox: SandboxId,
+    /// The checkpoint it stands on: a deletion takes only this one.
+    pub artifact: ArtifactId,
     /// When its row last changed: the coldest goes first.
     pub updated_at_ms: i64,
-    /// The bytes its checkpoint holds on each filesystem, by device.
+    /// The bytes its checkpoint holds on each short filesystem, by device.
     pub bytes: BTreeMap<u64, u64>,
     pub standing: Standing,
 }
@@ -112,8 +119,9 @@ fn cover(pause: &Pause, short: &mut BTreeMap<u64, u64>) {
 /// Plans one pass over `pauses` toward `short`, the bytes each short filesystem (by device)
 /// must give up. Coldest pause first, a pause none of whose files is on a still-short filesystem
 /// is left. First every archive under way covers what its pause holds, and each delayed one is
-/// brought forward, at most [`ARCHIVES_FORWARD_PER_PASS`]; then, at most [`DELETIONS_PER_PASS`],
-/// frozen stock is deleted, and, on a `managed` node only, the deletable pauses.
+/// brought forward, at most [`ARCHIVES_FORWARD_PER_PASS`]; then, on a `managed` node only and at
+/// most [`DELETIONS_PER_PASS`], frozen stock is deleted and then the deletable pauses. A
+/// standalone node deletes nothing.
 pub(crate) fn plan(mut short: BTreeMap<u64, u64>, pauses: &[Pause], managed: bool) -> Plan {
     let mut order: Vec<&Pause> = pauses.iter().collect();
     order.sort_by_key(|pause| (pause.updated_at_ms, pause.sandbox));
@@ -133,7 +141,7 @@ pub(crate) fn plan(mut short: BTreeMap<u64, u64>, pauses: &[Pause], managed: boo
     }
     let stock = order
         .iter()
-        .filter(|pause| pause.standing == Standing::FrozenStock);
+        .filter(|pause| managed && pause.standing == Standing::FrozenStock);
     let tenants = order
         .iter()
         .filter(|pause| managed && pause.standing == Standing::Deletable);
@@ -150,22 +158,40 @@ pub(crate) fn plan(mut short: BTreeMap<u64, u64>, pauses: &[Pause], managed: boo
     plan
 }
 
-/// The bytes the checkpoint in `directory` holds, by device: the allocated bytes of its files
-/// with one link, and of its hold's (`deltas/holds/<name>` of its data directory) with one link.
-/// A file another name links is freed by neither.
-pub(crate) fn checkpoint_bytes(directory: &Path) -> BTreeMap<u64, u64> {
+/// The bytes the checkpoint in `directory` and its `hold` (the sealed deltas only it holds)
+/// hold, by device: the allocated bytes of their files with one link. A file another name links
+/// is freed by neither.
+pub(crate) fn checkpoint_bytes(directory: &Path, hold: Option<&Path>) -> BTreeMap<u64, u64> {
     let mut bytes = BTreeMap::new();
-    add_files(directory, &mut bytes);
-    if let (Some(name), Some(data_dir)) = (
-        directory.file_name(),
-        directory.parent().and_then(Path::parent),
-    ) {
-        add_files(
-            &data_dir.join("deltas").join("holds").join(name),
-            &mut bytes,
-        );
+    for path in std::iter::once(directory).chain(hold) {
+        add_files(path, &mut bytes);
     }
     bytes
+}
+
+/// What [`checkpoint_bytes`] counts, on the filesystems `wanted` still needs bytes of (by
+/// device) alone: the checkpoint's directory and its hold are each walked only where
+/// `device_of` puts it on one of them, so a pause elsewhere costs one look, not a walk.
+pub(crate) fn holdings(
+    directory: &Path,
+    hold: Option<&Path>,
+    wanted: &BTreeMap<u64, u64>,
+    device_of: impl Fn(&Path) -> Option<u64>,
+) -> BTreeMap<u64, u64> {
+    let mut bytes = BTreeMap::new();
+    for path in std::iter::once(directory).chain(hold) {
+        let needed =
+            device_of(path).is_some_and(|device| wanted.get(&device).is_some_and(|need| *need > 0));
+        if needed {
+            add_files(path, &mut bytes);
+        }
+    }
+    bytes
+}
+
+/// The device of the filesystem holding `path`.
+fn device_of(path: &Path) -> Option<u64> {
+    std::fs::metadata(path).ok().map(|meta| meta.dev())
 }
 
 fn add_files(path: &Path, bytes: &mut BTreeMap<u64, u64>) {
@@ -180,6 +206,70 @@ fn add_files(path: &Path, bytes: &mut BTreeMap<u64, u64>) {
         let held = bytes.entry(meta.dev()).or_default();
         *held = held.saturating_add(meta.blocks().saturating_mul(512));
     }
+}
+
+/// The hold of the sealed deltas of the checkpoint in `directory`, in the delta root that
+/// holds it, where one does.
+fn hold_of<D: Driver + 'static>(core: &Core<D>, directory: &Path) -> Option<PathBuf> {
+    let name = directory.file_name()?.to_str()?;
+    core.shards
+        .of_hold(name)
+        .map(|root| root.holds().join(name))
+}
+
+/// How many live rows name each checkpoint, as the one they stand on or started from: a row
+/// naming one both ways counts once.
+fn names(rows: &[Arc<SandboxEntry>]) -> AHashMap<ArtifactId, usize> {
+    let mut names: AHashMap<ArtifactId, usize> = AHashMap::with_capacity(rows.len());
+    for row in rows {
+        let stands = row.record.checkpoint();
+        let started = row
+            .record
+            .start
+            .checkpoint
+            .as_ref()
+            .filter(|started| Some(*started) != stands);
+        for artifact in stands.into_iter().chain(started) {
+            *names.entry(*artifact).or_default() += 1;
+        }
+    }
+    names
+}
+
+/// Whether a live row other than `sandbox`'s names `artifact`: as the checkpoint it stands on
+/// or the one it started from.
+fn named_by_another(sandbox: SandboxId, artifact: &ArtifactId, rows: &[Arc<SandboxEntry>]) -> bool {
+    rows.iter().any(|other| {
+        other.sandbox_id != sandbox
+            && (other.record.checkpoint() == Some(artifact)
+                || other.record.start.checkpoint.as_ref() == Some(artifact))
+    })
+}
+
+/// Whether the paused `entry` is a tenant's pause that archives nowhere: not stock, not taken,
+/// and its archive target an explicit `none`. A row whose archive target is unset is never
+/// deleted.
+fn archives_nothing(entry: &SandboxEntry) -> bool {
+    entry.state == NodeState::Paused
+        && entry.take_operation_id.is_none()
+        && entry.record.warm.is_none()
+        && entry.record.archive_target.as_deref() == Some(NO_ARCHIVE)
+}
+
+/// The checkpoints whose publication still owes work, read at once.
+fn owed_publications<D: Driver + 'static>(core: &Core<D>) -> Result<AHashSet<ArtifactId>> {
+    core.store
+        .node()
+        .read(|view| {
+            let mut owed = AHashSet::new();
+            for phase in JobPhase::OWED {
+                for row in view.publication_intents_in(phase.as_str())? {
+                    owed.insert(row.artifact_id);
+                }
+            }
+            Ok(owed)
+        })
+        .context(StoreSnafu)
 }
 
 /// The bytes a filesystem read as `reading` is over `to_ppm` of its size.
@@ -216,6 +306,14 @@ fn measure<D: Driver + 'static>(core: &Core<D>) -> Vec<Filesystem> {
         }
     }
     filesystems
+}
+
+/// What the pass reads once to judge every pause.
+struct Judged {
+    rows: Vec<Arc<SandboxEntry>>,
+    archives: AHashMap<SandboxId, ArchiveStanding>,
+    names: AHashMap<ArtifactId, usize>,
+    owed: AHashSet<ArtifactId>,
 }
 
 impl<D: Driver + 'static> Engine<D> {
@@ -255,7 +353,7 @@ impl<D: Driver + 'static> Engine<D> {
             return report;
         }
         let now = core.now_ms();
-        let pauses = self.pauses(now);
+        let pauses = self.pauses(now, &short);
         let plan = plan(short, &pauses, core.settings.managed);
         for sandbox in &plan.forward {
             match bring_forward(core, sandbox, now) {
@@ -267,12 +365,17 @@ impl<D: Driver + 'static> Engine<D> {
             }
         }
         for sandbox in &plan.delete {
-            match self.delete_paused(*sandbox) {
-                Ok(Some((bytes, stock))) => {
+            let Some(pause) = pauses.iter().find(|pause| pause.sandbox == *sandbox) else {
+                continue;
+            };
+            let frozen = pause.standing == Standing::FrozenStock;
+            match self.delete_paused(pause.sandbox, pause.artifact, frozen) {
+                Ok(Some(bytes)) => {
                     report.paused_deleted += 1;
-                    report.stock_deleted += usize::from(stock);
+                    report.stock_deleted += usize::from(frozen);
                     report.paused_deleted_bytes = report.paused_deleted_bytes.saturating_add(bytes);
-                    tracing::warn!(%sandbox, bytes, stock, "a pause was deleted under disk pressure");
+                    tracing::warn!(%sandbox, artifact = %pause.artifact, bytes, stock = frozen,
+                        "a pause was deleted under disk pressure; the sandbox ended");
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -295,7 +398,8 @@ impl<D: Driver + 'static> Engine<D> {
 
     /// Evicts the kept copies of committed archives, oldest first, on each filesystem above
     /// `evict_above` by what it is over `evict_to`: answers the bytes freed, by device. An
-    /// archive brought forward would otherwise commit into a kept copy holding its bytes.
+    /// archive brought forward would otherwise commit into a kept copy holding its bytes. A
+    /// copy an unarchive may be restoring from is passed over.
     fn evict_kept_copies(
         &self,
         filesystems: &[Filesystem],
@@ -331,11 +435,10 @@ impl<D: Driver + 'static> Engine<D> {
             let Ok(record) = crate::entry::create::load_checkpoint(core, &copy.artifact_id) else {
                 continue;
             };
-            let bytes = checkpoint_bytes(Path::new(&record.directory));
-            let wanted = bytes.iter().any(|(device, bytes)| {
-                *bytes > 0 && need.get(device).is_some_and(|need| *need > 0)
-            });
-            if !wanted || !self.remove_kept_copy(copy.artifact_id) {
+            let directory = PathBuf::from(&record.directory);
+            let hold = hold_of(core, &directory);
+            let bytes = holdings(&directory, hold.as_deref(), &need, device_of);
+            if bytes.values().all(|bytes| *bytes == 0) || !self.remove_kept_copy(&copy) {
                 continue;
             }
             report.kept_evicted += 1;
@@ -347,6 +450,7 @@ impl<D: Driver + 'static> Engine<D> {
                 *total = total.saturating_add(bytes);
                 report.kept_evicted_bytes = report.kept_evicted_bytes.saturating_add(bytes);
             }
+            tracing::info!(artifact = %copy.artifact_id, "a kept copy was evicted under disk pressure");
         }
         if report.kept_evicted_bytes > 0 {
             METRICS
@@ -356,117 +460,185 @@ impl<D: Driver + 'static> Engine<D> {
         freed
     }
 
-    /// Every paused sandbox standing on a checkpoint, as the relief judges it at `now`.
-    fn pauses(&self, now: i64) -> Vec<Pause> {
+    /// Every paused sandbox standing on a checkpoint, as the relief judges it at `now`, with
+    /// the bytes it holds on the filesystems of `short`. The archives, the rows naming each
+    /// checkpoint and the owed publications are read once for the pass; a pause that is kept
+    /// is not walked.
+    fn pauses(&self, now: i64, short: &BTreeMap<u64, u64>) -> Vec<Pause> {
         let core = &self.core;
         let rows = core.store.live_rows();
-        rows.iter()
+        let read = archive_standings(core, now)
+            .and_then(|archives| owed_publications(core).map(|owed| (archives, owed)));
+        let (archives, owed) = match read {
+            Ok(read) => read,
+            Err(error) => {
+                tracing::warn!(%error, "the pauses' archives and publications do not read");
+                return Vec::new();
+            }
+        };
+        let judged = Judged {
+            names: names(&rows),
+            rows,
+            archives,
+            owed,
+        };
+        judged
+            .rows
+            .iter()
             .filter(|entry| matches!(entry.state, NodeState::Paused | NodeState::Archiving))
             .filter_map(|entry| {
                 let snapshot = entry.record.snapshot.as_ref()?;
-                let standing = self.standing(entry, &rows, now);
+                let standing = self.standing(entry, &judged);
+                let bytes = if standing == Standing::Kept {
+                    BTreeMap::new()
+                } else {
+                    let directory = Path::new(&snapshot.directory);
+                    let hold = hold_of(core, directory);
+                    holdings(directory, hold.as_deref(), short, device_of)
+                };
                 Some(Pause {
                     sandbox: entry.sandbox_id,
+                    artifact: snapshot.artifact_id,
                     updated_at_ms: entry.updated_at_ms,
-                    bytes: checkpoint_bytes(Path::new(&snapshot.directory)),
+                    bytes,
                     standing,
                 })
             })
             .collect()
     }
 
-    /// How the paused `entry` may give up what it holds, among the live `rows`.
-    fn standing(&self, entry: &SandboxEntry, rows: &[Arc<SandboxEntry>], now: i64) -> Standing {
+    /// How the paused `entry` may give up what it holds, as the pass `judged` it.
+    fn standing(&self, entry: &SandboxEntry, judged: &Judged) -> Standing {
         let core = &self.core;
         let sandbox = entry.sandbox_id;
+        let Some(artifact) = entry.record.checkpoint() else {
+            return Standing::Kept;
+        };
+        // The row itself names its checkpoint once.
+        let named_elsewhere = judged.names.get(artifact).is_some_and(|names| *names > 1);
         if is_frozen_stock(entry) {
-            return if core.stock.held_for(&sandbox).is_none() {
+            return if core.stock.held_for(&sandbox).is_none() && !named_elsewhere {
                 Standing::FrozenStock
             } else {
                 Standing::Kept
             };
         }
-        match archive_standing(core, &sandbox, now) {
-            Ok(Some(ArchiveStanding::Delayed)) => return Standing::Delayed,
-            Ok(Some(ArchiveStanding::UnderWay)) => return Standing::UnderWay,
-            Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(%sandbox, %error, "a pause's archive does not read");
-                return Standing::Kept;
-            }
+        match judged.archives.get(&sandbox) {
+            Some(ArchiveStanding::Delayed) => return Standing::Delayed,
+            Some(ArchiveStanding::UnderWay) => return Standing::UnderWay,
+            None => {}
         }
-        if self.deletable(entry, rows) {
+        if archives_nothing(entry) && !named_elsewhere && !judged.owed.contains(artifact) {
             Standing::Deletable
         } else {
             Standing::Kept
         }
     }
 
-    /// Whether the paused `entry`, which has no archive row, may be deleted: a pause, not
-    /// stock, whose archive target is an explicit `none`, whose checkpoint no other of the live
-    /// `rows` names (as the one it stands on or started from) and whose publication owes no
-    /// work. A row whose archive target is unset is never deleted.
-    fn deletable(&self, entry: &SandboxEntry, rows: &[Arc<SandboxEntry>]) -> bool {
-        let Some(artifact) = entry.record.checkpoint() else {
-            return false;
+    /// Deletes the paused `sandbox` the plan chose, standing on `artifact`, frozen stock where
+    /// `frozen`: its run ends `disk_pressure`, and then its checkpoint's export and record go,
+    /// then its files and hold. Answers the bytes freed; none where it was passed over (an
+    /// attempt or another call holds it, or it no longer qualifies). Stock is claimed in the
+    /// warm index first, as a warm kill claims it, and given back unless it was deleted.
+    fn delete_paused(
+        &self,
+        sandbox: SandboxId,
+        artifact: ArtifactId,
+        frozen: bool,
+    ) -> Result<Option<u64>> {
+        let core = &self.core;
+        if core.attempts.running(&sandbox) || core.gate.state(&sandbox).is_some() {
+            return Ok(None);
+        }
+        let claimed = if frozen {
+            if core.stock.held_for(&sandbox).is_some() {
+                return Ok(None);
+            }
+            match core.stock.claim(&sandbox, StockClaim::Kill) {
+                Ok(()) => true,
+                Err(None) => false,
+                Err(Some(_)) => return Ok(None),
+            }
+        } else {
+            false
         };
-        entry.state == NodeState::Paused
-            && entry.take_operation_id.is_none()
-            && entry.record.warm.is_none()
-            && entry.record.archive_target.as_deref() == Some(NO_ARCHIVE)
-            && !named_by_another(entry.sandbox_id, artifact, rows)
-            && publication_owed(&self.core, artifact).is_ok_and(|owed| !owed)
+        let deleted = self.delete_claimed(sandbox, artifact, frozen);
+        if claimed && !matches!(deleted, Ok(Some(_))) {
+            core.stock.unclaim(&sandbox);
+        }
+        deleted
     }
 
-    /// Deletes the paused `sandbox` the plan chose, judged again under its lock: its run ends
-    /// `disk_pressure`, and then its checkpoint's export, record, files and hold go at once.
-    /// Answers the bytes freed and whether it was frozen stock; none where it was passed over
-    /// (another call holds it, or it no longer qualifies).
-    fn delete_paused(&self, sandbox: SandboxId) -> Result<Option<(u64, bool)>> {
+    fn delete_claimed(
+        &self,
+        sandbox: SandboxId,
+        artifact: ArtifactId,
+        frozen: bool,
+    ) -> Result<Option<u64>> {
         let core = &self.core;
         let Some(_lock) = core.locks.try_acquire(sandbox) else {
             return Ok(None);
         };
+        // Read again under the lock: a resume, a kill, a take or an archive may have moved it
+        // since the pass listed it.
         let Some(entry) = core.row(&sandbox) else {
             return Ok(None);
         };
         let Some(snapshot) = entry.record.snapshot.clone() else {
             return Ok(None);
         };
-        let stock = is_frozen_stock(&entry);
-        if stock {
-            if core.stock.held_for(&sandbox).is_some()
-                || core.stock.claim(&sandbox, StockClaim::Kill).is_err()
-            {
-                return Ok(None);
-            }
-        } else if !core.settings.managed
-            || archive_standing(core, &sandbox, core.now_ms())?.is_some()
-            || !self.deletable(&entry, &core.store.live_rows())
+        let qualifies = core.settings.managed
+            && if frozen {
+                is_frozen_stock(&entry)
+            } else {
+                archives_nothing(&entry)
+            };
+        if entry.state != NodeState::Paused || snapshot.artifact_id != artifact || !qualifies {
+            return Ok(None);
+        }
+        let archived = core
+            .store
+            .node()
+            .read(|view| view.archive(&sandbox))
+            .context(StoreSnafu)?
+            .is_some();
+        if archived
+            || named_by_another(sandbox, &artifact, &core.store.live_rows())
+            || publication_owed(core, &artifact)?
         {
             return Ok(None);
         }
-        let bytes = checkpoint_bytes(Path::new(&snapshot.directory))
+        let directory = PathBuf::from(&snapshot.directory);
+        let hold = hold_of(core, &directory);
+        let bytes = checkpoint_bytes(&directory, hold.as_deref())
             .values()
             .fold(0u64, |sum, bytes| sum.saturating_add(*bytes));
-        let operation = OperationId::new_create();
-        if let Err(error) = end_run(core, &entry, &operation, None, Some(DISK_PRESSURE), false) {
-            core.stock.unclaim(&sandbox);
-            return Err(error);
+        if let Err(error) = core.publication.stop(sandbox) {
+            tracing::debug!(%sandbox, %error, "a publication of a relieved sandbox did not stop");
         }
-        drop_checkpoint(core, snapshot.artifact_id)?;
-        Ok(Some((bytes, stock)))
+        end_run(
+            core,
+            &entry,
+            &OperationId::new_create(),
+            None,
+            Some(DISK_PRESSURE),
+            false,
+        )?;
+        // A pause's encode ends with the paused state: a later encode writes nothing.
+        crate::entry::encode::end_pause_encode(core, sandbox);
+        // The checkpoint goes now, not at a release, so the next reading sees its bytes gone.
+        // Its record goes first: files a failure leaves are the sweep's.
+        let freed = match drop_checkpoint(core, artifact) {
+            Ok(_) if !directory.exists() => bytes,
+            Ok(_) => 0,
+            Err(error) => {
+                tracing::warn!(%sandbox, %artifact, %error,
+                    "a relieved checkpoint was not dropped");
+                0
+            }
+        };
+        Ok(Some(freed))
     }
-}
-
-/// Whether a live row other than `sandbox`'s names `artifact`: as the checkpoint it stands on
-/// or the one it started from.
-fn named_by_another(sandbox: SandboxId, artifact: &ArtifactId, rows: &[Arc<SandboxEntry>]) -> bool {
-    rows.iter().any(|other| {
-        other.sandbox_id != sandbox
-            && (other.record.checkpoint() == Some(artifact)
-                || other.record.start.checkpoint.as_ref() == Some(artifact))
-    })
 }
 
 #[cfg(test)]

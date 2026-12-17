@@ -74,6 +74,16 @@ impl Attempts {
         }
     }
 
+    /// Cancels every running attempt, as a stopping process does: each wait of its start sees
+    /// the cancel at its next poll. Answers how many ran.
+    pub fn cancel_all(&self) -> usize {
+        let map = self.map.lock();
+        for attempt in map.values() {
+            attempt.cancel.cancel();
+        }
+        map.len()
+    }
+
     /// Whether an attempt of `sandbox` runs.
     pub fn running(&self, sandbox: &SandboxId) -> bool {
         self.map.lock().contains_key(sandbox)

@@ -5,12 +5,12 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
-use agentrun_identity::SandboxId;
+use agentrun_identity::{ArtifactId, SandboxId};
 use agentrun_node_store::NodeState;
 
 use super::{
     ARCHIVES_FORWARD_PER_PASS, DELETIONS_PER_PASS, DISK_PRESSURE, Pause, Standing,
-    checkpoint_bytes, plan,
+    checkpoint_bytes, holdings, plan,
 };
 use crate::subsystems::TemplateHooks;
 use crate::testing::{FakeNode, mutation, sandbox};
@@ -19,8 +19,10 @@ use crate::{ArchiveOwner, ArchivePlan, PauseRequest, StartOptions};
 // ---------------------------------------------------------------- the plan
 
 fn pause(at: i64, device: u64, bytes: u64, standing: Standing) -> Pause {
+    let sandbox = sandbox();
     Pause {
-        sandbox: sandbox(),
+        sandbox,
+        artifact: ArtifactId::new_v7(false, sandbox.tenant()),
         updated_at_ms: at,
         bytes: BTreeMap::from([(device, bytes)]),
         standing,
@@ -99,13 +101,13 @@ fn a_pass_brings_forward_at_most_sixteen_archives_and_deletes_at_most_four() {
 }
 
 #[test]
-fn a_standalone_node_deletes_no_tenant_s_pause_and_frozen_stock_goes_first_on_any_node() {
+fn a_standalone_node_deletes_nothing_and_frozen_stock_goes_first_on_a_managed_node() {
     let tenant = pause(1, 1, 100, Standing::Deletable);
     let stock = pause(9, 1, 100, Standing::FrozenStock);
     let pauses = [tenant.clone(), stock.clone()];
     let standalone = plan(short(1, 500), &pauses, false);
-    assert_eq!(standalone.delete, vec![stock.sandbox]);
-    // On a managed node too the stock goes before a colder tenant's pause.
+    assert!(standalone.delete.is_empty(), "{standalone:?}");
+    // On a managed node the stock goes before a colder tenant's pause.
     let managed = plan(short(1, 100), &pauses, true);
     assert_eq!(managed.delete, vec![stock.sandbox]);
     let managed = plan(short(1, 500), &pauses, true);
@@ -131,10 +133,44 @@ fn a_checkpoint_counts_its_files_of_one_link_and_its_hold_s() {
         + allocated(hold.join("disk"));
     let device = fs::metadata(&checkpoint).unwrap().dev();
     assert_eq!(
-        checkpoint_bytes(&checkpoint),
+        checkpoint_bytes(&checkpoint, Some(&hold)),
         BTreeMap::from([(device, expected)])
     );
-    assert!(checkpoint_bytes(&dir.path().join("gone")).is_empty());
+    assert!(checkpoint_bytes(&dir.path().join("gone"), None).is_empty());
+}
+
+#[test]
+fn a_pause_off_the_short_filesystem_is_not_walked() {
+    let dir = tempfile::tempdir().unwrap();
+    let checkpoint = dir.path().join("data/snapshots/c1");
+    let hold = dir.path().join("data/deltas/holds/c1");
+    fs::create_dir_all(&checkpoint).unwrap();
+    fs::create_dir_all(&hold).unwrap();
+    fs::write(checkpoint.join("memory"), vec![1u8; 20_000]).unwrap();
+    fs::write(hold.join("disk"), vec![3u8; 9_000]).unwrap();
+    let device = fs::metadata(&checkpoint).unwrap().dev();
+    let short = BTreeMap::from([(device, 1_000_000)]);
+    // On the short filesystem, both are walked.
+    let real = |path: &std::path::Path| fs::metadata(path).ok().map(|meta| meta.dev());
+    assert_eq!(
+        holdings(&checkpoint, Some(&hold), &short, real),
+        checkpoint_bytes(&checkpoint, Some(&hold))
+    );
+    // Put elsewhere, neither is read, although their files are on the short device.
+    let looked = std::cell::RefCell::new(Vec::new());
+    let elsewhere = |path: &std::path::Path| {
+        looked.borrow_mut().push(path.to_path_buf());
+        Some(device + 1)
+    };
+    assert!(holdings(&checkpoint, Some(&hold), &short, elsewhere).is_empty());
+    assert_eq!(*looked.borrow(), vec![checkpoint.clone(), hold.clone()]);
+    // Only the part on the short filesystem is walked.
+    let split = |path: &std::path::Path| Some(if path == hold { device } else { device + 1 });
+    let walked = holdings(&checkpoint, Some(&hold), &short, split);
+    assert_eq!(walked, checkpoint_bytes(&hold, None));
+    // A filesystem that needs nothing more is not walked either.
+    let met = BTreeMap::from([(device, 0)]);
+    assert!(holdings(&checkpoint, Some(&hold), &met, real).is_empty());
 }
 
 // ---------------------------------------------------------------- the engine
@@ -277,15 +313,15 @@ fn a_delayed_archive_is_brought_forward_and_no_pause_is_deleted_for_what_it_cove
     // The archive is due now: the next pass of the archives starts it.
     let core = &node.engine().core;
     assert_eq!(
-        super::archive_standing(core, &archived, core.now_ms()).unwrap(),
-        Some(super::ArchiveStanding::UnderWay)
+        crate::entry::archive::archive_standings(core, core.now_ms())
+            .unwrap()
+            .get(&archived),
+        Some(&super::ArchiveStanding::UnderWay)
     );
 }
 
-#[test]
-fn a_standalone_node_deletes_frozen_stock_and_no_tenant_s_pause() {
-    let node = node(false);
-    let tenant = paused(&node, Some("none"), 300_000);
+/// Frozen stock built and paused on a checkpoint that holds `bytes` more.
+fn stock(node: &FakeNode, bytes: usize) -> SandboxId {
     let stock = sandbox();
     node.engine()
         .build_frozen(crate::entry::warm::warm_request(
@@ -294,16 +330,135 @@ fn a_standalone_node_deletes_frozen_stock_and_no_tenant_s_pause() {
         ))
         .unwrap();
     node.engine().run_chores();
-    fill(&checkpoint_of(&node, stock), 100_000);
+    assert_eq!(state(node, stock), NodeState::Paused);
+    fill(&checkpoint_of(node, stock), bytes);
+    node.clock.advance(1_000);
+    stock
+}
+
+fn listed(node: &FakeNode, id: SandboxId) -> bool {
+    node.engine()
+        .core
+        .stock
+        .list()
+        .iter()
+        .any(|view| view.sandbox_id == id)
+}
+
+#[test]
+fn a_standalone_node_deletes_no_frozen_stock_and_no_tenant_s_pause() {
+    let node = node(false);
+    let tenant = paused(&node, Some("none"), 300_000);
+    let stock = stock(&node, 100_000);
+    let checkpoints = [checkpoint_of(&node, tenant), checkpoint_of(&node, stock)];
     read_at(&node, 990_000);
     let report = node.engine().relieve_disk();
+    assert_eq!(report.short, 1);
+    assert_eq!(
+        (report.stock_deleted, report.paused_deleted),
+        (0, 0),
+        "{report:?}"
+    );
+    assert_eq!(state(&node, stock), NodeState::Paused);
+    assert_eq!(state(&node, tenant), NodeState::Paused);
+    for checkpoint in &checkpoints {
+        assert!(checkpoint.join("relief-fill").exists());
+    }
+    assert!(listed(&node, stock), "the warm index still lists the stock");
+}
+
+#[test]
+fn frozen_stock_goes_before_a_tenants_checkpoint_and_a_standalone_node_keeps_both() {
+    let managed = node(true);
+    let tenant = paused(&managed, Some("none"), 300_000);
+    let frozen = stock(&managed, 300_000);
+    read_at(&managed, 970_000);
+    let report = managed.engine().relieve_disk();
     assert_eq!(
         (report.stock_deleted, report.paused_deleted),
         (1, 1),
         "{report:?}"
     );
-    assert_eq!(state(&node, stock), NodeState::Ended);
-    assert_eq!(state(&node, tenant), NodeState::Paused);
+    let row = managed.engine().get(frozen).unwrap();
+    assert_eq!(row.state(), NodeState::Ended);
+    assert_eq!(row.end_reason(), Some(DISK_PRESSURE));
+    assert!(!listed(&managed, frozen), "the warm index forgot the stock");
+    assert_eq!(state(&managed, tenant), NodeState::Paused);
+
+    let standalone = node(false);
+    let tenant = paused(&standalone, Some("none"), 300_000);
+    let frozen = stock(&standalone, 300_000);
+    read_at(&standalone, 970_000);
+    let report = standalone.engine().relieve_disk();
+    assert_eq!(report.paused_deleted, 0, "{report:?}");
+    assert_eq!(state(&standalone, frozen), NodeState::Paused);
+    assert_eq!(state(&standalone, tenant), NodeState::Paused);
+}
+
+#[test]
+fn frozen_stock_another_row_started_from_is_kept() {
+    let node = node(true);
+    let stock = stock(&node, 300_000);
+    let artifact = node.engine().get(stock).unwrap().checkpoint().unwrap();
+    // A live row that started from the stock's checkpoint.
+    let other = sandbox();
+    node.engine().create(node.boot_request(other)).unwrap();
+    let core = &node.engine().core;
+    let mut draft = core.row(&other).unwrap().to_draft();
+    draft.record.start.checkpoint = Some(artifact);
+    core.commit(
+        &agentrun_identity::OperationId::new_create(),
+        agentrun_node_store::WriterUse::Step,
+        other,
+        Some(draft),
+        &[],
+        None,
+    )
+    .unwrap();
+    read_at(&node, 990_000);
+    let report = node.engine().relieve_disk();
+    assert_eq!(
+        (report.stock_deleted, report.paused_deleted),
+        (0, 0),
+        "{report:?}"
+    );
+    assert_eq!(state(&node, stock), NodeState::Paused);
+    assert!(listed(&node, stock));
+}
+
+#[test]
+fn a_relieved_checkpoint_loses_its_record_before_its_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let node = node(true);
+    let id = paused(&node, Some("none"), 300_000);
+    let checkpoint = checkpoint_of(&node, id);
+    let artifact = node.engine().get(id).unwrap().checkpoint().unwrap();
+    // A directory whose entries cannot be unlinked fails the removal of its files.
+    fs::set_permissions(&checkpoint, fs::Permissions::from_mode(0o555)).unwrap();
+    if fs::write(checkpoint.join("probe"), b"x").is_ok() {
+        // A privileged user writes through the mode: the failure cannot be staged.
+        fs::set_permissions(&checkpoint, fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    read_at(&node, 970_000);
+    let report = node.engine().relieve_disk();
+    fs::set_permissions(&checkpoint, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(report.paused_deleted, 1, "{report:?}");
+    assert_eq!(report.paused_deleted_bytes, 0, "nothing was freed");
+    assert_eq!(state(&node, id), NodeState::Ended);
+    let record = node
+        .engine()
+        .store()
+        .node()
+        .read(|view| view.artifact(&artifact))
+        .unwrap();
+    assert!(record.is_none(), "the record went first");
+    assert!(checkpoint.exists(), "the files stayed");
+    // The files belong to no record: the sweep of unclaimed checkpoints takes them.
+    read_at(&node, 0);
+    let report = node.engine().sweep();
+    assert!(report.orphans_removed >= 1, "{report:?}");
+    assert!(!checkpoint.exists());
 }
 
 #[test]
@@ -356,4 +511,59 @@ fn the_sweep_of_a_standalone_node_at_ninety_nine_deletes_nothing() {
     assert_eq!(report.relief.short, 1);
     assert_eq!(report.relief.paused_deleted, 0, "{:?}", report.relief);
     assert_eq!(state(&node, id), NodeState::Paused);
+}
+
+/// A sandbox archived and ended, whose committed archive left a kept copy holding `bytes` more:
+/// the sandbox and the kept copy's directory.
+fn kept_copy(node: &FakeNode, bytes: usize) -> (SandboxId, PathBuf) {
+    let archived = sandbox();
+    node.engine().create(node.boot_request(archived)).unwrap();
+    node.engine()
+        .pause(
+            archived,
+            PauseRequest {
+                archived: true,
+                ..pause_request()
+            },
+        )
+        .unwrap();
+    let artifact = node.engine().get(archived).unwrap().checkpoint().unwrap();
+    for _ in 0..8 {
+        let engine = node.engine();
+        engine.run_archives();
+        for status in engine.owed_publications().unwrap() {
+            engine.turn_publication(status.artifact_id).unwrap();
+        }
+    }
+    assert_eq!(state(node, archived), NodeState::Ended);
+    let kept = crate::entry::create::load_checkpoint(&node.engine().core, &artifact).unwrap();
+    let directory = PathBuf::from(&kept.directory);
+    fill(&directory, bytes);
+    (archived, directory)
+}
+
+#[test]
+fn a_kept_copy_under_an_unarchive_is_not_evicted() {
+    let node = node(true);
+    let (archived, directory) = kept_copy(&node, 50_000);
+    read_at(&node, 880_000);
+    // An unarchive holds the sandbox's lock while it restores from the copy.
+    let lock = node.engine().core.locks.try_acquire(archived).unwrap();
+    let report = node.engine().relieve_disk();
+    assert_eq!(report.kept_evicted, 0, "{report:?}");
+    assert!(directory.exists());
+    drop(lock);
+    // An attempt in flight keeps it too.
+    let attempt = node.engine().core.attempts.enter(
+        archived,
+        std::time::Instant::now() + std::time::Duration::from_secs(60),
+    );
+    let report = node.engine().relieve_disk();
+    assert_eq!(report.kept_evicted, 0, "{report:?}");
+    assert!(directory.exists());
+    drop(attempt);
+    // Released, the next pass evicts it.
+    let report = node.engine().relieve_disk();
+    assert_eq!(report.kept_evicted, 1, "{report:?}");
+    assert!(!directory.exists());
 }

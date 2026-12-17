@@ -61,6 +61,9 @@ pub struct InventoryReport {
     pub unreserved: usize,
     /// Run directories of VMMs that are gone, removed.
     pub gone_removed: usize,
+    /// What the delta roots held that no live process and no live run owns, removed: chain
+    /// directories, holds whose owner is gone, pins and partial folds.
+    pub deltas_swept: usize,
     /// Operations whose sandbox is gone, recorded.
     pub orphan_operations: usize,
     /// The flat memory catalog's reconcile.
@@ -167,6 +170,9 @@ impl<D: Driver + 'static> Engine<D> {
                 report.gone_removed += 1;
             }
         }
+        // Before anything restores, captures or pins: what a gone VMM or a crashed capture
+        // left in the delta roots belongs to no one now.
+        report.deltas_swept = self.sweep_delta_roots(&found);
         let mut owned: HashMap<SandboxId, Vec<DiscoveredVm>> = HashMap::new();
         for vm in found.owned {
             owned
@@ -328,6 +334,69 @@ impl<D: Driver + 'static> Engine<D> {
     }
 
     /// Discovers the live VMMs, retrying a discovery that fails retryably, 1 s doubling to 30 s.
+    /// Sweeps each delta root as the driver's start does: every pin and partial fold, each
+    /// hold whose owner is gone, and each chain directory that no live VMM process and no live
+    /// run owns. A process's directory lives while its run directory does; a run's
+    /// `<sandbox>.g<generation>` while a discovered VMM claims its sandbox or its row has not
+    /// ended. A name of neither form is kept. Answers how many went.
+    fn sweep_delta_roots(&self, found: &agentrun_vmm_driver::discovery::Discovery) -> usize {
+        let core = &self.core;
+        let run_dirs = core
+            .settings
+            .system_dir
+            .join(agentrun_vmm_driver::jail::run_dir::VMS_DIR);
+        let claimed: std::collections::HashSet<SandboxId> = found
+            .owned
+            .iter()
+            .map(|vm| vm.manifest.owner_lease.sandbox_id)
+            .collect();
+        let lives = |name: &str| {
+            if name.parse::<BackendId>().is_ok() {
+                return run_dirs.join(name).exists();
+            }
+            match run_name_sandbox(name) {
+                Some(sandbox) => {
+                    claimed.contains(&sandbox)
+                        || core
+                            .row(&sandbox)
+                            .is_some_and(|entry| entry.state != NodeState::Ended)
+                }
+                None => true,
+            }
+        };
+        let mut swept = 0;
+        for root in core.shards.roots() {
+            match agentrun_chains::recovery::sweep_at_start(root, lives) {
+                Ok(report) => {
+                    let count = report.vms.len()
+                        + report.holds.len()
+                        + report.pins.len()
+                        + report.partial_folds.len();
+                    if count > 0 || !report.temporaries.is_empty() {
+                        tracing::info!(
+                            root = %root.path().display(),
+                            vms = report.vms.len(),
+                            holds = report.holds.len(),
+                            pins = report.pins.len(),
+                            partial_folds = report.partial_folds.len(),
+                            temporaries = report.temporaries.len(),
+                            "removed the deltas a previous process left"
+                        );
+                    }
+                    swept += count;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        root = %root.path().display(),
+                        %error,
+                        "a delta root was not swept at the start; the next start sweeps it"
+                    );
+                }
+            }
+        }
+        swept
+    }
+
     fn discover(&self) -> Result<agentrun_vmm_driver::discovery::Discovery> {
         let core = &self.core;
         let mut wait = Duration::from_secs(1);
@@ -379,12 +448,8 @@ impl<D: Driver + 'static> Engine<D> {
 
     /// Files an adopted VMM for its row and watches its exit.
     fn hold(&self, sandbox: SandboxId, live: LiveVm<D::Vm>, report: &mut InventoryReport) {
-        self.core.launched(
-            sandbox,
-            live.generation,
-            &live.vm,
-            self.core.adopted(live.backend_id),
-        );
+        self.core
+            .launched_adopted(sandbox, live.generation, &live.vm);
         self.core.live.file(sandbox, live);
         report.adopted += 1;
     }
@@ -581,12 +646,7 @@ impl<D: Driver + 'static> Engine<D> {
                     if let Some(vm) = vm
                         && let Some(live) = self.adopt(&vm, vm.manifest.owner_lease.generation)
                     {
-                        core.launched(
-                            sandbox,
-                            live.generation,
-                            &live.vm,
-                            core.adopted(live.backend_id),
-                        );
+                        core.launched_adopted(sandbox, live.generation, &live.vm);
                         core.live.file(sandbox, live);
                     }
                     self.fail_operation(&operation, Disposition::NotApplied)?;
@@ -628,12 +688,7 @@ impl<D: Driver + 'static> Engine<D> {
                         // guest never received its environment and application, so nothing
                         // finalizes it.
                         if let Some(live) = self.adopt(&vm, generation) {
-                            core.launched(
-                                sandbox,
-                                live.generation,
-                                &live.vm,
-                                core.adopted(live.backend_id),
-                            );
+                            core.launched_adopted(sandbox, live.generation, &live.vm);
                             core.live.file(sandbox, live);
                         }
                         self.quarantine(entry, Some(vm.backend_id), Some(&operation), report)
@@ -649,12 +704,7 @@ impl<D: Driver + 'static> Engine<D> {
                         };
                         // The restored VM survived: the restore is finalized, and settling
                         // asks its guest.
-                        core.launched(
-                            sandbox,
-                            live.generation,
-                            &live.vm,
-                            core.adopted(live.backend_id),
-                        );
+                        core.launched_adopted(sandbox, live.generation, &live.vm);
                         report.adopted += 1;
                         let execution = ExecutionId::of_local_resume(operation.operation_id);
                         let draft = advance(&operation.to_draft(), OperationPhase::Restoring);
@@ -702,12 +752,7 @@ impl<D: Driver + 'static> Engine<D> {
                 if let Some(vm) = vm
                     && let Some(live) = self.adopt(&vm, vm.manifest.owner_lease.generation)
                 {
-                    core.launched(
-                        sandbox,
-                        live.generation,
-                        &live.vm,
-                        core.adopted(live.backend_id),
-                    );
+                    core.launched_adopted(sandbox, live.generation, &live.vm);
                     core.live.file(sandbox, live);
                 }
                 let draft = operation.to_draft();
@@ -756,12 +801,7 @@ impl<D: Driver + 'static> Engine<D> {
                 if let Some(vm) = vm
                     && let Some(live) = self.adopt(&vm, vm.manifest.owner_lease.generation)
                 {
-                    core.launched(
-                        sandbox,
-                        live.generation,
-                        &live.vm,
-                        core.adopted(live.backend_id),
-                    );
+                    core.launched_adopted(sandbox, live.generation, &live.vm);
                     core.live.file(sandbox, live);
                 }
                 Ok(())
@@ -807,12 +847,7 @@ impl<D: Driver + 'static> Engine<D> {
                     return self.quarantine(entry, Some(vm.backend_id), operations.first(), report);
                 };
                 // Filed with its launch, so its exit releases what its start laid out.
-                core.launched(
-                    sandbox,
-                    live.generation,
-                    &live.vm,
-                    core.adopted(live.backend_id),
-                );
+                core.launched_adopted(sandbox, live.generation, &live.vm);
                 core.live.file(sandbox, live);
             }
             None => {
@@ -1272,6 +1307,13 @@ fn captured_on_disk<D: Driver + 'static>(
         },
         directory: directory.to_path_buf(),
     })
+}
+
+/// The sandbox a run's chain-directory name `<sandbox>.g<generation>` names.
+fn run_name_sandbox(name: &str) -> Option<SandboxId> {
+    let (sandbox, generation) = name.rsplit_once(".g")?;
+    generation.parse::<u64>().ok()?;
+    sandbox.parse().ok()
 }
 
 #[cfg(test)]

@@ -268,7 +268,7 @@ fn serve_control(configuration: NodeConfiguration, dev: bool) -> Result<ExitCode
         .enable_all()
         .build()
         .map_err(|error| DaemonError::refused(format!("the runtime cannot start: {error}")))?;
-    runtime.block_on(async move {
+    let served = runtime.block_on(async move {
         let stop = CancellationToken::new();
         tokio::spawn({
             let stop = stop.clone();
@@ -288,6 +288,10 @@ fn serve_control(configuration: NodeConfiguration, dev: bool) -> Result<ExitCode
                 control::serve::<CloudHypervisorDriver>(configuration, manager, stop).await
             }
         }
-    })?;
+    });
+    // The stop drained the engine's calls; a blocking call still running holds the exit for a
+    // second at most.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+    served?;
     Ok(ExitCode::SUCCESS)
 }

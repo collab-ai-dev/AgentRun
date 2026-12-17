@@ -45,6 +45,8 @@ pub struct SweepReport {
     pub own_pause_failures: usize,
     /// Checkpoint and staging directories removed.
     pub orphans_removed: usize,
+    /// Holds of sealed deltas whose checkpoint is gone, released past their grace.
+    pub holds_released: usize,
     /// Kept copies of committed archives removed past their age.
     pub kept_copies_removed: usize,
     /// History retention's pass.
@@ -139,6 +141,8 @@ impl<D: Driver + 'static> Engine<D> {
         report.own_pauses += idle;
         report.own_pause_failures = failures;
         report.orphans_removed = self.remove_orphans();
+        // A checkpoint the orphan sweep just removed releases its hold in the same pass.
+        report.holds_released = self.release_orphan_holds();
         report.kept_copies_removed = self.remove_kept_copies();
         if core.store.degraded().is_none() {
             report.custody = self.reconcile_custody();
@@ -587,6 +591,40 @@ impl<D: Driver + 'static> Engine<D> {
                 OwnPause::Failed
             }
         }
+    }
+
+    /// Releases each hold of each delta root whose owner checkpoint is gone, once older than
+    /// the orphan guard (and the terminal retention, where shorter): a capture holds its deltas
+    /// before it publishes its directory. Answers how many went.
+    fn release_orphan_holds(&self) -> usize {
+        let core = &self.core;
+        let grace = core
+            .settings
+            .orphan_age_guard
+            .min(core.store.config().terminal_retention);
+        let now = SystemTime::now();
+        let mut released = 0;
+        for root in core.shards.roots() {
+            match agentrun_chains::recovery::sweep_orphan_holds(root, grace, now) {
+                Ok(holds) if !holds.is_empty() => {
+                    tracing::info!(
+                        root = %root.path().display(),
+                        holds = holds.len(),
+                        "released the holds of checkpoints that are gone"
+                    );
+                    released += holds.len();
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        root = %root.path().display(),
+                        %error,
+                        "the holds of a delta root were not swept"
+                    );
+                }
+            }
+        }
+        released
     }
 
     /// Removes each checkpoint directory no row, sealing step or artifact claims, and each staging

@@ -140,3 +140,41 @@ fn a_node_of_one_data_directory_is_never_refused_root_full() {
     // Not swept: the pressure is not read, and the one directory is never judged alone.
     node.engine().create(node.boot_request(sandbox())).unwrap();
 }
+
+#[test]
+fn a_sweep_releases_each_hold_whose_checkpoint_is_gone_past_its_grace_and_keeps_the_rest() {
+    let node = FakeNode::with(crate::subsystems::TemplateHooks::default(), |settings| {
+        settings.orphan_age_guard = std::time::Duration::ZERO;
+    });
+    let root = agentrun_chains::DeltaRoot::open(&node.settings.data_dir.join("deltas")).unwrap();
+    let checkpoints = node.dir.path().join("hold-owners");
+    std::fs::create_dir_all(&checkpoints).unwrap();
+    let kept_owner = checkpoints.join("kept");
+    std::fs::create_dir_all(&kept_owner).unwrap();
+    let kept = agentrun_chains::Hold::create(&root, "kept", &kept_owner).unwrap();
+    let gone_owner = checkpoints.join("gone");
+    std::fs::create_dir_all(&gone_owner).unwrap();
+    let gone = agentrun_chains::Hold::create(&root, "gone", &gone_owner).unwrap();
+    std::fs::remove_dir(&gone_owner).unwrap();
+
+    let report = node.engine().sweep();
+    assert_eq!(report.holds_released, 1, "{report:?}");
+    assert!(!gone.dir().exists());
+    assert!(kept.dir().is_dir());
+    assert_eq!(node.engine().sweep().holds_released, 0);
+}
+
+#[test]
+fn a_sweep_keeps_a_hold_whose_checkpoint_is_gone_within_its_grace() {
+    let node = FakeNode::with(crate::subsystems::TemplateHooks::default(), |settings| {
+        settings.orphan_age_guard = std::time::Duration::from_secs(600);
+    });
+    let root = agentrun_chains::DeltaRoot::open(&node.settings.data_dir.join("deltas")).unwrap();
+    let owner = node.dir.path().join("hold-owner");
+    std::fs::create_dir_all(&owner).unwrap();
+    let hold = agentrun_chains::Hold::create(&root, "young", &owner).unwrap();
+    std::fs::remove_dir(&owner).unwrap();
+    // A capture holds its deltas before it publishes its directory.
+    assert_eq!(node.engine().sweep().holds_released, 0);
+    assert!(hold.dir().is_dir());
+}

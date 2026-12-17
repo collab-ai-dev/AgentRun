@@ -46,3 +46,21 @@ fn a_cancel_and_a_passed_deadline_refuse_the_attempt() {
         Err(EngineError::BudgetExhausted { .. })
     ));
 }
+
+#[test]
+fn cancel_all_cancels_every_running_attempt() {
+    let attempts = Arc::new(Attempts::new());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let Entered::Mine(first) = attempts.enter(sandbox(), deadline) else {
+        panic!("first");
+    };
+    let Entered::Mine(second) = attempts.enter(sandbox(), deadline) else {
+        panic!("second");
+    };
+    assert_eq!(attempts.cancel_all(), 2);
+    for guard in [&first, &second] {
+        assert!(matches!(guard.check(), Err(EngineError::Cancelled { .. })));
+    }
+    drop((first, second));
+    assert_eq!(attempts.cancel_all(), 0, "no attempt runs");
+}

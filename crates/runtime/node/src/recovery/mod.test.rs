@@ -34,3 +34,62 @@ fn a_restart_killed_at_the_adoption_of_a_vmm_leaves_it_to_the_next_restart() {
     assert_eq!(after.execution_id(), before.execution_id());
     assert_eq!(after.backend_id(), before.backend_id());
 }
+
+#[test]
+fn a_restart_takes_back_the_tap_queues_its_adopted_vmms_hold_for_their_runs_network() {
+    let mut node = FakeNode::new();
+    node.host.hold_tap_queues(2);
+    let id = node.create();
+    assert!(
+        node.network.taken_back.lock().is_empty(),
+        "a VMM the node started itself is lent its queue, not taken back from"
+    );
+    let generation = node.network.launched.lock()[0].1;
+    node.restart();
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Running);
+    assert_eq!(*node.network.taken_back.lock(), vec![(id, generation, 2)]);
+}
+
+#[test]
+fn a_restart_sweeps_the_deltas_no_run_and_no_process_owns_and_keeps_every_live_runs() {
+    let mut node = FakeNode::local();
+    let id = node.create();
+    let backend = node.engine().get(id).unwrap().backend_id();
+    node.crash();
+    let root = agentrun_chains::DeltaRoot::open(&node.settings.data_dir.join("deltas")).unwrap();
+    let live: Vec<String> = std::fs::read_dir(root.vms())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(!live.is_empty(), "the live run laid nothing out");
+    let gone_process =
+        agentrun_identity::BackendId::new(agentrun_identity::BackendKind::Firecracker, 1, 9_999)
+            .unwrap()
+            .to_string();
+    root.vm(&gone_process).unwrap();
+    let gone_run = format!("{}.g1", crate::testing::sandbox());
+    root.vm(&gone_run).unwrap();
+    root.vm("not-a-run").unwrap();
+    agentrun_chains::Pin::create(&root, "publish-left").unwrap();
+    std::fs::write(root.merging().join(".x.fold.1.2.tmp"), b"partial").unwrap();
+
+    let engine = node.open();
+    let (report, _) = engine.start().unwrap();
+    node.engine = Some(engine);
+    assert_eq!(report.deltas_swept, 4, "{report:?}");
+    assert!(!root.vms().join(&gone_process).exists());
+    assert!(!root.vms().join(&gone_run).exists());
+    assert!(root.vms().join("not-a-run").exists());
+    assert!(!root.pins().join("publish-left").exists());
+    assert!(!root.merging().join(".x.fold.1.2.tmp").exists());
+    for name in &live {
+        assert!(
+            std::fs::symlink_metadata(root.vms().join(name)).is_ok(),
+            "the live run's {name} went"
+        );
+    }
+    let read = node.engine().get(id).unwrap();
+    assert_eq!(read.state(), NodeState::Running);
+    assert_eq!(read.backend_id(), backend);
+}
