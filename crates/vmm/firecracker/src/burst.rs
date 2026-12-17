@@ -140,15 +140,25 @@ impl Drop for DeviceSlot<'_> {
     }
 }
 
-/// The numbers of the block devices among `paths`, each once; a path that is no block device
-/// (a local file) or does not stat names none.
+/// The numbers of the block devices among `paths`, each once and in order: the devices a memory
+/// maps, whatever node or link names each. A path that is no block device (a local file) or does
+/// not stat names none.
 pub fn device_numbers<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Vec<u64> {
-    let mut numbers: Vec<u64> = paths
-        .into_iter()
-        .filter_map(|path| std::fs::metadata(path).ok())
-        .filter(|meta| meta.file_type().is_block_device())
-        .map(|meta| meta.rdev())
-        .collect();
+    numbers_by(paths, number_of)
+}
+
+/// The number of the block device `path` names, following links; none for anything else.
+fn number_of(path: &Path) -> Option<u64> {
+    let meta = std::fs::metadata(path).ok()?;
+    meta.file_type().is_block_device().then(|| meta.rdev())
+}
+
+/// The numbers `number` gives the paths, each once and in order.
+fn numbers_by<'a>(
+    paths: impl IntoIterator<Item = &'a Path>,
+    number: impl Fn(&Path) -> Option<u64>,
+) -> Vec<u64> {
+    let mut numbers: Vec<u64> = paths.into_iter().filter_map(number).collect();
     numbers.sort_unstable();
     numbers.dedup();
     numbers

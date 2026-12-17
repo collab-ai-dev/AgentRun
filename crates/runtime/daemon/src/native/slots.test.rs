@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agentrun_identity::SandboxId;
+use agentrun_identity::{BackendId, BackendKind, SandboxId};
 use agentrun_net::{HubTables, Ipam};
 
 use super::SlotBook;
@@ -39,6 +39,28 @@ fn refill(book: &SlotBook) {
             return;
         }
     }
+}
+
+fn vmm(sequence: u64) -> BackendId {
+    BackendId::new(BackendKind::Firecracker, 1, sequence).unwrap()
+}
+
+/// A descriptor standing for a copy of a TAP queue a VMM held.
+fn copy() -> std::os::fd::OwnedFd {
+    std::os::fd::OwnedFd::from(tempfile::tempfile().unwrap())
+}
+
+/// The book of the next process over the same record and kernel, keeping one slot ready.
+fn next_book(dir: &std::path::Path, kernel: &FakeKernel) -> SlotBook {
+    let settings = settings(dir, 1, 4, 1);
+    SlotBook::new(
+        settings.names.clone(),
+        HubTables::new(settings.hub.clone()),
+        Arc::new(kernel.clone()),
+        Ipam::new(&settings.ipam).unwrap(),
+        settings.slots.clone(),
+    )
+    .unwrap()
 }
 
 #[test]
@@ -440,4 +462,186 @@ fn a_restarted_process_states_the_slots_its_runs_hold_again_so_restated_admits_n
     assert_eq!(admit.interface, held.tap.as_str());
     // The run's claim of the slot it held finds it stated already.
     assert_eq!(next.claimed(&sandbox(0)).unwrap().0, 3);
+}
+
+#[test]
+fn a_released_slot_waits_for_the_exit_of_the_vmm_launched_for_its_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let (book, _kernel) = book(dir.path(), 0, 4, 1);
+    book.claim(sandbox(0), 1, Instant::now()).unwrap();
+    book.lend(&sandbox(0)).unwrap().unwrap();
+    book.vmm_launched(&sandbox(0), 1, vmm(1));
+    book.release(&sandbox(0)).unwrap();
+    refill(&book);
+    assert_eq!(book.returning().0, 1, "released, its VMM still exiting");
+    assert_eq!(book.exiting(), 1);
+    // An exit of another VMM, or of the same VMM at another run, is not its exit.
+    book.vmm_exited(&sandbox(0), 1, vmm(2));
+    book.vmm_exited(&sandbox(0), 2, vmm(1));
+    assert_eq!(book.exiting(), 1);
+    book.vmm_exited(&sandbox(0), 1, vmm(1));
+    assert_eq!(book.exiting(), 0);
+    refill(&book);
+    assert_eq!(book.returning().0, 0);
+    assert_eq!(book.ready(), 1, "recycled into the stock");
+}
+
+#[test]
+fn a_lend_whose_start_launched_no_vmm_holds_no_released_slot_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (book, kernel) = book(dir.path(), 0, 4, 1);
+    book.claim(sandbox(0), 1, Instant::now()).unwrap();
+    book.lend(&sandbox(0)).unwrap().unwrap();
+    book.release(&sandbox(0)).unwrap();
+    assert_eq!(book.exiting(), 0);
+    refill(&book);
+    assert_eq!(book.ready(), 1, "recycled, not destroyed");
+    assert!(kernel.state.lock().hub.contains(&"a slot's recycle"));
+}
+
+#[test]
+fn a_slot_whose_vmms_exited_before_its_release_is_ready_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (book, _kernel) = book(dir.path(), 0, 4, 1);
+    book.claim(sandbox(0), 1, Instant::now()).unwrap();
+    book.vmm_launched(&sandbox(0), 1, vmm(1));
+    book.vmm_launched(&sandbox(0), 1, vmm(2));
+    // A launch told twice counts once.
+    book.vmm_launched(&sandbox(0), 1, vmm(2));
+    book.vmm_exited(&sandbox(0), 1, vmm(1));
+    book.release(&sandbox(0)).unwrap();
+    assert_eq!(book.exiting(), 1, "the second VMM still holds the queue");
+    book.vmm_exited(&sandbox(0), 1, vmm(2));
+    assert_eq!(book.exiting(), 0);
+    refill(&book);
+    assert_eq!(book.ready(), 1);
+    // An exit told again changes nothing.
+    book.vmm_exited(&sandbox(0), 1, vmm(2));
+    assert_eq!((book.exiting(), book.ready()), (0, 1));
+}
+
+#[test]
+fn a_launch_of_another_run_or_of_a_sandbox_with_no_slot_is_not_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (book, _kernel) = book(dir.path(), 0, 4, 1);
+    book.claim(sandbox(0), 2, Instant::now()).unwrap();
+    book.vmm_launched(&sandbox(1), 1, vmm(1));
+    book.vmm_launched(&sandbox(0), 1, vmm(2));
+    book.release(&sandbox(0)).unwrap();
+    assert_eq!(book.exiting(), 0);
+    refill(&book);
+    assert_eq!(book.ready(), 1);
+}
+
+#[test]
+fn each_runs_slot_waits_for_its_own_vmms_whatever_the_order_of_their_exits() {
+    let dir = tempfile::tempdir().unwrap();
+    let (book, _kernel) = book(dir.path(), 0, 4, 2);
+    book.claim(sandbox(0), 1, Instant::now()).unwrap();
+    book.vmm_launched(&sandbox(0), 1, vmm(1));
+    // The next run gives run 1's slot back while its VMM still exits.
+    book.claim(sandbox(0), 2, Instant::now()).unwrap();
+    assert_eq!((book.exiting(), book.returning().0), (1, 1));
+    book.vmm_launched(&sandbox(0), 2, vmm(2));
+    // Run 2's VMM exiting does not free run 1's slot.
+    book.vmm_exited(&sandbox(0), 2, vmm(2));
+    assert_eq!(book.exiting(), 1);
+    book.vmm_exited(&sandbox(0), 1, vmm(1));
+    assert_eq!(book.exiting(), 0);
+    refill(&book);
+    assert_eq!(book.returning().0, 0);
+    book.vmm_launched(&sandbox(0), 2, vmm(3));
+    book.release(&sandbox(0)).unwrap();
+    assert_eq!(book.exiting(), 1);
+}
+
+#[test]
+fn a_held_slot_whose_vmm_runs_on_is_taken_over_unattached_and_its_queue_taken_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (book, kernel) = book(dir.path(), 0, 4, 1);
+    let held = book.claim(sandbox(0), 3, Instant::now()).unwrap();
+    book.record().unwrap();
+    // The adopted VMM still holds the TAP's one queue.
+    kernel
+        .state
+        .lock()
+        .busy
+        .insert(held.tap.as_str().to_owned());
+    let next = next_book(dir.path(), &kernel);
+    let taken = next.take_over();
+    assert_eq!((taken.held, taken.refused), (1, 0));
+    {
+        let state = kernel.state.lock();
+        assert_eq!((state.found.len(), state.attached.len()), (1, 0));
+    }
+    next.vmm_launched(&sandbox(0), 3, vmm(1));
+    assert!(
+        !next.take_back(&sandbox(0), 2, copy()).unwrap(),
+        "another run's"
+    );
+    assert!(next.take_back(&sandbox(0), 3, copy()).unwrap());
+    assert!(
+        !next.take_back(&sandbox(0), 3, copy()).unwrap(),
+        "held already"
+    );
+    assert_eq!(kernel.state.lock().taken_back, 1);
+    // The run's next VMM is lent the queue taken back, with no attach.
+    next.lend(&sandbox(0)).unwrap().unwrap();
+    next.release(&sandbox(0)).unwrap();
+    assert_eq!(next.exiting(), 1, "the adopted VMM is waited for");
+    next.vmm_exited(&sandbox(0), 3, vmm(1));
+    kernel.state.lock().busy.clear();
+    refill(&next);
+    assert_eq!(next.ready(), 1);
+    let state = kernel.state.lock();
+    assert_eq!(
+        (state.made, state.attached.len()),
+        (1, 0),
+        "recycled, never attached"
+    );
+}
+
+#[test]
+fn a_held_slot_with_no_queue_taken_back_attaches_once_no_vmm_holds_its_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let (book, kernel) = book(dir.path(), 0, 4, 1);
+    let held = book.claim(sandbox(0), 3, Instant::now()).unwrap();
+    book.record().unwrap();
+    kernel
+        .state
+        .lock()
+        .busy
+        .insert(held.tap.as_str().to_owned());
+    let next = next_book(dir.path(), &kernel);
+    assert_eq!(next.take_over().held, 1);
+    next.vmm_launched(&sandbox(0), 3, vmm(1));
+    assert!(
+        next.lend(&sandbox(0)).unwrap().is_err(),
+        "a lend while the adopted VMM holds the queue"
+    );
+    next.release(&sandbox(0)).unwrap();
+    next.vmm_exited(&sandbox(0), 3, vmm(1));
+    kernel.state.lock().busy.clear();
+    refill(&next);
+    assert_eq!(next.ready(), 1);
+    assert_eq!(
+        kernel.state.lock().attached.len(),
+        1,
+        "attached at the recycle"
+    );
+}
+
+#[test]
+fn a_slot_whose_queue_is_not_lent_to_the_pool_is_destroyed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (book, kernel) = book(dir.path(), 1, 4, 1);
+    refill(&book);
+    assert_eq!(book.ready(), 1);
+    let tap = kernel.state.lock().taps.iter().next().cloned().unwrap();
+    kernel.state.lock().fail_lends = 1;
+    assert!(book.take_for_pool().is_none());
+    assert_eq!((book.ready(), book.pooled()), (0, 0));
+    assert_eq!(book.returning().1, 1, "queued for destruction");
+    refill(&book);
+    assert!(!kernel.state.lock().taps.contains(&tap), "its TAP is gone");
 }

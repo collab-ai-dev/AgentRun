@@ -23,6 +23,12 @@ pub trait SlotQueue: Send + Sync + Debug {
     fn reset(&self) -> Result<(), BoxError>;
     /// Removes the TAP, then closes the queue.
     fn destroy(self: Box<Self>) -> Result<(), BoxError>;
+    /// Holds `queue`, a copy taken back from the VMM the queue was lent to, where this slot
+    /// holds none yet; answers whether it was kept. A slot that holds its queue drops the copy.
+    fn take_back(&self, queue: OwnedFd) -> Result<bool, BoxError> {
+        drop(queue);
+        Ok(false)
+    }
 }
 
 /// The kernel of the hub and the root namespace.
@@ -139,7 +145,8 @@ mod linux {
         }
     }
 
-    /// A held slot's TAP found by its name at a restart, its queue attached at the first need.
+    /// A held slot's TAP found by its name at a restart: its queue is a copy taken back from the
+    /// adopted VMM, or attached at the first need.
     #[derive(Debug)]
     struct HeldTap {
         name: IfName,
@@ -187,6 +194,18 @@ mod linux {
                 queue.drain().map_err(boxed)?;
                 queue.reset().map_err(boxed)
             })
+        }
+
+        fn take_back(&self, taken: OwnedFd) -> Result<bool, BoxError> {
+            let mut queue = self.queue.lock();
+            if queue.is_some() {
+                return Ok(false);
+            }
+            // The kernel reads the copy's TAP back from the descriptor wherever it is asked, so
+            // no hub thread is needed.
+            let held = TapQueue::taken_back(&self.name, self.index, taken).map_err(boxed)?;
+            *queue = Some(held);
+            Ok(true)
         }
 
         fn destroy(self: Box<Self>) -> Result<(), BoxError> {

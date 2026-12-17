@@ -413,3 +413,134 @@ fn a_clients_calls_each_connect() {
     let accepted: Vec<usize> = (0..2).map(|_| seen.recv().unwrap().0).collect();
     assert_eq!(accepted, [1, 2]);
 }
+
+/// The failed exchange of one call answered with `answer`.
+fn refused_answer(answer: &'static str) -> FirecrackerError {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("api.sock");
+    let _seen = serve_once(UnixListener::bind(&socket).unwrap(), answer, Duration::ZERO);
+    ApiClient::new(socket)
+        .call(&ApiCall::GetInstanceInfo, &[], Duration::from_secs(5))
+        .unwrap_err()
+}
+
+#[test]
+fn an_answer_in_chunks_is_a_failed_exchange() {
+    let error = refused_answer(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+    );
+    match &error {
+        FirecrackerError::Exchange { error, .. } => {
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn an_answer_with_a_status_out_of_range_is_a_failed_exchange() {
+    let error = refused_answer("HTTP/1.1 999 X\r\nContent-Length: 0\r\n\r\n");
+    assert!(
+        matches!(error, FirecrackerError::Exchange { .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn an_answer_with_two_lengths_is_a_failed_exchange() {
+    let error =
+        refused_answer("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n{}x");
+    assert!(
+        matches!(error, FirecrackerError::Exchange { .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn bytes_past_an_answer_close_the_kept_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("api.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let (sent, seen) = mpsc::channel();
+    std::thread::spawn(move || {
+        // Each connection is served until its client closes it; the first answer of the first
+        // carries a byte no call asked for.
+        for accepted in 1.. {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let sent = sent.clone();
+            std::thread::spawn(move || {
+                let mut first = accepted == 1;
+                while read_one(&stream).is_some() {
+                    let _ = sent.send(accepted);
+                    let answer = if first {
+                        format!("{NO_CONTENT}X")
+                    } else {
+                        NO_CONTENT.to_owned()
+                    };
+                    first = false;
+                    if stream.write_all(answer.as_bytes()).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let connection = ApiClient::new(socket).connection();
+    let bound = Duration::from_secs(5);
+    connection
+        .call(&ApiCall::PatchVm(VmRunState::Paused), &[], bound)
+        .unwrap();
+    assert!(
+        !connection.is_open(),
+        "the stray byte, written with the answer, closed it"
+    );
+    connection
+        .call(&ApiCall::PatchVm(VmRunState::Resumed), &[], bound)
+        .unwrap();
+    assert_eq!(seen.iter().take(2).collect::<Vec<_>>(), [1, 2]);
+}
+
+/// Needs Linux: a handled signal interrupts a socket read under a receive timeout with `EINTR`
+/// there, even under `SA_RESTART`. A no-op `SIGUSR1` handler is installed and the calling thread
+/// is signalled while it waits for an answer the fake VMM delays.
+#[cfg(target_os = "linux")]
+#[test]
+#[allow(unsafe_code)]
+fn an_interrupted_read_is_retried() {
+    extern "C" fn ignore(_signal: libc::c_int) {}
+
+    // SAFETY: a zeroed `sigaction` is a valid value of the C struct; its handler is set to a
+    // function that touches nothing, with no flags, before the struct is passed by pointer.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = ignore as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    // SAFETY: `action` is a live, initialised `sigaction`; the old action is not asked for.
+    let installed = unsafe { libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()) };
+    assert_eq!(installed, 0);
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("api.sock");
+    let _seen = serve_once(
+        UnixListener::bind(&socket).unwrap(),
+        NO_CONTENT,
+        Duration::from_millis(200),
+    );
+    // SAFETY: `pthread_self` reads the calling thread's handle and has no precondition.
+    let caller = unsafe { libc::pthread_self() };
+    let signaller = std::thread::spawn(move || {
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(40));
+            // SAFETY: `caller` is the test's thread, alive until it joins this one; SIGUSR1 has
+            // the no-op handler installed above.
+            unsafe { libc::pthread_kill(caller, libc::SIGUSR1) };
+        }
+    });
+    let answered = ApiClient::new(socket).call(
+        &ApiCall::PatchVm(VmRunState::Paused),
+        &[],
+        Duration::from_secs(5),
+    );
+    signaller.join().unwrap();
+    answered.unwrap();
+}

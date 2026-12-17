@@ -213,9 +213,11 @@ fn serve(
                 accepted += 1;
                 let connection = accepted;
                 stream.set_nonblocking(false).unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_millis(20)))
-                    .unwrap();
+                // A client that already closed (a discovery's probe) may have the timeout
+                // refused (`EINVAL` on macOS); its next read answers the close at once.
+                if let Err(error) = stream.set_read_timeout(Some(Duration::from_millis(20))) {
+                    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");
+                }
                 let (run_dir, state, stop, devices) = (
                     run_dir.clone(),
                     Arc::clone(&state),

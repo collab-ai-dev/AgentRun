@@ -321,7 +321,10 @@ pub struct LeafPool<R, L> {
     retired: VecDeque<Retired<L>>,
     /// The retired leaves a pass took out to remove.
     removing: Vec<Retired<L>>,
-    abandoned: Vec<L>,
+    /// The leaves whose removal gave up: counted, not kept.
+    abandoned: usize,
+    /// Failed makes in a row.
+    failed_makes: u32,
 }
 
 impl<R, L: Clone + PartialEq> LeafPool<R, L> {
@@ -335,7 +338,8 @@ impl<R, L: Clone + PartialEq> LeafPool<R, L> {
             make_after: None,
             retired: VecDeque::new(),
             removing: Vec::new(),
-            abandoned: Vec::new(),
+            abandoned: 0,
+            failed_makes: 0,
         }
     }
 
@@ -393,17 +397,20 @@ impl<R, L: Clone + PartialEq> LeafPool<R, L> {
     }
 
     /// The pass's removal failed: tried again in 200 ms, up to 50 times, then abandoned (and
-    /// counted).
-    pub fn removal_failed(&mut self, leaf: &L, now: Instant) {
-        if let Some(index) = self.removing.iter().position(|r| &r.leaf == leaf) {
-            let mut retired = self.removing.swap_remove(index);
-            retired.attempts += 1;
-            if retired.attempts >= REMOVAL_ATTEMPTS {
-                self.abandoned.push(retired.leaf);
-            } else {
-                retired.next_try = now + REMOVAL_RETRY;
-                self.retired.push_back(retired);
-            }
+    /// counted). Answers whether it gave up.
+    pub fn removal_failed(&mut self, leaf: &L, now: Instant) -> bool {
+        let Some(index) = self.removing.iter().position(|r| &r.leaf == leaf) else {
+            return false;
+        };
+        let mut retired = self.removing.swap_remove(index);
+        retired.attempts += 1;
+        if retired.attempts >= REMOVAL_ATTEMPTS {
+            self.abandoned += 1;
+            true
+        } else {
+            retired.next_try = now + REMOVAL_RETRY;
+            self.retired.push_back(retired);
+            false
         }
     }
 
@@ -416,8 +423,10 @@ impl<R, L: Clone + PartialEq> LeafPool<R, L> {
                 self.ready.push_back(leaf);
                 self.make_hold = None;
                 self.make_after = None;
+                self.failed_makes = 0;
             }
             None => {
+                self.failed_makes = self.failed_makes.saturating_add(1);
                 let hold = self
                     .make_hold
                     .map_or(MAKE_HOLD, |hold| hold.saturating_mul(2).min(MAKE_HOLD_MAX));
@@ -451,8 +460,13 @@ impl<R, L: Clone + PartialEq> LeafPool<R, L> {
     }
 
     /// The leaves whose removal gave up.
-    pub fn abandoned(&self) -> &[L] {
-        &self.abandoned
+    pub fn abandoned(&self) -> usize {
+        self.abandoned
+    }
+
+    /// The makes that failed in a row; none since the last that succeeded.
+    pub fn failed_makes(&self) -> u32 {
+        self.failed_makes
     }
 
     /// The leaves waiting for removal, those a pass is removing among them.
@@ -483,7 +497,7 @@ impl<L> std::fmt::Debug for LeafKeeper<L> {
     }
 }
 
-impl<L: Clone + PartialEq + Send + 'static> LeafKeeper<L> {
+impl<L: Clone + PartialEq + Send + std::fmt::Debug + 'static> LeafKeeper<L> {
     /// A keeper of `target` ready leaves made by `make`, removing retired ones with `remove`.
     pub fn new(target: usize, make: MakeLeaf<L>, remove: RemoveLeaf<L>) -> Arc<Self> {
         Arc::new(LeafKeeper {
@@ -540,7 +554,12 @@ impl<L: Clone + PartialEq + Send + 'static> LeafKeeper<L> {
 
     /// The leaves whose removal gave up.
     pub fn abandoned(&self) -> usize {
-        self.pool.lock().abandoned().len()
+        self.pool.lock().abandoned()
+    }
+
+    /// The makes that failed in a row.
+    pub fn failed_makes(&self) -> u32 {
+        self.pool.lock().failed_makes()
     }
 
     /// One pass, on the calling thread: removes at most one due retired leaf, then makes at
@@ -551,22 +570,44 @@ impl<L: Clone + PartialEq + Send + 'static> LeafKeeper<L> {
             let removed = (self.remove)(leaf);
             let mut pool = self.pool.lock();
             match removed {
+                // A leaf already gone is removed.
                 Ok(()) => pool.removed(leaf),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => pool.removed(leaf),
                 Err(error) => {
-                    tracing::debug!(%error, "a retired leaf is not empty yet");
-                    pool.removal_failed(leaf, Instant::now());
+                    if pool.removal_failed(leaf, Instant::now()) {
+                        drop(pool);
+                        tracing::warn!(leaf = ?leaf, %error, "a retired leaf is left in place: its removal gave up");
+                    } else {
+                        tracing::debug!(%error, "a retired leaf is not empty yet");
+                    }
                 }
             }
         }
         if pass.make {
-            let made = match (self.make)() {
-                Ok(made) => Some(made),
-                Err(error) => {
-                    tracing::warn!(%error, "a ready leaf cannot be made");
-                    None
+            let made = (self.make)();
+            let mut pool = self.pool.lock();
+            let failed_before = pool.failed_makes();
+            match made {
+                Ok(made) => {
+                    pool.made(Some(made), Instant::now());
+                    drop(pool);
+                    if failed_before > 0 {
+                        tracing::info!(
+                            failed = failed_before,
+                            "the leaf keeper makes leaves again"
+                        );
+                    }
                 }
-            };
-            self.pool.lock().made(made, Instant::now());
+                Err(error) => {
+                    pool.made(None, Instant::now());
+                    let failed = pool.failed_makes();
+                    drop(pool);
+                    // A host that keeps refusing is told of at 1, 2, 4, 8... failures in a row.
+                    if failed.is_power_of_two() {
+                        tracing::warn!(%error, failed, "a ready leaf cannot be made; creates make their own until one can");
+                    }
+                }
+            }
         }
         pass.remove.is_some() || pass.make
     }
@@ -675,16 +716,24 @@ mod files {
     impl CgroupLeaf {
         /// Makes the leaf with `cpu.weight` 1000; a resizable VM's leaf gets its threaded
         /// `vcpus` child ([`CgroupLeaf::make_vcpus`]).
+        /// A step that fails after the directory was made removes what was made, so no leaf
+        /// is left half-made.
         pub fn make(&self, resizable: bool) -> io::Result<()> {
             fs::create_dir(self.path())?;
-            write(
-                &self.path().join("cpu.weight"),
-                &START_CPU_WEIGHT.to_string(),
-            )?;
-            if resizable {
-                self.make_vcpus()?;
-            }
-            Ok(())
+            let rest = || -> io::Result<()> {
+                write(
+                    &self.path().join("cpu.weight"),
+                    &START_CPU_WEIGHT.to_string(),
+                )?;
+                if resizable {
+                    self.make_vcpus()?;
+                }
+                Ok(())
+            };
+            rest().inspect_err(|_| {
+                let _ = fs::remove_dir(self.vcpus());
+                let _ = fs::remove_dir(self.path());
+            })
         }
 
         /// Adds a resizable VM's threaded `vcpus` child, with `+cpu` in the leaf's

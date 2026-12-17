@@ -381,6 +381,53 @@ fn a_create_with_a_nic_passes_its_queue() {
 }
 
 #[test]
+fn a_vm_started_on_a_pooled_process_records_the_queue_its_run_was_lent() {
+    use agentrun_vmm_ir::{JailNetwork, JailShape};
+    let node = node();
+    // A VM with no writer of its own is laid out in its process's own directory.
+    let mut spec = networked_spec(node.images().to_str().unwrap()).unwrap();
+    spec.cpu_template = derived_set(b"test-cpu").pinned;
+    let description = VmDescription::new(spec).unwrap();
+    *node.host.jailed.lock() = vec![7];
+    let taken = node
+        .driver
+        .claim_pooled(op(), JailShape::new(JailNetwork::Jailed, false), &|_| true)
+        .unwrap();
+    let tap = EndpointOwner::from_fd(
+        "tap",
+        EndpointKind::TapQueue,
+        fs::File::open("/dev/null").unwrap().into(),
+    )
+    .unwrap();
+    let ns = EndpointOwner::from_path("ns", EndpointKind::Namespace, &node.host.netns).unwrap();
+    let epoch = agentrun_identity::ProcessEpoch::new_v7();
+    let claim = node.claim();
+    let mut request = start(&description, &claim);
+    request.process = Some(taken);
+    request.network = NetworkAttachment::JailTaps {
+        queues: vec![tap.lend(epoch).unwrap()],
+        namespace: ns.lend(epoch).unwrap(),
+    };
+    let kernel = HostPath::new("/kernels/vmlinux").unwrap();
+    let vm = node
+        .driver
+        .create(
+            op(),
+            CreateRequest {
+                start: request,
+                kernel: Some(&kernel),
+                boot_args: "",
+                boot_line: agentrun_vmm_driver::BootLine::default(),
+            },
+        )
+        .unwrap();
+    assert_eq!(vm.backend_id(), taken);
+    // The process was born holding the queue at the same descriptor a restarted node takes it
+    // back from.
+    assert_eq!(vm.manifest().tap_queue_fds, vec![3]);
+}
+
+#[test]
 fn a_request_refused_during_a_boot_ends_the_process_not_applied() {
     let node = node();
     node.host.arm(

@@ -314,6 +314,31 @@ fn the_sweep_deletes_what_retired_generations_left_and_frees_them() {
 }
 
 #[test]
+fn a_sweep_removes_elements_a_bounded_chunk_a_transaction_and_sends_back_only_a_failed_chunk() {
+    let node = node(Arc::new(NoPolicies), 0, false);
+    node.kernel.state.lock().fail_taps = agentrun_net::SWEEP_BATCH;
+    for _ in 0..agentrun_net::SWEEP_BATCH {
+        assert!(node.native.lend(sandbox(), 1, 1).is_err());
+    }
+    // The second chunk's transaction fails.
+    node.kernel.state.lock().fail_hub_after = Some(("a sweep's hub elements", 1));
+    assert_eq!(node.native.sweep_once(), Some(false));
+    let chunks = agentrun_net::SWEEP_BATCH / agentrun_net::PURGE_BATCH;
+    let applied = node
+        .kernel
+        .state
+        .lock()
+        .hub
+        .iter()
+        .filter(|what| **what == "a sweep's hub elements")
+        .count();
+    assert_eq!(applied, chunks - 1);
+    // Only the failed chunk's generations wait for another pass, and not at once.
+    assert_eq!(node.native.slots().sweeping(), agentrun_net::PURGE_BATCH);
+    assert_eq!(node.native.sweep_once(), None);
+}
+
+#[test]
 fn the_stop_records_the_slots_for_the_next_process() {
     let node = node(Arc::new(NoPolicies), 1, false);
     node.native.start().unwrap();

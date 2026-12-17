@@ -172,7 +172,10 @@ address and source port).
 3. The root namespace's conntrack entries from their transit addresses, in dumps shared with every delete
 asked meanwhile.
 
-4. Whatever a failed release left of their elements in the policy table, in one transaction.
+4. Whatever a failed release left of their elements in the hub and in the policy table, 16 generations a
+transaction: a pass of thousands in one batch outgrows the netlink socket's buffer and would fail whole,
+every pass after it larger still. Only a chunk that fails goes back to the next pass; the dumps of steps 1
+to 3 stay shared by the whole pass.
 
 Then IPAM releases them. A pass runs when 64 generations wait, when the oldest has waited 10 s, or at once
 when an allocation finds the pool spent while generations wait. A failed pass puts its generations back for
