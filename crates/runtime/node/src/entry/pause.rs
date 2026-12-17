@@ -507,7 +507,7 @@ pub(crate) fn run_pause<D: Driver + 'static>(
     // the capture smaller.
     let disks_alone = run.filesystem_only();
     if prepared.is_ok() && disks_alone {
-        crate::entry::disk_pause::quiesce(core, &target, operation);
+        crate::entry::disk_pause::quiesce(core, &target, operation, hold_budget(core, &pausing));
     } else if prepared.is_ok()
         // After rounds no reclaim runs: the rounds copied the page cache already, and a sync
         // would write it again into the stop's disk layer.

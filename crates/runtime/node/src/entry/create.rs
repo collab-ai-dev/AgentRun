@@ -641,12 +641,29 @@ impl<D: Driver + 'static> Engine<D> {
                 .template_version
                 .as_deref()
                 .unwrap_or_default();
+            // The daemon takes the sandbox's current defaults: the map the start delivered, else
+            // (a restore that delivered none: a fork child, a handoff, stock from a checkpoint)
+            // the one the restored guest's agent holds.
+            let read;
+            let defaults = if environment.is_empty()
+                && admitted.entry.record.start.kind == agentrun_node_store::StartKind::Restore
+            {
+                read = crate::envd::guest_defaults(
+                    core.guest.as_ref(),
+                    &target,
+                    &format!("{}:envd:defaults", admitted.operation),
+                    deadline,
+                );
+                read.as_ref()
+            } else {
+                Some(&environment)
+            };
             if let Err(error) = crate::envd::bring_up(
                 core.guest.as_ref(),
                 &target,
                 &mut run,
                 template,
-                Some(&environment),
+                defaults,
                 deadline,
             ) {
                 return Err(self.end_failed(admitted, live, error));
@@ -1111,7 +1128,9 @@ impl<D: Driver + 'static> Engine<D> {
         // A running handoff's held capture taken after rounds holds only the pages written since
         // their last set: its memory is whole only over the chain its publication sealed over
         // the rounds, never from its own file. A fetched closure is never one.
-        let over_rounds = fetched.is_none() && self.pending_parent(artifact_id)?.is_some();
+        let over_rounds = fetched.is_none()
+            && (self.pending_parent(artifact_id)?.is_some()
+                || crate::entry::rounds::is_diff_over_rounds(core, &directory));
         // The plan of the checkpoint's memory: a flat image of its whole chain where the node
         // holds one, leased before the admission. A checkpoint creates restore from is a base:
         // one restored with no image is wanted by the build.
@@ -1848,6 +1867,7 @@ impl<D: Driver + 'static> Engine<D> {
             let charge = core.with_book(|book| book.charge_of(&entry));
             core.stock
                 .insert(sandbox, sandbox.tenant(), &warm.key, now, charge);
+            crate::metrics::METRICS.warm_stock_built_total.inc();
         }
         kp::kp_cr4(&admitted.operation);
         Ok(CreateOutcome {
@@ -1981,6 +2001,7 @@ impl<D: Driver + 'static> Engine<D> {
         let charge = core.with_book(|book| book.charge_of(&entry));
         core.stock
             .insert_frozen(sandbox, sandbox.tenant(), &warm.key, now, charge);
+        crate::metrics::METRICS.warm_stock_built_total.inc();
         kp::kp_cr4(&operation);
         Ok(CreateOutcome {
             sandbox: self.view(entry),

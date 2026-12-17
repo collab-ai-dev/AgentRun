@@ -465,6 +465,10 @@ impl Vm for FakeVm {
 struct FakeCheckpoint {
     template: String,
     description: VmDescription,
+    /// A held capture taken after rounds: its own file holds only the pages written since
+    /// their last set, as Firecracker writes it.
+    #[serde(default)]
+    diff: bool,
 }
 
 /// The fake driver over a host.
@@ -627,6 +631,7 @@ impl FakeDriver {
         let bytes = serde_json::to_vec(&FakeCheckpoint {
             template,
             description: description.clone(),
+            diff: false,
         })
         .unwrap();
         fs::write(dir.join(CHECKPOINT_FILE), bytes).unwrap();
@@ -649,6 +654,18 @@ impl FakeDriver {
 
     fn read_checkpoint(dir: &Path) -> Option<FakeCheckpoint> {
         serde_json::from_slice(&fs::read(dir.join(CHECKPOINT_FILE)).ok()?).ok()
+    }
+
+    /// Marks the checkpoint the fake driver wrote in `dir` as a diff over rounds, as a held
+    /// capture taken after rounds holds its memory.
+    pub fn mark_diff(dir: &Path) {
+        let mut checkpoint = FakeDriver::read_checkpoint(dir).unwrap();
+        checkpoint.diff = true;
+        fs::write(
+            dir.join(CHECKPOINT_FILE),
+            serde_json::to_vec(&checkpoint).unwrap(),
+        )
+        .unwrap();
     }
 
     /// The VM a checkpoint the fake driver wrote in `dir` saved.
@@ -1208,6 +1225,17 @@ impl Driver for FakeDriver {
             return Err(failed("checkpoint_held", disposition));
         }
         let (mut capture, _) = self.write_checkpoint(vm, request.dir);
+        // Rounds that stand leave the held capture only the pages written since their last set.
+        let rounds = self
+            .host
+            .state
+            .lock()
+            .journals
+            .get(&vm.backend_id)
+            .is_some_and(|taken| *taken > 0);
+        if rounds {
+            FakeDriver::mark_diff(request.dir);
+        }
         capture.form = CaptureForm::Held;
         capture.memory = request.memory;
         self.captured(vm, request.memory, false);
@@ -1274,10 +1302,10 @@ impl Driver for FakeDriver {
         &self,
         dir: &Path,
     ) -> agentrun_vmm_driver::Result<Option<agentrun_vmm_driver::MemoryImageLayout>> {
-        // A checkpoint of no layers holds its memory, or its diff, in its own file.
-        let Some(checkpoint) = FakeDriver::read_checkpoint(dir)
-            .filter(|_| !dir.join(crate::subsystems::MEMORY_BASE).exists())
-        else {
+        // A held capture taken after rounds holds its diff in its own file.
+        let Some(checkpoint) = FakeDriver::read_checkpoint(dir).filter(|checkpoint| {
+            checkpoint.diff && !dir.join(crate::subsystems::MEMORY_BASE).exists()
+        }) else {
             return Ok(None);
         };
         Ok(Some(agentrun_vmm_driver::MemoryImageLayout {
@@ -1526,6 +1554,9 @@ pub struct Script {
     pub freezes: Vec<(SandboxId, bool)>,
     /// Guests whose agent freezes no filesystem.
     pub no_freeze: Vec<SandboxId>,
+    /// Every hold before a capture asked of a guest (its shed or its sync): the sandbox, whether
+    /// it drops the page cache, and the hold's bound.
+    pub capture_holds: Vec<(SandboxId, bool, Duration)>,
     /// Every placeholder a guest placed: the sandbox and its path.
     pub placeholders: Vec<(SandboxId, String)>,
     /// Every toolkit mount a guest mounted: the sandbox, the server, the port and the mount.
@@ -1668,10 +1699,14 @@ impl GuestAgent for FakeGuest {
 
     fn prepare_capture(
         &self,
-        _target: &GuestTarget,
-        _drop_page_cache: bool,
-        _bound: Duration,
+        target: &GuestTarget,
+        drop_page_cache: bool,
+        bound: Duration,
     ) -> Result<(), GuestError> {
+        self.script
+            .lock()
+            .capture_holds
+            .push((target.sandbox_id, drop_page_cache, bound));
         Ok(())
     }
 
@@ -3947,6 +3982,11 @@ impl FakeNode {
     /// A node whose template's guest holds `hooks`, with its settings changed by `tune`.
     pub fn with(hooks: TemplateHooks, tune: impl FnOnce(&mut EngineSettings)) -> FakeNode {
         FakeNode::build(hooks, tune, false, None)
+    }
+
+    /// [`FakeNode::local`] that runs the mount plane `mounts`.
+    pub fn local_with_mounts(mounts: Arc<dyn crate::subsystems::MountPlane>) -> FakeNode {
+        FakeNode::build(TemplateHooks::default(), |_| {}, true, Some(mounts))
     }
 
     /// A node whose template's guest holds `hooks` and that runs the mount plane `mounts`.

@@ -2166,9 +2166,9 @@ pub(crate) fn environment_status(
         names: view.names.clone(),
         agent_applied: view.agent_applied,
         file_applied: view.file_applied,
-        envd_applied: None,
+        envd_applied: view.envd_applied,
         operation_id: view.operation_id.map(|operation| operation.uuid()),
-        failure: None,
+        failure: view.failure.clone(),
         reader_gid: view.reader_gid.map(u64::from),
     }
 }

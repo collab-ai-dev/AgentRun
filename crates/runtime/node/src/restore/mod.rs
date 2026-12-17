@@ -246,7 +246,15 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
             location: snafu::location!(),
         }));
     }
-    crate::entry::registered::localize_tools(&mut spec.tools, &core.settings.data_dir);
+    // The recorded tools drive, from this node's pool: fetched again where the pool let it go.
+    if let Err(error) = crate::entry::pushed_tools::hold_recorded_tools(
+        core,
+        &mut spec.tools,
+        Some(input.checkpoint),
+        input.deadline,
+    ) {
+        return Err(unwind(error));
+    }
     let description = VmDescription::new(spec)
         .map_err(|error| not_started(EngineError::invalid(error.to_string())))?;
     let claim = core

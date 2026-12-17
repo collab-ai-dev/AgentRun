@@ -35,18 +35,41 @@ use crate::entry::{
 };
 use crate::error::{EngineError, Result, StaleInstanceSnafu, StoreSnafu};
 use crate::kp;
-use crate::metrics::{OperationLabel, PhaseLabel, Timeline};
+use crate::metrics::{METRICS, NoWarmReason, OperationLabel, PhaseLabel, Timeline};
 use crate::restore::{RestoreFailure, RestoreInput, describe, guest_failure, restore_vm};
 use crate::subsystems::{CancelFlag, HookOutcome, HookPoint, MountRefusal, MountedLive};
 
 /// How a take failed once it picked its stock.
 enum TakeFailure {
-    /// The stock goes back to the index, idle: a room or a capacity failure.
+    /// The stock goes back to the index, idle: a capacity failure.
     GiveBack(EngineError),
+    /// The stock goes back to the index, idle: the take's live mounts found no room.
+    NoRoom(EngineError),
     /// The taken sandbox is destroyed.
     Destroy(EngineError),
     /// The row was settled where it stands (quarantined): the index forgets it.
     Settled(EngineError),
+}
+
+/// Counts a take that found no warm stock to serve it.
+fn no_warm(reason: NoWarmReason) {
+    METRICS.warm_no_warm_total.with(reason).inc();
+}
+
+/// Gives a take's stock back to the index, idle, its live mounts released: the take found no
+/// room or no capacity for it.
+fn give_stock_back<D: Driver + 'static>(
+    core: &Core<D>,
+    sandbox: SandboxId,
+    reason: NoWarmReason,
+    error: EngineError,
+) -> EngineError {
+    no_warm(reason);
+    if let Err(release) = core.mounts.release(sandbox) {
+        tracing::warn!(%sandbox, %release, "a given-back take's mounts were not released");
+    }
+    core.stock.unclaim(&sandbox);
+    error
 }
 
 /// The configuration intent a take that restarts the application records before the restart.
@@ -400,8 +423,10 @@ impl<D: Driver + 'static> Engine<D> {
         // as capacity.
         let _restart_place = if request.restart_application {
             Some(
-                RestorePlace::enter(&core.restore_gate, GateEntry::Take)
-                    .map_err(EngineError::refused)?,
+                RestorePlace::enter(&core.restore_gate, GateEntry::Take).map_err(|refusal| {
+                    no_warm(NoWarmReason::Capacity);
+                    EngineError::refused(refusal)
+                })?,
             )
         } else {
             None
@@ -411,6 +436,7 @@ impl<D: Driver + 'static> Engine<D> {
         let (entry, _lock) = loop {
             picks += 1;
             if picks > MOST_PICKS {
+                no_warm(NoWarmReason::Ended);
                 return Err(EngineError::NoWarm {
                     stock_held: false,
                     location: snafu::location!(),
@@ -428,7 +454,8 @@ impl<D: Driver + 'static> Engine<D> {
                             location: snafu::location!(),
                         });
                     }
-                    Pick::NoWarm => {
+                    Pick::NoWarm(reason) => {
+                        no_warm(reason);
                         return Err(EngineError::NoWarm {
                             stock_held: false,
                             location: snafu::location!(),
@@ -466,21 +493,26 @@ impl<D: Driver + 'static> Engine<D> {
         match handed {
             Ok(outcome) => {
                 core.stock.remove(&sandbox);
+                METRICS.warm_takes_total.inc();
                 Ok(outcome)
             }
-            Err(TakeFailure::GiveBack(error)) => {
-                if let Err(release) = core.mounts.release(sandbox) {
-                    tracing::warn!(%sandbox, %release, "a given-back take's mounts were not released");
-                }
-                core.stock.unclaim(&sandbox);
-                Err(error)
+            Err(TakeFailure::GiveBack(error)) => Err(give_stock_back(
+                core,
+                sandbox,
+                NoWarmReason::Capacity,
+                error,
+            )),
+            Err(TakeFailure::NoRoom(error)) => {
+                Err(give_stock_back(core, sandbox, NoWarmReason::Mounts, error))
             }
             Err(TakeFailure::Destroy(error)) => {
+                METRICS.warm_take_failures_total.inc();
                 let current = core.row(&sandbox).unwrap_or(entry);
                 self.destroy_stock(&current, &operation, "take_failed");
                 Err(error)
             }
             Err(TakeFailure::Settled(error)) => {
+                METRICS.warm_take_failures_total.inc();
                 core.stock.remove(&sandbox);
                 Err(error)
             }
@@ -513,7 +545,7 @@ impl<D: Driver + 'static> Engine<D> {
                 )));
             }
             Err(refusal) => {
-                return Err(TakeFailure::GiveBack(EngineError::refused(
+                return Err(TakeFailure::NoRoom(EngineError::refused(
                     Refusal::capacity(format!("a take's live mounts: {refusal}")),
                 )));
             }
@@ -690,7 +722,40 @@ impl<D: Driver + 'static> Engine<D> {
                     location: snafu::location!(),
                 })
             })?;
-        Ok(intended)
+        // The stock's ready SDK daemon takes the caller's environment as the guest now holds it.
+        let defaults = crate::envd::guest_defaults(
+            core.guest.as_ref(),
+            &target,
+            &format!("{operation}:envd:defaults"),
+            deadline,
+        )
+        .unwrap_or_else(|| options.environment.clone());
+        let taken = crate::envd::deliver_defaults(
+            core.guest.as_ref(),
+            &target,
+            &intended.record,
+            &defaults,
+            deadline,
+        );
+        let Some(Err(error)) = taken else {
+            return Ok(intended);
+        };
+        // A daemon that did not take it is replaced once the take runs, initialized with the map
+        // the guest holds; its route stays closed until then.
+        tracing::warn!(%sandbox, %error, "a take's SDK daemon did not take the caller's environment: it is replaced");
+        let Some(closed) = crate::envd::closed_run(&intended.record) else {
+            return Ok(intended);
+        };
+        let mut draft = intended.to_draft();
+        draft.updated_at_ms = core.now_ms();
+        closed.write(&mut draft.record).map_err(destroy)?;
+        core.commit(&operation, WriterUse::Step, sandbox, Some(draft), &[], None)
+            .map_err(destroy)?
+            .ok_or_else(|| {
+                destroy(EngineError::invalid(
+                    "a take's closed SDK route wrote no row",
+                ))
+            })
     }
 
     /// Step 7: `running` and the take's operation in one write; the run binds the take's labels,
@@ -1034,10 +1099,12 @@ impl<D: Driver + 'static> Engine<D> {
             if high {
                 self.destroy_stock(&entry, &operation, "warm_pressure");
                 report.destroyed += 1;
+                METRICS.warm_probe_destroyed_total.inc();
                 continue;
             }
             let answered = core.live.filed(&sandbox).and_then(|(backend, generation)| {
                 let target = core.target(&entry, backend, generation)?;
+                METRICS.warm_probes_total.inc();
                 Some(core.guest.probe(&target, core.settings.warm_probe_bound))
             });
             match answered {
@@ -1049,14 +1116,31 @@ impl<D: Driver + 'static> Engine<D> {
                     tracing::warn!(%sandbox, %error, "a guest of stock failed its probe");
                     self.destroy_stock(&entry, &operation, "warm_probe_failed");
                     report.destroyed += 1;
+                    METRICS.warm_probe_destroyed_total.inc();
                 }
                 None => {
                     self.destroy_stock(&entry, &operation, "warm_probe_failed");
                     report.destroyed += 1;
+                    METRICS.warm_probe_destroyed_total.inc();
                 }
             }
         }
         report
+    }
+
+    /// States the node's warm stock in its gauges: idle stock no offer holds, stock being
+    /// built, and the tenants' keys any of it is of. The warm tick calls it.
+    pub fn note_warm_stock(&self) {
+        let counts = self.core.stock.counts();
+        let (ready, creating) = counts
+            .iter()
+            .fold((0_usize, 0_usize), |(ready, creating), (_, count)| {
+                (ready + count.ready, creating + count.building)
+            });
+        let gauge = |value: usize| i64::try_from(value).unwrap_or(i64::MAX);
+        METRICS.warm_ready.set(gauge(ready));
+        METRICS.warm_creating.set(gauge(creating));
+        METRICS.warm_keys.set(gauge(counts.len()));
     }
 
     /// The profiles of stock the node keeps by itself (a standalone node's own warm pools). A

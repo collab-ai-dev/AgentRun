@@ -775,3 +775,52 @@ fn stock_names_its_key_until_it_is_taken() {
     assert_eq!(taken.sandbox.warm_key(), None);
     assert_eq!(engine.get(id).unwrap().warm_key(), None);
 }
+
+/// The count of takes that found no warm stock for `reason`.
+fn no_warm(reason: crate::metrics::NoWarmReason) -> u64 {
+    crate::metrics::METRICS.warm_no_warm_total.get(reason)
+}
+
+#[test]
+fn takes_builds_and_shortfalls_are_counted() {
+    use crate::metrics::{METRICS, NoWarmReason};
+    // The families are the process's: other tests move them too, so each is read as a floor.
+    let node = FakeNode::new();
+    let (built, taken, no_stock) = (
+        METRICS.warm_stock_built_total.value(),
+        METRICS.warm_takes_total.value(),
+        no_warm(NoWarmReason::NoStock),
+    );
+    let id = build(&node);
+    assert!(METRICS.warm_stock_built_total.value() > built);
+    node.engine().note_warm_stock();
+    assert!(METRICS.warm_ready.value() >= 1);
+    assert!(METRICS.warm_keys.value() >= 1);
+    node.engine().take(take(KEY)).unwrap();
+    assert!(METRICS.warm_takes_total.value() > taken);
+    assert!(METRICS.warm_takes_in_flight_peak.value() >= 1);
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Running);
+    assert!(matches!(
+        node.engine().take(take(KEY)),
+        Err(EngineError::NoWarm { .. })
+    ));
+    assert!(no_warm(NoWarmReason::NoStock) > no_stock);
+}
+
+#[test]
+fn a_take_whose_live_mounts_find_no_room_is_a_shortfall_of_mounts() {
+    use crate::metrics::NoWarmReason;
+    let dir = tempfile::tempdir().unwrap();
+    let node = FakeNode::with_mounts(
+        TemplateHooks::default(),
+        crate::testing::live_mounts(dir.path(), 1),
+    );
+    build(&node);
+    build(&node);
+    let options =
+        crate::testing::mounted(vec![crate::testing::live_mount("data", "/data", "vol-a")]);
+    node.engine().take_with(take(KEY), options.clone()).unwrap();
+    let mounts = no_warm(NoWarmReason::Mounts);
+    node.engine().take_with(take(KEY), options).unwrap_err();
+    assert!(no_warm(NoWarmReason::Mounts) > mounts);
+}

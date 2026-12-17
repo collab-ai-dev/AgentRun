@@ -198,3 +198,35 @@ fn a_checkpoint_of_a_diff_in_its_own_file_has_the_layout_of_an_image() {
     whole.memory_form = MemoryForm::Image;
     assert!(memory_diff_of(&whole).is_none());
 }
+
+#[test]
+fn a_restore_never_maps_its_checkpoint_s_own_diff() {
+    let dir = tempfile::tempdir().unwrap();
+    let description = VmDescription::new(linux_spec("/d").unwrap()).unwrap();
+    let mut diff = manifest(&description);
+    diff.memory_form = MemoryForm::Diff;
+    diff.rounds = 2;
+    let own = dir.path().join(MEMORY_FILE);
+    std::fs::write(&own, b"pages").unwrap();
+    // By its name, and by a second name of the same file.
+    assert!(maps_own_diff(&diff, dir.path(), &own));
+    let linked = dir.path().join("linked");
+    std::fs::hard_link(&own, &linked).unwrap();
+    assert!(maps_own_diff(&diff, dir.path(), &linked));
+    // A flat image decoded over the chain is another file.
+    let flat = dir.path().join("flat");
+    std::fs::write(&flat, b"pages").unwrap();
+    assert!(!maps_own_diff(&diff, dir.path(), &flat));
+    assert!(!maps_own_diff(
+        &diff,
+        dir.path(),
+        &dir.path().join("absent")
+    ));
+    // An image or a base of layers is mapped as it is.
+    let mut image = diff.clone();
+    image.memory_form = MemoryForm::Image;
+    assert!(!maps_own_diff(&image, dir.path(), &own));
+    let mut layered = diff;
+    layered.memory_form = MemoryForm::Layered;
+    assert!(!maps_own_diff(&layered, dir.path(), &own));
+}

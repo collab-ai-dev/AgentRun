@@ -769,6 +769,8 @@ fn diff_over(
         node.engine().pending_parent(artifact).unwrap(),
         Some(parent)
     );
+    let checkpoint = crate::entry::create::load_checkpoint(&node.engine().core, &artifact).unwrap();
+    crate::testing::FakeDriver::mark_diff(std::path::Path::new(&checkpoint.directory));
 }
 
 /// Names `chain` as the memory chain of the checkpoint `artifact`.

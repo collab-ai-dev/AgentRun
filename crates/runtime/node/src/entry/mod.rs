@@ -633,14 +633,38 @@ pub(crate) fn live_row<D: Driver + 'static>(
 
 /// Refuses a command the row's state does not accept.
 pub(crate) fn check_accepts(entry: &SandboxEntry, command: Command) -> Result<()> {
-    if accepts(entry.state, command) {
-        Ok(())
-    } else {
-        Err(EngineError::conflict(
+    if !accepts(entry.state, command) {
+        return Err(EngineError::conflict(
             entry.sandbox_id,
             entry.state,
             command.as_str(),
-        ))
+        ));
+    }
+    // A revision of the environment the SDK daemon did not take blocks captures and lifecycle
+    // changes until an identical retry of its update repairs it; a kill stays available.
+    if let Some(what) = waits_for_environment(command)
+        && crate::entry::environment::delivery_incomplete(entry)
+    {
+        return Err(EngineError::conflict(entry.sandbox_id, entry.state, what));
+    }
+    Ok(())
+}
+
+/// What a command that waits for a whole environment delivery is refused as; none for a
+/// command that does not wait.
+const fn waits_for_environment(command: Command) -> Option<&'static str> {
+    match command {
+        Command::Pause => Some("pause while the environment's delivery is incomplete"),
+        Command::Snapshot => Some("snapshot while the environment's delivery is incomplete"),
+        Command::Rollback => Some("rollback while the environment's delivery is incomplete"),
+        Command::Resize => Some("resize while the environment's delivery is incomplete"),
+        Command::Kill
+        | Command::Resume
+        | Command::Touch
+        | Command::Patch
+        | Command::CancelCreate
+        | Command::DeleteRow
+        | Command::Get => None,
     }
 }
 

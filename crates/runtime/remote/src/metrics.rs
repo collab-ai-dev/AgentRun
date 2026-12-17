@@ -1,5 +1,7 @@
 //! The remote process's own families, named `agentrun_remote_<name>`.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use agentrun_metrics::{Collection, Counter, Gauge, LabelSet};
 
 /// The kind of device a read handed off as a task serves.
@@ -22,6 +24,9 @@ pub struct RemoteMetrics {
     pub backings: Gauge,
     /// The process's start, in seconds since the epoch: a change means a restart.
     pub start_time_seconds: Gauge,
+    /// The process's proportional set size, in bytes: its private pages and its share of the
+    /// pages it maps with other processes. 0 where the kernel states none.
+    pub proportional_set_bytes: Gauge,
     /// How long the process's shared state last left its probe unanswered, in seconds.
     pub unanswered_seconds: Gauge,
     /// Held-manifest entries the process could not read and did not hold.
@@ -130,6 +135,55 @@ impl std::fmt::Debug for RemoteMetrics {
 
 /// The process's families.
 pub static METRICS: RemoteMetrics = RemoteMetrics::new();
+
+/// How often the proportional set size is read again: the kernel walks the process's every
+/// mapping to state it.
+const PROPORTIONAL_SET_PERIOD_MS: u64 = 5_000;
+
+/// When the proportional set size was last read, in Unix milliseconds.
+static PROPORTIONAL_SET_READ_AT: AtomicU64 = AtomicU64::new(0);
+
+/// The proportional set size `/proc/<pid>/smaps_rollup` states, in bytes: its `Pss:` line, in
+/// KiB. None where the text holds no such line.
+pub fn proportional_set_of(smaps_rollup: &str) -> Option<u64> {
+    smaps_rollup.lines().find_map(|line| {
+        let kib = line.strip_prefix("Pss:")?.trim().strip_suffix("kB")?.trim();
+        kib.parse::<u64>().ok().map(|kib| kib.saturating_mul(1_024))
+    })
+}
+
+/// The process's own proportional set size, in bytes.
+#[cfg(target_os = "linux")]
+fn read_proportional_set() -> Option<u64> {
+    std::fs::read_to_string("/proc/self/smaps_rollup")
+        .ok()
+        .as_deref()
+        .and_then(proportional_set_of)
+}
+
+/// No kernel but Linux states a proportional set size.
+#[cfg(not(target_os = "linux"))]
+fn read_proportional_set() -> Option<u64> {
+    None
+}
+
+/// Sets the proportional set size gauge where its last reading is older than its period at
+/// `now_ms`; a status answer calls it.
+pub fn refresh_proportional_set(now_ms: u64) {
+    let last = PROPORTIONAL_SET_READ_AT.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(last) < PROPORTIONAL_SET_PERIOD_MS
+        || PROPORTIONAL_SET_READ_AT
+            .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    if let Some(bytes) = read_proportional_set() {
+        METRICS
+            .proportional_set_bytes
+            .set(i64::try_from(bytes).unwrap_or(i64::MAX));
+    }
+}
 
 /// The collections the remote process serves: its own, its devices', its read engine's, its
 /// pagers', the origin client's, its publications' and its encodes'.

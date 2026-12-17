@@ -3,6 +3,7 @@
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use agentrun_cow::engine::{CowEngine, EngineOptions};
 use agentrun_identity::SandboxId;
@@ -11,7 +12,7 @@ use agentrun_node_store::NodeState;
 use super::{DISK_CHECKPOINT_FILE, DiskCheckpoint, FILESYSTEM_ONLY};
 use crate::error::EngineError;
 use crate::kp::{Crash, Point, hook};
-use crate::testing::{FakeFault, FakeNode, mutation};
+use crate::testing::{FakeFault, FakeNode, live_mount, live_mounts, mounted, mutation, sandbox};
 use crate::{Clock, PauseRequest, ResumeRequest};
 
 /// Where each test writes into a disk, and what.
@@ -162,6 +163,40 @@ fn a_guest_that_does_not_freeze_is_synced_and_its_disks_paused() {
     assert_eq!(paused.state(), NodeState::Paused);
     // The failed freeze was thawed, in case it froze part of the guest.
     assert_eq!(node.guest.script.lock().freezes, vec![(id, false)]);
+}
+
+#[test]
+fn a_guest_that_does_not_freeze_is_synced_within_its_live_filesystem_s_hold_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = FakeNode::local_with_mounts(live_mounts(dir.path(), 4) as _);
+    let id = sandbox();
+    let mut options = mounted(vec![live_mount("data", "/data", "vol-a")]);
+    options.mounts.hold_budget_ms = Some(12_345);
+    node.engine()
+        .create_with_options(node.boot_request(id), options)
+        .unwrap();
+    node.guest.script.lock().no_freeze.push(id);
+    let paused = node.engine().pause(id, pause_disks()).unwrap();
+    assert_eq!(paused.state(), NodeState::Paused);
+    // The sync that stands for the freeze is bounded by the sandbox's hold budget, not the
+    // node's reclaim step budget, and drops no page cache.
+    assert_eq!(
+        node.guest.script.lock().capture_holds,
+        vec![(id, false, Duration::from_millis(12_345))]
+    );
+}
+
+#[test]
+fn a_guest_that_does_not_freeze_and_names_no_hold_budget_is_synced_within_the_node_s() {
+    let node = FakeNode::local();
+    let id = node.create();
+    node.guest.script.lock().no_freeze.push(id);
+    node.engine().pause(id, pause_disks()).unwrap();
+    let budget = node.engine().core.settings.reclaim_step_budget;
+    assert_eq!(
+        node.guest.script.lock().capture_holds,
+        vec![(id, false, budget)]
+    );
 }
 
 #[test]

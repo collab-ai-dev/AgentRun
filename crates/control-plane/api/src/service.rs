@@ -325,6 +325,90 @@ pub fn check_archived_size(
     Ok(true)
 }
 
+/// The room an archived start is placed with, in vCPUs and MiB. A cold boot boots at the size
+/// the resume names; a memory restore runs at its paused size first and is resized after, so it
+/// needs room for the larger of the two in each dimension.
+pub fn archived_room(
+    paused: &internal::ResourceRequest,
+    mode: internal::ResumeMode,
+    vcpus: Option<u32>,
+    mem_mib: Option<u64>,
+) -> (u32, u64) {
+    let target = (
+        vcpus.unwrap_or(paused.vcpus),
+        mem_mib.unwrap_or(paused.mem_mib),
+    );
+    match mode {
+        internal::ResumeMode::ColdBoot => target,
+        internal::ResumeMode::MemoryRestore => {
+            (target.0.max(paused.vcpus), target.1.max(paused.mem_mib))
+        }
+    }
+}
+
+/// What an archived resume ranks its targets by.
+#[derive(Clone, Copy, Debug)]
+pub struct ArchivedPlacement<'a> {
+    /// The node the sandbox left.
+    pub source: &'a str,
+    /// The incarnation a revert named, which is not tried again.
+    pub reverted: Option<agentrun_identity::Uuid>,
+    /// The archived checkpoint, whose decoded memory image a node may hold.
+    pub artifact: Option<&'a agentrun_identity::ArtifactId>,
+    /// The room the start needs, in vCPUs and MiB.
+    pub room: (u32, u64),
+}
+
+/// The nodes an archived resume tries, best first, at most [`ARCHIVED_RESUME_TARGETS`]. Where
+/// the placement step states facts, a node that is not placeable or whose free room is short of
+/// `room` in a dimension it sells is passed over, and the rest rank calm host pressure first,
+/// then a node that holds a decoded memory image of the checkpoint, then the node the sandbox
+/// left; a node the facts do not name yet ranks after them, and the node refuses what it has no
+/// room for. With no facts, the node the sandbox left ranks first.
+pub fn archived_targets(
+    nodes: impl IntoIterator<Item = Arc<NodeEntry>>,
+    facts: &[Arc<agentrun_scheduling::NodeSnapshot>],
+    placement: &ArchivedPlacement<'_>,
+) -> Vec<Arc<NodeEntry>> {
+    use agentrun_scheduling::{MEMORY, PressureLevel, VCPU};
+    let (vcpus, mem_mib) = placement.room;
+    let need = [
+        (VCPU, u64::from(vcpus).saturating_mul(1_000)),
+        (MEMORY, mem_mib.saturating_mul(1 << 20)),
+    ];
+    let mut ranked: Vec<_> = nodes
+        .into_iter()
+        .filter(|node| placement.reverted != Some(node.instance))
+        .filter_map(|node| {
+            let fact = facts.iter().find(|fact| {
+                fact.key.node_id == node.node_id && fact.key.incarnation.uuid() == node.instance
+            });
+            if let Some(fact) = fact {
+                let room = need.iter().all(|(dimension, wanted)| {
+                    fact.allocatable.get(dimension) == 0 || fact.free.get(dimension) >= *wanted
+                });
+                if !fact.placeable || !room {
+                    return None;
+                }
+            }
+            let rank = (
+                fact.is_none(),
+                fact.map_or(PressureLevel::Normal, |fact| fact.pressure),
+                !fact.is_some_and(|fact| fact.holds_image(placement.artifact)),
+                node.node_id.as_str() != placement.source,
+                node.node_id.to_string(),
+            );
+            Some((rank, node))
+        })
+        .collect();
+    ranked.sort_by(|a, b| a.0.cmp(&b.0));
+    ranked
+        .into_iter()
+        .take(ARCHIVED_RESUME_TARGETS)
+        .map(|(_, node)| node)
+        .collect()
+}
+
 fn explicit_resume() -> ApiError {
     ApiError::refused(
         PublicCode::ExplicitResumeRequired,
@@ -1234,8 +1318,9 @@ impl ApiService {
     }
 
     /// An archived resume: the anchor's resume is written before any node restores. The targets
-    /// rank the node the sandbox was archived on first (it keeps the checkpoint as a kept copy),
-    /// then every other admitted node; at most [`ARCHIVED_RESUME_TARGETS`] are tried. Each attempt
+    /// are the admitted nodes with room for the start, a memory restore's for the larger of its
+    /// paused size and the size it is resized to, ranked by [`archived_targets`]; at most
+    /// [`ARCHIVED_RESUME_TARGETS`] are tried. Each attempt
     /// writes `Resume` on the anchor at the archived tenancy plus one, under an attempt operation
     /// derived from the request's and the tenancy, then sends the restore. On ready the anchor is
     /// confirmed (best effort; the admin worker settles a pending one); a target that refuses
@@ -1305,23 +1390,25 @@ impl ApiService {
             ApiError::refused(PublicCode::Internal, "the anchor's tenancy is not a number")
         })?;
         let view = self.nodes.view();
-        let mut targets: Vec<Arc<NodeEntry>> = view
-            .nodes()
-            .filter(|node| {
-                anchor
+        let artifact_id = agentrun_identity::ArtifactId::parse(&anchor.artifact_id).ok();
+        let targets = archived_targets(
+            view.nodes().cloned(),
+            &self.create.placer().node_facts(),
+            &ArchivedPlacement {
+                source: &anchor.source.node_id,
+                reverted: anchor
                     .reverted_owner
                     .as_ref()
-                    .is_none_or(|reverted| reverted.instance_uid != node.instance)
-            })
-            .cloned()
-            .collect();
-        targets.sort_by_key(|node| {
-            (
-                node.node_id.as_str() != anchor.source.node_id,
-                node.node_id.to_string(),
-            )
-        });
-        targets.truncate(ARCHIVED_RESUME_TARGETS);
+                    .map(|reverted| reverted.instance_uid),
+                artifact: artifact_id.as_ref(),
+                room: archived_room(
+                    &anchor.restore_spec.resources,
+                    anchor.resume_mode,
+                    request.vcpus,
+                    request.mem_mib,
+                ),
+            },
+        );
         if targets.is_empty() {
             return Err(ApiError::refused(
                 PublicCode::CapacityUnavailable,

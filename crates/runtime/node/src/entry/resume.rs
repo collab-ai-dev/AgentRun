@@ -236,19 +236,53 @@ impl<D: Driver + 'static> Engine<D> {
             return Err(EngineError::conflict(sandbox, entry.state, "resume"));
         };
         let directory = PathBuf::from(&snapshot.directory);
+        // A handoff's held capture taken after rounds, paused here again by its rollback, holds
+        // only the pages written since their last set: its memory is whole only over the chain
+        // its publication sealed over the rounds, never from its own file.
+        let over_rounds = self.pending_parent(snapshot.artifact_id)?.is_some()
+            || crate::entry::rounds::is_diff_over_rounds(core, &directory);
+        // The checkpoint's chain: the one its settled encode installed, else, for a diff over
+        // rounds, the one its publication sealed.
+        let chain = snapshot
+            .memory_chain
+            .as_ref()
+            .and_then(|section| crate::entry::encode::identity_of(section.value()))
+            .or_else(|| {
+                over_rounds
+                    .then(|| crate::entry::publish::sealed_chain(core, &snapshot.artifact_id))
+                    .flatten()
+            });
         // The plan of the checkpoint's memory: a flat image of its whole chain where the node
         // holds one, leased before the admission.
         let flat = core
-            .plan_flat_in(
-                &directory,
-                snapshot
-                    .memory_chain
-                    .as_ref()
-                    .and_then(|section| crate::entry::encode::identity_of(section.value())),
-            )
+            .plan_flat_in(&directory, chain)
             // A held chain over a part whose base was a device: an image of the generations
             // below the part in the device's place.
             .or_else(|| core.plan_under_part(&directory));
+        // A diff over rounds with no image of its chain would answer zeros for every page it
+        // does not hold: the resume is refused before anything is admitted, and retryably, as
+        // the build makes the image its chain is wanted for.
+        if over_rounds && flat.is_none() {
+            if let Some(chain) = chain {
+                core.flat_builds
+                    .note_beside(chain, sandbox.tenant(), &directory);
+            }
+            return Err(EngineError::ArtifactUnavailable {
+                what: match chain {
+                    Some(chain) => format!(
+                        "the memory of checkpoint {} is a diff over its rounds' chain {chain}, \
+                         of which this node holds no image yet",
+                        snapshot.artifact_id
+                    ),
+                    None => format!(
+                        "the memory of checkpoint {} is a diff over its rounds, whose chain is \
+                         not encoded yet",
+                        snapshot.artifact_id
+                    ),
+                },
+                location: snafu::location!(),
+            });
+        }
         let Some(saved) = describe(core, &directory) else {
             return Err(EngineError::conflict(sandbox, entry.state, "resume"));
         };

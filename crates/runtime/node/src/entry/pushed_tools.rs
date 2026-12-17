@@ -13,18 +13,26 @@
 //! drive, by digest and by inode. A guest that has a removed file open keeps reading it. A name
 //! that is not a digest (a staging directory, a drive placed under another name) is never
 //! removed.
+//!
+//! A restore or a cold boot whose recorded drive the pool let go (a checkpoint no row names: an
+//! archive, a fork source, a checkpoint fetched from elsewhere) fetches it again by digest, at
+//! the copy its served closure grants or the one the pool fetched it at before (recorded beside
+//! the pool file as `<hex>.copy`, which no eviction removes). Restores that name one image the
+//! pool lacks fetch it once: the first runs the fetch, the others wait no later than their own
+//! deadlines and then find it held; where the first fails, the next waiter fetches it itself.
 
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use agentrun_identity::ObjectDigest;
 use agentrun_vmm_driver::Driver;
+use agentrun_vmm_ir::{HostPath, ToolsDrive};
 use ahash::AHashSet;
 
-use crate::engine::Engine;
+use crate::engine::{Core, Engine};
 use crate::entry::registered::PoolPin;
-use crate::error::Result;
+use crate::error::{EngineError, Result};
 use crate::subsystems::RemoteStore;
 
 /// How long a fetched file is kept though nothing keeps it.
@@ -32,6 +40,15 @@ pub const KEEP_UNNAMED: Duration = Duration::from_secs(3_600);
 
 /// The suffix of a file of the tools pool.
 const POOL_SUFFIX: &str = ".img";
+
+/// The suffix of the record of the copy at the durable origin a pool file was fetched at.
+const COPY_SUFFIX: &str = ".copy";
+
+/// The pool files a restore's fetch runs for; a restore that finds its file here waits.
+static FETCHING: parking_lot::Mutex<Vec<PathBuf>> = parking_lot::Mutex::new(Vec::new());
+
+/// Told each time a fetch of [`FETCHING`] ends, held or not.
+static FETCH_ENDED: parking_lot::Condvar = parking_lot::Condvar::new();
 
 /// What one eviction removed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -133,6 +150,178 @@ pub(crate) fn hold_pool_file(
         deadline_unix_ms,
     )?;
     Ok(pin.path(data_dir))
+}
+
+/// Where the record of the copy the pool fetched `digest` at stands under `data_dir`.
+fn copy_record(data_dir: &Path, digest: &ObjectDigest) -> PathBuf {
+    data_dir
+        .join("tools")
+        .join(format!("{}{COPY_SUFFIX}", hex_of(&digest.to_string())))
+}
+
+/// Records beside the pool file of `pin` the copy it was fetched at, where it names one: a
+/// restore whose drive the pool let go fetches that copy again. Best effort and unsynced: a
+/// record lost to a crash costs a later fetch its copy, never a start.
+pub(crate) fn record_copy(data_dir: &Path, pin: &PoolPin) {
+    let Some(copy) = &pin.copy else {
+        return;
+    };
+    let path = copy_record(data_dir, &pin.digest);
+    if std::fs::read_to_string(&path).is_ok_and(|held| held == *copy) {
+        return;
+    }
+    if let Err(error) = std::fs::write(&path, copy) {
+        tracing::debug!(path = %path.display(), %error, "a pool file's copy was not recorded");
+    }
+}
+
+/// The copy a restore fetches the tools image `digest` at: the one the served closure of the
+/// checkpoint in `checkpoint` grants, else the one the pool fetched it at before; none fetches
+/// it by its name alone.
+pub(crate) fn copy_of(
+    data_dir: &Path,
+    checkpoint: Option<&Path>,
+    digest: &ObjectDigest,
+) -> Option<String> {
+    let text = digest.to_string();
+    let hex = hex_of(&text);
+    let granted = checkpoint
+        .and_then(|directory| {
+            crate::subsystems::ServedClosure::read(directory)
+                .ok()
+                .flatten()
+        })
+        .and_then(|served| {
+            served
+                .grants
+                .into_iter()
+                .find(|grant| hex_of(&grant.blob) == hex)
+                .map(|grant| grant.copy.to_string())
+        });
+    granted.or_else(|| {
+        std::fs::read_to_string(copy_record(data_dir, digest))
+            .ok()
+            .filter(|copy| agentrun_identity::CopyId::parse(copy).is_ok())
+    })
+}
+
+/// Whether the drive `tools` names is a pool file that no longer stands: named by its digest
+/// (`<hex>.img`) and not a regular file of its size. A drive named otherwise (a configured
+/// drive at its own path) is the node's to keep, and is left as named.
+fn pool_file_gone(tools: &ToolsDrive) -> bool {
+    let named = tools.image.path.as_path();
+    let digest = tools.image.digest.to_string();
+    let pooled = named
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| named_digest(name, POOL_SUFFIX))
+        == Some(hex_of(&digest));
+    pooled
+        && !std::fs::metadata(named)
+            .is_ok_and(|meta| meta.is_file() && meta.len() == tools.image.size_bytes)
+}
+
+/// The Unix milliseconds of `deadline`.
+fn unix_ms(deadline: Instant) -> u64 {
+    let at = SystemTime::now() + deadline.saturating_duration_since(Instant::now());
+    at.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+/// Runs `fetch` of the pool file `path` once among the restores that ask for it: a restore that
+/// finds the fetch running waits for its end, no later than `deadline`, and then finds the file
+/// held (`held`), or fetches it itself where that fetch failed.
+pub(crate) fn fetch_once(
+    path: &Path,
+    deadline: Instant,
+    held: &dyn Fn() -> bool,
+    fetch: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    /// Ends this restore's fetch, whatever ends it, and tells the waiters.
+    struct Running<'a>(&'a Path);
+    impl Drop for Running<'_> {
+        fn drop(&mut self) {
+            FETCHING.lock().retain(|running| running != self.0);
+            FETCH_ENDED.notify_all();
+        }
+    }
+    loop {
+        if held() {
+            return Ok(());
+        }
+        let mut fetching = FETCHING.lock();
+        if !fetching.iter().any(|running| running == path) {
+            fetching.push(path.to_path_buf());
+            drop(fetching);
+            let _running = Running(path);
+            return fetch();
+        }
+        if FETCH_ENDED.wait_until(&mut fetching, deadline).timed_out() {
+            return Err(EngineError::ArtifactUnavailable {
+                what: format!(
+                    "the tools image {} is still being fetched by another restore",
+                    path.display()
+                ),
+                location: snafu::location!(),
+            });
+        }
+    }
+}
+
+/// Points a restored or cold-booted run's recorded tools drive at this node's pool, where the
+/// pool holds the image whole. Where the drive is named by its pool name and neither the pool
+/// nor the named path holds it (the push owner let it go), fetches it again by digest through
+/// `remote` into the pool before `deadline`, once among the restores that ask for it, at the
+/// copy [`copy_of`] finds. A drive named outside any pool is left as named.
+pub(crate) fn hold_recorded_tools_from(
+    remote: &dyn RemoteStore,
+    data_dir: &Path,
+    origin: &str,
+    tools: &mut ToolsDrive,
+    checkpoint: Option<&Path>,
+    deadline: Instant,
+) -> Result<()> {
+    crate::entry::registered::localize_tools(tools, data_dir);
+    if !pool_file_gone(tools) {
+        return Ok(());
+    }
+    let pin = PoolPin {
+        digest: tools.image.digest,
+        size: tools.image.size_bytes,
+        copy: copy_of(data_dir, checkpoint, &tools.image.digest),
+    };
+    let path = pin.path(data_dir);
+    tracing::info!(digest = %pin.digest, key = %pin.key(), "a restore's tools drive was let go: it is fetched again");
+    let held = || std::fs::metadata(&path).is_ok_and(|meta| meta.len() == pin.size);
+    let fetch = || hold_pool_file(remote, data_dir, origin, &pin, unix_ms(deadline)).map(drop);
+    fetch_once(&path, deadline, &held, &fetch)?;
+    tools.image.path =
+        HostPath::from_path(&path).map_err(|error| EngineError::invalid(error.to_string()))?;
+    Ok(())
+}
+
+/// [`hold_recorded_tools_from`] through the node's remote process and durable origin.
+pub(crate) fn hold_recorded_tools<D: Driver + 'static>(
+    core: &Core<D>,
+    tools: &mut ToolsDrive,
+    checkpoint: Option<&Path>,
+    deadline: Instant,
+) -> Result<()> {
+    let origin = core
+        .settings
+        .durable_origin
+        .as_deref()
+        .unwrap_or("the node's origin");
+    hold_recorded_tools_from(
+        core.remote.as_ref(),
+        &core.settings.data_dir,
+        origin,
+        tools,
+        checkpoint,
+        deadline,
+    )
 }
 
 impl<D: Driver + 'static> Engine<D> {

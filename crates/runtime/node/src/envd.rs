@@ -11,6 +11,10 @@
 //! - A bring-up serves the metadata document, starts the daemon by name (which finds the one a
 //!   restored guest already runs), attaches to it, and posts `/init` until it answers `204`
 //!   within 10 s. The run is then `ready` at its next epoch, which opens the route.
+//! - Every initialization carries the sandbox's current defaults: the map a start delivered,
+//!   else the one the guest's agent holds (a restored guest's, a replaced daemon's). A live
+//!   update of the environment initializes a ready daemon again with the complete map, after the
+//!   agent took it.
 //! - A create whose daemon does not come up fails. A restored run keeps its sandbox with the
 //!   route closed and leaves the replacement to the watch.
 //! - The watch holds a connection attached to each ready daemon on the agent link's runtime,
@@ -37,7 +41,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::{Core, Engine, section};
 use crate::error::{EngineError, EnvdNotReadySnafu, EnvdRefusedSnafu, Result};
-use crate::subsystems::{EnvdLaunch, EnvdWatchEnd, GuestAgent, GuestError, GuestTarget};
+use crate::subsystems::{
+    EnvdLaunch, EnvdWatchEnd, EnvironmentDelivery, EnvironmentMode, GuestAgent, GuestError,
+    GuestTarget,
+};
 
 /// The daemon's port in the guest.
 pub const SDK_PORT: u16 = 49_983;
@@ -310,6 +317,18 @@ fn launch_key(sandbox: SandboxId, generation: ExecutionGeneration, launch: u32) 
     format!("{sandbox}:{}:envd:{launch}", generation.0)
 }
 
+/// The key of the read of the guest's defaults a bring-up after `launch` makes.
+fn defaults_key(target: &GuestTarget, launch: u32) -> String {
+    format!(
+        "{}:defaults",
+        launch_key(
+            target.sandbox_id,
+            target.generation,
+            launch.saturating_add(1)
+        )
+    )
+}
+
 /// The SDK route a row's run gives its owner: open with the credential while the daemon is
 /// ready, closed otherwise; none for a row whose template runs no daemon.
 pub fn sdk_route(record: &SandboxRecord) -> Option<wire::SdkRoute> {
@@ -421,6 +440,56 @@ fn initialize(
             }
         }
     }
+}
+
+/// The sandbox's defaults as the guest's agent holds them: its whole map, read under `key`
+/// before `deadline`. None where the agent does not answer: the daemon is then initialized
+/// with none, as a template with no defaults is.
+pub(crate) fn guest_defaults(
+    guest: &dyn GuestAgent,
+    target: &GuestTarget,
+    key: &str,
+    deadline: Instant,
+) -> Option<BTreeMap<String, String>> {
+    let read = guest.set_environment(
+        target,
+        key,
+        &EnvironmentDelivery {
+            mode: EnvironmentMode::Read,
+            entries: BTreeMap::new(),
+            epoch: None,
+            revision: None,
+            reader_gid: None,
+        },
+        deadline,
+    );
+    match read {
+        Ok(held) => Some(held.entries),
+        Err(error) => {
+            tracing::debug!(sandbox = %target.sandbox_id, %error, "the guest's defaults were not read for its SDK daemon");
+            None
+        }
+    }
+}
+
+/// Initializes the ready daemon of `record`'s run again with `defaults`, the complete map the
+/// agent holds, before `deadline`: none where no daemon of the run is ready (a replacement
+/// initializes it with the map it then reads).
+pub(crate) fn deliver_defaults(
+    guest: &dyn GuestAgent,
+    target: &GuestTarget,
+    record: &SandboxRecord,
+    defaults: &BTreeMap<String, String>,
+    deadline: Instant,
+) -> Option<Result<()>> {
+    let run = EnvdRun::of(record).filter(EnvdRun::is_ready)?;
+    Some(initialize(guest, target, &run, Some(defaults), deadline))
+}
+
+/// The run of `record` with its route closed and its daemon due for a replacement: what a
+/// daemon that did not take the defaults its sandbox was given leaves.
+pub(crate) fn closed_run(record: &SandboxRecord) -> Option<EnvdRun> {
+    EnvdRun::of(record).map(|run| run.closed())
 }
 
 /// Why a daemon is due for the worker.
@@ -667,13 +736,28 @@ pub(crate) fn bring_up_restored<D: Driver + 'static>(
 ) -> Option<EnvdRun> {
     let mut run = EnvdRun::of(record)?;
     let before = run.clone();
+    let deadline = replacement_deadline();
+    // A restored guest's defaults are the map its memory kept, which its agent holds.
+    let read;
+    let defaults = match defaults {
+        Some(defaults) => Some(defaults),
+        None => {
+            read = guest_defaults(
+                core.guest.as_ref(),
+                target,
+                &defaults_key(target, run.launch),
+                deadline,
+            );
+            read.as_ref()
+        }
+    };
     match bring_up(
         core.guest.as_ref(),
         target,
         &mut run,
         template_of(record),
         defaults,
-        replacement_deadline(),
+        deadline,
     ) {
         Ok(()) => Some(run),
         Err(error) => {
@@ -747,7 +831,7 @@ impl<D: Driver + 'static> Engine<D> {
         // Close the route where it is open, and let the owner drain it.
         let closed = if run.is_ready() {
             let closed = run.closed();
-            match self.commit_envd(&entry, &run, &closed) {
+            match self.commit_envd(&entry, &run, &closed, false) {
                 Ok(true) => {}
                 Ok(false) => {
                     core.envd.forget(sandbox, due.generation);
@@ -770,20 +854,29 @@ impl<D: Driver + 'static> Engine<D> {
             run
         };
         let mut next = closed.clone();
+        let deadline = replacement_deadline();
+        // The replacement takes the defaults the guest holds now: every revision delivered to
+        // the agent, a live update's included.
+        let defaults = guest_defaults(
+            core.guest.as_ref(),
+            &target,
+            &defaults_key(&target, next.launch),
+            deadline,
+        );
         let brought = bring_up(
             core.guest.as_ref(),
             &target,
             &mut next,
             template_of(&entry.record),
-            None,
-            replacement_deadline(),
+            defaults.as_ref(),
+            deadline,
         );
         let Some(entry) = core.row(&sandbox) else {
             core.envd.forget(sandbox, due.generation);
             return;
         };
         match brought {
-            Ok(()) => match self.commit_envd(&entry, &closed, &next) {
+            Ok(()) => match self.commit_envd(&entry, &closed, &next, defaults.is_some()) {
                 Ok(true) => core.envd.ready(sandbox, due.generation),
                 Ok(false) => core.envd.forget(sandbox, due.generation),
                 Err(error) => {
@@ -799,7 +892,7 @@ impl<D: Driver + 'static> Engine<D> {
                     ..closed.clone()
                 };
                 if kept != closed {
-                    let _ = self.commit_envd(&entry, &closed, &kept);
+                    let _ = self.commit_envd(&entry, &closed, &kept, false);
                 }
                 core.envd.failed(sandbox, due.generation, DueKind::Replace);
             }
@@ -827,12 +920,15 @@ impl<D: Driver + 'static> Engine<D> {
     }
 
     /// Commits `next` in place of `expected` in the row's run, under the sandbox's lock, while
-    /// the row runs the same run and holds `expected`; answers whether it did.
+    /// the row runs the same run and holds `expected`; answers whether it did. A daemon that
+    /// `took_defaults` (initialized with the map the guest holds) repairs an environment delivery
+    /// an earlier daemon did not take.
     fn commit_envd(
         &self,
         entry: &SandboxEntry,
         expected: &EnvdRun,
         next: &EnvdRun,
+        took_defaults: bool,
     ) -> Result<bool> {
         let core = &self.core;
         let sandbox = entry.sandbox_id;
@@ -852,6 +948,9 @@ impl<D: Driver + 'static> Engine<D> {
         }
         let mut draft = current.to_draft();
         next.write(&mut draft.record)?;
+        if took_defaults && next.is_ready() {
+            crate::entry::environment::envd_took_revision(&mut draft.record)?;
+        }
         core.commit(
             &OperationId::new_create(),
             WriterUse::Step,

@@ -307,3 +307,158 @@ fn an_archived_resume_s_size_is_checked_against_its_restore() {
         InvalidRequest
     );
 }
+
+#[test]
+fn a_memory_restore_is_placed_with_room_for_the_larger_of_each_dimension() {
+    use internal::ResumeMode::{ColdBoot, MemoryRestore};
+    let paused = internal::ResourceRequest {
+        vcpus: 2,
+        mem_mib: 1024,
+        disk_mib: 4096,
+    };
+    assert_eq!(archived_room(&paused, MemoryRestore, None, None), (2, 1024));
+    // Restored at its paused size, then resized: room for both.
+    assert_eq!(
+        archived_room(&paused, MemoryRestore, Some(4), Some(2048)),
+        (4, 2048)
+    );
+    assert_eq!(
+        archived_room(&paused, MemoryRestore, None, Some(512)),
+        (2, 1024),
+        "a shrink is restored at the paused size first"
+    );
+    // A cold boot boots at the size it names.
+    assert_eq!(
+        archived_room(&paused, ColdBoot, Some(1), Some(512)),
+        (1, 512)
+    );
+    assert_eq!(archived_room(&paused, ColdBoot, Some(4), None), (4, 1024));
+}
+
+const MIB: u64 = 1 << 20;
+
+fn admitted(name: &str) -> Arc<NodeEntry> {
+    Arc::new(NodeEntry {
+        node_id: agentrun_identity::NodeId::parse(name).unwrap(),
+        instance: agentrun_identity::Uuid::now_v7(),
+        tag: agentrun_identity::NodeTag::parse("node0001").unwrap(),
+        control_origin: format!("https://{name}.test"),
+        data_plane_address: format!("https://{name}.data.test:443"),
+        fact_address: None,
+        peer: None,
+        restore_format: None,
+        cpu_templates: Vec::new(),
+        memory_bytes: 64 << 30,
+    })
+}
+
+/// The placement step's facts of `node`: `free` vCPUs and MiB free of 16 and 64 GiB, at
+/// `pressure`, holding the decoded images `images`.
+fn stated(
+    node: &NodeEntry,
+    free: (u64, u64),
+    pressure: agentrun_scheduling::PressureLevel,
+    images: &[agentrun_identity::ArtifactId],
+) -> Arc<agentrun_scheduling::NodeSnapshot> {
+    use agentrun_scheduling::{MEMORY, ResourceVector, VCPU};
+    let allocatable = ResourceVector::of(&[(VCPU, 16_000), (MEMORY, 65_536 * MIB)]).unwrap();
+    let free = ResourceVector::of(&[(VCPU, free.0 * 1_000), (MEMORY, free.1 * MIB)]).unwrap();
+    Arc::new(agentrun_scheduling::NodeSnapshot {
+        key: agentrun_scheduling::NodeKey::new(
+            node.node_id.clone(),
+            agentrun_identity::InstanceId::from_uuid(node.instance),
+        ),
+        domain: agentrun_scheduling::DomainId::default_domain(),
+        kind: None,
+        placeable: true,
+        capabilities: Vec::new(),
+        cpu_templates: Vec::new(),
+        restore_formats: Vec::new(),
+        origins: Vec::new(),
+        memory_backends: Vec::new(),
+        withdrawn_memory_backends: Vec::new(),
+        root_realizations: Vec::new(),
+        withdrawn_root_realizations: Vec::new(),
+        agent_wire_majors: Vec::new(),
+        mounts: Vec::new(),
+        catalog: Vec::new(),
+        allocatable,
+        free,
+        pressure,
+        traffic_degraded: false,
+        holdings: None,
+        holdings_revision: 1,
+        images: images.iter().map(|image| (*image, false)).collect(),
+        capacity_revision: 1,
+        host_memory: None,
+        warm_stock: BTreeMap::new(),
+    })
+}
+
+fn names(targets: &[Arc<NodeEntry>]) -> Vec<String> {
+    targets
+        .iter()
+        .map(|node| node.node_id.to_string())
+        .collect()
+}
+
+#[test]
+fn an_archived_resume_tries_nodes_with_room_calm_first_then_the_image_then_the_source() {
+    use agentrun_scheduling::PressureLevel::{Elevated, Normal};
+    let artifact = agentrun_identity::ArtifactId::new_v7(false, tenant());
+    let [source, imaged, calm, pressed, small] =
+        ["node-a", "node-b", "node-c", "node-d", "node-e"].map(admitted);
+    let facts = vec![
+        stated(&source, (8, 8_192), Normal, &[]),
+        stated(&imaged, (8, 8_192), Normal, &[artifact]),
+        stated(&calm, (8, 8_192), Normal, &[]),
+        stated(&pressed, (8, 8_192), Elevated, &[artifact]),
+        // Room for the paused size, not for the size it is resized to.
+        stated(&small, (2, 1_024), Normal, &[artifact]),
+    ];
+    let nodes = [&small, &pressed, &calm, &imaged, &source].map(Arc::clone);
+    let placement = ArchivedPlacement {
+        source: "node-a",
+        reverted: None,
+        artifact: Some(&artifact),
+        room: (2, 2_048),
+    };
+    let targets = archived_targets(nodes.clone(), &facts, &placement);
+    assert_eq!(names(&targets), ["node-b", "node-a", "node-c"]);
+
+    // A reverted owner is not tried again; a node not placeable is passed over.
+    let mut unplaceable = (*facts[1]).clone();
+    unplaceable.placeable = false;
+    let mut facts_now = facts.clone();
+    facts_now[1] = Arc::new(unplaceable);
+    let placement = ArchivedPlacement {
+        reverted: Some(source.instance),
+        ..placement
+    };
+    let targets = archived_targets(nodes.clone(), &facts_now, &placement);
+    assert_eq!(names(&targets), ["node-c", "node-d"]);
+
+    // A node the facts do not name yet comes after every node they do.
+    let unseen = admitted("node-f");
+    let mut with_unseen = nodes.to_vec();
+    with_unseen.push(Arc::clone(&unseen));
+    let placement = ArchivedPlacement {
+        reverted: None,
+        ..placement
+    };
+    let targets = archived_targets(with_unseen, &facts[..1], &placement);
+    assert_eq!(names(&targets), ["node-a", "node-b", "node-c"]);
+}
+
+#[test]
+fn with_no_facts_an_archived_resume_tries_the_node_the_sandbox_left_first() {
+    let nodes = ["node-c", "node-b", "node-a"].map(admitted);
+    let placement = ArchivedPlacement {
+        source: "node-b",
+        reverted: Some(nodes[0].instance),
+        artifact: None,
+        room: (64, 1 << 30),
+    };
+    let targets = archived_targets(nodes, &[], &placement);
+    assert_eq!(names(&targets), ["node-b", "node-a"]);
+}

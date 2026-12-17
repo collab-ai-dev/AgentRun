@@ -317,6 +317,27 @@ pub fn memory_diff_of(
     layout_of(manifest)
 }
 
+/// Whether `path`, asked as a restore's memory image or as its base, is the diff the checkpoint
+/// in `dir` holds in its own file: the same name, or the same file by device and inode. A diff
+/// holds only the pages its rounds left; it is whole only over its encoded chain and is never
+/// mapped as an image or a base.
+pub fn maps_own_diff(manifest: &CheckpointManifest, dir: &Path, path: &Path) -> bool {
+    if manifest.memory_form != MemoryForm::Diff || manifest.memory_path.is_empty() {
+        return false;
+    }
+    let own = dir.join(&manifest.memory_path);
+    if own == path {
+        return true;
+    }
+    match (fs::metadata(&own), fs::metadata(path)) {
+        (Ok(own), Ok(asked)) => {
+            use std::os::unix::fs::MetadataExt;
+            own.dev() == asked.dev() && own.ino() == asked.ino()
+        }
+        _ => false,
+    }
+}
+
 fn in_dir(name: &str) -> bool {
     !name.is_empty() && !name.contains('/')
 }

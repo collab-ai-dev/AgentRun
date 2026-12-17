@@ -899,6 +899,7 @@ fn pool_file(
         fs::create_dir_all(dir).map_err(io("create the tools pool", dir))?;
     }
     fs::rename(&fetched, &path).map_err(io("place a pool file", &path))?;
+    crate::entry::pushed_tools::record_copy(data, pin);
     Ok(path)
 }
 

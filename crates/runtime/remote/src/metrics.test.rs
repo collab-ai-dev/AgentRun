@@ -16,6 +16,7 @@ fn the_collections_the_process_serves_register_with_no_name_conflict() {
     // Its own families, its devices', its pagers', the origin client's and its publications'.
     for family in [
         "agentrun_remote_backings ",
+        "agentrun_remote_proportional_set_bytes ",
         "agentrun_remote_decoded_cache_capacity_bytes ",
         "agentrun_remote_device_ahead_devices ",
         "agentrun_remote_device_ahead_misses_total ",
@@ -36,4 +37,23 @@ fn the_collections_the_process_serves_register_with_no_name_conflict() {
     ] {
         assert!(text.contains(family), "{family} is not served");
     }
+}
+
+#[test]
+fn the_proportional_set_size_is_the_rollup_s_pss_line_in_bytes() {
+    let rollup = "55d0c0a00000-7ffd5b1fe000 ---p 00000000 00:00 0                          [rollup]\n\
+                  Rss:              123456 kB\n\
+                  Pss:               98765 kB\n\
+                  Pss_Anon:          90000 kB\n\
+                  Pss_File:           8765 kB\n";
+    assert_eq!(proportional_set_of(rollup), Some(98_765 * 1_024));
+    assert_eq!(proportional_set_of("Rss: 1 kB\nPss_Anon: 1 kB\n"), None);
+    assert_eq!(proportional_set_of("Pss: many kB\n"), None);
+}
+
+/// Linux states a proportional set size of every process.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_process_reads_its_own_proportional_set_size() {
+    assert!(read_proportional_set().is_some_and(|bytes| bytes > 0));
 }

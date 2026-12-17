@@ -109,8 +109,14 @@ impl<D: Driver + 'static> Engine<D> {
             "a VMM exited; its run ends"
         );
         let operation = OperationId::new_create();
+        let stock = entry.state == NodeState::Warm;
         match end_run(core, &entry, &operation, None, Some(reason), false) {
-            Ok(_) => METRICS.vmm_deaths_total.with(label).inc(),
+            Ok(_) => {
+                METRICS.vmm_deaths_total.with(label).inc();
+                if stock {
+                    METRICS.warm_vmm_exits_total.inc();
+                }
+            }
             Err(error) => {
                 tracing::error!(sandbox = %exit.sandbox, %error, "a dead VMM's run did not end");
             }

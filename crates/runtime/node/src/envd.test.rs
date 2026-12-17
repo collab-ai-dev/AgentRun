@@ -536,3 +536,160 @@ fn a_resume_brings_the_daemon_up_again_with_the_same_credential() {
     assert_eq!(script.envd_launches[0].2, script.envd_launches[1].2);
     assert_ne!(script.envd_launches[0].1, script.envd_launches[1].1);
 }
+
+/// A start of a template that runs the daemon, delivering `environment`.
+fn envd_start_with(environment: &[(&str, &str)]) -> crate::StartOptions {
+    crate::StartOptions {
+        environment: environment
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect(),
+        ..envd_start()
+    }
+}
+
+/// The defaults the daemon's last initialization of `id` carried.
+fn last_defaults(node: &FakeNode, id: SandboxId) -> serde_json::Value {
+    let script = node.guest.script.lock();
+    let (_, body) = script
+        .envd_inits
+        .iter()
+        .rev()
+        .find(|(sandbox, _)| *sandbox == id)
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_str(body).unwrap();
+    body["envVars"].clone()
+}
+
+/// A patch of `id`'s environment at the version it holds, merging `entries`, under `mutation`.
+fn patch(
+    node: &FakeNode,
+    id: SandboxId,
+    mutation: crate::entry::Mutation,
+    entries: &[(&str, &str)],
+) -> crate::Result<crate::EnvironmentView> {
+    let held = node.engine().environment(id).unwrap();
+    node.engine().update_environment(
+        id,
+        crate::EnvironmentUpdate {
+            mutation,
+            expected_epoch: held.epoch,
+            expected_revision: held.revision,
+            change: crate::EnvironmentChange::Patch,
+            entries: entries
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect(),
+            remove: Vec::new(),
+            reader_gid: None,
+        },
+    )
+}
+
+#[test]
+fn a_live_update_initializes_the_ready_daemon_with_the_complete_map() {
+    let node = FakeNode::new();
+    let id = sandbox();
+    node.engine()
+        .create_with_options(node.boot_request(id), envd_start_with(&[("A", "1")]))
+        .unwrap();
+    assert_eq!(last_defaults(&node, id), serde_json::json!({"A": "1"}));
+    let view = patch(&node, id, mutation(), &[("B", "2")]).unwrap();
+    assert_eq!(view.envd_applied, Some(true));
+    assert_eq!(view.failure, None);
+    // The daemon takes the whole map the agent holds, not the patch alone.
+    assert_eq!(node.guest.script.lock().envd_inits.len(), 2);
+    assert_eq!(
+        last_defaults(&node, id),
+        serde_json::json!({"A": "1", "B": "2"})
+    );
+    // The ready route stays open at its epoch: no replacement is owed.
+    assert_eq!(
+        node.engine().core.envd.due_of(&id).map(|due| due.kind),
+        Some(DueKind::Watch)
+    );
+}
+
+#[test]
+fn a_revision_the_daemon_did_not_take_blocks_captures_until_an_identical_retry() {
+    let node = FakeNode::new();
+    let id = sandbox();
+    node.engine()
+        .create_with_options(node.boot_request(id), envd_start())
+        .unwrap();
+    node.guest.script.lock().envd_refuses.push(id);
+    let update = mutation();
+    let view = patch(&node, id, update, &[("A", "1")]).unwrap();
+    // The agent holds the revision; the daemon does not.
+    assert!(view.agent_applied && view.file_applied);
+    assert_eq!(view.envd_applied, Some(false));
+    assert!(
+        view.failure
+            .as_deref()
+            .is_some_and(|why| why.contains("401"))
+    );
+    let error = node.engine().pause(id, pause()).unwrap_err();
+    assert!(matches!(error, EngineError::Conflict { .. }), "{error:?}");
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Running);
+
+    // The identical retry initializes the daemon with the map the guest holds.
+    node.guest.script.lock().envd_refuses.clear();
+    let retried = node.engine().environment(id).unwrap();
+    let repaired = node
+        .engine()
+        .update_environment(
+            id,
+            crate::EnvironmentUpdate {
+                mutation: update,
+                expected_epoch: retried.epoch.clone(),
+                expected_revision: retried.revision - 1,
+                change: crate::EnvironmentChange::Patch,
+                entries: [("A".to_owned(), "1".to_owned())].into(),
+                remove: Vec::new(),
+                reader_gid: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(repaired.envd_applied, Some(true));
+    assert_eq!(repaired.revision, view.revision);
+    assert_eq!(last_defaults(&node, id), serde_json::json!({"A": "1"}));
+    assert_eq!(
+        node.engine().pause(id, pause()).unwrap().state(),
+        NodeState::Paused
+    );
+}
+
+#[test]
+fn a_replaced_daemon_takes_the_defaults_the_guest_holds_and_repairs_a_missed_revision() {
+    let node = FakeNode::new();
+    let id = sandbox();
+    node.engine()
+        .create_with_options(node.boot_request(id), envd_start())
+        .unwrap();
+    node.guest.script.lock().envd_refuses.push(id);
+    let view = patch(&node, id, mutation(), &[("A", "1")]).unwrap();
+    assert_eq!(view.envd_applied, Some(false));
+    // The daemon exits; its replacement reads the map the guest holds.
+    node.guest.script.lock().envd_refuses.clear();
+    let generation = node
+        .engine()
+        .core
+        .row(&id)
+        .unwrap()
+        .record
+        .execution_generation;
+    node.engine()
+        .core
+        .envd
+        .failed(id, generation, DueKind::Replace);
+    assert!(node.engine().serve_envd(Duration::from_secs(5)));
+    assert_eq!(last_defaults(&node, id), serde_json::json!({"A": "1"}));
+    assert_eq!(
+        node.engine().environment(id).unwrap().envd_applied,
+        Some(true)
+    );
+    assert_eq!(
+        node.engine().pause(id, pause()).unwrap().state(),
+        NodeState::Paused
+    );
+}
