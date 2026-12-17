@@ -1,7 +1,7 @@
 use agentrun_internal_api::models::{
-    ArtifactManifest, CoordinatorPlan, Disposition, InternalError, NodeOperationDisposition,
-    NodeOperationPhase, NodePublicationPhase, NodePublicationStatus, NodePublishStartup,
-    NodeTemplatePublishRequest, ObjectCopyRef, OperationKind, OperationStatus,
+    ArtifactManifest, ArtifactState, CoordinatorPlan, Disposition, InternalError,
+    NodeOperationDisposition, NodeOperationPhase, NodePublicationPhase, NodePublicationStatus,
+    NodePublishStartup, NodeTemplatePublishRequest, ObjectCopyRef, OperationKind, OperationStatus,
     PublishedStartupPlan, RegisteredTemplateRef, RestoreFormat, SealedArtifactDescriptor,
     StartupSnapshotOf, TemplateTools, ToolsImage,
 };
@@ -338,4 +338,94 @@ async fn a_publication_node_that_left_fails_retryable() {
     let v = rig.store.operation_view(view.operation_id);
     assert_eq!(v.status, OperationStatus::Failed);
     assert!(v.error.unwrap().retryable);
+}
+
+#[tokio::test]
+async fn a_seal_the_store_refuses_fails_the_operation_instead_of_readying_forever() {
+    let rig = Rig::new();
+    let view = publish_op(&rig);
+    let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
+    let l = lease(&rig, &view).await;
+    rig.nodes.state.lock().dispositions.insert(
+        view.operation_id,
+        disposition(Disposition::Applied, NodeOperationPhase::Applied, true),
+    );
+    rig.nodes.state.lock().publication = Some(published_status());
+    // The artifact is still staging: the seal named another operation than the one that
+    // staged it.
+    {
+        let mut s = rig.store.state.lock();
+        s.seal_conflict = Some("the seal names another operation than the artifact's".to_owned());
+        s.ready_record.state = ArtifactState::Staging;
+    }
+    pass(&rig.ctx, &registry, &l, view.clone()).await.unwrap();
+    let failed = rig.store.operation_view(view.operation_id);
+    assert_eq!(failed.status, OperationStatus::Failed);
+    assert_eq!(
+        failed.error.as_ref().unwrap().code,
+        InternalErrorCode::LifecycleConflict
+    );
+    assert!(
+        rig.store.state.lock().readies.is_empty(),
+        "nothing readies an unsealed artifact"
+    );
+    assert!(
+        rig.nodes.state.lock().publications.is_empty(),
+        "no publication starts for an unsealed artifact"
+    );
+}
+
+#[tokio::test]
+async fn a_seal_whose_answer_was_lost_finds_the_artifact_sealed_and_moves_on() {
+    let rig = Rig::new();
+    let view = publish_op(&rig);
+    let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
+    let l = lease(&rig, &view).await;
+    rig.nodes.state.lock().dispositions.insert(
+        view.operation_id,
+        disposition(Disposition::Applied, NodeOperationPhase::Applied, true),
+    );
+    rig.nodes.state.lock().publication = Some(NodePublicationStatus {
+        phase: NodePublicationPhase::Uploading,
+        ..published_status()
+    });
+    {
+        let mut s = rig.store.state.lock();
+        s.seal_conflict = Some("artifact ck1 is sealed, not staging".to_owned());
+        s.ready_record.state = ArtifactState::Sealed;
+        s.ready_record.operation_id = Some(sealed().operation_id);
+    }
+    pass(&rig.ctx, &registry, &l, view.clone()).await.unwrap();
+    let v = rig.store.operation_view(view.operation_id);
+    assert_ne!(v.status, OperationStatus::Failed);
+    assert_eq!(v.phase, OperationPhase::Distributing);
+    assert_eq!(
+        rig.nodes.state.lock().publications.len(),
+        1,
+        "the checkpoint's publication starts"
+    );
+}
+
+#[tokio::test]
+async fn a_ready_the_store_refuses_for_good_fails_the_publication() {
+    let rig = Rig::new();
+    let view = publish_op(&rig);
+    let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
+    let l = lease(&rig, &view).await;
+    rig.nodes.state.lock().dispositions.insert(
+        view.operation_id,
+        disposition(Disposition::Applied, NodeOperationPhase::Applied, true),
+    );
+    rig.nodes.state.lock().publication = Some(published_status());
+    rig.store.state.lock().ready_conflict = Some("artifact ck1 is staging, not sealed".to_owned());
+    pass(&rig.ctx, &registry, &l, view.clone()).await.unwrap();
+    let v = rig.store.operation_view(view.operation_id);
+    assert_eq!(v.status, OperationStatus::Failed);
+    let progress = v.artifact_progress.unwrap();
+    assert_eq!(progress.state, ArtifactProgressState::PublicationFailed);
+    assert!(
+        progress.error.unwrap().contains("staging, not sealed"),
+        "the failure names the store's refusal"
+    );
+    assert!(rig.store.state.lock().registrations.is_empty());
 }

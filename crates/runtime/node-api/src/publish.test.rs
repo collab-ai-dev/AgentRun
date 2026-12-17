@@ -78,3 +78,20 @@ fn two_publications_run_at_once_and_a_third_is_refused_retryable() {
     publications.end(first, Ok(internal::NodeTemplatePublished::default()));
     assert!(publications.admit(Uuid::now_v7()).unwrap());
 }
+
+#[test]
+fn the_startup_descriptor_names_the_publication_s_operation_not_the_capture_s() {
+    let publication = agentrun_node::Mutation {
+        operation_id: agentrun_identity::OperationId::from_uuid(Uuid::now_v7()),
+        digest: agentrun_identity::SemanticDigest::of_bytes(b"publish"),
+        run: None,
+    };
+    let captured = internal::SealedArtifactDescriptor {
+        artifact_id: "art1-t1-ck".to_owned(),
+        operation_id: Uuid::now_v7(),
+        ..internal::SealedArtifactDescriptor::default()
+    };
+    let sealed = super::staged_under(captured.clone(), &publication);
+    assert_eq!(sealed.operation_id, publication.operation_id.uuid());
+    assert_eq!(sealed.artifact_id, captured.artifact_id);
+}

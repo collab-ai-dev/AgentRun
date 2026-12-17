@@ -4,14 +4,15 @@
 //! readies the artifact on the store itself.
 
 use agentrun_internal_api::models::{
-    ArtifactReadyRequest, ArtifactSealRequest, InternalArtifactRecord, NodePublicationPhase,
-    NodePublicationRequest, NodePublicationStatus, PeerHolder, SealedArtifactDescriptor,
+    ArtifactReadyRequest, ArtifactSealRequest, ArtifactState, InternalArtifactRecord,
+    InternalError, InternalErrorCode, NodePublicationPhase, NodePublicationRequest,
+    NodePublicationStatus, PeerHolder, SealedArtifactDescriptor,
 };
 
 use crate::context::{Context, Ports};
 use crate::error::Result;
 use crate::nodes::{NodeApi, NodeTarget};
-use crate::reconcile::{Lease, call};
+use crate::reconcile::{Lease, call, internal_error};
 use crate::store::StoreApi;
 
 /// Where a publication stands.
@@ -103,14 +104,63 @@ pub async fn drive<P: Ports>(
         Some(Err(reason)) => Ok(Published::Failed(reason)),
         Some(Ok(ready)) => {
             lease.check()?;
-            let record = ctx
-                .store
-                .ready_artifact(artifact_id, &ready)
-                .await
-                .map_err(call("ready an artifact"))?;
+            let record = match ctx.store.ready_artifact(artifact_id, &ready).await {
+                Ok(record) => record,
+                // The same ready is refused again on every pass: the publication ends here
+                // rather than asking forever.
+                Err(e) if e.is_final() => {
+                    let reason = e
+                        .body()
+                        .map_or_else(|| e.to_string(), |body| body.message.clone());
+                    return Ok(Published::Failed(format!(
+                        "the store refused the artifact's ready: {reason}"
+                    )));
+                }
+                Err(e) => return Err(call("ready an artifact")(e)),
+            };
             Ok(Published::Ready(Box::new(record), status.holder.clone()))
         }
     }
+}
+
+/// Seals the staged artifact `artifact_id` as `request` asks: none once it is sealed, or the
+/// store's final refusal, which fails the operation. A lifecycle conflict is read back: the
+/// artifact sealed or ready under the request's operation is a seal whose answer was lost;
+/// anything else is the conflict itself (a seal that names another operation than the one
+/// that staged the artifact is refused again on every pass, and the artifact never readies).
+pub async fn seal<P: Ports>(
+    ctx: &Context<P>,
+    artifact_id: &str,
+    request: &ArtifactSealRequest,
+) -> Result<Option<InternalError>> {
+    let refused = match ctx.store.seal_artifact(artifact_id, request).await {
+        Ok(_) => return Ok(None),
+        Err(e) if e.is(InternalErrorCode::LifecycleConflict) => e,
+        Err(e) => return Err(call("seal an artifact")(e)),
+    };
+    let record = ctx
+        .store
+        .artifact(artifact_id)
+        .await
+        .map_err(call("read a conflicting seal's artifact"))?;
+    if matches!(record.state, ArtifactState::Sealed | ArtifactState::Ready)
+        && record.operation_id == Some(request.operation_id)
+    {
+        return Ok(None);
+    }
+    tracing::warn!(
+        artifact_id,
+        state = ?record.state,
+        error = ?refused.body(),
+        "the store refused an artifact's seal"
+    );
+    Ok(Some(refused.body().cloned().unwrap_or_else(|| {
+        internal_error(
+            InternalErrorCode::LifecycleConflict,
+            format!("artifact {artifact_id} was not sealed"),
+            false,
+        )
+    })))
 }
 
 #[cfg(test)]

@@ -169,7 +169,11 @@ pub struct StoreState {
     pub forgotten: Vec<u64>,
     pub owed: Vec<NodeNoticeRequest>,
     pub seals: Vec<(String, ArtifactSealRequest)>,
+    /// Where set, every seal is refused `409 lifecycle_conflict` with this message.
+    pub seal_conflict: Option<String>,
     pub readies: Vec<(String, ArtifactReadyRequest)>,
+    /// Where set, every ready is refused `409 lifecycle_conflict` with this message.
+    pub ready_conflict: Option<String>,
     pub ready_record: InternalArtifactRecord,
     pub distributed: Vec<RegisteredTemplateRef>,
     pub distributed_reads: usize,
@@ -521,10 +525,16 @@ impl StoreApi for FakeStore {
         artifact_id: &str,
         request: &ArtifactSealRequest,
     ) -> CallResult<InternalArtifactRecord> {
-        self.state
-            .lock()
-            .seals
-            .push((artifact_id.to_owned(), request.clone()));
+        let mut s = self.state.lock();
+        s.seals.push((artifact_id.to_owned(), request.clone()));
+        if let Some(message) = &s.seal_conflict {
+            return Err(CallError::refused(
+                "seal an artifact",
+                409,
+                InternalErrorCode::LifecycleConflict,
+                message,
+            ));
+        }
         Ok(InternalArtifactRecord::default())
     }
 
@@ -543,6 +553,14 @@ impl StoreApi for FakeStore {
     ) -> CallResult<InternalArtifactRecord> {
         let mut s = self.state.lock();
         s.readies.push((artifact_id.to_owned(), request.clone()));
+        if let Some(message) = &s.ready_conflict {
+            return Err(CallError::refused(
+                "ready an artifact",
+                409,
+                InternalErrorCode::LifecycleConflict,
+                message,
+            ));
+        }
         Ok(s.ready_record.clone())
     }
 

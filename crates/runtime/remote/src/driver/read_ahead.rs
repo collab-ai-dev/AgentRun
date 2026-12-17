@@ -6,6 +6,7 @@
 //! it appears. A refused set is logged and the device serves with the host's read-ahead: a
 //! guest never fails for this.
 
+#[cfg(target_os = "linux")]
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 

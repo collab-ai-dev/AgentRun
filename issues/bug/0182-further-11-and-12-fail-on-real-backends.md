@@ -3,7 +3,7 @@ id: 182
 title: "further.11's publication never ends and further.12's applications stay running, never ready, on both real backends"
 type: bug
 labels: [type/bug, area/harness, area/vmm, area/publication, priority/p2, needs/x86-kvm]
-status: open
+status: in-progress
 opened: 2026-12-11
 milestone: M8
 ---
@@ -39,7 +39,49 @@ The scenario reports the fault that names this issue; its message carries the va
 
 ## Analysis
 
-Observed in a run. Not yet fixed.
+**further.11 on Firecracker: located and fixed (2026-12-17, the lab host, tree `a8188cb6`).** The
+node's part ends: it answers the template publication `applied`, and the startup checkpoint's own
+publication reaches `published`. The cell's pass then stalls for good. Replaying its store calls
+against the live cell names each step:
+
+```text
+seal  art1-…-1f331a7a… -> 409 lifecycle_conflict "the seal names another operation than the artifact's"
+ready art1-…-1f331a7a… -> 409 lifecycle_conflict "artifact … is staging, not sealed"   (every pass, every second)
+```
+
+- The API server staged the startup checkpoint under the publication's operation. The node's
+  publication (`publish`, `crates/runtime/node-api/src/publish.rs`) captured the checkpoint under
+  an operation derived for the capture, and answered the sealed descriptor with that operation.
+  The template build's path (`crates/runtime/node-api/src/prepare.rs`) already names the order's
+  operation in its descriptor, for the same reason. The publication's path did not.
+- The cell's pass (`crates/control-plane/admin/src/reconcile/publish.rs`) took every
+  `lifecycle_conflict` of the seal as "a seal whose answer was lost finds the artifact sealed",
+  moved on to `sealed`, and then asked `ready` on each pass. The store refused it as final each
+  time, and the pass logged only "ready an artifact" at debug.
+
+Fixes:
+
+- The node names the publication's operation in the startup checkpoint's descriptor (both the
+  build's capture and the source's capture).
+- A seal refused for a lifecycle conflict is read back (`publication::seal`): an artifact sealed or
+  ready under the request's operation is a lost answer; anything else fails the operation with
+  the store's refusal. Template builds (`template_prepare`) use the same check.
+- A `ready` the store refuses as final ends the publication as failed, with the store's reason,
+  instead of asking forever.
+- A pass that ends early logs its whole error chain.
+
+sandbox-lab's coordinator never swallows a seal's refusal: its `seal` (`crates/control-plane/admin/src/lib.rs`)
+passes every refusal up. The read-back keeps its strictness and adds the one case a lost answer
+needs.
+
+Unit tests: `the_startup_descriptor_names_the_publication_s_operation_not_the_capture_s`,
+`a_seal_the_store_refuses_fails_the_operation_instead_of_readying_forever`,
+`a_seal_whose_answer_was_lost_finds_the_artifact_sealed_and_moves_on`,
+`a_ready_the_store_refuses_for_good_fails_the_publication`.
+
+The scenario itself had two faults, both fixed: it booted the next version by its bare name
+(`layered@2`), which names a node-local template; it now boots `<tenant>/layered@2`. And a timeout
+now reports the operation's last view (phase and artifact progress).
 
 ## Proposed next steps
 

@@ -203,6 +203,7 @@ pub fn parse_mark(text: &str) -> Option<[u64; 3]> {
 }
 
 /// Every regular file under `roots`.
+#[cfg(target_os = "linux")]
 fn files_under(roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut stack: Vec<PathBuf> = roots.to_vec();
@@ -226,6 +227,7 @@ fn files_under(roots: &[PathBuf]) -> Vec<PathBuf> {
 
 /// Evicts the node's own files from the page cache: only the node's, because the host is shared
 /// and its whole cache is not the run's to drop. Answers the files evicted.
+#[cfg(target_os = "linux")]
 pub fn evict(roots: &[PathBuf]) -> usize {
     let mut evicted = 0;
     for path in files_under(roots) {
@@ -237,6 +239,12 @@ pub fn evict(roots: &[PathBuf]) -> usize {
         }
     }
     evicted
+}
+
+/// macOS has no `posix_fadvise`, and the burst runs only on a Linux node: nothing is evicted.
+#[cfg(not(target_os = "linux"))]
+pub fn evict(_roots: &[PathBuf]) -> usize {
+    0
 }
 
 /// The runs of a flat image's entry: its image's path and each run's offset and length.

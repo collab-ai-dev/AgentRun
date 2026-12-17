@@ -391,13 +391,20 @@ fn send_with_fds(stream: &UnixStream, buf: &[u8], fds: &[BorrowedFd<'_>]) -> io:
             "the descriptors do not fit their control message",
         ));
     }
-    rustix::net::sendmsg(
-        stream,
-        &[IoSlice::new(buf)],
-        &mut control,
-        SendFlags::NOSIGNAL,
-    )
-    .map_err(io::Error::from)
+    rustix::net::sendmsg(stream, &[IoSlice::new(buf)], &mut control, no_signal())
+        .map_err(io::Error::from)
+}
+
+/// A send to a VMM that went away answers `EPIPE` rather than raising `SIGPIPE`.
+#[cfg(target_os = "linux")]
+fn no_signal() -> SendFlags {
+    SendFlags::NOSIGNAL
+}
+
+/// macOS has no per-send flag; the Rust runtime ignores `SIGPIPE`, so a send answers `EPIPE`.
+#[cfg(not(target_os = "linux"))]
+fn no_signal() -> SendFlags {
+    SendFlags::empty()
 }
 
 #[cfg(test)]

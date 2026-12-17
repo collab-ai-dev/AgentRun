@@ -266,7 +266,8 @@ where
                 let _guard = guard;
                 let id = view.operation_id;
                 if let Err(error) = run_pass(&ctx, &registry, view, &holder).await {
-                    tracing::debug!(operation_id = %id, error = %error, "a pass ended early");
+                    // The whole chain: a call's context alone does not say what refused it.
+                    tracing::debug!(operation_id = %id, error = ?error, "a pass ended early");
                 }
             });
         }

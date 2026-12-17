@@ -2325,6 +2325,52 @@ fn names_under(root: &std::path::Path) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
+/// Whether `image` is the empty base of a length: the image of the empty generation alone, which
+/// a restore of a seed makes in its shard and offers under every chain of that length.
+fn empty_base(image: &agentrun_node::flat::ImageView) -> bool {
+    image.generations == 1
+}
+
+/// The catalog's images, the empty bases aside.
+fn without_empty_bases(
+    view: Vec<agentrun_node::flat::ImageView>,
+) -> Vec<agentrun_node::flat::ImageView> {
+    view.into_iter()
+        .filter(|image| !empty_base(image))
+        .collect()
+}
+
+/// The names under `root`, the empty bases' directories aside.
+fn names_beside_empty_bases(
+    root: &std::path::Path,
+    catalog: &agentrun_node::flat::FlatCatalog,
+) -> Result<Vec<String>, String> {
+    let bases: std::collections::BTreeSet<String> = catalog
+        .view()
+        .iter()
+        .filter(|image| empty_base(image))
+        .map(|image| image.id.to_string())
+        .collect();
+    Ok(names_under(root)?
+        .into_iter()
+        .filter(|name| !bases.contains(name))
+        .collect())
+}
+
+/// The images a disk guard took between `before` and `after`, the empty bases aside: a restore
+/// of a seed makes the empty base of its length, and the guard may take it while no VMM maps it.
+fn evicted_beside_empty_bases(
+    before: &[agentrun_node::flat::ImageView],
+    after: &[agentrun_node::flat::ImageView],
+) -> Vec<agentrun_node::flat::ImageId> {
+    before
+        .iter()
+        .filter(|image| !empty_base(image))
+        .filter(|image| !after.iter().any(|kept| kept.id == image.id))
+        .map(|image| image.id)
+        .collect()
+}
+
 /// V07: image directories I1 and I2 of chain X (generations 1 to 3), I3 of X (1 to 2), then a
 /// reconcile at the control process's start, a second call in the same process, and a restart
 /// of the control process within this process. The catalog after each equals the first: I1
@@ -2461,8 +2507,9 @@ fn v07_held() -> Outcome {
     }
     node.restart()?;
     let catalog = std::sync::Arc::clone(node.control()?.engine().flat_memory());
+    // The resume's restore of the seed made the empty base of its length beside them.
     let view = catalog.view();
-    let summary: Vec<_> = view
+    let summary: Vec<_> = without_empty_bases(view.clone())
         .iter()
         .map(|image| (image.id, image.offered, image.leases))
         .collect();
@@ -2490,13 +2537,12 @@ fn v07_held() -> Outcome {
         "I1 outlived its last lease: {:?}",
         catalog.view()
     );
-    let left = names_under(&root)?;
+    let left = names_beside_empty_bases(&root, &catalog)?;
     ensure!(
         left == [i2.to_string(), "staging".to_owned()],
         "after I1's last lease the directory holds {left:?}"
     );
-    let after: Vec<_> = catalog
-        .view()
+    let after: Vec<_> = without_empty_bases(catalog.view())
         .iter()
         .map(|image| (image.id, image.offered))
         .collect();
@@ -2644,10 +2690,12 @@ fn v04() -> Outcome {
         "the resume never came between its plan and its lease"
     );
     host.fill_disk(filler);
+    let before_guard = engine.flat_memory().view();
     let guarded = engine.guard_disk();
+    let evicted = evicted_beside_empty_bases(&before_guard, &engine.flat_memory().view());
     ensure!(
-        guarded.evicted == 1 && !root.join(f.to_string()).exists(),
-        "the disk guard did not evict F: {guarded:?}"
+        evicted == [f] && !root.join(f.to_string()).exists(),
+        "the disk guard did not evict F alone: {guarded:?}, took {evicted:?}"
     );
     between.release();
     let answer = resume
@@ -2665,10 +2713,10 @@ fn v04() -> Outcome {
         restores(&node)? == before,
         "the attempt restored from another source"
     );
+    let view = engine.flat_memory().view();
     ensure!(
-        engine.flat_memory().view().is_empty(),
-        "a lease outlived the failed start: {:?}",
-        engine.flat_memory().view()
+        view.iter().all(|image| image.leases == 0) && without_empty_bases(view.clone()).is_empty(),
+        "a lease outlived the failed start: {view:?}"
     );
     node.block_on(async {
         let read = client.get_sandbox(&id).await.ctx("get")?;
@@ -2703,10 +2751,12 @@ fn v04() -> Outcome {
         "the resume never reached its restore"
     );
     host.fill_disk(filler);
+    let before_guard = engine.flat_memory().view();
     let guarded = engine.guard_disk();
+    let evicted = evicted_beside_empty_bases(&before_guard, &engine.flat_memory().view());
     ensure!(
-        guarded.evicted == 0 && root.join(f.to_string()).exists(),
-        "the disk guard evicted a leased image: {guarded:?}"
+        evicted.is_empty() && root.join(f.to_string()).exists(),
+        "the disk guard evicted a leased image: {guarded:?}, took {evicted:?}"
     );
     leased.release();
     let answer = resume
@@ -2718,8 +2768,11 @@ fn v04() -> Outcome {
         answer.status,
         answer.body
     );
+    let before_guard = engine.flat_memory().view();
+    let _ = engine.guard_disk();
     ensure!(
-        engine.guard_disk().evicted == 0 && root.join(f.to_string()).exists(),
+        evicted_beside_empty_bases(&before_guard, &engine.flat_memory().view()).is_empty()
+            && root.join(f.to_string()).exists(),
         "the disk guard evicted the image a running VMM maps"
     );
     // The VMM that mapped F ends: its lease goes with it, and then the guard may evict F.
@@ -2737,11 +2790,13 @@ fn v04() -> Outcome {
     {
         std::thread::sleep(Duration::from_millis(20));
     }
+    let before_guard = engine.flat_memory().view();
     let guarded = engine.guard_disk();
     host.fill_disk(None);
+    let evicted = evicted_beside_empty_bases(&before_guard, &engine.flat_memory().view());
     ensure!(
-        guarded.evicted == 1 && !root.join(f.to_string()).exists(),
-        "F stayed after its last lease: {guarded:?}"
+        evicted == [f] && !root.join(f.to_string()).exists(),
+        "F stayed after its last lease: {guarded:?}, took {evicted:?}"
     );
     Ok(())
 }

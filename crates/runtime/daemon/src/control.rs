@@ -189,7 +189,8 @@ pub(crate) struct Filesystem {
 
 /// The filesystem `dir` is on; none where the directory cannot be read.
 pub(crate) fn filesystem_of(dir: &Path) -> Option<Filesystem> {
-    let device = rustix::fs::stat(dir).ok()?.st_dev;
+    // `dev()` answers `st_dev` as u64 on every Unix (macOS keeps it as an i32).
+    let device = std::os::unix::fs::MetadataExt::dev(&std::fs::metadata(dir).ok()?);
     let stat = rustix::fs::statvfs(dir).ok()?;
     Some(Filesystem {
         device,
