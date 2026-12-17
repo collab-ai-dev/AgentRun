@@ -196,6 +196,84 @@ fn the_nodes_rule_decides_which_live_mount_is_cached() {
 }
 
 #[test]
+fn a_cache_bound_names_a_cached_mount_alone() {
+    let bounded = |access, cache, secs, lookups| {
+        let mut f = fields("data", "/data", live_source("s3", "v", access));
+        f.cache = cache;
+        f.cache_secs = secs;
+        f.cache_lookups = lookups;
+        Declaration::new(f)
+    };
+    let read_only = bounded(
+        MountAccess::ReadOnly,
+        None,
+        Some(600),
+        Some(CacheLookups::Positive),
+    )
+    .unwrap();
+    assert_eq!(
+        read_only.live_cache(),
+        Some(LiveCache {
+            secs: 600,
+            lookups: CacheLookups::Positive
+        })
+    );
+    let exclusive = bounded(
+        MountAccess::Exclusive,
+        Some(true),
+        None,
+        Some(CacheLookups::All),
+    );
+    assert_eq!(
+        exclusive.unwrap().live_cache(),
+        Some(LiveCache::DEFAULT),
+        "an absent bound is the default's"
+    );
+    // A bound of a mount the guest does not cache, and a bound out of its range, are refused.
+    assert!(is_invalid(bounded(
+        MountAccess::Exclusive,
+        None,
+        Some(600),
+        None
+    )));
+    assert!(is_invalid(bounded(
+        MountAccess::ReadOnly,
+        Some(false),
+        None,
+        Some(CacheLookups::All)
+    )));
+    assert!(is_invalid(bounded(
+        MountAccess::SharedWrite,
+        None,
+        Some(60),
+        None
+    )));
+    assert!(is_invalid(bounded(
+        MountAccess::ReadOnly,
+        None,
+        Some(0),
+        None
+    )));
+    assert!(is_invalid(bounded(
+        MountAccess::ReadOnly,
+        None,
+        Some(3_601),
+        None
+    )));
+    assert!(bounded(MountAccess::ReadOnly, None, Some(3_600), None).is_ok());
+    let mut on_dir = fields("data", "/data", host_dir_source(MountAccess::ReadOnly));
+    on_dir.cache_secs = Some(60);
+    assert!(is_invalid(Declaration::new(on_dir)));
+    // An uncached mount keeps nothing.
+    assert_eq!(
+        bounded(MountAccess::Exclusive, None, None, None)
+            .unwrap()
+            .live_cache(),
+        None
+    );
+}
+
+#[test]
 fn text_fields_keep_their_rules() {
     assert!(Subpath::parse("users/42").is_ok());
     for bad in ["", "/abs", "a//b", "a/../b", "./a", "a/", "a\0b"] {

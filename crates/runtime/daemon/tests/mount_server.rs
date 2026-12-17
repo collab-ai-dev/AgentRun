@@ -89,6 +89,8 @@ fn declaration() -> Declaration {
         snapshot_policy: SnapshotPolicy::Excluded,
         device_profile: None,
         cache: None,
+        cache_secs: None,
+        cache_lookups: None,
     })
     .unwrap()
 }

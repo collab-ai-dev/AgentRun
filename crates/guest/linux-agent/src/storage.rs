@@ -43,8 +43,8 @@ use agentrun_guest_wire::operations::{
     BlockFilesystem, MountBlockRequest, MountBlockResponse, MountExportRequest,
     MountExportResponse, MountFilesystemsRequest, MountFilesystemsResponse, MountNfsRequest,
     MountNfsResponse, MountToolkitsRequest, MountToolkitsResponse, MountedFilesystem,
-    PlaceNfsPlaceholdersRequest, PlaceNfsPlaceholdersResponse, ToolkitGuestMountMode,
-    UnmountBlockRequest, UnmountBlockResponse, UnmountFilesystemsRequest,
+    NfsCacheLookups, NfsMount, PlaceNfsPlaceholdersRequest, PlaceNfsPlaceholdersResponse,
+    ToolkitGuestMountMode, UnmountBlockRequest, UnmountBlockResponse, UnmountFilesystemsRequest,
     UnmountFilesystemsResponse, UnmountNfsRequest, UnmountNfsResponse,
 };
 use parking_lot::Mutex;
@@ -72,7 +72,8 @@ pub const TOOLKIT_TREE_CACHE: &str =
     "acregmin=3600,acregmax=3600,acdirmin=3600,acdirmax=3600,lookupcache=all";
 /// The cache options of the tree of exports.
 pub const EXPORT_TREE_CACHE: &str = "acregmin=3600,acregmax=3600,lookupcache=positive";
-/// A cached live mount: attributes up to 60 s, every lookup cached, no close-to-open check.
+/// A cached live mount that names no bound: attributes up to 60 s, every lookup cached, no
+/// close-to-open check.
 pub const LIVE_CACHED: &str =
     "acregmin=3,acregmax=60,acdirmin=30,acdirmax=60,lookupcache=all,nocto";
 /// An uncached live mount.
@@ -243,11 +244,28 @@ pub fn nfs_source(server: IpAddr, path: &str) -> String {
 }
 
 /// The options of a live mount: hard, no locks or ACLs, a superblock of its own, cached or not.
-pub fn live_options(cached: bool) -> String {
-    format!(
-        "hard,nolock,noacl,nosharecache,{}",
-        if cached { LIVE_CACHED } else { LIVE_UNCACHED }
-    )
+/// A cached mount keeps an attribute for up to its bound, of a file and of a directory alike,
+/// starting at the defaults' lower bound (3 s of a file, 30 s of a directory) or the bound, the
+/// less, keeps the lookups it names, and opens a file with no close-to-open check. One that names
+/// neither keeps the defaults: [`LIVE_CACHED`].
+pub fn live_options(mount: &NfsMount) -> String {
+    let cache = match (mount.cache, mount.cache_secs, mount.cache_lookups) {
+        (false, ..) => LIVE_UNCACHED.to_owned(),
+        (true, None, None) => LIVE_CACHED.to_owned(),
+        (true, secs, lookups) => {
+            let max = secs.unwrap_or(60);
+            let lookups = match lookups.unwrap_or(NfsCacheLookups::All) {
+                NfsCacheLookups::All => "all",
+                NfsCacheLookups::Positive => "positive",
+            };
+            format!(
+                "acregmin={},acregmax={max},acdirmin={},acdirmax={max},lookupcache={lookups},nocto",
+                max.min(3),
+                max.min(30)
+            )
+        }
+    };
+    format!("hard,nolock,noacl,nosharecache,{cache}")
 }
 
 /// The options of a tree of the export server.
@@ -375,6 +393,12 @@ impl Storage {
     ) -> Result<MountNfsResponse, AgentError> {
         let mut checked = Vec::with_capacity(request.mounts.len());
         for mount in &request.mounts {
+            if !mount.cache && (mount.cache_secs.is_some() || mount.cache_lookups.is_some()) {
+                return Err(invalid(format!(
+                    "the live mount {} names a cache bound and is not cached",
+                    mount.name
+                )));
+            }
             checked.push((
                 mount,
                 path_of(&mount.guest_path)?,
@@ -433,7 +457,7 @@ impl Storage {
                 &at,
                 "nfs",
                 flags,
-                &nfs_data(server, port, &live_options(mount.cache)),
+                &nfs_data(server, port, &live_options(mount)),
             )
             .map_err(|error| {
                 failed(

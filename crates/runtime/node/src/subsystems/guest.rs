@@ -672,6 +672,79 @@ pub trait GuestAgent: Send + Sync {
             reason: "the agent link reads no metrics".to_owned(),
         })
     }
+
+    /// One start of the SDK daemon on one connection, bounded by `bound`: the agent is given
+    /// `document` to serve at the guest's metadata address first, then asked to execute
+    /// `request` under `key` (which names it, so it finds a daemon the guest already runs), then
+    /// to attach to the execution, which says whether it still runs.
+    fn launch_envd(
+        &self,
+        _target: &GuestTarget,
+        _key: &str,
+        _document: &str,
+        _request: &agentrun_guest_wire::operations::ExecRequest,
+        _bound: Duration,
+    ) -> Result<EnvdLaunch, GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link starts no SDK daemon".to_owned(),
+        })
+    }
+
+    /// Posts `body` to `/init` of the daemon on the guest's `port` through the agent's
+    /// forward, which waits for the port to accept, bounded by `bound`; answers the status and
+    /// the start of the body.
+    fn initialize_envd(
+        &self,
+        _target: &GuestTarget,
+        _port: u16,
+        _body: &str,
+        _bound: Duration,
+    ) -> Result<HttpAnswer, GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link initializes no SDK daemon".to_owned(),
+        })
+    }
+
+    /// Holds a connection attached to the daemon's `execution` without a thread of its own,
+    /// and calls `ended` once with how the hold ended: the daemon's exit, or the connection's
+    /// loss. An attach that fails calls nothing and answers the error.
+    fn watch_envd(
+        &self,
+        _target: &GuestTarget,
+        _execution: u64,
+        _ended: Box<dyn FnOnce(EnvdWatchEnd) + Send>,
+    ) -> Result<(), GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link watches no SDK daemon".to_owned(),
+        })
+    }
+}
+
+/// What one start of the SDK daemon found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnvdLaunch {
+    /// The daemon runs as this execution: started now, or found under its name.
+    Running(u64),
+    /// The execution the start answered ended before the attach: it is started again.
+    Ended,
+}
+
+/// How a watch of the SDK daemon ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnvdWatchEnd {
+    /// The daemon's execution ended: its own exit, or its liveness ended it.
+    Exited,
+    /// The connection ended first: the guest went, or the link broke.
+    Lost,
+}
+
+/// The status and the start of the body of an HTTP answer from a guest's port.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpAnswer {
+    /// The status code.
+    pub status: u16,
+    /// The body's first bytes, as text, at most a few hundred.
+    pub excerpt: String,
 }
 
 /// What the `Ready` of a guest of `description` must show of it on `backend`: the root its

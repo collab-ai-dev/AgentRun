@@ -3757,6 +3757,14 @@
     }
    }
   },
+  "NfsCacheLookups": {
+   "type": "string",
+   "description": "Which lookups a cached mount keeps: every one, a failed one too (all), or only those of a name that exists (positive). Absent is all. Refused on an uncached mount.",
+   "enum": [
+    "all",
+    "positive"
+   ]
+  },
   "NfsMount": {
    "type": "object",
    "additionalProperties": false,
@@ -3798,6 +3806,16 @@
     "cache": {
      "type": "boolean",
      "description": "Whether the guest caches the export's attributes and lookups, with no close-to-open check, for the attribute bounds NFS gives as defaults. The node asks it only of a mount with one writer at most: a read_only mount, or an exclusive one. Otherwise every lookup and attribute is asked of the server. A write reaches the server before it is answered on every mount, cached or not."
+    },
+    "cache_secs": {
+     "type": "integer",
+     "format": "int32",
+     "minimum": 1,
+     "maximum": 3600,
+     "description": "A cached mount's longest attribute time, of a file and of a directory alike; its first time is the defaults' lower bound or this, the less. Absent keeps the defaults' bounds. Refused on an uncached mount."
+    },
+    "cache_lookups": {
+     "$ref": "#/$defs/NfsCacheLookups"
     }
    }
   },

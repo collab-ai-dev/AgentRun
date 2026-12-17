@@ -327,3 +327,62 @@ fn a_slots_facts_complete_its_admissions() {
         vec![10, 0, 0, 1]
     );
 }
+
+#[test]
+fn the_route_row_of_an_envd_sandbox_carries_its_sdk_route() {
+    let node = FakeNode::new();
+    let link = Arc::new(KeptLink::default());
+    let plane = Arc::new(NetPlane::new(node.dir.path(), Arc::clone(&link) as _));
+    node.engine()
+        .store()
+        .observe(Arc::clone(&plane) as Arc<dyn RowObserver>);
+    let id = crate::testing::sandbox();
+    node.engine()
+        .create_with_options(
+            node.boot_request(id),
+            crate::StartOptions {
+                start: Some(serde_json::json!({"envd": true})),
+                ..crate::StartOptions::default()
+            },
+        )
+        .unwrap();
+    let sent = link.take();
+    // While it is created the route is closed; once its daemon is ready it opens at epoch 1,
+    // with the credential the daemon took.
+    assert!(routes(&sent).iter().any(|message| matches!(
+        message,
+        wire::to_net::Message::Route(wire::RouteChange { route: Some(route) })
+            if route.state == wire::Lifecycle::Creating as i32
+                && route.sdk.as_ref().is_some_and(|sdk| sdk.credential.is_none())
+    )));
+    let route = last_route(&sent);
+    let sdk = route.sdk.unwrap();
+    let entry = node.engine().core.row(&id).unwrap();
+    let run = crate::envd::EnvdRun::of(&entry.record).unwrap();
+    assert_eq!(sdk.port, 49_983);
+    assert_eq!(sdk.epoch, 1);
+    assert_eq!(sdk.credential.as_deref(), Some(run.credential.text()));
+
+    // A sandbox of a template that runs no daemon has none.
+    let plain = node.create();
+    assert!(plane.route(&plain).unwrap().sdk.is_none());
+}
+
+#[test]
+fn a_closed_sdk_route_is_drained_once_the_owner_acknowledges_its_epoch() {
+    let node = FakeNode::new();
+    let plane = NetPlane::new(node.dir.path(), Arc::new(KeptLink::default()));
+    let id = crate::testing::sandbox();
+    let deadline = || Instant::now() + Duration::from_millis(50);
+    assert!(!plane.sdk_drained(id, 2, deadline()));
+    plane.sdk_closed(&wire::SdkClosed {
+        sandbox_id: id.to_string(),
+        epoch: 2,
+    });
+    assert!(plane.sdk_drained(id, 2, deadline()));
+    assert!(
+        plane.sdk_drained(id, 1, deadline()),
+        "an earlier epoch drained before"
+    );
+    assert!(!plane.sdk_drained(id, 3, deadline()));
+}

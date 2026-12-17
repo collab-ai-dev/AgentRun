@@ -268,6 +268,8 @@ fn a_live_mount_is_served_by_the_mount_server_and_its_writes_reach_the_store_at_
         snapshot_policy: SnapshotPolicy::Excluded,
         device_profile: None,
         cache: None,
+        cache_secs: None,
+        cache_lookups: None,
     })
     .unwrap();
     let admitted = plane

@@ -61,6 +61,12 @@ class Skip(Exception):
     """A case the target cannot serve, with the reason."""
 
 
+def unported(what):
+    """A case whose feature the cell does not have yet fails, naming the located cause: a skip would count
+    it as not run, and the gap would pass unseen."""
+    raise Failed(f"not yet ported: {what}")
+
+
 def check(condition, message):
     if not condition:
         raise Failed(message)

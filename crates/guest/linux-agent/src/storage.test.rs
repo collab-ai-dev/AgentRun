@@ -185,6 +185,8 @@ fn live(name: &str, path: &str, port: u32, cache: bool, read_only: bool) -> NfsM
         port,
         read_only,
         cache,
+        cache_secs: None,
+        cache_lookups: None,
     }
 }
 
@@ -803,4 +805,38 @@ fn a_scratch_disk_is_mounted_noatime_fresh_and_again_where_the_boot_says_noatime
     let calls = sys.calls();
     assert!(calls[1].starts_with("mount ext4 /dev/vdb /cache"));
     assert!(calls[1].contains("noatime: true"), "{}", calls[1]);
+}
+
+#[test]
+fn a_cached_mount_s_options_follow_its_bound() {
+    let mut bounded = live("work", "/work", 2049, true, false);
+    assert!(
+        live_options(&bounded).ends_with(LIVE_CACHED),
+        "no bound keeps the defaults"
+    );
+    bounded.cache_secs = Some(600);
+    bounded.cache_lookups = Some(NfsCacheLookups::Positive);
+    assert!(
+        live_options(&bounded).ends_with(
+            "acregmin=3,acregmax=600,acdirmin=30,acdirmax=600,lookupcache=positive,nocto"
+        )
+    );
+    bounded.cache_secs = Some(2);
+    bounded.cache_lookups = None;
+    assert!(
+        live_options(&bounded)
+            .ends_with("acregmin=2,acregmax=2,acdirmin=2,acdirmax=2,lookupcache=all,nocto")
+    );
+
+    // A bound of a mount that is not cached is refused before anything is mounted.
+    let sys = FakeSys::default();
+    let storage = Storage::new(Places::root(), None);
+    let mut uncached = live("data", "/data", 2050, false, false);
+    uncached.cache_secs = Some(60);
+    let request = MountNfsRequest {
+        generation: 1,
+        mounts: vec![uncached],
+    };
+    assert!(storage.mount_nfs(&sys, &request).is_err());
+    assert!(sys.calls().is_empty());
 }

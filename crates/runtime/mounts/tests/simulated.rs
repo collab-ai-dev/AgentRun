@@ -101,6 +101,8 @@ fn scratch(name: &str, path: &str, gib: u64) -> Declaration {
         snapshot_policy: SnapshotPolicy::Excluded,
         device_profile: None,
         cache: None,
+        cache_secs: None,
+        cache_lookups: None,
     })
     .unwrap()
 }
@@ -255,6 +257,8 @@ fn the_simulated_backend_refuses_what_it_does_not_serve() {
         snapshot_policy: SnapshotPolicy::Excluded,
         device_profile: None,
         cache: None,
+        cache_secs: None,
+        cache_lookups: None,
     })
     .unwrap();
     let mut request = admission(std::slice::from_ref(&live));

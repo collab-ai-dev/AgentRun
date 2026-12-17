@@ -100,6 +100,7 @@ pub fn validate(name: &str, value: &Value) -> Option<Result<(), Violation>> {
         "MemResizeMode" => check_mem_resize_mode,
         "MemoryCompression" => check_memory_compression,
         "MountAccess" => check_mount_access,
+        "MountCacheLookups" => check_mount_cache_lookups,
         "MountCachePreset" => check_mount_cache_preset,
         "MountDax" => check_mount_dax,
         "MountDaxMode" => check_mount_dax_mode,
@@ -308,6 +309,7 @@ pub const NAMES: &[&str] = &[
     "MemResizeMode",
     "MemoryCompression",
     "MountAccess",
+    "MountCacheLookups",
     "MountCachePreset",
     "MountDax",
     "MountDaxMode",
@@ -517,6 +519,7 @@ pub const ENUMERATIONS: &[(&str, &[&str])] = &[
         ],
     ),
     ("MountAccess", &["read_only", "exclusive", "shared_write"]),
+    ("MountCacheLookups", &["all", "positive"]),
     (
         "MountCachePreset",
         &[
@@ -1067,6 +1070,14 @@ impl Validated for models::MountAccess {
 
     fn validate(value: &Value) -> Result<(), Violation> {
         check_mount_access(value, &At::Root)
+    }
+}
+
+impl Validated for models::MountCacheLookups {
+    const NAME: &'static str = "MountCacheLookups";
+
+    fn validate(value: &Value) -> Result<(), Violation> {
+        check_mount_cache_lookups(value, &At::Root)
     }
 }
 
@@ -3950,6 +3961,11 @@ fn check_live_fs(v: &Value, at: &At<'_>) -> R {
             "capture" => {
                 check_live_fs_capture(x132, at133)?;
             }
+            "hold_budget_ms" => {
+                refuse(!(is_integer(x132)), at133, "not integer")?;
+                refuse(below(x132, 1), at133, "below 1")?;
+                refuse(above(x132, 600000), at133, "above 600000")?;
+            }
             _ => {
                 return at133.fail("unknown field");
             }
@@ -4089,6 +4105,16 @@ fn check_mount_access(v: &Value, at: &At<'_>) -> R {
     Ok(())
 }
 
+fn check_mount_cache_lookups(v: &Value, at: &At<'_>) -> R {
+    refuse(!(v.is_string()), at, "not string")?;
+    refuse(
+        !(matches!(v.as_str(), Some("all" | "positive"))),
+        at,
+        "not a value of the enumeration",
+    )?;
+    Ok(())
+}
+
 fn check_mount_cache_preset(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_string()), at, "not string")?;
     refuse(
@@ -4179,6 +4205,14 @@ fn check_mount_declaration(v: &Value, at: &At<'_>) -> R {
             }
             "cache" => {
                 refuse(!(x144.is_boolean()), at145, "not boolean")?;
+            }
+            "cache_secs" => {
+                refuse(!(is_integer(x144)), at145, "not integer")?;
+                refuse(below(x144, 1), at145, "below 1")?;
+                refuse(above(x144, 3600), at145, "above 3600")?;
+            }
+            "cache_lookups" => {
+                check_mount_cache_lookups(x144, at145)?;
             }
             _ => {
                 return at145.fail("unknown field");

@@ -471,6 +471,7 @@ pub(crate) fn restore_mounts(
             .chain(disks.into_iter().cloned())
             .collect(),
         live_fs: mounts.live_fs,
+        hold_budget_ms: mounts.hold_budget_ms,
     }))
 }
 

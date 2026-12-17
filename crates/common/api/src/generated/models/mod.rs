@@ -115,6 +115,8 @@ pub mod memory_compression;
 pub use self::memory_compression::MemoryCompression;
 pub mod mount_access;
 pub use self::mount_access::MountAccess;
+pub mod mount_cache_lookups;
+pub use self::mount_cache_lookups::MountCacheLookups;
 pub mod mount_cache_preset;
 pub use self::mount_cache_preset::MountCachePreset;
 pub mod mount_dax;

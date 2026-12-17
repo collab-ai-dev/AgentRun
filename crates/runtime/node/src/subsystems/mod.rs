@@ -45,9 +45,9 @@ pub use backings::{
     ServedRoot, records_dir,
 };
 pub use guest::{
-    ApplicationRestart, CancelFlag, CommandEnd, EnvironmentDelivery, EnvironmentMode, GuestAgent,
-    GuestApplication, GuestEnvironment, GuestError, GuestTarget, HookOutcome, HookPoint,
-    ReadyParts, RestoreHello, ready_expectation,
+    ApplicationRestart, CancelFlag, CommandEnd, EnvdLaunch, EnvdWatchEnd, EnvironmentDelivery,
+    EnvironmentMode, GuestAgent, GuestApplication, GuestEnvironment, GuestError, GuestTarget,
+    HookOutcome, HookPoint, HttpAnswer, ReadyParts, RestoreHello, ready_expectation,
 };
 pub use health::{BEAT, HUNG_AFTER, Health, MISSED_BEATS, RemoteHealth, UNANSWERED_HUNG};
 pub use link::LinkedGuest;

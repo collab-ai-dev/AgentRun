@@ -48,7 +48,10 @@ pub use attachment::{AttachmentPhase, AttachmentRecord, Binding};
 pub use capture::{
     CaptureKind, LiveFsCapture, LiveMountFacts, NotCapturable, NotCapturableReason, Verdict,
 };
-pub use declaration::{Declaration, DeclarationFields, MountName, MountSet, Source, SourceKind};
+pub use declaration::{
+    CacheLookups, Declaration, DeclarationFields, LiveCache, MountName, MountSet, Source,
+    SourceKind,
+};
 pub use domain::MountDomain;
 pub use error::{CredentialFault, MountError, Result, UNRECONCILED_RETRY_AFTER};
 pub use ledger::{LedgerResult, MemoryLedger, MountLedger};

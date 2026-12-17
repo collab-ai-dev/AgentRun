@@ -31,6 +31,7 @@ mod background;
 mod clock;
 pub mod egress;
 mod engine;
+mod envd;
 mod entry;
 mod error;
 pub mod flat;

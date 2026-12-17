@@ -652,16 +652,26 @@ def gate_upstream_tests():
         run([sys.executable, os.path.join(ROOT, "scripts", "upstream.py"), "test", tree])
 
 
+# A drill's status check names the one code it expects: an alternation such as '200|202' would pass
+# an answer that changed meaning (a pause that became asynchronous, an update that should have
+# been a create).
+STATUS_ALTERNATION = re.compile(r"(?m)^[^#\n]*\b(?:status_is|acc_expect)\b[^|\n]*'[0-9]{3}\|[0-9]{3}")
+
+
 def shell_violations(files):
     bad = []
     for path, text in files:
         if re.search(r"(?m)^[^#]*\b(?:sort|join)\b", text) and "LC_ALL=C" not in text:
             bad.append(f"{path}: sorts or joins without exporting LC_ALL=C")
+        for match in STATUS_ALTERNATION.finditer(text):
+            line = text.count("\n", 0, match.start()) + 1
+            bad.append(f"{path}:{line}: an expected status names more than one code")
     return bad
 
 
 def gate_shell():
     prove(shell_violations, ([("x.sh", "ls | sort\n")],), "shell")
+    prove(shell_violations, ([("x.sh", "status_is \"a pause\" '200|202' \"${s}\"\n")],), "shell status")
     scripts = [p for p in text_files(["scripts", "tools", "tests", "deploy"]) if p.endswith(".sh")]
     for path in scripts:
         run(["bash", "-n", path])

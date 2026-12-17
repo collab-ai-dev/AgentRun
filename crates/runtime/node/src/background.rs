@@ -265,6 +265,15 @@ impl<D: Driver + 'static> Engine<D> {
             )?);
         }
 
+        // The SDK daemons: one worker watches them all and replaces the one that ended. It
+        // starts with a watch of each ready daemon, which a restart of the process held none of.
+        threads.push(self.spawn("engine-envd", &stopper, |engine, stopper| {
+            engine.watch_envd_rows();
+            while !stopper.stopped() && engine.is_alive() {
+                engine.serve_envd(Duration::from_millis(500));
+            }
+        })?);
+
         threads.push(self.spawn("engine-settle", &stopper, |engine, stopper| {
             let mut wait = Duration::from_secs(1);
             while !stopper.wait(wait) {

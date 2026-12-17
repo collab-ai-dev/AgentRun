@@ -591,6 +591,10 @@ fn commit_running<D: Driver + 'static>(
         Some(view) => section(&view)?,
         None => None,
     };
+    // A boot over the checkpoint's disks starts a daemon that holds none of the defaults.
+    let booted = memory
+        .as_ref()
+        .is_some_and(|memory| memory.from == crate::entry::memory_start::MemoryFrom::Boot);
     match memory {
         Some(memory) => memory.write(&mut running.record)?,
         None => running.record.memory = None,
@@ -621,6 +625,24 @@ fn commit_running<D: Driver + 'static>(
     ) {
         tracing::warn!(%sandbox, %error, "a restored run was not admitted");
     }
+    // A run whose template runs the SDK daemon brings it up again before its commit: one that
+    // does not come up leaves the route closed, the sandbox kept and a replacement due.
+    if row.record.envd.is_some() {
+        let target = core.run_target(sandbox, row.record.tenancy, execution, backend, generation);
+        let defaults = if booted {
+            crate::entry::disk_pause::BootRecord::of(&row.record)
+                .ok()
+                .flatten()
+                .and_then(|boot| boot.environment)
+        } else {
+            None
+        };
+        if let Some(run) =
+            crate::envd::bring_up_restored(core, &target, &row.record, defaults.as_ref())
+        {
+            run.write(&mut running.record)?;
+        }
+    }
     core.live.file(sandbox, live);
     let done = applied(
         operation,
@@ -642,6 +664,7 @@ fn commit_running<D: Driver + 'static>(
             core.host_memory.guest_ready(reservation);
         }
     });
+    crate::envd::after_running(core, &running);
     if !mounted.guest.is_empty() {
         // The guest mounts each live mount at the new generation once it runs.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);

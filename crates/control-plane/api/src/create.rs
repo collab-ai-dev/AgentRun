@@ -48,6 +48,50 @@ pub mod warm;
 /// The most mounts one create declares.
 const MOUNTS_MAX: usize = 16;
 
+/// The longest bound of a cached live mount's attributes, in seconds.
+const CACHE_SECS_MAX: u32 = 3_600;
+
+/// The longest hold before a pause a live filesystem may ask, in milliseconds.
+const HOLD_BUDGET_MAX_MS: u32 = 600_000;
+
+/// A create's cache bounds and hold budget. A bound (`cache_secs`, `cache_lookups`) names a cached
+/// provider's mount alone, as the node caches it: a `read_only` one unless it says otherwise, an
+/// `exclusive` one that asks, a `shared_write` one never. Each value is within its range.
+fn check_cache_bounds(request: &public::CreateSandboxRequest) -> Result<()> {
+    for (i, mount) in request.mounts.iter().flatten().enumerate() {
+        if mount.cache_secs.is_none() && mount.cache_lookups.is_none() {
+            continue;
+        }
+        let cached = mount.source.kind == public::MountSourceKind::Provider
+            && match mount.source.access {
+                Some(public::MountAccess::ReadOnly) => mount.cache.unwrap_or(true),
+                Some(public::MountAccess::Exclusive) => mount.cache.unwrap_or(false),
+                Some(public::MountAccess::SharedWrite) | None => false,
+            };
+        if !cached {
+            return Err(invalid(format!(
+                "mounts[{i}]: cache_secs and cache_lookups bound a cached provider's mount, and \
+                 this mount is not cached"
+            )));
+        }
+        if let Some(secs) = mount.cache_secs
+            && !(1..=CACHE_SECS_MAX).contains(&secs)
+        {
+            return Err(invalid(format!(
+                "mounts[{i}]: cache_secs is 1 to {CACHE_SECS_MAX}"
+            )));
+        }
+    }
+    if let Some(budget) = request.live_fs.as_ref().and_then(|l| l.hold_budget_ms)
+        && !(1..=HOLD_BUDGET_MAX_MS).contains(&budget)
+    {
+        return Err(invalid(format!(
+            "live_fs.hold_budget_ms is 1 to {HOLD_BUDGET_MAX_MS}"
+        )));
+    }
+    Ok(())
+}
+
 /// Binds a create's live mounts to its start, and asks placement for a node with room for each
 /// provider's mounts. A start that restores a startup checkpoint takes them as a boot does.
 /// `live_fs` is named exactly when a mount is a provider's: a scratch disk or a filesystem
@@ -63,6 +107,7 @@ fn bind_mounts(start: &mut Start, request: &public::CreateSandboxRequest) -> Res
             "a create with a provider's mount names live_fs, and one with none names none",
         ));
     }
+    check_cache_bounds(request)?;
     let mounts: Option<Vec<internal::NodeMountDeclaration>> = request
         .mounts
         .as_ref()

@@ -121,6 +121,8 @@ fn scratch(name: &str) -> agentrun_mounts::Declaration {
         snapshot_policy: SnapshotPolicy::Excluded,
         device_profile: None,
         cache: None,
+        cache_secs: None,
+        cache_lookups: None,
     })
     .unwrap()
 }
