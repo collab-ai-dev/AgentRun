@@ -1055,15 +1055,80 @@ fn a_held_vm_that_cannot_take_its_pages_back_does_not_run() {
 
 // ---- restore
 
+/// A booted guest's first capture as an image, the memory a restore maps as it is.
 fn checkpointed(node: &Node, name: &str) -> PathBuf {
+    checkpointed_as(node, name, MemoryForm::Image)
+}
+
+fn checkpointed_as(node: &Node, name: &str, memory: MemoryForm) -> PathBuf {
     let vm = node.create(&node.description()).unwrap();
+    let run_dir = vm.run_dir().to_path_buf();
     let dir = node.checkpoint_dir(name);
     let done = node
         .driver
-        .checkpoint(op(), vm, capture(&dir, MemoryForm::Diff))
+        .checkpoint(op(), vm, capture(&dir, memory))
         .unwrap();
     done.exit.wait(Duration::from_secs(2)).unwrap();
+    // The exit's watcher releases the run directory after the exit: a test that counts the run
+    // directories a restore leaves starts from none.
+    for _ in 0..200 {
+        if !run_dir.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!run_dir.exists());
     dir
+}
+
+#[test]
+fn a_restore_that_maps_its_checkpoint_s_own_diff_is_refused_before_a_vmm_is_taken() {
+    let node = node();
+    let dir = checkpointed_as(&node, "own-diff", MemoryForm::Diff);
+    let manifest = CheckpointManifest::read(&dir).unwrap().unwrap();
+    assert_eq!(manifest.memory_form, ManifestForm::Diff);
+    let description = node.description();
+    let claim = node.claim();
+    let memory = dir.join(MEMORY_FILE);
+    let launches = || {
+        node.host
+            .calls()
+            .iter()
+            .filter(|c| matches!(c, HostCall::Launch { .. }))
+            .count()
+    };
+    let before = launches();
+    // Its own file answers zeros for every page it does not hold: as an image or as a base.
+    for source in [
+        MemorySource::LocalImage {
+            path: &memory,
+            lineage: &[],
+        },
+        MemorySource::Layers {
+            base: &memory,
+            layers: &[],
+            runs: None,
+        },
+    ] {
+        let error = node
+            .driver
+            .restore(
+                op(),
+                RestoreRequest {
+                    start: start(&description, &claim),
+                    checkpoint: &dir,
+                    memory: source,
+                    mode: RestoreMode::Mmap,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error.disposition(), Disposition::NotApplied, "{error:?}");
+    }
+    assert_eq!(launches(), before);
+    assert_eq!(
+        fs::read_dir(node.dir.path().join("vms")).unwrap().count(),
+        0
+    );
 }
 
 #[test]

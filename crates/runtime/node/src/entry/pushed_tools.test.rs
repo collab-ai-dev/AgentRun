@@ -54,6 +54,10 @@ fn aged(dir: &Path, name: &str, age: Duration) {
 
 const OLD: Duration = Duration::from_secs(2 * 3_600);
 
+/// A physical copy in the one spelling the wire and a served closure carry: a UUIDv7 as 32
+/// lower-case hexadecimal digits.
+const COPY: &str = "0190d0b1000070008000000000000001";
+
 #[test]
 fn a_stores_name_is_a_lower_case_digest_with_its_suffix() {
     let name = format!("{}.img", hex(0xab));
@@ -168,16 +172,14 @@ fn a_pushed_pool_file_is_fetched_at_its_copy_once_and_hashed() {
     let pin = PoolPin {
         digest,
         size: bytes.len() as u64,
-        copy: Some("0190d0b1-0000-7000-8000-000000000001".to_owned()),
+        copy: Some(COPY.to_owned()),
     };
     let path = hold_pool_file(&origin, data.path(), "origin", &pin, u64::MAX).unwrap();
     assert_eq!(path, pin.path(data.path()));
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     assert_eq!(
         *origin.asked.lock(),
-        vec![format!(
-            "objects/{digest}.0190d0b1-0000-7000-8000-000000000001"
-        )]
+        vec![format!("objects/{digest}.{COPY}")]
     );
     // Held whole: a second push fetches nothing.
     hold_pool_file(&origin, data.path(), "origin", &pin, u64::MAX).unwrap();
@@ -194,13 +196,11 @@ fn a_pushed_pool_file_whose_bytes_are_not_its_digest_is_not_taken() {
     let pin = PoolPin {
         digest: ObjectDigest::of_bytes(b"a tools image"),
         size: 11,
-        copy: Some("0190d0b1-0000-7000-8000-000000000001".to_owned()),
+        copy: Some(COPY.to_owned()),
     };
     assert!(hold_pool_file(&origin, data.path(), "origin", &pin, u64::MAX).is_err());
     assert!(!pin.path(data.path()).exists());
 }
-
-const COPY: &str = "0190d0b1-0000-7000-8000-000000000001";
 
 /// A tools drive of `bytes` named at `path`.
 fn drive(path: &Path, bytes: &[u8]) -> agentrun_vmm_ir::ToolsDrive {
@@ -326,7 +326,7 @@ fn the_copy_a_served_closure_grants_comes_before_the_pool_s_record() {
     );
     assert_eq!(copy_of(data.path(), None, &digest).as_deref(), Some(COPY));
     let checkpoint = tempfile::tempdir().unwrap();
-    let granted = "0190d0b1-0000-7000-8000-000000000002";
+    let granted = "0190d0b1000070008000000000000002";
     let served = serde_json::json!({
         "source": "sha256:00",
         "grants": [

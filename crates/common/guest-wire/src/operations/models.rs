@@ -2044,7 +2044,7 @@ pub struct MountedFilesystem {
     pub tag: String,
 }
 
-/// Which lookups a cached mount keeps: every one, a failed one too (all), or only those of a name that exists (positive). Absent is all. Refused on an uncached mount.
+/// Which lookups a cached mount keeps: every one, a failed one too (all), or only those of a name that exists (positive). Absent is all. Refused on an uncached mount. Added in 1.4.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum NfsCacheLookups {
     #[serde(rename = "all")]
@@ -2085,7 +2085,7 @@ pub struct NfsMount {
     pub read_only: bool,
     /// Whether the guest caches the export's attributes and lookups, with no close-to-open check, for the attribute bounds NFS gives as defaults. The node asks it only of a mount with one writer at most: a read_only mount, or an exclusive one. Otherwise every lookup and attribute is asked of the server. A write reaches the server before it is answered on every mount, cached or not.
     pub cache: bool,
-    /// A cached mount's longest attribute time, of a file and of a directory alike; its first time is the defaults' lower bound or this, the less. Absent keeps the defaults' bounds. Refused on an uncached mount.
+    /// A cached mount's longest attribute time, of a file and of a directory alike; its first time is the defaults' lower bound or this, the less. Absent keeps the defaults' bounds. Refused on an uncached mount. Added in 1.4.
     #[serde(
         default,
         deserialize_with = "present",

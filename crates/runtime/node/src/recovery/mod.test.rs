@@ -74,6 +74,14 @@ fn a_restart_sweeps_the_deltas_no_run_and_no_process_owns_and_keeps_every_live_r
     agentrun_chains::Pin::create(&root, "publish-left").unwrap();
     std::fs::write(root.merging().join(".x.fold.1.2.tmp"), b"partial").unwrap();
 
+    // A witness in each live directory: a sweep that took one is not hidden by a later layout.
+    for name in &live {
+        let dir = root.vms().join(name);
+        if std::fs::symlink_metadata(&dir).unwrap().is_dir() {
+            std::fs::write(dir.join("witness"), b"live").unwrap();
+        }
+    }
+
     let engine = node.open();
     let (report, _) = engine.start().unwrap();
     node.engine = Some(engine);
@@ -84,10 +92,15 @@ fn a_restart_sweeps_the_deltas_no_run_and_no_process_owns_and_keeps_every_live_r
     assert!(!root.pins().join("publish-left").exists());
     assert!(!root.merging().join(".x.fold.1.2.tmp").exists());
     for name in &live {
-        assert!(
-            std::fs::symlink_metadata(root.vms().join(name)).is_ok(),
-            "the live run's {name} went"
-        );
+        let dir = root.vms().join(name);
+        let meta = std::fs::symlink_metadata(&dir);
+        assert!(meta.is_ok(), "the live run's {name} went");
+        if meta.unwrap().is_dir() {
+            assert!(
+                dir.join("witness").exists(),
+                "the live run's {name} was swept and laid out again"
+            );
+        }
     }
     let read = node.engine().get(id).unwrap();
     assert_eq!(read.state(), NodeState::Running);

@@ -79,14 +79,21 @@ fn a_seed_reads_back_as_its_image() {
             fs::read(store.object_path(&memory.document_object.name)).unwrap(),
             memory.document.bytes()
         );
-        // The empty generation's one bitmap, then the data generation's two and its index.
+        // The empty generation's one bitmap, then the data generation's two and its index. A
+        // filesystem that seeks no holes gives the data generation every page: its owned
+        // bitmap is then the empty generation's, one object the store holds once.
+        let empty = &document.generations[0];
+        assert_eq!(empty.owned.name, empty.zero.name);
+        let owns_every_page = generation.owned_pages == PAGES;
+        assert_eq!(generation.owned.name == empty.owned.name, owns_every_page);
+        assert_ne!(generation.zero.name, empty.zero.name);
         let bundled = memory.bitmaps_and_indexes();
         let expected = if compression != Compression::None {
             4
         } else {
             3
         };
-        assert_eq!(bundled.len(), expected);
+        assert_eq!(bundled.len(), expected - usize::from(owns_every_page));
     }
 }
 

@@ -333,12 +333,12 @@ impl<D: Driver + 'static> Engine<D> {
         Ok(deferred)
     }
 
-    /// Discovers the live VMMs, retrying a discovery that fails retryably, 1 s doubling to 30 s.
     /// Sweeps each delta root as the driver's start does: every pin and partial fold, each
     /// hold whose owner is gone, and each chain directory that no live VMM process and no live
-    /// run owns. A process's directory lives while its run directory does; a run's
-    /// `<sandbox>.g<generation>` while a discovered VMM claims its sandbox or its row has not
-    /// ended. A name of neither form is kept. Answers how many went.
+    /// run owns. A process's directory lives while the discovery found its VMM, owned or not, or
+    /// its run directory stands; a run's `<sandbox>.g<generation>` while a discovered VMM claims
+    /// its sandbox or its row has not ended. A name of neither form is kept. Answers how many
+    /// went.
     fn sweep_delta_roots(&self, found: &agentrun_vmm_driver::discovery::Discovery) -> usize {
         let core = &self.core;
         let run_dirs = core
@@ -350,9 +350,17 @@ impl<D: Driver + 'static> Engine<D> {
             .iter()
             .map(|vm| vm.manifest.owner_lease.sandbox_id)
             .collect();
+        // A VMM the discovery found is alive whatever its run directory reads now: its
+        // directory holds the deltas it writes.
+        let running: std::collections::HashSet<BackendId> = found
+            .owned
+            .iter()
+            .map(|vm| vm.backend_id)
+            .chain(found.unowned.iter().map(|vmm| vmm.backend_id))
+            .collect();
         let lives = |name: &str| {
-            if name.parse::<BackendId>().is_ok() {
-                return run_dirs.join(name).exists();
+            if let Ok(backend) = name.parse::<BackendId>() {
+                return running.contains(&backend) || run_dirs.join(name).exists();
             }
             match run_name_sandbox(name) {
                 Some(sandbox) => {
@@ -397,6 +405,7 @@ impl<D: Driver + 'static> Engine<D> {
         swept
     }
 
+    /// Discovers the live VMMs, retrying a discovery that fails retryably, 1 s doubling to 30 s.
     fn discover(&self) -> Result<agentrun_vmm_driver::discovery::Discovery> {
         let core = &self.core;
         let mut wait = Duration::from_secs(1);

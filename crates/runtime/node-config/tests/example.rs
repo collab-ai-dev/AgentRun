@@ -6,8 +6,9 @@
 use std::path::PathBuf;
 
 use agentrun_node_config::{
-    Addressing, Backend, Choice, Compression, Credentials, GuestProfile, Listen, NodeConfiguration,
-    Origin, Playback, Realization, SnapshotMode, Switch, TokenSource, Transport, VolumeRole,
+    Addressing, Backend, Choice, Compression, Credentials, GuestProfile, HOST_ARCHITECTURE, Listen,
+    NodeConfiguration, Origin, Playback, Realization, SnapshotMode, Switch, TokenSource, Transport,
+    VolumeRole,
 };
 
 const MANAGED: &str = r#"
@@ -440,9 +441,23 @@ busy_cpu_permille = 10
 start_deferral_secs = 30
 "#;
 
+/// The architecture the managed file names.
+const NAMED_ARCHITECTURE: &str = "architecture = \"x86_64\"";
+
+/// The managed file as this host reads it: a runtime boots only the host's architecture, so the
+/// file names this host's.
+fn managed() -> String {
+    assert!(MANAGED.contains(NAMED_ARCHITECTURE));
+    MANAGED.replacen(
+        NAMED_ARCHITECTURE,
+        &format!("architecture = \"{HOST_ARCHITECTURE}\""),
+        1,
+    )
+}
+
 #[test]
 fn a_full_managed_firecracker_file_parses_and_validates() {
-    let c = NodeConfiguration::parse(MANAGED).unwrap();
+    let c = NodeConfiguration::parse(&managed()).unwrap();
     assert!(c.node.managed);
     assert_eq!(c.node.node_id, "node-a-01");
     assert_eq!(c.node.data_dirs().len(), 2);
@@ -474,7 +489,7 @@ fn a_full_managed_firecracker_file_parses_and_validates() {
     assert_eq!(c.control().cpu.templates, c.cpu.templates);
     assert_eq!(
         c.vmm.firecracker.runtime.platform.architecture.as_deref(),
-        Some("x86_64")
+        Some(HOST_ARCHITECTURE)
     );
     assert_eq!(c.remote_block.playback, Switch::On);
     assert_eq!(
@@ -577,11 +592,29 @@ fn the_full_file_refuses_each_breaking_edit() {
             "control_request_timeout_secs = 61",
         ),
     ] {
-        assert!(MANAGED.contains(from), "the example holds {from:?}");
-        let text = MANAGED.replacen(from, to, 1);
+        // The file stands as it is: an edit is refused for what it changes.
+        let managed = managed();
+        NodeConfiguration::parse(&managed).unwrap();
+        assert!(managed.contains(from), "the example holds {from:?}");
+        let text = managed.replacen(from, to, 1);
         let error = NodeConfiguration::parse(&text);
         assert!(error.is_err(), "{to:?} is accepted");
     }
+    // A runtime of an architecture the host is not.
+    let other = if HOST_ARCHITECTURE == "x86_64" {
+        "aarch64"
+    } else {
+        "x86_64"
+    };
+    let text = MANAGED.replacen(
+        NAMED_ARCHITECTURE,
+        &format!("architecture = \"{other}\""),
+        1,
+    );
+    assert!(
+        NodeConfiguration::parse(&text).is_err(),
+        "{other} is accepted"
+    );
 }
 
 const STANDALONE: &str = r#"
