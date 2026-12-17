@@ -107,6 +107,22 @@ impl Slot {
     }
 }
 
+/// The scenarios that never answered and whose slot was taken back for the next: their threads
+/// start no process under the slot's names again.
+static ABANDONED: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+
+/// Takes the slot back from `scenario`, which never answered: its thread starts no process again.
+pub fn abandon(scenario: &str) {
+    ABANDONED.lock().push(scenario.to_owned());
+}
+
+/// Whether this thread runs a scenario whose slot was taken back.
+pub fn abandoned() -> bool {
+    std::thread::current()
+        .name()
+        .is_some_and(|name| ABANDONED.lock().iter().any(|scenario| scenario == name))
+}
+
 /// The host-wide directory of the slots' locks.
 fn dir() -> PathBuf {
     std::env::var_os("AGENTRUN_ACCEPTANCE_SLOT_DIR")

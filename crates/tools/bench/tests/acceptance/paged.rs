@@ -5,7 +5,7 @@
 use std::time::{Duration, Instant};
 
 use agentrun_sdk::models::ForkRequest;
-use agentrun_sdk::{Client, ForkOutcome, SandboxId};
+use agentrun_sdk::{Client, SandboxId};
 use agentrun_vmm_ir::MemoryState;
 use serde_json::json;
 
@@ -60,12 +60,16 @@ async fn fork_reads_parent(client: &Client, id: &SandboxId, what: &str) -> Outco
         .fork_sandbox(id, &model::<ForkRequest>(json!({"count": 2}))?)
         .await
         .ctx("a fork of 2")?;
-    let result = match forked {
-        ForkOutcome::Forked(result) => result,
-        other => return Err(format!("{what}: a standalone fork answered {other:?}")),
-    };
-    for child in &result.sandboxes {
-        let child = id_of(child)?;
+    // A standalone node answers the children; the scenario's cell answers the fork's operation.
+    let children = crate::steps::fork_children(client, forked, STEP)
+        .await
+        .map_err(|error| format!("{what}: the fork: {error}"))?;
+    ensure!(
+        children.len() == 2,
+        "{what}: a fork of 2 made {} children",
+        children.len()
+    );
+    for child in children {
         let read = sums(client, &child).await?;
         ensure!(
             read == parent,

@@ -232,7 +232,9 @@ pub fn catalog() -> Vec<Scenario> {
             "1,000 creates of startup checkpoints on one node of the release's host class",
             crate::burst::burst_1000,
         )
-        .within(Duration::from_secs(3600)),
+        // 20 settled startup builds one after another (a few minutes each), a probe of each
+        // template, then four bursts, each with its idle window, marks, deletes and residue.
+        .within(Duration::from_secs(3 * 3600)),
         Scenario::run(
             "r1.measure.timings",
             "R1",
@@ -1567,16 +1569,17 @@ fn warm_take_burst() -> Outcome {
 
 /// The node's warm rows of the tenant, read through its roster query as a cell reads them.
 fn warm_rows(node: &Node) -> Result<Vec<serde_json::Value>, String> {
-    let answer = node.internal(
-        "POST",
-        "/internal/v1/sandboxes/query",
-        Some(&json!({
-            "tenant_id": crate::node::TENANT,
-            "cursor": null,
-            "limit": 100,
-            "states": ["warm"]
-        })),
+    let query = json!({
+        "tenant_id": crate::node::TENANT,
+        "cursor": null,
+        "limit": 100,
+        "states": ["warm"]
+    });
+    crate::raw::conforms::<agentrun_internal_api::models::NodeSandboxQueryRequest>(
+        &query,
+        "roster query",
     )?;
+    let answer = node.internal("POST", "/internal/v1/sandboxes/query", Some(&query))?;
     ensure!(
         answer.status == 200,
         "the roster query answered {} {}",
@@ -1591,11 +1594,9 @@ fn warm_rows(node: &Node) -> Result<Vec<serde_json::Value>, String> {
 
 /// The idle stock of `key` the node lists: stock a probe claims is left out.
 fn idle_stock(node: &Node, key: &str) -> Result<usize, String> {
-    let answer = node.internal(
-        "POST",
-        "/internal/v1/warm:list",
-        Some(&json!({"tenant_id": crate::node::TENANT, "key": key})),
-    )?;
+    let list = json!({"tenant_id": crate::node::TENANT, "key": key});
+    crate::raw::conforms::<agentrun_internal_api::models::NodeWarmListRequest>(&list, "warm list")?;
+    let answer = node.internal("POST", "/internal/v1/warm:list", Some(&list))?;
     ensure!(
         answer.status == 200,
         "the warm list answered {} {}",
@@ -1657,22 +1658,20 @@ fn warm_stock_held() -> Outcome {
     let request_id =
         serde_json::to_value(agentrun_identity::OperationId::new_create()).ctx("a request ID")?;
     let answer = claimed.and_then(|()| {
-        node.internal(
-            "POST",
-            "/internal/v1/warm:take",
-            Some(&json!({
-                "request_id": request_id,
-                "expected_instance": row["owner"],
-                "operation_id": operation,
-                "tenant_id": crate::node::TENANT,
-                "key": key,
-                "resources": row["resources"],
-                "effective_lifecycle": {},
-                "network": network,
-                "labels": {},
-                "budget_ms": 10_000
-            })),
-        )
+        let take = json!({
+            "request_id": request_id,
+            "expected_instance": row["owner"],
+            "operation_id": operation,
+            "tenant_id": crate::node::TENANT,
+            "key": key,
+            "resources": row["resources"],
+            "effective_lifecycle": {},
+            "network": network,
+            "labels": {},
+            "budget_ms": 10_000
+        });
+        crate::raw::conforms::<agentrun_internal_api::models::NodeTakeRequest>(&take, "take")?;
+        node.internal("POST", "/internal/v1/warm:take", Some(&take))
     });
     for vmm in node.host.live() {
         node.host.continue_vmm(vmm);

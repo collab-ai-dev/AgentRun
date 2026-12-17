@@ -383,27 +383,34 @@ pub(crate) fn boot_on_node(
     let effective = &record["effective_network"];
     let body = json!({
         "request_id": serde_json::to_value(agentrun_identity::OperationId::new_create()).ctx("id")?,
-        "operation_id": serde_json::to_value(agentrun_identity::OperationId::new_create()).ctx("id")?,
         "expected_instance": record["owner"],
-        "tenant_id": record["tenant_id"],
         "resources": record["resources"],
-        "effective_lifecycle": record["effective_lifecycle"],
-        "network": {
-            "egress_mode": effective["egress_mode"],
-            "required_capabilities": effective["required_capabilities"],
-            "adapter_profile_version": effective["adapter_profile_version"],
-            "inspection": effective["inspection"],
-            "policy": effective["policy"],
+        "workload": {
+            "tenant_id": record["tenant_id"],
+            "effective_lifecycle": record["effective_lifecycle"],
+            "network": {
+                "egress_mode": effective["egress_mode"],
+                "required_capabilities": effective["required_capabilities"],
+                "adapter_profile_version": effective["adapter_profile_version"],
+                "inspection": effective["inspection"],
+                "policy": effective["policy"],
+            },
+            "class": record["class"],
+            "limits": record["limits"],
+            "labels": {},
+            "start": {"kind": "boot_configured", "template_ref": TEMPLATE, "mounts": mounts},
+            "budget_ms": 120_000,
+            "remote_memory": ["device"],
+            "rootfs": ["served", "assembled"],
+            "archive_target": "none",
         },
-        "class": record["class"],
-        "limits": record["limits"],
-        "labels": {},
-        "start": {"kind": "boot_configured", "template_ref": TEMPLATE, "mounts": mounts},
-        "budget_ms": 120_000,
-        "remote_memory": ["device"],
-        "rootfs": ["served", "assembled"],
-        "archive_target": "none",
     });
+    // A body its own schema refuses is the harness's fault: the node's refusal of it would
+    // prove nothing of what the create asks.
+    crate::raw::conforms::<agentrun_internal_api::models::NodeCreateRequest>(
+        &body,
+        "the node create",
+    )?;
     let token = node.control_token()?;
     crate::raw::call_within(
         node.api,

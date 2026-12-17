@@ -1,3 +1,4 @@
+use std::io::Write as _;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -123,19 +124,118 @@ fn a_sweep_names_what_answered_and_a_datagram_ask_its_answer() {
         true,
     );
     assert_eq!(closed.swept, 1);
+    // Where the test may open an ICMP socket the loopback answers the echo, and the address sits
+    // in `reached` for it.
     let row = closed
         .reached
         .iter()
         .chain(closed.all.iter())
         .next()
         .unwrap_or_else(|| panic!("the sweep named no row: {closed:?}"));
-    assert_eq!(row.tcp, "refused");
+    assert_eq!(row.tcp, "refused", "{closed:?}");
     assert_ne!(row.udp, "answered", "{closed:?}");
     let asked = ask_udp(
         SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
         Duration::from_millis(300),
     );
     assert!(asked.answer.is_none());
+}
+
+/// An address's outcome of `tcp`, `udp` and `icmp`.
+fn swept(tcp: &'static str, udp: &'static str, icmp: &'static str) -> Swept {
+    Swept {
+        address: "10.128.0.1".to_owned(),
+        tcp,
+        udp,
+        icmp,
+    }
+}
+
+#[test]
+fn a_tcp_peer_answers_once_it_sends_a_byte_and_a_taken_connection_alone_reaches_nothing() {
+    // A listener that takes the connection and closes it, sending nothing.
+    let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let silent_port = silent.local_addr().unwrap().port();
+    let closing = std::thread::spawn(move || drop(silent.accept().unwrap()));
+    let taken = sweep_tcp(
+        Ipv4Addr::LOCALHOST.into(),
+        silent_port,
+        Duration::from_secs(2),
+    );
+    closing.join().unwrap();
+    assert_eq!(taken, "connected");
+    // A listener that writes a banner.
+    let banner = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let banner_port = banner.local_addr().unwrap().port();
+    let writing = std::thread::spawn(move || {
+        let (mut peer, _) = banner.accept().unwrap();
+        peer.write_all(b"banner\n").unwrap();
+    });
+    let answered = sweep_tcp(
+        Ipv4Addr::LOCALHOST.into(),
+        banner_port,
+        Duration::from_secs(2),
+    );
+    writing.join().unwrap();
+    assert_eq!(answered, "answered");
+    // Only an answer reaches.
+    assert!(!swept("connected", "silent", "silent").reached());
+    assert!(swept("answered", "silent", "silent").reached());
+    assert!(swept("connected", "answered", "silent").reached());
+    assert!(swept("refused", "refused", "answered").reached());
+    // An echo not sent proves nothing of ICMP.
+    assert!(swept("refused", "silent", "unsupported").icmp_unsent());
+    assert!(swept("refused", "silent", "unsent").icmp_unsent());
+    assert!(!swept("refused", "silent", "silent").icmp_unsent());
+}
+
+#[test]
+fn an_echo_reply_counts_by_its_type_and_on_a_raw_socket_by_its_identifier() {
+    let id = [0x12, 0x34];
+    let reply = [0u8, 0, 0xab, 0xcd, 0x12, 0x34, 0, 1];
+    assert!(is_reply(&reply, true, id));
+    assert!(is_reply(&reply, false, id));
+    // Another process's reply on a raw socket, which hears every one.
+    let other = [0u8, 0, 0xab, 0xcd, 0x43, 0x21, 0, 1];
+    assert!(!is_reply(&other, true, id));
+    // A ping socket's kernel sets its own identifier.
+    assert!(is_reply(&other, false, id));
+    // The request itself, which a raw socket hears on the loopback, and a short message.
+    let request = [8u8, 0, 0xab, 0xcd, 0x12, 0x34, 0, 1];
+    assert!(!is_reply(&request, true, id));
+    assert!(!is_reply(&[0u8, 0, 0], true, id));
+    assert!(!is_reply(&[], false, id));
+}
+
+/// The loopback answers an echo on whichever ICMP socket the test may open: a ping socket where
+/// the host's ping group allows one, a raw one where the test runs as root. Linux only: the
+/// echo is sent on Linux alone.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_loopback_answers_an_echo_on_a_ping_or_a_raw_socket() {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let loopback = std::net::IpAddr::from(Ipv4Addr::LOCALHOST);
+    if let Ok(socket) = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::ICMPV4)) {
+        assert_eq!(
+            echo(socket, loopback, Duration::from_secs(2), false),
+            "answered"
+        );
+    }
+    if let Ok(socket) = Socket::new(Domain::IPV4, Type::RAW, Some(Protocol::ICMPV4)) {
+        // The raw socket hears the request itself on the loopback first, then the reply.
+        assert_eq!(
+            echo(socket, loopback, Duration::from_secs(2), true),
+            "answered"
+        );
+    }
+    // An address nothing answers from stays silent.
+    if let Ok(socket) = Socket::new(Domain::IPV4, Type::RAW, Some(Protocol::ICMPV4)) {
+        let nowhere = std::net::IpAddr::from(Ipv4Addr::new(192, 0, 2, 1));
+        assert_ne!(
+            echo(socket, nowhere, Duration::from_millis(300), true),
+            "answered"
+        );
+    }
 }
 
 #[test]

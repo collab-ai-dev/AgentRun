@@ -3,6 +3,10 @@
 //! nothing of it is left, and admits its running guests again in the next epoch. A restart with
 //! the network process down keeps the guests' egress once it is back, and a socket of the epoch
 //! still open keeps the epoch retiring until it closes.
+//!
+//! The control log's texts it waits on, each logged by the node's `entry::epoch`:
+//! - [`RETIRED_AT_START`] and [`NOT_RETIRED_AT_START`], by the start's retirement;
+//! - [`RETIRED_LATER`], by `retry_retirement` once a retirement left unfinished is done.
 
 use std::time::{Duration, Instant};
 

@@ -98,10 +98,11 @@ async fn attach(
         .exec_with_key(&writer(), key)
         .await
         .ctx("attach the writer")?;
+    // A re-attach under the key is a replay of the start's own answer, `started` included: the
+    // execution ID, checked by the caller, is what proves the writer did not start again.
     ensure!(
-        (join == Join::First) == execution.started,
-        "the writer's attach as {join:?} answered started = {}",
-        execution.started
+        join != Join::First || execution.started,
+        "the writer's first attach answered started = false"
     );
     let execution_id = execution.execution_id;
     {
@@ -299,7 +300,15 @@ async fn dump(client: &Client, watch: &mut Watch, n: u64) -> Outcome {
             Err(Some(Ended::Connection(error))) if attaches < 2 => {
                 attaches += 1;
                 eprintln!("the writer's stream ended ({error}); attaching again");
+                let execution = watch.execution_id;
                 *watch = attach(client, watch.id, Arc::clone(&watch.held), Join::Again).await?;
+                ensure!(
+                    watch.execution_id == execution,
+                    "{}'s writer started again after its stream ended: execution {} then {}",
+                    watch.id,
+                    execution,
+                    watch.execution_id
+                );
             }
             Err(Some(Ended::Exit(code))) => {
                 return Err(format!(

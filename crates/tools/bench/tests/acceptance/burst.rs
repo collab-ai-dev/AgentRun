@@ -12,15 +12,25 @@
 //! business service's id both answer). After the burst, a 120 s idle window; then each guest's
 //! own mark is read back; then 1,000 deletes at once, and every VMM must end.
 //!
-//! The node runs two data directories, the second on `AGENTRUN_ACCEPTANCE_DATA_DISK` where it is
-//! set, and a starts lane of 256.
+//! Before the first burst each template is probed once: a create, followed until usable, then
+//! deleted, and its flat memory image must hold first reads within a minute.
+//!
+//! Every call of a guest is bounded and asked again a [`POLL`] apart until [`USABLE_BOUND`]. A
+//! create the node refuses for capacity fails at once (within a burst nothing frees any); another
+//! retryable refusal is sent again and counted. Each burst prints how many were, and its failures
+//! by class.
+//!
+//! The node runs two data directories, one on each of the host's two data disks: under the run's
+//! directory and under `AGENTRUN_ACCEPTANCE_DATA_DISK`, and a starts lane of 256.
 
 mod app;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use agentrun_sdk::data_plane::DataPlaneTarget;
+use agentrun_sdk::models::Sandbox;
 use agentrun_sdk::{Client, PageQuery, SandboxId};
 use serde_json::json;
 use tokio::task::JoinSet;
@@ -29,7 +39,7 @@ use crate::ensure;
 use crate::node::{Node, NodeSetup, TEMPLATE};
 use crate::runner::Outcome;
 use crate::steps::{exec, id_of};
-use app::{AppTemplate, Kit};
+use app::{AppTemplate, Kit, class_of};
 
 const CREATES: usize = 1000;
 const VCPUS: u32 = 2;
@@ -37,6 +47,12 @@ const MEM_MIB: u64 = 4096;
 const CREATE_BOUND: Duration = Duration::from_secs(1200);
 /// How long a guest may take to be usable after its create answered.
 const USABLE_BOUND: Duration = Duration::from_secs(300);
+/// The pause between two asks of a guest's step.
+const POLL: Duration = Duration::from_millis(100);
+/// How long a probed template's flat memory image may take to hold its first reads.
+const FIRST_READS_BOUND: Duration = Duration::from_secs(60);
+/// The failure classes a burst prints, the most frequent first.
+const CLASSES_SHOWN: usize = 8;
 /// The release's host class.
 const HOST_MEMORY_GIB: u64 = 256;
 /// Sandboxes marked, read or deleted at once outside the burst.
@@ -97,20 +113,47 @@ fn startup_restore(template: &str) -> Result<agentrun_sdk::models::CreateSandbox
     .map_err(|e| e.to_string())
 }
 
-/// A create retried while the node asks for it, up to the bound.
-async fn create(client: &Client, template: &str, deadline: Instant) -> Result<SandboxId, String> {
+/// Asks `$step` (an expression that awaits to a `Result<_, String>`) until it answers, a [`POLL`]
+/// apart, until `$deadline`: its answer, or the last error it gave.
+macro_rules! until {
+    ($deadline:expr, $step:expr) => {
+        loop {
+            let error = match $step {
+                Ok(answer) => break Ok(answer),
+                Err(error) => error,
+            };
+            if Instant::now() + POLL >= $deadline {
+                break Err::<_, String>(error);
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    };
+}
+
+/// A create of `template`'s startup checkpoint, sent again while the node answers it retryable
+/// for a reason the burst can outlast (a full lane), up to `deadline`; `retried` counts those
+/// answers. A refusal for capacity is the create's failure at once: within a burst nothing frees
+/// any, so the same answer would come until the deadline.
+async fn create(
+    client: &Client,
+    template: &str,
+    deadline: Instant,
+    retried: &mut usize,
+) -> Result<Sandbox, String> {
     let request = startup_restore(template)?;
     loop {
         match client.create_sandbox(&request).await {
-            Ok(created) => return id_of(&created),
+            Ok(created) => return Ok(created),
             Err(error) => {
-                let text = format!("{} {error}", error.status().unwrap_or(0));
-                if (text.starts_with("503") || text.contains("retry")) && Instant::now() < deadline
-                {
+                let retryable =
+                    error.status() == Some(503) || error.body().is_some_and(|body| body.retryable);
+                let capacity = crate::steps::code_of(&error) == "capacity_unavailable";
+                if retryable && !capacity && Instant::now() < deadline {
+                    *retried += 1;
                     tokio::time::sleep(Duration::from_millis(500)).await;
                     continue;
                 }
-                return Err(text);
+                return Err(class_of(&error));
             }
         }
     }
@@ -130,57 +173,85 @@ struct Times {
 /// The ports the kit's guests answer on: the gateway's and the business service's.
 type Ports = Option<(u16, u16)>;
 
-/// One guest of the burst: its create, then its readiness and usability.
+/// Why a guest of the burst failed: its sandbox where it was created, and the failure's class.
+type Failed = (Option<SandboxId>, String);
+
+/// One guest of the burst: its create, then its readiness and usability; with how many times
+/// its create was answered retryable.
 async fn guest(
     client: Client,
     template: AppTemplate,
     ports: Ports,
     start: Instant,
     deadline: Instant,
-) -> Result<Times, (Option<SandboxId>, String)> {
-    let id = create(&client, &template.name, deadline)
+) -> (usize, Result<Times, Failed>) {
+    let mut retried = 0;
+    let created = match create(&client, &template.name, deadline, &mut retried).await {
+        Ok(created) => created,
+        Err(class) => return (retried, Err((None, format!("create: {class}")))),
+    };
+    let id = match id_of(&created) {
+        Ok(id) => id,
+        Err(error) => return (retried, Err((None, error))),
+    };
+    let answered = start.elapsed();
+    let checked = checks(&client, &template, ports, start, &created, answered)
         .await
-        .map_err(|error| (None, error))?;
-    let created = start.elapsed();
-    checks(&client, &template, ports, start, id, created)
-        .await
-        .map_err(|error| (Some(id), error))
+        .map_err(|class| (Some(id), class));
+    (retried, checked)
 }
 
-/// A created guest's readiness and usability.
+/// A created guest's readiness and usability, each step asked until it answers, within
+/// [`USABLE_BOUND`] of the create's answer; a failure answers its step and class.
 async fn checks(
     client: &Client,
     template: &AppTemplate,
     ports: Ports,
     start: Instant,
-    id: SandboxId,
-    created: Duration,
+    created: &Sandbox,
+    answered: Duration,
 ) -> Result<Times, String> {
-    let bound = Instant::now() + USABLE_BOUND;
-    let ready = match ports {
-        Some((gateway, _)) => loop {
-            if app::ready(client, &id, gateway).await {
-                break start.elapsed();
-            }
-            if Instant::now() > bound {
-                return Err(format!(
-                    "{id}: the gateway answered no ping within {USABLE_BOUND:?}"
-                ));
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        },
-        None => created,
+    let id = id_of(created)?;
+    let deadline = Instant::now() + USABLE_BOUND;
+    // The record's own target serves every call; a record without one asks the API for it.
+    let mut target = match DataPlaneTarget::from_record(created) {
+        Ok(Some(target)) => target,
+        Ok(None) | Err(_) => until!(
+            deadline,
+            client
+                .data_plane(&id)
+                .await
+                .map_err(|error| format!("the data plane: {}", class_of(&error)))
+        )?,
     };
-    let (code, _) = exec(client, &id, &["sh", "-c", "true"]).await?;
-    ensure!(code == 0, "{id}: a shell command answered {code}");
+    let ready = match ports {
+        Some((gateway, _)) => {
+            until!(deadline, app::ping(client, &mut target, gateway).await)
+                .map_err(|class| format!("ready: {class}"))?;
+            start.elapsed()
+        }
+        None => answered,
+    };
+    until!(deadline, shell(client, &id).await).map_err(|class| format!("shell: {class}"))?;
     let shell = start.elapsed();
     let wrong_template = match ports {
-        Some((_, business)) => app::business_id(client, &id, business).await? != template.id,
+        Some((_, business)) => {
+            until!(
+                deadline,
+                app::business_id(client, &mut target, business).await
+            )
+            .map_err(|class| format!("business id: {class}"))?
+                != template.id
+        }
         None => {
-            let read = client
-                .get_sandbox(&id)
-                .await
-                .map_err(|e| format!("{id}: {e}"))?;
+            let read = until!(
+                deadline,
+                client
+                    .get_sandbox(&id)
+                    .await
+                    .map_err(|error| class_of(&error))
+            )
+            .map_err(|class| format!("read: {class}"))?;
             let read = serde_json::to_value(&read).map_err(|e| e.to_string())?;
             !read["template"]
                 .as_str()
@@ -190,12 +261,25 @@ async fn checks(
     let usable = start.elapsed();
     Ok(Times {
         id,
-        create: created,
+        create: answered,
         ready,
         shell,
         usable,
         wrong_template,
     })
+}
+
+/// A shell command in the guest answers 0, within [`app::CALL`].
+async fn shell(client: &Client, id: &SandboxId) -> Result<(), String> {
+    match tokio::time::timeout(app::CALL, exec(client, id, &["sh", "-c", "true"])).await {
+        Ok(Ok((0, _))) => Ok(()),
+        Ok(Ok((code, _))) => Err(format!("a shell command answered {code}")),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(format!(
+            "a shell command had no answer within {} s",
+            app::CALL.as_secs()
+        )),
+    }
 }
 
 /// Nearest-rank p50, p99 and the largest, in milliseconds.
@@ -316,15 +400,23 @@ fn run_burst(
     let mut roots = vec![node.configuration.node.system_dir.clone()];
     roots.extend(data_dirs.iter().cloned());
     let evicted = app::evict(&roots);
-    let read_back = match cache {
-        Cache::Cold => 0,
-        Cache::FirstReads => app::read_first(data_dirs),
+    let (images, read_back) = match cache {
+        Cache::Cold => (0, 0),
+        Cache::FirstReads => match app::read_first(data_dirs) {
+            Ok(read) => read,
+            Err(error) => {
+                faults.push(format!("{arm} {}: {error}", cache.as_str()));
+                return faults;
+            }
+        },
     };
     eprintln!(
-        "burst {arm}-{CREATES} cache {}: {evicted} files evicted, {read_back} bytes of first reads read back",
-        cache.as_str()
+        "burst {arm}-{CREATES} cache {}: {evicted} files evicted, {read_back} bytes ({} MiB) of the \
+         first reads of {images} flat images read back",
+        cache.as_str(),
+        read_back >> 20
     );
-    let (times, failed, wall) = node.block_on(async {
+    let (times, failed, retried, wall) = node.block_on(async {
         // The connections stand before the burst.
         let mut warm = JoinSet::new();
         for _ in 0..CREATES.min(WAVE * 4) {
@@ -345,12 +437,18 @@ fn run_burst(
             ));
         }
         let mut times = Vec::new();
-        let mut failed = Vec::new();
+        let mut failed: Vec<Failed> = Vec::new();
+        let mut retried = Vec::new();
         while let Some(answer) = guests.join_next().await {
             match answer {
-                Ok(Ok(one)) => times.push(one),
-                Ok(Err((id, error))) => failed.push((id, error)),
-                Err(error) => failed.push((None, error.to_string())),
+                Ok((again, outcome)) => {
+                    retried.push(again);
+                    match outcome {
+                        Ok(one) => times.push(one),
+                        Err(failure) => failed.push(failure),
+                    }
+                }
+                Err(error) => failed.push((None, format!("the guest's task: {error}"))),
             }
         }
         let wall = times
@@ -358,7 +456,7 @@ fn run_burst(
             .map(|times| times.create)
             .max()
             .unwrap_or_default();
-        (times, failed, wall)
+        (times, failed, retried, wall)
     });
     let unusable: Vec<SandboxId> = failed.iter().filter_map(|(id, _)| *id).collect();
     let created = times.len() + unusable.len();
@@ -366,7 +464,19 @@ fn run_burst(
         "{}",
         report_line(arm, templates.len(), wall, &times, created)
     );
+    println!(
+        "burst {arm}-{CREATES} cache {}: {} creates were answered retryable before the node took \
+         them or refused them, {} times in all",
+        cache.as_str(),
+        retried.iter().filter(|again| **again > 0).count(),
+        retried.iter().sum::<usize>()
+    );
     if !failed.is_empty() {
+        println!(
+            "burst {arm}-{CREATES} cache {}: failures by class: {}",
+            cache.as_str(),
+            classes(&failed)
+        );
         faults.push(format!(
             "{arm} {}: {} guests failed, the first: {:?}",
             cache.as_str(),
@@ -419,14 +529,124 @@ fn run_burst(
     faults
 }
 
-/// The second data directory, on the second disk where one is named.
-fn second_data_dir(name: &str) -> Result<Option<PathBuf>, String> {
-    let Some(disk) = std::env::var_os(app::DATA_DISK) else {
-        return Ok(None);
+/// The [`CLASSES_SHOWN`] most frequent classes of `failed`, each with its count.
+fn classes(failed: &[Failed]) -> String {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for (_, class) in failed {
+        *counts.entry(class.as_str()).or_default() += 1;
+    }
+    let mut counts: Vec<(&str, usize)> = counts.into_iter().collect();
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    counts
+        .iter()
+        .take(CLASSES_SHOWN)
+        .map(|(class, count)| format!("{count} {class}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// The node's data directories, one on each of the host's two data disks: under the run's
+/// directory and under `AGENTRUN_ACCEPTANCE_DATA_DISK`. A thousand writable disks of the
+/// templates' size are more than one disk sells. Both are removed at the run's end, even when the
+/// scenario never answers.
+fn two_data_disks() -> Result<[tempfile::TempDir; 2], String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let Some(second) = std::env::var_os(app::DATA_DISK) else {
+        return Err(format!(
+            "{}1,000 guests' disks want the host's two data disks; {} names no directory on \
+             the second",
+            crate::real::NEEDS_HOST,
+            app::DATA_DISK
+        ));
     };
-    let dir = PathBuf::from(disk).join(format!("agentrun-burst-{name}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    Ok(Some(dir))
+    // The VMMs run as accounts of their own, which open their disks by path.
+    if let Some(closed) = std::path::Path::new(&second)
+        .ancestors()
+        .find(|dir| std::fs::metadata(dir).is_ok_and(|meta| meta.mode() & 0o001 == 0))
+    {
+        return Err(format!(
+            "{}: {} is not searchable by other users, so a VMM account opens no disk under it; \
+             name a directory of the disk where it is",
+            app::DATA_DISK,
+            closed.display()
+        ));
+    }
+    let first = crate::node::short_dir("bd")?;
+    let second = crate::node::dir_under(std::path::Path::new(&second), "bd")?;
+    let device = |dir: &tempfile::TempDir| {
+        std::fs::metadata(dir.path())
+            .map(|meta| meta.dev())
+            .map_err(|e| format!("{}: {e}", dir.path().display()))
+    };
+    if device(&first)? == device(&second)? {
+        return Err(format!(
+            "{}{} ({}) is on the disk of the run's directory",
+            crate::real::NEEDS_HOST,
+            app::DATA_DISK,
+            second.path().display()
+        ));
+    }
+    Ok([first, second])
+}
+
+/// Probes each template once before the bursts: a create followed until usable, then deleted;
+/// then the node must hold a flat memory image with first reads for each template probed so far,
+/// within [`FIRST_READS_BOUND`] of the probe. Without them, the first-reads arms would read
+/// nothing back and run cold. An image names its chain, not its template, so the count names the
+/// first template it falls short at.
+fn probe_each(
+    node: &Node,
+    client: &Client,
+    templates: &[AppTemplate],
+    ports: Ports,
+    data_dirs: &[PathBuf],
+) -> Outcome {
+    for (probed, template) in templates.iter().enumerate() {
+        node.block_on(async {
+            let start = Instant::now();
+            let (_, probed) = guest(
+                client.clone(),
+                template.clone(),
+                ports,
+                start,
+                start + USABLE_BOUND,
+            )
+            .await;
+            match probed {
+                Ok(times) => {
+                    let _ = client.delete_sandbox(&times.id).await;
+                    ensure!(
+                        !times.wrong_template,
+                        "the probe of {} answered another template",
+                        template.name
+                    );
+                    Ok(())
+                }
+                Err((id, class)) => {
+                    if let Some(id) = id {
+                        let _ = client.delete_sandbox(&id).await;
+                    }
+                    Err(format!("the probe of {}: {class}", template.name))
+                }
+            }
+        })?;
+        crate::node::until("", FIRST_READS_BOUND, || {
+            app::flat_images(data_dirs).len() > probed
+        })
+        .map_err(|_| {
+            format!(
+                "{} has no flat memory image with first reads {} s after its probe: the node \
+                 holds {} for the {} templates probed",
+                template.name,
+                FIRST_READS_BOUND.as_secs(),
+                app::flat_images(data_dirs).len(),
+                probed + 1
+            )
+        })?;
+    }
+    crate::node::until("every probe's VMM ends", Duration::from_secs(60), || {
+        node.live_vmms() == 0
+    })
 }
 
 pub fn burst_1000() -> Outcome {
@@ -440,16 +660,12 @@ pub fn burst_1000() -> Outcome {
             mem_available() >> 30
         ));
     }
+    let disks = two_data_disks()?;
     raise_open_files();
     let kit = Kit::from_env()?;
     let mut setup = NodeSetup::standalone("node-a");
     let plane = crate::slot::plane(&setup.name)?;
-    // Two data directories, one on each disk: the first on the harness's scratch, the second on
-    // the named data disk.
-    let first = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let second = second_data_dir(&setup.name)?;
-    let mut data_dirs = vec![first.path().to_path_buf()];
-    data_dirs.extend(second.iter().cloned());
+    let data_dirs: Vec<PathBuf> = disks.iter().map(|dir| dir.path().to_path_buf()).collect();
     // 4,096 transit generations; an overcommit of 9 admits only about 850 guests.
     setup.extra = format!(
         "\n[node]\ndata_dirs = [{}]\n[node.lanes]\nstarts = {STARTS_LANE}\n[admission]\nmax_network_slots = 1100\n[capacity.memory]\novercommit = 16\n[network.native]\nipv4_cidr = \"10.{}.0.0/19\"\n",
@@ -520,6 +736,15 @@ pub fn burst_1000() -> Outcome {
             }
         }
         let client = node.client()?;
+        // Each template once, before any burst: usable, and its first reads held.
+        let mut probed = BTreeSet::new();
+        let each: Vec<AppTemplate> = arms
+            .iter()
+            .flat_map(|(_, templates)| templates.iter())
+            .filter(|template| probed.insert(template.name.clone()))
+            .cloned()
+            .collect();
+        probe_each(&node, &client, &each, ports, &data_dirs)?;
         for (arm, templates) in &arms {
             for cache in [Cache::Cold, Cache::FirstReads] {
                 faults.extend(run_burst(
@@ -530,8 +755,6 @@ pub fn burst_1000() -> Outcome {
         ensure!(faults.is_empty(), "{}", faults.join("; "));
         Ok(())
     })();
-    if let Some(second) = second {
-        let _ = std::fs::remove_dir_all(second);
-    }
+    drop(disks);
     outcome
 }

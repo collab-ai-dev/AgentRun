@@ -93,6 +93,12 @@ agentrun-vmm-ir = { workspace = true, features = ["test-support"] }
 agentrun-vmm-driver.workspace = true
 agentrun-vmm-simulated.workspace = true
 axum.workspace = true
+# The burst's calls of a guest's services: one HTTP/1.1 request through a port stream, framed by
+# its length and bounded, never read to the guest's close.
+bytes.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
 parking_lot.workspace = true
 rcgen.workspace = true
 # `fs`: the burst evicts the node's files from the page cache; `thread`: the isolation witness's

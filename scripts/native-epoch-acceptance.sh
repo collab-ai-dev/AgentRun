@@ -186,6 +186,9 @@ teardown() {
   acc_close_backings "${mount_dir}/run"
   acc_stop_checked node-remote
   acc_stop_checked node-net
+  acc_check_exit_log node
+  acc_check_exit_log node-remote
+  acc_check_exit_log node-net
   [[ -d "${mount_dir}/config" ]] && cp -r "${mount_dir}/config" "${report_dir}/" 2>/dev/null
   acc_scratch_destroy "${firecracker}"
   acc_cgroup_tree_destroy "${report_dir}/node.log"
@@ -646,7 +649,7 @@ wait "${holder}" 2>/dev/null
 holder=""
 await_retired 3 180
 acc_expect "the node finished the retirement once the socket was closed" 1 \
-  "$(log_count "mark epoch was retired while the node served")"
+  "$(log_count "mark epoch was retired while it served")"
 acc_expect "the node's epoch is no longer retiring" 0 "$(epoch_retiring)"
 guest_network "the first guest after the held socket was closed" "${first}" pass
 guest_network "the second guest after the held socket was closed" "${second}" pass

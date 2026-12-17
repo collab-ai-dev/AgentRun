@@ -707,6 +707,12 @@ impl Proc {
         notify: Option<&Path>,
         launch: Launch,
     ) -> Result<Proc, String> {
+        if crate::slot::abandoned() {
+            return Err(
+                "the scenario never answered and its slot went to the next: it starts no process"
+                    .to_owned(),
+            );
+        }
         let kit = kit()?;
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -1311,6 +1317,61 @@ pub fn kill_children() {
 /// only, so elsewhere there is none to find.
 #[cfg(not(target_os = "linux"))]
 pub fn kill_children() {}
+
+/// The processes this one started that still run with `root` in their command line: a node's
+/// own, each started with its node file under its directory.
+#[cfg(target_os = "linux")]
+fn children_naming(root: &Path) -> Vec<i32> {
+    let me = std::process::id();
+    // Its node file, under the directory: no other node's directory has this one as a prefix.
+    let root = format!("{}/", root.display());
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse::<i32>().ok()?;
+            let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+            // The fields after the command's closing parenthesis: the state, then the parent.
+            let parent = stat
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().nth(1))
+                .and_then(|field| field.parse::<u32>().ok())?;
+            // A zombie's command line is empty: it runs no more.
+            let line = std::fs::read(entry.path().join("cmdline")).ok()?;
+            (parent == me && String::from_utf8_lossy(&line).contains(&root)).then_some(pid)
+        })
+        .collect()
+}
+
+/// `SIGKILL`s the processes of the node whose directory is `root`, and waits up to 10 s until none
+/// runs.
+#[cfg(target_os = "linux")]
+pub fn kill_children_of(root: &Path) {
+    let pids = children_naming(root);
+    signal(&pids, rustix::process::Signal::KILL);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && !children_naming(root).is_empty() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A real backend runs on Linux only: elsewhere a node has no process to kill.
+#[cfg(not(target_os = "linux"))]
+pub fn kill_children_of(_root: &Path) {}
+
+/// How many processes of the node whose directory is `root` still run.
+#[cfg(target_os = "linux")]
+pub fn children_of(root: &Path) -> usize {
+    children_naming(root).len()
+}
+
+/// A real backend runs on Linux only: elsewhere a node has no process.
+#[cfg(not(target_os = "linux"))]
+pub fn children_of(_root: &Path) -> usize {
+    0
+}
 
 /// The cgroup of the node of `node_id` over `system_dir`.
 pub fn group_of(node_id: &str, system_dir: &Path) -> PathBuf {

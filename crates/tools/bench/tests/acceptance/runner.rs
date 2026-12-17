@@ -10,8 +10,10 @@
 //! names, planes and network accounts no other worker or run uses. The run takes its slots before
 //! the first scenario, one worker per slot it holds (fewer than asked where fewer are free), and
 //! fails once, running no scenario, where it can take none. Over a real backend a scenario that
-//! never answered may still run its nodes under its slot's names: its worker leaves the slot to it
-//! and goes on in another free one, or stops.
+//! never answered would still run its nodes under its slot's names and load the host under the
+//! scenarios after it: its worker stops those nodes and keeps the slot, and the scenario's thread
+//! starts no process again. Where a node does not stop, the worker leaves the slot to it and goes
+//! on in another free one, or stops.
 //!
 //! A host that sleeps during a run (a Mac, or the VM a Mac runs) pauses the run and moves its wall
 //! clock on at the wake, so every wall-clock deadline passes at once and every timing is void. A
@@ -552,17 +554,29 @@ pub fn main(catalog: Vec<Scenario>) -> ! {
                     print_verdict(&verdict);
                     verdicts.lock().push(verdict);
                     // A scenario that never answered still holds its nodes, under its slot's
-                    // names: over a real backend its worker goes on in another slot, or stops.
+                    // names: over a real backend they are stopped, so it cannot load the host
+                    // under the scenarios after it, and the worker keeps the slot. Where a node
+                    // does not stop, the worker goes on in another slot, or stops.
                     if hung && crate::real::is_real() {
                         let index = slot.index;
-                        slot.leave();
-                        match crate::slot::claim(1, false) {
-                            Ok(mut more) if !more.is_empty() => slot = more.remove(0),
-                            Ok(_) | Err(_) => {
-                                println!(
-                                    "a worker stops: slot {index} is left to a scenario that never answered, and no other is free"
-                                );
-                                break;
+                        crate::slot::abandon(scenario.id);
+                        match crate::node::stop_slot_nodes(&crate::slot::names(index)) {
+                            Ok(stopped) => println!(
+                                "slot {index}: stopped {stopped} nodes of {}, which never answered",
+                                scenario.id
+                            ),
+                            Err(left) => {
+                                println!("slot {index}: {left}");
+                                slot.leave();
+                                match crate::slot::claim(1, false) {
+                                    Ok(mut more) if !more.is_empty() => slot = more.remove(0),
+                                    Ok(_) | Err(_) => {
+                                        println!(
+                                            "a worker stops: slot {index} is left to a scenario that never answered, and no other is free"
+                                        );
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }

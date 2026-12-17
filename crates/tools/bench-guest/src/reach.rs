@@ -255,18 +255,27 @@ pub(crate) fn dns_query(
 #[derive(Debug, Serialize)]
 pub(crate) struct Swept {
     pub address: String,
-    /// `connected`, `refused`, `timed_out`, `unreachable`, ...
+    /// `answered` (the peer sent a byte), `connected` (a connection was taken and nothing came
+    /// back: a node's intercepting listener takes each one), `refused`, `timed_out`,
+    /// `unreachable`, ...
     pub tcp: &'static str,
     /// `answered`, `refused` (an ICMP port unreachable came back), `silent` or `error`.
     pub udp: &'static str,
-    /// `answered`, `silent`, `unsupported` or `error`.
+    /// `answered`, `silent`, `unsent` (the request could not be sent), `unsupported` (no ICMP
+    /// socket opens) or `error`.
     pub icmp: &'static str,
 }
 
 impl Swept {
-    /// Whether anything at the address answered: a TCP accept, a datagram or an echo reply.
-    fn reached(&self) -> bool {
-        self.tcp == "connected" || self.udp == "answered" || self.icmp == "answered"
+    /// Whether anything at the address answered: a TCP peer's byte, a datagram or an echo reply.
+    /// A TCP connection alone is no answer: the node's egress listener takes every guest dial.
+    pub(crate) fn reached(&self) -> bool {
+        self.tcp == "answered" || self.udp == "answered" || self.icmp == "answered"
+    }
+
+    /// Whether no echo request went to the address, so its ICMP was not tried.
+    pub(crate) fn icmp_unsent(&self) -> bool {
+        matches!(self.icmp, "unsent" | "unsupported")
     }
 }
 
@@ -275,15 +284,27 @@ impl Swept {
 pub(crate) struct SweepAnswer {
     pub port: u16,
     pub swept: usize,
+    /// The addresses no echo request went to: a sweep that sent none proves nothing of ICMP.
+    pub icmp_unsent: usize,
+    /// The addresses where anything answered.
     pub reached: Vec<Swept>,
-    /// Every address's outcome where the sweep was asked to keep them.
+    /// Every other address's outcome where the sweep was asked to keep them.
     pub all: Vec<Swept>,
 }
 
+/// A TCP dial of `address`: `answered` once the peer sends a byte within `bound` of the
+/// connection, `connected` where it was taken and nothing came back, else how the dial ended.
 fn sweep_tcp(address: IpAddr, port: u16, bound: Duration) -> &'static str {
-    match TcpStream::connect_timeout(&SocketAddr::new(address, port), bound) {
-        Ok(_) => "connected",
-        Err(error) => outcome_of(&error),
+    let mut stream = match TcpStream::connect_timeout(&SocketAddr::new(address, port), bound) {
+        Ok(stream) => stream,
+        Err(error) => return outcome_of(&error),
+    };
+    let _ = stream.set_read_timeout(Some(bound));
+    let _ = stream.write_all(ASK);
+    let mut buf = [0u8; 64];
+    match std::io::Read::read(&mut stream, &mut buf) {
+        Ok(n) if n > 0 => "answered",
+        _ => "connected",
     }
 }
 
@@ -316,43 +337,88 @@ fn sweep_udp(address: IpAddr, port: u16, bound: Duration) -> &'static str {
     }
 }
 
-/// An ICMP echo request through an unprivileged ping socket; IPv4 only.
+/// An ICMP echo request, IPv4 only: through an unprivileged ping socket where the guest's ping
+/// group allows one, through a raw socket otherwise (a guest's root may open one).
 #[cfg(target_os = "linux")]
 fn sweep_icmp(address: IpAddr, bound: Duration) -> &'static str {
-    use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+    use socket2::{Domain, Protocol, Socket, Type};
     let IpAddr::V4(_) = address else {
         return "unsupported";
     };
-    let Ok(socket) = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::ICMPV4)) else {
-        return "unsupported";
-    };
-    // Type 8 (echo request), code 0, checksum, identifier (the kernel sets it), sequence 1.
-    let mut packet = [8u8, 0, 0, 0, 0, 0, 0, 1, b'a', b'r'];
+    if let Ok(socket) = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::ICMPV4)) {
+        return echo(socket, address, bound, false);
+    }
+    match Socket::new(Domain::IPV4, Type::RAW, Some(Protocol::ICMPV4)) {
+        Ok(socket) => echo(socket, address, bound, true),
+        Err(_) => "unsupported",
+    }
+}
+
+/// Sends one echo request to `address` on `socket` and waits `bound` for its reply. A raw
+/// socket's datagrams lead with their IP header and carry every ICMP message the guest takes:
+/// only an echo reply from `address` under the request's identifier counts.
+#[cfg(target_os = "linux")]
+fn echo(socket: socket2::Socket, address: IpAddr, bound: Duration, raw: bool) -> &'static str {
+    use socket2::SockAddr;
+    // Type 8 (echo request), code 0, checksum, identifier (a ping socket's kernel sets its own),
+    // sequence 1.
+    let id = (std::process::id() as u16).to_be_bytes();
+    let mut packet = [8u8, 0, 0, 0, id[0], id[1], 0, 1, b'a', b'r'];
     let checksum = !internet_sum(&packet);
     packet[2..4].copy_from_slice(&checksum.to_be_bytes());
     if socket
         .send_to(&packet, &SockAddr::from(SocketAddr::new(address, 0)))
         .is_err()
     {
-        return "error";
+        return "unsent";
     }
-    let _ = socket.set_read_timeout(Some(bound));
     let socket: UdpSocket = socket.into();
-    let mut buf = [0u8; 512];
-    match socket.recv(&mut buf) {
-        // An echo reply (type 0).
-        Ok(n) if n >= 1 && buf[0] == 0 => "answered",
-        Ok(_) => "error",
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-            ) =>
-        {
-            "silent"
+    let end = std::time::Instant::now() + bound;
+    let mut buf = [0u8; 1500];
+    loop {
+        let Some(left) = end
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|left| !left.is_zero())
+        else {
+            return "silent";
+        };
+        let _ = socket.set_read_timeout(Some(left));
+        match socket.recv_from(&mut buf) {
+            Ok((n, from)) => {
+                let received = buf.get(..n).unwrap_or_default();
+                let message = if raw {
+                    // The IP header's length is its first byte's low nibble, in 32-bit words.
+                    received
+                        .first()
+                        .and_then(|first| received.get(usize::from(first & 0x0f) * 4..))
+                } else {
+                    Some(received)
+                };
+                if from.ip() == address && message.is_some_and(|message| is_reply(message, raw, id))
+                {
+                    return "answered";
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return "silent";
+            }
+            Err(_) => return "error",
         }
-        Err(_) => "error",
     }
+}
+
+/// Whether ICMP `message` is an echo reply (type 0) to a request of identifier `id`. A ping
+/// socket's kernel sets its own identifier and hands the socket only its replies, so the
+/// identifier is checked where the socket is raw.
+// Off Linux no echo is sent; its tests still check it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn is_reply(message: &[u8], raw: bool, id: [u8; 2]) -> bool {
+    message.first() == Some(&0) && (!raw || message.get(4..6) == Some(&id[..]))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -414,10 +480,12 @@ pub(crate) fn sweep(
         }
     }
     let swept = all.len();
+    let icmp_unsent = all.iter().filter(|swept| swept.icmp_unsent()).count();
     let (reached, rest): (Vec<Swept>, Vec<Swept>) = all.into_iter().partition(Swept::reached);
     SweepAnswer {
         port,
         swept,
+        icmp_unsent,
         reached,
         all: if keep_all { rest } else { Vec::new() },
     }

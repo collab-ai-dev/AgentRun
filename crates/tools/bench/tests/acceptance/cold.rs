@@ -3,6 +3,10 @@
 //! peer that the first burst filled, and three more bursts land on both, held. Five bursts in
 //! all, each of `AGENTRUN_ACCEPTANCE_COLD_WIDTH` restores (1,000 by default).
 //!
+//! The checkpoint is made on the [`PRODUCER`] while the other nodes are closed to placement, so
+//! the roles are known by construction. Once its source ended, the producer's remote process is
+//! stopped: it serves no peer, so the first burst can read from the origin alone.
+//!
 //! The nodes run the stocks the reference bench keeps and a placement queue that holds the
 //! whole burst, so no placed restore meets the queue's bound. Each burst reads, on every node,
 //! the control process's scrape merged with the remote process's: what the origin and the peers
@@ -31,6 +35,8 @@ use parse::Scrape;
 const WIDTH: usize = 1000;
 /// Bursts in all: one from the origin, one from a peer, three held.
 const BURSTS: usize = 5;
+/// The node that makes the checkpoint; the others consume it.
+const PRODUCER: usize = 0;
 /// The release's host class, for a burst of 1,000.
 const HOST_MEMORY_GIB: u64 = 256;
 /// How long a burst may take to land.
@@ -229,8 +235,8 @@ fn moved(node: &Node, before: &Scrape, after: &Scrape) -> Value {
     })
 }
 
-/// One burst: `width` restores of `artifact` sent at once through the cell. Answers its report
-/// and its faults.
+/// One burst: `width` restores of `artifact` sent at once through the cell; `first` is the node
+/// the origin burst lands on, which a peer burst reads from. Answers its report and its faults.
 fn burst(
     cell: &Cell,
     client: &Client,
@@ -238,6 +244,7 @@ fn burst(
     width: usize,
     turn: usize,
     source: Source,
+    first: usize,
 ) -> (Value, Vec<String>) {
     let mut faults = Vec::new();
     let before = scrapes(cell);
@@ -332,14 +339,38 @@ fn burst(
             "burst {turn}: no node's remote process serves its families"
         ));
     }
+    let first_name = &cell.nodes[first].setup.name;
     match source {
-        Source::Origin if fetched("memory") + fetched("rootfs") <= 0.0 => faults.push(format!(
-            "burst {turn}: a node that held nothing fetched no byte from the origin"
-        )),
-        Source::Peer if peer_bytes <= 0.0 => faults.push(format!(
-            "burst {turn}: a node that held nothing read no byte from its peer"
-        )),
-        _ => {}
+        Source::Origin => {
+            let requests: f64 = nodes[first]["origin_requests"]
+                .as_object()
+                .into_iter()
+                .flat_map(|by_outcome| by_outcome.values())
+                .filter_map(Value::as_f64)
+                .sum();
+            if requests <= 0.0 {
+                faults.push(format!(
+                    "burst {turn}: {first_name}, which held nothing, made no request of the origin"
+                ));
+            }
+        }
+        Source::Peer => {
+            let served = nodes[first]["peer_served_bytes"].as_f64().unwrap_or(0.0);
+            if served <= 0.0 {
+                faults.push(format!(
+                    "burst {turn}: a node that held nothing read no byte from its peer \
+                     {first_name}, which the first burst filled"
+                ));
+            }
+            let producer = nodes[PRODUCER]["peer_served_bytes"].as_f64().unwrap_or(0.0);
+            if producer > 0.0 {
+                faults.push(format!(
+                    "burst {turn}: the producer served {producer} bytes to a peer after its \
+                     remote process stopped"
+                ));
+            }
+        }
+        Source::Held => {}
     }
     // The burst's guests end at once.
     let ids: Vec<SandboxId> = restores.iter().filter_map(|restore| restore.id).collect();
@@ -401,27 +432,38 @@ pub fn cold_restores() -> Outcome {
         "{}\n[capacity.memory]\novercommit = 16\n",
         crate::real::own_node_lines(width as u64)
     );
-    let cell = Cell::new(&CellSetup {
+    let mut cell = Cell::new(&CellSetup {
         nodes: 3,
         replicas: 1,
         node: lines,
         ..CellSetup::default()
     })?;
     let client = cell.client(0)?;
-    // The checkpoint: a guest filled, published to the origin, ended.
+    let consumers: Vec<usize> = (0..cell.nodes.len()).filter(|at| *at != PRODUCER).collect();
+    let (first, second) = (consumers[0], consumers[1]);
+    // The checkpoint, made on the producer with the consumers closed: a guest filled, published
+    // to the origin, ended.
+    for &at in &consumers {
+        open(&cell, at, false)?;
+    }
     let artifact = cell.block_on(async {
         let id = id_of(&crate::steps::create_running(&client).await?)?;
+        ensure!(
+            crate::rest::busy_node(&cell) == Some(PRODUCER),
+            "the source runs on node {:?}, not on the producer {PRODUCER}",
+            crate::rest::busy_node(&cell)
+        );
         let (code, out) = crate::further::sh(&client, &id, FILL).await?;
         ensure!(code == 0, "the source's fill answered {code}: {out}");
         let artifact = crate::rest::published_snapshot(&client, &id).await?;
         client.delete_sandbox(&id).await.ctx("end the source")?;
         Ok::<_, String>(artifact)
     })?;
-    let producer = crate::rest::busy_node(&cell).unwrap_or(0);
     crate::node::until("the source ends", STEP, || cell.live_vmms() == 0)?;
-    let consumers: Vec<usize> = (0..cell.nodes.len()).filter(|at| *at != producer).collect();
-    let (first, second) = (consumers[0], consumers[1]);
-    open(&cell, producer, false)?;
+    open(&cell, PRODUCER, false)?;
+    // The publication is durable once its operation succeeded: the producer's remote process
+    // stops, so it serves no peer, and the first burst reads from the origin alone.
+    cell.nodes[PRODUCER].stop_remote();
     let mut reports = Vec::new();
     let mut faults = Vec::new();
     for turn in 1..=bursts {
@@ -444,7 +486,7 @@ pub fn cold_restores() -> Outcome {
                 open(&cell, second, true)?;
             }
         }
-        let (report, burst_faults) = burst(&cell, &client, &artifact, width, turn, source);
+        let (report, burst_faults) = burst(&cell, &client, &artifact, width, turn, source, first);
         reports.push(report);
         faults.extend(burst_faults);
     }

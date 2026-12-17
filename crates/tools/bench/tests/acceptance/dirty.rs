@@ -122,18 +122,20 @@ fn migrate_forced(
     key: &str,
 ) -> Result<crate::raw::Answer, String> {
     let other = &cell.nodes[1 - source].setup.name;
+    let request = json!({
+        "sandbox_id": id.to_string(),
+        "target_node_id": other,
+        "source_node_id": null,
+        "on_timeout": "force_complete"
+    });
+    crate::raw::conforms::<agentrun_internal_api::models::MigrationRequest>(&request, "migration")?;
     crate::raw::call_within(
         cell.replicas[0].address,
         "POST",
         "/internal/v1/migrations",
         crate::cell::MIGRATOR_TOKEN,
         &[("idempotency-key", key)],
-        Some(&json!({
-            "sandbox_id": id.to_string(),
-            "target_node_id": other,
-            "source_node_id": null,
-            "on_timeout": "force_complete"
-        })),
+        Some(&request),
         Duration::from_secs(60),
     )
 }
@@ -240,7 +242,8 @@ fn stall_round_two(log: std::path::PathBuf, pid: u32, bound: Duration) -> Stall 
     while Instant::now() < deadline {
         line.clear();
         match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            // The answer follows the request within a millisecond or so: the tail polls as often.
+            Ok(0) | Err(_) => std::thread::sleep(Duration::from_millis(1)),
             Ok(_) if line.contains("/dirty-pages/harvest") => {
                 seen += 1;
                 if seen == 2 {
@@ -250,7 +253,11 @@ fn stall_round_two(log: std::path::PathBuf, pid: u32, bound: Duration) -> Stall 
                     stall.stopped =
                         rustix::process::kill_process(target, rustix::process::Signal::STOP)
                             .is_ok();
-                    stall.pending = !line.contains("Status code");
+                    // What the log holds once the VMM stopped: an answer after the request means
+                    // the harvest was answered first, and the stall injects nothing.
+                    let mut after = String::new();
+                    let _ = std::io::Read::read_to_string(&mut reader, &mut after);
+                    stall.pending = !after.contains("Status code");
                     std::thread::sleep(STALL);
                     let _ = rustix::process::kill_process(target, rustix::process::Signal::CONT);
                     return stall;

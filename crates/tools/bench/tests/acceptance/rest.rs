@@ -477,13 +477,18 @@ pub(crate) fn evacuate(
             drained.status, drained.body
         ));
     }
+    let request = json!({"node_id": node, "deadline_secs": deadline_secs});
+    crate::raw::conforms::<agentrun_internal_api::models::EvacuationRequest>(
+        &request,
+        "evacuation",
+    )?;
     crate::raw::call(
         cell.replicas[0].address,
         "POST",
         "/internal/v1/evacuations",
         OPERATOR_TOKEN,
         &[],
-        Some(&json!({"node_id": node, "deadline_secs": deadline_secs})),
+        Some(&request),
     )
 }
 
@@ -1867,6 +1872,7 @@ pub(crate) fn try_create(
         "rootfs": ["served", "assembled"],
         "archive_target": "none"
     });
+    crate::raw::conforms::<agentrun_internal_api::models::NodeWorkload>(&workload, "workload")?;
     Ok(agentrun_placement_wire::placement::v1::TryCreateRequest {
         version: None,
         operation_id: operation.to_string(),
@@ -4303,6 +4309,10 @@ fn v23() -> Outcome {
             "commit_not_after": first["commit_not_after"],
         }
     });
+    crate::raw::conforms::<agentrun_internal_api::models::StoreArchiveAbandon>(
+        &abandon,
+        "stale abandon",
+    )?;
     let answer = cell.store_call("POST", "/internal/v1/archives/abandonments", &abandon)?;
     ensure!(
         answer.status < 300 && answer.body["outcome"] == json!("committed"),

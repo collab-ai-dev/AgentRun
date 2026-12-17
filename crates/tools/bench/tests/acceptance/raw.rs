@@ -28,6 +28,17 @@ impl Answer {
     }
 }
 
+/// Checks a body the harness built by hand against its generated internal model, so a schema
+/// change fails as the harness's fault, named, rather than as an answer of the product.
+pub fn conforms<T>(body: &serde_json::Value, what: &str) -> Result<(), String>
+where
+    T: agentrun_internal_api::validate::Validated + serde::de::DeserializeOwned,
+{
+    agentrun_internal_api::boundary::from_value::<T>(body.clone())
+        .map(drop)
+        .map_err(|error| format!("the harness's {what} breaks its schema: {error}"))
+}
+
 /// Sends one request and reads its answer to the end, waiting at most 30 s for it.
 pub fn call(
     address: SocketAddr,

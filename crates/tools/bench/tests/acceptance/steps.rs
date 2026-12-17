@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use agentrun_sdk::data_plane::{ExecRequest, UploadOptions};
 use agentrun_sdk::models::{CreateSandboxRequest, Sandbox};
-use agentrun_sdk::{Client, SandboxId};
+use agentrun_sdk::{Client, ForkOutcome, SandboxId};
 use serde::de::DeserializeOwned;
 
 use crate::node::TEMPLATE;
@@ -104,6 +104,37 @@ pub async fn exec(client: &Client, id: &SandboxId, argv: &[&str]) -> Result<(i64
         output.exit_code,
         String::from_utf8_lossy(&output.stdout).into_owned(),
     ))
+}
+
+/// The children of a fork: a standalone node answers them; a cell answers the fork's operation,
+/// whose result names them once it succeeds, waited for up to `bound`.
+pub async fn fork_children(
+    client: &Client,
+    outcome: ForkOutcome,
+    bound: Duration,
+) -> Result<Vec<SandboxId>, String> {
+    match outcome {
+        ForkOutcome::Forked(result) => result.sandboxes.iter().map(id_of).collect(),
+        ForkOutcome::Accepted(operation) => {
+            let done = client
+                .wait_operation(&operation.operation_id, Duration::from_millis(200), bound)
+                .await
+                .ctx("wait for the fork")?;
+            let value = serde_json::to_value(&done).ctx("the fork's operation")?;
+            ensure!(
+                value["state"] == serde_json::json!("succeeded"),
+                "the fork's operation ends {value}"
+            );
+            value["result"]["sandbox_ids"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|child| {
+                    SandboxId::parse(child.as_str().unwrap_or_default()).ctx("a child's ID")
+                })
+                .collect()
+        }
+    }
 }
 
 /// Uploads `bytes` to the guest's `path` and reads them back.

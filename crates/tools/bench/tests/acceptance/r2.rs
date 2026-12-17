@@ -9,7 +9,7 @@ use agentrun_sdk::models::{
     CreateSandboxRequest, ForkRequest, PauseRequest, ResizeRequest, ResumeRequest, RollbackRequest,
     SnapshotRequest,
 };
-use agentrun_sdk::{Client, ForkOutcome, PauseOutcome, SandboxId, SnapshotOutcome};
+use agentrun_sdk::{Client, PauseOutcome, SandboxId, SnapshotOutcome};
 use serde_json::json;
 
 use crate::cell::{Cell, CellSetup};
@@ -1278,40 +1278,11 @@ fn cell_fork() -> Outcome {
             .fork_sandbox(&id, &model::<ForkRequest>(json!({"count": 8}))?)
             .await
             .ctx("fork of 8")?;
-        let children: Vec<String> = match outcome {
-            ForkOutcome::Forked(result) => result
-                .sandboxes
-                .iter()
-                .map(|s| s.sandbox_id.clone())
-                .collect(),
-            ForkOutcome::Accepted(operation) => {
-                let done = client
-                    .wait_operation(
-                        &operation.operation_id,
-                        Duration::from_millis(200),
-                        Duration::from_secs(60),
-                    )
-                    .await
-                    .ctx("wait for the fork")?;
-                let value = serde_json::to_value(&done).ctx("operation")?;
-                ensure!(
-                    value["state"] == json!("succeeded"),
-                    "the fork's operation ends {value}"
-                );
-                value["result"]["sandbox_ids"]
-                    .as_array()
-                    .map(|ids| {
-                        ids.iter()
-                            .filter_map(|v| v.as_str().map(str::to_owned))
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            }
-        };
+        let children =
+            crate::steps::fork_children(&client, outcome, Duration::from_secs(60)).await?;
         ensure!(children.len() == 8, "{} children", children.len());
         for child in &children {
-            let child = SandboxId::parse(child).ctx("child id")?;
-            until_state(&client, &child, &["running"], SETTLE).await?;
+            until_state(&client, child, &["running"], SETTLE).await?;
         }
         Ok(())
     })

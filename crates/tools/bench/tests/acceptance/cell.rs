@@ -1127,17 +1127,22 @@ impl Cell {
         target: &str,
         key: &str,
     ) -> Result<crate::raw::Answer, String> {
+        let request = serde_json::json!({
+            "sandbox_id": sandbox,
+            "target_node_id": target,
+            "source_node_id": null
+        });
+        crate::raw::conforms::<agentrun_internal_api::models::MigrationRequest>(
+            &request,
+            "migration",
+        )?;
         crate::raw::call(
             self.replicas[0].address,
             "POST",
             "/internal/v1/migrations",
             MIGRATOR_TOKEN,
             &[("idempotency-key", key)],
-            Some(&serde_json::json!({
-                "sandbox_id": sandbox,
-                "target_node_id": target,
-                "source_node_id": null
-            })),
+            Some(&request),
         )
     }
 

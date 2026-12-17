@@ -1,14 +1,17 @@
 //! The application arm of the burst: the kit's twenty application templates, the gateway's ping
-//! through the node's ingress, the business service's id, each guest's own mark, and the page
-//! cache the node's files start each burst with.
+//! and the business service's id through the node's ingress (bounded HTTP/1.1 calls), each
+//! guest's own mark, and the page cache the node's files start each burst with.
 
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use agentrun_sdk::{Client, SandboxId};
+use agentrun_sdk::Client;
+use agentrun_sdk::data_plane::DataPlaneTarget;
+use bytes::Bytes;
+use http_body_util::{BodyExt as _, Empty};
+use hyper_util::rt::TokioIo;
 use serde_json::Value;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::real::Backend;
 
@@ -110,60 +113,90 @@ impl Kit {
     }
 }
 
-/// An HTTP/1.0 GET of `path` on guest port `port` of `id`, through the node's ingress: the
-/// status and the body.
-pub async fn guest_get(
-    client: &Client,
-    id: &SandboxId,
-    port: u16,
-    path: &str,
-) -> Result<(u16, String), String> {
-    let mut target = client
-        .data_plane(id)
-        .await
-        .map_err(|e| format!("{id}: the data plane: {e}"))?;
-    let mut stream = client
-        .connect_port(&mut target, port)
-        .await
-        .map_err(|e| format!("{id}: port {port}: {e}"))?;
-    stream
-        .write_all(format!("GET {path} HTTP/1.0\r\nHost: guest\r\n\r\n").as_bytes())
-        .await
-        .map_err(|e| format!("{id}: send: {e}"))?;
-    let mut answer = Vec::new();
-    stream
-        .read_to_end(&mut answer)
-        .await
-        .map_err(|e| format!("{id}: read: {e}"))?;
-    let text = String::from_utf8_lossy(&answer).into_owned();
-    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
-    let status = head
-        .split_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| format!("{id}: port {port} answered no status: {head:?}"))?;
-    Ok((status, body.to_owned()))
+/// How long one call of a guest's service may take, its connection included.
+pub const CALL: Duration = Duration::from_secs(10);
+
+/// A failure's class: the status and code of an answer, else what failed, with nothing of the
+/// one sandbox in it, so failures of a burst count by class.
+pub fn class_of(error: &agentrun_sdk::Error) -> String {
+    match error.status() {
+        Some(status) => format!("{status} {}", crate::steps::code_of(error)),
+        None => error.to_string(),
+    }
 }
 
-/// Whether the gateway answers its ping.
-pub async fn ready(client: &Client, id: &SandboxId, gateway_port: u16) -> bool {
-    matches!(
-        guest_get(client, id, gateway_port, "/v1/ping").await,
-        Ok((200, _))
-    )
+/// One HTTP/1.1 request to guest `port` of `target`'s sandbox, on its loopback, through the
+/// node's ingress, on a stream of its own: the status and the body. The answer is framed by its
+/// length, so the call never waits for the guest's close, and it ends within [`CALL`].
+pub async fn call(
+    client: &Client,
+    target: &mut DataPlaneTarget,
+    port: u16,
+    method: &str,
+    path: &str,
+) -> Result<(u16, Bytes), String> {
+    let exchange = async {
+        let stream = client
+            .connect_port(target, port)
+            .await
+            .map_err(|error| format!("port {port}: {}", class_of(&error)))?;
+        let (mut sender, connection) =
+            hyper::client::conn::http1::handshake::<_, Empty<Bytes>>(TokioIo::new(stream))
+                .await
+                .map_err(|error| format!("the HTTP handshake failed: {error}"))?;
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let request = hyper::Request::builder()
+            .method(method)
+            .uri(path)
+            .header(hyper::header::HOST, "localhost")
+            .body(Empty::new())
+            .map_err(|error| format!("building {method} {path}: {error}"))?;
+        let response = sender
+            .send_request(request)
+            .await
+            .map_err(|error| format!("{method} {path} failed: {error}"))?;
+        let status = response.status().as_u16();
+        let answer = response
+            .into_body()
+            .collect()
+            .await
+            .map_err(|error| format!("reading the answer to {method} {path}: {error}"))?
+            .to_bytes();
+        Ok((status, answer))
+    };
+    match tokio::time::timeout(CALL, exchange).await {
+        Ok(answer) => answer,
+        Err(_) => Err(format!(
+            "{method} {path} had no answer within {} s",
+            CALL.as_secs()
+        )),
+    }
+}
+
+/// The gateway's ping answers 200.
+pub async fn ping(
+    client: &Client,
+    target: &mut DataPlaneTarget,
+    gateway_port: u16,
+) -> Result<(), String> {
+    match call(client, target, gateway_port, "GET", "/v1/ping").await? {
+        (200, _) => Ok(()),
+        (status, _) => Err(format!("the gateway's ping answered {status}")),
+    }
 }
 
 /// The id the business service answers.
 pub async fn business_id(
     client: &Client,
-    id: &SandboxId,
+    target: &mut DataPlaneTarget,
     business_port: u16,
 ) -> Result<String, String> {
-    let (status, body) = guest_get(client, id, business_port, "/").await?;
-    if status != 200 {
-        return Err(format!("{id}: the business service answered {status}"));
+    match call(client, target, business_port, "GET", "/").await? {
+        (200, body) => Ok(String::from_utf8_lossy(&body).trim().to_owned()),
+        (status, _) => Err(format!("the business service answered {status}")),
     }
-    Ok(body.trim().to_owned())
 }
 
 /// The command that writes a guest's own mark.
@@ -258,14 +291,15 @@ pub fn read_first_runs(entry_dir: &Path, entry: &Value) -> Option<(PathBuf, Vec<
     Some((image, runs))
 }
 
-/// Reads each flat image's first reads back in: answers the bytes read.
-pub fn read_first(data_dirs: &[PathBuf]) -> u64 {
-    let mut read = 0u64;
+/// The flat images of `data_dirs` that hold first reads: each image directory's path and its
+/// entry.
+pub fn flat_images(data_dirs: &[PathBuf]) -> Vec<(PathBuf, Value)> {
+    let mut images = Vec::new();
     for data in data_dirs {
-        let Ok(images) = std::fs::read_dir(data.join("flat-memory")) else {
+        let Ok(dirs) = std::fs::read_dir(data.join("flat-memory")) else {
             continue;
         };
-        for image in images.flatten() {
+        for image in dirs.flatten() {
             let dir = image.path();
             let Some(entry) = std::fs::read(dir.join("entry.json"))
                 .ok()
@@ -273,32 +307,50 @@ pub fn read_first(data_dirs: &[PathBuf]) -> u64 {
             else {
                 continue;
             };
-            let Some((path, runs)) = read_first_runs(&dir, &entry) else {
-                continue;
-            };
-            let Ok(file) = std::fs::File::open(&path) else {
-                continue;
-            };
-            let mut buffer = vec![0u8; 1 << 20];
-            for (offset, len) in runs {
-                let mut left = len;
-                let mut at = offset;
-                while left > 0 {
-                    let want =
-                        usize::try_from(left.min(buffer.len() as u64)).unwrap_or(buffer.len());
-                    match file.read_at(&mut buffer[..want], at) {
-                        Ok(0) | Err(_) => break,
-                        Ok(got) => {
-                            read += got as u64;
-                            left -= got as u64;
-                            at += got as u64;
-                        }
+            if entry["read_first"]
+                .as_array()
+                .is_some_and(|runs| !runs.is_empty())
+            {
+                images.push((dir, entry));
+            }
+        }
+    }
+    images
+}
+
+/// Reads each flat image's first reads back in: answers the images and the bytes read. No image
+/// to warm is a fault: the arm would run cold and say it ran warm.
+pub fn read_first(data_dirs: &[PathBuf]) -> Result<(usize, u64), String> {
+    let images = flat_images(data_dirs);
+    if images.is_empty() {
+        return Err("no flat memory image of the templates to warm".to_owned());
+    }
+    let mut read = 0u64;
+    for (dir, entry) in &images {
+        let Some((path, runs)) = read_first_runs(dir, entry) else {
+            continue;
+        };
+        let Ok(file) = std::fs::File::open(&path) else {
+            continue;
+        };
+        let mut buffer = vec![0u8; 1 << 20];
+        for (offset, len) in runs {
+            let mut left = len;
+            let mut at = offset;
+            while left > 0 {
+                let want = usize::try_from(left.min(buffer.len() as u64)).unwrap_or(buffer.len());
+                match file.read_at(&mut buffer[..want], at) {
+                    Ok(0) | Err(_) => break,
+                    Ok(got) => {
+                        read += got as u64;
+                        left -= got as u64;
+                        at += got as u64;
                     }
                 }
             }
         }
     }
-    read
+    Ok((images.len(), read))
 }
 
 /// The idle window after a burst, before the marks are read.
