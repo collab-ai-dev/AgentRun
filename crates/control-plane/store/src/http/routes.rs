@@ -1174,7 +1174,8 @@ async fn get_templates(
 }
 
 async fn post_template(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    admit_or_return!(s, headers, &[A]);
+    // The admin worker registers the version a publication made.
+    admit_or_return!(s, headers, &[A, W]);
     let request = decode_or_return!(models::StoreTemplateRegistration, body);
     respond(&s, Access::Write, move |tx| {
         let r = templates::register(tx, &request)?;

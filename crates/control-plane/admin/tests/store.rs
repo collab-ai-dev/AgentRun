@@ -1,8 +1,8 @@
 //! The admin worker against the real control store: the store API's router over SQLite, served
 //! in this process on a loopback socket, called with the admin worker role's token. The tenure,
 //! the node snapshot, the tenant policy snapshot and every read the master round and the quota
-//! reconcile make answer through the admin worker's own client; another role's routes stay
-//! closed to it.
+//! reconcile make answer through the admin worker's own client, and so does every other call of
+//! that client; another role's routes stay closed to it.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -19,7 +19,9 @@ use agentrun_cp_store::backend::{Database, SystemClock as StoreClock};
 use agentrun_cp_store::http::{AppState, Tokens, router};
 use agentrun_cp_store::{CallBounds, Store};
 use agentrun_internal_api::models::{
-    AnchorStateQuery, NodeContactRecord, NodeInstanceKey, QuotaMode, TenantRecord,
+    AnchorPruneRequest, AnchorStateQuery, ArtifactManifest, NodeContactRecord, NodeInstanceKey,
+    NodeNoticeBatch, OperationLeaseRequest, QuotaMode, ReapLeaseClaim, StoreWarmFailureRecord,
+    TenantRecord, ToolkitFailRequest, ToolkitReadyRequest,
 };
 use agentrun_metrics::Registry;
 use http::Method;
@@ -293,5 +295,298 @@ async fn the_admin_worker_role_reaches_no_other_role_s_route() {
     )
     .await
     .unwrap_err();
+    assert_eq!(refused.status(), Some(403));
+}
+
+/// A model from its JSON.
+fn model<T: serde::de::DeserializeOwned>(value: Value) -> T {
+    serde_json::from_value(value).unwrap()
+}
+
+/// A digest of the content `seed` stands for.
+fn digest(seed: u8) -> String {
+    format!("sha256:{}", format!("{seed:02x}").repeat(32))
+}
+
+fn uuid(n: u128) -> agentrun_identity::Uuid {
+    agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(
+        0x0190_0000_0000_7000_8000_0000_0000_0000 + n,
+    ))
+}
+
+fn artifact_id(tenant: &str, n: u128) -> String {
+    format!("art1-{tenant}-{}", uuid(n))
+}
+
+/// The version a publication of `tenant`'s registers, with `startup` as its startup checkpoint.
+fn registration(tenant: &str, startup: Option<&str>) -> Value {
+    let mut registration = json!({
+        "runtime": {"system": "linux", "architecture": "x86_64"},
+        "artifact_id": artifact_id(tenant, 0x10),
+        "owner": tenant,
+        "name": "layered",
+        "created_by": tenant,
+        "backend": "simulated",
+        "manifest_digest": digest(1),
+        "origin": "o1",
+        "durable_location": format!("origin://o1/roots/{}", digest(2)),
+        "object_digests": [digest(3)],
+        "virtual_size": 1024
+    });
+    if let Some(startup) = startup {
+        registration["startup"] = json!({
+            "artifact_id": startup,
+            "vcpus": 1,
+            "mem_mib": 512,
+            "network": {"egress_mode": "native", "adapter_profile_version": 1},
+            "class": {
+                "restore_format": {"family": "firecracker", "revision": 1},
+                "cpu_template": "t1"
+            },
+            "built_at": 1,
+            "producer": "source"
+        });
+    }
+    registration
+}
+
+fn seal(operation: agentrun_identity::Uuid) -> Value {
+    json!({
+        "operation_id": operation.to_string(),
+        "compatibility_fingerprint": "fp",
+        "cpu_template": "t1",
+        "restore_format": {"family": "firecracker", "revision": 1},
+        "agent_wire": "1.0",
+        "memory_base": null,
+        "boot_fingerprint": digest(4),
+        "origin": {"node_id": "node-a", "instance_uid": node().instance_uid.to_string()}
+    })
+}
+
+fn ready(tenant: &str, artifact: &str, operation: agentrun_identity::Uuid) -> Value {
+    let manifest = json!({
+        "version": 1,
+        "artifact_id": artifact,
+        "kind": "snapshot",
+        "tenant_id": tenant,
+        "parent": null,
+        "blobs": [{
+            "name": "state",
+            "digest": "05".repeat(32),
+            "size": 4096,
+            "media_type": "application/octet-stream"
+        }]
+    });
+    let manifest_digest =
+        agentrun_cp_store::logic::artifacts::manifest_digest(&model::<ArtifactManifest>(
+            manifest.clone(),
+        ))
+        .unwrap();
+    json!({
+        "operation_id": operation.to_string(),
+        "manifest": manifest,
+        "manifest_digest": manifest_digest,
+        "durable_locations": [format!("origin://o1/roots/{}", digest(6))],
+        "memory_chain": null,
+        "rootfs_chain": null,
+        "object_digests": [digest(7)],
+        "vcpus": 1,
+        "mem_mib": 512,
+        "disk_mib": 1024
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_admin_worker_registers_a_template_version_under_its_role() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = HttpClient::new(None);
+    let (base, tenant) = cell(dir.path(), &client).await;
+    let store = HttpStore::new(client.clone(), &base, ADMIN.to_owned(), TIMEOUT);
+
+    // What a publication's pass does: its startup checkpoint staged, sealed and readied, then
+    // the version registered with it.
+    let operation = uuid(0x20);
+    let startup = artifact_id(&tenant, 0x21);
+    let staged = send(
+        &client,
+        &base,
+        ADMIN,
+        Method::POST,
+        "/internal/v1/artifacts",
+        Some(json!({
+            "artifact_id": startup,
+            "tenant_id": tenant,
+            "created_by": "api",
+            "kind": "snapshot",
+            "parent_id": null,
+            "operation_id": operation.to_string()
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(staged.status, 201, "{:?}", staged.body);
+    store
+        .seal_artifact(&startup, &model(seal(operation)))
+        .await
+        .unwrap();
+    store
+        .ready_artifact(&startup, &model(ready(&tenant, &startup, operation)))
+        .await
+        .unwrap();
+    let version = store
+        .register_template(&model(registration(&tenant, Some(&startup))))
+        .await
+        .unwrap();
+    assert_eq!(version.version, 1);
+    assert!(version.created);
+    assert_eq!(version.startups.len(), 1);
+    // A pass that lost the answer registers again and is answered the same version.
+    let again = store
+        .register_template(&model(registration(&tenant, Some(&startup))))
+        .await
+        .unwrap();
+    assert_eq!(again.version, 1);
+    assert!(!again.created);
+}
+
+/// Whether a call reached its route: answered, or refused for what it asked and not for the
+/// caller's role or for a route the store lacks.
+fn reached<T>(what: &str, result: CallResult<T>) {
+    let Err(e) = result else { return };
+    let status = e.status();
+    assert!(status.is_some(), "{what}: no answer: {e:?}");
+    assert!(!matches!(status, Some(401 | 403 | 405)), "{what}: {e:?}");
+    let message = e.body().map(|b| b.message.as_str()).unwrap_or_default();
+    assert_ne!(message, "no such route", "{what}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_call_of_the_admin_worker_reaches_a_route_of_its_role() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = HttpClient::new(None);
+    let (base, tenant) = cell(dir.path(), &client).await;
+    let store = HttpStore::new(client.clone(), &base, ADMIN.to_owned(), TIMEOUT);
+    let operation = uuid(0x30);
+    let artifact = artifact_id(&tenant, 0x31);
+    let sandbox = format!("ar1-{tenant}-0000000000000000000000001-nodeaaaa");
+    let uid = node().instance_uid;
+
+    let claim = ReapLeaseClaim::new("admin-a".to_owned(), 15);
+    reached("claim_tenure", store.claim_tenure("cell-a", &claim).await);
+    reached("node_snapshot", store.node_snapshot().await);
+    let contact = NodeContactRecord::new(node(), "cell-a".to_owned(), 1, 1);
+    reached("record_contact", store.record_contact(&contact).await);
+    reached("pending_operations", store.pending_operations(8).await);
+    reached("operation", store.operation(operation).await);
+    let update = model(json!({
+        "expected_revision": 1, "holder": "admin-a", "lease_fence": 1,
+        "status": "running", "phase": "validating", "artifact_progress": null,
+        "sandbox_progress": null, "children": [], "result": null, "error": null
+    }));
+    reached(
+        "update_operation",
+        store.update_operation(operation, &update).await,
+    );
+    let failure = model(json!({"error": {
+        "code": "internal", "message": "a test", "retryable": false,
+        "request_id": operation.to_string()
+    }}));
+    reached(
+        "fail_operation",
+        store.fail_operation(operation, &failure).await,
+    );
+    let lease = OperationLeaseRequest::new("admin-a".to_owned(), 30);
+    reached(
+        "lease_operation",
+        store.lease_operation(operation, &lease).await,
+    );
+    reached("pending_anchors", store.pending_anchors(None, 8).await);
+    reached(
+        "replicated_anchors",
+        store.replicated_anchors("node-a", uid, None, 8).await,
+    );
+    reached("anchor", store.anchor(&sandbox).await);
+    let delete = model(json!({
+        "command": "delete", "expect": {"kind": "absent"}, "reason": "killed",
+        "operation_id": null, "source": null, "restore_spec": null, "expires_at": 0
+    }));
+    reached("put_anchor", store.put_anchor(&sandbox, &delete).await);
+    reached("archived_counts", store.archived_counts().await);
+    let query = AnchorStateQuery {
+        sandbox_ids: vec![sandbox.clone()],
+    };
+    reached("anchor_states", store.anchor_states(&query).await);
+    reached(
+        "prune",
+        store.prune(&AnchorPruneRequest::new(86_400, 8)).await,
+    );
+    reached("handoffs", store.handoffs(None, 8).await);
+    reached("evacuations", store.evacuations(None, 8).await);
+    let progress = model(json!({
+        "instance_uid": uid.to_string(), "state": "running", "started": 0, "remaining": null,
+        "observed_at": null, "failures": [], "failures_dropped": 0, "admission_open_since": null
+    }));
+    reached(
+        "evacuation_progress",
+        store.evacuation_progress("node-a", &progress).await,
+    );
+    reached("notices", store.notices(0, 8).await);
+    let notice = model(json!({
+        "kind": "release_kept_copy", "subject": artifact, "node_id": "node-a",
+        "instance_uid": uid.to_string(), "tenant_id": tenant
+    }));
+    reached(
+        "owe_notices",
+        store.owe_notices(&NodeNoticeBatch::new(vec![notice])).await,
+    );
+    reached("forget_notice", store.forget_notice(1).await);
+    reached("artifact", store.artifact(&artifact).await);
+    reached(
+        "seal_artifact",
+        store
+            .seal_artifact(&artifact, &model(seal(operation)))
+            .await,
+    );
+    let ready_request = model(ready(&tenant, &artifact, operation));
+    reached(
+        "ready_artifact",
+        store.ready_artifact(&artifact, &ready_request).await,
+    );
+    reached("distributed_templates", store.distributed_templates().await);
+    let startup = model(json!({
+        "owner": tenant,
+        "template": artifact_id(&tenant, 0x10),
+        "startup": registration(&tenant, Some(&artifact))["startup"].clone()
+    }));
+    reached("record_startup", store.record_startup(&startup).await);
+    reached(
+        "register_template",
+        store
+            .register_template(&model(registration(&tenant, None)))
+            .await,
+    );
+    reached("pushed_toolkits", store.pushed_toolkits().await);
+    let settled = ToolkitReadyRequest::new(operation, digest(8), 1, "o1".to_owned());
+    reached(
+        "toolkit_ready",
+        store.toolkit_ready(&artifact, &settled).await,
+    );
+    let failed = ToolkitFailRequest::new(operation, "a test".to_owned());
+    reached("toolkit_fail", store.toolkit_fail(&artifact, &failed).await);
+    reached("tools_releases", store.tools_releases().await);
+    reached("policy_snapshot", store.policy_snapshot(None).await);
+    reached(
+        "put_warm_failure",
+        store
+            .put_warm_failure(&tenant, "p1", &StoreWarmFailureRecord::new(None))
+            .await,
+    );
+
+    // No pass of the worker indexes an archive's objects: that route stays the API server's.
+    let index = model(json!({
+        "caller": {"node_id": "node-a", "instance_uid": uid.to_string()},
+        "index": {"sandbox_id": sandbox, "object_digests": [digest(9)]}
+    }));
+    let refused = store.index_objects(&artifact, &index).await.unwrap_err();
     assert_eq!(refused.status(), Some(403));
 }

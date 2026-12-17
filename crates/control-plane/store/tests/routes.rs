@@ -2147,6 +2147,32 @@ async fn templates_are_registered_read_distributed_and_deleted_by_version() {
 }
 
 #[tokio::test]
+async fn the_admin_worker_registers_a_published_version() {
+    let h = Harness::new();
+    let t = tenant(&h, "acme").await;
+    let published = registration(&t, "layered", &template_artifact(&t, 1), "o1");
+    let registered = h
+        .post("/internal/v1/templates", ADMIN, published.clone())
+        .await;
+    assert_eq!(registered.expect(201)["version"], 1);
+    for token in [COLLECTOR, SCRAPER] {
+        h.post("/internal/v1/templates", token, published.clone())
+            .await
+            .refused(403, "forbidden");
+    }
+    // The worker registers what a publication made; the reads stay the API server's.
+    h.get(
+        &format!("/internal/v1/templates/{t}/layered?reader={t}"),
+        ADMIN,
+    )
+    .await
+    .refused(403, "forbidden");
+    h.get(&format!("/internal/v1/templates?owner={t}"), ADMIN)
+        .await
+        .refused(403, "forbidden");
+}
+
+#[tokio::test]
 async fn a_template_audience_follows_the_owner_sharing_policy() {
     let h = Harness::new();
     let t = tenant(&h, "acme").await;

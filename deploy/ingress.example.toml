@@ -6,9 +6,12 @@ listen = "0.0.0.0:8443"
 public_scheme = "https"
 # Proxies whose forwarded-for header the ingress believes.
 trusted_proxy_cidrs = []
-# The keys of the tickets the cell's API servers sign: one per signing key in use. A drill puts
-# its cell's own key here.
-ticket_keys = [{ kid = "cell-a-1", public_key = "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw" }]
+# The keys of the tickets the cell's API servers sign: one per signing key in use, each the public
+# half of a signing key as unpadded base64url. A drill puts its cell's own key here. The all-zero
+# key below is a placeholder that agentrun-ingress refuses at start, as it refuses every key under
+# which a ticket could be forged: replace it with the public half of the API servers' ticket
+# signing key.
+ticket_keys = [{ kid = "cell-a-1", public_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }]
 # The key the ingress signs forwarded metadata with, which each node checks.
 metadata_key_file = "/etc/agentrun-ingress/forwarding.key"
 max_connections = 16384

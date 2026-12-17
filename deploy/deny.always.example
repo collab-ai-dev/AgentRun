@@ -1,14 +1,24 @@
 # The networks no tenant's egress policy may open, one address or network a line, for
-# `[network] deny_always_file`. This list adds ranges to the private ranges the node always
-# denies, and wins over `[network] internal_allow_file`.
+# `[network] deny_always_file`. Beside this list the node always denies its own addresses
+# (unspecified, loopback), the link-local ranges that hold the metadata address, multicast and
+# broadcast, and the private ranges (10/8, 100.64/10, 172.16/12, 192.168/16, fc00::/7) unless
+# `[network] internal_allow_file` opens a part by name. This list adds to them and wins over the
+# internal allow file. A private range a guest must reach is opened there, never by leaving it out
+# here. Extend this with cluster, service, office and provider-specific ranges before production.
 #
-# The cloud's instance metadata service.
-169.254.169.254/32
+# Special-purpose and documentation ranges no guest has a reason to reach.
+192.0.0.0/24
+192.0.2.0/24
+198.18.0.0/15
+198.51.100.0/24
+203.0.113.0/24
+240.0.0.0/4
+2001:db8::/32
+
+# Parts of the private ranges that no internal allow may open, whatever it names.
+# The cloud's instance metadata service over IPv6.
 fd00:ec2::254/128
 # The cell's control networks: its API servers, store and nodes' control listeners.
 10.10.0.0/16
 # The host's own management network.
 192.168.100.0/24
-# A partner network no guest may dial.
-198.51.100.0/24
-2001:db8:100::/48
