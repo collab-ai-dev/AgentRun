@@ -67,10 +67,16 @@ fn a_pseudo_file_answers_fionread_and_a_random_device_einval() {
         &[version as u64, u64::from(FIONREAD), ARG],
     )
     .unwrap();
-    assert_eq!(
-        peek_i32(&ctx, ARG) as usize,
-        crate::pseudo::proc::VERSION.len()
-    );
+    // The inode's size less the position: a `/proc` file has size 0.
+    assert_eq!(peek_i32(&ctx, ARG), 0);
+    call(&mut ctx, nr::READ, &[version as u64, ARG + 64, 5]).unwrap();
+    call(
+        &mut ctx,
+        nr::IOCTL,
+        &[version as u64, u64::from(FIONREAD), ARG],
+    )
+    .unwrap();
+    assert_eq!(peek_i32(&ctx, ARG), -5);
     let random = open_tree(&mut ctx, Tree::Dev, b"/random", O_RDONLY).unwrap();
     assert_eq!(
         call(

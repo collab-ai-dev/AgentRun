@@ -94,14 +94,12 @@ pub fn prctl(ctx: &mut ThreadContext) -> SysResult<u64> {
             ctx.process.state.lock().dumpable = a2 == 1;
             Ok(0)
         }
-        PR_GET_KEEPCAPS => Ok(u64::from(
-            ctx.thread.creds.get().securebits & SECBIT_KEEP_CAPS != 0,
-        )),
+        PR_GET_KEEPCAPS => Ok(u64::from(ctx.creds().securebits & SECBIT_KEEP_CAPS != 0)),
         PR_SET_KEEPCAPS => {
             if a2 > 1 {
                 return Err(Errno::EINVAL);
             }
-            let old = ctx.thread.creds.get();
+            let old = ctx.creds();
             if old.securebits & SECBIT_KEEP_CAPS_LOCKED != 0 {
                 return Err(Errno::EPERM);
             }
@@ -117,9 +115,7 @@ pub fn prctl(ctx: &mut ThreadContext) -> SysResult<u64> {
         PR_SET_NAME => set_name(ctx, a2),
         PR_GET_NAME => {
             let name = thread_name(ctx);
-            let mut b = [0u8; 16];
-            b[..name.len()].copy_from_slice(&name);
-            ctx.space.write(a2, &b).map_err(|_| Errno::EFAULT)?;
+            crate::io::user::land(ctx, a2, &name)?;
             Ok(0)
         }
         PR_GET_SECCOMP => Ok(u64::from(ctx.thread.work() & WORK_SECCOMP_MASK)),
@@ -128,10 +124,10 @@ pub fn prctl(ctx: &mut ThreadContext) -> SysResult<u64> {
             if a2 > u64::from(CAP_LAST) {
                 return Err(Errno::EINVAL);
             }
-            Ok((ctx.thread.creds.get().caps.bounding >> a2) & 1)
+            Ok((ctx.creds().caps.bounding >> a2) & 1)
         }
         PR_CAPBSET_DROP => {
-            let old = ctx.thread.creds.get();
+            let old = ctx.creds();
             if !old.has_own(CAP_SETPCAP) {
                 return Err(Errno::EPERM);
             }
@@ -143,9 +139,9 @@ pub fn prctl(ctx: &mut ThreadContext) -> SysResult<u64> {
             commit_creds(ctx, new, false);
             Ok(0)
         }
-        PR_GET_SECUREBITS => Ok(u64::from(ctx.thread.creds.get().securebits)),
+        PR_GET_SECUREBITS => Ok(u64::from(ctx.creds().securebits)),
         PR_SET_SECUREBITS => {
-            let old = ctx.thread.creds.get();
+            let old = ctx.creds();
             let new_bits = a2 as u32;
             let locks = old.securebits & SECUREBITS_LOCKS;
             if a2 > u64::from(u32::MAX)
@@ -178,7 +174,7 @@ pub fn prctl(ctx: &mut ThreadContext) -> SysResult<u64> {
             if a2 != 1 || a3 != 0 || a4 != 0 || a5 != 0 {
                 return Err(Errno::EINVAL);
             }
-            let old = ctx.thread.creds.get();
+            let old = ctx.creds();
             if !old.no_new_privs {
                 let mut new = (*old).clone();
                 new.no_new_privs = true;
@@ -190,7 +186,7 @@ pub fn prctl(ctx: &mut ThreadContext) -> SysResult<u64> {
             if a2 != 0 || a3 != 0 || a4 != 0 || a5 != 0 {
                 return Err(Errno::EINVAL);
             }
-            Ok(u64::from(ctx.thread.creds.get().no_new_privs))
+            Ok(u64::from(ctx.creds().no_new_privs))
         }
         PR_CAP_AMBIENT => cap_ambient(ctx, a2, a3, a4, a5),
         PR_SET_MM => set_mm(ctx, a2, a3, a4, a5),
@@ -199,11 +195,18 @@ pub fn prctl(ctx: &mut ThreadContext) -> SysResult<u64> {
     }
 }
 
-/// The thread's name: its own, or the process's `comm`.
-fn thread_name(ctx: &ThreadContext) -> Vec<u8> {
-    let own = ctx.thread.proc.name.lock().clone();
-    if own.is_empty() {
-        ctx.process.state.lock().comm().to_vec()
+/// The calling thread's name, NUL-padded, with the process's state at hand: its own, or the
+/// process's `comm` before it has one.
+pub(super) fn own_name(ctx: &ThreadContext, state: &crate::task::ProcessState) -> [u8; 16] {
+    let own = *ctx.thread.proc.name.lock();
+    if own == [0; 16] { state.comm } else { own }
+}
+
+/// The thread's name, NUL-padded: its own, or the process's `comm` before it has one.
+fn thread_name(ctx: &ThreadContext) -> [u8; 16] {
+    let own = *ctx.thread.proc.name.lock();
+    if own == [0; 16] {
+        ctx.process.state.lock().comm
     } else {
         own
     }
@@ -212,24 +215,30 @@ fn thread_name(ctx: &ThreadContext) -> Vec<u8> {
 /// `PR_SET_NAME`: 15 bytes, a longer name cut; the leader's name is also the process's `comm`.
 fn set_name(ctx: &ThreadContext, addr: u64) -> SysResult<u64> {
     let mut b = [0u8; 16];
-    // A name may end before a page that does not read: read byte by byte past a fault.
-    let mut n = 0;
-    while n < 15 {
-        let mut one = [0u8; 1];
-        ctx.space
-            .read(addr + n as u64, &mut one)
-            .map_err(|_| Errno::EFAULT)?;
-        if one[0] == 0 {
-            break;
+    let n = if crate::io::user::read(ctx, addr, &mut b[..15]).is_ok() {
+        b[..15].iter().position(|&c| c == 0).unwrap_or(15)
+    } else {
+        // A name may end before a page that does not read: byte by byte up to the fault.
+        b = [0u8; 16];
+        let mut n = 0;
+        while n < 15 {
+            let mut one = [0u8; 1];
+            ctx.space
+                .read(addr + n as u64, &mut one)
+                .map_err(|_| Errno::EFAULT)?;
+            if one[0] == 0 {
+                break;
+            }
+            b[n] = one[0];
+            n += 1;
         }
-        b[n] = one[0];
-        n += 1;
-    }
-    let name = b[..n].to_vec();
+        n
+    };
+    let name = &b[..n];
     if ctx.thread.id() == ctx.process.id() {
-        ctx.process.state.lock().set_comm(&name);
+        ctx.process.state.lock().set_comm(name);
     }
-    *ctx.thread.proc.name.lock() = name;
+    ctx.thread.proc.set_name(name);
     Ok(0)
 }
 
@@ -238,7 +247,7 @@ fn cap_ambient(ctx: &ThreadContext, op: u64, cap: u64, a4: u64, a5: u64) -> SysR
         if cap != 0 || a4 != 0 || a5 != 0 {
             return Err(Errno::EINVAL);
         }
-        let old = ctx.thread.creds.get();
+        let old = ctx.creds();
         let mut new = (*old).clone();
         new.caps.ambient = 0;
         commit_creds(ctx, new, false);
@@ -248,7 +257,7 @@ fn cap_ambient(ctx: &ThreadContext, op: u64, cap: u64, a4: u64, a5: u64) -> SysR
         return Err(Errno::EINVAL);
     }
     let bit = 1u64 << cap;
-    let old = ctx.thread.creds.get();
+    let old = ctx.creds();
     match op {
         PR_CAP_AMBIENT_IS_SET => Ok(u64::from(old.caps.ambient & bit != 0)),
         PR_CAP_AMBIENT_RAISE => {
@@ -296,7 +305,7 @@ fn set_mm(ctx: &ThreadContext, op: u64, addr: u64, a4: u64, a5: u64) -> SysResul
             ctx.space
                 .read(addr, &mut record)
                 .map_err(|_| Errno::EFAULT)?;
-            if !ctx.thread.creds.get().has(CAP_SYS_RESOURCE) {
+            if !ctx.creds().has(CAP_SYS_RESOURCE) {
                 return Err(Errno::EPERM);
             }
             Err(Errno::EINVAL)
@@ -305,7 +314,7 @@ fn set_mm(ctx: &ThreadContext, op: u64, addr: u64, a4: u64, a5: u64) -> SysResul
             if a4 != 0 {
                 return Err(Errno::EINVAL);
             }
-            if !ctx.thread.creds.get().has(CAP_SYS_RESOURCE) {
+            if !ctx.creds().has(CAP_SYS_RESOURCE) {
                 return Err(Errno::EPERM);
             }
             Err(Errno::EINVAL)

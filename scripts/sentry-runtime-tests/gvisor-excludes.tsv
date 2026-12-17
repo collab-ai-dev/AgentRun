@@ -1,0 +1,194 @@
+# The tests that gVisor's runtime runs exclude, written by gvisor-excludes.py from
+# gVisor's test/runtimes; gate.py counts them apart. Do not edit: write it again.
+go1.22	^(cmd/cgo/internal/testerrors|cmd/cgo/internal/testerrors::.*)$	b/339191886, Too slow
+go1.22	^(cmd/cgo/internal/testsanitizers|cmd/cgo/internal/testsanitizers::.*)$	b/339101787
+go1.22	^(cmd/go|cmd/go::.*)$	b/339179763
+go1.22	^(cmd/internal/testdir:0_1|cmd/internal/testdir::.*)$	tries to run ALL tests in 'test/' directory and times out
+go1.22	^(cmd/link|cmd/link::.*)$	b/339311479
+go1.22	^(cmd/link/internal/ld|cmd/link/internal/ld::.*)$	b/339311479
+go1.22	^(os/signal|os/signal::.*)$	b/339311315
+go1.22	^(syscall|syscall::.*)$	b/118781998
+java21	^com/sun/jdi/ClassUnloadEventTest\.java(#.*)?$	Broken test
+java21	^com/sun/jdi/ForceEarlyReturnTest\.java(#.*)?$	Broken test
+java21	^com/sun/jdi/InvokeHangTest\.java(#.*)?$	Broken test
+java21	^com/sun/jdi/PopFramesTest\.java(#.*)?$	Broken test
+java21	^com/sun/net/httpserver/simpleserver/CommandLineNegativeTest\.java(#.*)?$	Broken test
+java21	^com/sun/net/httpserver/simpleserver/CustomFileSystemTest\.java(#.*)?$	Broken test
+java21	^com/sun/net/httpserver/simpleserver/SimpleFileServerTest\.java(#.*)?$	Broken test
+java21	^com/sun/net/httpserver/simpleserver/jwebserver/CommandLineNegativeTest\.java(#.*)?$	Broken test
+java21	^com/sun/tools/attach/warnings/DynamicLoadWarningTest\.java(#.*)?$	Broken test
+java21	^com/sun/tools/attach/StartManagementAgent\.java(#.*)?$	Broken test
+java21	^java/io/File/GetXSpace\.java(#.*)?$	Broken test
+java21	^java/io/File/createTempFile/TargetDirectory\.java(#.*)?$	Broken test
+java21	^java/lang/ClassLoader/loadLibraryDeadlock/TestLoadLibraryDeadlock\.java(#.*)?$	Broken test
+java21	^java/lang/ClassLoader/loadLibraryUnload/LoadLibraryUnloadTest\.java(#.*)?$	Broken test
+java21	^java/lang/ClassLoader/nativeLibrary/NativeLibraryTest\.java(#.*)?$	Broken test
+java21	^java/lang/StackWalker/NativeMethod\.java(#.*)?$	Broken test
+java21	^java/lang/StringBuilder/StringBufferRepeat\.java(#.*)?$	Broken test
+java21	^java/lang/String/nativeEncoding/StringPlatformChars\.java(#.*)?$	Broken test
+java21	^java/lang/Thread/jni/AttachCurrentThread/AttachTest\.java\#id0(#.*)?$	Broken test
+java21	^java/lang/Thread/jni/AttachCurrentThread/AttachTest\.java\#id1(#.*)?$	Broken test
+java21	^java/lang/Thread/virtual/TracePinnedThreads\.java(#.*)?$	Broken test
+java21	^java/lang/instrument/HiddenClass/HiddenClassAgent\.java(#.*)?$	Broken test
+java21	^java/lang/invoke/LFCaching/LFGarbageCollectedTest\.java(#.*)?$	Broken test
+java21	^java/lang/invoke/lambda/LambdaFileEncodingSerialization\.java(#.*)?$	Broken test
+java21	^java/lang/management/ThreadMXBean/ThreadMXBeanStateTest\.java(#.*)?$	Broken test
+java21	^java/lang/reflect/exeCallerAccessTest/CallerAccessTest\.java(#.*)?$	Broken test
+java21	^java/net/DatagramSocket/AddressNotSet\.java(#.*)?$	excluded
+java21	^java/net/DatagramSocket/SetGetReceiveBufferSize\.java(#.*)?$	b/180507650
+java21	^java/net/MulticastSocket/B6425815\.java(#.*)?$	b/446951345, Need support for IPV6_MULTICAST_HOPS
+java21	^java/net/MulticastSocket/MulticastTTL\.java(#.*)?$	excluded
+java21	^java/net/MulticastSocket/NoLoopbackPackets\.java(#.*)?$	b/446928871, Test fails with runc too
+java21	^java/net/MulticastSocket/Promiscuous\.java(#.*)?$	excluded
+java21	^java/net/MulticastSocket/SendPortZero\.java(#.*)?$	excluded
+java21	^java/net/MulticastSocket/SetLoopbackMode\.java(#.*)?$	excluded
+java21	^java/net/MulticastSocket/SetLoopbackModeIPv4\.java(#.*)?$	excluded
+java21	^java/net/MulticastSocket/SetLoopbackOption\.java(#.*)?$	excluded
+java21	^java/net/MulticastSocket/SetTTLAndGetTTL\.java(#.*)?$	excluded
+java21	^java/net/MulticastSocket/Test\.java(#.*)?$	b/446928871, Test fails with runc too
+java21	^java/net/MulticastSocket/TestDefaults\.java(#.*)?$	excluded
+java21	^java/net/MulticastSocket/TimeToLive\.java(#.*)?$	excluded
+java21	^java/net/NetworkInterface/NetworkInterfaceStreamTest\.java(#.*)?$	excluded
+java21	^java/net/Socket/SocketAcceptInterruptTest\.java(#.*)?$	Broken test
+java21	^java/net/Socket/SocketReadInterruptTest\.java(#.*)?$	Broken test
+java21	^java/net/Socket/UrgentDataTest\.java(#.*)?$	b/111515323
+java21	^java/net/SocketOption/OptionsTest\.java(#.*)?$	excluded
+java21	^java/net/SocketPermission/SocketPermissionTest\.java(#.*)?$	excluded
+java21	^java/net/vthread/BlockingSocketOps\.java\#default(#.*)?$	excluded
+java21	^java/net/vthread/BlockingSocketOps\.java\#direct\-register(#.*)?$	excluded
+java21	^java/net/vthread/BlockingSocketOps\.java\#no\-vmcontinuations(#.*)?$	excluded
+java21	^java/nio/channels/DatagramChannel/AfterDisconnect\.java(#.*)?$	excluded
+java21	^java/nio/channels/DatagramChannel/SocketOptionTests\.java(#.*)?$	java.net.SocketException: Invalid argument
+java21	^java/nio/channels/FileChannel/directio/DirectIOTest\.java(#.*)?$	Broken test
+java21	^java/nio/channels/Selector/OutOfBand\.java\#id0(#.*)?$	excluded
+java21	^java/nio/channels/etc/PrintSupportedOptions\.java(#.*)?$	excluded
+java21	^java/nio/channels/spi/SelectorProvider/inheritedChannel/InheritedChannelTest\.java(#.*)?$	Broken test
+java21	^java/nio/channels/unixdomain/SocketOptions\.java(#.*)?$	excluded
+java21	^java/nio/file/attribute/BasicFileAttributeView/CreationTime\.java(#.*)?$	Broken test
+java21	^java/nio/jni/NewDirectByteBuffer\.java(#.*)?$	Broken test
+java21	^java/rmi/transport/checkLeaseInfoLeak/CheckLeaseLeak\.java(#.*)?$	Broken test
+java21	^java/security/misc/Versions\.java(#.*)?$	Broken test
+java21	^java/security/Security/ConfigFileTest\.java(#.*)?$	Broken test
+java21	^java/util/concurrent/LinkedTransferQueue/SubclassTest\.java(#.*)?$	Broken test
+java21	^java/util/Currency/CurrencyTest\.java(#.*)?$	Broken test
+java21	^java/util/Currency/ValidateISO4217\.java(#.*)?$	Broken test
+java21	^java/util/ResourceBundle/Control/MissingResourceCauseTestRun\.java(#.*)?$	Broken test
+java21	^java/util/TimeZone/AssureTzdataVersion\.java(#.*)?$	Broken test
+java21	^javax/imageio/plugins/jpeg/JPEGsNotAcceleratedTest\.java(#.*)?$	Broken test
+java21	^javax/management/remote/mandatory/connection/RMIConnector_NPETest\.java(#.*)?$	Broken test
+java21	^javax/management/security/HashedPasswordFileTest\.java(#.*)?$	Broken test
+java21	^jdk/internal/loader/NativeLibraries/Main\.java(#.*)?$	Broken test
+java21	^jdk/internal/vm/Continuation/Basic\.java\#id0(#.*)?$	Broken test
+java21	^jdk/jfr/api/consumer/streaming/TestJVMExit\.java(#.*)?$	Only fails on Buildkite
+java21	^jdk/jfr/event/gc/detailed/TestZUncommitEvent\.java\#ZGenerational(#.*)?$	excluded
+java21	^jdk/jfr/event/gc/detailed/TestZUncommitEvent\.java\#ZSinglegen(#.*)?$	excluded
+java21	^jdk/jfr/event/runtime/TestNetworkUtilizationEvent\.java(#.*)?$	excluded
+java21	^jdk/jfr/event/runtime/TestResidentSetSizeEvent\.java(#.*)?$	excluded
+java21	^jdk/jfr/jvm/TestWaste\.java(#.*)?$	Broken test
+java21	^jdk/net/ExtendedSocketOption/DontFragmentTest\.java(#.*)?$	excluded
+java21	^jni/nullCaller/NullCallerTest\.java(#.*)?$	Broken test
+java21	^sun/management/jmxremote/bootstrap/CustomLauncherTest\.java(#.*)?$	Broken test
+java21	^sun/management/jmxremote/bootstrap/JvmstatCountersTest\.java(#.*)?$	Broken test
+java21	^sun/management/jmxremote/bootstrap/LocalManagementTest\.java(#.*)?$	Broken test
+java21	^sun/management/jmxremote/bootstrap/RmiRegistrySslTest\.java(#.*)?$	Broken test
+java21	^sun/management/jmxremote/startstop/JMXStartStopTest\.java(#.*)?$	Broken test
+java21	^sun/tools/jcmd/TestJcmdSanity\.java(#.*)?$	excluded
+java21	^sun/tools/jhsdb/BasicLauncherTest\.java(#.*)?$	Broken test
+java21	^sun/tools/jhsdb/HeapDumpTest\.java(#.*)?$	Broken test
+java21	^sun/tools/jhsdb/HeapDumpTestWithActiveProcess\.java(#.*)?$	Broken test
+java21	^sun/tools/jhsdb/JShellHeapDumpTest\.java(#.*)?$	Broken test
+java21	^sun/tools/jhsdb/JStackStressTest\.java(#.*)?$	Broken test
+java21	^sun/tools/jhsdb/heapconfig/JMapHeapConfigTest\.java(#.*)?$	Broken test
+java21	^sun/util/calendar/zi/TestZoneInfo310\.java(#.*)?$	Broken test
+java21	^tools/jimage/JImageExtractTest\.java(#.*)?$	Broken test
+java21	^tools/jimage/JImageTest\.java(#.*)?$	Broken test
+java21	^tools/jlink/JLinkReproducible3Test\.java(#.*)?$	Broken test
+java21	^tools/jlink/plugins/StripNativeDebugSymbolsPlugin/StripNativeDebugSymbolsPluginTest\.java(#.*)?$	Broken test
+java21	^tools/jpackage/linux/AppCategoryTest\.java(#.*)?$	Broken test
+java21	^tools/jpackage/linux/LinuxBundleNameTest\.java(#.*)?$	Broken test
+java21	^tools/jpackage/linux/MaintainerTest\.java(#.*)?$	Broken test
+java21	^tools/jpackage/linux/PackageDepsTest\.java(#.*)?$	Broken test
+java21	^tools/jpackage/linux/jdk/jpackage/tests/UsrTreeTest\.java(#.*)?$	Broken test
+java21	^tools/jpackage/share/AppLauncherEnvTest\.java(#.*)?$	Broken test
+java21	^tools/jpackage/share/ArgumentsTest\.java(#.*)?$	Broken test
+java21	^tools/jpackage/share/EmptyFolderPackageTest\.java(#.*)?$	Broken test
+java21	^tools/jpackage/share/MultiLauncherTwoPhaseTest\.java(#.*)?$	Broken test
+java21	^tools/jpackage/share/SimplePackageTest\.java(#.*)?$	Broken test
+java21	^tools/jpackage/share/jdk/jpackage/tests/AppVersionTest\.java(#.*)?$	Broken test
+java21	^tools/jpackage/share/jdk/jpackage/tests/BasicTest\.java(#.*)?$	Broken test
+java21	^tools/jpackage/share/jdk/jpackage/tests/CookedRuntimeTest\.java(#.*)?$	Broken test
+java21	^tools/jpackage/share/jdk/jpackage/tests/DotInNameTest\.java(#.*)?$	Broken test
+java21	^tools/jpackage/share/jdk/jpackage/tests/JLinkOptionsTest\.java(#.*)?$	Broken test
+java21	^tools/jpackage/share/jdk/jpackage/tests/MainClassTest\.java(#.*)?$	Broken test
+java21	^tools/jpackage/share/jdk/jpackage/tests/ModulePathTest\.java(#.*)?$	Broken test
+java21	^tools/jpackage/share/jdk/jpackage/tests/ModulePathTest2\.java(#.*)?$	Broken test
+java21	^tools/jpackage/share/jdk/jpackage/tests/ModulePathTest3\.java(#.*)?$	Broken test
+java21	^tools/jpackage/share/jdk/jpackage/tests/MultipleJarAppTest\.java(#.*)?$	Broken test
+java21	^tools/jpackage/share/jdk/jpackage/tests/NoMPathRuntimeTest\.java(#.*)?$	Broken test
+java21	^tools/launcher/BigJar\.java(#.*)?$	b/111611473, Broken test
+java21	^tools/launcher/JliLaunchTest\.java(#.*)?$	Broken test
+java21	^java/net/CookieHandler/B6644726\.java(#.*)?$	Broken test
+java21	^java/net/httpclient/ConnectTimeoutWithProxyAsync\.java(#.*)?$	Broken test
+java21	^java/net/httpclient/ConnectTimeoutWithProxySync\.java(#.*)?$	Broken test
+nodejs22.2.0	^benchmark/test\-benchmark\-napi\.js$	Broken test
+nodejs22.2.0	^internet/test\-dgram\-multicast\-ssm\-multi\-process\.js$	b/344592701
+nodejs22.2.0	^internet/test\-dgram\-multicast\-ssmv6\-multi\-process\.js$	Broken test
+nodejs22.2.0	^internet/test\-dns\-any\.js$	Broken test
+nodejs22.2.0	^internet/test\-dns\-idna2008\.js$	Broken test
+nodejs22.2.0	^internet/test\-dns\.js$	Broken test (Flaky because it relies on external network)
+nodejs22.2.0	^internet/test\-dns\-ipv4\.js$	Broken test (Flaky because it relies on external network)
+nodejs22.2.0	^internet/test\-inspector\-help\-page\.js$	Broken test
+nodejs22.2.0	^internet/test\-net\-autoselectfamily\-events\-failure\.js$	Broken test
+nodejs22.2.0	^internet/test\-snapshot\-dns\-resolve\.js$	Broken test (Flaky because it relies on external network)
+nodejs22.2.0	^internet/test\-tls\-add\-ca\-cert\.js$	Broken test
+nodejs22.2.0	^pseudo\-tty/test\-stdout\-read\.js$	b/162801321
+nodejs22.2.0	^parallel/test\-child\-process\-set\-blocking\.js$	Broken test
+nodejs22.2.0	^pummel/test\-child\-process\-spawn\-loop\.js$	Broken test
+nodejs22.2.0	^tick\-processor/test\-tick\-processor\-builtin\.js$	Broken test
+nodejs22.2.0	^v8\-updates/test\-linux\-perf\.js$	Broken test
+python3.12.3	^test_os::(.*\.)?(TestScandir.test_attributes)$	TODO(b/271473320): Un-exclude once this bug is fixed. Fails with overlay.
+python3.12.3	^test_asyncio.test_base_events::(.*\.)?(BaseEventLoopWithSelectorTests\.test_create_connection_service_name)$	Broken test. Fails with runc too.
+python3.12.3	^test_fcntl::(.*\.)?(TestFcntl\.test_fcntl_64_bit)$	TODO(b/162978767): Un-exclude once this bug is fixed.
+python3.12.3	^test_pathlib::(.*\.)?(PathSubclassTest\.test_is_mount)$	TODO(b/341776233): Un-exclude once this bug is fixed.
+python3.12.3	^test_pathlib::(.*\.)?(PathTest\.test_is_mount)$	TODO(b/341776233): Un-exclude once this bug is fixed.
+python3.12.3	^test_pathlib::(.*\.)?(PosixPathTest\.test_is_mount)$	TODO(b/341776233): Un-exclude once this bug is fixed.
+python3.12.3	^test_posix::(.*\.)?(PosixTester\.test_sched_priority)$	TODO(b/76174079): Un-exclude once this bug is fixed.
+python3.12.3	^test_posix::(.*\.)?(PosixTester\.test_sched_rr_get_interval)$	TODO(b/76174079): Un-exclude once this bug is fixed.
+python3.12.3	^test_posix::(.*\.)?(PosixTester\.test_get_and_set_scheduler_and_param)$	TODO(b/76174079): Un-exclude once this bug is fixed.
+python3.12.3	^test_posix::(.*\.)?(TestPosixSpawn\.test_setscheduler_only_param)$	TODO(b/76174079): Un-exclude once this bug is fixed.
+python3.12.3	^test_posix::(.*\.)?(TestPosixSpawnP\.test_setscheduler_only_param)$	TODO(b/76174079): Un-exclude once this bug is fixed.
+python3.12.3	^test_resource::(.*\.)?(ResourceTest\.test_prlimit)$	TODO(b/76174079): Un-exclude once this bug is fixed.
+python3.12.3	^test_socket::(.*\.)?(BasicUDPLITETest\..*)$	TODO(b/271949964): Un-exclude test cases as they are fixed.
+python3.12.3	^test_socket::(.*\.)?(GeneralModuleTests\.testGetServBy)$	TODO(b/271949964): Un-exclude test cases as they are fixed.
+python3.12.3	^test_socket::(.*\.)?(GeneralModuleTests\.testGetaddrinfo)$	TODO(b/271949964): Un-exclude test cases as they are fixed.
+python3.12.3	^test_socket::(.*\.)?(RecvmsgIntoRFC3542AncillaryUDP6Test\.testSecondCmsgTrunc1)$	TODO(b/271949964): Un-exclude test cases as they are fixed.
+python3.12.3	^test_socket::(.*\.)?(RecvmsgIntoRFC3542AncillaryUDP6Test\.testSecondCmsgTrunc2Int)$	TODO(b/271949964): Un-exclude test cases as they are fixed.
+python3.12.3	^test_socket::(.*\.)?(RecvmsgIntoRFC3542AncillaryUDP6Test\.testSecondCmsgTruncInData)$	TODO(b/271949964): Un-exclude test cases as they are fixed.
+python3.12.3	^test_socket::(.*\.)?(RecvmsgIntoRFC3542AncillaryUDP6Test\.testSecondCmsgTruncLen0Minus1)$	TODO(b/271949964): Un-exclude test cases as they are fixed.
+python3.12.3	^test_socket::(.*\.)?(RecvmsgIntoRFC3542AncillaryUDP6Test\.testSingleCmsgTrunc1)$	TODO(b/271949964): Un-exclude test cases as they are fixed.
+python3.12.3	^test_socket::(.*\.)?(RecvmsgIntoRFC3542AncillaryUDP6Test\.testSingleCmsgTrunc2Int)$	TODO(b/271949964): Un-exclude test cases as they are fixed.
+python3.12.3	^test_socket::(.*\.)?(RecvmsgIntoRFC3542AncillaryUDP6Test\.testSingleCmsgTruncInData)$	TODO(b/271949964): Un-exclude test cases as they are fixed.
+python3.12.3	^test_socket::(.*\.)?(RecvmsgIntoRFC3542AncillaryUDP6Test\.testSingleCmsgTruncLen0Minus1)$	TODO(b/271949964): Un-exclude test cases as they are fixed.
+python3.12.3	^test_socket::(.*\.)?(RecvmsgIntoRFC3542AncillaryUDPLITE6Test\..*)$	TODO(b/271949964): Un-exclude test cases as they are fixed.
+python3.12.3	^test_socket::(.*\.)?(RecvmsgIntoUDPLITE6Test\..*)$	TODO(b/271949964): Un-exclude test cases as they are fixed.
+python3.12.3	^test_socket::(.*\.)?(RecvmsgIntoUDPLITETest\..*)$	TODO(b/271949964): Un-exclude test cases as they are fixed.
+python3.12.3	^test_socket::(.*\.)?(RecvmsgRFC3542AncillaryUDP6Test\.testSecondCmsgTrunc1)$	TODO(b/271949964): Un-exclude test cases as they are fixed.
+python3.12.3	^test_socket::(.*\.)?(RecvmsgRFC3542AncillaryUDP6Test\.testSecondCmsgTrunc2Int)$	TODO(b/271949964): Un-exclude test cases as they are fixed.
+python3.12.3	^test_socket::(.*\.)?(RecvmsgRFC3542AncillaryUDP6Test\.testSecondCmsgTruncInData)$	TODO(b/271949964): Un-exclude test cases as they are fixed.
+python3.12.3	^test_socket::(.*\.)?(RecvmsgRFC3542AncillaryUDP6Test\.testSecondCmsgTruncLen0Minus1)$	TODO(b/271949964): Un-exclude test cases as they are fixed.
+python3.12.3	^test_socket::(.*\.)?(RecvmsgRFC3542AncillaryUDP6Test\.testSingleCmsgTrunc1)$	TODO(b/271949964): Un-exclude test cases as they are fixed.
+python3.12.3	^test_socket::(.*\.)?(RecvmsgRFC3542AncillaryUDP6Test\.testSingleCmsgTrunc2Int)$	TODO(b/271949964): Un-exclude test cases as they are fixed.
+python3.12.3	^test_socket::(.*\.)?(RecvmsgRFC3542AncillaryUDP6Test\.testSingleCmsgTruncInData)$	TODO(b/271949964): Un-exclude test cases as they are fixed.
+python3.12.3	^test_socket::(.*\.)?(RecvmsgRFC3542AncillaryUDP6Test\.testSingleCmsgTruncLen0Minus1)$	TODO(b/271949964): Un-exclude test cases as they are fixed.
+python3.12.3	^test_socket::(.*\.)?(RecvmsgRFC3542AncillaryUDPLITE6Test\..*)$	TODO(b/271949964): Un-exclude test cases as they are fixed.
+python3.12.3	^test_socket::(.*\.)?(RecvmsgUDPLITE6Test\..*)$	TODO(b/271949964): Un-exclude test cases as they are fixed.
+python3.12.3	^test_socket::(.*\.)?(RecvmsgUDPLITETest\..*)$	TODO(b/271949964): Un-exclude test cases as they are fixed.
+python3.12.3	^test_socket::(.*\.)?(SendmsgUDPLITE6Test\..*)$	TODO(b/271949964): Un-exclude test cases as they are fixed.
+python3.12.3	^test_socket::(.*\.)?(SendmsgUDPLITETest\..*)$	TODO(b/271949964): Un-exclude test cases as they are fixed.
+python3.12.3	^test_socket::(.*\.)?(UDPLITETimeoutTest\..*)$	TODO(b/271949964): Un-exclude test cases as they are fixed.
+python3.12.3	^test_termios::(.*\.)?(TestFunctions\.test_tcdrain)$	TODO(b/341780803): Un-exclude once this bug is fixed.
+python3.12.3	^test_termios::(.*\.)?(TestFunctions\.test_tcflow)$	TODO(b/341780803): Un-exclude once this bug is fixed.
+python3.12.3	^test_termios::(.*\.)?(TestFunctions\.test_tcflush)$	TODO(b/341780803): Un-exclude once this bug is fixed.
+python3.12.3	^test_termios::(.*\.)?(TestFunctions\.test_tcsendbreak)$	TODO(b/341780803): Un-exclude once this bug is fixed.
+python3.12.3	^test_termios::(.*\.)?(TestFunctions\.test_tcflow_errors)$	TODO(b/341780803): Un-exclude once this bug is fixed.
+python3.12.3	^test_termios::(.*\.)?(TestFunctions\.test_tcflush_errors)$	TODO(b/341780803): Un-exclude once this bug is fixed.

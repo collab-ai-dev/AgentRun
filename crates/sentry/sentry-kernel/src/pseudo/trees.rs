@@ -29,6 +29,8 @@ pub const PROC_MINOR: u32 = 0xFFF00;
 pub const SYS_MINOR: u32 = 0xFFF01;
 pub const DEV_MINOR: u32 = 0xFFF03;
 pub const DEVPTS_MINOR: u32 = 0xFFF10;
+/// The device of the empty directory that covers a masked path: a filesystem of its own.
+pub const EMPTY_MINOR: u32 = 24;
 
 /// `d_type` values.
 pub const DT_DIR: u8 = 4;
@@ -55,7 +57,8 @@ pub enum Dir {
     Task(Arc<Process>),
     Fd(Arc<Process>),
     Fdinfo(Arc<Process>),
-    Ns,
+    /// A process's `ns` directory.
+    Ns(Arc<Process>),
     /// A process's `net` directory.
     Net(Arc<Process>, Option<Arc<Thread>>),
     /// A directory of `/proc/sys`, by its path below it.
@@ -112,7 +115,14 @@ fn guest_sys_node(ctx: &ThreadContext, tree: SysTree, path: &[&[u8]]) -> SysResu
         }
     }
     let joined = path.join(&b'/');
-    match ctx.kernel.host().guest_sys(tree, &joined)? {
+    let got = match ctx.kernel.host().guest_sys(tree, &joined) {
+        // With no cgroup2 the place stays, an empty directory, as sysfs keeps it.
+        Err(_) if tree == SysTree::Cgroup && joined.is_empty() => {
+            return Ok(Node::Dir(Dir::GuestSys(tree, joined)));
+        }
+        got => got?,
+    };
+    match got {
         GuestSys::Dir(_) if tree == SysTree::Cgroup && !joined.is_empty() => Err(Errno::ENOENT),
         GuestSys::Dir(_) => Ok(Node::Dir(Dir::GuestSys(tree, joined))),
         GuestSys::File(_) => Ok(Node::File(FileNode::GuestSys(tree, joined))),
@@ -194,6 +204,15 @@ pub enum Node {
 /// A path a link of `/proc` shows, as a reader with a root of its own sees it: below that root, from
 /// it; a path outside it as it is.
 pub(crate) fn below_reader_root(ctx: &ThreadContext, text: Vec<u8>) -> Vec<u8> {
+    // A place in a detached tree shows from that tree's root.
+    if let Some(place) = crate::fs::view::place_of(&text) {
+        let rest = &text[place.len()..];
+        return if rest.is_empty() {
+            b"/".to_vec()
+        } else {
+            rest.to_vec()
+        };
+    }
     let root = ctx.thread.fs.context.get().state().root.clone();
     let Some(root) = root.filter(|r| **r != *b"/") else {
         return text;
@@ -205,6 +224,31 @@ pub(crate) fn below_reader_root(ctx: &ThreadContext, text: Vec<u8>) -> Vec<u8> {
     }
 }
 
+/// Whether an open of the node at `inner` of `tree` through a `nodev` mount answers `EACCES`:
+/// every name of `/dev` but its root and `pts`, `shm` and `fd` with what lies below them, and
+/// every name of a devpts instance but its root.
+pub fn nodev_refuses(tree: Tree, inner: &[u8]) -> bool {
+    match tree {
+        Tree::Dev => !matches!(
+            names(inner).first().copied(),
+            None | Some(b"pts") | Some(b"shm") | Some(b"fd")
+        ),
+        Tree::Devpts(_) => !names(inner).is_empty(),
+        _ => false,
+    }
+}
+
+/// The open file a descriptor's link (`fd/N` of a process) at `inner` of `tree` leads to.
+pub fn file_of_link(ctx: &ThreadContext, tree: Tree, inner: &[u8]) -> Option<Arc<OpenFile>> {
+    match resolve(ctx, tree, inner) {
+        Ok(Node::Fd { file, .. }) => Some(file),
+        _ => None,
+    }
+}
+
+/// The devpts instances whose devices are told apart.
+const DEVPTS_INSTANCES: u32 = 0xE0;
+
 /// The tree's anonymous device.
 fn tree_dev(tree: Tree) -> u64 {
     make_dev(
@@ -212,10 +256,53 @@ fn tree_dev(tree: Tree) -> u64 {
         match tree {
             Tree::Proc => PROC_MINOR,
             Tree::Sys => SYS_MINOR,
-            Tree::Devpts(n) => DEVPTS_MINOR + n % 0xE0,
+            Tree::Devpts(n) => DEVPTS_MINOR + n % DEVPTS_INSTANCES,
+            Tree::Empty => EMPTY_MINOR,
             _ => DEV_MINOR,
         },
     )
+}
+
+/// The device and inode of `/dev/<name>`, which an open file of that node answers as its path
+/// does.
+pub fn device_identity(name: &str) -> (u64, u64) {
+    let mut inner = Vec::with_capacity(name.len() + 1);
+    inner.push(b'/');
+    inner.extend_from_slice(name.as_bytes());
+    (tree_dev(Tree::Dev), inode(&canonical(Tree::Dev, &inner)))
+}
+
+/// The process of an open `/proc/<id>` directory, which takes a signal as the process's pidfd
+/// would; a thread's directory below `task` is none.
+pub fn process_dir_of(file: &OpenFile) -> Option<Arc<Process>> {
+    let d = crate::io::file::object_as::<PseudoDir>(file)?;
+    let Dir::Pid(p, t) = &d.dir else {
+        return None;
+    };
+    let below_task = || {
+        file.path
+            .as_deref()
+            .is_some_and(|path| path.split(|&b| b == b'/').any(|n| n == b"task"))
+    };
+    (d.tree == Tree::Proc && (t.is_none() || !below_task())).then(|| Arc::clone(p))
+}
+
+/// Whether `dev` is the device of a devpts instance, whose filesystem keeps no extended
+/// attributes.
+pub fn is_devpts(dev: u64) -> bool {
+    use crate::fs::types::{major_of, minor_of};
+    major_of(dev) == 0 && (DEVPTS_MINOR..DEVPTS_MINOR + DEVPTS_INSTANCES).contains(&minor_of(dev))
+}
+
+/// The device and inode of terminal `index` of devpts instance `instance`, as a stat of its path
+/// answers them.
+pub fn pts_identity(instance: u32, index: u32) -> (u64, u64) {
+    (tree_dev(Tree::Devpts(instance)), u64::from(index) + 3)
+}
+
+/// The device and inode of `/dev/ptmx`, which a master opened through it keeps.
+pub fn ptmx_identity() -> (u64, u64) {
+    (tree_dev(Tree::Dev), inode(&canonical(Tree::Dev, b"/ptmx")))
 }
 
 fn names(inner: &[u8]) -> Vec<&[u8]> {
@@ -255,6 +342,11 @@ pub fn resolve(ctx: &ThreadContext, tree: Tree, inner: &[u8]) -> SysResult<Node>
             }
             [_] => Err(Errno::ENOENT),
             _ => Err(Errno::ENOTDIR),
+        },
+        // The cover of a masked path: an empty directory.
+        Tree::Empty => match path.as_slice() {
+            [] => Ok(Node::Dir(Dir::Fixed(&[], b"/"))),
+            _ => Err(Errno::ENOENT),
         },
         _ => Err(Errno::ENOENT),
     }
@@ -361,6 +453,16 @@ fn resolve_pid_global(ctx: &ThreadContext, path: &[&[u8]]) -> SysResult<Node> {
     resolve_task(ctx, p, t, &path[1..])
 }
 
+/// The thread whose places (`cwd`, `root`) a process's directory shows: the named thread, else
+/// the process's first; none for a zombie or an ended thread.
+fn places_of(p: &Process, t: Option<&Arc<Thread>>) -> Option<Arc<Thread>> {
+    if p.state.lock().zombie.is_some() {
+        return None;
+    }
+    let thread = t.cloned().or_else(|| p.threads().into_iter().next())?;
+    thread.alive().then_some(thread)
+}
+
 fn resolve_task(
     ctx: &ThreadContext,
     p: Arc<Process>,
@@ -404,7 +506,8 @@ fn resolve_task(
                     by_path,
                 })
             }
-            _ => Err(Errno::ENOTDIR),
+            // A name past the link: the walk goes on from the descriptor's own place.
+            _ => Err(Errno::ELOOP),
         },
         b"fdinfo" => match rest {
             [] => Ok(Node::Dir(Dir::Fdinfo(p))),
@@ -428,22 +531,33 @@ fn resolve_task(
             }
         }
         b"ns" => match rest {
-            [] => Ok(Node::Dir(Dir::Ns)),
+            [] => Ok(Node::Dir(Dir::Ns(p))),
             [n] => {
                 let name = find(&NS_NAMES, n).ok_or(Errno::ENOENT)?;
                 crate::proc::ns::namespace_of(&ctx.kernel, &p, t.as_ref(), name)
                     .map(Node::Ns)
                     .ok_or(Errno::ENOENT)
             }
-            _ => Err(Errno::ENOTDIR),
+            _ => Err(Errno::ELOOP),
         },
-        b"cwd" if rest.is_empty() => {
-            let thread = t.clone().or_else(|| p.threads().into_iter().next());
-            let cwd = thread.map_or(b"/".to_vec(), |t| t.fs.context.get().cwd());
-            Ok(Node::Link(cwd))
+        // A name past a place's link: the walk goes on from the place.
+        b"cwd" | b"root" | b"exe" if !rest.is_empty() => Err(Errno::ELOOP),
+        // The places, as the reader's root shows them.
+        b"cwd" => {
+            let thread = places_of(&p, t.as_ref()).ok_or(Errno::ENOENT)?;
+            let cwd = thread.fs.context.get().cwd();
+            Ok(Node::Link(below_reader_root(ctx, cwd)))
         }
-        b"root" if rest.is_empty() => Ok(Node::Link(b"/".to_vec())),
-        b"exe" if rest.is_empty() => {
+        b"root" => {
+            let thread = places_of(&p, t.as_ref()).ok_or(Errno::ENOENT)?;
+            let state = thread.fs.context.get().state();
+            let root = state
+                .root
+                .as_deref()
+                .map_or_else(|| b"/".to_vec(), <[u8]>::to_vec);
+            Ok(Node::Link(below_reader_root(ctx, root)))
+        }
+        b"exe" => {
             let s = p.state.lock();
             // A zombie has no image any more.
             let exe = if s.zombie.is_some() {
@@ -556,6 +670,8 @@ fn resolve_dev(ctx: &ThreadContext, path: &[&[u8]]) -> SysResult<Node> {
         [b"stdin"] => Node::Link(b"/proc/self/fd/0".to_vec()),
         [b"stdout"] => Node::Link(b"/proc/self/fd/1".to_vec()),
         [b"stderr"] => Node::Link(b"/proc/self/fd/2".to_vec()),
+        // A name past a link: the walk follows the link.
+        [b"fd" | b"stdin" | b"stdout" | b"stderr", _, ..] => return Err(Errno::ELOOP),
         _ => return Err(Errno::ENOENT),
     })
 }
@@ -594,7 +710,7 @@ pub fn change_terminal(
         Ok(None) => return Some(Err(Errno::ENOENT)),
         Err(e) => return Some(Err(e)),
     };
-    let creds = ctx.thread.creds.get();
+    let creds = ctx.creds();
     let mut node = t.node.lock();
     let (uid, gid, old_mode) = *node;
     let owner = creds.fsuid == uid;
@@ -652,6 +768,48 @@ fn opened_path(ctx: &ThreadContext, tree: Tree, inner: &[u8]) -> Vec<u8> {
         .unwrap_or(path)
 }
 
+/// The place of a node of canonical `path` below the view mount `m` it was opened through: the
+/// mount's place, then the node's path below the mount's root in the tree. Only a mount of
+/// `/proc`, `/sys` or `/dev` (the files of devpts and mqueue keep their view path at open).
+pub fn place_below(m: &crate::fs::view::Mount, path: &[u8]) -> Option<Vec<u8>> {
+    let crate::fs::view::Source::Tree { tree, inner } = &m.source else {
+        return None;
+    };
+    if !matches!(tree, Tree::Proc | Tree::Sys | Tree::Dev) {
+        return None;
+    }
+    let below = |p: &[u8], prefix: &[u8]| -> Option<Vec<u8>> {
+        let rest = p.strip_prefix(prefix)?;
+        (rest.is_empty() || rest.starts_with(b"/")).then(|| rest.to_vec())
+    };
+    let rel = below(path, &canonical(*tree, b""))?;
+    let inner: Vec<u8> = names(inner)
+        .iter()
+        .flat_map(|n| [&b"/"[..], n].concat())
+        .collect();
+    let rest = below(&rel, &inner)?;
+    let mut out = m.path.to_vec();
+    if out.as_slice() == b"/" && !rest.is_empty() {
+        out.clear();
+    }
+    out.extend_from_slice(&rest);
+    Some(out)
+}
+
+/// The name of a node a path-only open made, with no device opened: its stat.
+#[derive(Debug)]
+struct NodeName(Stat);
+
+impl crate::fs::fd::FileObject for NodeName {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn stat(&self) -> SysResult<Stat> {
+        Ok(self.0)
+    }
+}
+
 /// The canonical path of a node in its tree, for its inode.
 fn canonical(tree: Tree, inner: &[u8]) -> Vec<u8> {
     let mut p = match tree {
@@ -665,6 +823,18 @@ fn canonical(tree: Tree, inner: &[u8]) -> Vec<u8> {
         p.extend_from_slice(n);
     }
     p
+}
+
+/// The owner of a directory: a process's directories show the process's effective IDs whatever
+/// its dumpability; any other is root's.
+fn dir_owner(d: &Dir) -> (u32, u32) {
+    let p = match d {
+        Dir::Pid(p, _) | Dir::Task(p) | Dir::Fd(p) | Dir::Fdinfo(p) | Dir::Ns(p) => p,
+        Dir::Net(p, _) => p,
+        _ => return (0, 0),
+    };
+    let c = p.credentials();
+    (c.euid, c.egid)
 }
 
 /// The stat of a node.
@@ -707,19 +877,29 @@ pub fn stat_of(ctx: &ThreadContext, tree: Tree, inner: &[u8], node: &Node) -> Sy
                 ..base
             }
         }
-        Node::Dir(d) => Stat {
-            // A directory counts 2 links plus one for each directory in it: a process's
-            // directory and its `task` count theirs.
-            nlink: match d {
-                Dir::Task(_) | Dir::Pid(..) => {
-                    2 + list(ctx, d).map_or(0, |v| v.iter().filter(|e| e.1 == DT_DIR).count())
-                        as u64
-                }
-                _ => 2,
-            },
-            mode: S_IFDIR | if devpts { 0o755 } else { 0o555 },
-            ..base
-        },
+        Node::Dir(d) => {
+            let (uid, gid) = dir_owner(d);
+            Stat {
+                // A directory counts 2 links plus one for each directory in it: a process's
+                // directory and its `task` count theirs.
+                nlink: match d {
+                    Dir::Task(_) | Dir::Pid(..) => {
+                        2 + list(ctx, d).map_or(0, |v| v.iter().filter(|e| e.1 == DT_DIR).count())
+                            as u64
+                    }
+                    _ => 2,
+                },
+                mode: S_IFDIR
+                    | match d {
+                        Dir::Ns(_) => 0o511,
+                        _ if devpts => 0o755,
+                        _ => 0o555,
+                    },
+                uid,
+                gid,
+                ..base
+            }
+        }
         Node::Magic(text) => Stat {
             mode: S_IFLNK | 0o777,
             size: text.len() as i64,
@@ -753,8 +933,9 @@ pub fn stat_of(ctx: &ThreadContext, tree: Tree, inner: &[u8], node: &Node) -> Sy
                 FileNode::Sysctl(p) => super::sysctl::writable(p),
                 _ => false,
             };
+            // A process's files show its owner while it is dumpable, else root.
             let (uid, gid) = match f {
-                FileNode::Pid(p, _, _) | FileNode::Mem(p) => {
+                FileNode::Pid(p, _, _) | FileNode::Mem(p) if p.state.lock().dumpable => {
                     let c = p.credentials();
                     (c.euid, c.egid)
                 }
@@ -916,7 +1097,7 @@ pub fn list(ctx: &ThreadContext, dir: &Dir) -> SysResult<Vec<(Vec<u8>, u8)>> {
                 }
             }
         }
-        Dir::Ns => {
+        Dir::Ns(_) => {
             for n in NS_NAMES {
                 add(n, DT_LNK);
             }
@@ -974,7 +1155,11 @@ pub fn list(ctx: &ThreadContext, dir: &Dir) -> SysResult<Vec<(Vec<u8>, u8)>> {
             }
         }
         Dir::GuestSys(tree, path) => {
-            if let GuestSys::Dir(entries) = ctx.kernel.host().guest_sys(*tree, path)? {
+            let got = match ctx.kernel.host().guest_sys(*tree, path) {
+                Err(_) if *tree == SysTree::Cgroup && path.is_empty() => GuestSys::Dir(Vec::new()),
+                got => got?,
+            };
+            if let GuestSys::Dir(entries) = got {
                 for (name, dir) in entries {
                     let name = String::from_utf8_lossy(&name).into_owned();
                     if *tree == SysTree::Cgroup
@@ -1191,10 +1376,7 @@ impl PseudoFile {
                 if p.state.lock().reaped {
                     return Err(Errno::ESRCH);
                 }
-                let opener = self
-                    .opener
-                    .clone()
-                    .unwrap_or_else(|| ctx.thread.creds.get());
+                let opener = self.opener.clone().unwrap_or_else(|| ctx.creds().to_arc());
                 let at = offset.unwrap_or_else(|| *self.pos.lock());
                 let n = crate::proc::userns::write_file(ctx, &opener, p, t.as_ref(), n, data, at)?;
                 if offset.is_none() {
@@ -1282,7 +1464,15 @@ impl SentryFile for PseudoFile {
         if request != crate::io::ioctl::FIONREAD {
             return Err(Errno::ENOTTY);
         }
-        let size = self.content.lock().len() as u64;
+        // The size is the node's, as the kernel reads the inode's size: 0 for `/proc`, a page
+        // for a `/sys` attribute.
+        let size = match &self.stat {
+            Some(st) => st.size.max(0) as u64,
+            None => match self.seek_end {
+                SeekEnd::Page => 4096,
+                SeekEnd::Zero | SeekEnd::Invalid => 0,
+            },
+        };
         let pos = *self.pos.lock();
         crate::io::ioctl::fionread_of(ctx, arg, size, pos)
     }
@@ -1512,7 +1702,8 @@ pub fn open(ctx: &mut ThreadContext, tree: Tree, inner: &[u8], flags: u32) -> Sy
             if flags & O_DIRECTORY != 0 {
                 return Err(Errno::ENOTDIR);
             }
-            let mem = Arc::new(super::mem::ProcMem::open(&p));
+            let stat = stat_of(ctx, tree, inner, &Node::File(FileNode::Mem(Arc::clone(&p)))).ok();
+            let mem = Arc::new(super::mem::ProcMem::open(&p).with_stat(stat));
             Ok(sentry_file(FileKind::Pseudo, status, mem, Some(path)))
         }
         Node::File(f) => {
@@ -1532,7 +1723,7 @@ pub fn open(ctx: &mut ThreadContext, tree: Tree, inner: &[u8], flags: u32) -> Sy
                     return Err(Errno::EACCES);
                 }
                 let st = stat_of(ctx, tree, inner, &Node::File(f.clone()))?;
-                let creds = ctx.thread.creds.get();
+                let creds = ctx.creds();
                 let dac = creds.has(crate::task::cred::CAP_DAC_OVERRIDE);
                 if st.mode & 0o200 == 0 {
                     // A `/proc` file with no write mode opens with `CAP_DAC_OVERRIDE` alone, and
@@ -1553,7 +1744,7 @@ pub fn open(ctx: &mut ThreadContext, tree: Tree, inner: &[u8], flags: u32) -> Sy
             let watch = change_watch(ctx, &f);
             let mut file = PseudoFile::new(f, content);
             file.watch = watch;
-            file.opener = Some(ctx.thread.creds.get());
+            file.opener = Some(ctx.creds().to_arc());
             file.stat = stat;
             file.mirror = open_mirror(ctx, &path, flags & O_ACCMODE);
             let file = Arc::new(file);
@@ -1562,6 +1753,23 @@ pub fn open(ctx: &mut ThreadContext, tree: Tree, inner: &[u8], flags: u32) -> Sy
         Node::Device(d) => {
             if flags & O_DIRECTORY != 0 {
                 return Err(Errno::ENOTDIR);
+            }
+            // A path open of a terminal's node opens no terminal: it names the node.
+            if flags & crate::io::file::O_PATH != 0 && !matches!(d, DevNode::Plain(_)) {
+                let stat = stat_of(ctx, tree, inner, &Node::Device(d))?;
+                return Ok(OpenFile::new(crate::fs::fd::OpenFileInit {
+                    kind: FileKind::PathOnly,
+                    status,
+                    real: None,
+                    path: Some(path),
+                    mount: 0,
+                    id: crate::fs::types::FileId {
+                        kind: stat.mode & crate::fs::types::S_IFMT,
+                        dev: stat.dev,
+                        ino: stat.ino,
+                    },
+                    object: Some(Arc::new(NodeName(stat))),
+                }));
             }
             match d {
                 DevNode::Plain(device) => Ok(dev::open(device, flags)),
@@ -1584,7 +1792,7 @@ pub fn open(ctx: &mut ThreadContext, tree: Tree, inner: &[u8], flags: u32) -> Sy
                     let devpts = devpts::instance(ctx, instance)?;
                     let t = devpts.terminal(index).ok_or(Errno::ENOENT)?;
                     let (uid, gid, mode) = *t.node.lock();
-                    let creds = ctx.thread.creds.get();
+                    let creds = ctx.creds();
                     let want = match flags & O_ACCMODE {
                         0 => 0o4,
                         1 => 0o2,

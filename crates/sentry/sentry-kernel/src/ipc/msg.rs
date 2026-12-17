@@ -152,7 +152,7 @@ pub fn msgget(ctx: &mut ThreadContext) -> SysResult<u64> {
     let key = ctx.arg_i32(0);
     let flags = ctx.arg_i32(1);
     let ns = namespace(ctx);
-    let creds = ctx.thread.creds.get();
+    let creds = ctx.creds();
     let now = now_secs(ctx);
     let id = get(
         &ns.msg,
@@ -189,7 +189,7 @@ pub fn msgsnd(ctx: &mut ThreadContext) -> SysResult<u64> {
     let room = Room::take(&ns, size + RECORD)?;
     let text = read_mem(ctx, msgp.wrapping_add(8), size as usize)?;
     let obj = ns.msg.lock().by_id(id)?;
-    let creds = ctx.thread.creds.get();
+    let creds = ctx.creds();
     let pid = ctx.process.id();
     let host = std::sync::Arc::clone(ctx.host());
     let mut message = Some(Message { mtype, text });
@@ -258,7 +258,7 @@ pub fn msgrcv(ctx: &mut ThreadContext) -> SysResult<u64> {
     let size = size as u64;
     let ns = namespace(ctx);
     let obj = ns.msg.lock().by_id(id)?;
-    let creds = ctx.thread.creds.get();
+    let creds = ctx.creds();
     let pid = ctx.process.id();
     let host = Arc::clone(ctx.host());
     let mut woken = Vec::new();
@@ -322,7 +322,7 @@ pub fn msgctl(ctx: &mut ThreadContext) -> SysResult<u64> {
         return Err(Errno::EINVAL);
     }
     let ns = namespace(ctx);
-    let creds = ctx.thread.creds.get();
+    let creds = ctx.creds();
     match cmd {
         IPC_INFO | MSG_INFO => {
             let (max, in_use) = {
@@ -430,7 +430,7 @@ fn ns_totals(ns: &IpcNamespace) -> (u64, u64) {
 
 fn encode(ctx: &ThreadContext, perm: &Perm, q: &MsgQueue) -> [u8; DS_SIZE] {
     let mut out = [0u8; DS_SIZE];
-    perm.encode(&mut out[..PERM_SIZE], &ctx.thread.creds.get().userns);
+    perm.encode(&mut out[..PERM_SIZE], &ctx.creds().userns);
     put_i64(&mut out, 48, q.stime);
     put_i64(&mut out, 56, q.rtime);
     put_i64(&mut out, 64, q.ctime);

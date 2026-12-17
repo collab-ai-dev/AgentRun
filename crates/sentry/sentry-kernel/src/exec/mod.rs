@@ -209,6 +209,8 @@ fn absolute(ctx: &mut ThreadContext, dirfd: i32, path: &[u8]) -> SysResult<Vec<u
 enum Found {
     Read(ExecFile),
     Checked(HostFd, ExecFile),
+    /// A followed descriptor's link (`/proc/<id>/fd/<n>`): the descriptor's file.
+    Held(Arc<fs::fd::OpenFile>),
 }
 
 /// The checks of an opened program: a regular file (a trailing `/` on another `ENOTDIR`), no
@@ -248,6 +250,7 @@ fn open(ctx: &mut ThreadContext, dirfd: i32, path: &[u8], follow: bool) -> SysRe
     let (fd, mut file, checked) = match found {
         Found::Read(f) => (HostFd::new(f.fd, Arc::clone(&host)), f, false),
         Found::Checked(fd, f) => (fd, f, true),
+        Found::Held(file) => return open_held(ctx, &file, full),
     };
     if let Some(flags) = view_flags {
         file.noexec |= flags & MNT_NOEXEC != 0;
@@ -279,7 +282,11 @@ fn open_in_view(
     follow: bool,
 ) -> SysResult<(Found, fs::path::Target)> {
     fs::path::resolve(ctx, dirfd, path, follow, |ctx, t| {
-        if t.tree().is_some() {
+        if let Some(tree) = t.tree() {
+            let inner = fs::path::tree_path(&t.rel);
+            if let Some(file) = crate::pseudo::trees::file_of_link(ctx, tree, &inner) {
+                return Ok((Found::Held(file), t.clone()));
+            }
             fs::path::stat_target(ctx, t, true)?;
             return Err(Errno::EACCES);
         }
@@ -343,15 +350,28 @@ fn reopen_as_sentry(
     ))
 }
 
-/// The program of a descriptor alone (`AT_EMPTY_PATH`): a regular file or a memfd, else
-/// `EACCES`; a `noexec` view mount of its open `EACCES`; no set-ID identity for a file with no
-/// record of its mount. A readable descriptor serves the exec itself; an `O_PATH` or write-only
-/// one is opened again as the sentry. The path is the file's own.
+/// The program of a descriptor alone (`AT_EMPTY_PATH`). The path is the file's own.
 fn open_fd(ctx: &mut ThreadContext, n: i32) -> SysResult<Opened> {
     if n == AT_FDCWD {
         return Err(Errno::EACCES);
     }
     let file = fs::fd::file(ctx, n)?;
+    let path = match &file.path {
+        Some(p) => p.to_vec(),
+        None => crate::pseudo::proc::fd_link(ctx, &file, n),
+    };
+    open_held(ctx, &file, path)
+}
+
+/// The program of an open file (a descriptor alone, or a followed descriptor's link): a regular
+/// file or a memfd, else `EACCES`; a `noexec` view mount of its open `EACCES`; no set-ID
+/// identity for a file with no record of its mount. A readable descriptor serves the exec
+/// itself; an `O_PATH` or write-only one is opened again as the sentry.
+fn open_held(
+    ctx: &mut ThreadContext,
+    file: &Arc<fs::fd::OpenFile>,
+    path: Vec<u8>,
+) -> SysResult<Opened> {
     if !matches!(file.kind, FileKind::Regular | FileKind::MemFd) {
         return Err(Errno::EACCES);
     }
@@ -371,10 +391,6 @@ fn open_fd(ctx: &mut ThreadContext, n: i32) -> SysResult<Opened> {
         None => checked.nosuid = true,
     }
     check_program(&checked, false)?;
-    let path = match &file.path {
-        Some(p) => p.to_vec(),
-        None => crate::pseudo::proc::fd_link(ctx, &file, n),
-    };
     let status = file.status();
     let (fd, exec) = if status & O_PATH != 0 || status & O_ACCMODE == O_WRONLY {
         reopen_as_sentry(ctx, real, checked)?
@@ -680,7 +696,7 @@ fn install(ctx: &mut ThreadContext, p: Prepared, envp: &[Vec<u8>], first: bool) 
     // 6 and 7. The credentials, under the credential guard.
     let shared_fs = fs_shared_outside(ctx);
     let guard = ctx.process.cred_guard.lock();
-    let old = ctx.thread.creds.get();
+    let old = ctx.creds();
     let honor = !p.program.file.nosuid && !old.no_new_privs;
     let traced = ctx.thread.work() & WORK_TRACED != 0;
     let decided = old.for_exec(
@@ -747,6 +763,8 @@ fn install(ctx: &mut ThreadContext, p: Prepared, envp: &[Vec<u8>], first: bool) 
             s.proc.personality &= !PER_CLEAR_ON_SETID;
         }
         s.set_comm(&p.comm);
+        // The execing thread takes the program's name, whatever name it had given itself.
+        ctx.thread.proc.set_name(&p.comm);
         s.exec.exe = p.program.path.clone();
         if !first {
             s.proc.execed = true;

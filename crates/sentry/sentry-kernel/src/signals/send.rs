@@ -71,7 +71,7 @@ pub fn may_signal(
             return true;
         }
     }
-    let c = ctx.thread.creds.get();
+    let c = ctx.creds();
     c.capable_over(&target_creds.userns, CAP_KILL)
         || c.euid == target_creds.suid
         || c.euid == target_creds.ruid
@@ -120,7 +120,8 @@ fn job_control(kernel: &Kernel, process: &Arc<Process>, signo: u32) {
     }
     let (threads, told) = {
         let mut s = process.state.lock();
-        s.signals.continue_seq += 1;
+        // Raised under the state lock; a delivery reads it with no lock.
+        process.signals.continue_seq.fetch_add(1, Ordering::SeqCst);
         let was = s.signals.stop;
         if !matches!(was, Stop::Stopping { .. } | Stop::Stopped { .. }) {
             return;
@@ -187,7 +188,7 @@ pub fn notify_parent(kernel: &Kernel, child: &Arc<Process>, code: i32, status: i
 
 /// The queue limit of a real-time signal with a negative code: the target's soft
 /// `RLIMIT_SIGPENDING`; unbounded otherwise.
-fn queue_limit(process: &Process, info: &SigInfo) -> u64 {
+pub(super) fn queue_limit(process: &Process, info: &SigInfo) -> u64 {
     if info.signo >= SIGRTMIN && info.code < 0 {
         process.state.lock().rlimits.get(RLIMIT_SIGPENDING).soft
     } else {
@@ -304,7 +305,7 @@ pub fn queue_thread(
 /// sender wrote, its uid read from the sender's user namespace into the target's.
 fn translated(ctx: &ThreadContext, target: &Process, mut info: SigInfo) -> SigInfo {
     use crate::task::userns::{same, to_kernel_uid, uid_munged};
-    let mine = ctx.thread.creds.get();
+    let mine = ctx.creds();
     let theirs = target.credentials();
     if !info.has(super::MARK_QUEUED) {
         info.pid = target.pidns().local_id(ctx.process.id()).unwrap_or(0);
@@ -402,7 +403,7 @@ fn send_group(ctx: &ThreadContext, members: &[Arc<Process>], info: SigInfo) -> S
 }
 
 fn user_info(ctx: &ThreadContext, signo: u32, code: i32) -> SigInfo {
-    SigInfo::sent(signo, code, 0, ctx.thread.creds.get().ruid)
+    SigInfo::sent(signo, code, 0, ctx.creds().ruid)
 }
 
 /// `kill(pid, sig)`.
@@ -559,7 +560,7 @@ pub enum PidfdTarget {
 /// The target of a descriptor: a pidfd, else `EBADF`.
 fn pidfd_target(ctx: &mut ThreadContext, fd: i32) -> SysResult<PidfdTarget> {
     let file = crate::fs::fd::file(ctx, fd)?;
-    crate::proc::pidfd::target_of(&file).ok_or(Errno::EBADF)
+    crate::proc::pidfd::signal_target_of(&file).ok_or(Errno::EBADF)
 }
 
 /// `pidfd_send_signal(fd, sig, info, flags)`.

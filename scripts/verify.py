@@ -15,6 +15,7 @@ Standard library only.
 """
 
 import argparse
+import importlib.util
 import json
 import os
 import re
@@ -667,6 +668,113 @@ def gate_shell():
     bad = shell_violations([(p, read(p)) for p in scripts])
     if bad:
         raise GateFailure("; ".join(bad))
+
+
+# The script-side copies of the sentry's design lists: the same entries in the same order. Their
+# headers may differ (a copy names no design page). Spelled by concatenation, as DOC_PATTERNS is.
+SENTRY_DESIGN = os.path.join(ROOT, "do" + "cs", "sentry")
+SENTRY_LISTS = [
+    ("known-failures/gvisor-syscalls.tsv", "scripts/sentry-syscall-tests/known-failures.tsv"),
+    ("known-failures/runtimes.tsv", "scripts/sentry-runtime-tests/known-failures.tsv"),
+    ("census/known-differences.tsv", "scripts/sentry-census/known-differences.tsv"),
+    ("bench-cases.toml", "scripts/sentry-perf/cases.toml"),
+]
+CENSUS_WORKLOADS = "census/workloads.tsv"
+CENSUS_SCRIPTS = os.path.join("scripts", "sentry-census", "w")
+
+
+def list_entries(text):
+    return [line for line in text.splitlines() if line.strip() and not line.startswith("#")]
+
+
+def list_differences(design, copy, name):
+    """The first difference of a copy's entries from the design's, as one problem, or none."""
+    want, got = list_entries(design), list_entries(copy)
+    if want == got:
+        return []
+    i = next((i for i, (a, b) in enumerate(zip(want, got)) if a != b), min(len(want), len(got)))
+    mine = got[i] if i < len(got) else "nothing"
+    theirs = want[i] if i < len(want) else "nothing"
+    return [
+        f"{name}: {len(got)} entries, the design's {len(want)}; "
+        f"entry {i + 1} is '{mine[:120]}', the design's '{theirs[:120]}'"
+    ]
+
+
+def census_header(text):
+    head = next((line[len("# census:"):] for line in text.splitlines() if line.startswith("# census:")), "")
+    kv = dict(w.split("=", 1) for w in head.split() if "=" in w)
+    return (kv.get("user", "1000"), kv.get("modes", "native,sentry"),
+            "output" if kv.get("compare") == "output" else "status",
+            kv.get("usage", "-"), kv.get("net", "no"), kv.get("binds", "-"))
+
+
+def workload_differences(table, scripts):
+    """table: the design's workload table; scripts: {name: text} of the census's workloads."""
+    bad, rows = [], {}
+    for line in table.splitlines():
+        fields = line.split("\t")
+        if not line.strip() or line.startswith("#") or fields[0] == "workload":
+            continue
+        if len(fields) < 7:
+            bad.append(f"{CENSUS_WORKLOADS}: the row of {fields[0]} has {len(fields)} columns, not 8")
+            continue
+        rows[fields[0]] = tuple(fields[1:7])
+    for name in sorted(set(rows) - set(scripts)):
+        bad.append(f"{CENSUS_WORKLOADS} names {name}, which {CENSUS_SCRIPTS} holds no script of")
+    for name in sorted(set(scripts) - set(rows)):
+        bad.append(f"{CENSUS_SCRIPTS}/{name}.sh has no row in {CENSUS_WORKLOADS}")
+    for name in sorted(set(rows) & set(scripts)):
+        got = census_header(scripts[name])
+        if got != rows[name]:
+            bad.append(f"{CENSUS_SCRIPTS}/{name}.sh: its header reads {' '.join(got)}, the design's row {' '.join(rows[name])}")
+    return bad
+
+
+def gate_sentry_lists():
+    prove(list_differences, ("a\tb\n", "# a comment\na\tc\n", "planted"), "sentry lists")
+    prove(workload_differences, ("w\t1000\tnative,sentry\toutput\t-\tno\t-\tplanted\n", {"w": "# census: user=root\n"}),
+          "census headers")
+    bad = []
+    for design, copy in SENTRY_LISTS:
+        try:
+            bad += list_differences(read_strict(os.path.join(SENTRY_DESIGN, design)), read_strict(os.path.join(ROOT, copy)), copy)
+        except OSError as error:
+            bad.append(f"{copy}: {error.strerror}: {error.filename}")
+    scripts = {}
+    directory = os.path.join(ROOT, CENSUS_SCRIPTS)
+    if os.path.isdir(directory):
+        for f in sorted(os.listdir(directory)):
+            if f.endswith(".sh"):
+                scripts[f[: -len(".sh")]] = read(os.path.join(directory, f))
+    try:
+        bad += workload_differences(read_strict(os.path.join(SENTRY_DESIGN, CENSUS_WORKLOADS)), scripts)
+    except OSError as error:
+        bad.append(f"{error.strerror}: {error.filename}")
+    if bad:
+        raise GateFailure("; ".join(bad[:20]) + (f" (and {len(bad) - 20} more)" if len(bad) > 20 else ""))
+
+
+def read_strict(path):
+    with open(path, encoding="utf-8") as handle:
+        return handle.read()
+
+
+# Each call that the sentry's call table registers is made by the census's mount-rule matrix or
+# exempted with a reason; the check is its own script.
+VIEW_MATRIX = os.path.join(ROOT, "scripts", "check-sentry-view-matrix.py")
+PLANTED_TABLE = "fn register(t: &mut CallTable) { for n in [nr::OPEN, other] { t.refuse(n, Errno::EPERM); } }"
+
+
+def gate_view_matrix():
+    if not os.path.isfile(VIEW_MATRIX):
+        raise GateFailure(f"{os.path.relpath(VIEW_MATRIX, ROOT)} is missing")
+    sys.dont_write_bytecode = True
+    spec = importlib.util.spec_from_file_location("view_matrix", VIEW_MATRIX)
+    check = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(check)
+    prove(lambda text: check.registered(text, "planted.rs")[1], (PLANTED_TABLE,), "view matrix")
+    run([sys.executable, VIEW_MATRIX])
 
 
 def gate_clippy():
@@ -1339,6 +1447,8 @@ GATES = [
     ("upstream-series", gate_upstream_series),
     ("upstream-tests", gate_upstream_tests),
     ("shell", gate_shell),
+    ("sentry-lists", gate_sentry_lists),
+    ("view-matrix", gate_view_matrix),
     ("clippy", gate_clippy),
     ("musl", gate_musl),
     ("tests", gate_tests),

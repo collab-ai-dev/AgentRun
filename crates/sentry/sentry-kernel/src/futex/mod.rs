@@ -7,6 +7,7 @@
 //! sharded queues; `thread.futex`: the robust list and the child-TID address). The end of a
 //! thread calls [`thread_exit`] (the robust walk and the child-TID release).
 
+pub mod histogram;
 mod pi;
 mod robust;
 mod table;
@@ -20,7 +21,7 @@ pub use table::{Key, SHARDS, Table, Waiter};
 use crate::context::{ThreadContext, published};
 use crate::mm::AddressMap;
 use crate::mm::record::Backing;
-use crate::platform::{Answer, Errno, Host, Space, SysResult};
+use crate::platform::{Answer, Errno, Host, Space, SysResult, monotonic_ns};
 use crate::signals::{ns_of, read_timespec, set_restart};
 use crate::sys::{CallTable, nr};
 use crate::wait::{Deadline, WaitEnd, Watch};
@@ -99,10 +100,32 @@ pub trait SpaceFutex {
     fn futex_atomic(&self, addr: u64, op: AtomicOp) -> SysResult<u32>;
 }
 
-/// The sentry-wide part, `kernel.futex`: the table, made at the first use.
+/// How long a queued waiter looks for its wake before it sleeps, with more than one CPU.
+///
+/// The look's length decides a regime, not the last few wakes: a sleep takes the thread off its
+/// CPU, which starts the next hand-off out of phase and earns another sleep. Two threads handing
+/// one word back and forth settle at about a tenth of their waits sleeping with a 3 µs look and at
+/// a few in ten thousand with 5 µs, and a sleep costs more than the longer look.
+pub const WAIT_SPIN_NS: u64 = 5_000;
+
+/// The look's length: [`WAIT_SPIN_NS`], or in a measurement build the length its environment
+/// names.
+fn looked_for() -> u64 {
+    #[cfg(feature = "futex-histogram")]
+    if let Some(v) = std::env::var_os("AGENTRUN_SENTRY_FUTEX_LOOK_NS")
+        && let Some(ns) = v.to_str().and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        return ns;
+    }
+    WAIT_SPIN_NS
+}
+
+/// The sentry-wide part, `kernel.futex`: the table, made at the first use, and the look's length.
 #[derive(Debug, Default)]
 pub struct KernelPart {
     table: OnceLock<Table>,
+    /// The look's length, read at the first wait.
+    spin: OnceLock<u64>,
 }
 
 impl KernelPart {
@@ -113,6 +136,26 @@ impl KernelPart {
     /// The table.
     pub fn table(&self) -> &Table {
         self.table.get_or_init(Table::new)
+    }
+
+    /// How long a queued waiter looks for its wake: the look's length where the first waiting
+    /// sentry thread may run on more than one CPU, else 0 (a look would hold the CPU its waker
+    /// needs). A failed read of the affinity counts no CPU. Kept for the sentry's life.
+    pub fn wait_spin_ns(&self, host: &dyn Host) -> u64 {
+        *self.spin.get_or_init(|| {
+            let mut mask = vec![0u8; host.cpu_mask_size().clamp(8, 1024)];
+            let n = host
+                .sched_getaffinity(host.gettid(), &mut mask)
+                .unwrap_or(0);
+            let cpus: u32 = mask[..n.min(mask.len())]
+                .iter()
+                .map(|b| b.count_ones())
+                .sum();
+            let ns = if cpus > 1 { looked_for() } else { 0 };
+            #[cfg(feature = "futex-histogram")]
+            histogram::set_look(ns);
+            ns
+        })
     }
 }
 
@@ -329,7 +372,8 @@ fn futex(ctx: &mut ThreadContext) -> SysResult<u64> {
 }
 
 /// A wait: count up before the compare (private words of a counted space), compare and queue
-/// under the shard's lock, park; on a timeout or an interrupt leave the queue.
+/// under the shard's lock, look for the wake, park; on a timeout or an interrupt leave the queue.
+/// A word that changed answers with no waiter made.
 pub fn wait(
     ctx: &mut ThreadContext,
     addr: u64,
@@ -339,34 +383,56 @@ pub fn wait(
     private: bool,
 ) -> SysResult<u64> {
     let key = key_for(ctx, addr, private)?;
-    let counted = (private && ctx.space.futex_table()).then(|| Arc::clone(&ctx.space));
-    let waiter = Waiter::new(Arc::clone(&ctx.thread), key, bitset, counted, 0);
-    waiter.count(&key);
+    let counted = private && ctx.space.futex_table();
+    let slot = key.private_addr().filter(|_| counted);
+    if let Some(a) = slot {
+        ctx.space.futex_waiters(a, 1);
+    }
+    let uncount = |ctx: &ThreadContext| {
+        if let Some(a) = slot {
+            ctx.space.futex_waiters(a, -1);
+        }
+    };
     let table = ctx.kernel.futex.table();
-    {
+    let waiter = {
         let mut queues = table.shard(&key).queues.lock();
         let word = match read_word(&*ctx.space, addr) {
             Ok(w) => w,
             Err(e) => {
                 drop(queues);
-                waiter.uncount(&key);
+                uncount(ctx);
                 return Err(e);
             }
         };
         if word != val {
             drop(queues);
-            waiter.uncount(&key);
+            uncount(ctx);
             return Err(Errno::EAGAIN);
         }
+        let waiter = Waiter::new(
+            Arc::clone(&ctx.thread),
+            key,
+            bitset,
+            counted.then(|| Arc::clone(&ctx.space)),
+            0,
+        );
         queues
             .entry(key)
             .or_default()
             .push_back(Arc::clone(&waiter));
+        waiter
+    };
+    let spin = ctx.kernel.futex.wait_spin_ns(&**ctx.kernel.host());
+    if spin != 0 && look_for_wake(ctx, &waiter, spin) {
+        // The wake took the waiter off its queue and uncounted it.
+        return Ok(0);
     }
-    let host = Arc::clone(ctx.kernel.host());
-    let ended = ctx.thread.block_until(&host, deadline, Watch::Park, |_| {
-        waiter.woken.load(Ordering::SeqCst).then_some(())
-    });
+    waiter.park();
+    let ended = ctx
+        .thread
+        .block_until(ctx.kernel.host(), deadline, Watch::Park, |_| {
+            waiter.woken.load(Ordering::SeqCst).then_some(())
+        });
     let end = match ended {
         Ok(()) => return Ok(0),
         Err(end) => end,
@@ -390,6 +456,36 @@ pub fn wait(
             }
         },
     }
+}
+
+/// The look of a queued waiter for its wake, for up to `ns`, the clock read every 8 looks; an
+/// interrupt ends it. Answers whether the wake came. The deadline is not looked at: a wait whose
+/// end has passed still looks, then sleeps its slack once.
+fn look_for_wake(ctx: &ThreadContext, waiter: &Waiter, ns: u64) -> bool {
+    let host = &**ctx.kernel.host();
+    let start = monotonic_ns(host);
+    let mut looks = 0u32;
+    while !ctx.thread.interrupted() {
+        if waiter.woken.load(Ordering::SeqCst) {
+            #[cfg(feature = "futex-histogram")]
+            histogram::caught(monotonic_ns(host).saturating_sub(start));
+            return true;
+        }
+        std::hint::spin_loop();
+        looks = looks.wrapping_add(1);
+        if looks.is_multiple_of(8) && monotonic_ns(host).saturating_sub(start) >= ns {
+            #[cfg(feature = "futex-histogram")]
+            histogram::missed();
+            break;
+        }
+    }
+    false
+}
+
+/// The list of threads a wake of up to `n` waiters takes: room for a few, so the first push
+/// under the shard's lock does not allocate.
+fn wake_room(n: i64) -> Vec<Arc<crate::task::Thread>> {
+    Vec::with_capacity(n.clamp(1, 8) as usize)
 }
 
 /// The restart of a timed wait: the block's word, value, bitset, private flag and deadline.
@@ -420,7 +516,7 @@ fn wake_all(host: &dyn Host, threads: Vec<Arc<crate::task::Thread>>) {
 pub fn wake(ctx: &ThreadContext, addr: u64, n: i32, bitset: u32, private: bool) -> SysResult<u64> {
     let key = key_for(ctx, addr, private)?;
     let table = ctx.kernel.futex.table();
-    let mut threads = Vec::new();
+    let mut threads = wake_room(i64::from(n));
     let woken = {
         let mut queues = table.shard(&key).queues.lock();
         table::take_waiters(&mut queues, &key, i64::from(n), bitset, true, &mut threads)
@@ -436,7 +532,7 @@ pub fn wake(ctx: &ThreadContext, addr: u64, n: i32, bitset: u32, private: bool) 
 /// entry).
 pub fn wake_key(kernel: &crate::kernel::Kernel, key: &Key, n: i64) -> usize {
     let table = kernel.futex.table();
-    let mut threads = Vec::new();
+    let mut threads = wake_room(n);
     let woken = {
         let mut queues = table.shard(key).queues.lock();
         table::take_waiters(
@@ -469,7 +565,7 @@ fn requeue(
     let from = key_for(ctx, addr, private)?;
     let to = key_for(ctx, addr2, private)?;
     let table = ctx.kernel.futex.table();
-    let mut threads = Vec::new();
+    let mut threads = wake_room(i64::from(n_wake));
     let (woken, moved) = {
         let (mut ga, mut gb) = table.lock_two(&from, &to);
         if let Some(expected) = cmp {
@@ -559,7 +655,7 @@ fn wake_op(
         _ => return Err(Errno::ENOSYS),
     };
     let table = ctx.kernel.futex.table();
-    let mut threads = Vec::new();
+    let mut threads = wake_room(i64::from(n_wake) + i64::from(n_wake2));
     let woken = {
         let (mut ga, mut gb) = table.lock_two(&key1, &key2);
         let old = ctx

@@ -115,3 +115,89 @@ fn the_loopback_is_up_in_the_guests_namespace() {
     assert_ne!(u16::from_ne_bytes([r[16], r[17]]) & IFF_UP, 0);
     let _ = sys::close(s);
 }
+
+#[test]
+fn a_take_answers_every_ready_event_past_the_stack_buffer() {
+    let epfd = plain(libc::SYS_epoll_create1, args(&[libc::EPOLL_CLOEXEC as u64])).unwrap() as i32;
+    let mut fds = Vec::new();
+    for i in 0..1_500u64 {
+        let fd = plain(
+            libc::SYS_eventfd2,
+            args(&[1, (libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) as u64]),
+        )
+        .unwrap() as i32;
+        let mut ev = libc::epoll_event {
+            events: libc::EPOLLIN as u32,
+            u64: i,
+        };
+        #[allow(unsafe_code)]
+        // SAFETY: the call reads one `epoll_event` at `ev`, borrowed for the call.
+        unsafe {
+            call(
+                libc::SYS_epoll_ctl,
+                args(&[
+                    epfd as u64,
+                    libc::EPOLL_CTL_ADD as u64,
+                    fd as u64,
+                    std::ptr::from_mut(&mut ev) as u64,
+                ]),
+            )
+        }
+        .unwrap();
+        fds.push(fd);
+    }
+    let mut out = Vec::new();
+    assert_eq!(epoll_take(epfd, &mut out, 2_000), Ok(1_500));
+    let mut data: Vec<u64> = out.iter().map(|e| e.1).collect();
+    data.sort_unstable();
+    data.dedup();
+    assert_eq!(data.len(), 1_500);
+    assert_eq!(epoll_take(epfd, &mut out, 10), Ok(10));
+    assert_eq!(out.len(), 10);
+    for fd in fds {
+        let _ = sys::close(fd);
+    }
+    let _ = sys::close(epfd);
+}
+
+#[test]
+fn the_flock_of_a_range_names_its_type_and_its_length() {
+    let whole = flock(Some(true), 0, i64::MAX as u64);
+    assert_eq!(i32::from(whole.l_type), libc::F_WRLCK);
+    assert_eq!(i32::from(whole.l_whence), libc::SEEK_SET);
+    // To the end of the file: the length the kernel reads as "the rest".
+    assert_eq!((whole.l_start, whole.l_len), (0, 0));
+    let part = flock(Some(false), 4, 9);
+    assert_eq!(i32::from(part.l_type), libc::F_RDLCK);
+    assert_eq!((part.l_start, part.l_len), (4, 6));
+    assert_eq!(i32::from(flock(None, 0, 0).l_type), libc::F_UNLCK);
+    assert_eq!(flock(None, 7, 7).l_len, 1);
+}
+
+#[test]
+fn a_record_lock_of_the_guest_takes_the_bytes_and_hides_them_from_its_own_look() {
+    let fd = plain(
+        libc::SYS_memfd_create,
+        args(&[c"locks".as_ptr() as u64, libc::MFD_CLOEXEC as u64]),
+    )
+    .unwrap() as i32;
+    let record = |cmd: i32, lock: &mut libc::flock| {
+        #[allow(unsafe_code)]
+        // SAFETY: the kernel reads one `struct flock` at the pointer and, with `F_GETLK`, writes
+        // the conflict it found back into it; it is borrowed mutably for the call.
+        unsafe {
+            call(
+                libc::SYS_fcntl,
+                args(&[fd as u64, cmd as u64, std::ptr::from_mut(lock) as u64]),
+            )
+        }
+    };
+    assert_eq!(record(libc::F_SETLK, &mut flock(Some(true), 0, 9)), Ok(0));
+    // The kernel never answers the caller's own lock, which is why a holder it does answer is
+    // always one outside the sentry.
+    let mut look = flock(Some(true), 0, 9);
+    assert_eq!(record(libc::F_GETLK, &mut look), Ok(0));
+    assert_eq!(i32::from(look.l_type), libc::F_UNLCK);
+    assert_eq!(record(libc::F_SETLK, &mut flock(None, 0, 9)), Ok(0));
+    let _ = sys::close(fd);
+}

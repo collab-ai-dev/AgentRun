@@ -10,7 +10,7 @@ use std::fs::OpenOptions;
 use std::mem::size_of;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::abi::{
     ATOMIC_ADD, ATOMIC_ANDNOT, ATOMIC_CMPXCHG, ATOMIC_OR, ATOMIC_SET, ATOMIC_XOR, Atomic, Attach,
@@ -648,11 +648,12 @@ pub fn futex_table(space: BorrowedFd<'_>) -> Result<(), Errno> {
 }
 
 /// The enter through the calling thread's page: runs the application until its next system
-/// call, fault, exception, signal or kick. Answers 0 with the exit in the page,
-/// [`request::ENTER_CALL`], [`request::ENTER_FPU`], or an errno.
+/// call, fault, exception, signal or kick. Answers the raw `rax`: 0 with the exit in the page,
+/// [`request::ENTER_CALL`], [`request::ENTER_FPU`], or `-errno`.
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
-pub fn enter() -> Result<i64, Errno> {
+#[inline(always)]
+pub fn enter_raw() -> i64 {
     let ret: i64;
     // SAFETY: the enter takes no argument and touches no memory of the sentry but the thread's
     // own page, which the kernel writes through its own mapping. It keeps every general register
@@ -667,18 +668,28 @@ pub fn enter() -> Result<i64, Errno> {
             options(nostack),
         );
     }
-    request::answer(ret)
+    ret
 }
 
 /// The switcher exists on x86_64 only.
 #[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+pub fn enter_raw() -> i64 {
+    -i64::from(Errno::ENOSYS.0)
+}
+
+/// The enter as a `Result`: 0 with the exit in the page, [`request::ENTER_CALL`],
+/// [`request::ENTER_FPU`], or an errno.
 pub fn enter() -> Result<i64, Errno> {
-    Err(Errno::ENOSYS)
+    request::answer(enter_raw())
 }
 
 /// A shared mapping of a space descriptor: the thread's two pages, the waiter table or a page of
-/// numbers. Its words are read and written as atomics, so a value another thread or the kernel
-/// writes at once is a value of a moment before, never undefined.
+/// numbers. It covers at least one page, placed by the kernel at a page boundary. Its words are
+/// read and written as atomics, so a value another thread or the kernel writes at once is a
+/// value of a moment before, never undefined. The one exception is the plain copy of a range
+/// of the calling thread's own page 1 that no other thread and no enter touches during the
+/// copy ([`PageMapping::copy_private`], [`PageMapping::load_private`]).
 #[derive(Debug)]
 pub struct PageMapping {
     ptr: NonNull<u8>,
@@ -686,16 +697,22 @@ pub struct PageMapping {
 }
 
 // SAFETY: the mapping is plain shared memory owned by this value; every access goes through
-// atomic word operations, which any thread may make.
+// atomic word operations, which any thread may make, except the plain copies of a thread's own
+// range, whose callers promise that no other thread touches it during the copy.
 #[allow(unsafe_code)]
 unsafe impl Send for PageMapping {}
-// SAFETY: as above: shared access is atomic only.
+// SAFETY: as above: shared access is atomic, and a plain copy is of a range no other thread
+// touches while it runs.
 #[allow(unsafe_code)]
 unsafe impl Sync for PageMapping {}
 
 impl PageMapping {
     #[allow(unsafe_code)]
     fn map(space: BorrowedFd<'_>, offset: u64, len: usize) -> Result<PageMapping, Errno> {
+        // Every mapping holds at least one whole page: `head_words` rests on it.
+        if len < PAGE_SIZE {
+            return Err(Errno::EINVAL);
+        }
         let offset = libc::off_t::try_from(offset).map_err(|_| Errno::EINVAL)?;
         // SAFETY: a new shared mapping at an address the kernel chooses; it aliases no memory of
         // the sentry, and this value owns it until its drop.
@@ -766,6 +783,167 @@ impl PageMapping {
         }
         // SAFETY: as for `word32`, with an 8-aligned word.
         Some(unsafe { AtomicU64::from_ptr(self.ptr.as_ptr().add(offset).cast()) })
+    }
+
+    /// `N` 64-bit words from `offset`, checked once: `None` past the end or off a word.
+    #[allow(unsafe_code)]
+    #[inline]
+    pub fn words64<const N: usize>(&self, offset: usize) -> Option<&[AtomicU64; N]> {
+        let bytes = N.checked_mul(8)?;
+        if !offset.is_multiple_of(8) || offset.checked_add(bytes)? > self.len {
+            return None;
+        }
+        // SAFETY: the words lie inside the mapping, which lives as long as `self`, and are
+        // 8-aligned (the mapping starts on a page); the memory is accessed atomically only.
+        Some(unsafe { &*self.ptr.as_ptr().add(offset).cast::<[AtomicU64; N]>() })
+    }
+
+    /// The first `N` 64-bit words, with no check at run time: every mapping holds at least a
+    /// page (`map` refuses less), and `N` words fit in a page, which the build asserts.
+    #[allow(unsafe_code)]
+    #[inline(always)]
+    pub fn head_words<const N: usize>(&self) -> &[AtomicU64; N] {
+        const { assert!(N * 8 <= PAGE_SIZE) };
+        // SAFETY: the mapping holds at least `PAGE_SIZE` bytes from a page boundary, so the `N`
+        // words lie inside it and are aligned; the memory is accessed atomically only.
+        unsafe { &*self.ptr.as_ptr().cast::<[AtomicU64; N]>() }
+    }
+
+    /// The 32-bit word at the fixed `OFFSET` of the first page, with no check at run time.
+    #[allow(unsafe_code)]
+    #[inline(always)]
+    pub fn head_word32<const OFFSET: usize>(&self) -> &AtomicU32 {
+        const { assert!(OFFSET.is_multiple_of(4) && OFFSET + 4 <= PAGE_SIZE) };
+        // SAFETY: as for `head_words`: the word lies in the first page and is aligned.
+        unsafe { AtomicU32::from_ptr(self.ptr.as_ptr().add(OFFSET).cast()) }
+    }
+
+    /// Whether whole words from the 8-aligned `offset` covering `len` bytes lie inside.
+    fn holds_words(&self, offset: usize, len: usize) -> bool {
+        offset.is_multiple_of(8)
+            && len
+                .div_ceil(8)
+                .checked_mul(8)
+                .and_then(|n| offset.checked_add(n))
+                .is_some_and(|end| end <= self.len)
+    }
+
+    /// Stores `bytes` from the 8-aligned `offset` by whole words with relaxed stores, the last
+    /// partial word padded with zeros. `false`, with nothing stored, past the end or off a word.
+    #[allow(unsafe_code)]
+    pub fn store_bytes(&self, offset: usize, bytes: &[u8]) -> bool {
+        if !self.holds_words(offset, bytes.len()) {
+            return false;
+        }
+        let (words, rest) = bytes.as_chunks::<8>();
+        let mut at = offset;
+        for word in words {
+            // SAFETY: `holds_words` proved the word inside the mapping and aligned.
+            unsafe { AtomicU64::from_ptr(self.ptr.as_ptr().add(at).cast()) }
+                .store(u64::from_le_bytes(*word), Ordering::Relaxed);
+            at += 8;
+        }
+        if !rest.is_empty() {
+            let mut last = [0u8; 8];
+            last[..rest.len()].copy_from_slice(rest);
+            // SAFETY: as above: the padded last word is inside.
+            unsafe { AtomicU64::from_ptr(self.ptr.as_ptr().add(at).cast()) }
+                .store(u64::from_le_bytes(last), Ordering::Relaxed);
+        }
+        true
+    }
+
+    /// Fills `buf` from the 8-aligned `offset` by whole words with relaxed loads, the last word
+    /// cut. `false`, with `buf` untouched, past the end or off a word.
+    #[allow(unsafe_code)]
+    pub fn load_bytes(&self, offset: usize, buf: &mut [u8]) -> bool {
+        if !self.holds_words(offset, buf.len()) {
+            return false;
+        }
+        let mut at = offset;
+        for chunk in buf.chunks_mut(8) {
+            // SAFETY: `holds_words` proved the word inside the mapping and aligned.
+            let word = unsafe { AtomicU64::from_ptr(self.ptr.as_ptr().add(at).cast()) }
+                .load(Ordering::Relaxed)
+                .to_le_bytes();
+            chunk.copy_from_slice(&word[..chunk.len()]);
+            at += 8;
+        }
+        true
+    }
+
+    /// Appends `len` bytes from the 8-aligned `offset` to `out` by whole words, checked once.
+    /// `false`, with `out` untouched, past the end or off a word.
+    #[allow(unsafe_code)]
+    pub fn append_bytes(&self, offset: usize, len: usize, out: &mut Vec<u8>) -> bool {
+        if !self.holds_words(offset, len) {
+            return false;
+        }
+        let start = out.len();
+        let words = len.div_ceil(8);
+        out.reserve(words * 8);
+        for k in 0..words {
+            // SAFETY: `holds_words` proved every word inside the mapping and aligned.
+            let word = unsafe { AtomicU64::from_ptr(self.ptr.as_ptr().add(offset + 8 * k).cast()) }
+                .load(Ordering::Relaxed);
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        out.truncate(start + len);
+        true
+    }
+
+    /// Copies `bytes` to `offset` with one plain copy. `false`, with nothing copied, past the
+    /// end.
+    ///
+    /// # Safety
+    ///
+    /// No other thread, and no enter, reads or writes the range during the call.
+    #[allow(unsafe_code)]
+    #[inline]
+    pub unsafe fn copy_private(&self, offset: usize, bytes: &[u8]) -> bool {
+        if offset
+            .checked_add(bytes.len())
+            .is_none_or(|end| end > self.len)
+        {
+            return false;
+        }
+        // SAFETY: the range lies inside the mapping, and the caller promises that nothing else
+        // touches it during the copy; `bytes` is the sentry's own memory, not the mapping.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                self.ptr.as_ptr().add(offset),
+                bytes.len(),
+            );
+        }
+        true
+    }
+
+    /// Fills `buf` from `offset` with one plain copy. `false`, with `buf` untouched, past the
+    /// end.
+    ///
+    /// # Safety
+    ///
+    /// No other thread, and no enter, writes the range during the call.
+    #[allow(unsafe_code)]
+    #[inline]
+    pub unsafe fn load_private(&self, offset: usize, buf: &mut [u8]) -> bool {
+        if offset
+            .checked_add(buf.len())
+            .is_none_or(|end| end > self.len)
+        {
+            return false;
+        }
+        // SAFETY: the range lies inside the mapping, and the caller promises that nothing
+        // writes it during the copy; `buf` is the sentry's own memory.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.ptr.as_ptr().add(offset),
+                buf.as_mut_ptr(),
+                buf.len(),
+            );
+        }
+        true
     }
 }
 

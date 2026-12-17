@@ -27,7 +27,7 @@ use super::channel::Maker;
 use super::pool::Pool;
 use super::scratch::{OwnIdentity, Scratch};
 use super::space::{LinuxSpace, Shared};
-use super::sys::{self, RESOLVE_NO_XDEV, args, call, cpath, errno, plain};
+use super::sys::{self, args, call, cpath, errno, plain};
 
 /// A plain thread's stack.
 pub const THREAD_STACK: usize = 512 * 1024;
@@ -65,14 +65,12 @@ pub struct LinuxHost {
     identity: Identity,
     pid: i32,
     binds: Mutex<Vec<LauncherBind>>,
-    /// The directories of the binds of one file: a lookup from one drops `RESOLVE_NO_XDEV`,
-    /// because the one name below it is a mount.
-    file_dirs: Vec<i32>,
     fpu: OnceLock<usize>,
     xfeatures: u64,
     signalfd: AtomicI32,
-    /// Filesystem magics by device: read at most closes, written once a device.
-    magics: RwLock<HashMap<u64, i64>>,
+    /// Filesystem magics by device: a short list searched by device, read at most closes,
+    /// written once a device.
+    magics: RwLock<Vec<(u64, i64)>>,
     pool: Pool,
     reuse: AtomicBool,
     /// The maker: network namespaces and tenant tmpfs mounts.
@@ -96,6 +94,9 @@ thread_local! {
     static WORN: RefCell<Option<FileIdentity>> = const { RefCell::new(None) };
     static LAST_CLOSE: Cell<(i32, i32)> = const { Cell::new((-1, 0)) };
     static USAGE_BASE: Cell<Usage> = Cell::new(Usage::default());
+    /// The calling thread's scheduling clock when it took its current tenant thread: its own run
+    /// time is one read of its clock less this, with no lock and no lookup by ID.
+    static OWN_CLOCK_BASE: Cell<u64> = const { Cell::new(0) };
 }
 
 /// The CPU clock base of each pooled sentry thread, by host thread ID: its scheduling,
@@ -187,24 +188,28 @@ impl LinuxHost {
             .clear();
     }
 
-    /// The magic of the filesystem of `fd`, kept by device: one `fstat` a call, and one `fstatfs`
-    /// a device. `None` where either fails.
-    fn magic_of(&self, fd: i32) -> Option<i64> {
-        let st = sys::fstat(fd).ok()?;
+    /// The magic of the filesystem of `fd`, kept by device: an `fstat` only where the caller
+    /// does not know the device, and one `fstatfs` a device. `None` where either fails.
+    fn magic_of(&self, fd: i32, dev: Option<u64>) -> Option<i64> {
+        let dev = match dev {
+            Some(dev) => dev,
+            None => sys::fstat(fd).ok()?.st_dev,
+        };
         let kept = self
             .magics
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&st.st_dev)
-            .copied();
+            .iter()
+            .find(|(d, _)| *d == dev)
+            .map(|&(_, m)| m);
         if kept.is_some() {
             return kept;
         }
         let magic = sys::fstatfs(fd).ok()?.f_type;
-        self.magics
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(st.st_dev, magic);
+        let mut magics = self.magics.write().unwrap_or_else(|e| e.into_inner());
+        if !magics.iter().any(|(d, _)| *d == dev) {
+            magics.push((dev, magic));
+        }
         Some(magic)
     }
 
@@ -219,9 +224,9 @@ impl LinuxHost {
             .collect();
         let shared = Arc::new(Shared {
             spare: parts.spare,
-            spare_serial: 0,
             text: parts.text,
             pages: Mutex::new(Vec::new()),
+            file_dirs,
         });
         Ok(Arc::new(LinuxHost {
             device: parts.device,
@@ -233,11 +238,10 @@ impl LinuxHost {
             identity: parts.identity,
             pid: parts.pid,
             binds: Mutex::new(parts.binds),
-            file_dirs,
             fpu: OnceLock::new(),
             xfeatures: super::cpu::xcr0(),
             signalfd: AtomicI32::new(-1),
-            magics: RwLock::new(HashMap::new()),
+            magics: RwLock::new(Vec::new()),
             reuse: AtomicBool::new(true),
             maker: Maker::new(parts.maker, parts.mount_ns),
             sys_trees: parts.sys_trees,
@@ -277,11 +281,7 @@ impl LinuxHost {
     /// The resolve flags of a lookup from `dir`: a directory of a bind of one file drops
     /// `RESOLVE_NO_XDEV`.
     fn scope(&self, dir: i32, resolve: u64) -> u64 {
-        if self.file_dirs.contains(&dir) {
-            resolve & !RESOLVE_NO_XDEV
-        } else {
-            resolve
-        }
+        self.shared.scope(dir, resolve)
     }
 }
 
@@ -349,23 +349,30 @@ pub fn exec_reopen(fd: i32) -> SysResult<ExecFile> {
     file
 }
 
+/// One aligned word of a registered page, read as the atomic word the switcher writes.
+///
+/// The caller passes the start of a live 8 KiB page mapping registered by its thread, which
+/// removes it from the registry under the lock the caller holds before it unmaps, and an aligned
+/// offset of a 64-bit field inside it.
+#[allow(unsafe_code)]
+fn page_word(addr: usize, off: usize) -> u64 {
+    // SAFETY: the caller's contract: the word is inside a live mapping and aligned; another
+    // thread or the kernel writes it only as a whole word, and a stale word is a value of a
+    // moment before.
+    let word = unsafe { std::sync::atomic::AtomicU64::from_ptr((addr + off) as *mut u64) };
+    word.load(Ordering::Relaxed)
+}
+
 /// Reads the call slot of a page: the exit's number and the first three arguments, when the
 /// page holds a system call exit.
-#[allow(unsafe_code)]
 fn page_words(addr: usize) -> Option<(u64, [u64; 3])> {
     use agentrun_aspace_sys::page::offsets;
-    let word = |off: usize| {
-        // SAFETY: `addr` is the start of a live 8 KiB page mapping registered by its thread,
-        // which removes it from the registry under the same lock before it unmaps; the read is a
-        // volatile word read of a page the kernel may write at once, and a stale word is a value
-        // of a moment before.
-        unsafe { std::ptr::read_volatile((addr + off) as *const u64) }
-    };
-    let reason = word(offsets::EXIT_REASON) as u32;
-    if reason != 1 {
+    let word = |off: usize| page_word(addr, off);
+    let exit = word(offsets::EXIT_REASON);
+    if exit as u32 != 1 {
         return None;
     }
-    let code = word(offsets::EXIT_REASON) >> 32;
+    let code = exit >> 32;
     let regs = offsets::REGS;
     Some((
         code,
@@ -379,7 +386,6 @@ fn page_words(addr: usize) -> Option<(u64, [u64; 3])> {
 
 /// Reads the four answer counts of a page: answered reads, their bytes, answered writes, their
 /// bytes. Only the switcher writes them, the thread itself.
-#[allow(unsafe_code)]
 fn page_counts(addr: usize) -> [u64; 4] {
     use agentrun_aspace_sys::page::offsets;
     [
@@ -388,13 +394,7 @@ fn page_counts(addr: usize) -> [u64; 4] {
         offsets::ANSWERED_WRITES,
         offsets::ANSWERED_WRITE_BYTES,
     ]
-    .map(|off| {
-        // SAFETY: `addr` is the start of a live 8 KiB page mapping registered by its thread,
-        // which removes it from the registry under the lock the caller holds before it unmaps;
-        // the offset is an aligned 64-bit field of page 0, and a stale word is a value of a
-        // moment before.
-        unsafe { std::ptr::read_volatile((addr + off) as *const u64) }
-    })
+    .map(|off| page_word(addr, off))
 }
 
 /// Arms or disarms `O_ASYNC` of a real descriptor for the watcher: `F_SETOWN_EX` naming process
@@ -482,6 +482,19 @@ fn clock(id: i32) -> SysResult<libc::timespec> {
         tv_sec: 0,
         tv_nsec: 0,
     };
+    // A CPU clock goes straight to the kernel: the vDSO's fallback would make the call from
+    // outside the sentry's text, which its filter refuses.
+    if id < 0 || id == libc::CLOCK_PROCESS_CPUTIME_ID || id == libc::CLOCK_THREAD_CPUTIME_ID {
+        #[allow(unsafe_code)]
+        // SAFETY: the call writes one `timespec` at `ts`, borrowed mutably for the call.
+        unsafe {
+            sys::call(
+                libc::SYS_clock_gettime,
+                sys::args(&[id as u32 as u64, std::ptr::from_mut(&mut ts) as u64]),
+            )
+        }?;
+        return Ok(ts);
+    }
     #[allow(unsafe_code)]
     // SAFETY: the call writes one `timespec` at `ts`, borrowed mutably for the call.
     let r = unsafe { libc::clock_gettime(id, &mut ts) };
@@ -536,6 +549,7 @@ pub fn take_usage_base() {
             .insert(tid, [u.voluntary_switches, u.involuntary_switches]);
     }
     if let Ok(base) = thread_clocks(tid) {
+        OWN_CLOCK_BASE.with(|b| b.set(base[0]));
         CLOCK_BASES
             .lock()
             .get_or_insert_with(HashMap::new)
@@ -546,6 +560,7 @@ pub fn take_usage_base() {
 /// Forgets the CPU clock base of the calling thread, at its end.
 pub fn drop_clock_base() {
     let tid = sys::gettid();
+    OWN_CLOCK_BASE.with(|b| b.set(0));
     if let Some(m) = CLOCK_BASES.lock().as_mut() {
         m.remove(&tid);
     }
@@ -624,8 +639,35 @@ pub fn setgroups(groups: &[u32]) -> SysResult<()> {
     .map(drop)
 }
 
+/// The fields of `statx` the identity of an open needs: the type and the inode.
+const STATX_TYPE: u32 = 0x1;
+const STATX_INO: u32 = 0x100;
+
+/// The mode an open passes: only a create's (`O_CREAT`, or the bit of `O_TMPFILE`), else 0,
+/// which `openat2` requires where `openat` would ignore it.
+fn open_mode(flags: u32, mode: u32) -> u32 {
+    // The bit of `O_TMPFILE` without `O_DIRECTORY`, which the kernel's own test names.
+    const TMPFILE_BIT: u32 = 0o20_000_000;
+    if flags & (libc::O_CREAT as u32 | TMPFILE_BIT) != 0 {
+        mode
+    } else {
+        0
+    }
+}
+
+/// The identity of a file from its statx record: type, device and inode.
+pub fn file_id_of_statx(b: &[u8; 256]) -> FileId {
+    let u32_at = |o: usize| u32::from_ne_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+    let mode = u32::from(u16::from_ne_bytes([b[28], b[29]]));
+    FileId {
+        kind: mode & libc::S_IFMT,
+        dev: make_dev(u32_at(136), u32_at(140)),
+        ino: u64::from(u32_at(32)) | (u64::from(u32_at(36)) << 32),
+    }
+}
+
 /// The statx record of a stat answer.
-fn stat_of_statx(b: &[u8; 256]) -> Stat {
+pub fn stat_of_statx(b: &[u8; 256]) -> Stat {
     let u32_at = |o: usize| u32::from_ne_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
     let u64_at = |o: usize| u64::from(u32_at(o)) | (u64::from(u32_at(o + 4)) << 32);
     let time = |o: usize| (u64_at(o) as i64, i64::from(u32_at(o + 8)));
@@ -925,6 +967,22 @@ impl HostCore for LinuxHost {
         Ok(split_cpu(now, base))
     }
 
+    /// The own thread's run time is one read of its own clock less its kept base; another's, its
+    /// scheduling clock less its base.
+    fn thread_runtime(&self, tid: i32) -> SysResult<u64> {
+        if tid == 0 || tid == self.gettid() {
+            let now = ts_ns(&clock(libc::CLOCK_THREAD_CPUTIME_ID)?);
+            return Ok(now.saturating_sub(OWN_CLOCK_BASE.with(Cell::get)));
+        }
+        let now = ts_ns(&clock(thread_clock(tid, 2))?);
+        let base = CLOCK_BASES
+            .lock()
+            .as_ref()
+            .and_then(|m| m.get(&tid).map(|b| b[0]))
+            .unwrap_or_default();
+        Ok(now.saturating_sub(base))
+    }
+
     fn own_usage(&self) -> SysResult<Usage> {
         let now = rusage_thread()?;
         let base = USAGE_BASE.with(Cell::get);
@@ -1043,6 +1101,8 @@ impl HostMm for LinuxHost {
     }
 
     fn sched_getaffinity(&self, tid: i32, buf: &mut [u8]) -> SysResult<usize> {
+        // The calling thread asks for thread 0: no lookup of its ID in the kernel.
+        let tid = if tid == self.gettid() { 0 } else { tid };
         super::sched::get_affinity(tid, buf)
     }
 
@@ -1099,13 +1159,13 @@ impl HostFs for LinuxHost {
         sys::close(copy as i32)
     }
 
-    fn flushes_at_close(&self, fd: i32) -> bool {
-        self.magic_of(fd)
+    fn flushes_at_close(&self, fd: i32, dev: Option<u64>) -> bool {
+        self.magic_of(fd, dev)
             .is_none_or(|m| m == NFS_MAGIC || m == FUSE_MAGIC)
     }
 
-    fn runs_direct(&self, fd: i32) -> bool {
-        match self.magic_of(fd).map(fs_answers) {
+    fn runs_direct(&self, fd: i32, dev: Option<u64>) -> bool {
+        match self.magic_of(fd, dev).map(fs_answers) {
             Some(FsAnswers::Every) => true,
             // A FUSE daemon may open a file as a stream, which the answer would read at a position.
             Some(FsAnswers::IfSeeks) => plain(
@@ -1174,13 +1234,27 @@ impl HostFs for LinuxHost {
         mode: u32,
         resolve: u64,
     ) -> SysResult<(i32, FileId)> {
-        let fd = sys::openat2(
-            dir,
-            path,
-            u64::from(flags) | libc::O_CLOEXEC as u64,
-            u64::from(mode),
-            self.scope(dir, resolve),
-        )?;
+        let mode = open_mode(flags, mode);
+        let flags = u64::from(flags) | libc::O_CLOEXEC as u64;
+        let scope = self.scope(dir, resolve);
+        // A bound thread opens and learns the identity in one request by its page.
+        if !path.is_empty() && super::space::by_page() {
+            return sys::with_cpath(path, |c| {
+                let mut statx = [0u8; 256];
+                let how = device::OpenHow {
+                    flags,
+                    mode: u64::from(mode),
+                    resolve: scope,
+                };
+                let fd =
+                    device::open_statx(Via::Page, dir, c, how, STATX_TYPE | STATX_INO, &mut statx)?;
+                Ok((
+                    std::os::fd::IntoRawFd::into_raw_fd(fd),
+                    file_id_of_statx(&statx),
+                ))
+            });
+        }
+        let fd = sys::openat2(dir, path, flags, u64::from(mode), scope)?;
         match sys::fstat(fd) {
             Ok(st) => Ok((
                 fd,
@@ -1383,6 +1457,10 @@ impl HostFs for LinuxHost {
             )
         }
         .map(drop)
+    }
+
+    fn chmod_open(&self, fd: i32, mode: u32) -> SysResult<()> {
+        sys::plain(libc::SYS_fchmod, args(&[fd as u64, u64::from(mode)])).map(drop)
     }
 
     #[allow(unsafe_code)]

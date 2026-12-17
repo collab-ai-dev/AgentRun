@@ -20,7 +20,7 @@ use crate::io::locks::{
 };
 use crate::io::rw::fsize_allowed;
 use crate::io::sig::raise_thread;
-use crate::io::user::{read, write};
+use crate::io::user::{land, read};
 use crate::kernel::Kernel;
 use crate::lock::Lock;
 use crate::map::{FastMap, fast_map};
@@ -67,6 +67,8 @@ pub const LOCK_MAND: u32 = 32;
 
 /// The status flags `F_SETFL` changes.
 pub const SETFL_MASK: u32 = O_APPEND | O_NONBLOCK | O_DIRECT | O_ASYNC | O_NOATIME;
+/// The status flags the real descriptor keeps: `O_NONBLOCK` and `O_ASYNC` stay the sentry's.
+const GUEST_KEPT: u32 = O_APPEND | O_DIRECT | O_NOATIME;
 /// A blocking `flock` retries every 10 ms.
 pub const FLOCK_RETRY_NS: u64 = 10_000_000;
 
@@ -197,7 +199,7 @@ fn set_owner_of(ctx: &ThreadContext, file: &FileRef, kind: i32, id: i32) {
         ctx.process.pidns().global_id(id).unwrap_or(0)
     };
     let signal = ctx.kernel.io.owners.get(file).signal;
-    let creds = ctx.thread.creds.get();
+    let creds = ctx.creds();
     ctx.kernel.io.owners.set(
         file,
         Owner {
@@ -231,12 +233,12 @@ fn sys_fcntl(ctx: &mut ThreadContext) -> SysResult<u64> {
             let n = crate::fs::fd::install(ctx, file, min as i32, cmd == F_DUPFD_CLOEXEC)?;
             Ok(n as u64)
         }
-        F_GETFD => Ok(u64::from(crate::fs::fd::table(ctx).cloexec(fd)?)),
+        F_GETFD => Ok(u64::from(crate::fs::fd::table_ref(ctx).cloexec(fd)?)),
         F_SETFD => {
-            crate::fs::fd::table(ctx).set_cloexec(fd, arg & FD_CLOEXEC != 0)?;
+            crate::fs::fd::table_ref(ctx).set_cloexec(fd, arg & FD_CLOEXEC != 0)?;
             Ok(0)
         }
-        F_GETFL => Ok(u64::from(file.getfl())),
+        F_GETFL => Ok(u64::from(getfl(ctx, &file))),
         F_SETFL => setfl(ctx, fd, &file, arg as u32),
         F_GETOWN => Ok(get_owner(ctx, &file) as u64),
         F_SETOWN => set_owner(ctx, &file, arg as i32).map(|()| 0),
@@ -246,7 +248,7 @@ fn sys_fcntl(ctx: &mut ThreadContext) -> SysResult<u64> {
             let mut b = [0u8; 8];
             b[..4].copy_from_slice(&o.kind.to_ne_bytes());
             b[4..].copy_from_slice(&local.to_ne_bytes());
-            write(ctx, arg, &b)?;
+            land(ctx, arg, &b)?;
             Ok(0)
         }
         F_SETOWN_EX => {
@@ -297,16 +299,35 @@ fn sys_fcntl(ctx: &mut ThreadContext) -> SysResult<u64> {
     }
 }
 
+/// `F_GETFL`: the file's status. A description shared with a process outside the sentry answers
+/// the flags the real descriptor keeps as the guest has them now, since that process may have
+/// changed them; the file's own copy stays as it is, and a failed look answers it.
+fn getfl(ctx: &ThreadContext, file: &FileRef) -> u32 {
+    let status = file.getfl();
+    if !file.shared_out() {
+        return status;
+    }
+    let Some(raw) = file.raw() else {
+        return status;
+    };
+    match ctx.kernel.host().io_fcntl(raw, F_GETFL, 0) {
+        Ok(real) => (status & !GUEST_KEPT) | (real as u32 & GUEST_KEPT),
+        Err(_) => status,
+    }
+}
+
 /// `F_SETFL`: the real descriptor's flags first, then the arm of `O_ASYNC`, then the file's
 /// flags last, so a failed change leaves the file as it was: a failed arm puts the real
-/// descriptor's flags back.
+/// descriptor's flags back. The real descriptor is asked only when the flags it keeps change,
+/// unless a process outside the sentry shares the description: the file's copy may then be stale,
+/// and the request always goes.
 fn setfl(ctx: &mut ThreadContext, fd: i32, file: &FileRef, flags: u32) -> SysResult<u64> {
     let old = file.status();
     let new = (old & !SETFL_MASK) | (flags & SETFL_MASK);
     match file.raw() {
         Some(raw) => {
-            let guest = new & (O_APPEND | O_DIRECT | O_NOATIME);
-            if guest != old & (O_APPEND | O_DIRECT | O_NOATIME) {
+            let guest = new & GUEST_KEPT;
+            if guest != old & GUEST_KEPT || file.shared_out() {
                 ctx.kernel
                     .host()
                     .io_fcntl(raw, F_SETFL, u64::from(guest | O_NONBLOCK))?;
@@ -316,10 +337,7 @@ fn setfl(ctx: &mut ThreadContext, fd: i32, file: &FileRef, flags: u32) -> SysRes
             if new & O_DIRECT != 0 {
                 return Err(Errno::EINVAL);
             }
-            if new & O_NOATIME != 0
-                && old & O_NOATIME == 0
-                && !ctx.thread.creds.get().has(CAP_FOWNER)
-            {
+            if new & O_NOATIME != 0 && old & O_NOATIME == 0 && !ctx.creds().has(CAP_FOWNER) {
                 return Err(Errno::EPERM);
             }
         }
@@ -328,7 +346,7 @@ fn setfl(ctx: &mut ThreadContext, fd: i32, file: &FileRef, flags: u32) -> SysRes
         && let Err(e) = crate::io::asyncio::arm(ctx, fd, file, new & O_ASYNC != 0)
     {
         if let Some(raw) = file.raw() {
-            let guest = old & (O_APPEND | O_DIRECT | O_NOATIME);
+            let guest = old & GUEST_KEPT;
             let _ = ctx
                 .kernel
                 .host()
@@ -387,7 +405,9 @@ fn region(
     Ok((a as u64, b as u64))
 }
 
-/// Writes the conflict `F_GETLK` found, or `F_UNLCK`, back into the caller's `struct flock`.
+/// Writes the conflict `F_GETLK` found, or `F_UNLCK`, back into the caller's `struct flock`, as
+/// an answer that lands at the thread's return: the call just read the same bytes, so only a
+/// page that cannot be written fails, and that failure answers `EFAULT` at the return as well.
 fn write_conflict(
     ctx: &mut ThreadContext,
     arg: u64,
@@ -407,7 +427,10 @@ fn write_conflict(
                 (r.end - r.start + 1) as i64
             };
             b[16..24].copy_from_slice(&len.to_ne_bytes());
-            let pid = if r.owner & OFD_OWNER != 0 {
+            let pid = if r.owner == 0 {
+                // A holder outside the sentry, whose guest process means nothing here.
+                0
+            } else if r.owner & OFD_OWNER != 0 {
                 -1
             } else {
                 ctx.process.pidns().local_id(r.pid).unwrap_or(0)
@@ -415,7 +438,7 @@ fn write_conflict(
             b[24..28].copy_from_slice(&pid.to_ne_bytes());
         }
     }
-    write(ctx, arg, &b)?;
+    land(ctx, arg, &b)?;
     Ok(0)
 }
 
@@ -441,7 +464,7 @@ fn record_lock(
         return Err(Errno::EINVAL);
     }
     let ofd = matches!(cmd, F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW);
-    let table_owner = crate::fs::fd::table(ctx).owner();
+    let table_owner = crate::fs::fd::table_ref(ctx).owner();
     let owner = if ofd { file_owner(file) } else { table_owner };
     let key = LockKey::of(file);
     let locks = Arc::clone(&ctx.kernel.io.locks);
@@ -449,7 +472,10 @@ fn record_lock(
         if (cmd == F_GETLK && kind == F_UNLCK) || (cmd == F_OFD_GETLK && pid != 0) {
             return Err(Errno::EINVAL);
         }
-        let found = locks.test(&key, owner, first, last, kind == F_WRLCK);
+        let write = kind == F_WRLCK;
+        let found = locks
+            .test(&key, owner, first, last, write)
+            .or_else(|| locks.outside(&**ctx.kernel.host(), file.raw(), first, last, write));
         return write_conflict(ctx, arg, b, found);
     }
     if ofd && pid != 0 {
@@ -474,6 +500,7 @@ fn record_lock(
             _ => None,
         },
         pid: ctx.process.id(),
+        real: file.raw(),
     };
     if req.write.is_some() {
         if ofd {
@@ -491,7 +518,7 @@ fn record_lock(
     // A POSIX lock whose descriptor another thread closed meanwhile is undone.
     if !ofd
         && req.write.is_some()
-        && !crate::fs::fd::table(ctx)
+        && !crate::fs::fd::table_ref(ctx)
             .get(fd)
             .is_some_and(|f| Arc::ptr_eq(&f, file))
     {
@@ -503,8 +530,9 @@ fn record_lock(
 }
 
 /// Takes a lock of the table: busy answers `EAGAIN`, or with `blocking` sleeps until a wake of
-/// the file (a POSIX request first walks the wait graph: `EDEADLK`); an interrupt answers
-/// `ERESTARTSYS`.
+/// the file (a POSIX request first walks the wait graph: `EDEADLK`); a range a holder outside the
+/// sentry holds is asked again every [`FLOCK_RETRY_NS`], since no sentry owner wakes it; an
+/// interrupt answers `ERESTARTSYS`.
 fn take_lock(
     ctx: &ThreadContext,
     locks: &Arc<LockTable>,
@@ -513,38 +541,69 @@ fn take_lock(
     posix: bool,
 ) -> SysResult<()> {
     let host = Arc::clone(ctx.kernel.host());
-    let blocker = match locks.set(&*host, req) {
-        Ok(()) => return Ok(()),
-        Err(Refused::Errno(e)) => return Err(e),
-        Err(Refused::Busy(_)) if !blocking => return Err(Errno::EAGAIN),
-        Err(Refused::Busy(owner)) => owner,
-    };
-    if posix {
-        locks.wait_for(req.owner, blocker)?;
-    }
-    // Each look registers the waiter under the shard's lock when it finds a conflict, so a
-    // change after the look wakes the sleep that follows it.
-    let got = ctx.thread.block_until(&host, None, Watch::Park, |_| {
-        match locks.set_or_wait(&*host, req, Some(&ctx.thread)) {
-            Ok(()) => Some(Ok(())),
-            Err(Refused::Busy(_)) => None,
-            Err(Refused::Errno(e)) => Some(Err(e)),
+    loop {
+        let blocker = match locks.set(&*host, req) {
+            Ok(()) => return Ok(()),
+            Err(Refused::Errno(e)) => return Err(e),
+            Err(Refused::Busy(_) | Refused::Outside) if !blocking => return Err(Errno::EAGAIN),
+            Err(Refused::Outside) => {
+                retry_pause(ctx, &host)?;
+                continue;
+            }
+            Err(Refused::Busy(owner)) => owner,
+        };
+        if posix {
+            locks.wait_for(req.owner, blocker)?;
         }
-    });
-    locks.remove_waiter(&req.key, &ctx.thread);
-    if posix {
-        locks.done_waiting(req.owner);
+        // Each look registers the waiter under the shard's lock when it finds a conflict, so a
+        // change after the look wakes the sleep that follows it.
+        let got = ctx.thread.block_until(&host, None, Watch::Park, |_| {
+            match locks.set_or_wait(&*host, req, Some(&ctx.thread)) {
+                Ok(()) => Some(Ok(())),
+                Err(Refused::Busy(_)) => None,
+                Err(refused) => Some(Err(refused)),
+            }
+        });
+        locks.remove_waiter(&req.key, &ctx.thread);
+        if posix {
+            locks.done_waiting(req.owner);
+        }
+        match got {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(Refused::Errno(e))) => return Err(e),
+            // The sentry's owners left the range and the guest's holder has it: ask again.
+            Ok(Err(Refused::Outside)) => retry_pause(ctx, &host)?,
+            Ok(Err(Refused::Busy(_))) => {}
+            Err(WaitEnd::Interrupted) => return Err(Errno::ERESTARTSYS),
+            Err(WaitEnd::Timeout) => return Err(Errno::EAGAIN),
+            Err(WaitEnd::Error(e)) => return Err(e),
+        }
     }
-    match got {
-        Ok(r) => r,
+}
+
+/// The pause of a request that asks again: [`FLOCK_RETRY_NS`], or `ERESTARTSYS` where a signal
+/// ends it.
+fn retry_pause(ctx: &ThreadContext, host: &Arc<dyn crate::platform::Host>) -> SysResult<()> {
+    let deadline = Deadline {
+        at_ns: crate::platform::monotonic_ns(&**host) + FLOCK_RETRY_NS,
+        slack: false,
+    };
+    match ctx
+        .thread
+        .block_until(host, Some(deadline), Watch::Park, |_| None::<()>)
+    {
         Err(WaitEnd::Interrupted) => Err(Errno::ERESTARTSYS),
-        Err(WaitEnd::Timeout) => Err(Errno::EAGAIN),
         Err(WaitEnd::Error(e)) => Err(e),
+        _ => Ok(()),
     }
 }
 
 /// The release of a descriptor table's POSIX locks on a file whose number went.
 pub fn release_posix(kernel: &Kernel, owner: u64, file: &OpenFile) {
+    // While no lock was ever set, no key is built.
+    if !kernel.io.locks.made() {
+        return;
+    }
     kernel
         .io
         .locks
@@ -574,6 +633,8 @@ fn sentry_flock(ctx: &mut ThreadContext, file: &FileRef, op: u32) -> SysResult<u
         end: OFFSET_MAX,
         write,
         pid: 0,
+        // A file of the sentry's own trees: the guest kernel knows no descriptor of it.
+        real: None,
     };
     match take_lock(ctx, &locks, &req, op & LOCK_NB == 0, false) {
         Err(e) if e == Errno::EAGAIN => Err(Errno::EWOULDBLOCK),
@@ -601,17 +662,7 @@ fn sys_flock(ctx: &mut ThreadContext) -> SysResult<u64> {
     loop {
         match host.io_flock(raw, base | LOCK_NB) {
             Err(e) if e == Errno::EAGAIN && op & LOCK_NB == 0 => {
-                let deadline = Deadline {
-                    at_ns: crate::platform::monotonic_ns(&*host) + FLOCK_RETRY_NS,
-                    slack: false,
-                };
-                match ctx
-                    .thread
-                    .block_until(&host, Some(deadline), Watch::Park, |_| None::<()>)
-                {
-                    Err(WaitEnd::Interrupted) => return Err(Errno::ERESTARTSYS),
-                    _ => continue,
-                }
+                retry_pause(ctx, &host)?;
             }
             Err(e) if e == Errno::EAGAIN => return Err(Errno::EWOULDBLOCK),
             other => return other.map(|()| 0),

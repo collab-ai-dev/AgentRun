@@ -84,10 +84,17 @@ impl Hangups {
     }
 
     /// Sends the queued hang-ups, holding no lock; one load while none is queued.
+    #[inline]
     pub fn deliver(&self, kernel: &Kernel) {
         if self.queued.load(Ordering::Acquire) == 0 {
             return;
         }
+        self.deliver_queued(kernel);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn deliver_queued(&self, kernel: &Kernel) {
         let groups = std::mem::take(&mut *self.groups.lock());
         self.queued.fetch_sub(groups.len() as u64, Ordering::AcqRel);
         for pgid in groups {
@@ -170,15 +177,18 @@ static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug)]
 pub struct Devpts {
     id: u64,
+    /// The instance's number: 0 the first, else the one its mount was given.
+    number: u32,
     pub options: Options,
     terminals: Lock<BTreeMap<u32, Arc<Terminal>>>,
     hangups: Arc<Hangups>,
 }
 
 impl Devpts {
-    pub fn new(options: Options, hangups: Arc<Hangups>) -> Arc<Devpts> {
+    pub fn new(number: u32, options: Options, hangups: Arc<Hangups>) -> Arc<Devpts> {
         Arc::new(Devpts {
             id: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
+            number,
             options,
             terminals: Lock::with_class(BTreeMap::new(), "pseudo::pty terminals"),
             hangups,
@@ -187,6 +197,11 @@ impl Devpts {
 
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// The instance's number, which names its tree and its device.
+    pub fn number(&self) -> u32 {
+        self.number
     }
 
     /// The live nodes: a node exists while its master is open.
@@ -346,9 +361,8 @@ fn wait_mirror(ctx: &ThreadContext, fd: i32, deadline: Option<Deadline>) -> Resu
         events: POLLIN,
         revents: 0,
     }];
-    let host = Arc::clone(ctx.kernel.host());
     ctx.thread
-        .block_until(&host, deadline, Watch::Fds(&mut set), |seen| {
+        .block_until(ctx.kernel.host(), deadline, Watch::Fds(&mut set), |seen| {
             seen.iter().any(|e| e.revents != 0).then_some(())
         })
 }
@@ -639,25 +653,35 @@ impl SentryFile for PtySide {
 
     fn stat(&self) -> SysResult<Stat> {
         let (uid, gid, mode) = *self.terminal.node.lock();
+        // The node's identity, as a stat of the path the file's link names answers it.
         Ok(match self.side {
-            Side::Master => Stat {
-                ino: 2,
-                nlink: 1,
-                mode: S_IFCHR | 0o666,
-                rdev: make_dev(5, 2),
-                blksize: 4096,
-                ..Stat::default()
-            },
-            Side::Slave => Stat {
-                ino: u64::from(self.terminal.index()) + 3,
-                nlink: 1,
-                mode: S_IFCHR | mode,
-                uid,
-                gid,
-                rdev: pts_dev(self.terminal.index()),
-                blksize: 1024,
-                ..Stat::default()
-            },
+            Side::Master => {
+                let (dev, ino) = super::trees::ptmx_identity();
+                Stat {
+                    dev,
+                    ino,
+                    nlink: 1,
+                    mode: S_IFCHR | 0o666,
+                    rdev: make_dev(5, 2),
+                    blksize: 4096,
+                    ..Stat::default()
+                }
+            }
+            Side::Slave => {
+                let instance = self.devpts.upgrade().map_or(0, |d| d.number());
+                let (dev, ino) = super::trees::pts_identity(instance, self.terminal.index());
+                Stat {
+                    dev,
+                    ino,
+                    nlink: 1,
+                    mode: S_IFCHR | mode,
+                    uid,
+                    gid,
+                    rdev: pts_dev(self.terminal.index()),
+                    blksize: 1024,
+                    ..Stat::default()
+                }
+            }
         })
     }
 
@@ -684,7 +708,7 @@ pub fn open_master(
     devpts: &Arc<Devpts>,
     flags: u32,
 ) -> SysResult<FileRef> {
-    let creds = ctx.thread.creds.get();
+    let creds = ctx.creds();
     let t = devpts.allocate(ctx.kernel.host(), (creds.fsuid, creds.fsgid))?;
     let side = PtySide::open(t, Side::Master, devpts);
     Ok(sentry_file(
@@ -1039,7 +1063,7 @@ fn ioctl(
             if sid != pid || has.is_some() {
                 return Err(Errno::EPERM);
             }
-            let admin = ctx.thread.creds.get().has(CAP_SYS_ADMIN);
+            let admin = ctx.creds().has(CAP_SYS_ADMIN);
             if !file.readable() && !admin {
                 return Err(Errno::EPERM);
             }

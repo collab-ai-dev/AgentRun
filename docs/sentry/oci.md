@@ -264,6 +264,10 @@ sentry runs with the barrier its template asked for, then the binds of the view,
 `--hostname`, `--domainname`, and `--userns-fd <fd>` with a user namespace. The barrier's argument counts only as a whole word of the
 command line; a command line that cannot be read counts as one without it.
 
+The runtime passes **no** `--no-guest-record-locks`, as the agent does: each container has a sentry of its own, and containers of a pod
+share a volume, so only the record locks of the guest kernel make two containers exclude each other
+([io-and-pseudo-files.md](io-and-pseudo-files.md#record-locks-and-flock)).
+
 | Argument | Value | Why |
 |---|---|---|
 | `--log-fd 2` | The sentry writes its whole log, one JSON line for each record, to `sentry.log` | The log outlives the sentry; `debug --log` reads it |

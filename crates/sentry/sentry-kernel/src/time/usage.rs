@@ -52,6 +52,20 @@ pub fn process_times_with(
     (user, sys)
 }
 
+/// The process's run time, its CPU clock: the ended threads' precise run time and one read of
+/// each live thread's, under the state lock.
+pub fn process_runtime(kernel: &Kernel, process: &Process) -> u64 {
+    let host = kernel.host();
+    let s = process.state.lock();
+    let mut run = s.ended_run_ns;
+    for t in &s.threads {
+        if let Ok(r) = t.runtime(&**host) {
+            run = run.saturating_add(r);
+        }
+    }
+    run
+}
+
 /// The process's most resident memory, in KiB: the peak of its address map, raised from the
 /// space's resident pages at this read (one request), and the peaks of its earlier images and of
 /// its ended threads.

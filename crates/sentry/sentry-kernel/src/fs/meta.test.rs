@@ -1,7 +1,7 @@
 use super::*;
 use crate::fs::types::{
-    AT_EMPTY_PATH, MNT_NOEXEC, MNT_NOSUID, MNT_RDONLY, O_DIRECTORY, O_PATH, O_RDONLY, O_WRONLY,
-    R_OK, S_IFLNK,
+    AT_EMPTY_PATH, AT_FDCWD, MNT_NOEXEC, MNT_NOSUID, MNT_RDONLY, O_DIRECTORY, O_PATH, O_RDONLY,
+    O_WRONLY, R_OK, S_IFLNK,
 };
 use crate::sys::nr;
 use crate::task::rlimit::{RLIMIT_FSIZE, Rlimits};
@@ -220,6 +220,47 @@ fn access_rules() {
         ),
         Ok(0)
     );
+    // A setting of `/proc/sys` checks its own mode whatever the capabilities; another file of
+    // `/proc` takes the override.
+    let w = u64::from(W_OK);
+    assert_eq!(
+        acc(&mut c, b"/proc/sys/kernel/ostype", w),
+        Err(Errno::EACCES)
+    );
+    assert_eq!(
+        acc(&mut c, b"/proc/sys/kernel/ostype", u64::from(R_OK)),
+        Ok(0)
+    );
+    assert_eq!(acc(&mut c, b"/proc/sys", w), Err(Errno::EACCES));
+    assert_eq!(acc(&mut c, b"/proc/sys/kernel/hostname", w), Ok(0));
+    assert_eq!(acc(&mut c, b"/proc/version", w), Ok(0));
+    for (setting, answer) in [
+        (&b"/proc/sys/kernel/ostype"[..], Err(Errno::EACCES)),
+        (b"/proc/sys/kernel/hostname", Ok(0)),
+    ] {
+        let fd = c
+            .open(setting, O_RDONLY, 0)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            c.call(nr::FACCESSAT2, &[fd as u64, e, w, u64::from(AT_EMPTY_PATH)]),
+            answer
+        );
+    }
+    // The directories of a process and of a thread refuse a write whatever the name.
+    let (pid, tid) = (c.ctx.process.id(), c.ctx.thread.id());
+    for dir in [
+        "/proc/self".to_string(),
+        "/proc/thread-self".to_string(),
+        format!("/proc/self/task/{tid}"),
+        format!("/proc/{pid}/task/{tid}"),
+    ] {
+        assert_eq!(acc(&mut c, dir.as_bytes(), w), Err(Errno::EPERM), "{dir}");
+        assert_eq!(
+            acc(&mut c, dir.as_bytes(), u64::from(R_OK | X_OK)),
+            Ok(0),
+            "{dir}"
+        );
+    }
     // Another user.
     c.become_user(1000, 1000);
     assert_eq!(
@@ -425,6 +466,62 @@ fn truncate_rules() {
 }
 
 #[test]
+fn a_stat_answer_lands_at_the_threads_return() {
+    use crate::testhost::SpaceLog;
+    let mut c = world();
+    let buf = c.alloc(256);
+    let path = c.str(b"/etc/l");
+    c.space_defers(true);
+    let wrote_now = |c: &Caller| {
+        c.space_log()
+            .iter()
+            .any(|e| matches!(e, SpaceLog::Write(at, _) if *at == buf))
+    };
+    assert_eq!(c.call(nr::STAT, &[path, buf]), Ok(0));
+    assert!(c.space_log().contains(&SpaceLog::Deferred(buf, 144)));
+    let at = AT_FDCWD as u64;
+    assert_eq!(c.call(nr::STATX, &[at, path, 0, 0x7ff, buf]), Ok(0));
+    assert!(c.space_log().contains(&SpaceLog::Deferred(buf, 256)));
+    assert_eq!(c.call(nr::READLINK, &[path, buf, 64]), Ok(6));
+    assert!(c.space_log().contains(&SpaceLog::Deferred(buf, 6)));
+    assert!(!wrote_now(&c));
+    // The answers are there when the thread next runs.
+    assert_eq!(c.read(buf, 6), b"passwd");
+}
+
+#[test]
+fn a_statfs_of_a_path_opens_it_once_and_follows_a_last_link() {
+    let mut c = world();
+    let buf = c.alloc(120);
+    c.fs().clear_log();
+    assert_eq!(c.path_call(nr::STATFS, b"/etc/l", &[buf]), Ok(0));
+    // No stat beside the open: the link is read and its file opened once, by path.
+    let log = c.fs().log();
+    assert!(!log.iter().any(|e| matches!(e, FsLog::Stat(..))), "{log:?}");
+    let opens: Vec<&[u8]> = log
+        .iter()
+        .filter_map(|e| match e {
+            FsLog::Open(_, path, flags, _) if flags & O_PATH != 0 => Some(path.as_slice()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(opens.iter().filter(|p| **p == b"etc/passwd").count(), 1);
+    assert!(log.contains(&FsLog::Readlink(
+        match log[0] {
+            FsLog::Open(dir, ..) => dir,
+            _ => panic!("{log:?}"),
+        },
+        b"etc/l".to_vec()
+    )));
+    assert!(matches!(log.last(), Some(FsLog::Statfs(_))), "{log:?}");
+    let b = c.read(buf, 120);
+    assert_eq!(
+        i64::from_ne_bytes(b[0..8].try_into().unwrap_or_default()),
+        0xEF53
+    );
+}
+
+#[test]
 fn statfs_shows_the_view_mounts_flags() {
     let mut c = world();
     let buf = c.alloc(120);
@@ -525,8 +622,75 @@ fn the_directories_of_a_process_and_a_thread_are_immutable() {
     assert!(immutable_proc_dir(b"12"));
     assert!(immutable_proc_dir(b"/12/"));
     assert!(immutable_proc_dir(b"12/task/13"));
+    assert!(immutable_proc_dir(b"self/task/13"));
+    assert!(immutable_proc_dir(b"thread-self"));
+    assert!(!immutable_proc_dir(b"thread-self/task"));
     assert!(!immutable_proc_dir(b"12/task"));
     assert!(!immutable_proc_dir(b"12/fd"));
     assert!(!immutable_proc_dir(b"sys"));
     assert!(!immutable_proc_dir(b""));
+}
+
+#[test]
+fn a_call_through_a_descriptors_link_follows_it_or_acts_on_the_link() {
+    let mut c = world();
+    let f = c
+        .open(b"/etc/passwd", O_RDONLY, 0)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let link = format!("/proc/self/fd/{f}");
+    let link = link.as_bytes();
+    assert_eq!(c.path_call(nr::TRUNCATE, link, &[2]), Ok(0));
+    assert_eq!(c.fs().stat(c.dev, b"etc/passwd").map(|s| s.size), Some(2));
+    let ro = c
+        .open(b"/ro/f", O_RDONLY, 0)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let ro_link = format!("/proc/self/fd/{ro}");
+    assert_eq!(
+        c.path_call(nr::TRUNCATE, ro_link.as_bytes(), &[0]),
+        Err(Errno::EROFS)
+    );
+    // A change that follows no link acts on the link, which keeps no owner of the file's.
+    let owner = |c: &Caller| c.fs().stat(c.dev, b"etc/passwd").map(|s| (s.uid, s.gid));
+    let before = owner(&c);
+    assert_eq!(c.path_call(nr::LCHOWN, link, &[5, 6]), Ok(0));
+    assert_eq!(owner(&c), before);
+    assert_eq!(c.path_call(nr::CHOWN, link, &[5, 6]), Ok(0));
+    assert_eq!(owner(&c), Some((5, 6)));
+    // A link of the link into a read-only bind: the new name's `EROFS` comes first.
+    let (old, new) = (c.str(link), c.str(b"/ro/new"));
+    assert_eq!(
+        c.call(nr::LINKAT, &[AT_FDCWD as u64, old, AT_FDCWD as u64, new, 0]),
+        Err(Errno::EROFS)
+    );
+}
+
+#[test]
+fn the_right_of_a_program_through_its_descriptor_is_the_programs() {
+    let mut c = world();
+    let sh = c
+        .open(b"/bin/sh", O_RDONLY, 0)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let link = format!("/proc/self/fd/{sh}");
+    let s = c.stat(link.as_bytes()).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(s.mode & 0o777, 0o755);
+    for mode in [X_OK, R_OK] {
+        assert_eq!(
+            c.path_call(nr::ACCESS, link.as_bytes(), &[u64::from(mode)]),
+            Ok(0)
+        );
+    }
+    let d = c
+        .open(b"/bin", O_RDONLY | O_DIRECTORY, 0)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let below = format!("/proc/self/fd/{d}/sh");
+    let s = c.stat(below.as_bytes()).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(s.mode & 0o777, 0o755);
+    assert!(c.stat(format!("/proc/self/fd/{d}/..").as_bytes()).is_ok());
+    for flags in [O_RDONLY, crate::fs::types::O_RDWR] {
+        assert!(c.open(below.as_bytes(), flags, 0).is_ok());
+    }
+    assert_eq!(c.path_call(nr::CHDIR, b"/bin", &[]), Ok(0));
+    for flags in [O_RDONLY, crate::fs::types::O_RDWR] {
+        assert!(c.open(b"/proc/self/cwd/sh", flags, 0).is_ok());
+    }
 }

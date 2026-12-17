@@ -134,7 +134,7 @@ pub fn writable(path: &[u8]) -> bool {
 
 /// The test of an open for writing, and of each write (`EPERM` there).
 pub fn may_write(ctx: &ThreadContext, path: &[u8]) -> bool {
-    let creds = ctx.thread.creds.get();
+    let creds = ctx.creds();
     if path == MAX_USER_NAMESPACES.as_bytes() {
         return creds.has_own(CAP_SYS_RESOURCE);
     }
@@ -144,7 +144,7 @@ pub fn may_write(ctx: &ThreadContext, path: &[u8]) -> bool {
 /// The caller's user namespace's own limit of descendants: a made namespace's own (`INT_MAX`
 /// until a write in it), the first's the sentry's bound of live namespaces until a write sets it.
 fn max_user_namespaces(ctx: &ThreadContext) -> u64 {
-    match &ctx.thread.creds.get().userns {
+    match &ctx.creds().userns {
         Some(ns) => ns.max(),
         None => first_max_user_namespaces(&ctx.kernel),
     }
@@ -289,7 +289,7 @@ pub fn write(ctx: &ThreadContext, path: &[u8], data: &[u8]) -> Option<SysResult<
                 return Err(Errno::EINVAL);
             }
             // The limit of the writer's own user namespace.
-            match &ctx.thread.creds.get().userns {
+            match &ctx.creds().userns {
                 Some(ns) => ns.set_max(v as u64),
                 None => ctx
                     .kernel

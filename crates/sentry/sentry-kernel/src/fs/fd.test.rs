@@ -358,11 +358,10 @@ fn close_range_unshares_a_shared_table() {
     let mut c = Caller::new(|_, _| {});
     let n = install(&mut c.ctx, pipe(), 0, false).unwrap_or_else(|e| panic!("{e}"));
     let shared = table(&mut c.ctx);
-    let other = crate::fs::ThreadPart {
-        files: crate::lock::Slot::new(Arc::clone(&shared)),
-        context: crate::lock::Slot::new(c.ctx.thread.fs.context.get()),
-    };
+    assert!(!table_shared(&mut c.ctx));
+    let other = c.ctx.thread.fs.for_clone(true, true);
     assert!(table_shared(&mut c.ctx));
+    assert!(Arc::ptr_eq(&other.files.get(), &shared));
     assert_eq!(c.call(nr::CLOSE_RANGE, &[0, 10, 2]), Ok(0));
     let mine = table(&mut c.ctx);
     assert!(!Arc::ptr_eq(&mine, &shared));

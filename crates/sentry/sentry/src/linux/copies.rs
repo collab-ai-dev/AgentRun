@@ -8,7 +8,9 @@ use std::sync::atomic::Ordering;
 
 use agentrun_aspace_sys::copies::{ArgCopy, CopyDescriptor, CopyKind, DESCRIBED_CALLS};
 use agentrun_aspace_sys::device::PageMapping;
-use agentrun_aspace_sys::page::{DATA_PAGE_OFFSET, offsets};
+use agentrun_aspace_sys::page::{
+    ARG_COPY_SLOTS, DATA_PAGE_OFFSET, PAGE_SIZE, THREAD_PAGES_SIZE, offsets,
+};
 
 /// The bytes of page 1 the copies use.
 const ROOM: usize = 2048;
@@ -16,6 +18,26 @@ const ROOM: usize = 2048;
 const SLOT: usize = 16;
 /// The length of a slot that was not copied.
 const NOT_COPIED: u32 = u32::MAX;
+/// The words of the thread's two pages, taken with one range check.
+const PAGE_WORDS: usize = THREAD_PAGES_SIZE / 8;
+
+// The count is the high half of its word; a slot is two words: the address, then the length (low
+// half) and the offset (high half).
+const _: () = {
+    assert!(offsets::ARG_COPY_COUNT % 8 == 4);
+    assert!(offsets::ARG_COPIES.is_multiple_of(8));
+    assert!(SLOT == 16);
+    assert!(offsets::ARG_COPIES + SLOT * ARG_COPY_SLOTS <= PAGE_SIZE);
+    assert!(DATA_PAGE_OFFSET + ROOM <= THREAD_PAGES_SIZE);
+    assert!(cfg!(target_endian = "little"));
+};
+
+/// A copy a lookup does not serve.
+pub const NO_COPY: u8 = 0;
+/// A copy that serves a string.
+pub const STRING: u8 = 1;
+/// A copy that serves bytes: fixed or sized.
+pub const BYTES: u8 = 2;
 
 const fn s(i: u8) -> Option<ArgCopy> {
     Some(ArgCopy::string(i))
@@ -137,12 +159,62 @@ pub const TABLE: &[(u32, Option<ArgCopy>, Option<ArgCopy>)] = &[
     (15, Some(ArgCopy::stack(6)), None),
 ];
 
+/// The table's descriptors by call number, built when the sentry compiles.
+static BY_CALL: [u16; DESCRIBED_CALLS as usize] = {
+    let mut by_call = [0u16; DESCRIBED_CALLS as usize];
+    let mut i = 0;
+    while i < TABLE.len() {
+        let (nr, a, b) = TABLE[i];
+        if nr < DESCRIBED_CALLS {
+            by_call[nr as usize] = CopyDescriptor::new(a, b).0;
+        }
+        i += 1;
+    }
+    by_call
+};
+
+const fn serves(copy: Option<ArgCopy>) -> u8 {
+    match copy {
+        Some(ArgCopy {
+            kind: CopyKind::String,
+            ..
+        }) => STRING,
+        Some(ArgCopy {
+            kind: CopyKind::Fixed { .. } | CopyKind::Sized,
+            ..
+        }) => BYTES,
+        _ => NO_COPY,
+    }
+}
+
+/// What each copy of each call serves, decoded from its descriptor when the sentry compiles.
+static SERVES: [[u8; 2]; DESCRIBED_CALLS as usize] = {
+    let mut kinds = [[NO_COPY; 2]; DESCRIBED_CALLS as usize];
+    let mut nr = 0;
+    while nr < DESCRIBED_CALLS as usize {
+        let [a, b] = CopyDescriptor(BY_CALL[nr]).copies();
+        kinds[nr] = [serves(a), serves(b)];
+        nr += 1;
+    }
+    kinds
+};
+
 /// The descriptor of call `nr`.
+#[inline]
 pub fn descriptor(nr: u64) -> CopyDescriptor {
-    TABLE
-        .iter()
-        .find(|(n, _, _)| u64::from(*n) == nr)
-        .map_or(CopyDescriptor::NONE, |&(_, a, b)| CopyDescriptor::new(a, b))
+    usize::try_from(nr)
+        .ok()
+        .and_then(|n| BY_CALL.get(n))
+        .map_or(CopyDescriptor::NONE, |&d| CopyDescriptor(d))
+}
+
+/// What the copies of call `nr` serve: [`NO_COPY`], [`STRING`] or [`BYTES`] each.
+pub fn serves_of(nr: u64) -> [u8; 2] {
+    usize::try_from(nr)
+        .ok()
+        .and_then(|n| SERVES.get(n))
+        .copied()
+        .unwrap_or([NO_COPY; 2])
 }
 
 /// Writes the table's descriptors into page 0. An answer mark another call's high byte holds
@@ -169,7 +241,8 @@ pub fn write_table(m: &PageMapping) -> bool {
 
 /// Where the copy of `addr` lies in page 1 for call `nr` (its offset and length): the first
 /// processed slots, a matching address and kind, within the room; a byte copy at least `want`
-/// bytes long.
+/// bytes long. The pages are taken with one range check.
+#[inline]
 pub fn lookup(
     m: &PageMapping,
     nr: u64,
@@ -177,27 +250,26 @@ pub fn lookup(
     string: bool,
     want: usize,
 ) -> Option<(usize, usize)> {
-    if nr >= u64::from(DESCRIBED_CALLS) {
-        return None;
-    }
-    let count = m.word32(offsets::ARG_COPY_COUNT)?.load(Ordering::Acquire) as usize;
-    let copies = descriptor(nr).copies();
-    for (k, copy) in copies.iter().enumerate().take(count.min(2)) {
-        let Some(copy) = copy else {
+    let kinds = SERVES.get(usize::try_from(nr).ok()?)?;
+    let words = m.words64::<PAGE_WORDS>(0)?;
+    let count = (words[offsets::ARG_COPY_COUNT / 8].load(Ordering::Acquire)
+        >> (8 * (offsets::ARG_COPY_COUNT % 8))) as u32 as usize;
+    for (k, &kind) in kinds.iter().enumerate().take(count.min(2)) {
+        if kind == NO_COPY {
             continue;
-        };
-        let slot = offsets::ARG_COPIES + SLOT * k;
-        let at = m.word64(slot)?.load(Ordering::Relaxed);
-        let len = m.word32(slot + 8)?.load(Ordering::Relaxed);
-        let off = m.word32(slot + 12)?.load(Ordering::Relaxed) as usize;
+        }
+        let slot = (offsets::ARG_COPIES + SLOT * k) / 8;
+        let at = words[slot].load(Ordering::Relaxed);
+        let sized = words[slot + 1].load(Ordering::Relaxed);
+        let (len, off) = (sized as u32, (sized >> 32) as usize);
         if at != addr || len == NOT_COPIED {
             continue;
         }
         let len = len as usize;
-        let kind_ok = match copy.kind {
-            CopyKind::String => string,
-            CopyKind::Fixed { .. } | CopyKind::Sized => !string && len >= want,
-            CopyKind::None => false,
+        let kind_ok = if kind == STRING {
+            string
+        } else {
+            !string && len >= want
         };
         let end = off.checked_add(len)?.checked_add(usize::from(string))?;
         if kind_ok && end <= ROOM && off.is_multiple_of(8) {
@@ -207,17 +279,22 @@ pub fn lookup(
     None
 }
 
-/// The bytes of page 1 at `off`, `len` long.
-pub fn bytes(m: &PageMapping, off: usize, len: usize) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(len.div_ceil(8) * 8);
-    for i in 0..len.div_ceil(8) {
-        let w = m
-            .word64(DATA_PAGE_OFFSET + off + 8 * i)?
-            .load(Ordering::Relaxed);
-        out.extend_from_slice(&w.to_le_bytes());
-    }
-    out.truncate(len);
-    Some(out)
+/// Appends the `len` bytes of page 1 at `off` to `out`, by words; `false`, with `out` as it
+/// was, past the pages.
+#[inline]
+pub fn append(m: &PageMapping, off: usize, len: usize, out: &mut Vec<u8>) -> bool {
+    m.append_bytes(DATA_PAGE_OFFSET + off, len, out)
+}
+
+/// Fills `buf` from the bytes of page 1 at `off` with one plain copy; `false`, with `buf` as it
+/// was, past the pages.
+#[allow(unsafe_code)]
+#[inline]
+pub fn read(m: &PageMapping, off: usize, buf: &mut [u8]) -> bool {
+    // SAFETY: `m` is the calling thread's own pages (a lookup names only them), and the switcher
+    // writes the copies' room of page 1 only inside this thread's own enter, which does not run
+    // during the copy; no other thread writes it.
+    unsafe { m.load_private(DATA_PAGE_OFFSET + off, buf) }
 }
 
 /// Drops the copies of the last exit: the count becomes 0.

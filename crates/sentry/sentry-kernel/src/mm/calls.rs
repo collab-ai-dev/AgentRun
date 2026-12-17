@@ -121,7 +121,7 @@ impl MemLimits {
             data_soft: data.soft,
             data_hard: data.hard,
             memlock_soft: memlock.soft,
-            ipc_lock: ctx.thread.creds.get().has(CAP_IPC_LOCK),
+            ipc_lock: ctx.creds().has(CAP_IPC_LOCK),
         }
     }
 
@@ -202,7 +202,7 @@ pub fn map_source(ctx: &mut ThreadContext, fd: i32) -> SysResult<MapSource> {
         zero,
         // The mount the file's open went through, as it is now: a remount to `noexec` after the
         // open reaches the file even where the guest mount of its open stays as it was.
-        noexec: file.through.get().is_some_and(|t| t.noexec()),
+        noexec: file.through.as_ref().is_some_and(|t| t.noexec()),
         o_path: file.is_path(),
     })
 }
@@ -516,7 +516,8 @@ fn protect(
         return Err(Errno::EINVAL);
     }
     let new_prot = (prot as u32) & (PROT_READ | PROT_WRITE | PROT_EXEC);
-    let limits = MemLimits::of(ctx);
+    // The limits matter only where the data limit binds: with none, a new data part holds.
+    let limits = (ctx.process.data_limit() != RLIM_INFINITY).then(|| MemLimits::of(ctx));
     let map_limit = ctx.kernel.mm.map_limit();
     let map = map_of(ctx);
     let mut m = map.lock();
@@ -540,6 +541,44 @@ fn protect(
         start = first.start;
         end = end.max(start);
     }
+    // One step of the walk, over a record from `at` to `piece_end`: the rights, then the data
+    // limit of a part that becomes writable.
+    let mut added_data = 0u64;
+    let mut step = |m: &AddressMap, r: &Mapping, at: u64, piece_end: u64| -> Option<Errno> {
+        if (r.shared && !r.may_write && new_prot & PROT_WRITE != 0)
+            || (!r.may_exec && new_prot & PROT_EXEC != 0)
+        {
+            return Some(Errno::EACCES);
+        }
+        if let Some(limits) = &limits
+            && !r.shared
+            && !r.is_stack()
+            && r.prot & PROT_WRITE == 0
+            && new_prot & PROT_WRITE != 0
+        {
+            let part = piece_end - at;
+            if !limits.as_passes(m, 0, part) && !limits.data_holds(m, (added_data + part) / PAGE) {
+                return Some(Errno::ENOMEM);
+            }
+            added_data += part;
+        }
+        None
+    };
+    // 6 and 7 inside one record: one look serves the count of splits and the walk.
+    if !(down || up)
+        && let Some(r) = m.find(start)
+        && r.end >= end
+    {
+        let splits = usize::from(r.start < start) + usize::from(r.end > end);
+        if splits == 0 || m.count() + splits <= map_limit {
+            if let Some(e) = step(&m, r, start, end) {
+                return Err(e);
+            }
+            ctx.space.protect(start, end - start, new_prot)?;
+            m.update(start, end, |r| r.prot = new_prot);
+            return Ok(0);
+        }
+    }
     // 6. The splits.
     if m.over_count(0, Some((start, end)), map_limit) {
         return Err(Errno::ENOMEM);
@@ -547,7 +586,6 @@ fn protect(
     // 7. The walk.
     let mut at = start;
     let mut failure = None;
-    let mut added_data = 0u64;
     let pieces: Vec<Mapping> = m.overlapping(start, end).cloned().collect();
     for r in &pieces {
         if r.start > at {
@@ -555,20 +593,9 @@ fn protect(
             break;
         }
         let piece_end = r.end.min(end);
-        if (r.shared && !r.may_write && new_prot & PROT_WRITE != 0)
-            || (!r.may_exec && new_prot & PROT_EXEC != 0)
-        {
-            failure = Some(Errno::EACCES);
+        if let Some(e) = step(&m, r, at, piece_end) {
+            failure = Some(e);
             break;
-        }
-        if !r.shared && !r.is_stack() && r.prot & PROT_WRITE == 0 && new_prot & PROT_WRITE != 0 {
-            let part = piece_end - at;
-            if !limits.as_passes(&m, 0, part) && !limits.data_holds(&m, (added_data + part) / PAGE)
-            {
-                failure = Some(Errno::ENOMEM);
-                break;
-            }
-            added_data += part;
         }
         at = piece_end;
     }
@@ -948,7 +975,8 @@ pub fn madvise(ctx: &mut ThreadContext) -> SysResult<u64> {
     Ok(0)
 }
 
-/// `mincore`: every page of a mapped range reads resident, written 4,096 pages at a time.
+/// `mincore`: the sentry's checks, then the guest kernel's answer at the enter; where the call is
+/// not carried, every page of a mapped range reads resident, written 4,096 pages at a time.
 pub fn mincore(ctx: &mut ThreadContext) -> SysResult<u64> {
     let addr = ctx.arg(0);
     let len = ctx.arg(1);
@@ -971,6 +999,11 @@ pub fn mincore(ctx: &mut ThreadContext) -> SysResult<u64> {
     let hole = map_of(ctx).lock().first_hole(addr, end);
     if hole.is_some() {
         return Err(Errno::ENOMEM);
+    }
+    // Only the guest kernel knows which pages are resident; where the call stays in the sentry,
+    // every page reads resident.
+    if crate::io::carry::mincore(ctx, addr, ctx.arg(1), vec) {
+        return Ok(0);
     }
     let ones = vec![1u8; pages.min(4096) as usize];
     let mut done = 0;

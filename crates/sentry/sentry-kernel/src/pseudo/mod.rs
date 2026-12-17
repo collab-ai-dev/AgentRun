@@ -65,7 +65,7 @@ impl KernelPart {
     pub fn new(_host: &Arc<dyn Host>) -> SysResult<KernelPart> {
         let hangups = Arc::new(pty::Hangups::default());
         Ok(KernelPart {
-            devpts: pty::Devpts::new(pty::Options::first(), Arc::clone(&hangups)),
+            devpts: pty::Devpts::new(0, pty::Options::first(), Arc::clone(&hangups)),
             instances: devpts::Instances::default(),
             hangups,
             names: Lock::with_class((b"localhost".to_vec(), b"(none)".to_vec()), "pseudo names"),
@@ -95,7 +95,7 @@ impl KernelPart {
         if let Some(r) = sysctl::write(ctx, path, data) {
             return r;
         }
-        if ctx.thread.creds.get().euid != 0 {
+        if ctx.creds().euid != 0 {
             return Err(Errno::EPERM);
         }
         match path {
@@ -144,6 +144,7 @@ pub fn trees() -> Arc<dyn crate::fs::trees::Trees> {
 }
 
 /// Sends the queued terminal hang-ups, holding no lock.
+#[inline]
 pub fn deliver_hangups(kernel: &Kernel) {
     kernel.pseudo.hangups.deliver(kernel);
 }
@@ -167,7 +168,7 @@ pub fn inode(path: &[u8]) -> u64 {
 
 /// Whether a caller may lower `oom_score_adj` below the floor.
 pub fn may_lower_oom(ctx: &ThreadContext) -> bool {
-    ctx.thread.creds.get().has(CAP_SYS_RESOURCE)
+    ctx.creds().has(CAP_SYS_RESOURCE)
 }
 
 #[cfg(test)]

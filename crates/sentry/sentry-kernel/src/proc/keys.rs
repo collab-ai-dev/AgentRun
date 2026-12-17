@@ -116,7 +116,7 @@ impl Keys {
         perm: u32,
         overrun: bool,
     ) -> SysResult<Arc<Keyring>> {
-        let creds = ctx.thread.creds.get();
+        let creds = ctx.creds();
         let (uid, gid) = (creds.ruid, creds.rgid);
         let bytes = desc.len() as u32 + 1;
         {
@@ -217,7 +217,7 @@ impl Keyring {
     /// class holds any right and the thread is in the group, else the others'), with the
     /// possessor's beside when `possessed`.
     fn rights(&self, ctx: &ThreadContext, possessed: bool) -> u32 {
-        let creds = ctx.thread.creds.get();
+        let creds = ctx.creds();
         let perm = self.perm();
         let mut r = if self.uid == creds.fsuid {
             perm >> 16
@@ -394,7 +394,7 @@ fn setperm(ctx: &ThreadContext, serial: i32, perm: u32) -> SysResult<u64> {
         return Err(Errno::EINVAL);
     }
     let k = lookup_with(ctx, serial, true, KEY_SETATTR)?;
-    let creds = ctx.thread.creds.get();
+    let creds = ctx.creds();
     if k.uid != creds.fsuid && !creds.has(CAP_SYS_ADMIN) {
         return Err(Errno::EACCES);
     }

@@ -228,7 +228,7 @@ pub fn clone3(ctx: &mut ThreadContext) -> SysResult<u64> {
 
 /// The real user's tasks, for `RLIMIT_NPROC`.
 fn over_nproc(ctx: &ThreadContext) -> bool {
-    let creds = ctx.thread.creds.get();
+    let creds = ctx.creds();
     let limit = ctx.process.state.lock().rlimits.get(RLIMIT_NPROC).soft;
     if limit == RLIM_INFINITY
         || creds.ruid == 0
@@ -295,7 +295,7 @@ pub fn do_clone(ctx: &mut ThreadContext, args: CloneArgs) -> SysResult<u64> {
         return Err(Errno::EAGAIN);
     }
     // 10.
-    let creds = ctx.thread.creds.get();
+    let creds = ctx.creds();
     if f & CLONE_NEWALL != 0 && f & CLONE_NEWUSER == 0 && !creds.has_own(CAP_SYS_ADMIN) {
         return Err(Errno::EPERM);
     }
@@ -333,7 +333,7 @@ pub fn do_clone(ctx: &mut ThreadContext, args: CloneArgs) -> SysResult<u64> {
         return Err(e);
     }
     let undo = |kernel: &Kernel| {
-        pidns.detach(id);
+        pidns.give_back(id);
         kernel.table.lock().give_back(id);
     };
     match make_task(ctx, &args, id, &pidns, &made) {
@@ -386,7 +386,7 @@ fn make_task(
     // A new user namespace's credentials are the child's.
     let creds = match &made.creds {
         Some(c) => Arc::new(c.clone()),
-        None => ctx.thread.creds.get(),
+        None => ctx.creds().to_arc(),
     };
     // The process.
     let process = match mm_part {
@@ -413,7 +413,8 @@ fn make_task(
             let mut state = {
                 let s = ctx.process.state.lock();
                 let mut n = ProcessState::new(s.pgid, s.sid, s.rlimits);
-                n.comm = s.comm;
+                // A fork's child is named as the thread that made it.
+                n.comm = super::prctl::own_name(ctx, &s);
                 n.coredump_filter = s.coredump_filter;
                 // The memory's flags go with it: its dump flag and its user namespace.
                 n.dumpable = s.dumpable;
@@ -477,6 +478,8 @@ fn make_task(
         fs: fs_part,
     });
     ns::give_thread(&kernel, &ctx.thread, &thread, made);
+    // Every new thread takes its maker's name.
+    *thread.proc.name.lock() = *ctx.thread.proc.name.lock();
     // The space is the child's from its making, so a reader of its memory (`process_vm_readv`,
     // `/proc/<pid>/mem`) finds it before the child first runs.
     drop(thread.set_space(Some(Arc::clone(&space))));

@@ -385,7 +385,7 @@ impl SentryFile for NsFile {
 /// Whether a user namespace lies at or below the caller's: else `EPERM`, as a namespace outside
 /// the caller's line is not shown to it.
 fn visible_user(ctx: &ThreadContext, ns: &UserNsRef) -> SysResult<()> {
-    let mine = ctx.thread.creds.get().userns.clone();
+    let mine = ctx.creds().userns.clone();
     let shown = match &mine {
         None => true,
         Some(m) => m.holds(ns),
@@ -461,12 +461,12 @@ pub fn make_namespaces_in(
 ) -> SysResult<Made> {
     let mut made = Made::default();
     if let Some(ns) = userns {
-        made.creds = Some(ctx.thread.creds.get().entering(ns));
+        made.creds = Some(ctx.creds().entering(ns));
     }
-    let owner: UserNsRef = made.creds.as_ref().map_or_else(
-        || ctx.thread.creds.get().userns.clone(),
-        |c| c.userns.clone(),
-    );
+    let owner: UserNsRef = made
+        .creds
+        .as_ref()
+        .map_or_else(|| ctx.creds().userns.clone(), |c| c.userns.clone());
     let owner_id = crate::task::userns::id_of(&owner);
     if flags & CLONE_NEWCGROUP != 0 {
         made.cgroup = Some(CgroupNamespace::made(
@@ -480,7 +480,7 @@ pub fn make_namespaces_in(
         made.net = Some(ns);
     }
     if flags & CLONE_NEWIPC != 0 {
-        let uid = ctx.thread.creds.get().fsuid;
+        let uid = ctx.creds().fsuid;
         let ns = ipc::new_namespace(&ctx.kernel, uid)?;
         ns.set_owner(owner.clone());
         made.ipc = Some(ns);
@@ -499,10 +499,9 @@ pub fn make_namespaces_in(
 /// The user namespace that owns the namespaces `made` holds: the new user namespace, else the
 /// caller's.
 pub fn made_owner(ctx: &ThreadContext, made: &Made) -> UserNsRef {
-    made.creds.as_ref().map_or_else(
-        || ctx.thread.creds.get().userns.clone(),
-        |c| c.userns.clone(),
-    )
+    made.creds
+        .as_ref()
+        .map_or_else(|| ctx.creds().userns.clone(), |c| c.userns.clone())
 }
 
 /// A new thread's namespaces: the made ones, else its creator's.
@@ -529,7 +528,7 @@ pub fn give_thread(kernel: &Kernel, creator: &Thread, thread: &Thread, made: &Ma
 
 /// Whether the calling thread holds `CAP_SYS_ADMIN` over its own user namespace.
 fn admin(ctx: &ThreadContext) -> bool {
-    ctx.thread.creds.get().has_own(CAP_SYS_ADMIN)
+    ctx.creds().has_own(CAP_SYS_ADMIN)
 }
 
 /// `unshare(flags)`.
@@ -656,7 +655,7 @@ pub fn setns(ctx: &mut ThreadContext) -> SysResult<u64> {
         if nstype != 0 && nstype != ns.flag() {
             return Err(Errno::EINVAL);
         }
-        let creds = ctx.thread.creds.get();
+        let creds = ctx.creds().to_arc();
         let entered = check_join(ctx, &creds, &ns)?;
         join(ctx, ns, entered);
         return Ok(0);
@@ -678,7 +677,7 @@ pub fn setns(ctx: &mut ThreadContext) -> SysResult<u64> {
         Some(t) if process.state.lock().zombie.is_none() => t,
         _ => return Err(Errno::ESRCH),
     };
-    let mine = ctx.thread.creds.get();
+    let mine = ctx.creds();
     if !crate::ptrace::may_access(&mine, &ctx.process, &thread.creds.get(), &process) {
         return Err(Errno::EPERM);
     }
@@ -692,7 +691,7 @@ pub fn setns(ctx: &mut ThreadContext) -> SysResult<u64> {
         ("cgroup", CLONE_NEWCGROUP),
         ("net", CLONE_NEWNET),
     ];
-    let mut creds = ctx.thread.creds.get();
+    let mut creds = ctx.creds().to_arc();
     let mut entered = None;
     let mut joins = Vec::new();
     for (name, flag) in order {
@@ -850,13 +849,13 @@ pub fn uname(ctx: &mut ThreadContext) -> SysResult<u64> {
         },
     );
     field(&mut b, 5, &domain);
-    ctx.space.write(addr, &b).map_err(|_| Errno::EFAULT)?;
+    crate::io::user::land(ctx, addr, &b)?;
     Ok(0)
 }
 
 fn set_name(ctx: &mut ThreadContext, host: bool) -> SysResult<u64> {
     let owner = uts_of(&ctx.thread).and_then(|u| u.owner().clone());
-    if !ctx.thread.creds.get().capable_over(&owner, CAP_SYS_ADMIN) {
+    if !ctx.creds().capable_over(&owner, CAP_SYS_ADMIN) {
         return Err(Errno::EPERM);
     }
     let len = ctx.arg_i32(1);

@@ -311,6 +311,7 @@ fn devpts_options() {
     assert_eq!(Options::parse(b"max=1048577"), Err(Errno::EINVAL));
     let host: Arc<dyn crate::platform::Host> = Arc::new(crate::testhost::TestHost::new());
     let d = Devpts::new(
+        1,
         Options {
             max: 1,
             ..Options::first()
@@ -354,4 +355,29 @@ fn a_terminal_polls_through_its_state() {
     call(&mut ctx, nr::POLL, &[ARG, 2, 0]).unwrap();
     assert_ne!(revents(&ctx, 0) & crate::platform::POLLIN, 0);
     assert_ne!(revents(&ctx, 1) & crate::platform::POLLIN, 0, "the echo");
+}
+
+#[test]
+fn a_terminals_stat_names_its_node_as_its_path_does() {
+    let (_world, mut ctx) = io_world();
+    let (m, s, n) = pair(&mut ctx, O_NOCTTY);
+    let fstat = |ctx: &mut ThreadContext, fd: i32| {
+        call(ctx, nr::FSTAT, &[fd as u64, BUF]).unwrap();
+        let b = peek(ctx, BUF, 16);
+        (
+            u64::from_ne_bytes(b[..8].try_into().unwrap()),
+            u64::from_ne_bytes(b[8..16].try_into().unwrap()),
+        )
+    };
+    let of_path = |ctx: &ThreadContext, tree: Tree, inner: &[u8]| {
+        let node = crate::pseudo::trees::resolve(ctx, tree, inner).unwrap();
+        let st = crate::pseudo::trees::stat_of(ctx, tree, inner, &node).unwrap();
+        (st.dev, st.ino)
+    };
+    let slave_path = format!("/{n}").into_bytes();
+    assert_eq!(
+        fstat(&mut ctx, s),
+        of_path(&ctx, Tree::Devpts(0), &slave_path)
+    );
+    assert_eq!(fstat(&mut ctx, m), of_path(&ctx, Tree::Dev, b"/ptmx"));
 }

@@ -18,8 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 pub use stop::{
-    TraceeReport, clone_child, event, exec_traced, exit_event, group_stop, interrupt_stop,
-    release_tracer, signal_stop, syscall_entry, syscall_exit, wait_tracees,
+    TraceeReport, clone_child, event, exec_traced, exit_event, forget_reaped, group_stop,
+    interrupt_stop, release_tracer, signal_stop, syscall_entry, syscall_exit, wait_tracees,
 };
 
 use crate::lock::Lock;

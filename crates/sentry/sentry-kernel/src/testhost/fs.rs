@@ -822,12 +822,17 @@ impl TestHost {
     /// of it in the worn identity (`EACCES` when that identity may not read it); `other` makes it
     /// name another inode of the same filesystem, as a link that changed would.
     pub(crate) fn fs_reopen(&self, fd: i32, other: bool) -> SysResult<i32> {
+        self.fs_reopen_as(fd, other, false)
+    }
+
+    /// [`TestHost::fs_reopen`]; `path_only`: a path open, which asks no right of the object.
+    pub(crate) fn fs_reopen_as(&self, fd: i32, other: bool, path_only: bool) -> SysResult<i32> {
         use crate::fs::types::O_RDONLY;
         let id = self.worn();
         let mut m = locked(&self.fs.mem);
         let d = m.desc(fd)?;
         let dev = m.mounts[d.gm].dev;
-        if !may(&id, m.inode(dev, d.ino)?, 4) {
+        if !path_only && !may(&id, m.inode(dev, d.ino)?, 4) {
             return Err(Errno::EACCES);
         }
         let ino = if other {
@@ -848,7 +853,8 @@ impl TestHost {
 
 impl HostFs for TestHost {
     fn reopen(&self, fd: i32, flags: u32) -> SysResult<(i32, FileId)> {
-        let new = self.fs_reopen(fd, false)?;
+        let path_only = flags & crate::fs::types::O_PATH != 0;
+        let new = self.fs_reopen_as(fd, false, path_only)?;
         let mut m = locked(&self.fs.mem);
         let d = m.desc(new)?;
         let dev = m.mounts[d.gm].dev;
@@ -884,14 +890,22 @@ impl HostFs for TestHost {
         }
     }
 
-    fn runs_direct(&self, _fd: i32) -> bool {
+    fn runs_direct(&self, _fd: i32, _dev: Option<u64>) -> bool {
         self.fs.direct_asks.fetch_add(1, Ordering::SeqCst);
         self.fs.direct.load(Ordering::SeqCst)
     }
 
-    fn flushes_at_close(&self, fd: i32) -> bool {
-        let dev = self.fs.named(fd).map(|(d, _)| d);
-        dev.is_some_and(|d| locked(&self.fs.flush_devs).contains(&d))
+    fn flushes_at_close(&self, fd: i32, known: Option<u64>) -> bool {
+        // A known device is the stat's form of the test filesystem's device.
+        match known {
+            Some(k) => locked(&self.fs.flush_devs)
+                .iter()
+                .any(|&d| make_dev(8, d as u32) == k),
+            None => {
+                let named = self.fs.named(fd).map(|(d, _)| d);
+                named.is_some_and(|d| locked(&self.fs.flush_devs).contains(&d))
+            }
+        }
     }
 
     fn dup_min(&self, fd: i32, min: i32) -> SysResult<i32> {
@@ -1829,6 +1843,18 @@ impl Caller {
     /// No byte of the caller's space faults.
     pub fn space_fault_clear(&self) {
         self.space.clear_fault();
+    }
+
+    /// Whether the caller's space leaves the answers' writes to the thread's next enter.
+    pub fn space_defers(&self, on: bool) {
+        self.space
+            .defers
+            .store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The requests of the caller's space so far.
+    pub fn space_log(&self) -> Vec<super::SpaceLog> {
+        self.space.log()
     }
 
     /// The test host.

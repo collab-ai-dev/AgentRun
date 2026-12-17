@@ -112,7 +112,9 @@ fn a_sweep_names_what_answered_and_a_datagram_ask_its_answer() {
     assert_eq!(swept.reached[0].tcp, "connected");
     assert_eq!(swept.reached[0].udp, "answered");
     drop(listener);
-    // Nothing listens: the dial is refused and the datagram is refused or unanswered.
+    // Nothing listens: the dial is refused and the datagram is refused or unanswered. The
+    // address may still count as reached: where an ICMP echo socket opens, loopback answers the
+    // ping. So the row is taken from whichever list holds it, and its ping is not asserted.
     let closed = sweep(
         &["127.0.0.1".parse().unwrap()],
         port,
@@ -120,8 +122,15 @@ fn a_sweep_names_what_answered_and_a_datagram_ask_its_answer() {
         1,
         true,
     );
-    assert!(closed.reached.is_empty(), "{closed:?}");
-    assert_eq!(closed.all[0].tcp, "refused");
+    assert_eq!(closed.swept, 1);
+    let row = closed
+        .reached
+        .iter()
+        .chain(closed.all.iter())
+        .next()
+        .unwrap_or_else(|| panic!("the sweep named no row: {closed:?}"));
+    assert_eq!(row.tcp, "refused");
+    assert_ne!(row.udp, "answered", "{closed:?}");
     let asked = ask_udp(
         SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
         Duration::from_millis(300),

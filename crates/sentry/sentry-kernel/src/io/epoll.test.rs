@@ -298,3 +298,51 @@ fn a_terminals_read_and_room_events_merge_into_one_record() {
     ctl(&mut ctx, ep, EPOLL_CTL_DEL, m, 0, 0).unwrap();
     assert!(take(&mut ctx, ep, 8).is_empty());
 }
+
+#[test]
+fn a_signalfd_interest_reports_its_signal_and_not_a_stale_mirror() {
+    use crate::signals::{SFD_NONBLOCK, SigInfo, send_process};
+    use crate::task::pending::bit;
+    let (world, mut ctx) = io_world();
+    let ep = epoll(&mut ctx);
+    let (r, w) = make_pipe(&mut ctx, O_NONBLOCK);
+    let usr1 = crate::signals::SIGUSR1;
+    ctx.thread
+        .signals
+        .blocked
+        .store(bit(usr1), std::sync::atomic::Ordering::SeqCst);
+    poke(&ctx, BUF, &bit(usr1).to_ne_bytes());
+    let sfd = call(
+        &mut ctx,
+        nr::SIGNALFD4,
+        &[u64::MAX, BUF, 8, u64::from(SFD_NONBLOCK)],
+    )
+    .unwrap() as i32;
+    assert_eq!(ctl(&mut ctx, ep, EPOLL_CTL_ADD, r, EPOLLIN, 1), Ok(0));
+    assert_eq!(ctl(&mut ctx, ep, EPOLL_CTL_ADD, sfd, EPOLLIN, 2), Ok(0));
+    // A plain interest reports alone.
+    write(&mut ctx, w, b"x");
+    assert_eq!(take(&mut ctx, ep, 8), [(EPOLLIN, 1)]);
+    poke(&ctx, BUF, &[0u8; 8]);
+    call(&mut ctx, nr::READ, &[r as u64, BUF, 1]).unwrap();
+    // A sent signal shows on the signalfd's interest.
+    send_process(
+        &world.kernel,
+        &ctx.process,
+        SigInfo::sent(usr1, crate::signals::SI_USER, 9, 0),
+        false,
+    )
+    .unwrap();
+    assert_eq!(take(&mut ctx, ep, 8), [(EPOLLIN, 2)]);
+    // Once read, a mirror set by hand is no event.
+    assert_eq!(call(&mut ctx, nr::READ, &[sfd as u64, BUF, 128]), Ok(128));
+    let file = lookup(&mut ctx, sfd).unwrap();
+    let PollSource::Fd(mirror) = poll_source(&file) else {
+        panic!("a signalfd polls its mirror");
+    };
+    crate::platform::HostCore::write(&*world.host, mirror, &1u64.to_ne_bytes()).unwrap();
+    assert_eq!(
+        call(&mut ctx, nr::EPOLL_WAIT, &[ep as u64, OUT, 8, 0]),
+        Ok(0)
+    );
+}

@@ -50,7 +50,7 @@ fn the_command_line_keeps_its_order() {
     assert_eq!(
         sentry_args(&base).join(" "),
         "--log-fd 3 --aspace-fd 4 --control-fd 5 --confine /run/agentrun-sentry/9/root \
-         --bind-point-fd 6 --bind-fd 7 /"
+         --bind-point-fd 6 --no-guest-record-locks --bind-fd 7 /"
     );
     let user = TenantUser::new(1000, 100, &[100]);
     let every = Launch {
@@ -65,7 +65,8 @@ fn the_command_line_keeps_its_order() {
     assert_eq!(
         args.join(" "),
         "--log-fd 3 --aspace-fd 4 --control-fd 5 --confine /run/agentrun-sentry/9/root \
-         --bind-point-fd 6 --indirect-branch-barrier --userns-fd 8 --no-landlock-file-rules \
+         --bind-point-fd 6 --no-guest-record-locks --indirect-branch-barrier --userns-fd 8 \
+         --no-landlock-file-rules \
          --tenant-user 1000:100:100 --bind-fd 7 /"
     );
 }

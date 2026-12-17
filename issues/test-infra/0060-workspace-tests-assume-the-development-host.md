@@ -1,6 +1,6 @@
 ---
 id: 60
-title: "Workspace tests fail on a root x86_64 host with a tmpfs /tmp and 240 CPUs: four tests assume the development host"
+title: "Workspace tests fail on a root x86_64 host with a tmpfs /tmp and 240 CPUs: six tests assume the development host and one Linux-only test never ran"
 type: test-infra
 labels: [type/test-infra, area/harness, area/node, area/guest, platform/x86_64, priority/p2]
 status: in-progress
@@ -15,6 +15,18 @@ The host runs as root, its `/tmp` is tmpfs (Ubuntu 26.04), and it has 240 CPUs. 
 is a product defect: each test assumed a property of the development Mac or its Lima VM. Fixed in
 the working tree by the agent that ran the x86_64 regression; three load flakes are recorded below
 and not fixed.
+
+Items 5 to 7 were found on 2026-12-16 (branch `feat/sentry`), when the Linux/KVM host's `verify.py`, as root
+with `/tmp` on tmpfs, first reached the `tests` gate:
+
+- The gate had never reached `tests` on that host. `verify.py` there ended at `upstream-series`, which reads the
+  subtree import commits that a tree synced without its `.git` lacks, and every later gate was reported "not run".
+  With the history in place the run reaches `tests`.
+- `cargo test --workspace` stops at the first failing binary, so each `verify.py` run shows one failure; one
+  `cargo test --workspace --no-fail-fast` run as root listed every failure at once (5 tests in 3 binaries).
+- A fourth failure of that day was a product defect, tracked in issue 0217.
+- Not a failure: `agentrun-bench`'s `r2.e2b.sdk` fails in a bare `cargo test` with "no pinned E2B SDK". The `tests`
+  gate builds the pinned SDK and sets `AGENTRUN_E2B_SDK_PYTHON` itself, and under the gate the case passes.
 
 ## What is not validated
 
@@ -91,6 +103,10 @@ with `lock_wait` zero, so a dead writer's descriptor that closes a moment late i
       and `entry::hydration` 26, `agentrun-chains --test model` 3, `agentrun-linux-agent`
       `diagnostics` 17, the real-kernel one being Linux-only. Bare host: see "Bare-host run" below.
       The Lima VM is no longer a target.)
+- [x] Items 5 to 7: `verify.py --skip cargo-deny,e2b-conformance,doc-commands,store-postgres`, as root on the
+      Linux/KVM host with `TMPDIR` unset (`/tmp` on tmpfs), passes every gate (2026-12-16): `tests` 7,988 passed,
+      and `formats-differential`, `persistence-boundaries` and `deployment-configurations` ran on Linux for the
+      first time. (The commit that adds these items reports 7,990 for its final tree.)
 
 ## Bare-host run (2026-12-08)
 
@@ -150,6 +166,43 @@ macOS: `agentrun-block-sys` 22, `agentrun-cow` (with `crash`), `agentrun-node` l
 `doc-references`, `dependency-policy`, `unused-dependencies`, `anyhow-boundary` and `shell` pass;
 `format` fails only on files of other agents. The Lima VM was not run.
 
+## Items 5 to 7 (2026-12-16)
+
+Found by the Linux host's first `tests` gate (see the summary). Each test held on the Mac only.
+
+5. **The reach sweep's loopback ping.** `crates/tools/bench-guest/src/reach.test.rs`,
+   `a_sweep_names_what_answered_and_a_datagram_ask_its_answer`. `Swept::reached()` (`reach.rs`) is
+   `tcp == "connected" || udp == "answered" || icmp == "answered"`, and `sweep_icmp` sends a real ICMP echo through a
+   `SOCK_DGRAM`/`IPPROTO_ICMP` socket on Linux only (off Linux it answers `"unsupported"`). On the host, as root,
+   the socket opens and loopback answers the ping, so after the listener is dropped the address is still reached
+   (`tcp: "refused", udp: "refused", icmp: "answered"`); the old assertion `closed.reached.is_empty()` held only on
+   the Mac. Fix: the second sweep runs with `keep_all = true`; the test asserts `closed.swept == 1`, takes the single
+   row from `reached` chained with `all` (the unreached rows), and asserts what it meant: `row.tcp == "refused"` and
+   `row.udp != "answered"`. ICMP is not asserted. Results: 17 of 17 on the Mac and on the host as root.
+6. **The Cloud Hypervisor driver's stand-in virtiofsd sockets.** `crates/vmm/cloud-hypervisor/tests/driver.rs`:
+   `filesystems_attach_and_detach` and `a_guest_with_no_baseline_takes_no_rounds` failed as root with `No such file
+   or directory`, and `a_guest_with_a_filesystem_is_restored_by_a_copy_and_its_device_added_after` with
+   `work.sock is not a socket`. The tests stood in for a virtiofsd's socket with an empty regular file or no file.
+   `Inner::lend_sockets` (`crates/vmm/cloud-hypervisor/src/ops.rs`) does nothing unless `geteuid()` is root; as root
+   it calls `LentSockets::lend` (`crates/vmm/driver/src/jail/sockets.rs`), which refuses a non-socket with
+   `InvalidInput` (`"{path} is not a socket"`) before it records gid and mode and lends the socket to the VMM's
+   group. On the Mac nothing was lent, so the stand-ins passed. Fix: a helper `Node::socket(name) -> (PathBuf,
+   UnixListener)` binds a real listening Unix socket at `node.path(name)`, and every filesystem socket of the file
+   uses it: `work.sock` in the three failing tests, and `data.sock`, `other.sock` and `x.sock`, whose stand-ins held
+   only because of the order of the checks. The listener is bound to a named variable (`_work`, `_data`, …), not
+   `_`, so the path stays a socket; as root the tests now run the lending path they had skipped. Results: Mac 57 of
+   57; host as root, `--test driver` 56 passed, 20 times.
+7. **The Firecracker exit watch's task spawned outside its runtime.** `crates/vmm/firecracker/src/host.test.rs`,
+   `the_exit_watch_reaps_a_killed_child`, is `#[cfg(target_os = "linux")]`, so it never compiled on the Mac. It came
+   with the replay `9ea620b` and had never run, because the host's `tests` gate always stopped at an earlier binary.
+   It ended with `runtime.block_on(tokio::spawn(async { 7 }))`: the argument is evaluated on the test thread before
+   `block_on` enters the runtime, so `tokio::spawn` panics with "there is no reactor running" on every run. Fix:
+   `runtime.block_on(runtime.spawn(async { 7 }))`; `Runtime::spawn` places the task on the one-worker runtime from
+   outside it, which is what the comment meant (the reap held no worker, so the one worker runs another task).
+   Results: `agentrun-vmm-firecracker --lib` 114 passed, 20 times as root.
+
+The issue stays in progress for its older load flakes.
+
 ## References
 
 - `crates/runtime/cow/tests/crash.rs` (`Disk::new`, `extent_dir`)
@@ -158,6 +211,11 @@ macOS: `agentrun-block-sys` 22, `agentrun-cow` (with `crash`), `agentrun-node` l
 - `crates/guest/linux-agent/src/diagnostics.test.rs`
 - `crates/runtime/node/src/entry/hydration.test.rs`
 - Issue 0017
+- Items 5 to 7: `crates/tools/bench-guest/src/reach.test.rs` (`Swept::reached`, `sweep_icmp`),
+  `crates/vmm/cloud-hypervisor/tests/driver.rs` (`Node::socket`), `crates/vmm/cloud-hypervisor/src/ops.rs`
+  (`Inner::lend_sockets`), `crates/vmm/driver/src/jail/sockets.rs` (`LentSockets::lend`),
+  `crates/vmm/firecracker/src/host.test.rs` (`the_exit_watch_reaps_a_killed_child`); issue 0217 (the product
+  defect the same run found)
 - `agentrun-cow` `crash`, `locked by another writer`: `scripts/privileged-tests.sh` on the x86_64
   host (2026-12-08) failed it on each of its ext4, XFS and btrfs loop mounts (two tests:
   `a_writer_recovers_...` and `a_page_cache_writer_recovers_...`), and a loop of eight reruns on

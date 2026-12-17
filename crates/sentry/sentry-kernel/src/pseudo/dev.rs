@@ -61,6 +61,8 @@ impl DevFile {
 
 /// A piece of a device read: 1 MiB.
 const PIECE: usize = 1 << 20;
+/// A random read up to this many bytes takes them on the stack.
+const SMALL_RANDOM: usize = 256;
 
 impl SentryFile for DevFile {
     fn kind(&self) -> SentryKind {
@@ -78,7 +80,12 @@ impl SentryFile for DevFile {
         let n = count.min(sink.room()).min(PIECE);
         match self.device {
             Device::Null => Ok(0),
-            Device::Zero | Device::Full => sink.take(&vec![0u8; n]),
+            Device::Zero | Device::Full => sink.take_zeros(n),
+            Device::Random | Device::Urandom if n <= SMALL_RANDOM => {
+                let mut buf = [0u8; SMALL_RANDOM];
+                let got = ctx.kernel.host().io_random(&mut buf[..n])?;
+                sink.take(&buf[..got])
+            }
             Device::Random | Device::Urandom => {
                 let mut buf = vec![0u8; n];
                 let got = ctx.kernel.host().io_random(&mut buf)?;
@@ -139,9 +146,10 @@ impl SentryFile for DevFile {
     }
 
     fn stat(&self) -> SysResult<Stat> {
+        let (dev, ino) = crate::pseudo::trees::device_identity(self.name());
         Ok(Stat {
-            dev: make_dev(0, 0xFFF03),
-            ino: crate::pseudo::inode(format!("/{}", self.name()).as_bytes()),
+            dev,
+            ino,
             nlink: 1,
             mode: S_IFCHR | 0o666,
             rdev: make_dev(1, self.minor()),

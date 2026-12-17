@@ -564,9 +564,33 @@ fn sentry_rules_by_node() {
     assert_eq!(sentry_change(&chr, Class::User), Errno::EPERM);
     assert_eq!(sentry_change(&file, Class::User), Errno::EOPNOTSUPP);
     assert_eq!(sentry_change(&file, Class::Security), Errno::EOPNOTSUPP);
-    assert!(tree_keeps(Some(Tree::Dev), Class::Acl));
-    assert!(!tree_keeps(Some(Tree::Sys), Class::Acl));
-    assert!(tree_keeps(Some(Tree::Sys), Class::User));
-    assert!(!tree_keeps(Some(Tree::Proc), Class::Security));
-    assert!(!tree_keeps(None, Class::Security));
+    assert!(tree_keeps(Some(Tree::Dev), &chr, Class::Acl));
+    assert!(!tree_keeps(Some(Tree::Sys), &chr, Class::Acl));
+    assert!(tree_keeps(Some(Tree::Sys), &chr, Class::User));
+    assert!(!tree_keeps(Some(Tree::Proc), &chr, Class::Security));
+    assert!(!tree_keeps(None, &chr, Class::Security));
+    // A node of a devpts instance keeps no name, whichever tree shows it.
+    let pts = Stat {
+        dev: crate::pseudo::trees::pts_identity(0, 0).0,
+        ..chr
+    };
+    assert!(!tree_keeps(Some(Tree::Dev), &pts, Class::Acl));
+    assert!(!tree_keeps(Some(Tree::Dev), &pts, Class::User));
+}
+
+#[test]
+fn a_followed_descriptors_link_reads_the_names_of_its_file() {
+    let mut c = world();
+    let f = c
+        .open(b"/etc/f", O_RDONLY, 0)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let link = format!("/proc/self/fd/{f}");
+    assert_eq!(
+        get(&mut c, nr::GETXATTR, link.as_bytes(), b"user.a", 16),
+        Ok(b"1".to_vec())
+    );
+    let of_link = list(&mut c, nr::LISTXATTR, link.as_bytes(), 256);
+    let of_file = list(&mut c, nr::LISTXATTR, b"/etc/f", 256);
+    assert_eq!(of_link, of_file);
+    assert!(of_file.is_ok_and(|l| !l.is_empty()));
 }

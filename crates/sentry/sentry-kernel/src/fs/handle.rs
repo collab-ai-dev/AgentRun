@@ -68,10 +68,10 @@ fn sys_name_to_handle_at(ctx: &mut ThreadContext) -> SysResult<u64> {
             return Err(Errno::ENOENT);
         }
         let f = by_fd(ctx, dirfd)?;
-        let Some(real) = f.real.clone() else {
+        let Some(real) = f.real().cloned() else {
             return Err(Errno::EOPNOTSUPP);
         };
-        let mount = mount_of(ctx, f.mount, f.path.as_deref()).map_or(f.mount, |m| m.id);
+        let mount = mount_of(ctx, f.mount, f.path()).map_or(f.mount, |m| m.id);
         (real, mount)
     } else {
         resolve(ctx, dirfd, &p, follow, |ctx, t| {

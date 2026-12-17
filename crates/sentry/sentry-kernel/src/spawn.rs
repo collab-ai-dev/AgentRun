@@ -178,11 +178,12 @@ impl Kernel {
             self.hold(pid, Arc::clone(g));
         }
         let (answer_to, answer) = sync_channel(1);
+        // The space goes to the job's context alone, so the space an exec leaves is freed.
+        let space = Arc::clone(&made.space);
         let job = Job {
             kernel: Arc::clone(self),
             process: Arc::clone(&made.process),
             thread: Arc::clone(&made.thread),
-            space: Arc::clone(&made.space),
             argv: req.argv,
             envp: req.envp,
             read_only: req.read_only_paths,
@@ -192,7 +193,7 @@ impl Kernel {
         };
         let answered = match self
             .host()
-            .spawn_tenant(Box::new(move |fresh| job.run(fresh)))
+            .spawn_tenant(Box::new(move |fresh| job.run(fresh, space)))
         {
             Ok(()) => answer.recv().unwrap_or(Err(Errno::EAGAIN)),
             Err(_) => Err(Errno::EAGAIN),
@@ -247,7 +248,7 @@ impl Kernel {
             return Err(e);
         }
         let undo = |e: Errno| {
-            pidns.detach(pid);
+            pidns.give_back(pid);
             self.table.lock().give_back(pid);
             e
         };
@@ -314,7 +315,12 @@ impl Kernel {
         if let Some(f) = filter {
             proc::install_filter(&thread, f);
         }
-        process.state.lock().threads.push(Arc::clone(&thread));
+        {
+            // The thread holds its own name: the process's, before it joins.
+            let mut s = process.state.lock();
+            thread.proc.set_name(s.comm());
+            s.threads.push(Arc::clone(&thread));
+        }
         {
             let mut t = self.table.lock();
             t.insert_process(Arc::clone(&process));
@@ -336,7 +342,6 @@ struct Job {
     kernel: Arc<Kernel>,
     process: Arc<Process>,
     thread: Arc<Thread>,
-    space: Arc<dyn Space>,
     argv: Vec<Vec<u8>>,
     envp: Vec<Vec<u8>>,
     read_only: Vec<Vec<u8>>,
@@ -349,14 +354,15 @@ impl Job {
     /// Step 10, in order: the identity marked unknown on a reused thread; the host thread ID; the
     /// view's read-only and masked paths; the working directory; the identity; the program. Then
     /// the answer. A job that failed returns after it; a held process waits for `Release`; then
-    /// the FPU reset, `Started`, and the loop.
-    fn run(self, fresh: bool) {
+    /// the FPU reset, `Started`, and the loop. The context holds the space, and nothing else
+    /// of the job does.
+    fn run(self, fresh: bool, space: Arc<dyn Space>) {
         let host = Arc::clone(self.kernel.host());
         let mut ctx = ThreadContext::new(
             Arc::clone(&self.kernel),
             Arc::clone(&self.thread),
             Arc::clone(&self.process),
-            Arc::clone(&self.space),
+            space,
         );
         if !fresh {
             ctx.worn = Worn::Unknown;

@@ -13,6 +13,9 @@ use crate::platform::{Host, HostFd};
 /// The events a watched file answers once a change: `POLLIN | POLLPRI | POLLERR | POLLRDNORM`.
 pub const CHANGED: i16 = 0x1 | 0x2 | 0x8 | 0x40;
 
+/// The length of the list of watches from which an add first drops the watches that went.
+const PRUNE_FROM: usize = 16;
+
 /// A change source.
 pub struct ChangeSource {
     count: AtomicU64,
@@ -59,7 +62,8 @@ impl ChangeSource {
         }
     }
 
-    /// A new watch that has seen every change so far.
+    /// A new watch that has seen every change so far. A full list first drops the watches that
+    /// went, so a source that never changes holds about twice its live watches at most.
     pub fn watch(self: &Arc<Self>, host: &Arc<dyn Host>) -> Arc<ChangeWatch> {
         let w = Arc::new(ChangeWatch {
             source: Arc::clone(self),
@@ -67,7 +71,14 @@ impl ChangeSource {
             host: Arc::clone(host),
             eventfd: OnceLock::new(),
         });
-        self.watches.lock().push(Arc::downgrade(&w));
+        let mut watches = self.watches.lock();
+        if watches.len() >= watches.capacity().max(PRUNE_FROM) {
+            watches.retain(|x| x.strong_count() > 0);
+            let live = watches.len();
+            watches.shrink_to((live * 2).max(PRUNE_FROM));
+        }
+        watches.push(Arc::downgrade(&w));
+        drop(watches);
         w
     }
 }

@@ -67,6 +67,31 @@ pub(crate) fn read_timespec(ctx: &ThreadContext, addr: u64) -> SysResult<(i64, i
     Ok((sec, nsec))
 }
 
+/// An itimerspec read from the application in one read of its 32 bytes (the switcher's copy of
+/// the arguments serves it): the interval, then the value, each checked as a timespec.
+pub(crate) fn read_itimerspec(
+    ctx: &ThreadContext,
+    addr: u64,
+) -> SysResult<((i64, i64), (i64, i64))> {
+    let mut b = [0u8; 32];
+    read_bytes(ctx, addr, &mut b)?;
+    let word = |at: usize| {
+        let mut w = [0u8; 8];
+        w.copy_from_slice(&b[at..at + 8]);
+        i64::from_ne_bytes(w)
+    };
+    let check = |sec: i64, nsec: i64| {
+        if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+            Err(Errno::EINVAL)
+        } else {
+            Ok((sec, nsec))
+        }
+    };
+    let interval = check(word(0), word(8))?;
+    let value = check(word(16), word(24))?;
+    Ok((interval, value))
+}
+
 /// Nanoseconds of a valid timespec, saturating.
 pub(crate) fn ns_of(t: (i64, i64)) -> u64 {
     (t.0 as u64)

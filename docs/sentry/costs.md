@@ -163,8 +163,8 @@ such a wait whose end has already passed still sleeps about the slack, and gives
 `nanosleep(0)`, an absolute `clock_nanosleep` to now (Python's `time.sleep(0)`), a futex wait of 0 or a condition wait of 100 ns
 ahead (a JVM's `parkNanos(100)`) takes 52.7 to 53.4 us a call natively, 6 to 7 % of one CPU, and leaves a busy thread on the same CPU
 0.89 to 0.90 of it. The sentry that ended such a wait at its first look took 0.75 to 1.7 us, the whole CPU, and left the busy thread
-0.51. The built form takes 54.1 to 55.8 us, 8 to 11 % of the CPU, and leaves 0.76 to 0.89: a futex waiter looks for its wake for
-3 us before it sleeps. A zero timeout that arms no timer, an epoll wait, an end past the slack and a slack of 1 ns keep their
+0.51. The built form takes 54.1 to 55.8 us, 8 to 11 % of the CPU, and leaves 0.76 to 0.89: a futex waiter looked for its wake for
+3 us before it slept (5 us since). A zero timeout that arms no timer, an epoll wait, an end past the slack and a slack of 1 ns keep their
 answers.
 
 **Which calls weigh in everyday work** (an estimate: each call's native count times its time past native; M-260). Of 3,314,923 calls
@@ -303,7 +303,7 @@ reason to change it without one.
 | Hand a job to the waiter on the giver's CPU | Rule | Measured (M-108) |
 | Sentry thread stack | 512 KiB | Not measured |
 | jemalloc | 16 arenas; thread caches up to 4 KiB (forced at build: `narenas:16,tcache_max:4096`); decay and background threads at jemalloc's defaults | Measured: 1, 2 and per-CPU arenas and 8-slot caches each lost a row. No release at idle, and no background thread ([Measured and not taken](#measured-and-not-taken)) |
-| Padding to cache lines | Only the shards of the record-lock table and of the futex queues, and the view's table of moves | A pad of one more field needs a measured gain. Two pads of the view measured none and came out (M-151, M-247) |
+| Padding to cache lines | The shards of the record-lock table and of the futex queues (128 bytes each), and the view's table of moves; three per-call objects of the Linux half aligned to 128 bytes: the thread's page state, the space's record and its handle ([architecture.md](architecture.md#cache-lines)) | A pad of one more field needs a measured gain. Two pads of the view measured none and came out (M-151, M-247). The three per-call objects measured one: `null_call` 1.016 to 0.997 and `null_call_4proc` 1.019 to 1.005 of sandbox-lab's (issue 0216). The futex shards at 128 bytes rather than 64: `messaging_threads` about 6 % faster, `perf bench futex hash` about 1 % slower (issue 0214) |
 | Record-lock shards | 32, each of 16,384 ranges | Not measured |
 | Futex queue shards | 64 | Not measured |
 
@@ -312,9 +312,9 @@ reason to change it without one.
 | Parameter | Value | Chosen by |
 |---|---|---|
 | The way into an application | The calling thread's page only; no enter by `ioctl` | Taken to have one way in. Measured after: a round trip 22 ns shorter, since the exit no longer zeroes and guards a frame of 160 bytes (M-135) |
-| Futex look before sleeping | 3 us on a sentry of more than one CPU; none on one CPU, where the waker cannot run meanwhile | Measured, 0, 3 and 30 us: a token passed between two threads 9,230, 178 and 184 ns; an 8-thread mutex 631, 572 and 602 ns (M-112) |
+| Futex look before sleeping | 5 us on a sentry of more than one CPU; none on one CPU, where the waker cannot run meanwhile | Measured, 0, 3 and 30 us: a token passed between two threads 9,230, 178 and 184 ns; an 8-thread mutex 631, 572 and 602 ns (M-112). Then 3 against 5 us in one guest (issue 0213, D-66): at 3 us 6.5 to 11.2 % of `gv_futex_roundtrip`'s round trips slept, at 5 us 0.03 %; 5 us over 3 us 0.964 (floor 1.000); the longer look costs `nginx_keepalive` 2.3 points and `context_switch` 1.3, where a looking waiter holds a CPU a waker wants |
 | Futex waiter table | 1,024 counts, one page | Not measured; a collision only costs an exit |
-| Futex look's clock read | Every 8 looks of the 3 us spin | Not measured |
+| Futex look's clock read | Every 8 looks of the 5 us spin | Not measured |
 | Held numbers a thread | 2: the two descriptors it named last, so a loop that reads one descriptor, or reads one and writes another, takes each hold once and writes no count that other threads of the descriptor share | Not measured: set by the calls' shape |
 | Answer slots | 8 a thread | Not measured: set by the answered kinds in use |
 | Kick loop | No backoff; a yield every 64 tries; one log line at 100,000 tries; tries until the kick lands, the thread leaves or ends | Not measured. A bounded loop that gave up left a signal unseen while the application made no call (revision 24) |

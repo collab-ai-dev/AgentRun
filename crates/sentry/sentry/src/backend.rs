@@ -461,7 +461,8 @@ impl Backend for KernelBackend {
             flags,
             locked: 0,
             fs_type: fs_type.into(),
-            src: below.as_bytes().into(),
+            // No mount call named a source: the tables show the filesystem type, as Linux does.
+            src: b"".as_slice().into(),
             own: None,
             made: None,
             guest: GuestFlags::new(flags),

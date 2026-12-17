@@ -31,6 +31,37 @@ pub const KEEPS_HELD: [u32; 12] = [
     nr::GETDENTS64,
 ];
 
+/// Whether a thread keeps the descriptor numbers it held for a carried call after call `nr`: a
+/// bit test of the twelve [`KEEPS_HELD`] numbers, with no conversion.
+pub const fn keeps_held(nr: u64) -> bool {
+    const READ: u64 = nr::READ as u64;
+    const WRITE: u64 = nr::WRITE as u64;
+    const PREAD64: u64 = nr::PREAD64 as u64;
+    const PWRITE64: u64 = nr::PWRITE64 as u64;
+    const READV: u64 = nr::READV as u64;
+    const WRITEV: u64 = nr::WRITEV as u64;
+    const RECVFROM: u64 = nr::RECVFROM as u64;
+    const SENDTO: u64 = nr::SENDTO as u64;
+    const LSEEK: u64 = nr::LSEEK as u64;
+    const FSTAT: u64 = nr::FSTAT as u64;
+    const NEWFSTATAT: u64 = nr::NEWFSTATAT as u64;
+    const GETDENTS64: u64 = nr::GETDENTS64 as u64;
+    matches!(
+        nr,
+        READ | WRITE
+            | PREAD64
+            | PWRITE64
+            | READV
+            | WRITEV
+            | RECVFROM
+            | SENDTO
+            | LSEEK
+            | FSTAT
+            | NEWFSTATAT
+            | GETDENTS64
+    )
+}
+
 /// The `si_code` of the `SIGBUS` a refused enter with a stack pointer that is not canonical
 /// forces, as the kernel's own return to such a stack faults.
 pub const SI_KERNEL: i32 = 128;
@@ -166,6 +197,9 @@ pub fn handle_exit(ctx: &mut ThreadContext, exit: Exit) {
         }
         Exit::CallNotRun => redo(ctx),
         other => {
+            // An armed call that the enter ran and that passed is accounted here. A kick that came
+            // before the enter ran nothing: the call stays armed for the next enter, and the
+            // restart below puts its number back in `rax`.
             if ctx.carry.armed {
                 carried_done(ctx);
             }
@@ -215,8 +249,7 @@ fn syscall_exit(ctx: &mut ThreadContext, nr: u64) {
     if ctx.uncounted >= BATCH {
         flush_counts(ctx);
     }
-    let keeps = u32::try_from(nr).is_ok_and(|n| KEEPS_HELD.contains(&n));
-    if !keeps {
+    if !keeps_held(nr) {
         fs::drop_held(ctx);
     }
     serve(ctx, nr);

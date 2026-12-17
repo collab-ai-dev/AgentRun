@@ -191,11 +191,7 @@ pub fn kinds_of_file(file: &OpenFile) -> u8 {
     if file.kind != FileKind::Socket {
         return kinds_of(file.kind);
     }
-    let family = file
-        .object
-        .as_ref()
-        .and_then(|o| o.as_any().downcast_ref::<crate::net::Socket>())
-        .map(|s| s.kind.family);
+    let family = crate::net::tokens::socket_of(file).map(|s| s.kind.family);
     match family {
         Some(crate::net::consts::AF_UNIX) => KIND_UNIX,
         Some(crate::net::consts::AF_INET | crate::net::consts::AF_INET6) => KIND_INET,
@@ -368,10 +364,16 @@ fn files_of(call: u64) -> Option<&'static [usize]> {
 /// The kinds of the files of call `nr`, recorded before its dispatch: every kind while no file
 /// has `O_ASYNC` (the flag may come during the call); 0 for a call that moves no I/O; else the
 /// kinds of the files the call names as it starts.
+#[inline]
 pub fn file_kinds(ctx: &ThreadContext, nr: u64) -> u8 {
     if !ctx.kernel.io.asyncio.armed() {
         return ALL_KINDS;
     }
+    armed_file_kinds(ctx, nr)
+}
+
+#[inline(never)]
+fn armed_file_kinds(ctx: &ThreadContext, nr: u64) -> u8 {
     let Some(args) = files_of(nr) else {
         return 0;
     };
@@ -391,16 +393,20 @@ pub fn file_kinds(ctx: &ThreadContext, nr: u64) -> u8 {
 /// dead entries when a flagged file ended; then, when the call's kinds may signal the armed
 /// files' kinds, the signals subsystem's watcher takes the waiting events. Then the queued
 /// terminal hang-ups go out, holding no lock.
+#[inline]
 pub fn after_call(ctx: &mut ThreadContext, nr: u64, _result: &SysResult<u64>) {
-    let state = &ctx.kernel.io.asyncio;
-    if state.armed()
-        && files_of(nr).is_some()
-        && state.sweep()
-        && may_signal(ctx.file_kinds, state.kinds())
-    {
-        look(&ctx.kernel);
+    if ctx.kernel.io.asyncio.armed() {
+        armed_after_call(ctx, nr);
     }
     crate::pseudo::deliver_hangups(&ctx.kernel);
+}
+
+#[inline(never)]
+fn armed_after_call(ctx: &ThreadContext, nr: u64) {
+    let state = &ctx.kernel.io.asyncio;
+    if files_of(nr).is_some() && state.sweep() && may_signal(ctx.file_kinds, state.kinds()) {
+        look(&ctx.kernel);
+    }
 }
 
 /// Whether a file with `O_ASYNC` exists that the I/O of a regular file can make signal: an armed

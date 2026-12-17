@@ -618,10 +618,10 @@ differs from the native run on 47 lines, all of them matched:
 
 A check of the source, not of a run, holds the matrix to the sentry's table of calls. The repository's full verification runs it, so
 a call that the table gains fails the build until the matrix makes it or a list of exemptions names it with a reason. The check reads
-three inputs: the arms of the sentry's dispatch of calls (each arm's names of calls, its guards and bindings stripped), the probe's
-rows (the call name of each row of an operation of a flag rule, of the bounds and of the busy mount points) with the calls of the
-scenarios that the probe lists in one constant, and the list of exemptions, one `call<TAB>reason` a line under a header that lists
-the reasons. The check fails, with exit status 1, where:
+three inputs: the registrations of the sentry's table of calls (each call number a `handle` or a `refuse` names, each element of a
+list a loop registers counted; issue 0187), the probe's rows (the call name of each row of an operation of a flag rule, of the bounds
+and of the busy mount points) with the calls of the scenarios that the probe lists in one constant, and the list of exemptions, one
+`call<TAB>reason` a line under a header that lists the reasons. The check fails, with exit status 1, where:
 
 1. a call of the table is neither made by the matrix nor exempt;
 
@@ -631,10 +631,11 @@ the reasons. The check fails, with exit status 1, where:
 
 4. a line of the exemptions gives a reason that its header does not list, names a call twice, or is not two fields;
 
-5. an arm of the dispatch names something that the check cannot read as a call.
+5. a registration names something that the check cannot read as a call.
 
-The three probe arms of a build with the watchdog's feature (a fault, a panic and a hang of the sentry's own) are no calls and do not
-count. Exit status 0 prints `the matrix makes <made> of the sentry's <all> calls; the rest are exempt`; a bad command line gives 2.
+The three probe arms of a build with the watchdog's feature (a fault, a panic and a hang of the sentry's own) are no registrations
+of the table and do not count. Exit status 0 prints `the matrix makes <made> of the sentry's <all> calls; the rest are exempt`; a bad
+command line gives 2.
 
 With the sentry's table of 320 calls, the matrix makes 58: `access`, `bind`, `chmod`, `chown`, `copy_file_range`, `creat`,
 `execve`, `execveat`, `faccessat`, `faccessat2`, `fchmod`, `fchmodat`, `fchmodat2`, `fchown`, `fchownat`, `fremovexattr`,

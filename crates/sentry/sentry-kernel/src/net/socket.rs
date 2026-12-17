@@ -67,9 +67,20 @@ impl UnixHalf {
         let was = self.passcred.swap(on, Ordering::AcqRel);
         if on && !was {
             ends.fetch_add(1, Ordering::AcqRel);
+            PASSCRED_ENDS.fetch_add(1, Ordering::AcqRel);
         } else if was && !on {
             ends.fetch_sub(1, Ordering::AcqRel);
+            PASSCRED_ENDS.fetch_sub(1, Ordering::AcqRel);
         }
+    }
+
+    /// Whether the paired half has `SO_PASSCRED` on: one load while no end of any kernel has it,
+    /// with no lock and no upgrade.
+    pub fn paired_passcred(&self) -> bool {
+        PASSCRED_ENDS.load(Ordering::Acquire) != 0
+            && self
+                .paired()
+                .is_some_and(|p| p.passcred.load(Ordering::Acquire))
     }
 
     /// Pairs two halves.
@@ -98,17 +109,20 @@ impl Drop for UnixHalf {
             && let Some(ends) = self.ends.get()
         {
             ends.fetch_sub(1, Ordering::AcqRel);
+            PASSCRED_ENDS.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
+
+/// The Unix ends with `SO_PASSCRED` on, over every kernel of the process: the static gate of the
+/// looks that ask a paired half.
+static PASSCRED_ENDS: AtomicU32 = AtomicU32::new(0);
 
 /// The state of a socket that changes after its install.
 #[derive(Debug, Default)]
 pub struct SockState {
     pub rcvtimeo: Option<Timeout>,
     pub sndtimeo: Option<Timeout>,
-    /// A datagram socket shut for reading.
-    pub shut_read: bool,
     /// A netlink socket that holds a port.
     pub has_port: bool,
     /// A device-event socket's groups, kept by the sentry only.
@@ -133,6 +147,8 @@ pub struct Socket {
     pub half: Option<Arc<UnixHalf>>,
     /// The sentry made it (else a message or a spawn carried it in).
     pub made: bool,
+    /// A datagram socket shut for reading.
+    pub shut_read: AtomicBool,
     pub state: Lock<SockState>,
     registry: Option<Arc<Registry>>,
 }
@@ -149,6 +165,7 @@ impl Socket {
             ns,
             half,
             made,
+            shut_read: AtomicBool::new(false),
             state: Lock::new(SockState::default()),
             registry: None,
         }
@@ -198,5 +215,9 @@ impl fmt::Debug for Socket {
 impl FileObject for Socket {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn typed(self: Arc<Self>) -> crate::fs::fd::Typed {
+        crate::fs::fd::Typed::Socket(self)
     }
 }

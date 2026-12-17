@@ -365,6 +365,22 @@ impl AddressMap {
             .filter(move |m| m.end > start && m.start < end)
     }
 
+    /// Whether every byte of `[start, end)` lies in a record the application may write: no hole
+    /// and no record without `PROT_WRITE`.
+    pub fn writable(&self, start: u64, end: u64) -> bool {
+        let mut at = start;
+        for m in self.overlapping(start, end) {
+            if m.start > at || m.prot & PROT_WRITE == 0 {
+                return false;
+            }
+            at = m.end;
+            if at >= end {
+                return true;
+            }
+        }
+        at >= end
+    }
+
     /// Whether a record overlaps `[start, end)`.
     pub fn any_overlap(&self, start: u64, end: u64) -> bool {
         self.overlapping(start, end).next().is_some()
@@ -464,9 +480,12 @@ impl AddressMap {
         let Some(key) = found else {
             return;
         };
-        if let Some(m) = self.take(key) {
-            self.put(m.part(m.start, addr));
-            self.put(m.part(addr, m.end));
+        // In place: the lower part keeps its key, and only the upper part is inserted; the bytes
+        // mapped do not change.
+        if let Some(m) = self.records.get_mut(&key) {
+            let upper = m.part(addr, m.end);
+            m.end = addr;
+            self.records.insert(upper.start, upper);
         }
     }
 
@@ -481,13 +500,17 @@ impl AddressMap {
         if end <= start {
             return;
         }
+        // One record that is exactly the range changes alone.
+        if let Some(m) = self.records.get_mut(&start)
+            && m.end == end
+        {
+            f(m);
+            return;
+        }
         self.split_at(start);
         self.split_at(end);
-        let keys: Vec<u64> = self.records.range(start..end).map(|(&k, _)| k).collect();
-        for k in keys {
-            if let Some(m) = self.records.get_mut(&k) {
-                f(m);
-            }
+        for (_, m) in self.records.range_mut(start..end) {
+            f(m);
         }
     }
 
@@ -516,6 +539,19 @@ impl AddressMap {
 
     /// The count of mappings as the kernel holds them: runs of records that agree. Changes
     /// nothing.
+    /// The records as the kernel would show them: each run of records that agree folded into
+    /// one (the display counterpart of `joined_count`).
+    pub fn joined(&self) -> Vec<Mapping> {
+        let mut out: Vec<Mapping> = Vec::with_capacity(self.records.len());
+        for m in self.records.values() {
+            match out.last_mut() {
+                Some(c) if c.agrees_with(m) => c.end = m.end,
+                _ => out.push(m.clone()),
+            }
+        }
+        out
+    }
+
     pub fn joined_count(&self) -> usize {
         let mut n = 0;
         let mut prev: Option<&Mapping> = None;

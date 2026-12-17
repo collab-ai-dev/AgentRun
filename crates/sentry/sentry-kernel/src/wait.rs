@@ -61,6 +61,10 @@ impl Thread {
         mut cond: impl FnMut(&[PollEntry]) -> Option<T>,
     ) -> Result<T, WaitEnd> {
         let mut timed = deadline.is_none_or(|d| !d.slack);
+        // Room for the wake entry a poll pushes and pops, so the caller's list never grows.
+        if let Watch::Fds(fds) = &mut watch {
+            fds.reserve(1);
+        }
         loop {
             let seen: &[PollEntry] = match &watch {
                 Watch::Park => &[],

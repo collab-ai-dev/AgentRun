@@ -237,3 +237,69 @@ fn a_signal_delivery_stop_and_the_signal_the_tracer_names() {
     assert!(!t.result.ends);
     assert!(t.thread.signals.pending.is_empty());
 }
+
+#[test]
+fn the_end_of_a_tracee_of_another_parent_is_told_once_and_leaves_the_tracer() {
+    let world = World::new();
+    let mut tracer = world.context();
+    let mut tracee = world.context();
+    let tid = tracee.thread.id();
+    assert_eq!(ptrace(&mut tracer, PTRACE_SEIZE, tid, 0, 0), 0);
+    tracee.process.state.lock().exiting = Some(crate::task::ExitStatus::Exited(9));
+    exit_event(&mut tracee);
+    assert!(tracee.process.state.lock().held_for_tracer);
+    let r =
+        wait_tracees(&tracer, None, crate::proc::wait::WEXITED).unwrap_or_else(|| panic!("no end"));
+    assert_eq!(r.status, 9 << 8);
+    assert_eq!(r.code, crate::signals::CLD_EXITED);
+    assert!(wait_tracees(&tracer, None, crate::proc::wait::WEXITED).is_none());
+    assert!(tracer.process.ptrace.tracees.lock().is_empty());
+    assert!(tracee.thread.ptrace.get().is_none());
+    assert_eq!(
+        tracee.thread.work() & crate::task::thread::WORK_TRACE_MASK,
+        0
+    );
+    // The parent hears now.
+    assert!(!tracee.process.state.lock().held_for_tracer);
+}
+
+#[test]
+fn a_blocked_signal_the_tracer_names_waits_once() {
+    use crate::signals::{SIGUSR2, SigInfo};
+    use std::sync::atomic::Ordering;
+    let world = World::new();
+    let mut tracer = world.context();
+    let mut tracee = world.context();
+    let tid = tracee.thread.id();
+    assert_eq!(ptrace(&mut tracer, PTRACE_SEIZE, tid, 0, 0), 0);
+    tracee
+        .thread
+        .signals
+        .blocked
+        .store(crate::task::pending::bit(SIGUSR2), Ordering::SeqCst);
+    for round in 0..3 {
+        let _ = tracee
+            .thread
+            .signals
+            .pending
+            .push(SigInfo::kernel(SIGUSR1), u64::MAX, false);
+        let run = std::thread::spawn(move || {
+            let mut t = tracee;
+            deliver(&mut t);
+            t
+        });
+        assert_eq!(
+            stopped(&tracer),
+            0x7f | (SIGUSR1 as i32) << 8,
+            "round {round}"
+        );
+        assert_eq!(
+            ptrace(&mut tracer, PTRACE_CONT, tid, 0, u64::from(SIGUSR2)),
+            0
+        );
+        tracee = run.join().unwrap();
+        assert!(!tracee.result.ends);
+        assert!(tracee.thread.signals.pending.has(SIGUSR2));
+        assert_eq!(tracee.thread.signals.pending.len(), 1, "round {round}");
+    }
+}

@@ -89,6 +89,13 @@ pub trait HostCore: Send + Sync + fmt::Debug {
     /// User and system nanoseconds of a sentry thread, 0 for the caller.
     fn thread_cpu(&self, tid: i32) -> SysResult<(u64, u64)>;
 
+    /// The run time of a sentry thread in nanoseconds, its scheduling clock; default: the sum of
+    /// its user and system time.
+    fn thread_runtime(&self, tid: i32) -> SysResult<u64> {
+        let (user, system) = self.thread_cpu(tid)?;
+        Ok(user.saturating_add(system))
+    }
+
     /// The caller's usage since it took its tenant thread.
     fn own_usage(&self) -> SysResult<Usage>;
 

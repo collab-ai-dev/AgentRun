@@ -12,8 +12,8 @@
 use crate::context::ThreadContext;
 use crate::fs::{FileKind, OpenFile};
 use crate::io::file::{
-    BufSink, Device, FileRef, O_APPEND, SentryKind, direct as direct_kind, has_read, has_write,
-    lookup, nonblocking, pipe_like, positioned, sentry_kind, sentry_of,
+    BufSink, Device, FileRef, O_APPEND, SentryKind, SliceSink, direct as direct_kind, has_read,
+    has_write, lookup, nonblocking, pipe_like, positioned, sentry_kind, sentry_of,
 };
 use crate::io::sig::raise_thread;
 use crate::io::user::{MAX_RW_COUNT, Vectors, check_range, read_vectors};
@@ -33,6 +33,8 @@ pub const PIECE: usize = 1 << 20;
 pub const PIPE_BUF: u64 = 4096;
 /// A thread's copy buffer that grew past this is dropped after the call.
 pub const KEPT_BUFFER: usize = PIECE;
+/// A sentry file's read into one range up to this many bytes goes through the stack.
+pub const SMALL_READ: usize = 256;
 
 pub const SEEK_SET: u32 = 0;
 pub const SEEK_CUR: u32 = 1;
@@ -187,6 +189,7 @@ fn vectored(
 
 fn sys_readv(ctx: &mut ThreadContext) -> SysResult<u64> {
     match vectored(ctx, Dir::Read, None)? {
+        Some((file, v)) if super::carry::readv(ctx, &file, &v, None) => Ok(0),
         Some((file, v)) => read_file(ctx, &file, &v, None),
         None => Ok(0),
     }
@@ -194,6 +197,7 @@ fn sys_readv(ctx: &mut ThreadContext) -> SysResult<u64> {
 
 fn sys_writev(ctx: &mut ThreadContext) -> SysResult<u64> {
     match vectored(ctx, Dir::Write, None)? {
+        Some((file, v)) if super::carry::writev(ctx, &file, &v, None) => Ok(0),
         Some((file, v)) => write_file(ctx, &file, &v, None),
         None => Ok(0),
     }
@@ -205,6 +209,7 @@ fn sys_preadv(ctx: &mut ThreadContext) -> SysResult<u64> {
         return Err(Errno::EINVAL);
     }
     match vectored(ctx, Dir::Read, Some(offset))? {
+        Some((file, v)) if super::carry::readv(ctx, &file, &v, Some(offset)) => Ok(0),
         Some((file, v)) => read_file(ctx, &file, &v, Some(offset)),
         None => Ok(0),
     }
@@ -216,6 +221,7 @@ fn sys_pwritev(ctx: &mut ThreadContext) -> SysResult<u64> {
         return Err(Errno::EINVAL);
     }
     match vectored(ctx, Dir::Write, Some(offset))? {
+        Some((file, v)) if super::carry::writev(ctx, &file, &v, Some(offset)) => Ok(0),
         Some((file, v)) => write_file(ctx, &file, &v, Some(offset)),
         None => Ok(0),
     }
@@ -276,6 +282,16 @@ pub fn fatal_pending(ctx: &ThreadContext) -> bool {
     ctx.process.attention() && ctx.process.state.lock().exiting.is_some()
 }
 
+thread_local! {
+    /// The poll list of the thread's blocking waits, kept between them.
+    static WAIT_LIST: std::cell::Cell<Vec<crate::platform::PollEntry>> =
+        const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// The kept list's room: eight entries make 64 bytes, an allocation on a line of its own, which
+/// no other thread's small allocation shares.
+const WAIT_LIST_ROOM: usize = 8;
+
 /// Waits until real descriptor `fd` is ready for `events`, the deadline passes (`EAGAIN`) or
 /// the thread is interrupted (`ERESTARTSYS`).
 pub fn wait_fd(
@@ -284,17 +300,21 @@ pub fn wait_fd(
     events: i16,
     deadline: Option<Deadline>,
 ) -> SysResult<()> {
-    let mut fds = vec![crate::platform::PollEntry {
+    // The thread's kept list: a nested wait, if one ever came, would take an empty one.
+    let mut fds = WAIT_LIST.take();
+    fds.clear();
+    fds.reserve(WAIT_LIST_ROOM);
+    fds.push(crate::platform::PollEntry {
         fd,
         events,
         revents: 0,
-    }];
-    let host = std::sync::Arc::clone(ctx.kernel.host());
-    let answer = ctx
-        .thread
-        .block_until(&host, deadline, Watch::Fds(&mut fds), |seen| {
-            seen.iter().any(|e| e.revents != 0).then_some(())
-        });
+    });
+    let answer =
+        ctx.thread
+            .block_until(ctx.kernel.host(), deadline, Watch::Fds(&mut fds), |seen| {
+                seen.iter().any(|e| e.revents != 0).then_some(())
+            });
+    WAIT_LIST.set(fds);
     match answer {
         Ok(()) => Ok(()),
         Err(WaitEnd::Interrupted) => Err(Errno::ERESTARTSYS),
@@ -430,38 +450,58 @@ fn direct(
         Dir::Write => POLLOUT,
     };
     let nonblocking = nonblocking(f);
-    // A socket's wait ends at its receive or send timeout (`EAGAIN`).
-    let timeout = if kind == FileKind::Socket {
-        crate::net::tokens::socket_of(f).and_then(|s| match dir {
-            Dir::Read => s.rcvtimeo(),
-            Dir::Write => s.sndtimeo(),
-        })
-    } else {
-        None
+    // A socket's wait ends at its receive or send timeout (`EAGAIN`), read at the first wait.
+    let deadline_of = |ctx: &ThreadContext| {
+        let timeout = if kind == FileKind::Socket {
+            crate::net::tokens::socket_of(f).and_then(|s| match dir {
+                Dir::Read => s.rcvtimeo(),
+                Dir::Write => s.sndtimeo(),
+            })
+        } else {
+            None
+        };
+        match timeout {
+            None => None,
+            Some(crate::net::Timeout::Now) => Some(Deadline {
+                at_ns: 0,
+                slack: false,
+            }),
+            Some(crate::net::Timeout::After(ns)) => Some(Deadline {
+                at_ns: crate::platform::monotonic_ns(&**ctx.kernel.host()).saturating_add(ns),
+                slack: false,
+            }),
+        }
     };
-    let deadline = match timeout {
-        None => None,
-        Some(crate::net::Timeout::Now) => Some(Deadline {
-            at_ns: 0,
-            slack: false,
-        }),
-        Some(crate::net::Timeout::After(ns)) => Some(Deadline {
-            at_ns: crate::platform::monotonic_ns(&**ctx.kernel.host()).saturating_add(ns),
-            slack: false,
-        }),
-    };
+    let mut deadline = None;
     let base = offset.unwrap_or(0);
     let mut first = standing(ctx);
     let mut done = 0u64;
+    // A request that fits one window with no empty vector goes as given; any other is cut into
+    // a list kept across the loop.
+    let as_given = allowed == vectors.total
+        && vectors.total <= IO_MAX_BYTES
+        && vectors.ranges.len() <= IO_MAX_RANGES
+        && vectors.ranges.iter().all(|r| r.1 > 0);
+    let mut batch: Vec<(u64, u64)> = Vec::new();
     loop {
-        let window = vectors.window(done, IO_MAX_BYTES.min(allowed - done), IO_MAX_RANGES);
+        let window: &[(u64, u64)] = if as_given && done == 0 {
+            &vectors.ranges
+        } else {
+            batch.clear();
+            batch.extend(vectors.window_iter(
+                done,
+                IO_MAX_BYTES.min(allowed - done),
+                IO_MAX_RANGES,
+            ));
+            &batch
+        };
         let want: u64 = window.iter().map(|r| r.1).sum();
         let answer = match first.take() {
             Some(a) => a,
             // A positioned request names its offset; any other names 0.
             None => ctx
                 .space
-                .io(op, fd, &window, offset.map_or(0, |_| base + done)),
+                .io(op, fd, window, offset.map_or(0, |_| base + done)),
         };
         match answer {
             Ok(0) if want > 0 && dir == Dir::Read => break,
@@ -489,7 +529,10 @@ fn direct(
                 if done > 0 && dir == Dir::Read {
                     break;
                 }
-                match wait_fd(ctx, fd, poll_for, deadline) {
+                if deadline.is_none() {
+                    deadline = Some(deadline_of(ctx));
+                }
+                match wait_fd(ctx, fd, poll_for, deadline.flatten()) {
                     Ok(()) => {}
                     Err(w) => return if done > 0 { Ok(done) } else { Err(w) },
                 }
@@ -525,6 +568,9 @@ fn counter_read(ctx: &mut ThreadContext, f: &OpenFile, vectors: &Vectors) -> Sys
     let Some(fd) = f.raw() else {
         return Err(Errno::EBADF);
     };
+    if let Some(answer) = counter_carried(ctx, f) {
+        return answer;
+    }
     if vectors.total < 8 {
         return Err(Errno::EINVAL);
     }
@@ -547,6 +593,9 @@ fn counter_write(ctx: &mut ThreadContext, f: &OpenFile, vectors: &Vectors) -> Sy
     let Some(fd) = f.raw() else {
         return Err(Errno::EBADF);
     };
+    if let Some(answer) = counter_carried(ctx, f) {
+        return answer;
+    }
     // A write of an eventfd is its 8-byte count alone, as the guest kernel takes it.
     if vectors.total != 8 {
         return Err(Errno::EINVAL);
@@ -564,6 +613,15 @@ fn counter_write(ctx: &mut ThreadContext, f: &OpenFile, vectors: &Vectors) -> Sy
             }
             Err(e) => return Err(e),
         }
+    }
+}
+
+/// The answer of a carried count's call: its error is final, except `EAGAIN` on a blocking
+/// descriptor, which waits in the sentry.
+fn counter_carried(ctx: &mut ThreadContext, f: &OpenFile) -> Option<SysResult<u64>> {
+    match standing(ctx)? {
+        Err(e) if e == Errno::EAGAIN && !nonblocking(f) => None,
+        answer => Some(answer),
     }
 }
 
@@ -653,9 +711,38 @@ fn sentry_read(
     vectors: &Vectors,
     offset: Option<u64>,
 ) -> SysResult<u64> {
-    let Some(object) = sentry_of(f).cloned() else {
+    let Some(object) = sentry_of(f) else {
         return Err(Errno::EINVAL);
     };
+    // One small range: through the stack, and the zero devices with no read at all.
+    if let [(addr, len)] = *vectors.ranges
+        && len as usize <= SMALL_READ
+    {
+        let len = len as usize;
+        let mut stack = [0u8; SMALL_READ];
+        let zeros = matches!(
+            object.kind(),
+            SentryKind::Device(Device::Zero | Device::Full)
+        );
+        let n = if zeros {
+            len
+        } else {
+            let mut sink = SliceSink {
+                buf: &mut stack[..len],
+                len: 0,
+            };
+            object.read(ctx, f, &mut sink, len, offset)?
+        };
+        return match crate::io::user::write(ctx, addr, &stack[..n]) {
+            Ok(()) => Ok(n as u64),
+            Err(e) => {
+                if offset.is_none() {
+                    object.unread(n as u64);
+                }
+                Err(e)
+            }
+        };
+    }
     let loops = fills_whole(Some(object.kind()));
     let mut buf = take_buffer(ctx);
     let mut done = 0u64;
@@ -700,7 +787,7 @@ fn sentry_write(
     vectors: &Vectors,
     offset: Option<u64>,
 ) -> SysResult<u64> {
-    let Some(object) = sentry_of(f).cloned() else {
+    let Some(object) = sentry_of(f) else {
         return Err(Errno::EINVAL);
     };
     if matches!(

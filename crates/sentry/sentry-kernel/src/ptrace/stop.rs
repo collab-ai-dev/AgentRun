@@ -42,7 +42,7 @@ pub(crate) fn set_work_bits(thread: &Thread, set: u32, clear: u32) {
 /// The trap info of a stop: `SIGTRAP` with the stop's code, the tracee's ID and its uid.
 fn trap_info(ctx: &ThreadContext, code: i32) -> SigInfo {
     let tid = ctx.process.pidns().local_id(ctx.thread.id()).unwrap_or(0);
-    SigInfo::sent(SIGTRAP, code, tid, ctx.thread.creds.get().ruid)
+    SigInfo::sent(SIGTRAP, code, tid, ctx.creds().ruid)
 }
 
 /// Tells the tracer of a stop: `SIGCHLD` with `CLD_TRAPPED` unless its process ignores
@@ -54,13 +54,7 @@ fn tell_tracer(ctx: &ThreadContext, trace: &Trace, code: i32) {
     let a = action_of(&tp, SIGCHLD);
     if a.handler != SIG_IGN && a.flags & SA_NOCLDSTOP == 0 {
         let pid = tp.pidns().local_id(ctx.thread.id()).unwrap_or(0);
-        let info = SigInfo::child(
-            SIGCHLD,
-            CLD_TRAPPED,
-            pid,
-            ctx.thread.creds.get().ruid,
-            code & 0x7f,
-        );
+        let info = SigInfo::child(SIGCHLD, CLD_TRAPPED, pid, ctx.creds().ruid, code & 0x7f);
         let _ = send_process(&ctx.kernel, &tp, info, false);
     }
     tp.signals.waiters.wake(&**ctx.kernel.host());
@@ -453,7 +447,10 @@ pub fn exit_event(ctx: &mut ThreadContext) {
             set_work_bits(&ctx.thread, 0, WORK_TRACE_MASK);
         } else {
             // The first thread of a process whose tracer is in another process than its parent:
-            // the tracer hears of the end first, and the parent once the tracer reaped it.
+            // the tracer hears of the end first, and the parent once the tracer reaped it. A
+            // parent that traces its child hears as a parent: its zombie wait is the one report
+            // of the end, so the trace keeps none.
+            let mut as_tracee = true;
             if ctx.thread.id() == ctx.process.id()
                 && let Some(tp) = trace.tracer_process.upgrade()
             {
@@ -461,9 +458,13 @@ pub fn exit_event(ctx: &mut ThreadContext) {
                 let parent = s.parent.upgrade();
                 if parent.is_none_or(|p| !Arc::ptr_eq(&p, &tp)) {
                     s.held_for_tracer = true;
+                } else {
+                    as_tracee = false;
                 }
             }
-            trace.state.lock().exit_status = Some(status);
+            if as_tracee {
+                trace.state.lock().exit_status = Some(status);
+            }
             if let Some(tp) = trace.tracer_process.upgrade() {
                 tp.signals.waiters.wake(&**ctx.kernel.host());
             }
@@ -537,13 +538,34 @@ const WNOTHREAD: u32 = 0x2000_0000;
 const WNOWAIT: u32 = 0x0100_0000;
 const WEXITED: u32 = 4;
 
+/// Whether a tracee is gone: its process ended and a wait reaped it.
+fn tracee_gone(t: &Arc<Thread>) -> bool {
+    t.process().is_none_or(|p| p.state.lock().reaped)
+}
+
+/// Drops the tracees a wait reaped from `process`'s list, so a wait neither counts them nor
+/// reports them again; answers whether any tracee is left. The list is not held while a
+/// tracee's state lock is taken.
+pub fn forget_reaped(process: &Process) -> bool {
+    let listed = process.ptrace.tracees.lock().clone();
+    let gone: Vec<Arc<Thread>> = listed.into_iter().filter(tracee_gone).collect();
+    let mut live = process.ptrace.tracees.lock();
+    if !gone.is_empty() {
+        live.retain(|t| !gone.iter().any(|g| Arc::ptr_eq(g, t)));
+    }
+    !live.is_empty()
+}
+
 /// A tracer's wait over its process's tracees: `__WNOTHREAD` keeps the calling thread's; a stop
-/// is reported once (unless `WNOWAIT`); an ended tracee needs `WEXITED`. `pid` is a global ID
-/// to select one tracee, or `None` for any.
+/// is reported once (unless `WNOWAIT`); an ended tracee needs `WEXITED`, and the report of its
+/// end unlinks it from the tracer. `pid` is a global ID to select one tracee, or `None` for any.
 pub fn wait_tracees(ctx: &ThreadContext, pid: Option<i32>, options: u32) -> Option<TraceeReport> {
     let tracees = ctx.process.ptrace.tracees.lock().clone();
     for t in tracees {
         if pid.is_some_and(|p| p != t.id()) {
+            continue;
+        }
+        if tracee_gone(&t) {
             continue;
         }
         let Some(trace) = t.ptrace.get() else {
@@ -578,7 +600,17 @@ pub fn wait_tracees(ctx: &ThreadContext, pid: Option<i32>, options: u32) -> Opti
             };
             if options & WNOWAIT == 0 {
                 st.exit_status = None;
+                st.ended = true;
+                // The trace state is let go before the list is taken: a tracer's end takes the
+                // list, then the trace state.
                 drop(st);
+                ctx.process
+                    .ptrace
+                    .tracees
+                    .lock()
+                    .retain(|x| !Arc::ptr_eq(x, &t));
+                *t.ptrace.trace.lock() = None;
+                set_work_bits(&t, 0, WORK_TRACE_MASK);
                 // The tracer reaped the first thread's end: the parent hears of it now.
                 if let Some(p) = t.process()
                     && p.id() == t.id()

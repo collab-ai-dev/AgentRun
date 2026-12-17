@@ -10,7 +10,6 @@
 use std::sync::Arc;
 
 use super::fd::{self, FileKind, OpenFile};
-use super::fs_state;
 use super::path::{self, Target, resolve};
 use super::trees;
 use super::types::{
@@ -19,21 +18,49 @@ use super::types::{
     MNT_NOSUID, MNT_RELATIME, O_NOFOLLOW, O_PATH, S_IFDIR, S_IFLNK, S_IFREG, Stat, StatFs,
     UTIME_NOW, UTIME_OMIT, W_OK, X_OK, dev_major, dev_minor,
 };
-use super::view::Mount;
+use super::view::{Mount, Plain, View};
 use crate::context::ThreadContext;
 use crate::platform::{Errno, HostFd, SysResult};
 
 /// The file a call names by its descriptor (an empty path with `AT_EMPTY_PATH`, a null path, an
-/// `f*` call), or the working directory for `AT_FDCWD`.
+/// `f*` call), or the working directory for `AT_FDCWD`. An open file is read through, with no
+/// descriptor or path copied.
 #[derive(Clone, Debug)]
 pub struct ByFd {
-    pub real: Option<HostFd>,
     pub mount: u64,
-    pub path: Option<Arc<[u8]>>,
     pub file: Option<Arc<OpenFile>>,
+    /// The working directory's descriptor and path, for `AT_FDCWD` only.
+    cwd_real: Option<HostFd>,
+    cwd_path: Option<Arc<[u8]>>,
 }
 
 impl ByFd {
+    /// The view of an open file.
+    pub fn of_file(file: Arc<OpenFile>) -> Self {
+        Self {
+            mount: file.mount,
+            file: Some(file),
+            cwd_real: None,
+            cwd_path: None,
+        }
+    }
+
+    /// The real descriptor.
+    pub fn real(&self) -> Option<&HostFd> {
+        match &self.file {
+            Some(f) => f.real.as_ref(),
+            None => self.cwd_real.as_ref(),
+        }
+    }
+
+    /// The view path.
+    pub fn path(&self) -> Option<&[u8]> {
+        match &self.file {
+            Some(f) => f.path.as_deref(),
+            None => self.cwd_path.as_deref(),
+        }
+    }
+
     fn o_path(&self) -> bool {
         self.file.as_ref().is_some_and(|f| f.is_path())
     }
@@ -42,43 +69,74 @@ impl ByFd {
 /// The file `dirfd` names, or the working directory.
 pub fn by_fd(ctx: &mut ThreadContext, dirfd: i32) -> SysResult<ByFd> {
     if dirfd == AT_FDCWD {
-        let state = fs_state(ctx);
+        let state = super::fs_state_ref(ctx);
         return Ok(ByFd {
-            real: state.cwd_fd.clone(),
             mount: state.cwd_mount,
-            path: Some(Arc::clone(&state.cwd)),
             file: None,
+            cwd_real: state.cwd_fd.clone(),
+            cwd_path: Some(Arc::clone(&state.cwd)),
         });
     }
-    let file = fd::file(ctx, dirfd)?;
-    Ok(ByFd {
-        real: file.real.clone(),
-        mount: file.mount,
-        path: file.path.clone(),
-        file: Some(file),
-    })
+    Ok(ByFd::of_file(fd::file(ctx, dirfd)?))
 }
 
-/// The view mount a file's open went through, as the calling thread's view holds it now; a file
-/// with no recorded mount takes the mount its path names.
-pub fn mount_of(ctx: &mut ThreadContext, mount: u64, path: Option<&[u8]>) -> Option<Arc<Mount>> {
-    let state = fs_state(ctx);
+/// The view mount a file's open went through, as `view` holds it now; a file with no recorded
+/// mount takes the mount its path names.
+pub fn mount_in(view: &View, mount: u64, path: Option<&[u8]>) -> Option<Arc<Mount>> {
     if mount != 0
-        && let Some(m) = state.view.mount(mount)
+        && let Some(m) = view.mount(mount)
     {
         return Some(m);
     }
-    path.and_then(|p| state.view.holder(p).ok().map(|h| h.mount))
+    path.and_then(|p| view.holder(p).ok().map(|h| h.mount))
+}
+
+/// [`mount_in`] of the calling thread's view.
+pub fn mount_of(ctx: &mut ThreadContext, mount: u64, path: Option<&[u8]>) -> Option<Arc<Mount>> {
+    let state = super::fs_state_ref(ctx);
+    mount_in(&state.view, mount, path)
+}
+
+/// Runs `f` on the mount [`mount_in`] finds, under the table's read lock with no reference taken.
+fn mount_in_with<T>(
+    view: &View,
+    mount: u64,
+    path: Option<&[u8]>,
+    f: impl FnOnce(&Mount) -> T,
+) -> Option<T> {
+    match path {
+        Some(p) => view.mount_with(mount, p, f).ok(),
+        None => view.mount(mount).map(|m| f(&m)),
+    }
+}
+
+/// [`mount_in_with`] of the calling thread's view.
+pub fn mount_with<T>(
+    ctx: &mut ThreadContext,
+    mount: u64,
+    path: Option<&[u8]>,
+    f: impl FnOnce(&Mount) -> T,
+) -> Option<T> {
+    let state = super::fs_state_ref(ctx);
+    mount_in_with(&state.view, mount, path, f)
+}
+
+/// The open file a tree target is the link of (`/proc/<id>/fd/<n>`), as a call through it sees
+/// the file.
+pub(crate) fn linked(ctx: &ThreadContext, t: &Target) -> Option<ByFd> {
+    let tree = t.tree()?;
+    let file = crate::pseudo::trees::file_of_link(ctx, tree, &path::tree_path(&t.rel))?;
+    Some(ByFd::of_file(file))
 }
 
 /// The stat of an open file: the real descriptor's, else its object's.
 pub fn stat_file(ctx: &ThreadContext, f: &ByFd) -> SysResult<Stat> {
-    if let Some(real) = &f.real {
+    if let Some(real) = f.real() {
         return ctx.kernel.host().fstat(real.raw());
     }
     match f.file.as_ref().and_then(|x| x.object.clone()) {
         Some(o) => o.stat(),
-        None => match &f.path {
+        None => match f.path() {
             Some(p) => {
                 let state = ctx.thread.fs.context.get().state();
                 let t = path::target_of(&state.view, p, None)?;
@@ -91,7 +149,7 @@ pub fn stat_file(ctx: &ThreadContext, f: &ByFd) -> SysResult<Stat> {
 
 fn write_stat(ctx: &ThreadContext, addr: u64, s: &Stat) -> SysResult<u64> {
     let s = in_callers_ids(ctx, s);
-    ctx.space.write(addr, &s.to_bytes())?;
+    crate::io::user::land(ctx, addr, &s.to_bytes())?;
     Ok(0)
 }
 
@@ -120,24 +178,38 @@ fn stat_any(
         None => {
             let f = by_fd(ctx, dirfd)?;
             let stat = stat_file(ctx, &f)?;
-            let mount_root = match (&f.path, mount_of(ctx, f.mount, f.path.as_deref())) {
-                // A mount of one file has the file as its root.
-                (Some(p), Some(m)) => &m.path == p,
-                _ => false,
-            };
+            // A mount of one file has the file as its root.
+            let mount_root = f.path().is_some_and(|p| {
+                mount_with(ctx, f.mount, Some(p), |m| *m.path == *p).unwrap_or(false)
+            });
             Ok(Found {
                 stat,
                 mount: f.mount,
                 mount_root,
             })
         }
-        Some(p) => resolve(ctx, dirfd, &p, follow, |ctx, t| {
-            Ok(Found {
-                stat: path::stat_target(ctx, t, follow)?,
-                mount: t.mount.id,
-                mount_root: t.path.as_slice() == &*t.mount.path,
-            })
-        }),
+        Some(p) => path::resolve_plain(
+            ctx,
+            dirfd,
+            &p,
+            follow,
+            Some(|ctx: &ThreadContext, p: &Plain<'_>| {
+                Some(
+                    path::stat_below(ctx, p.dir, p.rel, follow).map(|stat| Found {
+                        stat,
+                        mount: p.mount.id,
+                        mount_root: p.at_mount_root(),
+                    }),
+                )
+            }),
+            |ctx, t| {
+                Ok(Found {
+                    stat: path::stat_target(ctx, t, follow)?,
+                    mount: t.mount.id,
+                    mount_root: t.path.as_slice() == &*t.mount.path,
+                })
+            },
+        ),
     }
 }
 
@@ -161,6 +233,11 @@ pub fn sys_lstat(ctx: &mut ThreadContext) -> SysResult<u64> {
 pub fn sys_fstat(ctx: &mut ThreadContext) -> SysResult<u64> {
     let (fd, buf) = (ctx.arg_i32(0), ctx.arg(1));
     let f = by_fd(ctx, if fd == AT_FDCWD { -1 } else { fd })?;
+    if let Some(file) = &f.file
+        && crate::io::carry::fstat(ctx, file, buf)
+    {
+        return Ok(0);
+    }
     let s = stat_file(ctx, &f)?;
     write_stat(ctx, buf, &s)?;
     if let Some(file) = &f.file {
@@ -192,6 +269,13 @@ pub fn sys_newfstatat(ctx: &mut ThreadContext) -> SysResult<u64> {
         return Err(Errno::EINVAL);
     }
     let p = at_path(ctx, addr, flags)?;
+    // The descriptor's own file, by its real descriptor, is the guest's `fstat`.
+    if p.is_none() && dirfd != AT_FDCWD {
+        let file = fd::file(ctx, dirfd)?;
+        if crate::io::carry::fstat(ctx, &file, buf) {
+            return Ok(0);
+        }
+    }
     let f = stat_any(ctx, dirfd, p, flags & AT_SYMLINK_NOFOLLOW == 0)?;
     write_stat(ctx, buf, &f.stat)
 }
@@ -255,7 +339,8 @@ pub fn sys_statx(ctx: &mut ThreadContext) -> SysResult<u64> {
     }
     let p = at_path(ctx, addr, flags)?;
     let f = stat_any(ctx, dirfd, p, flags & AT_SYMLINK_NOFOLLOW == 0)?;
-    ctx.space.write(
+    crate::io::user::land(
+        ctx,
         buf,
         &statx_bytes(&in_callers_ids(ctx, &f.stat), mask, f.mount, f.mount_root),
     )?;
@@ -303,8 +388,9 @@ fn access(ctx: &mut ThreadContext, dirfd: i32, addr: u64, mode: u32, flags: u32)
     if mode & !7 != 0 || flags & !(AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
         return Err(Errno::EINVAL);
     }
-    let creds = ctx.thread.creds.get();
+    let creds = ctx.creds().to_arc();
     let guest = flags & AT_EACCESS != 0 || (creds.fsuid == creds.ruid && creds.fsgid == creds.rgid);
+    let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
     // The check with real IDs takes the kernel's override: the effective set becomes the
     // permitted one for a real root and empty for anyone else, unless `NO_SETUID_FIXUP` is set.
     let real_caps = if creds.securebits & crate::task::cred::SECBIT_NO_SETUID_FIXUP != 0 {
@@ -316,48 +402,92 @@ fn access(ctx: &mut ThreadContext, dirfd: i32, addr: u64, mode: u32, flags: u32)
     };
     let real_root =
         creds.userns.is_none() && real_caps & (1 << crate::task::cred::CAP_DAC_OVERRIDE) != 0;
-    let check = |ctx: &ThreadContext, s: &Stat, at: Option<(i32, &[u8])>, m: &Mount| {
-        if mode & X_OK != 0 && s.is_reg() && m.has(MNT_NOEXEC) {
-            return Err(Errno::EACCES);
-        }
-        if s.kind() != S_IFLNK {
-            match at {
-                Some((dir, rel)) if guest => {
-                    let host = ctx.kernel.host();
-                    match ctx
-                        .space
-                        .path_access(dir, rel, mode, super::types::PROBE_SCOPE)
-                    {
-                        Some(r) => {
-                            r?;
+    // `overrides`: whether a capability may pass the mode (a `/proc/sys` setting checks its own
+    // mode whatever the capabilities).
+    let check =
+        |ctx: &ThreadContext, s: &Stat, at: Option<(i32, &[u8])>, m: &Mount, overrides: bool| {
+            if mode & X_OK != 0 && s.is_reg() && m.has(MNT_NOEXEC) {
+                return Err(Errno::EACCES);
+            }
+            if s.kind() != S_IFLNK {
+                match at {
+                    Some((dir, rel)) if guest => {
+                        let host = ctx.kernel.host();
+                        match ctx
+                            .space
+                            .path_access(dir, rel, mode, super::types::PROBE_SCOPE)
+                        {
+                            Some(r) => {
+                                r?;
+                            }
+                            None => host.access_at(dir, rel, mode, super::types::PROBE_SCOPE)?,
                         }
-                        None => host.access_at(dir, rel, mode, super::types::PROBE_SCOPE)?,
                     }
-                }
-                _ => {
-                    if !mode_right(s, mode, creds.ruid, creds.rgid, &creds.groups, real_root) {
-                        return Err(Errno::EACCES);
+                    _ => {
+                        let root = real_root && overrides;
+                        if !mode_right(s, mode, creds.ruid, creds.rgid, &creds.groups, root) {
+                            return Err(Errno::EACCES);
+                        }
                     }
                 }
             }
-        }
-        if mode & W_OK != 0 && matches!(s.kind(), S_IFREG | S_IFDIR | S_IFLNK) && m.read_only() {
-            return Err(Errno::EROFS);
-        }
-        Ok(0)
-    };
+            if mode & W_OK != 0 && matches!(s.kind(), S_IFREG | S_IFDIR | S_IFLNK) && m.read_only()
+            {
+                return Err(Errno::EROFS);
+            }
+            Ok(0)
+        };
     let p = at_path(ctx, addr, flags)?;
     match p {
         None => {
             let f = by_fd(ctx, dirfd)?;
             let s = stat_file(ctx, &f)?;
-            let m = mount_of(ctx, f.mount, f.path.as_deref()).ok_or(Errno::ENOENT)?;
-            let at = f.real.as_ref().map(|r| (r.raw(), &b""[..]));
-            check(ctx, &s, at, &m)
+            let m = mount_of(ctx, f.mount, f.path()).ok_or(Errno::ENOENT)?;
+            let at = f.real().map(|r| (r.raw(), &b""[..]));
+            let sysctl = f.file.as_ref().is_some_and(|file| {
+                matches!(
+                    crate::io::file::sentry_kind(file),
+                    Some(crate::io::file::SentryKind::Proc { sysctl: true })
+                )
+            });
+            check(ctx, &s, at, &m, !sysctl)
         }
         Some(p) => {
-            let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
             resolve(ctx, dirfd, &p, follow, |ctx, t| {
+                // A followed descriptor's link: the file, on the mount its open went through.
+                if follow && let Some(f) = linked(ctx, t) {
+                    let s = stat_file(ctx, &f)?;
+                    let state = ctx.thread.fs.context.get().state();
+                    let m = mount_in(&state.view, f.mount, f.path()).ok_or(Errno::ENOENT)?;
+                    let at = f.real().map(|r| (r.raw(), &b""[..]));
+                    return check(ctx, &s, at, &m, true);
+                }
+                // A followed real target in the guest's identity: one request answers the
+                // kind and the refusal.
+                if follow
+                    && guest
+                    && mode != 0
+                    && t.tree().is_none()
+                    && let Ok((dir, rel)) = t.real(Errno::EACCES)
+                    && let Some(r) =
+                        ctx.space
+                            .path_access_kind(dir, rel, mode, super::types::PROBE_SCOPE)
+                {
+                    let (kind, refused) = r?;
+                    if mode & X_OK != 0 && kind == S_IFREG && t.mount.has(MNT_NOEXEC) {
+                        return Err(Errno::EACCES);
+                    }
+                    if let Some(e) = refused {
+                        return Err(e);
+                    }
+                    if mode & W_OK != 0
+                        && matches!(kind, S_IFREG | S_IFDIR | S_IFLNK)
+                        && t.mount.read_only()
+                    {
+                        return Err(Errno::EROFS);
+                    }
+                    return Ok(0);
+                }
                 let s = path::stat_target(ctx, t, follow)?;
                 if mode & W_OK != 0
                     && t.tree() == Some(trees::Tree::Proc)
@@ -367,24 +497,33 @@ fn access(ctx: &mut ThreadContext, dirfd: i32, addr: u64, mode: u32, flags: u32)
                     return Err(Errno::EPERM);
                 }
                 let at = t.real(Errno::EACCES).ok();
-                check(ctx, &s, at, &t.mount)
+                let sysctl = t.tree() == Some(trees::Tree::Proc) && in_proc_sys(&t.rel);
+                check(ctx, &s, at, &t.mount, !sysctl)
             })
         }
     }
 }
 
-/// Whether a path inside `/proc` names the directory of a process or of a thread (`<id>` or
-/// `<id>/task/<tid>`), which is immutable: a write access answers `EPERM` whatever its mode and
-/// the caller's capabilities.
+/// Whether a path inside `/proc` lies in `/proc/sys`.
+fn in_proc_sys(rel: &[u8]) -> bool {
+    rel.split(|&b| b == b'/')
+        .find(|n| !n.is_empty() && *n != b".")
+        .is_some_and(|n| n == b"sys")
+}
+
+/// Whether a path inside `/proc` names the directory of a process or of a thread (`<id>`, `self`,
+/// `thread-self` or `<id>/task/<tid>`), which is immutable: a write access answers `EPERM`
+/// whatever its mode and the caller's capabilities.
 pub fn immutable_proc_dir(rel: &[u8]) -> bool {
     let number = |n: &[u8]| !n.is_empty() && n.iter().all(u8::is_ascii_digit);
+    let process = |n: &[u8]| number(n) || n == b"self";
     let names: Vec<&[u8]> = rel
         .split(|&b| b == b'/')
         .filter(|n| !n.is_empty() && *n != b".")
         .collect();
     match names.as_slice() {
-        [id] => number(id),
-        [id, task, tid] => number(id) && *task == b"task" && number(tid),
+        [id] => process(id) || *id == b"thread-self",
+        [id, task, tid] => process(id) && *task == b"task" && number(tid),
         _ => false,
     }
 }
@@ -441,7 +580,7 @@ fn readlink(
         })?
     };
     let n = text.len().min(size as usize);
-    ctx.space.write(buf, &text[..n])?;
+    crate::io::user::land(ctx, buf, &text[..n])?;
     Ok(n as u64)
 }
 
@@ -457,7 +596,22 @@ fn opath(ctx: &ThreadContext, t: &Target) -> SysResult<HostFd> {
     Ok(path::open_target(ctx, t, O_PATH | O_NOFOLLOW, 0)?.0)
 }
 
+/// The real descriptor of a resolved target and its kind: the mount's root descriptor, a
+/// directory, or one `O_PATH` open (no follow unless `follow`) that is also the lookup.
+fn opath_kind(ctx: &ThreadContext, t: &Target, follow: bool) -> SysResult<(HostFd, u32)> {
+    if t.rel.is_empty()
+        && t.at_mount_root()
+        && let Some(root) = t.mount.root()
+    {
+        return Ok((root.clone(), S_IFDIR));
+    }
+    let flags = if follow { O_PATH } else { O_PATH | O_NOFOLLOW };
+    let (fd, id) = path::open_target(ctx, t, flags, 0)?;
+    Ok((fd, id.kind))
+}
+
 /// What a change by path does once the lookup and the view's checks passed.
+#[derive(Clone, Copy)]
 enum Change {
     Mode(u32),
     Owner(u32, u32),
@@ -473,8 +627,16 @@ fn apply(ctx: &ThreadContext, fd: i32, change: &Change) -> SysResult<()> {
     }
 }
 
+/// What a change by path did in its lookup.
+enum Changed {
+    Done,
+    /// The target is a followed descriptor's link: the change goes to its file.
+    Linked(Arc<OpenFile>),
+}
+
 /// A change of the inode `path` names: the lookup; a read-only view mount `EROFS`; for a mode, a
-/// link with no follow `EOPNOTSUPP`; a tree `EPERM`.
+/// link with no follow `EOPNOTSUPP`; a followed descriptor's link changes its file; a tree
+/// `EPERM`.
 fn change_path(
     ctx: &mut ThreadContext,
     dirfd: i32,
@@ -482,40 +644,53 @@ fn change_path(
     follow: bool,
     change: Change,
 ) -> SysResult<u64> {
-    match p {
-        None => {
-            let f = by_fd(ctx, dirfd)?;
-            change_fd(ctx, &f, change, false)
-        }
-        Some(p) => resolve(ctx, dirfd, &p, follow, |ctx, t| {
-            let s = path::stat_target(ctx, t, follow)?;
+    let Some(p) = p else {
+        let f = by_fd(ctx, dirfd)?;
+        return change_fd(ctx, &f, change, false);
+    };
+    let changed = resolve(ctx, dirfd, &p, follow, |ctx, t| {
+        let Some(tree) = t.tree() else {
+            let (fd, kind) = opath_kind(ctx, t, follow)?;
             if t.mount.read_only() {
                 return Err(Errno::EROFS);
             }
-            if s.is_link() && matches!(change, Change::Mode(_)) {
+            if kind == S_IFLNK && matches!(change, Change::Mode(_)) {
                 return Err(Errno::EOPNOTSUPP);
             }
-            if let Some(tree) = t.tree() {
-                // A terminal's node of a devpts instance takes its mode and owner.
-                let (mode, ids) = match change {
-                    Change::Mode(m) => (Some(m), None),
-                    Change::Owner(u, g) => (None, Some((u, g))),
-                    Change::Times(_) => (None, None),
-                };
-                if mode.is_some() || ids.is_some() {
-                    let inner = path::tree_path(&t.rel);
-                    if let Some(r) =
-                        crate::pseudo::trees::change_terminal(ctx, tree, &inner, mode, ids)
-                    {
-                        return r.map(|()| 0);
-                    }
-                }
-                return Err(Errno::EPERM);
-            }
-            let fd = opath(ctx, t)?;
             apply(ctx, fd.raw(), &change)?;
-            Ok(0)
-        }),
+            return Ok(Changed::Done);
+        };
+        let s = path::stat_target(ctx, t, follow)?;
+        if t.mount.read_only() {
+            return Err(Errno::EROFS);
+        }
+        if s.is_link() && matches!(change, Change::Mode(_)) {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        // A terminal's node of a devpts instance takes its mode and owner.
+        let (mode, ids) = match change {
+            Change::Mode(m) => (Some(m), None),
+            Change::Owner(u, g) => (None, Some((u, g))),
+            Change::Times(_) => (None, None),
+        };
+        let inner = path::tree_path(&t.rel);
+        if (mode.is_some() || ids.is_some())
+            && let Some(r) = crate::pseudo::trees::change_terminal(ctx, tree, &inner, mode, ids)
+        {
+            return r.map(|()| Changed::Done);
+        }
+        if let Some(file) = crate::pseudo::trees::file_of_link(ctx, tree, &inner) {
+            // A link not followed is the link's own inode, which keeps no change.
+            if !follow && s.is_link() {
+                return Ok(Changed::Done);
+            }
+            return Ok(Changed::Linked(file));
+        }
+        Err(Errno::EPERM)
+    })?;
+    match changed {
+        Changed::Done => Ok(0),
+        Changed::Linked(file) => change_fd(ctx, &ByFd::of_file(file), change, false),
     }
 }
 
@@ -530,11 +705,17 @@ fn change_fd(
     if refuse_path && f.o_path() {
         return Err(Errno::EBADF);
     }
-    if mount_of(ctx, f.mount, f.path.as_deref()).is_some_and(|m| m.read_only()) {
+    if mount_with(ctx, f.mount, f.path(), Mount::read_only) == Some(true) {
         return Err(Errno::EROFS);
     }
-    let real = f.real.as_ref().ok_or(Errno::EPERM)?;
-    apply(ctx, real.raw(), &change)?;
+    let real = f.real().ok_or(Errno::EPERM)?;
+    match change {
+        // A descriptor open for more than its path takes the mode with no lookup.
+        Change::Mode(mode) if f.file.as_ref().is_some_and(|x| !x.is_path()) => {
+            ctx.kernel.host().chmod_open(real.raw(), mode & 0o7777)?
+        }
+        _ => apply(ctx, real.raw(), &change)?,
+    }
     Ok(0)
 }
 
@@ -766,16 +947,25 @@ pub fn sys_truncate(ctx: &mut ThreadContext) -> SysResult<u64> {
             return Err(Errno::EROFS);
         }
         let host = ctx.kernel.host();
-        if t.tree().is_some() {
-            return Err(Errno::EACCES);
-        }
-        let fd = opath(ctx, t)?;
+        let opened;
+        let fd = if t.tree().is_some() {
+            // A descriptor's link cuts its file, on the mount its open went through.
+            let f = linked(ctx, t).ok_or(Errno::EACCES)?;
+            let state = ctx.thread.fs.context.get().state();
+            if mount_in_with(&state.view, f.mount, f.path(), Mount::read_only) == Some(true) {
+                return Err(Errno::EROFS);
+            }
+            f.real().ok_or(Errno::EACCES)?.raw()
+        } else {
+            opened = opath(ctx, t)?;
+            opened.raw()
+        };
         if len as u64 > limit {
-            host.access_at(fd.raw(), b"", W_OK, 0)?;
+            host.access_at(fd, b"", W_OK, 0)?;
             crate::io::sig::raise_thread(ctx, crate::signals::SIGXFSZ);
             return Err(Errno::EFBIG);
         }
-        host.truncate_fd(fd.raw(), len)?;
+        host.truncate_fd(fd, len)?;
         Ok(0)
     })
 }
@@ -820,18 +1010,57 @@ fn tree_statfs(magic: i64) -> StatFs {
     }
 }
 
+/// The anonymous-inode filesystem's magic.
+const ANON_MAGIC: i64 = 0x0904_1934;
+
+/// What a `statfs` takes of a view mount: its flags with no guest bit, and its tree's magic.
+type MountStatfs = (i64, i64);
+
+fn mount_statfs(m: &Mount) -> MountStatfs {
+    (
+        view_flags(0, m),
+        m.tree().map_or(ANON_MAGIC, trees::Tree::magic),
+    )
+}
+
+/// The `statfs` of an open file: a real descriptor's with the view's flags (and the guest's
+/// read-only bit), else its tree's, else the anonymous-inode filesystem's.
+fn statfs_with(ctx: &ThreadContext, f: &ByFd, m: Option<MountStatfs>) -> SysResult<StatFs> {
+    Ok(match (f.real(), m) {
+        (Some(real), m) => {
+            let mut s = ctx.kernel.host().fstatfs(real.raw())?;
+            if let Some((flags, _)) = m {
+                s.flags = flags | (s.flags & ST_RDONLY);
+            }
+            s
+        }
+        (None, Some((flags, magic))) => {
+            let mut s = tree_statfs(magic);
+            s.flags = flags;
+            s
+        }
+        (None, None) => tree_statfs(ANON_MAGIC),
+    })
+}
+
 /// `statfs(path, buf)`.
 pub fn sys_statfs(ctx: &mut ThreadContext) -> SysResult<u64> {
     let (addr, buf) = (ctx.arg(0), ctx.arg(1));
     let p = path::read_nonempty(ctx, addr)?;
     let sf = resolve(ctx, AT_FDCWD, &p, true, |ctx, t| {
-        path::stat_target(ctx, t, true)?;
         if let Some(tree) = t.tree() {
+            path::stat_target(ctx, t, true)?;
+            // A descriptor's link: its file's filesystem, by the mount its open went through.
+            if let Some(by) = linked(ctx, t) {
+                let state = ctx.thread.fs.context.get().state();
+                let m = mount_in_with(&state.view, by.mount, by.path(), mount_statfs);
+                return statfs_with(ctx, &by, m);
+            }
             let mut s = tree_statfs(tree.magic());
             s.flags = view_flags(0, &t.mount);
             return Ok(s);
         }
-        let fd = opath(ctx, t)?;
+        let (fd, _) = opath_kind(ctx, t, true)?;
         let mut s = ctx.kernel.host().fstatfs(fd.raw())?;
         s.flags = view_flags(s.flags, &t.mount);
         Ok(s)
@@ -844,22 +1073,8 @@ pub fn sys_statfs(ctx: &mut ThreadContext) -> SysResult<u64> {
 pub fn sys_fstatfs(ctx: &mut ThreadContext) -> SysResult<u64> {
     let (fd, buf) = (ctx.arg_i32(0), ctx.arg(1));
     let f = by_fd(ctx, if fd == AT_FDCWD { -1 } else { fd })?;
-    let m = mount_of(ctx, f.mount, f.path.as_deref());
-    let sf = match (&f.real, &m) {
-        (Some(real), _) => {
-            let mut s = ctx.kernel.host().fstatfs(real.raw())?;
-            if let Some(m) = &m {
-                s.flags = view_flags(s.flags, m);
-            }
-            s
-        }
-        (None, Some(m)) => {
-            let mut s = tree_statfs(m.tree().map_or(0x0904_1934, trees::Tree::magic));
-            s.flags = view_flags(0, m);
-            s
-        }
-        (None, None) => tree_statfs(0x0904_1934),
-    };
+    let m = mount_with(ctx, f.mount, f.path(), mount_statfs);
+    let sf = statfs_with(ctx, &f, m)?;
     ctx.space.write(buf, &sf.to_bytes())?;
     Ok(0)
 }
@@ -875,6 +1090,11 @@ fn dents_count(count: u32) -> SysResult<usize> {
 /// Fills `out` with `getdents64` records of the directory `fd` names.
 fn dents64(ctx: &mut ThreadContext, fd: i32, count: u32) -> SysResult<Vec<u8>> {
     let file = fd::file(ctx, fd)?;
+    dents64_of(ctx, &file, count)
+}
+
+/// [`dents64`] of a file already looked up.
+fn dents64_of(ctx: &mut ThreadContext, file: &Arc<OpenFile>, count: u32) -> SysResult<Vec<u8>> {
     if file.is_path() {
         return Err(Errno::EBADF);
     }
@@ -886,7 +1106,7 @@ fn dents64(ctx: &mut ThreadContext, fd: i32, count: u32) -> SysResult<Vec<u8>> {
         if let Some(records) = file.object.as_ref().and_then(|o| o.dirents(ctx, count)) {
             return records;
         }
-        return sentry_dents64(ctx, &file, count);
+        return sentry_dents64(ctx, file, count);
     };
     let mut out = vec![0u8; count];
     let n = ctx.kernel.host().getdents64(real.raw(), &mut out)?;
@@ -951,7 +1171,11 @@ fn sentry_dents64(ctx: &ThreadContext, file: &OpenFile, count: usize) -> SysResu
 /// `getdents64(fd, buf, count)`.
 pub fn sys_getdents64(ctx: &mut ThreadContext) -> SysResult<u64> {
     let (fd, buf, count) = (ctx.arg_i32(0), ctx.arg(1), ctx.arg_u32(2));
-    let out = dents64(ctx, fd, count)?;
+    let file = fd::file(ctx, fd)?;
+    if crate::io::carry::getdents64(ctx, &file, buf, u64::from(count)) {
+        return Ok(0);
+    }
+    let out = dents64_of(ctx, &file, count)?;
     let offs = record_offsets(&out);
     deliver_dents(ctx, fd, buf, &out, &offs)
 }

@@ -6,13 +6,9 @@
 //! blocks on the sources, the deadline or an interrupt, and collects again. The array (`poll`) or
 //! the sets (`select`) land at the thread's return.
 
-use std::sync::Arc;
-
 use crate::context::ThreadContext;
 use crate::fs::FileKind;
-use crate::io::file::{
-    FileRef, POLLRDNORM, POLLWRNORM, PollSource, lookup, poll_source, sentry_of,
-};
+use crate::io::file::{FileRef, POLLRDNORM, POLLWRNORM, PollSource, poll_source, sentry_of};
 use crate::io::sig::{restore_mask, swap_mask};
 use crate::io::user::{land, read, read_u64};
 use crate::platform::{
@@ -49,9 +45,22 @@ pub struct Probe {
 }
 
 impl Probe {
-    /// A probe of `fd` for `events`: a negative number gives no event, a bad one `POLLNVAL`; a
-    /// pidfd drops `POLLOUT` from the asked events.
-    pub fn of(ctx: &mut ThreadContext, fd: i32, events: i16) -> Probe {
+    /// The probes of `asked` (number, events), the files read in one look at the table: a few
+    /// through the descriptor cache, more under one hold of the table's lock, so a long list
+    /// does not cycle the cache.
+    pub fn of_all(ctx: &mut ThreadContext, asked: &[(i32, i16)]) -> Vec<Probe> {
+        let fds: Vec<i32> = asked.iter().map(|&(fd, _)| fd).collect();
+        let files = crate::fs::fd::files(ctx, &fds);
+        asked
+            .iter()
+            .zip(files)
+            .map(|(&(fd, events), file)| Probe::with(fd, events, file))
+            .collect()
+    }
+
+    /// A probe of `fd` for `events` with its file: a negative number gives no event, a bad one
+    /// `POLLNVAL`; a pidfd drops `POLLOUT` from the asked events.
+    fn with(fd: i32, events: i16, file: Option<FileRef>) -> Probe {
         if fd < 0 {
             return Probe {
                 file: None,
@@ -60,8 +69,8 @@ impl Probe {
                 bad: false,
             };
         }
-        match lookup(ctx, fd) {
-            Ok(file) => {
+        match file {
+            Some(file) => {
                 let mut events = events | POLLERR | POLLHUP;
                 if file.kind == FileKind::PidFd {
                     events &= !(POLLOUT | POLLWRNORM);
@@ -74,7 +83,7 @@ impl Probe {
                     bad: false,
                 }
             }
-            Err(_) => Probe {
+            None => Probe {
                 file: None,
                 events: 0,
                 source: PollSource::Always(0),
@@ -101,8 +110,8 @@ fn with_norm(r: i16) -> i16 {
 pub fn collect(ctx: &ThreadContext, probes: &[Probe], out: &mut Vec<i16>) -> SysResult<usize> {
     out.clear();
     out.resize(probes.len(), 0);
-    let mut entries = Vec::new();
-    let mut at = Vec::new();
+    let mut entries = Vec::with_capacity(probes.len());
+    let mut at = Vec::with_capacity(probes.len());
     for (i, p) in probes.iter().enumerate() {
         if p.bad {
             out[i] = POLLNVAL;
@@ -220,11 +229,10 @@ pub fn wait(
         return Ok(n);
     }
     let mut set = wait_set(probes);
-    let host = Arc::clone(ctx.kernel.host());
     let mut looked = false;
     let r = ctx
         .thread
-        .block_until(&host, deadline, Watch::Fds(&mut set), |_| {
+        .block_until(ctx.kernel.host(), deadline, Watch::Fds(&mut set), |_| {
             if !looked {
                 looked = true;
                 return None;
@@ -269,6 +277,30 @@ pub fn read_timespec(ctx: &ThreadContext, addr: u64) -> SysResult<u64> {
 }
 
 /// Writes the time left until `deadline` as a timespec (`usec` false) or a timeval.
+/// The end of a timed wait: a count first flushes the deferred answers (a fault answers
+/// `EFAULT`), then the time left is written, whose fault turns only `restart` into `EINTR`.
+fn finish_timed(
+    ctx: &ThreadContext,
+    answer: SysResult<u64>,
+    addr: u64,
+    deadline: Deadline,
+    usec: bool,
+    restart: Errno,
+) -> SysResult<u64> {
+    let answer = match answer {
+        Ok(n) => ctx
+            .space
+            .flush_writes()
+            .map(|()| n)
+            .map_err(|_| Errno::EFAULT),
+        e => e,
+    };
+    if write_left(ctx, addr, deadline, usec).is_err() && answer == Err(restart) {
+        return Err(Errno::EINTR);
+    }
+    answer
+}
+
 fn write_left(ctx: &ThreadContext, addr: u64, deadline: Deadline, usec: bool) -> SysResult<()> {
     let now = monotonic_ns(&**ctx.kernel.host());
     let left = deadline.at_ns.saturating_sub(now);
@@ -318,10 +350,8 @@ fn poll_entries(
             revents: 0,
         })
         .collect();
-    let probes: Vec<Probe> = entries
-        .iter()
-        .map(|e| Probe::of(ctx, e.fd, e.events))
-        .collect();
+    let asked: Vec<(i32, i16)> = entries.iter().map(|e| (e.fd, e.events)).collect();
+    let probes = Probe::of_all(ctx, &asked);
     let mut out = Vec::new();
     let n = match wait(ctx, &probes, zero, deadline, &mut out) {
         Ok(n) => n,
@@ -401,13 +431,10 @@ fn sys_ppoll(ctx: &mut ThreadContext) -> SysResult<u64> {
     if masked {
         restore_mask(ctx, &answer);
     }
-    if let (Some(d), false) = (deadline, zero)
-        && write_left(ctx, tsp, d, false).is_err()
-        && answer == Err(Errno::ERESTARTNOHAND)
-    {
-        return Err(Errno::EINTR);
+    match (deadline, zero) {
+        (Some(d), false) => finish_timed(ctx, answer, tsp, d, false, Errno::ERESTARTNOHAND),
+        _ => answer,
     }
-    answer
 }
 
 /// The events a `select` set asks: read `IN | HUP | ERR`, write `OUT | ERR`, except `PRI`.
@@ -441,7 +468,7 @@ fn select(
     }
     let mut n = nfds as u64;
     if n > SELECT_SMALL {
-        let capacity = u64::from(crate::fs::fd::table(ctx).fd_size());
+        let capacity = u64::from(crate::fs::fd::table_ref(ctx).fd_size());
         n = n.min(capacity);
     }
     if n > MAX_ENTRIES {
@@ -453,7 +480,7 @@ fn select(
         given[i] = read_set(ctx, addr, bytes)?;
     }
     let mut numbers = Vec::new();
-    let mut probes = Vec::new();
+    let mut asked = Vec::new();
     for fd in 0..n as usize {
         let mut events = 0;
         for (i, ev) in [SELECT_IN, SELECT_OUT, SELECT_EX].into_iter().enumerate() {
@@ -464,12 +491,12 @@ fn select(
         if events == 0 {
             continue;
         }
-        let probe = Probe::of(ctx, fd as i32, events);
-        if probe.bad {
-            return Err(Errno::EBADF);
-        }
         numbers.push((fd, events));
-        probes.push(probe);
+        asked.push((fd as i32, events));
+    }
+    let probes = Probe::of_all(ctx, &asked);
+    if probes.iter().any(|p| p.bad) {
+        return Err(Errno::EBADF);
     }
     let mut out = Vec::new();
     match wait(ctx, &probes, zero, deadline, &mut out) {
@@ -526,13 +553,10 @@ fn sys_select(ctx: &mut ThreadContext) -> SysResult<u64> {
         Some(t) => (false, Some(deadline_in(ctx, t))),
     };
     let answer = select(ctx, nfds, sets, zero, deadline);
-    if let (Some(d), false) = (deadline, zero)
-        && write_left(ctx, tvp, d, true).is_err()
-        && answer == Err(Errno::ERESTARTNOHAND)
-    {
-        return Err(Errno::EINTR);
+    match (deadline, zero) {
+        (Some(d), false) => finish_timed(ctx, answer, tvp, d, true, Errno::ERESTARTNOHAND),
+        _ => answer,
     }
-    answer
 }
 
 fn sys_pselect6(ctx: &mut ThreadContext) -> SysResult<u64> {
@@ -561,13 +585,10 @@ fn sys_pselect6(ctx: &mut ThreadContext) -> SysResult<u64> {
     if masked {
         restore_mask(ctx, &answer);
     }
-    if let (Some(d), false) = (deadline, zero)
-        && write_left(ctx, tsp, d, false).is_err()
-        && answer == Err(Errno::ERESTARTNOHAND)
-    {
-        return Err(Errno::EINTR);
+    match (deadline, zero) {
+        (Some(d), false) => finish_timed(ctx, answer, tsp, d, false, Errno::ERESTARTNOHAND),
+        _ => answer,
     }
-    answer
 }
 
 #[cfg(test)]

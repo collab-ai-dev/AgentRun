@@ -40,6 +40,9 @@ fn the_barrier_comes_from_the_kernels_command_line() {
     );
     l.barrier = false;
     assert!(!sentry_args(&l).contains(&"--indirect-branch-barrier".to_owned()));
+    // The record locks of the guest kernel stay on: containers of a pod share a volume, each
+    // with a sentry of its own, and only the guest's locks make the two exclude each other.
+    assert!(!sentry_args(&l).contains(&"--no-guest-record-locks".to_owned()));
     assert!(crate::host::cmdline_has(
         "console=ttyS0 agentrun_sentry_branch_barrier=on aspace=on",
         crate::system::BRANCH_BARRIER

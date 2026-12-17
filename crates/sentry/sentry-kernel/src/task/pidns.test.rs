@@ -46,9 +46,23 @@ fn a_failed_clone_gives_its_ids_back() {
     let ns = PidNamespace::child(&first, &live).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(ns.attach(20), Ok(()));
     assert_eq!(ns.attach(21), Ok(()));
-    ns.detach(21);
+    ns.give_back(21);
     assert_eq!(ns.attach(22), Ok(()));
     assert_eq!(ns.local_id(22), Some(2));
+}
+
+#[test]
+fn an_ended_process_gives_no_id_back() {
+    let live = Arc::new(AtomicUsize::new(0));
+    let first = PidNamespace::first();
+    let ns = PidNamespace::child(&first, &live).unwrap_or_else(|e| panic!("{e}"));
+    for global in [30, 31, 32] {
+        assert_eq!(ns.attach(global), Ok(()));
+    }
+    assert_eq!(ns.local_id(32), Some(3));
+    ns.detach(32);
+    assert_eq!(ns.attach(33), Ok(()));
+    assert_eq!(ns.local_id(33), Some(4));
 }
 
 #[test]

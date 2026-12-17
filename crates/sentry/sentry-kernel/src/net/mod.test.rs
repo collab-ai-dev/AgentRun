@@ -686,6 +686,21 @@ fn options_round_trip_and_refuse_in_order() {
             .kind(RefusalKind::ReuseportFilter)
             >= 1
     );
+    // The filter is a request with no effect, never a refused one.
+    let reuseport = |event: &str| {
+        world
+            .log
+            .of(event)
+            .into_iter()
+            .filter(|r| {
+                r.fields
+                    .iter()
+                    .any(|(k, v)| k == "what" && v.contains("reuseport"))
+            })
+            .count()
+    };
+    assert_eq!(reuseport("request with no effect"), 1);
+    assert_eq!(reuseport("refused request"), 0);
     // The sentry keeps the timeouts.
     let tv = |s: i64, us: i64| [s.to_le_bytes(), us.to_le_bytes()].concat();
     assert_eq!(
@@ -952,7 +967,7 @@ fn a_write_goes_through_the_send_where_the_sentry_must_see_it() {
     m.extend_from_slice(&[10, 0, 0, 0, 0, 0, 0, 0]);
     poke(&world, &ctx, DATA, &m);
     assert_eq!(
-        calls::write_as_send(&mut ctx, &fr, vec![(DATA, 12), (DATA + 12, 12)]),
+        calls::write_as_send(&mut ctx, &fr, vec![(DATA, 12), (DATA + 12, 12)].into()),
         Ok(24)
     );
     assert_eq!(
@@ -961,7 +976,10 @@ fn a_write_goes_through_the_send_where_the_sentry_must_see_it() {
     );
     // The write to the Unix end carries a credential token the reader resolves.
     poke(&world, &ctx, DATA, b"hey");
-    assert_eq!(calls::write_as_send(&mut ctx, &fa, vec![(DATA, 3)]), Ok(3));
+    assert_eq!(
+        calls::write_as_send(&mut ctx, &fa, vec![(DATA, 3)].into()),
+        Ok(3)
+    );
     recv_hdr(&world, &ctx, 8, 64);
     assert_eq!(call(&mut ctx, calls::recvmsg, &[b as u64, HDR, 0]), Ok(3));
     let h = peek(&world, &ctx, HDR, 56);
@@ -1039,6 +1057,15 @@ fn unix_paths_resolve_in_the_view_and_go_to_the_guest_by_descriptor() {
     assert_eq!(
         connect_to(&world, &mut ctx, c2, &path_addr(b"/tmp/sock/")),
         Err(Errno::ENOTDIR)
+    );
+    // A path through a process's root link reaches the guest; a node of `/proc` is no socket.
+    let c3 = socket(&mut ctx, AF_UNIX, SOCK_STREAM, 0).unwrap();
+    let through = format!("/proc/{}/root/tmp/sock", ctx.process.id());
+    let _ = connect_to(&world, &mut ctx, c3, &path_addr(through.as_bytes()));
+    assert_eq!(world.host.net.connects().len(), 2);
+    assert_eq!(
+        connect_to(&world, &mut ctx, c3, &path_addr(b"/proc/self/status")),
+        Err(Errno::ECONNREFUSED)
     );
 }
 
@@ -1205,20 +1232,27 @@ fn a_stream_send_goes_in_pieces_and_a_long_message_is_bounded() {
 
 #[test]
 fn a_send_whose_bytes_fault_answers_the_length_check_first() {
-    let world = World::new();
-    let mut ctx = world.context();
-    world.space_of(&ctx).fault_at(DATA + 10);
-    let udp = socket(&mut ctx, AF_INET, SOCK_DGRAM, 0).unwrap();
-    let send = |ctx: &mut ThreadContext, fd: i32, len: u64| {
-        call(ctx, calls::sendto, &[fd as u64, DATA, len, 0, 0, 0])
-    };
-    assert_eq!(send(&mut ctx, udp, 70_000), Err(Errno::EMSGSIZE));
-    assert_eq!(send(&mut ctx, udp, 100), Err(Errno::EFAULT));
-    let ping = socket(&mut ctx, AF_INET, SOCK_DGRAM, IPPROTO_ICMP).unwrap();
-    world.space_of(&ctx).fault_at(DATA + 2);
-    assert_eq!(send(&mut ctx, ping, 4), Err(Errno::EINVAL));
-    let tcp6 = socket(&mut ctx, AF_INET6, SOCK_DGRAM, 0).unwrap();
-    assert_eq!(send(&mut ctx, tcp6, 70_000), Err(Errno::EFAULT));
+    // The sentry's own copy, then the space's request from the application's pages.
+    for direct in [false, true] {
+        let world = World::new();
+        let mut ctx = world.context();
+        if direct {
+            world.space_moves_sockets(&ctx);
+        }
+        world.space_of(&ctx).fault_at(DATA + 10);
+        let udp = socket(&mut ctx, AF_INET, SOCK_DGRAM, 0).unwrap();
+        let send = |ctx: &mut ThreadContext, fd: i32, len: u64| {
+            call(ctx, calls::sendto, &[fd as u64, DATA, len, 0, 0, 0])
+        };
+        assert_eq!(send(&mut ctx, udp, 70_000), Err(Errno::EMSGSIZE));
+        assert_eq!(send(&mut ctx, udp, 100), Err(Errno::EFAULT));
+        let ping = socket(&mut ctx, AF_INET, SOCK_DGRAM, IPPROTO_ICMP).unwrap();
+        assert_eq!(send(&mut ctx, ping, 65_536), Err(Errno::EMSGSIZE));
+        world.space_of(&ctx).fault_at(DATA + 2);
+        assert_eq!(send(&mut ctx, ping, 4), Err(Errno::EINVAL));
+        let tcp6 = socket(&mut ctx, AF_INET6, SOCK_DGRAM, 0).unwrap();
+        assert_eq!(send(&mut ctx, tcp6, 70_000), Err(Errno::EFAULT));
+    }
 }
 
 #[test]
@@ -1312,9 +1346,11 @@ fn a_descriptor_from_outside_passes_the_type_check_and_keeps_its_senders_status(
     assert_eq!(got.rights.len(), 1);
     let f = fds::file(&mut ctx, got.rights[0]).unwrap();
     assert_eq!(f.kind, fds::FileKind::Fifo);
-    // Write-only and appending as its sender opened it; never the guest's O_NONBLOCK.
+    // Write-only and appending as its sender opened it; never the guest's O_NONBLOCK. Its
+    // description is the sender's too.
     assert_eq!(f.status() & 0o4003, 1);
     assert_ne!(f.status() & 0o2000, 0);
+    assert!(f.shared_out());
     let control = cmsg(SOL_SOCKET, SCM_RIGHTS, &FD_DEVICES.to_le_bytes());
     let out = OutMsg {
         data: b"d",
@@ -1328,6 +1364,58 @@ fn a_descriptor_from_outside_passes_the_type_check_and_keeps_its_senders_status(
         Err(Errno::EPERM)
     );
     host.close(pr);
+}
+
+#[test]
+fn a_descriptor_sent_where_no_peer_of_the_sentry_takes_it_is_shared_outside() {
+    use crate::testhost::io::make_pipe;
+    let world = World::new();
+    let mut ctx = world.context();
+    let (a, b) = pair(&world, &mut ctx, SOCK_DGRAM);
+    let raw_a = raw_of(&mut ctx, a);
+    let host = Arc::clone(ctx.kernel.host());
+    // A process outside the sentry passes in one end of a socket pair of its own.
+    let (x, y) = host.net_socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
+    let control = cmsg(SOL_SOCKET, SCM_RIGHTS, &x.to_le_bytes());
+    let out = OutMsg {
+        data: b"s",
+        control: &control,
+        ..OutMsg::default()
+    };
+    host.net_sendmsg(raw_a, &out).unwrap();
+    recv_hdr(&world, &ctx, 8, 64);
+    assert_eq!(call(&mut ctx, calls::recvmsg, &[b as u64, HDR, 0]), Ok(1));
+    let h = peek(&world, &ctx, HDR, 56);
+    let clen = u64::from_le_bytes(h[40..48].try_into().unwrap()) as usize;
+    let outward = cmsg::parse_received(&peek(&world, &ctx, CTL, clen)).rights[0];
+    let (inner, _) = make_pipe(&mut ctx, 0);
+    let (outer, _) = make_pipe(&mut ctx, 0);
+    // To a peer of the sentry: a token carries the file, whose description stays the sentry's.
+    send_hdr(
+        &world,
+        &ctx,
+        b"i",
+        None,
+        &cmsg(SOL_SOCKET, SCM_RIGHTS, &inner.to_le_bytes()),
+    );
+    assert_eq!(call(&mut ctx, calls::sendmsg, &[a as u64, HDR, 0]), Ok(1));
+    assert!(!fds::file(&mut ctx, inner).unwrap().shared_out());
+    // To the outside process: the real descriptor goes, and the file is marked.
+    send_hdr(
+        &world,
+        &ctx,
+        b"o",
+        None,
+        &cmsg(SOL_SOCKET, SCM_RIGHTS, &outer.to_le_bytes()),
+    );
+    assert_eq!(
+        call(&mut ctx, calls::sendmsg, &[outward as u64, HDR, 0]),
+        Ok(1)
+    );
+    let outer_file = fds::file(&mut ctx, outer).unwrap();
+    assert!(outer_file.shared_out());
+    let (_, got) = host.net_recvmsg(y, 8, 64, 0).unwrap();
+    assert_eq!(cmsg::parse_received(&got.control).rights.len(), 1);
 }
 
 #[test]
@@ -1500,4 +1588,261 @@ fn a_read_of_a_message_past_one_request_takes_it_whole() {
     );
     // One read of 2 MiB takes the 1.5 MiB message whole.
     assert_eq!(sys(&mut ctx, nr::READ, &[b as u64, DATA, 2 << 20]), Ok(big));
+}
+
+#[test]
+fn the_write_looks_made_with_one_lookup_answer_as_the_looks_one_by_one() {
+    let world = World::new();
+    let mut ctx = world.context();
+    let (stream, peer) = pair(&world, &mut ctx, SOCK_STREAM);
+    let (dgram, _) = pair(&world, &mut ctx, SOCK_DGRAM);
+    let route = socket(&mut ctx, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE).unwrap();
+    let check = |ctx: &mut ThreadContext, fd: i32| {
+        let f = fds::file(ctx, fd).unwrap();
+        assert!(tokens::socket_of(&f).is_some());
+        assert!(crate::io::file::sentry_of(&f).is_none());
+        for (total, ranges) in [(1u64, 1usize), (70_000, 1), (1, 2_000)] {
+            let one_by_one = !calls::write_needs_send(&f)
+                && !calls::write_too_long(&f, total)
+                && !calls::write_is_one_message(&f, total, 1)
+                && calls::sends_as_write(&f);
+            assert_eq!(
+                calls::blocking_write_goes_as_send(&f, total),
+                one_by_one,
+                "{fd} {total}"
+            );
+            let guests = !calls::write_needs_send(&f)
+                && !calls::write_too_long(&f, total)
+                && !calls::write_is_one_message(&f, total, ranges);
+            assert_eq!(
+                calls::write_is_guests(&f, total, ranges),
+                guests,
+                "{fd} {total} {ranges}"
+            );
+        }
+    };
+    for fd in [stream, dgram, route] {
+        check(&mut ctx, fd);
+    }
+    let f = fds::file(&mut ctx, stream).unwrap();
+    assert!(calls::blocking_write_goes_as_send(&f, 1));
+    // A Unix socket that is no byte stream ends a record at each write.
+    let d = fds::file(&mut ctx, dgram).unwrap();
+    assert!(!calls::blocking_write_goes_as_send(&d, 1));
+    // The peer's `SO_PASSCRED` makes the sentry see the bytes.
+    setopt(
+        &world,
+        &mut ctx,
+        peer,
+        SOL_SOCKET,
+        SO_PASSCRED,
+        &1i32.to_le_bytes(),
+    )
+    .unwrap();
+    check(&mut ctx, stream);
+    assert!(!calls::blocking_write_goes_as_send(&f, 1));
+}
+
+#[test]
+fn a_send_and_a_receive_with_no_address_are_left_to_the_enter() {
+    let world = World::new();
+    let mut ctx = world.context();
+    let space = world.space_of(&ctx);
+    space
+        .carries
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (a, b) = pair(&world, &mut ctx, SOCK_STREAM);
+    let (raw_a, raw_b) = (raw_of(&mut ctx, a), raw_of(&mut ctx, b));
+    let take_armed = |ctx: &mut ThreadContext| {
+        let armed = std::mem::take(&mut *space.armed.lock().unwrap());
+        ctx.carry.armed = false;
+        armed
+    };
+    poke(&world, &ctx, DATA, b"ping");
+    // A blocking send stays in the sentry and moves its bytes.
+    assert_eq!(
+        call(&mut ctx, calls::sendto, &[a as u64, DATA, 4, 0, 0, 0]),
+        Ok(4)
+    );
+    assert!(take_armed(&mut ctx).is_empty());
+    // A send that does not wait goes to the enter.
+    let dontwait = MSG_DONTWAIT as u64;
+    assert_eq!(
+        call(
+            &mut ctx,
+            calls::sendto,
+            &[a as u64, DATA, 4, dontwait, 0, 0]
+        ),
+        Ok(0)
+    );
+    let both = (MSG_DONTWAIT | MSG_NOSIGNAL) as u64;
+    assert_eq!(
+        take_armed(&mut ctx),
+        [(
+            crate::sys::nr::SENDTO,
+            [raw_a as u64, DATA, 4, both, 0, 0],
+            11,
+            0
+        )]
+    );
+    // A blocking receive goes with `MSG_DONTWAIT`, its `EAGAIN` back to wait in the sentry.
+    assert_eq!(
+        call(&mut ctx, calls::recvfrom, &[b as u64, DATA, 4, 0, 0, 0]),
+        Ok(0)
+    );
+    assert_eq!(
+        take_armed(&mut ctx),
+        [(
+            crate::sys::nr::RECVFROM,
+            [raw_b as u64, DATA, 4, dontwait, 0, 0],
+            0,
+            0
+        )]
+    );
+    assert_eq!(
+        call(
+            &mut ctx,
+            calls::recvfrom,
+            &[b as u64, DATA, 4, dontwait, 0, 0]
+        ),
+        Ok(0)
+    );
+    assert_eq!(take_armed(&mut ctx)[0].2, 11);
+    // A peek stays in the sentry.
+    assert_eq!(
+        call(
+            &mut ctx,
+            calls::recvfrom,
+            &[b as u64, DATA, 4, MSG_PEEK as u64, 0, 0]
+        ),
+        Ok(4)
+    );
+    assert!(take_armed(&mut ctx).is_empty());
+    // A receiver with `SO_PASSCRED` stays in the sentry, on either end.
+    setopt(
+        &world,
+        &mut ctx,
+        b,
+        SOL_SOCKET,
+        SO_PASSCRED,
+        &1i32.to_le_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+        call(&mut ctx, calls::recvfrom, &[b as u64, DATA, 4, 0, 0, 0]),
+        Ok(4)
+    );
+    assert!(take_armed(&mut ctx).is_empty());
+    let (c, d) = pair(&world, &mut ctx, SOCK_STREAM);
+    setopt(
+        &world,
+        &mut ctx,
+        c,
+        SOL_SOCKET,
+        SO_PASSCRED,
+        &1i32.to_le_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+        call(
+            &mut ctx,
+            calls::recvfrom,
+            &[d as u64, DATA, 4, dontwait, 0, 0]
+        ),
+        Err(Errno::EAGAIN)
+    );
+    assert!(take_armed(&mut ctx).is_empty());
+    // A redo answers the error the enter met first.
+    ctx.carry.serve_yourself = true;
+    ctx.carry.standing_error = Some(Errno::ECONNRESET);
+    assert_eq!(
+        call(
+            &mut ctx,
+            calls::recvfrom,
+            &[b as u64, DATA, 4, dontwait, 0, 0]
+        ),
+        Err(Errno::ECONNRESET)
+    );
+    ctx.carry.standing_error = Some(Errno::ECONNRESET);
+    assert_eq!(
+        call(
+            &mut ctx,
+            calls::sendto,
+            &[a as u64, DATA, 4, dontwait, 0, 0]
+        ),
+        Err(Errno::ECONNRESET)
+    );
+    assert!(take_armed(&mut ctx).is_empty());
+}
+
+#[test]
+fn a_message_moves_between_the_sockets_and_the_applications_pages() {
+    for direct in [false, true] {
+        let world = World::new();
+        let mut ctx = world.context();
+        if direct {
+            world.space_moves_sockets(&ctx);
+        }
+        let (a, b) = pair(&world, &mut ctx, SOCK_DGRAM);
+        poke(&world, &ctx, DATA, b"hello world");
+        assert_eq!(
+            call(&mut ctx, calls::sendto, &[a as u64, DATA, 11, 0, 0, 0]),
+            Ok(11)
+        );
+        poke(&world, &ctx, DATA, &[0; 16]);
+        assert_eq!(
+            call(&mut ctx, calls::recvfrom, &[b as u64, DATA, 16, 0, 0, 0]),
+            Ok(11)
+        );
+        assert_eq!(peek(&world, &ctx, DATA, 11), b"hello world");
+        // A message header: the same bytes and counts.
+        send_hdr(&world, &ctx, b"by header", None, &[]);
+        assert_eq!(call(&mut ctx, calls::sendmsg, &[a as u64, HDR, 0]), Ok(9));
+        poke(&world, &ctx, DATA, &[0; 16]);
+        recv_hdr(&world, &ctx, 16, 0);
+        assert_eq!(call(&mut ctx, calls::recvmsg, &[b as u64, HDR, 0]), Ok(9));
+        assert_eq!(peek(&world, &ctx, DATA, 9), b"by header");
+        let h = peek(&world, &ctx, HDR, 56);
+        assert_eq!(u64::from_le_bytes(h[40..48].try_into().unwrap()), 0);
+        assert_eq!(i32_at(&h, 48), 0);
+        // An empty receive that does not wait.
+        assert_eq!(
+            call(
+                &mut ctx,
+                calls::recvfrom,
+                &[b as u64, DATA, 16, MSG_DONTWAIT as u64, 0, 0]
+            ),
+            Err(Errno::EAGAIN),
+            "direct {direct}"
+        );
+    }
+}
+
+#[test]
+fn a_receive_with_no_name_keeps_the_headers_name_length() {
+    let world = World::new();
+    let mut ctx = world.context();
+    let (a, b) = pair(&world, &mut ctx, SOCK_DGRAM);
+    poke(&world, &ctx, DATA, b"abc");
+    call(&mut ctx, calls::sendto, &[a as u64, DATA, 3, 0, 0, 0]).unwrap();
+    recv_hdr(&world, &ctx, 16, 0);
+    // No name: the length stays as the caller left it; the control's length and the flags are
+    // written.
+    let mut h = peek(&world, &ctx, HDR, 56);
+    h[..8].copy_from_slice(&0u64.to_le_bytes());
+    h[8..12].copy_from_slice(&77i32.to_le_bytes());
+    h[40..48].copy_from_slice(&5u64.to_le_bytes());
+    h[48..52].copy_from_slice(&(-1i32).to_le_bytes());
+    poke(&world, &ctx, HDR, &h);
+    assert_eq!(call(&mut ctx, calls::recvmsg, &[b as u64, HDR, 0]), Ok(3));
+    let h = peek(&world, &ctx, HDR, 56);
+    assert_eq!(i32_at(&h, 8), 77);
+    assert_eq!(u64::from_le_bytes(h[40..48].try_into().unwrap()), 0);
+    assert_eq!(i32_at(&h, 48), 0);
+    // With a name, its length is written.
+    call(&mut ctx, calls::sendto, &[a as u64, DATA, 3, 0, 0, 0]).unwrap();
+    recv_hdr(&world, &ctx, 16, 0);
+    assert_eq!(call(&mut ctx, calls::recvmsg, &[b as u64, HDR, 0]), Ok(3));
+    let h = peek(&world, &ctx, HDR, 56);
+    assert_ne!(i32_at(&h, 8), 128);
 }

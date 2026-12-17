@@ -120,7 +120,7 @@ pub(crate) const GENERIC_TAKEN: [&str; 4] = ["rw", "async", "nolazytime", "noman
 
 /// Whether the caller holds `CAP_SYS_ADMIN` over the user namespace `owner`.
 pub(super) fn admin_over(ctx: &ThreadContext, owner: u64) -> bool {
-    crate::proc::userns::capable_over_id(&ctx.thread.creds.get(), owner, CAP_SYS_ADMIN)
+    crate::proc::userns::capable_over_id(&ctx.creds(), owner, CAP_SYS_ADMIN)
 }
 
 /// A walked place of the view: the context's state, the target and its stat (no link followed
@@ -187,6 +187,23 @@ pub(super) fn walk_at(
                 stat,
                 in_tree: false,
             } if text.starts_with(b"/") && !text.ends_with(b" (deleted)") => {
+                // A descriptor in a detached tree: its place there, for a call that takes one.
+                let held =
+                    crate::pseudo::trees::file_of_link(ctx, tree, &path::tree_path(&target.rel))
+                        .and_then(|f| f.view_path())
+                        .filter(|p| is_detached(p));
+                if let Some(at) = held {
+                    if !detached {
+                        return Err(Errno::EINVAL);
+                    }
+                    let target = target_of(&state.view, &at, None)?;
+                    let stat = path::stat_target(ctx, &target, false)?;
+                    return Ok(Place {
+                        state,
+                        target,
+                        stat,
+                    });
+                }
                 let again = path::walk(ctx, &state.view, &floor, &floor, &text, false)?;
                 if !again.exists || (is_detached(&again.path) && !detached) {
                     return Err(Errno::ENOENT);
@@ -295,7 +312,7 @@ pub(super) fn option_id(value: Option<&str>) -> SysResult<u32> {
 /// IDs without them), and the generic options it takes; `ro` asks a read-only superblock.
 /// Answers the options the broker sets and whether `ro` was named (`Some(true)`) or `rw`.
 pub(super) fn tmpfs_options(ctx: &ThreadContext, data: &[u8]) -> SysResult<(String, Option<bool>)> {
-    let creds = ctx.thread.creds.get();
+    let creds = ctx.creds();
     let (mut uid, mut gid) = (creds.fsuid, creds.fsgid);
     let mut out: Vec<String> = Vec::new();
     let mut ro = None;
@@ -459,8 +476,22 @@ fn remount(
     {
         return Err(Errno::EPERM);
     }
-    // 4. A mount root, and no locked flag cleared.
+    // 4. A mount root, and no locked flag cleared. The guest's cgroup2 line of a sysfs mount
+    // has no mount of its own: a bind remount that keeps what the line shows changes nothing,
+    // one that would change a flag is refused.
     if !place.is_root() {
+        let point = String::from_utf8_lossy(&m.path);
+        if raw & MS_BIND != 0
+            && crate::pseudo::proc::cgroup_point(&m, &point)
+                .is_some_and(|at| at.as_bytes() == place.path())
+        {
+            const SHOWN: u32 = MNT_RDONLY | MNT_NOSUID | MNT_NODEV | MNT_NOEXEC | TIME;
+            return if want & SHOWN == (m.flags | MNT_NOEXEC) & SHOWN {
+                Ok(())
+            } else {
+                Err(Errno::EPERM)
+            };
+        }
         return Err(Errno::EINVAL);
     }
     if m.locked & LOCKABLE & !want != 0 {
@@ -473,7 +504,7 @@ fn remount(
         let data = read_data(ctx, data_addr)?;
         match &m.made {
             None => {
-                if !ctx.thread.creds.get().has(CAP_SYS_ADMIN) {
+                if !ctx.creds().has(CAP_SYS_ADMIN) {
                     return Err(Errno::EPERM);
                 }
             }
@@ -954,6 +985,15 @@ fn new_mount(
 /// of the tree's root must show it whole, its locked flags no stricter than the new mount's and
 /// no locked mount below it covering anything (an empty directory of the tree aside), else
 /// `EPERM`. Answers the locked flags the new mount keeps from the one that qualified.
+/// Whether a mount at `rest` below a tree's root covers a permanently empty directory of the
+/// tree, which hides nothing: proc's `fs` and sysfs's `fs/cgroup`.
+fn hides_nothing(tree: Tree, rest: &[u8]) -> bool {
+    matches!(
+        (tree, rest),
+        (Tree::Proc, b"fs") | (Tree::Sys, b"fs/cgroup")
+    )
+}
+
 pub(super) fn reveal_rule(view: &View, tree: Tree, flags: u32) -> SysResult<u32> {
     if view.owner() == super::view::FIRST_USERNS {
         return Ok(0);
@@ -985,8 +1025,7 @@ pub(super) fn reveal_rule(view: &View, tree: Tree, flags: u32) -> SysResult<u32>
             c.parent == m.id
                 && c.id != m.id
                 && c.locked & super::view::LOCKED_MOUNT != 0
-                && !(tree == Tree::Proc
-                    && below(&m.path, &c.path).is_some_and(|rest| rest == b"fs"))
+                && !below(&m.path, &c.path).is_some_and(|rest| hides_nothing(tree, rest))
         });
         if covered {
             continue;
@@ -1047,7 +1086,7 @@ pub(super) fn ramfs(ctx: &ThreadContext, kept: u32, data: &[u8]) -> SysResult<Mo
     }
     let (mode, owner) = ramfs_options(data)?;
     let owner = owner_in(ctx, owner)?;
-    let creds = ctx.thread.creds.get();
+    let creds = ctx.creds();
     let owner = owner.map(|(u, g)| (u.unwrap_or(creds.fsuid), g.unwrap_or(creds.fsgid)));
     let owner = owner.filter(|&(u, g)| (u, g) != (creds.fsuid, creds.fsgid));
     let host = Arc::clone(ctx.kernel.host());
@@ -1355,17 +1394,48 @@ pub fn sys_pivot_root(ctx: &mut ThreadContext) -> SysResult<u64> {
     Ok(0)
 }
 
-/// The view path of `p` after a pivot of root `r` to new root `n` with the old root at `o`:
-/// below the new root, from the root; else below the root, from `put_old`; else unchanged.
+/// The view path of `p` after a pivot of root `r` to new root `n` with the old root at `o`, by
+/// path: below the new root, from the root; else below the root, from `put_old`; else unchanged.
 fn pivoted(r: &[u8], n: &[u8], o: &[u8], p: &[u8]) -> Vec<u8> {
-    if let Some(rest) = below(n, p) {
-        return join(r, rest);
+    if below(n, p).is_some() {
+        in_new_root(r, n, p)
+    } else {
+        in_old_root(r, n, o, p)
     }
-    if let Some(rest) = below(r, p) {
-        let old = join(r, below(n, o).unwrap_or_default());
-        return join(&old, rest);
+}
+
+/// A path of the new root's tree after a pivot: below the new root `n`, from the root `r`.
+fn in_new_root(r: &[u8], n: &[u8], p: &[u8]) -> Vec<u8> {
+    below(n, p).map_or_else(|| p.to_vec(), |rest| join(r, rest))
+}
+
+/// A path outside the new root's tree after a pivot: below the root `r`, from `put_old` (`o`);
+/// else unchanged.
+fn in_old_root(r: &[u8], n: &[u8], o: &[u8], p: &[u8]) -> Vec<u8> {
+    match below(r, p) {
+        Some(rest) => {
+            let old = join(r, below(n, o).unwrap_or_default());
+            join(&old, rest)
+        }
+        None => p.to_vec(),
     }
-    p.to_vec()
+}
+
+/// The new root's mount and every mount that descends from it by parent: the tree a pivot makes
+/// the root's. A mount the new root covers is not in it.
+fn new_root_tree(mounts: &[Arc<Mount>], new_id: u64) -> Vec<u64> {
+    let mut tree = vec![new_id];
+    loop {
+        let before = tree.len();
+        for m in mounts.iter().filter(|m| !m.detached()) {
+            if !tree.contains(&m.id) && tree.contains(&m.parent) {
+                tree.push(m.id);
+            }
+        }
+        if tree.len() == before {
+            return tree;
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1381,11 +1451,19 @@ fn pivot(
 ) {
     let (root_id, new_id) = (root_mount.id, new_mount.id);
     let lock = root_mount.locked & LOCKED_MOUNT;
-    let old: Vec<Arc<Mount>> = view.change(|mounts| {
+    // Mounts move as objects: the new root's tree goes below the root, every other mount (one
+    // the new root covers too) below `put_old`.
+    let (old, tree): (Vec<Arc<Mount>>, Vec<u64>) = view.change(|mounts| {
+        let tree = new_root_tree(mounts, new_id);
         let mut old = Vec::new();
         for slot in mounts.iter_mut().filter(|m| !m.detached()) {
             let mut next = Mount::clone(slot);
-            next.path = pivoted(r, n, o, &slot.path).into();
+            next.path = if tree.contains(&slot.id) {
+                in_new_root(r, n, &slot.path)
+            } else {
+                in_old_root(r, n, o, &slot.path)
+            }
+            .into();
             if next.id == new_id {
                 next.parent = root_mount.parent;
                 next.locked |= lock;
@@ -1396,7 +1474,7 @@ fn pivot(
             }
             old.push(std::mem::replace(slot, Arc::new(next)));
         }
-        old
+        (old, tree)
     });
     drop(old);
     // Every filesystem context of the view: a working directory or root at the old root takes
@@ -1415,8 +1493,12 @@ fn pivot(
                 if *s.cwd == *r && (s.cwd_mount == root_id || s.cwd_mount == 0) {
                     s.cwd_fd.clone_from(&new_root_fd);
                     s.cwd_mount = new_id;
-                } else {
+                } else if s.cwd_mount == 0 {
                     s.cwd = pivoted(r, n, o, &s.cwd).into();
+                } else if tree.contains(&s.cwd_mount) {
+                    s.cwd = in_new_root(r, n, &s.cwd).into();
+                } else {
+                    s.cwd = in_old_root(r, n, o, &s.cwd).into();
                 }
                 if let Some(root) = &s.root
                     && **root != *r

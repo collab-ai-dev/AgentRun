@@ -27,7 +27,9 @@ pub struct Launch<'a> {
 /// The arguments: `--log-fd 2 --watchdog 180 --aspace-fd <dev> --control-fd <listener> --confine
 /// <dir>/root`, the barrier, the binds of the view (the root first, then each mount with its
 /// submounts, then each file), the console, the names and the user namespace. Each word is an
-/// argument of its own, so a place may hold a colon.
+/// argument of its own, so a place may hold a colon. No switch of the record locks: each
+/// container has a sentry of its own and containers of a pod share a volume, so the guest
+/// kernel's locks are what make two of them exclude each other.
 pub fn sentry_args(l: &Launch<'_>) -> Vec<String> {
     let mut a: Vec<String> = vec![
         "--log-fd".into(),

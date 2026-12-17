@@ -48,7 +48,7 @@ pub(super) fn register(table: &mut CallTable) {
 /// when `fresh`), and the leader's change sets the process's copy. The thread wears its new
 /// identity before its next call.
 pub fn commit_creds(ctx: &ThreadContext, new: Credentials, fresh: bool) {
-    let old = ctx.thread.creds.get();
+    let old = ctx.creds();
     if old.change_drops_dumpable(&new) {
         let mut s = ctx.process.state.lock();
         s.dumpable = false;
@@ -84,7 +84,7 @@ fn change_uids(
     ctx: &mut ThreadContext,
     f: impl FnOnce(&Credentials) -> SysResult<Credentials>,
 ) -> SysResult<u64> {
-    let old = ctx.thread.creds.get();
+    let old = ctx.creds();
     let new = f(&old)?;
     mark_nproc(ctx, &old, &new);
     commit_creds(ctx, new, false);
@@ -92,22 +92,22 @@ fn change_uids(
 }
 
 pub fn getuid(ctx: &mut ThreadContext) -> SysResult<u64> {
-    let c = ctx.thread.creds.get();
+    let c = ctx.creds();
     Ok(u64::from(uid_munged(&c.userns, c.ruid)))
 }
 
 pub fn geteuid(ctx: &mut ThreadContext) -> SysResult<u64> {
-    let c = ctx.thread.creds.get();
+    let c = ctx.creds();
     Ok(u64::from(uid_munged(&c.userns, c.euid)))
 }
 
 pub fn getgid(ctx: &mut ThreadContext) -> SysResult<u64> {
-    let c = ctx.thread.creds.get();
+    let c = ctx.creds();
     Ok(u64::from(gid_munged(&c.userns, c.rgid)))
 }
 
 pub fn getegid(ctx: &mut ThreadContext) -> SysResult<u64> {
-    let c = ctx.thread.creds.get();
+    let c = ctx.creds();
     Ok(u64::from(gid_munged(&c.userns, c.egid)))
 }
 
@@ -117,7 +117,7 @@ fn uid_arg(ctx: &ThreadContext, id: u32, keep: bool) -> SysResult<u32> {
     if keep && id == NO_ID {
         return Ok(NO_ID);
     }
-    let c = ctx.thread.creds.get();
+    let c = ctx.creds();
     to_kernel_uid(&c.userns, id).ok_or(Errno::EINVAL)
 }
 
@@ -126,7 +126,7 @@ fn gid_arg(ctx: &ThreadContext, id: u32, keep: bool) -> SysResult<u32> {
     if keep && id == NO_ID {
         return Ok(NO_ID);
     }
-    let c = ctx.thread.creds.get();
+    let c = ctx.creds();
     to_kernel_gid(&c.userns, id).ok_or(Errno::EINVAL)
 }
 
@@ -140,7 +140,7 @@ fn write_three(ctx: &ThreadContext, addrs: [u64; 3], ids: [u32; 3]) -> SysResult
 }
 
 pub fn getresuid(ctx: &mut ThreadContext) -> SysResult<u64> {
-    let c = ctx.thread.creds.get();
+    let c = ctx.creds();
     let m = |id: u32| uid_munged(&c.userns, id);
     write_three(
         ctx,
@@ -150,7 +150,7 @@ pub fn getresuid(ctx: &mut ThreadContext) -> SysResult<u64> {
 }
 
 pub fn getresgid(ctx: &mut ThreadContext) -> SysResult<u64> {
-    let c = ctx.thread.creds.get();
+    let c = ctx.creds();
     let m = |id: u32| gid_munged(&c.userns, id);
     write_three(
         ctx,
@@ -197,7 +197,7 @@ pub fn setresgid(ctx: &mut ThreadContext) -> SysResult<u64> {
 
 /// `setfsuid`: answers the old ID; an unmapped ID changes nothing.
 pub fn setfsuid(ctx: &mut ThreadContext) -> SysResult<u64> {
-    let old = ctx.thread.creds.get();
+    let old = ctx.creds();
     let was = uid_munged(&old.userns, old.fsuid);
     if let Some(id) = to_kernel_uid(&old.userns, ctx.arg_u32(0))
         && let Some(new) = old.set_fsuid(id)
@@ -209,7 +209,7 @@ pub fn setfsuid(ctx: &mut ThreadContext) -> SysResult<u64> {
 
 /// `setfsgid`: answers the old ID; an unmapped ID changes nothing.
 pub fn setfsgid(ctx: &mut ThreadContext) -> SysResult<u64> {
-    let old = ctx.thread.creds.get();
+    let old = ctx.creds();
     let was = gid_munged(&old.userns, old.fsgid);
     if let Some(id) = to_kernel_gid(&old.userns, ctx.arg_u32(0))
         && let Some(new) = old.set_fsgid(id)
@@ -226,7 +226,7 @@ pub fn getgroups(ctx: &mut ThreadContext) -> SysResult<u64> {
     if size < 0 {
         return Err(Errno::EINVAL);
     }
-    let c = ctx.thread.creds.get();
+    let c = ctx.creds();
     let n = c.groups.len();
     if size == 0 {
         return Ok(n as u64);
@@ -239,7 +239,9 @@ pub fn getgroups(ctx: &mut ThreadContext) -> SysResult<u64> {
         .iter()
         .flat_map(|&g| gid_munged(&c.userns, g).to_le_bytes())
         .collect();
-    ctx.space.write(list, &bytes).map_err(|_| Errno::EFAULT)?;
+    drop(c);
+    // An empty list asks no write.
+    crate::io::user::write(ctx, list, &bytes)?;
     Ok(n as u64)
 }
 
@@ -248,7 +250,7 @@ pub fn getgroups(ctx: &mut ThreadContext) -> SysResult<u64> {
 pub fn setgroups(ctx: &mut ThreadContext) -> SysResult<u64> {
     let size = ctx.arg_i32(0);
     let list = ctx.arg(1);
-    let old = ctx.thread.creds.get();
+    let old = ctx.creds();
     if !super::userns::may_setgroups(&old) {
         return Err(Errno::EPERM);
     }
@@ -271,13 +273,22 @@ pub fn setgroups(ctx: &mut ThreadContext) -> SysResult<u64> {
     Ok(0)
 }
 
-/// Reads a capability header; an unknown version writes the newest back. Answers the version's
-/// count of words, or `None` for an unknown version.
-fn cap_header(ctx: &ThreadContext, hdr: u64) -> SysResult<(Option<usize>, i32)> {
-    let mut b = [0u8; 8];
-    ctx.space.read(hdr, &mut b).map_err(|_| Errno::EFAULT)?;
-    let version = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-    let pid = i32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+/// Reads a capability header, the version first as the kernel does: one read of both words,
+/// else the version alone (and the pid unread); an unknown version writes the newest back.
+/// Answers the version's count of words (`None` for an unknown version) and the pid when read.
+fn cap_header(ctx: &ThreadContext, hdr: u64) -> SysResult<(Option<usize>, Option<i32>)> {
+    let mut whole = [0u8; 8];
+    let (version, pid) = if crate::io::user::read(ctx, hdr, &mut whole).is_ok() {
+        let [a, b, c, d, e, f, g, h] = whole;
+        (
+            u32::from_le_bytes([a, b, c, d]),
+            Some(i32::from_le_bytes([e, f, g, h])),
+        )
+    } else {
+        let mut b = [0u8; 4];
+        crate::io::user::read(ctx, hdr, &mut b).map_err(|_| Errno::EFAULT)?;
+        (u32::from_le_bytes(b), None)
+    };
     let words = match version {
         CAP_V1 => Some(1),
         CAP_V2 | CAP_V3 => Some(2),
@@ -291,6 +302,14 @@ fn cap_header(ctx: &ThreadContext, hdr: u64) -> SysResult<(Option<usize>, i32)> 
     Ok((words, pid))
 }
 
+/// The pid word of a capability header, read once the version is known.
+fn cap_pid(ctx: &ThreadContext, hdr: u64) -> SysResult<i32> {
+    let at = hdr.checked_add(4).ok_or(Errno::EFAULT)?;
+    let mut b = [0u8; 4];
+    crate::io::user::read(ctx, at, &mut b).map_err(|_| Errno::EFAULT)?;
+    Ok(i32::from_le_bytes(b))
+}
+
 /// `capget`.
 pub fn capget(ctx: &mut ThreadContext) -> SysResult<u64> {
     let (hdr, data) = (ctx.arg(0), ctx.arg(1));
@@ -301,18 +320,23 @@ pub fn capget(ctx: &mut ThreadContext) -> SysResult<u64> {
     if data == 0 {
         return Ok(0);
     }
+    let pid = match pid {
+        Some(pid) => pid,
+        None => cap_pid(ctx, hdr)?,
+    };
     if pid < 0 {
         return Err(Errno::EINVAL);
     }
     let own = super::ids::local(ctx, ctx.thread.id());
     let creds = if pid == 0 || pid == own {
-        ctx.thread.creds.get()
+        ctx.creds()
     } else {
         let global = ctx.process.pidns().global_id(pid).ok_or(Errno::ESRCH)?;
         let thread = ctx.kernel.table.lock().thread(global).cloned();
-        thread.ok_or(Errno::ESRCH)?.creds.get()
+        crate::context::CredsRef::Read(thread.ok_or(Errno::ESRCH)?.creds.get())
     };
-    let mut out = Vec::with_capacity(words * 12);
+    let mut out = [0u8; 24];
+    let mut at = 0;
     for w in 0..words {
         let shift = 32 * w;
         for set in [
@@ -320,10 +344,12 @@ pub fn capget(ctx: &mut ThreadContext) -> SysResult<u64> {
             creds.caps.permitted,
             creds.caps.inheritable,
         ] {
-            out.extend_from_slice(&((set >> shift) as u32).to_le_bytes());
+            out[at..at + 4].copy_from_slice(&((set >> shift) as u32).to_le_bytes());
+            at += 4;
         }
     }
-    ctx.space.write(data, &out).map_err(|_| Errno::EFAULT)?;
+    drop(creds);
+    crate::io::user::land(ctx, data, &out[..at])?;
     Ok(0)
 }
 
@@ -333,6 +359,10 @@ pub fn capset(ctx: &mut ThreadContext) -> SysResult<u64> {
     let (words, pid) = cap_header(ctx, hdr)?;
     let Some(words) = words else {
         return Err(Errno::EINVAL);
+    };
+    let pid = match pid {
+        Some(pid) => pid,
+        None => cap_pid(ctx, hdr)?,
     };
     let own = super::ids::local(ctx, ctx.thread.id());
     if pid != 0 && pid != own {
@@ -348,7 +378,7 @@ pub fn capset(ctx: &mut ThreadContext) -> SysResult<u64> {
             *set |= u64::from(v) << (32 * w);
         }
     }
-    let old = ctx.thread.creds.get();
+    let old = ctx.creds();
     let new = old.set_caps(sets[0], sets[1], sets[2])?;
     commit_creds(ctx, new, false);
     Ok(0)

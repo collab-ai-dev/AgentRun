@@ -51,13 +51,17 @@ pub fn capable_over_id(creds: &Credentials, owner: u64, cap: u32) -> bool {
 
 /// A user and a group of the sentry as `thread`'s namespace reads them.
 pub fn ids_for(thread: &Thread, uid: u32, gid: u32) -> (u32, u32) {
+    // Outside a child namespace every ID reads as itself.
+    if !thread.creds.in_child_userns() {
+        return (uid, gid);
+    }
     let c = thread.creds.get();
     (uid_munged(&c.userns, uid), gid_munged(&c.userns, gid))
 }
 
 /// The sentry user a user ID of the caller names: `EINVAL` where its namespace maps none.
 pub fn uid_in(ctx: &ThreadContext, id: u32) -> SysResult<u32> {
-    let c = ctx.thread.creds.get();
+    let c = ctx.creds();
     if c.userns.is_none() {
         return Ok(id);
     }
@@ -66,7 +70,7 @@ pub fn uid_in(ctx: &ThreadContext, id: u32) -> SysResult<u32> {
 
 /// The sentry group a group ID of the caller names: `EINVAL` where its namespace maps none.
 pub fn gid_in(ctx: &ThreadContext, id: u32) -> SysResult<u32> {
-    let c = ctx.thread.creds.get();
+    let c = ctx.creds();
     if c.userns.is_none() {
         return Ok(id);
     }
@@ -75,12 +79,12 @@ pub fn gid_in(ctx: &ThreadContext, id: u32) -> SysResult<u32> {
 
 /// A sentry user as the caller reads it.
 pub fn uid_out(ctx: &ThreadContext, id: u32) -> u32 {
-    uid_munged(&ctx.thread.creds.get().userns, id)
+    uid_munged(&ctx.creds().userns, id)
 }
 
 /// A sentry group as the caller reads it.
 pub fn gid_out(ctx: &ThreadContext, id: u32) -> u32 {
-    gid_munged(&ctx.thread.creds.get().userns, id)
+    gid_munged(&ctx.creds().userns, id)
 }
 
 /// A new child of the caller's user namespace, owned by its effective user and group: a caller
@@ -90,7 +94,7 @@ pub fn make(ctx: &ThreadContext) -> SysResult<Arc<UserNs>> {
     if ctx.thread.fs.context.get().state().root.is_some() {
         return Err(Errno::EPERM);
     }
-    let c = ctx.thread.creds.get();
+    let c = ctx.creds();
     let first_max = crate::pseudo::sysctl::first_max_user_namespaces(&ctx.kernel);
     let ns = UserNs::child_within(
         &c.userns,
@@ -148,7 +152,7 @@ pub fn read_file(ctx: &ThreadContext, p: &Process, t: Option<&Arc<Thread>>, name
             _ => b"         0          0 4294967295\n".to_vec(),
         };
     };
-    let reader = ctx.thread.creds.get().userns.clone();
+    let reader = ctx.creds().userns.clone();
     match name {
         "setgroups" => {
             if ns.setgroups_denied() {
@@ -254,7 +258,7 @@ fn map_permitted(
         }
     }
     let cap = if uid { CAP_SETUID } else { CAP_SETGID };
-    ctx.thread.creds.get().capable_over(parent, cap) && opener.capable_over(parent, cap)
+    ctx.creds().capable_over(parent, cap) && opener.capable_over(parent, cap)
 }
 
 /// `setgroups`: `allow` or `deny` (under 8 bytes, a trailing space or newline taken), by a writer

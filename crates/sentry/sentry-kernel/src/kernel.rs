@@ -74,6 +74,10 @@ impl Stats {
 #[derive(Debug)]
 pub struct KernelConfig {
     pub log: Arc<dyn LogSink>,
+    /// Whether each record lock of a real descriptor is kept in the guest kernel as well, so
+    /// that a process outside the sentry excludes the tenants and they exclude it. A launcher
+    /// whose tenant files nothing outside its sentry locks turns it off.
+    pub guest_record_locks: bool,
 }
 
 /// The kernel object.
@@ -150,7 +154,7 @@ impl Kernel {
             time: time::KernelPart::new(&host)?,
             futex: futex::KernelPart::new(&host)?,
             ptrace: ptrace::KernelPart::new(&host)?,
-            io: io::KernelPart::new(&host)?,
+            io: io::KernelPart::new(&host, config.guest_record_locks)?,
             pseudo: pseudo::KernelPart::new(&host)?,
             net: net::KernelPart::new(&host)?,
             ipc: ipc::KernelPart::new(&host)?,

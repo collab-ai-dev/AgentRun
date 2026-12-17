@@ -630,7 +630,7 @@ impl Runtime<'_> {
                     }
                 }
                 if findings == 0 {
-                    out.push_str("no finding\n");
+                    out.push_str("nothing stuck\n");
                 }
                 self.print(&out)?;
                 Ok(if findings == 0 { 0 } else { 1 })

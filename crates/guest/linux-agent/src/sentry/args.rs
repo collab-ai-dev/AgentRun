@@ -84,9 +84,12 @@ pub struct Launch<'a> {
 }
 
 /// The arguments in their order: `--log-fd`, `--aspace-fd`, `--control-fd`, `--confine`,
-/// `--bind-point-fd`; then `--indirect-branch-barrier`, `--userns-fd`, `--no-landlock-file-rules`
-/// and `--tenant-user` where they apply; then `--bind-fd <root> /`. No watchdog thread: the
-/// agent's diagnostics ask the check.
+/// `--bind-point-fd`, `--no-guest-record-locks`; then `--indirect-branch-barrier`, `--userns-fd`,
+/// `--no-landlock-file-rules` and `--tenant-user` where they apply; then `--bind-fd <root> /`.
+/// No watchdog thread: the agent's diagnostics ask the check. The record locks are the sentry's
+/// own, always: the agent takes none of a tenant file, nothing else in the guest opens the
+/// tenant tree, and a live mount carries no lock to its server, so a lock of the guest kernel
+/// would exclude nobody and cost a call of every lock and unlock.
 pub fn sentry_args(launch: &Launch<'_>) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "--log-fd".into(),
@@ -99,6 +102,7 @@ pub fn sentry_args(launch: &Launch<'_>) -> Vec<String> {
         launch.confine.to_string_lossy().into_owned(),
         "--bind-point-fd".into(),
         launch.bind_point.to_string(),
+        "--no-guest-record-locks".into(),
     ];
     if launch.barrier {
         args.push("--indirect-branch-barrier".into());

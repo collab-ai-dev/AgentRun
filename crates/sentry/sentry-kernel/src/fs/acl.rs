@@ -67,7 +67,7 @@ pub fn ids_in(ns: &NsRef, value: &mut [u8]) -> SysResult<()> {
 
 /// The caller's user namespace.
 pub fn caller_ns(ctx: &ThreadContext) -> NsRef {
-    ctx.thread.creds.get().userns.clone()
+    ctx.creds().userns.clone()
 }
 
 #[cfg(test)]

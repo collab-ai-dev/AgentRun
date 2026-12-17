@@ -262,7 +262,7 @@ pub fn semget(ctx: &mut ThreadContext) -> SysResult<u64> {
         return Err(Errno::EINVAL);
     }
     let ns = namespace(ctx);
-    let creds = ctx.thread.creds.get();
+    let creds = ctx.creds();
     let now = now_secs(ctx);
     let id = get(
         &ns.sem,
@@ -359,7 +359,7 @@ fn semtimed(ctx: &mut ThreadContext, timeout: Option<(i64, i64)>) -> SysResult<u
     let max = ops.iter().map(|o| o.num).max().unwrap_or(0) as usize;
     let ns = namespace(ctx);
     let obj = ns.sem.lock().by_id(id)?;
-    let creds = ctx.thread.creds.get();
+    let creds = ctx.creds();
     {
         let s = obj.state.lock();
         if max >= s.inner.len() {
@@ -443,7 +443,7 @@ pub fn semctl(ctx: &mut ThreadContext) -> SysResult<u64> {
         return Err(Errno::EINVAL);
     }
     let ns = namespace(ctx);
-    let creds = ctx.thread.creds.get();
+    let creds = ctx.creds();
     match cmd {
         IPC_INFO | SEM_INFO => {
             let (max, in_use) = {
@@ -481,8 +481,7 @@ pub fn semctl(ctx: &mut ThreadContext) -> SysResult<u64> {
                     return Err(Errno::EACCES);
                 }
                 let mut out = [0u8; DS_SIZE];
-                s.perm
-                    .encode(&mut out[..PERM_SIZE], &ctx.thread.creds.get().userns);
+                s.perm.encode(&mut out[..PERM_SIZE], &ctx.creds().userns);
                 put_i64(&mut out, 48, s.inner.otime);
                 put_i64(&mut out, 64, s.inner.ctime);
                 put_u64(&mut out, 80, s.inner.len() as u64);

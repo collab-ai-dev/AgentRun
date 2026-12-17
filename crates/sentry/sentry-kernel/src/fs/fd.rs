@@ -13,7 +13,7 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use super::slots::{self, Ask, OpenNaming, TableSlots};
@@ -127,6 +127,12 @@ impl FileKind {
 pub trait FileObject: Send + Sync + fmt::Debug {
     fn as_any(&self) -> &dyn Any;
 
+    /// The object as its open file keeps it typed: a socket, or a sentry file of the I/O calls;
+    /// [`Typed::None`] for every other object. Asked once, when the file is made.
+    fn typed(self: Arc<Self>) -> Typed {
+        Typed::None
+    }
+
     /// The stat of a file with no real descriptor; an anonymous inode by default.
     fn stat(&self) -> SysResult<Stat> {
         Ok(Stat {
@@ -165,6 +171,17 @@ pub struct OpenFileInit {
     pub object: Option<Arc<dyn FileObject>>,
 }
 
+/// An open file's object as the looks of every read and write ask it: a `match`, with no call
+/// through a vtable.
+#[derive(Debug, Clone, Default)]
+pub enum Typed {
+    /// No object, or one of neither kind.
+    #[default]
+    None,
+    Socket(Arc<crate::net::Socket>),
+    Io(Arc<crate::io::file::IoObject>),
+}
+
 /// The sentry's open file description.
 pub struct OpenFile {
     pub kind: FileKind,
@@ -179,6 +196,8 @@ pub struct OpenFile {
     pub id: FileId,
     /// Another subsystem's part.
     pub object: Option<Arc<dyn FileObject>>,
+    /// The same part, typed: set by the one constructor, so it always agrees with `object`.
+    typed: Typed,
     flush: AtomicU8,
     /// The count of calls toward the pages of numbers ([`OpenFile::direct_turn`]).
     direct: AtomicU8,
@@ -187,6 +206,8 @@ pub struct OpenFile {
     /// Set by the record-lock code while the file may hold a POSIX lock: the removal of a number
     /// then releases the table's locks on it.
     pub posix_locked: AtomicBool,
+    /// Set when the real description is shared with a process outside the sentry ([`OpenFile::share_out`]).
+    shared_out: AtomicBool,
     /// Set by the record-lock code at the file's first OFD lock or sentry `flock`: its last drop
     /// ends them.
     pub lock_end: std::sync::OnceLock<crate::io::locks::FileLockEnd>,
@@ -196,7 +217,7 @@ pub struct OpenFile {
     /// Set by the open of a real file through a view mount: its hold on that mount, which reads
     /// the mount's `noexec` and counts the file as a writer of the mount when it is open for
     /// writing.
-    pub through: std::sync::OnceLock<super::view::Through>,
+    pub through: Option<super::view::Through>,
 }
 
 impl Drop for OpenFile {
@@ -209,6 +230,15 @@ impl Drop for OpenFile {
 
 impl OpenFile {
     pub fn new(init: OpenFileInit) -> Arc<OpenFile> {
+        OpenFile::new_through(init, None)
+    }
+
+    /// A file whose open went through a view mount, holding it from its making.
+    pub fn new_through(init: OpenFileInit, through: Option<super::view::Through>) -> Arc<OpenFile> {
+        let typed = init
+            .object
+            .as_ref()
+            .map_or(Typed::None, |o| Arc::clone(o).typed());
         Arc::new(OpenFile {
             kind: init.kind,
             status: AtomicU32::new(init.status),
@@ -217,13 +247,15 @@ impl OpenFile {
             mount: init.mount,
             id: init.id,
             object: init.object,
+            typed,
             flush: AtomicU8::new(FLUSH_UNREAD),
             direct: AtomicU8::new(0),
             opener: AtomicU64::new(0),
             posix_locked: AtomicBool::new(false),
+            shared_out: AtomicBool::new(false),
             lock_end: std::sync::OnceLock::new(),
             detached: std::sync::OnceLock::new(),
-            through: std::sync::OnceLock::new(),
+            through,
         })
     }
 
@@ -237,6 +269,34 @@ impl OpenFile {
                 Arc::new(f)
             }
             Err(shared) => shared,
+        }
+    }
+
+    /// The file of a tree with the view mount that showed it, so its link shows the place through
+    /// that mount; a file another holder shares already stays as it is.
+    pub fn through_mount(self: Arc<Self>, mount: u64) -> Arc<OpenFile> {
+        match Arc::try_unwrap(self) {
+            Ok(mut f) => {
+                f.mount = mount;
+                Arc::new(f)
+            }
+            Err(shared) => shared,
+        }
+    }
+
+    /// The file's socket, when it is a socket of the sentry's.
+    pub fn socket(&self) -> Option<&crate::net::Socket> {
+        match &self.typed {
+            Typed::Socket(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// The file's sentry object of the I/O calls, when it has one.
+    pub fn io_object(&self) -> Option<&crate::io::file::IoObject> {
+        match &self.typed {
+            Typed::Io(o) => Some(o),
+            _ => None,
         }
     }
 
@@ -255,6 +315,19 @@ impl OpenFile {
 
     pub fn set_status(&self, status: u32) {
         self.status.store(status, Ordering::Relaxed);
+    }
+
+    /// Marks the real description shared with a process outside the sentry: a send carried it to
+    /// a peer the sentry does not hold, or a receive brought it from one. That process may change
+    /// the flags the guest keeps (`O_APPEND`, `O_DIRECT`, `O_NOATIME`), so from then on `F_GETFL`
+    /// reads them from the real descriptor and `F_SETFL` always sets them there.
+    pub fn share_out(&self) {
+        self.shared_out.store(true, Ordering::Release);
+    }
+
+    /// Whether the real description is shared with a process outside the sentry.
+    pub fn shared_out(&self) -> bool {
+        self.shared_out.load(Ordering::Acquire)
     }
 
     /// What `F_GETFL` answers.
@@ -337,13 +410,18 @@ impl OpenFile {
         }
     }
 
+    /// The file's device where its open's stat named one: the host asks no stat to learn it.
+    pub fn known_dev(&self) -> Option<u64> {
+        (self.id.dev != 0).then_some(self.id.dev)
+    }
+
     /// Whether its filesystem flushes at each close, asked once and kept.
     fn owes_flush(&self, host: &dyn Host, fd: i32) -> bool {
         match self.flush.load(Ordering::Relaxed) {
             FLUSH_NONE => false,
             FLUSH_OWED => true,
             _ => {
-                let owed = host.flushes_at_close(fd);
+                let owed = host.flushes_at_close(fd, self.known_dev());
                 self.flush.store(
                     if owed { FLUSH_OWED } else { FLUSH_NONE },
                     Ordering::Relaxed,
@@ -519,17 +597,21 @@ impl Entries {
     /// Writes the slot of `n` (real descriptor `real`, or a sink for `None`); on "no page" maps
     /// the page of `n` once and writes again. On success the entry's flag is set.
     fn write(&mut self, n: i32, real: Option<i32>) -> bool {
-        let Some(pages) = self.slots.pages.clone() else {
-            return false;
+        // The pages are borrowed: a named install writes no count of their own.
+        let naming = {
+            let Some(pages) = self.slots.pages.as_ref() else {
+                return false;
+            };
+            let name = || match real {
+                Some(r) => pages.name_file(n, r),
+                None => pages.name_sink(n),
+            };
+            let mut naming = name();
+            if naming == Naming::NoPage && pages.more(n) {
+                naming = name();
+            }
+            naming
         };
-        let name = || match real {
-            Some(r) => pages.name_file(n, r),
-            None => pages.name_sink(n),
-        };
-        let mut naming = name();
-        if naming == Naming::NoPage && pages.more(n) {
-            naming = name();
-        }
         if naming != Naming::Named {
             return false;
         }
@@ -540,7 +622,9 @@ impl Entries {
                 true
             }
             None => {
-                pages.clear(n);
+                if let Some(pages) = self.slots.pages.as_ref() {
+                    pages.clear(n);
+                }
                 false
             }
         }
@@ -599,10 +683,16 @@ impl Entries {
     fn take(&mut self, n: i32) -> Option<Entry> {
         self.unname(n);
         let old = if n < DENSE {
-            let old = self.dense.get_mut(n as usize).and_then(Option::take);
+            let i = n as usize;
+            let old = self.dense.get_mut(i).and_then(Option::take);
             if old.is_some() {
-                while matches!(self.dense.last(), Some(None)) {
-                    self.dense.pop();
+                // The last slot taken: one scan back finds the new end.
+                if i + 1 == self.dense.len() {
+                    let end = self.dense[..i]
+                        .iter()
+                        .rposition(Option::is_some)
+                        .map_or(0, |j| j + 1);
+                    self.dense.truncate(end);
                 }
                 let cap = self.dense.capacity();
                 if cap > 64 && self.dense.len() < cap / 4 {
@@ -653,6 +743,8 @@ pub struct FdTable {
     entries: Lock<Entries>,
     stripes: [AtomicU64; STRIPES],
     owner: u64,
+    /// The threads whose table it is; other references (a cache, a `/proc` reader) do not count.
+    users: AtomicUsize,
 }
 
 impl Default for FdTable {
@@ -676,7 +768,18 @@ impl FdTable {
             entries: Lock::new(entries),
             stripes: std::array::from_fn(|_| AtomicU64::new(0)),
             owner: NEXT_OWNER.fetch_add(1, Ordering::Relaxed),
+            users: AtomicUsize::new(1),
         }
+    }
+
+    /// One more thread shares the table (`CLONE_FILES`).
+    pub fn joined(&self) {
+        self.users.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// A thread whose table it was leaves it: answers whether it was the last.
+    pub fn left(&self) -> bool {
+        self.users.fetch_sub(1, Ordering::AcqRel) == 1
     }
 
     /// A table whose numbers hold the attached descriptors. A target below 0 or past
@@ -1094,6 +1197,10 @@ impl Cache {
     }
 
     fn remember(&mut self, fd: i32, file: &Arc<OpenFile>, seen: u64) {
+        self.remember_weak(fd, Arc::downgrade(file), seen);
+    }
+
+    fn remember_weak(&mut self, fd: i32, file: Weak<OpenFile>, seen: u64) {
         let i = match self.slots.iter().position(|s| s.fd == fd) {
             Some(i) => i,
             None => {
@@ -1102,11 +1209,7 @@ impl Cache {
                 i
             }
         };
-        self.slots[i] = CacheSlot {
-            fd,
-            file: Arc::downgrade(file),
-            seen,
-        };
+        self.slots[i] = CacheSlot { fd, file, seen };
     }
 
     fn forget(&mut self, fd: i32) {
@@ -1115,11 +1218,6 @@ impl Cache {
                 *s = CacheSlot::default();
             }
         }
-    }
-
-    /// Whether the cache holds a table.
-    pub fn holds_table(&self, table: &Arc<FdTable>) -> bool {
-        self.table.as_ref().is_some_and(|t| Arc::ptr_eq(t, table))
     }
 }
 
@@ -1131,6 +1229,30 @@ pub fn table(ctx: &mut ThreadContext) -> Arc<FdTable> {
 fn cached_table(ctx: &mut ThreadContext) -> &Arc<FdTable> {
     let cache = &mut ctx.fs.cache;
     cache.table.get_or_insert_with(|| ctx.thread.fs.files.get())
+}
+
+/// The calling thread's table borrowed from the cache, for a use that ends before the context is
+/// needed again: no count of the table is written.
+pub fn table_ref(ctx: &mut ThreadContext) -> &FdTable {
+    cached_table(ctx)
+}
+
+/// The files at `fds`: up to [`CACHE_SLOTS`] numbers through [`file`] and the cache; more under
+/// one hold of the table's lock, which leaves the cache as it was. A negative number or one not
+/// held gives `None`.
+pub fn files(ctx: &mut ThreadContext, fds: &[i32]) -> Vec<Option<Arc<OpenFile>>> {
+    if fds.len() <= CACHE_SLOTS {
+        return fds.iter().map(|&fd| file(ctx, fd).ok()).collect();
+    }
+    let table = cached_table(ctx);
+    let entries = table.entries.lock();
+    fds.iter()
+        .map(|&fd| {
+            (fd >= 0)
+                .then(|| entries.get(fd).map(|e| Arc::clone(&e.file)))
+                .flatten()
+        })
+        .collect()
 }
 
 /// The file at `fd` of the calling thread's table: from the cache when the stripe counts no
@@ -1170,8 +1292,10 @@ pub fn install(
     let thread = &ctx.thread;
     let cache = &mut ctx.fs.cache;
     let table = cache.table.get_or_insert_with(|| thread.fs.files.get());
-    let (n, seen) = table.insert(Arc::clone(&file), min, cloexec, limit)?;
-    cache.remember(n, &file, seen);
+    // The caller's reference moves into the table; the cache keeps a weak one.
+    let weak = Arc::downgrade(&file);
+    let (n, seen) = table.insert(file, min, cloexec, limit)?;
+    cache.remember_weak(n, weak, seen);
     Ok(n)
 }
 
@@ -1189,16 +1313,10 @@ pub fn install_naming(
     let thread = &ctx.thread;
     let cache = &mut ctx.fs.cache;
     let table = cache.table.get_or_insert_with(|| thread.fs.files.get());
-    let (n, seen, naming) = table.insert_naming(
-        Arc::clone(&file),
-        0,
-        cloexec,
-        limit,
-        &ctx.space,
-        real,
-        direct,
-    )?;
-    cache.remember(n, &file, seen);
+    let weak = Arc::downgrade(&file);
+    let (n, seen, naming) =
+        table.insert_naming(file, 0, cloexec, limit, &ctx.space, real, direct)?;
+    cache.remember_weak(n, weak, seen);
     Ok((n, naming))
 }
 
@@ -1209,17 +1327,33 @@ pub fn number_free(ctx: &mut ThreadContext) -> bool {
 }
 
 /// Replaces the calling thread's table (an unshare, an exec): the cache forgets the old one, and
-/// the old reference goes back to the caller, to drop with no lock held.
+/// the old reference goes back to the caller, to drop with no lock held. The caller looked at the
+/// table's users before it copied; when every other user left since, the caller is the last and
+/// the old table ends here, its POSIX locks with it.
 pub fn replace_table(ctx: &mut ThreadContext, table: Arc<FdTable>) -> Arc<FdTable> {
     ctx.fs.cache.clear();
-    ctx.thread.fs.files.replace(table)
+    let old = ctx.thread.fs.files.replace(table);
+    if old.left() {
+        end_table(&ctx.kernel, &ctx.process, &old);
+    }
+    old
 }
 
-/// Whether another thread or process shares the calling thread's table.
+/// The end of a table its last user left, whatever other references remain (a cache, a `/proc`
+/// reader, the cache of a thread ended in its place): every entry ends with no lock held, then
+/// the table's POSIX locks go.
+pub fn end_table(kernel: &Kernel, process: &Process, table: &FdTable) {
+    for (_, entry) in table.take_all() {
+        release_locks(kernel, table.owner(), &entry.file);
+        end_dropped(kernel, process, entry.file);
+    }
+    table_ended(kernel, table.owner());
+}
+
+/// Whether another thread or process shares the calling thread's table: its count of users, not
+/// of references, which a cache or a `/proc` reader also holds.
 pub fn table_shared(ctx: &mut ThreadContext) -> bool {
-    let slot = ctx.thread.fs.files.get();
-    let own = 2 + usize::from(ctx.fs.cache.holds_table(&slot));
-    Arc::strong_count(&slot) > own
+    cached_table(ctx).users.load(Ordering::Acquire) > 1
 }
 
 /// The end of a descriptor table: its POSIX locks go.
@@ -1233,6 +1367,7 @@ pub fn table_ended(kernel: &Kernel, owner: u64) {
 pub fn release_locks(kernel: &Kernel, owner: u64, file: &OpenFile) {
     let regular = file.real.is_some() && matches!(file.kind, FileKind::Regular | FileKind::MemFd);
     if (regular || file.posix_locked.load(Ordering::Acquire))
+        && kernel.io.locks.made()
         && let Some(release) = kernel.fs.lock_release.get()
     {
         release(kernel, owner, file);
@@ -1241,10 +1376,11 @@ pub fn release_locks(kernel: &Kernel, owner: u64, file: &OpenFile) {
 
 /// Takes `fd` out of the calling thread's table and forgets it in the cache.
 fn take_number(ctx: &mut ThreadContext, fd: i32) -> SysResult<Arc<OpenFile>> {
-    let table = Arc::clone(cached_table(ctx));
+    let table = cached_table(ctx);
     let entry = table.remove(fd).ok_or(Errno::EBADF)?;
+    let owner = table.owner();
     ctx.fs.cache.forget(fd);
-    release_locks(&ctx.kernel, table.owner(), &entry.file);
+    release_locks(&ctx.kernel, owner, &entry.file);
     Ok(entry.file)
 }
 
@@ -1297,11 +1433,12 @@ pub fn end_dropped(kernel: &Kernel, process: &Process, file: Arc<OpenFile>) {
 /// answered; any other closer flushes where owed.
 pub fn end_file(host: &dyn Host, file: Arc<OpenFile>) -> SysResult<()> {
     let real = match &file.real {
-        Some(real) if file.kind == FileKind::Regular && !file.is_path() => real.clone(),
+        Some(real) if file.kind == FileKind::Regular && !file.is_path() => real,
         _ => return Ok(()),
     };
-    // The look: another number, a call in flight, a mapping or a shared real file holds it.
-    if Arc::strong_count(&file) > 1 || real.owners() > 2 || real.holds() > 0 {
+    // The look, borrowed: another number, a call in flight, a mapping or a shared real file
+    // holds it, and a close of such a file clones nothing.
+    if Arc::strong_count(&file) > 1 || real.owners() > 1 || real.holds() > 0 {
         let fd = real.raw();
         let answer = if file.owes_flush(host, fd) {
             host.flush(fd)
@@ -1312,7 +1449,9 @@ pub fn end_file(host: &dyn Host, file: Arc<OpenFile>) -> SysResult<()> {
         return answer;
     }
     // The decision, in one step after the entry's drop.
+    let real = real.clone();
     let owed = file.flush.load(Ordering::Relaxed);
+    let dev = file.known_dev();
     drop(file);
     match real.into_last() {
         Ok(last) if last.holds() == 0 => {
@@ -1322,23 +1461,23 @@ pub fn end_file(host: &dyn Host, file: Arc<OpenFile>) -> SysResult<()> {
             host.close_answer(fd)
         }
         Ok(last) => {
-            let answer = flush_by(host, owed, last.raw());
+            let answer = flush_by(host, owed, last.raw(), dev);
             drop(last);
             answer
         }
         Err(real) => {
-            let answer = flush_by(host, owed, real.raw());
+            let answer = flush_by(host, owed, real.raw(), dev);
             drop(real);
             answer
         }
     }
 }
 
-fn flush_by(host: &dyn Host, owed: u8, fd: i32) -> SysResult<()> {
+fn flush_by(host: &dyn Host, owed: u8, fd: i32, dev: Option<u64>) -> SysResult<()> {
     let owes = match owed {
         FLUSH_NONE => false,
         FLUSH_OWED => true,
-        _ => host.flushes_at_close(fd),
+        _ => host.flushes_at_close(fd, dev),
     };
     if owes { host.flush(fd) } else { Ok(()) }
 }

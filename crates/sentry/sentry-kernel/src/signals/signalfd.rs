@@ -211,11 +211,15 @@ fn make(ctx: &mut ThreadContext, fd: i32, mask: u64, size: u64, flags: u32) -> S
         mirror: HostFd::new(raw, Arc::clone(&host)),
         owner: Arc::downgrade(&ctx.process),
     });
-    ctx.process
-        .signals
-        .signalfds
-        .lock()
-        .push(Arc::downgrade(&sfd));
+    {
+        // A full list first drops the signalfds that went, so a process that no signal reaches
+        // holds about twice its live signalfds at most.
+        let mut list = ctx.process.signals.signalfds.lock();
+        if list.len() >= 16 && list.len() == list.capacity() {
+            list.retain(|w| w.strong_count() > 0);
+        }
+        list.push(Arc::downgrade(&sfd));
+    }
     let status = O_RDWR | (flags & SFD_NONBLOCK);
     let file = sentry_file(FileKind::SignalFd, status, sfd, None);
     let n = install(ctx, &file, flags & SFD_CLOEXEC != 0)?;

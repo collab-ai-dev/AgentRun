@@ -155,6 +155,18 @@ pub trait SpaceFs {
         None
     }
 
+    /// `PATH_ACCESS` that answers a denial rather than failing with it: the file's type bits and
+    /// the errno that refuses `mode`, if any.
+    fn path_access_kind(
+        &self,
+        _dir: i32,
+        _path: &[u8],
+        _mode: u32,
+        _resolve: u64,
+    ) -> Option<SysResult<(u32, Option<Errno>)>> {
+        None
+    }
+
     /// `PATH_READLINK`: the link's text into `buf`.
     fn path_readlink(
         &self,
@@ -198,14 +210,16 @@ pub trait HostFs {
         Ok(())
     }
 
-    /// Whether the file's filesystem flushes at each close (NFS, FUSE, or a type it cannot read).
-    fn flushes_at_close(&self, _fd: i32) -> bool {
+    /// Whether the file's filesystem flushes at each close (NFS, FUSE, or a type it cannot read);
+    /// `dev` is the file's device where its open already knew it, so no stat is made for it.
+    fn flushes_at_close(&self, _fd: i32, _dev: Option<u64>) -> bool {
         false
     }
 
     /// Whether the filesystem of real descriptor `fd` may serve the switcher's file answers
     /// (ext4, tmpfs, XFS, Btrfs, NFS, an overlay, a FUSE file that seeks); asked once a file.
-    fn runs_direct(&self, _fd: i32) -> bool {
+    /// `dev` is the file's device where its open already knew it.
+    fn runs_direct(&self, _fd: i32, _dev: Option<u64>) -> bool {
         false
     }
 
@@ -348,6 +362,12 @@ pub trait HostFs {
     /// `fchmodat(fd, "", mode, AT_EMPTY_PATH)`.
     fn chmod_fd(&self, _fd: i32, _mode: u32) -> SysResult<()> {
         Err(Errno::ENOSYS)
+    }
+
+    /// The mode of a descriptor open for more than its path: `fchmod`, with no lookup of an empty
+    /// path; default: [`HostFs::chmod_fd`].
+    fn chmod_open(&self, fd: i32, mode: u32) -> SysResult<()> {
+        self.chmod_fd(fd, mode)
     }
 
     /// `fchownat(fd, "", uid, gid, AT_EMPTY_PATH)`; `u32::MAX` keeps an ID.
@@ -564,6 +584,7 @@ impl ThreadPart {
     pub fn for_clone(&self, share_files: bool, share_fs: bool) -> ThreadPart {
         let files = self.files.get();
         let files = if share_files {
+            files.joined();
             files
         } else {
             Arc::new(files.copy())
@@ -578,6 +599,13 @@ impl ThreadPart {
             files: Slot::new(files),
             context: Slot::new(context),
         }
+    }
+}
+
+impl Drop for ThreadPart {
+    /// The thread leaves the table its slot holds.
+    fn drop(&mut self) {
+        self.files.get().left();
     }
 }
 
@@ -613,18 +641,60 @@ impl ContextPart {
 /// The calling thread's filesystem context, as the thread copied it at the context's current
 /// generation: a change of another thread that shares the context shows at the next call.
 pub fn fs_state(ctx: &mut ThreadContext) -> Arc<FsState> {
+    refresh_state(ctx);
+    match &ctx.fs.state {
+        Some((_, state)) => Arc::clone(state),
+        None => ctx.thread.fs.context.get().state(),
+    }
+}
+
+/// Copies the thread's filesystem context when the copy's generation moved.
+#[inline]
+fn refresh_state(ctx: &mut ThreadContext) {
     let thread = &ctx.thread;
     let part = &mut ctx.fs;
     let shared = part.context.get_or_insert_with(|| thread.fs.context.get());
     let generation = shared.generation();
-    if let Some((seen, state)) = &part.state
-        && *seen == generation
-    {
-        return Arc::clone(state);
+    if matches!(&part.state, Some((seen, _)) if *seen == generation) {
+        return;
     }
-    let state = Arc::new(shared.state().as_ref().clone());
-    part.state = Some((generation, Arc::clone(&state)));
-    state
+    part.state = Some((generation, Arc::new(shared.state().as_ref().clone())));
+}
+
+/// The thread's filesystem state as a call reads it: its current copy borrowed from the
+/// context, or (with no copy kept) the context's state read now.
+#[derive(Debug)]
+pub enum StateRef<'a> {
+    Kept(&'a FsState),
+    Read(Arc<FsState>),
+}
+
+impl std::ops::Deref for StateRef<'_> {
+    type Target = FsState;
+
+    fn deref(&self) -> &FsState {
+        match self {
+            StateRef::Kept(s) => s,
+            StateRef::Read(s) => s,
+        }
+    }
+}
+
+/// The thread's copy of its filesystem state, refreshed when the generation moved, borrowed
+/// with no count taken.
+pub fn fs_state_ref(ctx: &mut ThreadContext) -> StateRef<'_> {
+    fs_state_lent(ctx).1
+}
+
+/// [`fs_state_ref`], with the context lent beside it for the rest of the call.
+pub fn fs_state_lent(ctx: &mut ThreadContext) -> (&ThreadContext, StateRef<'_>) {
+    refresh_state(ctx);
+    let ctx = &*ctx;
+    let state = match &ctx.fs.state {
+        Some((_, state)) => StateRef::Kept(state),
+        None => StateRef::Read(ctx.thread.fs.context.get().state()),
+    };
+    (ctx, state)
 }
 
 /// The calling thread's filesystem context.
@@ -755,7 +825,12 @@ pub fn resolve_cwd(ctx: &mut ThreadContext) -> SysResult<()> {
 }
 
 /// Lets go of the descriptor numbers held for a carried call.
+#[inline]
 pub fn drop_held(ctx: &mut ThreadContext) {
+    // Every call that follows no carried call holds nothing.
+    if ctx.carry.held == [-1, -1] && ctx.fs.holds.iter().all(Option::is_none) {
+        return;
+    }
     ctx.carry.held = [-1, -1];
     ctx.fs.holds = [None, None];
 }
@@ -797,12 +872,10 @@ pub fn exec_files(ctx: &mut ThreadContext) {
 pub fn end_thread_files(ctx: &mut ThreadContext) {
     drop_cache(ctx);
     let old = ctx.thread.fs.files.replace(Arc::new(FdTable::default()));
-    if let Ok(table) = Arc::try_unwrap(old) {
-        for (_, entry) in table.take_all() {
-            fd::release_locks(&ctx.kernel, table.owner(), &entry.file);
-            fd::end_dropped(&ctx.kernel, &ctx.process, entry.file);
-        }
-        fd::table_ended(&ctx.kernel, table.owner());
+    // The last thread whose table it was ends it, whatever other references remain (a cache, a
+    // `/proc` reader, the cache of a thread ended in its place).
+    if old.left() {
+        fd::end_table(&ctx.kernel, &ctx.process, &old);
     }
 }
 

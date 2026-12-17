@@ -3,13 +3,14 @@
 //! was reaped, a render answers `ESRCH`.
 
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use crate::context::ThreadContext;
 use crate::fs::OpenFile;
 use crate::io::file::sentry_of;
-use crate::mm::record::Backing;
+use crate::mm::record::{Backing, Named, PROT_WRITE};
 use crate::platform::{Errno, SysResult};
 use crate::task::rlimit::{RLIM_INFINITY, RLIMITS};
 use crate::task::{Process, Thread};
@@ -145,9 +146,11 @@ pub fn may_read(ctx: &ThreadContext, p: &Arc<Process>) -> bool {
     if Arc::ptr_eq(&ctx.process, p) {
         return true;
     }
-    let mine = ctx.thread.creds.get();
+    use crate::task::cred::CAP_SYS_PTRACE;
+    let mine = ctx.creds();
     let theirs = p.credentials();
-    let cap = mine.has(crate::task::cred::CAP_SYS_PTRACE);
+    // The capability over the target's user namespace, which that namespace's creator holds.
+    let cap = mine.capable_over(&theirs.userns, CAP_SYS_PTRACE);
     let ids = theirs.ruid == mine.fsuid
         && theirs.euid == mine.fsuid
         && theirs.suid == mine.fsuid
@@ -157,10 +160,14 @@ pub fn may_read(ctx: &ThreadContext, p: &Arc<Process>) -> bool {
     if !cap && !ids {
         return false;
     }
-    if !cap && !p.state.lock().dumpable {
-        return false;
+    if !cap {
+        let state = p.state.lock();
+        if !state.dumpable && !mine.capable_over(&state.mm_userns, CAP_SYS_PTRACE) {
+            return false;
+        }
     }
-    cap || theirs.caps.permitted & !mine.caps.effective == 0
+    cap || (crate::task::userns::same(&mine.userns, &theirs.userns)
+        && theirs.caps.permitted & !mine.caps.effective == 0)
 }
 
 /// The links of a process's directory.
@@ -610,6 +617,14 @@ pub fn table_of(p: &Process) -> Option<Arc<crate::fs::FdTable>> {
 /// The target `fd/N` shows.
 pub fn fd_link(ctx: &ThreadContext, file: &OpenFile, fd: i32) -> Vec<u8> {
     use crate::fs::FileKind;
+    // A file of a tree opened through a view mount shows its place below that mount.
+    if file.mount != 0
+        && let Some(path) = file.path.as_deref()
+        && let Some(m) = ctx.thread.fs.context.get().state().view.mount(file.mount)
+        && let Some(place) = super::trees::place_below(&m, path)
+    {
+        return place;
+    }
     // A file of a tree shows its path in the tree.
     if matches!(file.kind, FileKind::Pseudo | FileKind::PseudoDir)
         && let Some(p) = &file.path
@@ -652,7 +667,7 @@ pub fn fd_link(ctx: &ThreadContext, file: &OpenFile, fd: i32) -> Vec<u8> {
             })
             .filter(|t| t.starts_with(b"/memfd:"))
             .unwrap_or_else(|| b"/memfd: (deleted)".to_vec()),
-        _ => match &file.path {
+        _ => match file.view_path() {
             Some(p) => p.to_vec(),
             None => format!("anon_inode:[{fd}]").into_bytes(),
         },
@@ -682,13 +697,17 @@ fn vm_lines(ctx: &ThreadContext, p: &Process) -> [(&'static str, u64); 15] {
         .filter(|x| x.is_stack())
         .map(|x| x.end - x.start)
         .sum();
-    let exe: u64 = m.code.1.saturating_sub(m.code.0);
-    let lib: u64 = m
+    // As the kernel's task_mem: the executable mappings that are neither writable nor a stack,
+    // whatever backs them; the program's text is its code's whole pages, at most that.
+    let exec_vm: u64 = m
         .iter()
-        .filter(|x| x.prot & 4 != 0 && matches!(x.backing, Backing::File(_)))
+        .filter(|x| x.prot & 4 != 0 && x.prot & 2 == 0 && !x.is_stack())
         .map(|x| x.end - x.start)
-        .sum::<u64>()
-        .saturating_sub(exe);
+        .sum();
+    let exe = page_round_up(m.code.1)
+        .saturating_sub(m.code.0 & !0xfff)
+        .min(exec_vm);
+    let lib = exec_vm - exe;
     [
         ("VmPeak", kb(m.peak.max(m.mapped()))),
         ("VmSize", kb(m.mapped())),
@@ -706,6 +725,11 @@ fn vm_lines(ctx: &ThreadContext, p: &Process) -> [(&'static str, u64); 15] {
         ("VmPTE", c.page_table_bytes / 1024),
         ("VmSwap", c.swapped * 4),
     ]
+}
+
+/// `addr` rounded up to a whole page.
+const fn page_round_up(addr: u64) -> u64 {
+    addr.saturating_add(0xfff) & !0xfff
 }
 
 /// `statm`: the mapped pages, the resident pages and the resident pages of files and shared
@@ -776,26 +800,41 @@ fn major_minor(dev: u64) -> (u64, u64) {
     (major, minor)
 }
 
+/// A path as `seq_file_path` prints it: its own bytes, a newline escaped as `\012`.
+fn seq_path_bytes(path: &[u8], out: &mut Vec<u8>) {
+    for &b in path {
+        if b == b'\n' {
+            out.extend_from_slice(b"\\012");
+        } else {
+            out.push(b);
+        }
+    }
+}
+
 /// `maps`: one line a mapping, as the kernel prints it: the range, the rights and the sharing,
 /// the offset (0 for no file), the device and inode, then the name past column 73. A file's
-/// path shows as the reader sees it: below a root of its own, from that root.
+/// path shows as the reader sees it, in its own bytes: below a root of its own, from that root.
+/// Records that agree show as one mapping, as the kernel's merged areas.
 fn maps(ctx: &ThreadContext, p: &Process) -> Vec<u8> {
     if ended(p) {
         return Vec::new();
     }
     let map = p.mm.map.get();
-    let m = map.lock();
-    let mut o = String::new();
-    for x in m.iter() {
-        let (dev, ino, name): (u64, u64, Option<String>) = match &x.backing {
+    let joined = map.lock().joined();
+    let mut o = Vec::new();
+    for x in &joined {
+        let (dev, ino, name): (u64, u64, Option<Vec<u8>>) = match &x.backing {
             Backing::File(f) => {
                 let name = match f.sysv {
-                    Some(key) => format!("/SYSV{key:08x} (deleted)"),
-                    None => String::from_utf8_lossy(&super::trees::below_reader_root(
-                        ctx,
-                        f.path.to_vec(),
-                    ))
-                    .into_owned(),
+                    Some(key) => format!("/SYSV{key:08x} (deleted)").into_bytes(),
+                    None => {
+                        let mut n = Vec::new();
+                        seq_path_bytes(
+                            &super::trees::below_reader_root(ctx, f.path.to_vec()),
+                            &mut n,
+                        );
+                        n
+                    }
                 };
                 (f.dev, f.ino, Some(name))
             }
@@ -803,17 +842,17 @@ fn maps(ctx: &ThreadContext, p: &Process) -> Vec<u8> {
                 0,
                 *object,
                 Some(match &x.name {
-                    Some(n) => format!("[anon_shmem:{}]", String::from_utf8_lossy(n)),
-                    None => "/dev/zero (deleted)".to_owned(),
+                    Some(n) => [b"[anon_shmem:".as_slice(), n, b"]"].concat(),
+                    None => b"/dev/zero (deleted)".to_vec(),
                 }),
             ),
-            Backing::Named(n) => (0, 0, Some(String::from_utf8_lossy(n.name()).into_owned())),
+            Backing::Named(n) => (0, 0, Some(n.name().to_vec())),
             Backing::Anon => (
                 0,
                 0,
                 x.name
                     .as_ref()
-                    .map(|n| format!("[anon:{}]", String::from_utf8_lossy(n))),
+                    .map(|n| [b"[anon:".as_slice(), n, b"]"].concat()),
             ),
         };
         let offset = match &x.backing {
@@ -835,41 +874,59 @@ fn maps(ctx: &ThreadContext, p: &Process) -> Vec<u8> {
             minor,
             ino
         );
-        o.push_str(&line);
+        o.extend_from_slice(line.as_bytes());
         if let Some(n) = name {
-            for _ in line.len()..73 {
-                o.push(' ');
-            }
-            o.push_str(&n);
+            o.resize(o.len() + 73usize.saturating_sub(line.len()), b' ');
+            o.extend_from_slice(&n);
         }
-        o.push('\n');
+        o.push(b'\n');
     }
-    o.into_bytes()
+    o
+}
+
+/// The proportional sizes of the rollup, by what backs them: anonymous, file and shared memory.
+#[derive(Default, Clone, Copy)]
+struct PssSplit {
+    anon: u64,
+    file: u64,
+    shmem: u64,
 }
 
 /// `smaps` and `smaps_rollup`: each mapping's `maps` line and its counts, every mapped page
-/// counted resident and private (the switcher answers counts of a whole space only), anonymous
-/// for a private mapping of no file; `VmFlags` from the mapping's rights and marks. The rollup
-/// sums the counts under one line that spans the mappings.
+/// counted resident and private (the switcher answers counts of a whole space only), dirty for
+/// a writable mapping and clean for another, anonymous for a private mapping of no file or of
+/// the heap or the stack; `VmFlags` from the mapping's rights and marks. The rollup sums the
+/// counts under one line that spans the mappings and splits the proportional size by backing,
+/// as the kernel's rollup does.
 fn smaps(ctx: &ThreadContext, p: &Process, rollup: bool) -> Vec<u8> {
     if ended(p) {
         return Vec::new();
     }
-    let lines = String::from_utf8(maps(ctx, p)).unwrap_or_default();
+    let lines = maps(ctx, p);
     let map = p.mm.map.get();
-    let m = map.lock();
-    let mut o = String::new();
-    let field = |o: &mut String, name: &str, kb: u64| {
+    let joined = map.lock().joined();
+    let mut o = Vec::new();
+    let field = |o: &mut Vec<u8>, name: &str, kb: u64| {
         let _ = writeln!(o, "{:<16}{kb:>8} kB", format!("{name}:"));
     };
-    let counts = |o: &mut String, size: u64, anon: u64, locked: u64| {
+    let counts = |o: &mut Vec<u8>,
+                  size: u64,
+                  dirty: u64,
+                  anon: u64,
+                  locked: u64,
+                  split: Option<PssSplit>| {
         field(o, "Rss", size);
         field(o, "Pss", size);
-        field(o, "Pss_Dirty", size);
+        field(o, "Pss_Dirty", dirty);
+        if let Some(s) = split {
+            field(o, "Pss_Anon", s.anon);
+            field(o, "Pss_File", s.file);
+            field(o, "Pss_Shmem", s.shmem);
+        }
         field(o, "Shared_Clean", 0);
         field(o, "Shared_Dirty", 0);
-        field(o, "Private_Clean", 0);
-        field(o, "Private_Dirty", size);
+        field(o, "Private_Clean", size - dirty);
+        field(o, "Private_Dirty", dirty);
         field(o, "Referenced", size);
         field(o, "Anonymous", anon);
         field(o, "KSM", 0);
@@ -883,28 +940,38 @@ fn smaps(ctx: &ThreadContext, p: &Process, rollup: bool) -> Vec<u8> {
         field(o, "SwapPss", 0);
         field(o, "Locked", locked);
     };
-    let (mut first, mut last, mut total, mut anon_total, mut locked_total) = (None, 0, 0, 0, 0);
-    for (x, line) in m.iter().zip(lines.lines()) {
+    let (mut first, mut last) = (None, 0);
+    let (mut total, mut dirty_total, mut anon_total, mut locked_total) = (0, 0, 0, 0);
+    let mut split = PssSplit::default();
+    for (x, line) in joined.iter().zip(lines.split(|&b| b == b'\n')) {
         let size = (x.end - x.start) / 1024;
-        let anon = if !x.shared && matches!(x.backing, Backing::Anon) {
-            size
-        } else {
-            0
-        };
+        let dirty = if x.prot & PROT_WRITE != 0 { size } else { 0 };
+        let anon_backed = matches!(
+            x.backing,
+            Backing::Anon | Backing::Named(Named::Heap | Named::Stack)
+        );
+        let anon = if !x.shared && anon_backed { size } else { 0 };
         let locked = if x.locked { size } else { 0 };
         first.get_or_insert(x.start);
         last = x.end;
         total += size;
+        dirty_total += dirty;
         anon_total += anon;
         locked_total += locked;
+        match &x.backing {
+            Backing::File(_) => split.file += size,
+            _ if x.shared => split.shmem += size,
+            _ => split.anon += size,
+        }
         if rollup {
             continue;
         }
-        let _ = writeln!(o, "{line}");
+        o.extend_from_slice(line);
+        o.push(b'\n');
         field(&mut o, "Size", size);
         field(&mut o, "KernelPageSize", 4);
         field(&mut o, "MMUPageSize", 4);
-        counts(&mut o, size, anon, locked);
+        counts(&mut o, size, dirty, anon, locked, None);
         let _ = writeln!(o, "THPeligible:    0");
         let mut flags = String::new();
         for (on, name) in [
@@ -932,9 +999,16 @@ fn smaps(ctx: &ThreadContext, p: &Process, rollup: bool) -> Vec<u8> {
     if rollup && let Some(start) = first {
         let head = format!("{start:08x}-{last:08x} ---p 00000000 00:00 0 ");
         let _ = writeln!(o, "{head:<73}[rollup]");
-        counts(&mut o, total, anon_total, locked_total);
+        counts(
+            &mut o,
+            total,
+            dirty_total,
+            anon_total,
+            locked_total,
+            Some(split),
+        );
     }
-    o.into_bytes()
+    o
 }
 
 /// The device minor a sentry tree's mounts show.
@@ -1101,7 +1175,7 @@ fn made_options(ctx: &ThreadContext, m: &crate::fs::view::Mount) -> String {
 /// Where the guest's cgroup2 line of a `sysfs` mount goes: a tree mount of `/sys` with no source
 /// (the first view's, or a bind or copy of it) whose root in sysfs is `/` or `/fs`, at its point
 /// plus `/fs/cgroup` or `/cgroup`.
-fn cgroup_point(m: &crate::fs::view::Mount, point: &str) -> Option<String> {
+pub(crate) fn cgroup_point(m: &crate::fs::view::Mount, point: &str) -> Option<String> {
     use crate::fs::trees::Tree;
     use crate::fs::view::Source;
     if !m.src.is_empty() {
@@ -1159,7 +1233,12 @@ pub fn small(
     let s = p.state.lock();
     Ok(match name {
         "comm" => {
-            let mut c = s.comm().to_vec();
+            // Below `task/<tid>`, the thread's own name, else the process's.
+            let own = t.map(|t| *t.proc.name.lock()).filter(|n| *n != [0; 16]);
+            let name = own.as_ref().map_or(s.comm(), |n| {
+                &n[..n.iter().position(|&b| b == 0).unwrap_or(n.len())]
+            });
+            let mut c = name.to_vec();
             c.push(b'\n');
             c
         }
@@ -1230,6 +1309,11 @@ pub fn write_pid_file(
                 name.pop();
             }
             p.state.lock().set_comm(&name);
+            // The process's name is its leader thread's.
+            let leader = p.threads().into_iter().find(|t| t.id() == p.id());
+            if let Some(leader) = leader {
+                leader.proc.set_name(&name);
+            }
             Ok(data.len())
         }
         "oom_score_adj" => {
@@ -1277,10 +1361,9 @@ pub fn write_pid_file(
     }
 }
 
-/// The kernel's base-0 unsigned parser: an optional `+`, then `0x` and hex, `0` and octal, or
-/// decimal; past 32 bits `ERANGE`, other text `EINVAL`.
-pub fn parse_unsigned(text: &str) -> SysResult<u64> {
-    let t = text.strip_prefix('+').unwrap_or(text);
+/// The magnitude of a base-0 number with no sign: `0x` and hex, `0` and octal, or decimal; only
+/// digits of the base (`EINVAL`), past 64 bits `ERANGE`.
+fn base0_magnitude(t: &str) -> SysResult<u64> {
     let (digits, radix) = if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
         (h, 16)
     } else if t.len() > 1 && t.starts_with('0') {
@@ -1291,28 +1374,35 @@ pub fn parse_unsigned(text: &str) -> SysResult<u64> {
     if digits.is_empty() {
         return Err(Errno::EINVAL);
     }
-    let v = u64::from_str_radix(digits, radix).map_err(|_| Errno::EINVAL)?;
+    let mut v: u64 = 0;
+    for c in digits.chars() {
+        let d = c.to_digit(radix).ok_or(Errno::EINVAL)?;
+        v = v
+            .checked_mul(u64::from(radix))
+            .and_then(|v| v.checked_add(u64::from(d)))
+            .ok_or(Errno::ERANGE)?;
+    }
+    Ok(v)
+}
+
+/// The kernel's base-0 unsigned parser: one optional `+`, then the magnitude; past 32 bits
+/// `ERANGE`, other text `EINVAL`.
+pub fn parse_unsigned(text: &str) -> SysResult<u64> {
+    let v = base0_magnitude(text.strip_prefix('+').unwrap_or(text))?;
     if v > u64::from(u32::MAX) {
         return Err(Errno::ERANGE);
     }
     Ok(v)
 }
 
-/// A signed base-0 number (`ERANGE` past an `int`).
+/// A signed base-0 number: one `-`, or else one `+`, then the magnitude (`ERANGE` past an
+/// `int`).
 pub fn parse_signed(text: &str) -> SysResult<i64> {
     let (neg, rest) = match text.strip_prefix('-') {
         Some(r) => (true, r),
         None => (false, text.strip_prefix('+').unwrap_or(text)),
     };
-    let (digits, radix) =
-        if let Some(h) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
-            (h, 16)
-        } else if rest.len() > 1 && rest.starts_with('0') {
-            (&rest[1..], 8)
-        } else {
-            (rest, 10)
-        };
-    let v = i64::from_str_radix(digits, radix).map_err(|_| Errno::EINVAL)?;
+    let v = i64::try_from(base0_magnitude(rest)?).map_err(|_| Errno::ERANGE)?;
     let v = if neg { -v } else { v };
     if v < i64::from(i32::MIN) || v > i64::from(i32::MAX) {
         return Err(Errno::ERANGE);

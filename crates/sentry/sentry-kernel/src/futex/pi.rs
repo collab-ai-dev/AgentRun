@@ -85,6 +85,13 @@ fn look(ctx: &ThreadContext, key: &Key, addr: u64, tid: u32, trylock: bool) -> L
             Err(e) => Look::Done(Err(e)),
         };
     }
+    // The waiter counts from before the word's mark: from the first mark a plain call of the
+    // word finds a PI waiter.
+    table.pi_waiters.fetch_add(1, Ordering::SeqCst);
+    let give_up = |look: Look| {
+        table.pi_waiters.fetch_sub(1, Ordering::SeqCst);
+        look
+    };
     if word & FUTEX_WAITERS == 0 {
         let swap = AtomicOp::CompareExchange {
             expected: word,
@@ -92,8 +99,8 @@ fn look(ctx: &ThreadContext, key: &Key, addr: u64, tid: u32, trylock: bool) -> L
         };
         match ctx.space.futex_atomic(addr, swap) {
             Ok(old) if old == word => {}
-            Ok(_) => return Look::Again,
-            Err(_) => return Look::Done(Err(Errno::EFAULT)),
+            Ok(_) => return give_up(Look::Again),
+            Err(_) => return give_up(Look::Done(Err(Errno::EFAULT))),
         }
     }
     // A PI waiter of a private word counts in the waiter table too: a plain wake of the word is
@@ -111,7 +118,6 @@ fn look(ctx: &ThreadContext, key: &Key, addr: u64, tid: u32, trylock: bool) -> L
         .entry(*key)
         .or_default()
         .push_back(Arc::clone(&waiter));
-    table.pi_waiters.fetch_add(1, Ordering::SeqCst);
     Look::Queued(waiter)
 }
 
@@ -125,17 +131,20 @@ pub(crate) fn lock(
 ) -> SysResult<u64> {
     let key = key_for(ctx, addr, private)?;
     let tid = own_tid(ctx);
-    let host = Arc::clone(ctx.kernel.host());
     loop {
         let waiter = match look(ctx, &key, addr, tid, trylock) {
             Look::Done(r) => return r,
             Look::Again => continue,
             Look::Queued(w) => w,
         };
-        let ended = ctx.thread.block_until(&host, deadline, Watch::Park, |_| {
-            let s = waiter.pi.load(Ordering::SeqCst);
-            (s != PI_WAITING).then_some(s)
-        });
+        // The PI lock does not look for its hand-over first.
+        waiter.park();
+        let ended = ctx
+            .thread
+            .block_until(ctx.kernel.host(), deadline, Watch::Park, |_| {
+                let s = waiter.pi.load(Ordering::SeqCst);
+                (s != PI_WAITING).then_some(s)
+            });
         let state = match ended {
             Ok(s) => s,
             Err(end) => {
@@ -196,7 +205,9 @@ pub(crate) fn unlock(ctx: &mut ThreadContext, addr: u64, private: bool) -> SysRe
             }
             first
         };
-        if let Some(w) = handed {
+        if let Some(w) = handed
+            && w.parked.load(Ordering::SeqCst)
+        {
             w.thread.wake(&**ctx.kernel.host());
         }
         return Ok(0);
@@ -223,7 +234,9 @@ pub(crate) fn retry_one(kernel: &Kernel, key: &Key) {
         }
         first
     };
-    if let Some(w) = told {
+    if let Some(w) = told
+        && w.parked.load(Ordering::SeqCst)
+    {
         w.thread.wake(&**kernel.host());
     }
 }

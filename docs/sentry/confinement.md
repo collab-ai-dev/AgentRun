@@ -34,6 +34,7 @@ an argument of its own, so a path may hold a colon.
 | `--log-fd FD` | The log, one JSON line a record; made close-on-exec, and non-blocking when it is a FIFO. Without it only errors go to standard error, as text |
 | `--watchdog S`, `--watchdog-action log \| abort` |  |
 | `--indirect-branch-barrier` | `prctl(PR_SET_SPECULATION_CTRL, PR_SPEC_INDIRECT_BRANCH, PR_SPEC_FORCE_DISABLE)` before the first thread and the first child; a kernel that refuses it (one booted with `mitigations=off` among them) stops the start |
+| `--no-guest-record-locks` | Keep the record locks of the tenants in the sentry's table alone: `F_SETLK` takes none on the real descriptor and `F_GETLK` asks the guest kernel for none, so no record lock costs a guest call and no lock is ever "busy outside" ([io-and-pseudo-files.md](io-and-pseudo-files.md#record-locks-and-flock)). For a launcher whose tenant files no process outside its one sentry locks. Without it the guest side is on |
 | `--dump PID`, `--dump-control SOCKET`, `--dump-symbols FILE` | Run the dump tool ([Dumps](#dumps)) |
 | `--exec PROG ARGS...` | Run one program as the init process instead of serving only control; every later argument is the program's |
 | `--help` | Print the usage and end with status 0; nothing else of the process changes |

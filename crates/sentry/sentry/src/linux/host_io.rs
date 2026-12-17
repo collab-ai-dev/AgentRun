@@ -131,24 +131,8 @@ impl HostIo for LinuxHost {
         .map(drop)
     }
 
-    #[allow(unsafe_code)]
     fn epoll_take(&self, epfd: i32, out: &mut Vec<(u32, u64)>, max: usize) -> SysResult<usize> {
-        out.clear();
-        let max = max.clamp(1, 1024);
-        let mut evs = [libc::epoll_event { events: 0, u64: 0 }; 1024];
-        // SAFETY: the call writes at most `max` events into `evs`, which holds 1,024, borrowed
-        // mutably for the call; no signal mask is passed.
-        let n = unsafe {
-            call(
-                libc::SYS_epoll_pwait,
-                args(&[epfd as u64, evs.as_mut_ptr() as u64, max as u64, 0, 0, 8]),
-            )
-        }? as usize;
-        for e in &evs[..n.min(max)] {
-            let (events, data) = (e.events, e.u64);
-            out.push((events, data));
-        }
-        Ok(n)
+        epoll_take(epfd, out, max)
     }
 
     #[allow(unsafe_code)]
@@ -265,6 +249,56 @@ impl HostIo for LinuxHost {
 
     fn io_fcntl(&self, fd: i32, cmd: u32, arg: u64) -> SysResult<i64> {
         sys::fcntl(fd, cmd as i32, arg).map(|v| v as i64)
+    }
+
+    #[allow(unsafe_code)]
+    fn io_setlk(&self, fd: i32, write: Option<bool>, start: u64, end: u64) -> SysResult<()> {
+        let mut lock = flock(write, start, end);
+        // SAFETY: the kernel reads one `struct flock` at the pointer, which is borrowed mutably
+        // for the call (`F_SETLK` writes nothing back).
+        unsafe {
+            call(
+                libc::SYS_fcntl,
+                args(&[
+                    fd as u64,
+                    libc::F_SETLK as u64,
+                    std::ptr::from_mut(&mut lock) as u64,
+                ]),
+            )
+        }
+        .map(drop)
+    }
+
+    #[allow(unsafe_code)]
+    fn io_getlk(
+        &self,
+        fd: i32,
+        write: bool,
+        start: u64,
+        end: u64,
+    ) -> SysResult<Option<(bool, u64, u64)>> {
+        let mut lock = flock(Some(write), start, end);
+        // SAFETY: the kernel reads one `struct flock` at the pointer and writes the conflict it
+        // found back into it; it is borrowed mutably for the call.
+        unsafe {
+            call(
+                libc::SYS_fcntl,
+                args(&[
+                    fd as u64,
+                    libc::F_GETLK as u64,
+                    std::ptr::from_mut(&mut lock) as u64,
+                ]),
+            )
+        }?;
+        if i32::from(lock.l_type) == libc::F_UNLCK {
+            return Ok(None);
+        }
+        let first = lock.l_start.max(0) as u64;
+        let last = match lock.l_len {
+            0 => i64::MAX as u64,
+            len => first.saturating_add(len.max(1) as u64 - 1),
+        };
+        Ok(Some((i32::from(lock.l_type) == libc::F_WRLCK, first, last)))
     }
 
     fn io_flock(&self, fd: i32, op: u32) -> SysResult<()> {
@@ -385,9 +419,35 @@ impl HostIo for LinuxHost {
     }
 }
 
-#[allow(unsafe_code)]
+/// The `struct flock` of the bytes `[start, end]`: `write` `None` frees them, and an `end` of
+/// `i64::MAX` runs to the end of the file. The lock is always of the whole file's start.
+fn flock(write: Option<bool>, start: u64, end: u64) -> libc::flock {
+    libc::flock {
+        l_type: match write {
+            None => libc::F_UNLCK as i16,
+            Some(false) => libc::F_RDLCK as i16,
+            Some(true) => libc::F_WRLCK as i16,
+        },
+        l_whence: libc::SEEK_SET as i16,
+        l_start: start as i64,
+        l_len: if end >= i64::MAX as u64 {
+            0
+        } else {
+            (end - start + 1) as i64
+        },
+        l_pid: 0,
+    }
+}
+
 fn sockaddr_call(nr: i64, fd: i32) -> SysResult<Vec<u8>> {
     let mut addr = [0u8; 128];
+    let n = sockaddr_into(nr, fd, &mut addr)?;
+    Ok(addr[..n].to_vec())
+}
+
+/// `getsockname` or `getpeername` into `addr`; answers the name's length, at most 128.
+#[allow(unsafe_code)]
+fn sockaddr_into(nr: i64, fd: i32, addr: &mut [u8; 128]) -> SysResult<usize> {
     let mut len: u32 = addr.len() as u32;
     // SAFETY: the call writes at most `len` bytes at `addr` and the length at `len`, both
     // borrowed mutably for the call.
@@ -401,7 +461,7 @@ fn sockaddr_call(nr: i64, fd: i32) -> SysResult<Vec<u8>> {
             ]),
         )
     }?;
-    Ok(addr[..(len as usize).min(addr.len())].to_vec())
+    Ok((len as usize).min(addr.len()))
 }
 
 impl HostNet for LinuxHost {
@@ -626,6 +686,15 @@ impl HostNet for LinuxHost {
         sockaddr_call(libc::SYS_getpeername, fd)
     }
 
+    fn net_name_into(&self, fd: i32, peer: bool, out: &mut [u8; 128]) -> SysResult<usize> {
+        let nr = if peer {
+            libc::SYS_getpeername
+        } else {
+            libc::SYS_getsockname
+        };
+        sockaddr_into(nr, fd, out)
+    }
+
     fn net_set_mode(&self, fd: i32, mode: u32) -> SysResult<()> {
         plain(libc::SYS_fchmod, args(&[fd as u64, u64::from(mode)])).map(drop)
     }
@@ -752,6 +821,43 @@ pub fn socket_ioctl_size(request: u32) -> Option<usize> {
 /// `O_NONBLOCK | O_CLOEXEC` as an `open` flag word, for the start's own opens.
 pub const fn nonblock_cloexec() -> u64 {
     NONBLOCK_CLOEXEC
+}
+
+/// The events a take holds on the stack; a larger one takes a heap buffer.
+const AT_ONCE: usize = 1024;
+
+/// Takes every ready event up to `max` in one `epoll_pwait` with no wait, so a level-triggered
+/// event is not reported twice by a second call; answers the count.
+#[allow(unsafe_code)]
+fn epoll_take(epfd: i32, out: &mut Vec<(u32, u64)>, max: usize) -> SysResult<usize> {
+    use std::mem::MaybeUninit;
+    out.clear();
+    let max = max.clamp(
+        1,
+        i32::MAX as usize / std::mem::size_of::<libc::epoll_event>(),
+    );
+    let mut stack = [const { MaybeUninit::<libc::epoll_event>::uninit() }; AT_ONCE];
+    let mut heap: Vec<MaybeUninit<libc::epoll_event>> = Vec::new();
+    let raw: &mut [MaybeUninit<libc::epoll_event>] = if max <= AT_ONCE {
+        &mut stack[..max]
+    } else {
+        heap.resize_with(max, MaybeUninit::uninit);
+        &mut heap
+    };
+    // SAFETY: the call writes at most `max` events into `raw`, which holds `max`, borrowed
+    // mutably for the call; no signal mask is passed.
+    let n = unsafe {
+        call(
+            libc::SYS_epoll_pwait,
+            args(&[epfd as u64, raw.as_mut_ptr() as u64, max as u64, 0, 0, 8]),
+        )
+    }? as usize;
+    out.extend(raw[..n.min(max)].iter().map(|e| {
+        // SAFETY: the kernel wrote the first `n` events, and `n` is at most `max`.
+        let e = unsafe { e.assume_init_read() };
+        (e.events, e.u64)
+    }));
+    Ok(n)
 }
 
 #[cfg(test)]

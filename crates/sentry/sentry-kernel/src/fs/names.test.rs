@@ -1,7 +1,7 @@
 use std::sync::atomic::Ordering;
 
 use super::*;
-use crate::fs::types::{MNT_RDONLY, O_PATH, O_RDONLY, S_IFIFO, S_IFLNK};
+use crate::fs::types::{MNT_RDONLY, O_DIRECTORY, O_PATH, O_RDONLY, S_IFIFO, S_IFLNK};
 use crate::sys::nr;
 use crate::testhost::fs::{Caller, FsLog};
 
@@ -44,13 +44,8 @@ fn a_name_below_a_mounts_root_takes_no_descriptor_of_the_root() {
     let root = root_fd(&mut c);
     c.fs().clear_log();
     assert_eq!(c.path_call(nr::MKDIR, b"/x", &[0o777]), Ok(0));
-    assert_eq!(
-        c.fs().log(),
-        [
-            FsLog::Stat(root, Vec::new(), 0, false),
-            FsLog::Mkdir(root, b"x".to_vec(), 0o755)
-        ]
-    );
+    // The root of a real mount of a directory is known to be a directory: no stat of it.
+    assert_eq!(c.fs().log(), [FsLog::Mkdir(root, b"x".to_vec(), 0o755)]);
     // The umask applies.
     assert_eq!(
         c.fs().stat(c.dev, b"x").map(|s| s.mode & 0o7777),
@@ -286,6 +281,29 @@ fn a_hard_link_and_a_rename_across_two_view_mounts_answer_exdev_before_erofs() {
         c.call(nr::LINKAT, &[AT_FDCWD as u64, a, AT_FDCWD as u64, b, 0x1]),
         Err(Errno::EINVAL)
     );
+    // A followed descriptor's link names the descriptor's file; a directory's is refused.
+    let held = c.str(format!("/proc/self/fd/{f}").as_bytes());
+    let n = c.str(b"/tmp/z3");
+    assert_eq!(
+        c.call(
+            nr::LINKAT,
+            &[AT_FDCWD as u64, held, AT_FDCWD as u64, n, 0x400]
+        ),
+        Ok(0)
+    );
+    assert_eq!(c.fs().stat(c.dev, b"tmp/z3").map(|s| s.nlink), Some(3));
+    let d = c
+        .open(b"/tmp/d", O_RDONLY | O_DIRECTORY, 0)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let held = c.str(format!("/proc/self/fd/{d}").as_bytes());
+    let n = c.str(b"/tmp/z4");
+    assert_eq!(
+        c.call(
+            nr::LINKAT,
+            &[AT_FDCWD as u64, held, AT_FDCWD as u64, n, 0x400]
+        ),
+        Err(Errno::EPERM)
+    );
     // Another identity than the opener's needs CAP_DAC_READ_SEARCH.
     c.become_user(1000, 1000);
     let n = c.str(b"/tmp/z2");
@@ -296,6 +314,24 @@ fn a_hard_link_and_a_rename_across_two_view_mounts_answer_exdev_before_erofs() {
         ),
         Err(Errno::ENOENT)
     );
+}
+
+#[test]
+fn a_directory_s_link_answers_for_its_new_name_first() {
+    let mut c = world();
+    for (new, answer) in [
+        (&b"/tmp/f/"[..], Errno::EEXIST),
+        (b"/tmp/f", Errno::EEXIST),
+        (b"/tmp/none/x", Errno::ENOENT),
+        (b"/mnt/y", Errno::EXDEV),
+        (b"/tmp/e", Errno::EPERM),
+    ] {
+        assert_eq!(
+            c.two_paths(nr::LINK, b"/tmp/d", new),
+            Err(answer),
+            "{new:?}"
+        );
+    }
 }
 
 #[test]

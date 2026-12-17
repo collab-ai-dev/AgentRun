@@ -570,3 +570,33 @@ fn the_context_lives_with_its_page() {
     drop(old);
     assert_eq!(ctx.kernel.io.aio.0.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn a_fatal_signal_ends_a_list_of_requests_between_two() {
+    let (_world, mut ctx) = io_world();
+    let id = setup(&mut ctx, 8);
+    let f = install_real(
+        &mut ctx,
+        regular_file(b"hello world"),
+        FileKind::Regular,
+        O_RDWR,
+    );
+    let list = requests(
+        &ctx,
+        &[
+            iocb(1, IOCB_CMD_PWRITE, f, BUFS, 1, 0),
+            iocb(2, IOCB_CMD_PWRITE, f, BUFS + 1, 1, 1),
+            iocb(3, IOCB_CMD_PWRITE, f, BUFS + 2, 1, 2),
+        ],
+    );
+    poke(&ctx, BUFS, b"XYZ");
+    let _ = ctx.process.signals.pending.push(
+        crate::signals::SigInfo::kernel(crate::signals::SIGKILL),
+        u64::MAX,
+        false,
+    );
+    // The first request always runs; the signal ends the list after it.
+    assert_eq!(call(&mut ctx, nr::IO_SUBMIT, &[id, 3, list]), Ok(1));
+    let raw = lookup_fd(&mut ctx, f).unwrap().raw().unwrap();
+    assert_eq!(file_bytes(raw), b"Xello world");
+}

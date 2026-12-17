@@ -81,6 +81,8 @@ pub struct ProcessState {
     // Usage of ended threads.
     pub ended_user_ns: u64,
     pub ended_sys_ns: u64,
+    /// The ended threads' precise run time, which the process's CPU clock adds.
+    pub ended_run_ns: u64,
     pub ended_maxrss_kb: u64,
     /// The voluntary and involuntary context switches of the threads that ended on their own.
     pub ended_switches: [u64; 2],
@@ -130,6 +132,7 @@ impl ProcessState {
             oom_floor: -1000,
             ended_user_ns: 0,
             ended_sys_ns: 0,
+            ended_run_ns: 0,
             ended_maxrss_kb: 0,
             ended_switches: [0; 2],
             ended_io: [0; 4],

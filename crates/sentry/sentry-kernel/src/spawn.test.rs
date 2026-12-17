@@ -447,3 +447,50 @@ fn a_good_filter_is_installed() {
         Some(1)
     );
 }
+
+#[test]
+fn a_running_jobs_space_is_held_by_its_context_alone() {
+    use crate::platform::{Exit, SpaceCore};
+    use crate::signals::{SIGKILL, SigInfo, send_process};
+    use crate::testhost::mm::{Image, static_program};
+    let world = World::new();
+    world.host.set_spawn(SpawnMode::Threads);
+    world
+        .host
+        .add_image(b"/bin/prog", Image::of(static_program()));
+    let pid = spawn_within_10s(&world, request("/bin/prog")).unwrap_or_else(|e| panic!("{e}"));
+    let thread = world.kernel.table.lock().thread(pid).cloned();
+    let thread = thread.unwrap_or_else(|| panic!("no thread {pid}"));
+    let process = thread
+        .process()
+        .unwrap_or_else(|| panic!("no process {pid}"));
+    // The run loop puts the space in the thread's slot.
+    let mut id = None;
+    for _ in 0..10_000 {
+        id = thread.space().map(|s| s.id());
+        if id.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let id = id.unwrap_or_else(|| panic!("the job never ran"));
+    let space = world
+        .host
+        .spaces()
+        .into_iter()
+        .find(|s| s.id() == id)
+        .unwrap_or_else(|| panic!("no test space {id}"));
+    // The program parks in pause.
+    space.script_exits([Ok(Exit::Syscall {
+        nr: u64::from(crate::sys::nr::PAUSE),
+    })]);
+    let mut lowest = usize::MAX;
+    for _ in 0..16 {
+        lowest = lowest.min(Arc::strong_count(&space));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The host's record, this test's copy, the context and the thread's slot: no job's.
+    assert_eq!(lowest, 4);
+    let _ = send_process(&world.kernel, &process, SigInfo::kernel(SIGKILL), false);
+    world.host.join();
+}

@@ -384,12 +384,16 @@ impl AgentSentry {
         self.finish(running);
     }
 
-    /// The end's steps, once: the process group killed and waited for, every process ended
-    /// with 137, the directory cleared. Under the start lock.
+    /// The end's steps, once: the link marked dead, the process group killed and waited for,
+    /// every process ended with 137, the directory cleared. Under the start lock.
     fn finish(&self, running: &Running) {
         if running.ended.swap(true, Ordering::AcqRel) {
             return;
         }
+        // Dead before the connection shuts: a release or a synchronization from here finds no
+        // sentry and changes nothing, rather than sending on a connection the agent shut while
+        // the reader has yet to see it end.
+        running.link.end();
         running.link.shutdown();
         self.inner.host.stop(running.pid);
         running.link.finish_all(ENDED_CODE);
@@ -803,6 +807,11 @@ pub fn record_memory_end(oom: &OomRecord, end: &MemoryEnd) {
 #[cfg(test)]
 #[path = "fake.test.rs"]
 mod fake;
+
+// A real sentry over the guest's kernel, for the drills a guest runs.
+#[cfg(all(test, target_os = "linux"))]
+#[path = "drill.test.rs"]
+mod drill;
 
 #[cfg(test)]
 #[path = "mod.test.rs"]

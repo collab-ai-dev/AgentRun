@@ -124,6 +124,9 @@ pub fn unix_socket_path(
 ) -> SysResult<(HostFd, super::types::FileId)> {
     let (opened, id) = resolve(ctx, AT_FDCWD, path, true, |ctx, t| {
         if t.tree().is_some() {
+            // A link of the tree on the way (`/proc/<id>/root/...`) sends the lookup to the
+            // walk; a node of the tree itself is no socket.
+            path::stat_target(ctx, t, true)?;
             return Err(Errno::ECONNREFUSED);
         }
         path::open_target(ctx, t, O_PATH, 0)
@@ -494,8 +497,10 @@ enum Source {
 }
 
 /// `link`: the flags; the old name's lookup (a descriptor's file needs the opener's credentials
-/// or `CAP_DAC_READ_SEARCH`, and a real file, else `ENOENT`); the new-name order; two view mounts
-/// `EEXIST` when the new name exists, else `EXDEV`; a tree source `EXDEV`.
+/// or `CAP_DAC_READ_SEARCH`, and a real file, else `ENOENT`; a followed descriptor's link names
+/// its file); the new-name order; two view mounts `EEXIST` when the new name exists, else
+/// `EXDEV`; a tree source `EXDEV` once the new name is ready; a directory source the new name's
+/// existence, a removed parent `ENOENT`, the parent's write right, then `EPERM`.
 fn link(
     ctx: &mut ThreadContext,
     od: i32,
@@ -508,32 +513,38 @@ fn link(
         return Err(Errno::EINVAL);
     }
     let old_path = path::read_path(ctx, old)?;
-    let source = if old_path.is_empty() {
+    let (source, dir_source) = if old_path.is_empty() {
         if flags & AT_EMPTY_PATH == 0 {
             return Err(Errno::ENOENT);
         }
         let f = by_fd(ctx, od)?;
-        let creds = ctx.thread.creds.get();
+        let creds = ctx.creds();
         let opener = f.file.as_ref().map_or(0, |x| x.opener());
         if opener != ctx.thread.creds.id() && !creds.has(CAP_DAC_READ_SEARCH) {
             return Err(Errno::ENOENT);
         }
-        if f.real.is_none() {
+        if f.real().is_none() {
             return Err(Errno::ENOENT);
         }
-        Source::Fd(f)
+        let dir = super::meta::stat_file(ctx, &f)?.is_dir();
+        (Source::Fd(f), dir)
     } else {
         let follow = flags & AT_SYMLINK_FOLLOW != 0;
         let resolved = resolve(ctx, od, &old_path, follow, |ctx, t| {
             let s = path::stat_target(ctx, t, follow)?;
             if t.tree().is_some() {
+                // A followed descriptor's link names the descriptor's file: the name is the
+                // link's, so no opener's right is asked.
+                if follow
+                    && let Some(f) = super::meta::linked(ctx, t)
+                    && f.real().is_some()
+                {
+                    return Ok(Some((Source::Fd(f), s.is_dir())));
+                }
                 return Ok(None);
             }
-            if s.is_dir() {
-                return Err(Errno::EPERM);
-            }
             let (fd, _) = path::open_target(ctx, t, O_PATH | O_NOFOLLOW, 0)?;
-            Ok(Some(Source::Path(t.mount.id, fd)))
+            Ok(Some((Source::Path(t.mount.id, fd), s.is_dir())))
         })?;
         match resolved {
             Some(s) => s,
@@ -545,6 +556,8 @@ fn link(
                     // The new name is looked up first: an existing one `EEXIST`.
                     return Err(tree_answer(ctx, &np, Errno::EEXIST));
                 }
+                // The new name's own answers (`EEXIST`, `EROFS`) come before the mounts'.
+                new_name(ctx, &np, false)?;
                 return Err(Errno::EXDEV);
             }
         }
@@ -555,8 +568,8 @@ fn link(
     let (mount, fd) = match &source {
         Source::Path(m, fd) => (*m, fd.raw()),
         Source::Fd(f) => {
-            let m = mount_of(ctx, f.mount, f.path.as_deref()).map_or(0, |m| m.id);
-            let real = f.real.as_ref().ok_or(Errno::ENOENT)?;
+            let m = mount_of(ctx, f.mount, f.path()).map_or(0, |m| m.id);
+            let real = f.real().ok_or(Errno::ENOENT)?;
             (m, real.raw())
         }
     };
@@ -566,6 +579,18 @@ fn link(
         } else {
             Errno::EXDEV
         });
+    }
+    if dir_source {
+        // The kernel's checks of a create come before a directory's refusal.
+        if name_exists(ctx, &np)? {
+            return Err(Errno::EEXIST);
+        }
+        let host = ctx.kernel.host();
+        if host.fstat(dir)?.nlink == 0 {
+            return Err(Errno::ENOENT);
+        }
+        host.access_at(dir, b"", W_OK | X_OK, 0)?;
+        return Err(Errno::EPERM);
     }
     ctx.kernel.host().link_at(fd, dir, &np.name)?;
     drop(source);

@@ -44,7 +44,7 @@ pub(crate) fn get_robust_list(ctx: &mut ThreadContext) -> SysResult<u64> {
     if !Arc::ptr_eq(&thread, &ctx.thread) {
         let process = thread.process().ok_or(Errno::ESRCH)?;
         if !Arc::ptr_eq(&process, &ctx.process) {
-            let mine = ctx.thread.creds.get();
+            let mine = ctx.creds();
             let theirs = thread.creds.get();
             if !ptrace::may_access(&mine, &ctx.process, &theirs, &process) {
                 return Err(Errno::EPERM);

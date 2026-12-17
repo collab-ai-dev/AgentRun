@@ -101,7 +101,10 @@ pub fn run(o: &Options) -> i32 {
     keep_log(&log);
     install_panic_hook();
     match start_sentry(o, &log, vdso) {
-        Ok(code) => code,
+        Ok(code) => {
+            report_wake_arrivals();
+            code
+        }
         Err(e) => {
             log.write(
                 Level::Error,
@@ -113,6 +116,67 @@ pub fn run(o: &Options) -> i32 {
         }
     }
 }
+
+/// Opens the file `AGENTRUN_SENTRY_LOCK_ORDER_LOG` names (create, append) and makes it the sink
+/// of the lock-order record's lines.
+#[cfg(feature = "lock-order")]
+fn open_lock_order_log() {
+    use std::io::Write;
+    let Some(path) = std::env::var_os("AGENTRUN_SENTRY_LOCK_ORDER_LOG") else {
+        return;
+    };
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    else {
+        return;
+    };
+    let file = parking_lot::Mutex::new(file);
+    agentrun_sentry_kernel::lockorder::set_log(Box::new(move |line| {
+        let mut file = file.lock();
+        let _ = writeln!(file, "{line}");
+        let _ = file.flush();
+    }));
+}
+
+#[cfg(not(feature = "lock-order"))]
+fn open_lock_order_log() {}
+
+/// The file of the record of wake arrivals, written once the application has gone.
+#[cfg(feature = "futex-histogram")]
+static WAKE_LOG: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+
+/// Opens the file `AGENTRUN_SENTRY_FUTEX_WAKE_LOG` names (create, append), never the
+/// application's output, which a benchmark reads.
+#[cfg(feature = "futex-histogram")]
+fn open_wake_log() {
+    let Some(path) = std::env::var_os("AGENTRUN_SENTRY_FUTEX_WAKE_LOG") else {
+        return;
+    };
+    if let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = WAKE_LOG.set(file);
+    }
+}
+
+#[cfg(not(feature = "futex-histogram"))]
+fn open_wake_log() {}
+
+/// Writes the record of when queued waiters' wakes arrived.
+#[cfg(feature = "futex-histogram")]
+fn report_wake_arrivals() {
+    use std::io::Write;
+    if let Some(mut file) = WAKE_LOG.get() {
+        let _ = file.write_all(agentrun_sentry_kernel::futex::histogram::report().as_bytes());
+    }
+}
+
+#[cfg(not(feature = "futex-histogram"))]
+fn report_wake_arrivals() {}
 
 fn make_log(log_fd: Option<i32>) -> Log {
     let json = log_fd.map(|fd| {
@@ -191,6 +255,10 @@ fn start_sentry(o: &Options, log: &Arc<Log>, vdso: Option<(u64, u64)>) -> Result
     for (lo, hi) in plan::close_gaps(&named) {
         plain(436, args(&[u64::from(lo), u64::from(hi), 0])).map_err(fail("close_range"))?;
     }
+    // After the sweep above, which would close their numbers, and before the confinement, which
+    // takes their paths away.
+    open_lock_order_log();
+    open_wake_log();
     // 6. The console and the binds.
     if let Some(console) = o.console_fd {
         let _ = plain(libc::SYS_setsid, [0; 6]);
@@ -411,6 +479,7 @@ fn start_sentry(o: &Options, log: &Arc<Log>, vdso: Option<(u64, u64)>) -> Result
         Arc::clone(&host_dyn),
         KernelConfig {
             log: log.clone() as Arc<dyn LogSink>,
+            guest_record_locks: !o.no_guest_record_locks,
         },
     )
     .map_err(fail("the kernel"))?;
@@ -495,6 +564,8 @@ fn start_sentry(o: &Options, log: &Arc<Log>, vdso: Option<(u64, u64)>) -> Result
                 start_memory_watch(cgroup, &backend, log, &early_off);
                 serve_side(fd, server, log);
             }
+            // The program runs before its pid is known here, and may end first.
+            events.expect_first();
             let pid = spawn_program(&kernel, o, program)?;
             events.set_first(pid);
             let mut sweep = sweep;
@@ -623,7 +694,8 @@ fn launcher_bind(root: i32, stat_fd: i32, b: &Collected) -> Result<LauncherBind,
         file: b.file.clone(),
         flags,
         fs_type: super::platform::fs_name(fs.f_type).as_bytes().to_vec(),
-        source: b.dest.clone(),
+        // No mount call named a source: the tables show the filesystem type, as Linux does.
+        source: Vec::new(),
     })
 }
 

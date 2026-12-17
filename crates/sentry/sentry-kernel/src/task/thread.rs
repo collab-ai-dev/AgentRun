@@ -69,6 +69,9 @@ impl fmt::Debug for SpaceRef {
 pub struct CpuKept {
     pub user_ns: u64,
     pub sys_ns: u64,
+    /// The guest's own count of the thread's run time, which the CPU clocks answer; the pair
+    /// above is counted at ticks and lags it for a thread that lived less than a tick.
+    pub run_ns: u64,
 }
 
 /// What a thread's creation sets.

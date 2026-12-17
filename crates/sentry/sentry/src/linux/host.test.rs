@@ -273,3 +273,14 @@ fn an_armed_descriptor_signals_the_watcher_and_a_disarmed_one_does_not() {
         "child status {status:#x}"
     );
 }
+
+#[test]
+fn an_open_passes_a_mode_only_when_it_creates() {
+    assert_eq!(open_mode(libc::O_RDONLY as u32, 0o644), 0);
+    assert_eq!(open_mode(libc::O_WRONLY as u32, 0o644), 0);
+    assert_eq!(open_mode(libc::O_CREAT as u32, 0o644), 0o644);
+    assert_eq!(
+        open_mode((libc::O_TMPFILE | libc::O_RDWR) as u32, 0o600),
+        0o600
+    );
+}

@@ -408,6 +408,163 @@ fn maps_cmdline_environ_and_the_vm_lines_come_from_the_address_map() {
     assert!(statm.starts_with("4 "));
 }
 
+/// A file backing for a test mapping, its descriptor a number of the context's host.
+fn map_file(ctx: &ThreadContext, fd: i32, path: &[u8]) -> Arc<crate::mm::record::MapFile> {
+    Arc::new(crate::mm::record::MapFile {
+        fd: crate::platform::HostFd::new(fd, Arc::clone(ctx.kernel.host())),
+        path: path.into(),
+        dev: 8,
+        ino: 1,
+        sysv: None,
+    })
+}
+
+fn bytes_of(ctx: &mut ThreadContext, inner: &[u8]) -> Vec<u8> {
+    let fd = open_tree(ctx, Tree::Proc, inner, O_RDONLY).unwrap();
+    let n = call(ctx, nr::READ, &[fd as u64, BUF, 65_536]).unwrap();
+    peek(ctx, BUF, n as usize)
+}
+
+#[test]
+fn maps_shows_a_files_path_in_its_own_bytes() {
+    use crate::mm::record::{Backing, Mapping};
+    let (_world, mut ctx) = io_world();
+    {
+        let map = ctx.process.mm.map.get();
+        let mut m = map.lock();
+        let odd = map_file(&ctx, 3001, b"/tmp/\xff\xfe/g\xc3");
+        let newline = map_file(&ctx, 3002, b"/tmp/a\nb");
+        assert!(m.insert(Mapping {
+            backing: Backing::File(odd),
+            ..Mapping::anon(0x10_0000, 0x10_1000, 1)
+        }));
+        assert!(m.insert(Mapping {
+            backing: Backing::File(newline),
+            ..Mapping::anon(0x20_0000, 0x20_1000, 1)
+        }));
+    }
+    let maps = bytes_of(&mut ctx, b"/self/maps");
+    let lines: Vec<&[u8]> = maps.split(|&b| b == b'\n').collect();
+    assert!(lines[0].ends_with(b" /tmp/\xff\xfe/g\xc3"), "{maps:?}");
+    assert!(lines[1].ends_with(b" /tmp/a\\012b"), "{maps:?}");
+    assert_eq!(lines.len(), 3);
+    let smaps = bytes_of(&mut ctx, b"/self/smaps");
+    for line in &lines[..2] {
+        assert!(
+            smaps.split(|&b| b == b'\n').any(|l| l == *line),
+            "{smaps:?}"
+        );
+    }
+}
+
+#[test]
+fn maps_shows_a_mapping_split_and_made_whole_as_one() {
+    use crate::mm::record::Mapping;
+    let (_world, mut ctx) = io_world();
+    {
+        let map = ctx.process.mm.map.get();
+        let mut m = map.lock();
+        assert!(m.insert(Mapping::anon(0x10_0000, 0x10_1000, 3)));
+        assert!(m.insert(Mapping::anon(0x10_1000, 0x10_3000, 1)));
+        assert!(m.insert(Mapping::anon(0x10_3000, 0x10_4000, 3)));
+    }
+    assert_eq!(cat(&mut ctx, Tree::Proc, b"/self/maps").lines().count(), 3);
+    {
+        let map = ctx.process.mm.map.get();
+        let mut m = map.lock();
+        m.update(0x10_1000, 0x10_3000, |x| x.prot = 3);
+        assert_eq!(m.count(), 3);
+    }
+    let maps = cat(&mut ctx, Tree::Proc, b"/self/maps");
+    assert_eq!(
+        maps.lines().collect::<Vec<_>>(),
+        ["00100000-00104000 rw-p 00000000 00:00 0 "]
+    );
+    let smaps = cat(&mut ctx, Tree::Proc, b"/self/smaps");
+    let s: Vec<&str> = smaps.lines().collect();
+    assert_eq!(s[0], "00100000-00104000 rw-p 00000000 00:00 0 ");
+    assert_eq!(s[1], "Size:                 16 kB");
+}
+
+#[test]
+fn smaps_counts_dirty_clean_and_anonymous_pages_and_its_rollup_splits_pss() {
+    use crate::mm::record::{Backing, Mapping, Named};
+    let (_world, mut ctx) = io_world();
+    {
+        let map = ctx.process.mm.map.get();
+        let mut m = map.lock();
+        // A private file text (r-x, 8 KiB), a writable anonymous range (12 KiB), the heap
+        // (4 KiB, rw) and a shared anonymous range (r--, 4 KiB).
+        assert!(m.insert(Mapping {
+            backing: Backing::File(map_file(&ctx, 3003, b"/bin/prog")),
+            ..Mapping::anon(0x10_0000, 0x10_2000, 5)
+        }));
+        assert!(m.insert(Mapping::anon(0x20_0000, 0x20_3000, 3)));
+        assert!(m.insert(Mapping::named(0x30_0000, 0x30_1000, 3, Named::Heap)));
+        assert!(m.insert(Mapping {
+            backing: Backing::Shared { object: 7 },
+            shared: true,
+            ..Mapping::anon(0x40_0000, 0x40_1000, 1)
+        }));
+    }
+    let smaps = cat(&mut ctx, Tree::Proc, b"/self/smaps");
+    let blocks: Vec<&str> = smaps.split("VmFlags").collect();
+    let has = |b: &str, name: &str, kb: u64| {
+        b.lines()
+            .any(|l| l == format!("{:<16}{kb:>8} kB", format!("{name}:")))
+    };
+    // The text: clean, not anonymous.
+    assert!(has(blocks[0], "Pss_Dirty", 0), "{}", blocks[0]);
+    assert!(has(blocks[0], "Private_Clean", 8));
+    assert!(has(blocks[0], "Private_Dirty", 0));
+    assert!(has(blocks[0], "Anonymous", 0));
+    // The writable range: dirty and anonymous.
+    assert!(has(blocks[1], "Pss_Dirty", 12));
+    assert!(has(blocks[1], "Private_Clean", 0));
+    assert!(has(blocks[1], "Private_Dirty", 12));
+    assert!(has(blocks[1], "Anonymous", 12));
+    // The heap counts as anonymous.
+    assert!(has(blocks[2], "Anonymous", 4));
+    // The shared range is not anonymous, and clean.
+    assert!(has(blocks[3], "Anonymous", 0));
+    assert!(has(blocks[3], "Private_Clean", 4));
+    assert!(!smaps.contains("Pss_Anon"));
+    let rollup = cat(&mut ctx, Tree::Proc, b"/self/smaps_rollup");
+    let r: Vec<&str> = rollup.lines().collect();
+    let at = r.iter().position(|l| l.starts_with("Pss_Dirty:")).unwrap();
+    assert_eq!(r[at], "Pss_Dirty:            16 kB");
+    assert_eq!(r[at + 1], "Pss_Anon:             16 kB");
+    assert_eq!(r[at + 2], "Pss_File:              8 kB");
+    assert_eq!(r[at + 3], "Pss_Shmem:             4 kB");
+    assert!(has(&rollup, "Anonymous", 16));
+    assert!(has(&rollup, "Private_Clean", 12));
+}
+
+#[test]
+fn the_text_lines_of_status_count_whole_pages_and_the_vdso() {
+    use crate::mm::record::{Backing, Mapping, Named};
+    let (_world, mut ctx) = io_world();
+    {
+        let map = ctx.process.mm.map.get();
+        let mut m = map.lock();
+        m.code = (0x40_0100, 0x40_2010);
+        assert!(m.insert(Mapping {
+            backing: Backing::File(map_file(&ctx, 3004, b"/bin/prog")),
+            ..Mapping::anon(0x40_0000, 0x40_3000, 5)
+        }));
+        assert!(m.insert(Mapping {
+            backing: Backing::File(map_file(&ctx, 3005, b"/lib/libc.so")),
+            ..Mapping::anon(0x50_0000, 0x50_4000, 5)
+        }));
+        // Writable and executable: not counted.
+        assert!(m.insert(Mapping::anon(0x60_0000, 0x60_1000, 7)));
+        assert!(m.insert(Mapping::named(0x70_0000, 0x70_2000, 5, Named::Vdso)));
+    }
+    let status = cat(&mut ctx, Tree::Proc, b"/self/status");
+    assert_eq!(field(&status, "VmExe").trim(), "12 kB");
+    assert_eq!(field(&status, "VmLib").trim(), "24 kB");
+}
+
 #[test]
 fn mounts_and_mountinfo_show_the_view() {
     let (_world, mut ctx) = io_world();
@@ -700,4 +857,131 @@ fn names_below_thread_self_and_task_of_a_thread_resolve() {
     // `+1` and `01` name no descriptor.
     assert!(resolve(&ctx, Tree::Proc, b"/self/fd/+1").is_err());
     assert!(resolve(&ctx, Tree::Proc, b"/self/fd/01").is_err());
+}
+
+#[test]
+fn a_nodev_mount_refuses_the_devices_it_holds() {
+    for (tree, inner) in [
+        (Tree::Dev, &b"/null"[..]),
+        (Tree::Dev, b"/ptmx"),
+        (Tree::Dev, b"/tty"),
+        (Tree::Devpts(0), b"/0"),
+        (Tree::Devpts(1), b"/ptmx"),
+    ] {
+        assert!(nodev_refuses(tree, inner), "{tree:?} {inner:?}");
+    }
+    for (tree, inner) in [
+        (Tree::Dev, &b"/"[..]),
+        (Tree::Dev, b""),
+        (Tree::Dev, b"/pts"),
+        (Tree::Dev, b"/pts/0"),
+        (Tree::Dev, b"/shm"),
+        (Tree::Dev, b"/shm/a"),
+        (Tree::Dev, b"/fd"),
+        (Tree::Dev, b"/fd/1"),
+        (Tree::Devpts(0), b"/"),
+        (Tree::Proc, b"/self/status"),
+        (Tree::Sys, b"/kernel"),
+    ] {
+        assert!(!nodev_refuses(tree, inner), "{tree:?} {inner:?}");
+    }
+}
+
+#[test]
+fn the_places_of_a_process_are_shown_below_the_readers_root() {
+    let (_world, ctx) = io_world();
+    let pid = ctx.process.id();
+    let root = format!("/{pid}/root");
+    let cwd = format!("/{pid}/cwd");
+    assert_eq!(link(&ctx, Tree::Proc, root.as_bytes()), b"/");
+    assert_eq!(link(&ctx, Tree::Proc, cwd.as_bytes()), b"/");
+    ctx.thread.fs.context.get().update(|s| {
+        s.root = Some(Arc::from(&b"/a"[..]));
+        s.cwd = Arc::from(&b"/a/b"[..]);
+    });
+    assert_eq!(link(&ctx, Tree::Proc, root.as_bytes()), b"/");
+    assert_eq!(link(&ctx, Tree::Proc, cwd.as_bytes()), b"/b");
+    // A name past a place's link is left to the walk.
+    for past in ["cwd/x", "root/x", "exe/x", "fd/0/x", "ns/net/x"] {
+        let p = format!("/{pid}/{past}");
+        assert_eq!(
+            resolve(&ctx, Tree::Proc, p.as_bytes()).err(),
+            Some(Errno::ELOOP),
+            "{past}"
+        );
+    }
+}
+
+#[test]
+fn the_cgroup_directory_with_no_cgroup2_is_empty() {
+    let (world, ctx) = io_world();
+    world
+        .host
+        .io
+        .no_cgroup
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let node = resolve(&ctx, Tree::Sys, b"/fs/cgroup").unwrap();
+    let Node::Dir(dir) = node else {
+        panic!("not a directory: {node:?}");
+    };
+    let names = list(&ctx, &dir).unwrap();
+    assert!(
+        names.iter().all(|(n, _)| n == b"." || n == b".."),
+        "{names:?}"
+    );
+    assert!(resolve(&ctx, Tree::Sys, b"/fs/cgroup/memory.max").is_err());
+}
+
+#[test]
+fn a_process_directory_shows_its_owner() {
+    let (_world, ctx) = io_world();
+    let pid = ctx.process.id();
+    let owner = |inner: String| {
+        let node = resolve(&ctx, Tree::Proc, inner.as_bytes()).unwrap();
+        let st = stat_of(&ctx, Tree::Proc, inner.as_bytes(), &node).unwrap();
+        (st.uid, st.gid)
+    };
+    let dirs = [
+        format!("/{pid}"),
+        format!("/{pid}/ns"),
+        format!("/{pid}/fd"),
+    ];
+    for d in &dirs {
+        assert_eq!(owner(d.clone()), (0, 0), "{d}");
+    }
+    let user = Arc::new(
+        crate::task::cred::Credentials::for_spawn(1000, 1000, &[], None, false, None).unwrap(),
+    );
+    drop(ctx.thread.creds.commit(Arc::clone(&user)));
+    drop(ctx.process.set_credentials(user));
+    for d in &dirs {
+        assert_eq!(owner(d.clone()), (1000, 1000), "{d}");
+    }
+    assert_eq!(owner(format!("/{pid}/status")), (1000, 1000));
+    // An undumpable process keeps its directories' owner; its files show root.
+    ctx.process.state.lock().dumpable = false;
+    for d in &dirs {
+        assert_eq!(owner(d.clone()), (1000, 1000), "{d}");
+    }
+    assert_eq!(owner(format!("/{pid}/status")), (0, 0));
+}
+
+#[test]
+fn the_namespace_directory_is_its_owners_to_read() {
+    let (_world, ctx) = io_world();
+    let pid = ctx.process.id();
+    let mode = |inner: String| {
+        let node = resolve(&ctx, Tree::Proc, inner.as_bytes()).unwrap();
+        stat_of(&ctx, Tree::Proc, inner.as_bytes(), &node)
+            .unwrap()
+            .mode
+            & 0o7777
+    };
+    assert_eq!(mode(format!("/{pid}/ns")), 0o511);
+    assert_eq!(mode(format!("/{pid}")), 0o555);
+    assert_eq!(mode(format!("/{pid}/net")), 0o555);
+    assert!(matches!(
+        resolve(&ctx, Tree::Proc, b"/self/ns/net"),
+        Ok(Node::Ns(_))
+    ));
 }

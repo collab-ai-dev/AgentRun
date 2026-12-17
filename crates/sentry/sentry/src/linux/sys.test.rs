@@ -16,3 +16,29 @@ fn the_kernel_numbers_equal_the_c_library_s() {
         assert_eq!(i64::try_from(mine).ok(), Some(theirs));
     }
 }
+
+#[test]
+fn a_path_on_the_stack_is_the_string_an_owned_one_is() {
+    for len in [
+        0,
+        1,
+        3,
+        SMALL_PATH - 2,
+        SMALL_PATH - 1,
+        SMALL_PATH,
+        SMALL_PATH + 7,
+    ] {
+        let path: Vec<u8> = (0..len).map(|i| b'a' + (i % 26) as u8).collect();
+        let owned = cpath(&path).map(|c| c.as_bytes_with_nul().to_vec());
+        let stacked = with_cpath(&path, |c| Ok(c.to_bytes_with_nul().to_vec()));
+        assert_eq!(stacked, owned, "{len}");
+        assert_eq!(stacked.map(|b| b.len()), Ok(len + 1), "{len}");
+    }
+    // An interior NUL is refused on both sides of the limit.
+    for len in [5, SMALL_PATH + 3] {
+        let mut path = vec![b'x'; len];
+        path[2] = 0;
+        assert_eq!(cpath(&path).map(drop), Err(Errno::EINVAL));
+        assert_eq!(with_cpath(&path, |_| Ok(())), Err(Errno::EINVAL));
+    }
+}

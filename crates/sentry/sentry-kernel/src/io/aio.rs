@@ -365,7 +365,7 @@ pub fn check_ioprio(ctx: &ThreadContext, prio: i16) -> SysResult<()> {
     let level = prio & 7;
     match class {
         1 => {
-            let creds = ctx.thread.creds.get();
+            let creds = ctx.creds();
             if !creds.has(CAP_SYS_ADMIN) && !creds.has(CAP_SYS_NICE) {
                 return Err(Errno::EPERM);
             }
@@ -553,6 +553,10 @@ fn sys_io_submit(ctx: &mut ThreadContext) -> SysResult<u64> {
     let mut done = 0u64;
     let mut first = None;
     while done < nr {
+        // A request runs at once: a fatal signal ends the list between two of them.
+        if done > 0 && crate::io::rw::fatal_pending(ctx) {
+            break;
+        }
         let at = list.wrapping_add(done.wrapping_mul(8));
         let one = user::read_u64(ctx, at).and_then(|addr| {
             let mut b = [0u8; IOCB_SIZE];

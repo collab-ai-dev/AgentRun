@@ -11,6 +11,14 @@ fn the_kernels_base_0_parsers() {
     assert_eq!(parse_signed("-1000"), Ok(-1000));
     assert_eq!(parse_signed("0x10"), Ok(16));
     assert_eq!(parse_signed("2147483648"), Err(Errno::ERANGE));
+    assert_eq!(parse_signed("-2147483648"), Ok(-2_147_483_648));
+    for bad in ["-+5", "+-5", "0x-5", "-"] {
+        assert_eq!(parse_signed(bad), Err(Errno::EINVAL), "{bad}");
+    }
+    assert_eq!(parse_signed("99999999999999999999"), Err(Errno::ERANGE));
+    for bad in ["0x+5", "++5", "0x", "08"] {
+        assert_eq!(parse_unsigned(bad), Err(Errno::EINVAL), "{bad}");
+    }
 }
 
 #[test]

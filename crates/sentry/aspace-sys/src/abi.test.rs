@@ -51,6 +51,27 @@ fn the_register_file_keeps_its_order() {
         (set.rdi, set.rsi, set.rdx, set.r10, set.r8, set.r9),
         (1, 2, 3, 4, 5, 6)
     );
+    // `store` hands every word exactly once, at its index; `load` reads them back.
+    let mut seen = [0u32; 20];
+    let mut stored = [0u64; 20];
+    regs.store(|i, w| {
+        seen[i] += 1;
+        stored[i] = w;
+    });
+    assert_eq!(seen, [1; 20]);
+    assert_eq!(stored, words);
+    let mut back = RegisterFile::default();
+    back.load(|i| stored[i]);
+    assert_eq!(back, regs);
+}
+
+#[test]
+fn a_load_sets_each_register_from_its_word() {
+    let words: [u64; 20] = std::array::from_fn(|i| 0x1000 + (i as u64) * 0x11);
+    let mut regs = RegisterFile::default();
+    regs.load(|i| words[i]);
+    assert_eq!(regs, RegisterFile::from_words(words));
+    assert_eq!(regs.words(), words);
 }
 
 #[test]

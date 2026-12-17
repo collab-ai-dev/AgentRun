@@ -8,6 +8,14 @@ use crate::sys::CallTable;
 use crate::task::thread::{END_ELSEWHERE, IN_APPLICATION, WORK_TRACED};
 use crate::testhost::{SpaceLog, TestHost, World};
 
+/// The signal the thread forced on itself: the context's slot, else the thread's queue.
+fn forced(ctx: &mut ThreadContext) -> Option<crate::signals::SigInfo> {
+    ctx.signals
+        .forced
+        .take()
+        .or_else(|| ctx.thread.signals.pending.take(0))
+}
+
 const PROBE: u32 = 400;
 
 fn probe(ctx: &mut ThreadContext) -> SysResult<u64> {
@@ -106,7 +114,7 @@ fn a_fault_is_forced_as_its_signal() {
     );
     assert_eq!(world.kernel.stats.exits(ExitKind::Fault), 1);
     assert_eq!(ctx.call.orig_rax, u64::MAX);
-    let info = ctx.thread.signals.pending.take(0);
+    let info = forced(&mut ctx);
     assert_eq!(
         info.map(|i| (i.signo, i.code, i.trap, i.addr, i.error)),
         Some((11, 1, 14, 0xdead, 6))
@@ -184,7 +192,7 @@ fn a_refused_enter() {
     ctx.regs.rip = 0x40_1000;
     ctx.regs.rsp = 0x8000_0000_0000_0000;
     refused_enter(&mut ctx, Errno::EINVAL);
-    let info = ctx.thread.signals.pending.take(0);
+    let info = forced(&mut ctx);
     assert_eq!(
         info.map(|i| (i.signo, i.code, i.trap, i.addr)),
         Some((7, 128, 12, 0))
@@ -345,4 +353,40 @@ fn a_kill_from_another_thread_ends_the_loop() {
             }
         }]
     );
+}
+
+#[test]
+fn the_test_of_a_kept_number_answers_as_the_list() {
+    for n in 0..1024u64 {
+        let listed = u32::try_from(n).is_ok_and(|k| KEEPS_HELD.contains(&k));
+        assert_eq!(keeps_held(n), listed, "call {n}");
+    }
+    // A number past 32 bits whose low bits name a listed call, and the largest, keep nothing.
+    assert!(!keeps_held((1u64 << 32) | u64::from(nr::READ)));
+    assert!(!keeps_held(u64::MAX));
+}
+
+#[test]
+fn a_kick_before_the_enter_leaves_its_carried_call_armed_and_restarts_it_by_its_number() {
+    let world = world();
+    let mut ctx = world.context();
+    ctx.call.nr = u64::from(nr::READ);
+    ctx.call.orig_rax = u64::from(nr::READ);
+    ctx.carry.armed = true;
+    // The kick came before the enter ran the call: nothing is answered.
+    handle_exit(&mut ctx, Exit::Kick);
+    assert!(ctx.carry.armed);
+    assert_eq!(ctx.thread.io_counts.read(), [0, 0, 0, 0]);
+    assert_eq!(ctx.call.orig_rax, u64::MAX);
+    // A restart puts the call's number back and backs `rip` over the `syscall`.
+    ctx.regs.rip = 0x1000;
+    ctx.result.restart = 512;
+    crate::signals::apply_restart(&mut ctx, None);
+    assert_eq!(ctx.regs.rax, u64::from(nr::READ));
+    assert_eq!(ctx.regs.rip, 0x0ffe);
+    // The next kick finds the call done: it is accounted and disarmed.
+    world.space_of(&ctx).set_call_done(Ok(64));
+    handle_exit(&mut ctx, Exit::Kick);
+    assert!(!ctx.carry.armed);
+    assert_eq!(ctx.thread.io_counts.read(), [1, 64, 0, 0]);
 }

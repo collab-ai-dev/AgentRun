@@ -1465,6 +1465,7 @@ version = "0.1.0"
 dependencies = [
  "agentrun-aspace-sys",
  "ahash",
+ "crossbeam-utils",
 ]
 
 [[package]]

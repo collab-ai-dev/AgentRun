@@ -519,6 +519,56 @@ fn the_tick_runs_cpu_timers_and_the_cpu_limit() {
 }
 
 #[test]
+fn the_profiling_signal_goes_to_a_thread_that_runs_in_its_application() {
+    let world = watched_world();
+    let mut ctx = {
+        let made = world.made();
+        made.thread.set_host_tid(4243);
+        ThreadContext::new(
+            Arc::clone(&world.kernel),
+            made.thread,
+            made.process,
+            made.space,
+        )
+    };
+    // The first thread sleeps in a call; a second one spends the time.
+    let runner = crate::task::Thread::new(crate::task::ThreadInit {
+        id: 77,
+        process: Arc::downgrade(&ctx.process),
+        start_ns: 0,
+        creds: ctx.thread.creds.get(),
+        fs: ctx.thread.fs.for_clone(true, true),
+    });
+    ctx.process.state.lock().threads.push(Arc::clone(&runner));
+    world.kernel.table.lock().insert_thread(Arc::clone(&runner));
+    runner.set_host_tid(4244);
+    runner
+        .progress
+        .store(crate::task::thread::IN_APPLICATION, Ordering::SeqCst);
+    world.host.set_cpu(4243, 0, 0);
+    world.host.set_cpu(4244, 0, 0);
+    // ITIMER_PROF of 10 ms, every 10 ms.
+    let mut b = [0u8; 32];
+    b[8..16].copy_from_slice(&10_000i64.to_ne_bytes());
+    b[24..32].copy_from_slice(&10_000i64.to_ne_bytes());
+    world.space_of(&ctx).poke(BUF, &b);
+    assert_eq!(sys(&mut ctx, nr::SETITIMER, &[2, BUF, 0]), 0);
+    // The first tick only records; the second finds the time spent.
+    world.host.set_cpu(4244, 1_000, 0);
+    fire(&world.kernel, 0, 0);
+    world.host.set_cpu(4244, 15_000_000, 0);
+    fire(&world.kernel, 0, 0);
+    assert!(runner.signals.pending.has(SIGPROF));
+    assert!(!ctx.process.signals.pending.has(SIGPROF));
+    assert!(!ctx.thread.signals.pending.has(SIGPROF));
+    // A runner that blocks it leaves it to the process.
+    runner.signals.blocked.store(bit(SIGPROF), Ordering::SeqCst);
+    world.host.set_cpu(4244, 30_000_000, 0);
+    fire(&world.kernel, 0, 0);
+    assert!(ctx.process.signals.pending.has(SIGPROF));
+}
+
+#[test]
 fn timerfd_checks_its_flags_and_time_before_the_descriptor() {
     let world = World::new();
     let mut ctx = world.context();

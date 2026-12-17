@@ -187,6 +187,7 @@ pub enum IoKind {
 }
 
 /// The way call `nr` counts.
+#[inline]
 pub fn io_kind(call: u64) -> IoKind {
     let Ok(call) = u32::try_from(call) else {
         return IoKind::None;
@@ -209,6 +210,7 @@ impl IoCounters {
 
     /// Accounts call `nr` with `result`: `EBADF` and `EINVAL` count nothing; another error counts
     /// a call of 0 bytes.
+    #[inline]
     pub fn account(&self, call: u64, result: &SysResult<u64>) {
         let kind = io_kind(call);
         if kind == IoKind::None {
@@ -305,8 +307,32 @@ impl Thread {
         *kept = CpuKept {
             user_ns: pair.0,
             sys_ns: pair.1,
+            run_ns: kept.run_ns.max(pair.0.saturating_add(pair.1)),
         };
         answer
+    }
+
+    /// The thread's run time, its scheduling clock: one host read, never less than the read
+    /// before nor than its user and system time. A thread with no host thread answers its last.
+    pub fn runtime(&self, host: &dyn Host) -> SysResult<u64> {
+        let tid = self.host_tid();
+        let read = if tid > 0 {
+            host.thread_runtime(tid)?
+        } else {
+            0
+        };
+        let mut kept = self.last_cpu.lock();
+        let run = read
+            .max(kept.run_ns)
+            .max(kept.user_ns.saturating_add(kept.sys_ns));
+        kept.run_ns = run;
+        Ok(run)
+    }
+
+    /// The run time an ended thread leaves to its process.
+    pub fn ended_runtime(&self) -> u64 {
+        let kept = self.last_cpu.lock();
+        kept.run_ns.max(kept.user_ns.saturating_add(kept.sys_ns))
     }
 
     /// The thread's last answer, with no read.

@@ -216,6 +216,19 @@ pub trait HostNet {
 
     fn net_getpeername(&self, fd: i32) -> SysResult<Vec<u8>>;
 
+    /// The socket's peer name (`peer`) or own name into `out`, with no buffer made; answers its
+    /// length, at most 128.
+    fn net_name_into(&self, fd: i32, peer: bool, out: &mut [u8; 128]) -> SysResult<usize> {
+        let name = if peer {
+            self.net_getpeername(fd)?
+        } else {
+            self.net_getsockname(fd)?
+        };
+        let n = name.len().min(out.len());
+        out[..n].copy_from_slice(&name[..n]);
+        Ok(n)
+    }
+
     /// Sets a socket's mode (the mode a path bind gives the socket file, less the umask).
     fn net_set_mode(&self, fd: i32, mode: u32) -> SysResult<()>;
 

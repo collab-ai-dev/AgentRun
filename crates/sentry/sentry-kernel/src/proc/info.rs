@@ -1,8 +1,6 @@
 //! What a tenant reads of the system as a whole (`sysinfo`, `syslog`, `getrandom`) and the calls
 //! that act on the guest as a whole, which every caller is refused.
 
-use std::sync::Arc;
-
 use crate::context::ThreadContext;
 use crate::io::user;
 use crate::platform::{Errno, SysResult};
@@ -86,7 +84,7 @@ pub fn syslog(ctx: &mut ThreadContext) -> SysResult<u64> {
         }
         SYSLOG_ACTION_SIZE_BUFFER => Ok(SYSLOG_BUFFER),
         0..=10 => Err(Errno::EPERM),
-        _ if ctx.thread.creds.get().has(CAP_SYS_ADMIN) => Err(Errno::EINVAL),
+        _ if ctx.creds().has(CAP_SYS_ADMIN) => Err(Errno::EINVAL),
         _ => Err(Errno::EPERM),
     }
 }
@@ -108,7 +106,10 @@ pub fn getrandom(ctx: &mut ThreadContext) -> SysResult<u64> {
     if count == 0 {
         return Ok(0);
     }
-    let host = Arc::clone(ctx.kernel.host());
+    if crate::io::carry::getrandom(ctx, addr, count as u64, flags) {
+        return Ok(0);
+    }
+    let host = ctx.kernel.host();
     let mut stack = [0u8; GETRANDOM_STACK];
     let mut heap;
     let buf: &mut [u8] = if count <= GETRANDOM_STACK {

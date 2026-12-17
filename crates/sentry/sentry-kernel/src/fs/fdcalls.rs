@@ -45,10 +45,12 @@ fn dup_to(ctx: &mut ThreadContext, old: u32, new: u32, cloexec: bool) -> SysResu
         return Err(Errno::EBADF);
     }
     let file = fd::file(ctx, old as i32)?;
-    let table = fd::table(ctx);
-    let replaced = table.set(new as i32, Arc::clone(&file), cloexec);
+    // The table borrowed: no count of it; the looked-up file moves into the entry.
+    let table = fd::table_ref(ctx);
+    let owner = table.owner();
+    let replaced = table.set(new as i32, file, cloexec);
     if let Some(old) = replaced {
-        fd::release_locks(&ctx.kernel, table.owner(), &old.file);
+        fd::release_locks(&ctx.kernel, owner, &old.file);
         fd::end_dropped(&ctx.kernel, &ctx.process, old.file);
     }
     Ok(u64::from(new))

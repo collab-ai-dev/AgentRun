@@ -1,6 +1,8 @@
 use super::*;
 use crate::fs::fd::file;
-use crate::fs::types::{MNT_RDONLY, O_LARGEFILE, O_RDWR, PROBE_SCOPE, S_IFCHR, VIEW_SCOPE};
+use crate::fs::types::{
+    MNT_RDONLY, MNT_SB_RDONLY, O_LARGEFILE, O_RDWR, PROBE_SCOPE, S_IFCHR, VIEW_SCOPE,
+};
 use crate::sys::nr;
 use crate::testhost::HostLog;
 use crate::testhost::fs::{Caller, FsLog};
@@ -194,12 +196,57 @@ fn an_open_on_a_read_only_mount_answers_its_lookup_first() {
         c.open(b"/ro/d", O_TMPFILE | O_RDWR, 0o600),
         Err(Errno::EROFS)
     );
-    // A create that only reads opens the name that exists.
+    // A create that only reads opens the name that exists; a directory answers `EISDIR`.
     assert!(c.open(b"/ro/f", O_CREAT | O_RDONLY, 0o644).is_ok());
+    assert_eq!(
+        c.open(b"/ro/d", O_CREAT | O_RDONLY, 0o644),
+        Err(Errno::EISDIR)
+    );
     // A FIFO opens for writing all the same.
     assert!(c.open(b"/ro/fifo", O_WRONLY, 0).is_ok());
     // The same file through the writable bind opens for writing.
     assert!(c.open(b"/data/f", O_WRONLY, 0).is_ok());
+}
+
+#[test]
+fn an_open_for_ioctl_only_is_refused_by_a_read_only_superblock_alone() {
+    const IOCTL_ONLY: u32 = 3;
+    let mut c = Caller::with_binds(|fs, dev| {
+        fs.dir(dev, b"data", 0o755);
+        fs.file(dev, b"data/f", b"data", 0o644);
+        fs.dir(dev, b"data/d", 0o755);
+        fs.node(dev, b"data/null", S_IFCHR | 0o666);
+        fs.dir(dev, b"ro", 0o755);
+        fs.dir(dev, b"sb", 0o755);
+        fs.link(dev, b"to-sb", b"sb");
+        fs.link(dev, b"to-ro", b"ro");
+        let root = fs.mount(dev, b"", false, false);
+        fs.bind(b"/", root, 0);
+        let data = fs.mount(dev, b"data", true, false);
+        fs.bind(b"/ro", data, MNT_RDONLY);
+        fs.bind(b"/sb", data, MNT_RDONLY | MNT_SB_RDONLY);
+    });
+    // On the fast path and through a link, on the walk.
+    for (ro, sb) in [(&b"/ro"[..], &b"/sb"[..]), (b"/to-ro", b"/to-sb")] {
+        let at = |dir: &[u8], name: &[u8]| [dir, name].concat();
+        // A read-only bind of a writable superblock opens the file.
+        assert!(c.open(&at(ro, b"/f"), IOCTL_ONLY, 0).is_ok());
+        // A read-only superblock refuses it, after the lookup's own answer.
+        assert_eq!(c.open(&at(sb, b"/f"), IOCTL_ONLY, 0), Err(Errno::EROFS));
+        assert_eq!(
+            c.open(&at(sb, b"/missing"), IOCTL_ONLY, 0),
+            Err(Errno::ENOENT)
+        );
+        assert_eq!(c.open(&at(sb, b"/d"), IOCTL_ONLY, 0), Err(Errno::EISDIR));
+        // A device node answers as a read does.
+        assert_eq!(
+            c.open(&at(sb, b"/null"), IOCTL_ONLY, 0).map(|_| ()),
+            c.open(&at(sb, b"/null"), O_RDONLY, 0).map(|_| ())
+        );
+        // A path open and a read open the file.
+        assert!(c.open(&at(sb, b"/f"), O_PATH | IOCTL_ONLY, 0).is_ok());
+        assert!(c.open(&at(sb, b"/f"), O_RDONLY, 0).is_ok());
+    }
 }
 
 #[test]
@@ -270,4 +317,45 @@ fn openat2_opens_as_open_with_no_resolve_bit() {
         classic_flags(O_PATH | O_CREAT | O_DIRECTORY),
         Ok(O_PATH | O_DIRECTORY)
     );
+}
+
+#[test]
+fn a_descriptor_opens_below_the_dev_fd_link() {
+    let mut c = world();
+    let f = c
+        .open(b"/etc/passwd", O_RDONLY, 0)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let again = c
+        .open(format!("/dev/fd/{f}").as_bytes(), O_RDONLY, 0)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let buf = c.alloc(144);
+    assert_eq!(c.call(nr::FSTAT, &[again as u64, buf]), Ok(0));
+    let size = i64::from_ne_bytes(c.read(buf + 48, 8).try_into().unwrap_or_default());
+    assert_eq!(size, 4);
+    assert_eq!(c.open(b"/dev/fd/99", O_RDONLY, 0), Err(Errno::ENOENT));
+    assert!(c.open(b"/dev/stdin/x", O_RDONLY, 0).is_err());
+}
+
+#[test]
+fn a_path_open_of_a_terminal_node_opens_no_terminal() {
+    let mut c = world();
+    let path = crate::fs::types::O_PATH;
+    assert_eq!(c.open(b"/dev/tty", O_RDONLY, 0), Err(Errno::ENXIO));
+    let tty = c
+        .open(b"/dev/tty", path, 0)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let buf = c.alloc(144);
+    assert_eq!(c.call(nr::FSTAT, &[tty as u64, buf]), Ok(0));
+    let mode = u32::from_ne_bytes(c.read(buf + 24, 4).try_into().unwrap_or_default());
+    assert_eq!(mode & 0o170_000, S_IFCHR);
+    assert_eq!(
+        c.readlink(format!("/proc/self/fd/{tty}").as_bytes()),
+        Ok(b"/dev/tty".to_vec())
+    );
+    let ptmx = c
+        .open(b"/dev/ptmx", path, 0)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(c.call(nr::FSTAT, &[ptmx as u64, buf]), Ok(0));
+    // No terminal was made.
+    assert_eq!(c.stat(b"/dev/pts/0").map(|_| ()), Err(Errno::ENOENT));
 }

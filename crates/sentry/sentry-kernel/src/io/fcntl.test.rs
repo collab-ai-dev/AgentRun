@@ -273,3 +273,42 @@ fn flock_and_the_file_calls() {
         Err(Errno::EINVAL)
     );
 }
+
+#[test]
+fn a_description_shared_outside_takes_its_flags_from_the_real_descriptor() {
+    use crate::io::file::O_APPEND;
+    let (world, mut ctx) = io_world();
+    let raw = regular_file(b"x");
+    let f = install_real(&mut ctx, raw, FileKind::Regular, O_RDWR);
+    let io = &world.host.io;
+    let getfl = |ctx: &mut ThreadContext| {
+        call(ctx, nr::FCNTL, &[f as u64, u64::from(F_GETFL), 0]).map(|v| v as u32 & !O_LARGEFILE)
+    };
+    let setfl = |ctx: &mut ThreadContext, flags: u32| {
+        call(
+            ctx,
+            nr::FCNTL,
+            &[f as u64, u64::from(F_SETFL), u64::from(flags)],
+        )
+    };
+    // The set reaches the real descriptor, which stays non-blocking.
+    assert_eq!(setfl(&mut ctx, O_APPEND), Ok(0));
+    assert_eq!(io.real_status(raw), O_APPEND | O_NONBLOCK);
+    // A file of the sentry alone trusts its copy: a set the copy already has asks nothing.
+    io.set_real_status(raw, 0);
+    assert_eq!(setfl(&mut ctx, O_APPEND), Ok(0));
+    assert_eq!(io.real_status(raw), 0);
+    assert_eq!(getfl(&mut ctx), Ok(O_RDWR | O_APPEND));
+    // Shared outside, where that process cleared `O_APPEND`: the look reads the real
+    // descriptor, and the same set goes to it.
+    crate::fs::fd::file(&mut ctx, f).unwrap().share_out();
+    io.set_real_status(raw, O_NONBLOCK);
+    assert_eq!(getfl(&mut ctx), Ok(O_RDWR));
+    assert_eq!(setfl(&mut ctx, O_APPEND), Ok(0));
+    assert_eq!(io.real_status(raw), O_APPEND | O_NONBLOCK);
+    // The real descriptor's `O_NONBLOCK` never shows: that flag is the sentry's.
+    assert_eq!(getfl(&mut ctx), Ok(O_RDWR | O_APPEND));
+    assert_eq!(setfl(&mut ctx, O_NONBLOCK), Ok(0));
+    assert_eq!(io.real_status(raw), O_NONBLOCK);
+    assert_eq!(getfl(&mut ctx), Ok(O_RDWR | O_NONBLOCK));
+}

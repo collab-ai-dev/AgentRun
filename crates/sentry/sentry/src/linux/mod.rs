@@ -13,6 +13,8 @@ pub mod cpu;
 pub mod frames;
 pub mod host;
 pub mod host_io;
+#[allow(unsafe_code)]
+mod mem;
 pub mod mirror;
 pub mod platform;
 pub mod pool;

@@ -29,6 +29,7 @@ usage: agentrun-sentry [options] [--exec PROG ARGS...]
   --log-fd FD                     the log, one JSON line a record
   --watchdog S, --watchdog-action log|abort
   --indirect-branch-barrier       force the indirect branch barrier on before the first thread
+  --no-guest-record-locks         keep the tenants' record locks in the sentry's table alone
   --dump PID, --dump-control SOCKET, --dump-symbols FILE
   --exec PROG ARGS...             run one program as the init process
   --help                          print this text
@@ -178,6 +179,9 @@ pub struct Options {
     pub watchdog: Option<u32>,
     pub watchdog_action: WatchdogAction,
     pub indirect_branch_barrier: bool,
+    /// The tenants' record locks stay in the sentry's table: the guest kernel keeps none of
+    /// them, so no process outside the sentry takes part in them.
+    pub no_guest_record_locks: bool,
     pub dump: Option<DumpArgs>,
     /// The program and its arguments.
     pub exec: Option<Vec<Vec<u8>>>,
@@ -208,6 +212,7 @@ impl Default for Options {
             watchdog: None,
             watchdog_action: WatchdogAction::Log,
             indirect_branch_barrier: false,
+            no_guest_record_locks: false,
             dump: None,
             exec: None,
         }
@@ -390,6 +395,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, Error> {
                 };
             }
             b"--indirect-branch-barrier" => o.indirect_branch_barrier = true,
+            b"--no-guest-record-locks" => o.no_guest_record_locks = true,
             b"--dump" => {
                 o.dump.get_or_insert_with(DumpArgs::default).pid = number(&name, &value()?)?
             }

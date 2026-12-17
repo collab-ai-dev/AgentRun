@@ -102,7 +102,7 @@ impl fmt::Debug for FileToken {
 
 /// The socket record of an open file, if it holds one.
 pub fn socket_of(file: &OpenFile) -> Option<&Socket> {
-    file.object.as_ref()?.as_any().downcast_ref::<Socket>()
+    file.socket()
 }
 
 /// The Unix half of an open file's socket.

@@ -87,11 +87,7 @@ fn the_exit_watch_reaps_a_killed_child() {
         process.exit().wait(Duration::from_secs(10)),
         Some(agentrun_vmm_driver::ExitStatus::KILLED)
     );
-    // The reap held no worker: the runtime's one worker runs another task.
-    assert_eq!(
-        runtime
-            .block_on(async { tokio::spawn(async { 7 }).await })
-            .unwrap(),
-        7
-    );
+    // The reap held no worker: the runtime's one worker runs another task, placed on it from
+    // outside the runtime (a bare `tokio::spawn` here would find no runtime).
+    assert_eq!(runtime.block_on(runtime.spawn(async { 7 })).unwrap(), 7);
 }

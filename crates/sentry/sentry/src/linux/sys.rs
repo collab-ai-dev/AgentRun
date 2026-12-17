@@ -2,7 +2,7 @@
 //! wrappers the other Linux modules share. Each wrapper borrows what its pointers name for the
 //! call alone.
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 
 use agentrun_sentry_kernel::platform::{Errno, SysResult};
 
@@ -15,12 +15,52 @@ pub fn errno() -> Errno {
     )
 }
 
-/// One system call by number with up to six arguments.
+/// One system call by number with up to six arguments: one `syscall` instruction of the
+/// sentry's own text, with no variadic call and no store of the thread's `errno`.
 ///
 /// # Safety
 ///
 /// Every argument that the call reads as a pointer names memory that is valid, for the length
 /// the call reads or writes, for the whole call; no other thread writes memory the call reads.
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[inline]
+pub unsafe fn call(nr: i64, a: [u64; 6]) -> SysResult<u64> {
+    let r: i64;
+    // SAFETY: the caller's contract covers every pointer argument; the call itself is made by an
+    // instruction of the sentry's own text, as its filter requires. The kernel keeps every
+    // register but `rax`, `rcx` and `r11`; the C clobbers are declared all the same, and the
+    // stack is not touched.
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") nr => r,
+            in("rdi") a[0],
+            in("rsi") a[1],
+            in("rdx") a[2],
+            in("r10") a[3],
+            in("r8") a[4],
+            in("r9") a[5],
+            lateout("rcx") _,
+            lateout("r11") _,
+            clobber_abi("C"),
+            options(nostack),
+        );
+    }
+    if (-4095..0).contains(&r) {
+        Err(Errno(-r as i32))
+    } else {
+        Ok(r as u64)
+    }
+}
+
+/// One system call by number with up to six arguments, through the C library.
+///
+/// # Safety
+///
+/// Every argument that the call reads as a pointer names memory that is valid, for the length
+/// the call reads or writes, for the whole call; no other thread writes memory the call reads.
+#[cfg(not(target_arch = "x86_64"))]
 #[allow(unsafe_code)]
 pub unsafe fn call(nr: i64, a: [u64; 6]) -> SysResult<u64> {
     // SAFETY: the caller's contract covers every pointer argument; the call itself is made by an
@@ -48,6 +88,21 @@ pub fn args(list: &[u64]) -> [u64; 6] {
 /// A path as a C string; a NUL inside answers `EINVAL`.
 pub fn cpath(path: &[u8]) -> SysResult<CString> {
     CString::new(path).map_err(|_| Errno::EINVAL)
+}
+
+/// The longest path, with its NUL, that [`with_cpath`] puts on the stack.
+pub const SMALL_PATH: usize = 256;
+
+/// Runs `f` with `path` as a C string: on the stack when it is shorter than [`SMALL_PATH`], else
+/// an owned one. A NUL inside answers `EINVAL` either way.
+#[inline]
+pub fn with_cpath<T>(path: &[u8], f: impl FnOnce(&CStr) -> SysResult<T>) -> SysResult<T> {
+    if path.len() < SMALL_PATH {
+        let mut buf = [0u8; SMALL_PATH];
+        buf[..path.len()].copy_from_slice(path);
+        return f(CStr::from_bytes_with_nul(&buf[..path.len() + 1]).map_err(|_| Errno::EINVAL)?);
+    }
+    f(&cpath(path)?)
 }
 
 /// Closes a descriptor with the raw call; its answer.
@@ -86,26 +141,27 @@ pub fn openat2(dir: i32, path: &[u8], flags: u64, mode: u64, resolve: u64) -> Sy
     if flags > u64::from(u32::MAX) || mode > u64::from(u32::MAX) {
         return Err(Errno::EINVAL);
     }
-    let c = cpath(path)?;
     let how = OpenHow {
         flags,
         mode,
         resolve,
     };
-    // SAFETY: the path is a NUL-terminated string and `how` a live `open_how` of the size passed,
-    // both borrowed for the call.
-    let r = unsafe {
-        call(
-            libc::SYS_openat2,
-            args(&[
-                dir as i64 as u64,
-                c.as_ptr() as u64,
-                &how as *const OpenHow as u64,
-                std::mem::size_of::<OpenHow>() as u64,
-            ]),
-        )
-    }?;
-    Ok(r as i32)
+    with_cpath(path, |c| {
+        // SAFETY: the path is a NUL-terminated string and `how` a live `open_how` of the size
+        // passed, both borrowed for the call.
+        let r = unsafe {
+            call(
+                libc::SYS_openat2,
+                args(&[
+                    dir as i64 as u64,
+                    c.as_ptr() as u64,
+                    &how as *const OpenHow as u64,
+                    std::mem::size_of::<OpenHow>() as u64,
+                ]),
+            )
+        }?;
+        Ok(r as i32)
+    })
 }
 
 /// Reads a whole small file below `dir` (at most `limit` bytes).

@@ -159,6 +159,12 @@ pub fn target_of(file: &OpenFile) -> Option<PidfdTarget> {
     object_as::<PidFd>(file).map(|p| p.target.clone())
 }
 
+/// The target a signal sent through `file` reaches: a pidfd's, or the process of an open
+/// `/proc/<id>` directory.
+pub fn signal_target_of(file: &OpenFile) -> Option<PidfdTarget> {
+    target_of(file).or_else(|| crate::pseudo::trees::process_dir_of(file).map(PidfdTarget::Process))
+}
+
 /// A new pidfd of `target`, read-write, with `O_NONBLOCK` when asked.
 pub fn make(ctx: &ThreadContext, target: PidfdTarget, nonblock: bool) -> SysResult<Arc<OpenFile>> {
     let host = ctx.kernel.host();
@@ -239,7 +245,7 @@ pub fn pidfd_getfd(ctx: &mut ThreadContext) -> SysResult<u64> {
         Some(t) => t.creds.get(),
         None => process.credentials(),
     };
-    let mine = ctx.thread.creds.get();
+    let mine = ctx.creds();
     if !crate::ptrace::may_access(&mine, &ctx.process, &theirs, &process) {
         return Err(Errno::EPERM);
     }
