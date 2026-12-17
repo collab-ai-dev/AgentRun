@@ -414,3 +414,249 @@ fn a_chain_read_that_waits_holds_no_pool_thread() {
         assert!(buf == data[at..at + 4096], "the read at {offset}");
     }
 }
+
+/// A sparse cache whose run writes wait while its gate is shut: a write-behind that lags.
+#[derive(Debug)]
+struct Lagging {
+    inner: Arc<agentrun_remote_reads::SparseCache>,
+    shut: parking_lot::Mutex<bool>,
+    opened: parking_lot::Condvar,
+}
+
+impl Lagging {
+    fn shut(&self, shut: bool) {
+        *self.shut.lock() = shut;
+        self.opened.notify_all();
+    }
+}
+
+impl agentrun_remote_reads::ChunkStore for Lagging {
+    fn records(
+        &self,
+        object: &ObjectRef,
+        range: std::ops::Range<u64>,
+    ) -> std::io::Result<Vec<agentrun_artifact_format::ChunkRecord>> {
+        self.inner.records(object, range)
+    }
+
+    fn read(&self, object: &ObjectRef, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        self.inner.read(object, offset, buf)
+    }
+
+    fn write_run(
+        &self,
+        object: &ObjectRef,
+        first: u64,
+        run: &[bytes::Bytes],
+    ) -> std::io::Result<()> {
+        let mut shut = self.shut.lock();
+        while *shut {
+            self.opened.wait(&mut shut);
+        }
+        drop(shut);
+        self.inner.write_run(object, first, run)
+    }
+
+    fn clear(&self, object: &ObjectRef, range: std::ops::Range<u64>) -> std::io::Result<()> {
+        self.inner.clear(object, range)
+    }
+
+    fn known_present(&self, object: &ObjectRef, range: std::ops::Range<u64>) -> bool {
+        self.inner.known_present(object, range)
+    }
+
+    fn read_known(&self, object: &ObjectRef, offset: u64, buf: &mut [u8]) -> std::io::Result<bool> {
+        self.inner.read_known(object, offset, buf)
+    }
+
+    fn read_known_now(
+        &self,
+        object: &ObjectRef,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> std::io::Result<bool> {
+        self.inner.read_known_now(object, offset, buf)
+    }
+
+    fn records_now(
+        &self,
+        object: &ObjectRef,
+        range: std::ops::Range<u64>,
+    ) -> std::io::Result<Option<Vec<agentrun_artifact_format::ChunkRecord>>> {
+        self.inner.records_now(object, range)
+    }
+
+    fn read_now(&self, object: &ObjectRef, offset: u64, buf: &mut [u8]) -> std::io::Result<bool> {
+        self.inner.read_now(object, offset, buf)
+    }
+
+    fn copy_whole(
+        &self,
+        object: &ObjectRef,
+        to: &std::fs::File,
+    ) -> std::io::Result<agentrun_remote_reads::WholeCopy> {
+        self.inner.copy_whole(object, to)
+    }
+
+    fn hold(&self, name: &agentrun_artifact_format::ObjectName) {
+        self.inner.hold(name);
+    }
+
+    fn let_go(&self, name: &agentrun_artifact_format::ObjectName) {
+        self.inner.let_go(name);
+    }
+}
+
+/// A layer's object read through its broker, counting the reads that may block.
+struct Blocking<S> {
+    inner: S,
+    reads: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl<S: ByteSource> ByteSource for Blocking<S> {
+    type Error = S::Error;
+
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<(), Self::Error> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.read_exact_at(offset, buf)
+    }
+
+    fn holds(&self, offset: u64, length: u64) -> bool {
+        self.inner.holds(offset, length)
+    }
+
+    fn read_held(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<bool, Self::Error> {
+        self.inner.read_held(offset, buf)
+    }
+
+    fn withdraw(&self, offset: u64, length: u64) -> std::result::Result<(), Self::Error> {
+        self.inner.withdraw(offset, length)
+    }
+}
+
+#[test]
+fn a_chain_read_whose_run_is_not_in_the_cache_answers_from_the_bytes_its_warm_delivered() {
+    use agentrun_remote_reads::{
+        BrokerConfig, BrokerKind, BrokerSettings, ByteRoom, ChunkStore, Engine, EngineSettings,
+        RangeBroker, ReadKind, RemoteSource, SparseCache,
+    };
+    use agentrun_ublk::{Detached, Handed};
+    use std::sync::atomic::Ordering;
+
+    let mut data = vec![0u8; 4 << 20];
+    for (index, block) in data.chunks_mut(4096).enumerate() {
+        block.fill((index % 251) as u8 + 1);
+    }
+    let mut lower = agentrun_layer_codec::LayerEncoder::new(Vec::new(), 8 << 20).unwrap();
+    lower.data(0, &data).unwrap();
+    let lower = lower.finish().unwrap().0;
+    let (text, objects) = crate::testkit::disk_chain_of(8 << 20, vec![lower], &[]);
+    let object = ObjectRef::new(objects[0].0, objects[0].1.len() as u64);
+    // The run's cache write lags behind its answer; then a run that finds no write-behind room,
+    // which is never written and whose flight goes at once.
+    for lagging in [true, false] {
+        let serving = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let reads = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let origin = crate::testkit::MemorySource::with(objects.clone());
+        let cache = Arc::new(Lagging {
+            inner: Arc::new(SparseCache::new(&dir.path().join("sparse")).unwrap()),
+            shut: parking_lot::Mutex::new(false),
+            opened: parking_lot::Condvar::new(),
+        });
+        let broker = {
+            let _entered = serving.enter();
+            RangeBroker::new(
+                Engine::new(EngineSettings {
+                    guest_write_behind: if lagging { 256 << 20 } else { 1024 },
+                    ..EngineSettings::default()
+                }),
+                BrokerConfig {
+                    // No read-ahead: the read's warm is the one fetch it makes.
+                    settings: BrokerSettings {
+                        kind: BrokerKind::Disk,
+                        readahead: false,
+                        ..BrokerSettings::default()
+                    },
+                    complete: Vec::new(),
+                    cache: Some(Arc::clone(&cache) as Arc<dyn ChunkStore>),
+                    sources: vec![Arc::clone(&origin) as Arc<dyn RemoteSource>],
+                    peers: None,
+                },
+                serving.handle().clone(),
+            )
+            .unwrap()
+        };
+        let blocking = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (_, reader) = super::open_disk_kept_with(
+            &text,
+            None,
+            |wanted| crate::driver::read_granted_at_once(&broker, &[], wanted),
+            |object| Blocking {
+                inner: broker.byte_source(object, ReadKind::Guest),
+                reads: Arc::clone(&blocking),
+            },
+        )
+        .unwrap();
+        let backing = super::ChainBacking::waiting(
+            reader,
+            super::WaitingReads {
+                broker: broker.clone(),
+                objects: vec![object],
+                runtime: reads.handle().clone(),
+                room: ByteRoom::new(256 << 20),
+                blocking: serving.handle().clone(),
+                kind: crate::metrics::WaitingKind::Disk,
+            },
+        );
+        cache.shut(lagging);
+        let (fetches, blocked) = (
+            origin.fetches.load(Ordering::SeqCst),
+            blocking.load(Ordering::SeqCst),
+        );
+        let offset = (2 << 20) + 5 * 4096;
+        let (answered, answer) = std::sync::mpsc::channel();
+        let done = Detached::new(move |buf, read| {
+            let _ = answered.send((buf, read.is_ok()));
+        });
+        assert!(matches!(
+            agentrun_ublk::BlockBacking::read_detached(&backing, offset, 4096, done),
+            Handed::Started
+        ));
+        let (buf, read) = answer
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the read is answered");
+        cache.shut(false);
+        assert!(read, "the read failed (lagging {lagging})");
+        let at = offset as usize;
+        assert!(
+            buf == data[at..at + 4096],
+            "the read's bytes (lagging {lagging})"
+        );
+        assert_eq!(
+            blocking.load(Ordering::SeqCst),
+            blocked,
+            "the read took its warm's bytes without a read that may block (lagging {lagging})"
+        );
+        assert_eq!(
+            origin.fetches.load(Ordering::SeqCst),
+            fetches + 1,
+            "the read fetched its bytes once (lagging {lagging})"
+        );
+        if !lagging {
+            assert!(broker.stats().cache_writes_skipped > 0);
+        }
+    }
+}

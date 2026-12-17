@@ -191,6 +191,11 @@ impl Flight {
         self.state.lock().end.clone()
     }
 
+    /// Whether a reader withdrew its run.
+    pub(crate) fn is_withdrawn(&self) -> bool {
+        self.state.lock().withdrawn
+    }
+
     /// Whether a guest waits on it (it fetches as demand).
     pub fn is_demand(&self) -> bool {
         self.demand.load(Ordering::Acquire)
@@ -292,7 +297,20 @@ impl Flight {
 
     /// Copies the delivered bytes at object offset `offset` into `buf`; answers the bytes copied.
     pub fn copy_out(&self, offset: u64, buf: &mut [u8]) -> usize {
+        self.copy_from(&self.state.lock(), offset, buf)
+    }
+
+    /// [`Flight::copy_out`] of a run not withdrawn: a withdrawn run copies nothing. The check and
+    /// the copy are one step, so no byte of a run withdrawn before it is copied.
+    pub(crate) fn copy_kept(&self, offset: u64, buf: &mut [u8]) -> usize {
         let state = self.state.lock();
+        if state.withdrawn {
+            return 0;
+        }
+        self.copy_from(&state, offset, buf)
+    }
+
+    fn copy_from(&self, state: &State, offset: u64, buf: &mut [u8]) -> usize {
         let Some(mut relative) = offset.checked_sub(self.start) else {
             return 0;
         };

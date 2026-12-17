@@ -28,6 +28,7 @@ use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::time::Instant;
 
 use crate::cache::ChunkStore;
+use crate::delivered::{self, Delivered};
 use crate::discovery::Holder;
 use crate::engine::Engine;
 use crate::error::{
@@ -491,15 +492,17 @@ impl RangeBroker {
     /// they have landed and, but for a guest's warm, once their runs are written to the cache (or
     /// never will be), copying nothing out. Always in the Startup class. A span that reaches
     /// the object's last chunk is widened back to that chunk's start only, never past the
-    /// object's end. A broker with no sparse cache warms nothing.
+    /// object's end. A broker with no sparse cache warms nothing but a guest's.
     pub async fn warm(&self, object: &ObjectRef, offset: u64, length: u64) -> Result<()> {
         self.inner
             .warm(object, offset, length, ReadKind::Startup { urgent: false })
             .await
+            .map(drop)
     }
 
     /// [`RangeBroker::warm`] in `kind`'s class: a fill gathers the chunks an object's entry
-    /// lacks before it copies the entry whole.
+    /// lacks before it copies the entry whole. A guest's warm is [`RangeBroker::warm_guest`]'s,
+    /// its flights let go at once.
     pub async fn warm_as(
         &self,
         object: &ObjectRef,
@@ -507,7 +510,27 @@ impl RangeBroker {
         length: u64,
         kind: ReadKind,
     ) -> Result<()> {
-        self.inner.warm(object, offset, length, kind).await
+        self.inner
+            .warm(object, offset, length, kind)
+            .await
+            .map(drop)
+    }
+
+    /// Warms the chunks of `length` bytes at `offset` of `object` as a guest's read: it joins
+    /// the flights that hold them (promoting a background one) or claims runs for the rest, as
+    /// [`RangeBroker::warm`] does, waits only for the bytes it lacks rather than the whole run,
+    /// and hands back the flights it waited on. A held read made inside [`Delivered::serve`]
+    /// then takes their bytes whether or not their runs are written yet, or ever will be. It
+    /// copies nothing. With no sparse cache it still fetches what no complete object holds.
+    pub async fn warm_guest(
+        &self,
+        object: &ObjectRef,
+        offset: u64,
+        length: u64,
+    ) -> Result<Delivered> {
+        self.inner
+            .warm(object, offset, length, ReadKind::Guest)
+            .await
     }
 
     /// The same read from a thread that may block: local classes answer on this thread; a fetch
@@ -614,7 +637,8 @@ impl RangeBroker {
     /// Fills `buf` only from local classes, probing each once, in order: a complete object, a
     /// self-checked object's chunks known present, the cache's records. Answers whether it did;
     /// a chunk that fails its check declines, and the read that may wait clears and fetches it.
-    /// Counts only what it answers.
+    /// Counts only what it answers. Inside [`Delivered::serve`] of flights of `object`, their
+    /// delivered bytes answer before the cache, which answers only what they do not hold.
     pub fn read_held(
         &self,
         object: &ObjectRef,
@@ -759,7 +783,9 @@ impl BrokerInner {
             }
         }
         let span = object.chunk_span(offset, length);
-        if self.read_known(object, offset, buf, span.clone(), false) {
+        if self.read_known(object, offset, buf, false) {
+            self.stats
+                .count(Read::CacheHitChunks, span.end - span.start);
             if kind.is_guest() {
                 self.check_trigger(object, offset);
             }
@@ -783,15 +809,8 @@ impl BrokerInner {
 
     /// Reads a self-checked object's bytes whose chunks the cache knows present: one lookup,
     /// one read of the extent, no record read, no checksum; without waiting on the disk where
-    /// `now`. Answers whether it did.
-    fn read_known(
-        &self,
-        object: &ObjectRef,
-        offset: u64,
-        buf: &mut [u8],
-        span: Range<u64>,
-        now: bool,
-    ) -> bool {
+    /// `now`. Answers whether it did; its caller counts the hits.
+    fn read_known(&self, object: &ObjectRef, offset: u64, buf: &mut [u8], now: bool) -> bool {
         let Some(cache) = &self.cache else {
             return false;
         };
@@ -804,12 +823,7 @@ impl BrokerInner {
             cache.read_known(object, offset, buf)
         };
         match read {
-            Ok(true) => {
-                self.stats
-                    .count(Read::CacheHitChunks, span.end - span.start);
-                true
-            }
-            Ok(false) => false,
+            Ok(read) => read,
             Err(_) => {
                 self.stats.count(Read::CacheReadErrors, 1);
                 false
@@ -880,21 +894,75 @@ impl BrokerInner {
                 return Ok(true);
             }
         }
-        let span = object.chunk_span(offset, length);
-        let answered = self.read_known(object, offset, buf, span.clone(), true)
-            || self.read_recorded(object, offset, buf, span);
-        if answered {
-            self.stats.count(Read::FaultedBytes, length);
-            if kind.is_guest() {
-                self.check_trigger(object, offset);
-            }
+        let delivered = delivered::served(&object.name, |flights| {
+            self.read_delivered(object, offset, buf, flights)
+        });
+        let answered = match delivered {
+            Some(answered) => answered,
+            None => self.read_cached_now(object, offset, buf),
+        };
+        let Some(hits) = answered else {
+            return Ok(false);
+        };
+        self.stats.count(Read::CacheHitChunks, hits);
+        self.stats.count(Read::FaultedBytes, length);
+        if kind.is_guest() {
+            self.check_trigger(object, offset);
         }
-        Ok(answered)
+        Ok(true)
+    }
+
+    /// Answers a read from the sparse cache without waiting on the disk: a self-checked
+    /// object's chunks known present, else every chunk the cache records present, each checked.
+    /// Answers the chunks it read, which its caller counts as hits, or `None` where it declined.
+    fn read_cached_now(&self, object: &ObjectRef, offset: u64, buf: &mut [u8]) -> Option<u64> {
+        let span = object.chunk_span(offset, buf.len() as u64);
+        let read = self.read_known(object, offset, buf, true)
+            || self.read_recorded(object, offset, buf, span.clone());
+        read.then_some(span.end - span.start)
+    }
+
+    /// Answers a read from `flights`, those a guest's warm handed back: each part the flights
+    /// delivered is copied from them, and each part none holds is read as a held read reads the
+    /// cache. Answers the cache's chunks it read, or `None` where a part is in neither; a
+    /// withdrawn run serves nothing. Waits on nothing.
+    fn read_delivered(
+        &self,
+        object: &ObjectRef,
+        offset: u64,
+        buf: &mut [u8],
+        flights: &[&Arc<Flight>],
+    ) -> Option<u64> {
+        let end = offset + buf.len() as u64;
+        let mut at = offset;
+        let mut hits = 0;
+        while at < end {
+            let from = (at - offset) as usize;
+            let copied = flights
+                .iter()
+                .map(|flight| flight.copy_kept(at, &mut buf[from..]))
+                .find(|copied| *copied > 0);
+            if let Some(copied) = copied {
+                at += copied as u64;
+                continue;
+            }
+            // No flight holds these bytes: the cache answers them, up to where a flight starts.
+            let stop = flights
+                .iter()
+                .map(|flight| flight.start())
+                .filter(|start| *start > at)
+                .min()
+                .map_or(end, |start| start.min(end));
+            hits += self.read_cached_now(object, at, &mut buf[from..(stop - offset) as usize])?;
+            at = stop;
+        }
+        Some(hits)
     }
 
     /// Answers a read whose every chunk the cache records present, checking each, from an entry
     /// open now and without waiting on the disk; declines, clearing nothing, when the entry is
-    /// not open, a read would wait, or a chunk is absent or fails its check.
+    /// not open, a read would wait, or a chunk is absent or fails its check. Its caller counts
+    /// the hits.
     fn read_recorded(
         &self,
         object: &ObjectRef,
@@ -946,8 +1014,6 @@ impl BrokerInner {
             }
             copy_into(buf, offset, run_start, &scratch);
         }
-        self.stats
-            .count(Read::CacheHitChunks, span.end - span.start);
         true
     }
 
@@ -1167,14 +1233,15 @@ impl BrokerInner {
         .fail()
     }
 
-    /// See [`RangeBroker::warm`].
+    /// See [`RangeBroker::warm`] and [`RangeBroker::warm_guest`]: a guest's warm answers the
+    /// flights whose bytes it waited for; any other answers none.
     async fn warm(
         self: &Arc<Self>,
         object: &ObjectRef,
         offset: u64,
         length: u64,
         kind: ReadKind,
-    ) -> Result<()> {
+    ) -> Result<Delivered> {
         let end = offset
             .checked_add(length)
             .filter(|&end| end <= object.size)
@@ -1187,23 +1254,34 @@ impl BrokerInner {
                 }
                 .build()
             })?;
+        let guest = kind.is_guest();
+        let mut delivered = Delivered::default();
         if length == 0
-            || self.cache.is_none()
+            || (self.cache.is_none() && !guest)
             || self.complete.iter().any(|complete| complete.holds(object))
         {
-            return Ok(());
+            return Ok(delivered);
         }
         let span = object.chunk_span(offset, length);
         let (span_start, span_len) = object.byte_span(&span);
         let span_end = (span_start + span_len).max(end);
         let entry = self.entry(&object.name);
-        let deadline =
-            Instant::now() + self.settings.background_deadline + self.settings.late_grace;
+        let deadline = Instant::now()
+            + if guest {
+                self.settings.guest_deadline
+            } else {
+                self.settings.background_deadline
+            }
+            + self.settings.late_grace;
+        // A guest's warm is a guest blocked on its read.
+        let _blocked = guest.then(|| self.engine.scheduler.guest_blocked());
         for _ in 0..MAX_LOOKS {
             let released = entry.released.load(Ordering::Acquire);
-            let missing = self.absent(object, span.clone());
+            let mut missing = self.absent(object, span.clone());
+            // Chunks a flight already handed back holds are not asked again.
+            missing.retain(|chunk| !delivered.fetches(&object.name, *chunk));
             if missing.is_empty() {
-                return Ok(());
+                return Ok(delivered);
             }
             let lacks = Lacks {
                 missing,
@@ -1229,14 +1307,34 @@ impl BrokerInner {
                 .into_iter()
                 .chain(claims.into_iter().map(|(f, _, _)| f))
             {
-                match tokio::time::timeout_at(deadline, flight.wait_end()).await {
+                if guest
+                    && flight.join_guest()
+                    && let Some(window) = flight.ahead()
+                {
+                    // A guest reached a window ahead: ask the next one.
+                    self.ask_ahead(object, &entry, flight.run().end, window);
+                }
+                // A guest waits only for the bytes it lacks; background work for the whole run.
+                let waited = if guest {
+                    let until = end.min(flight.start() + flight.len());
+                    tokio::time::timeout_at(deadline, flight.wait_for(until)).await
+                } else {
+                    tokio::time::timeout_at(deadline, async {
+                        match flight.wait_end().await {
+                            FlightEnd::Complete => None,
+                            other => Some(other),
+                        }
+                    })
+                    .await
+                };
+                match waited {
                     Err(_) => return Err(past_deadline()),
-                    Ok(FlightEnd::Complete) => {}
-                    Ok(FlightEnd::Withdrawn) => {
+                    Ok(None | Some(FlightEnd::Complete)) => {}
+                    Ok(Some(FlightEnd::Withdrawn)) => {
                         withdrawn = true;
                         continue;
                     }
-                    Ok(FlightEnd::Failed(reason)) => {
+                    Ok(Some(FlightEnd::Failed(reason))) => {
                         return UnavailableSnafu {
                             object: object.name.to_string(),
                             reason: reason.to_string(),
@@ -1244,22 +1342,25 @@ impl BrokerInner {
                         .fail();
                     }
                 }
+                if guest {
+                    // Its read takes the bytes from the flight, written to the cache yet or not.
+                    delivered.push(object.name, flight);
+                    continue;
+                }
                 // Background work answers once the run is in the cache (or will never be): a
                 // fill's whole copy and a read that never waits find it there.
-                if !kind.is_guest() {
-                    if tokio::time::timeout_at(deadline, flight.written())
-                        .await
-                        .is_err()
-                    {
-                        return Err(past_deadline());
-                    }
-                    if flight.end() == Some(FlightEnd::Withdrawn) {
-                        withdrawn = true;
-                    }
+                if tokio::time::timeout_at(deadline, flight.written())
+                    .await
+                    .is_err()
+                {
+                    return Err(past_deadline());
+                }
+                if flight.end() == Some(FlightEnd::Withdrawn) {
+                    withdrawn = true;
                 }
             }
             if !withdrawn {
-                return Ok(());
+                return Ok(delivered);
             }
         }
         UnavailableSnafu {

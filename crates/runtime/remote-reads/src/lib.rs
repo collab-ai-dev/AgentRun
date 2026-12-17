@@ -3,7 +3,8 @@
 //! - [`RangeBroker`]: a read answers from a complete local object, the sparse cache
 //!   ([`SparseCache`], each chunk checked by its CRC32C and fetched again alone when it fails), a
 //!   flight already fetching its chunks ([`Flight`]), or a new flight a fetch fills from the plan's
-//!   remote sources. A chunk crosses once.
+//!   remote sources. A chunk crosses once. A guest's warm hands the flights it waited on back to
+//!   its read ([`Delivered`]), which takes their bytes whether or not their runs are written yet.
 //! - [`RemoteSource`]: the durable origin ([`OriginSource`]), an object-storage origin
 //!   ([`ObjectStorageSource`]) or a peer, each behind one trait so the fetch logic runs against
 //!   fakes in tests.
@@ -24,6 +25,7 @@ mod broker;
 mod budget;
 mod byte_source;
 mod cache;
+mod delivered;
 mod discovery;
 mod engine;
 mod error;
@@ -49,6 +51,7 @@ pub use cache::{
     ABSENT_MEMORY, CacheCounters, ChunkStore, EvictionReport, SparseCache, WRITE_PIECE, WholeCopy,
     evict_oldest, run_records,
 };
+pub use delivered::Delivered;
 pub use discovery::{
     Discovery, Holder, INVENTORY_VALIDITY, Interest, InterestKind, InventoryClock,
     MAX_EXPIRY_AHEAD, MAX_HINTS, MAX_INTERESTS, MAX_INVENTORY_DIGESTS, MAX_MEMBERS,

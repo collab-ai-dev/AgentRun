@@ -9,7 +9,7 @@
 //! A disk chain's device read that lacks bytes the node does not hold is a task of the device
 //! reads' runtime ([`ChainBacking::waiting`]): it takes room among the buffers every device's
 //! waiting reads share, warms what its chain lacks through the broker, then decodes from what
-//! is held, holding no thread while it waits.
+//! is held and the bytes its warms waited for, holding no thread while it waits.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -22,7 +22,7 @@ use agentrun_artifact_format::{
 use agentrun_error::BoxError;
 use agentrun_layer_codec::{ByteSource, ChainReader, ReadScratch};
 use agentrun_pager::{GenerationChain, GenerationPages, PageFetch};
-use agentrun_remote_reads::{ByteRoom, ObjectRef, RangeBroker, ReadKind};
+use agentrun_remote_reads::{ByteRoom, Delivered, ObjectRef, RangeBroker};
 use agentrun_ublk::{Detached, Handed};
 use snafu::ResultExt;
 use tokio::runtime::Handle;
@@ -393,9 +393,9 @@ pub struct WaitingReads {
 }
 
 impl WaitingReads {
-    /// Warms every range `lacking` names, at once, as a guest's reads; answers whether every
-    /// warm landed.
-    async fn warm(&self, lacking: &[(u8, std::ops::Range<u64>)]) -> bool {
+    /// Warms every range `lacking` names, at once, as a guest's reads; answers the flights whose
+    /// bytes they waited for, or `None` where a warm did not land.
+    async fn warm(&self, lacking: &[(u8, std::ops::Range<u64>)]) -> Option<Delivered> {
         if let [(position, range)] = lacking {
             return warm_one(self.broker.clone(), self.object(*position), range.clone()).await;
         }
@@ -407,11 +407,15 @@ impl WaitingReads {
                 range.clone(),
             ));
         }
-        let mut warmed = true;
+        let mut delivered = Some(Delivered::default());
         while let Some(warm) = warms.join_next().await {
-            warmed &= matches!(warm, Ok(true));
+            match (warm, delivered.as_mut()) {
+                (Ok(Some(warmed)), Some(all)) => all.join(warmed),
+                // A warm that did not land: the others' bytes are let go at once.
+                _ => delivered = None,
+            }
         }
-        warmed
+        delivered
     }
 
     /// The object of the layer at `position`.
@@ -420,24 +424,18 @@ impl WaitingReads {
     }
 }
 
-/// Warms `range` of `object` through `broker` as a guest's read; answers whether it landed.
+/// Warms `range` of `object` through `broker` as a guest's read; answers the flights whose bytes
+/// it waited for, or `None` where it did not land.
 async fn warm_one(
     broker: RangeBroker,
     object: Option<ObjectRef>,
     range: std::ops::Range<u64>,
-) -> bool {
-    let Some(object) = object else {
-        return false;
-    };
+) -> Option<Delivered> {
+    let object = object?;
     broker
-        .warm_as(
-            &object,
-            range.start,
-            range.end.saturating_sub(range.start),
-            ReadKind::Guest,
-        )
+        .warm_guest(&object, range.start, range.end.saturating_sub(range.start))
         .await
-        .is_ok()
+        .ok()
 }
 
 /// A disk chain as a read-only block device's backing.
@@ -485,9 +483,11 @@ impl Drop for Waiting {
 
 /// Reads `length` bytes at `offset` of `reader` as a task: room for the whole length first
 /// (at most the whole room) holding no buffer, then the warms of what the chain lacks, then the
-/// read from held bytes alone, decoded on this worker. Where warmed bytes went before the read
-/// took them it warms again, at most [`WARM_AGAIN`] times; then the read that may block runs on
-/// a blocking thread. The room goes back once the answer is handed to the ring thread.
+/// read from held bytes and the bytes its warms waited for (whether or not their runs are in the
+/// sparse cache yet), decoded on this worker. Where warmed bytes went before the read took them
+/// (a run withdrawn, or written and evicted) it warms again, at most [`WARM_AGAIN`] times; then
+/// the read that may block runs on a blocking thread. The room goes back once the answer is
+/// handed to the ring thread.
 async fn read_waiting<S: ByteSource + Send + Sync + 'static>(
     reader: Arc<ChainReader<S>>,
     waiting: Arc<WaitingReads>,
@@ -500,14 +500,18 @@ async fn read_waiting<S: ByteSource + Send + Sync + 'static>(
     let held = waiting.room.take(length as u64).await;
     let mut buf = done.buffer(length);
     for _ in 0..=WARM_AGAIN {
-        if !waiting.warm(&lacking).await {
+        let Some(mut delivered) = waiting.warm(&lacking).await else {
             break;
-        }
-        let read = SCRATCH.with(|scratch| {
-            reader
-                .read_held(offset, &mut buf, &mut scratch.borrow_mut())
-                .map_err(BoxError::new)
+        };
+        let read = delivered.serve(|| {
+            SCRATCH.with(|scratch| {
+                reader
+                    .read_held(offset, &mut buf, &mut scratch.borrow_mut())
+                    .map_err(BoxError::new)
+            })
         });
+        // The runs' bytes are let go once the read has taken what it needs of them.
+        drop(delivered);
         match read {
             Ok(true) => {
                 done.finish(buf, Ok(()));
