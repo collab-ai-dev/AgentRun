@@ -67,7 +67,9 @@ From UB-7: the host's window (4 MiB; bursts 50 to 220 ms slower with devices sta
 - [x] A device started for its restore is set again at 25, 100, 400 and 1,600 ms; one taken back is set once.
 - [x] No read-ahead repeat and no playback fetch runs on the device reads' runtime
       (`a_memory_device_s_playback_fetch_runs_on_the_serving_runtime`).
-- [ ] `cargo test -p agentrun-remote` and `python3 scripts/verify.py` pass on the repair's build.
+- [x] `cargo test -p agentrun-remote` and `python3 scripts/verify.py` pass on the repair's build.
+      Verified on main at b73f6bd: the workspace's tests on macOS and in an aarch64 Linux VM (root-only tests included), and
+      every `verify.py` gate but cargo-deny, e2b-conformance, doc-commands and store-postgres.
 
 ## References
 

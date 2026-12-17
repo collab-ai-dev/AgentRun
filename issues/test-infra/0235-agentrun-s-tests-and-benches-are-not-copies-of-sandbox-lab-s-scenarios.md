@@ -19,8 +19,9 @@ sandbox-lab's evidence as though the scenarios matched.
 
 In progress: the main repair on feat/vmtest. The drill scripts follow sandbox-lab's scenarios since 0d22ae6, and the product gaps
 they found are closed in 390bd6d; the levels and the cold populations take sandbox-lab's flags, defaults and assertions since
-ce4c068. What is left: the levels and benches AgentRun cannot run yet (each refused by name), the application burst's bench, and a
-run of every drill and bench on the lab host beside sandbox-lab's.
+ce4c068; `r1.burst` runs sandbox-lab's `whole` page-cache arm and splits a guest's idle cost by part since 14581e5, and the origin
+populations take warm bursts. What is left: the levels and benches AgentRun cannot run yet (each refused by name), the application
+burst's bench, and a run of every drill and bench on the lab host beside sandbox-lab's.
 
 ## What is not validated
 
@@ -180,7 +181,7 @@ numbers and their gap are issue 0238.
 | Times | create (API answer), ready (gateway ping through ingress), usable (shell and business id); connections stand before the burst | `--connect-in-burst` is not offered |
 | After the burst | 120 s idle, each guest's own mark, 1,000 deletes at once | `--verify-instances` is partly covered by the mark check |
 | Disks | two data directories, one on each NVMe (`AGENTRUN_ACCEPTANCE_DATA_DISK`), as `DISKS=2` | none |
-| Page cache | each arm runs `cold` and `first-reads`: every file of the node evicted, then for `first-reads` each flat image's `read_first` runs read back in | sandbox-lab drops the host's whole page cache (`drop_caches`); the scenario evicts only the node's own files (`POSIX_FADV_DONTNEED`), because the lab host is shared. The `whole` mode is not offered |
+| Page cache | each arm runs `cold`, `first-reads` and `whole`: every file of the node evicted, then for `first-reads` each flat image's `read_first` runs read back in, and for `whole` every extent each flat image holds data in (since 14581e5) | sandbox-lab drops the host's whole page cache (`drop_caches`); the scenario evicts only the node's own files (`POSIX_FADV_DONTNEED`), because the lab host is shared |
 | Starts lane | `node.lanes.starts = 256` | none |
 | Per-arm phases | none | sandbox-lab scrapes the control process before and after each arm (`arm_phases`: lane wait, operation and phase histograms, reads ahead) |
 | Build | none | sandbox-lab's drills build `--release`. The Rust acceptance runs the `agentrund` beside its test binary, a debug build, because its kill points break on function symbols, which the release profile strips (issue 0137) |

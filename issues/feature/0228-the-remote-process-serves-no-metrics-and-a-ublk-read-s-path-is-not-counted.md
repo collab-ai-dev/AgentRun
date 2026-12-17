@@ -61,8 +61,10 @@ remote process cannot stall the control process's scrape.
       (`the_metrics_listener_is_an_ip_address_and_port`).
 - [x] `r2.cold-restores` and `r1.restart.remote-process` fail when the families are not served or do not move.
 - [x] The four read steps, the thread gauges and the scheduler's families measure what the design defines.
-- [ ] `cargo test -p agentrun-ublk -p agentrun-remote-reads -p agentrun-daemon` and `python3 scripts/verify.py` pass on the
+- [x] `cargo test -p agentrun-ublk -p agentrun-remote-reads -p agentrun-daemon` and `python3 scripts/verify.py` pass on the
       repair's build.
+      Verified on main at b73f6bd: the workspace's tests on macOS and in an aarch64 Linux VM (root-only tests included), and
+      every `verify.py` gate but cargo-deny, e2b-conformance, doc-commands and store-postgres.
 
 ## References
 

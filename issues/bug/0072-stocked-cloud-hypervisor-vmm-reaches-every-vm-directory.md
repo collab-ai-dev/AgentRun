@@ -3,9 +3,11 @@ id: 72
 title: "A stocked Cloud Hypervisor VMM's ruleset grants every VM directory of each delta root: a compromised VMM can read every other VM's group-readable deltas"
 type: bug
 labels: [type/bug, area/vmm, area/security, priority/p2]
-status: in-progress
+status: closed
 opened: 2026-12-08
 milestone: M8
+closed: 2026-12-18
+resolution: fixed in 95f4b56 (each stocked VMM's ruleset grants its own directory of each delta root, never `vms/`); its privileged test runs and passes since 5234b1b
 ---
 
 ## Summary
@@ -61,9 +63,9 @@ None. Code reading.
 
 - [x] No VMM's ruleset grants a directory that holds another VM's files.
 - [x] A test shows a stocked VMM refused another VM's delta (`agentrun-vmm-cloud-hypervisor`
-      `tests/spawn.rs`, as root through `scripts/privileged-tests.sh` on the x86_64 host, 2026-12-08:
+      `tests/spawn.rs`, run as root in the Linux VM (aarch64, kernel 7.0, cgroup v2) on 2026-12-18:
       busybox `cat` under the stocked VMM's ruleset reads its own directory and is refused
-      `vms/sandbox.g1`).
+      `vms/sandbox.g1` with `EACCES`). See "Privileged test (2026-12-18)" below.
 
 ## Fix (2026-12-08)
 
@@ -88,6 +90,40 @@ Tests:
 
 A privileged test in `tests/spawn.rs` runs busybox `cat` under a stocked ruleset. Its own delta reads and
 another VM's is refused. It needs root, cgroup v2 and a netns. It was compiled but not run.
+
+## Privileged test (2026-12-18)
+
+The test failed when it first ran as root, at a different line on each run (153, 183, 315). Every jailed
+child ran `execve("/bin/busybox", ["cloud-hypervisor", ...])` and exited 127. The host's plan names the
+program `cloud-hypervisor` (`linux.rs` `PROGRAM`), and a multi-call busybox picks its applet from that
+first word. So the `sleep` died before the test read its `/proc` entries, and the own-delta `cat` never ran.
+The other-VM check passed only because `assert_ne!(.., Exited(0))` also accepts 127. The product was
+right; the test was wrong.
+
+The fix, done the way the Firecracker spawn test does it:
+
+- The test builds each request as the node does (`VmmCommand::new`) and plans it with `LinuxHost::plan`.
+  It then replaces `plan.argv` with the applet's words (`sleep 60`, `cat <file>`).
+- It runs that plan through `LinuxHost::spawn_planned`, a new public method. This is the part of
+  `ChHost::spawn` that comes after planning: it makes the leaf (or a ready leaf's `vcpus`) and the
+  ruleset's directories, runs the plan, and binds the clone's pidfd as a child. `ChHost::spawn` is now
+  `plan` then `spawn_planned`, so the test covers the product's own path, the reaping exit watcher
+  included.
+- The Cloud Hypervisor binary part (`AGENTRUN_CLOUD_HYPERVISOR_BINARY`) still runs `ChHost::spawn` with
+  the node's own argument list.
+- No assertion changed.
+
+Runs as root in the Linux VM (aarch64, kernel 7.0.0-44, cgroup v2, busybox-static), each one passed:
+
+- Five runs with busybox alone. The Cloud Hypervisor part was skipped because no binary was named.
+- Six runs with `AGENTRUN_CLOUD_HYPERVISOR_BINARY` set: three with a static v55.0 build and three with
+  `/opt/acceptance-kvm/cloud-hypervisor`. The jailed VMM answered `vmm.ping` on its socket in `vmm/`.
+- Under `strace -f`, the stocked VMM's `cat` opened `vms/ch-…-3/drive-0.cow` and exited 0. The other
+  `cat` was refused `vms/sandbox.g1/drive-0.cow` with `EACCES`, though that file is mode `0444`, and
+  exited 1.
+- No cgroup, network namespace or temporary directory was left behind.
+
+It has not run on the x86_64 host (`scripts/privileged-tests.sh`), which was out of reach.
 
 ## References
 

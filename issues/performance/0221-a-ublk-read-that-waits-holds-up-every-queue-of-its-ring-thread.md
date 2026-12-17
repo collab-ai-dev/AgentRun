@@ -7,7 +7,7 @@ status: closed
 opened: 2026-12-11
 milestone: M6
 closed: 2026-12-17
-resolution: fixed in 3d02b73 (the device I/O pool, `remote.device_io_threads`, and the ring thread's one try) and in 194f2b8 (a held image's read answered on its ring thread with RWF_NOWAIT; the pool queues under a condvar)
+resolution: fixed in 3d02b73 (the device I/O pool, `remote.device_io_threads`, and the ring thread's one try) and in 194f2b8 (a held image's read answered on its ring thread with RWF_NOWAIT; the pool queues under a condvar) and 50cf730 (a file system that cannot refuse to wait no longer turns non-waiting reads off for the whole process) and b73f6bd (a chain's waiting read answers from the bytes its warm delivered)
 ---
 
 ## Summary
@@ -74,8 +74,10 @@ lab runs of issue 0236.
       tags meanwhile.
 - [x] A held image's read the page cache holds is answered on its ring thread, and one that would wait goes to the pool.
 - [x] The pool wakes one thread a job, with no mutex held across a wait.
-- [ ] `cargo test -p agentrun-ublk -p agentrun-remote -p agentrun-remote-reads` and `python3 scripts/verify.py` pass on the
+- [x] `cargo test -p agentrun-ublk -p agentrun-remote -p agentrun-remote-reads` and `python3 scripts/verify.py` pass on the
       repair's build.
+      Verified on main at b73f6bd: the workspace's tests on macOS and in an aarch64 Linux VM (root-only tests included), and
+      every `verify.py` gate but cargo-deny, e2b-conformance, doc-commands and store-postgres.
 
 ## References
 

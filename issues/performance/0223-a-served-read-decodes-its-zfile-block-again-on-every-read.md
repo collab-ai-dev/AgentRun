@@ -75,8 +75,10 @@ None in the code. The cache's hit rate and held bytes are read off `agentrun_rem
 
 - [x] Repeated reads of one block decode it once while it is cached, across devices of one chain.
 - [x] A check of what the cache holds counts no read.
-- [ ] `cargo test -p agentrun-remote -p agentrun-layer-codec` (`decoded.test.rs`, `buffers.test.rs`) and
+- [x] `cargo test -p agentrun-remote -p agentrun-layer-codec` (`decoded.test.rs`, `buffers.test.rs`) and
       `python3 scripts/verify.py` pass on the repair's build.
+      Verified on main at b73f6bd: the workspace's tests on macOS and in an aarch64 Linux VM (root-only tests included), and
+      every `verify.py` gate but cargo-deny, e2b-conformance, doc-commands and store-postgres.
 
 ## References
 

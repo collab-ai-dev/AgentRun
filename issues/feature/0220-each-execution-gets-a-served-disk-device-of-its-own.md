@@ -7,7 +7,7 @@ status: closed
 opened: 2026-12-11
 milestone: M6
 closed: 2026-12-17
-resolution: fixed in 3d02b73 (one shared disk base per chain and device shape) and in 194f2b8 (the shared base is keyed by its source too) and 2c902d0 (the design says so)
+resolution: fixed in 3d02b73 (one shared disk base per chain and device shape) and in 194f2b8 (the shared base is keyed by its source too) and 2c902d0 (the design says so) and 50cf730 (the test follows the source in the key)
 ---
 
 ## Summary
@@ -59,7 +59,9 @@ another source's grants and no first-read record for the joiner.
 - [x] A burst of restores of one checkpoint founds one disk base device and joins it.
 - [x] Two sources over the same chain get two keys (`crates/runtime/remote/src/driver/disks.test.rs`), so each founds its own
       base and records its own first reads.
-- [ ] `cargo test -p agentrun-remote` and `python3 scripts/verify.py` pass on the repair's build.
+- [x] `cargo test -p agentrun-remote` and `python3 scripts/verify.py` pass on the repair's build.
+      Verified on main at b73f6bd: the workspace's tests on macOS and in an aarch64 Linux VM (root-only tests included), and
+      every `verify.py` gate but cargo-deny, e2b-conformance, doc-commands and store-postgres.
 
 ## References
 

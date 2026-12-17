@@ -84,8 +84,10 @@ and added again after the restart.
 - [x] On a kernel without `ublks_max` the stock refills and starts take from it.
 - [x] A restart keeps every valid stocked device of its predecessor, whatever shapes the stock had declared.
 - [x] A started-ahead kind of count 0 counts no miss.
-- [ ] `cargo test -p agentrun-remote -p agentrun-ublk` (`driver/stock.test.rs`, `driver/ahead.test.rs`) and
+- [x] `cargo test -p agentrun-remote -p agentrun-ublk` (`driver/stock.test.rs`, `driver/ahead.test.rs`) and
       `python3 scripts/verify.py` pass on the repair's build.
+      Verified on main at b73f6bd: the workspace's tests on macOS and in an aarch64 Linux VM (root-only tests included), and
+      every `verify.py` gate but cargo-deny, e2b-conformance, doc-commands and store-postgres.
 
 ## References
 
