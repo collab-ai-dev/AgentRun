@@ -687,6 +687,12 @@ pub(crate) fn claim_pooled<'a, D: Driver>(
         .claim_pooled(*operation, shape_of(spec), &|token| {
             network.take_pooled(sandbox, generation, token)
         })?;
+    // The process was born holding the slot's queue, so the slot counts it from the claim: a
+    // start that fails before its launch releases the slot while the process may still be
+    // ending, and the slot is never readied for a recycle under a queue the process holds. The
+    // launch counts the same VMM once; one whose exit is never reported leaves its slot to be
+    // destroyed at the release bound.
+    network.vmm_launched(sandbox, generation, backend_id);
     Some(TakenProcess {
         driver: &core.driver,
         operation: *operation,

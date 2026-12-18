@@ -16,8 +16,9 @@
 //! - **Restart**: at stop every slot the process holds stays in the hub and is recorded in
 //!   `<system_dir>/slot-stock.json`; the next start reads the record once, removes it, holds
 //!   each slot's generation again, finds each held slot's TAP by name with nothing attached and
-//!   attaches to each stocked slot's TAP. A slot whose plan digest is another is queued for
-//!   destruction.
+//!   attaches to each stocked slot's TAP. A held slot then takes back a copy of the queue each
+//!   adopted VMM holds; one with no copy taken back is attached at its first need. A slot whose
+//!   plan digest is another is queued for destruction.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -771,7 +772,8 @@ impl SlotBook {
 
     /// The start's takeover of the slots an earlier process recorded: the record is read once
     /// and removed; each slot's generation is held again before its TAP is attached (a stocked
-    /// slot's) or found by its name (a held slot's, attached at its first need); a slot of this
+    /// slot's) or found by its name (a held slot's, which takes back the queue its adopted VMM
+    /// holds, or is attached at its first need where it takes none back); a slot of this
     /// plan is stocked again (up to the high watermark) or held again by its run, and every
     /// other, a held slot no run takes again among them, is queued for destruction.
     pub fn take_over(&self) -> TakenOver {
