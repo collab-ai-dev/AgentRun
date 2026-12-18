@@ -5,7 +5,8 @@
 
 PREFIX must be a prefix a run made under BASE: ``<BASE>run-<YYYYmmddTHHMMSSZ>-<hex>/``. Anything
 else is refused, so a mistaken argument cannot reach data this run did not write. ADDRESSING is
-``path`` (``ENDPOINT/BUCKET/key``) or ``virtual`` (``BUCKET.ENDPOINT/key``). Credentials come from
+``path`` (``ENDPOINT/BUCKET/key``) or ``virtual_host`` (``BUCKET.ENDPOINT/key``), the node
+configuration's names; ``virtual`` is taken for ``virtual_host``. Credentials come from
 AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY (and AWS_SESSION_TOKEN where set).
 
 It gives up the open multipart uploads under the prefix where the store lists them (some gateways

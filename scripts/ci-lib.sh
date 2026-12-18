@@ -41,7 +41,6 @@ CI_UNPORTED_GATES=(
     "generated-typescript|this tree generates no TypeScript client of its control-plane, sandbox or agent-wire contracts, so no compiler checks one"
     "generated-python|this tree generates no Python client of its control-plane, sandbox or agent-wire contracts, so none is compiled"
     "no-re-exports|scripts/verify.py's code-rules gate has no rule against a crate re-exporting another's items"
-    "sentry-view-matrix|this tree holds no census of the sentry's calls and mount rules, and no check of its matrix"
     "windows-image|this tree has no Windows image preparation, and so no offline evidence of it to check"
     "macos-image|this tree has no macOS image recipe (OpenCore fit, Setup Assistant choice, login file)"
     "docs-tree|no check of this tree reads the documentation tree's links, layout, headers, record IDs or generated indexes"

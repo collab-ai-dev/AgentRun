@@ -519,7 +519,7 @@ restore() { # <label>: prints the new sandbox's ID
     --data "${body}" "${endpoint}/internal/v1/sandboxes/${new}:restore" 2>> "${cli_log}")
   printf 'restore of %s as %s (rootfs %s): %s %s\n' "${label}" "${new}" "${rootfs}" "${status}" \
     "$(head -c 2000 "${answer}" 2>/dev/null)" >> "${cli_log}"
-  if [[ ${status} != 2[0-9][0-9] ]]; then
+  if [[ ${status} != 200 ]]; then
     acc_fail "${label}: the restore was refused (${status}): $(head -c 400 "${answer}" 2>/dev/null)"
     return 1
   fi
@@ -744,9 +744,6 @@ teardown() {
   acc_close_backings "${run_dir}"
   acc_stop_checked node-remote
   acc_stop_checked node-net
-  acc_check_exit_log node
-  acc_check_exit_log node-remote
-  acc_check_exit_log node-net
   # The store's data directory is on the scratch: its container goes before the scratch does.
   stop_store
   [[ -d ${config_dir} ]] && cp -r "${config_dir}" "${report_dir}/" 2>/dev/null

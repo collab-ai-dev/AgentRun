@@ -890,21 +890,21 @@ acc_require_socket_fit() {
 # acc_vmm_accounts: each VMM runs under an account of its own (its base plus its process id) in
 # the group agentrun.sysusers.conf makes, and opens /dev/userfaultfd through that group. A host
 # without the group gets it from the sysusers file (as agentrund --setup-host would), and the
-# device is given to the group, mode 0660. Prints the group's gid.
+# device is given to the group, mode 0660. Prints nothing on standard output, which a drill keeps
+# for its own report.
 acc_vmm_accounts() {
-  local group="${ACC_VMM_GROUP:-agentrun-vmm}" entry sysusers="${ACC_TREE}/deploy/systemd/agentrun.sysusers.conf"
+  local group="${ACC_VMM_GROUP:-agentrun-vmm}" sysusers="${ACC_TREE}/deploy/systemd/agentrun.sysusers.conf"
   if ! getent group "${group}" > /dev/null; then
     command -v systemd-sysusers > /dev/null \
       || acc_die "the host has no ${group} group, and making it needs systemd-sysusers (or agentrund --setup-host, a drill's --prepare-host)"
     # An absolute path: a relative one is looked for in sysusers.d, not here.
-    systemd-sysusers "${sysusers}" || acc_die "systemd-sysusers refused ${sysusers}"
+    systemd-sysusers "${sysusers}" >&2 || acc_die "systemd-sysusers refused ${sysusers}"
   fi
-  entry="$(getent group "${group}")" || acc_die "the host has no ${group} group after ${sysusers}"
+  getent group "${group}" > /dev/null || acc_die "the host has no ${group} group after ${sysusers}"
   if [[ -c /dev/userfaultfd && "$(stat -c %G:%a /dev/userfaultfd)" != "${group}:660" ]]; then
     chgrp "${group}" /dev/userfaultfd && chmod 0660 /dev/userfaultfd \
       || acc_die "cannot give /dev/userfaultfd to ${group}"
   fi
-  cut -d: -f3 <<< "${entry}"
 }
 
 # ----------------------------------------------------------------------------------------------
@@ -1374,7 +1374,7 @@ _acc_record_value() {
 acc_start_node() {
   local name="$1" log="$2"
   shift 2
-  acc_vmm_accounts > /dev/null
+  acc_vmm_accounts
   acc_node_record "${log}" "$@"
   acc_unit_bounds "${ACC_TREE}/deploy/systemd/agentrund.service"
   acc_start "${name}" "${log}" ${ACC_BOUNDS[@]+"${ACC_BOUNDS[@]}"} "$@"
@@ -2246,9 +2246,9 @@ acc_tools_release() {
   body="$("${bin}/agentrun-remote-image" "${args[@]}" 2> "${ACC_REPORT_DIR:-/tmp}/tools-release-${name}.log")" \
     || acc_die "the tools release ${name} could not be stored: $(tail -n 2 "${ACC_REPORT_DIR:-/tmp}/tools-release-${name}.log" | tr '\n' ' ')"
   code="$(acc_http PUT "${store}/internal/v1/tools-releases/${name}" "${token}" "${body}")"
-  [[ "${code}" == 2* ]] || acc_die "staging the tools release ${name} answered ${code}"
+  [[ "${code}" == 200 ]] || acc_die "staging the tools release ${name} answered ${code}"
   code="$(acc_http POST "${store}/internal/v1/tools-releases/${name}:activate" "${token}")"
-  [[ "${code}" == 2* ]] || acc_die "activating the tools release ${name} answered ${code}"
+  [[ "${code}" == 200 ]] || acc_die "activating the tools release ${name} answered ${code}"
   acc_note "the tools release ${name} holds $(basename "${ACC_TOOLS}") and is active"
 }
 

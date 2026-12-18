@@ -249,6 +249,7 @@ check() { # <description> <command...>: a step that passes when the command succ
 }
 
 status_is() { # <description> <expected status code> <actual>: one exact code, never a choice of codes
+  # Returns non-zero on any other code, so a step that cannot go on past a refusal stops there.
   if [[ ! "$2" =~ ^[0-9]{3}$ ]]; then
     acc_fail "$1: a status check names one code, not ${2}"
     return 1
@@ -257,6 +258,7 @@ status_is() { # <description> <expected status code> <actual>: one exact code, n
     acc_pass "$1 ($3)"
   else
     acc_fail "$1: expected $2, got $3: $(head -c 300 "${last}" 2>/dev/null)"
+    return 1
   fi
 }
 
@@ -1247,7 +1249,7 @@ print("\n".join(seen))
     [[ -n "${id}" ]] || continue
     call "${tenant_token}" DELETE "/v1/sandboxes/${id}"
     case "${st}" in
-      2?? | 404 | 410) ended=$(( ended + 1 )) ;;
+      200 | 404 | 410) ended=$(( ended + 1 )) ;;
       *) failed=$(( failed + 1 )); printf '%s %s %s\n' "${id}" "${st}" "$(head -c 200 "${last}")" >> "${report_dir}/room.log" ;;
     esac
   done

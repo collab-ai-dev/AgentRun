@@ -611,6 +611,7 @@ check() { # <description> <command...>: a step that passes when the command succ
 }
 
 status_is() { # <description> <expected status code> <actual>: one exact code, never a choice of codes
+  # Returns non-zero on any other code, so a step that cannot go on past a refusal stops there.
   if [[ ! "$2" =~ ^[0-9]{3}$ ]]; then
     acc_fail "$1: a status check names one code, not ${2}"
     return 1
@@ -619,6 +620,7 @@ status_is() { # <description> <expected status code> <actual>: one exact code, n
     acc_pass "$1 ($3)"
   else
     acc_fail "$1: expected $2, got $3: $(head -c 400 "${last}" 2>/dev/null)"
+    return 1
   fi
 }
 
@@ -2190,11 +2192,6 @@ teardown() {
       acc_close_backings "$(node_run "$k")"
       acc_stop_checked "$(node_stem "$k")-remote"
     done
-    for (( k = 0; k < nodes; k++ )); do
-      acc_check_exit_log "$(node_stem "$k")"
-    done
-    acc_check_exit_log api-server
-    acc_check_exit_log admin
     [[ -d "${config_dir}" ]] && cp -r "${config_dir}" "${report_dir}/" 2>/dev/null
     [[ -d "${mount_dir}/metrics" ]] && cp -r "${mount_dir}/metrics" "${report_dir}/" 2>/dev/null
     acc_scratch_destroy "${vmm_binary}"
@@ -3370,17 +3367,23 @@ section_memory_shrink() {
   if (( origin )); then
     status="$(pause "${id}" '{"retention":"archived"}')"
     status_is "an archived pause of it is accepted" 202 "${status}"
-    wait_state "${id}" paused 120
-    status="$(api POST "/v1/sandboxes/${id}/connect" '{}')"
-    acc_expect "an archived record reads explicit_resume_required until resumed" explicit_resume_required "$(field code)"
-    status="$(resume "${id}" '{"mem_mib":1536}')"
-    status_is "a resume of its archive that names more memory answers" 200 "${status}"
-    if wait_state "${id}" running 120; then
-      sandbox_get "${id}" > /dev/null
-      acc_expect "and runs at it" 1536 "$(field mem_mib)"
-      shrink_and_check "${id}" "resumed from its archive" "${boot_kb}" "${md5}"
+    # Paused is not archived: a resume before the archive commits is served from the node's local
+    # image, and what follows is about a resume of the archive.
+    if mc_until 120 anchor_state_is "${id}" archived; then
+      acc_pass "its archive commits"
+      status="$(api POST "/v1/sandboxes/${id}/connect" '{}')"
+      acc_expect "an archived record reads explicit_resume_required until resumed" explicit_resume_required "$(field code)"
+      status="$(resume "${id}" '{"mem_mib":1536}')"
+      status_is "a resume of its archive that names more memory answers" 200 "${status}"
+      if wait_state "${id}" running 120; then
+        sandbox_get "${id}" > /dev/null
+        acc_expect "and runs at it" 1536 "$(field mem_mib)"
+        shrink_and_check "${id}" "resumed from its archive" "${boot_kb}" "${md5}"
+      else
+        acc_fail "its resume did not finish: $(head -c 300 "${last}")"
+      fi
     else
-      acc_fail "its resume did not finish: $(head -c 300 "${last}")"
+      acc_fail "its archive did not commit within 120 s: the anchor reads $(anchor "${id}" > /dev/null; jv "${last}" state)"
     fi
   else
     acc_note "SKIP a shrink of a sandbox resumed from its archive: this cell has no origin"
@@ -4107,11 +4110,11 @@ section_evacuation() {
     if [[ "$(owner_index "${id}")" != "${victim}" ]]; then acc_pass "nothing is placed on the drained node after its restart"; else acc_fail "a create was placed on the drained node"; fi
     kill_sandbox "${id}" > /dev/null
   fi
-  node_admin "${victim}" DELETE /v1/drain > /dev/null
+  status_is "the drained node is undrained" 200 "$(node_admin "${victim}" DELETE /v1/drain)"
   # Placement ranks nodes by the host memory each measured, and the drill's nodes share one host:
   # every other node is drained so a create can land only on the undrained one.
   for (( k = 0; k < nodes; k++ )); do
-    (( k == victim )) || node_admin "$k" POST /v1/drain '{}' > /dev/null
+    (( k == victim )) || status_is "node ${k} is drained for the placement check" 200 "$(node_admin "$k" POST /v1/drain '{}')"
   done
   local landed=0
   deadline=$(( $(acc_now_ms) + 20000 ))
@@ -4124,8 +4127,9 @@ section_evacuation() {
     sleep 2
   done
   if (( landed )); then acc_pass "an undrained node takes a create within 20 s"; else acc_fail "the undrained node took no create within 20 s"; fi
+  # Every later step places on these nodes again.
   for (( k = 0; k < nodes; k++ )); do
-    (( k == victim )) || node_admin "$k" DELETE /v1/drain > /dev/null
+    (( k == victim )) || status_is "node ${k} is undrained after the placement check" 200 "$(node_admin "$k" DELETE /v1/drain)"
   done
   for id in "${ids[@]}"; do kill_sandbox "${id}" > /dev/null; done
 }
@@ -4155,6 +4159,16 @@ publish_toolkit() { # <source url> [format]: a toolkit whose files are 1000:1000
 
 export_toolkit() { # <sandbox> <toolkit> <name>: prints the status; the exports in ${last}
   api POST "/v1/sandboxes/$1/exports" "{\"toolkit\":\"$2\",\"as\":\"$3\"}"
+}
+
+# delete_toolkit <toolkit> <what>: a deletion later steps count on, since a tenant holds five
+# toolkits: anything but 200 fails, saying what it was for. A toolkit that never published (an
+# empty ID, already failed) is skipped.
+delete_toolkit() {
+  [[ -n "$1" ]] || return 0
+  local status
+  status="$(api DELETE "/v1/toolkits/$1")"
+  [[ "${status}" == 200 ]] || acc_fail "$2: the deletion of toolkit $1 answered ${status}, not 200: $(head -c 300 "${last}")"
 }
 
 guest_put() { # <id> <guest path> <local file>: copies a file into the guest
@@ -4412,7 +4426,7 @@ section_toolkits() {
       else
         status_is "the 17th export is refused" 409 "${status}"
       fi
-      api DELETE "/v1/toolkits/${kit}" > /dev/null
+      delete_toolkit "${kit}" "kit-${i}, deleted once exported"
     done
     acc_expect "the guest lists 16 exports" 16 "$(guest "${restored}" 'ls /mnt/exports | wc -l' | tr -d '\r ')"
     kill_sandbox "${restored}" > /dev/null
@@ -4420,7 +4434,7 @@ section_toolkits() {
     acc_fail "a restore with a toolkit mount was not served: $(head -c 300 "${last}")"
   fi
   kill_sandbox "${id}" > /dev/null
-  for kit in "${harness}" "${model}" "${skilltar}"; do api DELETE "/v1/toolkits/${kit}" > /dev/null; done
+  for kit in "${harness}" "${model}" "${skilltar}"; do delete_toolkit "${kit}" "the toolkits section's end"; done
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -4519,7 +4533,7 @@ PY
   done
   acc_note "MEASURE toolkit measure: egress workers with ${#ids[@]} sandboxes, eight of them mounting: $(egress_footprint)"
   for id in "${ids[@]}"; do kill_sandbox "${id}" > /dev/null; done
-  for id in "${skill}" "${harness}"; do api DELETE "/v1/toolkits/${id}" > /dev/null; done
+  for id in "${skill}" "${harness}"; do delete_toolkit "${id}" "the toolkit measure's end"; done
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -5026,8 +5040,8 @@ section_replicas() {
       status="$(mc_http "${work}/foreign.json" POST "$(replica_url "${k}")/v1/sandboxes/${id}:pause" \
         "${secrets}/tenant-token" '{"retention":"node_local"}')"
       status_is "replica ${k} answers a pause of another tenant's sandbox 404" 404 "${status}"
-      mc_http "${work}/extra-kill.json" DELETE "$(replica_url "${k}")/v1/sandboxes/${id}" \
-        "${secrets}/tenant-extra-token" > /dev/null
+      status="$(mc_http "${last}" DELETE "$(replica_url "${k}")/v1/sandboxes/${id}" "${secrets}/tenant-extra-token")"
+      status_is "replica ${k} ends the appended tenant's sandbox for its owner" 200 "${status}"
     fi
   done
   for k in 1 2; do

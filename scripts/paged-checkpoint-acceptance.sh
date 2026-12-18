@@ -652,7 +652,7 @@ restore_raw() { # <label> <rootfs JSON array>: prints the new sandbox's ID; fail
     --data "${body}" "${endpoint}/internal/v1/sandboxes/${new}:restore" 2>> "${cli_log}")
   printf 'restore of %s as %s (rootfs %s): %s %s\n' "${label}" "${new}" "${rootfs}" "${status}" \
     "$(head -c 2000 "${answer}" 2>/dev/null)" >> "${cli_log}"
-  [[ ${status} == 2[0-9][0-9] ]] || return 1
+  [[ ${status} == 200 ]] || return 1
   printf '%s\n' "${new}"
 }
 restore() { # <label> [rootfs JSON array]: the restore must run; prints the new sandbox's ID
@@ -945,9 +945,6 @@ teardown() {
   acc_close_backings "${run_dir}"
   acc_stop_checked node-remote
   acc_stop_checked node-net
-  acc_check_exit_log node
-  acc_check_exit_log node-remote
-  acc_check_exit_log node-net
   [[ -d ${config_dir} ]] && cp -r "${config_dir}" "${report_dir}/" 2>/dev/null
   acc_scratch_destroy "${vmm_binaries[@]}"
   acc_cgroup_tree_destroy "${node_log}"

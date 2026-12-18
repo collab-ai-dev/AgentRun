@@ -11,13 +11,13 @@
 # shares are given once, after --, each run's own in its --run, and the runs go in order against
 # one build: the first builds, every run after it is given --no-build.
 #
-# Run N (from 1) makes its scratch image PREFIX-NAME.img, mounts it at PREFIX-N and reports to
-# DIR/NAME/. The mount must leave a node's deepest unix socket within 107 bytes, which
-# origin-populations.sh holds to 14 bytes of mount: a prefix too long for the last run's mount is
-# refused before the first run starts. One table, DIR/populations.tsv, is written over every run,
-# its first column the run's name. Progress is appended to DIR/progress.log as each run ends, so a
-# batch that outlives its terminal can still be read. Exit 0 when every run passed, 1 when any
-# failed, 2 on a usage error.
+# DIR must be absent or empty, so the table holds this batch's runs alone. Run N (from 1) makes
+# its scratch image PREFIX-NAME.img, mounts it at PREFIX-N and reports to DIR/NAME/. The mount
+# must leave a node's deepest unix socket within 107 bytes, which origin-populations.sh holds to
+# 14 bytes of mount: a prefix too long for the last run's mount is refused before the first run
+# starts. One table, DIR/populations.tsv, is written over every run, its first column the run's
+# name. Progress is appended to DIR/progress.log as each run ends, so a batch that outlives its
+# terminal can still be read. Exit 0 when every run passed, 1 when any failed, 2 on a usage error.
 set -uo pipefail
 export LC_ALL=C
 cd "$(dirname "$0")/.." || exit 2
@@ -89,6 +89,11 @@ for (( n = 1; n <= ${#runs[@]}; n++ )); do
   [[ ! -e "${prefix}-${n}" ]] || refuse "${prefix}-${n} exists: each run makes its own mount"
 done
 
+# An earlier batch's runs would be read into this batch's table.
+if [[ -e "${report_dir}" ]]; then
+  [[ -d "${report_dir}" ]] || refuse "--report-dir ${report_dir} is not a directory"
+  [[ -z "$(ls -A "${report_dir}")" ]] || refuse "--report-dir ${report_dir} is not empty: a batch reports into a directory of its own"
+fi
 mkdir -p "${report_dir}" || exit 2
 progress="${report_dir}/progress.log"
 note() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" | tee -a "${progress}"; }

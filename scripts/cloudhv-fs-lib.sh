@@ -90,7 +90,7 @@ fs_backend_start() {
 # fs_request <file> <socket>: a boot of the acceptance template with the shared mount.
 fs_request() {
   cat > "$1" <<EOF
-{"source": {"kind": "boot", "template": "acceptance", "vcpus": 2, "mem_mib": 512},
+{"source": {"kind": "boot", "template": "acceptance", "vcpus": 1, "mem_mib": 512},
  "delivery": {"warm": "never"},
  "mounts": [{"name": "shared", "guest_path": "/mnt/shared", "snapshot_policy": "excluded",
              "source": {"kind": "external_socket", "socket_path": "$2",

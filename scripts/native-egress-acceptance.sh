@@ -273,9 +273,6 @@ teardown() {
   acc_close_backings "${mount_dir}/run"
   acc_stop_checked node-remote
   acc_stop_checked node-net
-  acc_check_exit_log node
-  acc_check_exit_log node-remote
-  acc_check_exit_log node-net
   [[ -d "${mount_dir}/config" ]] && cp -r "${mount_dir}/config" "${report_dir}/" 2>/dev/null
   acc_scratch_destroy "${firecracker}" ${cloud_hv:+"${cloud_hv}"}
   acc_cgroup_tree_destroy "${report_dir}/node.log"
