@@ -1440,13 +1440,29 @@ VMM inline. **Reading taken** (issue 0180):
 ### Taking a held slot over at a restart
 
 [node/network/topology.md](../node/network/topology.md#restart) attaches to the TAP of each stocked slot again at a
-restart, and says a slot whose VMM outlived the restart holds no queue of the new process, its recycle attaching first.
+restart; it said a slot whose VMM outlived the restart holds no queue of the new process, its recycle attaching first.
 The takeover attached to every recorded slot, held ones too, and a TAP's one queue is attached to one open file at a
 time: the attach to a held slot whose adopted VMM still ran was refused, the slot dropped and its TAP left in the hub.
-**Reading taken**:
+Attaching later costs as much: the adopted VMM's exit closed the last copy of the queue and detached it, and the
+recycle attached it again, each under `rtnl`, while an attach before that exit was refused. A release also counted its
+slot's VMM exited at once, though a kill does not wait for the exit: a slot could be recycled and lent to another
+sandbox's VMM while the killed one still held a copy of its queue. **Reading taken**:
 
 - **No attach at the takeover.** A held slot's TAP is found by its name, with nothing attached; a stocked slot's queue,
   which closed with the stopping process, is attached to again.
-- **Attached at the first need.** A held slot attaches its queue at its run's next lend or at its recycle; one with no
-  queue attached is destroyed by its TAP's index.
+- **The queue taken back.** As sandbox-lab does, the engine takes a copy of each TAP queue back from every VMM it
+  adopts, through the VMM's pidfd: Firecracker's at the descriptor numbers its manifest records, Cloud Hypervisor's,
+  which reached it over its API socket, among its descriptors linked to the TUN device. The run's slot, where it holds
+  no queue yet, keeps the first copy the kernel reports attached to its own TAP and closes the others: the VMM's exit
+  then detaches nothing, the run's next lend lends the copy, and the slot's recycle attaches nothing. Beyond
+  sandbox-lab, which takes the lowest TUN descriptor as the queue, a copy of another TAP is never kept.
+- **Attached at the first need.** A held slot with no copy taken back (a VMM with no pidfd, a take that failed, no copy
+  of its own TAP) attaches its queue at its run's next lend or at its recycle, an attach refused while the adopted VMM
+  still holds the queue; one with no queue attached is destroyed by its TAP's index.
+- **The wait for the exit.** A released slot is ready once every VMM that holds its queue exited. The engine tells
+  the network each VMM it launched or adopted, before it watches that VMM's exit, and each one's exit, both by the VMM
+  and its run, so an exit counts only against its own run's slot, whatever the order of the exits of two runs of one
+  sandbox; a launch told twice counts once, and a launch of another run or of a sandbox that holds no slot counts for
+  nothing. A lend whose start launched no VMM holds nothing back. A slot whose exit is never told waits the stock's
+  5 s and is destroyed, as a slot whose retirement is never confirmed is.
 - **Never stocked.** A held slot no run takes again is destroyed, never stocked, since a VMM may still hold its queue.

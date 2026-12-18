@@ -3,11 +3,9 @@ id: 234
 title: "A node torn down for good leaves its started ublk devices quiesced on the host: the acceptance teardown never closes the remote process's backings"
 type: bug
 labels: [type/bug, area/remote, area/harness, priority/p2, needs/real-kernel]
-status: closed
+status: in-progress
 opened: 2026-12-11
 milestone: M6
-closed: 2026-12-17
-resolution: fixed in 3d02b73 (`agentrund remote-ask --socket PATH close-backings` closes every backing and releases the stock; the acceptance's node teardown calls it before the node's directory goes)
 ---
 
 ## Summary
@@ -16,6 +14,11 @@ The remote process stops with "end fetches, leave every device for the next proc
 its devices back. Every remote process's start sweeps the host, but the sweep deletes only the unstarted devices of gone
 processes. A started device whose node never starts again, because its data directory went (an acceptance cell's teardown, or a
 node retired for good), stays quiesced on the host with no server, for as long as the host runs.
+
+In progress: the main repair on feat/vmtest. 3d02b73 adds `agentrund remote-ask --socket PATH close-backings`, which closes every
+backing and releases the stock, and the acceptance's node teardown calls it before the node's directory goes. Its test covers a
+process with nothing to close and a stopped process; that a torn-down node leaves no started device on the host is shown only by
+a full acceptance run on the lab host, which has not run since.
 
 ## Environment
 

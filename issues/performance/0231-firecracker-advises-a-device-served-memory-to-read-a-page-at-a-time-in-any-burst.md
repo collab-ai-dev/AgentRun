@@ -7,7 +7,7 @@ status: closed
 opened: 2026-12-11
 milestone: M6
 closed: 2026-12-17
-resolution: fixed in 3d02b73 (a memory that devices serve reads a page at a time only where at least 64 unanswered restores map each of its devices, and normally 30 s after its guest answered) and in 83e0f38 (the burst's devices are counted by device number, under tests that run on any host)
+resolution: fixed in 3d02b73 (a memory that devices serve reads a page at a time only where at least 64 unanswered restores map each of its devices, and normally 30 s after its guest answered) and in 83e0f38 (the burst's devices are counted by device number, under tests that run on any host); the lab check, a cold guest's read-back in `r2.cold-restores` on both backends, is carried by issue 0235
 ---
 
 ## Summary
@@ -70,7 +70,8 @@ the stat back as a seam (`numbers_by`, `number_of`) and the five tests with it.
 
 ## Proposed next steps
 
-None in the code. Compare a cold guest's read-back time on both backends in the repair's lab run of `r2.cold-restores`.
+None in the code. The comparison of a cold guest's read-back time on both backends in the repair's lab run of `r2.cold-restores`
+is carried by issue 0235.
 
 ## Acceptance criteria
 

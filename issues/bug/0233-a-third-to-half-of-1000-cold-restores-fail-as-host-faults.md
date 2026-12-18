@@ -7,7 +7,7 @@ status: closed
 opened: 2026-12-11
 milestone: M7
 closed: 2026-12-17
-resolution: fixed in 3d02b73 (placement counts a busy refusal as want of room, the node logs each refusal's code, the acceptance sizes the node's queue to its burst) and in 58b10ba (the node example states what a burst needs of the queue)
+resolution: fixed in 3d02b73 (placement counts a busy refusal as want of room, the node logs each refusal's code, the acceptance sizes the node's queue to its burst) and in 58b10ba (the node example states what a burst needs of the queue); the lab check, all 1,000 restores of `r2.cold-restores` placed on both backends, is carried by issue 0235
 ---
 
 ## Summary
@@ -83,7 +83,7 @@ each restore once (issue 0235).
 
 ## Proposed next steps
 
-None in the code.
+None in the code. The lab run of `r2.cold-restores` at sandbox-lab's cold shape on both backends is carried by issue 0235.
 
 ## Acceptance criteria
 

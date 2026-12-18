@@ -7,7 +7,7 @@ status: closed
 opened: 2026-12-11
 milestone: none
 closed: 2026-12-17
-resolution: fixed in 3d02b73 (each of the three tests makes a real socket for every attachment it names with `support::socket_file`)
+resolution: fixed in 3d02b73 (each of the three tests makes a real socket for every attachment it names) and e69344a (the tests bind each with `Node::socket`, which keeps its listener)
 ---
 
 ## Summary
@@ -43,7 +43,8 @@ No such file or directory
 
 The located cause: `LentSockets::lend` (`crates/vmm/driver/src/jail/sockets.rs`) lends each socket to the VMM account's group and
 refuses a path that is not a socket, giving back what it lent before; the tests named a regular file, or nothing. Main's tests
-make each socket with `support::socket_file` before the driver lends it.
+bind each socket with `Node::socket` (`crates/vmm/cloud-hypervisor/tests/driver.rs`, since e69344a), which keeps its
+`UnixListener` while the path must stay a socket, before the driver lends it.
 
 ## Proposed next steps
 

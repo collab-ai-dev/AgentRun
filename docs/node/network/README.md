@@ -81,7 +81,8 @@ generation.
 5. A generation's addresses, zone and port are given out again only after the sweep deleted what the
 generation left in the kernel, and its addresses only after `network.native.reuse_delay_secs` (30) more.
 
-6. A slot's TAP queue is lent to one VMM at a time, and taken back only once that VMM has exited.
+6. A slot's TAP queue is lent to one VMM at a time, and the slot is reused only once every VMM it was lent
+to has exited.
 
 7. An address with no dispatch element meets a terminal drop, and a generation with no `guest_open`
 element sends nothing past the hub: isolation holds for a slot nothing has bound.

@@ -107,7 +107,12 @@ release, which removes the sandbox's elements and hands the slot back to the sto
 release destroys instead (no stock, a failed hand-back) is destroyed only after the VMM has exited.
 A pause runs this step behind its answer ([enforcement.md](enforcement.md#the-release-behind-a-pause)).
 
-6. A released slot is ready once its egress worker says its admission is retired and its VMM has exited.
+6. A released slot is ready once its egress worker says its admission is retired and every VMM lent its queue
+for the run has exited, a VMM adopted at a restart among them: a kill does not wait for the exit, and a VMM
+that is still exiting holds a copy of the queue. The engine tells the network each VMM it launches or adopts
+and each one's exit, by the VMM and its run, so an exit counts only against its own run's slot; a start that
+launched no VMM holds nothing back
+([decisions/open-questions-node.md](../../decisions/open-questions-node.md#taking-a-held-slot-over-at-a-restart)).
 A refill worker destroys a slot that is not ready within 5 s, and the oldest released slot while more
 than the larger of the high watermark and 64 wait.
 
@@ -155,8 +160,11 @@ enters the hub or opens its TAP by name.
 | Destroy | The TAP goes, then the queue closes | One hold, paced |
 
 No recycle step walks a table: no conntrack dump and no socket count. A step that fails destroys the slot
-and retires both generations. A slot whose VMM outlived a restart of the control process holds no queue of
-the new process: the recycle attaches to its TAP again first.
+and retires both generations. A slot whose VMM outlived a restart of the control process holds the copy of its
+queue the new process took back from that VMM ([restart](#restart)): the VMM's exit detaches nothing and the
+recycle attaches nothing, as for any other slot. Only a slot with no copy taken back holds no queue of the new
+process: the VMM's exit detaches the queue, and the run's next lend or the recycle attaches to its TAP again
+first, once that VMM is gone.
 
 ## The sweep
 
@@ -188,18 +196,26 @@ whole table and the executor checks each entry's source itself before it deletes
 
 ## Restart
 
-A control process that stops destroys no slot of its stock: it leaves each slot in the hub and records its
-specification and generation in `<system_dir>/slot-stock.json`. The next process reads the record once,
-removes it, and takes the slots over before it reclaims those of earlier processes:
+A control process that stops destroys no slot, stocked or held by a run: it leaves each slot in the hub and
+records its specification, its generation and the run that holds it in `<system_dir>/slot-stock.json`. The
+next process reads the record once, removes it, and takes the slots over before it reclaims those of earlier
+processes:
 
 1. It holds each slot's generation again before it takes the slot.
 
-2. It takes a stocked slot as it is, up to the high watermark, where the record's plan digest matches its
-own build plan and the name, MTU, guest link, generation and TAP check out.
+2. It takes a stocked slot as it is, up to the high watermark, and a held slot again for its run, where the
+record's plan digest matches its own build plan and the name, MTU, guest link, generation and TAP check out.
 
-3. It queues the other slots for paced destruction.
+3. It queues the other slots for paced destruction, a held slot no run takes again among them: a VMM may
+still hold its queue, so it is never stocked.
 
-4. It attaches to the TAP of each stocked slot again: the stopping process's exit closed the queue.
+4. It attaches to the TAP of each stocked slot again: the stopping process's exit closed the queue. It finds
+a held slot's TAP by its name and attaches nothing: the VMM that outlived the stop holds the TAP's one queue.
+
+5. Recovery adopts each VMM that outlived the stop and takes a copy of each TAP queue back from it through its
+pidfd ([vmm/README.md](../../vmm/README.md#discovery-and-adoption)); the run's slot keeps the copy the kernel
+reports attached to its own TAP. The adopted VMM counts among the VMMs the slot's release waits for, its exit
+detaches nothing, and the slot's recycle attaches nothing.
 
 The reclamation at start removes every TAP of the node's prefix that no record and no stock accounts for; the
 seal at start makes the hub's elements exactly those of the live and stocked slots; the purge deletes the

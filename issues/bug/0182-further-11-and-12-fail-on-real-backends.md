@@ -91,7 +91,9 @@ now reports the operation's last view (phase and artifact progress).
 ## Acceptance criteria
 
 - [ ] `further.11-overlay-templates` runs on a real backend without a fault naming issue 0182.
-- [ ] Workspace tests and `python3 scripts/verify.py` stay green.
+- [x] Workspace tests and `python3 scripts/verify.py` stay green.
+      Verified on main at b73f6bd: the workspace's tests on macOS and in an aarch64 Linux VM (root-only tests included), and
+      every `verify.py` gate but cargo-deny, e2b-conformance, doc-commands and store-postgres.
 
 ## References
 

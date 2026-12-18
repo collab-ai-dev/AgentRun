@@ -21,7 +21,8 @@ In progress: the main repair on feat/vmtest. The drill scripts follow sandbox-la
 they found are closed in 390bd6d; the levels and the cold populations take sandbox-lab's flags, defaults and assertions since
 ce4c068; `r1.burst` runs sandbox-lab's `whole` page-cache arm and splits a guest's idle cost by part since 14581e5, and the origin
 populations take warm bursts. What is left: the levels and benches AgentRun cannot run yet (each refused by name), the application
-burst's bench, and a run of every drill and bench on the lab host beside sandbox-lab's.
+burst's bench, a run of every drill and bench on the lab host beside sandbox-lab's, and the lab checks that issues closed on
+their code and tests left to that run (the last criterion).
 
 ## What is not validated
 
@@ -289,6 +290,13 @@ Cloud Hypervisor failed its two bursts (issue 0233). These are the harness's own
 - [x] The 36 drills follow sandbox-lab's steps and assertions, each step AgentRun lacks failing by name (0d22ae6).
 - [ ] The 36 drills run against AgentRun on the lab host, with `scripts/regression.sh`'s verdict table beside sandbox-lab's.
 - [ ] Each reference number is measured on the lab with the same command line and beaten.
+- [ ] The repair's lab run settles the lab checks of the issues closed on their code and tests: 0226 (with a stock of 16,
+      `AGENTRUN_ACCEPTANCE_POOL=16`, the functional acceptance fails no scenario it passes without one, on both backends),
+      0229 (`cargo test -p agentrun-daemon --lib` passes ten runs in a row), 0231 (`r2.cold-restores` reads a cold guest's
+      memory back as fast on Firecracker as on Cloud Hypervisor), 0232 (`r1.restart.p3-pause-at-checkpoint-return` passes on
+      Firecracker), 0233 (`r2.cold-restores` places all 1,000 restores on both backends, each sent once), 0237
+      (`v03.cancellation` passes on both backends, with no panic in any node log) and 0240 (`r1.burst.1000` on Firecracker
+      reads every guest's mark and usable answer over a full run).
 
 ## References
 
@@ -296,5 +304,5 @@ Cloud Hypervisor failed its two bursts (issue 0233). These are the harness's own
   sandbox-lab, and the M-rows), `docs/implementation/acceptance.md`.
 - Code: `crates/tools/bench/src/levels/`, `crates/tools/bench/src/origin/`, `crates/tools/bench/tests/acceptance/`, `scripts/`
   (`regression.sh`, `acceptance-lib.sh`, `origin-populations.sh`).
-- Related: issues 0137, 0230, 0233, 0236, 0238, 0240.
+- Related: issues 0137, 0226, 0229, 0230, 0231, 0232, 0233, 0236, 0237, 0238, 0240.
 - Found during the alignment work on feat/align, where it was issue 0200; restored on 2026-12-17 under its new number.

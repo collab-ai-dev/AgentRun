@@ -7,7 +7,7 @@ status: closed
 opened: 2026-12-11
 milestone: none
 closed: 2026-12-17
-resolution: fixed in 3d02b73 (a fake binary is run until one exec succeeds, 10 s at most on ETXTBSY; the listener test tries another freed port, eight times at most)
+resolution: fixed in 3d02b73 (a fake binary is run until one exec succeeds, 10 s at most on ETXTBSY; the listener test tries another freed port, eight times at most); the lab check, ten whole-crate runs in a row on the lab host, is carried by issue 0235
 ---
 
 ## Summary
@@ -50,7 +50,7 @@ it. The listener test tries another freed port when one was taken, eight times a
 
 ## Proposed next steps
 
-None.
+None here: the ten whole-crate runs on the lab host are carried by issue 0235's lab run.
 
 ## Acceptance criteria
 

@@ -7,7 +7,7 @@ status: closed
 opened: 2026-12-12
 milestone: M3
 closed: 2026-12-17
-resolution: fixed in a99bc0f, 2c902d0 and cf78a85 (the stop cancels every start in flight and waits, for what is left of its drain and at least a second, until no call holds a lane, before the runtime shuts down)
+resolution: fixed in a99bc0f, 2c902d0 and cf78a85 (the stop cancels every start in flight and waits, for what is left of its drain and at least a second, until no call holds a lane, before the runtime shuts down); the lab check, `v03.cancellation` on both backends, is carried by issue 0235
 ---
 
 ## Summary
@@ -67,8 +67,8 @@ The fix keeps the stop's order and the VMMs running for adoption:
 
 ## Proposed next steps
 
-None in the code. `v03.cancellation` exercises the stop on both backends in the repair's lab run; in main's run of 2026-12-17 it
-failed on a harness fault of its request body (`$.limits: not object`), before the stop.
+None in the code. `v03.cancellation` exercises the stop on both backends in the repair's lab run, which issue 0235 carries; in
+main's run of 2026-12-17 it failed on a harness fault of its request body (`$.limits: not object`), before the stop.
 
 ## Acceptance criteria
 

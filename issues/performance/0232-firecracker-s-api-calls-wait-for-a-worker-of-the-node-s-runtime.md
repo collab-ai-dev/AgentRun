@@ -7,7 +7,7 @@ status: closed
 opened: 2026-12-11
 milestone: M1
 closed: 2026-12-17
-resolution: fixed in 3d02b73 (each exchange runs on its calling thread, and a restore's calls before its guest runs share one connection) and in 83e0f38 (the client retries an interrupted read, write or send, keeps a connection only after an answer that ended at its length, and refuses chunked answers and statuses outside 100 to 599)
+resolution: fixed in 3d02b73 (each exchange runs on its calling thread, and a restore's calls before its guest runs share one connection) and in 83e0f38 (the client retries an interrupted read, write or send, keeps a connection only after an answer that ended at its length, and refuses chunked answers and statuses outside 100 to 599); the lab check, `r1.restart.p3-pause-at-checkpoint-return` on Firecracker, is carried by issue 0235
 ---
 
 ## Summary
@@ -74,7 +74,8 @@ PUT /snapshot/create: the exchange with the VMM failed
 
 ## Proposed next steps
 
-None in the code. Issue 0230 measures the snapshot burst again with the ported bench.
+None in the code. Issue 0230 measures the snapshot burst again with the ported bench; the restart scenario's lab run is carried by
+issue 0235.
 
 ## Acceptance criteria
 
