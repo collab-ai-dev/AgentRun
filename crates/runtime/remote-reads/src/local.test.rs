@@ -64,3 +64,27 @@ fn a_filesystem_origin_is_read_by_the_copy_a_root_names() {
     assert!(!store.read(&object(2), 0, &mut buf).unwrap());
     store.close_all();
 }
+
+#[test]
+fn a_store_knows_now_only_what_it_opened_or_found_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let held = object(4);
+    let absent = ObjectRef::new(ObjectName::Content(ObjectDigest::from_bytes([4; 32])), 4);
+    std::fs::write(dir.path().join(held.name.to_string()), b"abcd").unwrap();
+    let store = CompleteDirectory::new(dir.path(), Naming::Name);
+    assert_eq!(store.known_now(&held), None, "nothing is opened to tell");
+    assert_eq!(store.known_now(&absent), None);
+    assert!(store.holds(&held));
+    assert!(!store.holds(&absent));
+    assert_eq!(store.known_now(&held), Some(true));
+    assert_eq!(store.known_now(&absent), Some(false));
+    std::thread::sleep(ABSENT_MEMORY);
+    assert_eq!(
+        store.known_now(&absent),
+        None,
+        "an absence is remembered 500 ms"
+    );
+    // A store that cannot name an object knows it does not hold it.
+    let origin = CompleteDirectory::new(dir.path(), Naming::OriginCopy);
+    assert_eq!(origin.known_now(&held), Some(false));
+}

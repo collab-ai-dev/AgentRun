@@ -490,8 +490,8 @@ impl Drop for Waiting {
 /// read from held bytes and the bytes its warms waited for (whether or not their runs are in the
 /// sparse cache yet), decoded on this worker. Where warmed bytes went before the read took them
 /// (a run withdrawn, or written and evicted) it warms again, at most [`WARM_AGAIN`] times; then
-/// the read that may block runs on a blocking thread. The room goes back once the answer is
-/// handed to the ring thread.
+/// the read that may block runs on a blocking thread under a waiting-read permit. The room goes
+/// back once the answer is handed to the ring thread.
 async fn read_waiting<S: ByteSource + Send + Sync + 'static>(
     reader: Arc<ChainReader<S>>,
     waiting: Arc<WaitingReads>,
@@ -542,10 +542,13 @@ async fn read_waiting<S: ByteSource + Send + Sync + 'static>(
         }
     }
     // A chain the broker cannot warm, or bytes that went again: the read that may block, which
-    // also fetches again a frame that failed its check.
-    let blocking = waiting.blocking.clone();
-    let _ = blocking
-        .spawn_blocking(move || {
+    // also fetches again a frame that failed its check. It is a read the kernel would make wait:
+    // a blocking thread under one of the waiting-read permits, the read waiting for its permit as
+    // this task. Its looks into the sparse cache run on that thread, so it never waits for a
+    // second permit.
+    let lane = waiting.broker.engine().waiting_reads().clone();
+    let _ = lane
+        .run(&waiting.blocking, move || {
             let read = SCRATCH.with(|scratch| {
                 reader
                     .read(offset, &mut buf, &mut scratch.borrow_mut())

@@ -7,10 +7,12 @@ use crate::error::{Result, StartSnafu};
 const MIB: u64 = 1 << 20;
 const KIB: u64 = 1 << 10;
 
-/// The permits of the serving runtime's blocking threads, by class.
-pub const GUEST_CACHE_WRITES: u64 = 32;
-pub const BACKGROUND_CACHE_WRITES: u64 = 16;
-pub const BACKGROUND_CACHE_LOOKS: u64 = 4;
+/// The permits of the serving runtime's blocking threads, by class: the read engine's lanes
+/// (reads that may wait, a warm's looks, cache writes) and the process's other classes.
+pub const WAITING_READ_THREADS: u64 = agentrun_remote_reads::WAITING_READ_THREADS as u64;
+pub const GUEST_CACHE_WRITES: u64 = agentrun_remote_reads::GUEST_CACHE_WRITES as u64;
+pub const BACKGROUND_CACHE_WRITES: u64 = agentrun_remote_reads::BACKGROUND_CACHE_WRITES as u64;
+pub const BACKGROUND_CACHE_LOOKS: u64 = agentrun_remote_reads::CACHE_LOOKS as u64;
 pub const WHOLE_FILE_FETCHES: u64 = 32;
 pub const RECORD_JOBS: u64 = 32;
 pub const HANDOFF_STEPS: u64 = 4;
@@ -72,7 +74,7 @@ impl Default for BoundSettings {
             device_ring_threads: 64,
             device_io_threads: 64,
             device_read_threads: 64,
-            waiting_read_threads: 64,
+            waiting_read_threads: WAITING_READ_THREADS,
             peer_serves: 32,
             blocking_threads: 0,
             channel_workers: 4,

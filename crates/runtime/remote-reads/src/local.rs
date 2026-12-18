@@ -47,6 +47,14 @@ pub trait CompleteObjects: Send + Sync + fmt::Debug {
         let _ = object;
         false
     }
+
+    /// Whether the store holds `object` whole, where it knows without opening a file or waiting:
+    /// `Some(true)` for a file open now, `Some(false)` for an object it found absent within the
+    /// last 500 ms or cannot name, `None` where it cannot tell. The default cannot tell.
+    fn known_now(&self, object: &ObjectRef) -> Option<bool> {
+        let _ = object;
+        None
+    }
 }
 
 /// How a directory names its objects.
@@ -190,6 +198,23 @@ impl CompleteObjects for CompleteDirectory {
                 .get(&key),
             Some(Slot::Open(_))
         )
+    }
+
+    fn known_now(&self, object: &ObjectRef) -> Option<bool> {
+        if self.path_of(object).is_none() {
+            return Some(false);
+        }
+        let key = (object.name, object.size, object.copy);
+        match self
+            .open
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+        {
+            Some(Slot::Open(_)) => Some(true),
+            Some(Slot::Absent(at)) if at.elapsed() < ABSENT_MEMORY => Some(false),
+            _ => None,
+        }
     }
 }
 

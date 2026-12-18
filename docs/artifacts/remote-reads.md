@@ -88,7 +88,7 @@ A read that the node answers by itself reads the extent as asked, not whole chun
 
 A local read runs on the asking thread with `RWF_NOWAIT`. Where the kernel would wait (a dropped page,
 a write on a filesystem that serializes them), the read moves to a blocking thread, at most
-`remote.waiting_read_threads` (32) at once; the rest queue as tasks and hold no thread. Every broker
+`remote.waiting_read_threads` (64) at once; the rest queue as tasks and hold no thread. Every broker
 reads a directory of complete objects through one source that keeps one descriptor per object while
 any broker holds it open; an object not found is taken as absent for 500 ms, so a fetch of an object
 the node does not hold costs no `open`. A background read of a local complete object takes no scheduler

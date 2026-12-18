@@ -197,7 +197,9 @@ fn rig_with(
     peers: Option<Arc<dyn PeerSources>>,
     complete: Vec<Arc<dyn CompleteObjects>>,
 ) -> Rig {
-    let dir = tempfile::tempdir().unwrap();
+    // On a file system that can refuse to wait for a read, as a node's sparse cache is: a miss's
+    // widening and the readahead see only the records they can read without waiting.
+    let dir = crate::nowait::nowait_tempdir();
     let cache = Arc::new(SparseCache::new(&dir.path().join("cache")).unwrap());
     let engine = Engine::new(engine);
     let broker = RangeBroker::new(
@@ -245,13 +247,15 @@ async fn read(
     Ok(buf)
 }
 
-/// Lets fetch tasks and cache writes finish.
+/// Lets fetch tasks and cache writes finish: a run whose reader was answered may still stream on
+/// past a silent attempt, which ends at the attempt timeout (5 s) and asks again.
 async fn settle(broker: &RangeBroker, o: &ObjectRef) {
-    for _ in 0..200 {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
         if broker.flights_of(o).is_empty() {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
     panic!("flights never settled: {:?}", broker.flights_of(o));
 }
@@ -2067,4 +2071,480 @@ async fn a_fill_s_warm_that_joined_a_run_never_written_fetches_it_into_the_cache
         2,
         "the fill fetched what was not written"
     );
+}
+
+/// A gate blocking threads wait at until it opens, counting those that came to it.
+#[derive(Debug, Default)]
+struct Gate {
+    open: Mutex<bool>,
+    opened: parking_lot::Condvar,
+    came: AtomicU64,
+}
+
+impl Gate {
+    fn opened() -> Self {
+        Gate {
+            open: Mutex::new(true),
+            ..Gate::default()
+        }
+    }
+
+    fn pass(&self) {
+        self.came.fetch_add(1, Ordering::SeqCst);
+        let mut open = self.open.lock();
+        while !*open {
+            self.opened.wait(&mut open);
+        }
+    }
+
+    fn open(&self) {
+        *self.open.lock() = true;
+        self.opened.notify_all();
+    }
+
+    fn came(&self) -> u64 {
+        self.came.load(Ordering::SeqCst)
+    }
+}
+
+/// A chunk store whose reads that may wait and whose writes wait at gates; it notes the threads
+/// those reads ran on and each object's looks at its whole records.
+#[derive(Debug)]
+struct Gated {
+    inner: Arc<SparseCache>,
+    records: Arc<Gate>,
+    writes: Arc<Gate>,
+    threads: Mutex<Vec<std::thread::ThreadId>>,
+    whole: Mutex<AHashMap<ObjectName, u64>>,
+    /// Whether no record is ever in memory: a read of records without waiting cannot tell.
+    forgets: std::sync::atomic::AtomicBool,
+}
+
+impl Gated {
+    fn new(inner: Arc<SparseCache>, records: Gate, writes: Gate) -> Self {
+        Gated {
+            inner,
+            records: Arc::new(records),
+            writes: Arc::new(writes),
+            threads: Mutex::new(Vec::new()),
+            whole: Mutex::new(AHashMap::new()),
+            forgets: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn whole_looks(&self, name: &ObjectName) -> u64 {
+        self.whole.lock().get(name).copied().unwrap_or(0)
+    }
+
+    fn ran_on(&self, thread: std::thread::ThreadId) -> bool {
+        self.threads.lock().contains(&thread)
+    }
+}
+
+impl ChunkStore for Gated {
+    fn records(
+        &self,
+        object: &ObjectRef,
+        range: Range<u64>,
+    ) -> std::io::Result<Vec<agentrun_artifact_format::ChunkRecord>> {
+        self.threads.lock().push(std::thread::current().id());
+        if range == (0..object.chunks()) {
+            *self.whole.lock().entry(object.name).or_insert(0) += 1;
+        }
+        self.records.pass();
+        self.inner.records(object, range)
+    }
+
+    fn read(&self, object: &ObjectRef, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        self.threads.lock().push(std::thread::current().id());
+        self.inner.read(object, offset, buf)
+    }
+
+    fn write_run(&self, object: &ObjectRef, first: u64, run: &[Bytes]) -> std::io::Result<()> {
+        self.writes.pass();
+        self.inner.write_run(object, first, run)
+    }
+
+    fn clear(&self, object: &ObjectRef, range: Range<u64>) -> std::io::Result<()> {
+        self.threads.lock().push(std::thread::current().id());
+        self.inner.clear(object, range)
+    }
+
+    fn known_present(&self, object: &ObjectRef, range: Range<u64>) -> bool {
+        self.inner.known_present(object, range)
+    }
+
+    fn read_known(&self, object: &ObjectRef, offset: u64, buf: &mut [u8]) -> std::io::Result<bool> {
+        self.inner.read_known(object, offset, buf)
+    }
+
+    fn read_known_now(
+        &self,
+        object: &ObjectRef,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> std::io::Result<bool> {
+        self.inner.read_known_now(object, offset, buf)
+    }
+
+    fn records_now(
+        &self,
+        object: &ObjectRef,
+        range: Range<u64>,
+    ) -> std::io::Result<Option<Vec<agentrun_artifact_format::ChunkRecord>>> {
+        if self.forgets.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        self.inner.records_now(object, range)
+    }
+
+    fn read_now(&self, object: &ObjectRef, offset: u64, buf: &mut [u8]) -> std::io::Result<bool> {
+        self.inner.read_now(object, offset, buf)
+    }
+
+    fn hold(&self, name: &ObjectName) {
+        self.inner.hold(name);
+    }
+
+    fn let_go(&self, name: &ObjectName) {
+        self.inner.let_go(name);
+    }
+}
+
+fn gated_broker(
+    dir: &tempfile::TempDir,
+    fake: &Arc<Fake>,
+    engine: EngineSettings,
+    records: Gate,
+    writes: Gate,
+) -> (RangeBroker, Arc<Gated>) {
+    let cache = Arc::new(SparseCache::new(&dir.path().join("cache")).unwrap());
+    let gated = Arc::new(Gated::new(cache, records, writes));
+    let broker = RangeBroker::new(
+        Engine::new(engine),
+        BrokerConfig {
+            settings: BrokerSettings {
+                kind: BrokerKind::Memory,
+                ..BrokerSettings::default()
+            },
+            complete: Vec::new(),
+            cache: Some(Arc::clone(&gated) as Arc<dyn ChunkStore>),
+            sources: vec![Arc::clone(fake) as Arc<dyn RemoteSource>],
+            peers: None,
+        },
+        Handle::current(),
+    )
+    .unwrap();
+    (broker, gated)
+}
+
+async fn until(what: impl Fn() -> bool) {
+    for _ in 0..1_000 {
+        if what() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    panic!("the condition never held");
+}
+
+#[tokio::test]
+async fn a_read_that_may_wait_runs_on_a_blocking_thread_and_past_its_permits_holds_none() {
+    let here = std::thread::current().id();
+    let dir = tempfile::tempdir().unwrap();
+    let objects: Vec<(ObjectRef, Bytes)> = (0..3u8)
+        .map(|n| (object(110 + n, 4 * K), pattern(4 * K as usize, 110 + n)))
+        .collect();
+    let served: Vec<(ObjectRef, &Bytes)> = objects.iter().map(|(o, d)| (*o, d)).collect();
+    let fake = Arc::new(Fake::new(&served));
+    let (broker, gated) = gated_broker(
+        &dir,
+        &fake,
+        EngineSettings {
+            waiting_read_threads: 1,
+            ..EngineSettings::default()
+        },
+        Gate::default(),
+        Gate::opened(),
+    );
+    let reads: Vec<_> = objects
+        .iter()
+        .map(|(o, _)| {
+            let (broker, o) = (broker.clone(), *o);
+            tokio::spawn(async move { read(&broker, &o, 0, K as usize, ReadKind::Guest).await })
+        })
+        .collect();
+    until(|| gated.records.came() == 1).await;
+    // The other two reads wait for the one permit as tasks: neither was handed a thread.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(gated.records.came(), 1, "one read that may wait at once");
+    assert_eq!(broker.engine().waiting_reads().free(), 0);
+    gated.records.open();
+    for ((_, data), read) in objects.iter().zip(reads) {
+        assert_eq!(read.await.unwrap().unwrap(), &data[..K as usize]);
+    }
+    assert_eq!(gated.records.came(), 3);
+    assert!(
+        !gated.ran_on(here),
+        "no read that may wait ran on the async worker"
+    );
+    assert_eq!(broker.engine().waiting_reads().free(), 1);
+}
+
+#[tokio::test]
+async fn a_held_read_answers_where_it_runs_while_every_waiting_permit_is_held() {
+    let dir = crate::nowait::nowait_tempdir();
+    let o = object(113, 4 * K);
+    let data = pattern(4 * K as usize, 113);
+    let fake = Arc::new(Fake::new(&[(o, &data)]));
+    let (broker, _) = gated_broker(
+        &dir,
+        &fake,
+        EngineSettings {
+            waiting_read_threads: 1,
+            ..EngineSettings::default()
+        },
+        Gate::opened(),
+        Gate::opened(),
+    );
+    read(&broker, &o, 0, (4 * K) as usize, ReadKind::Guest)
+        .await
+        .unwrap();
+    settle(&broker, &o).await;
+    let gate = Arc::new(Gate::default());
+    let holder = {
+        let (lane, gate) = (broker.engine().waiting_reads().clone(), Arc::clone(&gate));
+        tokio::spawn(async move { lane.run(&Handle::current(), move || gate.pass()).await })
+    };
+    until(|| gate.came() == 1).await;
+    let got = tokio::time::timeout(
+        Duration::from_secs(5),
+        read(&broker, &o, K, K as usize, ReadKind::Guest),
+    )
+    .await
+    .expect("a held read takes no permit")
+    .unwrap();
+    assert_eq!(got, &data[K as usize..2 * K as usize]);
+    gate.open();
+    holder.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_warm_s_look_takes_a_permit_of_its_own_and_every_warm_of_an_object_waits_for_one() {
+    let here = std::thread::current().id();
+    let dir = tempfile::tempdir().unwrap();
+    let objects: Vec<(ObjectRef, Bytes)> = (0..3u8)
+        .map(|n| (object(120 + n, 8 * K), pattern(8 * K as usize, 120 + n)))
+        .collect();
+    let served: Vec<(ObjectRef, &Bytes)> = objects.iter().map(|(o, d)| (*o, d)).collect();
+    let fake = Arc::new(Fake::new(&served));
+    let (broker, gated) = gated_broker(
+        &dir,
+        &fake,
+        EngineSettings {
+            waiting_read_threads: 1,
+            cache_looks: 2,
+            ..EngineSettings::default()
+        },
+        Gate::default(),
+        Gate::opened(),
+    );
+    // Every waiting-read permit is held: a look does not take one.
+    let held = Arc::new(Gate::default());
+    let holder = {
+        let (lane, held) = (broker.engine().waiting_reads().clone(), Arc::clone(&held));
+        tokio::spawn(async move { lane.run(&Handle::current(), move || held.pass()).await })
+    };
+    until(|| held.came() == 1).await;
+    let warm = |o: ObjectRef, offset: u64| {
+        let broker = broker.clone();
+        tokio::spawn(async move { broker.warm(&o, offset, K).await })
+    };
+    let (first, _) = objects[0];
+    let mut warms: Vec<_> = (0..4).map(|n| warm(first, n * K)).collect();
+    until(|| gated.records.came() == 1).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        gated.records.came(),
+        1,
+        "four warms of one object wait for one look"
+    );
+    // Two looks run at once, each for another object; the third waits as a task.
+    warms.push(warm(objects[1].0, 0));
+    warms.push(warm(objects[2].0, 0));
+    until(|| gated.records.came() == 2).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(gated.records.came(), 2, "the look permits bound the looks");
+    assert_eq!(broker.engine().looks().free(), 0);
+    gated.records.open();
+    for warm in warms {
+        warm.await.unwrap().unwrap();
+    }
+    for (o, _) in &objects {
+        assert_eq!(gated.whole_looks(&o.name), 1, "one look for each object");
+    }
+    assert_eq!(
+        gated.records.came(),
+        3,
+        "the warms answered again without a look"
+    );
+    assert!(!gated.ran_on(here), "no look ran on the async worker");
+    assert_eq!(broker.engine().waiting_reads().free(), 0);
+    held.open();
+    holder.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_warm_whose_records_left_memory_looks_at_its_own_span_under_a_look_permit() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = object(125, 8 * K);
+    let data = pattern(8 * K as usize, 125);
+    let fake = Arc::new(Fake::new(&[(o, &data)]));
+    let (broker, gated) = gated_broker(
+        &dir,
+        &fake,
+        EngineSettings {
+            waiting_read_threads: 1,
+            ..EngineSettings::default()
+        },
+        Gate::opened(),
+        Gate::opened(),
+    );
+    gated.forgets.store(true, Ordering::SeqCst);
+    let held = Arc::new(Gate::default());
+    let holder = {
+        let (lane, held) = (broker.engine().waiting_reads().clone(), Arc::clone(&held));
+        tokio::spawn(async move { lane.run(&Handle::current(), move || held.pass()).await })
+    };
+    until(|| held.came() == 1).await;
+    tokio::time::timeout(Duration::from_secs(5), broker.warm(&o, 2 * K, K))
+        .await
+        .expect("a warm's looks take no waiting-read permit")
+        .unwrap();
+    assert_eq!(gated.whole_looks(&o.name), 1, "the look for the object");
+    assert_eq!(gated.records.came(), 2, "then its own span's");
+    assert_eq!(fake.requests_of(&o.name), vec![(2 * K, K)]);
+    held.open();
+    holder.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_warm_of_an_object_a_complete_store_holds_fetches_nothing_and_reads_no_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = object(126, 4 * K);
+    let data = pattern(4 * K as usize, 126);
+    std::fs::write(dir.path().join(o.name.to_string()), &data).unwrap();
+    let fake = Arc::new(Fake::new(&[(o, &data)]));
+    let cache = Arc::new(SparseCache::new(&dir.path().join("cache")).unwrap());
+    let gated = Arc::new(Gated::new(cache, Gate::opened(), Gate::opened()));
+    let broker = RangeBroker::new(
+        Engine::new(EngineSettings::default()),
+        BrokerConfig {
+            settings: BrokerSettings::default(),
+            complete: vec![Arc::new(CompleteDirectory::new(dir.path(), Naming::Name))],
+            cache: Some(Arc::clone(&gated) as Arc<dyn ChunkStore>),
+            sources: vec![Arc::clone(&fake) as Arc<dyn RemoteSource>],
+            peers: None,
+        },
+        Handle::current(),
+    )
+    .unwrap();
+    broker.warm(&o, 0, 4 * K).await.unwrap();
+    // Its file is open now: the next warm answers where it runs.
+    broker.warm(&o, K, K).await.unwrap();
+    assert_eq!(gated.records.came(), 0);
+    assert!(fake.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_warm_of_an_entry_whose_records_are_in_memory_answers_with_no_look() {
+    let dir = crate::nowait::nowait_tempdir();
+    let o = object(124, 8 * K);
+    let data = pattern(8 * K as usize, 124);
+    let fake = Arc::new(Fake::new(&[(o, &data)]));
+    let (broker, gated) = gated_broker(
+        &dir,
+        &fake,
+        EngineSettings::default(),
+        Gate::opened(),
+        Gate::opened(),
+    );
+    broker.warm_as(&o, 0, 2 * K, ReadKind::Fill).await.unwrap();
+    let looked = gated.records.came();
+    broker.warm(&o, 0, 2 * K).await.unwrap();
+    broker.warm(&o, 4 * K, 2 * K).await.unwrap();
+    settle(&broker, &o).await;
+    assert_eq!(
+        gated.records.came(),
+        looked,
+        "the open entry's records answered"
+    );
+    assert_eq!(fake.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn a_cache_write_past_its_class_s_permits_waits_as_a_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let objects: Vec<(ObjectRef, Bytes)> = (0..4u8)
+        .map(|n| (object(130 + n, 2 * K), pattern(2 * K as usize, 130 + n)))
+        .collect();
+    let served: Vec<(ObjectRef, &Bytes)> = objects.iter().map(|(o, d)| (*o, d)).collect();
+    let fake = Arc::new(Fake::new(&served));
+    let (broker, gated) = gated_broker(
+        &dir,
+        &fake,
+        EngineSettings {
+            background_cache_writes: 1,
+            ..EngineSettings::default()
+        },
+        Gate::opened(),
+        Gate::default(),
+    );
+    // Playback warms answer once their runs land; their writes follow behind, one at once.
+    for (o, _) in &objects[..3] {
+        broker.warm(o, 0, 2 * K).await.unwrap();
+    }
+    until(|| gated.writes.came() == 1).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(gated.writes.came(), 1, "one background write at once");
+    // A guest's write has a class of its own: it is handed a thread while the background class
+    // is full.
+    let (guest, guest_data) = &objects[3];
+    assert_eq!(
+        read(&broker, guest, 0, (2 * K) as usize, ReadKind::Guest)
+            .await
+            .unwrap(),
+        &guest_data[..]
+    );
+    until(|| gated.writes.came() == 2).await;
+    gated.writes.open();
+    for (o, _) in &objects {
+        settle(&broker, o).await;
+        assert!(broker.holds(o, 0, 2 * K));
+    }
+    assert_eq!(gated.writes.came(), 4);
+}
+
+#[tokio::test]
+async fn a_withdrawal_clears_the_cache_off_the_async_worker() {
+    let here = std::thread::current().id();
+    let dir = tempfile::tempdir().unwrap();
+    let o = object(134, 4 * K);
+    let data = pattern(4 * K as usize, 134);
+    let fake = Arc::new(Fake::new(&[(o, &data)]));
+    let (broker, gated) = gated_broker(
+        &dir,
+        &fake,
+        EngineSettings::default(),
+        Gate::opened(),
+        Gate::opened(),
+    );
+    read(&broker, &o, 0, (4 * K) as usize, ReadKind::Guest)
+        .await
+        .unwrap();
+    settle(&broker, &o).await;
+    broker.withdraw(&o, K, K).await.unwrap();
+    assert!(!gated.ran_on(here), "no clear ran on the async worker");
+    assert!(!broker.holds(&o, K, K));
+    assert!(broker.holds(&o, 0, K));
 }

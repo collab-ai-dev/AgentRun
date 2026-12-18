@@ -882,3 +882,132 @@ fn a_ring_thread_s_look_at_a_chain_read_opens_no_entry_and_waits_on_nothing() {
     );
     assert_eq!(opened(), 1);
 }
+
+#[test]
+fn a_chain_read_s_last_resort_waits_for_a_waiting_read_permit_holding_no_thread() {
+    use agentrun_remote_reads::{
+        BrokerConfig, BrokerKind, BrokerSettings, ByteRoom, ChunkStore, Engine, EngineSettings,
+        RangeBroker, ReadKind, RemoteSource, SparseCache,
+    };
+    use agentrun_ublk::{Detached, Handed};
+
+    let serving = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let reads = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut data = vec![0u8; 4 << 20];
+    for (index, block) in data.chunks_mut(4096).enumerate() {
+        block.fill((index % 251) as u8 + 1);
+    }
+    let mut lower = agentrun_layer_codec::LayerEncoder::new(Vec::new(), 8 << 20).unwrap();
+    lower.data(0, &data).unwrap();
+    let lower = lower.finish().unwrap().0;
+    let (text, objects) = crate::testkit::disk_chain_of(8 << 20, vec![lower], &[]);
+    let origin = crate::testkit::MemorySource::with(objects);
+    let cache: Arc<dyn ChunkStore> =
+        Arc::new(SparseCache::new(&dir.path().join("sparse")).unwrap());
+    let broker = {
+        let _entered = serving.enter();
+        RangeBroker::new(
+            Engine::new(EngineSettings {
+                waiting_read_threads: 1,
+                ..EngineSettings::default()
+            }),
+            BrokerConfig {
+                settings: BrokerSettings {
+                    kind: BrokerKind::Disk,
+                    readahead: false,
+                    ..BrokerSettings::default()
+                },
+                complete: Vec::new(),
+                cache: Some(cache),
+                sources: vec![origin as Arc<dyn RemoteSource>],
+                peers: None,
+            },
+            serving.handle().clone(),
+        )
+        .unwrap()
+    };
+    let (_, reader) = super::open_disk_kept_with(
+        &text,
+        None,
+        |wanted| crate::driver::read_granted_at_once(&broker, &[], wanted),
+        |object| broker.byte_source(object, ReadKind::Guest),
+    )
+    .unwrap();
+    // No layer object is named to warm through: the read goes to its last resort at once.
+    let backing = super::ChainBacking::waiting(
+        reader,
+        super::WaitingReads {
+            broker: broker.clone(),
+            objects: Vec::new(),
+            runtime: reads.handle().clone(),
+            room: ByteRoom::new(256 << 20),
+            blocking: serving.handle().clone(),
+            kind: crate::metrics::WaitingKind::Disk,
+        },
+    );
+    // The one waiting-read permit is held.
+    let (open, shut) = (
+        Arc::new(parking_lot::Mutex::new(false)),
+        Arc::new(parking_lot::Condvar::new()),
+    );
+    let (held, holding) = std::sync::mpsc::channel();
+    let lane = broker.engine().waiting_reads().clone();
+    let holder = {
+        let (open, shut) = (Arc::clone(&open), Arc::clone(&shut));
+        let handle = serving.handle().clone();
+        serving.spawn(async move {
+            lane.run(&handle, move || {
+                let _ = held.send(());
+                let mut open = open.lock();
+                while !*open {
+                    shut.wait(&mut open);
+                }
+            })
+            .await
+        })
+    };
+    holding
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the permit is taken");
+    let offset = (2 << 20) + 7 * 4096;
+    let (answered, answers) = std::sync::mpsc::channel();
+    let done = Detached::new(move |buf, read| {
+        let _ = answered.send((buf, read.is_ok()));
+    });
+    assert!(matches!(
+        agentrun_ublk::BlockBacking::read_detached(&backing, offset, 4096, done),
+        Handed::Started
+    ));
+    assert!(
+        answers
+            .recv_timeout(std::time::Duration::from_millis(300))
+            .is_err(),
+        "the last resort waits for its permit"
+    );
+    // The device reads' one worker still runs a task: the read waits as a task.
+    let (probed, probe) = std::sync::mpsc::channel();
+    reads.spawn(async move {
+        let _ = probed.send(());
+    });
+    probe
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the worker runs a task while the read waits for its permit");
+    *open.lock() = true;
+    shut.notify_all();
+    let (buf, read) = answers
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("the read is answered once the permit is free");
+    assert!(read, "the read failed");
+    let at = offset as usize;
+    assert!(buf == data[at..at + 4096], "the read's bytes");
+    serving.block_on(holder).unwrap().unwrap();
+}

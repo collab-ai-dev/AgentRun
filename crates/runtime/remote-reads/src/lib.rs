@@ -18,6 +18,8 @@
 //! - [`BrokerObject`]: an object as the `ByteSource` layer readers read through.
 //! - [`METRICS`]: every broker's read counts by its kind, and the scheduler's floor holds.
 //! - [`Settling`]: the objects restores still settle, which a fill waits for (at most 60 s).
+//! - [`BlockingLane`]: the permits of work on the brokers' runtime's blocking threads (reads the
+//!   kernel would make wait, a warm's looks, cache writes); past them work queues as a task.
 
 #![forbid(unsafe_code)]
 
@@ -31,6 +33,7 @@ mod engine;
 mod error;
 mod fetch;
 mod flight;
+mod lane;
 mod local;
 mod metrics;
 mod nowait;
@@ -63,6 +66,9 @@ pub use engine::{
 };
 pub use error::{ReadError, Result};
 pub use flight::{Flight, FlightEnd};
+pub use lane::{
+    BACKGROUND_CACHE_WRITES, BlockingLane, CACHE_LOOKS, GUEST_CACHE_WRITES, WAITING_READ_THREADS,
+};
 pub use local::{CompleteDirectory, CompleteObjects, Naming};
 pub use metrics::{EngineMetrics, METRICS, ReadsKind};
 pub use nowait::{read_exact_nowait, read_up_to_nowait, refuses_waits};

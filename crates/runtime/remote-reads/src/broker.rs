@@ -11,6 +11,12 @@
 //! A read takes the object's count of released flights before it looks in the cache; when the
 //! count changed before it claims a run, it looks again before it fetches, so a chunk in flight or
 //! in the cache is never fetched twice unless a reader withdrew it.
+//!
+//! No async worker waits on the disk. A read answers what is held where it runs, without waiting;
+//! the local read that may wait runs on a blocking thread of the broker's runtime under one of the
+//! process's waiting-read permits, and past them it queues as a task holding no thread. A warm
+//! answers from what the process knows without waiting, and otherwise waits for the one look for
+//! its object, which runs under a look permit of its own.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -411,6 +417,41 @@ impl fmt::Debug for RangeBroker {
     }
 }
 
+/// What a warm must fetch.
+#[derive(Debug, PartialEq, Eq)]
+enum Missing {
+    /// A complete store holds the object: nothing.
+    Held,
+    /// These chunks, in order.
+    Chunks(Vec<u64>),
+}
+
+/// Where a read's looks into the sparse cache after its first run: each may wait on the disk.
+enum Looks {
+    /// On a blocking thread of the broker's runtime under a waiting-read permit; the read waits
+    /// for its permit as a task, holding no thread.
+    Lane,
+    /// Where the read runs: on the thread that asked it, which may block.
+    Here,
+    /// On the thread that asked the read and waits for it, which may block: the read, a task of
+    /// the broker's runtime, hands it each look. A thread that holds a waiting-read permit reads
+    /// so, and never waits for a second permit.
+    Asker(std::sync::mpsc::Sender<Asked>),
+}
+
+/// What a read run as a task hands the thread that waits for it.
+enum Asked {
+    /// A look into the sparse cache: the read's bytes so far, what it lacks, and where the look
+    /// answers.
+    Look {
+        buf: Vec<u8>,
+        lacks: Lacks,
+        answer: tokio::sync::oneshot::Sender<(Vec<u8>, Lacks)>,
+    },
+    /// The read's answer.
+    Done(Result<Vec<u8>>),
+}
+
 /// What a read still lacks.
 #[derive(Debug, Default)]
 struct Lacks {
@@ -475,7 +516,10 @@ impl RangeBroker {
         self.inner.entry(&object.name).flights()
     }
 
-    /// Fills `buf` with the bytes at `offset` of `object`.
+    /// Fills `buf` with the bytes at `offset` of `object`. What is held answers where the read
+    /// runs, without waiting ([`RangeBroker::read_held`]); the local read that may wait runs on a
+    /// blocking thread of the broker's runtime under one of the process's waiting-read permits,
+    /// the read waiting for its permit as a task; the rest is fetched.
     pub async fn read(
         &self,
         object: &ObjectRef,
@@ -483,11 +527,18 @@ impl RangeBroker {
         buf: &mut [u8],
         kind: ReadKind,
     ) -> Result<()> {
-        let Some(mut lacks) = self.inner.read_local(object, offset, buf, kind)? else {
+        if self.inner.read_held(object, offset, buf, kind)? {
+            return Ok(());
+        }
+        let Some(mut lacks) = self
+            .inner
+            .read_local_waiting(object, offset, buf, kind)
+            .await?
+        else {
             return Ok(());
         };
         self.inner
-            .read_rest(object, offset, buf, kind, &mut lacks)
+            .read_rest(object, offset, buf, kind, &mut lacks, &Looks::Lane)
             .await
     }
 
@@ -541,8 +592,10 @@ impl RangeBroker {
             .await
     }
 
-    /// The same read from a thread that may block: local classes answer on this thread; a fetch
-    /// blocks it on the broker's runtime. Refused on a current-thread runtime's own thread.
+    /// The same read from a thread that may block: local classes answer on this thread, and so
+    /// does every later look into the sparse cache; a fetch blocks it on the broker's runtime.
+    /// Takes no permit: a thread that holds one reads so. Refused on a current-thread runtime's
+    /// own thread.
     pub fn read_blocking(
         &self,
         object: &ObjectRef,
@@ -557,31 +610,44 @@ impl RangeBroker {
         match Handle::try_current() {
             // A thread of no runtime: the fetch runs on it, on the broker's runtime.
             Err(_) => self.inner.runtime.block_on(async move {
-                inner.read_rest(object, offset, buf, kind, &mut lacks).await
+                inner
+                    .read_rest(object, offset, buf, kind, &mut lacks, &Looks::Here)
+                    .await
             }),
             // A current-thread runtime's own thread runs no task while it waits.
             Ok(current) if current.runtime_flavor() == RuntimeFlavor::CurrentThread => {
                 OnRuntimeThreadSnafu.fail()
             }
-            // A thread of a multi-thread runtime (a blocking lane), where a `block_on` would
-            // panic: the fetch is a task of the broker's runtime, and this thread waits for its
-            // bytes.
+            // A thread of a multi-thread runtime: the fetch is a task of the broker's runtime,
+            // and this thread waits for its bytes, making the looks the task hands it.
             Ok(_) => {
                 let object = *object;
                 let mut owned = buf.to_vec();
-                let (answered, answer) = std::sync::mpsc::sync_channel(1);
+                let (asks, asked) = std::sync::mpsc::channel();
+                let done = asks.clone();
                 self.inner.runtime.spawn(async move {
+                    let looks = Looks::Asker(asks);
                     let read = inner
-                        .read_rest(&object, offset, &mut owned, kind, &mut lacks)
+                        .read_rest(&object, offset, &mut owned, kind, &mut lacks, &looks)
                         .await;
-                    let _ = answered.send(read.map(|()| owned));
+                    let _ = done.send(Asked::Done(read.map(|()| owned)));
                 });
-                match answer.recv() {
-                    Ok(read) => {
-                        buf.copy_from_slice(&read?);
-                        Ok(())
+                loop {
+                    match asked.recv() {
+                        Ok(Asked::Look {
+                            mut buf,
+                            mut lacks,
+                            answer,
+                        }) => {
+                            self.inner.look(&object, offset, &mut buf, &mut lacks);
+                            let _ = answer.send((buf, lacks));
+                        }
+                        Ok(Asked::Done(read)) => {
+                            buf.copy_from_slice(&read?);
+                            return Ok(());
+                        }
+                        Err(_) => return RuntimeGoneSnafu.fail(),
                     }
-                    Err(_) => RuntimeGoneSnafu.fail(),
                 }
             }
         }
@@ -666,26 +732,39 @@ impl RangeBroker {
         self.inner.read_held(object, offset, buf, kind)
     }
 
-    /// [`RangeBroker::withdraw`] from a thread that may block.
+    /// [`RangeBroker::withdraw`] from a thread that may block: the cache is cleared on this
+    /// thread, which takes no permit, and only the wait for a run being written blocks it on the
+    /// broker's runtime.
     pub fn withdraw_blocking(&self, object: &ObjectRef, offset: u64, length: u64) -> Result<()> {
-        match Handle::try_current() {
-            Err(_) => self
-                .inner
-                .runtime
-                .block_on(self.withdraw(object, offset, length)),
-            Ok(current) if current.runtime_flavor() == RuntimeFlavor::CurrentThread => {
-                OnRuntimeThreadSnafu.fail()
-            }
-            Ok(_) => {
-                let broker = self.clone();
-                let object = *object;
-                let (answered, answer) = std::sync::mpsc::sync_channel(1);
-                self.inner.runtime.spawn(async move {
-                    let _ = answered.send(broker.withdraw(&object, offset, length).await);
-                });
-                answer.recv().unwrap_or_else(|_| RuntimeGoneSnafu.fail())
+        let current = Handle::try_current();
+        if matches!(&current, Ok(current) if current.runtime_flavor() == RuntimeFlavor::CurrentThread)
+        {
+            return OnRuntimeThreadSnafu.fail();
+        }
+        let span = object.chunk_span(offset, length);
+        self.inner.stats.count(Read::Withdrawals, 1);
+        self.inner.clear_cache(object, span.clone());
+        let writing = self.inner.withdraw_flights(object, &span);
+        if !writing.is_empty() {
+            let written = async move {
+                for flight in writing {
+                    flight.wait_write().await;
+                }
+            };
+            match current {
+                Err(_) => self.inner.runtime.block_on(written),
+                Ok(_) => {
+                    let (answered, answer) = std::sync::mpsc::sync_channel(1);
+                    self.inner.runtime.spawn(async move {
+                        written.await;
+                        let _ = answered.send(());
+                    });
+                    answer.recv().map_err(|_| RuntimeGoneSnafu.build())?;
+                }
             }
         }
+        self.inner.clear_cache(object, span);
+        Ok(())
     }
 
     /// Counts a whole copy of an object's entry made beside the broker (a fill's): `good`
@@ -702,34 +781,17 @@ impl RangeBroker {
 
     /// Withdraws chunks whose bytes failed their format's check: a flight whose write has not
     /// begun leaves the table and its run is never written; one whose write runs is waited for;
-    /// the chunks are cleared from the cache before and after that wait.
+    /// the chunks are cleared from the cache before and after that wait, each clear on a
+    /// blocking thread under a waiting-read permit.
     pub async fn withdraw(&self, object: &ObjectRef, offset: u64, length: u64) -> Result<()> {
         let span = object.chunk_span(offset, length);
         self.inner.stats.count(Read::Withdrawals, 1);
-        self.inner.clear_cache(object, span.clone());
-        let entry = self.inner.entry(&object.name);
-        let mut writing = Vec::new();
-        {
-            let mut flights = entry.flights.lock();
-            let overlapping: Vec<u64> = flights
-                .iter()
-                .filter(|(_, f)| f.run().start < span.end && span.start < f.run().end)
-                .map(|(start, _)| *start)
-                .collect();
-            for start in overlapping {
-                if let Some(flight) = flights.remove(&start) {
-                    if flight.withdraw() {
-                        writing.push(flight);
-                    }
-                    entry.released.fetch_add(1, Ordering::AcqRel);
-                }
-            }
-        }
+        self.inner.clear_waiting(object, span.clone()).await?;
+        let writing = self.inner.withdraw_flights(object, &span);
         for flight in writing {
             flight.wait_write().await;
         }
-        self.inner.clear_cache(object, span);
-        Ok(())
+        self.inner.clear_waiting(object, span).await
     }
 }
 
@@ -761,6 +823,41 @@ impl BrokerInner {
         {
             self.stats.count(Read::CacheReadErrors, 1);
         }
+    }
+
+    /// [`BrokerInner::clear_cache`] on a blocking thread under a waiting-read permit.
+    async fn clear_waiting(self: &Arc<Self>, object: &ObjectRef, span: Range<u64>) -> Result<()> {
+        if self.cache.is_none() {
+            return Ok(());
+        }
+        let (inner, object) = (Arc::clone(self), *object);
+        self.engine
+            .waiting_reads
+            .run(&self.runtime, move || inner.clear_cache(&object, span))
+            .await
+            .ok_or_else(|| RuntimeGoneSnafu.build())
+    }
+
+    /// Takes the flights whose runs meet chunks `span` out of `object`'s table, each withdrawn so
+    /// its run is never written; answers those whose write already runs, to be waited for.
+    fn withdraw_flights(&self, object: &ObjectRef, span: &Range<u64>) -> Vec<Arc<Flight>> {
+        let entry = self.entry(&object.name);
+        let mut writing = Vec::new();
+        let mut flights = entry.flights.lock();
+        let overlapping: Vec<u64> = flights
+            .iter()
+            .filter(|(_, f)| f.run().start < span.end && span.start < f.run().end)
+            .map(|(start, _)| *start)
+            .collect();
+        for start in overlapping {
+            if let Some(flight) = flights.remove(&start) {
+                if flight.withdraw() {
+                    writing.push(flight);
+                }
+                entry.released.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        writing
     }
 
     /// Answers from local classes; `None` when every byte was answered.
@@ -822,6 +919,31 @@ impl BrokerInner {
             return Ok(None);
         }
         Ok(Some(lacks))
+    }
+
+    /// [`BrokerInner::read_local`] on a blocking thread of the broker's runtime under one of the
+    /// process's waiting-read permits; the read waits for its permit as a task, holding no
+    /// thread.
+    async fn read_local_waiting(
+        self: &Arc<Self>,
+        object: &ObjectRef,
+        offset: u64,
+        buf: &mut [u8],
+        kind: ReadKind,
+    ) -> Result<Option<Lacks>> {
+        let (inner, object) = (Arc::clone(self), *object);
+        let mut owned = vec![0u8; buf.len()];
+        let (owned, read) = self
+            .engine
+            .waiting_reads
+            .run(&self.runtime, move || {
+                let read = inner.read_local(&object, offset, &mut owned, kind);
+                (owned, read)
+            })
+            .await
+            .ok_or_else(|| RuntimeGoneSnafu.build())?;
+        buf.copy_from_slice(&owned);
+        read
     }
 
     /// Reads a self-checked object's bytes whose chunks the cache knows present: one lookup,
@@ -1187,6 +1309,49 @@ impl BrokerInner {
         }
     }
 
+    /// [`BrokerInner::look`] where `looks` has it: each may wait on the disk, so none runs on an
+    /// async worker.
+    async fn look_again(
+        self: &Arc<Self>,
+        object: &ObjectRef,
+        offset: u64,
+        buf: &mut [u8],
+        lacks: &mut Lacks,
+        looks: &Looks,
+    ) -> Result<()> {
+        let (looked, taken) = match looks {
+            Looks::Here => {
+                self.look(object, offset, buf, lacks);
+                return Ok(());
+            }
+            Looks::Lane => {
+                let (inner, object) = (Arc::clone(self), *object);
+                let (mut owned, mut taken) = (buf.to_vec(), std::mem::take(lacks));
+                self.engine
+                    .waiting_reads
+                    .run(&self.runtime, move || {
+                        inner.look(&object, offset, &mut owned, &mut taken);
+                        (owned, taken)
+                    })
+                    .await
+                    .ok_or_else(|| RuntimeGoneSnafu.build())?
+            }
+            Looks::Asker(asks) => {
+                let (answer, answered) = tokio::sync::oneshot::channel();
+                asks.send(Asked::Look {
+                    buf: buf.to_vec(),
+                    lacks: std::mem::take(lacks),
+                    answer,
+                })
+                .map_err(|_| RuntimeGoneSnafu.build())?;
+                answered.await.map_err(|_| RuntimeGoneSnafu.build())?
+            }
+        };
+        buf.copy_from_slice(&looked);
+        *lacks = taken;
+        Ok(())
+    }
+
     /// A guest's cache hit at or past an armed trigger asks the window after it.
     fn check_trigger(self: &Arc<Self>, object: &ObjectRef, offset: u64) {
         let entry = self.entry(&object.name);
@@ -1218,6 +1383,7 @@ impl BrokerInner {
         buf: &mut [u8],
         kind: ReadKind,
         lacks: &mut Lacks,
+        looks: &Looks,
     ) -> Result<()> {
         let entry = self.entry(&object.name);
         let deadline = Instant::now()
@@ -1235,7 +1401,7 @@ impl BrokerInner {
         for _ in 0..MAX_LOOKS {
             if !first_look {
                 lacks.released = entry.released.load(Ordering::Acquire);
-                self.look(object, offset, buf, lacks);
+                self.look_again(object, offset, buf, lacks, looks).await?;
             }
             first_look = false;
             if lacks.missing.is_empty() {
@@ -1342,10 +1508,7 @@ impl BrokerInner {
             })?;
         let guest = kind.is_guest();
         let mut delivered = Delivered::default();
-        if length == 0
-            || (self.cache.is_none() && !guest)
-            || self.complete.iter().any(|complete| complete.holds(object))
-        {
+        if length == 0 || (self.cache.is_none() && !guest) {
             return Ok(delivered);
         }
         let span = object.chunk_span(offset, length);
@@ -1368,7 +1531,10 @@ impl BrokerInner {
         let mut unstored_looks = 0;
         for _ in 0..MAX_LOOKS {
             let released = entry.released.load(Ordering::Acquire);
-            let mut missing = self.absent(object, span.clone());
+            let mut missing = match self.absent_for_warm(object, span.clone()).await {
+                Missing::Held => return Ok(delivered),
+                Missing::Chunks(missing) => missing,
+            };
             // Chunks a flight already handed back holds are not asked again.
             missing.retain(|chunk| !delivered.fetches(&object.name, *chunk));
             if missing.is_empty() {
@@ -1479,16 +1645,110 @@ impl BrokerInner {
         .fail()
     }
 
-    /// The chunks of `span` the sparse cache does not record present; every chunk where its
-    /// records cannot be read. Reads no byte.
-    fn absent(&self, object: &ObjectRef, span: Range<u64>) -> Vec<u64> {
+    /// What a warm of chunks `span` must fetch: answered where the warm runs from what the
+    /// process knows without waiting; otherwise it waits for the one look for the object and
+    /// answers again, and where the look's records left memory again it looks at its own span
+    /// under a look permit. A look that fails counts the chunks absent. Reads no byte.
+    async fn absent_for_warm(self: &Arc<Self>, object: &ObjectRef, span: Range<u64>) -> Missing {
+        if let Some(missing) = self.absent_now(object, span.clone()) {
+            return missing;
+        }
+        self.look_for(object).await;
+        if let Some(missing) = self.absent_now(object, span.clone()) {
+            return missing;
+        }
+        let (inner, owned, all) = (Arc::clone(self), *object, span.clone());
+        self.engine
+            .looks
+            .run(&self.runtime, move || inner.look_span(&owned, span))
+            .await
+            .unwrap_or_else(|| Missing::Chunks(all.collect()))
+    }
+
+    /// What a warm of chunks `span` must fetch, from what the process knows without opening a
+    /// file or waiting: chunks known present, records read without waiting from an entry open now
+    /// or found absent a moment ago, complete files open now or found absent. `None` where it
+    /// cannot tell.
+    fn absent_now(&self, object: &ObjectRef, span: Range<u64>) -> Option<Missing> {
+        let cached = match &self.cache {
+            None => Some(span.clone().collect::<Vec<u64>>()),
+            Some(cache) if object.self_checked && cache.known_present(object, span.clone()) => {
+                Some(Vec::new())
+            }
+            Some(cache) => match cache.records_now(object, span.clone()) {
+                Ok(Some(records)) => Some(
+                    span.zip(records)
+                        .filter(|(_, record)| !record.is_present())
+                        .map(|(chunk, _)| chunk)
+                        .collect(),
+                ),
+                Ok(None) => None,
+                Err(_) => {
+                    // A cache that cannot be read is a miss: the warm fetches the chunks.
+                    self.stats.count(Read::CacheReadErrors, 1);
+                    Some(span.collect())
+                }
+            },
+        };
+        if cached.as_ref().is_some_and(Vec::is_empty) {
+            return cached.map(Missing::Chunks);
+        }
+        let mut known = true;
+        for complete in &self.complete {
+            match complete.known_now(object) {
+                Some(true) => return Some(Missing::Held),
+                Some(false) => {}
+                None => known = false,
+            }
+        }
+        cached.filter(|_| known).map(Missing::Chunks)
+    }
+
+    /// The one look for `object`, which every warm of it waits for: on a blocking thread of the
+    /// broker's runtime under one of the process's look permits, it opens what holds the object
+    /// (a complete store's file, the sparse cache's entry) and reads the whole entry's records,
+    /// which then answer without waiting. A look queues behind no cache write and no read that
+    /// may wait, and none of those behind a look.
+    async fn look_for(self: &Arc<Self>, object: &ObjectRef) {
+        let (inner, owned) = (Arc::clone(self), *object);
+        self.engine
+            .looking
+            .run(object.name, || async move {
+                let _ = self
+                    .engine
+                    .looks
+                    .run(&self.runtime, move || inner.look_whole(&owned))
+                    .await;
+            })
+            .await;
+    }
+
+    /// See [`BrokerInner::look_for`]; may wait on the disk.
+    fn look_whole(&self, object: &ObjectRef) {
+        if self.complete.iter().any(|complete| complete.holds(object)) {
+            return;
+        }
+        if let Some(cache) = &self.cache
+            && cache.records(object, 0..object.chunks()).is_err()
+        {
+            self.stats.count(Read::CacheReadErrors, 1);
+        }
+    }
+
+    /// What a warm of chunks `span` must fetch, looking where it must: a complete store's file
+    /// and the sparse cache's records of the span; every chunk where the records cannot be read.
+    /// May wait on the disk.
+    fn look_span(&self, object: &ObjectRef, span: Range<u64>) -> Missing {
+        if self.complete.iter().any(|complete| complete.holds(object)) {
+            return Missing::Held;
+        }
         let Some(cache) = &self.cache else {
-            return span.collect();
+            return Missing::Chunks(span.collect());
         };
         if object.self_checked && cache.known_present(object, span.clone()) {
-            return Vec::new();
+            return Missing::Chunks(Vec::new());
         }
-        match cache.records(object, span.clone()) {
+        Missing::Chunks(match cache.records(object, span.clone()) {
             Ok(records) => span
                 .zip(records)
                 .filter(|(_, record)| !record.is_present())
@@ -1498,7 +1758,7 @@ impl BrokerInner {
                 self.stats.count(Read::CacheReadErrors, 1);
                 span.collect()
             }
-        }
+        })
     }
 
     /// Joins the flights that hold `lacks`, and claims runs for the chunks no flight holds.
@@ -1539,10 +1799,12 @@ impl BrokerInner {
                 }
             }
             if plan.end > last + 1 {
+                // The look that never waits: the read's own look opened the entry. What it cannot
+                // tell stops the widening at the read's own chunks.
                 tail_present = match &self.cache {
-                    Some(cache) => match cache.records(object, last + 1..plan.end) {
-                        Ok(records) => records.iter().map(|r| r.is_present()).collect(),
-                        Err(_) => vec![true; (plan.end - last - 1) as usize],
+                    Some(cache) => match cache.records_now(object, last + 1..plan.end) {
+                        Ok(Some(records)) => records.iter().map(|r| r.is_present()).collect(),
+                        Ok(None) | Err(_) => vec![true; (plan.end - last - 1) as usize],
                     },
                     None => vec![false; (plan.end - last - 1) as usize],
                 };
@@ -1642,7 +1904,8 @@ impl BrokerInner {
         let released = entry.released.load(Ordering::Acquire);
         let mut end = (from + window).min(chunks);
         if let Some(cache) = &self.cache {
-            let Ok(records) = cache.records(object, from..end) else {
+            // The look that never waits: a window it cannot tell of is not asked.
+            let Ok(Some(records)) = cache.records_now(object, from..end) else {
                 return;
             };
             if let Some(present) = records.iter().position(|r| r.is_present()) {

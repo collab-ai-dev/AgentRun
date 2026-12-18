@@ -132,6 +132,35 @@ fn an_absent_entry_is_remembered_and_a_write_makes_it() {
 }
 
 #[test]
+fn records_read_now_answer_an_entry_found_absent_and_decline_one_never_looked_at() {
+    let dir = crate::nowait::nowait_tempdir();
+    let cache = SparseCache::new(dir.path()).unwrap();
+    let o = object(4 * CHUNK);
+    assert_eq!(
+        cache.records_now(&o, 0..4).unwrap(),
+        None,
+        "never looked at"
+    );
+    assert!(!cache.records(&o, 0..4).unwrap()[0].is_present());
+    // Found absent a moment ago: every chunk absent, with no file touched.
+    assert_eq!(
+        cache.records_now(&o, 1..3).unwrap(),
+        Some(vec![ChunkRecord::Absent; 2])
+    );
+    std::thread::sleep(ABSENT_MEMORY);
+    assert_eq!(
+        cache.records_now(&o, 1..3).unwrap(),
+        None,
+        "the absence aged out"
+    );
+    cache
+        .write_run(&o, 0, &[Bytes::from(pattern(CHUNK as usize))])
+        .unwrap();
+    let records = cache.records_now(&o, 0..2).unwrap().unwrap();
+    assert!(records[0].is_present() && !records[1].is_present());
+}
+
+#[test]
 fn eviction_takes_only_entries_no_one_holds_and_leaves_no_half_entry() {
     let dir = tempfile::tempdir().unwrap();
     let cache = SparseCache::new(dir.path()).unwrap();

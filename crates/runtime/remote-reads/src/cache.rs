@@ -76,8 +76,9 @@ pub trait ChunkStore: Send + Sync + fmt::Debug {
         Ok(false)
     }
 
-    /// The records of chunks `range` of `object` from an entry open now, read without waiting:
-    /// `None` where the entry is not open or the read would wait. Opens nothing.
+    /// The records of chunks `range` of `object` from an entry open now, read without waiting,
+    /// all absent where the store found no entry within the last 500 ms: `None` where it cannot
+    /// tell without opening the entry, or where the read would wait. Opens nothing.
     fn records_now(
         &self,
         object: &ObjectRef,
@@ -731,10 +732,16 @@ impl ChunkStore for SparseCache {
         object: &ObjectRef,
         range: Range<u64>,
     ) -> io::Result<Option<Vec<ChunkRecord>>> {
-        match self.resident(&object.name) {
-            Some(entry) => entry.records(object, range, true),
-            None => Ok(None),
-        }
+        let count = (range.end.saturating_sub(range.start)) as usize;
+        let entry = match self.read_entries().get(&object.name) {
+            Some(Slot::Open(entry)) => Arc::clone(entry),
+            // Found absent a moment ago: every chunk is absent, as a read that opens would say.
+            Some(Slot::Absent(at)) if at.elapsed() < ABSENT_MEMORY => {
+                return Ok(Some(vec![ChunkRecord::Absent; count]));
+            }
+            _ => return Ok(None),
+        };
+        entry.records(object, range, true)
     }
 
     fn read_now(&self, object: &ObjectRef, offset: u64, buf: &mut [u8]) -> io::Result<bool> {

@@ -164,7 +164,15 @@ impl ProcessSettings {
                 ..ProviderSettings::default()
             },
             hydration_dirs: section.hydration.dirs.clone(),
-            engine: engine_settings(remote, section.remote_read.hedge.quantile),
+            // The reads that may wait run under as many permits as the serving runtime's
+            // blocking threads count for them.
+            engine: EngineSettings {
+                waiting_read_threads: narrow(
+                    bounds.waiting_read_threads,
+                    EngineSettings::default().waiting_read_threads,
+                ),
+                ..engine_settings(remote, section.remote_read.hedge.quantile)
+            },
             floor_follows: remote.startup_floor_follows,
             verify_digest: section.hydration.verify_digest,
             metrics_listen: remote.metrics_listen,

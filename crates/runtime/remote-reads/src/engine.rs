@@ -1,14 +1,19 @@
 //! What every broker of a process shares: the scheduler, the byte rooms, the hedge tokens, the
-//! provider records and the discovery data.
+//! provider records, the discovery data, and the lanes of its blocking threads.
 
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use agentrun_artifact_format::ObjectName;
+use agentrun_singleflight::FlightGroup;
 use parking_lot::Mutex;
 
 use crate::budget::ByteRoom;
 use crate::discovery::Discovery;
+use crate::lane::{
+    BACKGROUND_CACHE_WRITES, BlockingLane, CACHE_LOOKS, GUEST_CACHE_WRITES, WAITING_READ_THREADS,
+};
 use crate::metrics::WriteBehindClass;
 use crate::provider::Providers;
 use crate::scheduler::{RequestScheduler, SchedulerSettings};
@@ -32,6 +37,13 @@ pub struct EngineSettings {
     pub background_write_behind: u64,
     /// The quantile of an origin's first-byte times a silent guest read hedges at.
     pub hedge_quantile: f64,
+    /// Reads the kernel would make wait that run at once (`remote.waiting_read_threads`).
+    pub waiting_read_threads: usize,
+    /// A warm's looks into sparse cache entries that run at once.
+    pub cache_looks: usize,
+    /// Cache writes of guests' runs, and of background runs, that run at once.
+    pub guest_cache_writes: usize,
+    pub background_cache_writes: usize,
 }
 
 impl Default for EngineSettings {
@@ -42,6 +54,10 @@ impl Default for EngineSettings {
             guest_write_behind: GUEST_WRITE_BEHIND,
             background_write_behind: BACKGROUND_WRITE_BEHIND,
             hedge_quantile: 0.95,
+            waiting_read_threads: WAITING_READ_THREADS,
+            cache_looks: CACHE_LOOKS,
+            guest_cache_writes: GUEST_CACHE_WRITES,
+            background_cache_writes: BACKGROUND_CACHE_WRITES,
         }
     }
 }
@@ -101,6 +117,17 @@ pub struct Engine {
     pub(crate) discovery: Mutex<Discovery>,
     pub(crate) next_flight: AtomicU64,
     pub(crate) settling: Arc<Settling>,
+    /// Reads the kernel would make wait, on the brokers' runtime's blocking threads.
+    pub(crate) waiting_reads: BlockingLane,
+    /// A warm's looks into sparse cache entries: a look queues behind no cache write, and no
+    /// guest's read queues behind a look.
+    pub(crate) looks: BlockingLane,
+    /// The look in flight for each object, which every warm of it waits for.
+    pub(crate) looking: FlightGroup<ObjectName, ()>,
+    /// Cache writes after a fetch, guests' apart from background ones: a guest's read never
+    /// queues behind a write.
+    pub(crate) guest_writes: BlockingLane,
+    pub(crate) background_writes: BlockingLane,
 }
 
 impl fmt::Debug for Engine {
@@ -139,7 +166,28 @@ impl Engine {
             discovery: Mutex::new(Discovery::new()),
             next_flight: AtomicU64::new(1),
             settling: Settling::new(),
+            waiting_reads: BlockingLane::new(settings.waiting_read_threads),
+            looks: BlockingLane::new(settings.cache_looks),
+            looking: FlightGroup::new(),
+            guest_writes: BlockingLane::new(settings.guest_cache_writes),
+            background_writes: BlockingLane::new(settings.background_cache_writes),
         })
+    }
+
+    /// The lane of reads the kernel would make wait (the sparse cache, complete objects, a local
+    /// base): a read past its permits queues as a task and holds no thread.
+    pub fn waiting_reads(&self) -> &BlockingLane {
+        &self.waiting_reads
+    }
+
+    /// The lane of a warm's looks into sparse cache entries the process does not hold open.
+    pub fn looks(&self) -> &BlockingLane {
+        &self.looks
+    }
+
+    /// The lanes of cache writes after a fetch: guests' runs, and background runs.
+    pub fn cache_writes(&self) -> (&BlockingLane, &BlockingLane) {
+        (&self.guest_writes, &self.background_writes)
     }
 
     /// The objects restores still settle, which fills wait for.

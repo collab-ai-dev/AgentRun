@@ -470,9 +470,19 @@ async fn settle(job: &FetchJob, permit: Option<Permit>) {
         let object = job.object;
         let first = flight.run().start;
         let run = flight.segments();
-        let written =
-            tokio::task::spawn_blocking(move || cache.write_run(&object, first, &run)).await;
-        let stored = matches!(written, Ok(Ok(())));
+        // A blocking thread under a cache-write permit of the run's class: a guest's read never
+        // queues behind a write, and a write past its permits waits as a task.
+        let lane = if flight.is_demand() {
+            &broker.engine.guest_writes
+        } else {
+            &broker.engine.background_writes
+        };
+        let written = lane
+            .run(&broker.runtime, move || {
+                cache.write_run(&object, first, &run)
+            })
+            .await;
+        let stored = matches!(written, Some(Ok(())));
         if !stored {
             broker.stats.count(Read::CacheWriteFailures, 1);
         }

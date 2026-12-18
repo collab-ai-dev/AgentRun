@@ -837,20 +837,8 @@ pub(crate) async fn assemble(
             let mut buf = spare.pop().unwrap_or_default();
             buf.resize(len as usize, 0);
             reads.spawn(async move {
-                // What the node holds is copied on a blocking thread, not a runtime worker.
-                if broker.holds(&object, offset, len) {
-                    let held = broker.clone();
-                    let (answer, back) = tokio::task::spawn_blocking(move || {
-                        let answer = held.read_held(&object, offset, &mut buf, kind);
-                        (answer, buf)
-                    })
-                    .await
-                    .map_err(|e| e.to_string())?;
-                    buf = back;
-                    if matches!(answer, Ok(true)) {
-                        return Ok((offset, buf));
-                    }
-                }
+                // What the node holds is read here without waiting; a local read that may wait
+                // runs on a blocking thread under a waiting-read permit; the rest is fetched.
                 broker
                     .read(&object, offset, &mut buf, kind)
                     .await
