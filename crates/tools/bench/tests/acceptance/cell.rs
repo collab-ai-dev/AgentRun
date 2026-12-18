@@ -559,6 +559,10 @@ impl Cell {
             kernel["architecture"] = json!(architecture);
             stage["kernels"] = json!([kernel]);
         }
+        crate::raw::conforms::<agentrun_internal_api::models::ToolsReleaseStage>(
+            &stage,
+            "tools release stage",
+        )?;
         for (method, path, body) in [
             (
                 "PUT",

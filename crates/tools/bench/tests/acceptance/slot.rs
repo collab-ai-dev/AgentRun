@@ -112,15 +112,74 @@ impl Slot {
 static ABANDONED: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
 
 /// Takes the slot back from `scenario`, which never answered: its thread starts no process again.
+/// A start the thread has under way ends first ([`unless_abandoned`]), so the stop of the slot's
+/// nodes that follows finds the process it made.
 pub fn abandon(scenario: &str) {
     ABANDONED.lock().push(scenario.to_owned());
 }
 
-/// Whether this thread runs a scenario whose slot was taken back.
-pub fn abandoned() -> bool {
-    std::thread::current()
+/// Runs `start` unless this thread runs a scenario whose slot was taken back. The list of those
+/// scenarios is held across the check and the start: a take-back waits for a start under way, and
+/// a start after it starts nothing.
+pub fn unless_abandoned<T>(start: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let abandoned = ABANDONED.lock();
+    if std::thread::current()
         .name()
-        .is_some_and(|name| ABANDONED.lock().iter().any(|scenario| scenario == name))
+        .is_some_and(|name| abandoned.iter().any(|scenario| scenario == name))
+    {
+        return Err(
+            "the scenario never answered and its slot went to the next: it starts no process"
+                .to_owned(),
+        );
+    }
+    start()
+}
+
+/// The take-back's own check: a take-back that comes while a start is under way returns only
+/// once that start ended, and the thread starts nothing after it.
+pub fn self_check() -> Result<(), String> {
+    // A name no scenario of the catalog has, and no other run of the check.
+    static RUNS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let name = format!(
+        "slot self-check {}: a scenario that never answered",
+        RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let (started, starting) = std::sync::mpsc::channel();
+    let ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (release, waiting) = std::sync::mpsc::channel::<()>();
+    let thread = {
+        let ended = std::sync::Arc::clone(&ended);
+        std::thread::Builder::new()
+            .name(name.clone())
+            .spawn(move || {
+                let first = unless_abandoned(|| {
+                    let _ = started.send(());
+                    std::thread::sleep(Duration::from_millis(200));
+                    ended.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                });
+                let _ = waiting.recv();
+                (first, unless_abandoned(|| Ok(())))
+            })
+            .map_err(|e| format!("the slot self-check's thread: {e}"))?
+    };
+    starting
+        .recv_timeout(Duration::from_secs(10))
+        .map_err(|_| "the slot self-check's start never began".to_owned())?;
+    abandon(&name);
+    let waited = ended.load(std::sync::atomic::Ordering::SeqCst);
+    let _ = release.send(());
+    let (first, second) = thread
+        .join()
+        .map_err(|_| "the slot self-check's thread panicked".to_owned())?;
+    first.map_err(|why| format!("a start before the take-back was refused: {why}"))?;
+    if !waited {
+        return Err("a take-back returned while a start was under way".to_owned());
+    }
+    if second.is_ok() {
+        return Err("a thread whose slot was taken back started again".to_owned());
+    }
+    Ok(())
 }
 
 /// The host-wide directory of the slots' locks.

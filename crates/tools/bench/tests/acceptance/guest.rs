@@ -16,7 +16,8 @@
 //! it, and serves the daemon's port through the forward while it runs: `/init` is taken with the
 //! credential whose hash the document names, `/health` answers. A guest's ports are the host's,
 //! so the agent core's liveness checks of every guest's daemon reach one listener of the host on
-//! the daemon's port, which answers its health. The SDK's data plane is not served.
+//! the daemon's port, which answers its health, and a forward of any other port dials the host's
+//! loopback as the agent dials the guest's. The SDK's data plane is not served.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -401,6 +402,32 @@ fn sha512_hex(text: &str) -> String {
     hex::encode(sha2::Sha512::digest(text.as_bytes()))
 }
 
+/// Serves a forward of a port of the host's loopback, as the agent serves one of the guest's:
+/// the dial is answered, the bytes past the prelude go first, then both ways with half-close.
+async fn forward_to_host(
+    mut stream: tokio::net::UnixStream,
+    prelude: &agentrun_guest_wire::ForwardPrelude,
+    leftover: &[u8],
+) {
+    let wait = prelude
+        .wait_ms
+        .map(|ms| Duration::from_millis(u64::from(ms)));
+    let timings = agentrun_agent_core::ForwardTimings::default();
+    let mut port = match agentrun_agent_core::dial(prelude.port, wait, timings).await {
+        Ok(port) => port,
+        Err(refusal) => return refuse_forward(&mut stream, refusal).await,
+    };
+    if stream
+        .write_all(ForwardReply::Ok.line().as_bytes())
+        .await
+        .is_err()
+        || (!leftover.is_empty() && port.write_all(leftover).await.is_err())
+    {
+        return;
+    }
+    let _ = tokio::io::copy_bidirectional(&mut stream, &mut port).await;
+}
+
 /// Refuses a forward with `refusal` and ends it.
 async fn refuse_forward(stream: &mut tokio::net::UnixStream, refusal: ForwardRefusal) {
     let _ = stream
@@ -486,7 +513,8 @@ impl HostGuest {
     }
 
     /// Serves a forward of a guest port: the stand-in daemon's while it runs; every other port
-    /// refuses, as the simulated guest's do.
+    /// is the host's, dialed on its loopback and copied both ways with half-close, as the agent
+    /// forwards a guest's.
     async fn forward(&self, mut stream: tokio::net::UnixStream) {
         let (prelude, leftover) = match agentrun_agent_core::read_prelude(&mut stream).await {
             Ok(read) => read,
@@ -497,7 +525,7 @@ impl HostGuest {
             Some((port, stand_in)) if *port == prelude.port && stand_in.runs()
         );
         if !serves {
-            return refuse_forward(&mut stream, ForwardRefusal::GuestPortRefused).await;
+            return forward_to_host(stream, &prelude, &leftover).await;
         }
         if stream
             .write_all(ForwardReply::Ok.line().as_bytes())

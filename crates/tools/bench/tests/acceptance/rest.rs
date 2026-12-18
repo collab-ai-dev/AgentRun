@@ -440,6 +440,12 @@ fn further() -> Vec<Scenario> {
             "Closure export and import between peers with a local restore",
             closure_export_import,
         ),
+        Scenario::run(
+            "further.17-port-stream-ends",
+            "R2",
+            "A port stream ends as soon as the guest's service answers and closes, and a client that half-closes after its request still reads the answer",
+            crate::ports::a_port_stream_ends_when_the_guest_service_closes,
+        ),
     ]
 }
 

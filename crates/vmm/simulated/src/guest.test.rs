@@ -414,3 +414,116 @@ fn a_workload_that_serves_forwards_takes_them_and_another_refuses_every_port() {
         "ERR guest_port_refused\n"
     );
 }
+
+/// A forward workload that reads its request to the host's end of the stream, then answers what
+/// it read, uppercased; it reports what its write after the answer met, once told to write.
+#[derive(Debug)]
+struct UntilEnd {
+    read_end: std::sync::mpsc::Sender<()>,
+    write_again: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    wrote_again: std::sync::mpsc::Sender<io::Result<()>>,
+}
+
+impl GuestWorkload for UntilEnd {
+    fn serve_agent(&self, _vm: BackendId, _stream: UnixStream) {}
+
+    fn serve_forward(&self, _vm: BackendId, stream: UnixStream) -> bool {
+        let read_end = self.read_end.clone();
+        let write_again = self.write_again.lock().take();
+        let wrote_again = self.wrote_again.clone();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let mut line = Vec::new();
+            reader.read_until(b'\n', &mut line).unwrap();
+            ForwardPrelude::parse(&line).unwrap();
+            writer
+                .write_all(ForwardReply::Ok.line().as_bytes())
+                .unwrap();
+            let mut request = Vec::new();
+            reader.read_to_end(&mut request).unwrap();
+            let _ = read_end.send(());
+            writer.write_all(&request.to_ascii_uppercase()).unwrap();
+            if let Some(write_again) = write_again {
+                let _ = write_again.recv();
+                let _ = wrote_again.send(writer.write_all(b"late"));
+            }
+        });
+        true
+    }
+}
+
+/// A server whose guest runs `UntilEnd`, and the ends of its channels.
+struct UntilEndServer {
+    guest: Arc<SimulatedGuest>,
+    server: Server,
+    /// Told once the workload read its request's end.
+    ended: std::sync::mpsc::Receiver<()>,
+    /// Tells the workload to write after its answer.
+    again: std::sync::mpsc::Sender<()>,
+    /// What that write met.
+    wrote: std::sync::mpsc::Receiver<io::Result<()>>,
+}
+
+fn until_end(dir: &Path, hold: bool) -> UntilEndServer {
+    let vm = BackendId::new(agentrun_identity::BackendKind::Firecracker, 1, 1).unwrap();
+    let (read_end, ended) = std::sync::mpsc::channel();
+    let (again, write_again) = std::sync::mpsc::channel();
+    let (wrote_again, wrote) = std::sync::mpsc::channel();
+    let workload: Arc<dyn GuestWorkload> = Arc::new(UntilEnd {
+        read_end,
+        write_again: Mutex::new(hold.then_some(write_again)),
+        wrote_again,
+    });
+    let guest = SimulatedGuest::new(AgentBehavior::Answers, None);
+    let server = Server::vsock(
+        &dir.join("h.sock"),
+        Arc::clone(&guest),
+        Some((workload, vm)),
+    )
+    .unwrap();
+    guest.set_running(true);
+    UntilEndServer {
+        guest,
+        server,
+        ended,
+        again,
+        wrote,
+    }
+}
+
+#[test]
+fn a_host_half_close_reaches_the_workload_which_still_answers() {
+    let dir = tempfile::Builder::new().prefix("g").tempdir().unwrap();
+    let serving = until_end(dir.path(), false);
+    let (mut reader, mut writer) = connect(&dir.path().join("h.sock"), FORWARD_PORT);
+    writer.write_all(b"FORWARD 8080 100\nping").unwrap();
+    // The host's half-close: the workload reads the end of its request and answers.
+    writer.shutdown(std::net::Shutdown::Write).unwrap();
+    serving.ended.recv_timeout(Duration::from_secs(5)).unwrap();
+    let mut answer = String::new();
+    reader.read_to_string(&mut answer).unwrap();
+    assert_eq!(answer, "OK\nPING");
+    serving.server.stop();
+}
+
+#[test]
+fn the_server_stop_ends_a_half_closed_connection_the_workload_holds() {
+    let dir = tempfile::Builder::new().prefix("g").tempdir().unwrap();
+    let serving = until_end(dir.path(), true);
+    let (mut reader, mut writer) = connect(&dir.path().join("h.sock"), FORWARD_PORT);
+    writer.write_all(b"FORWARD 8080 100\nping").unwrap();
+    writer.shutdown(std::net::Shutdown::Write).unwrap();
+    serving.ended.recv_timeout(Duration::from_secs(5)).unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line, "OK\n");
+    // The workload still holds its end, answered and silent: the VM's end ends the connection
+    // with no move of the workload's, so a write it makes then finds its peer gone.
+    serving.server.stop();
+    serving.guest.end();
+    std::thread::sleep(Duration::from_millis(500));
+    serving.again.send(()).unwrap();
+    let late = serving.wrote.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(late.is_err(), "the connection outlived the server's stop");
+}

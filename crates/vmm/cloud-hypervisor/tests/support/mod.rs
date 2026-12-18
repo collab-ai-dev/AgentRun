@@ -785,9 +785,3 @@ impl HostView for FakeHost {
 pub fn identity_of(path: &Path) -> FileIdentity {
     FileIdentity::of_path(path).unwrap()
 }
-
-/// Makes a Unix socket at `path`, as a file server's socket is: a jailed VMM is lent each file
-/// server's socket, and a path that is not one is refused.
-pub fn socket_file(path: &Path) {
-    std::os::unix::net::UnixListener::bind(path).unwrap();
-}

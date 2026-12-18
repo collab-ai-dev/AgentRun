@@ -181,15 +181,39 @@ pub(crate) struct Server {
 
 type Streams = Arc<Mutex<HashMap<u64, UnixStream>>>;
 
+/// The key of a connection's workload end among its server's streams: the connection's key with
+/// its top bit set.
+const WORKLOAD_END: u64 = 1 << 63;
+
 /// A connection's place among its server's streams, given up when the connection ends.
 struct Held {
     id: u64,
     streams: Streams,
+    stop: Arc<AtomicBool>,
+}
+
+impl Held {
+    /// Ends `end`, the workload's end of the connection, too when the server stops: a connection
+    /// the host half-closed still waits on it.
+    fn hold_workload(&self, end: &UnixStream) -> io::Result<()> {
+        let copy = end.try_clone()?;
+        let mut streams = self.streams.lock();
+        // The server sets its stop before it ends its streams under this lock: a stop either
+        // finds the end among them or is seen here.
+        if self.stop.load(Ordering::SeqCst) {
+            let _ = copy.shutdown(std::net::Shutdown::Both);
+        } else {
+            streams.insert(self.id | WORKLOAD_END, copy);
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        self.streams.lock().remove(&self.id);
+        let mut streams = self.streams.lock();
+        streams.remove(&self.id);
+        streams.remove(&(self.id | WORKLOAD_END));
     }
 }
 
@@ -224,7 +248,7 @@ impl Server {
             let ports = Arc::clone(&ports);
             let workload = workload.clone();
             std::thread::spawn(move || {
-                let _ = connection(stream, &guest, &ports, workload);
+                let _ = connection(stream, &guest, &ports, workload, &held);
                 drop(held);
             });
         })
@@ -270,6 +294,7 @@ impl Server {
                     let held = Held {
                         id: next,
                         streams: Arc::clone(&streams),
+                        stop: Arc::clone(&stop),
                     };
                     each(stream, held);
                 }
@@ -285,6 +310,7 @@ fn connection(
     guest: &Arc<SimulatedGuest>,
     ports: &AtomicU32,
     workload: Option<(Arc<dyn GuestWorkload>, BackendId)>,
+    held: &Held,
 ) -> io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream;
@@ -299,7 +325,7 @@ fn connection(
             let local = ports.fetch_add(1, Ordering::SeqCst);
             writer.write_all(connect_reply(local).as_bytes())?;
             match workload {
-                Some((workload, vm)) => relay(reader, writer, guest, &*workload, vm),
+                Some((workload, vm)) => relay(reader, writer, guest, &*workload, vm, held),
                 None => agent(&mut reader, &mut writer, guest),
             }
         }
@@ -309,6 +335,7 @@ fn connection(
             if let Some((workload, vm)) = workload {
                 let (ours, theirs) = UnixStream::pair()?;
                 if workload.serve_forward(vm, theirs) {
+                    held.hold_workload(&ours)?;
                     return carry(reader, writer, guest, ours);
                 }
             }
@@ -334,15 +361,19 @@ fn relay(
     guest: &Arc<SimulatedGuest>,
     workload: &dyn GuestWorkload,
     vm: BackendId,
+    held: &Held,
 ) -> io::Result<()> {
     let (ours, theirs) = UnixStream::pair()?;
     workload.serve_agent(vm, theirs);
+    held.hold_workload(&ours)?;
     carry(reader, writer, guest, ours)
 }
 
 /// Carries a host connection to the workload's end `ours` of a stream pair and back, each chunk
-/// only while the guest's vCPUs run, so a stopped guest answers nothing; the end of either
-/// side, or of the guest, ends both.
+/// only while the guest's vCPUs run, so a stopped guest answers nothing. The end of one side's
+/// stream is passed on as a half-close, as the guest's agent passes it: the other side reads the
+/// end and may still send, and the connection ends once both sides ended. A failed read or write,
+/// or the guest's end, ends both.
 fn carry(
     reader: BufReader<UnixStream>,
     mut writer: UnixStream,
@@ -356,37 +387,47 @@ fn carry(
         let guest = Arc::clone(guest);
         let to_host_end = host_side.try_clone()?;
         std::thread::spawn(move || {
-            let mut chunk = vec![0u8; 64 * 1024];
-            while let Ok(read) = from_guest.read(&mut chunk) {
-                if read == 0 || !guest.wait_running() {
-                    break;
-                }
-                if writer.write_all(&chunk[..read]).is_err() {
-                    break;
-                }
+            if copy_until_end(&mut from_guest, &mut writer, &guest) {
+                let _ = to_host_end.shutdown(std::net::Shutdown::Write);
+            } else {
+                let _ = to_host_end.shutdown(std::net::Shutdown::Both);
+                let _ = from_guest.shutdown(std::net::Shutdown::Both);
             }
-            let _ = to_host_end.shutdown(std::net::Shutdown::Both);
-            let _ = from_guest.shutdown(std::net::Shutdown::Both);
         })
     };
     let buffered = reader.buffer().to_vec();
-    if !buffered.is_empty() && to_guest.write_all(&buffered).is_err() {
-        let _ = to_guest.shutdown(std::net::Shutdown::Both);
-    }
     let mut inbound = reader.into_inner();
-    let mut chunk = vec![0u8; 64 * 1024];
-    while let Ok(read) = inbound.read(&mut chunk) {
-        if read == 0 || !guest.wait_running() {
-            break;
-        }
-        if to_guest.write_all(&chunk[..read]).is_err() {
-            break;
-        }
+    let ended = (buffered.is_empty() || to_guest.write_all(&buffered).is_ok())
+        && copy_until_end(&mut inbound, &mut to_guest, guest);
+    if ended {
+        // The host's half-close: the guest may still answer, until its own side ends.
+        let _ = to_guest.shutdown(std::net::Shutdown::Write);
+    } else {
+        let _ = to_guest.shutdown(std::net::Shutdown::Both);
+        let _ = host_side.shutdown(std::net::Shutdown::Both);
     }
+    let _ = outbound.join();
     let _ = to_guest.shutdown(std::net::Shutdown::Both);
     let _ = host_side.shutdown(std::net::Shutdown::Both);
-    let _ = outbound.join();
     Ok(())
+}
+
+/// Copies `from` into `to`, each chunk once the guest's vCPUs run: true where `from` ended (a
+/// half-close to pass on), false where a read or a write failed or the guest ended.
+fn copy_until_end(from: &mut impl Read, to: &mut impl Write, guest: &SimulatedGuest) -> bool {
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        match from.read(&mut chunk) {
+            Ok(0) => return true,
+            Ok(read) => {
+                if !guest.wait_running() || to.write_all(&chunk[..read]).is_err() {
+                    return false;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
 }
 
 /// Reads one line of at most `max` bytes, its newline included; `None` for a longer or cut one.

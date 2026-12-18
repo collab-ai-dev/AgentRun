@@ -79,12 +79,14 @@ Main's run measured nothing, for three harness faults:
    entry in either data directory) and passed.
 
 0fd2c39 fixes them: the node's two data directories sit on the host's two disks; every guest call is one bounded HTTP/1.1
-request; a create refused for capacity fails at once (nothing frees room within a burst) and other retryable refusals are counted;
-each burst prints its retries and failures by class; each template is probed before the bursts, and its flat memory image must
-hold first reads within 60 s; the scenario's bound is 3 h. 83e0f38 passes a Firecracker port stream's
+request; a create refused for capacity fails at once (nothing frees room within a burst) and other retryable refusals are sent
+again and counted; each burst prints its retries and failures by class; each template is probed before the bursts, and its flat
+memory image must hold first reads within 60 s; the scenario's bound is 3 h. 83e0f38 passes a Firecracker port stream's
 half-close both ways. ce4c068 aligns the scenario further with sandbox-lab's: usable is probed through the image's shell
-service, a connection for each create stands before the clock starts, each create is sent once, and each guest must have been
-served from its startup checkpoint.
+service, a connection for each create stands before the clock starts, each send of a create is one request (the client's own
+retries are off, so every refusal is counted), and each guest must have been served from its startup checkpoint. A guest call is
+bounded by 10 s within its step's 300 s, so a call that hangs is asked again rather than spending the step. The burst's own check
+(`sent_again_self_check`, run first by `r1.burst.1000` on any backend) holds which refusals are sent again.
 
 For the gap itself, two of the node's costs were found on the start's path, both fixed in a99bc0f:
 

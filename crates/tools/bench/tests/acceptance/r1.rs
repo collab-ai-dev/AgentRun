@@ -249,7 +249,20 @@ pub fn catalog() -> Vec<Scenario> {
             burst_simulated,
         )
         .within(Duration::from_secs(300)),
+        Scenario::run(
+            "r1.harness.self-check",
+            "R1",
+            "The harness's own readings: a stocked or building VMM is not counted as hosting a VM, and a scenario whose slot was taken back starts no process past a start under way",
+            harness_self_check,
+        ),
     ]
+}
+
+/// The harness's own checks of what the scenarios over a real backend lean on: the count of a
+/// node's VMMs that host a VM, and the take-back of a slot from a scenario that never answered.
+fn harness_self_check() -> Outcome {
+    crate::real::hosts_a_vm_self_check()?;
+    crate::slot::self_check()
 }
 
 fn node() -> Result<Node, String> {

@@ -7,7 +7,7 @@ status: closed
 opened: 2026-12-11
 milestone: none
 closed: 2026-12-17
-resolution: fixed in 3d02b73 (`RealHost::live` counts only the VMMs that host a VM: not one whose run directory keeps the stock's pool marker, nor one without an owner manifest changed within the last 2 s)
+resolution: fixed in 3d02b73 (`RealHost::live` counts only the VMMs that host a VM: not one whose run directory keeps the stock's pool marker, nor one without an owner manifest changed within the last 2 s); the lab check, the functional acceptance on both backends with a stock of 16 against a run without one, is carried by issue 0235
 ---
 
 ## Summary
@@ -54,8 +54,10 @@ The located cause: a stocked VMM's leaf holds a process, so `RealHost::live` cou
 (`crates/tools/bench/tests/acceptance/real.rs`) keeps only the VMMs for which `hosts_a_vm` holds. A stocked VMM's run
 directory keeps its pool marker until a start claims it. A VMM the stock is still building has neither the marker nor an
 owner manifest, and is counted only once its run directory has not changed for `BUILDING_AGE` (2 s), so a VMM a failed start
-left behind is still counted. On main's lab run of 2026-12-17, without a stock, the four scenarios above passed on both
-backends.
+left behind is still counted. `hosts_a_vm_self_check`, which `r1.harness.self-check` runs on any backend, holds those four
+cases over a run directory of its own: a fresh one without marker or manifest is not counted, the same one past
+`BUILDING_AGE` is, one with the pool marker is not, and one with an owner manifest is. On main's lab run of 2026-12-17,
+without a stock, the four scenarios above passed on both backends.
 
 ## Proposed next steps
 
@@ -64,13 +66,14 @@ backends.
 
 ## Acceptance criteria
 
-- [x] `RealHost::live` leaves out stocked VMMs and VMMs still being built.
+- [x] `RealHost::live` leaves out stocked VMMs and VMMs still being built (`hosts_a_vm_self_check`).
 - [ ] With a stock of 16, the functional acceptance fails no scenario it passes without one.
 
 ## References
 
-- Code: `crates/tools/bench/tests/acceptance/real.rs` (`RealHost::live`, `hosts_a_vm`, `BUILDING_AGE`),
-  `crates/tools/bench/tests/acceptance/node.rs` and `cell.rs` (`live_vmms`).
-- Scenarios: `r1.lifecycle.kill`, `r1.restart.k1-kill`, `r3.evacuation`, `v01.managed-late-requests`.
+- Code: `crates/tools/bench/tests/acceptance/real.rs` (`RealHost::live`, `hosts_a_vm`, `BUILDING_AGE`,
+  `hosts_a_vm_self_check`), `crates/tools/bench/tests/acceptance/node.rs` and `cell.rs` (`live_vmms`).
+- Scenarios: `r1.lifecycle.kill`, `r1.restart.k1-kill`, `r3.evacuation`, `v01.managed-late-requests`,
+  `r1.harness.self-check`.
 - Found during the acceptance harness work on feat/align, where it was issue 0191; restored on 2026-12-17 under its new
   number.

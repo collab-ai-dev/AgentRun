@@ -707,12 +707,17 @@ impl Proc {
         notify: Option<&Path>,
         launch: Launch,
     ) -> Result<Proc, String> {
-        if crate::slot::abandoned() {
-            return Err(
-                "the scenario never answered and its slot went to the next: it starts no process"
-                    .to_owned(),
-            );
-        }
+        // A worker that takes the slot back stops the slot's nodes next: a process this start
+        // makes is one that stop finds, and none starts after it.
+        crate::slot::unless_abandoned(|| Proc::start(args, log, notify, launch))
+    }
+
+    fn start(
+        args: &[&str],
+        log: &Path,
+        notify: Option<&Path>,
+        launch: Launch,
+    ) -> Result<Proc, String> {
         let kit = kit()?;
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -1410,6 +1415,51 @@ pub fn hosts_a_vm(system_dir: &Path, backend: BackendId, now: SystemTime) -> boo
     }
     let changed = std::fs::metadata(run.path()).and_then(|meta| meta.modified());
     !changed.is_ok_and(|at| now.duration_since(at).unwrap_or_default() < BUILDING_AGE)
+}
+
+/// [`hosts_a_vm`]'s own check over a run directory of a system directory of its own: a VMM with
+/// neither the pool marker nor an owner manifest hosts none while its directory changed within
+/// [`BUILDING_AGE`] and one past it; with the stock's pool marker, none; with an owner manifest,
+/// one.
+pub fn hosts_a_vm_self_check() -> Result<(), String> {
+    let system = tempfile::Builder::new()
+        .prefix("hosts-a-vm")
+        .tempdir()
+        .map_err(|e| format!("the VMM count's self-check directory: {e}"))?;
+    let backend = BackendId::new(agentrun_identity::BackendKind::Firecracker, 0x5e1f, 1)
+        .map_err(|e| e.to_string())?;
+    let run = agentrun_vmm_driver::jail::run_dir::RunDir::new(system.path(), backend);
+    run.create(None)
+        .map_err(|e| format!("a run directory: {e}"))?;
+    let write = |path: PathBuf| std::fs::write(&path, b"{}").map_err(|e| format!("{e}"));
+    let fresh = SystemTime::now();
+    let aged = fresh + BUILDING_AGE + Duration::from_secs(10);
+    let check = |holds: bool, what: &str| {
+        if holds {
+            Ok(())
+        } else {
+            Err(format!("the VMM count: {what}"))
+        }
+    };
+    check(
+        !hosts_a_vm(system.path(), backend, fresh),
+        "a VMM the stock is still building is counted as hosting a VM",
+    )?;
+    check(
+        hosts_a_vm(system.path(), backend, aged),
+        "a VMM a failed start left behind is not counted",
+    )?;
+    write(run.pool_marker())?;
+    check(
+        !hosts_a_vm(system.path(), backend, aged),
+        "a stocked VMM is counted as hosting a VM",
+    )?;
+    std::fs::remove_file(run.pool_marker()).map_err(|e| format!("{e}"))?;
+    write(run.owner_manifest())?;
+    check(
+        hosts_a_vm(system.path(), backend, SystemTime::now()),
+        "a VMM with its owner manifest is not counted",
+    )
 }
 
 /// Whether a group or any group under it holds a process.

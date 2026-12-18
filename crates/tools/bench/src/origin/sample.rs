@@ -184,10 +184,6 @@ fn node_processes() -> Vec<ProcessStat> {
     stats
 }
 
-#[cfg(test)]
-#[path = "sample.test.rs"]
-mod tests;
-
 /// How often the peak's sampler reads the remote process's proportional set.
 const PEAK_EVERY: Duration = Duration::from_secs(1);
 
@@ -451,3 +447,7 @@ impl PeakWatch {
         peak
     }
 }
+
+#[cfg(test)]
+#[path = "sample.test.rs"]
+mod tests;

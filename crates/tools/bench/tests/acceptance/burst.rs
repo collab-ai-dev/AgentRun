@@ -34,10 +34,11 @@
 //! followed until usable, then deleted, and its flat memory image must hold first reads within a
 //! minute.
 //!
-//! Every step of a guest is asked again a [`POLL`] apart until [`USABLE_BOUND`]; a call is
-//! bounded by its step's bound, never by a shorter timeout of its own. A create is sent once: a
-//! refusal for capacity fails it at once (the burst is under the node's restore bound, so nothing
-//! frees any), another retryable refusal is sent again and counted. Each burst prints how many
+//! Every step of a guest is asked again a [`POLL`] apart until [`USABLE_BOUND`]; each call of a
+//! guest's service is bounded by [`app::CALL`] within it, so an exchange that hangs is asked
+//! again. Each send of a create is one request (the client retries nothing of its own): a refusal
+//! for capacity fails the create at once (the burst is under the node's restore bound, so nothing
+//! frees any), and another retryable refusal is sent again and counted. Each burst prints how many
 //! were, and its failures by class.
 //!
 //! The node runs two data directories, one on each of the host's two data disks: under the run's
@@ -411,10 +412,36 @@ async fn within<T>(
         .unwrap_or_else(|_| Err("no answer within the step's bound".to_owned()))
 }
 
-/// A create of `template`'s startup checkpoint, sent again while the node answers it retryable
-/// for a reason the burst can outlast (a full lane), up to `deadline`; `retried` counts those
-/// answers. A refusal for capacity is the create's failure at once: the burst is under the
-/// node's restore bound, so within it nothing frees any.
+/// Whether a create refused with `status`, its body's `retryable` and its `code` is sent again:
+/// a retryable refusal is, for a reason the burst can outlast (a full lane), but not one for
+/// capacity: the burst is under the node's restore bound, so within it nothing frees any.
+fn sent_again(status: Option<u16>, retryable: bool, code: &str) -> bool {
+    (status == Some(503) || retryable) && code != "capacity_unavailable"
+}
+
+/// The creates' own check of which refusals are sent again.
+fn sent_again_self_check() -> Outcome {
+    let cases = [
+        (Some(503), true, "capacity_unavailable", false),
+        (Some(503), false, "capacity_unavailable", false),
+        (Some(503), false, "lane_full", true),
+        (Some(429), true, "rate_limited", true),
+        (Some(400), false, "invalid_request", false),
+        (None, false, "", false),
+    ];
+    for (status, retryable, code, again) in cases {
+        ensure!(
+            sent_again(status, retryable, code) == again,
+            "a create refused {status:?} `{code}` (retryable {retryable}) is {}sent again",
+            if again { "not " } else { "" }
+        );
+    }
+    Ok(())
+}
+
+/// A create of `template`'s startup checkpoint, sent again while the node answers it a refusal
+/// [`sent_again`] holds, up to `deadline`; `retried` counts those answers. Any other refusal is
+/// the create's failure at once.
 async fn create(
     client: &Client,
     template: &str,
@@ -432,10 +459,9 @@ async fn create(
             Err(error) => {
                 let class = class_of(&error);
                 runs.record("create", &class);
-                let retryable =
-                    error.status() == Some(503) || error.body().is_some_and(|body| body.retryable);
-                let capacity = crate::steps::code_of(&error) == "capacity_unavailable";
-                if retryable && !capacity && Instant::now() < deadline {
+                let retryable = error.body().is_some_and(|body| body.retryable);
+                let code = crate::steps::code_of(&error);
+                if sent_again(error.status(), retryable, &code) && Instant::now() < deadline {
                     *retried += 1;
                     tokio::time::sleep(Duration::from_millis(500)).await;
                     continue;
@@ -1260,6 +1286,8 @@ fn probe_each(
 }
 
 pub fn burst_1000() -> Outcome {
+    app::self_check()?;
+    sent_again_self_check()?;
     crate::real::needs_real(
         "the pass condition is a count of real KVM guests on the release's host class",
     )?;
@@ -1363,7 +1391,8 @@ pub fn burst_1000() -> Outcome {
             unsettled.len(),
             &unsettled[..unsettled.len().min(SHOWN)]
         );
-        // Each create is sent once and waits as long as the burst may.
+        // Each send of a create is one request, which waits as long as the burst may: a resend is
+        // the burst's own, and counted.
         let client = node.client_once(CREATE_BOUND + Duration::from_secs(60))?;
         let lister = node.client()?;
         // Each template once, before any burst: usable, and its first reads held.

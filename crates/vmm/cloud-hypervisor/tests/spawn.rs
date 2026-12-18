@@ -315,7 +315,9 @@ fn a_spawned_vmm_runs_jailed_in_its_leaf_and_its_exit_is_seen() {
             status
         };
         assert_eq!(cat(3, false), ExitStatus::Exited(0), "its own delta");
-        assert_ne!(cat(4, true), ExitStatus::Exited(0), "another VM's delta");
+        // Busybox's `cat` exits 1 for a file it cannot open: any other status is a fault of the
+        // spawn or the applet, not the refusal.
+        assert_eq!(cat(4, true), ExitStatus::Exited(1), "another VM's delta");
     }
 
     // The Cloud Hypervisor binary itself, where one is named: spawned as the node spawns it,

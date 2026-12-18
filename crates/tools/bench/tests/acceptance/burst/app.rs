@@ -131,10 +131,24 @@ pub fn class_of(error: &agentrun_sdk::Error) -> String {
     }
 }
 
+/// How long one call of a guest's service may take. A call past it is cut, and its step asks
+/// again within the step's own bound: one exchange that hangs (a forward lost, a service that took
+/// the connection and never answers) costs its step this bound, not the whole step.
+pub const CALL: Duration = Duration::from_secs(10);
+
+/// The bound of a call begun at `now` within a step that ends at `deadline`: [`CALL`], or what is
+/// left of the step where that is less, never zero.
+pub fn call_bound(deadline: Instant, now: Instant) -> Duration {
+    deadline
+        .saturating_duration_since(now)
+        .min(CALL)
+        .max(Duration::from_millis(1))
+}
+
 /// One HTTP/1.1 request to guest `port` of `target`'s sandbox, on its loopback, through the
 /// node's ingress, on a stream of its own: the status and the body. The answer is framed by its
-/// length, so the call never waits for the guest's close. A call is bounded only by its step's
-/// `deadline`: a timeout shorter than the step would make the step measure its own retries.
+/// length, so the call never waits for the guest's close. A call is bounded by
+/// [`call_bound`]: a step asks a call that hung again, until its own `deadline`.
 pub async fn call(
     client: &Client,
     target: &mut DataPlaneTarget,
@@ -179,14 +193,9 @@ pub async fn call(
             .to_bytes();
         Ok((status, answer))
     };
-    let left = deadline
-        .saturating_duration_since(Instant::now())
-        .max(Duration::from_millis(1));
-    match tokio::time::timeout(left, exchange).await {
+    match tokio::time::timeout(call_bound(deadline, Instant::now()), exchange).await {
         Ok(answer) => answer,
-        Err(_) => Err(format!(
-            "{method} {path} had no answer within the step's bound"
-        )),
+        Err(_) => Err(format!("{method} {path} had no answer within its bound")),
     }
 }
 
@@ -287,8 +296,9 @@ pub fn shell_answered(body: &[u8]) -> Result<(), String> {
     }
 }
 
-/// `line` without a terminal's control sequences: its CSI and OSC sequences and its other
-/// control characters but tabs.
+/// `line` without a terminal's control sequences: its CSI sequences, its OSC sequences (each ends
+/// at BEL or at the string terminator, `ESC \` or its 8-bit form), and its other control
+/// characters but tabs.
 fn unescaped(line: &str) -> String {
     let mut plain = String::with_capacity(line.len());
     let mut chars = line.chars();
@@ -303,10 +313,12 @@ fn unescaped(line: &str) -> String {
                     }
                 }
                 Some(']') => {
+                    let mut escape = false;
                     for c in chars.by_ref() {
-                        if c == '\u{7}' {
+                        if c == '\u{7}' || c == '\u{9c}' || (escape && c == '\\') {
                             break;
                         }
+                        escape = c == '\u{1b}';
                     }
                 }
                 _ => {}
@@ -665,3 +677,76 @@ pub fn memory_parts(stat: &str) -> MemoryParts {
 
 /// The idle window after a burst, before the marks are read.
 pub const IDLE_WINDOW: Duration = Duration::from_secs(120);
+
+/// The arm's own check of what it reads: the shell service's answer, with the terminal's echo
+/// and control sequences around the computed line or without them, and the bound of a call.
+pub fn self_check() -> Result<(), String> {
+    let answer = |output: &str, exit_code: i64| {
+        json!({"success": true, "data": {"output": output, "exit_code": exit_code}}).to_string()
+    };
+    let passes = [
+        ("the bare line", answer("42\n", 0)),
+        (
+            "the command's echo beside the line, CRLF",
+            answer("echo $((6 * 7))\r\n42\r\n", 0),
+        ),
+        (
+            "the line wrapped in CSI sequences",
+            answer("\u{1b}[?2004l\u{1b}[0m42\u{1b}[K\r\n", 0),
+        ),
+        (
+            "an OSC title ended by BEL",
+            answer("\u{1b}]0;user@guest: ~\u{7}42\r\n", 0),
+        ),
+        (
+            "an OSC title ended by ESC \\",
+            answer("\u{1b}]0;user@guest: ~\u{1b}\\42\r\n", 0),
+        ),
+        (
+            "an OSC title ended by the 8-bit terminator",
+            answer("\u{1b}]0;user@guest: ~\u{9c}42\r\n", 0),
+        ),
+        (
+            "a completed status that names no exit code",
+            json!({"data": {"stdout": "42\n", "status": "completed"}}).to_string(),
+        ),
+    ];
+    for (what, body) in passes {
+        shell_answered(body.as_bytes())
+            .map_err(|error| format!("the shell answer check refuses {what}: {error}"))?;
+    }
+    let refusals = [
+        ("only the command's echo", answer("echo $((6 * 7))\r\n", 0)),
+        ("the answer as part of a longer number", answer("420\n", 0)),
+        ("an OSC title left open", answer("\u{1b}]0;42\r\n", 0)),
+        ("an exit code of 1", answer("42\n", 1)),
+        (
+            "success false",
+            json!({"success": false, "data": {"output": "42\n", "exit_code": 0}}).to_string(),
+        ),
+        ("no JSON", "42\n".to_owned()),
+    ];
+    for (what, body) in refusals {
+        if shell_answered(body.as_bytes()).is_ok() {
+            return Err(format!("the shell answer check passes {what}"));
+        }
+    }
+    let now = Instant::now();
+    let bounds = [
+        (now + Duration::from_secs(300), CALL),
+        (now + Duration::from_secs(2), Duration::from_secs(2)),
+        (now, Duration::from_millis(1)),
+    ];
+    for (deadline, bound) in bounds {
+        let got = call_bound(deadline, now);
+        if got != bound {
+            return Err(format!(
+                "a call {} ms before its step's end is bounded by {} ms, not {} ms",
+                deadline.saturating_duration_since(now).as_millis(),
+                got.as_millis(),
+                bound.as_millis()
+            ));
+        }
+    }
+    Ok(())
+}
