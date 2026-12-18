@@ -125,9 +125,22 @@ fn bootstrapped_chain(
     std::collections::HashMap<agentrun_artifact_format::ObjectName, Vec<u8>>,
 ) {
     let (text, objects) = crate::testkit::disk_chain(4 << 20, &[]);
+    with_bootstrap(&text, objects, inline)
+}
+
+/// The chain `text` over `objects` with a bootstrap that declares every extent its open reads,
+/// carried inline or not.
+fn with_bootstrap(
+    text: &str,
+    objects: Vec<(agentrun_artifact_format::ObjectName, Vec<u8>)>,
+    inline: bool,
+) -> (
+    String,
+    std::collections::HashMap<agentrun_artifact_format::ObjectName, Vec<u8>>,
+) {
     let held: std::collections::HashMap<_, _> = objects.into_iter().collect();
     let log = Arc::new(parking_lot::Mutex::new(Vec::new()));
-    open_disk(&text, |object: ObjectRef| Logged {
+    open_disk(text, |object: ObjectRef| Logged {
         name: object.name,
         bytes: held.get(&object.name).cloned().unwrap_or_default(),
         log: Arc::clone(&log),
@@ -659,4 +672,213 @@ fn a_chain_read_whose_run_is_not_in_the_cache_answers_from_the_bytes_its_warm_de
             assert!(broker.stats().cache_writes_skipped > 0);
         }
     }
+}
+
+/// A sparse cache that counts its calls that may open an entry or wait on the disk.
+#[derive(Debug)]
+struct Waits {
+    inner: Arc<agentrun_remote_reads::SparseCache>,
+    waits: std::sync::atomic::AtomicUsize,
+}
+
+impl Waits {
+    fn wait(&self) {
+        self.waits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn waited(&self) -> usize {
+        self.waits.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl agentrun_remote_reads::ChunkStore for Waits {
+    fn records(
+        &self,
+        object: &ObjectRef,
+        range: std::ops::Range<u64>,
+    ) -> std::io::Result<Vec<agentrun_artifact_format::ChunkRecord>> {
+        self.wait();
+        self.inner.records(object, range)
+    }
+
+    fn read(&self, object: &ObjectRef, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        self.wait();
+        self.inner.read(object, offset, buf)
+    }
+
+    fn write_run(
+        &self,
+        object: &ObjectRef,
+        first: u64,
+        run: &[bytes::Bytes],
+    ) -> std::io::Result<()> {
+        self.wait();
+        self.inner.write_run(object, first, run)
+    }
+
+    fn clear(&self, object: &ObjectRef, range: std::ops::Range<u64>) -> std::io::Result<()> {
+        self.wait();
+        self.inner.clear(object, range)
+    }
+
+    fn known_present(&self, object: &ObjectRef, range: std::ops::Range<u64>) -> bool {
+        self.inner.known_present(object, range)
+    }
+
+    fn read_known(&self, object: &ObjectRef, offset: u64, buf: &mut [u8]) -> std::io::Result<bool> {
+        self.wait();
+        self.inner.read_known(object, offset, buf)
+    }
+
+    fn read_known_now(
+        &self,
+        object: &ObjectRef,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> std::io::Result<bool> {
+        self.inner.read_known_now(object, offset, buf)
+    }
+
+    fn records_now(
+        &self,
+        object: &ObjectRef,
+        range: std::ops::Range<u64>,
+    ) -> std::io::Result<Option<Vec<agentrun_artifact_format::ChunkRecord>>> {
+        self.inner.records_now(object, range)
+    }
+
+    fn read_now(&self, object: &ObjectRef, offset: u64, buf: &mut [u8]) -> std::io::Result<bool> {
+        self.inner.read_now(object, offset, buf)
+    }
+
+    fn copy_whole(
+        &self,
+        object: &ObjectRef,
+        to: &std::fs::File,
+    ) -> std::io::Result<agentrun_remote_reads::WholeCopy> {
+        self.wait();
+        self.inner.copy_whole(object, to)
+    }
+
+    fn hold(&self, name: &agentrun_artifact_format::ObjectName) {
+        self.inner.hold(name);
+    }
+
+    fn let_go(&self, name: &agentrun_artifact_format::ObjectName) {
+        self.inner.let_go(name);
+    }
+}
+
+#[test]
+fn a_ring_thread_s_look_at_a_chain_read_opens_no_entry_and_waits_on_nothing() {
+    use agentrun_remote_reads::{
+        BrokerConfig, BrokerKind, BrokerSettings, ByteRoom, ChunkStore, Engine, EngineSettings,
+        RangeBroker, ReadKind, RemoteSource, SparseCache,
+    };
+    use agentrun_ublk::{Detached, Handed};
+    use std::sync::atomic::Ordering;
+
+    let mut data = vec![0u8; 4 << 20];
+    for (index, block) in data.chunks_mut(4096).enumerate() {
+        block.fill((index % 251) as u8 + 1);
+    }
+    let mut lower = agentrun_layer_codec::LayerEncoder::new(Vec::new(), 8 << 20).unwrap();
+    lower.data(0, &data).unwrap();
+    let lower = lower.finish().unwrap().0;
+    let (text, objects) = crate::testkit::disk_chain_of(8 << 20, vec![lower], &[]);
+    let object = ObjectRef::new(objects[0].0, objects[0].1.len() as u64);
+    // Its open reads only what its document carries: no read of the broker opens the entry.
+    let (text, _) = with_bootstrap(&text, objects.clone(), true);
+    let serving = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let dir = crate::testkit::nowait_tempdir();
+    let origin = crate::testkit::MemorySource::with(objects);
+    let broker_over = |cache: Arc<dyn ChunkStore>| {
+        let _entered = serving.enter();
+        RangeBroker::new(
+            Engine::new(EngineSettings::default()),
+            BrokerConfig {
+                settings: BrokerSettings {
+                    kind: BrokerKind::Disk,
+                    readahead: false,
+                    ..BrokerSettings::default()
+                },
+                complete: Vec::new(),
+                cache: Some(cache),
+                sources: vec![Arc::clone(&origin) as Arc<dyn RemoteSource>],
+                peers: None,
+            },
+            serving.handle().clone(),
+        )
+        .unwrap()
+    };
+    {
+        // An earlier process cached the layer whole.
+        let earlier = broker_over(Arc::new(
+            SparseCache::new(&dir.path().join("sparse")).unwrap(),
+        ));
+        serving
+            .block_on(earlier.warm_as(&object, 0, object.size, ReadKind::Fill))
+            .unwrap();
+    }
+    let fetched = origin.fetches.load(Ordering::SeqCst);
+    let inner = Arc::new(SparseCache::new(&dir.path().join("sparse")).unwrap());
+    let cache = Arc::new(Waits {
+        inner: Arc::clone(&inner),
+        waits: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let broker = broker_over(Arc::clone(&cache) as Arc<dyn ChunkStore>);
+    let (_, reader) = super::open_disk_kept_with(
+        &text,
+        None,
+        |wanted| crate::driver::read_granted_at_once(&broker, &[], wanted),
+        |object| broker.byte_source(object, ReadKind::Guest),
+    )
+    .unwrap();
+    let opened = || inner.counters().opened.load(Ordering::SeqCst);
+    assert_eq!(opened(), 0, "the chain opened over its bootstrap alone");
+    // The device reads' runtime, driven only once the ring thread's look is over.
+    let reads = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let backing = super::ChainBacking::waiting(
+        reader,
+        super::WaitingReads {
+            broker: broker.clone(),
+            objects: vec![object],
+            runtime: reads.handle().clone(),
+            room: ByteRoom::new(256 << 20),
+            blocking: serving.handle().clone(),
+            kind: crate::metrics::WaitingKind::Disk,
+        },
+    );
+    let offset = (2 << 20) + 3 * 4096;
+    let (answered, answer) = tokio::sync::oneshot::channel();
+    let done = Detached::new(move |buf, read| {
+        let _ = answered.send((buf, read.is_ok()));
+    });
+    assert!(
+        matches!(
+            agentrun_ublk::BlockBacking::read_detached(&backing, offset, 4096, done),
+            Handed::Started
+        ),
+        "bytes it cannot tell are held without waiting are lacking"
+    );
+    assert_eq!(opened(), 0, "the ring thread's look opens no entry");
+    assert_eq!(cache.waited(), 0, "nor makes a call that may wait");
+    // The task looks where it may wait, finds the bytes held and fetches nothing.
+    let (buf, read) = reads.block_on(answer).unwrap();
+    assert!(read, "the read failed");
+    let at = offset as usize;
+    assert!(buf == data[at..at + 4096], "the read's bytes");
+    assert_eq!(
+        origin.fetches.load(Ordering::SeqCst),
+        fetched,
+        "nothing is fetched"
+    );
+    assert_eq!(opened(), 1);
 }

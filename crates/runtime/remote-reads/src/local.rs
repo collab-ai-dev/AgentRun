@@ -40,6 +40,13 @@ pub trait CompleteObjects: Send + Sync + fmt::Debug {
         let _ = object;
         false
     }
+
+    /// [`CompleteObjects::holds`] from a thread that may not wait: only a file open now; `false`
+    /// where the store cannot tell without opening one. The default cannot tell.
+    fn holds_now(&self, object: &ObjectRef) -> bool {
+        let _ = object;
+        false
+    }
 }
 
 /// How a directory names its objects.
@@ -172,6 +179,17 @@ impl CompleteObjects for CompleteDirectory {
 
     fn holds(&self, object: &ObjectRef) -> bool {
         self.file(object).is_ok_and(|file| file.is_some())
+    }
+
+    fn holds_now(&self, object: &ObjectRef) -> bool {
+        let key = (object.name, object.size, object.copy);
+        matches!(
+            self.open
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&key),
+            Some(Slot::Open(_))
+        )
     }
 }
 

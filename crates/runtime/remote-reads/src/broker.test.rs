@@ -1761,7 +1761,7 @@ async fn a_guests_warm_hands_its_read_the_bytes_whose_write_lags() {
     let mut delivered = broker.warm_guest(&o, 2 * K + 10, 3 * K).await.unwrap();
     assert_eq!(delivered.len(), 1);
     assert!(
-        held(&broker, &o, 2 * K + 10, 3 * K as usize, None).is_none(),
+        !broker.holds(&o, 2 * K + 10, 3 * K),
         "the run is not in the cache"
     );
     let faulted = broker.stats().faulted_bytes;
@@ -1922,7 +1922,7 @@ async fn a_held_read_takes_its_parts_from_the_cache_and_the_flights_handed_back(
     settle(&broker, &o).await;
     cache.shut(true);
     let mut delivered = broker.warm_guest(&o, K, K).await.unwrap();
-    assert!(held(&broker, &o, K - 100, 200, None).is_none());
+    assert!(!broker.holds(&o, K, K), "the run is not in the cache");
     let got = held(&broker, &o, K - 100, 200, Some(&mut delivered));
     assert_eq!(
         got.as_deref(),
@@ -1932,4 +1932,139 @@ async fn a_held_read_takes_its_parts_from_the_cache_and_the_flights_handed_back(
     cache.shut(false);
     drop(delivered);
     settle(&broker, &o).await;
+}
+
+// The two tests below open the gate before they assert: a runtime dropped while a write it
+// holds waits would wait for it for good.
+
+/// Whether `task` finishes within `rounds` turns of the clock moved on by hand: a write held
+/// shut on a blocking thread keeps the paused clock from moving by itself.
+async fn finishes<T>(task: &tokio::task::JoinHandle<T>, rounds: usize) -> bool {
+    for _ in 0..rounds {
+        if task.is_finished() {
+            return true;
+        }
+        tokio::time::advance(Duration::from_millis(1)).await;
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    task.is_finished()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_held_read_takes_the_bytes_of_a_run_whose_write_is_behind_it_from_the_table() {
+    let dir = crate::nowait::nowait_tempdir();
+    let o = object(104, 32 * K);
+    let data = pattern(32 * K as usize, 104);
+    let fake = Arc::new(Fake::new(&[(o, &data)]));
+    let (broker, cache) = lagging_broker(&dir, &fake, EngineSettings::default());
+    cache.shut(true);
+    // Another read fetched the run; its cache write is behind it.
+    let got = read(&broker, &o, 2 * K, K as usize, ReadKind::Guest)
+        .await
+        .unwrap();
+    let in_table = broker.flights_of(&o).len();
+    let cached = broker.holds(&o, 2 * K, K);
+    // A held read made outside any serve finds the flight in the table and takes its bytes.
+    let faulted = broker.stats().faulted_bytes;
+    let from_flight = held(&broker, &o, 2 * K + 10, 100, None);
+    let faulted_after = broker.stats().faulted_bytes;
+    // Bytes no flight holds and the cache lacks still decline.
+    let lacking = held(&broker, &o, 20 * K, 10, None);
+    let requests = fake.requests().len();
+    // A withdrawn run serves nothing.
+    let withdrawing = {
+        let broker = broker.clone();
+        tokio::spawn(async move { broker.withdraw(&o, 2 * K, 10).await })
+    };
+    while !broker.flights_of(&o).is_empty() {
+        tokio::task::yield_now().await;
+    }
+    let withdrawn = held(&broker, &o, 2 * K + 10, 100, None);
+    cache.shut(false);
+    withdrawing.await.unwrap().unwrap();
+    assert_eq!(got, &data[2 * K as usize..3 * K as usize]);
+    assert_eq!(in_table, 1);
+    assert!(!cached, "the run is not in the cache");
+    assert_eq!(
+        from_flight.as_deref(),
+        Some(&data[2 * K as usize + 10..2 * K as usize + 110])
+    );
+    assert_eq!(faulted_after, faulted + 100);
+    assert!(lacking.is_none());
+    assert_eq!(requests, 1, "fetched once");
+    assert!(withdrawn.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_playback_warm_answers_once_its_run_lands_and_a_fill_s_once_it_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = object(105, 32 * K);
+    let data = pattern(32 * K as usize, 105);
+    let fake = Arc::new(Fake::new(&[(o, &data)]));
+    let (broker, cache) = lagging_broker(&dir, &fake, EngineSettings::default());
+    cache.shut(true);
+    // Playback waits for the whole run, not for its write.
+    let playback = {
+        let broker = broker.clone();
+        tokio::spawn(async move { broker.warm(&o, 0, 2 * K).await })
+    };
+    let landed = finishes(&playback, 2_000).await;
+    let written_behind = !broker.holds(&o, 0, 2 * K);
+    // A fill's warm answers only once its run is in the cache: its whole copy reads the records.
+    let filling = {
+        let broker = broker.clone();
+        tokio::spawn(async move { broker.warm_as(&o, 8 * K, 2 * K, ReadKind::Fill).await })
+    };
+    let fill_waited = !finishes(&filling, 200).await;
+    cache.shut(false);
+    playback.await.unwrap().unwrap();
+    filling.await.unwrap().unwrap();
+    let fill_held = broker.holds(&o, 8 * K, 2 * K);
+    assert!(landed, "a playback warm answers once its run lands");
+    assert!(written_behind, "its run is written behind");
+    assert!(fill_waited, "a fill's warm waits for the write");
+    assert!(
+        fill_held,
+        "the fill's run is in the cache once its warm answers"
+    );
+    settle(&broker, &o).await;
+    assert!(broker.holds(&o, 0, 2 * K));
+    assert_eq!(fake.requests().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fill_s_warm_that_joined_a_run_never_written_fetches_it_into_the_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = object(106, 32 * K);
+    let data = pattern(32 * K as usize, 106);
+    let fake = Arc::new(Fake::new(&[(o, &data)]));
+    fake.behavior.lock().latency = Duration::from_millis(50);
+    // No write-behind room for a guest's run: it is never written.
+    let (broker, _) = lagging_broker(
+        &dir,
+        &fake,
+        EngineSettings {
+            guest_write_behind: K,
+            ..EngineSettings::default()
+        },
+    );
+    let guest = {
+        let broker = broker.clone();
+        tokio::spawn(async move { read(&broker, &o, 0, (2 * K) as usize, ReadKind::Guest).await })
+    };
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert_eq!(broker.flights_of(&o).len(), 1);
+    // The fill's warm joins the guest's run, which is not written.
+    broker.warm_as(&o, 0, 2 * K, ReadKind::Fill).await.unwrap();
+    assert_eq!(guest.await.unwrap().unwrap(), &data[..2 * K as usize]);
+    assert_eq!(broker.stats().cache_writes_skipped, 1);
+    assert!(
+        broker.holds(&o, 0, 2 * K),
+        "the fill's warm answers once the run is in the cache"
+    );
+    assert_eq!(
+        fake.requests().len(),
+        2,
+        "the fill fetched what was not written"
+    );
 }

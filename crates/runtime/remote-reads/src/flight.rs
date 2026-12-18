@@ -46,6 +46,8 @@ struct State {
     delivered: u64,
     end: Option<FlightEnd>,
     write: WriteState,
+    /// The run's cache write wrote every chunk of it.
+    stored: bool,
     withdrawn: bool,
 }
 
@@ -136,6 +138,7 @@ impl Flight {
                 delivered: 0,
                 end: None,
                 write: WriteState::NotBegun,
+                stored: false,
                 withdrawn: false,
             }),
             progress: Notify::new(),
@@ -409,10 +412,21 @@ impl Flight {
         true
     }
 
-    /// Marks the cache write over (or never to happen).
-    pub(crate) fn end_write(&self) {
-        self.state.lock().write = WriteState::Done;
+    /// Marks the cache write over (or never to happen); `stored` where it wrote the whole run.
+    pub(crate) fn end_write(&self, stored: bool) {
+        {
+            let mut state = self.state.lock();
+            state.write = WriteState::Done;
+            state.stored = stored;
+        }
         self.write_done.notify_waiters();
+    }
+
+    /// Whether the run's cache write wrote the whole run: `false` while it runs, and where it was
+    /// skipped (no write-behind room, no cache), failed or withdrawn.
+    pub(crate) fn stored(&self) -> bool {
+        let state = self.state.lock();
+        state.stored && !state.withdrawn
     }
 
     /// Withdraws the run: answers whether its write runs (and must be waited for).

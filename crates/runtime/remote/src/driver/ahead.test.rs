@@ -194,7 +194,44 @@ fn open(node: &Node, memory: u32) -> Ahead {
 }
 
 fn open_failing(node: &Node, memory: u32, fail_start: Option<Failed>) -> Ahead {
-    let plane = Arc::new(Fakes {
+    let plane = fakes(node, fail_start);
+    let stock = node.open(node.settings(0));
+    let ahead = StartedAhead::open(
+        Arc::clone(&plane) as Arc<dyn AheadPlane>,
+        Arc::clone(&stock),
+        ahead_settings(node, memory),
+    );
+    Ahead {
+        plane,
+        stock,
+        ahead,
+    }
+}
+
+/// [`StartedAhead::open_where_needed`] over `node`: none where it has no work.
+fn open_where_needed(node: &Node, memory: u32) -> Option<Ahead> {
+    let plane = fakes(node, None);
+    let stock = node.open(node.settings(0));
+    let opened = StartedAhead::open_where_needed(
+        Arc::clone(&plane) as Arc<dyn AheadPlane>,
+        Arc::clone(&stock),
+        ahead_settings(node, memory),
+    );
+    match opened {
+        Some(ahead) => Some(Ahead {
+            plane,
+            stock,
+            ahead,
+        }),
+        None => {
+            stock.close();
+            None
+        }
+    }
+}
+
+fn fakes(node: &Node, fail_start: Option<Failed>) -> Arc<Fakes> {
+    Arc::new(Fakes {
         kernel: Arc::clone(&node.kernel),
         turns: Arc::clone(&node.turns),
         fail_resize: Arc::new(AtomicBool::new(false)),
@@ -202,24 +239,17 @@ fn open_failing(node: &Node, memory: u32, fail_start: Option<Failed>) -> Ahead {
         fail_start,
         records: records_dir(node),
         failed: std::sync::atomic::AtomicU32::new(0),
-    });
-    let stock = node.open(node.settings(0));
-    let ahead = StartedAhead::open(
-        Arc::clone(&plane) as Arc<dyn AheadPlane>,
-        Arc::clone(&stock),
-        AheadSettings {
-            kinds: if memory > 0 {
-                vec![(MEMORY, memory)]
-            } else {
-                Vec::new()
-            },
-            records: records_dir(node),
+    })
+}
+
+fn ahead_settings(node: &Node, memory: u32) -> AheadSettings {
+    AheadSettings {
+        kinds: if memory > 0 {
+            vec![(MEMORY, memory)]
+        } else {
+            Vec::new()
         },
-    );
-    Ahead {
-        plane,
-        stock,
-        ahead,
+        records: records_dir(node),
     }
 }
 
@@ -378,6 +408,31 @@ fn a_close_leaves_the_kept_devices_and_the_next_process_stops_them() {
         left.iter().all(|&dev_id| !node.kernel.holds(dev_id))
     });
     until("their records go", || records(&node).is_empty());
+    next.close();
+}
+
+#[test]
+fn a_node_that_keeps_no_kind_still_stops_what_a_gone_process_started_ahead() {
+    let mut node = Node::new();
+    assert!(
+        open_where_needed(&node, 0).is_none(),
+        "no kind kept and no record left: nothing to open"
+    );
+    assert!(!records_dir(&node).exists(), "nor a directory made");
+    let ahead = open(&node, 2);
+    until("two devices are started", || ahead.ahead.kept(MEMORY) == 2);
+    ahead.close();
+    drop(ahead);
+    let left = records(&node);
+    assert_eq!(left.len(), 2);
+    node.restart();
+    // The next process keeps no kind: its sweep still runs.
+    let next = open_where_needed(&node, 0).expect("records were left");
+    until("the sweep stops the gone process's devices", || {
+        left.iter().all(|&dev_id| !node.kernel.holds(dev_id))
+    });
+    until("their records go", || records(&node).is_empty());
+    assert_eq!(next.ahead.kept(MEMORY), 0, "none is started ahead");
     next.close();
 }
 

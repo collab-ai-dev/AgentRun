@@ -89,6 +89,16 @@ pub(crate) enum BufferEnded {
     Yes,
 }
 
+/// A write-behind room, as its bytes held are named.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "class")]
+pub(crate) enum WriteBehindClass {
+    /// Guests' runs, written behind their reads or not at all.
+    Guest,
+    /// Background runs, each holding its fetch's place until written.
+    Background,
+}
+
 /// A count a broker keeps of its reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Read {
@@ -168,6 +178,12 @@ pub struct EngineMetrics {
     pub(crate) scheduler_demand_ceiling: Gauge,
     /// The window budget: the bytes doubled windows and windows ahead share on the wire.
     pub(crate) scheduler_window_budget_bytes: Gauge,
+    /// The bytes of the window budget held now, in whole KiB.
+    pub(crate) scheduler_window_held_bytes: Gauge,
+    /// The bytes of each write-behind room held now (runs on their way to the sparse cache), in
+    /// whole KiB.
+    pub(crate) scheduler_write_behind_held_bytes:
+        Gauge<WriteBehindClass, { WriteBehindClass::CARDINALITY }>,
     /// The floor of each background class: the places it may always take, budget permitting.
     pub(crate) scheduler_floor: Gauge<FloorClass, { FloorClass::CARDINALITY }>,
     /// Moves of the startup floor, by why: `raise` (no queue at the origin, so it has room) or
@@ -185,6 +201,8 @@ pub struct EngineMetrics {
     /// The bytes those buffers keep, by whether the fetch that made them has ended (`true`: the
     /// buffers outlive their requests).
     pub(crate) fetch_response_buffer_bytes: Gauge<BufferEnded, { BufferEnded::CARDINALITY }>,
+    /// Requests of peers that only a seed names as holders (no hint does).
+    peer_seeded_reads_total: Counter,
 }
 
 impl std::fmt::Debug for EngineMetrics {
@@ -295,6 +313,16 @@ impl EngineMetrics {
     /// Records the window budget.
     pub(crate) fn window_budget(&self, bytes: u64) {
         self.scheduler_window_budget_bytes.set(raw(bytes));
+    }
+
+    /// Counts a request of a peer only a seed names.
+    pub(crate) fn seeded_read(&self) {
+        self.peer_seeded_reads_total.inc();
+    }
+
+    /// Requests of peers only a seed names, since the process started.
+    pub fn seeded_reads(&self) -> u64 {
+        self.peer_seeded_reads_total.value()
     }
 
     /// Records the origin's times to a first byte as the startup floor read them; a quantile the

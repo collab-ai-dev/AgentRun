@@ -255,14 +255,26 @@ impl Discovery {
 
     /// The holders of `digest` at `now`: unexpired hints, then seeded holders, each endpoint once.
     pub fn holders(&self, digest: &ObjectDigest, now: Instant) -> Vec<Holder> {
-        let mut out: Vec<Holder> = self
+        self.holders_seeded(digest, now)
+            .into_iter()
+            .map(|(holder, _)| holder)
+            .collect()
+    }
+
+    /// [`Discovery::holders`], each marked `true` where only a seed names it.
+    pub(crate) fn holders_seeded(
+        &self,
+        digest: &ObjectDigest,
+        now: Instant,
+    ) -> Vec<(Holder, bool)> {
+        let mut out: Vec<(Holder, bool)> = self
             .hints
             .get(digest)
             .map(|holders| {
                 holders
                     .iter()
                     .filter(|h| h.expires > now)
-                    .cloned()
+                    .map(|h| (h.clone(), false))
                     .collect()
             })
             .unwrap_or_default();
@@ -273,13 +285,16 @@ impl Discovery {
             for endpoint in &seed.holders {
                 if out
                     .iter()
-                    .all(|h| h.endpoint.endpoint_id != endpoint.endpoint_id)
+                    .all(|(h, _)| h.endpoint.endpoint_id != endpoint.endpoint_id)
                 {
-                    out.push(Holder {
-                        endpoint: endpoint.clone(),
-                        weight: 1,
-                        expires: seed.expires,
-                    });
+                    out.push((
+                        Holder {
+                            endpoint: endpoint.clone(),
+                            weight: 1,
+                            expires: seed.expires,
+                        },
+                        true,
+                    ));
                 }
             }
         }

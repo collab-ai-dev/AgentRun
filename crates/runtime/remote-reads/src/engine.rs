@@ -9,6 +9,7 @@ use parking_lot::Mutex;
 
 use crate::budget::ByteRoom;
 use crate::discovery::Discovery;
+use crate::metrics::WriteBehindClass;
 use crate::provider::Providers;
 use crate::scheduler::{RequestScheduler, SchedulerSettings};
 use crate::settling::Settling;
@@ -115,13 +116,24 @@ impl fmt::Debug for Engine {
 impl Engine {
     /// An engine with `settings`.
     pub fn new(settings: EngineSettings) -> Arc<Self> {
-        crate::metrics::METRICS.window_budget(settings.window_budget);
+        let metrics = &crate::metrics::METRICS;
+        metrics.window_budget(settings.window_budget);
+        let write_behind = |class| metrics.scheduler_write_behind_held_bytes.with(class);
         Arc::new(Engine {
             settings,
             scheduler: RequestScheduler::new(settings.scheduler),
-            window_budget: ByteRoom::new(settings.window_budget),
-            guest_room: ByteRoom::new(settings.guest_write_behind),
-            background_room: ByteRoom::new(settings.background_write_behind),
+            window_budget: ByteRoom::counted(
+                settings.window_budget,
+                metrics.scheduler_window_held_bytes.with(()),
+            ),
+            guest_room: ByteRoom::counted(
+                settings.guest_write_behind,
+                write_behind(WriteBehindClass::Guest),
+            ),
+            background_room: ByteRoom::counted(
+                settings.background_write_behind,
+                write_behind(WriteBehindClass::Background),
+            ),
             hedges: HedgeTokens::new(settings.hedge_quantile),
             providers: Providers::new(),
             discovery: Mutex::new(Discovery::new()),

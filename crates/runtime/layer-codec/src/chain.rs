@@ -163,10 +163,23 @@ impl<S: ByteSource> OpenLayer<S> {
     /// and the source does not hold, touching frames joined; of a layer stored whole, its bytes
     /// where the source does not hold them all. Reads no byte.
     pub fn lacking_layer(&self, offset: u64, length: u64) -> Vec<std::ops::Range<u64>> {
+        self.lacking_of(offset, length, false)
+    }
+
+    /// [`OpenLayer::lacking_layer`] from a thread that may not wait: bytes the source cannot
+    /// tell it holds without waiting ([`ByteSource::holds_now`]) are lacking.
+    pub fn lacking_layer_now(&self, offset: u64, length: u64) -> Vec<std::ops::Range<u64>> {
+        self.lacking_of(offset, length, true)
+    }
+
+    fn lacking_of(&self, offset: u64, length: u64, now: bool) -> Vec<std::ops::Range<u64>> {
         let window = Window::new(&self.source, self.payload.offset, self.payload.length);
+        let kept = self.kept.as_ref();
         let lacking = match &self.zfile {
-            Some(zfile) => zfile.lacking_kept(&window, offset, length, self.kept.as_ref()),
-            None if window.holds(offset, length) => Vec::new(),
+            Some(zfile) if now => zfile.lacking_kept_now(&window, offset, length, kept),
+            Some(zfile) => zfile.lacking_kept(&window, offset, length, kept),
+            None if now && window.holds_now(offset, length) => Vec::new(),
+            None if !now && window.holds(offset, length) => Vec::new(),
             None => std::iter::once(offset..offset.saturating_add(length)).collect(),
         };
         let base = self.payload.offset;
@@ -460,6 +473,18 @@ impl<S: ByteSource> ChainReader<S> {
     /// waits on nothing. Reads no byte. A range past the disk lacks nothing: its read fails at
     /// once.
     pub fn lacking(&self, offset: u64, length: u64) -> Vec<(u8, std::ops::Range<u64>)> {
+        self.lacking_of(offset, length, false)
+    }
+
+    /// [`ChainReader::lacking`] from a thread that may not wait (a device's ring thread): it
+    /// opens no file and makes no read that may wait, and bytes a layer's source cannot tell it
+    /// holds without waiting ([`ByteSource::holds_now`]) are lacking, so the read that fetches
+    /// them looks again where it may wait.
+    pub fn lacking_now(&self, offset: u64, length: u64) -> Vec<(u8, std::ops::Range<u64>)> {
+        self.lacking_of(offset, length, true)
+    }
+
+    fn lacking_of(&self, offset: u64, length: u64, now: bool) -> Vec<(u8, std::ops::Range<u64>)> {
         let mut out: Vec<(u8, std::ops::Range<u64>)> = Vec::new();
         let Some(end) = offset
             .checked_add(length)
@@ -475,7 +500,7 @@ impl<S: ByteSource> ChainReader<S> {
                 && let Some(layer) = self.layers.get(usize::from(m.tag()))
             {
                 let media = m.media_offset() * SECTOR + (lo - m.offset() * SECTOR);
-                for range in layer.lacking_layer(media, hi - lo) {
+                for range in layer.lacking_of(media, hi - lo, now) {
                     match out.last_mut() {
                         Some((tag, prior))
                             if *tag == m.tag()

@@ -151,7 +151,27 @@ async fn a_withdrawal_stops_a_write_not_begun_and_waits_for_one_running() {
     };
     tokio::time::sleep(Duration::from_millis(5)).await;
     assert!(!waiter.is_finished());
-    g.end_write();
+    g.end_write(true);
     waiter.await.unwrap();
     assert_eq!(g.wait_end().await, FlightEnd::Withdrawn);
+    assert!(!g.stored(), "a withdrawn run is not stored");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_is_stored_only_once_its_write_wrote_it_whole() {
+    let f = flight(CHUNK);
+    f.deliver(f.start(), bytes(0, CHUNK as usize));
+    assert!(!f.stored());
+    assert!(f.begin_write());
+    assert!(!f.stored(), "not while its write runs");
+    f.end_write(true);
+    assert!(f.stored());
+    let skipped = flight(CHUNK);
+    skipped.deliver(skipped.start(), bytes(0, CHUNK as usize));
+    skipped.end_write(false);
+    skipped.written().await;
+    assert!(
+        !skipped.stored(),
+        "a write skipped or failed stores nothing"
+    );
 }

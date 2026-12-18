@@ -65,10 +65,12 @@ causes remained on main, each closed in 194f2b8:
    reads with `RWF_NOWAIT` (`agentrun_remote_reads::read_exact_nowait`), and makes one lookup; a read that would wait is handed off.
 4. **A disk or image chain read that waits blocked a device I/O pool thread for its whole fetch.** `ChainBacking` had only
    `read_at` and `read_now`, so more than 64 cold disk reads took every pool thread for an origin round trip and queued the rest,
-   reads the node held among them. A chain read that lacks bytes the node does not hold (`ChainReader::lacking`) is now a task of
-   the device-reads runtime (`ChainBacking::read_detached`, `WaitingReads`): it takes room among the same 256 MiB, warms what its
-   chain lacks through the broker, decodes on the worker, and warms again at most twice before it reads on a blocking thread of
-   the serving runtime, as the design's threads table now says.
+   reads the node held among them. A chain read that lacks bytes the node does not hold is now a task of the device-reads runtime
+   (`ChainBacking::read_detached`, `WaitingReads`): it takes room among the same 256 MiB, warms what its chain lacks through the
+   broker, decodes on the worker, and warms again at most twice before it reads on a blocking thread of the serving runtime, as
+   the design's threads table now says. The ring thread's look at what a chain read lacks (`ChainReader::lacking_now`, through
+   the broker's `holds_now`) opens no entry and makes no read that may wait; until the review of 2026-12-18 it went through
+   `ChainReader::lacking`, whose `holds` opened complete files and sparse-cache entries and read their records on the ring thread.
 5. **The read steps and thread gauges did not measure what the design defines** (issue 0228), so a round could not be compared
    step by step with sandbox-lab's.
 
@@ -81,7 +83,9 @@ causes remained on main, each closed in 194f2b8:
 ## Acceptance criteria
 
 - [x] A memory read the node holds is answered on its ring thread without opening an entry or waiting on the disk.
-- [x] A memory, disk or image read that waits holds no thread and takes room for its whole buffer within 256 MiB.
+- [x] A memory, disk or image read that waits on a fetch holds no thread while it waits, and takes room for its whole buffer
+  within 256 MiB; a disk or image read whose warm fails, or whose warmed bytes went a third time, reads on a blocking thread of
+  the serving runtime, never on its ring thread or a device I/O pool thread.
 - [x] No fill, fetch, publication, playback or read-ahead runs on the device-reads runtime.
 - [ ] The copied cold cell's 1,000 restores of 20 checkpoints end within sandbox-lab's 351 to 370 ms on the lab host.
 

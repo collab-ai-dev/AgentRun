@@ -157,13 +157,13 @@ fn device_plane(
         plane.stock_parts(),
         stock_settings.without_started(&ahead_settings),
     );
-    let ahead = (!ahead_settings.kinds.is_empty()).then(|| {
-        StartedAhead::open(
-            std::sync::Arc::clone(&plane) as std::sync::Arc<dyn AheadPlane>,
-            std::sync::Arc::clone(&stock),
-            ahead_settings,
-        )
-    });
+    // Opened where a kind is kept, and where a gone process left devices started ahead: only
+    // its sweep stops those, whether or not this node keeps any.
+    let ahead = StartedAhead::open_where_needed(
+        std::sync::Arc::clone(&plane) as std::sync::Arc<dyn AheadPlane>,
+        std::sync::Arc::clone(&stock),
+        ahead_settings,
+    );
     Ok(Some(StockedPlane::new(plane, stock, ahead)))
 }
 

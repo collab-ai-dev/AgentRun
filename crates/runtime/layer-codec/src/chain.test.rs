@@ -494,3 +494,105 @@ fn lacking_names_only_what_the_source_and_the_kept_blocks_lack() {
         );
     }
 }
+
+/// An object whose bytes the node holds in `held`, of which it can tell without waiting only
+/// those in `known`; it counts each look that may wait.
+struct Known {
+    bytes: Vec<u8>,
+    held: Vec<Range<u64>>,
+    known: Vec<Range<u64>>,
+    waits: std::cell::Cell<usize>,
+}
+
+fn covers(ranges: &[Range<u64>], offset: u64, length: u64) -> bool {
+    ranges
+        .iter()
+        .any(|range| range.start <= offset && offset + length <= range.end)
+}
+
+impl ByteSource for Known {
+    type Error = SliceError;
+
+    fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SliceError> {
+        self.bytes.as_slice().read_exact_at(offset, buf)
+    }
+
+    fn holds(&self, offset: u64, length: u64) -> bool {
+        self.waits.set(self.waits.get() + 1);
+        covers(&self.held, offset, length)
+    }
+
+    fn holds_now(&self, offset: u64, length: u64) -> bool {
+        covers(&self.known, offset, length)
+    }
+}
+
+#[test]
+fn lacking_now_makes_no_look_that_may_wait_and_takes_what_it_cannot_tell_as_lacking() {
+    let base = layer(&[(0, Some(1), 1 << 20)]);
+    let cache: Arc<dyn crate::DecodedBlocks> = Arc::new(Shelf::default());
+    let plain = ChainReader::from_layers(
+        DISK,
+        vec![OpenLayer::open(Cold(zfile(&base, 16_384))).unwrap()],
+    )
+    .unwrap();
+    let frames = |offset: u64, length: u64| -> Vec<(u8, Range<u64>)> {
+        plain
+            .object_extents(offset, length)
+            .unwrap()
+            .into_iter()
+            .map(|(position, range)| (u8::try_from(position).unwrap(), range))
+            .collect()
+    };
+    let (told, untold, kept) = (
+        (0u64, 64u64 << 10),
+        (256u64 << 10, 64u64 << 10),
+        (512u64 << 10, 32u64 << 10),
+    );
+    let ranges = |span: (u64, u64)| -> Vec<Range<u64>> {
+        frames(span.0, span.1)
+            .into_iter()
+            .map(|(_, range)| range)
+            .collect()
+    };
+    // The source holds the frames of two spans, and can tell so without waiting of one.
+    let source = Known {
+        bytes: zfile(&base, 16_384),
+        held: [ranges(told), ranges(untold)].concat(),
+        known: ranges(told),
+        waits: std::cell::Cell::new(0),
+    };
+    let chain = ChainReader::from_layers(
+        DISK,
+        vec![
+            OpenLayer::open(source)
+                .unwrap()
+                .with_blocks(Arc::clone(&cache), name(1)),
+        ],
+    )
+    .unwrap();
+    let mut scratch = ReadScratch::new();
+    let mut buf = vec![0u8; kept.1 as usize];
+    chain.read(kept.0, &mut buf, &mut scratch).unwrap();
+    let source = chain.layers()[0].source();
+    source.waits.set(0);
+    assert!(chain.lacking_now(told.0, told.1).is_empty());
+    assert_eq!(
+        chain.lacking_now(untold.0, untold.1),
+        frames(untold.0, untold.1),
+        "what it cannot tell without waiting is lacking"
+    );
+    assert!(
+        chain.lacking_now(kept.0, kept.1).is_empty(),
+        "kept blocks are held"
+    );
+    assert!(chain.lacking_now(DISK - 1, 2).is_empty());
+    assert_eq!(source.waits.get(), 0, "no look that may wait");
+    // The look that may wait finds the untold span held.
+    assert!(chain.lacking(untold.0, untold.1).is_empty());
+    assert!(source.waits.get() > 0);
+}

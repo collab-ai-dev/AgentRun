@@ -116,3 +116,32 @@ fn the_origin_s_first_byte_times_and_the_response_buffers_encode() {
     METRICS.response_buffers_dropped(2, 4608, false);
     assert_eq!(METRICS.response_buffers(), (0, 0, 0));
 }
+
+#[test]
+fn the_rooms_held_bytes_and_the_seeded_reads_encode() {
+    static METRICS: EngineMetrics = EngineMetrics::new();
+    static REGISTRY: Registry = Registry::new();
+    REGISTRY.register_collection(&METRICS);
+    let window =
+        crate::budget::ByteRoom::counted(1 << 20, METRICS.scheduler_window_held_bytes.with(()));
+    let guest = crate::budget::ByteRoom::counted(
+        1 << 20,
+        METRICS
+            .scheduler_write_behind_held_bytes
+            .with(super::WriteBehindClass::Guest),
+    );
+    let _window = window.try_take(256 << 10).unwrap();
+    let _guest = guest.try_take(4096).unwrap();
+    METRICS.seeded_read();
+    METRICS.seeded_read();
+    assert_eq!(METRICS.seeded_reads(), 2);
+    let text = TextEncoder::encode_to_string(&REGISTRY);
+    for sample in [
+        "agentrun_remote_scheduler_window_held_bytes 262144",
+        "agentrun_remote_scheduler_write_behind_held_bytes{class=\"guest\"} 4096",
+        "agentrun_remote_scheduler_write_behind_held_bytes{class=\"background\"} 0",
+        "agentrun_remote_peer_seeded_reads_total 2",
+    ] {
+        assert!(text.contains(sample), "{sample}: {text}");
+    }
+}

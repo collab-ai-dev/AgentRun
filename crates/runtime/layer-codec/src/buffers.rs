@@ -121,9 +121,11 @@ impl BufferPool {
             }?;
             let buffer = shard.free[class].pop()?;
             shard.kept -= buffer.capacity();
+            // Under the shard's lock, after the add of the give-back that kept it: the total
+            // never falls below what the shards keep, so it never wraps.
+            self.kept.fetch_sub(buffer.capacity(), Ordering::Relaxed);
             Some(buffer)
         })?;
-        self.kept.fetch_sub(buffer.capacity(), Ordering::Relaxed);
         Some(buffer)
     }
 
@@ -178,12 +180,11 @@ impl BufferPool {
                 && let Some(kept) = buffer.take()
             {
                 shard.kept += capacity;
+                // Under the lock, before a take on another thread can find the buffer.
+                self.kept.fetch_add(capacity, Ordering::Relaxed);
                 shard.free[class].push(kept);
                 break;
             }
-        }
-        if buffer.is_none() {
-            self.kept.fetch_add(capacity, Ordering::Relaxed);
         }
         // Outside every lock: no shard had room.
         drop(buffer);

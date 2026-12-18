@@ -635,6 +635,30 @@ impl ZFile {
         length: u64,
         kept: Option<&KeptBlocks>,
     ) -> Vec<std::ops::Range<u64>> {
+        self.lacking_frames(offset, length, kept, |at, len| source.holds(at, len))
+    }
+
+    /// [`ZFile::lacking_kept`] from a thread that may not wait: a frame `source` cannot tell it
+    /// holds without waiting ([`ByteSource::holds_now`]) is lacking.
+    pub fn lacking_kept_now<S: ByteSource + ?Sized>(
+        &self,
+        source: &S,
+        offset: u64,
+        length: u64,
+        kept: Option<&KeptBlocks>,
+    ) -> Vec<std::ops::Range<u64>> {
+        self.lacking_frames(offset, length, kept, |at, len| source.holds_now(at, len))
+    }
+
+    /// The frames of `length` decoded bytes at `offset` no kept block holds and `holds` does
+    /// not, touching frames joined.
+    fn lacking_frames(
+        &self,
+        offset: u64,
+        length: u64,
+        kept: Option<&KeptBlocks>,
+        holds: impl Fn(u64, u64) -> bool,
+    ) -> Vec<std::ops::Range<u64>> {
         let mut lacking: Vec<std::ops::Range<u64>> = Vec::new();
         let Some(end) = offset
             .checked_add(length)
@@ -654,7 +678,7 @@ impl ZFile {
                 let key = kept.key(at, len, self.block_len(block) as u32, self.representation());
                 kept.cache().contains(&key)
             });
-            if is_kept || source.holds(at, u64::from(len)) {
+            if is_kept || holds(at, u64::from(len)) {
                 continue;
             }
             let to = at + u64::from(len);

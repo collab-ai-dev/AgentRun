@@ -101,6 +101,38 @@ fn a_seed_offers_its_peers_from_the_first_read() {
 }
 
 #[test]
+fn a_holder_only_a_seed_names_is_marked_seeded() {
+    let t0 = Instant::now();
+    let mut discovery = Discovery::new();
+    discovery.apply_hints(digest(1), vec![holder(1, t0 + Duration::from_secs(10))], t0);
+    discovery
+        .seed(
+            Seed {
+                digests: vec![digest(1)],
+                holders: vec![endpoint(1), endpoint(9)],
+            },
+            t0,
+        )
+        .unwrap();
+    let marked = |at| -> Vec<(String, bool)> {
+        discovery
+            .holders_seeded(&digest(1), at)
+            .into_iter()
+            .map(|(h, seeded)| (h.endpoint.node().to_owned(), seeded))
+            .collect()
+    };
+    // A hint names node 1: it is not counted seeded while the hint holds.
+    assert_eq!(
+        marked(t0),
+        vec![("node-1".to_owned(), false), ("node-9".to_owned(), true)]
+    );
+    assert_eq!(
+        marked(t0 + Duration::from_secs(60)),
+        vec![("node-1".to_owned(), true), ("node-9".to_owned(), true)]
+    );
+}
+
+#[test]
 fn seeds_hold_at_most_two_hundred_fifty_six_digests() {
     let t0 = Instant::now();
     let mut discovery = Discovery::new();

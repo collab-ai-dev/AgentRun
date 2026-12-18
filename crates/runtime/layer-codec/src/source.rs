@@ -33,6 +33,14 @@ pub trait ByteSource {
         false
     }
 
+    /// [`ByteSource::holds`] from a thread that may not wait: answered from what the source
+    /// knows without opening a file or making a read that may wait, and `false` where it cannot
+    /// tell. A read past the end is held. The default cannot tell.
+    fn holds_now(&self, offset: u64, length: u64) -> bool {
+        let _ = (offset, length);
+        false
+    }
+
     /// Fills `buf` only from bytes the source holds, waiting on nothing; answers whether it
     /// did. On `false` the bytes of `buf` are unspecified and the read is to be made again by
     /// [`ByteSource::read_exact_at`]. A source whose `holds` can change between the check and
@@ -66,6 +74,10 @@ impl<T: ByteSource + ?Sized> ByteSource for &T {
 
     fn holds(&self, offset: u64, length: u64) -> bool {
         (**self).holds(offset, length)
+    }
+
+    fn holds_now(&self, offset: u64, length: u64) -> bool {
+        (**self).holds_now(offset, length)
     }
 
     fn read_held(&self, offset: u64, buf: &mut [u8]) -> Result<bool, Self::Error> {
@@ -104,6 +116,10 @@ impl ByteSource for [u8] {
     fn holds(&self, _offset: u64, _length: u64) -> bool {
         true
     }
+
+    fn holds_now(&self, _offset: u64, _length: u64) -> bool {
+        true
+    }
 }
 
 impl ByteSource for Vec<u8> {
@@ -118,6 +134,10 @@ impl ByteSource for Vec<u8> {
     }
 
     fn holds(&self, _offset: u64, _length: u64) -> bool {
+        true
+    }
+
+    fn holds_now(&self, _offset: u64, _length: u64) -> bool {
         true
     }
 }
@@ -217,6 +237,14 @@ impl<S: ByteSource> ByteSource for Window<S> {
     fn holds(&self, offset: u64, length: u64) -> bool {
         match self.place(offset, length) {
             Some(at) => self.source.holds(at, length),
+            // Past the window: the read fails at once.
+            None => true,
+        }
+    }
+
+    fn holds_now(&self, offset: u64, length: u64) -> bool {
+        match self.place(offset, length) {
+            Some(at) => self.source.holds_now(at, length),
             // Past the window: the read fails at once.
             None => true,
         }

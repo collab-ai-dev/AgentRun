@@ -44,3 +44,35 @@ async fn a_waiter_wakes_on_the_release_that_makes_room() {
     assert_eq!(room.free(), 0);
     drop(whole);
 }
+
+#[test]
+fn a_counted_room_counts_the_bytes_its_guards_hold() {
+    static METRICS: crate::metrics::EngineMetrics = crate::metrics::EngineMetrics::new();
+    let held = || METRICS.scheduler_window_held_bytes.value();
+    let room = ByteRoom::counted(1 << 20, METRICS.scheduler_window_held_bytes.with(()));
+    let a = room.try_take(700 << 10).unwrap();
+    // Counted in the room's units: whole KiB.
+    let b = room.try_take(1).unwrap();
+    assert_eq!(held(), (700 << 10) + 1024);
+    assert!(room.try_take(400 << 10).is_none());
+    assert_eq!(held(), (700 << 10) + 1024, "a refused take holds nothing");
+    let clone = room.clone();
+    drop(a);
+    assert_eq!(held(), 1024);
+    drop(b);
+    assert_eq!(held(), 0);
+    let waited = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(clone.take(2 << 20));
+    assert_eq!(
+        held(),
+        1 << 20,
+        "a take past the room's size holds the room"
+    );
+    drop(waited);
+    assert_eq!(held(), 0);
+    let uncounted = ByteRoom::new(1 << 20).try_take(4096).unwrap();
+    assert_eq!(held(), 0);
+    drop(uncounted);
+}

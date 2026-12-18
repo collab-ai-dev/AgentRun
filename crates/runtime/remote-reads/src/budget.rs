@@ -7,6 +7,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use agentrun_metrics::GaugeSeries;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// A bounded room of bytes.
@@ -14,6 +15,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 pub struct ByteRoom {
     capacity: u64,
     semaphore: Arc<Semaphore>,
+    /// The gauge the bytes held are counted in, where the room is one of the node's memory terms.
+    held: Option<GaugeSeries<'static>>,
 }
 
 impl fmt::Debug for ByteRoom {
@@ -29,6 +32,16 @@ impl fmt::Debug for ByteRoom {
 pub struct RoomGuard {
     _permit: Option<OwnedSemaphorePermit>,
     bytes: u64,
+    /// The room's gauge and the bytes counted in it, taken out as the guard drops.
+    counted: Option<(GaugeSeries<'static>, i64)>,
+}
+
+impl Drop for RoomGuard {
+    fn drop(&mut self) {
+        if let Some((gauge, bytes)) = self.counted.take() {
+            gauge.add(-bytes);
+        }
+    }
 }
 
 impl fmt::Debug for RoomGuard {
@@ -60,6 +73,33 @@ impl ByteRoom {
         ByteRoom {
             capacity,
             semaphore: Arc::new(Semaphore::new(permits)),
+            held: None,
+        }
+    }
+
+    /// A room of `capacity` bytes whose bytes held are counted in `held`.
+    pub(crate) fn counted(capacity: u64, held: GaugeSeries<'static>) -> Self {
+        ByteRoom {
+            held: Some(held),
+            ..ByteRoom::new(capacity)
+        }
+    }
+
+    /// A guard over `permit`, `units` of the room's, asked for `bytes`; counted in the room's
+    /// gauge where it has one.
+    fn guard(&self, permit: Option<OwnedSemaphorePermit>, units: u32, bytes: u64) -> RoomGuard {
+        let counted = match (&self.held, &permit) {
+            (Some(held), Some(_)) => {
+                let raw = i64::from(units) * 1024;
+                held.add(raw);
+                Some((*held, raw))
+            }
+            _ => None,
+        };
+        RoomGuard {
+            _permit: permit,
+            bytes,
+            counted,
         }
     }
 
@@ -75,13 +115,11 @@ impl ByteRoom {
 
     /// Takes `bytes` if they fit now.
     pub fn try_take(&self, bytes: u64) -> Option<RoomGuard> {
+        let wanted = units(bytes);
         let permit = Arc::clone(&self.semaphore)
-            .try_acquire_many_owned(units(bytes))
+            .try_acquire_many_owned(wanted)
             .ok()?;
-        Some(RoomGuard {
-            _permit: Some(permit),
-            bytes,
-        })
+        Some(self.guard(Some(permit), wanted, bytes))
     }
 
     /// Waits until `bytes` fit (at most the room's size), then takes them.
@@ -92,10 +130,7 @@ impl ByteRoom {
             .acquire_many_owned(wanted)
             .await
             .ok();
-        RoomGuard {
-            _permit: permit,
-            bytes,
-        }
+        self.guard(permit, wanted, bytes)
     }
 }
 

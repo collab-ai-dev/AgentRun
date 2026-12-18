@@ -183,3 +183,40 @@ fn a_decoded_block_returns_its_buffer_on_drop() {
     });
     assert!(reused);
 }
+
+#[test]
+fn the_kept_total_never_wraps_while_threads_take_and_give_back_at_once() {
+    // One shard: a take on one thread finds the buffer another gave back an instant before.
+    let pool = Arc::new(BufferPool::with_shards(1 << 20, 1));
+    let bound = 1 << 20;
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watcher = {
+        let (pool, done) = (Arc::clone(&pool), Arc::clone(&done));
+        std::thread::spawn(move || {
+            let mut most = 0;
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                most = most.max(pool.kept_bytes());
+            }
+            most
+        })
+    };
+    let workers: Vec<_> = (0..64)
+        .map(|_| {
+            let pool = Arc::clone(&pool);
+            std::thread::spawn(move || {
+                for _ in 0..20_000 {
+                    let buffer = pool.take(4096);
+                    pool.give_back(buffer);
+                }
+            })
+        })
+        .collect();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    let most = watcher.join().unwrap();
+    assert!(most <= bound, "the kept total read {most}, past the bound");
+    let held: usize = pool.shards.iter().map(|shard| shard.0.lock().kept).sum();
+    assert_eq!(pool.kept_bytes(), held);
+}

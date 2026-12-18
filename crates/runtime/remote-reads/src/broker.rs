@@ -47,6 +47,8 @@ use crate::stream::{Streams, WindowRules};
 
 /// Reads a withdrawn span is looked at again before the read gives up.
 const MAX_LOOKS: usize = 64;
+/// Looks again a fill's warm makes where a run it waited for was not written to the cache.
+const UNSTORED_LOOKS: usize = 2;
 
 /// A broker's settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -376,6 +378,8 @@ impl ObjectEntry {
 pub(crate) struct SourceSlot {
     pub source: Arc<dyn RemoteSource>,
     pub provider: Option<Arc<ProviderRecord>>,
+    /// A peer only a seed names as a holder.
+    pub seeded: bool,
 }
 
 pub(crate) struct BrokerInner {
@@ -489,10 +493,11 @@ impl RangeBroker {
 
     /// Claims the chunks of `length` bytes at `offset` of `object` the sparse cache lacks, in
     /// flights of at most the largest request, or joins a flight that holds them; answers once
-    /// they have landed and, but for a guest's warm, once their runs are written to the cache (or
-    /// never will be), copying nothing out. Always in the Startup class. A span that reaches
-    /// the object's last chunk is widened back to that chunk's start only, never past the
-    /// object's end. A broker with no sparse cache warms nothing but a guest's.
+    /// every byte of their runs has landed, copying nothing out. Their runs are written to the
+    /// cache behind the answer, and until then a held read takes their bytes from the flights.
+    /// Always in the Startup class. A span that reaches the object's last chunk is widened back
+    /// to that chunk's start only, never past the object's end. A broker with no sparse cache
+    /// warms nothing but a guest's.
     pub async fn warm(&self, object: &ObjectRef, offset: u64, length: u64) -> Result<()> {
         self.inner
             .warm(object, offset, length, ReadKind::Startup { urgent: false })
@@ -501,8 +506,11 @@ impl RangeBroker {
     }
 
     /// [`RangeBroker::warm`] in `kind`'s class: a fill gathers the chunks an object's entry
-    /// lacks before it copies the entry whole. A guest's warm is [`RangeBroker::warm_guest`]'s,
-    /// its flights let go at once.
+    /// lacks before it copies the entry whole, so a fill's warm answers only once every run it
+    /// waited for is in the cache; where one was not written (a guest's run that found no
+    /// write-behind room, a write that failed) it claims what is still missing, and fails where
+    /// that is not written either. A guest's warm is [`RangeBroker::warm_guest`]'s, its flights
+    /// let go at once.
     pub async fn warm_as(
         &self,
         object: &ObjectRef,
@@ -634,11 +642,20 @@ impl RangeBroker {
         self.inner.holds(object, offset, length)
     }
 
+    /// [`RangeBroker::holds`] from a thread that may not wait: a complete object's file open
+    /// now, chunks known present, or records read without waiting from an entry open now; it
+    /// opens nothing. `false` where it cannot tell without waiting.
+    pub fn holds_now(&self, object: &ObjectRef, offset: u64, length: u64) -> bool {
+        self.inner.holds_now(object, offset, length)
+    }
+
     /// Fills `buf` only from local classes, probing each once, in order: a complete object, a
     /// self-checked object's chunks known present, the cache's records. Answers whether it did;
     /// a chunk that fails its check declines, and the read that may wait clears and fetches it.
     /// Counts only what it answers. Inside [`Delivered::serve`] of flights of `object`, their
-    /// delivered bytes answer before the cache, which answers only what they do not hold.
+    /// delivered bytes answer before the cache, which answers only what they do not hold;
+    /// outside it, so do the delivered bytes of the object's flights still in its table (a run
+    /// whose cache write is behind), found under locks alone.
     pub fn read_held(
         &self,
         object: &ObjectRef,
@@ -856,6 +873,38 @@ impl BrokerInner {
             .is_ok_and(|records| records.iter().all(ChunkRecord::is_present))
     }
 
+    /// [`BrokerInner::holds`] with no call that opens a file or waits: complete files open now,
+    /// chunks known present, records read without waiting from an entry open now. `false` where
+    /// it cannot tell. Counts nothing.
+    fn holds_now(&self, object: &ObjectRef, offset: u64, length: u64) -> bool {
+        if offset
+            .checked_add(length)
+            .is_none_or(|end| end > object.size)
+            || length == 0
+        {
+            // Refused or empty: answered at once.
+            return true;
+        }
+        if self
+            .complete
+            .iter()
+            .any(|complete| complete.holds_now(object))
+        {
+            return true;
+        }
+        let Some(cache) = &self.cache else {
+            return false;
+        };
+        let span = object.chunk_span(offset, length);
+        if object.self_checked && cache.known_present(object, span.clone()) {
+            return true;
+        }
+        matches!(
+            cache.records_now(object, span),
+            Ok(Some(records)) if records.iter().all(ChunkRecord::is_present)
+        )
+    }
+
     /// One walk over the local classes; see [`RangeBroker::read_held`].
     fn read_held(
         self: &Arc<Self>,
@@ -899,7 +948,7 @@ impl BrokerInner {
         });
         let answered = match delivered {
             Some(answered) => answered,
-            None => self.read_cached_now(object, offset, buf),
+            None => self.read_flown_now(object, offset, buf),
         };
         let Some(hits) = answered else {
             return Ok(false);
@@ -912,6 +961,43 @@ impl BrokerInner {
         Ok(true)
     }
 
+    /// Answers a held read made outside any serve: where flights of the object's table meet it
+    /// (a run fetched for another read, its cache write behind it), from their delivered bytes
+    /// and the cache for the rest; else from the cache alone. The flights are found under two
+    /// locks and nothing else: no file is opened and no read waits.
+    fn read_flown_now(&self, object: &ObjectRef, offset: u64, buf: &mut [u8]) -> Option<u64> {
+        let span = object.chunk_span(offset, buf.len() as u64);
+        let meeting = self.flights_meeting(object, &span);
+        if meeting.is_empty() {
+            return self.read_cached_now(object, offset, buf);
+        }
+        let flights: Vec<&Arc<Flight>> = meeting.iter().collect();
+        self.read_delivered(object, offset, buf, &flights)
+    }
+
+    /// The flights of `object`'s table whose runs meet chunks `span`; none where the broker
+    /// keeps no entry of the object. Takes no entry it does not keep.
+    fn flights_meeting(&self, object: &ObjectRef, span: &Range<u64>) -> Vec<Arc<Flight>> {
+        let entry = self
+            .objects
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&object.name)
+            .cloned();
+        let Some(entry) = entry else {
+            return Vec::new();
+        };
+        let flights = entry.flights.lock();
+        // Keyed by their first chunk, disjoint: walked back from the span's end.
+        flights
+            .range(..span.end)
+            .rev()
+            .map(|(_, flight)| flight)
+            .take_while(|flight| flight.run().end > span.start)
+            .cloned()
+            .collect()
+    }
+
     /// Answers a read from the sparse cache without waiting on the disk: a self-checked
     /// object's chunks known present, else every chunk the cache records present, each checked.
     /// Answers the chunks it read, which its caller counts as hits, or `None` where it declined.
@@ -922,9 +1008,9 @@ impl BrokerInner {
         read.then_some(span.end - span.start)
     }
 
-    /// Answers a read from `flights`, those a guest's warm handed back: each part the flights
-    /// delivered is copied from them, and each part none holds is read as a held read reads the
-    /// cache. Answers the cache's chunks it read, or `None` where a part is in neither; a
+    /// Answers a read from `flights` (those a guest's warm handed back, or those of the object's
+    /// table): each part the flights delivered is copied from them, and each part none holds is
+    /// read as a held read reads the cache. Answers the cache's chunks it read, or `None` where a part is in neither; a
     /// withdrawn run serves nothing. Waits on nothing.
     fn read_delivered(
         &self,
@@ -1275,6 +1361,11 @@ impl BrokerInner {
             + self.settings.late_grace;
         // A guest's warm is a guest blocked on its read.
         let _blocked = guest.then(|| self.engine.scheduler.guest_blocked());
+        // Only a fill's warm waits for its runs' cache writes: its whole copy of the entry reads
+        // their records. Other background work waits for the whole run and no more; a held read
+        // takes a run's bytes from its flight until the run is written.
+        let stores = matches!(kind, ReadKind::Fill);
+        let mut unstored_looks = 0;
         for _ in 0..MAX_LOOKS {
             let released = entry.released.load(Ordering::Acquire);
             let mut missing = self.absent(object, span.clone());
@@ -1296,6 +1387,7 @@ impl BrokerInner {
                 self.spawn_fetch(object, &entry, flight, kind, *lacks_end, *window);
             }
             let mut withdrawn = false;
+            let mut unstored = false;
             let past_deadline = || {
                 DeadlineExceededSnafu {
                     object: object.name.to_string(),
@@ -1347,8 +1439,10 @@ impl BrokerInner {
                     delivered.push(object.name, flight);
                     continue;
                 }
-                // Background work answers once the run is in the cache (or will never be): a
-                // fill's whole copy and a read that never waits find it there.
+                if !stores {
+                    continue;
+                }
+                // A fill's warm answers once the run is in the cache: its whole copy finds it.
                 if tokio::time::timeout_at(deadline, flight.written())
                     .await
                     .is_err()
@@ -1357,10 +1451,25 @@ impl BrokerInner {
                 }
                 if flight.end() == Some(FlightEnd::Withdrawn) {
                     withdrawn = true;
+                } else if !flight.stored() {
+                    unstored = true;
                 }
             }
-            if !withdrawn {
+            if withdrawn {
+                continue;
+            }
+            if !unstored {
                 return Ok(delivered);
+            }
+            // A run it waited for is not in the cache (a guest's run that found no write-behind
+            // room, or a write that failed): it looks again and claims what is still missing.
+            unstored_looks += 1;
+            if unstored_looks > UNSTORED_LOOKS {
+                return UnavailableSnafu {
+                    object: object.name.to_string(),
+                    reason: "its runs were not written to the cache",
+                }
+                .fail();
             }
         }
         UnavailableSnafu {
@@ -1609,6 +1718,7 @@ impl BrokerInner {
             .map(|source| SourceSlot {
                 source: Arc::clone(source),
                 provider: None,
+                seeded: false,
             })
             .collect();
         let Some(peers) = &self.peers else {
@@ -1622,7 +1732,7 @@ impl BrokerInner {
         let now = Instant::now();
         let holders = {
             let mut discovery = self.engine.discovery.lock();
-            let holders = discovery.holders(&digest, now);
+            let holders = discovery.holders_seeded(&digest, now);
             if holders.is_empty() {
                 discovery.note_interest(crate::discovery::Interest {
                     digest,
@@ -1636,7 +1746,7 @@ impl BrokerInner {
         };
         let records: Vec<Arc<ProviderRecord>> = holders
             .iter()
-            .map(|h| {
+            .map(|(h, _)| {
                 self.engine
                     .providers
                     .record(&h.endpoint.provider(), h.weight)
@@ -1644,10 +1754,12 @@ impl BrokerInner {
             .collect();
         let order = ProviderChoice::new(seed).order(&records, background, now);
         for index in order {
-            if let Some(source) = peers.source(&holders[index]) {
+            let (holder, seeded) = &holders[index];
+            if let Some(source) = peers.source(holder) {
                 slots.push(SourceSlot {
                     source,
                     provider: Some(Arc::clone(&records[index])),
+                    seeded: *seeded,
                 });
             }
         }

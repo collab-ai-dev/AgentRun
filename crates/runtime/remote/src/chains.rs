@@ -352,6 +352,10 @@ impl<S: ByteSource> ByteSource for Bootstrapped<S> {
         self.bootstrap.holds(&self.object, offset, length) || self.source.holds(offset, length)
     }
 
+    fn holds_now(&self, offset: u64, length: u64) -> bool {
+        self.bootstrap.holds(&self.object, offset, length) || self.source.holds_now(offset, length)
+    }
+
     fn read_held(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<bool, Self::Error> {
         if self.bootstrap.read(&self.object, offset, buf) {
             return Ok(true);
@@ -519,10 +523,12 @@ async fn read_waiting<S: ByteSource + Send + Sync + 'static>(
                 drop(counted);
                 return;
             }
-            // Warmed bytes went before the read took them; a read that lacks nothing and still
-            // declines (a frame that failed its check) is the blocking read's.
+            // Warmed bytes went before the read took them, or a read of them would wait; a read
+            // that lacks nothing and still declines (a frame that failed its check, bytes out of
+            // the page cache) is the blocking read's. The look waits on nothing: this worker
+            // serves other reads.
             Ok(false) => {
-                lacking = reader.lacking(offset, length as u64);
+                lacking = reader.lacking_now(offset, length as u64);
                 if lacking.is_empty() {
                     break;
                 }
@@ -575,11 +581,14 @@ impl<S: ByteSource + Send + Sync + 'static> agentrun_ublk::BlockBacking for Chai
 
     /// A read whose chain lacks bytes the node does not hold runs as a task of the device
     /// reads' runtime; one that lacks nothing is the caller's to read (it waits on no fetch).
+    /// Called on a ring thread: the look opens no file and makes no read that may wait, and
+    /// bytes it cannot tell are held without waiting count as lacking, so the task looks again
+    /// (its warm finds them held and fetches nothing).
     fn read_detached(&self, offset: u64, length: usize, done: Detached) -> Handed {
         let Some(waiting) = &self.waiting else {
             return Handed::NotStarted(done);
         };
-        let lacking = self.reader.lacking(offset, length as u64);
+        let lacking = self.reader.lacking_now(offset, length as u64);
         if lacking.is_empty() {
             return Handed::NotStarted(done);
         }

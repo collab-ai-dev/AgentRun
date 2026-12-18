@@ -164,12 +164,38 @@ impl fmt::Debug for StartedAhead {
 }
 
 impl StartedAhead {
+    /// [`StartedAhead::open`] where it has work: a kind kept, or devices a gone process started
+    /// ahead and recorded, which only its sweep stops. None where neither: a node that keeps no
+    /// kind still stops what a predecessor that kept one left started.
+    pub fn open_where_needed(
+        plane: Arc<dyn AheadPlane>,
+        stock: Arc<PlaneStock>,
+        settings: AheadSettings,
+    ) -> Option<Arc<Self>> {
+        let left = read_records(&settings.records);
+        if settings.kinds.is_empty() && left.is_empty() {
+            return None;
+        }
+        Some(Self::open_with(plane, stock, settings, left))
+    }
+
     /// Starts keeping `settings`' kinds started over `plane`, their devices supplied by
     /// `stock`, and sweeps the devices a gone process started ahead.
     pub fn open(
         plane: Arc<dyn AheadPlane>,
         stock: Arc<PlaneStock>,
         settings: AheadSettings,
+    ) -> Arc<Self> {
+        let left = read_records(&settings.records);
+        Self::open_with(plane, stock, settings, left)
+    }
+
+    /// [`StartedAhead::open`] with `left`, the records a gone process left.
+    fn open_with(
+        plane: Arc<dyn AheadPlane>,
+        stock: Arc<PlaneStock>,
+        settings: AheadSettings,
+        left: Vec<(u32, DeviceMark)>,
     ) -> Arc<Self> {
         if let Err(error) = std::fs::create_dir_all(&settings.records) {
             tracing::warn!(
@@ -178,7 +204,6 @@ impl StartedAhead {
                 "the started devices' records directory cannot be made; none is started ahead"
             );
         }
-        let left = read_records(&settings.records);
         let targets = settings.targets();
         let this = Arc::new(StartedAhead {
             plane,
