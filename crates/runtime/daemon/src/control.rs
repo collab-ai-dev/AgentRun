@@ -214,10 +214,10 @@ fn guest_dirs(configuration: &NodeConfiguration, data_dir: &Path) -> Vec<PathBuf
 /// its device (`filesystem_of`), never by its path: one data directory on each filesystem, and
 /// one configured hydration directory on each; each `capacity.disk.volumes` mount on a filesystem
 /// of its own; a volume that holds guests on a data directory's filesystem, and an internal one
-/// on none; and, where volumes are named, one that holds guests on the first data directory's
-/// filesystem. A data directory or a mount that cannot be measured is refused, as is a hydration
-/// directory none of whose ancestors can (one not made yet is judged by the directory it will be
-/// made in).
+/// on none. A data directory's filesystem no volume names is `mixed`, as the guest volume sells
+/// it, whichever data directory it holds. A data directory or a mount that cannot be measured is
+/// refused, as is a hydration directory none of whose ancestors can (one not made yet is judged
+/// by the directory it will be made in).
 pub(crate) fn resolve_filesystems(
     configuration: &NodeConfiguration,
     filesystem_of: &dyn Fn(&Path) -> Option<Filesystem>,
@@ -274,17 +274,6 @@ pub(crate) fn resolve_filesystems(
             )));
         }
         named.push((on, volume));
-    }
-    if let (Some(first), Some(device)) = (data_dirs.first(), data_devices.first())
-        && !named.is_empty()
-        && !named
-            .iter()
-            .any(|(on, volume)| on == device && volume.role.holds_guests())
-    {
-        return Err(DaemonError::refused(format!(
-            "capacity.disk.volumes names no sellable or mixed volume on the filesystem of {}",
-            first.display()
-        )));
     }
     Ok(())
 }

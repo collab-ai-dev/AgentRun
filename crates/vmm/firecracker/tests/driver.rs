@@ -1132,6 +1132,22 @@ fn a_restore_that_maps_its_checkpoint_s_own_diff_is_refused_before_a_vmm_is_take
 }
 
 #[test]
+fn a_diff_whose_chain_was_laid_out_whole_into_its_file_is_an_image_from_then_on() {
+    let node = node();
+    let dir = checkpointed_as(&node, "laid-whole", MemoryForm::Diff);
+    assert!(node.driver.memory_diff_layout(&dir).unwrap().is_some());
+    node.driver.memory_laid_whole(op(), &dir).unwrap();
+    let manifest = CheckpointManifest::read(&dir).unwrap().unwrap();
+    assert_eq!(manifest.memory_form, ManifestForm::Image);
+    assert!(node.driver.memory_diff_layout(&dir).unwrap().is_none());
+    // An image, or a checkpoint of no Firecracker, is no diff to lay out.
+    for dir in [dir, node.checkpoint_dir("none")] {
+        let error = node.driver.memory_laid_whole(op(), &dir).unwrap_err();
+        assert_eq!(error.disposition(), Disposition::NotApplied, "{error:?}");
+    }
+}
+
+#[test]
 fn a_restore_links_its_files_loads_and_runs_after_reconnect() {
     let node = node();
     let dir = checkpointed(&node, "for-restore");

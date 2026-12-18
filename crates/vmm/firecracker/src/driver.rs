@@ -1835,6 +1835,28 @@ impl Driver for FirecrackerDriver {
         Ok(crate::manifest::memory_diff_of(&manifest))
     }
 
+    fn memory_laid_whole(&self, op: OperationId, dir: &Path) -> Result<()> {
+        let _ = op;
+        let mut manifest = CheckpointManifest::read(dir)
+            .map_err(|error| backend("memory_laid_whole", Disposition::NotApplied, error))?
+            .ok_or_else(|| {
+                DriverError::unsupported(
+                    "memory_laid_whole",
+                    format!("{} holds no checkpoint", dir.display()),
+                )
+            })?;
+        if crate::manifest::memory_diff_of(&manifest).is_none() {
+            return Err(DriverError::unsupported(
+                "memory_laid_whole",
+                "the checkpoint's memory is no diff in a file of its own",
+            ));
+        }
+        manifest.memory_form = crate::manifest::MemoryForm::Image;
+        manifest
+            .write(dir)
+            .map_err(|error| backend("memory_laid_whole", Disposition::Indeterminate, error))
+    }
+
     fn validate_snapshot(&self, dir: &Path) -> Result<()> {
         let manifest = CheckpointManifest::read(dir)
             .map_err(|error| DriverError::unsupported("validate_snapshot", error.to_string()))?

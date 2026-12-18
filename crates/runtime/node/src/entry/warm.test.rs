@@ -656,6 +656,53 @@ fn a_take_that_restarts_the_application_delivers_the_environment() {
 }
 
 #[test]
+fn a_take_that_restarts_the_application_reads_the_guest_s_map_only_for_a_ready_sdk_daemon() {
+    let node = FakeNode::new();
+    // Stock of a template that runs no SDK daemon: the restart is the take's one exchange more.
+    let plain = build(&node);
+    let mut request = take(KEY);
+    request.restart_application = true;
+    node.engine().take(request).unwrap();
+    {
+        let script = node.guest.script.lock();
+        assert_eq!(script.restarts.len(), 1);
+        assert!(
+            script
+                .environment_reads
+                .iter()
+                .all(|(sandbox, _)| *sandbox != plain),
+            "{:?}",
+            script.environment_reads
+        );
+    }
+
+    // Stock whose ready daemon takes the caller's environment as the guest then holds it.
+    let served = sandbox();
+    let options = crate::StartOptions {
+        start: Some(serde_json::json!({"envd": true})),
+        ..crate::StartOptions::default()
+    };
+    node.engine()
+        .build_warm_with(warm_request(node.boot_request(served), KEY), options)
+        .unwrap();
+    let inits = node.guest.script.lock().envd_inits.len();
+    let mut request = take(KEY);
+    request.restart_application = true;
+    let taken = node.engine().take(request).unwrap();
+    assert_eq!(taken.sandbox.sandbox_id(), served);
+    let script = node.guest.script.lock();
+    assert_eq!(
+        script
+            .environment_reads
+            .iter()
+            .filter(|(sandbox, _)| *sandbox == served)
+            .count(),
+        1
+    );
+    assert_eq!(script.envd_inits.len(), inits + 1);
+}
+
+#[test]
 fn a_take_whose_application_does_not_restart_destroys_the_stock() {
     let node = FakeNode::new();
     let id = build(&node);

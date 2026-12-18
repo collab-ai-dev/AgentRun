@@ -708,6 +708,12 @@ impl<D: Driver + 'static> Engine<D> {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(error);
         }
+        if let Err(error) =
+            self.settle_diff_memory(operation, &staging, remote, laid_memory.as_ref(), serves)
+        {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(error);
+        }
         if directory.exists() {
             remove_checkpoint(core, operation, &directory)?;
         }
@@ -779,8 +785,60 @@ impl<D: Driver + 'static> Engine<D> {
         Ok(sealing)
     }
 
-    /// Lays out one chained disk of a placed closure: its layers from the publication store or
-    /// the origin, its base image from the decoded store or the origin.
+    /// Settles the memory of the closure staged in `staging` where its record names a diff (a
+    /// running handoff's held capture taken after rounds), which is whole only over the chain
+    /// the diff completes: this node serves that chain's device in the diff file's place, or
+    /// `laid` the chain out whole into the file, which its record names an image from then on.
+    /// A diff the closure carries as a file of its own would answer zeros for every page it does
+    /// not hold: it is refused before the closure is placed or any VMM taken.
+    fn settle_diff_memory(
+        &self,
+        operation: OperationId,
+        staging: &Path,
+        remote: &RemoteCheckpoint,
+        laid: Option<&LaidMemory<'_>>,
+        serves: bool,
+    ) -> Result<()> {
+        let core = &self.core;
+        let artifact_id = &remote.artifact_id;
+        let unavailable = |what: String| EngineError::ArtifactUnavailable {
+            what,
+            location: snafu::location!(),
+        };
+        let Some(diff) = core.driver.memory_diff_layout(staging).map_err(|error| {
+            unavailable(format!(
+                "the memory of the closure of {artifact_id} does not read: {error}"
+            ))
+        })?
+        else {
+            return Ok(());
+        };
+        if laid.is_some_and(|laid| laid.file == diff.image) {
+            return core
+                .driver
+                .memory_laid_whole(operation, staging)
+                .map_err(|error| {
+                    unavailable(format!(
+                        "the memory of the closure of {artifact_id}, laid out whole, is not \
+                         recorded as an image: {error}"
+                    ))
+                });
+        }
+        let served = serves
+            && remote
+                .served
+                .as_ref()
+                .is_some_and(|served| served.memory.is_some())
+            && remote.holes.iter().any(|(file, _)| *file == diff.image);
+        if served {
+            return Ok(());
+        }
+        Err(unavailable(format!(
+            "the closure of {artifact_id} carries its memory as a diff that no chain of it \
+             stands for: its own file would answer zeros for every page it does not hold"
+        )))
+    }
+
     /// Decodes a served memory chain into `file` of the closure staged in `staging`, on a node
     /// whose remote process serves no memory device: the chain's objects the publication store
     /// holds whole are read in place, the rest fetched beside the staging first, and the remote
@@ -888,6 +946,8 @@ impl<D: Driver + 'static> Engine<D> {
         laid
     }
 
+    /// Lays out one chained disk of a placed closure: its layers from the publication store or
+    /// the origin, its base image from the decoded store or the origin.
     fn lay_out_remote_disk(
         &self,
         directory: &Path,

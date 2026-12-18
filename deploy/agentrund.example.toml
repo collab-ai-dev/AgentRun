@@ -32,7 +32,7 @@ managed = false
 # fact_transport = "tls"
 # placement_domain = "eu-west"
 # heartbeat_interval_secs = 5
-# consumer_replicas = 4
+# consumer_replicas = 3
 # The node's own state: its store, run directories and template catalog.
 system_dir = "/var/lib/agentrun"
 # Where deltas, decoded templates and hydrated images live, one per disk. The first is the

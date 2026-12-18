@@ -1214,6 +1214,22 @@ impl Driver for SimBackend {
         self.memory_layout(dir, checkpoint::SimMemoryForm::Diff, "memory_diff_layout")
     }
 
+    fn memory_laid_whole(&self, op: OperationId, dir: &Path) -> Result<()> {
+        let result = match checkpoint::lay_whole(dir) {
+            Ok(Some(())) => Ok(()),
+            Ok(None) => Err(DriverError::unsupported(
+                "memory_laid_whole",
+                format!("{} holds no simulated checkpoint of a diff", dir.display()),
+            )),
+            Err(error) => Err(DriverError::io(
+                "memory_laid_whole",
+                Disposition::Indeterminate,
+                error,
+            )),
+        };
+        self.outcome("memory_laid_whole", op, None, result)
+    }
+
     fn validate_snapshot(&self, dir: &Path) -> Result<()> {
         let checkpoint = self.read_checkpoint(dir)?;
         self.check_format(&checkpoint)

@@ -2256,6 +2256,31 @@ fn a_held_capture_after_rounds_is_their_rest_in_a_diff_over_them() {
 }
 
 #[test]
+fn a_diff_whose_chain_was_laid_out_whole_into_its_file_is_an_image_from_then_on() {
+    let node = node();
+    let vm = node.create(&node.linux()).unwrap();
+    snapshot_of(&node, &vm, "laid-whole", MemoryForm::Image);
+    let dir = node.capture_dir("laid-whole");
+    // The capture as a diff's closure arrives: its file the size of the guest's memory.
+    let path = dir.join("sandbox-manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    manifest["memory_form"] = json!("diff");
+    fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    assert!(node.driver.memory_diff_layout(&dir).unwrap().is_some());
+    assert!(node.driver.memory_image(&dir).unwrap().is_none());
+    node.driver.memory_laid_whole(op(), &dir).unwrap();
+    let manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(manifest["memory_form"], "image");
+    assert!(node.driver.memory_diff_layout(&dir).unwrap().is_none());
+    assert!(node.driver.memory_image(&dir).unwrap().is_some());
+    // An image, or a checkpoint of no Cloud Hypervisor, is no diff to lay out.
+    for dir in [dir, node.capture_dir("none")] {
+        let error = node.driver.memory_laid_whole(op(), &dir).unwrap_err();
+        assert_eq!(error.disposition(), Disposition::NotApplied, "{error:?}");
+    }
+}
+
+#[test]
 fn a_failed_capture_after_rounds_gives_them_back_and_leaves_no_diff() {
     let node = node();
     let vm = node.create(&node.linux()).unwrap();

@@ -141,15 +141,7 @@ impl RunDir {
     /// Removes the run directory and everything in it, and the framebuffer its link names: the
     /// file is the run's, and holds its memory until it goes.
     pub fn remove(&self) -> io::Result<()> {
-        let framebuffer = match fs::read_link(self.framebuffer()) {
-            Ok(target) => match fs::remove_file(&target) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-                _ => Ok(()),
-            },
-            Err(_) => Ok(()),
-        };
-        crate::discovery::remove_run_dir(&self.path)?;
-        framebuffer
+        crate::discovery::remove_run_dir(&self.path)
     }
 }
 

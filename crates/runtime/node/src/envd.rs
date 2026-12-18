@@ -18,10 +18,12 @@
 //! - A create whose daemon does not come up fails. A restored run keeps its sandbox with the
 //!   route closed and leaves the replacement to the watch.
 //! - The watch holds a connection attached to each ready daemon on the agent link's runtime,
-//!   with no thread per daemon. One worker takes what is due: on an exit it closes the route,
-//!   waits for the owner to drain it, starts one daemon, initializes it with the same
-//!   credential and opens the route again; a failure, or a daemon that exits within 10 s of its
-//!   start, is retried after 1 s, doubled up to 30 s, while the sandbox runs.
+//!   with no thread per daemon; the latest watch of a daemon speaks for it. A few workers take
+//!   what is due, each sandbox's by one worker at a time, so a guest that does not answer holds
+//!   one worker and the others serve the rest: on an exit a worker closes the route, waits for
+//!   the owner to drain it, starts one daemon, initializes it with the same credential and opens
+//!   the route again; a failure, or a daemon that exits within 10 s of its start, is retried
+//!   after 1 s, doubled up to 30 s, while the sandbox runs.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -35,7 +37,7 @@ use agentrun_identity::{ExecutionGeneration, OperationId, SandboxId};
 use agentrun_node_channel::net::v1 as wire;
 use agentrun_node_store::{NodeState, SandboxEntry, SandboxRecord, WriterUse};
 use agentrun_vmm_driver::Driver;
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 
@@ -85,6 +87,10 @@ const EARLY_EXIT: Duration = Duration::from_secs(10);
 
 /// How long a replacement waits for the owner to drain the closed route.
 const DRAIN_WAIT: Duration = Duration::from_secs(10);
+
+/// The workers that serve the daemons' dues: a replacement that waits on a guest that does not
+/// answer (up to the drain, a start and an initialization: about 25 s) holds one of them.
+pub const WORKERS: usize = 4;
 
 /// The bytes of a credential.
 const CREDENTIAL_BYTES: usize = 32;
@@ -219,7 +225,7 @@ impl EnvdRun {
 
     /// Records the run in a row.
     pub(crate) fn write(&self, record: &mut SandboxRecord) -> Result<()> {
-        record.envd = section(self)?;
+        record.envd = section(self)?.map(agentrun_node_store::SecretSection::from);
         Ok(())
     }
 
@@ -233,6 +239,16 @@ impl EnvdRun {
         EnvdRun {
             phase: EnvdPhase::Closed,
             ..self.clone()
+        }
+    }
+
+    /// What a bring-up of this run that failed leaves while its sandbox is kept: the route
+    /// closed at the epoch it had, with the launches `tried` took, so the next start is keyed
+    /// afresh.
+    pub(crate) fn kept_after(&self, tried: &EnvdRun) -> Self {
+        EnvdRun {
+            launch: tried.launch,
+            ..self.closed()
         }
     }
 }
@@ -427,7 +443,11 @@ fn initialize(
                 }
                 .fail();
             }
-            Err(error @ (GuestError::Disqualified { .. } | GuestError::Cancelled)) => {
+            Err(
+                error @ (GuestError::Disqualified { .. }
+                | GuestError::Cancelled
+                | GuestError::Unsupported { .. }),
+            ) => {
                 return EnvdNotReadySnafu {
                     sandbox,
                     reason: format!("its initialization: {error}"),
@@ -520,14 +540,36 @@ struct Watched {
     due: AHashMap<SandboxId, Due>,
     /// Each sandbox's pause before its next replacement, and when its daemon last became ready.
     backoff: AHashMap<SandboxId, (ExecutionGeneration, Duration, Option<Instant>)>,
+    /// Each sandbox's latest watch: its run and its number. The end of an earlier watch of the
+    /// same daemon says nothing more.
+    watching: AHashMap<SandboxId, (ExecutionGeneration, u64)>,
+    /// The number of the last watch.
+    watches: u64,
+    /// The sandboxes a worker serves now: no other worker takes one of theirs meanwhile.
+    serving: AHashSet<SandboxId>,
     stopped: bool,
 }
 
-/// The daemons the node watches and what is due of them; the one worker takes it.
+/// The daemons the node watches and what is due of them; a few workers take it.
 #[derive(Debug, Default)]
 pub struct EnvdWatches {
     state: Mutex<Watched>,
     wake: Condvar,
+}
+
+/// A due a worker serves, given back when dropped: its sandbox's next due may then be taken.
+#[derive(Debug)]
+pub struct Serving<'a> {
+    watches: &'a EnvdWatches,
+    /// What is due.
+    pub due: Due,
+}
+
+impl Drop for Serving<'_> {
+    fn drop(&mut self) {
+        self.watches.state.lock().serving.remove(&self.due.sandbox);
+        self.watches.wake.notify_all();
+    }
 }
 
 impl EnvdWatches {
@@ -586,39 +628,60 @@ impl EnvdWatches {
         self.schedule(sandbox, generation, DueKind::Watch, Duration::ZERO);
     }
 
-    /// A watch ended: an exit is replaced (after a pause where the daemon lived less than 10 s),
-    /// a lost connection is attached again after a pause.
-    pub fn ended(&self, sandbox: SandboxId, generation: ExecutionGeneration, end: EnvdWatchEnd) {
-        match end {
-            EnvdWatchEnd::Exited => {
-                let pause = {
-                    let mut state = self.state.lock();
-                    let entry =
-                        state
-                            .backoff
-                            .entry(sandbox)
-                            .or_insert((generation, RETRY_FIRST, None));
-                    if entry.0 != generation {
-                        *entry = (generation, RETRY_FIRST, None);
-                    }
-                    match entry.2 {
-                        Some(ready) if ready.elapsed() < EARLY_EXIT => {
-                            let pause = entry.1;
-                            entry.1 = (entry.1 * 2).min(RETRY_MAX);
-                            pause
-                        }
-                        _ => {
-                            entry.1 = RETRY_FIRST;
-                            Duration::ZERO
-                        }
-                    }
-                };
-                self.schedule(sandbox, generation, DueKind::Replace, pause);
+    /// A watch of the daemon of `generation` begins: its number, which its end names. It stands
+    /// over every earlier watch of the sandbox, whose end is then forgotten.
+    pub fn watching(&self, sandbox: SandboxId, generation: ExecutionGeneration) -> u64 {
+        let mut state = self.state.lock();
+        state.watches = state.watches.wrapping_add(1);
+        let watch = state.watches;
+        state.watching.insert(sandbox, (generation, watch));
+        watch
+    }
+
+    /// The watch numbered `watch` ended: an exit is replaced (after a pause where the daemon
+    /// lived less than 10 s), a lost connection is attached again after a pause. The end of a
+    /// watch a later one stands over is forgotten.
+    pub fn ended(
+        &self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+        watch: u64,
+        end: EnvdWatchEnd,
+    ) {
+        let pause = {
+            let mut state = self.state.lock();
+            if state.watching.get(&sandbox) != Some(&(generation, watch)) {
+                return;
             }
-            EnvdWatchEnd::Lost => {
-                self.schedule(sandbox, generation, DueKind::Watch, RETRY_FIRST);
+            state.watching.remove(&sandbox);
+            if end == EnvdWatchEnd::Lost {
+                RETRY_FIRST
+            } else {
+                let entry = state
+                    .backoff
+                    .entry(sandbox)
+                    .or_insert((generation, RETRY_FIRST, None));
+                if entry.0 != generation {
+                    *entry = (generation, RETRY_FIRST, None);
+                }
+                match entry.2 {
+                    Some(ready) if ready.elapsed() < EARLY_EXIT => {
+                        let pause = entry.1;
+                        entry.1 = (entry.1 * 2).min(RETRY_MAX);
+                        pause
+                    }
+                    _ => {
+                        entry.1 = RETRY_FIRST;
+                        Duration::ZERO
+                    }
+                }
             }
-        }
+        };
+        let kind = match end {
+            EnvdWatchEnd::Exited => DueKind::Replace,
+            EnvdWatchEnd::Lost => DueKind::Watch,
+        };
+        self.schedule(sandbox, generation, kind, pause);
     }
 
     /// A replacement, or a watch, failed: it is tried again after the pause, which doubles up
@@ -657,6 +720,13 @@ impl EnvdWatches {
         {
             state.backoff.remove(&sandbox);
         }
+        if state
+            .watching
+            .get(&sandbox)
+            .is_some_and(|watch| watch.0 == generation)
+        {
+            state.watching.remove(&sandbox);
+        }
     }
 
     /// What is due of the sandbox, if anything.
@@ -665,8 +735,9 @@ impl EnvdWatches {
         self.state.lock().due.get(sandbox).copied()
     }
 
-    /// Takes the next due whose time came, waiting up to `wait`; none once stopped.
-    pub fn next(&self, wait: Duration) -> Option<Due> {
+    /// Takes the next due whose time came of a sandbox no worker serves, waiting up to `wait`;
+    /// none once stopped. The sandbox is served until the answer is dropped.
+    pub fn next(&self, wait: Duration) -> Option<Serving<'_>> {
         let until = Instant::now() + wait;
         let mut state = self.state.lock();
         loop {
@@ -677,12 +748,13 @@ impl EnvdWatches {
             let ripe = state
                 .due
                 .values()
-                .filter(|due| due.at <= now)
+                .filter(|due| due.at <= now && !state.serving.contains(&due.sandbox))
                 .min_by_key(|due| due.at)
                 .copied();
             if let Some(due) = ripe {
                 state.due.remove(&due.sandbox);
-                return Some(due);
+                state.serving.insert(due.sandbox);
+                return Some(Serving { watches: self, due });
             }
             if now >= until {
                 return None;
@@ -690,6 +762,7 @@ impl EnvdWatches {
             let wake = state
                 .due
                 .values()
+                .filter(|due| !state.serving.contains(&due.sandbox))
                 .map(|due| due.at)
                 .min()
                 .map_or(until, |at| at.min(until));
@@ -697,7 +770,7 @@ impl EnvdWatches {
         }
     }
 
-    /// Stops the worker: nothing more is due.
+    /// Stops the workers: nothing more is due.
     pub fn stop(&self) {
         self.state.lock().stopped = true;
         self.wake.notify_all();
@@ -762,10 +835,7 @@ pub(crate) fn bring_up_restored<D: Driver + 'static>(
         Ok(()) => Some(run),
         Err(error) => {
             tracing::warn!(sandbox = %target.sandbox_id, %error, "a restored run's SDK daemon did not come up: its route stays closed");
-            Some(EnvdRun {
-                launch: run.launch,
-                ..before.closed()
-            })
+            Some(before.kept_after(&run))
         }
     }
 }
@@ -788,8 +858,9 @@ impl<D: Driver + 'static> Engine<D> {
     /// Takes the next daemon due, waiting up to `wait`, and serves it; answers whether one was.
     pub(crate) fn serve_envd(&self, wait: Duration) -> bool {
         match self.core.envd.next(wait) {
-            Some(due) => {
-                self.envd_due(due);
+            // The sandbox is served until its due is given back, when this ends.
+            Some(serving) => {
+                self.envd_due(serving.due);
                 true
             }
             None => false,
@@ -821,7 +892,8 @@ impl<D: Driver + 'static> Engine<D> {
             };
             let watches = std::sync::Arc::clone(&core.envd);
             let generation = due.generation;
-            let ended = Box::new(move |end| watches.ended(sandbox, generation, end));
+            let watch = watches.watching(sandbox, generation);
+            let ended = Box::new(move |end| watches.ended(sandbox, generation, watch, end));
             if let Err(error) = core.guest.watch_envd(&target, execution, ended) {
                 tracing::debug!(%sandbox, %error, "the SDK daemon's watch did not attach");
                 core.envd.failed(sandbox, due.generation, DueKind::Watch);
@@ -886,11 +958,7 @@ impl<D: Driver + 'static> Engine<D> {
             },
             Err(error) => {
                 tracing::warn!(%sandbox, %error, "the SDK daemon was not replaced: its route stays closed");
-                // The launches the failure took are kept, so the next start is keyed afresh.
-                let kept = EnvdRun {
-                    launch: next.launch,
-                    ..closed.clone()
-                };
+                let kept = closed.kept_after(&next);
                 if kept != closed {
                     let _ = self.commit_envd(&entry, &closed, &kept, false);
                 }

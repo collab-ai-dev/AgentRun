@@ -173,6 +173,40 @@ fn a_node_that_holds_no_copy_restores_from_the_publication() {
 }
 
 #[test]
+fn a_kept_copy_that_goes_after_its_check_restores_from_the_publication() {
+    let node = FakeNode::new();
+    let (id, artifact) = archived(&node);
+    let mut remote = node.publish_remote();
+    remote.artifact_id = artifact;
+    let fetched = || {
+        node.remote
+            .fetches
+            .load(std::sync::atomic::Ordering::SeqCst)
+    };
+    let before = fetched();
+    // A relief takes the kept copy just after the restore found it held, before its attempt
+    // holds the sandbox.
+    node.host
+        .inject(crate::testing::FakeFault::FilesGoAfterDescribe);
+    let restored = node
+        .engine()
+        .restore_archived(
+            restore_request(&node, id, artifact),
+            lease(&node, 2),
+            Some((remote, Vec::new())),
+            StartOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(restored.sandbox.state(), NodeState::Running);
+    assert_eq!(restored.sandbox.entry().record.tenancy, Tenancy(2));
+    assert_eq!(fetched(), before + 1, "the publication was fetched");
+    let record = crate::entry::create::load_checkpoint(&node.engine().core, &artifact).unwrap();
+    assert!(crate::entry::remote::is_fetched_closure(
+        std::path::Path::new(&record.directory)
+    ));
+}
+
+#[test]
 fn a_live_row_is_a_conflict() {
     let node = FakeNode::new();
     let id = node.create();

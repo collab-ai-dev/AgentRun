@@ -95,6 +95,9 @@ pub enum FakeFault {
     GiveBackFails,
     /// The next shed of a guest's free pages fails with this disposition.
     ShedFails(Disposition),
+    /// The next description of a checkpoint answers, then the checkpoint's files go: a relief
+    /// that takes a kept copy just after a check of it.
+    FilesGoAfterDescribe,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -689,6 +692,16 @@ impl FakeDriver {
     }
 }
 
+/// Whether `a` and `b` name one file: the same path, or the same device and inode.
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a == b
+        || matches!(
+            (fs::metadata(a), fs::metadata(b)),
+            (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino())
+        )
+}
+
 impl Driver for FakeDriver {
     type Vm = FakeVm;
 
@@ -871,6 +884,17 @@ impl Driver for FakeDriver {
         let Some(saved) = FakeDriver::read_checkpoint(request.checkpoint) else {
             return Err(DriverError::unsupported("restore", "no checkpoint"));
         };
+        // A diff is never mapped as an image or a base, as the real drivers refuse it.
+        if let agentrun_vmm_driver::MemorySource::LocalImage { path, .. }
+        | agentrun_vmm_driver::MemorySource::Layers { base: path, .. } = &request.memory
+            && saved.diff
+            && same_file(path, &request.checkpoint.join(MEMORY_FILE))
+        {
+            return Err(DriverError::unsupported(
+                "restore",
+                "the checkpoint's memory is a diff",
+            ));
+        }
         let description = request
             .start
             .description
@@ -1264,14 +1288,21 @@ impl Driver for FakeDriver {
         &self,
         dir: &Path,
     ) -> agentrun_vmm_driver::Result<Option<SnapshotDescription>> {
-        Ok(
-            FakeDriver::read_checkpoint(dir).map(|checkpoint| SnapshotDescription {
-                format_key: self.format_key.clone(),
-                memory_bytes: checkpoint.description.memory_bytes(),
-                description: checkpoint.description,
-                template: checkpoint.template,
-            }),
-        )
+        let described = FakeDriver::read_checkpoint(dir).map(|checkpoint| SnapshotDescription {
+            format_key: self.format_key.clone(),
+            memory_bytes: checkpoint.description.memory_bytes(),
+            description: checkpoint.description,
+            template: checkpoint.template,
+        });
+        if described.is_some()
+            && self
+                .host
+                .take(|fault| matches!(fault, FakeFault::FilesGoAfterDescribe))
+                .is_some()
+        {
+            let _ = fs::remove_dir_all(dir);
+        }
+        Ok(described)
     }
 
     fn memory_image(
@@ -1316,6 +1347,21 @@ impl Driver for FakeDriver {
             backend: "fake".to_owned(),
             snapshot_format: "fake-v1".to_owned(),
         }))
+    }
+
+    fn memory_laid_whole(&self, _op: OperationId, dir: &Path) -> agentrun_vmm_driver::Result<()> {
+        self.call("memory_laid_whole");
+        let Some(mut checkpoint) =
+            FakeDriver::read_checkpoint(dir).filter(|checkpoint| checkpoint.diff)
+        else {
+            return Err(DriverError::unsupported("memory_laid_whole", "no diff"));
+        };
+        checkpoint.diff = false;
+        fs::write(
+            dir.join(CHECKPOINT_FILE),
+            serde_json::to_vec(&checkpoint).unwrap(),
+        )
+        .map_err(|error| DriverError::io("memory_laid_whole", Disposition::NotApplied, error))
     }
 
     fn memory_layers_layout(
@@ -1530,6 +1576,8 @@ pub struct Script {
     pub environments: BTreeMap<SandboxId, (String, u64, BTreeMap<String, String>)>,
     /// Every environment delivery that changed a map: the sandbox, its key and its mode.
     pub deliveries: Vec<(SandboxId, String, crate::subsystems::EnvironmentMode)>,
+    /// Every read of a guest's environment: the sandbox and its key.
+    pub environment_reads: Vec<(SandboxId, String)>,
     /// Each guest's application generation and phase.
     pub applications: BTreeMap<SandboxId, (u64, String)>,
     /// Every memory guard setting: the sandbox and its early kills.
@@ -2028,6 +2076,9 @@ impl GuestAgent for FakeGuest {
             (epoch.clone(), 0, BTreeMap::new())
         };
         if delivery.mode == EnvironmentMode::Read {
+            script
+                .environment_reads
+                .push((target.sandbox_id, key.to_owned()));
             return Ok(crate::subsystems::GuestEnvironment {
                 epoch: held_epoch,
                 revision: held_revision,
@@ -2720,12 +2771,16 @@ impl StartAssembly for FakeAssembly {
         checkpoint: &Path,
         saved: &VmDescription,
         _process: Option<BackendId>,
-        _memory: crate::flat::PlannedMemory<'_>,
+        memory: crate::flat::PlannedMemory<'_>,
     ) -> Result<LaidOutRestore, BoxError> {
         Ok(LaidOutRestore {
             spec: saved.spec().clone(),
             memory: RestoreMemory {
-                image: checkpoint.join(MEMORY_FILE),
+                // The flat memory image the plan leased, else the checkpoint's own file.
+                image: memory.image.map_or_else(
+                    || checkpoint.join(MEMORY_FILE),
+                    |mapped| mapped.image.clone(),
+                ),
                 lineage: Vec::new(),
             },
             mode: RestoreMode::Mmap,
@@ -3275,6 +3330,8 @@ pub struct PublisherState {
     pub round_encoder: Option<crate::subsystems::RoundEncoder>,
     /// Every stop encoded over rounds: its checkpoint and the chain of the last round.
     pub stop_encodes: Vec<(ArtifactId, agentrun_identity::ChainIdentity)>,
+    /// The chain a stop's encode over rounds answers, where set.
+    pub stop_chain: Option<agentrun_identity::ChainIdentity>,
 }
 
 /// The fake remote process's publication steps: each outcome is recorded under its fence
@@ -3398,6 +3455,9 @@ impl crate::subsystems::Publication for FakePublisher {
         state.stop_encodes.push((stop.artifact, stop.parent));
         if let Some(encoder) = &state.round_encoder {
             return encoder.encode_stop(stop);
+        }
+        if let Some(chain) = state.stop_chain {
+            return Ok(chain);
         }
         Ok(agentrun_identity::ChainIdentity::of_bytes(
             format!("{}:stop", stop.artifact).as_bytes(),

@@ -232,6 +232,12 @@ pub enum GuestError {
         /// The link's error.
         error: BoxError,
     },
+    /// The agent's wire cannot carry the request: the agent is older than the request needs,
+    /// so no retry against this guest succeeds. Nothing was sent.
+    Unsupported {
+        /// What the request needs that the agent lacks.
+        reason: String,
+    },
 }
 
 impl fmt::Display for GuestError {
@@ -240,6 +246,9 @@ impl fmt::Display for GuestError {
             GuestError::Unanswered { reason } => write!(f, "the agent did not answer: {reason}"),
             GuestError::Disqualified { reason } => {
                 write!(f, "the guest disqualified itself: {reason}")
+            }
+            GuestError::Unsupported { reason } => {
+                write!(f, "the agent cannot take the request: {reason}")
             }
             GuestError::Cancelled => f.write_str("the attempt was cancelled"),
             GuestError::Failed { error } => write!(f, "the agent link failed: {error}"),

@@ -491,6 +491,11 @@ pub(crate) fn guest_failure(sandbox: SandboxId, error: GuestError) -> EngineErro
             sandbox,
             location: snafu::location!(),
         },
+        // An older agent than the request needs: no retry makes it ready.
+        GuestError::Unsupported { reason } => EngineError::Unsupported {
+            what: format!("the guest of {sandbox}: {reason}"),
+            location: snafu::location!(),
+        },
         other => GuestNotReadySnafu {
             sandbox,
             reason: other.to_string(),

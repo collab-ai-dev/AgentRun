@@ -693,3 +693,253 @@ fn a_replaced_daemon_takes_the_defaults_the_guest_holds_and_repairs_a_missed_rev
         NodeState::Paused
     );
 }
+
+/// The engine's watches of the daemons, as one node holds them.
+fn watches() -> super::EnvdWatches {
+    super::EnvdWatches::new()
+}
+
+/// Whether `due` falls `pause` after the call made between `before` and `after`.
+fn due_after(due: super::Due, before: Instant, after: Instant, pause: Duration) -> bool {
+    before + pause <= due.at && due.at <= after + pause
+}
+
+#[test]
+fn a_watch_s_exit_is_replaced_at_once_or_after_a_pause_that_doubles_to_30_s() {
+    use crate::subsystems::EnvdWatchEnd;
+    let watches = watches();
+    let id = sandbox();
+    let generation = ExecutionGeneration(3);
+    watches.ready(id, generation);
+    assert_eq!(
+        watches.due_of(&id).map(|due| due.kind),
+        Some(DueKind::Watch)
+    );
+    let watch = watches.watching(id, generation);
+
+    // A daemon that exits within 10 s of becoming ready is replaced after 1 s.
+    let before = Instant::now();
+    watches.ended(id, generation, watch, EnvdWatchEnd::Exited);
+    let due = watches.due_of(&id).unwrap();
+    assert_eq!(due.kind, DueKind::Replace);
+    assert!(due_after(
+        due,
+        before,
+        Instant::now(),
+        Duration::from_secs(1)
+    ));
+    // Each replacement that fails is tried again after twice the pause, up to 30 s.
+    for pause in [2, 4, 8, 16, 30, 30] {
+        let before = Instant::now();
+        watches.failed(id, generation, DueKind::Replace);
+        let due = watches.due_of(&id).unwrap();
+        assert_eq!(due.kind, DueKind::Replace);
+        assert!(
+            due_after(due, before, Instant::now(), Duration::from_secs(pause)),
+            "{pause}"
+        );
+    }
+
+    // A daemon that ran 10 s and more is replaced at once, and its pause starts again at 1 s.
+    watches.ready(id, generation);
+    let watch = watches.watching(id, generation);
+    watches.state.lock().backoff.get_mut(&id).unwrap().2 =
+        Instant::now().checked_sub(Duration::from_secs(11));
+    let before = Instant::now();
+    watches.ended(id, generation, watch, EnvdWatchEnd::Exited);
+    let due = watches.due_of(&id).unwrap();
+    assert_eq!(due.kind, DueKind::Replace);
+    assert!(due.at <= Instant::now() && due.at >= before);
+    let before = Instant::now();
+    watches.failed(id, generation, DueKind::Replace);
+    assert!(due_after(
+        watches.due_of(&id).unwrap(),
+        before,
+        Instant::now(),
+        Duration::from_secs(1)
+    ));
+
+    // A watch whose connection ended is attached again after 1 s.
+    watches.ready(id, generation);
+    let watch = watches.watching(id, generation);
+    let before = Instant::now();
+    watches.ended(id, generation, watch, EnvdWatchEnd::Lost);
+    let due = watches.due_of(&id).unwrap();
+    assert_eq!(due.kind, DueKind::Watch);
+    assert!(due_after(
+        due,
+        before,
+        Instant::now(),
+        Duration::from_secs(1)
+    ));
+}
+
+#[test]
+fn only_the_latest_watch_of_a_daemon_and_the_latest_run_s_due_speak_for_it() {
+    use crate::subsystems::EnvdWatchEnd;
+    let watches = watches();
+    let id = sandbox();
+    let generation = ExecutionGeneration(3);
+    watches.ready(id, generation);
+    let first = watches.watching(id, generation);
+    let second = watches.watching(id, generation);
+    watches.forget(id, ExecutionGeneration(2));
+    assert!(watches.due_of(&id).is_some(), "another run's forget");
+    drop(watches.next(Duration::ZERO));
+    // The end of a watch a later one stands over says nothing.
+    watches.ended(id, generation, first, EnvdWatchEnd::Exited);
+    assert!(watches.due_of(&id).is_none());
+    watches.ended(id, generation, second, EnvdWatchEnd::Exited);
+    assert_eq!(
+        watches.due_of(&id).map(|due| due.kind),
+        Some(DueKind::Replace)
+    );
+    // A second end of the same watch says nothing more.
+    watches.state.lock().due.remove(&id);
+    watches.ended(id, generation, second, EnvdWatchEnd::Exited);
+    assert!(watches.due_of(&id).is_none());
+
+    // A later run's due stands over an earlier run's, and the earlier run's forget keeps it.
+    let later = ExecutionGeneration(4);
+    watches.ready(id, later);
+    let stale = watches.watching(id, generation);
+    watches.ended(id, generation, stale, EnvdWatchEnd::Lost);
+    let due = watches.due_of(&id).unwrap();
+    assert_eq!((due.kind, due.generation), (DueKind::Watch, later));
+    watches.forget(id, generation);
+    assert_eq!(watches.due_of(&id).map(|due| due.generation), Some(later));
+    watches.forget(id, later);
+    assert!(watches.due_of(&id).is_none());
+}
+
+#[test]
+fn a_sandbox_s_due_waits_for_the_worker_that_serves_it_and_others_go_on() {
+    let watches = watches();
+    let (one, two) = (sandbox(), sandbox());
+    watches.ready(one, ExecutionGeneration(1));
+    let serving = watches.next(Duration::ZERO).unwrap();
+    assert_eq!(serving.due.sandbox, one);
+    // While one sandbox is served (a replacement waiting on its guest), its next due waits and
+    // another sandbox's is taken.
+    watches.failed(one, ExecutionGeneration(1), DueKind::Replace);
+    watches.state.lock().due.get_mut(&one).unwrap().at = Instant::now();
+    watches.ready(two, ExecutionGeneration(1));
+    let other = watches.next(Duration::from_millis(50)).unwrap();
+    assert_eq!(other.due.sandbox, two);
+    assert!(watches.next(Duration::from_millis(50)).is_none());
+    drop(serving);
+    let next = watches.next(Duration::from_millis(50)).unwrap();
+    assert_eq!((next.due.sandbox, next.due.kind), (one, DueKind::Replace));
+    drop((other, next));
+    watches.stop();
+    assert!(watches.next(Duration::from_secs(5)).is_none());
+}
+
+#[test]
+fn a_restored_run_whose_daemon_fails_is_kept_closed_with_the_launches_it_took() {
+    let node = FakeNode::new();
+    let id = sandbox();
+    node.engine()
+        .create_with_options(node.boot_request(id), envd_start())
+        .unwrap();
+    let core = &node.engine().core;
+    let entry = core.row(&id).unwrap();
+    let before = EnvdRun::of(&entry.record).unwrap();
+    let (backend, generation) = core.live.filed(&id).unwrap();
+    let target = core.target(&entry, backend, generation).unwrap();
+    node.guest.script.lock().envd_refuses.push(id);
+    let kept = super::bring_up_restored(core, &target, &entry.record, None).unwrap();
+    assert_eq!(kept.phase, EnvdPhase::Closed);
+    assert_eq!(kept.epoch, before.epoch, "the route opens at no new epoch");
+    assert_eq!(kept.credential, before.credential);
+    assert_eq!(
+        kept.launch,
+        before.launch + 1,
+        "the launch the failure took is kept: the next start is keyed afresh"
+    );
+    assert_eq!(kept, before.kept_after(&kept));
+    let script = node.guest.script.lock();
+    let last = &script.envd_launches.last().unwrap().1;
+    assert_eq!(*last, format!("{id}:{}:envd:{}", generation.0, kept.launch));
+    drop(script);
+    // A row whose template runs no daemon brings nothing up.
+    let plain = sandbox();
+    node.engine().create(node.boot_request(plain)).unwrap();
+    let entry = core.row(&plain).unwrap();
+    let (backend, generation) = core.live.filed(&plain).unwrap();
+    let target = core.target(&entry, backend, generation).unwrap();
+    let launches = node.guest.script.lock().envd_launches.len();
+    assert!(super::bring_up_restored(core, &target, &entry.record, None).is_none());
+    assert_eq!(node.guest.script.lock().envd_launches.len(), launches);
+}
+
+#[test]
+fn an_archived_resume_whose_daemon_fails_keeps_the_sandbox_with_its_route_closed() {
+    use crate::Clock as _;
+    let node = FakeNode::new();
+    let id = sandbox();
+    node.engine()
+        .create_with_options(node.boot_request(id), envd_start())
+        .unwrap();
+    let paused = node
+        .engine()
+        .pause(
+            id,
+            crate::PauseRequest {
+                archived: true,
+                ..pause()
+            },
+        )
+        .unwrap();
+    let artifact = paused.checkpoint().unwrap();
+    for _ in 0..6 {
+        node.clock.advance(1_000);
+        node.engine().run_chores();
+        node.engine().run_archives();
+        for status in node.engine().owed_publications().unwrap() {
+            node.engine().turn_publication(status.artifact_id).unwrap();
+        }
+    }
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Ended);
+    let mut request = node.boot_request(id);
+    request.source = crate::StartSource::Checkpoint {
+        artifact_id: artifact,
+    };
+    request.digest = agentrun_identity::SemanticDigest::of_bytes(b"archived resume");
+    node.guest.script.lock().envd_refuses.push(id);
+    let restored = node
+        .engine()
+        .restore_archived(
+            request,
+            crate::ArchivedLease {
+                tenancy: Tenancy(1),
+                lease_until_ms: node.clock.now_ms() + 900_000,
+                execution: None,
+            },
+            None,
+            envd_start(),
+        )
+        .unwrap();
+    assert_eq!(
+        restored.sandbox.state(),
+        NodeState::Running,
+        "the restore keeps its sandbox"
+    );
+    let entry = node.engine().core.row(&id).unwrap();
+    let run = EnvdRun::of(&entry.record).unwrap();
+    assert_eq!(run.phase, EnvdPhase::Closed);
+    assert!(run.launch > 0, "the launches the failure took are kept");
+    assert!(sdk_of(&node, id).unwrap().credential.is_none());
+    // The watch's worker owes it a replacement, which opens the route once the daemon takes
+    // its credential.
+    let due = node.engine().core.envd.due_of(&id).unwrap();
+    assert_eq!(
+        (due.kind, due.generation),
+        (DueKind::Replace, entry.record.execution_generation)
+    );
+    node.guest.script.lock().envd_refuses.clear();
+    assert!(node.engine().serve_envd(Duration::from_secs(5)));
+    let opened = sdk_of(&node, id).unwrap();
+    assert_eq!(opened.credential.as_deref(), Some(run.credential.text()));
+    assert_eq!(opened.epoch, run.epoch + 1);
+}

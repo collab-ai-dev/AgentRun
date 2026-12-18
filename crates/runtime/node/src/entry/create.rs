@@ -624,8 +624,10 @@ impl<D: Driver + 'static> Engine<D> {
                 return Err(self.end_failed(admitted, live, error));
             }
         }
-        // A start whose template runs the SDK daemon brings it up last: a create whose daemon
-        // does not come up fails.
+        // A start whose template runs the SDK daemon brings it up last: a create (a fork child's
+        // included) whose daemon does not come up fails; a restore of an existing sandbox (an
+        // archived resume, a handoff's target) keeps it with the route closed, and the watch
+        // replaces the daemon once the row runs.
         if let Some(mut run) = crate::envd::EnvdRun::of(&admitted.entry.record) {
             let Some(target) = target_of(core, &admitted.entry, &live) else {
                 return Err(self.end_failed(
@@ -658,6 +660,7 @@ impl<D: Driver + 'static> Engine<D> {
             } else {
                 Some(&environment)
             };
+            let before = run.clone();
             if let Err(error) = crate::envd::bring_up(
                 core.guest.as_ref(),
                 &target,
@@ -666,7 +669,11 @@ impl<D: Driver + 'static> Engine<D> {
                 defaults,
                 deadline,
             ) {
-                return Err(self.end_failed(admitted, live, error));
+                if admitted.options.archived.is_none() {
+                    return Err(self.end_failed(admitted, live, error));
+                }
+                tracing::warn!(%sandbox, %error, "a restored sandbox's SDK daemon did not come up: its route stays closed");
+                run = before.kept_after(&run);
             }
             *admitted.envd.lock() = Some(run);
         }
@@ -1122,14 +1129,15 @@ impl<D: Driver + 'static> Engine<D> {
         // A published closure the remote process serves is the chain its record names. A
         // checkpoint captured over such a closure carries the record too, but its memory is its
         // own: its chain is not the closure's.
-        let is_closure = crate::entry::remote::is_fetched_closure(&directory);
-        let fetched = is_closure.then(|| served_chain(&directory)).flatten();
+        let fetched = crate::entry::remote::is_fetched_closure(&directory)
+            .then(|| served_chain(&directory))
+            .flatten();
         // A running handoff's held capture taken after rounds holds only the pages written since
         // their last set: its memory is whole only over the chain its publication sealed over
-        // the rounds, never from its own file. A fetched closure is never one, though its
-        // manifest still names the diff its source captured: its import laid the whole chain
-        // out, as the device its served record names or as the file the chain stands for.
-        let over_rounds = !is_closure
+        // the rounds, never from its own file. A fetched closure of one is whole over the device
+        // its served record names; one whose fetch laid the chain out whole records an image,
+        // and one that carried the diff alone was refused at its fetch.
+        let over_rounds = fetched.is_none()
             && (self.pending_parent(artifact_id)?.is_some()
                 || crate::entry::rounds::is_diff_over_rounds(core, &directory));
         // The plan of the checkpoint's memory: a flat image of its whole chain where the node
@@ -2357,7 +2365,9 @@ pub(crate) fn start_application<D: Driver + 'static>(
 }
 
 /// The memory chain the served closure in `directory` names, where it names one.
-fn served_chain(directory: &std::path::Path) -> Option<agentrun_identity::ChainIdentity> {
+pub(crate) fn served_chain(
+    directory: &std::path::Path,
+) -> Option<agentrun_identity::ChainIdentity> {
     let closure = crate::subsystems::ServedClosure::read(directory).ok()??;
     let chain = closure.memory?;
     Some(agentrun_identity::ChainIdentity::from_bytes(

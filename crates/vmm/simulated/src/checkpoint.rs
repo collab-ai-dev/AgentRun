@@ -176,11 +176,30 @@ pub fn rebind(dir: &Path, template: &str) -> io::Result<Option<()>> {
         return Ok(None);
     };
     checkpoint.template = template.to_string();
-    let json = serde_json::to_vec(&checkpoint).map_err(io::Error::other)?;
+    rewrite(dir, &checkpoint)?;
+    Ok(Some(()))
+}
+
+/// Records that a checkpoint's memory file, a diff, now holds every page: its memory is an
+/// image from then on. None where the directory holds no simulated checkpoint whose memory is a
+/// diff.
+pub fn lay_whole(dir: &Path) -> io::Result<Option<()>> {
+    let Some(mut checkpoint) =
+        read(dir)?.filter(|checkpoint| checkpoint.memory_form == Some(SimMemoryForm::Diff))
+    else {
+        return Ok(None);
+    };
+    checkpoint.memory_form = Some(SimMemoryForm::Image);
+    rewrite(dir, &checkpoint)?;
+    Ok(Some(()))
+}
+
+/// Writes a checkpoint's manifest again, by rename.
+fn rewrite(dir: &Path, checkpoint: &SimCheckpoint) -> io::Result<()> {
+    let json = serde_json::to_vec(checkpoint).map_err(io::Error::other)?;
     let temporary = dir.join(format!("{CHECKPOINT_FILE}.tmp"));
     fs::File::create(&temporary)?.write_all(&json)?;
-    fs::rename(&temporary, dir.join(CHECKPOINT_FILE))?;
-    Ok(Some(()))
+    fs::rename(&temporary, dir.join(CHECKPOINT_FILE))
 }
 
 /// Removes a checkpoint's backend files.

@@ -118,6 +118,13 @@ fn a_drill_s_managed_edit_of_the_example_parses() {
     let c = NodeConfiguration::parse(&text).unwrap();
     assert!(c.node.managed);
     assert!(c.tenants().is_empty());
+    // The keys it uncomments state the defaults.
+    let d = NodeConfiguration::default();
+    assert_eq!(c.node.consumer_replicas, d.node.consumer_replicas);
+    assert_eq!(
+        c.node.heartbeat_interval_secs,
+        d.node.heartbeat_interval_secs
+    );
 }
 
 #[test]

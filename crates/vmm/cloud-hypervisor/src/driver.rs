@@ -2042,6 +2042,26 @@ impl Driver for CloudHypervisorDriver {
         )
     }
 
+    fn memory_laid_whole(&self, op: OperationId, dir: &Path) -> Result<()> {
+        let _ = op;
+        let Some(mut manifest) = crate::manifest::SandboxManifest::read(dir)? else {
+            return Err(DriverError::unsupported(
+                "memory_laid_whole",
+                "no Cloud Hypervisor checkpoint",
+            ));
+        };
+        if crate::manifest::memory_layout_of(&manifest, dir, MemoryForm::Diff).is_none() {
+            return Err(DriverError::unsupported(
+                "memory_laid_whole",
+                "the checkpoint's memory is no diff in a file of its own",
+            ));
+        }
+        manifest.memory_form = crate::manifest::MemoryFormText::Image;
+        manifest
+            .write(dir)
+            .map_err(|error| DriverError::io("memory_laid_whole", Disposition::NotApplied, error))
+    }
+
     fn describe_snapshot(&self, dir: &Path) -> Result<Option<SnapshotDescription>> {
         Ok(
             crate::manifest::SandboxManifest::read(dir)?.map(|manifest| SnapshotDescription {

@@ -68,6 +68,20 @@ fn a_restart_sweeps_the_deltas_no_run_and_no_process_owns_and_keeps_every_live_r
             .unwrap()
             .to_string();
     root.vm(&gone_process).unwrap();
+    // A process the discovery did not find whose run directory still stands (its removal
+    // failed): its directory stays for its run directory alone.
+    let kept_process =
+        agentrun_identity::BackendId::new(agentrun_identity::BackendKind::Firecracker, 1, 9_998)
+            .unwrap()
+            .to_string();
+    root.vm(&kept_process).unwrap();
+    std::fs::write(root.vms().join(&kept_process).join("witness"), b"kept").unwrap();
+    let kept_run_dir = node
+        .settings
+        .system_dir
+        .join(agentrun_vmm_driver::jail::run_dir::VMS_DIR)
+        .join(&kept_process);
+    std::fs::create_dir_all(&kept_run_dir).unwrap();
     let gone_run = format!("{}.g1", crate::testing::sandbox());
     root.vm(&gone_run).unwrap();
     root.vm("not-a-run").unwrap();
@@ -87,6 +101,11 @@ fn a_restart_sweeps_the_deltas_no_run_and_no_process_owns_and_keeps_every_live_r
     node.engine = Some(engine);
     assert_eq!(report.deltas_swept, 4, "{report:?}");
     assert!(!root.vms().join(&gone_process).exists());
+    assert!(
+        root.vms().join(&kept_process).join("witness").exists(),
+        "a process directory whose run directory stands was swept"
+    );
+    assert!(kept_run_dir.exists());
     assert!(!root.vms().join(&gone_run).exists());
     assert!(root.vms().join("not-a-run").exists());
     assert!(!root.pins().join("publish-left").exists());

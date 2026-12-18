@@ -899,7 +899,6 @@ fn fold_and_index(
     Ok((chain, folds))
 }
 
-/// The name of a run's chain directory.
 /// The steps of one restore's layout, each the time since the one before, for its perf line.
 struct LayoutLaps {
     at: std::time::Instant,
@@ -935,6 +934,7 @@ impl std::fmt::Display for LayoutLaps {
     }
 }
 
+/// The name of a run's chain directory.
 fn run_dir_name(sandbox: SandboxId, generation: ExecutionGeneration) -> String {
     format!("{sandbox}.g{}", generation.0)
 }

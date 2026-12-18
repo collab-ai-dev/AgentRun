@@ -619,14 +619,27 @@ fn a_guest_volume_takes_the_role_of_the_volume_on_its_device() {
             .contains("/data/b is on the internal volume /data/b"),
         "{refused}"
     );
-    // Named volumes leave the first data directory's filesystem with none that holds guests.
-    configuration.node.data_dirs = dirs.to_vec();
-    configuration.capacity.disk.volumes = vec![
-        volume("/data", VolumeRole::Internal, None),
-        volume("/data/b", VolumeRole::Sellable, None),
-    ];
-    let refused = super::resolve_filesystems(&configuration, &mounted).unwrap_err();
-    assert!(refused.to_string().contains("/data/a"), "{refused}");
+    // A data directory's filesystem no named volume covers is `mixed`, the first's as any
+    // other's: the node starts, and sells it with a tenth kept.
+    for dirs in [dirs.to_vec(), vec![dirs[1].clone(), dirs[0].clone()]] {
+        configuration.node.data_dirs = dirs.clone();
+        configuration.capacity.disk.volumes = vec![
+            volume("/data", VolumeRole::Internal, None),
+            volume("/data/b", VolumeRole::Sellable, None),
+        ];
+        super::resolve_filesystems(&configuration, &mounted).unwrap();
+        let unnamed = super::guest_volumes(&configuration, &dirs, &mounted)
+            .into_iter()
+            .zip(&dirs)
+            .find(|(_, dir)| dir.as_path() == std::path::Path::new("/data/a"))
+            .map(|(volume, _)| volume.role);
+        assert_eq!(
+            unnamed,
+            Some(agentrun_launch::VolumeRole::Mixed {
+                reserve_mib: 100_000
+            })
+        );
+    }
     // Two volumes on one filesystem, and a mount that cannot be measured, are refused.
     configuration.capacity.disk.volumes = vec![
         volume("/data/a", VolumeRole::Sellable, None),

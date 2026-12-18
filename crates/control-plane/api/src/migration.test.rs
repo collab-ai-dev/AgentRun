@@ -256,3 +256,53 @@ fn a_round_s_fetch_names_the_source_and_waits_at_most_20_s() {
     // A round past its deadline is not fetched.
     assert!(super::round_prefetch(&round(900), holder, &migration, 1_000).is_err());
 }
+
+fn answered(code: internal::InternalErrorCode, retryable: bool) -> crate::error::ApiError {
+    crate::error::ApiError::Answered {
+        peer: crate::error::Peer::Node("node-a".to_owned()),
+        code,
+        message: "refused".to_owned(),
+        retryable,
+        retry_after: None,
+        location: snafu::location!(),
+    }
+}
+
+#[test]
+fn the_source_s_own_attempt_waits_out_a_retryable_unavailable_artifact_within_its_lease() {
+    let recovery = internal::HandoffRecovery {
+        source: node_key("node-a", 1),
+        ..Default::default()
+    };
+    let attempt = |owner| internal::HandoffAttempt {
+        owner,
+        ..Default::default()
+    };
+    let unavailable = answered(internal::InternalErrorCode::ArtifactUnavailable, true);
+    // The source builds the image of the chain its rounds sealed: it is asked again.
+    assert!(super::source_waits(
+        &recovery,
+        &attempt(node_key("node-a", 1)),
+        &unavailable
+    ));
+    // A target, or another incarnation of the source, is reverted for the next candidate.
+    for owner in [node_key("node-b", 2), node_key("node-a", 9)] {
+        assert!(!super::source_waits(
+            &recovery,
+            &attempt(owner),
+            &unavailable
+        ));
+    }
+    assert!(super::refused_for_good(&unavailable));
+    // A refusal for good, or another code, reverts the source's attempt too.
+    for error in [
+        answered(internal::InternalErrorCode::ArtifactUnavailable, false),
+        answered(internal::InternalErrorCode::CapacityUnavailable, true),
+    ] {
+        assert!(!super::source_waits(
+            &recovery,
+            &attempt(node_key("node-a", 1)),
+            &error
+        ));
+    }
+}

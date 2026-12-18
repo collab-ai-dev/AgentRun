@@ -134,17 +134,19 @@ impl LinkedGuest {
     }
 }
 
-/// A link's error as the engine judges it: an answer that disqualifies the guest, or a guest
-/// that has not answered.
+/// A link's error as the engine judges it: a request the agent's wire cannot carry, an answer
+/// that disqualifies the guest, or a guest that has not answered.
 fn classify(error: LinkError) -> GuestError {
-    if error.disqualifies() {
-        GuestError::Disqualified {
+    match error {
+        LinkError::WireTooOld { source, .. } => GuestError::Unsupported {
+            reason: source.to_string(),
+        },
+        error if error.disqualifies() => GuestError::Disqualified {
             reason: error.to_string(),
-        }
-    } else {
-        GuestError::Unanswered {
+        },
+        error => GuestError::Unanswered {
             reason: error.to_string(),
-        }
+        },
     }
 }
 

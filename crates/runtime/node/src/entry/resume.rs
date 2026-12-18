@@ -238,10 +238,12 @@ impl<D: Driver + 'static> Engine<D> {
         let directory = PathBuf::from(&snapshot.directory);
         // A handoff's held capture taken after rounds, paused here again by its rollback, holds
         // only the pages written since their last set: its memory is whole only over the chain
-        // its publication sealed over the rounds, never from its own file. A fetched closure is
-        // never one, though its manifest still names its source's diff: its import laid the
-        // whole chain out.
-        let over_rounds = !crate::entry::remote::is_fetched_closure(&directory)
+        // its publication sealed over the rounds, never from its own file. A fetched closure of
+        // one is whole over the device its served record names; one whose fetch laid the chain
+        // out whole records an image.
+        let served = crate::entry::remote::is_fetched_closure(&directory)
+            && crate::entry::create::served_chain(&directory).is_some();
+        let over_rounds = !served
             && (self.pending_parent(snapshot.artifact_id)?.is_some()
                 || crate::entry::rounds::is_diff_over_rounds(core, &directory));
         // The checkpoint's chain: the one its settled encode installed, else, for a diff over

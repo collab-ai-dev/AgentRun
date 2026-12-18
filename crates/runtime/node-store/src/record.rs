@@ -26,7 +26,7 @@ pub use sandbox::{
     ExpiryAction, LifecycleRecord, RowDraft, SandboxEntry, SandboxRecord, SandboxRole, ServedFrom,
     SnapshotRecord, StartKind, StartRecord,
 };
-pub use section::Section;
+pub use section::{SecretSection, Section};
 pub use shard_rows::{
     CancelEnd, CancelRecord, NativeAdmission, NativeMarks, NetworkResource, NetworkState,
     RestoreRefusal,

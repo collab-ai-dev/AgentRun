@@ -723,6 +723,11 @@ impl<D: Driver + 'static> Engine<D> {
                 })
             })?;
         // The stock's ready SDK daemon takes the caller's environment as the guest now holds it.
+        // Stock with no ready daemon asks its guest nothing more: one not ready is replaced
+        // with the map the guest then holds.
+        if !crate::envd::EnvdRun::of(&intended.record).is_some_and(|run| run.is_ready()) {
+            return Ok(intended);
+        }
         let defaults = crate::envd::guest_defaults(
             core.guest.as_ref(),
             &target,
