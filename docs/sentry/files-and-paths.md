@@ -73,7 +73,9 @@ kernel and compares it with the record: no failure shows a reservation that a la
 | Otherwise | A copy sharing the open files, with fresh change counts, a new POSIX lock owner and no slot in any pages of numbers |
 
 `unshare(CLONE_FILES)` and `close_range(CLOSE_RANGE_UNSHARE)` keep an unshared table (so its record locks stay); otherwise they copy
-it (splitting both from the pages of numbers when the process has other threads) and drop the old table with no lock held. Exec takes
+it (splitting both from the pages of numbers when the process has other threads) and drop the old table with no lock held. A copy
+that, at its replace, finds every other user of the old table gone ends that table there, with its record locks; while another
+user remains, the old table and its locks stay until that user ends. Exec takes
 every number of the table out of the pages, lets the table name files again, and closes close-on-exec entries under the lock, dropping
 them outside. A thread's end drops its cache and its table before its parent is told, so a reaping parent finds the child's ends of
 pipes and sockets closed.
@@ -533,7 +535,8 @@ walk, and the call is tried on the walked path.
 
 A trailing `/` (on a path longer than one byte) follows the last name and needs a directory (`ENOTDIR`): the sentry stats the path
 first, and a call that follows no link then takes the walked path, whose last name is no link, so `lchown("link/")` changes the
-directory.
+directory. A lexical path the view refuses (a name below a one-file mount), or whose stat fails, goes to the walk too, and the
+walk's answer stands: a link on the way, or a place that moved under the view, answers as Linux's lookup.
 
 **The anchor.** A relative path gets a path anchor from the working directory's real descriptor (`AT_FDCWD`) or from a `dirfd` that
 is a real directory, with the mounts of [The mounts a descriptor meets](#lookups-in-a-view). The anchor of a directory descriptor
@@ -542,7 +545,10 @@ working directory copies the context's path) and keeps one flag: whether it is i
 anchor stands in for the mount root only when the path's holder is the anchor's own mount (by ID), the anchor is not that mount's root,
 the mount is not a one-file mount, and the path lies at or below the anchor; otherwise the lookup starts at the mount's root with the
 path relative to it. The walk keeps the same rule at each step: it reuses the previous directory's descriptor only while the
-candidate's holder is the same mount by ID, a run of names stops at a name of another mount, and a `..` above the anchor drops it. A
+candidate's holder is the same mount by ID, a run of names stops at a name of another mount, and a `..` above the anchor drops it.
+So a `..` that stays below the directory, a trailing `/` and a last `.` start from the directory's own descriptor, under a chroot
+root too: a renamed working directory or directory descriptor resolves `c/..` and `c/` below itself, and a directory covered by a
+newer mount since its open still meets the mounts below it. A
 relative path from a directory descriptor of a sentry tree resolves below that tree's place, unless a mount below it covers the path.
 
 **Hints**, never trusted for safety (the guest kernel's bound still applies):
@@ -569,7 +575,9 @@ answers for its own nodes. A `..` that leaves the anchor makes the rest of the w
 
 2. A run of plain names on one real mount (stopping at `.`, `..`, a mount boundary, a tree, or a mount root) takes **one** stat probe
 with `RESOLVE_NO_XDEV | RESOLVE_NO_SYMLINKS` and no follow, from the directory the step before left open or from the mount root. A
-run that a `..` follows asks `PATH_ACCESS` for search in place of the probe, so the `..` takes no check of its own. A whole run
+run that a `..` follows asks `PATH_ACCESS` for search in place of the probe, so the `..` takes no check of its own; under
+`openat2`'s resolve bits and below a magic link's directory too, where a link, a mount or a refusal in the run sends it back name
+by name and the bits answer there. A whole run
 that answers is taken (all but a final followed link); `ELOOP` takes none; another error takes all but the last name when the rest
 is a directory.
 
@@ -780,6 +788,7 @@ is busy too when a mount lies below it: the view names mounts by path, so the mo
 | `listxattr`, `llistxattr`, `flistxattr` | The lookup. Hidden names leave the list; a size of 0 answers the filtered length; `ERANGE` against the filtered size. A sentry object answers an empty list | A real path with no trailing `/` that is not a mount's root: one `PATH_LISTXATTR` into 256 bytes of the stack, and on `ERANGE` once more with 65,536. Else an `O_PATH` open and `listxattr` through the descriptor, with the same two buffers. The list the caller sees never needs more room than the filtered names |
 | `removexattr`, `lremovexattr`, `fremovexattr` | The name (`ERANGE`); the lookup; a read-only mount `EROFS`; hidden names as `setxattr` | `O_PATH` open, then `removexattr` through the descriptor |
 | xattr of a sentry object | A get: `user.*` on a node that is no regular file or directory, and `trusted.*` without `CAP_SYS_ADMIN`, `ENODATA`; then `ENODATA` where the tree's filesystem keeps names of that kind (`/dev`: `security`, `trusted`, `user` and ACLs; `/sys` and cgroup2: all but ACLs), else `EOPNOTSUPP`. A change: `user.*` on such a node `EPERM`, else `EOPNOTSUPP` | None |
+| xattr through a descriptor's link | A followed `/proc/<pid>/fd/N` acts on the open file itself, for a get, a change, a removal and a list alike, as the descriptor's `f` form does, whatever the file's name is now: the mount of the file's open decides `EROFS`, not `/proc`'s, and a sentry file answers as the descriptor's own call (an empty list). The `l` forms act on the link: no value (`ENODATA`), no change of a user name (`EPERM`), no names | The call through the real descriptor's path |
 | `chdir` | Always walks, so the stored path holds no link. The target a directory (`ENOTDIR`) the worn identity may search (`EACCES`) | `O_PATH` open with a stat, then `faccessat` for search on it. The context keeps the path, the descriptor and the view mount ID |
 | `fchdir` | A descriptor without a path, or not a directory: `ENOTDIR`; search right `EACCES` | `faccessat` for search on the real descriptor. The context keeps the file's path, descriptor and view mount |
 | `getcwd` | After any `rmdir` or rename, a working directory with no links answers `ENOENT`; detached or outside the root `(unreachable)` plus the path; a path past 4,095 bytes `ENAMETOOLONG`; too small `ERANGE` | `fstat` of the working directory only after the removed-directories count moved |
@@ -818,6 +827,7 @@ that no other thread shares (`EINVAL`). The thread takes a context of its own in
 |---|---|
 | A relative path below a working directory or a directory descriptor meets the mounts of the directory's own mount, as in Linux; a `..` that leaves the directory resolves by path in the view, where Linux goes to the directory's own parent. A directory with no recorded mount, or one whose mount moved, resolves by path | The view names mounts and working directories by path |
 | A rename keeps the working directory's stored path: after a rename of an ancestor, `getcwd` answers the old path and `..` resolves from it (relative paths without `..` still work through the real descriptor); `ENOENT` only when the directory has no links | The view keys working directories by path; a rebuild that tracks renames needs a walk of every filesystem context at each rename |
+| A rename of a directory that has a view mount below it (not at it) answers `EBUSY`, where Linux moves the directory and its mounts with it | The view names its mounts by path, so a moved directory would leave its mounts at the old paths; renaming the mounts with it is not built. A rename of the mount point itself answers `EBUSY` in both |
 | A copy of a mount namespace keeps the IDs of its mounts, where Linux gives new ones: `mountinfo` of two namespaces shows the same IDs | An open file reads the flags of the mount of that ID in the caller's view; the guest mount of the file's open still holds its `ro` and `noexec` |
 | A bind of a launcher's read-only (or `noexec`) bind stays read-only in every copy, where the guest's root may clear the flag natively (`EPERM`) | The floor of a mount: a tenant clears only what a tenant set |
 | Two `ramfs` mounts are two mounts of one tmpfs: a copy or a clone between them is one within one filesystem | Both are directories of the scratch tmpfs |
@@ -833,6 +843,7 @@ that no other thread shares (`EINVAL`). The thread takes a context of its own in
 | `mount` of a type the guest serves but the sentry does not (the 25 names) answers `EPERM`; an unknown type `ENODEV` | See [mount](#mount) |
 | Every mount is private; `pivot_root` succeeds where Linux refuses a shared new root or parent | No peer groups |
 | Root of a child user namespace cannot pass a file's mode | [File identity](#file-identity) |
+| `openat2` with `RESOLVE_NO_MAGICLINKS` (or `RESOLVE_NO_SYMLINKS`) and `RESOLVE_BENEATH` or `RESOLVE_IN_ROOT` meeting a magic link answers `EXDEV`, where Linux answers `ELOOP` | Kept as the source has it: a scope refuses every magic link first |
 
 ## Constants
 

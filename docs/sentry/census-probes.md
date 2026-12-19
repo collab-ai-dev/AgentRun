@@ -358,7 +358,7 @@ the filtered `lscpu` lines with spaces squeezed.
 
 - `== limits and sysconf`: `ulimit -a` squeezed; `getconf V value` for 8 names; `getconf PATH_MAX / N, NAME_MAX / N, NAME_MAX /tmp N, PIPE_BUF / N`.
 
-- `== /proc/sys`: a show of 41 files, whitespace squeezed; `boot_id a UUID: yes|no, uuid new at each read: yes|no`.
+- `== /proc/sys`: a show of 40 files, whitespace squeezed; `boot_id a UUID: yes|no, uuid new at each read: yes|no`.
 
 - `== cgroups and huge pages`: a show of `/proc/self/cgroup` and of 8 sysfs files.
 

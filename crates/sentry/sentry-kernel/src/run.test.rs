@@ -362,7 +362,10 @@ fn the_test_of_a_kept_number_answers_as_the_list() {
         assert_eq!(keeps_held(n), listed, "call {n}");
     }
     // A number past 32 bits whose low bits name a listed call, and the largest, keep nothing.
-    assert!(!keeps_held((1u64 << 32) | u64::from(nr::READ)));
+    assert_eq!(KEEPS_HELD.len(), 12);
+    for k in KEEPS_HELD {
+        assert!(!keeps_held((1u64 << 32) | u64::from(k)), "call {k}");
+    }
     assert!(!keeps_held(u64::MAX));
 }
 
@@ -378,7 +381,14 @@ fn a_kick_before_the_enter_leaves_its_carried_call_armed_and_restarts_it_by_its_
     assert!(ctx.carry.armed);
     assert_eq!(ctx.thread.io_counts.read(), [0, 0, 0, 0]);
     assert_eq!(ctx.call.orig_rax, u64::MAX);
-    // A restart puts the call's number back and backs `rip` over the `syscall`.
+    // A restart with no signal pending, through delivery, puts the call's number back and backs
+    // `rip` over the `syscall`.
+    ctx.result.restart = 512;
+    ctx.regs.rip = 0x4000;
+    crate::signals::deliver(&mut ctx);
+    assert_eq!(ctx.regs.rax, u64::from(nr::READ));
+    assert_eq!(ctx.regs.rip, 0x3ffe);
+    // And applied on its own, as a handler's absence asks.
     ctx.regs.rip = 0x1000;
     ctx.result.restart = 512;
     crate::signals::apply_restart(&mut ctx, None);

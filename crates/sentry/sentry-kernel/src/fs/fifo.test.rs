@@ -24,6 +24,7 @@ fn a_wait_sees_the_write_opens_of_its_own_fifo_since_it_began() {
     assert!(!f.written(&later));
     f.opened_for_write(&id(9));
     assert!(f.written(&later));
+    assert!(f.written(&wait));
 }
 
 #[test]

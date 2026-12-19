@@ -3,12 +3,17 @@ id: 189
 title: "The remaining census and runtime differences (umbrella record)"
 type: bug
 labels: [type/bug, area/sentry, priority/p2, needs/x86-kvm]
-status: closed
+status: in-progress
 opened: 2026-12-11
 milestone: S10
-closed: 2026-12-17
-resolution: "fixed in the commit that adds this file: each cluster closed by issues 0191 to 0203 or by the change below; the rest are documented known differences"
 ---
+
+## Status on this tree
+
+This record was closed with "fixed in the commit that adds this file: each cluster closed by issues 0191 to 0203 or by the change below; the rest are documented known differences". The builds and runs it cites are KVM runs of an earlier tree, not of
+this one, so they do not validate it. The change it describes is in this tree; the record stays in progress
+until runs of this tree meet its acceptance, the full regression (gVisor's 14,753 cases, the census of 97 workloads with the fuzz, the one-user census of 71, the five runtimes, lock order, the drills), and it is closed again only with those
+run IDs.
 
 ## Summary
 

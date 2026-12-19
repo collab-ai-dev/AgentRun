@@ -2,12 +2,11 @@
 # The host and inputs check of the sentry's regression, and its smoke boot: fail in seconds what
 # would otherwise fail at the end of an hour's run.
 #
-# Groups: the host (Linux x86_64 with /dev/kvm, CPUs, memory, free space), the tools of a run (QEMU
-# with microvm pcie=, the disk and archive tools, Python 3 that compiles the gates, and the gate's
-# own tests, which must pass here), the tools of a build (--build), and each input named. --smoke
-# then boots the kernel once with the sentry: a sentry of another switcher revision than the
-# kernel's fails here. With --smoke the host's sizes and the tools of a run are left to the
-# preflight before it; the inputs named (each sentry build, the fuzzer) are still checked.
+# Groups, in this order: the host (Linux x86_64 with /dev/kvm, CPUs, memory, free space), the tools
+# of a run (QEMU with microvm pcie=, the disk and archive tools, Python 3 that compiles the gates,
+# and the gate's own tests, which must pass here), the tools of a build (--build), and each input
+# named. --smoke runs every group and then boots the kernel once with the sentry: a sentry of
+# another switcher revision than the kernel's fails here.
 #
 # One line a check: `ok`, `warn` or `FAIL`, under `== <group>` headers. Exit 1 when a check failed,
 # 0 otherwise, 2 on bad usage.
@@ -32,7 +31,8 @@ usage: sentry-test-host.sh [--build] [--kernel BZIMAGE] [--sentry B] [--fuzzer B
   --gvisor-rootfs F  the root image of gVisor's guest (bash, python3, ip)
   --runtime-image F  a runtime image; repeat for each
   --work-dir D       where the runs go (default the current directory)
-  --smoke            boot the kernel once with the sentry; needs --kernel, --sentry and --busybox
+  --smoke            after every group, boot the kernel once with the sentry; needs --kernel, --sentry
+                     and --busybox
 EOF
   exit 2
 }
@@ -95,8 +95,6 @@ check_host() {
   os=$(uname -s) arch=$(uname -m)
   if [[ $os == Linux && $arch == x86_64 ]]; then ok "Linux x86_64"; else fail "$os $arch: the guests need Linux x86_64"; fi
   if [[ -r /dev/kvm && -w /dev/kvm ]]; then ok "/dev/kvm"; else fail "/dev/kvm is not readable and writable"; fi
-  # A smoke boot takes 2 vCPUs and 1 GiB: the sizes of a run are the preflight's.
-  [[ $SMOKE == no ]] || return 0
   CPUS=$(nproc)
   if ((CPUS >= 32)); then ok "$CPUS CPUs"; else warn "$CPUS CPUs: fewer than 32, so the guests run fewer at once"; fi
   local kib
@@ -112,7 +110,7 @@ check_host() {
   local free
   free=$(df -P --block-size=1G "$WORK" 2> /dev/null | awk 'NR == 2 { print $4 }')
   if [[ -z $free ]]; then
-    warn "cannot read the free space of $WORK"
+    fail "cannot read the free space of $WORK"
   elif ((free < 60)); then
     warn "$free GiB free in $WORK: under 60 GiB"
   else
@@ -217,7 +215,8 @@ check_inputs() {
       for file in /usr/bin/bash /usr/bin/python3; do
         if image_has "$CENSUS" "$file"; then ok "the census image holds $file"; else fail "the census image holds no $file"; fi
       done
-      [[ -f ${CENSUS%.ext4}.manifest ]] || warn "no ${CENSUS%.ext4}.manifest beside the census image"
+      # The census image's build writes census.manifest beside census.ext4, whatever the image is called later.
+      [[ -f $(dirname "$CENSUS")/census.manifest ]] || warn "no census.manifest beside the census image $CENSUS"
     fi
   fi
   if [[ -n $GVDIR ]]; then
@@ -285,7 +284,7 @@ if [ -e /dev/aspace ]; then echo "smoke: /dev/aspace"; else echo "smoke: no /dev
 . /sentry-binds.sh
 # shellcheck disable=SC2046
 /agentrun-sentry --confine /run/sentry-root $(sentry_binds /agentrun-sentry / /tmp) --uid 0 --gid 0 --cwd /tmp \
-  --exec /bin/busybox sh -c 'echo "smoke: ran in the sentry as $(id -u)"'
+  --exec /bin/busybox sh -c 'echo "smoke: ran in the sentry as $(id -u)"' < /dev/null 2>&1
 echo "smoke: the sentry's status $?"
 poweroff -f
 EOF
@@ -300,18 +299,19 @@ EOF
   if grep -aqE "$KERNEL_FAULT" "$dir/console.log"; then
     fail "the smoke boot's kernel reported a fault (console kept in $dir):"
     grep -aE -m 5 "$KERNEL_FAULT" "$dir/console.log" | sed 's/^/      /'
-  elif grep -aq '^smoke: ran in the sentry as 0' "$dir/console.log" &&
-    grep -aq "^smoke: the sentry's status 0" "$dir/console.log"; then
-    ok "$SENTRY runs on $KERNEL: $(grep -a '^smoke: .*aspace' "$dir/console.log" | head -n 1 | sed 's/^smoke: //')"
+  elif grep -aq 'smoke: ran in the sentry as 0' "$dir/console.log" &&
+    grep -aq "smoke: the sentry's status 0" "$dir/console.log"; then
+    # The markers may share a console line with the kernel's output: they are found anywhere in a line.
+    ok "$SENTRY runs on $KERNEL: $(grep -a 'smoke: .*aspace' "$dir/console.log" | head -n 1 | sed 's/.*smoke: //')"
     rm -rf "$dir"
   else
     fail "$SENTRY did not run in the sentry on $KERNEL (QEMU $rc; console kept in $dir):"
-    grep -a '^smoke: ' "$dir/console.log" | head -n 5 | sed 's/^/      /'
+    grep -aE 'smoke:|agentrun-sentry|revision|aspace' "$dir/console.log" | tail -n 8 | sed 's/^/      /'
   fi
 }
 
 check_host
-[[ $SMOKE == yes ]] || check_tools
+check_tools
 [[ $BUILD == no ]] || check_build
 check_inputs
 [[ $SMOKE == no ]] || smoke

@@ -17,6 +17,13 @@ fn a_job_goes_to_a_thread_of_the_givers_cpu_then_to_the_warmest() {
     assert_eq!(l.len(), 3);
     let got = pick(&mut l, Some(7)).unwrap();
     assert_eq!(at(&list, &got), Some(0));
+    // The only thread of the giver's CPU, though not the last.
+    let mut l = list.clone();
+    let got = pick(&mut l, Some(3)).unwrap();
+    assert_eq!(at(&list, &got), Some(1));
+    let mut l = list.clone();
+    let got = pick(&mut l, Some(5)).unwrap();
+    assert_eq!(at(&list, &got), Some(3));
     // No thread of the giver's CPU: the last of all.
     let mut l = list.clone();
     let got = pick(&mut l, Some(9)).unwrap();
@@ -31,6 +38,12 @@ fn a_job_goes_to_a_thread_of_the_givers_cpu_then_to_the_warmest() {
     let mut l = vec![Arc::clone(&fresh), idle_on(3)];
     let got = pick(&mut l, Some(NO_CPU - 1)).unwrap();
     assert_eq!(got.cpu.load(Ordering::Relaxed), 3);
-    // An empty list gives none.
+    // A list of one fresh thread: that thread, as the last of all.
+    let mut l = vec![Arc::clone(&fresh)];
+    let got = pick(&mut l, Some(0)).unwrap();
+    assert!(Arc::ptr_eq(&got, &fresh));
+    assert!(l.is_empty());
+    // An empty list gives none, whether the giver's CPU is known or not.
     assert!(pick(&mut Vec::new(), Some(3)).is_none());
+    assert!(pick(&mut Vec::new(), None).is_none());
 }

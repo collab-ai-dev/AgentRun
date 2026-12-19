@@ -6,6 +6,12 @@ boots a guest for the sentry's arms alone. The store is one directory: for each 
 `<arm>-<digest>.jsonl` (one slim row per round of each case, sorted by case and round, each with
 the digest of the case's table) and `<arm>-<digest>.meta.json`.
 
+The work disk of the key is `<--work-disk as given> <N>G cache <mode>`. Save and import store a
+run's rows under the digests of the run's own copy of the cases (`<report>/init/bench/cases.toml`),
+so a run made before a case changed never answers the changed case; `--cases` (default: the file
+beside this script) is the cases as they are now, which re-read a kept output only where a case's
+digest is still the run's.
+
 Usage:
     baseline.py key --kernel K --image I --bench GUEST_BENCH --smp N --mem-mib N --work-disk W
                     --rounds N --warmup N --sample-ms N [--append A] [--gvisor-flags F] [--gvisor-bench DIR]
@@ -136,8 +142,9 @@ def image_identity(image):
 
 
 def measures_of(bench):
+    """The bench's MEASURES; a bench without the line measured what version 1 measures."""
     m = re.search(r"(?m)^MEASURES = (\d+)", read(bench))
-    return int(m.group(1)) if m else 0
+    return int(m.group(1)) if m else 1
 
 
 def bench_sha(directory):
@@ -232,7 +239,7 @@ def cmd_take(a):
                 took[arm] = took.get(arm, 0) + 1
             elif fail and fail.get("digest") == d:
                 failed.setdefault(arm, []).append(name)
-    with open(os.path.join(res, "baseline.jsonl"), "a") as handle:
+    with open(os.path.join(res, "baseline.jsonl"), "w") as handle:
         for line in lines:
             handle.write(line + "\n")
     with open(os.path.join(res, "baseline-failed.json"), "w") as handle:
@@ -244,12 +251,18 @@ def cmd_take(a):
 
 
 def slim(row):
+    """What the report prints of a round: samples and memory only where the row has them."""
     out = {k: v for k, v in row.items() if k not in SLIM_DROP}
     if out.get("host_cores") is None:
         out.pop("host_cores", None)
-    samples = row.get("samples") or {}
-    out["samples"] = {k: float("%.9g" % samples[k]) for k in SLIM_SAMPLES if samples.get(k) is not None}
-    out["memory"] = {"peak": (row.get("memory") or {}).get("peak")}
+    out.pop("samples", None)
+    out.pop("memory", None)
+    samples = row.get("samples")
+    if samples:
+        out["samples"] = {k: float("%.9g" % samples[k]) for k in SLIM_SAMPLES if samples.get(k) is not None}
+    memory = row.get("memory")
+    if memory:
+        out["memory"] = {"peak": memory.get("peak")}
     if isinstance(out.get("wall_s"), (int, float)):
         out["wall_s"] = round(out["wall_s"], 6)
     return out
@@ -257,8 +270,9 @@ def slim(row):
 
 def as_now(row, case, report):
     """A kept output read again for `more` figures the case gained, and a failure re-judged when its
-    only cause was client errors that the case no longer counts."""
-    out_path = os.path.join(report, "res", "out", row.get("out") or "")
+    only cause was client errors that the case no longer counts. A row's `out` is the guest's path of
+    the output; the run's copy lies in `<report>/res/out`."""
+    out_path = os.path.join(report, "res", "out", os.path.basename(row.get("out") or ""))
     text = read(out_path) if row.get("out") else ""
     if not text:
         return row
@@ -282,6 +296,31 @@ def busy_of(path):
         return None
 
 
+def run_cases(report, only, fallback):
+    """The run's own copy of the cases, filtered by --only; an older run without one takes `fallback`."""
+    own = os.path.join(report, "init", "bench", "cases.toml")
+    return load_cases(own if os.path.exists(own) else fallback, only)
+
+
+def stamp(path):
+    """The modification time of a file, local, with its offset; now when the file is missing."""
+    try:
+        t = os.path.getmtime(path)
+    except OSError:
+        t = time.time()
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(t))
+
+
+def name_values(text):
+    """A file of `name value` lines as a map; the first line of a name wins."""
+    out = {}
+    for line in text.splitlines():
+        name, _, rest = line.partition(" ")
+        if name:
+            out.setdefault(name, rest)
+    return out
+
+
 def save(root, key, report, cases_path, only, max_busy):
     start, end = busy_of(os.path.join(report, "host-start.txt")), busy_of(os.path.join(report, "host-end.txt"))
     if start is None or end is None:
@@ -292,14 +331,15 @@ def save(root, key, report, cases_path, only, max_busy):
             start, end, max_busy))
         return 0
     busy = max(start, end)
-    cases = load_cases(cases_path, only)
+    cases = run_cases(report, only, cases_path)
+    now = load_cases(cases_path)
     try:
         from report import host_cores, host_samples
         samples, tck = host_samples(report)
     except ImportError:
         samples, tck, host_cores = [], 100, None
     run = os.path.basename(os.path.normpath(report))
-    saved = time.strftime("%Y-%m-%d")
+    saved = stamp(os.path.join(report, "host-end.txt"))
     own = load_rows(os.path.join(report, "res", "results.jsonl"))
     os.makedirs(root, exist_ok=True)
     summary = []
@@ -309,7 +349,10 @@ def save(root, key, report, cases_path, only, max_busy):
             continue
         by_case = {}
         for row in mine:
-            row = as_now(dict(row), cases[row["case"]], report)
+            row = dict(row)
+            current = now.get(row["case"])
+            if current is not None and case_digest(current) == case_digest(cases[row["case"]]):
+                row = as_now(row, current, report)
             if host_cores and (row.get("samples") or {}).get("windows"):
                 row["host_cores"] = host_cores(row["samples"]["windows"], samples, tck)
             by_case.setdefault(row["case"], []).append(row)
@@ -334,7 +377,7 @@ def save(root, key, report, cases_path, only, max_busy):
         every = sorted(keep_rows + new_rows, key=lambda r: (r.get("case", ""), r.get("round", 0)))
         write_atomic(base + ".jsonl", "".join(json.dumps(r, sort_keys=True) + "\n" for r in every))
         meta["inputs"] = key
-        meta["host"] = read(os.path.join(report, "host.txt"))
+        meta["host"] = name_values(read(os.path.join(report, "host.txt")))
         meta["qemu_cmdline"] = read(os.path.join(report, "qemu-cmdline.txt")).strip()
         meta["host_cpus"] = read(os.path.join(report, "cpus.txt")).splitlines()[:2]
         meta.setdefault("cases", {})
@@ -345,6 +388,8 @@ def save(root, key, report, cases_path, only, max_busy):
         for name, (d, these) in broken.items():
             meta["failed"][name] = {"digest": d, "saved": saved, "run": run, "host_busy_pct": busy,
                                     "statuses": [r.get("status") for r in sorted(these, key=lambda r: r.get("round", 0))]}
+        if not meta["failed"]:
+            del meta["failed"]
         write_atomic(base + ".meta.json", json.dumps(meta, indent=1, sort_keys=True))
         summary.append("%s %d fresh, %d failed (%s)" % (arm, len(fresh), len(broken), os.path.basename(base)))
     print("baseline: saved " + ("; ".join(summary) if summary else "nothing new"))
@@ -356,21 +401,14 @@ def cmd_save(a):
     return save(a.dir, key, a.report, a.cases or os.path.join(HERE, "cases.toml"), a.only, a.max_busy)
 
 
-def inputs_of(report):
-    fields = {}
-    for line in read(os.path.join(report, "inputs.txt")).splitlines():
-        name, _, rest = line.partition(" ")
-        fields.setdefault(name, rest)
-    return fields
-
-
 def cmd_import(a):
-    """Rebuilds the key of a finished run from its inputs.txt, host.txt and init/bench/args, then saves."""
-    inputs = inputs_of(a.report)
-    host = {}
-    for line in read(os.path.join(a.report, "host.txt")).splitlines():
-        name, _, rest = line.partition(" ")
-        host.setdefault(name, rest)
+    """Rebuilds the key of a finished run from its inputs.txt, host.txt and init/bench, then saves.
+
+    The kernel is the baseline kernel where the run named one, else its kernel; the work disk is the
+    run's verbatim; the sample period is the run's argument; the host's name, CPU model, kernel and
+    QEMU are the run's host.txt."""
+    inputs = name_values(read(os.path.join(a.report, "inputs.txt")))
+    host = name_values(read(os.path.join(a.report, "host.txt")))
     args = shlex.split(read(os.path.join(a.report, "init", "bench", "args")))
 
     def arg(flag, default=None):
@@ -380,33 +418,27 @@ def cmd_import(a):
         parts = text.split()
         return parts[parts.index(word) + 1] if word in parts and parts.index(word) + 1 < len(parts) else None
 
-    kernel_line = inputs.get("baseline_kernel", "-")
-    if "sha256" not in kernel_line:
-        kernel_line = inputs.get("kernel", "")
-    rounds = inputs.get("rounds", "")
-    smp = inputs.get("smp", "")
-    append = smp.split(" append ", 1)[1] if " append " in smp else "-"
-    work = inputs.get("work_disk", "").split()
-    m = re.search(r"(?m)^MEASURES = (\d+)", read(os.path.join(a.report, "init", "bench", "guest_bench.py")))
+    append = inputs.get("append", "none")
+    flags = inputs.get("gvisor_flags", "default")
     facts = {
         "host": host.get("hostname", ""),
         "cpu_model": host.get("cpu_model", ""),
-        "host_kernel": host.get("kernel", ""),
-        "qemu": inputs.get("qemu", ""),
+        "host_kernel": host.get("host_kernel", ""),
+        "qemu": host.get("qemu", ""),
     }
     key = make_key(
-        word_after(kernel_line, "sha256") or "",
+        inputs.get("baseline_kernel_sha256") or inputs.get("kernel_sha256", ""),
         image_identity(a.image),
-        int(m.group(1)) if m else 0,
-        smp.split()[0] if smp else 0,
-        word_after("smp " + smp, "mem_mib") or 0,
-        "" if append == "-" else append,
-        " ".join(work[:2]),
-        rounds.split()[0] if rounds else arg("--rounds", 3),
-        word_after("rounds " + rounds, "warmup") or arg("--warmup", 1),
-        inputs.get("sample_ms", arg("--sample-ms", 200)),
-        arg("--gvisor-flags", ""),
-        word_after(inputs.get("gvisor_bench", "-"), "sha256") or "",
+        measures_of(os.path.join(a.report, "init", "bench", "guest_bench.py")),
+        inputs.get("smp", 0),
+        inputs.get("mem_mib", 0),
+        "" if append == "none" else append,
+        inputs.get("work_disk", ""),
+        inputs.get("rounds", arg("--rounds", 3)),
+        inputs.get("warmup", arg("--warmup", 1)),
+        arg("--sample-ms", 200),
+        "" if flags == "default" else flags,
+        word_after(inputs.get("gvisor_bench", ""), "sha256") or "",
         facts,
     )
     write_atomic(os.path.join(a.report, "baseline-key.json"), json.dumps(key, indent=1, sort_keys=True))

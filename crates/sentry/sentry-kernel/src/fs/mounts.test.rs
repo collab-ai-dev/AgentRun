@@ -145,6 +145,7 @@ fn masked_paths_show_nothing() {
     assert_eq!(held.mount.tree(), Some(Tree::Dev));
     assert_eq!(held.rel, b"/null");
     assert_eq!(c.path_call(nr::UNLINK, b"/keys/k", &[]), Err(Errno::EROFS));
+    assert!(c.open(b"/keys", O_RDONLY, 0).is_ok());
     // The cover lists as an empty directory on a device of its own.
     let d = c
         .open(b"/keys", crate::fs::types::O_DIRECTORY, 0)

@@ -7,7 +7,8 @@ Usage (in the guest, from guest.sh):
                    [--gvisor-flags FLAGS] [--sample-ms 200] [--skip JSON]
 
 Each run of a case in an arm gets a cgroup of its own, so the CPU and the peak memory count every
-process the arm started (the sandbox's own included) and a kill ends them all. A sampler thread
+process the arm started (the sandbox's own included) and a kill ends them all. Every process of an
+arm starts in a session of its own and inherits the runner's standard input. A sampler thread
 records the run's cgroups and the guest's totals inside the measured windows only. The arm order
 rotates from round to round. Console lines: SANITY, ENV, PLAN, === ROUND, RESULT, FAILOUT, WARN,
 CASES LEFT OUT, ARMS FAILED SANITY, BENCH DONE. Exits non-zero when no arm passed its sanity run.
@@ -66,8 +67,8 @@ CAPS = [
 ]
 # Raise with any change that moves a result: a kept baseline answers only for its number.
 MEASURES = 1
-ARMS = ("native", "sentry", "gvisor", "gvisor_nofp", "sentry_alt", "sentry_ibpb", "native_now")
-SENTRY_ARMS = ("sentry", "sentry_alt", "sentry_ibpb")
+ARMS = ("native", "sentry", "gvisor", "gvisor_nofp", "sentry_alt", "sentry_ibpb", "sentry_nolocks", "native_now")
+SENTRY_ARMS = ("sentry", "sentry_alt", "sentry_ibpb", "sentry_nolocks")
 GVISOR_ARMS = ("gvisor", "gvisor_nofp")
 NATIVE_ARMS = ("native", "native_now")
 OUT_KEEP = 20000
@@ -113,7 +114,6 @@ def native(cmd, timeout=600, cwd=WORK):
             ["/bin/bash", "-c", "set -o pipefail\n" + cmd],
             cwd=cwd,
             env=ENV,
-            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             timeout=timeout,
@@ -138,11 +138,18 @@ def cg_setup():
             log("WARN could not enable cpu memory pids in", parent)
 
 
+# The cgroups made for the current run, and those of them that would not empty.
+RUN_CGROUPS = []
+STUCK = set()
+
+
 def cg_make(name):
+    """A new cgroup of the current run; a name that exists already fails the run."""
     path = os.path.join(CGROUP, re.sub(r"[^A-Za-z0-9_.-]", "_", name))
-    if os.path.isdir(path):
-        cg_kill(path)
-    os.makedirs(path, exist_ok=True)
+    if os.path.exists(path):
+        raise RuntimeError("the cgroup %s exists already" % path)
+    os.mkdir(path)
+    RUN_CGROUPS.append(path)
     return path
 
 
@@ -160,22 +167,26 @@ def cg_kill(path):
             return True
         except OSError:
             if time.time() > deadline:
+                STUCK.add(path)
                 return False
             write(os.path.join(path, "cgroup.kill"), "1")
             time.sleep(0.1)
 
 
-def kill_leftovers():
-    """A cgroup that a broken case left is killed before the next case."""
+def run_begins():
+    del RUN_CGROUPS[:]
+    STUCK.clear()
+
+
+def run_ends():
+    """Kills the current run's cgroups that are still alive; the paths of those that would not
+    empty. A busy cgroup is logged once and never tried again."""
     busy = []
-    try:
-        names = os.listdir(CGROUP)
-    except OSError:
-        return busy
-    for name in names:
-        path = os.path.join(CGROUP, name)
-        if os.path.isdir(path) and not cg_kill(path):
-            busy.append(name)
+    for path in RUN_CGROUPS:
+        if path in STUCK or not cg_kill(path):
+            busy.append(path)
+            log("WARN cgroup still busy %s" % path)
+    run_begins()
     return busy
 
 
@@ -205,14 +216,21 @@ def cg_memory(path):
     return memory
 
 
-def join_cgroup(cg, ibpb=False):
-    """The child's first step after fork: into the run's cgroup, then (sentry_ibpb) the barrier."""
+def join_cgroup(cg, ibpb, said):
+    """The child's step before exec: into the run's cgroup, then (sentry_ibpb) the barrier. A failure
+    is written to the descriptor `said` and raised, so the spawn fails."""
 
     def step():
-        with open(os.path.join(cg, "cgroup.procs"), "w") as handle:
-            handle.write("0")
-        if ibpb:
-            LIBC.prctl(PR_SET_SPECULATION_CTRL, PR_SPEC_INDIRECT_BRANCH, PR_SPEC_DISABLE, 0, 0)
+        try:
+            with open(os.path.join(cg, "cgroup.procs"), "w") as handle:
+                handle.write("0")
+        except OSError as e:
+            os.write(said, ("joining %s: %s" % (cg, e)).encode())
+            raise
+        if ibpb and LIBC.prctl(PR_SET_SPECULATION_CTRL, PR_SPEC_INDIRECT_BRANCH, PR_SPEC_DISABLE, 0, 0) != 0:
+            err = ctypes.get_errno()
+            os.write(said, ("prctl of the indirect branch barrier: %s" % os.strerror(err)).encode())
+            raise OSError(err, "prctl of the indirect branch barrier")
 
     return step
 
@@ -370,6 +388,10 @@ def shell(cmd):
     return ["/bin/bash", "-c", "set -o pipefail\n" + cmd + "\nexit $?"]
 
 
+def ibpb_of(arm):
+    return arm == "sentry_ibpb"
+
+
 CONTAINERS = []
 
 
@@ -392,10 +414,10 @@ def gvisor_bundle(container, argv, cwd):
         "hostname": "sentry-perf",
         "mounts": [
             {"destination": "/proc", "type": "proc", "source": "proc"},
-            {"destination": "/dev", "type": "tmpfs", "source": "tmpfs", "options": ["nosuid", "strictatime", "mode=755", "size=65536k"]},
+            {"destination": "/dev", "type": "tmpfs", "source": "tmpfs", "options": ["nosuid", "mode=755"]},
             {"destination": "/dev/pts", "type": "devpts", "source": "devpts",
              "options": ["nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620"]},
-            {"destination": "/dev/shm", "type": "bind", "source": "/dev/shm", "options": ["rbind", "rw"]},
+            {"destination": "/dev/shm", "type": "tmpfs", "source": "shm", "options": ["nosuid", "nodev", "mode=1777"]},
             {"destination": "/sys", "type": "sysfs", "source": "sysfs", "options": ["nosuid", "noexec", "nodev", "ro"]},
             {"destination": WORK, "type": "bind", "source": WORK, "options": ["rbind", "rw"]},
         ],
@@ -413,10 +435,13 @@ def arm_argv(arm, cmd, cwd, container=None):
     if arm in SENTRY_ARMS:
         binary = ARGS.sentry_alt if arm == "sentry_alt" else ARGS.sentry
         made = [p for p in CASE_MOUNTS if os.path.ismount(p)]
+        # sentry_nolocks: the agent's own launch, whose tenants' record locks stay in the sentry's table.
+        nolocks = ["--no-guest-record-locks"] if arm == "sentry_nolocks" else []
         return [binary, "--confine", "/run/sentry-root", *binds(binary, "/", WORK, *made, "/dev/shm"),
-                "--uid", "0", "--gid", "0", "--cwd", cwd, "--exec"] + argv
+                "--uid", "0", "--gid", "0", *nolocks, "--cwd", cwd, "--exec"] + argv
+    # --gvisor-flags replaces the default set; gvisor_nofp always adds its flag to the set in use.
     flags = shlex.split(ARGS.gvisor_flags) if ARGS.gvisor_flags else list(GVISOR_FLAGS)
-    if arm == "gvisor_nofp" and not ARGS.gvisor_flags:
+    if arm == "gvisor_nofp":
         flags.append("--systrap-disable-fast-path")
     bundle = gvisor_bundle(container, argv, cwd)
     return [RUNSC, "--root=" + GVISOR_ROOT, *flags, "run", "--bundle", bundle, container]
@@ -441,25 +466,35 @@ def container_of(case, arm, rnd, i=0):
     return re.sub(r"[^A-Za-z0-9_-]", "-", "%s-%s-%d-%d" % (case["name"], arm, rnd, i))
 
 
-def spawn(argv, cwd, cg, arm, out):
-    return subprocess.Popen(
-        argv,
-        cwd=cwd,
-        env=ENV,
-        stdin=subprocess.DEVNULL,
-        stdout=out,
-        stderr=subprocess.STDOUT,
-        preexec_fn=join_cgroup(cg, ibpb=arm == "sentry_ibpb"),
-    )
+def spawn(argv, cwd, cg, out, ibpb=False):
+    """One process of an arm: a new session, the runner's standard input, the cgroup `cg`. A failed
+    start raises (the run's status becomes `error`)."""
+    said, told = os.pipe()
+    try:
+        return subprocess.Popen(
+            argv,
+            cwd=cwd,
+            env=ENV,
+            stdout=out,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            preexec_fn=join_cgroup(cg, ibpb, told),
+        )
+    except subprocess.SubprocessError as e:
+        os.close(told)
+        told = None
+        why = os.read(said, 4096).decode("utf-8", "replace").strip()
+        raise RuntimeError(why or str(e)) from None
+    finally:
+        os.close(said)
+        if told is not None:
+            os.close(told)
 
 
-def run_timed(argv, cwd, cg, timeout, arm):
+def run_timed(argv, cwd, cg, timeout, ibpb=False):
     """(status, wall seconds, output) of one timed process, from fork to exit."""
     start = time.monotonic()
-    try:
-        child = spawn(argv, cwd, cg, arm, subprocess.PIPE)
-    except OSError as e:
-        return 127, 0.0, "cannot start: %s" % e
+    child = spawn(argv, cwd, cg, subprocess.PIPE, ibpb)
     try:
         out, _ = child.communicate(timeout=timeout)
         wall = time.monotonic() - start
@@ -507,10 +542,11 @@ def outname(case, arm, rnd):
 
 def kind_batch(case, arm, rnd, row):
     cwd = case.get("cwd", WORK)
+    path = outname(case, arm, rnd)
     rc, text = native(case.get("setup"), 600)
     if rc != 0:
-        row.update(status="setup-failed", exit=rc)
-        keep(outname(case, arm, rnd), text)
+        keep(path, text)
+        row.update(status="setup-failed", exit=rc, out=path)
         return
     settle()
     cg = cg_make("%s-%s-%d" % (case["name"], arm, rnd))
@@ -518,12 +554,12 @@ def kind_batch(case, arm, rnd, row):
     argv = arm_argv(arm, case["cmd"], cwd, container)
     SAMPLER.watch(cg)
     SAMPLER.open()
-    status, wall, out = run_timed(argv, cwd, cg, case.get("timeout", 300), arm)
+    status, wall, out = run_timed(argv, cwd, cg, case.get("timeout", 300), ibpb_of(arm))
     SAMPLER.close()
     cpu, mem = cg_cpu(cg), cg_memory(cg)
-    row["busy"] = not cg_kill(cg)
+    cg_kill(cg)
     native(case.get("cleanup"), 600)
-    keep(outname(case, arm, rnd), out)
+    keep(path, out)
     metric = case.get("metric", "wall_s")
     value = wall if metric == "wall_s" else parse_metric(case, out)
     ok = status == 0 and value is not None
@@ -536,25 +572,34 @@ def kind_batch(case, arm, rnd, row):
         user_usec=cpu["user_usec"],
         system_usec=cpu["system_usec"],
         memory=mem,
-        out=os.path.basename(outname(case, arm, rnd)),
+        out=path,
         more=parse_more(case, out),
     )
 
 
+def delta(before, after, key):
+    a, b = before.get(key), after.get(key)
+    return b - a if a is not None and b is not None else None
+
+
 def kind_server(case, arm, rnd, row):
+    """The server runs in the arm, the client natively in a cgroup of its own; the sampler and the
+    CPU figures follow the server's cgroup over the client's run."""
     cwd = case.get("cwd", WORK)
     name = "%s-%s-%d" % (case["name"], arm, rnd)
+    path = outname(case, arm, rnd)
     rc, text = native(case.get("setup"), 600)
     if rc != 0:
-        row.update(status="setup-failed", exit=rc)
-        keep(outname(case, arm, rnd), text)
+        keep(path, text)
+        row.update(status="setup-failed", exit=rc, out=path)
         return
     settle()
     cg = cg_make(name)
     SAMPLER.watch(cg)
-    log_path = outname(case, arm, rnd) + ".server"
+    log_path = path + ".server"
     with open(log_path, "wb") as server_log:
-        server = spawn(arm_argv(arm, case["server"], cwd, container_of(case, arm, rnd)), cwd, cg, arm, server_log)
+        server = spawn(arm_argv(arm, case["server"], cwd, container_of(case, arm, rnd)), cwd, cg, server_log,
+                       ibpb_of(arm))
     ready = False
     deadline = time.time() + 60
     while time.time() < deadline and server.poll() is None:
@@ -566,24 +611,24 @@ def kind_server(case, arm, rnd, row):
         cg_kill(cg)
         server.wait()
         native(case.get("cleanup"), 600)
-        row.update(status="server-not-ready", exit=server.returncode, server_died=True)
+        row.update(status="server-not-ready", exit=server.returncode, out=log_path)
         return
+    # A plain bash -c: bash execs a lone client, which is no arm's command.
     ccg = cg_make(name + "-client")
-    SAMPLER.watch(ccg)
-    before = cg_cpu(cg)["usage_usec"] or 0
+    before = cg_cpu(cg)
     SAMPLER.open()
-    status, wall, out = run_timed(shell(case["client"]), cwd, ccg, case.get("timeout", 300), "native")
+    status, wall, out = run_timed(["/bin/bash", "-c", case["client"]], WORK, ccg, case.get("timeout", 300))
     SAMPLER.close()
     after = cg_cpu(cg)
     client_cpu = cg_cpu(ccg)
     died = server.poll() is not None
     errors = client_errors(case, out)
     mem = cg_memory(cg)
-    busy = not cg_kill(ccg)
-    busy = not cg_kill(cg) or busy
+    cg_kill(ccg)
+    cg_kill(cg)
     server.wait()
     native(case.get("cleanup"), 600)
-    keep(outname(case, arm, rnd), out)
+    keep(path, out)
     value = parse_metric(case, out)
     ok = status == 0 and value is not None and not died and not errors
     row.update(
@@ -591,70 +636,72 @@ def kind_server(case, arm, rnd, row):
         exit=status,
         wall_s=round(wall, 6),
         value=value,
-        cpu_usec=(after["usage_usec"] or 0) - before,
-        user_usec=after["user_usec"],
-        system_usec=after["system_usec"],
+        cpu_usec=delta(before, after, "usage_usec"),
+        user_usec=delta(before, after, "user_usec"),
+        system_usec=delta(before, after, "system_usec"),
         client_cpu_usec=client_cpu["usage_usec"],
         memory=mem,
-        out=os.path.basename(outname(case, arm, rnd)),
+        out=path,
         more=parse_more(case, out),
         server_died=died,
-        client_errors=errors[:5],
-        busy=busy,
+        client_errors=errors,
     )
 
 
 def kind_start(case, arm, rnd, row):
+    """`count` batches of `parallel` sandboxes. A batch's time runs from before the first sandbox's
+    command is made (a gVisor bundle is written inside it) to the last exit; the batch shares one
+    deadline of the case's timeout, at which its cgroup is killed."""
     cwd = case.get("cwd", WORK)
     count, parallel = int(case.get("count", 30)), int(case.get("parallel", 1))
-    times, cpus, failures, outs = [], [], 0, []
-    busy = False
+    limit = float(case.get("timeout", 120))
+    times, cpu, failures, failed_out = [], 0, 0, None
+    settle()
     for b in range(count):
         cg = cg_make("%s-%s-%d-%d" % (case["name"], arm, rnd, b))
-        argvs = [arm_argv(arm, case["cmd"], cwd, container_of(case, arm, rnd, b * parallel + i)) for i in range(parallel)]
-        settle()
         SAMPLER.watch(cg)
         SAMPLER.open()
         start = time.monotonic()
         children = []
-        for argv in argvs:
-            try:
-                children.append(spawn(argv, cwd, cg, arm, subprocess.PIPE))
-            except OSError as e:
-                failures += 1
-                outs.append("cannot start: %s" % e)
+        for i in range(parallel):
+            argv = arm_argv(arm, case["cmd"], cwd, container_of(case, arm, rnd, b * parallel + i))
+            children.append(spawn(argv, cwd, cg, subprocess.PIPE, ibpb_of(arm)))
+        deadline = start + limit
+        bad, last_bad = 0, ""
         for child in children:
             try:
-                out, _ = child.communicate(timeout=case.get("timeout", 300))
+                out, _ = child.communicate(timeout=max(1.0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 write(os.path.join(cg, "cgroup.kill"), "1")
                 out, _ = child.communicate()
-                failures += 1
-            else:
-                if child.returncode != 0:
-                    failures += 1
-            outs.append(out.decode("utf-8", "replace"))
+            if child.returncode != 0:
+                bad += 1
+                last_bad = out.decode("utf-8", "replace")
         elapsed = time.monotonic() - start
         SAMPLER.close()
         times.append(elapsed * 1000)
-        cpus.append(cg_cpu(cg)["usage_usec"] or 0)
-        busy = not cg_kill(cg) or busy
+        cpu += cg_cpu(cg)["usage_usec"] or 0
+        cg_kill(cg)
         gvisor_cleanup()
-    keep(outname(case, arm, rnd), "\n".join(outs))
+        if bad:
+            failures += bad
+            failed_out = "batch %d of %d failed %d\n%s" % (b + 1, count, bad, last_bad)
     ordered = sorted(times)
     row.update(
         status="ok" if failures == 0 else "failed",
-        exit=0 if failures == 0 else 1,
-        wall_s=round(sum(times) / 1000, 6),
+        metric="latency",
+        unit="ms",
         value=statistics.median(times) if times else None,
-        cpu_usec=statistics.fmean(cpus) if cpus else None,
-        out=os.path.basename(outname(case, arm, rnd)),
-        failures=failures,
-        parallel=parallel,
         p90_ms=ordered[max(0, int(0.9 * len(ordered)) - 1)] if ordered else None,
         min_ms=ordered[0] if ordered else None,
-        busy=busy,
+        cpu_usec=cpu / len(times) if times else None,
+        failures=failures,
+        parallel=parallel,
     )
+    if failed_out is not None:
+        path = outname(case, arm, rnd)
+        keep(path, failed_out)
+        row["out"] = path
 
 
 def threads_switches(cg):
@@ -669,57 +716,64 @@ def threads_switches(cg):
 
 
 def kind_idle(case, arm, rnd, row):
+    """`instances` sandboxes that sleep. The metric is the cgroup's memory after `settle` s, an
+    instance; over the window that follows: CPU, wakeups and threads an instance, the guest's busy
+    CPUs, and the window itself (epoch seconds), which the report joins to the host's samples."""
     cwd = case.get("cwd", WORK)
     k = int(case.get("instances", 1))
     settle_s, window = float(case.get("settle", 5)), float(case.get("window", 30))
+    settle()
     cg = cg_make("%s-%s-%d" % (case["name"], arm, rnd))
     SAMPLER.watch(cg)
-    log_path = outname(case, arm, rnd)
-    with open(log_path, "wb") as out:
-        children = [spawn(arm_argv(arm, case["cmd"].replace("{i}", str(i)), cwd, container_of(case, arm, rnd, i)), cwd, cg, arm, out)
-                    for i in range(k)]
+    children = [spawn(arm_argv(arm, case["cmd"].replace("{i}", str(i)), cwd, container_of(case, arm, rnd, i)), cwd, cg,
+                      subprocess.DEVNULL, ibpb_of(arm))
+                for i in range(k)]
     time.sleep(settle_s)
     current = cg_int(cg, "memory.current") or 0
+    mem = cg_memory(cg)
+    alive_settled = sum(1 for c in children if c.poll() is None)
     total0, idle0 = proc_stat()
     usage0 = cg_cpu(cg)["usage_usec"] or 0
-    threads0, switches0 = threads_switches(cg)
-    t0 = time.monotonic()
+    _, switches0 = threads_switches(cg)
+    t0, w0 = time.monotonic(), time.time()
     SAMPLER.open()
     time.sleep(window)
     SAMPLER.close()
-    dt = time.monotonic() - t0
+    dt, w1 = time.monotonic() - t0, time.time()
     usage1 = cg_cpu(cg)["usage_usec"] or 0
     threads1, switches1 = threads_switches(cg)
     total1, idle1 = proc_stat()
-    alive = sum(1 for c in children if c.poll() is None)
-    mem = cg_memory(cg)
-    busy = not cg_kill(cg)
+    alive = min(alive_settled, sum(1 for c in children if c.poll() is None))
+    cg_kill(cg)
     for child in children:
         child.wait()
-    per_s = (usage1 - usage0) / dt / k if dt > 0 else None
+    used = usage1 - usage0
     row.update(
         status="ok" if alive == k else "failed",
         exit=0 if alive == k else 1,
         metric="memory",
-        unit="MiB",
+        unit="MiB/instance",
         better="lower",
         value=current / k / 2**20,
-        cpu_usec=usage1 - usage0,
         memory=mem,
-        out=os.path.basename(log_path),
         alive=alive,
         instances=k,
-        idle_cpu_us_per_s=per_s,
-        idle_cpu_pct=per_s / 1e4 if per_s is not None else None,
+        idle_cpu_pct=used / dt / 1e4 if dt > 0 else None,
+        idle_cpu_us_per_s=used / dt / k if dt > 0 else None,
         idle_wakeups_per_s=(switches1 - switches0) / dt / k if dt > 0 else None,
-        idle_threads=max(threads0, threads1),
+        idle_threads=threads1 / k,
         idle_guest_busy_cores=(1 - (idle1 - idle0) / (total1 - total0)) * NCPU if total1 > total0 else None,
-        idle_window=round(dt, 3),
-        busy=busy,
+        idle_window=[round(w0, 3), round(w1, 3)],
     )
 
 
 KINDS = {"batch": kind_batch, "server": kind_server, "start": kind_start, "idle": kind_idle}
+
+
+def failout(row, path):
+    """The last 15 lines of the last 1,500 characters of a file, each cut to 200 characters."""
+    for text in read(path)[-1500:].splitlines()[-15:]:
+        log("FAILOUT %s %s | %s" % (row["case"], row["arm"], text[:200]))
 
 
 def emit(row):
@@ -728,25 +782,26 @@ def emit(row):
     with open(os.path.join(ARGS.res, "results.jsonl"), "a") as handle:
         handle.write(line + "\n")
     if row["status"] != "ok":
-        base = os.path.join(ARGS.res, "out", "%s.%s.%d" % (row["case"], row["arm"], row["round"]))
-        for path in (base, base + ".server"):
-            lines = read(path).splitlines()[-15:]
-            for text in lines:
-                log("FAILOUT %s %s %d %s" % (row["case"], row["arm"], row["round"], text))
+        base = outname({"name": row["case"]}, row["arm"], row["round"])
+        failout(row, base)
+        failout(row, base + ".server")
 
 
 def run_case(case, arm, rnd):
     row = base_row(case, arm, rnd)
     SAMPLER.begin()
+    run_begins()
     try:
         KINDS[case.get("kind", "batch")](case, arm, rnd, row)
     except Exception as e:  # any failure of the kind is this run's, not the bench's
         row.update(status="error", error="%s: %s" % (type(e).__name__, e))
-    left = kill_leftovers()
+    busy = run_ends()
     row["samples"] = SAMPLER.end(outname(case, arm, rnd) + ".samples")
     gvisor_cleanup()
-    if (row.pop("busy", False) or left) and row["status"] == "ok":
-        row["status"] = "cgroup-busy"
+    if busy:
+        row["busy"] = busy
+        if row["status"] == "ok":
+            row["status"] = "cgroup-busy"
     emit(row)
 
 
@@ -761,20 +816,28 @@ def sha256(path):
         return None
 
 
+def probe(name, arm, argv_of):
+    """(status, wall s, output) of one sanity probe; any failure to start it is its status `error`."""
+    run_begins()
+    try:
+        cg = cg_make(name)
+        return run_timed(argv_of(), WORK, cg, 60, ibpb_of(arm))
+    except Exception as e:  # a bundle, a spawn or the step before exec: the arm's, not the bench's
+        return "error", 0.0, "%s: %s" % (type(e).__name__, e)
+    finally:
+        run_ends()
+        gvisor_cleanup()
+
+
 def sanity(arms):
     passed = []
     for arm in arms:
-        cg = cg_make("sanity-" + arm)
-        status, wall, out = run_timed(arm_argv(arm, SANITY, WORK, "sanity-" + arm), WORK, cg, 60, arm)
-        cg_kill(cg)
-        gvisor_cleanup()
+        status, wall, out = probe("sanity-" + arm, arm, lambda arm=arm: arm_argv(arm, SANITY, WORK, "sanity-" + arm))
         log("SANITY %s status %s wall_ms %d" % (arm, status, wall * 1000))
         for text in out.splitlines()[:8]:
             log("SANITY %s | %s" % (arm, text))
         if arm == "sentry_ibpb":
-            cg = cg_make("sanity-ibpb-native")
-            _, _, said = run_timed(shell("grep SpeculationIndirectBranch /proc/self/status"), WORK, cg, 60, "sentry_ibpb")
-            cg_kill(cg)
+            _, _, said = probe("sanity-ibpb-native", arm, lambda: shell("grep SpeculationIndirectBranch /proc/self/status"))
             log("SANITY sentry_ibpb native | %s" % said.strip())
         if status == 0:
             passed.append(arm)
@@ -782,6 +845,14 @@ def sanity(arms):
     if failed:
         log("ARMS FAILED SANITY " + " ".join(failed))
     return passed
+
+
+KERNEL_SETTINGS = (
+    "/sys/kernel/mm/transparent_hugepage/enabled",
+    "/sys/kernel/mm/transparent_hugepage/shmem_enabled",
+    "/sys/kernel/mm/transparent_hugepage/defrag",
+    "/proc/sys/vm/max_map_count",
+)
 
 
 def environment(arms, cases, planned):
@@ -796,27 +867,23 @@ def environment(arms, cases, planned):
         "cmdline": read("/proc/cmdline").strip(),
         "cpus": NCPU,
         "cpu_model": cpu_model,
-        "memtotal": MEMTOTAL,
+        "memtotal": next((l for l in read("/proc/meminfo").splitlines() if l.startswith("MemTotal:")), ""),
         "vulnerabilities": vuln,
-        "thp_enabled": read("/sys/kernel/mm/transparent_hugepage/enabled").strip(),
-        "thp_shmem_enabled": read("/sys/kernel/mm/transparent_hugepage/shmem_enabled").strip(),
-        "thp_defrag": read("/sys/kernel/mm/transparent_hugepage/defrag").strip(),
-        "max_map_count": read("/proc/sys/vm/max_map_count").strip(),
-        "work_mount": " ".join(native("findmnt -n -o SOURCE,FSTYPE /work", 30)[1].split()),
+        "kernel_settings": {path: read(path).strip() for path in KERNEL_SETTINGS},
+        "work_mount": " ".join(native("findmnt -n -o SOURCE,FSTYPE,OPTIONS /work", 30)[1].split()),
         "sentry_sha256": sha256(ARGS.sentry) if os.path.exists(ARGS.sentry) else None,
         "sentry_alt_sha256": sha256(ARGS.sentry_alt) if ARGS.sentry_alt and os.path.exists(ARGS.sentry_alt) else None,
-        "runsc": runsc,
+        "runsc_version": runsc,
         "gvisor_flags": ARGS.gvisor_flags or " ".join(GVISOR_FLAGS),
-        "manifest": read("/opt/bench/MANIFEST"),
+        "image_manifest": read("/opt/bench/MANIFEST"),
         "arms": arms,
         "cases": len(cases),
         "planned": planned,
         "rounds": ARGS.rounds,
         "warmup": ARGS.warmup,
-        "measures": MEASURES,
     }
     write(os.path.join(ARGS.res, "environment.json"), json.dumps(env, indent=1, sort_keys=True))
-    for key in ("uname", "cmdline", "work_mount", "runsc", "gvisor_flags"):
+    for key in ("uname", "cmdline", "work_mount", "runsc_version", "gvisor_flags"):
         log("ENV %s %s" % (key, env[key]))
     log("ENV spectre_v2 %s" % vuln.get("spectre_v2", "-"))
     if not env["work_mount"].startswith("/dev/vdc ext4"):

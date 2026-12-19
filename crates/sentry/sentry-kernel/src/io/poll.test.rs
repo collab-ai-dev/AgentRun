@@ -165,7 +165,9 @@ fn select_rewrites_each_set_and_refuses_a_closed_number() {
 #[test]
 fn a_set_it_may_not_write_answers_efault_with_a_timeout_too() {
     let (world, mut ctx) = io_world();
-    let (_r, w) = make_pipe(&mut ctx, O_NONBLOCK);
+    let (r, w) = make_pipe(&mut ctx, O_NONBLOCK);
+    poke(&ctx, BUF, b"x");
+    call(&mut ctx, nr::WRITE, &[w as u64, BUF, 1]).unwrap();
     let space = world.space_of(&ctx);
     space
         .defers
@@ -173,60 +175,78 @@ fn a_set_it_may_not_write_answers_efault_with_a_timeout_too() {
     space
         .defers_faults
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let n = (w + 1) as u64;
-    let mut set = [0u8; 8];
-    set[w as usize / 8] |= 1 << (w % 8);
     let timeval = |ctx: &ThreadContext, usec: i64| {
         let mut t = Vec::new();
         t.extend_from_slice(&0i64.to_ne_bytes());
         t.extend_from_slice(&usec.to_ne_bytes());
         poke(ctx, BUF, &t);
     };
-    // A set that cannot be written, with a timeout: the fault answers, and the time left is
-    // written.
-    poke(&ctx, SET, &set);
-    space.read_only(SET, 8);
-    timeval(&ctx, 50_000);
-    assert_eq!(
-        call(&mut ctx, nr::SELECT, &[n, 0, SET, 0, BUF]),
-        Err(Errno::EFAULT)
-    );
-    let left = peek(&ctx, BUF, 16);
-    let usec = i64::from_ne_bytes(left[8..].try_into().unwrap());
-    assert!(usec > 0 && usec <= 50_000, "{usec}");
-    // With a zero timeout the count answers, and the fault waits for the flush.
-    timeval(&ctx, 0);
-    assert_eq!(call(&mut ctx, nr::SELECT, &[n, 0, SET, 0, BUF]), Ok(1));
-    assert_eq!(ctx.space.flush_writes(), Err(Errno::EFAULT));
-    // ppoll with a timeout: the same.
-    space.clear_fault();
-    entries(&ctx, &[(w, POLLOUT)]);
-    space.read_only(SET, 8);
-    let ts = BUF + 0x100;
-    let mut t = Vec::new();
-    t.extend_from_slice(&0i64.to_ne_bytes());
-    t.extend_from_slice(&50_000_000i64.to_ne_bytes());
-    poke(&ctx, ts, &t);
-    assert_eq!(
-        call(&mut ctx, nr::PPOLL, &[SET, 1, ts, 0, 8]),
-        Err(Errno::EFAULT)
-    );
-    let left = peek(&ctx, ts, 16);
-    let nsec = i64::from_ne_bytes(left[8..].try_into().unwrap());
-    assert!(nsec > 0 && nsec <= 50_000_000, "{nsec}");
-    // A set it may write answers its count.
-    space.clear_fault();
-    poke(&ctx, SET, &set);
-    timeval(&ctx, 50_000);
-    assert_eq!(call(&mut ctx, nr::SELECT, &[n, 0, SET, 0, BUF]), Ok(1));
+    // A readable read end in the read set, and a writable write end in the write set.
+    for (fd, events, at) in [(r, POLLIN, 1), (w, POLLOUT, 2)] {
+        space.clear_fault();
+        let n = (fd + 1) as u64;
+        let mut set = [0u8; 8];
+        set[fd as usize / 8] |= 1 << (fd % 8);
+        let mut args = [n, 0, 0, 0, BUF];
+        args[at] = SET;
+        // A set that cannot be written, with a timeout: the fault answers, and the time left is
+        // written.
+        poke(&ctx, SET, &set);
+        space.read_only(SET, 8);
+        timeval(&ctx, 50_000);
+        assert_eq!(call(&mut ctx, nr::SELECT, &args), Err(Errno::EFAULT));
+        let left = peek(&ctx, BUF, 16);
+        let sec = i64::from_ne_bytes(left[..8].try_into().unwrap());
+        let usec = i64::from_ne_bytes(left[8..].try_into().unwrap());
+        assert_eq!(sec, 0);
+        assert!(usec > 0 && usec <= 50_000, "{usec}");
+        // With a zero timeout the count answers, and the fault waits for the flush.
+        timeval(&ctx, 0);
+        assert_eq!(call(&mut ctx, nr::SELECT, &args), Ok(1));
+        assert_eq!(ctx.space.flush_writes(), Err(Errno::EFAULT));
+        // ppoll with a timeout: the same.
+        space.clear_fault();
+        entries(&ctx, &[(fd, events)]);
+        space.read_only(SET, 8);
+        let ts = BUF + 0x100;
+        let mut t = Vec::new();
+        t.extend_from_slice(&0i64.to_ne_bytes());
+        t.extend_from_slice(&50_000_000i64.to_ne_bytes());
+        poke(&ctx, ts, &t);
+        assert_eq!(
+            call(&mut ctx, nr::PPOLL, &[SET, 1, ts, 0, 8]),
+            Err(Errno::EFAULT)
+        );
+        let left = peek(&ctx, ts, 16);
+        let sec = i64::from_ne_bytes(left[..8].try_into().unwrap());
+        let nsec = i64::from_ne_bytes(left[8..].try_into().unwrap());
+        assert_eq!(sec, 0);
+        assert!(nsec > 0 && nsec <= 50_000_000, "{nsec}");
+        // A set it may write answers its count.
+        space.clear_fault();
+        poke(&ctx, SET, &set);
+        timeval(&ctx, 50_000);
+        assert_eq!(call(&mut ctx, nr::SELECT, &args), Ok(1));
+    }
 }
 
 #[test]
 fn a_wait_on_more_numbers_than_the_cache_holds_answers_each() {
     let (_world, mut ctx) = io_world();
-    let (r, w) = make_pipe(&mut ctx, O_NONBLOCK);
-    let (r2, w2) = make_pipe(&mut ctx, O_NONBLOCK);
+    let pipes: Vec<(i32, i32)> = (0..4).map(|_| make_pipe(&mut ctx, O_NONBLOCK)).collect();
+    poke(&ctx, BUF, b"x");
+    call(&mut ctx, nr::WRITE, &[pipes[1].1 as u64, BUF, 1]).unwrap();
     const { assert!(crate::fs::fd::CACHE_SLOTS < 7) };
+    let mut e: Vec<(i32, i16)> = pipes.iter().map(|&(r, _)| (r, POLLIN)).collect();
+    e.extend([(pipes[2].1, POLLOUT), (999, POLLIN), (-1, POLLIN)]);
+    assert_eq!(e.len(), 7);
+    entries(&ctx, &e);
+    assert_eq!(call(&mut ctx, nr::POLL, &[SET, 7, 0]), Ok(3));
+    assert_eq!(revents(&ctx, 7), [0, POLLIN, 0, 0, POLLOUT, POLLNVAL, 0]);
+    entries(&ctx, &[(pipes[1].0, POLLIN)]);
+    assert_eq!(call(&mut ctx, nr::POLL, &[SET, 1, 0]), Ok(1));
+    // Empty pipes, a negative number past -1, and both ends of each.
+    let ((r, w), (r2, w2)) = (pipes[0], pipes[2]);
     entries(
         &ctx,
         &[
@@ -242,11 +262,19 @@ fn a_wait_on_more_numbers_than_the_cache_holds_answers_each() {
     assert_eq!(call(&mut ctx, nr::POLL, &[SET, 7, 0]), Ok(3));
     let got = revents(&ctx, 7);
     assert_eq!(got, [0, POLLOUT, 0, 0, POLLOUT, POLLNVAL, 0]);
-    // select with a closed number among more than the cache holds: EBADF.
+    // select over the read ends answers the readable one.
+    let top = pipes.iter().map(|&(r, w)| r.max(w)).max().unwrap_or(0);
     let mut set = [0u8; 8];
-    for fd in [r, w, r2, w2, 40] {
+    for &(fd, _) in &pipes {
         set[fd as usize / 8] |= 1 << (fd % 8);
     }
+    poke(&ctx, SET, &set);
+    assert_eq!(
+        call(&mut ctx, nr::SELECT, &[(top + 1) as u64, SET, 0, 0, 0]),
+        Ok(1)
+    );
+    // select with a closed number among more than the cache holds: EBADF.
+    set[40 / 8] |= 1 << (40 % 8);
     poke(&ctx, SET, &set);
     assert_eq!(
         call(&mut ctx, nr::SELECT, &[41, SET, 0, 0, 0]),

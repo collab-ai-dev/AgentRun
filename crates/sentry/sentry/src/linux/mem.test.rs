@@ -53,7 +53,7 @@ fn a_move_takes_ranges_that_overlap() {
         .collect();
     for n in lengths {
         // Long lengths are many: a sample of them keeps the test quick.
-        if n > 600 && n % 97 != 0 && ![1023, 1024, 1025, 4096, 4099].contains(&n) {
+        if n > 600 && n % 97 != 0 && ![1023, 1024, 1025, 1500, 4096, 4099].contains(&n) {
             continue;
         }
         for &d in &distances {

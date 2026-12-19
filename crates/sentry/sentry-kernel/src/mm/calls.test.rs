@@ -729,7 +729,38 @@ fn membarrier_commands() {
 
 #[test]
 fn mprotect_inside_one_mapping_holds_the_count_of_mappings() {
-    let (world, mut ctx, _space) = setup();
+    // Three pages mapped at a fixed place before the limit is set.
+    {
+        let (world, mut ctx, space) = setup();
+        let a = 0x6000_0000;
+        let fixed = ANON | u64::from(MAP_FIXED);
+        assert_eq!(
+            sys(&mut ctx, mmap, [a, 3 * PAGE, RW, fixed, u64::MAX, 0]),
+            Ok(a)
+        );
+        world
+            .kernel
+            .mm
+            .max_map_count
+            .store(2, std::sync::atomic::Ordering::SeqCst);
+        let map = ctx.process.mm.map.get();
+        assert_eq!(
+            sys(&mut ctx, mprotect, [a + PAGE, PAGE, R, 0, 0, 0]),
+            Err(Errno::ENOMEM)
+        );
+        assert_eq!(map.lock().count(), 1);
+        assert_eq!(map.lock().find(a + PAGE).map(|r| r.prot), Some(3));
+        ok(sys(&mut ctx, mprotect, [a, PAGE, R, 0, 0, 0]));
+        assert_eq!(map.lock().count(), 2);
+        ok(sys(&mut ctx, mprotect, [a, PAGE, RW, 0, 0, 0]));
+        assert_eq!(map.lock().count(), 2);
+        assert_eq!(
+            map.lock().find(a).map(|r| (r.start, r.end, r.prot)),
+            Some((a, a + PAGE, 3))
+        );
+        agree(&ctx, &space);
+    }
+    let (world, mut ctx, space) = setup();
     world
         .kernel
         .mm
@@ -758,6 +789,7 @@ fn mprotect_inside_one_mapping_holds_the_count_of_mappings() {
         map.lock().find(a + PAGE).map(|r| (r.start, r.end, r.prot)),
         Some((a + PAGE, a + 4 * PAGE, 0))
     );
+    agree(&ctx, &space);
 }
 
 #[test]

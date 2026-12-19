@@ -141,7 +141,10 @@ argument copies.
    1. Clear the interrupted flag.
 
    2. Under the state lock only: if the process exits or another thread execs, the thread ends; note a stop that arrived for this
-thread, the stop signal, and the continue sequence. Release the lock.
+thread, the stop signal, and the continue sequence. Release the lock. The lock is taken only when the process wants attention (an
+exit, an exec, a stop) or the thread owes a stop; otherwise the sequence is read with no lock, and nothing the lock guards can hold
+the thread. Where the lock is taken, the sequence noted is the one read under it, so a `SIGCONT` and then a `SIGSTOP` that land
+while the thread waits for the lock stop the process, as in Linux.
 
    3. A stop that arrived tells the parent `CLD_STOPPED` (unless `SA_NOCLDSTOP`).
 
@@ -484,11 +487,13 @@ application gives: a call holds its two lists of vectors and one 4,096-byte buff
 | `CLOCK_BOOTTIME` (7), `CLOCK_TAI` (11) | The guest's | A guest timer | Absolute: converted to a monotonic deadline once |
 | `REALTIME_ALARM`, `BOOTTIME_ALARM` (8, 9) | The guest's | A guest timer (the guest decides the right) | As their base clocks, after the alarm checks (below) |
 | 10, 12 and up | `EINVAL` | `EINVAL` | `EINVAL` |
-| A process CPU clock (negative) | Any process the caller can name; by descriptor `EINVAL`; profiling (user + system), virtual (user), scheduling (runtime) | The caller's own process only, else `EINVAL` | A sleep on that clock; a clock that names no process `EINVAL`; by descriptor `EOPNOTSUPP` |
+| A process CPU clock (negative) | Any process the caller can name; by descriptor `EINVAL`; profiling (user + system), virtual (user), scheduling (runtime: by pid or ID 0, the same sum as `CLOCK_PROCESS_CPUTIME_ID`, as Linux's `clock_getcpuclockid` clock) | The caller's own process only, else `EINVAL` | A sleep on that clock; a clock that names no process `EINVAL`; by descriptor `EOPNOTSUPP` |
 | A thread CPU clock (negative, bit 2) | Threads of the caller's process only, else `EINVAL` | Threads of the caller's process only (`EINVAL`): ID 0 is the caller's sentry thread, another thread's clock becomes its sentry thread's clock (a thread that has none yet `EINVAL`); stops thread reuse | The calling thread's own clock `EINVAL` (it does not move while the thread sleeps); another thread of the process: a sleep on that clock; a thread outside the process `EINVAL` |
 
 A negative clock ID encodes `!(id) << 3 | bits`: the low two bits are the kind (0 profiling, 1 virtual, 2 scheduling, 3 a clock by
 descriptor), bit 2 marks a thread's clock, and ID 0 means the caller. Kind 3 with bit 2 names no clock: its read answers `EINVAL`.
+A clock ID is the argument's low 32 bits, as Linux's `clockid_t`: the upper half, zero-extended, sign-extended or anything else, is
+ignored.
 
 `clock_nanosleep` checks its clock as Linux does and converts an absolute value on a wall or boot clock (`CLOCK_REALTIME`, `CLOCK_TAI`,
 `CLOCK_BOOTTIME` and the alarm clocks; a CPU clock's absolute value waits on that clock, as the table says) to a monotonic

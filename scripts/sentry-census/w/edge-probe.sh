@@ -1,113 +1,123 @@
 # census: compare=output
-# Path edges that the test suites of PHP and Node.js met. A trailing slash on a file, on a link to a
-# file, on a dangling link and on a link to a directory, through every call that takes a path; a
-# working directory that was removed (getcwd, a listing, creates, its /proc link, a program started
-# in it); a Unix socket path of all 108 bytes, absolute and relative, and one byte more; a
-# recursive mkdir through `..` by coreutils, Python and Node.js. Each line is an errno name, a
-# verdict or a listing relative to the workload's own directory.
-d=$(mktemp -d) || exit 1
-trap 'rm -rf "$d"' EXIT
-python3 - "$d" <<'PY'
-import ctypes, errno, os, socket, stat, subprocess, sys
+# Path edges that the test suites of PHP and Node.js met: a trailing slash on a file and on a link
+# to one, through the calls that take a path; a rename of a directory to a name with a slash; a
+# mkdir through `..`; Unix socket paths of 108 and 109 bytes, which Python refuses itself, and one of
+# 107 bytes (the length PHP cuts to) bound, named, connected and bound again, for stream and
+# datagram sockets, leaving no file of a sentry's long-path handling in /tmp; and a working
+# directory that was removed. Each check prints "<name> ok", with the value when it is a number or a
+# verdict, or "<name> <ERRNO>" (None when Python refuses an address before any call). The
+# directory, from mkdtemp under /tmp, is never removed; its name is never printed.
+export LC_ALL=C
+python3 - <<'PY'
+import ctypes
+import errno
+import os
+import socket
+import tempfile
 
-d = sys.argv[1]
 libc = ctypes.CDLL(None, use_errno=True)
 libc.access.argtypes = [ctypes.c_char_p, ctypes.c_int]
-for call in (libc.bind, libc.connect):
-    call.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint]
-libc.getsockname.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
 
-
-def rp(call, *args):
-    try:
-        call(*args)
-        return "ok"
-    except OSError as e:
-        return errno.errorcode[e.errno] if e.errno else "refused"
-
-
-def val(call, *args, **kw):
-    try:
-        return call(*args, **kw)
-    except OSError as e:
-        return errno.errorcode[e.errno] if e.errno else "refused"
-
-
-def c_rp(r):
-    return "ok" if r == 0 else errno.errorcode[ctypes.get_errno()]
-
-
-def sun(path):
-    """A sockaddr_un of exactly the path's bytes, with no end byte when the path fills it."""
-    raw = ctypes.create_string_buffer(2 + len(path))
-    raw[0:2] = socket.AF_UNIX.to_bytes(2, "little")
-    raw[2:] = path
-    return raw
-
-
-def name_of(fd, path):
-    buf, length = ctypes.create_string_buffer(128), ctypes.c_uint(128)
-    if libc.getsockname(fd, buf, ctypes.byref(length)) != 0:
-        return errno.errorcode[ctypes.get_errno()]
-    return buf.raw[2:length.value].rstrip(b"\0") == path
-
-
-def opened(p, flags):
-    os.close(os.open(p, flags, 0o644))
-
-
+d = tempfile.mkdtemp()
 os.chdir(d)
-with open("f", "w") as f:
-    f.write("data\n")
-os.mkdir("dir")
+open("f", "w").close()
 os.symlink("f", "l")
-os.symlink("missing", "dl")
-os.symlink("dir", "ld")
-print("== a trailing slash")
-for name in ("f", "l", "dl", "ld"):
-    p = name + "/"
-    keep = 0o755 if name == "ld" else 0o644
-    print(f"{p} stat {rp(os.stat, p)}, lstat {rp(os.lstat, p)}, access {c_rp(libc.access(p.encode(), 0))}, "
-          f"open {rp(opened, p, os.O_RDONLY)}, create {rp(opened, p, os.O_CREAT | os.O_WRONLY)}, "
-          f"O_DIRECTORY {rp(opened, p, os.O_RDONLY | os.O_DIRECTORY)}, readlink {rp(os.readlink, p)}")
-    print(f"{p} mkdir {rp(os.mkdir, p)}, rmdir {rp(os.rmdir, p)}, unlink {rp(os.unlink, p)}, "
-          f"rename {rp(os.rename, p, 'x')}, link {rp(os.link, p, 'x')}, chmod {rp(os.chmod, p, keep)}, "
-          f"truncate {rp(os.truncate, p, 5)}, utime {rp(os.utime, p)}")
-print(f"f to g/: rename {rp(os.rename, 'f', 'g/')}, link {rp(os.link, 'f', 'g/')}, symlink {rp(os.symlink, 'f', 'g/')}")
-print("left:", sorted(os.listdir(".")), open("f").read() == "data\n")
+os.mkdir("dir")
 
-print("== a working directory that was removed")
-os.mkdir(d + "/gone")
-os.chdir(d + "/gone")
+
+def check(name, fn):
+    try:
+        value = fn()
+    except OSError as e:
+        print(name, errno.errorcode.get(e.errno, e.errno), flush=True)
+        return
+    if isinstance(value, (int, bool)):
+        print(name, "ok", value, flush=True)
+    else:
+        print(name, "ok", flush=True)
+
+
+def access(path):
+    ctypes.set_errno(0)
+    if libc.access(path.encode(), os.F_OK) != 0:
+        e = ctypes.get_errno()
+        raise OSError(e, os.strerror(e))
+    return 0
+
+
+def unlink_quietly(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+check("readlink l/", lambda: os.readlink("l/"))
+check("readlink l", lambda: len(os.readlink("l")))
+check("stat f/", lambda: os.stat("f/"))
+check("rename f/ g", lambda: os.rename("f/", "g") or 0)
+check("rename f g/", lambda: os.rename("f", "g/") or 0)
+check("rename dir dir2/", lambda: os.rename("dir", "dir2/") or 0)
+check("open f/", lambda: os.close(os.open("f/", os.O_RDONLY)) or 0)
+check("access f/", lambda: access("f/"))
+check("access l/", lambda: access("l/"))
+check("access dir/", lambda: access("dir/"))
+check("chmod f/", lambda: os.chmod("f/", 0o644) or 0)
+check("utime f/", lambda: os.utime("f/") or 0)
+check("chown f/", lambda: os.chown("f/", -1, -1) or 0)
+check("link f/ h", lambda: os.link("f/", "h") or 0)
+check("truncate f/", lambda: os.truncate("f/", 0) or 0)
+check("statvfs f/", lambda: os.statvfs("f/"))
+check("unlink f/", lambda: os.unlink("f/") or 0)
+
+check("mkdir x/../y (x missing)", lambda: os.mkdir("x/../y") or 0)
+check("mkdir dir/..", lambda: os.mkdir("dir/..") or 0)
+os.mkdir("x")
+check("mkdir x/../y", lambda: os.mkdir("x/../y") or 0)
+check("mkdir x/../y/z", lambda: os.mkdir("x/../y/z") or 0)
+
+# 108 bytes with the end byte that a path needs: Python refuses it itself, before any call.
+path108 = d + "/" + "s" * (107 - len(d))
+s1 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+check("bind 107", lambda: s1.bind(path108) or len(path108))
+s1.close()
+s2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+check("bind 108", lambda: s2.bind((path108 + "t").encode()) or len(path108) + 1)
+s2.close()
+
+long_path = "/tmp/" + "a" * 102
+unlink_quietly(long_path)
+server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+third = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+check("bind long 107", lambda: server.bind(long_path) or len(long_path))
+check("name long 107", lambda: server.getsockname() == long_path)
+server.listen(1)
+check("connect long 107", lambda: client.connect(long_path) or 0)
+check("peer long 107", lambda: client.getpeername() == long_path)
+check("bind again 107", lambda: third.bind(long_path) or len(long_path))
+for s in (third, client, server):
+    s.close()
+unlink_quietly(long_path)
+check("listing 107", lambda: not any(n.startswith(".agentrun-sentry") for n in os.listdir("/tmp")))
+
+dgram_path = "/tmp/" + "d" * 102
+unlink_quietly(dgram_path)
+receiver = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+sender = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+check("dgram bind long", lambda: receiver.bind(dgram_path) or 0)
+check("dgram send long", lambda: sender.sendto(b"x", dgram_path))
+check("dgram recv long", lambda: len(receiver.recv(4)))
+sender.close()
+receiver.close()
+unlink_quietly(dgram_path)
+
+os.mkdir("gone")
+os.chdir("gone")
 os.rmdir(d + "/gone")
-print(f"getcwd {rp(os.getcwd)}, listing {val(os.listdir, '.')}, links {val(lambda: os.stat('.').st_nlink)}, "
-      f"create {rp(opened, 'x', os.O_CREAT | os.O_WRONLY)}, mkdir {rp(os.mkdir, 'x')}, stat .. {rp(os.stat, '..')}")
-print("its /proc link ends in (deleted):", os.readlink("/proc/self/cwd").endswith(" (deleted)"))
-for argv in (["/bin/pwd"], ["sh", "-c", "pwd -P"], ["node", "-e", "try { process.cwd() } catch (e) { console.log(e.code) }"]):
-    r = val(subprocess.run, argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    print(f"{argv[0]} started in it:", r if isinstance(r, str) else f"status {r.returncode}, prints {r.stdout.decode().strip()!r}")
-os.chdir("..")
-print("back to the parent:", os.getcwd() == d)
-
-print("== a Unix socket path of 108 bytes")
-for label, path in (("relative", b"s" * 108), ("absolute", d.encode() + b"/" + b"a" * (107 - len(d.encode()))),
-                    ("one byte more", b"b" * 109)):
-    with socket.socket(socket.AF_UNIX) as s, socket.socket(socket.AF_UNIX) as c:
-        a = sun(path)
-        r = c_rp(libc.bind(s.fileno(), a, len(a)))
-        if r == "ok":
-            s.listen(1)
-        print(f"{label}, {len(path)} bytes: bind {r}, a socket {val(lambda: stat.S_ISSOCK(os.lstat(path).st_mode))}, "
-              f"connect {c_rp(libc.connect(c.fileno(), a, len(a)))}, its name {name_of(s.fileno(), path)}")
-
-print("== a recursive mkdir through ..")
-for tool, argv in (("mkdir -p", ["mkdir", "-p", "a/../b/c", "m/n/../../o", "p/../p/q"]),
-                   ("python", [sys.executable, "-c", "import os; [os.makedirs(p) for p in ('a/../b/c', 'm/n/../../o', 'p/../p/q')]"]),
-                   ("node", ["node", "-e", "for (const p of ['a/../b/c', 'm/n/../../o', 'p/../p/q']) require('fs').mkdirSync(p, {recursive: true})"])):
-    top = f"{d}/mk-{tool.split()[0]}"
-    os.mkdir(top)
-    r = val(subprocess.run, argv, cwd=top, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    made = sorted(os.path.relpath(w, top) for w, _, _ in os.walk(top) if w != top)
-    print(f"{tool}: status {r if isinstance(r, str) else r.returncode}, made {made}")
+check("getcwd removed", lambda: len(os.getcwd()))
+check("stat . removed", lambda: os.stat(".").st_nlink)
+check("open . removed", lambda: os.close(os.open(".", os.O_RDONLY)) or 0)
+check("mkdir in removed", lambda: os.mkdir("n") or 0)
+os.chdir(d)
 PY
-echo "rc=$?"

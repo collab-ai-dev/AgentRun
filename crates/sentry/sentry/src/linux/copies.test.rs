@@ -157,6 +157,10 @@ fn bytes_go_into_and_out_of_the_page_by_words() {
     assert!(!m.load_bytes(64 + 4, &mut buf[..4]));
     // A refused load leaves the buffer.
     assert_eq!(buf, [7u8; 9]);
+    // A load at exactly the end is refused and leaves its buffer.
+    let mut four = [7u8; 4];
+    assert!(!m.load_bytes(end, &mut four));
+    assert_eq!(four, [7u8; 4]);
     // An append adds exactly `len` bytes after the vector's own; a refused one leaves it.
     assert!(m.store_bytes(128, b"abcdefghijk"));
     let mut out = b"xy".to_vec();
@@ -164,24 +168,59 @@ fn bytes_go_into_and_out_of_the_page_by_words() {
     assert_eq!(out, b"xyabcdefghijk");
     assert!(!m.append_bytes(end - 8, 9, &mut out));
     assert!(!m.append_bytes(128 + 4, 3, &mut out));
+    assert!(!m.append_bytes(end, 1, &mut out));
     assert_eq!(out, b"xyabcdefghijk");
+    // An append of any length adds exactly its bytes: no zero padding of the last word, nothing
+    // for a length of 0.
+    let at = DATA_PAGE_OFFSET + 256;
+    for len in [0usize, 1, 7, 8, 9, 16, 37] {
+        let bytes: Vec<u8> = (1..=len).map(|i| i as u8).collect();
+        assert!(m.store_bytes(at, &[0xFF; 48]));
+        assert!(m.store_bytes(at, &bytes));
+        let mut out = vec![0xAA, 0xBB];
+        assert!(m.append_bytes(at, len, &mut out), "{len}");
+        assert_eq!(out.len(), 2 + len, "{len}");
+        assert_eq!(out[..2], [0xAA, 0xBB], "{len}");
+        assert_eq!(out[2..], bytes[..], "{len}");
+    }
 }
 
 #[test]
 fn a_copy_is_read_where_it_lies() {
     let m = pages();
+    // The bytes go in by single words, not by the module's own byte store.
     let bytes: Vec<u8> = (0..37u8).collect();
-    assert!(m.store_bytes(DATA_PAGE_OFFSET + 16, &bytes));
+    for (i, &b) in bytes.iter().enumerate() {
+        let word = m.word64(DATA_PAGE_OFFSET + 8 * (i / 8)).expect("word");
+        let mut le = word.load(Ordering::Relaxed).to_le_bytes();
+        le[i % 8] = b;
+        word.store(u64::from_le_bytes(le), Ordering::Relaxed);
+    }
+    // An append keeps what the vector held.
+    let mut out = vec![0xAA];
+    assert!(append(&m, 0, 37, &mut out));
+    assert_eq!(out[0], 0xAA);
+    assert_eq!(out[1..], bytes[..]);
     let mut out = Vec::new();
-    assert!(append(&m, 16, 37, &mut out));
-    assert_eq!(out, bytes);
+    assert!(append(&m, 16, 21, &mut out));
+    assert_eq!(out, bytes[16..]);
     let mut buf = [0u8; 37];
-    assert!(read(&m, 16, &mut buf));
+    assert!(read(&m, 0, &mut buf));
     assert_eq!(buf.to_vec(), bytes);
-    // Past the end is refused; an empty read is taken.
-    let past = THREAD_PAGES_SIZE - DATA_PAGE_OFFSET - 8;
-    assert!(!read(&m, past, &mut [0u8; 9]));
-    assert!(!append(&m, past, 9, &mut out));
+    // A read at a word offset that is not 0.
+    let mut word = [0u8; 8];
+    assert!(read(&m, 8, &mut word));
+    assert_eq!(word[..], bytes[8..16]);
+    // At exactly the end of the pages, and across it, is refused; an empty read is taken.
+    let past = m.len() - DATA_PAGE_OFFSET;
+    let mut out = vec![0xAA];
+    assert!(!append(&m, past, 8, &mut out));
+    let mut buf = [7u8; 8];
+    assert!(!read(&m, past, &mut buf));
+    assert!(!read(&m, past - 8, &mut [0u8; 9]));
+    assert!(!append(&m, past - 8, 9, &mut out));
+    assert_eq!(out, [0xAA]);
+    assert_eq!(buf, [7u8; 8]);
     assert!(read(&m, 0, &mut []));
 }
 
@@ -208,11 +247,13 @@ fn a_lookup_answers_a_processed_slot_of_the_address_and_kind_asked() {
     write_count(&m, 1);
     assert_eq!(lookup(&m, 82, 0x6000, true, 0), None);
     write_count(&m, 2);
+    assert_eq!(lookup(&m, 82, 0x5000, true, 0), Some((0, 12)));
     assert_eq!(lookup(&m, 82, 0x6000, true, 0), Some((16, 3)));
     // A count of 7 reads no third slot.
     write_slot(&m, 2, 0x7000, 3, 32);
     write_count(&m, 7);
     assert_eq!(lookup(&m, 82, 0x7000, true, 0), None);
+    assert_eq!(lookup(&m, 82, 0x5000, true, 0), Some((0, 12)));
     assert_eq!(lookup(&m, 82, 0x6000, true, 0), Some((16, 3)));
     // capget (125): 8 bytes of the header; a byte copy shorter than asked is refused.
     write_slot(&m, 0, 0x8000, 8, 0);
@@ -234,4 +275,24 @@ fn a_lookup_answers_a_processed_slot_of_the_address_and_kind_asked() {
     // A huge length and offset.
     write_slot(&m, 0, 0x9000, u32::MAX - 1, u32::MAX);
     assert_eq!(lookup(&m, 42, 0x9000, false, 1), None);
+    // A huge length at an offset on a word: only the end check refuses it.
+    write_slot(&m, 0, 0x9000, u32::MAX - 1, u32::MAX - 7);
+    assert_eq!(lookup(&m, 82, 0x9000, true, 0), None);
+    assert_eq!(lookup(&m, 271, 0x9000, false, 0), None);
+    // A string whose NUL ends exactly at the room's end is served; one byte longer is refused,
+    // while bytes of that length still fit.
+    write_count(&m, 1);
+    write_slot(&m, 0, 0x1000, 7, (ROOM - 8) as u32);
+    assert_eq!(lookup(&m, 82, 0x1000, true, 0), Some((2040, 7)));
+    write_slot(&m, 0, 0x1000, 8, (ROOM - 8) as u32);
+    assert_eq!(lookup(&m, 82, 0x1000, true, 0), None);
+    assert_eq!(lookup(&m, 271, 0x1000, false, 8), Some((2040, 8)));
+    // ppoll (271): two byte copies, both slots served.
+    write_slot(&m, 0, 0x1000, 5, 0);
+    write_slot(&m, 1, 0x2000, 9, 8);
+    write_count(&m, 2);
+    assert_eq!(lookup(&m, 271, 0x2000, false, 9), Some((8, 9)));
+    assert_eq!(lookup(&m, 271, 0x1000, false, 5), Some((0, 5)));
+    assert_eq!(lookup(&m, 271, 0x1000, false, 6), None);
+    assert_eq!(lookup(&m, 271, 0x1000, true, 0), None);
 }

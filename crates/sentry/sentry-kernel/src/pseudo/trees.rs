@@ -542,11 +542,12 @@ fn resolve_task(
         },
         // A name past a place's link: the walk goes on from the place.
         b"cwd" | b"root" | b"exe" if !rest.is_empty() => Err(Errno::ELOOP),
-        // The places, as the reader's root shows them.
+        // The places, as magic links that keep the whole view path: a reader reads them below
+        // its own root (whole where that root does not reach), and a walk goes on from the place
+        // itself, outside the reader's root or in a detached tree too.
         b"cwd" => {
             let thread = places_of(&p, t.as_ref()).ok_or(Errno::ENOENT)?;
-            let cwd = thread.fs.context.get().cwd();
-            Ok(Node::Link(below_reader_root(ctx, cwd)))
+            Ok(Node::Magic(thread.fs.context.get().cwd()))
         }
         b"root" => {
             let thread = places_of(&p, t.as_ref()).ok_or(Errno::ENOENT)?;
@@ -555,7 +556,7 @@ fn resolve_task(
                 .root
                 .as_deref()
                 .map_or_else(|| b"/".to_vec(), <[u8]>::to_vec);
-            Ok(Node::Link(below_reader_root(ctx, root)))
+            Ok(Node::Magic(root))
         }
         b"exe" => {
             let s = p.state.lock();
@@ -900,18 +901,8 @@ pub fn stat_of(ctx: &ThreadContext, tree: Tree, inner: &[u8], node: &Node) -> Sy
                 ..base
             }
         }
-        Node::Magic(text) => Stat {
-            mode: S_IFLNK | 0o777,
-            size: text.len() as i64,
-            ..base
-        },
-        Node::Ns(ns) => Stat {
-            mode: S_IFLNK | 0o777,
-            size: ns.link(&ctx.kernel).len() as i64,
-            ..base
-        },
-        // `fd` links have size 0.
-        Node::Fd { .. } => Stat {
+        // A magic link (`exe`, a namespace's, a descriptor's) has size 0.
+        Node::Magic(_) | Node::Ns(_) | Node::Fd { .. } => Stat {
             mode: S_IFLNK | 0o777,
             size: 0,
             ..base

@@ -7,15 +7,19 @@
 # init/sentry to /sentry in the root and switches to /sentry/guest.sh, which runs each workload
 # natively and in the sentry and powers off. compare.py judges the results.
 #
-# The report directory holds run.log (the console), exit-status (written as this script ends;
-# 129, 130 and 143 on HUP, INT and TERM), digests (`<name> <SHA-256>` of the kernel, the sentry,
-# the fuzzer and the OCI runtime), init/, init.cpio.gz, root.qcow2, res.ext4 and res/ (meta,
-# results.tsv, out/). A run overwrites its report directory's init/, overlay and results.
+# The report directory holds run.log (the console, then "qemu rc=N" after a boot), exit-status
+# (written as this script ends; 129, 130 and 143 on HUP, INT and TERM), digests (`<name> <SHA-256>`
+# of the kernel, the sentry, the fuzzer and the OCI runtime), init/, init.cpio.gz, root.qcow2,
+# res.ext4 and res/ (meta, results.tsv, out/). A run overwrites its report directory's init/,
+# overlay and results.
+#
+# The default list is every staged workload in the order `ls` prints the script names (".sh" kept,
+# in the caller's locale; the regression's driver runs in the C locale), the fuzz last. The guest
+# keeps state from one workload to the next, so the order is part of what a run checks.
 #
 # Exit status: 0 the guest finished; 2 usage or a missing input; 3 the guest never booted (six
 # attempts); 4 the guest did not finish; 6 the guest's kernel reported a fault (never retried).
 set -euo pipefail
-export LC_ALL=C
 
 KERNEL_FAULT='(^|\[ *[0-9]+\.[0-9]+\](\[ *[CT][0-9]+\])? )(Kernel panic|Oops:|BUG:|WARNING: CPU:|general protection fault|KASAN:|Call Trace:)'
 
@@ -33,15 +37,15 @@ usage: scripts/sentry-census/run.sh --image CENSUS_EXT4 --kernel BZIMAGE --sentr
   --modes LIST            native,sentry (default), native or sentry
   --rounds N              1
   --fuzzer FILE           the dispatch fuzzer, which the workload fuzz needs
-  --fuzz-seconds N        120: the fuzz's own time
+  --fuzz-seconds N        120: the fuzz's own time, within --workload-seconds
   --fuzz-seed N           the fuzz's seed (default: the guest's clock)
   --oci FILE              the OCI runtime, at /sentry/agentrun-sentry-oci
-  --workload-seconds N    900: one run's time limit
+  --workload-seconds N    900: one run's time limit, the fuzz's too
   --proxy URL             http_proxy and https_proxy of the guest
   --no-proxy HOSTS        more hosts of no_proxy, comma separated
   --extra DIR             DIR/*.sh: added workloads, each replacing one of the same name
   --cpus N                4 vCPUs
-  --memory-mib N          8192
+  --memory-mib N          8192 (also --memory N)
   --one-user              the census of a tenant with no root (--tenant-user 1000:1000)
   --nas-tools DIR         rclone and fusermount3 for the workloads of binds=nas
 EOF
@@ -71,7 +75,7 @@ while (($#)); do
     --no-proxy) NO_PROXY_HOSTS=${2:-}; shift 2 || usage ;;
     --extra) EXTRA=${2:-}; shift 2 || usage ;;
     --cpus) CPUS=${2:-}; shift 2 || usage ;;
-    --memory-mib) MEMORY_MIB=${2:-}; shift 2 || usage ;;
+    --memory-mib | --memory) MEMORY_MIB=${2:-}; shift 2 || usage ;;
     --one-user) ONE_USER=yes; shift ;;
     --nas-tools) NAS_DIR=${2:-}; shift 2 || usage ;;
     # A sentry built with its lock-order record writes it to the results disk.
@@ -82,7 +86,9 @@ while (($#)); do
 done
 [[ -n $IMAGE && -n $KERNEL && -n $SENTRY && -n $BUSYBOX && -n $REPORT ]] ||
   { echo "run.sh: --image, --kernel, --sentry, --busybox and --report-dir are required" >&2; usage; }
-[[ $MODES =~ ^(native|sentry)(,(native|sentry))?$ ]] || { echo "run.sh: --modes is native, sentry or both" >&2; usage; }
+# The modes run in the order given.
+[[ $MODES =~ ^(native|sentry|native,sentry|sentry,native)$ ]] ||
+  { echo "run.sh: --modes is native, sentry or both, comma separated" >&2; usage; }
 for n in "$ROUNDS" "$FUZZ_SECONDS" "$WORKLOAD_SECONDS" "$CPUS" "$MEMORY_MIB"; do
   [[ $n =~ ^[1-9][0-9]*$ ]] || { echo "run.sh: $n is not a positive integer" >&2; usage; }
 done
@@ -125,17 +131,20 @@ mkdir -p "$INIT/bin" "$INIT/dev" "$INIT/proc" "$INIT/sys" "$INIT/mnt" "$S/w"
 cp "$BUSYBOX" "$INIT/bin/busybox"
 chmod 755 "$INIT/bin/busybox"
 cp "$HERE"/w/*.sh "$S/w/"
-cp "$HERE"/w/*.c "$S/w/" 2> /dev/null || true
+cp "$HERE"/w/*.c "$S/w/"
 if [[ -n $EXTRA ]]; then
   compgen -G "$EXTRA/*.sh" > /dev/null || fail "$EXTRA holds no *.sh"
   cp "$EXTRA"/*.sh "$S/w/"
 fi
 if [[ -z $WORKLOADS ]]; then
-  # Every workload by name, the fuzz last.
-  WORKLOADS=$(cd "$S/w" && for f in *.sh; do [[ $f == fuzz.sh ]] || echo "${f%.sh}"; done | sort | tr '\n' ' ')
+  # Every workload in the order of `ls` over the script names, the fuzz last.
+  WORKLOADS=$(cd "$S/w" && ls -- *.sh | sed -e 's/\.sh$//' -e '/^fuzz$/d' | tr '\n' ' ')
   [[ ! -f $S/w/fuzz.sh ]] || WORKLOADS="${WORKLOADS}fuzz"
 fi
 WORKLOADS=$(echo $WORKLOADS)
+# The fuzz runs within one run's limit: its own time must leave room for its start and end.
+[[ " $WORKLOADS " != *" fuzz "* ]] || ((FUZZ_SECONDS < WORKLOAD_SECONDS)) ||
+  fail "--fuzz-seconds ($FUZZ_SECONDS) must be below --workload-seconds ($WORKLOAD_SECONDS)"
 for name in $WORKLOADS; do
   [[ -f $S/w/$name.sh ]] || fail "no workload $name"
   [[ $name != fuzz || -n $FUZZER ]] || fail "the workload fuzz needs --fuzzer"
@@ -223,17 +232,22 @@ for attempt in 1 2 3 4 5 6; do
   booted=no
   for _ in $(seq 18); do
     sleep 5
-    if grep -aq '^guest-ready' "$REPORT/run.log"; then booted=yes; break; fi
+    # Anywhere in a line: a kernel message that shares the console line does not hide it.
+    if grep -aq 'guest-ready' "$REPORT/run.log"; then booted=yes; break; fi
     kill -0 "$QEMU_PID" 2> /dev/null || break
   done
   if [[ $booted == yes ]]; then
-    wait "$QEMU_PID" || true
+    qemu_rc=0
+    wait "$QEMU_PID" || qemu_rc=$?
     QEMU_PID=""
-    mkdir -p "$REPORT/res"
+    echo "qemu rc=$qemu_rc" >> "$REPORT/run.log"
+    rm -rf "$REPORT/res"
+    mkdir "$REPORT/res"
     debugfs -R "rdump / $REPORT/res" "$REPORT/res.ext4" > /dev/null 2>&1 || true
     grep -a '^=== RESULT' "$REPORT/run.log" || true
     kernel_fault
-    grep -aq '^GUEST_DONE' "$REPORT/run.log" || { echo "the guest did not finish" >&2; exit 4; }
+    grep -aq 'GUEST_DONE' "$REPORT/run.log" ||
+      { echo "the guest did not finish its list (qemu rc=$qemu_rc)" >&2; exit 4; }
     exit 0
   fi
   stop_qemu
@@ -241,4 +255,5 @@ for attempt in 1 2 3 4 5 6; do
   cp "$REPORT/run.log" "$REPORT/run.attempt-$attempt.log"
   echo "the boot hung on attempt $attempt" >&2
 done
+echo "the guest never booted" >&2
 exit 3

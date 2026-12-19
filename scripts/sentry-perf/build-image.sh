@@ -67,9 +67,12 @@ echo "$GVISOR_SHA512  $WORK/gvisor.tar.bz2" | sha512sum -c - > /dev/null || {
 tar -C "$C/gvisor" -xjf "$WORK/gvisor.tar.bz2"
 [ -n "$(find "$C/gvisor" -name runsc -type f | head -1)" ] || { echo "no runsc in the archive" >&2; exit 1; }
 
+# Workers run as root, as every case does; nginx's compiled-in keepalive timeout and temp paths.
 cat > "$C/fixtures/nginx.conf" <<'EOF'
-worker_processes 4;
 daemon off;
+master_process on;
+user root;
+worker_processes 4;
 pid nginx.pid;
 error_log stderr warn;
 events { worker_connections 4096; }
@@ -78,12 +81,6 @@ http {
   sendfile on;
   tcp_nopush on;
   keepalive_requests 1000000;
-  keepalive_timeout 65;
-  client_body_temp_path temp-body;
-  proxy_temp_path temp-proxy;
-  fastcgi_temp_path temp-fastcgi;
-  uwsgi_temp_path temp-uwsgi;
-  scgi_temp_path temp-scgi;
   server {
     listen 127.0.0.1:8090 reuseport;
     root /opt/bench/www;
@@ -93,56 +90,53 @@ EOF
 
 cat > "$C/fixtures/bin/fio-file" <<'EOF'
 #!/bin/bash
-# Writes the 1 GiB file of the fio cases once; a later setup finds it whole and keeps it.
+# Writes the 1 GiB file of the fio cases once; a later setup finds it whole and keeps it. No fsync:
+# the runner's sync before the timed part writes it back.
 set -e
 f=${1:?usage: fio-file PATH}
-mkdir -p "$(dirname "$f")"
 if [ "$(stat -c %s "$f" 2> /dev/null || echo 0)" != 1073741824 ]; then
-  fio --name=fill --filename="$f" --size=1g --rw=write --bs=1m --ioengine=psync --end_fsync=1 \
-    --output=/dev/null
+  mkdir -p "$(dirname "$f")"
+  fio --name=prep --filename="$f" --size=1g --rw=write --bs=1m --ioengine=psync --thread > /dev/null
 fi
 EOF
 chmod 755 "$C/fixtures/bin/fio-file"
 
 cat > "$C/fixtures/bin/sqlite-load.py" <<'EOF'
 #!/usr/bin/env python3
-"""20,000 rows in 200 transactions into a fresh SQLite database (rollback journal)."""
-import os
+"""sqlite-load.py DB: 200 transactions of 100 rows each into the SQLite database DB.
+
+Python's sqlite3 with its defaults (no PRAGMA: a rollback journal in DELETE mode, the library's
+page size and synchronous level). The table is made if it does not exist; each transaction is one
+executemany of 100 rows of a text key and 200 zero bytes. Prints the table's row count; the file is
+used as found (the cases' cleanups remove it).
+"""
 import sqlite3
 import sys
 
-path = sys.argv[1]
-for suffix in ("", "-journal", "-wal", "-shm"):
-    try:
-        os.unlink(path + suffix)
-    except FileNotFoundError:
-        pass
-db = sqlite3.connect(path)
-db.execute("create table t (id integer primary key, name text, value real)")
-db.commit()
+db = sqlite3.connect(sys.argv[1])
+db.execute("CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY, k TEXT, v BLOB)")
+value = bytes(200)
 for txn in range(200):
     with db:
-        db.executemany("insert into t (name, value) values (?, ?)",
-                       (("row-%d-%d" % (txn, i), txn * 100 + i) for i in range(100)))
-count = db.execute("select count(*) from t").fetchone()[0]
+        db.executemany("INSERT INTO t (k, v) VALUES (?, ?)",
+                       [("key-%d-%d" % (txn, i), value) for i in range(100)])
+print(db.execute("SELECT COUNT(*) FROM t").fetchone()[0])
 db.close()
-if count != 20000:
-    sys.exit("sqlite-load: %d rows" % count)
 EOF
 chmod 755 "$C/fixtures/bin/sqlite-load.py"
 
 cat > "$C/fixtures/npm-app/package.json" <<'EOF'
 {
-  "name": "sentry-perf-npm-app",
+  "name": "bench-app",
   "version": "1.0.0",
   "private": true,
   "dependencies": {
-    "axios": "1.7.9",
+    "axios": "1.7.7",
     "eslint": "8.57.1",
-    "express": "4.21.2",
+    "express": "4.21.1",
     "jest": "29.7.0",
     "lodash": "4.17.21",
-    "typescript": "5.7.2"
+    "typescript": "5.6.3"
   }
 }
 EOF
@@ -152,20 +146,26 @@ FROM ubuntu:24.04
 ARG http_proxy
 ARG https_proxy
 ENV DEBIAN_FRONTEND=noninteractive
-RUN sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources \
+# No NFS or FUSE package: mount -t nfs hands its text options (addr=, mountaddr=, the ports) to
+# the kernel without a helper, and fusermount3 comes with --nas-tools of the run. redis's make
+# probes pkg-config.
+RUN sed -i -e 's/^Components: .*/Components: main restricted universe multiverse/' \
+      -e 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources \
  && apt-get update \
  && apt-get install -y --no-install-recommends \
+      bash coreutils procps iproute2 util-linux kmod ca-certificates curl xz-utils dpkg-dev \
+      python3 python3-venv python3-pip nodejs npm git gcc g++ make pkg-config \
       lmbench sysbench fio iperf3 netperf redis-server redis-tools nginx-light wrk apache2-utils \
-      ripgrep sqlite3 linux-tools-generic python3 python3-pip python3-venv nodejs npm git gcc g++ make \
-      ca-certificates curl iproute2 util-linux procps findutils coreutils tar gzip xz-utils dpkg-dev \
-      nfs-common fuse3 e2fsprogs kmod \
+      ripgrep sqlite3 time linux-tools-generic \
  && rm -rf /var/lib/apt/lists/*
 # lmbench's programs on the bench's PATH, and the program lat_proc exec runs.
 RUN mkdir -p /opt/bench /var/tmp/lmbench \
  && ln -s "$(dirname "$(dpkg -L lmbench | grep '/lat_syscall$' | head -1)")" /opt/bench/lmbin \
  && cp "$(dpkg -L lmbench | grep '/hello$' | head -1)" /var/tmp/lmbench/hello
-# The real perf binary, not Ubuntu's wrapper that wants a package of the running kernel.
-RUN ln -sf "$(ls -d /usr/lib/linux-tools/*/perf | sort -V | tail -1)" /usr/local/bin/perf
+# The real perf binary, not Ubuntu's wrapper that wants a package of the running kernel; one run of
+# it fails the build on a broken link.
+RUN ln -sf "$(ls -d /usr/lib/linux-tools/*/perf | head -1)" /usr/local/bin/perf \
+ && /usr/local/bin/perf bench syscall basic > /dev/null
 # The redis source (tar and make cases) and a bare repository of it (git cases).
 RUN cd /tmp && apt-get update && apt-get source --download-only redis \
  && cp /tmp/redis_*.orig.tar.gz /opt/bench/redis.orig.tar.gz \
@@ -180,10 +180,10 @@ RUN mkdir -p /opt/bench/www && head -c 4096 /dev/urandom > /opt/bench/www/4k.bin
  && runsc=$(find /opt/gvisor -name runsc -type f | head -1) && [ "$runsc" = /opt/gvisor/runsc ] \
     || ln -sf "$runsc" /opt/gvisor/runsc
 RUN cd /opt/bench/npm-app && NODE_OPTIONS=--enable-network-family-autoselection \
-    npm install --cache /opt/bench/npm-cache --no-audit --no-fund --loglevel=error \
+    npm install --no-audit --no-fund --cache /opt/bench/npm-cache \
+      ${http_proxy:+--proxy "$http_proxy"} ${https_proxy:+--https-proxy "$https_proxy"} \
  && rm -rf node_modules
-RUN pip3 download --break-system-packages -q -d /opt/bench/wheels requests flask numpy \
- || pip3 download -q -d /opt/bench/wheels requests flask numpy
+RUN pip3 download --no-cache-dir -q -d /opt/bench/wheels requests==2.32.3 flask==3.0.3 numpy==2.1.3
 RUN { echo "runsc $(/opt/gvisor/runsc --version 2> /dev/null | head -1)"; \
       dpkg-query -W -f 'deb ${Package} ${Version}\n'; \
       echo "node $(node --version) npm $(npm --version)"; \
@@ -204,7 +204,7 @@ image_id=$(docker image inspect -f '{{.Id}}' "$tag")
 base_digest=$(docker image inspect -f '{{index .RepoDigests 0}}' ubuntu:24.04 2> /dev/null || echo unknown)
 container=$(docker create "$tag")
 mkdir -p "$WORK/root"
-docker export "$container" | tar -C "$WORK/root" -xf -
+docker export "$container" | tar -C "$WORK/root" -x -p --numeric-owner -f -
 docker rm "$container" > /dev/null
 docker rmi "$tag" > /dev/null
 printf '127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n' > "$WORK/root/etc/hosts"

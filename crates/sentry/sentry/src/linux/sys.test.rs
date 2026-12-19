@@ -41,4 +41,9 @@ fn a_path_on_the_stack_is_the_string_an_owned_one_is() {
         assert_eq!(cpath(&path).map(drop), Err(Errno::EINVAL));
         assert_eq!(with_cpath(&path, |_| Ok(())), Err(Errno::EINVAL));
     }
+    // An interior NUL just past the stack room, which a check of the first bytes alone misses.
+    let mut path = vec![b'x'; SMALL_PATH + 3];
+    path[SMALL_PATH] = 0;
+    assert_eq!(cpath(&path).map(drop), Err(Errno::EINVAL));
+    assert_eq!(with_cpath(&path, |_| Ok(())), Err(Errno::EINVAL));
 }

@@ -1,8 +1,9 @@
-# gcc and make: a small C project of two objects built in parallel (make -j2) twice, at -O0 and at
-# -O2, each build checked by the answer of its program, fib(20) = 6765 (set -e).
+# gcc and make: a small C project of two objects, built in parallel (make -j2), then cleaned and
+# built again serially, each build checked by the answer of its program, fib(20) = 6765.
 set -euo pipefail
 d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; cd "$d"
-printf 'int fib(int n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }\n' > fib.c
-printf '#include <stdio.h>\nint fib(int);\nint main(void) { printf("%%d\\n", fib(20)); return 0; }\n' > main.c
-printf 'app: main.o fib.o\n\t$(CC) -o $@ $^\n%%.o: %%.c\n\t$(CC) $(CFLAGS) -c -o $@ $<\nclean:\n\trm -f app *.o\n' > Makefile
-for o in -O0 -O2; do make -s clean; make -s -j2 CFLAGS="$o -Wall -Werror"; test "$(./app)" = 6765; done
+printf '#include <stdio.h>\nint f(int);\nint main(void) { printf("%%d\\n", f(20)); return 0; }\n' > main.c
+printf 'int f(int n) { return n < 2 ? n : f(n - 1) + f(n - 2); }\n' > f.c
+printf 'all: app\napp: main.o f.o\n\t$(CC) -O2 -o app main.o f.o\n%%.o: %%.c\n\t$(CC) -O2 -Wall -Werror -c $<\nclean:\n\trm -f app main.o f.o\n' > Makefile
+make -j2 -s && test "$(./app)" = 6765 && make -s clean && make -s && test "$(./app)" = 6765 &&
+  echo "fib(20) of both builds: 6765"

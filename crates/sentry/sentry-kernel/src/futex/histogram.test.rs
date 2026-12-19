@@ -10,8 +10,8 @@ fn an_arrival_lands_in_the_bucket_of_its_time() {
     caught(0);
     caught(WIDTH_NS - 1);
     caught(WIDTH_NS);
-    assert!(bucket(0) >= b0 + 2);
-    assert!(bucket(1) > b1);
+    assert_eq!(bucket(0), b0 + 2);
+    assert_eq!(bucket(1), b1 + 1);
 }
 
 #[test]
@@ -19,14 +19,14 @@ fn an_arrival_past_the_last_bucket_is_counted_apart() {
     let (_, over, _) = counts();
     caught(WIDTH_NS * BUCKETS as u64);
     caught(u64::MAX);
-    assert!(counts().1 >= over + 2);
+    assert_eq!(counts().1, over + 2);
 }
 
 #[test]
 fn a_look_that_ended_unwoken_is_counted_apart() {
     let (_, _, missed_before) = counts();
     missed();
-    assert!(counts().2 > missed_before);
+    assert_eq!(counts().2, missed_before + 1);
 }
 
 #[test]

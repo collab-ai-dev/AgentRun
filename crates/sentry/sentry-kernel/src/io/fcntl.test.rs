@@ -312,3 +312,53 @@ fn a_description_shared_outside_takes_its_flags_from_the_real_descriptor() {
     assert_eq!(io.real_status(raw), O_NONBLOCK);
     assert_eq!(getfl(&mut ctx), Ok(O_RDWR | O_NONBLOCK));
 }
+
+#[test]
+fn a_blocking_flock_asks_again_until_the_lock_or_a_signal() {
+    use crate::io::HostIo;
+    let (world, mut ctx) = io_world();
+    let raw = regular_file(b"0123456789");
+    let f = install_real(&mut ctx, raw, FileKind::Regular, O_RDWR);
+    // An open of the same file outside the sandbox holds the lock.
+    let outside = crate::testhost::io::file_again(raw).unwrap();
+    let host = Arc::clone(&world.host);
+    host.io_flock(outside, LOCK_EX).unwrap();
+    assert_eq!(
+        call(
+            &mut ctx,
+            nr::FLOCK,
+            &[f as u64, u64::from(LOCK_EX | LOCK_NB)]
+        ),
+        Err(Errno::EWOULDBLOCK)
+    );
+    // A signal ends the wait, for the restart rules to answer, as Linux's `EINTR` or restart.
+    ctx.thread
+        .interrupted
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        call(&mut ctx, nr::FLOCK, &[f as u64, u64::from(LOCK_EX)]),
+        Err(Errno::ERESTARTSYS)
+    );
+    ctx.thread
+        .interrupted
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    // Otherwise the request asks again until the holder lets go, as Linux's waits.
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        host.io_flock(outside, LOCK_UN).unwrap();
+    });
+    assert_eq!(
+        call(&mut ctx, nr::FLOCK, &[f as u64, u64::from(LOCK_EX)]),
+        Ok(0)
+    );
+    releaser.join().unwrap();
+    let again = crate::testhost::io::file_again(raw).unwrap();
+    assert_eq!(
+        world.host.io_flock(again, LOCK_EX | LOCK_NB),
+        Err(Errno::EAGAIN)
+    );
+    assert_eq!(
+        call(&mut ctx, nr::FLOCK, &[f as u64, u64::from(LOCK_UN)]),
+        Ok(0)
+    );
+}

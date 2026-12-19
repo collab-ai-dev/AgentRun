@@ -3,12 +3,19 @@ id: 184
 title: "The path walk copied a path several times a call"
 type: performance
 labels: [type/performance, area/sentry, area/kernel, priority/p2, needs/x86-kvm]
-status: closed
+status: in-progress
 opened: 2026-12-17
 milestone: S9
-closed: 2026-12-17
-resolution: "fixed in the commit that adds this file (a plain lookup over borrowed slices of the caller's path, no fstat for a filesystem's magic, answers landed at the enter, the sentry's own memcpy)"
 ---
+
+## Status on this tree
+
+This record was closed with "fixed in the commit that adds this file (a plain lookup over borrowed slices of the caller's path, no fstat for a filesystem's magic, answers landed at the enter, the sentry's own memcpy)". The builds and runs it cites are KVM runs of an earlier tree, not of
+this one, so they do not validate it. The change it describes is in this tree; the record stays in progress
+until runs of this tree meet its acceptance, the perf cases `stat` and `open_close` (instructions and cycles against the reference, user plus kernel), and it is closed again only with those
+run IDs.
+Reopen it as open if a case misses its target; attach the instruction, cycle and locked-instruction
+difference that locates the gap.
 
 ## Summary
 

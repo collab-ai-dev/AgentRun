@@ -442,15 +442,17 @@ fn change_path(
     let linked = resolve(ctx, AT_FDCWD, p, follow, |ctx, t| {
         let host = ctx.kernel.host();
         if let Some(tree) = t.tree() {
-            let st = path::stat_target(ctx, t, follow)?;
-            if t.mount.read_only() {
-                return Err(Errno::EROFS);
-            }
+            // A followed descriptor's link changes its file, outside the lookup: the mount of
+            // the file's open decides, not the tree's.
             if follow
                 && let Some(file) =
                     crate::pseudo::trees::file_of_link(ctx, tree, &path::tree_path(&t.rel))
             {
                 return Ok(Some(file));
+            }
+            let st = path::stat_target(ctx, t, follow)?;
+            if t.mount.read_only() {
+                return Err(Errno::EROFS);
             }
             return Err(sentry_change(&st, class));
         }
@@ -622,16 +624,19 @@ fn list_path(ctx: &mut ThreadContext, follow: bool) -> SysResult<u64> {
     let p = path::read_nonempty(ctx, path_addr)?;
     let names = resolve(ctx, AT_FDCWD, &p, follow, |ctx, t| {
         if let Some(tree) = t.tree() {
-            path::stat_target(ctx, t, follow)?;
-            // A followed descriptor's link lists its file's names.
+            // A followed descriptor's link lists its file's names, outside the lookup; a file
+            // of the sentry has none.
             if follow
                 && let Some(file) =
                     crate::pseudo::trees::file_of_link(ctx, tree, &path::tree_path(&t.rel))
-                && let Some(real) = file.raw()
             {
+                let Some(real) = file.raw() else {
+                    return Ok(Vec::new());
+                };
                 let host = ctx.kernel.host();
                 return whole_list(|buf| host.xattr_list(real, true, buf));
             }
+            path::stat_target(ctx, t, follow)?;
             return Ok(Vec::new());
         }
         if !t.rel.is_empty() && !t.at_mount_root() {

@@ -331,7 +331,7 @@ PY
 if [[ $BUILDS_GIVEN == no ]]; then
   B=$RUN/bin
   if [[ -z $RERUN ]]; then
-    log "build $SRC"
+    log "build of the tree under test"
     why=$(build "$SRC" "$WORK/target" "$B" yes) || die "${why:-the build failed}"
   fi
   SENTRY=$B/agentrun-sentry GVSENTRY=$B/agentrun-sentry-gv LOSENTRY=$B/agentrun-sentry-lo

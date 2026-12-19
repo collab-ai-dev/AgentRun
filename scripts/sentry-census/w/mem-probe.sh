@@ -3,9 +3,11 @@
 # and copy-on-write across fork, madvise, mremap (also of a range the application made of several
 # mappings, against what the kernel holds as one), fixed placements, memfd seals, POSIX and System V
 # shared memory, System V semaphores and message queues, POSIX message queues, code written then run,
-# the program break, a large stack, locked memory, and another process's memory. Each line is a
-# verdict or a count that does not depend on timing or on where the kernel put a mapping.
-d=$(mktemp -d) || exit 2
+# the program break, a large stack touched from its low end, locked memory, and another process's
+# memory. Each line is a verdict or a count that does not depend on timing or on where the kernel put
+# a mapping; the program's status is the workload's (set -e).
+set -e
+d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
 cat > "$d/mem.c" <<'C'
 #define _GNU_SOURCE
@@ -19,7 +21,6 @@ cat > "$d/mem.c" <<'C'
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/msg.h>
-#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/sem.h>
 #include <sys/shm.h>
@@ -35,6 +36,7 @@ cat > "$d/mem.c" <<'C'
 #define F_SEAL_FUTURE_WRITE 0x0010
 #endif
 #define MiB (1L << 20)
+#define GiB (1L << 30)
 #define RW (PROT_READ | PROT_WRITE)
 #define ANON (MAP_PRIVATE | MAP_ANONYMOUS)
 #define YN(c) ((c) ? "yes" : "no")
@@ -98,17 +100,21 @@ static char *fixed_setup(char **src, char **dst) {
     return res;
 }
 
+static char *f;
+
 static void mappings(void) {
-    char *res = map(NULL, 1L << 30, PROT_NONE, ANON | MAP_NORESERVE), *mid = res + 256 * MiB;
-    const char *r0 = RP(res), *r1 = R(mprotect(mid, 64 * MiB, RW));
-    printf("reserve 1 GiB: %s\nmprotect 64 MiB of it: %s\nmappings over the reservation: %d\n", r0, r1, maps_over(res, res + (1L << 30), NULL));
-    for (long i = 0; i < 64 * MiB / P; i++) mid[i * P] = i % 120 + 1;
-    const char *r2 = R(munmap(mid + 32 * MiB, MiB));
-    int n = maps_over(res, res + (1L << 30), NULL), kept = 1;
-    for (long i = 0; i < 32 * MiB / P; i++) kept &= mid[i * P] == i % 120 + 1;
+    char *res = map(NULL, GiB, PROT_NONE, ANON | MAP_NORESERVE), *mid = res + 64 * MiB;
+    const char *r0 = RP(res), *r1 = FAILED(res) ? "-" : R(mprotect(mid, 64 * MiB, RW));
+    int open64 = !FAILED(res) && !strcmp(r1, "ok");
+    if (open64) memset(mid, 7, 64 * MiB);
+    printf("reserve 1 GiB: %s\nmprotect 64 MiB of it: %s\nmappings over the reservation: %d\n", r0, r1, maps_over(res, res + GiB, NULL));
+    const char *r2 = R(munmap(res + 96 * MiB, MiB));
+    int n = maps_over(res, res + GiB, NULL);
+    long sum = 0, pages = 32 * MiB / P;
+    for (long i = 0; open64 && i < pages; i++) sum += mid[i * P];
     printf("munmap 1 MiB in the middle: %s, mappings %d\nthe pages before the hole kept their data: %s\nmprotect over the hole: %s\n",
-           r2, n, YN(kept), R(mprotect(mid + 31 * MiB, 3 * MiB, PROT_READ)));
-    munmap(res, 1L << 30);
+           r2, n, YN(open64 && sum == 7 * pages), R(mprotect(res + 95 * MiB, 2 * MiB, PROT_READ)));
+    munmap(res, GiB);
 
     int *sh = (int *)map(NULL, P, RW, MAP_SHARED | MAP_ANONYMOUS), *pv = (int *)map(NULL, P, RW, ANON);
     *sh = 1, *pv = 1;
@@ -117,43 +123,41 @@ static void mappings(void) {
     int s = reap(c);
     printf("after a child's writes: shared %d, private %d, the child saw its own %s\n", *sh, *pv, YN(WIFEXITED(s) && !WEXITSTATUS(s)));
     char *df = map(NULL, P, RW, ANON), *wf = map(NULL, P, RW, ANON);
-    df[0] = 1, wf[0] = 7;
     madvise(df, P, MADV_DONTFORK);
-    if ((c = xfork()) == 0) prctl(PR_SET_DUMPABLE, 0), *(volatile char *)df = 2, _exit(0);
+    if ((c = xfork()) == 0) *(volatile char *)df = 2, _exit(0);
     s = reap(c);
+    wf[0] = 5;
     madvise(wf, P, MADV_WIPEONFORK);
     if ((c = xfork()) == 0) _exit(wf[0]);
     int w = reap(c);
     printf("MADV_DONTFORK, then a child touches it: %s\nMADV_WIPEONFORK: the child reads %d, the parent %d\n",
            WIFSIGNALED(s) && WTERMSIG(s) == SIGSEGV ? "SIGSEGV" : "no fault", WIFEXITED(w) ? WEXITSTATUS(w) : -1, wf[0]);
-    char *a = map(NULL, 4 * MiB, RW, ANON);
-    memset(a, 5, 4 * MiB);
-    const char *m1 = R(madvise(a, P, MADV_DONTNEED));
-    int after = a[0];
-    const char *m2 = R(madvise(a, MiB, MADV_FREE)), *m3 = R(madvise(a, MiB, MADV_WILLNEED)), *m4 = R(madvise(a, 4 * MiB, MADV_HUGEPAGE));
-    const char *m5 = R(madvise(a, MiB, MADV_COLD)), *m6 = R(madvise(a, MiB, MADV_PAGEOUT));
+
+    char *a = map(NULL, 16 * P, RW, ANON);
+    memset(a, 9, 16 * P);
+    const char *m1 = R(madvise(a, 16 * P, MADV_DONTNEED));
+    int after = a[P];
+    memset(a, 9, 16 * P);
+    const char *m2 = R(madvise(a, 16 * P, MADV_FREE)), *m3 = R(madvise(a, 16 * P, MADV_WILLNEED));
+    const char *m4 = R(madvise(a, 16 * P, MADV_HUGEPAGE)), *m5 = R(madvise(a, 16 * P, MADV_COLD));
+    const char *m6 = R(madvise(a, 16 * P, MADV_PAGEOUT));
     printf("MADV_DONTNEED: %s, then reads %d\nMADV_FREE: %s; MADV_WILLNEED: %s; MADV_HUGEPAGE: %s; MADV_COLD: %s; MADV_PAGEOUT: %s\n",
            m1, after, m2, m3, m4, m5, m6);
-    const char *m7 = R(madvise(a, P, 9999));
-    char *g = map(NULL, 4 * MiB, RW, ANON);
-    g[0] = 21, g[4 * MiB - 1] = 22;
-    char *gr = mremap(g, 4 * MiB, 16 * MiB, MREMAP_MAYMOVE);
-    const char *m8 = RP(gr);
-    int gk = !FAILED(gr) && gr[0] == 21 && gr[4 * MiB - 1] == 22;
-    char *fs = map(NULL, 4 * MiB, RW, ANON), *fd = map(NULL, 4 * MiB, PROT_NONE, ANON);
-    fs[0] = 77;
-    const char *m9 = RP(mremap(fs, 4 * MiB, 4 * MiB, MREMAP_MAYMOVE | MREMAP_FIXED, fd));
-    printf("madvise of an unknown advice: %s\nmremap to 16 MiB: %s, data kept %s\nmremap to a fixed place: %s, data %d\n", m7, m8, YN(gk), m9, peek(fd));
-    munmap(a, 4 * MiB), munmap(FAILED(gr) ? g : gr, FAILED(gr) ? 4 * MiB : 16 * MiB), munmap(fd, 4 * MiB);
-
-    char *du = map(NULL, MiB, RW, ANON);
-    du[0] = 9;
-    char *dr = mremap(du, MiB, MiB, MREMAP_MAYMOVE | MREMAP_DONTUNMAP, NULL);
+    printf("madvise of an unknown advice: %s\n", R(madvise(a, P, 999)));
+    memset(a, 3, 16 * P);
+    char *g = mremap(a, 16 * P, 4096 * P, MREMAP_MAYMOVE);
+    const char *m8 = RP(g);
+    int gk = !FAILED(g) && g[15 * P] == 3;
+    f = map(NULL, 2 * P, RW, ANON);
+    char *mv = FAILED(g) ? MAP_FAILED : mremap(g, P, P, MREMAP_MAYMOVE | MREMAP_FIXED, f);
+    const char *m9 = RP(mv);
+    printf("mremap to 16 MiB: %s, data kept %s\nmremap to a fixed place: %s, data %d\n", m8, YN(gk), m9, peek(f));
+    char *dr = FAILED(g) ? MAP_FAILED : mremap(g + P, P, P, MREMAP_MAYMOVE | MREMAP_DONTUNMAP, NULL);
     const char *d1 = RP(dr);
-    int old = FAILED(dr) ? -2 : peek(du);
+    int old = FAILED(dr) ? -2 : peek(g + P);
     printf("MREMAP_DONTUNMAP: %s, the old range reads %s\n", d1, old == -2 ? "-" : old == 0 ? "zero" : "kept data");
-    munmap(du, MiB);
-    if (!FAILED(dr)) munmap(dr, MiB);
+    if (!FAILED(dr)) munmap(dr, P);
+    munmap(FAILED(g) ? a : g, FAILED(g) ? 16 * P : 4096 * P);
 
     /* A range the application made of parts, against the mapping the kernel holds. */
     char *x = map(NULL, 4 * P, RW, ANON);
@@ -195,77 +199,77 @@ static void mappings(void) {
     printf("mremap to a fixed place of a range that a gap starts: %s\n", RP(mremap(f1, 4 * P, 4 * P, MREMAP_MAYMOVE | MREMAP_FIXED, f2)));
     munmap(f1, 4 * P), munmap(f2, 4 * P);
 
-    char *nr = map(NULL, 2 * P, RW, ANON);
-    const char *n1 = RP(map(nr, P, RW, ANON | MAP_FIXED_NOREPLACE)), *n2 = RP(map(NULL, MiB, RW, ANON | MAP_POPULATE));
-    printf("MAP_FIXED_NOREPLACE over a mapping: %s\nMAP_POPULATE: %s\n", n1, n2);
-    const char *n3 = RP(map((void *)0x1000, P, RW, ANON | MAP_FIXED));
-    void *hint = (void *)0x300000000000UL;
+    const char *n1 = RP(map(f, P, RW, ANON | MAP_FIXED_NOREPLACE));
+    char *pop = map(NULL, 256 * P, RW, ANON | MAP_POPULATE);
+    printf("MAP_FIXED_NOREPLACE over a mapping: %s\nMAP_POPULATE: %s\n", n1, RP(pop));
+    const char *n3 = RP(map((void *)4096, P, PROT_READ, ANON | MAP_FIXED));
+    void *hint = (void *)(1UL << 46);
     char *h = map(hint, P, RW, ANON);
     const char *n4 = RP(h);
     printf("a fixed mapping below mmap_min_addr: %s\na hint inside the user range: %s, honored %s\n", n3, n4, YN(h == hint));
-    const char *n5 = RP(map(NULL, 0, RW, ANON)), *n6 = R(munmap(nr + 1, P));
-    int mfd = memfd_create("census", MFD_CLOEXEC);
+    if (!FAILED(h)) munmap(h, P);
+    const char *n5 = RP(map(NULL, 0, RW, ANON)), *n6 = FAILED(pop) ? "-" : R(munmap(pop + 1, P));
+    printf("a length of 0: %s; an unaligned munmap: %s\n", n5, n6);
+}
+
+static void sharing(void) {
+    int mfd = memfd_create("probe", MFD_CLOEXEC | MFD_ALLOW_SEALING);
     char link[64], target[256] = "";
     snprintf(link, sizeof link, "/proc/self/fd/%d", mfd);
     ssize_t tl = readlink(link, target, sizeof target - 1);
     if (tl > 0) target[tl] = 0;
-    write(mfd, "hello memfd world", 17);
+    (void)!write(mfd, "sealed data", 11);
     char *mm = mmap(NULL, P, PROT_READ, MAP_SHARED, mfd, 0);
-    printf("a length of 0: %s; an unaligned munmap: %s\nmemfd: the link reads %s\nmemfd: a mapping reads %.11s\n", n5, n6, target,
-           FAILED(mm) ? en(errno) : mm);
-}
-
-static void sharing(void) {
-    int sf = memfd_create("seals", MFD_ALLOW_SEALING);
-    ftruncate(sf, P);
-    char *sm = mmap(NULL, P, RW, MAP_SHARED, sf, 0);
-    const char *s1 = R(fcntl(sf, F_ADD_SEALS, F_SEAL_WRITE));
-    munmap(sm, P);
-    const char *s2 = R(fcntl(sf, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW));
-    printf("F_SEAL_WRITE while a shared mapping may write: %s\nF_ADD_SEALS write, shrink, grow: %s; F_GET_SEALS %d\n", s1, s2, fcntl(sf, F_GET_SEALS));
-    const char *s3 = R(write(sf, "x", 1)), *s4 = R(ftruncate(sf, 0)), *s5 = RP(mmap(NULL, P, RW, MAP_SHARED, sf, 0));
-    fcntl(sf, F_ADD_SEALS, F_SEAL_SEAL);
+    printf("memfd: the link reads %s\nmemfd: a mapping reads %.11s\n", target, FAILED(mm) ? en(errno) : mm);
+    const char *s1 = R(fcntl(mfd, F_ADD_SEALS, F_SEAL_WRITE));
+    if (!FAILED(mm)) munmap(mm, P);
+    const char *s2 = R(fcntl(mfd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW));
+    printf("F_SEAL_WRITE while a shared mapping may write: %s\nF_ADD_SEALS write, shrink, grow: %s; F_GET_SEALS %d\n", s1, s2, fcntl(mfd, F_GET_SEALS));
+    const char *s3 = R(write(mfd, "x", 1)), *s4 = R(ftruncate(mfd, 0)), *s5 = RP(mmap(NULL, P, RW, MAP_SHARED, mfd, 0));
+    fcntl(mfd, F_ADD_SEALS, F_SEAL_SEAL);
     printf("then a write: %s; ftruncate: %s; a writable shared mapping: %s; F_SEAL_SEAL then a new seal: %s\n", s3, s4, s5,
-           R(fcntl(sf, F_ADD_SEALS, F_SEAL_FUTURE_WRITE)));
-    int plain = memfd_create("plain", 0);
-    const char *s6 = R(fcntl(plain, F_ADD_SEALS, F_SEAL_WRITE));
-    const char *name = "/census-mem-probe";
-    shm_unlink(name);
+           R(fcntl(mfd, F_ADD_SEALS, F_SEAL_FUTURE_WRITE)));
+    int plain = memfd_create("noseal", 0);
+    printf("a memfd without MFD_ALLOW_SEALING: F_ADD_SEALS %s\n", R(fcntl(plain, F_ADD_SEALS, F_SEAL_WRITE)));
+    close(mfd), close(plain);
+
+    char name[64];
+    snprintf(name, sizeof name, "/mem-probe-%d", (int)getpid());
     int so = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
-    ftruncate(so, P);
+    (void)!ftruncate(so, P);
+    int *sp = mmap(NULL, P, RW, MAP_SHARED, so, 0);
     pid_t c = xfork();
     if (c == 0) {
-        int f = shm_open(name, O_RDWR, 0);
-        int *p = mmap(NULL, P, RW, MAP_SHARED, f, 0);
-        if (!FAILED(p)) *p = 42;
+        int fd = shm_open(name, O_RDWR, 0);
+        int *p = mmap(NULL, P, RW, MAP_SHARED, fd, 0);
+        if (!FAILED(p)) *p = 4242;
         _exit(0);
     }
     reap(c);
-    int *sp = mmap(NULL, P, PROT_READ, MAP_SHARED, so, 0);
-    printf("a memfd without MFD_ALLOW_SEALING: F_ADD_SEALS %s\nshm_open between processes: %d; O_EXCL again %s\n", s6, FAILED(sp) ? -1 : *sp,
-           R(shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600)));
+    printf("shm_open between processes: %d; O_EXCL again %s\n", FAILED(sp) ? -1 : *sp, R(shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600)));
     shm_unlink(name);
 
-    int id = shmget(IPC_PRIVATE, 10000, IPC_CREAT | 0600);
+    int id = shmget(IPC_PRIVATE, MiB, IPC_CREAT | 0600);
     char *at = shmat(id, NULL, 0);
     if ((c = xfork()) == 0) {
         char *p = shmat(id, NULL, 0);
-        if (!FAILED(p)) p[0] = 77, shmdt(p);
+        if (!FAILED(p)) ((int *)p)[1000] = 77, shmdt(p);
         _exit(0);
     }
     reap(c);
     struct shmid_ds ds = {0};
     shmctl(id, IPC_STAT, &ds);
-    printf("System V shm: the child's write %d, size %zu, attaches %lu", FAILED(at) ? -1 : at[0], (size_t)ds.shm_segsz, (unsigned long)ds.shm_nattch);
+    printf("System V shm: the child's write %d, size %zu, attaches %lu\n", FAILED(at) ? -1 : ((int *)at)[1000], (size_t)ds.shm_segsz,
+           (unsigned long)ds.shm_nattch);
+    if (!FAILED(at)) shmdt(at);
     shmctl(id, IPC_RMID, NULL);
     char *again = shmat(id, NULL, 0);
-    printf("\nshmat after IPC_RMID: %s\n", RP(again));
+    printf("shmat after IPC_RMID: %s\n", RP(again));
     if (!FAILED(again)) shmdt(again);
-    if (!FAILED(at)) shmdt(at);
 
     int sem = semget(IPC_PRIVATE, 1, IPC_CREAT | 0600);
     int *count = (int *)map(NULL, P, RW, MAP_SHARED | MAP_ANONYMOUS);
-    struct sembuf down = {0, -1, 0}, up = {0, 1, 0}, nowait = {0, -1, IPC_NOWAIT}, undo = {0, -2, SEM_UNDO};
+    struct sembuf down = {0, -1, SEM_UNDO}, up = {0, 1, SEM_UNDO}, two = {0, -2, IPC_NOWAIT}, undo = {0, -1, SEM_UNDO};
     semctl(sem, 0, SETVAL, 1);
     for (int k = 0; k < 4; k++)
         if (xfork() == 0) {
@@ -278,38 +282,37 @@ static void sharing(void) {
             _exit(0);
         }
     for (int k = 0; k < 4; k++) wait(NULL);
-    printf("System V semaphore as a lock of 4 processes: %d of 8000; value %d", *count, semctl(sem, 0, GETVAL));
-    semctl(sem, 0, SETVAL, 0);
-    printf("\nsemop that would wait, IPC_NOWAIT: %s\n", R(semop(sem, &nowait, 1)));
-    semctl(sem, 0, SETVAL, 5);
+    printf("System V semaphore as a lock of 4 processes: %d of 8000; value %d\n", *count, semctl(sem, 0, GETVAL));
+    printf("semop that would wait, IPC_NOWAIT: %s\n", R(semop(sem, &two, 1)));
     if ((c = xfork()) == 0) semop(sem, &undo, 1), _exit(0);
     reap(c);
     printf("SEM_UNDO at a child's end gives the value back: %d\n", semctl(sem, 0, GETVAL));
     semctl(sem, 0, IPC_RMID);
 
     int mq = msgget(IPC_PRIVATE, IPC_CREAT | 0600);
-    struct { long type; char text[32]; } m1 = {1, "one"}, m2 = {2, "two"}, r1 = {0}, r2 = {0}, r3;
-    msgsnd(mq, &m1, 4, 0), msgsnd(mq, &m2, 4, 0);
-    msgrcv(mq, &r1, sizeof r1.text, 2, 0), msgrcv(mq, &r2, sizeof r2.text, 0, 0);
+    struct { long type; char text[32]; } q2 = {2, "second"}, q1 = {1, "first"}, r1 = {0}, r2 = {0}, r3;
+    msgsnd(mq, &q2, sizeof q2.text, 0), msgsnd(mq, &q1, sizeof q1.text, 0);
+    msgrcv(mq, &r1, sizeof r1.text, 1, 0), msgrcv(mq, &r2, sizeof r2.text, 0, 0);
     printf("System V messages by type: %s, then %s; an empty queue IPC_NOWAIT: %s\n", r1.text, r2.text, R(msgrcv(mq, &r3, sizeof r3.text, 0, IPC_NOWAIT)));
     msgctl(mq, IPC_RMID, NULL);
 
+    const char *qname = "/census-mem-probe";
     struct mq_attr attr = {.mq_maxmsg = 8, .mq_msgsize = 64};
     char b1[64] = "", b2[64] = "", b3[64];
     unsigned p1 = 0, p2 = 0;
-    mq_unlink(name);
-    mqd_t q = mq_open(name, O_CREAT | O_EXCL | O_RDWR | O_NONBLOCK, 0600, &attr);
+    mq_unlink(qname);
+    mqd_t q = mq_open(qname, O_CREAT | O_EXCL | O_RDWR | O_NONBLOCK, 0600, &attr);
     mq_send(q, "low", 4, 1), mq_send(q, "high", 5, 9);
     mq_receive(q, b1, 64, &p1), mq_receive(q, b2, 64, &p2);
     printf("POSIX mq by priority: %s %u, then %s %u; empty: %s\n", b1, p1, b2, p2, R(mq_receive(q, b3, 64, NULL)));
-    mq_close(q), mq_unlink(name);
+    mq_close(q), mq_unlink(qname);
 }
 
+/* A 6 MiB frame touched from its low end upward: the first touch lands far below the stack pointer. */
 static __attribute__((noinline)) int deep_frame(void) {
     volatile char big[6 << 20];
-    for (long i = sizeof big - 1; i >= 0; i -= 4096) big[i] = 1;
-    big[0] = 1;
-    return big[0] + big[sizeof big - 1];
+    for (long i = 0; i < (long)sizeof big; i++) big[i] = 5;
+    return big[123];
 }
 
 static char cbuf[64], cbuf2[64];
@@ -324,8 +327,8 @@ static void code_and_more(void) {
     char *rwx = map(NULL, P, RW | PROT_EXEC, ANON);
     printf("a mapping written and executed at once: %s", RP(rwx));
     if (!FAILED(rwx)) put_code((unsigned char *)rwx, 44), printf(", returns %d", run_code(rwx));
-    int mf = memfd_create("jit", 0);
-    ftruncate(mf, P);
+    int mf = memfd_create("dual", 0);
+    (void)!ftruncate(mf, P);
     char *wv = mmap(NULL, P, RW, MAP_SHARED, mf, 0), *xv = mmap(NULL, P, PROT_READ | PROT_EXEC, MAP_SHARED, mf, 0);
     int v4 = -1;
     if (!FAILED(wv) && !FAILED(xv)) put_code((unsigned char *)wv, 45), v4 = run_code(xv);
@@ -338,68 +341,56 @@ static void code_and_more(void) {
         printf(", back to the start %s", R(brk(start)));
     }
     pid_t k = xfork();
-    if (k == 0) {
-        struct rlimit rl;
-        getrlimit(RLIMIT_STACK, &rl);
-        rl.rlim_cur = rl.rlim_max != RLIM_INFINITY && rl.rlim_max < (rlim_t)(8 * MiB) ? rl.rlim_max : (rlim_t)(8 * MiB);
-        setrlimit(RLIMIT_STACK, &rl), prctl(PR_SET_DUMPABLE, 0);
-        _exit(deep_frame() == 2 ? 0 : 1);
-    }
+    if (k == 0) _exit(deep_frame());
     int s = reap(k);
-    printf("\na 6 MiB stack frame under an 8 MiB limit: %s\n", WIFEXITED(s) && !WEXITSTATUS(s) ? "ran" : "faulted");
+    printf("\na 6 MiB stack frame under an 8 MiB limit: %s\n", WIFEXITED(s) && WEXITSTATUS(s) == 5 ? "ran" : "faulted");
 
-    if ((k = xfork()) == 0) {
-        struct rlimit rl;
-        getrlimit(RLIMIT_MEMLOCK, &rl);
-        rl.rlim_cur = rl.rlim_max < 65536 ? rl.rlim_max : 65536;
-        setrlimit(RLIMIT_MEMLOCK, &rl);
-        char *l = map(NULL, MiB + 32768, RW, ANON);
-        const char *l1 = R(mlock(l, 32768)), *l2 = R(mlock(l + 32768, MiB)), *l3 = R(munlock(l, 32768)), *l4 = R(mlockall(MCL_CURRENT));
-        printf("mlock 32 KiB under 64 KiB: %s; mlock 1 MiB: %s; munlock: %s; mlockall: %s\n", l1, l2, l3, l4);
-        fflush(stdout);
-        _exit(0);
-    }
-    reap(k);
+    struct rlimit rl = {65536, 65536};
+    setrlimit(RLIMIT_MEMLOCK, &rl);
+    char *l = map(NULL, MiB, RW, ANON);
+    const char *l1 = R(mlock(l, 32768)), *l2 = R(mlock(l, MiB)), *l3 = R(munlock(l, 32768)), *l4 = R(mlockall(MCL_CURRENT | MCL_FUTURE));
+    munlockall();
+    printf("mlock 32 KiB under 64 KiB: %s; mlock 1 MiB: %s; munlock: %s; mlockall: %s\n", l1, l2, l3, l4);
 
+    /* The child writes its buffer after the fork, so only a read of the child's memory sees it. */
     int ready[2], go[2];
     char ch, got_[16] = "";
-    pipe(ready), pipe(go);
+    if (pipe(ready) || pipe(go)) exit(2);
     if ((k = xfork()) == 0) {
+        close(go[1]);
         strcpy(cbuf, "child-data");
-        write(ready[1], "r", 1), read(go[0], &ch, 1);
+        (void)!write(ready[1], "r", 1);
+        (void)!read(go[0], &ch, 1);
         _exit(strcmp(cbuf2, "from-parent") ? 1 : 0);
     }
-    read(ready[0], &ch, 1);
+    (void)!read(ready[0], &ch, 1);
     struct iovec lv = {got_, 10}, rv_ = {cbuf, 10}, wl = {"from-parent", 12}, wr = {cbuf2, 12};
     const char *v1r = R(process_vm_readv(k, &lv, 1, &rv_, 1, 0)), *v2 = R(process_vm_writev(k, &wl, 1, &wr, 1, 0));
-    write(go[1], "g", 1);
-    siginfo_t si;
-    waitid(P_PID, k, &si, WEXITED | WNOWAIT);
-    const char *v3 = R(process_vm_readv(k, &lv, 1, &rv_, 1, 0));
+    close(go[1]);
     reap(k);
+    const char *v3 = R(process_vm_readv(k, &lv, 1, &rv_, 1, 0));
     printf("process_vm_readv of a child: %s, %s\nprocess_vm_writev to a child: %s\nprocess_vm_readv of an ended child: %s\n", v1r, got_, v2, v3);
 
     char buf[8192] = "";
-    int f = open("/proc/self/smaps_rollup", O_RDONLY);
-    ssize_t n = f >= 0 ? read(f, buf, sizeof buf - 1) : -1;
+    int fd = open("/proc/self/smaps_rollup", O_RDONLY);
+    ssize_t n = fd >= 0 ? read(fd, buf, sizeof buf - 1) : -1;
     if (n > 0) buf[n] = 0;
-    int fields = 0;
+    if (fd >= 0) close(fd);
     long sz = 0, res = 0;
+    int fields = 0;
     FILE *sm = fopen("/proc/self/statm", "r");
     if (sm) {
-        for (long v; fscanf(sm, "%ld", &v) == 1; fields++) {
-            if (fields == 0) sz = v;
-            if (fields == 1) res = v;
-        }
+        fields = fscanf(sm, "%ld %ld", &sz, &res);
         fclose(sm);
     }
-    printf("smaps_rollup has Rss %s and Pss %s; statm %d fields, resident under size %s\n", YN(strstr(buf, "\nRss:")), YN(strstr(buf, "\nPss:")), fields,
-           YN(res < sz));
+    printf("smaps_rollup has Rss %s and Pss %s; statm %d fields, resident under size %s\n", YN(strstr(buf, "\nRss:")), YN(strstr(buf, "\nPss:")),
+           fields, YN(fields == 2 && res <= sz));
 }
 
 int main(void) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
     P = sysconf(_SC_PAGESIZE);
-    pipe(pk);
+    if (pipe(pk)) return 2;
     mappings();
     sharing();
     code_and_more();
@@ -407,6 +398,5 @@ int main(void) {
     return 0;
 }
 C
-gcc -w -O1 -o "$d/mem" "$d/mem.c" -lrt || exit 1
-(cd "$d" && ./mem) || echo "mem: status $?"
-exit 0
+gcc -w -O1 -o "$d/mem" "$d/mem.c"
+"$d/mem"

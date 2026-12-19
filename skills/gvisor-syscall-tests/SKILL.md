@@ -16,9 +16,9 @@ Arguments:
 |---|---|---|
 | `label` | `$(date +%Y%m%d-%H%M)` | The report directory's name under `$G/runs/` |
 | `binaries` | all | A regular expression over the test binaries' names (`--binaries`); a filtered run passes no gate |
-| `modes` | `sentry` | `native` or `sentry`: one mode per guest, never both |
+| `modes` | `sentry` | `native` or `sentry`: one mode per guest, never both (run.sh's own default runs both in one guest; this skill always names one) |
 | `jobs` | 32 | vCPUs and workers |
-| `case-seconds` | 30 | The first pass's limit a case (the regression's value; the runner's own default is 60) |
+| `case-seconds` | 30 | The first pass's limit a case, as in the runs of 2026-11-10 and the regression's (the runner's own default is 60) |
 | `rebuild` | no | Build the test image again even when it exists |
 
 ## 1. The host
@@ -26,9 +26,13 @@ Arguments:
 ```sh
 cd "$REPO"
 G=/srv/gvisor-tests            # this skill's work directory: the image, the baseline, the runs
-bash scripts/sentry-test-host.sh --work-dir "$G" --kernel "$BZIMAGE" --busybox "$BUSYBOX" \
-  --gvisor-dir "$G" --gvisor-rootfs "$CENSUS"
+bash scripts/sentry-test-host.sh --build --work-dir "$G" --kernel "$BZIMAGE" --busybox "$BUSYBOX" \
+  --sentry "$SENTRY" --gvisor-dir "$G" --gvisor-rootfs "$CENSUS" --smoke
 ```
+
+`--build` checks the tools of steps 2 and 3 (Docker, cargo, a musl C compiler); `--smoke` boots the kernel once
+with the sentry after every other group. On a new host, before the image, the baseline and the sentry exist
+(steps 2, 3 and 5), leave out `--gvisor-dir`, `--sentry` and `--smoke`, and run the whole check again once they do.
 
 ## 2. The test image
 
@@ -72,15 +76,24 @@ bash scripts/sentry-test-host.sh --kernel "$BZIMAGE" --sentry "$SENTRY" --busybo
 
 ## 5. The native baseline
 
-`$G/native-baseline.tsv` holds the native results of this kernel, this image and this job count. Make it again
-when one of those changed (about 20 minutes), on a quiet host: a loaded host fails cases natively.
+`$G/native-baseline.tsv` holds the native results of one kernel recipe, one test image, one root image and one job
+count. Make it again (about 20 minutes) when the test image, the root image (`--rootfs`), the kernel recipe or the
+job count changes.
+
+**Quiet host.** A native baseline made on a loaded host fails more cases natively, and the gate holds such a case in
+neither direction, so make each native baseline on a quiet host: no guest of another run, no build and no benchmark
+beside it. Runs in the sentry need no quiet host: no part records a latency.
 
 ```sh
 bash scripts/sentry-syscall-tests/run.sh --image "$G/gv.ext4" --kernel "$BZIMAGE" --sentry "$SENTRY" \
   --rootfs "$CENSUS" --busybox "$BUSYBOX" --report-dir "$G/runs/native-$LABEL" \
   --modes native --jobs 32 --case-seconds 30
 cp "$G/runs/native-$LABEL/res/native.tsv" "$G/native-baseline.tsv"
+cp "$G/runs/native-$LABEL/res/native-skipped.tsv" "$G/native-skipped.tsv"
 ```
+
+The baseline is a result only as step 7 defines one, and it must cover every case: its row count equals the
+`cases N` count of its `run.log`.
 
 ## 6. Run
 
@@ -96,10 +109,22 @@ setsid nohup bash scripts/sentry-syscall-tests/run.sh --image "$G/gv.ext4" --ker
 
 ## 7. Watch
 
+Within a minute of the start, check that the guest booted and began its mode:
+
+```sh
+grep -a -E 'guest-ready|=== MODE sentry' "$G/runs/$LABEL/run.log"
+```
+
+Then, while it runs:
+
 ```sh
 grep -a -E 'cases [0-9]+ binaries|progress|first pass done|recorded' "$G/runs/$LABEL/run.log" | tail -n 5
 cat "$G/runs/$LABEL/exit-status" 2> /dev/null   # present once run.sh ended
 ```
+
+**A result** is a run whose `exit-status` is 0, whose `run.log` holds `GUEST_DONE`, and whose `recorded N ...` line
+covers every case: N equals the count of its `cases N binaries M` line. A recorded count below the case count is no
+result, whatever the comparison says. At the pin the image holds 14,753 cases in 262 binaries.
 
 | run.sh exit | Meaning |
 |---|---|
@@ -127,8 +152,8 @@ python3 scripts/sentry-syscall-tests/compare.py "$G/native-baseline.tsv" "$R/sen
 
 Then, in order:
 
-1. **Status 124 first.** Run each timed-out case alone (`--binaries '^<binary>$'` and a longer `--case-seconds`)
-   before calling it a failure: a loaded guest ends timed cases at their limit.
+1. **Status 124 first.** Run each timed-out case's binary alone (`--binaries '^<binary>$'`, the same
+   `--case-seconds`), and count the case only if it fails again: a loaded guest ends timed cases at their limit.
 2. **Read the output** the run kept of each still-failing case, `$R/out-sentry/<binary.case>` (its status, the
    first 6,000 bytes and the last 2,000). Sentry deaths: `grep -l 'agentrun-sentry:' "$R"/out-sentry/*`.
 3. **Remove the lines that now pass** (`now passes, remove from the list: ...`) from the design's list
@@ -137,6 +162,25 @@ Then, in order:
 4. **After a change that reaches every binary**, diff two runs case for case:
    `python3 scripts/sentry-syscall-tests/diff-runs.py "$BEFORE/res/sentry.tsv" "$R/sentry.tsv"`. A hand `join` of two
    TSVs needs `LC_ALL=C sort` on both.
+5. **A case that passes natively and skips in the sentry** counts as a pass in compare.py. Report such cases beside
+   the count:
+
+```sh
+python3 - "$G/native-baseline.tsv" "$G/native-skipped.tsv" "$R/sentry-skipped.tsv" <<'PY'
+import csv, os, sys
+def rows(path):
+    if not os.path.exists(path):
+        return []
+    with open(path, newline="") as f:
+        return [r for r in csv.reader(f, delimiter="\t", quoting=csv.QUOTE_NONE) if len(r) >= 2]
+passed = {(r[0], r[1]) for r in rows(sys.argv[1]) if len(r) >= 3 and r[2] == "0"}
+passed -= {(r[0], r[1]) for r in rows(sys.argv[2])}
+cases = [r for r in rows(sys.argv[3]) if (r[0], r[1]) in passed]
+print(f"pass natively, skip in the sentry: {len(cases)}")
+for r in cases:
+    print("\t".join(r[:3]))
+PY
+```
 
 Sort the failures by their first failure site, so one cause reads as one line:
 
@@ -156,8 +200,9 @@ PY
 
 ## 9. Record
 
-Record the kernel's SHA-256, the sentry's SHA-256, the label, compare.py's output, and a per-binary table
-`gvisor-by-binary.tsv`: scope `outside` for a binary the list names whole, else `P0`.
+Record the kernel's SHA-256, the sentry's SHA-256, the label, compare.py's output, the cases that pass natively and
+skip in the sentry beside its count, and a per-binary table `gvisor-by-binary.tsv`: scope `outside` for a binary the
+list names whole, else `P0`.
 
 ```sh
 python3 - "$G/native-baseline.tsv" "$R/sentry.tsv" scripts/sentry-syscall-tests/known-failures.tsv \
@@ -190,6 +235,15 @@ for binary in sorted(rows):
 PY
 ```
 
+## Rules
+
+- Keep each run in `$G/runs/<label>`, a new directory each time.
+- Never stop or remove a process or a file that this run did not make.
+- A functional result gives no latency number.
+- The gate passes only with no regression.
+- Never add a case to the known list without its reason in the evidence: a decision or a limit of the test guest. A
+  defect is fixed, never listed.
+
 ## Traps
 
 - **absl.** Ubuntu 24.04's absl is too old for the tests: the build runs in `ubuntu:26.04`.
@@ -211,3 +265,8 @@ PY
   `socket_ip_unbound_netlink_test`, `socket_netlink_route_test`) spoil the cases after them in a shared namespace,
   natively too: one native baseline kept about 1,800 failures that way, another 338. A native baseline whose
   failures jump is broken; make it again.
+- **The scratch directory's mode.** Each case's `TEST_TMPDIR` is a `mkdtemp` directory, mode 0700, as gVisor's own
+  native runner leaves it, and the known failures were recorded with it. gVisor's sandbox runner makes its directory
+  0777 for the cases that reach it as another user (`sticky`); here such cases fail in both modes and sit in
+  `native-fail`. Making it 0777 widens what is compared, and needs the native baseline, the reference run and
+  known-failures.tsv made again together.

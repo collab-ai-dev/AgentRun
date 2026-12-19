@@ -269,6 +269,57 @@ fn an_unshare_that_finds_the_other_user_gone_ends_the_old_table_and_its_locks() 
 }
 
 #[test]
+fn an_unshare_whose_other_users_end_midway_ends_the_old_table_only_with_the_last() {
+    use crate::task::{Thread, ThreadInit};
+    let world = World::new();
+    let mut a = world.context();
+    let mut b = world.context();
+    let raw = regular_file(b"0123456789");
+    let fa = install_file(&mut a, raw, O_RDWR);
+    let fb = install_file(&mut b, raw, O_RDWR);
+    assert_eq!(fcntl(&mut a, fa, F_SETLK, flock(F_WRLCK, 0, 0)), Ok(0));
+    // Two more threads of a's process share a's table.
+    let sharer = |id: i32, a: &ThreadContext| {
+        let t = Thread::new(ThreadInit {
+            id,
+            process: Arc::downgrade(&a.process),
+            start_ns: 0,
+            creds: a.thread.creds.get(),
+            fs: a.thread.fs.for_clone(true, true),
+        });
+        ThreadContext::new(
+            Arc::clone(&world.kernel),
+            t,
+            Arc::clone(&a.process),
+            Arc::clone(&a.space),
+        )
+    };
+    let mut second = sharer(77, &a);
+    let mut third = sharer(78, &a);
+    let old_owner = crate::fs::fd::table(&mut a).owner();
+    // An unshare copies; one other user ends before the copy takes the table's place, one
+    // after: the replace leaves the old table to the user still on it.
+    assert!(crate::fs::fd::table_shared(&mut a));
+    let copy = Arc::new(crate::fs::fd::table(&mut a).copy());
+    crate::fs::end_thread_files(&mut second);
+    let old = crate::fs::fd::replace_table(&mut a, copy);
+    assert!(!old.is_empty());
+    assert_eq!(world.kernel.io.locks.held_by(old_owner), 1);
+    assert_eq!(
+        fcntl(&mut b, fb, F_SETLK, flock(F_WRLCK, 0, 0)),
+        Err(Errno::EAGAIN)
+    );
+    // The third user's number still names the file, through the old table.
+    assert!(crate::fs::fd::file(&mut third, fa).is_ok());
+    // The last user ends: the old table ends, and its locks with it.
+    crate::fs::end_thread_files(&mut third);
+    assert!(old.is_empty());
+    assert_eq!(world.kernel.io.locks.held_by(old_owner), 0);
+    assert_eq!(fcntl(&mut b, fb, F_SETLK, flock(F_WRLCK, 0, 0)), Ok(0));
+    drop(old);
+}
+
+#[test]
 fn the_answers_of_f_getlk_and_f_getown_ex_land_at_the_threads_return() {
     use crate::io::fcntl::F_GETOWN_EX;
     use crate::testhost::SpaceLog;

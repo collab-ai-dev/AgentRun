@@ -222,30 +222,39 @@ fn an_open_for_ioctl_only_is_refused_by_a_read_only_superblock_alone() {
         fs.link(dev, b"to-ro", b"ro");
         let root = fs.mount(dev, b"", false, false);
         fs.bind(b"/", root, 0);
-        let data = fs.mount(dev, b"data", true, false);
+        // Two writable guest mounts of the same tree: a read-only bind of the first, and a bind
+        // of the second whose superblock alone is read-only, so no host refusal can answer.
+        let data = fs.mount(dev, b"data", false, false);
         fs.bind(b"/ro", data, MNT_RDONLY);
-        fs.bind(b"/sb", data, MNT_RDONLY | MNT_SB_RDONLY);
+        let sb_data = fs.mount(dev, b"data", false, false);
+        fs.bind(b"/sb", sb_data, MNT_SB_RDONLY);
     });
     // On the fast path and through a link, on the walk.
     for (ro, sb) in [(&b"/ro"[..], &b"/sb"[..]), (b"/to-ro", b"/to-sb")] {
         let at = |dir: &[u8], name: &[u8]| [dir, name].concat();
         // A read-only bind of a writable superblock opens the file.
         assert!(c.open(&at(ro, b"/f"), IOCTL_ONLY, 0).is_ok());
+        assert!(c.open(&at(ro, b"/d/../f"), IOCTL_ONLY, 0).is_ok());
         // A read-only superblock refuses it, after the lookup's own answer.
         assert_eq!(c.open(&at(sb, b"/f"), IOCTL_ONLY, 0), Err(Errno::EROFS));
+        assert_eq!(
+            c.open(&at(sb, b"/d/../f"), IOCTL_ONLY, 0),
+            Err(Errno::EROFS)
+        );
         assert_eq!(
             c.open(&at(sb, b"/missing"), IOCTL_ONLY, 0),
             Err(Errno::ENOENT)
         );
         assert_eq!(c.open(&at(sb, b"/d"), IOCTL_ONLY, 0), Err(Errno::EISDIR));
         // A device node answers as a read does.
-        assert_eq!(
-            c.open(&at(sb, b"/null"), IOCTL_ONLY, 0).map(|_| ()),
-            c.open(&at(sb, b"/null"), O_RDONLY, 0).map(|_| ())
-        );
+        assert_eq!(c.open(&at(sb, b"/null"), IOCTL_ONLY, 0), Err(Errno::EACCES));
+        assert_eq!(c.open(&at(sb, b"/null"), O_RDONLY, 0), Err(Errno::EACCES));
         // A path open and a read open the file.
         assert!(c.open(&at(sb, b"/f"), O_PATH | IOCTL_ONLY, 0).is_ok());
         assert!(c.open(&at(sb, b"/f"), O_RDONLY, 0).is_ok());
+        // A write open is refused by either.
+        assert_eq!(c.open(&at(ro, b"/f"), O_RDWR, 0), Err(Errno::EROFS));
+        assert_eq!(c.open(&at(sb, b"/f"), O_RDWR, 0), Err(Errno::EROFS));
     }
 }
 

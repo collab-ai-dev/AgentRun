@@ -14,7 +14,8 @@
 # <mode>.reasons.tsv, out-<mode>/).
 #
 # Exit status: 0 the suite ran; 2 usage; 3 the guest never booted (6 attempts); 4 the guest did not
-# finish; 5 the suite's runner failed; 6 the guest's kernel reported a fault.
+# finish its suite; 5 the suite's runner failed; 6 the guest's kernel reported a fault. The guest's
+# markers (guest-ready, GUEST_DONE) count anywhere in a console line: kernel output may share it.
 set -euo pipefail
 export LC_ALL=C
 
@@ -120,7 +121,7 @@ mount -t tmpfs tmpfs /run
 mkdir -p /run/sentry-root
 mount -t tmpfs -o size=8g,mode=1777 tmpfs /tmp
 hostname runtime-tests
-printf '%s\n' '127.0.0.1 localhost runtime-tests' '::1 localhost ip6-localhost ip6-loopback' > /etc/hosts
+printf '127.0.0.1\tlocalhost\truntime-tests\n::1\tlocalhost\tip6-localhost\tip6-loopback\n' > /etc/hosts
 [[ -s /etc/services ]] || cp /sentry/services /etc/services
 echo 'nameserver 10.0.2.3' > /etc/resolv.conf
 ip link set lo up
@@ -133,7 +134,7 @@ mount /dev/vdb /res
 ulimit -n 65536
 $LOCK_EXPORT
 echo guest-ready
-echo "=== MODE $MODES \$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+echo "=== MODE $MODES \$(date +%T)"
 bash /sentry/services.sh && python3 /sentry/guest_runner.py $MODES $JOBS $UNIT_SECONDS "\$(cat /sentry/tests)" $RERUN
 echo "RUNNER_EXIT \$?"
 umount /res
@@ -181,7 +182,7 @@ for attempt in 1 2 3 4 5 6; do
   booted=no
   for _ in $(seq 18); do
     sleep 5
-    if grep -aq '^guest-ready' "$REPORT/run.log"; then booted=yes; break; fi
+    if grep -aq 'guest-ready' "$REPORT/run.log"; then booted=yes; break; fi
     kill -0 "$QEMU_PID" 2> /dev/null || break
   done
   if [[ $booted == yes ]]; then
@@ -191,8 +192,9 @@ for attempt in 1 2 3 4 5 6; do
     debugfs -R "rdump / $REPORT/res" "$REPORT/res.ext4" > /dev/null 2>&1 || true
     grep -aE '^(runtime|first pass|recorded) ' "$REPORT/run.log" || true
     kernel_fault
-    grep -aq '^GUEST_DONE' "$REPORT/run.log" || { echo "the guest did not finish" >&2; exit 4; }
-    grep -aq '^RUNNER_EXIT 0' "$REPORT/run.log" || { echo "the suite's runner failed" >&2; exit 5; }
+    grep -aq 'GUEST_DONE' "$REPORT/run.log" || { echo "the guest did not finish its suite" >&2; exit 4; }
+    grep -aq '^RUNNER_EXIT 0' "$REPORT/run.log" ||
+      { echo "the runner failed: $(grep -a 'RUNNER_EXIT' "$REPORT/run.log" | tr -d '\r' | paste -sd ' ')" >&2; exit 5; }
     exit 0
   fi
   stop_qemu

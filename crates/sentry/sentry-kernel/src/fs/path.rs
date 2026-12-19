@@ -382,9 +382,8 @@ pub fn stat_target(ctx: &ThreadContext, t: &Target, follow: bool) -> SysResult<S
             }
             Node::Link(_) | Node::Magic(_) if follow => Err(Errno::ELOOP),
             Node::Link(text) => Ok(link_stat(text.len())),
-            // `fd` links have size 0.
-            Node::Object { .. } => Ok(link_stat(0)),
-            Node::Magic(path) => Ok(link_stat(path.map_or(0, |p| p.len()))),
+            // A magic link (`exe`, a namespace's, a descriptor's) has size 0, whatever it names.
+            Node::Object { .. } | Node::Magic(_) => Ok(link_stat(0)),
         };
     }
     stat_below(ctx, t.dir, &t.rel, follow)
@@ -992,16 +991,18 @@ where
     }
     if trailing {
         // A directory named with a last `/` or `/.`: one followed stat of the lexical target
-        // decides, and a link or a mount on the way goes to the walk.
+        // decides, and a link or a mount on the way goes to the walk. A view that holds no
+        // target for the lexical path leaves the answer to the walk as well.
         let lex = lexical(start, path);
-        let t = target_of(&state.view, &lex, anchor)?;
-        match stat_target(ctx, &t, true) {
-            Ok(s) if s.is_dir() => match op(ctx, &t) {
-                Err(e) if e == Errno::ELOOP || e == Errno::EXDEV || e == Errno::EAGAIN => {}
-                answer => return answer,
-            },
-            Ok(_) => return Err(Errno::ENOTDIR),
-            Err(_) => {}
+        if let Ok(t) = target_of(&state.view, &lex, anchor) {
+            match stat_target(ctx, &t, true) {
+                Ok(s) if s.is_dir() => match op(ctx, &t) {
+                    Err(e) if e == Errno::ELOOP || e == Errno::EXDEV || e == Errno::EAGAIN => {}
+                    answer => return answer,
+                },
+                Ok(_) => return Err(Errno::ENOTDIR),
+                Err(_) => {}
+            }
         }
         return walk_then(ctx, state, floor, start, path, follow, trailing, anchor, op);
     }

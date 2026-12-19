@@ -7,9 +7,10 @@ Usage:
 A run with a label (a control run beside the main one) names its arms `arm@LABEL` and compares
 them with `native@LABEL` of its own guest: a ratio never spans two guests. Per case and arm the
 value is the median over the measured rounds (warmup rows and rows whose status is not ok are
-dropped; nothing else is). The slowdown of an arm is a ratio of medians against the run's base arm
-(native, else the first arm by rank); above 1 the arm is slower. The report flags noise (a spread
-over 10 % gets `*`, a single round `(1)`) and removes nothing: judging a run is the operator's.
+dropped; nothing else is). A case gets a row, and an arm a column, as soon as any of its rows
+exists, failed or warmup included. The slowdown of an arm is a ratio of medians against the run's
+base arm (native, else the first arm by rank); above 1 the arm is slower. The report flags noise (a
+spread over 10 % gets `*`, a single round `(1)`) and removes nothing: judging a run is the operator's.
 """
 
 import json
@@ -22,7 +23,7 @@ import tomllib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SPREAD_FLAG = 0.10
-RANK = {"native": 0, "sentry": 1, "gvisor": 2, "gvisor_nofp": 3, "sentry_alt": 4, "sentry_ibpb": 5, "native_now": 6}
+RANK = {"native": 0, "sentry": 1, "gvisor": 2, "gvisor_nofp": 3, "sentry_alt": 4, "sentry_ibpb": 5, "sentry_nolocks": 6, "native_now": 7}
 FLAGS = ("calibration", "geomean", "more", "client_timeouts")
 
 
@@ -144,6 +145,10 @@ class Run:
             windows = (row.get("samples") or {}).get("windows")
             if windows and isinstance(windows, list):
                 row["host_cores"] = host_cores(windows, samples, tck)
+            # An idle row's window, [start, end] in epoch seconds: QEMU's host CPU over it.
+            window = row.get("idle_window")
+            if isinstance(window, list) and len(window) == 2:
+                row["idle_host_cores"] = host_cores([window], samples, tck)
         self.flags = case_flags(os.path.join(HERE, "cases.toml"))
         for path in (os.path.join(self.dir, "init", "bench", "cases.toml"), os.path.join(self.dir, "init", "cases.toml")):
             for name, flags in case_flags(path).items():
@@ -158,13 +163,13 @@ class Run:
         out += ["input " + line for line in self.inputs.splitlines()]
         host = read(os.path.join(self.dir, "host.txt")).splitlines()
         out += ["host " + line for line in host if line.split(" ", 1)[0] in
-                ("hostname", "kernel", "cpu_model", "microcode", "smt", "cpufreq_driver", "cpufreq_governor",
-                 "no_turbo", "thp", "kvm_halt_poll_ns", "qemu")]
+                ("hostname", "host_kernel", "cpu_model", "microcode", "smt_active", "scaling_driver",
+                 "scaling_governor", "no_turbo", "transparent_hugepage", "kvm_halt_poll_ns", "qemu")]
         out += ["host CPUs " + line for line in read(os.path.join(self.dir, "cpus.txt")).splitlines()[:2]]
         out.append("qemu " + read(os.path.join(self.dir, "qemu-cmdline.txt")).strip())
         out.append("guest uname " + str(self.env.get("uname", "-")))
         out.append("guest cmdline " + str(self.env.get("cmdline", "-")))
-        out.append("runsc " + str(self.env.get("runsc", "-")).replace("\n", " "))
+        out.append("runsc " + str(self.env.get("runsc_version", "-")).replace("\n", " "))
         out.append("arms " + ",".join(self.env.get("arms", [])))
         out.append("spectre_v2 " + str((self.env.get("vulnerabilities") or {}).get("spectre_v2", "-")))
         for name in ("host-start.txt", "host-end.txt"):
@@ -189,6 +194,31 @@ class Run:
                 "%s %s" % (arm, " ".join(sorted(cases))) for arm, cases in sorted(self.failed_kept.items())))
         out.append("```")
         return out
+
+
+def idle_cpu_us_per_s(row):
+    """An idle row's CPU in us a second an instance; an older row has only its percent of one CPU."""
+    if row.get("idle_cpu_us_per_s") is not None:
+        return row["idle_cpu_us_per_s"]
+    if row.get("idle_cpu_pct") is not None and row.get("instances"):
+        return row["idle_cpu_pct"] * 1e4 / row["instances"]
+    return None
+
+
+def idle_host_cores(row):
+    """QEMU's host CPUs over an idle row's window; a kept row has only its sampled windows."""
+    return row.get("idle_host_cores") if row.get("idle_host_cores") is not None else row.get("host_cores")
+
+
+def failure_detail(row):
+    """`server died;`, then the client's error lines (first 120 characters), then the out file or the error."""
+    parts = []
+    if row.get("server_died"):
+        parts.append("server died;")
+    if row.get("client_errors"):
+        parts.append("; ".join(row["client_errors"])[:120])
+    parts.append(str(row.get("out") or row.get("error") or ""))
+    return " ".join(p for p in parts if p)
 
 
 def fmt(value, digits=None):
@@ -227,20 +257,20 @@ def main(argv):
             flags.setdefault(name, {}).update(f)
         for row in run.own + run.kept:
             key = run.key(row.get("arm", "?"))
+            case = row.get("case")
+            info.setdefault(case, {k: row.get(k) for k in ("group", "kind", "metric", "unit", "better")})
+            if key not in arm_keys:
+                arm_keys.append(key)
+            if row.get("warmup"):
+                continue
             if row.get("status") != "ok":
                 if not row.get("from_baseline"):
                     failed.append((run, row))
                 continue
-            if row.get("warmup"):
-                continue
-            case = row.get("case")
-            info.setdefault(case, {k: row.get(k) for k in ("group", "kind", "metric", "unit", "better")})
             if row.get("value") is None:
                 continue
             cells.setdefault((case, key), []).append(float(row["value"]))
             rows_by_cell.setdefault((case, key), []).append(row)
-            if key not in arm_keys:
-                arm_keys.append(key)
 
     def rank(key):
         arm, _, label = key.partition("@")
@@ -392,26 +422,31 @@ def main(argv):
     if more_rows:
         out += ["## Further figures of the cases", ""] + table(["case", "figure"] + arm_keys, more_rows) + [""]
 
+    timed = [c for c in cases if info[c].get("kind") != "idle"]
+
+    def cores_of(row):
+        cpu, wall = row.get("cpu_usec"), row.get("wall_s")
+        return cpu / 1e6 / wall if cpu is not None and wall else None
+
     out += ["## CPU time of the arm's processes", "",
-            "Median CPU of the run's cgroup in ms, and `(cpu / wall)` cores. A case that runs for a set time "
-            "is read as cores against the work done.", ""]
+            "Median CPU of the run's cgroup in ms, and `(cpu / wall)` cores, the median over the rounds of "
+            "each round's CPU over its wall time (a start row has no wall time, so no cores). A case that "
+            "runs for a set time is read as cores against the work done.", ""]
     body = []
-    for case in cases:
+    for case in timed:
         row = [case]
         for key in arm_keys:
             cpu = med_field(case, key, lambda r: r.get("cpu_usec"))
-            wall = med_field(case, key, lambda r: r.get("wall_s"))
             if cpu is None:
                 row.append("-")
             else:
-                cores = cpu / 1e6 / wall if wall else None
-                row.append("%s (%s)" % (fmt(cpu / 1000), fmt(cores, 2) if cores is not None else "-"))
+                row.append("%s (%s)" % (fmt(cpu / 1000), fmt(med_field(case, key, cores_of), 2)))
         body.append(row)
     out += table(["case"] + arm_keys, body) + [""]
 
     out += ["## Peak memory", "", "Median `memory.peak` of the run's cgroup, MiB.", ""]
     body = []
-    for case in cases:
+    for case in timed:
         body.append([case] + [fmt(med_field(case, k, lambda r: ((r.get("memory") or {}).get("peak") or 0) / 2**20 or None))
                               for k in arm_keys])
     out += table(["case"] + arm_keys, body) + [""]
@@ -425,11 +460,11 @@ def main(argv):
                 if not rows_by_cell.get((case, key)):
                     continue
                 body.append([case, key, fmt(median(case, key)),
-                             fmt(med_field(case, key, lambda r: r.get("idle_cpu_us_per_s"))),
+                             fmt(med_field(case, key, idle_cpu_us_per_s)),
                              fmt(med_field(case, key, lambda r: r.get("idle_wakeups_per_s"))),
                              fmt(med_field(case, key, lambda r: r.get("idle_threads"))),
                              fmt(med_field(case, key, lambda r: r.get("idle_guest_busy_cores"))),
-                             fmt(med_field(case, key, lambda r: r.get("host_cores")))])
+                             fmt(med_field(case, key, idle_host_cores))])
         out += table(["case", "arm", "memory MiB", "CPU µs/s", "wakeups/s", "threads", "guest CPUs", "host CPUs"], body) + [""]
 
     out += ["## CPU and memory, sampled", "",
@@ -467,12 +502,12 @@ def main(argv):
                                  fmt(m - mn) if mn is not None and key != n else "-"])
         out += table(["case", "arm", "median", "p90", "min", "minus native"], body) + [""]
 
-    out += ["## Failed runs", ""]
+    out += ["## Failed runs", "", "Measured rounds that are not ok; the output is the run's out file or its error.", ""]
     if failed:
         body = [[row.get("case"), run.key(row.get("arm", "?")), row.get("round"), row.get("status"), row.get("exit"),
-                 str(row.get("error") or "; ".join(row.get("client_errors") or []) or "")[:120]]
+                 failure_detail(row)]
                 for run, row in failed]
-        out += table(["case", "arm", "round", "status", "exit", "detail"], body)
+        out += table(["case", "arm", "round", "status", "exit", "output"], body)
     else:
         out.append("None.")
     print("\n".join(out))

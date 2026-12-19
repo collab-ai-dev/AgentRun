@@ -409,7 +409,12 @@ fn put_name(ctx: &ThreadContext, addr: u64, len_addr: u64, len: i32, name: &[u8]
     write_mem(ctx, len_addr, &(name.len() as i32).to_le_bytes())
 }
 
-/// [`put_name`] for an answer that lands at the thread's return.
+/// [`put_name`] for an answer that lands at the thread's return: where the space defers it, a
+/// fault surfaces only after the handler returned. A landing write is therefore only for a call
+/// with nothing to undo, a pure query (`getsockname`, `getpeername`); a call that made something
+/// it must take back on a fault (`accept`'s new descriptor) writes at once with [`put_name`],
+/// before it installs anything. Checking the range and then landing would not do: the application
+/// may unmap it in between.
 fn land_name(
     ctx: &ThreadContext,
     addr: u64,
@@ -817,12 +822,16 @@ fn accept_with(ctx: &mut ThreadContext, flags: i32) -> SysResult<u64> {
     }
     let shown = tenant_addr(ctx, &s, &peer_addr);
     drop(s);
+    // The peer's name is written now, before the install, as Linux copies it before
+    // `fd_install`: on a fault the accepted descriptor closes as `real` drops, no number is
+    // taken, and the call answers `EFAULT`. A write that landed at the thread's return would
+    // fault only after the number was installed, leaving it to no one.
     if addr_ptr != 0 {
         let len = read_i32(ctx, len_ptr)?;
         if len < 0 {
             return Err(Errno::EINVAL);
         }
-        land_name(ctx, addr_ptr, len_ptr, len, &shown)?;
+        put_name(ctx, addr_ptr, len_ptr, len, &shown)?;
     }
     let file = new_file(real, new, flags);
     let n = fds::install(ctx, file, 0, flags & SOCK_CLOEXEC != 0)?;

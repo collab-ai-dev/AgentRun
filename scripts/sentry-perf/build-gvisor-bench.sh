@@ -41,21 +41,22 @@ cp "$STUB" "$WORK/shim/runfiles_stub.cc"
 cp "$HERE/gvisor_bench_makefile.py" "$WORK/"
 
 docker run --rm --network host -v "$WORK:/gv" -w /gv \
-  -e http_proxy="${http_proxy:-}" -e https_proxy="${https_proxy:-}" \
-  -e HTTP_PROXY="${HTTP_PROXY:-}" -e HTTPS_PROXY="${HTTPS_PROXY:-}" \
+  -e http_proxy="${http_proxy:-}" -e https_proxy="${https_proxy:-}" -e no_proxy="${no_proxy:-}" \
+  -e HTTP_PROXY="${HTTP_PROXY:-}" -e HTTPS_PROXY="${HTTPS_PROXY:-}" -e JOBS="$JOBS" \
   ubuntu:26.04 bash -euo pipefail -c "
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -q > /dev/null
-    apt-get install -y -q g++ make cmake curl python3 libabsl-dev libgtest-dev libgmock-dev libcap-dev linux-libc-dev > /dev/null
+    apt-get install -y -q ca-certificates g++ make cmake curl python3 libabsl-dev libgtest-dev libgmock-dev \
+      libcap-dev linux-libc-dev > /dev/null
     curl -fsSL -o /tmp/benchmark.tar.gz https://github.com/google/benchmark/archive/refs/tags/v1.9.1.tar.gz
     echo '32131c08ee31eeff2c8968d7e874f3cb648034377dfc32a4c377fa8796d84981  /tmp/benchmark.tar.gz' | sha256sum -c -
     mkdir -p /tmp/benchmark && tar -C /tmp/benchmark --strip-components=1 -xzf /tmp/benchmark.tar.gz
     cmake -S /tmp/benchmark -B /tmp/benchmark/build -DCMAKE_BUILD_TYPE=Release -DBENCHMARK_ENABLE_TESTING=OFF \
-      -DBENCHMARK_ENABLE_GTEST_TESTS=OFF -DCMAKE_INSTALL_PREFIX=/opt/benchmark > /dev/null
-    cmake --build /tmp/benchmark/build -j $JOBS > /dev/null
+      -DBENCHMARK_ENABLE_GTEST_TESTS=OFF -DBENCHMARK_ENABLE_WERROR=OFF -DCMAKE_INSTALL_PREFIX=/opt/benchmark > /dev/null
+    cmake --build /tmp/benchmark/build -j \$JOBS > /dev/null
     cmake --install /tmp/benchmark/build > /dev/null
     python3 gvisor_bench_makefile.py
-    make -k -j $JOBS -f Makefile.gen all > make.log 2>&1 || true
+    make -k -j \$JOBS -f Makefile.gen all > make.log 2>&1 || true
     chown -R $(id -u):$(id -g) /gv
   "
 n=$(ls "$WORK"/bin/*_benchmark 2> /dev/null | wc -l)

@@ -573,3 +573,132 @@ fn space_core_numbers_default_is_none() {
     let s = TestSpace::new();
     assert!(SpaceCore::numbers(&s).is_none());
 }
+
+/// The real descriptor of number `n`.
+fn real_of(c: &mut Caller, n: i32) -> i32 {
+    crate::fs::fd::file(&mut c.ctx, n)
+        .ok()
+        .and_then(|f| f.raw())
+        .unwrap_or_else(|| panic!("number {n} holds no real file"))
+}
+
+/// Whether the switcher answers call `nr` of number `n`: the call's published answer is the
+/// file's, and the number's slot names the file's real descriptor.
+fn switcher_answers(c: &mut Caller, nr: u32, n: i32) -> bool {
+    let real = real_of(c, n);
+    space(c).published().get(&u64::from(nr)) == Some(&Answer::File)
+        && matches!(slot_of(c, n), Named::File { fd, .. } if fd == real)
+}
+
+/// Call `nr` of number `args[0]` as the switcher meets it: answered there (0, reaching no
+/// handler, counted in `answered`) when the switcher answers it, else served.
+fn switcher_call(c: &mut Caller, nr: u32, args: &[u64], answered: &mut usize) -> SysResult<u64> {
+    if switcher_answers(c, nr, args[0] as i32) {
+        *answered += 1;
+        return Ok(0);
+    }
+    c.call(nr, args)
+}
+
+/// The calls armed since the last look, and the thread's flag, which must say the same.
+fn take_armed(c: &mut Caller) -> Vec<crate::testhost::ArmedCall> {
+    let calls = std::mem::take(&mut *space(c).armed.lock().unwrap());
+    let flag = std::mem::replace(&mut c.ctx.carry.armed, false);
+    assert_eq!(flag, !calls.is_empty(), "the armed flag for {calls:?}");
+    calls
+}
+
+fn direct_asks(c: &Caller) -> usize {
+    c.fs().direct_asks.load(Ordering::SeqCst)
+}
+
+#[test]
+fn a_carried_fstat_counts_toward_the_slot_of_a_file_that_had_none_at_its_open() {
+    let mut c = caller();
+    // 31 opens: 62 units, no pages, no slot, nothing published.
+    let numbers: Vec<i32> = (0..31).map(|i| open(&mut c, i)).collect();
+    let n = numbers[0];
+    assert!(space(&c).heap_numbers().is_none());
+    assert_eq!(slot_of(&c, n), Named::Nothing);
+    assert_eq!(file_answers(&c), 0);
+    let real = real_of(&mut c, n);
+    let stat = c.alloc(144);
+    space(&c).carries.store(true, Ordering::SeqCst);
+    let carried = (nr::FSTAT, [real as u64, stat, 0, 0, 0, 0], u32::MAX, 0);
+    // Calls 1 to 7 are carried and only count.
+    for i in 1..=7 {
+        assert_eq!(c.call(nr::FSTAT, &[n as u64, stat]), Ok(0), "call {i}");
+        assert_eq!(take_armed(&mut c), [carried], "call {i}");
+        assert_eq!(direct_asks(&c), 0, "call {i}");
+        assert!(space(&c).heap_numbers().is_none(), "call {i}");
+    }
+    // The 8th asks, still carried: its ask brings the table to 65 units, so it takes its pages
+    // and the number gets its slot.
+    assert_eq!(c.call(nr::FSTAT, &[n as u64, stat]), Ok(0));
+    assert_eq!(take_armed(&mut c), [carried]);
+    assert_eq!(direct_asks(&c), 1);
+    assert!(space(&c).heap_numbers().is_some());
+    assert!(matches!(slot_of(&c, n), Named::File { fd, .. } if fd == real));
+    assert_eq!(file_answers(&c), 4);
+    // Calls 9 to 20 are the switcher's: no handler, nothing armed, no ask.
+    let mut answered = 0;
+    for i in 9..=20 {
+        assert!(switcher_answers(&mut c, nr::FSTAT, n), "call {i}");
+        assert_eq!(
+            switcher_call(&mut c, nr::FSTAT, &[n as u64, stat], &mut answered),
+            Ok(0),
+            "call {i}"
+        );
+        assert!(take_armed(&mut c).is_empty(), "call {i}");
+        assert_eq!(direct_asks(&c), 1, "call {i}");
+    }
+    assert_eq!(answered, 12);
+}
+
+#[test]
+fn an_o_path_fstat_never_counts() {
+    // A fresh caller: no other open adds to the table's units.
+    let mut c = caller();
+    let p = c
+        .open(b"/data/f1", O_PATH, 0)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let stat = c.alloc(144);
+    space(&c).carries.store(true, Ordering::SeqCst);
+    for i in 0..10 {
+        // Served by the sentry: the guest's `fstat` is refused an `O_PATH` descriptor.
+        assert_eq!(c.call(nr::FSTAT, &[p as u64, stat]), Ok(0), "call {i}");
+        assert!(take_armed(&mut c).is_empty(), "call {i}");
+    }
+    assert_eq!(direct_asks(&c), 0);
+    assert_eq!(slot_of(&c, p), Named::Nothing);
+    assert_eq!(file_answers(&c), 0);
+}
+
+#[test]
+fn reads_and_fstats_count_toward_the_same_8th_call() {
+    let mut c = caller();
+    let n = open(&mut c, 0);
+    let buf = c.alloc(8);
+    let stat = c.alloc(144);
+    space(&c).carries.store(true, Ordering::SeqCst);
+    for i in 1..=7 {
+        let answer = if i % 2 == 1 {
+            c.call(nr::READ, &[n as u64, buf, 1])
+        } else {
+            c.call(nr::FSTAT, &[n as u64, stat])
+        };
+        assert_eq!(answer, Ok(0), "call {i}");
+        assert_eq!(take_armed(&mut c).len(), 1, "call {i}");
+        assert_eq!(direct_asks(&c), 0, "call {i}");
+    }
+    assert_eq!(c.call(nr::FSTAT, &[n as u64, stat]), Ok(0));
+    assert_eq!(take_armed(&mut c).len(), 1);
+    assert_eq!(direct_asks(&c), 1, "the 8th call asks");
+    // The answer is kept: no later call asks again.
+    for _ in 0..4 {
+        assert_eq!(c.call(nr::READ, &[n as u64, buf, 1]), Ok(0));
+        assert_eq!(c.call(nr::FSTAT, &[n as u64, stat]), Ok(0));
+        take_armed(&mut c);
+    }
+    assert_eq!(direct_asks(&c), 1);
+}

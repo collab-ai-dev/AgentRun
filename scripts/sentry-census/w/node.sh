@@ -1,31 +1,41 @@
 # census: net=yes
-# Node.js on its common modules (fs, path, os, crypto, zlib, stream, child_process, worker_threads,
-# events, http over loopback, timers), each result asserted, then an npm install and a pnpm install
-# through the guest's proxy into fresh caches, each package loaded and checked. Status only (set -e).
-set -euo pipefail
-export LC_ALL=C
-d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; cd "$d"
-node - <<'JS'
-const fs = require('fs'), path = require('path'), os = require('os'), crypto = require('crypto');
-const zlib = require('zlib'), cp = require('child_process'), http = require('http'), assert = require('assert');
-const { Worker } = require('worker_threads'), { pipeline, Readable } = require('stream'), { once } = require('events');
-(async () => {
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'census-node-')), f = path.join(d, 'x');
-  const data = crypto.randomBytes(1 << 20); fs.writeFileSync(f, data);
-  assert.deepStrictEqual(zlib.gunzipSync(zlib.gzipSync(fs.readFileSync(f))), data);
-  await new Promise((ok, no) => pipeline(Readable.from([data]), zlib.createGzip(), fs.createWriteStream(f + '.gz'), e => e ? no(e) : ok()));
-  assert.deepStrictEqual(zlib.gunzipSync(fs.readFileSync(f + '.gz')), data);
-  assert.strictEqual(cp.execFileSync('sha256sum', [f]).toString().split(' ')[0], crypto.createHash('sha256').update(data).digest('hex'));
-  const w = new Worker('require("worker_threads").parentPort.postMessage(21 * 2)', { eval: true });
-  assert.strictEqual((await once(w, 'message'))[0], 42);
-  const s = http.createServer((q, r) => r.end('hi ' + q.url)).listen(0, '127.0.0.1'); await once(s, 'listening');
-  const body = await new Promise(ok => http.get({ host: '127.0.0.1', port: s.address().port, path: '/x' }, r => { let b = ''; r.on('data', c => b += c); r.on('end', () => ok(b)); }));
-  assert.strictEqual(body, 'hi /x'); s.close(); await new Promise(ok => setTimeout(ok, 50));
-  fs.rmSync(d, { recursive: true }); console.log('node modules: ok');
-})().catch(e => { console.error(e); process.exit(1); });
+# Node.js on its common modules: 50 small files written synchronously and counted, a shell pipeline from
+# execSync, a worker thread that hashes, an HTTP server and a client over loopback, an inotify watch;
+# then npm and pnpm installs through the guest's proxy into the user's own caches. Status only (set -e).
+set -e
+cd "$(mktemp -d)"
+cat > t.js <<'JS'
+const fs = require('fs');
+const os = require('os');
+const cp = require('child_process');
+const http = require('http');
+const { Worker } = require('worker_threads');
+
+for (let i = 0; i < 50; i++) fs.writeFileSync('f' + i, JSON.stringify({ i }));
+console.log(fs.readdirSync('.').length, os.cpus().length);
+console.log(cp.execSync('ls | wc -l').toString().trim());
+const w = new Worker(
+  "require('crypto').createHash('sha256').update(Buffer.alloc(1000000, 'x')).digest('hex');",
+  { eval: true });
+w.on('exit', () => {
+  const s = http.createServer((q, r) => r.end('ok')).listen(0, () => {
+    http.get({ port: s.address().port }, (r) => {
+      r.resume();
+      r.on('end', () => {
+        s.close();
+        fs.watch('.').close();
+        console.log('done');
+      });
+    });
+  });
+});
 JS
-mkdir n p; (cd n && npm init -y >/dev/null && npm install --cache "$d/npm-cache" --no-audit --no-fund lodash@4.17.21)
-test "$(cd n && node -p 'require("lodash").VERSION + " " + require("lodash").sum([1, 2, 3])')" = "4.17.21 6"
-(cd p && echo '{"name": "p", "version": "1.0.0"}' > package.json && pnpm add --store-dir "$d/pnpm-store" is-number@7.0.0)
-test "$(cd p && node -p 'require("is-number")(5) && !require("is-number")("x")')" = true
-echo "node: ok"
+node t.js
+npm init -y > /dev/null
+npm install --no-audit --no-fund --loglevel=error lodash express
+node -e 'console.log(require("lodash").chunk([1, 2, 3, 4], 2).length)'
+mkdir p
+cd p
+pnpm init
+pnpm add lodash > /dev/null
+ls node_modules

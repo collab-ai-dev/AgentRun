@@ -519,6 +519,27 @@ fn a_statfs_of_a_path_opens_it_once_and_follows_a_last_link() {
         i64::from_ne_bytes(b[0..8].try_into().unwrap_or_default()),
         0xEF53
     );
+    // A path with no link: one open of any kind and no stat.
+    c.fs().clear_log();
+    assert_eq!(c.path_call(nr::STATFS, b"/etc/passwd", &[buf]), Ok(0));
+    let log = c.fs().log();
+    assert_eq!(
+        log.iter().filter(|e| matches!(e, FsLog::Open(..))).count(),
+        1,
+        "{log:?}"
+    );
+    assert!(!log.iter().any(|e| matches!(e, FsLog::Stat(..))), "{log:?}");
+    // A last link into a read-only, nosuid mount shows that mount's flags.
+    assert_eq!(c.path_call(nr::STATFS, b"/w/l", &[buf]), Ok(0));
+    let b = c.read(buf, 120);
+    assert_eq!(
+        i64::from_ne_bytes(b[80..88].try_into().unwrap_or_default()),
+        0x20 | 1 | 2
+    );
+    assert_eq!(
+        c.path_call(nr::STATFS, b"/etc/none", &[buf]),
+        Err(Errno::ENOENT)
+    );
 }
 
 #[test]
@@ -570,10 +591,8 @@ fn directory_reads() {
         ]
     );
     let buf = c.alloc(4096);
-    assert_eq!(
-        c.call(nr::GETDENTS64, &[d as u64, buf, 1 << 31]),
-        Err(Errno::EINVAL)
-    );
+    // At the end a count above `INT_MAX` takes nothing, as Linux's signed count: 0.
+    assert_eq!(c.call(nr::GETDENTS64, &[d as u64, buf, 1 << 31]), Ok(0));
     let f = c
         .open(b"/etc/passwd", O_RDONLY, 0)
         .unwrap_or_else(|e| panic!("{e}"));
@@ -599,6 +618,32 @@ fn directory_reads() {
     assert_eq!(b[19], 0);
     assert_eq!(b[reclen - 1], 4);
     let _ = S_IFLNK;
+}
+
+#[test]
+fn a_directory_read_of_a_count_above_int_max_or_of_0_takes_no_entry() {
+    let mut c = world();
+    let buf = c.alloc(4096);
+    // As Linux answers both: `EINVAL` while an entry is left, 0 at the end; on a real directory
+    // and on one of the sentry, by either form.
+    for dir in [&b"/etc"[..], b"/proc/self"] {
+        for nr in [nr::GETDENTS64, nr::GETDENTS] {
+            for count in [1u64 << 31, u64::from(u32::MAX), 0] {
+                let what = format!("{} {nr} {count:#x}", String::from_utf8_lossy(dir));
+                let d = c
+                    .open(dir, O_RDONLY | O_DIRECTORY, 0)
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!(
+                    c.call(nr, &[d as u64, buf, count]),
+                    Err(Errno::EINVAL),
+                    "{what}"
+                );
+                while c.call(nr, &[d as u64, buf, 4096]).unwrap_or(0) > 0 {}
+                assert_eq!(c.call(nr, &[d as u64, buf, count]), Ok(0), "{what}");
+                assert_eq!(c.call(nr::CLOSE, &[d as u64]), Ok(0));
+            }
+        }
+    }
 }
 
 #[test]

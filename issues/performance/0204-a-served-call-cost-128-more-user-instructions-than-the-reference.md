@@ -3,12 +3,19 @@ id: 204
 title: "A served call cost 128 more user instructions than the reference"
 type: performance
 labels: [type/performance, area/sentry, area/kernel, priority/p2, needs/x86-kvm]
-status: closed
+status: in-progress
 opened: 2026-12-17
 milestone: S9
-closed: 2026-12-17
-resolution: "fixed in the commit that adds this file (hot steps inline, one unchecked page head, the thread page behind a raw thread-local pointer, results by one plain copy)"
 ---
+
+## Status on this tree
+
+This record was closed with "fixed in the commit that adds this file (hot steps inline, one unchecked page head, the thread page behind a raw thread-local pointer, results by one plain copy)". The builds and runs it cites are KVM runs of an earlier tree, not of
+this one, so they do not validate it. The change it describes is in this tree; the record stays in progress
+until runs of this tree meet its acceptance, the perf case `null` (one served call: user instructions within +3 % of the reference), and it is closed again only with those
+run IDs.
+Reopen it as open if a case misses its target; attach the instruction, cycle and locked-instruction
+difference that locates the gap.
 
 ## Summary
 

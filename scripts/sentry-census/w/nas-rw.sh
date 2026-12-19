@@ -552,40 +552,41 @@ tar -cf "$d/tree.tar" -C "$d/tree" . || exit 1
 git_steps() {
   local w=$1 c f s i
   local -a g=(git -c safe.directory='*' -c user.name=census -c user.email=census@localhost)
-  "${g[@]}" -C "$w" init -q repo >/dev/null 2>&1 || { echo "git: failed"; return; }
+  "${g[@]}" -C "$w" init -q repo || { echo "git: failed"; return; }
   for i in 1 2 3 4 5 6 7 8 9 10; do
     echo "file $i" > "$w/repo/f$i" 2>/dev/null || { echo "git: failed"; return; }
   done
-  "${g[@]}" -C "$w/repo" add . >/dev/null 2>&1 || { echo "git: failed"; return; }
-  "${g[@]}" -C "$w/repo" commit -q -m one >/dev/null 2>&1 || { echo "git: failed"; return; }
-  c=$("${g[@]}" -C "$w/repo" rev-list --count HEAD 2>/dev/null) || { echo "git: failed"; return; }
-  "${g[@]}" -C "$w/repo" ls-files >"$d/git.out" 2>/dev/null || { echo "git: failed"; return; }
+  "${g[@]}" -C "$w/repo" add . || { echo "git: failed"; return; }
+  "${g[@]}" -C "$w/repo" commit -q -m one || { echo "git: failed"; return; }
+  c=$("${g[@]}" -C "$w/repo" rev-list --count HEAD) || { echo "git: failed"; return; }
+  "${g[@]}" -C "$w/repo" ls-files >"$d/git.out" || { echo "git: failed"; return; }
   f=$(wc -l <"$d/git.out")
-  "${g[@]}" -C "$w/repo" status --porcelain >"$d/git.out" 2>/dev/null || { echo "git: failed"; return; }
+  "${g[@]}" -C "$w/repo" status --porcelain >"$d/git.out" || { echo "git: failed"; return; }
   s=$(wc -l <"$d/git.out")
   echo "git: $c commit, $f files, $s lines of status"
-  "${g[@]}" -C "$w/repo" fsck --no-progress 2>&1 | head -n 3
+  "${g[@]}" -C "$w/repo" fsck --no-progress 2>&1 | head -n 3 || { echo "git: failed"; return; }
   echo "git fsck: done"
 }
 
-# The tools on one mount, in <mount>/rw-tools.
+# The tools on one mount, in <mount>/rw-tools. Their messages stay in the output, which the guest
+# writes from both streams: a warning under a zero status is compared too.
 tools() {
   local m=$1 w="$1/rw-tools" n h st warn i
   rm -rf "$w" 2>/dev/null
-  if ! mkdir "$w" 2>/dev/null; then
+  if ! mkdir "$w"; then
     echo "mkdir: failed"
     return
   fi
 
-  tar -xf "$d/tree.tar" -C "$w" 2>/dev/null
+  tar -xf "$d/tree.tar" -C "$w"
   echo "tar x of 200 files: $?"
-  n=$(cd "$w" && find . -type f 2>/dev/null | wc -l)
-  h=$(cd "$w" && find . -type f -print0 2>/dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum | sha256sum | cut -c1-16)
+  n=$(cd "$w" && find . -type f | wc -l)
+  h=$(cd "$w" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum | sha256sum | cut -c1-16)
   echo "files: $n, their digest $h"
 
-  cp -r "$w" "$d/copy" 2>/dev/null
+  cp -r "$w" "$d/copy"
   echo "cp -r back: $?"
-  diff -r "$d/tree" "$d/copy" >/dev/null 2>&1
+  diff -r "$d/tree" "$d/copy" >/dev/null
   echo "diff of the copy: $?"
   rm -rf "$d/copy"
 
@@ -623,7 +624,7 @@ PY
 
   git_steps "$w"
 
-  rm -rf "$w" 2>/dev/null
+  rm -rf "$w"
   echo "rm -rf: $?"
 }
 

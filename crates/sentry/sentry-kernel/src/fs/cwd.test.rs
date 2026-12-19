@@ -149,6 +149,8 @@ fn a_working_directory_deeper_than_a_path_is_reached_one_name_at_a_time() {
 fn a_path_from_the_root_follows_a_root_another_user_of_the_context_set() {
     let mut c = world();
     let part = c.ctx.thread.fs.for_clone(true, true);
+    assert!(c.stat(b"/usr").is_ok());
+    assert!(c.open(b"/f", O_RDONLY, 0).is_ok());
     assert_eq!(c.stat(b"/etc/hosts").map(|_| ()), Err(Errno::ENOENT));
     // Another thread of the shared context changes the root: the next absolute path sees it.
     part.context
@@ -156,4 +158,124 @@ fn a_path_from_the_root_follows_a_root_another_user_of_the_context_set() {
         .update(|s| s.root = Some(std::sync::Arc::from(&b"/jail"[..])));
     assert!(c.stat(b"/etc/hosts").is_ok());
     assert_eq!(c.stat(b"/usr").map(|_| ()), Err(Errno::ENOENT));
+    assert_eq!(c.open(b"/f", O_RDONLY, 0).map(|_| ()), Err(Errno::ENOENT));
+    assert!(c.open(b"/etc/hosts", O_RDONLY, 0).is_ok());
+}
+
+#[test]
+fn the_place_links_of_a_reader_below_a_root_read_from_it_and_lead_to_the_places_themselves() {
+    use crate::fs::types::{AT_SYMLINK_NOFOLLOW, O_PATH};
+    let mut c = Caller::new(|fs, dev| {
+        fs.dir(dev, b"usr", 0o755);
+        fs.dir(dev, b"usr/bin", 0o755);
+        fs.file(dev, b"usr/bin/outside", b"OUT", 0o755);
+        fs.dir(dev, b"jail", 0o755);
+        fs.dir(dev, b"jail/bin", 0o755);
+        fs.file(dev, b"jail/bin/inside", b"IN", 0o755);
+        // What the working directory's path would name if it were walked from the new root.
+        fs.dir(dev, b"jail/usr", 0o755);
+        fs.dir(dev, b"jail/usr/bin", 0o755);
+        fs.file(dev, b"jail/usr/bin/outside", b"DECOY", 0o755);
+    });
+    let proc = c
+        .open(b"/proc", O_PATH | O_DIRECTORY, 0)
+        .unwrap_or_else(|e| panic!("{e}"));
+    // A root change keeps the working directory, which the new root does not reach.
+    assert_eq!(c.path_call(nr::CHDIR, b"/usr/bin", &[]), Ok(0));
+    assert_eq!(c.path_call(nr::CHROOT, b"/jail", &[]), Ok(0));
+    let readlinkat = |c: &mut Caller, name: &[u8]| {
+        let (p, buf) = (c.str(name), c.alloc(256));
+        c.call(nr::READLINKAT, &[proc as u64, p, buf, 256])
+            .map(|n| c.read(buf, n as usize))
+    };
+    // The size of the file an open through the link reaches: each file's differs.
+    let opened_size = |c: &mut Caller, name: &[u8]| {
+        let p = c.str(name);
+        let fd = c.call(nr::OPENAT, &[proc as u64, p, u64::from(O_RDONLY), 0])?;
+        let buf = c.alloc(144);
+        c.call(nr::FSTAT, &[fd, buf])?;
+        let b = c.read(buf, 144);
+        Ok::<_, Errno>(i64::from_ne_bytes(b[48..56].try_into().unwrap_or_default()))
+    };
+    let link_size = |c: &mut Caller, name: &[u8]| {
+        let s = c
+            .stat_at(proc, name, AT_SYMLINK_NOFOLLOW)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(s.is_link());
+        s.size
+    };
+    // Outside the root: read whole, as Linux's `d_path`, and followed to the place itself, never
+    // to the same text below the root.
+    assert_eq!(readlinkat(&mut c, b"self/cwd"), Ok(b"/usr/bin".to_vec()));
+    assert_eq!(link_size(&mut c, b"self/cwd"), 0);
+    assert_eq!(opened_size(&mut c, b"self/cwd/outside"), Ok(3));
+    // Below the root: read from it, and followed to the same place.
+    assert_eq!(c.path_call(nr::CHDIR, b"/bin", &[]), Ok(0));
+    assert_eq!(readlinkat(&mut c, b"self/cwd"), Ok(b"/bin".to_vec()));
+    assert_eq!(opened_size(&mut c, b"self/cwd/inside"), Ok(2));
+    assert_eq!(readlinkat(&mut c, b"self/root"), Ok(b"/".to_vec()));
+    assert_eq!(link_size(&mut c, b"self/root"), 0);
+    assert_eq!(opened_size(&mut c, b"self/root/bin/inside"), Ok(2));
+    assert_eq!(opened_size(&mut c, b"self/root/usr/bin/outside"), Ok(5));
+}
+
+#[test]
+fn the_exe_link_below_a_root_reads_from_that_root_and_leads_to_the_image() {
+    use crate::fs::types::{AT_SYMLINK_NOFOLLOW, O_PATH};
+    let mut c = Caller::new(|fs, dev| {
+        fs.dir(dev, b"usr", 0o755);
+        fs.dir(dev, b"usr/bin", 0o755);
+        fs.file(dev, b"usr/bin/outside", b"OUT", 0o755);
+        fs.dir(dev, b"jail", 0o755);
+        fs.dir(dev, b"jail/bin", 0o755);
+        fs.file(dev, b"jail/bin/inside", b"IN", 0o755);
+        // What the image's path would name if it were walked from the root.
+        fs.dir(dev, b"jail/usr", 0o755);
+        fs.dir(dev, b"jail/usr/bin", 0o755);
+        fs.file(dev, b"jail/usr/bin/outside", b"DECOY", 0o755);
+    });
+    c.ctx.process.state.lock().exec.exe = b"/usr/bin/outside".to_vec();
+    // A magic link has size 0, as Linux's.
+    let s = c.lstat(b"/proc/self/exe").unwrap_or_else(|e| panic!("{e}"));
+    assert!(s.is_link());
+    assert_eq!(s.size, 0);
+    let proc = c
+        .open(b"/proc", O_PATH | O_DIRECTORY, 0)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(c.path_call(nr::CHROOT, b"/jail", &[]), Ok(0));
+    let readlinkat = |c: &mut Caller| {
+        let (p, buf) = (c.str(b"self/exe"), c.alloc(256));
+        c.call(nr::READLINKAT, &[proc as u64, p, buf, 256])
+            .map(|n| c.read(buf, n as usize))
+    };
+    // The size of the file an open through the link reaches: each image's differs.
+    let opened_size = |c: &mut Caller| {
+        let p = c.str(b"self/exe");
+        let fd = c.call(nr::OPENAT, &[proc as u64, p, u64::from(O_RDONLY), 0])?;
+        let buf = c.alloc(144);
+        c.call(nr::FSTAT, &[fd, buf])?;
+        let b = c.read(buf, 144);
+        Ok::<_, Errno>(i64::from_ne_bytes(b[48..56].try_into().unwrap_or_default()))
+    };
+    // An image below the reader's root reads from that root; one outside it reads whole, as
+    // Linux's `d_path` shows a place the root does not reach. Either way the link leads to the
+    // image itself, never to the same text below the root.
+    let cases: [(&[u8], &[u8], i64); 2] = [
+        (b"/jail/bin/inside", b"/bin/inside", 2),
+        (b"/usr/bin/outside", b"/usr/bin/outside", 3),
+    ];
+    for (exe, shown, size) in cases {
+        c.ctx.process.state.lock().exec.exe = exe.to_vec();
+        assert_eq!(readlinkat(&mut c), Ok(shown.to_vec()));
+        let s = c
+            .stat_at(proc, b"self/exe", AT_SYMLINK_NOFOLLOW)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(s.is_link());
+        assert_eq!(s.size, 0);
+        assert_eq!(opened_size(&mut c), Ok(size));
+        assert!(
+            c.stat_at(proc, b"self/exe", 0)
+                .is_ok_and(|s| s.is_reg() && s.size == size)
+        );
+    }
 }

@@ -67,6 +67,26 @@ fn a_step_ends_at_the_end_of_either_range_and_of_either_page() {
     assert_eq!(step(0x1000, 100_000, 0x8000, 100_000), 4096);
     assert_eq!(step(0x1ffa, 100, 0x8000, 100), 6);
     assert_eq!(step(0x1000, 100, 0x8ff0, 100), 16);
+    // The caller's range the shorter, and both near their page ends: the nearer end wins.
+    let far = 1u64 << 40;
+    assert_eq!(step(0x1000, 60, 0x8000, 100), 60);
+    assert_eq!(step(0x1ffa, far, 0x8ff0, far), 6);
+    assert_eq!(step(0x1000, far, 0x8000, far), 4096);
+    assert_eq!(step(0x1ffa, far, 0x8000, far), 6);
+    assert_eq!(step(0x1000, far, 0x8ff0, far), 16);
+    let lengths = [1, 4095, 4096, 4097, i64::MAX as u64, u64::MAX];
+    for addr in [0, 1, 4095, 4096, u64::MAX - 4096, u64::MAX] {
+        let remote = addr ^ 0x555;
+        for ll in lengths {
+            for rl in lengths {
+                let n = step(addr, ll, remote, rl);
+                assert!(
+                    (1..=4096).contains(&n),
+                    "{addr:#x} {ll:#x} {remote:#x} {rl:#x}: {n}"
+                );
+            }
+        }
+    }
     for local in [0, 1, 0xfff, 0x1000, u64::MAX - 4096, u64::MAX] {
         for remote in [0, 7, 0xffe, u64::MAX - 1, u64::MAX] {
             for (ll, rl) in [(1, 1), (u64::MAX, 1), (1, u64::MAX), (u64::MAX, u64::MAX)] {
@@ -182,4 +202,32 @@ fn vectors_are_refused_as_the_kernel_refuses_them() {
         writev(&mut ctx, &space, &[(LOCAL, 8)], &lots),
         err(Errno::EINVAL)
     );
+    // Empty ranges on the remote side are stepped over too, one at address 0 among them.
+    const L: u64 = 0x20_0000;
+    const R: u64 = 0x40_0000;
+    space.poke(L, &[7u8; 64]);
+    assert_eq!(
+        writev(
+            &mut ctx,
+            &space,
+            &[(L, 0), (L, 5), (L, 0), (L + 5, 3)],
+            &[(R, 0), (R, 2), (0, 0), (R + 2, 100)]
+        ),
+        8
+    );
+    // A count past IOV_MAX is refused before its array is read.
+    put_vectors(&space, LV, &[(L, 8)]);
+    put_vectors(&space, RV, &[(R, 8)]);
+    let pid = ctx.process.id() as u64;
+    for (lcount, rcount) in [(1025, 1), (1, 1025)] {
+        assert_eq!(
+            sys(
+                &mut ctx,
+                nr::PROCESS_VM_WRITEV,
+                &[pid, LV, lcount, RV, rcount, 0]
+            ),
+            err(Errno::EINVAL),
+            "{lcount} {rcount}"
+        );
+    }
 }

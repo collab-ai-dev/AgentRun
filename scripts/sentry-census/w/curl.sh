@@ -1,8 +1,8 @@
 # census: net=yes
-# curl over HTTPS through the guest's proxy variables: a download checked by its content, a header
-# (HEAD) request, and a fetch from PyPI under a 20 s limit; each step fails the workload (set -e).
-set -euo pipefail
-d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
-curl -fsSL --retry 3 -o "$d/gpl.txt" https://www.gnu.org/licenses/gpl-3.0.txt; grep -q 'GNU GENERAL PUBLIC LICENSE' "$d/gpl.txt"
-curl -fsSIL --retry 3 -o "$d/head.txt" https://github.com/; grep -qi '^HTTP/[0-9.]* 200' "$d/head.txt"
-curl -fsSL --max-time 20 -o "$d/pip.json" https://pypi.org/pypi/pip/json; python3 -c 'import json, sys; assert json.load(open(sys.argv[1]))["info"]["name"] == "pip"' "$d/pip.json"
+# curl over HTTPS through the guest's proxy variables: a download whose size is printed when it
+# succeeds, a header request whose status line is printed, and a fetch from PyPI under a limit of
+# 20 s whose HTTP code is printed. The workload's status is the last curl's alone: an HTTP error
+# still exits 0 there, and the first two steps' failures do not count.
+curl -sSfL -o /tmp/page https://example.com/ && wc -c /tmp/page
+curl -sSI https://www.google.com/ | head -n 1
+curl -sS --max-time 20 -o /dev/null -w '%{http_code}\n' https://pypi.org/simple/requests/

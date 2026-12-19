@@ -9,7 +9,7 @@ export LC_ALL=C
 usage() {
   cat >&2 <<'EOF'
 usage: scripts/sentry-census/build-image.sh --work-dir DIR [--tag sentry-census:YYYYMMDD] [--size 32G]
-  http_proxy and https_proxy, when set, are passed to the build.
+  http_proxy, https_proxy and no_proxy, when set, are passed to the build.
 EOF
   exit 2
 }
@@ -26,7 +26,7 @@ done
 HERE=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$WORK"
 WORK=$(cd "$WORK" && pwd)
-[[ ! -e $WORK/census.ext4 ]] || { echo "$WORK/census.ext4 exists: build into a new directory" >&2; exit 1; }
+[[ ! -e $WORK/census.ext4 ]] || { echo "$WORK/census.ext4 exists: build into a new directory" >&2; exit 2; }
 for tool in docker mkfs.ext4 tar python3; do
   command -v "$tool" > /dev/null || { echo "the host lacks $tool" >&2; exit 1; }
 done
@@ -37,7 +37,7 @@ cp "$HERE/Dockerfile" "$WORK/context/"
 [[ ! -d $HERE/image ]] || cp -a "$HERE/image" "$WORK/context/"
 echo "build-image: docker build $TAG (log in $WORK/build.log)"
 if ! docker build --network host --build-arg http_proxy="${http_proxy:-}" --build-arg https_proxy="${https_proxy:-}" \
-  -t "$TAG" "$WORK/context" > "$WORK/build.log" 2>&1; then
+  --build-arg no_proxy="${no_proxy:-}" -t "$TAG" "$WORK/context" > "$WORK/build.log" 2>&1; then
   tail -30 "$WORK/build.log" >&2
   exit 1
 fi

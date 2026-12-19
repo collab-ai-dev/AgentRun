@@ -17,7 +17,7 @@ use crate::io::file::{
 };
 use crate::io::sig::raise_thread;
 use crate::io::user::{MAX_RW_COUNT, Vectors, check_range, read_vectors};
-use crate::platform::{Errno, POLLIN, POLLOUT, SysResult};
+use crate::platform::{Errno, POLLERR, POLLIN, POLLOUT, SysResult};
 use crate::signals::{SIGKILL, SIGPIPE, SIGXFSZ};
 use crate::sys::{CallTable, nr};
 use crate::task::pending::bit;
@@ -300,6 +300,17 @@ pub fn wait_fd(
     events: i16,
     deadline: Option<Deadline>,
 ) -> SysResult<()> {
+    wait_fd_events(ctx, fd, events, deadline).map(|_| ())
+}
+
+/// [`wait_fd`], answering the events the poll that ended the wait reported: `POLLERR`, `POLLHUP`
+/// and `POLLNVAL` among them, whatever `events` asked.
+fn wait_fd_events(
+    ctx: &ThreadContext,
+    fd: i32,
+    events: i16,
+    deadline: Option<Deadline>,
+) -> SysResult<i16> {
     // The thread's kept list: a nested wait, if one ever came, would take an empty one.
     let mut fds = WAIT_LIST.take();
     fds.clear();
@@ -312,11 +323,11 @@ pub fn wait_fd(
     let answer =
         ctx.thread
             .block_until(ctx.kernel.host(), deadline, Watch::Fds(&mut fds), |seen| {
-                seen.iter().any(|e| e.revents != 0).then_some(())
+                seen.first().map(|e| e.revents).filter(|&r| r != 0)
             });
     WAIT_LIST.set(fds);
     match answer {
-        Ok(()) => Ok(()),
+        Ok(revents) => Ok(revents),
         Err(WaitEnd::Interrupted) => Err(Errno::ERESTARTSYS),
         Err(WaitEnd::Timeout) => Err(Errno::EAGAIN),
         Err(WaitEnd::Error(e)) => Err(e),
@@ -532,8 +543,19 @@ fn direct(
                 if deadline.is_none() {
                     deadline = Some(deadline_of(ctx));
                 }
-                match wait_fd(ctx, fd, poll_for, deadline.flatten()) {
-                    Ok(()) => {}
+                match wait_fd_events(ctx, fd, poll_for, deadline.flatten()) {
+                    // A socket write that moved bytes and then waited for room looks again
+                    // before its next request: an error that came in the wait (a reset) stays for
+                    // the next call. The poll that ended the wait already answered the look.
+                    Ok(revents)
+                        if done > 0
+                            && kind == FileKind::Socket
+                            && dir == Dir::Write
+                            && revents & POLLERR != 0 =>
+                    {
+                        break;
+                    }
+                    Ok(_) => {}
                     Err(w) => return if done > 0 { Ok(done) } else { Err(w) },
                 }
             }
@@ -559,7 +581,7 @@ fn socket_failed(ctx: &ThreadContext, fd: i32) -> bool {
         events: POLLOUT,
         revents: 0,
     }];
-    ctx.kernel.host().poll(&mut e, Some(0)).is_ok() && e[0].revents & crate::platform::POLLERR != 0
+    ctx.kernel.host().poll(&mut e, Some(0)).is_ok() && e[0].revents & POLLERR != 0
 }
 
 /// An eventfd's or a timerfd's 8-byte count, through the sentry: a buffer below 8 bytes is the

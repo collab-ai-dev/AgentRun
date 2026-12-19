@@ -3,12 +3,19 @@ id: 215
 title: "A Unix-socket round trip: ask the open file what it is without an indirect call"
 type: performance
 labels: [type/performance, area/sentry, priority/p2, needs/x86-kvm]
-status: closed
+status: in-progress
 opened: 2026-12-17
 milestone: S9
-closed: 2026-12-17
-resolution: "fixed in the commit that adds this file (the open file keeps its object typed beside the dyn handle; fused write looks)"
 ---
+
+## Status on this tree
+
+This record was closed with "fixed in the commit that adds this file (the open file keeps its object typed beside the dyn handle; fused write looks)". The builds and runs it cites are KVM runs of an earlier tree, not of
+this one, so they do not validate it. The change it describes is in this tree; the record stays in progress
+until runs of this tree meet its acceptance, the perf case `unix_latency` (at or below 1.01), and it is closed again only with those
+run IDs.
+Reopen it as open if a case misses its target; attach the instruction, cycle and locked-instruction
+difference that locates the gap.
 
 ## Summary
 

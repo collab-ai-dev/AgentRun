@@ -445,3 +445,78 @@ fn a_read_of_the_zero_devices_fills_with_zeros_small_or_large() {
         }
     }
 }
+
+/// A Unix stream pair made by `socketpair` on a space that moves sockets, whose first end takes
+/// 1,000 bytes: the two numbers and the first end's real descriptor.
+fn stream_with_room(world: &crate::testhost::World, ctx: &mut ThreadContext) -> (i32, i32, i32) {
+    const SV: u64 = 0x7100_0000;
+    call(ctx, nr::SOCKETPAIR, &[1, 1, 0, SV]).unwrap();
+    let sv = peek(ctx, SV, 8);
+    let (a, b) = (
+        i32::from_ne_bytes([sv[0], sv[1], sv[2], sv[3]]),
+        i32::from_ne_bytes([sv[4], sv[5], sv[6], sv[7]]),
+    );
+    let raw = raw_of(ctx, a);
+    world.space_moves_sockets(ctx);
+    world.host.set_room(raw, Some(1000)).unwrap();
+    (a, b, raw)
+}
+
+fn write_request(asked: u64, answer: SysResult<u64>) -> crate::testhost::Request {
+    crate::testhost::Request {
+        op: crate::testhost::RequestOp::Io(IO_WRITE),
+        asked,
+        answer,
+    }
+}
+
+#[test]
+fn a_blocking_socket_write_that_meets_an_error_in_its_wait_answers_the_part_and_leaves_it() {
+    let (world, mut ctx) = io_world();
+    let (a, _b, raw) = stream_with_room(&world, &mut ctx);
+    // The peer resets the connection while the write waits for room.
+    world.host.on_wait(raw, move |h| {
+        h.plant_error(raw, Errno::ECONNRESET).unwrap();
+    });
+    assert_eq!(call(&mut ctx, nr::WRITE, &[a as u64, BUF, 8192]), Ok(1000));
+    // The part, the full socket's `EAGAIN`, and no request after the wait.
+    assert_eq!(
+        world.space_of(&ctx).requests(raw),
+        [
+            write_request(8192, Ok(1000)),
+            write_request(7192, Err(Errno::EAGAIN))
+        ]
+    );
+    assert!(!ctx.thread.signals.pending.has(SIGPIPE));
+    // The error stayed for the next call, which answers it with no signal.
+    assert_eq!(
+        call(&mut ctx, nr::WRITE, &[a as u64, BUF, 8192]),
+        Err(Errno::ECONNRESET)
+    );
+    assert!(!ctx.thread.signals.pending.has(SIGPIPE));
+    // The reset connection: `EPIPE`, and its signal.
+    assert_eq!(
+        call(&mut ctx, nr::WRITE, &[a as u64, BUF, 8192]),
+        Err(Errno::EPIPE)
+    );
+    assert!(ctx.thread.signals.pending.has(SIGPIPE));
+}
+
+#[test]
+fn a_blocking_socket_write_that_meets_room_in_its_wait_goes_on_writing() {
+    let (world, mut ctx) = io_world();
+    let (a, _b, raw) = stream_with_room(&world, &mut ctx);
+    world.host.on_wait(raw, move |h| {
+        h.set_room(raw, None).unwrap();
+    });
+    assert_eq!(call(&mut ctx, nr::WRITE, &[a as u64, BUF, 8192]), Ok(8192));
+    assert_eq!(
+        world.space_of(&ctx).requests(raw),
+        [
+            write_request(8192, Ok(1000)),
+            write_request(7192, Err(Errno::EAGAIN)),
+            write_request(7192, Ok(7192)),
+        ]
+    );
+    assert!(!ctx.thread.signals.pending.has(SIGPIPE));
+}

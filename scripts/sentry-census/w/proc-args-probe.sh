@@ -19,6 +19,7 @@
 # ends with _exit(0), so the next check starts from the state before it. Each level of the nested
 # user namespaces maps the caller's own ids: a level that maps nothing could make no child. The
 # program prints no header and no status line.
+export LC_ALL=C
 python3 - <<'PY'
 import ctypes
 import errno

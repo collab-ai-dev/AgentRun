@@ -5,7 +5,8 @@
 #
 # Each file comes from the cache when its digest matches, else from the tests' data repository at
 # its pinned commit, else through each mirror prefix put before that URL, else from the site
-# itself. A file whose digest differs is refused, wherever it came from.
+# itself. A file whose digest differs is refused, wherever it came from. The files written into an
+# image are root's (owner and group 0), so writing into an image needs root.
 set -euo pipefail
 export LC_ALL=C
 
@@ -18,10 +19,12 @@ usage() {
   cat >&2 <<'EOF'
 usage: python-test-data.sh [--cache-dir DIR] [--mirror PREFIX]... (--into-dir DIR | --into-image FILE)
 
-  --cache-dir DIR     files kept between runs (~/.cache/sentry-runtime-tests/python-test-data)
+  --cache-dir DIR     files kept between runs
+                      (default ${XDG_CACHE_HOME:-~/.cache}/sentry-runtime-tests/python-test-data)
   --mirror PREFIX     a prefix put before the repository's URL, tried after it (repeatable)
   --into-dir DIR      install each file there by its own name, mode 0644
-  --into-image FILE   write each file into Lib/test/data of the image's one /root/cpython-* tree
+  --into-image FILE   write each file into Lib/test/data of the image's one /root/cpython-* tree,
+                      owned by root (run as root)
 EOF
   exit 2
 }
@@ -31,7 +34,7 @@ die() {
   exit 1
 }
 
-CACHE="${HOME:-/root}/.cache/sentry-runtime-tests/python-test-data"
+CACHE="${XDG_CACHE_HOME:-${HOME:-/root}/.cache}/sentry-runtime-tests/python-test-data"
 MIRRORS=() INTO_DIR="" INTO_IMAGE=""
 while (($#)); do
   case $1 in
@@ -46,7 +49,8 @@ done
 [[ -n $CACHE ]] || usage
 [[ -n $INTO_DIR || -n $INTO_IMAGE ]] || usage
 [[ -z $INTO_DIR || -z $INTO_IMAGE ]] || usage
-[[ -z $INTO_IMAGE || -f $INTO_IMAGE ]] || die "$INTO_IMAGE is not a file"
+[[ -z $INTO_IMAGE || -f $INTO_IMAGE ]] || { echo "python-test-data: $INTO_IMAGE is not a file" >&2; exit 2; }
+[[ -z $INTO_IMAGE || $(id -u) == 0 ]] || die "writing into an image needs root: its files are root's"
 [[ -f $LIST ]] || die "no $LIST"
 
 digest() { sha256sum < "$1" | cut -d' ' -f1; }
@@ -84,6 +88,7 @@ while IFS=$'\t' read -r path sum; do
   paths+=("$path")
   sums+=("$sum")
 done < "$LIST"
+((${#paths[@]})) || die "$LIST names no file"
 echo "python-test-data: ${#paths[@]} files, each with its SHA-256"
 
 if [[ -n $INTO_DIR ]]; then
@@ -102,15 +107,14 @@ trees=$(debugfs -R "ls -p /root" "$INTO_IMAGE" 2> /dev/null |
 [[ $(wc -l <<< "$trees") == 1 && -n $trees ]] || die "$INTO_IMAGE holds no single /root/cpython-* tree: ${trees:-none}"
 DATA=/root/$trees/Lib/test/data
 stat=$(debugfs -R "stat $DATA" "$INTO_IMAGE" 2>&1 || true)
-grep -q '^Inode:' <<< "$stat" || die "$INTO_IMAGE holds no $DATA"
+grep -q 'Type: directory' <<< "$stat" || die "$INTO_IMAGE holds no directory $DATA"
 STAGE=$(mktemp -d)
 trap 'rm -rf "$STAGE"' EXIT
 {
   echo "cd $DATA"
   for path in "${paths[@]}"; do
     name=$(basename "$path")
-    install -m 0644 "$CACHE/$path" "$STAGE/$name"
-    [[ $(id -u) != 0 ]] || chown 0:0 "$STAGE/$name"
+    install -m 0644 -o 0 -g 0 "$CACHE/$path" "$STAGE/$name"
     echo "rm $name"
     echo "write $STAGE/$name $name"
   done
@@ -122,5 +126,6 @@ for i in "${!paths[@]}"; do
   got=$(debugfs -R "cat $DATA/$name" "$INTO_IMAGE" 2> /dev/null | sha256sum | cut -d' ' -f1)
   [[ $got == "${sums[$i]}" ]] || die "$DATA/$name reads back with SHA-256 $got, not ${sums[$i]}"
 done
-e2fsck -fn "$INTO_IMAGE"
+e2fsck -fn "$INTO_IMAGE" > "$STAGE/e2fsck.out" 2>&1 ||
+  { cat "$STAGE/e2fsck.out" >&2; die "e2fsck -fn finds faults in $INTO_IMAGE"; }
 echo "python-test-data: written into $INTO_IMAGE:$DATA"

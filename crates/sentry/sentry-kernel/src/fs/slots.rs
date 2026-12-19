@@ -190,9 +190,11 @@ fn ask(ctx: &mut ThreadContext, fd: i32, file: &Arc<OpenFile>, real: Option<i32>
     )
 }
 
-/// A served `read`, `pread64`, `lseek` or `fstat` of number `fd`, which holds `file`: the thread
-/// asks for the slot when it may have the file answers and the file's direct count says yes; a
-/// slot publishes the four file answers.
+/// A `read`, `pread64`, `lseek` or `fstat` of number `fd`, which holds `file`, after the call's
+/// own checks and before it is carried or served, so a carried call counts as a served one: the
+/// thread asks for the slot when it may have the file answers and the file's direct count says
+/// yes; a slot publishes the four file answers. Until the 8th call its cost is three tests and the
+/// count's store.
 pub fn at_file_call(ctx: &mut ThreadContext, fd: i32, file: &Arc<OpenFile>) {
     let Some(real) = answerable(file) else {
         return;

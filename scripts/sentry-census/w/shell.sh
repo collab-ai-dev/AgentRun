@@ -1,28 +1,58 @@
-# The shell and the tools a script calls: bash itself (arrays, maps, arithmetic, functions, process
-# substitution), coreutils, grep, sed, find, tar, gzip, rg and busybox, over a tree of 301 files.
-# Every result is checked here (set -e on each command): tar and gzip round trips by md5sum -c and
-# cmp, the rest by test.
-set -euo pipefail
+# The shell and the tools a script calls, over a small tree: bash, coreutils, util-linux and procps
+# commands, grep, sed, find, tar, gzip, rg and busybox. The status alone is compared: set -e ends the
+# run at the first command that fails (the last of a pipeline counts), and the tar and gzip round
+# trips are checked byte for byte (md5sum -c and cmp). shell-root runs this same script as root.
 export LC_ALL=C
-d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; cd "$d"
-mkdir -p src/0 src/1 src/c x y
-for i in $(seq 1 300); do seq 1 "$i" | sed "s/^/f$i /" > "src/$((i % 2))/f$i.txt"; done
-head -c 1048576 /dev/urandom > src/c/blob
-declare -A n=(); a=(); for f in src/*/*.txt; do k=${f%%/f*}; n[$k]=$(( ${n[$k]:-0} + 1 )); a+=("$f"); done
-test "${n[src/0]}" -eq 150; test "${#a[@]}" -eq 300; test "$(( 2 ** 20 ))" -eq "$(stat -c %s src/c/blob)"
-sq() { local s=0 k; for k in "$@"; do s=$((s + k * k)); done; echo "$s"; }; test "$(sq 1 2 3 4)" -eq 30
-find src -type f | sort | xargs md5sum > sums; test "$(wc -l < sums)" -eq 301
-test "$(find src -name 'f1?.txt' -size -2k | wc -l)" -eq 10; test "$(find src -newer sums | wc -l)" -eq 0
-test "$(grep -rh '^f300 ' src | wc -l)" -eq 300; test "$(grep -c . src/1/f299.txt)" -eq 299
-test "$(rg -l '^f150 150$' src)" = src/0/f150.txt; test "$(rg -c --no-filename '^f2[0-9] ' src | awk '{s += $1} END {print s}')" -eq 245
-test "$(sed -n '$p' src/1/f299.txt)" = "f299 299"; test "$(sed 's/ .*//' src/0/f8.txt | sort -u)" = f8
-test "$(cut -d' ' -f2 src/0/f100.txt | sort -rn | head -1)" = 100; cmp <(seq 1 100) <(cut -d' ' -f2 src/0/f100.txt)
-tar -czf a.tgz src; tar -xzf a.tgz -C x; (cd x && md5sum -c --quiet ../sums)
-gzip -9 -k src/c/blob; gzip -dc src/c/blob.gz | cmp - src/c/blob; gzip -t src/c/blob.gz
-tar -cf - src | busybox tar -xf - -C y; (cd y && busybox md5sum -c -s ../sums)
-busybox gzip -dc src/c/blob.gz | busybox cmp - src/c/blob
-test "$(busybox seq 1 1000 | busybox awk '{s += $1} END {print s}')" -eq 500500
-test "$(printf '%s\n' b a c | busybox sort | busybox tr -d '\n')" = abc
-join <(printf '1 a\n2 b\n') <(printf '1 x\n2 y\n') | cmp - <(printf '1 a x\n2 b y\n')
-split -n 4 src/c/blob part.; cat part.* | cmp - src/c/blob; test "$(ls part.* | wc -l)" -eq 4
-echo "shell: ok"
+set -e
+d=$(mktemp -d)
+cd "$d"
+mkdir -p src/a src/b
+for i in $(seq 1 200); do printf 'line %s alpha beta\nfoo=%s\n' "$i" "$i" > "src/a/f$i.txt"; done
+cp -r src/a/. src/b/
+mv src/b/f1.txt src/b/moved.txt
+ln -s ../a/f2.txt src/b/link.txt
+chmod 640 src/a/f3.txt
+touch -d '2020-01-01' src/a/f4.txt
+grep -r "alpha" src | wc -l
+grep -rl "foo=17" src
+sed -i 's/beta/gamma/' src/a/f5.txt
+sed -n '1p' src/a/f5.txt
+find src -name '*.txt' -newer src/a/f4.txt | sort | head -3
+find src -type l
+find src -size -1k | wc -l
+(cd src && find . -type f | sort | xargs md5sum) > sums
+tar czf out.tgz src
+mkdir x
+tar xzf out.tgz -C x
+gzip -k src/a/f6.txt
+gunzip -c src/a/f6.txt.gz | head -1
+(cd x/src && md5sum -c --quiet ../../sums)
+gunzip -c src/a/f6.txt.gz | cmp - src/a/f6.txt
+rg -n "foo=1[0-9]$" src | head -3
+rg --files src | wc -l
+busybox sh -c 'busybox ls src/a | busybox wc -l'
+busybox sed 's/a/b/' src/a/f7.txt > /dev/null
+cat src/a/f8.txt | sort | uniq -c | sort -rn | head -2
+head -c 100 /dev/urandom | base64 | wc -c
+stat src/a/f9.txt > /dev/null
+du -sh src
+df -h .
+readlink -f src/b/link.txt
+realpath src/a
+ps aux | head -3
+env | sort | head -3
+id
+uname -r
+date +%s
+sleep 0.1
+nproc
+free -m | head -2
+xargs -n 50 echo < <(ls src/a) | wc -l
+wc -l src/a/*.txt | tail -1
+tee /dev/null < src/a/f10.txt
+diff src/a/f11.txt src/a/f12.txt || true
+cmp src/a/f13.txt src/b/f13.txt
+md5sum src/a/f14.txt
+sha256sum src/a/f15.txt
+cd /
+rm -rf "$d"

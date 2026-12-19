@@ -5,9 +5,10 @@ Usage (from the work directory, which holds test/util, test/syscalls/linux and s
     python3 generate_makefile.py
 
 Each cc_binary of //test/syscalls/linux becomes a static binary bin/<name> linked from the source
-closure over its dependencies within the two packages. Dependencies outside them (absl, gtest,
-gmock, libcap and the rest) come from the build image's distribution packages. Sources whose names
-hold arm64 or aarch64 are dropped. The runfiles source of the test utilities is replaced by
+closure over its dependencies within the two packages, its sources and the shims sorted. Every
+source, .c and .S included, compiles with $(CXX) $(CXXFLAGS). Dependencies outside the packages (absl,
+gtest, gmock, libcap and the rest) come from the build image's distribution packages. Sources whose
+names hold arm64 or aarch64 are dropped. The runfiles source of the test utilities is replaced by
 shim/runfiles_stub.cc and Google Benchmark by shim/benchmark_stub.cc. A binary one of whose own
 sources has a line that starts `int main(` links without the test utilities' main: a static link
 of both mains is a duplicate symbol.
@@ -32,7 +33,6 @@ OWN_MAIN = re.compile(r"^int main\(", re.M)
 
 CXXFLAGS = ("-std=c++17 -O1 -g0 -w -fpermissive -I. -Ishim -D_GNU_SOURCE -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 "
             "-DGTEST_HAS_PTHREAD=1 -pthread")
-CFLAGS = "-O1 -g0 -w -I. -Ishim -D_GNU_SOURCE -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -pthread"
 LIBS = ("-Wl,--start-group $(wildcard /usr/lib/x86_64-linux-gnu/libabsl_*.a) -Wl,--end-group "
         "-lgmock -lgtest -lcap -lpthread -lrt")
 
@@ -130,12 +130,12 @@ def main(argv):
         sources = [s for s in of(name) if s != RUNFILES]
         if own_main(srcs):
             sources = [s for s in sources if s != TEST_MAIN]
-        binaries[name.split(":", 1)[1]] = sources + list(SHIMS)
+        # Sorted, so the objects' order on the link line does not follow the dependency walk.
+        binaries[name.split(":", 1)[1]] = sorted(set(sources) | set(SHIMS))
     objects = sorted({s for sources in binaries.values() for s in sources})
     lines = [
         "# Written by generate_makefile.py from the BUILD files of test/util and test/syscalls/linux.",
         f"CXXFLAGS := {CXXFLAGS}",
-        f"CFLAGS := {CFLAGS}",
         f"LIBS := {LIBS}",
         "",
         "all: " + " ".join(f"bin/{b}" for b in sorted(binaries)),
@@ -143,8 +143,7 @@ def main(argv):
         "",
     ]
     for src in objects:
-        compiler = "$(CXX) $(CXXFLAGS)" if src.endswith(".cc") else "$(CC) $(CFLAGS)"
-        lines += [f"{obj(src)}: {src}", "\t@mkdir -p $(dir $@)", f"\t{compiler} -c $< -o $@", ""]
+        lines += [f"{obj(src)}: {src}", "\t@mkdir -p $(dir $@)", "\t$(CXX) $(CXXFLAGS) -c $< -o $@", ""]
     for b, sources in sorted(binaries.items()):
         lines += [f"bin/{b}: " + " ".join(obj(s) for s in sources), "\t@mkdir -p bin",
                   "\t$(CXX) -static -pthread -o $@ $^ $(LIBS)", ""]
