@@ -7,7 +7,7 @@ status: closed
 opened: 2026-12-11
 milestone: M6
 closed: 2026-12-17
-resolution: fixed in 3d02b73 (the device I/O pool, `remote.device_io_threads`, and the ring thread's one try) and in 194f2b8 (a held image's read answered on its ring thread with RWF_NOWAIT; the pool queues under a condvar) and 50cf730 (a file system that cannot refuse to wait no longer turns non-waiting reads off for the whole process) and b73f6bd (a chain's waiting read answers from the bytes its warm delivered)
+resolution: fixed in 3d02b73 (the device I/O pool, `remote.device_io_threads`, and the ring thread's one try) and in 394d781 (a held image's read answered on its ring thread with RWF_NOWAIT; the pool queues under a condvar) and 5a16978 (a file system that cannot refuse to wait no longer turns non-waiting reads off for the whole process) and e05e29a (a chain's waiting read answers from the bytes its warm delivered)
 ---
 
 ## Summary
@@ -52,7 +52,7 @@ The located cause was the one serving path: a ring thread ran every read to its 
   threads. A ring thread tries `BlockBacking::read_now` once within its budget and hands a read that would wait to the pool
   (disk and image reads) or to a task of the device reads' runtime (memory reads, issue 0236).
 
-Two gaps remained on main, both closed in 194f2b8:
+Two gaps remained on main, both closed in 394d781:
 
 - A decoded image the node holds (`HeldImage`, `crates/runtime/remote/src/driver/images.rs`) had no `read_now`, so each of its
   reads went to the pool even when the page cache held the bytes, as it does for a hot template's image. It now answers on
@@ -76,7 +76,7 @@ lab runs of issue 0236.
 - [x] The pool wakes one thread a job, with no mutex held across a wait.
 - [x] `cargo test -p agentrun-ublk -p agentrun-remote -p agentrun-remote-reads` and `python3 scripts/verify.py` pass on the
       repair's build.
-      Verified on main at b73f6bd: the workspace's tests on macOS and in an aarch64 Linux VM (root-only tests included), and
+      Verified on main at e05e29a: the workspace's tests on macOS and in an aarch64 Linux VM (root-only tests included), and
       every `verify.py` gate but cargo-deny, e2b-conformance, doc-commands and store-postgres.
 
 ## References

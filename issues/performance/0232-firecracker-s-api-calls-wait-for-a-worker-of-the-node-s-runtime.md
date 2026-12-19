@@ -7,7 +7,7 @@ status: closed
 opened: 2026-12-11
 milestone: M1
 closed: 2026-12-17
-resolution: fixed in 3d02b73 (each exchange runs on its calling thread, and a restore's calls before its guest runs share one connection) and in 83e0f38 (the client retries an interrupted read, write or send, keeps a connection only after an answer that ended at its length, and refuses chunked answers and statuses outside 100 to 599); the lab check, `r1.restart.p3-pause-at-checkpoint-return` on Firecracker, is carried by issue 0235
+resolution: fixed in 3d02b73 (each exchange runs on its calling thread, and a restore's calls before its guest runs share one connection) and in 8902700 (the client retries an interrupted read, write or send, keeps a connection only after an answer that ended at its length, and refuses chunked answers and statuses outside 100 to 599); the lab check, `r1.restart.p3-pause-at-checkpoint-return` on Firecracker, is carried by issue 0235
 ---
 
 ## Summary
@@ -50,7 +50,7 @@ descriptors, and reads the answer by its `Content-Length`, each step bounded by 
 own for a lone call.
 
 The new client had faults of its own, found by `r1.restart.p3-pause-at-checkpoint-return` on Firecracker in main's lab run of
-2026-12-17 and fixed in 83e0f38:
+2026-12-17 and fixed in 8902700:
 
 - It sets `SO_SNDTIMEO` / `SO_RCVTIMEO` before each step, and a socket wait with a timeout is not restarted after a handled
   signal, even under `SA_RESTART`. No read, write or `sendmsg` loop retried `Interrupted`, so a debugger's stop or a graceful

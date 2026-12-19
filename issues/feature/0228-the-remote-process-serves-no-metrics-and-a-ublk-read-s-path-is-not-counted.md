@@ -7,7 +7,7 @@ status: closed
 opened: 2026-12-11
 milestone: M6
 closed: 2026-12-17
-resolution: fixed in 3d02b73 (the remote process serves its registry on `remote.metrics_listen`; the ublk read families) and in 194f2b8 (the read steps measure what the design defines, the thread gauges move both ways, a device start logs its steps, the scheduler's families and the device read failures are counted) and in a99bc0f (a test that the listener's setting is an IP address and port)
+resolution: fixed in 3d02b73 (the remote process serves its registry on `remote.metrics_listen`; the ublk read families) and in 394d781 (the read steps measure what the design defines, the thread gauges move both ways, a device start logs its steps, the scheduler's families and the device read failures are counted) and in 2e15b4b (a test that the listener's setting is an IP address and port)
 ---
 
 ## Summary
@@ -33,7 +33,7 @@ process's, named `agentrun_remote_<name>`, and `docs/node/remote-process.md` ("M
   lab run of 2026-12-17, except Cloud Hypervisor's `r2.cold-restores`, which failed on its restores, not on the families.
 - `crates/runtime/ublk/src/metrics.rs` has `ublk_reads_total{path}`, `ublk_read_pool_wait_seconds`,
   `ublk_read_step_seconds_total{step}` and `ublk_read_steps_total{step}`. Main measured four of them wrongly, each fixed in
-  194f2b8:
+  394d781:
   - the `pool` step recorded the wait for a pool thread, which `ublk_read_pool_wait_seconds` already holds; it now records a
     pool thread's work, from its first poll to its answer;
   - the `ring` step counted declined tries too; it is now recorded only for a poll the ring thread answered;
@@ -63,7 +63,7 @@ remote process cannot stall the control process's scrape.
 - [x] The four read steps, the thread gauges and the scheduler's families measure what the design defines.
 - [x] `cargo test -p agentrun-ublk -p agentrun-remote-reads -p agentrun-daemon` and `python3 scripts/verify.py` pass on the
       repair's build.
-      Verified on main at b73f6bd: the workspace's tests on macOS and in an aarch64 Linux VM (root-only tests included), and
+      Verified on main at e05e29a: the workspace's tests on macOS and in an aarch64 Linux VM (root-only tests included), and
       every `verify.py` gate but cargo-deny, e2b-conformance, doc-commands and store-postgres.
 
 ## References

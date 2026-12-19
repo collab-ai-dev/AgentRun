@@ -7,7 +7,7 @@ status: closed
 opened: 2026-12-11
 milestone: M7
 closed: 2026-12-17
-resolution: fixed in 3d02b73 (placement counts a busy refusal as want of room, the node logs each refusal's code, the acceptance sizes the node's queue to its burst) and in 58b10ba (the node example states what a burst needs of the queue); the lab check, all 1,000 restores of `r2.cold-restores` placed on both backends, is carried by issue 0235
+resolution: fixed in 3d02b73 (placement counts a busy refusal as want of room, the node logs each refusal's code, the acceptance sizes the node's queue to its burst) and in e40f3cd (the node example states what a burst needs of the queue); the lab check, all 1,000 restores of `r2.cold-restores` placed on both backends, is carried by issue 0235
 ---
 
 ## Summary
@@ -72,13 +72,13 @@ Main (`3d02b73`) fixes each: `Engine::remember` counts only `NodeFault` as a fau
 fault score); `log_refusal` logs every refusal with its code, detail and subject, busy at debug and the others at info; and the
 acceptance's `own_node_lines` (`crates/tools/bench/tests/acceptance/real.rs`) writes `worker_queue_capacity` as the burst's
 restores, at least 256, beside the stocks the burst needs. The node example (`deploy/agentrund.example.toml`) put
-`# Hold a whole burst` on `worker_queue_capacity = 256`; since 58b10ba it says that a burst of N restores on one node needs a
+`# Hold a whole burst` on `worker_queue_capacity = 256`; since e40f3cd it says that a burst of N restores on one node needs a
 queue of at least N less the placement workers, 496 of 1,000 at 256 on a 240-CPU host.
 
 Main's lab run of 2026-12-17 passed `r2.cold-restores` on Firecracker. Its Cloud Hypervisor failure has other causes: a restore
-that kept the builder's pmem path (4,000 `PmemFileOpen` `EACCES` lines; fixed in 2c902d0, which points each pmem device at this
+that kept the builder's pmem path (4,000 `PmemFileOpen` `EACCES` lines; fixed in 0b2b5df, which points each pmem device at this
 node's file) and a harness that inferred which node was the producer instead of naming it when it made the checkpoint. The
-cell client of main's scenario retried each refusal for up to 40 s, which hid 503s; since ce4c068 the scenario's bursts send
+cell client of main's scenario retried each refusal for up to 40 s, which hid 503s; since 7569e55 the scenario's bursts send
 each restore once (issue 0235).
 
 ## Proposed next steps

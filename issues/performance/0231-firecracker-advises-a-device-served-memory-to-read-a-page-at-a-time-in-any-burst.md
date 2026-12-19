@@ -7,7 +7,7 @@ status: closed
 opened: 2026-12-11
 milestone: M6
 closed: 2026-12-17
-resolution: fixed in 3d02b73 (a memory that devices serve reads a page at a time only where at least 64 unanswered restores map each of its devices, and normally 30 s after its guest answered) and in 83e0f38 (the burst's devices are counted by device number, under tests that run on any host); the lab check, a cold guest's read-back in `r2.cold-restores` on both backends, is carried by issue 0235
+resolution: fixed in 3d02b73 (a memory that devices serve reads a page at a time only where at least 64 unanswered restores map each of its devices, and normally 30 s after its guest answered) and in 8902700 (the burst's devices are counted by device number, under tests that run on any host); the lab check, a cold guest's read-back in `r2.cold-restores` on both backends, is carried by issue 0235
 ---
 
 ## Summary
@@ -65,7 +65,7 @@ pass tells each advised VMM to read normally 30 s after its guest answered.
 
 On main the device numbers were gathered from the real filesystem only, and the five tests that proved the gathering (a part
 device over a base file counts as the memory's one device; two VMs' links to one device count on one number and fall back to 0
-after `end`; a device mapped twice counts once; files, links to files and missing paths are no devices) were gone. 83e0f38 brings
+after `end`; a device mapped twice counts once; files, links to files and missing paths are no devices) were gone. 8902700 brings
 the stat back as a seam (`numbers_by`, `number_of`) and the five tests with it.
 
 ## Proposed next steps

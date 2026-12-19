@@ -7,7 +7,7 @@ status: closed
 opened: 2026-12-11
 milestone: M6
 closed: 2026-12-17
-resolution: fixed in 3d02b73 (one shared disk base per chain and device shape) and in 194f2b8 (the shared base is keyed by its source too) and 2c902d0 (the design says so) and 50cf730 (the test follows the source in the key)
+resolution: fixed in 3d02b73 (one shared disk base per chain and device shape) and in 394d781 (the shared base is keyed by its source too) and 0b2b5df (the design says so) and 5a16978 (the test follows the source in the key)
 ---
 
 ## Summary
@@ -39,7 +39,7 @@ burst of restores of one checkpoint pay that once.
   the chain under its grants, records the base's first reads and flushes them, so a joiner of another source ran on the
   founder's grants and tenant, and never recorded first reads of its own: each of its next restores booted with no playback.
   sandbox-lab's `lower_key` hashes `(source, manifest, read_admission)`.
-- Since 194f2b8 `disk_key(source, manifest, read_admission, shape)` hashes the source first, and both call sites
+- Since 394d781 `disk_key(source, manifest, read_admission, shape)` hashes the source first, and both call sites
   (`join_disk`, and the founding check in `open_rootfs`) pass the backing's source. `docs/node/disks/roots.md` ("Served
   bases", item 2) now says the device is that "of that chain and source", with its cost: two sources of one chain hold two
   devices and two page caches, while one source's restores of every checkpoint over the chain still share one.
@@ -60,7 +60,7 @@ another source's grants and no first-read record for the joiner.
 - [x] Two sources over the same chain get two keys (`crates/runtime/remote/src/driver/disks.test.rs`), so each founds its own
       base and records its own first reads.
 - [x] `cargo test -p agentrun-remote` and `python3 scripts/verify.py` pass on the repair's build.
-      Verified on main at b73f6bd: the workspace's tests on macOS and in an aarch64 Linux VM (root-only tests included), and
+      Verified on main at e05e29a: the workspace's tests on macOS and in an aarch64 Linux VM (root-only tests included), and
       every `verify.py` gate but cargo-deny, e2b-conformance, doc-commands and store-postgres.
 
 ## References

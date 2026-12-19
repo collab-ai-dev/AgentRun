@@ -7,7 +7,7 @@ status: closed
 opened: 2026-12-13
 milestone: none
 closed: 2026-12-17
-resolution: fixed in 3d02b73 (the instance mark is read through the agent's exec, not the shell service, and read twice before a fault) and in ce4c068 (the usable probe through the image's shell service takes the answer's own line among the output's lines, with the terminal's control sequences removed, so an echo beside the output passes); the lab check, `r1.burst.1000` on Firecracker over a full run, is carried by issue 0235
+resolution: fixed in 3d02b73 (the instance mark is read through the agent's exec, not the shell service, and read twice before a fault) and in 7569e55 (the usable probe through the image's shell service takes the answer's own line among the output's lines, with the terminal's control sequences removed, so an echo beside the output passes); the lab check, `r1.burst.1000` on Firecracker over a full run, is carried by issue 0235
 ---
 
 ## Summary
@@ -44,7 +44,7 @@ before its output, and may wrap either in control sequences, so the answer's lin
 
 Main (`3d02b73`) took the instance check off that channel: each guest's mark is written and read back through the agent's exec
 (`steps::exec`), which answers the command's own output, and a read that does not parse is read again before it counts as a fault.
-ce4c068 follows sandbox-lab's usable probe through the shell service again (`app::shell`, the command `echo $((6 * 7))`), and
+7569e55 follows sandbox-lab's usable probe through the shell service again (`app::shell`, the command `echo $((6 * 7))`), and
 `shell_answered` passes when the service answered `success`, an exit code of 0 (or a completed status), and any line of the
 output that is exactly `42` once the terminal's CSI and OSC sequences (an OSC sequence ends at BEL or at the string terminator,
 `ESC \`) and other control characters are removed; the mark is read with `cat` through the agent's exec, exactly one line, twice

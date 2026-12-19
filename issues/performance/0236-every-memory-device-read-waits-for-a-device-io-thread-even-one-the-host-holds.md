@@ -16,7 +16,7 @@ restores at once, the fill not waited for) on the lab host: 1,000 restores of 20
 against sandbox-lab's 351 to 370 ms. Every memory-device read waited for a device I/O thread, even one whose bytes the host already
 held.
 
-In progress: the main repair on feat/vmtest. Every located cause is closed in 194f2b8; the cell has not been run again.
+In progress: the main repair on feat/vmtest. Every located cause is closed in 394d781; the cell has not been run again.
 
 ## Environment
 
@@ -49,7 +49,7 @@ future on its 64-worker device runtime, refuses to wait on the serving thread, a
 Build 20 on feat/align made the device-reads runtime, and main carries its shape: a memory read the node holds is answered on its
 ring thread (`MemoryReads::read_now`, `crates/runtime/remote/src/driver/reads.rs`); a read that waits is a task of the device
 reads' runtime within a 256 MiB room for its buffers (`docs/node/remote-process.md`, the threads table and the memory bound). Five
-causes remained on main, each closed in 194f2b8:
+causes remained on main, each closed in 394d781:
 
 1. **A waiting read took room capped at the room's free bytes, not at its size.** `DetachedRoom::units_for` gave a read the
    free units, at least one, so under a full room, the burst it exists for, a 512 KiB read waited for one 4 KiB unit and then made

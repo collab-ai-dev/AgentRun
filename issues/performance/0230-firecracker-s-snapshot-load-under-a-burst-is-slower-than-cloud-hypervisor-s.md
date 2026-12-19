@@ -52,7 +52,7 @@ runtime with a connection and an HTTP/1.1 handshake of its own, while the restor
 A restore's load sends up to five calls in turn before `PUT /snapshot/load` answers (`restore_calls`), so under a burst of 32
 each call waited for a runtime worker that the burst's other work kept busy. Cloud Hypervisor's client ran each call on its calling thread over a blocking socket, which is why its load was the
 faster of the two. Main (`3d02b73`) runs Firecracker's calls on their calling thread and sends a restore's calls before its
-guest runs over one connection (`ApiConnection`); feat/vmtest (83e0f38) adds the client's `EINTR` retries and deadlines.
+guest runs over one connection (`ApiConnection`); feat/vmtest (8902700) adds the client's `EINTR` retries and deadlines.
 
 The memory read advice is not the load's cost: it is taken by the load and changes how the guest's later faults read. On
 Firecracker a memory of local files reads a page at a time from `burst_restores_at` (10) unanswered restores, as the design sets
@@ -61,20 +61,20 @@ serve.
 
 What is left is the measurement. The 1,522 was not like-for-like with sandbox-lab's 1,909 (issue 0235): the levels' burst of
 tree C retried refusals and tolerated failures where sandbox-lab's first error aborts, its rate window opened at a create's answer
-rather than at a completion after its kill, and its stocks were newer than the reference's. Since ce4c068 the `snapshot` level's
+rather than at a completion after its kill, and its stocks were newer than the reference's. Since 7569e55 the `snapshot` level's
 burst follows sandbox-lab's: client retries off, the first error aborts the run, a completion is a create and its kill both
 answered, and the rate runs from the first completion to the last; a rate from it decides against M-92.
 
 ## Proposed next steps
 
-- Run the `snapshot` level's burst of ce4c068 on a release build on the lab host on both backends, sandbox-lab's command line
+- Run the `snapshot` level's burst of 7569e55 on a release build on the lab host on both backends, sandbox-lab's command line
   beside it, and split the snapshot load by its API calls.
 - If Firecracker stays below 1,909 a second, profile the load's calls under the burst.
 
 ## Acceptance criteria
 
 - [x] A Firecracker restore's calls run on their calling thread over one connection.
-- [x] The `snapshot` level's burst measures what sandbox-lab's measures (ce4c068).
+- [x] The `snapshot` level's burst measures what sandbox-lab's measures (7569e55).
 - [ ] Firecracker's snapshot burst at M-92's shape, on a release build, reaches 1,909 creates a second.
 - [ ] Its snapshot load under the burst is no slower than Cloud Hypervisor's.
 

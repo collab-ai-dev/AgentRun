@@ -7,7 +7,7 @@ status: closed
 opened: 2026-12-08
 milestone: M8
 closed: 2026-12-18
-resolution: fixed in 95f4b56 (each stocked VMM's ruleset grants its own directory of each delta root, never `vms/`); its privileged test runs and passes since 5234b1b
+resolution: fixed in 95f4b56 (each stocked VMM's ruleset grants its own directory of each delta root, never `vms/`); its privileged test runs and passes since c9a9819
 ---
 
 ## Summary

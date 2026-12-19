@@ -7,7 +7,7 @@ status: closed
 opened: 2026-12-11
 milestone: M6
 closed: 2026-12-17
-resolution: fixed in 3d02b73 (starts take stocked and started-ahead devices) and in 194f2b8 (the stock refills where the kernel states no device limit, a restart keeps every valid stocked device, deletions wait for the settle after the last start, a started-ahead kind of count 0 is not kept)
+resolution: fixed in 3d02b73 (starts take stocked and started-ahead devices) and in 394d781 (the stock refills where the kernel states no device limit, a restart keeps every valid stocked device, deletions wait for the settle after the last start, a started-ahead kind of count 0 is not kept)
 ---
 
 ## Summary
@@ -55,7 +55,7 @@ use: `PlaneStock` (`crates/runtime/remote/src/driver/stock.rs`) keeps devices ad
 threads, under device marks and records; `StartedAhead` (`crates/runtime/remote/src/driver/ahead.rs`) keeps devices started
 ahead.
 
-Main still missed the stock in four ways, each fixed in 194f2b8:
+Main still missed the stock in four ways, each fixed in 394d781:
 
 - `KernelHost::room` failed where `/sys/module/ublk_drv/parameters/ublks_max` is missing, and the count read the failure as a
   host with no room, so no refill ever added and every start paid `ADD_DEV`. A missing limit is now no host limit
@@ -86,7 +86,7 @@ and added again after the restart.
 - [x] A started-ahead kind of count 0 counts no miss.
 - [x] `cargo test -p agentrun-remote -p agentrun-ublk` (`driver/stock.test.rs`, `driver/ahead.test.rs`) and
       `python3 scripts/verify.py` pass on the repair's build.
-      Verified on main at b73f6bd: the workspace's tests on macOS and in an aarch64 Linux VM (root-only tests included), and
+      Verified on main at e05e29a: the workspace's tests on macOS and in an aarch64 Linux VM (root-only tests included), and
       every `verify.py` gate but cargo-deny, e2b-conformance, doc-commands and store-postgres.
 
 ## References

@@ -7,7 +7,7 @@ status: closed
 opened: 2026-12-11
 milestone: M6
 closed: 2026-12-17
-resolution: fixed in 3d02b73 (the remote process's shared decoded block cache) and in 194f2b8 (the cache's accounting, lock recovery and check repaired; decode buffers reused across threads)
+resolution: fixed in 3d02b73 (the remote process's shared decoded block cache) and in 394d781 (the cache's accounting, lock recovery and check repaired; decode buffers reused across threads)
 ---
 
 ## Summary
@@ -52,7 +52,7 @@ The located cause on feat/align was the missing cache: no code built one from `r
 `DecodedCache` (`crates/runtime/remote/src/decoded.rs`), composed in `crates/runtime/remote/src/compose.rs` unless the setting
 is 0, behind the layer codec's `DecodedBlocks` trait.
 
-Main's cache had faults of its own, each fixed in 194f2b8:
+Main's cache had faults of its own, each fixed in 394d781:
 
 - Under a shard's write lock each insert at capacity summed the small queue's bytes and each returning key walked the ghost
   list (both O(n)). The small queue's bytes are kept up to date, and the ghosts are a map with an order queue.
@@ -77,7 +77,7 @@ None in the code. The cache's hit rate and held bytes are read off `agentrun_rem
 - [x] A check of what the cache holds counts no read.
 - [x] `cargo test -p agentrun-remote -p agentrun-layer-codec` (`decoded.test.rs`, `buffers.test.rs`) and
       `python3 scripts/verify.py` pass on the repair's build.
-      Verified on main at b73f6bd: the workspace's tests on macOS and in an aarch64 Linux VM (root-only tests included), and
+      Verified on main at e05e29a: the workspace's tests on macOS and in an aarch64 Linux VM (root-only tests included), and
       every `verify.py` gate but cargo-deny, e2b-conformance, doc-commands and store-postgres.
 
 ## References

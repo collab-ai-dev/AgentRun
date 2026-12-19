@@ -7,7 +7,7 @@ status: closed
 opened: 2026-12-11
 milestone: M5
 closed: 2026-12-17
-resolution: fixed in 3d02b73 (both backends run a leaf keeper that keeps `pool.process.ready_leaves` and removes retired leaves off the teardown's path) and in 83e0f38 (the keeper removes a half-made leaf, counts a missing leaf as removed, counts a removal that gives up, and warns of failed makes only as they double)
+resolution: fixed in 3d02b73 (both backends run a leaf keeper that keeps `pool.process.ready_leaves` and removes retired leaves off the teardown's path) and in 8902700 (the keeper removes a half-made leaf, counts a missing leaf as removed, counts a removal that gives up, and warns of failed makes only as they double)
 ---
 
 ## Summary
@@ -54,7 +54,7 @@ The located causes were the target of 0 (`LeafPool::new(0)` in `crates/vmm/firec
 Cloud Hypervisor's driver. Main runs a `LeafKeeper` (`crates/vmm/driver/src/jail/cgroup.rs`) on a thread of its own on each
 backend (`fc-leaves`, `ch-leaves`), kept at `pool.process.ready_leaves`, and both drivers retire leaves to it.
 
-The keeper had faults that emptied the stock on a host that refuses a leaf's weight, each fixed in 83e0f38:
+The keeper had faults that emptied the stock on a host that refuses a leaf's weight, each fixed in 8902700:
 
 - `CgroupLeaf::make` makes the directory, writes `cpu.weight`, then adds a resizable leaf's vCPU child. A later step's failure
   left the directory behind, and nothing removed it while the process lived. On a host where `cpu.weight` cannot be written

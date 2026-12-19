@@ -7,7 +7,7 @@ status: closed
 opened: 2026-12-11
 milestone: M6
 closed: 2026-12-17
-resolution: fixed in 3d02b73 (the remote process sets each memory device's read-ahead as it presents it) and in 194f2b8 (the read-ahead's repeats run on the serving runtime, off the device reads' runtime)
+resolution: fixed in 3d02b73 (the remote process sets each memory device's read-ahead as it presents it) and in 394d781 (the read-ahead's repeats run on the serving runtime, off the device reads' runtime)
 ---
 
 ## Summary
@@ -45,7 +45,7 @@ Writing the device's `queue/read_ahead_kb` instead freezes its queue on kernels 
   started for its restore, and once for a device a replacement process takes back (`ctx.resume`). Disk bases and image
   devices get no set.
 - On main the repeats were a task of the device reads' runtime, which the design keeps for guest reads that wait
-  (`docs/node/remote-process.md`, the threads table: "no fill, fetch or publication shares" it). Since 194f2b8
+  (`docs/node/remote-process.md`, the threads table: "no fill, fetch or publication shares" it). Since 394d781
   `found_memory` hands `give_read_ahead` the driver's serving runtime (`self.runtime`), as it does the playback fetch, and the
   doc of the `device_reads` field says that no read-ahead setting or other background work is spawned on it.
 
@@ -68,7 +68,7 @@ From UB-7: the host's window (4 MiB; bursts 50 to 220 ms slower with devices sta
 - [x] No read-ahead repeat and no playback fetch runs on the device reads' runtime
       (`a_memory_device_s_playback_fetch_runs_on_the_serving_runtime`).
 - [x] `cargo test -p agentrun-remote` and `python3 scripts/verify.py` pass on the repair's build.
-      Verified on main at b73f6bd: the workspace's tests on macOS and in an aarch64 Linux VM (root-only tests included), and
+      Verified on main at e05e29a: the workspace's tests on macOS and in an aarch64 Linux VM (root-only tests included), and
       every `verify.py` gate but cargo-deny, e2b-conformance, doc-commands and store-postgres.
 
 ## References

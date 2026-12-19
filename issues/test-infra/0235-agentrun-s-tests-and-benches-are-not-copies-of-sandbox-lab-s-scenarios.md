@@ -17,9 +17,9 @@ take yet fails by name. When this record was opened none did. The bench crate's 
 harness (`crates/tools/bench/tests/acceptance`) measured and judged in shapes of its own. Its numbers were compared with
 sandbox-lab's evidence as though the scenarios matched.
 
-In progress: the main repair on feat/vmtest. The drill scripts follow sandbox-lab's scenarios since 0d22ae6, and the product gaps
-they found are closed in 390bd6d; the levels and the cold populations take sandbox-lab's flags, defaults and assertions since
-ce4c068; `r1.burst` runs sandbox-lab's `whole` page-cache arm and splits a guest's idle cost by part since 14581e5, and the origin
+In progress: the main repair on feat/vmtest. The drill scripts follow sandbox-lab's scenarios since fcd3e8b, and the product gaps
+they found are closed in 10626cd; the levels and the cold populations take sandbox-lab's flags, defaults and assertions since
+7569e55; `r1.burst` runs sandbox-lab's `whole` page-cache arm and splits a guest's idle cost by part since 715d4db, and the origin
 populations take warm bursts. What is left: the levels and benches AgentRun cannot run yet (each refused by name), the application
 burst's bench, a run of every drill and bench on the lab host beside sandbox-lab's, and the lab checks that issues closed on
 their code and tests left to that run (the last criterion).
@@ -97,7 +97,7 @@ Main's rebuild (`3d02b73`) kept the binaries but lost much of their alignment:
 | Levels | `supply`, `density`, `warm`, `arrival` and the burst's rate redefined; the SDK's default retry kept where sandbox-lab sets none; the `snapshot` level's build and assertions, the no-stock check, the target gate and the baseline band (10 runs at least, pressure stall information) gone; flags renamed and defaults changed; tests from 22 to 9 (arguments), 20 to 5 (report) and 14 to 6 (baseline), the run and stock tests deleted |
 | Cold populations | `scripts/origin-populations.sh` passed `--remote-memory <backend>` to a flag that takes no value, so every cell failed to parse; it read `restore_us.p50` and `burst_restore_us.*`, which nothing wrote; Cloud Hypervisor refused and Firecracker hard-coded; placed creates not sent as `TryCreate`; `--verify-recapture` without its digest, warm bursts and the outage mode refused; checkpoints made once for all rounds, so later rounds were not cold; the stage and pager figures gone; reads with `cat`, not direct `dd`; defaults changed (samples 30 to 1, checkpoints from the concurrency to 1, the fill from half the guest to 128 MiB); tests from 38 to 16 |
 
-ce4c068 brings both back to sandbox-lab's: the levels follow the design's definitions with client retries off, the `snapshot`
+7569e55 brings both back to sandbox-lab's: the levels follow the design's definitions with client retries off, the `snapshot`
 level restores the startup snapshot, each level checks that no stock serves it, and the target gate and the baseline band (at least
 10 exclusive reports) return; the cold populations take the realizations `served`, `assembled` or `any` and both VMMs, sandbox-lab's
 defaults (1 warm-up, 30 samples, one fresh checkpoint per restore, a fill of half the guest), a read-back with direct `dd` and a
@@ -151,7 +151,7 @@ safer host handling, the run's report files. A drill is held to the scenario, no
 the second pass's line counts and a per-file diff against sandbox-lab are not this record's measure; the
 lab run of `scripts/regression.sh` beside sandbox-lab's is.
 
-The scripts repair of 2026-12-17 (committed on feat/vmtest in 0d22ae6) brought the scripts to that:
+The scripts repair of 2026-12-17 (committed on feat/vmtest in fcd3e8b) brought the scripts to that:
 
 | Area | What the scripts now do |
 |---|---|
@@ -182,7 +182,7 @@ numbers and their gap are issue 0238.
 | Times | create (API answer), ready (gateway ping through ingress), usable (shell and business id); connections stand before the burst | `--connect-in-burst` is not offered |
 | After the burst | 120 s idle, each guest's own mark, 1,000 deletes at once | `--verify-instances` is partly covered by the mark check |
 | Disks | two data directories, one on each NVMe (`AGENTRUN_ACCEPTANCE_DATA_DISK`), as `DISKS=2` | none |
-| Page cache | each arm runs `cold`, `first-reads` and `whole`: every file of the node evicted, then for `first-reads` each flat image's `read_first` runs read back in, and for `whole` every extent each flat image holds data in (since 14581e5) | sandbox-lab drops the host's whole page cache (`drop_caches`); the scenario evicts only the node's own files (`POSIX_FADV_DONTNEED`), because the lab host is shared |
+| Page cache | each arm runs `cold`, `first-reads` and `whole`: every file of the node evicted, then for `first-reads` each flat image's `read_first` runs read back in, and for `whole` every extent each flat image holds data in (since 715d4db) | sandbox-lab drops the host's whole page cache (`drop_caches`); the scenario evicts only the node's own files (`POSIX_FADV_DONTNEED`), because the lab host is shared |
 | Starts lane | `node.lanes.starts = 256` | none |
 | Per-arm phases | none | sandbox-lab scrapes the control process before and after each arm (`arm_phases`: lane wait, operation and phase histograms, reads ahead) |
 | Build | none | sandbox-lab's drills build `--release`. The Rust acceptance runs the `agentrund` beside its test binary, a debug build, because its kill points break on function symbols, which the release profile strips (issue 0137) |
@@ -190,7 +190,7 @@ numbers and their gap are issue 0238.
 The last row is likely the largest. A burst measured on an unoptimized node compares with no
 number of sandbox-lab's (issue 0238).
 
-The table is the scenario of 2026-12-13. Since ce4c068 the scenario also probes usable through the image's shell service as
+The table is the scenario of 2026-12-13. Since 7569e55 the scenario also probes usable through the image's shell service as
 sandbox-lab does, opens a connection for each create before the clock starts, sends each create once, and checks that each
 guest was served from its startup checkpoint.
 
@@ -240,7 +240,7 @@ names it `agentrun-egress-<32 hex digits>.service`.
 
 ### Product gaps the drills found
 
-The drill scripts of 0d22ae6 made these checks, each a product gap that failed until the product closed it:
+The drill scripts of fcd3e8b made these checks, each a product gap that failed until the product closed it:
 
 - A node holds no pushed tools image and evicts none (the control process's toolkit push): main's node targets
   keep templates only.
@@ -252,9 +252,9 @@ The drill scripts of 0d22ae6 made these checks, each a product gap that failed u
 - The cold bench sends one rootfs realization (sandbox-lab's `any` needs both), reports no usable time for a
   burst's restores and no pager peak.
 
-390bd6d closes the first five: the node holds and evicts pushed tools images and kernels, a resume that names a size is resized
+10626cd closes the first five: the node holds and evicts pushed tools images and kernels, a resume that names a size is resized
 or refused above the tenant's ceiling, an archived pause answers 202 with its operation, each egress worker serves its metrics on
-a private socket, and replica rounds are counted by outcome with a restore logging how it mapped its memory. ce4c068 closes the
+a private socket, and replica rounds are counted by outcome with a restore logging how it mapped its memory. 7569e55 closes the
 sixth: the cold bench takes the realizations `served`, `assembled` or `any`, times a burst's restores to a first guest command,
 and reports the remote process's peak (VmHWM, Pss, threads).
 
@@ -283,11 +283,11 @@ Cloud Hypervisor failed its two bursts (issue 0233). These are the harness's own
 ## Acceptance criteria
 
 - [x] `agentrun-bench` takes sandbox-bench's flags and defaults for the levels `warm`, `snapshot` (with its burst), `template`,
-      `exec`, `supply`, `density`, `arrival` and `fanout`, and refuses each other level by name (ce4c068).
+      `exec`, `supply`, `density`, `arrival` and `fanout`, and refuses each other level by name (7569e55).
 - [ ] `agentrun-bench` runs every level sandbox-bench runs.
 - [ ] `agentrun-bench-origin-restore` and `scripts/origin-populations.sh` reproduce the reference cells (1, 4, 8, 20, 128
       checkpoints; head, hot, full).
-- [x] The 36 drills follow sandbox-lab's steps and assertions, each step AgentRun lacks failing by name (0d22ae6).
+- [x] The 36 drills follow sandbox-lab's steps and assertions, each step AgentRun lacks failing by name (fcd3e8b).
 - [ ] The 36 drills run against AgentRun on the lab host, with `scripts/regression.sh`'s verdict table beside sandbox-lab's.
 - [ ] Each reference number is measured on the lab with the same command line and beaten.
 - [ ] The repair's lab run settles the lab checks of the issues closed on their code and tests: 0226 (with a stock of 16,

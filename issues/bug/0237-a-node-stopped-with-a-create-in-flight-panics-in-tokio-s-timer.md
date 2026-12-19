@@ -7,7 +7,7 @@ status: closed
 opened: 2026-12-12
 milestone: M3
 closed: 2026-12-17
-resolution: fixed in a99bc0f, 2c902d0 and cf78a85 (the stop cancels every start in flight and waits, for what is left of its drain and at least a second, until no call holds a lane, before the runtime shuts down); the lab check, `v03.cancellation` on both backends, is carried by issue 0235
+resolution: fixed in 2e15b4b, 0b2b5df and 22fe87e (the stop cancels every start in flight and waits, for what is left of its drain and at least a second, until no call holds a lane, before the runtime shuts down); the lab check, `v03.cancellation` on both backends, is carried by issue 0235
 ---
 
 ## Summary
@@ -58,12 +58,12 @@ runtime's time driver shut down panics. Aborting the server task does not stop t
 The fix keeps the stop's order and the VMMs running for adoption:
 
 - `Attempts::cancel_all` (`crates/runtime/node/src/engine/attempts.rs`) cancels every running attempt, so each wait of its start
-  sees the cancel at its next poll; `Lanes::busy` counts the calls that hold a lane's place (a99bc0f).
+  sees the cancel at its next poll; `Lanes::busy` counts the calls that hold a lane's place (2e15b4b).
 - `Engine::halt_and_drain(until)` (`crates/runtime/node/src/engine/mod.rs`) cancels the starts in flight, halts, and waits until
-  no call holds a place or `until` passes, answering the calls still in flight (2c902d0).
+  no call holds a place or `until` passes, answering the calls still in flight (0b2b5df).
 - `ControlProcess::stop` runs it from `spawn_blocking` for what is left of the drain and at least a second, and warns of the calls
-  that still run (cf78a85); `agentrund`'s `main` shuts the runtime down with `shutdown_timeout(1 s)`, so a blocking call still
-  running holds the exit for a second at most (a99bc0f).
+  that still run (22fe87e); `agentrund`'s `main` shuts the runtime down with `shutdown_timeout(1 s)`, so a blocking call still
+  running holds the exit for a second at most (2e15b4b).
 
 ## Proposed next steps
 

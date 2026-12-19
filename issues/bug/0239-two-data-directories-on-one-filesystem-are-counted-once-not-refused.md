@@ -7,7 +7,7 @@ status: closed
 opened: 2026-12-13
 milestone: M2
 closed: 2026-12-17
-resolution: fixed in cf78a85 (the start resolves every data directory, hydration directory and named volume to its device, refuses two on one filesystem, and gives each directory the role of the volume on its device) with the tests of a99bc0f
+resolution: fixed in 22fe87e (the start resolves every data directory, hydration directory and named volume to its device, refuses two on one filesystem, and gives each directory the role of the volume on its device) with the tests of 2e15b4b
 ---
 
 ## Summary
@@ -52,7 +52,7 @@ fault: a volume named at `/data` gave its role to a data directory on a separate
 disk could be refused as internal, or sold under the wrong role. sandbox-lab resolves every volume and directory to its device and
 refuses each mismatch.
 
-cf78a85 adds `resolve_filesystems` (`crates/runtime/daemon/src/control.rs`), run as the node starts. It
+22fe87e adds `resolve_filesystems` (`crates/runtime/daemon/src/control.rs`), run as the node starts. It
 resolves each data directory, each configured hydration directory (one not made yet by the directory it will be made in) and each
 named volume to its device, and refuses: two data directories, two hydration directories or two named volumes on one filesystem
 ("`<setting>` names `<a>` and `<b>`, which are one filesystem"); a volume that holds guests on no data directory's filesystem; an
