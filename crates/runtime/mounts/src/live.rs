@@ -8,7 +8,7 @@ use agentrun_domain::{GuestPath, ProviderName};
 use agentrun_identity::{ExecutionGeneration, SandboxId, Tenancy};
 use parking_lot::Mutex;
 
-use crate::declaration::MountName;
+use crate::declaration::{CacheLookups, LiveCache, MountName};
 use crate::error::{InfeasibleSnafu, Result, conflict, invalid};
 
 /// The gateway port of the first live mount; the `i`-th, in name order, is at `2049 + i`.
@@ -21,11 +21,6 @@ pub const NFS_BASE_OPTIONS: &str = "vers=3,hard,nolock,noacl,nosharecache,nodev,
 /// The options of an uncached live mount.
 pub const NFS_UNCACHED_OPTIONS: &str = "noac,lookupcache=none";
 
-/// The options of a cached live mount: attributes for up to 60 s, every lookup cached, no
-/// close-to-open check, so the guest may see another writer's change up to 60 s late.
-pub const NFS_CACHED_OPTIONS: &str =
-    "acregmin=3,acregmax=60,acdirmin=30,acdirmax=60,lookupcache=all,nocto";
-
 /// The gateway port of the `index`-th live mount, in name order.
 pub fn gateway_port(index: usize) -> Result<u16> {
     match u16::try_from(index)
@@ -37,18 +32,18 @@ pub fn gateway_port(index: usize) -> Result<u16> {
     }
 }
 
-/// The options of a live mount as the agent mounts it.
-pub fn nfs_options(read_only: bool, cached: bool) -> String {
+/// The options of a live mount as the agent mounts it: a cached one keeps what `cache` says, so
+/// the guest may see another writer's change up to its bound late (60 s where it names none).
+pub fn nfs_options(read_only: bool, cache: Option<LiveCache>) -> String {
     let mut options = String::from(NFS_BASE_OPTIONS);
     if read_only {
         options.push_str(",ro");
     }
     options.push(',');
-    options.push_str(if cached {
-        NFS_CACHED_OPTIONS
-    } else {
-        NFS_UNCACHED_OPTIONS
-    });
+    match cache {
+        Some(cache) => options.push_str(&cache.options()),
+        None => options.push_str(NFS_UNCACHED_OPTIONS),
+    }
     options
 }
 
@@ -98,6 +93,11 @@ pub struct GuestLiveMount {
     pub read_only: bool,
     /// Whether the node's rule caches the mount.
     pub cached: bool,
+    /// The bound of a cached mount's attributes its declaration names; the guest's default where
+    /// none.
+    pub cache_secs: Option<u32>,
+    /// Which lookups a cached mount keeps, where its declaration names it; every one where none.
+    pub cache_lookups: Option<CacheLookups>,
     /// The full option string.
     pub options: String,
     /// A mount of an earlier generation is detached and mounted again.

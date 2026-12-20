@@ -513,7 +513,7 @@ print("made")
 '
 
 # ---------------------------------------------------------------------------------------------
-create "a boot of the sentry template" --template acceptance
+create "a boot of the sentry template" --template acceptance --vcpus 1 --mem-mib 1024
 id="${created}"
 
 acc_note "1. a guest built with the sentry"
@@ -652,9 +652,9 @@ supervision_why="the agentrun CLI's sandbox exec has no --name or --restart opti
 # The agent refuses any confinement but the sentry's; no client here can ask for one.
 acc_unported "a hardened command is refused" "${confinement_why}"
 acc_unported "a bubblewrap sandbox is refused" "${confinement_why}"
-acc_unported "start flaky" "${supervision_why}"
+acc_unported "start flaky, supervised with restart on-failure" "${supervision_why}"
 acc_unported "a failing command is started again" "${supervision_why}"
-acc_unported "start bystander" "${supervision_why}"
+acc_unported "start bystander, supervised with restart on-failure" "${supervision_why}"
 acc_unported "a second command runs beside it" "${supervision_why}"
 
 acc_note "7. an OOM kill, a pause, and a startup snapshot"

@@ -69,6 +69,8 @@ fn scratch(name: &str) -> Declaration {
         snapshot_policy: SnapshotPolicy::Excluded,
         device_profile: None,
         cache: None,
+        cache_secs: None,
+        cache_lookups: None,
     })
     .unwrap()
 }
@@ -77,6 +79,7 @@ fn requested(declarations: Vec<Declaration>) -> LiveMounts {
     LiveMounts {
         mounts: declarations,
         live_fs: None,
+        hold_budget_ms: None,
     }
 }
 
@@ -568,6 +571,8 @@ fn a_cloud_hypervisor_boot_joins_a_host_directory_as_a_virtio_fs_device_detached
         snapshot_policy: SnapshotPolicy::Excluded,
         device_profile: None,
         cache: None,
+        cache_secs: None,
+        cache_lookups: None,
     })
     .unwrap();
     let sandbox = crate::testing::sandbox();
@@ -650,6 +655,8 @@ fn a_live_filesystem_on_a_backend_without_hotplug_refuses_the_capture() {
         snapshot_policy: SnapshotPolicy::Excluded,
         device_profile: None,
         cache: None,
+        cache_secs: None,
+        cache_lookups: None,
     })
     .unwrap();
     let sandbox = crate::testing::sandbox();

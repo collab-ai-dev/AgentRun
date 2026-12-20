@@ -31,6 +31,7 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -416,8 +417,10 @@ impl Fills {
                     let run_key = key.clone();
                     tokio::spawn(async move {
                         let outcome = this.run(&job, target, &stop).await;
-                        sender.send_replace(Some(outcome));
+                        // The run is over before its outcome is out: a request of its key from
+                        // here on runs again, and every caller that joined it gets this outcome.
                         this.running.lock().remove(&run_key);
+                        sender.send_replace(Some(outcome));
                     });
                     (
                         receiver,
@@ -834,20 +837,8 @@ pub(crate) async fn assemble(
             let mut buf = spare.pop().unwrap_or_default();
             buf.resize(len as usize, 0);
             reads.spawn(async move {
-                // What the node holds is copied on a blocking thread, not a runtime worker.
-                if broker.holds(&object, offset, len) {
-                    let held = broker.clone();
-                    let (answer, back) = tokio::task::spawn_blocking(move || {
-                        let answer = held.read_held(&object, offset, &mut buf, kind);
-                        (answer, buf)
-                    })
-                    .await
-                    .map_err(|e| e.to_string())?;
-                    buf = back;
-                    if matches!(answer, Ok(true)) {
-                        return Ok((offset, buf));
-                    }
-                }
+                // What the node holds is read here without waiting; a local read that may wait
+                // runs on a blocking thread under a waiting-read permit; the rest is fetched.
                 broker
                     .read(&object, offset, &mut buf, kind)
                     .await
@@ -950,24 +941,49 @@ async fn copy_whole(
     };
     let copied = tokio::task::spawn_blocking(move || {
         let copy = cache.copy_whole(&reference, &target)?;
-        let hashed = match (copy, verify) {
-            (WholeCopy::Copied, true) => Some(hash_file(&target, reference.size)?),
-            _ => None,
+        let hashed = if verify && copy == WholeCopy::Copied {
+            Some(hash_file(&target, reference.size)?)
+        } else {
+            None
         };
         Ok::<_, io::Error>((copy, hashed))
     })
     .await;
     match copied {
-        Ok(Ok((WholeCopy::Copied, hashed))) => Copied::Whole(hashed),
-        Ok(Ok((WholeCopy::Failed { chunk }, _))) => {
-            let _ = broker
-                .withdraw(object, chunk.saturating_mul(CHUNK), CHUNK)
-                .await;
+        Ok(Ok((WholeCopy::Copied, hashed))) => {
+            broker.count_whole_copy(object.chunks(), 0);
+            Copied::Whole(hashed)
+        }
+        Ok(Ok((WholeCopy::Failed { chunks }, _))) => {
+            // Every corrupt chunk is counted and withdrawn at once, run by run, so the reading
+            // extent by extent that follows fetches them all again.
+            broker.count_whole_copy(0, chunks.len() as u64);
+            for run in chunk_runs(&chunks) {
+                let _ = broker
+                    .withdraw(
+                        object,
+                        run.start.saturating_mul(CHUNK),
+                        (run.end - run.start).saturating_mul(CHUNK),
+                    )
+                    .await;
+            }
             Copied::Spoiled
         }
         Ok(Ok((WholeCopy::NotWhole, _))) => Copied::Not,
         Ok(Err(_)) | Err(_) => Copied::Spoiled,
     }
+}
+
+/// Sorted chunk indexes joined into runs of neighbours.
+fn chunk_runs(chunks: &[u64]) -> Vec<Range<u64>> {
+    let mut runs: Vec<Range<u64>> = Vec::new();
+    for &chunk in chunks {
+        match runs.last_mut() {
+            Some(run) if run.end == chunk => run.end = chunk + 1,
+            _ => runs.push(chunk..chunk + 1),
+        }
+    }
+    runs
 }
 
 /// The digest of `size` bytes of `file` from its start.

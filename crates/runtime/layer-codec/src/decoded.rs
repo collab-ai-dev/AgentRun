@@ -35,9 +35,11 @@ pub trait DecodedBlocks: Send + Sync {
     /// Keeps `block` under `key`; a block already kept under it stays.
     fn insert(&self, key: &BlockKey, block: &Arc<Decoded>);
 
-    /// Whether the block `key` names is kept.
+    /// Whether the block `key` names is kept. A check counts nothing: it is no read, and marks
+    /// no block as read. A cache that does not answer holds nothing as far as a check knows.
     fn contains(&self, key: &BlockKey) -> bool {
-        self.get(key).is_some()
+        let _ = key;
+        false
     }
 }
 

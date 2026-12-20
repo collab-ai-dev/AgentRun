@@ -463,6 +463,24 @@ for 16 echoing connections.
 | Seccomp | None new: the VMM thread already controls its loop's epoll, and the backend no longer creates one |
 | Cost | Accepted by the owner: with the VMM's threads on two NUMA nodes, bulk vsock transfers are up to a quarter slower; on one NUMA node the loop makes fewer calls and transfers no slower (M-309) |
 
+## Vsock half-close
+
+**Problem.** The guest agent copies a port stream both ways with half-close
+([contracts/guest-wire.md](../contracts/guest-wire.md)). Upstream records a guest's `VSOCK_OP_SHUTDOWN` with
+only the SEND flag and does nothing more, so the host stream's peer never reads the end of a reply whose guest
+service closed: an HTTP/1.0 call through the owner ingress ends only at the relay's 610 s idle cut, holding its
+forward slot and its host connection all that time. The other way, an end of stream read from the host stream
+sends the guest a shutdown with both flags, so a client that half-closes after its request loses the reply.
+Cloud Hypervisor at its pin passes both.
+
+| Item | Specification |
+|---|---|
+| Behavior | A guest shutdown with SEND only shuts down the write side of the host stream (`shutdown(SHUT_WR)`) once the connection's TX buffer has drained into it; until then the flush that drains the buffer issues it, once. An end of stream read without EPOLLHUP is the host peer's half-close: the guest gets a shutdown with SEND only, the connection becomes `LocalHalfClosed`, the guest's data and credit requests are served as before, and the connection waits for EPOLLHUP instead of EPOLLIN, which the end of stream would raise forever. EPOLLHUP then sends the full shutdown (RCV and SEND) and arms the shutdown timer, without waiting for credit. A guest send-side shutdown in `LocalHalfClosed`, or a host half-close after the guest's, ends the connection (`VSOCK_OP_RST`) once the TX buffer has drained. An end of stream read with EPOLLHUP is a full close, as upstream. EPOLLRDHUP is not asked for: it is the half-close itself |
+| State | None: connections are not saved, and a restored guest's are reset ([Vsock reset on restore](#vsock-reset-on-restore)) |
+| Failure | A failed `shutdown` is logged (rate-limited) and not retried; the stream then ends as upstream's does. A host peer that never hangs up after its half-close keeps the connection until the guest closes its side |
+| Seccomp | The `vmm` filter allows `shutdown` with `how == SHUT_WR`, on the VMM thread that runs the vsock backend |
+| Cost | One flag check per guest packet and per flush; one `shutdown` call per guest half-close |
+
 ## Restored clock
 
 The node never asks a load for `clock_realtime`. The VMM sets the saved kvm-clock with no flag, so a restored

@@ -164,6 +164,15 @@ pub fn start(
                     let fetched = runtime.block_on(fetch.finish());
                     log_fetch(backing, &fetched);
                 } else {
+                    // The fetch is ended unfinished; a warm that failed before names the cause
+                    // the guest's reads of its bytes will meet.
+                    if let Some(error) = fetch.first_failure() {
+                        tracing::warn!(
+                            backing,
+                            %error,
+                            "a memory device's fetch had warms that failed before its prefault stopped"
+                        );
+                    }
                     drop(fetch);
                 }
             }

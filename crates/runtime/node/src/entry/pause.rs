@@ -507,7 +507,7 @@ pub(crate) fn run_pause<D: Driver + 'static>(
     // the capture smaller.
     let disks_alone = run.filesystem_only();
     if prepared.is_ok() && disks_alone {
-        crate::entry::disk_pause::quiesce(core, &target, operation);
+        crate::entry::disk_pause::quiesce(core, &target, operation, hold_budget(core, &pausing));
     } else if prepared.is_ok()
         // After rounds no reclaim runs: the rounds copied the page cache already, and a sync
         // would write it again into the stop's disk layer.
@@ -515,7 +515,7 @@ pub(crate) fn run_pause<D: Driver + 'static>(
         && let Err(error) = core.guest.prepare_capture(
             &target,
             run.drop_page_cache,
-            core.settings.reclaim_step_budget,
+            hold_budget(core, &pausing),
         )
     {
         tracing::info!(%sandbox, %error, "the guest did not shed memory before its capture");
@@ -842,4 +842,15 @@ pub(crate) fn seal_failed<D: Driver + 'static>(
         None,
     )?;
     Ok(error)
+}
+
+/// How long the guest's hold before a capture may take, each of its steps: the budget the
+/// sandbox's live filesystem names (its sync writes back what the workload stored through a
+/// shared mapping of a live mount's file), else the node's reclaim step budget.
+pub(crate) fn hold_budget<D: Driver + 'static>(core: &Core<D>, entry: &SandboxEntry) -> Duration {
+    crate::entry::slots::mounts_of(entry)
+        .and_then(|mounts| mounts.hold_budget_ms)
+        .map_or(core.settings.reclaim_step_budget, |ms| {
+            Duration::from_millis(u64::from(ms))
+        })
 }

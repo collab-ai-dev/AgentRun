@@ -52,8 +52,8 @@ pub(crate) async fn run(job: FetchJob) {
         Err(reason) => {
             job.broker.stats.count(Read::SourceFailures, 1);
             job.flight.finish(FlightEnd::Failed(reason.into()));
-            job.flight.end_write();
             job.broker.remove_flight(&job.entry, &job.flight);
+            job.flight.end_write(false);
         }
     }
 }
@@ -386,13 +386,17 @@ async fn attempt(
         },
         None => None,
     };
+    if slot.seeded {
+        crate::metrics::METRICS.seeded_read();
+    }
     let outcome = tokio::time::timeout_at(attempt_end, async {
         let mut body = slot.source.fetch(request).await?;
         let mut offset = from;
         while let Some(frame) = body.next().await? {
             let len = frame.len() as u64;
-            let kept = flight.deliver(offset, frame);
-            broker.stats.count(Read::FetchedBytes, kept);
+            flight.deliver_counted(offset, frame, |kept| {
+                broker.stats.count(Read::FetchedBytes, kept);
+            });
             offset += len;
             if flight.end().is_some() {
                 break;
@@ -428,7 +432,9 @@ async fn attempt(
     outcome
 }
 
-/// Writes a complete run to the cache, then takes its flight out of the table.
+/// Writes a complete run to the cache, then takes its flight out of the table. The flight
+/// leaves the table before its write is marked over: work that waited for the write and looks
+/// again finds the run in the cache, or claims what is missing anew rather than this run again.
 async fn settle(job: &FetchJob, permit: Option<Permit>) {
     let broker = &job.broker;
     let flight = &job.flight;
@@ -437,8 +443,8 @@ async fn settle(job: &FetchJob, permit: Option<Permit>) {
     }
     let Some(cache) = broker.cache.clone() else {
         drop(permit);
-        flight.end_write();
         broker.remove_flight(&job.entry, flight);
+        flight.end_write(false);
         return;
     };
     let held = if flight.is_demand() {
@@ -448,8 +454,8 @@ async fn settle(job: &FetchJob, permit: Option<Permit>) {
             Some(room) => (Some(room), None),
             None => {
                 broker.stats.count(Read::CacheWritesSkipped, 1);
-                flight.end_write();
                 broker.remove_flight(&job.entry, flight);
+                flight.end_write(false);
                 return;
             }
         }
@@ -460,17 +466,33 @@ async fn settle(job: &FetchJob, permit: Option<Permit>) {
             permit,
         )
     };
-    if flight.begin_write() {
+    let stored = if flight.begin_write() {
         let object = job.object;
         let first = flight.run().start;
         let run = flight.segments();
-        let written =
-            tokio::task::spawn_blocking(move || cache.write_run(&object, first, &run)).await;
-        if !matches!(written, Ok(Ok(()))) {
+        // A blocking thread under a cache-write permit of the run's class: a guest's read never
+        // queues behind a write, and a write past its permits waits as a task.
+        let lane = if flight.is_demand() {
+            &broker.engine.guest_writes
+        } else {
+            &broker.engine.background_writes
+        };
+        let written = lane
+            .run(&broker.runtime, move || {
+                cache.write_run(&object, first, &run)
+            })
+            .await;
+        let stored = matches!(written, Some(Ok(())));
+        if !stored {
             broker.stats.count(Read::CacheWriteFailures, 1);
         }
-        flight.end_write();
-    }
+        Some(stored)
+    } else {
+        None
+    };
     drop(held);
     broker.remove_flight(&job.entry, flight);
+    if let Some(stored) = stored {
+        flight.end_write(stored);
+    }
 }

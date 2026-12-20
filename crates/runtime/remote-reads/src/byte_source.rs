@@ -50,6 +50,10 @@ impl ByteSource for BrokerObject {
         self.broker.holds(&self.object, offset, length)
     }
 
+    fn holds_now(&self, offset: u64, length: u64) -> bool {
+        self.broker.holds_now(&self.object, offset, length)
+    }
+
     fn read_held(&self, offset: u64, buf: &mut [u8]) -> Result<bool, ReadError> {
         self.broker.read_held(&self.object, offset, buf, self.kind)
     }

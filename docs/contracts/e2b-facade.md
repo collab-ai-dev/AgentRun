@@ -86,7 +86,7 @@ list, `GET /sandboxes/metrics`, logs, refreshes, `POST /sandboxes/{id}/resume`, 
 | `allow_internet_access`, `network.allowOut`, `network.denyOut` | One inline egress policy ([Egress translation](#egress-translation)) |
 | `network.allowPublicTraffic`, `secure` | Accepted and ignored: the daemon always requires its credential |
 | `network.maskRequestHost`, `network.rules`, `mcp` | `400`, naming the field |
-| `volumeMounts` | At most 16. Each `name` is `<provider>://<volume>[/<subpath>][?secret=&access=read_only\|exclusive\|shared_write&cache=]`, mounted as a live mount `vol<i>` over NFS that remounts on resume ([node/mounts.md](../node/mounts.md)) |
+| `volumeMounts` | At most 16. Each `name` is `<provider>://<volume>[/<subpath>][?secret=&access=read_only\|exclusive\|shared_write&cache=&cache_secs=&cache_lookups=all\|positive&hold_budget_ms=]`, each option at most once, mounted as a live mount `vol<i>` over NFS that remounts on resume ([node/mounts.md](../node/mounts.md)). `cache_secs` and `cache_lookups` are the mount's `cache_secs` and `cache_lookups`; `hold_budget_ms` is the sandbox's `live_fs.hold_budget_ms`, one value: two mounts that name two are `400` naming the second and "one value". The ranges, and whether the mount is cached, are the native create's rules |
 | any unknown field | `400` |
 
 The template version must run the SDK daemon (`start.envd: true`); otherwise `400` naming envd.

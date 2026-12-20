@@ -143,6 +143,14 @@ mod portable {
             }
             .fail()
         }
+
+        /// Holds a queue taken back from a VMM: this system has no TUN driver.
+        pub fn taken_back(_name: &IfName, _index: u32, _fd: std::os::fd::OwnedFd) -> Result<Self> {
+            UnsupportedSnafu {
+                what: "TAP devices",
+            }
+            .fail()
+        }
     }
 
     /// Writes a sysctl: this system has no `/proc/sys`.
@@ -452,6 +460,7 @@ mod linux {
     const TUNSETPERSIST: u64 = 0x4004_54cb;
     const TUNSETOFFLOAD: u64 = 0x4004_54d0;
     const TUNSETVNETHDRSZ: u64 = 0x4004_54d8;
+    const TUNGETIFF: u64 = 0x8004_54d2;
     const IFF_TAP: i16 = 0x0002;
     const IFF_NO_PI: i16 = 0x1000;
     const IFF_VNET_HDR: i16 = 0x4000;
@@ -479,6 +488,27 @@ mod linux {
             ));
         }
         Ok(())
+    }
+
+    /// The name and flags of the TAP a TUN descriptor is attached to, read back from the kernel.
+    #[allow(unsafe_code)]
+    fn tun_name(fd: &OwnedFd) -> Result<(String, i16)> {
+        use std::os::fd::AsRawFd;
+        let mut ifreq = [0u8; 40];
+        // SAFETY: `ifreq` is a live 40-byte buffer laid out as `struct ifreq`, which `TUNGETIFF`
+        // fills with the name and the flags and does not keep.
+        let result = unsafe { libc::ioctl(fd.as_raw_fd(), TUNGETIFF as _, ifreq.as_mut_ptr()) };
+        if result < 0 {
+            return Err(snafu::IntoError::into_error(
+                SystemSnafu {
+                    what: "reading a TUN descriptor's TAP",
+                },
+                std::io::Error::last_os_error(),
+            ));
+        }
+        let end = ifreq[..16].iter().position(|byte| *byte == 0).unwrap_or(16);
+        let name = String::from_utf8_lossy(&ifreq[..end]).into_owned();
+        Ok((name, i16::from_ne_bytes([ifreq[16], ifreq[17]])))
     }
 
     /// Makes the TAP survive its descriptor, sets the virtio header's size and the offloads a
@@ -582,6 +612,26 @@ mod linux {
             let fd = open_tun()?;
             tun_attach(&fd, name)?;
             tun_configure(&fd, false)?;
+            Ok(TapQueue {
+                fd,
+                name: name.clone(),
+                index,
+            })
+        }
+
+        /// Holds a copy of the queue of the TAP `name` (of `index`) taken back from the VMM it
+        /// was lent to: no attach, since the VMM's copy keeps the queue attached. The kernel reads
+        /// the copy's TAP back from the descriptor; a copy of another TAP is refused.
+        pub fn taken_back(name: &IfName, index: u32, fd: OwnedFd) -> Result<Self> {
+            let (attached, flags) = tun_name(&fd)?;
+            ensure!(
+                attached == name.as_str() && flags & IFF_TAP != 0,
+                ChannelSnafu {
+                    reason: format!(
+                        "the queue taken back is of `{attached}`, not of the TAP {name}"
+                    ),
+                }
+            );
             Ok(TapQueue {
                 fd,
                 name: name.clone(),

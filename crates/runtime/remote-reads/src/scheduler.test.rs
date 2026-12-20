@@ -5,6 +5,7 @@ use parking_lot::Mutex;
 use tokio::time::Instant;
 
 use super::*;
+use crate::metrics::{FirstByteQuantile, FloorClass};
 
 fn small(budget: usize, ceiling: usize, floors: [usize; 3]) -> RequestScheduler {
     RequestScheduler::new(SchedulerSettings {
@@ -391,7 +392,7 @@ async fn setting_the_floor_wakes_a_held_startup_request() {
 }
 
 #[test]
-fn the_floor_moves_by_its_rules_and_rises_only_with_a_queue_to_serve() {
+fn the_startup_floor_moves_by_its_rules() {
     let ms = Duration::from_millis;
     let t0 = Instant::now();
     let rules = FloorRules {
@@ -402,28 +403,336 @@ fn the_floor_moves_by_its_rules_and_rises_only_with_a_queue_to_serve() {
         cut_percent: 25,
     };
     let mut floor = StartupFloor::new(8, 2, 64).with_rules(rules);
-    // Held back, but fewer waiting than twice the floor: no raise.
+    // Held back with the origin healthy: raised by half, with no count of waiting requests.
     assert_eq!(
-        floor.tick_with(t0, Some(ms(10)), Some(ms(12)), true, 15),
-        None
-    );
-    // Sixteen waiting: raised by half.
-    assert_eq!(
-        floor.tick_with(t0 + ms(200), Some(ms(10)), Some(ms(12)), true, 16),
+        floor.tick(t0, Some(ms(10)), Some(ms(12)), true),
         Some(FloorChange::Raise { from: 8, to: 12 })
     );
-    // The origin slows past three times its lowest p10: cut to a quarter, and held.
+    assert_eq!(floor.lowest(), Some(ms(10)));
+    // A p50 at the queue share (200 %) of the lowest p10 is not past it: raised again.
     assert_eq!(
-        floor.tick_with(t0 + ms(400), Some(ms(40)), Some(ms(31)), true, 100),
-        Some(FloorChange::Cut { from: 12, to: 3 })
+        floor.tick(t0 + ms(200), Some(ms(15)), Some(ms(20)), true),
+        Some(FloorChange::Raise { from: 12, to: 18 })
+    );
+    // Past it: cut to a quarter, and held.
+    assert_eq!(
+        floor.tick(t0 + ms(400), Some(ms(40)), Some(ms(21)), true),
+        Some(FloorChange::Cut { from: 18, to: 4 })
     );
     assert_eq!(
-        floor.tick_with(t0 + ms(600), Some(ms(40)), Some(ms(25)), true, 100),
+        floor.tick(t0 + ms(600), Some(ms(40)), Some(ms(15)), true),
         None
     );
     // Past the hold, and past the window that held the lowest p10: it rises again.
     assert_eq!(
-        floor.tick_with(t0 + ms(1700), Some(ms(40)), Some(ms(41)), true, 100),
-        Some(FloorChange::Raise { from: 3, to: 5 })
+        floor.tick(t0 + ms(1700), Some(ms(40)), Some(ms(41)), true),
+        Some(FloorChange::Raise { from: 4, to: 6 })
     );
+    // A raise is at least one.
+    let mut small = StartupFloor::new(2, 1, 64).with_rules(FloorRules {
+        raise_percent: 101,
+        ..FloorRules::default()
+    });
+    assert_eq!(
+        small.tick(t0, None, None, true),
+        Some(FloorChange::Raise { from: 2, to: 3 })
+    );
+    // A maximum below the minimum (a budget below it) is the minimum, not a panic.
+    let mut pinned = StartupFloor::new(8, 4, 2);
+    assert_eq!(pinned.floor(), 4);
+    assert_eq!(pinned.tick(t0, Some(ms(1)), Some(ms(1)), true), None);
+    assert_eq!(pinned.floor(), 4);
+}
+
+#[test]
+fn a_floor_change_names_its_floors_and_why() {
+    static OWN: EngineMetrics = EngineMetrics::new();
+    let raise = FloorChange::Raise { from: 8, to: 10 };
+    let cut = FloorChange::Cut { from: 10, to: 5 };
+    assert_eq!(raise.floors(), (8, 10));
+    assert_eq!(cut.floors(), (10, 5));
+    OWN.floor_changed(raise);
+    assert_eq!(OWN.floor_changes(), (1, 0));
+    OWN.floor_changed(cut);
+    assert_eq!(OWN.floor_changes(), (1, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn following_the_origin_moves_counts_and_reports_the_floor() {
+    static OWN: EngineMetrics = EngineMetrics::new();
+    let scheduler = RequestScheduler::with_metrics(
+        SchedulerSettings {
+            demand_ceiling: 16,
+            background_budget: 128,
+            startup_floor: 8,
+            startup_floor_min: 4,
+            startup_floor_max: 64,
+            fill_floor: 1,
+            publish_floor: 1,
+            floor_rules: FloorRules::default(),
+        },
+        &OWN,
+    );
+    let times = Arc::new(FirstByteTimes::default());
+    for _ in 0..100 {
+        times.record(Duration::from_millis(2));
+    }
+    // The startup class at its floor while a guest reads, with many more waiting.
+    let mut held = Vec::new();
+    for _ in 0..8 {
+        held.push(
+            scheduler
+                .acquire(RequestClass::Startup, 1, false, false)
+                .await,
+        );
+    }
+    let guest = scheduler.guest_blocked();
+    let waiting: Vec<_> = (0..200)
+        .map(|_| {
+            let scheduler = scheduler.clone();
+            tokio::spawn(async move {
+                let permit = scheduler
+                    .acquire(RequestClass::Startup, 1, false, false)
+                    .await;
+                std::future::pending::<()>().await;
+                drop(permit);
+            })
+        })
+        .collect();
+    settle().await;
+    let moves = Arc::new(Mutex::new(Vec::new()));
+    let follow = {
+        let (scheduler, times, moves) = (scheduler.clone(), Arc::clone(&times), Arc::clone(&moves));
+        tokio::spawn(async move {
+            scheduler
+                .follow_origin(&times, |change, read| moves.lock().push((change, read)))
+                .await;
+        })
+    };
+    // The first tick is at once: the waiters were held back before it.
+    settle().await;
+    assert_eq!(
+        moves
+            .lock()
+            .iter()
+            .map(|(change, _)| *change)
+            .collect::<Vec<_>>(),
+        vec![FloorChange::Raise { from: 8, to: 10 }]
+    );
+    // And each 200 ms after.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    settle().await;
+    assert_eq!(moves.lock().len(), 2);
+    assert_eq!(scheduler.snapshot().floors[0], 13);
+    assert_eq!(OWN.scheduler_floor.get(FloorClass::Startup), 13);
+    assert_eq!(OWN.floor_changes(), (2, 0));
+    let (_, read) = moves.lock()[1];
+    assert_eq!(read.lowest, read.p10);
+    assert!(read.lowest.is_some());
+    // Each tick publishes the times it read; every sample is alike, so every quantile is one.
+    let nanos = |time: Option<Duration>| i64::try_from(time.unwrap().as_nanos()).unwrap();
+    for quantile in [
+        FirstByteQuantile::P10,
+        FirstByteQuantile::P50,
+        FirstByteQuantile::P95,
+    ] {
+        assert_eq!(
+            OWN.origin_first_byte_seconds.get(quantile),
+            nanos(read.p10),
+            "{quantile:?}"
+        );
+    }
+    // A stall of a second: one late tick, not five at once.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    settle().await;
+    assert_eq!(moves.lock().len(), 3, "the missed ticks burst");
+    follow.abort();
+    for wait in waiting {
+        wait.abort();
+    }
+    drop((held, guest));
+}
+
+/// Asserts the families `metrics` holds equal what `scheduler` holds now.
+fn assert_published(scheduler: &RequestScheduler, metrics: &EngineMetrics) {
+    let now = scheduler.snapshot();
+    let gauge = |value: usize| i64::try_from(value).unwrap();
+    assert_eq!(
+        metrics.scheduler_in_flight.get(RequestClass::Demand),
+        gauge(now.demand_in_flight + now.demand_outside)
+    );
+    for (index, class) in [
+        RequestClass::Startup,
+        RequestClass::Fill,
+        RequestClass::Publish,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            metrics.scheduler_in_flight.get(class),
+            gauge(now.in_flight[index]),
+            "{class:?}"
+        );
+        assert_eq!(
+            metrics.scheduler_waiting.get(class),
+            gauge(now.waiting[index + 1]),
+            "{class:?}"
+        );
+    }
+    assert_eq!(
+        metrics.scheduler_waiting.get(RequestClass::Demand),
+        gauge(now.waiting[0])
+    );
+    for (index, class) in [FloorClass::Startup, FloorClass::Fill, FloorClass::Publish]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(
+            metrics.scheduler_floor.get(class),
+            gauge(now.floors[index]),
+            "{class:?}"
+        );
+    }
+    assert_eq!(metrics.scheduler_queued_total.value(), now.queued);
+    assert_eq!(metrics.scheduler_promoted_total.value(), now.promoted);
+    for (index, class) in [
+        RequestClass::Demand,
+        RequestClass::Startup,
+        RequestClass::Fill,
+        RequestClass::Publish,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            metrics.scheduler_started_total.get(class),
+            now.started[index],
+            "{class:?}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_scheduler_publishes_its_places_by_class_as_they_change() {
+    static OWN: EngineMetrics = EngineMetrics::new();
+    let scheduler = RequestScheduler::with_metrics(
+        SchedulerSettings {
+            demand_ceiling: 4,
+            background_budget: 2,
+            startup_floor: 1,
+            startup_floor_min: 1,
+            startup_floor_max: 64,
+            fill_floor: 1,
+            publish_floor: 1,
+            floor_rules: FloorRules::default(),
+        },
+        &OWN,
+    );
+    assert_eq!(OWN.scheduler_budget.value(), 2);
+    assert_eq!(OWN.scheduler_demand_ceiling.value(), 4);
+    assert_published(&scheduler, &OWN);
+    // Two fills take the budget; a startup request waits for a place.
+    let fills = [
+        scheduler.acquire(RequestClass::Fill, 1, false, false).await,
+        scheduler.acquire(RequestClass::Fill, 2, false, false).await,
+    ];
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let (startup, release) = waiter(
+        &scheduler,
+        RequestClass::Startup,
+        1,
+        false,
+        "startup",
+        &order,
+    );
+    settle().await;
+    assert_eq!(OWN.scheduler_in_flight.get(RequestClass::Fill), 2);
+    assert_eq!(OWN.scheduler_waiting.get(RequestClass::Startup), 1);
+    assert_eq!(OWN.scheduler_queued_total.value(), 1);
+    assert_published(&scheduler, &OWN);
+    // Demand takes a place outside the budget.
+    let demand = scheduler
+        .acquire(RequestClass::Demand, 9, false, false)
+        .await;
+    assert_eq!(OWN.scheduler_in_flight.get(RequestClass::Demand), 1);
+    assert_published(&scheduler, &OWN);
+    // A guest comes to wait on a fill: it is promoted, and its place goes to the startup request,
+    // which is below its floor.
+    fills[0].promote();
+    settle().await;
+    assert_eq!(*order.lock(), vec!["startup"]);
+    assert_eq!(OWN.scheduler_promoted_total.value(), 1);
+    assert_eq!(OWN.scheduler_in_flight.get(RequestClass::Demand), 2);
+    assert_eq!(OWN.scheduler_in_flight.get(RequestClass::Fill), 1);
+    assert_eq!(OWN.scheduler_in_flight.get(RequestClass::Startup), 1);
+    assert_eq!(OWN.scheduler_waiting.get(RequestClass::Startup), 0);
+    assert_published(&scheduler, &OWN);
+    // The floor moves within the budget.
+    assert_eq!(scheduler.set_startup_floor(6), 2);
+    assert_eq!(OWN.scheduler_floor.get(FloorClass::Startup), 2);
+    assert_published(&scheduler, &OWN);
+    // Every place given back.
+    let _ = release.send(());
+    startup.await.unwrap();
+    drop((fills, demand));
+    for class in [
+        RequestClass::Demand,
+        RequestClass::Startup,
+        RequestClass::Fill,
+        RequestClass::Publish,
+    ] {
+        assert_eq!(OWN.scheduler_in_flight.get(class), 0, "{class:?}");
+        assert_eq!(OWN.scheduler_waiting.get(class), 0, "{class:?}");
+    }
+    assert_eq!(OWN.scheduler_started_total.get(RequestClass::Fill), 2);
+    assert_eq!(OWN.scheduler_started_total.get(RequestClass::Startup), 1);
+    assert_eq!(OWN.scheduler_started_total.get(RequestClass::Demand), 1);
+    assert_published(&scheduler, &OWN);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_startup_request_held_back_on_a_release_is_counted() {
+    static OWN: EngineMetrics = EngineMetrics::new();
+    let scheduler = RequestScheduler::with_metrics(
+        SchedulerSettings {
+            demand_ceiling: 16,
+            background_budget: 8,
+            startup_floor: 1,
+            startup_floor_min: 1,
+            startup_floor_max: 64,
+            fill_floor: 1,
+            publish_floor: 1,
+            floor_rules: FloorRules::default(),
+        },
+        &OWN,
+    );
+    let first = scheduler
+        .acquire(RequestClass::Startup, 1, false, false)
+        .await;
+    let guest = scheduler.guest_blocked();
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let (task, _hold) = waiter(
+        &scheduler,
+        RequestClass::Startup,
+        1,
+        false,
+        "second",
+        &order,
+    );
+    settle().await;
+    // Held at its floor, with budget left, as it asked.
+    assert_eq!(OWN.startup_floor_holds(), 1);
+    assert!(scheduler.take_startup_held_back());
+    // A fill comes and goes: each release re-pumps, finds it held again, and counts it.
+    let fill = scheduler.acquire(RequestClass::Fill, 1, false, false).await;
+    drop(fill);
+    assert_eq!(OWN.startup_floor_holds(), 2);
+    assert!(scheduler.take_startup_held_back());
+    assert!(order.lock().is_empty());
+    drop(guest);
+    settle().await;
+    assert_eq!(*order.lock(), vec!["second"]);
+    drop(first);
+    task.abort();
 }

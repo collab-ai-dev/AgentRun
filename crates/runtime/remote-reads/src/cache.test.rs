@@ -132,6 +132,35 @@ fn an_absent_entry_is_remembered_and_a_write_makes_it() {
 }
 
 #[test]
+fn records_read_now_answer_an_entry_found_absent_and_decline_one_never_looked_at() {
+    let dir = crate::nowait::nowait_tempdir();
+    let cache = SparseCache::new(dir.path()).unwrap();
+    let o = object(4 * CHUNK);
+    assert_eq!(
+        cache.records_now(&o, 0..4).unwrap(),
+        None,
+        "never looked at"
+    );
+    assert!(!cache.records(&o, 0..4).unwrap()[0].is_present());
+    // Found absent a moment ago: every chunk absent, with no file touched.
+    assert_eq!(
+        cache.records_now(&o, 1..3).unwrap(),
+        Some(vec![ChunkRecord::Absent; 2])
+    );
+    std::thread::sleep(ABSENT_MEMORY);
+    assert_eq!(
+        cache.records_now(&o, 1..3).unwrap(),
+        None,
+        "the absence aged out"
+    );
+    cache
+        .write_run(&o, 0, &[Bytes::from(pattern(CHUNK as usize))])
+        .unwrap();
+    let records = cache.records_now(&o, 0..2).unwrap().unwrap();
+    assert!(records[0].is_present() && !records[1].is_present());
+}
+
+#[test]
 fn eviction_takes_only_entries_no_one_holds_and_leaves_no_half_entry() {
     let dir = tempfile::tempdir().unwrap();
     let cache = SparseCache::new(dir.path()).unwrap();
@@ -369,16 +398,19 @@ fn a_whole_entry_is_copied_and_each_chunk_of_the_copy_checked() {
     let mut copied = vec![0u8; size as usize];
     to.read_exact_at(&mut copied, 0).unwrap();
     assert_eq!(copied, bytes);
-    // A byte of chunk 4 turned in the entry fails that chunk of the copy.
+    // A byte of chunks 1 and 4 turned in the entry fails both chunks of the copy, every one
+    // found by the one check.
     let data = OpenOptions::new()
         .write(true)
         .open(cache.entry_dir(&o.name).join("data"))
         .unwrap();
-    data.write_all_at(&[bytes[(4 * CHUNK) as usize] ^ 0xff], 4 * CHUNK)
-        .unwrap();
+    for chunk in [1, 4] {
+        data.write_all_at(&[bytes[(chunk * CHUNK) as usize] ^ 0xff], chunk * CHUNK)
+            .unwrap();
+    }
     assert_eq!(
         cache.copy_whole(&o, &to).unwrap(),
-        WholeCopy::Failed { chunk: 4 }
+        WholeCopy::Failed { chunks: vec![1, 4] }
     );
     // A self-checked object's copy is not checked by the cache: its format checks it.
     let s = self_checked(3, 2 * CHUNK);
@@ -412,4 +444,36 @@ fn writers_of_one_entry_take_turns_and_every_byte_lands() {
     assert_eq!(back, bytes);
     let records = cache.records(&o, 0..4 * chunks_each).unwrap();
     assert!(records.iter().all(ChunkRecord::is_present));
+}
+
+#[test]
+fn presence_spans_words() {
+    let known = Presence::new(200);
+    assert_eq!(known.0.len(), 4);
+    // An empty range is never all present.
+    assert!(!known.all(&(10..10)));
+    // A range that crosses two word boundaries is set exactly.
+    known.set(&(60..130));
+    assert!(known.all(&(60..130)));
+    assert!(known.all(&(64..128)));
+    assert!(!known.all(&(59..130)));
+    assert!(!known.all(&(60..131)));
+    assert_eq!(known.0[0].load(Ordering::Relaxed), 0xf << 60);
+    assert_eq!(known.0[1].load(Ordering::Relaxed), u64::MAX);
+    assert_eq!(known.0[2].load(Ordering::Relaxed), 0b11);
+    // And cleared exactly: a middle span, then its edges stay.
+    known.clear(&(63..65));
+    assert!(!known.all(&(60..130)));
+    assert!(known.all(&(60..63)));
+    assert!(known.all(&(65..130)));
+    assert!(!known.all(&(63..64)));
+    // Bits past what was set stay unknown, and a word past the object is never present.
+    known.set(&(190..200));
+    assert!(known.all(&(190..200)));
+    assert!(!known.all(&(190..201)));
+    known.set(&(256..300));
+    assert!(!known.all(&(256..257)));
+    // A whole word at once.
+    known.clear(&(64..128));
+    assert_eq!(known.0[1].load(Ordering::Relaxed), 0);
 }

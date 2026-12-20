@@ -93,11 +93,32 @@ impl SentMemoryOpen<'_> {
             descriptor: served.descriptor,
             base: served.base,
         };
-        let mut runs = self.runs.runs.lock();
-        let run = runs.entry((self.sandbox, self.generation.0)).or_default();
-        run.memory = Some((served.backing, served.node, served.hold));
-        run.closure
-            .get_or_insert_with(|| Arc::new(self.closure.clone()));
+        let backing = served.backing;
+        let replaced = {
+            let mut runs = self.runs.runs.lock();
+            let run = runs.entry((self.sandbox, self.generation.0)).or_default();
+            run.closure
+                .get_or_insert_with(|| Arc::new(self.closure.clone()));
+            run.memory.replace((backing, served.node, served.hold))
+        };
+        // A device opened beside the disks that the layout does not map: the run maps this
+        // one, and nothing else would close the other before the run ends. Its hold goes
+        // first, as at a run's close.
+        if let Some((early, _, hold)) = replaced
+            && early != backing
+        {
+            drop(hold);
+            crate::metrics::METRICS.memory_open_reopened_total.inc();
+            tracing::debug!(
+                sandbox = %self.sandbox,
+                generation = self.generation.0,
+                early,
+                backing,
+                "a run's early memory device is closed for the one its layout maps"
+            );
+            self.runs
+                .close(BackingKind::Memory, self.sandbox, self.generation.0, early);
+        }
         Ok(nodes)
     }
 }
@@ -527,6 +548,7 @@ impl ServedRuns {
         images: Option<&ImagesToServe>,
     ) -> Result<(String, Vec<PathBuf>), BoxError> {
         self.hold_from_open(sandbox, generation);
+        let asked = std::time::Instant::now();
         let served = self.backings.open_root(RootfsBackingSpec {
             version: RecordVersion::CURRENT,
             read_admission: None,
@@ -548,6 +570,7 @@ impl ServedRuns {
             image_reads: images.and_then(|images| images.image_reads.clone()),
             device_root: None,
         })?;
+        let opened = asked.elapsed();
         let nodes = served.lowers.clone();
         let content = DiskChainDocument::decode(disk.chain.manifest.as_bytes())
             .map(|document| *document.assembly_digest().as_bytes())
@@ -562,6 +585,15 @@ impl ServedRuns {
                 disk_sequence: served.device.disk_sequence,
             },
             content,
+        );
+        tracing::debug!(
+            target: "perf",
+            %sandbox,
+            manifest_bytes = disk.chain.manifest.len(),
+            open_us = u64::try_from(opened.as_micros()).unwrap_or(u64::MAX),
+            bind_us = u64::try_from(asked.elapsed().saturating_sub(opened).as_micros())
+                .unwrap_or(u64::MAX),
+            "a root backing opened"
         );
         let backing = served.backing;
         {

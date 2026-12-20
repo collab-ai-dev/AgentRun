@@ -17,9 +17,9 @@ use agentrun_guest_wire::{Hello, HelloAck, IdempotencyKey, ReclaimGuestRequest, 
 use tokio::runtime::Handle;
 
 use crate::subsystems::{
-    ApplicationRestart, CancelFlag, CommandEnd, EnvironmentDelivery, EnvironmentMode, GuestAgent,
-    GuestApplication, GuestEnvironment, GuestError, GuestTarget, HookOutcome, HookPoint,
-    RestoreHello,
+    ApplicationRestart, CancelFlag, CommandEnd, EnvdLaunch, EnvdWatchEnd, EnvironmentDelivery,
+    EnvironmentMode, GuestAgent, GuestApplication, GuestEnvironment, GuestError, GuestTarget,
+    HookOutcome, HookPoint, HttpAnswer, RestoreHello,
 };
 
 /// How often a readiness wait looks at its cancel flag.
@@ -31,26 +31,43 @@ const COMMAND_END_WAIT: Duration = Duration::from_secs(1);
 /// The longest step budget of a guest reclaim the agent wire takes.
 const STEP_BUDGET_MAX_MS: u32 = 60_000;
 
-/// The shed of a guest's memory before a capture: a `sync`, then the drop of its clean page
-/// cache where asked, each step within `step_budget`, which the wire bounds to 1 ms to 60 s.
-fn reclaim_request(
+/// The most steps of one guest reclaim the agent wire takes.
+const STEPS_MAX: usize = 8;
+
+/// The most syncs of a hold before a capture: a hold of 600 s, the longest a sandbox may ask, in
+/// steps of the wire's longest.
+const HOLD_SYNCS_MAX: u64 = 10;
+
+/// The shed of a guest's memory before a capture: the hold's `sync`, then the drop of its clean
+/// page cache where asked. The hold takes up to `budget`; the wire bounds a step to 1 ms to 60 s
+/// and a request to 8 steps, so a longer hold is that many syncs, each of at most 60 s, over as
+/// many requests as they fill. A sync after the writeback ended answers at once, so the hold ends
+/// with the writeback. Every step of the requests takes the hold's step budget.
+fn reclaim_requests(
     generation: u64,
     drop_page_cache: bool,
-    step_budget: Duration,
-) -> ReclaimGuestRequest {
-    let mut steps = vec![ReclaimStep::Sync];
+    budget: Duration,
+) -> Vec<ReclaimGuestRequest> {
+    let budget_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX).max(1);
+    let syncs = budget_ms
+        .div_ceil(u64::from(STEP_BUDGET_MAX_MS))
+        .clamp(1, HOLD_SYNCS_MAX);
+    let step_budget_ms = u32::try_from(budget_ms.div_ceil(syncs))
+        .unwrap_or(STEP_BUDGET_MAX_MS)
+        .clamp(1, STEP_BUDGET_MAX_MS);
+    let mut steps = vec![ReclaimStep::Sync; usize::try_from(syncs).unwrap_or(1)];
     if drop_page_cache {
         steps.push(ReclaimStep::DropCaches);
     }
-    let step_budget_ms = u32::try_from(step_budget.as_millis())
-        .unwrap_or(u32::MAX)
-        .clamp(1, STEP_BUDGET_MAX_MS);
-    ReclaimGuestRequest {
-        generation,
-        steps,
-        step_budget_ms,
-        trim_round: None,
-    }
+    steps
+        .chunks(STEPS_MAX)
+        .map(|steps| ReclaimGuestRequest {
+            generation,
+            steps: steps.to_vec(),
+            step_budget_ms,
+            trim_round: None,
+        })
+        .collect()
 }
 
 /// The guest seam over the agent link.
@@ -117,17 +134,19 @@ impl LinkedGuest {
     }
 }
 
-/// A link's error as the engine judges it: an answer that disqualifies the guest, or a guest
-/// that has not answered.
+/// A link's error as the engine judges it: a request the agent's wire cannot carry, an answer
+/// that disqualifies the guest, or a guest that has not answered.
 fn classify(error: LinkError) -> GuestError {
-    if error.disqualifies() {
-        GuestError::Disqualified {
+    match error {
+        LinkError::WireTooOld { source, .. } => GuestError::Unsupported {
+            reason: source.to_string(),
+        },
+        error if error.disqualifies() => GuestError::Disqualified {
             reason: error.to_string(),
-        }
-    } else {
-        GuestError::Unanswered {
+        },
+        error => GuestError::Unanswered {
             reason: error.to_string(),
-        }
+        },
     }
 }
 
@@ -220,6 +239,8 @@ impl GuestAgent for LinkedGuest {
                     port: u32::from(mount.gateway_port),
                     read_only: mount.read_only,
                     cache: mount.cached,
+                    cache_secs: mount.cache_secs,
+                    cache_lookups: mount.cache_lookups.map(nfs_lookups),
                 })
                 .collect(),
         };
@@ -484,6 +505,8 @@ impl GuestAgent for LinkedGuest {
                     port: u32::from(mount.gateway_port),
                     read_only: mount.read_only,
                     cache: mount.cached,
+                    cache_secs: mount.cache_secs,
+                    cache_lookups: mount.cache_lookups.map(nfs_lookups),
                 })
                 .collect(),
         };
@@ -597,14 +620,22 @@ impl GuestAgent for LinkedGuest {
         drop_page_cache: bool,
         step_budget: Duration,
     ) -> Result<(), GuestError> {
-        let request = reclaim_request(target.generation.0, drop_page_cache, step_budget);
-        // Every step within its budget, and one budget more for the exchange itself.
-        let steps = u32::try_from(request.steps.len()).unwrap_or(u32::MAX);
-        let bound = Duration::from_millis(u64::from(request.step_budget_ms))
-            .saturating_mul(steps.saturating_add(1));
-        let key = format!("{}:{}:reclaim", target.sandbox_id, target.generation.0);
-        self.ask(target, &key, AgentRequest::ReclaimGuest(request), bound)
-            .map(|_| ())
+        let requests = reclaim_requests(target.generation.0, drop_page_cache, step_budget);
+        for (index, request) in requests.into_iter().enumerate() {
+            // Every step within its budget, and one budget more for the exchange itself.
+            let steps = u32::try_from(request.steps.len()).unwrap_or(u32::MAX);
+            let bound = Duration::from_millis(u64::from(request.step_budget_ms))
+                .saturating_mul(steps.saturating_add(1));
+            let key = match index {
+                0 => format!("{}:{}:reclaim", target.sandbox_id, target.generation.0),
+                _ => format!(
+                    "{}:{}:reclaim:{index}",
+                    target.sandbox_id, target.generation.0
+                ),
+            };
+            self.ask(target, &key, AgentRequest::ReclaimGuest(request), bound)?;
+        }
+        Ok(())
     }
 
     fn reclaim(
@@ -1090,6 +1121,291 @@ impl GuestAgent for LinkedGuest {
             AgentResponse::Metrics(metrics) => Ok(metrics),
             other => Err(unexpected(&other)),
         }
+    }
+
+    fn launch_envd(
+        &self,
+        target: &GuestTarget,
+        key: &str,
+        document: &str,
+        request: &agentrun_guest_wire::operations::ExecRequest,
+        bound: Duration,
+    ) -> Result<EnvdLaunch, GuestError> {
+        use agentrun_guest_wire::operations::ServeMetadataPayload;
+        let started = Instant::now();
+        let connected = self.connect(target, bound)?;
+        let session = connected.session;
+        let left = bound.saturating_sub(started.elapsed());
+        let deadline = tokio::time::Instant::now() + left;
+        let metadata = key_of(format!("{key}:metadata"))?;
+        let start = key_of(key.to_owned())?;
+        let attach = key_of(format!("{key}:attach"))?;
+        let launched = self.runtime.block_on(async {
+            // Before the daemon reads it: a daemon that starts here reads it at once, and one
+            // a restored guest runs at its initialization.
+            let served = session
+                .request(
+                    metadata,
+                    AgentRequest::ServeMetadata(ServeMetadataPayload {
+                        document: document.to_owned(),
+                    }),
+                    deadline,
+                )
+                .await
+                .map_err(classify)?;
+            if !matches!(served.response, AgentResponse::MetadataServed) {
+                return Err(unexpected(&served.response));
+            }
+            let execution = match session.execute(start, request.clone(), deadline).await {
+                Ok((accepted, _)) => accepted.execution_id,
+                // A retried start whose first answer named a daemon evicted since: it ended.
+                Err(error) if not_found(&error) => return Ok(EnvdLaunch::Ended),
+                Err(error) => return Err(classify(error)),
+            };
+            // A daemon found under its name ran when the agent answered, and may have ended a
+            // moment after; the attach says whether it runs now.
+            Ok(
+                match attach_execution(&session, attach, execution, deadline).await? {
+                    Attached::Running(_) => EnvdLaunch::Running(execution),
+                    Attached::Ended => EnvdLaunch::Ended,
+                },
+            )
+        });
+        session.close();
+        launched
+    }
+
+    fn initialize_envd(
+        &self,
+        target: &GuestTarget,
+        port: u16,
+        body: &str,
+        bound: Duration,
+    ) -> Result<HttpAnswer, GuestError> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let link = self.link(target);
+        // The forward waits inside the guest for the port to accept, within the bound.
+        let wait_ms = millis_u32(bound).min(agentrun_guest_wire::forward::MAX_WAIT_MS);
+        let request = format!(
+            "POST /init HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        self.runtime.block_on(async {
+            let exchanged = tokio::time::timeout(bound, async {
+                let mut stream = link
+                    .forward(agentrun_guest_wire::ForwardPrelude {
+                        port,
+                        wait_ms: Some(wait_ms),
+                    })
+                    .await
+                    .map_err(classify)?;
+                stream
+                    .write_all(request.as_bytes())
+                    .await
+                    .map_err(|error| GuestError::Unanswered {
+                        reason: format!("the daemon's initialization was not sent: {error}"),
+                    })?;
+                let mut answer = Vec::with_capacity(512);
+                let mut buffer = [0u8; 512];
+                while answer.len() < HTTP_ANSWER_MAX && !answer_complete(&answer) {
+                    match stream.read(&mut buffer).await {
+                        Ok(0) => break,
+                        Ok(read) => answer.extend_from_slice(&buffer[..read]),
+                        Err(error) if answer.is_empty() => {
+                            return Err(GuestError::Unanswered {
+                                reason: format!(
+                                    "the daemon did not answer its initialization: {error}"
+                                ),
+                            });
+                        }
+                        Err(_) => break,
+                    }
+                }
+                http_answer(&answer).ok_or_else(|| GuestError::Unanswered {
+                    reason: "the daemon's answer to its initialization is no HTTP answer"
+                        .to_owned(),
+                })
+            })
+            .await;
+            exchanged.unwrap_or_else(|_| {
+                Err(GuestError::Unanswered {
+                    reason: "the daemon's initialization ran past its bound".to_owned(),
+                })
+            })
+        })
+    }
+
+    fn watch_envd(
+        &self,
+        target: &GuestTarget,
+        execution: u64,
+        ended: Box<dyn FnOnce(EnvdWatchEnd) + Send>,
+    ) -> Result<(), GuestError> {
+        // Each hold is a new attach, never answered from an earlier one's record.
+        static WATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let key = key_of(format!(
+            "{}:{}:envd-watch:{}",
+            target.sandbox_id,
+            target.generation.0,
+            WATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ))?;
+        let connected = self.connect(target, ENVD_WATCH_BOUND)?;
+        let session = connected.session;
+        let deadline = tokio::time::Instant::now() + ENVD_WATCH_BOUND;
+        let attached = self
+            .runtime
+            .block_on(attach_execution(&session, key, execution, deadline));
+        let mut stream = match attached {
+            Ok(Attached::Running(stream)) => stream,
+            Ok(Attached::Ended) => {
+                session.close();
+                ended(EnvdWatchEnd::Exited);
+                return Ok(());
+            }
+            Err(error) => {
+                session.close();
+                return Err(error);
+            }
+        };
+        // A task of the runtime holds the connection: its socket waits in the runtime's poller
+        // beside every other, and no thread is held for it.
+        self.runtime.spawn(async move {
+            let end = tokio::select! {
+                exit = exit_of(&mut stream) => match exit {
+                    Some(_) => EnvdWatchEnd::Exited,
+                    None => EnvdWatchEnd::Lost,
+                },
+                _ = session.closed() => EnvdWatchEnd::Lost,
+            };
+            session.close();
+            ended(end);
+        });
+        Ok(())
+    }
+}
+
+/// How long a watch of the SDK daemon takes to connect and attach.
+const ENVD_WATCH_BOUND: Duration = Duration::from_secs(5);
+
+/// The most of an HTTP answer a daemon's initialization reads: its head and the start of its
+/// body.
+const HTTP_ANSWER_MAX: usize = 4096;
+
+/// The longest excerpt of an answer's body an error carries.
+const EXCERPT_MAX: usize = 256;
+
+/// A request's idempotency key, refused where it is not one.
+fn key_of(key: String) -> Result<IdempotencyKey, GuestError> {
+    IdempotencyKey::try_from(key).map_err(|reason| GuestError::Unanswered {
+        reason: format!("the request's key is refused: {reason}"),
+    })
+}
+
+/// Whether the agent refused a request for naming what it does not hold.
+fn not_found(error: &LinkError) -> bool {
+    matches!(
+        error,
+        LinkError::Refused { refusal, .. }
+            if refusal.code == agentrun_guest_wire::AgentErrorCode::NotFound
+    )
+}
+
+/// What an attach to an execution found.
+enum Attached {
+    /// It runs: its stream, which reports its end.
+    Running(agentrun_agent_link::ProcessStream),
+    /// It ended, or the agent holds it no more.
+    Ended,
+}
+
+/// Attaches the session to `execution`.
+async fn attach_execution(
+    session: &agentrun_agent_link::GuestSession,
+    key: IdempotencyKey,
+    execution: u64,
+    deadline: tokio::time::Instant,
+) -> Result<Attached, GuestError> {
+    use agentrun_guest_wire::operations::{AttachRequest, ProcessKind};
+    let answer = match session
+        .request(
+            key,
+            AgentRequest::Attach(AttachRequest {
+                kind: ProcessKind::Execution,
+                id: execution,
+                output: None,
+            }),
+            deadline,
+        )
+        .await
+    {
+        Ok(answer) => answer,
+        Err(error) if not_found(&error) => return Ok(Attached::Ended),
+        Err(error) => return Err(classify(error)),
+    };
+    match (answer.response, answer.stream) {
+        (
+            AgentResponse::Attached(attached),
+            Some(agentrun_agent_link::OpenedStream::Process(stream)),
+        ) => Ok(match attached.exit_code {
+            None => Attached::Running(stream),
+            Some(_) => Attached::Ended,
+        }),
+        (other, _) => Err(unexpected(&other)),
+    }
+}
+
+/// Whether `bytes` hold an HTTP answer's head and as much of its body as an excerpt takes: a
+/// daemon that keeps its connection open is not waited for past its answer.
+fn answer_complete(bytes: &[u8]) -> bool {
+    let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&bytes[..end]);
+    let body = bytes.len() - end - 4;
+    if http_answer(&bytes[..end]).is_some_and(|answer| answer.status == 204) {
+        return true;
+    }
+    let length = head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        if !name.trim().eq_ignore_ascii_case("content-length") {
+            return None;
+        }
+        value.trim().parse::<usize>().ok()
+    });
+    match length {
+        Some(length) => body >= length.min(EXCERPT_MAX),
+        None => body >= EXCERPT_MAX,
+    }
+}
+
+/// An HTTP answer's status and the start of its body; none where `bytes` hold no status line.
+fn http_answer(bytes: &[u8]) -> Option<HttpAnswer> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut words = text.split_ascii_whitespace();
+    if !words.next()?.starts_with("HTTP/") {
+        return None;
+    }
+    let status = words
+        .next()
+        .filter(|code| code.len() == 3)
+        .and_then(|code| code.parse::<u16>().ok())?;
+    let body = text
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body)
+        .unwrap_or_default();
+    let excerpt = body.chars().take(EXCERPT_MAX).collect();
+    Some(HttpAnswer { status, excerpt })
+}
+
+/// The guest wire's spelling of a cached mount's lookups.
+fn nfs_lookups(
+    lookups: agentrun_mounts::CacheLookups,
+) -> agentrun_guest_wire::operations::NfsCacheLookups {
+    use agentrun_guest_wire::operations::NfsCacheLookups;
+    match lookups {
+        agentrun_mounts::CacheLookups::All => NfsCacheLookups::All,
+        agentrun_mounts::CacheLookups::Positive => NfsCacheLookups::Positive,
     }
 }
 

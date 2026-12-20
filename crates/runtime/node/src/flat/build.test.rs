@@ -128,3 +128,23 @@ fn a_push_replaces_the_one_before_and_keeps_a_failed_build_s_wait() {
         vec![chain_id("restored")]
     );
 }
+
+#[test]
+fn a_want_keeps_the_checkpoint_its_last_restore_named() {
+    let builds = Builds::default();
+    let now = Instant::now();
+    builds.distributed(&[(chain_id("pushed"), true)], tenant(1));
+    builds.note_beside(chain_id("a"), tenant(1), Path::new("/data-2/snapshots/a"));
+    // A note that names no checkpoint keeps the one named before.
+    builds.note(chain_id("a"), tenant(2));
+    let due = builds.due(now);
+    let beside = |tag: &str| {
+        due.iter()
+            .find(|wanted| wanted.chain == chain_id(tag))
+            .unwrap()
+            .beside
+            .clone()
+    };
+    assert_eq!(beside("pushed"), None);
+    assert_eq!(beside("a"), Some(PathBuf::from("/data-2/snapshots/a")));
+}

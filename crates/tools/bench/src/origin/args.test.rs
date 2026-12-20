@@ -45,6 +45,122 @@ fn the_reference_run_is_accepted_with_its_defaults() {
     assert_eq!(args.producer_start, "boot");
     assert_eq!(args.source_profile, "unspecified");
     assert_eq!(args.consumer_remote_metrics, "http://127.0.0.1:2677");
+    assert_eq!((args.warmup, args.samples), (1, 30));
+    assert_eq!(
+        args.checkpoint_count(),
+        16,
+        "every restore of a burst has a checkpoint of its own"
+    );
+    assert_eq!(
+        args.memory_fill_mib(),
+        1024,
+        "half the guest, at most 1024 MiB"
+    );
+    assert_eq!(args.realizations(), ["served", "assembled"]);
+    assert_eq!(args.wire_backend(), "firecracker");
+    assert_eq!(args.placed_base, "flat");
+    assert!(args.burst_usable());
+}
+
+#[test]
+fn the_fill_defaults_to_half_a_small_guest() {
+    let mut argv = base();
+    argv.extend_from_slice(&["--mem-mib", "512"]);
+    let args = OriginArgs::try_parse_from(argv).unwrap();
+    args.check().unwrap();
+    assert_eq!(args.memory_fill_mib(), 256);
+    let mut argv = base();
+    argv.extend_from_slice(&["--fill-memory-mib", "1024"]);
+    OriginArgs::try_parse_from(argv).unwrap().check().unwrap();
+}
+
+#[test]
+fn a_realization_and_a_backend_are_named_as_the_node_s_wire_names_them() {
+    for (rootfs, wanted) in [
+        ("served", &["served"][..]),
+        ("assembled", &["assembled"][..]),
+        ("any", &["served", "assembled"][..]),
+    ] {
+        let mut argv = base();
+        argv.extend_from_slice(&["--rootfs", rootfs]);
+        let args = OriginArgs::try_parse_from(argv).unwrap();
+        args.check().unwrap();
+        assert_eq!(args.realizations(), wanted, "{rootfs}");
+    }
+    let mut argv = base();
+    argv.extend_from_slice(&["--vmm-backend", "cloud-hypervisor"]);
+    let args = OriginArgs::try_parse_from(argv).unwrap();
+    args.check().unwrap();
+    assert_eq!(args.wire_backend(), "cloud-hv");
+    assert_eq!(
+        refusal(&["--rootfs", "overlay"]),
+        "--rootfs is one of served, assembled, any"
+    );
+}
+
+#[test]
+fn the_placed_creates_and_the_verifications_name_what_they_need() {
+    for (extra, refused) in [
+        (
+            &["--placed-creates", "8"][..],
+            "--placed-creates are sent over the consumer's placement channel, which needs --consumer-placement and --consumer-node-id",
+        ),
+        (
+            &["--placed-creates", "8", "--placed-base", "warm"][..],
+            "--placed-base is one of flat, full, hot, head",
+        ),
+        (
+            &[
+                "--placed-creates",
+                "8",
+                "--consumer-placement",
+                "127.0.0.1:3672",
+                "--consumer-node-id",
+                "node-b",
+                "--aio-usable",
+            ][..],
+            "--aio-usable follows each placed guest until its business service answers its template's id, which needs --business-id and --consumer-token-file",
+        ),
+        (
+            &["--verify-control-outage"][..],
+            "--verify-control-outage kills the consumer's control process, which needs --control-kill and --control-start",
+        ),
+        (
+            &[
+                "--verify-control-outage",
+                "--control-kill",
+                "k",
+                "--control-start",
+                "s",
+                "--producer-builds-unfilled",
+            ][..],
+            "--verify-recapture and --verify-control-outage compare each guest's fill with its producer's, which --producer-builds-unfilled does not write",
+        ),
+    ] {
+        assert_eq!(refusal(extra), refused, "{extra:?}");
+    }
+    let mut argv = base();
+    argv.extend_from_slice(&[
+        "--placed-creates",
+        "8",
+        "--placed-base",
+        "head",
+        "--consumer-placement",
+        "127.0.0.1:3672",
+        "--consumer-node-id",
+        "node-b",
+        "--aio-usable",
+        "--business-id",
+        "0",
+        "--verify-control-outage",
+        "--control-kill",
+        "k",
+        "--control-start",
+        "s",
+        "--remote-pid-command",
+        "cat /run/remote.pid",
+    ]);
+    OriginArgs::try_parse_from(argv).unwrap().check().unwrap();
 }
 
 #[test]
@@ -126,9 +242,11 @@ fn every_listed_flag_is_named() {
         "resize_after_restore",
         "warm_restore",
         "warm_burst",
+        "warm_stock",
         "warm_outage",
         "host_memory",
         "remote_cpu_command",
+        "remote_pid_command",
         "remote_kill",
         "remote_start",
         "control_kill",
@@ -140,6 +258,7 @@ fn every_listed_flag_is_named() {
         "outage_cgroup",
         "verify_flat_outage",
         "verify_missing_outage",
+        "verify_control_outage",
         "outage_creates",
         "local_template",
         "publish_beside_mib",
@@ -188,8 +307,12 @@ fn the_flags_interlock_as_their_refusals_say() {
             "--verify-recapture runs after a flat burst with --concurrency above one",
         ),
         (
-            &["--fill-memory-mib", "1024"][..],
-            "--fill-memory-mib must leave the guest some memory of its own",
+            &["--fill-memory-mib", "1025"][..],
+            "--fill-memory-mib must leave the guest at least half its memory",
+        ),
+        (
+            &["--fill-memory-mib", "0"][..],
+            "--fill-memory-mib must write something for a restore to read",
         ),
         (
             &["--restart-fresh"][..],
@@ -238,11 +361,121 @@ fn the_flags_interlock_as_their_refusals_say() {
 }
 
 #[test]
+fn a_warm_burst_names_the_consumer_and_a_stock_for_every_take() {
+    let pushed = ["--predistribute", "head", "--consumer-node-id", "node-b"];
+    let with = |extra: &[&'static str]| {
+        let mut argv: Vec<&'static str> = pushed.to_vec();
+        argv.extend_from_slice(extra);
+        argv
+    };
+    for (extra, refused) in [
+        (
+            vec!["--warm-stock", "16"],
+            "--warm-stock sizes the stock of --warm-burst",
+        ),
+        (
+            with(&["--warm-burst", "--warm-stock", "15"]),
+            "--warm-stock must be at least the burst's width: each take has stock of its own",
+        ),
+        (
+            vec![
+                "--warm-burst",
+                "--consumer-node-id",
+                "node-b",
+                "--predistribute",
+                "none",
+            ],
+            "--warm-burst builds its stock of the pushed checkpoints, which needs --predistribute",
+        ),
+        (
+            vec!["--warm-burst", "--predistribute", "head"],
+            "--warm-burst builds and takes its stock at the consumer's incarnation, which needs --consumer-node-id",
+        ),
+        (
+            with(&["--warm-outage"]),
+            "--warm-outage kills the consumer's remote process under the stock, which needs --remote-kill",
+        ),
+    ] {
+        assert_eq!(refusal(&extra), refused, "{extra:?}");
+    }
+    assert!(
+        refusal(&with(&[
+            "--warm-outage",
+            "--remote-kill",
+            "k",
+            "--remote-start",
+            "s",
+            "--restarts",
+            "2",
+        ]))
+        .starts_with("--warm-outage restarts the remote process once between each stock's build")
+    );
+    assert!(
+        refusal(&with(&["--warm-burst", "--warm-restore"]))
+            .starts_with("--warm-restore restores one archive after its fill")
+    );
+
+    let parse = |extra: &[&'static str]| {
+        let mut argv = base();
+        argv.extend_from_slice(&with(extra));
+        let args = OriginArgs::try_parse_from(argv).unwrap();
+        args.check().unwrap();
+        args
+    };
+    let burst = parse(&["--warm-burst"]);
+    assert!(burst.warm());
+    assert_eq!(
+        burst.warm_stock_count(),
+        16,
+        "one stocked guest for each take"
+    );
+    assert_eq!(
+        parse(&["--warm-burst", "--warm-stock", "64"]).warm_stock_count(),
+        64
+    );
+    let outage = parse(&["--warm-outage", "--remote-kill", "k", "--remote-start", "s"]);
+    assert!(outage.warm(), "an outage of the stock is a warm burst");
+}
+
+#[test]
 fn a_mode_this_build_cannot_run_is_refused_as_not_yet_ported() {
     assert!(refusal(&["--cold-captures", "2"]).starts_with(
         "not yet ported: --cold-captures: it reads each capture's VMM, root writer and memory"
     ));
     assert!(refusal(&["--verify-empty-base"]).starts_with("not yet ported: --verify-empty-base"));
+    for (extra, flag) in [
+        (&["--verify-flat-outage"][..], "--verify-flat-outage"),
+        (&["--verify-missing-outage"][..], "--verify-missing-outage"),
+        (
+            &[
+                "--verify-disk-outage",
+                "--predistribute",
+                "full",
+                "--flat-memory",
+            ][..],
+            "--verify-disk-outage",
+        ),
+        (
+            &[
+                "--placed-creates",
+                "8",
+                "--consumer-placement",
+                "127.0.0.1:3672",
+                "--consumer-node-id",
+                "node-b",
+                "--registered-template",
+                "biz",
+            ][..],
+            "--registered-template",
+        ),
+    ] {
+        let refused = refusal(extra);
+        assert!(
+            refused.starts_with(&format!("not yet ported: {flag}: it reads"))
+                || refused.starts_with(&format!("not yet ported: {flag}: its placed creates")),
+            "{extra:?}: {refused}"
+        );
+    }
 }
 
 #[test]

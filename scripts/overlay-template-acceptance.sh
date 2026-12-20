@@ -146,6 +146,10 @@ teardown() {
   acc_scratch_destroy "${firecracker}"
   acc_cgroup_tree_destroy "${report_dir}/node.log"
   acc_native_net_destroy "${report_dir}/node.log"
+  local unported
+  if unported="$(acc_unported_list)"; then
+    acc_note "not yet ported: ${unported}"
+  fi
   if (( ACC_FAILURES > 0 )); then
     acc_note "RESULT  ${ACC_FAILURES} step(s) failed; report in ${report_dir}"
     exit 1
@@ -593,7 +597,7 @@ created_json=
 create() { # <template>: sets `created` to the new sandbox's ID (empty when none was made)
   creates=$((creates + 1))
   created_json="${report_dir}/create-${creates}.json"
-  tenant create --template "$1" -o json > "${created_json}" 2>> "${report_dir}/cli.log"
+  tenant create --template "$1" --vcpus 1 --mem-mib 512 -o json > "${created_json}" 2>> "${report_dir}/cli.log"
   created=$(sandbox_id < "${created_json}")
 }
 guest() { # <sandbox> <shell script>: run by the image's own shell
@@ -644,14 +648,20 @@ secret_count() { # <sandbox> <token…>: the tokens' occurrences on the writable
   guest "${id}" "tr -c 'a-z0-9-' '\n' < /dev/vdb | grep -cE '^(${pattern})\$' || true" | tail -n 1
 }
 
-# What a version must show: every marker its sources wrote, none of their deleted secrets.
+# What a version must show: every marker its sources wrote, the row its last source wrote in the
+# direct subtree, none of their deleted secrets.
 check_version() { # <version> <sandbox>
-  local version="$1" id="$2" marker tokens count
+  local version="$1" id="$2" marker tokens count row
   while read -r marker; do
     [[ -n "${marker}" ]] || continue
     acc_expect "${version}: its source's file ${marker}" "${marker}" \
       "$(guest "${id}" "cat /root/agentrun-drill/${marker} 2>/dev/null")"
   done < "${versions}/${version}.markers"
+  row="$(cat "${versions}/${version}.row" 2>/dev/null)"
+  if [[ -n "${row}" ]]; then
+    acc_expect "${version}: the row in the direct subtree" "${row}" \
+      "$(guest "${id}" "cat /srv/rows 2>/dev/null" | tail -n 1)"
+  fi
   acc_expect "${version}: ${remove} stays removed" absent \
     "$(guest "${id}" "if [ -e '${remove}' ]; then echo present; else echo absent; fi")"
   mapfile -t tokens < "${versions}/${version}.tokens"
@@ -661,11 +671,15 @@ check_version() { # <version> <sandbox>
   fi
 }
 
-# The source's change: a file of its own, the removed directory, and a deleted secret.
+# The source's change: a file of its own, the removed directory, a row in the direct subtree, and
+# a deleted secret.
 change_source() { # <new version> <sandbox> <source version>
   local version="$1" id="$2" source="$3" token count
   succeeds "${version}: its source writes its file" guest "${id}" \
     "mkdir -p /root/agentrun-drill && echo ${version} > /root/agentrun-drill/${version} && sync"
+  succeeds "${version}: its source writes a row in the direct subtree" guest "${id}" \
+    "echo row-${version} > /srv/rows && sync"
+  echo "row-${version}" > "${versions}/${version}.row"
   succeeds "${version}: its source removes ${remove}" guest "${id}" "rm -rf '${remove}' && sync"
   token="secret-$(acc_uuid_v7)"
   succeeds "${version}: its source writes and deletes 4 MiB of a secret" guest "${id}" \

@@ -4,7 +4,8 @@ use std::process::Command;
 
 use serde_json::Value;
 
-const BIN: &str = env!("CARGO_BIN_EXE_agentrun-bench");
+// The codec cases' own binary: `agentrun-bench` is the levels bench.
+const BIN: &str = env!("CARGO_BIN_EXE_agentrun-bench-crc");
 
 fn run(args: &[&str]) -> (std::process::ExitStatus, String, String) {
     let output = Command::new(BIN).args(args).output().unwrap();

@@ -15,8 +15,8 @@ use serde_json::json;
 
 use crate::record::{
     ExpiryAction, LifecycleRecord, NodeState, OperationDraft, OperationKind, OperationPhase,
-    OperationRecord, QuiesceRecord, RowDraft, SandboxRecord, Section, ServedFrom, SnapshotRecord,
-    StartKind, StartRecord,
+    OperationRecord, QuiesceRecord, RowDraft, SandboxRecord, SecretSection, Section, ServedFrom,
+    SnapshotRecord, StartKind, StartRecord,
 };
 
 /// The rows the dictionary is trained on.
@@ -287,7 +287,7 @@ pub(crate) fn record(draw: &mut Draw, tenant: TenantId, state: NodeState) -> San
         fs_attachments: None,
         scratch: draw.chance(20).then(|| json!({"size_mib": 1024 * (1 + draw.below(8))})).and_then(section),
         live_fs: None,
-        envd: draw.chance(50).then(|| json!({"port": 49_983, "credential": format!("{:032x}", u128::from(draw.next()))})).and_then(section),
+        envd: draw.chance(50).then(|| json!({"port": 49_983, "credential": format!("{:032x}", u128::from(draw.next()))})).and_then(section).map(SecretSection::from),
         placement_phase: None,
         before_checkpoint: draw.chance(10),
         after_restore: draw.chance(10),

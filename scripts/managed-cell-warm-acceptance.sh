@@ -170,8 +170,9 @@ end_sandbox() { # <id>: kills it; the cleanup does not kill it again
   [[ -n "${1:-}" ]] || return 0
   local status
   status="$(api DELETE "/v1/sandboxes/$1")"
-  [[ "${status}" =~ ^(20[0-9]|404|410)$ ]] && printf '%s\n' "$1" >> "${ended}"
-  [[ "${status}" =~ ^20 ]] || acc_note "the kill of $1 answered ${status}: $(head -c 200 "${out}")"
+  # A kill answers 200 with the final record; a sandbox already gone answers 404 or 410.
+  [[ "${status}" =~ ^(200|404|410)$ ]] && printf '%s\n' "$1" >> "${ended}"
+  [[ "${status}" == 200 ]] || acc_note "the kill of $1 answered ${status}: $(head -c 200 "${out}")"
 }
 
 end_all() { # kills every sandbox the drill made that it has not ended
@@ -276,6 +277,8 @@ room_for() { # <creates> <section>: status 1 (recorded) when the tenant's quota 
   return 1
 }
 
+stock_lack="the node exports no count of its warm stock (idle, takes, builds) in /metrics"
+
 warm_rounds() { acc_metric "${admin_metrics}" - 'agentrun_admin_rounds_total{loop="warm"}' 2>> "${dir}/curl.log"; }
 
 after_round() { # [secs]: waits for the warm loop to end a round (60 s at most); status 1 when none did
@@ -352,8 +355,9 @@ PY
 
 publish() { # the cell's template image, published once; its registration in ${reg}
   local manifest
-  manifest="$(jread "${CELL_TEMPLATE_OBJECTS}/encode.json" 'd["manifest_digest"]')"
-  [[ -n "${manifest}" ]] || acc_die "${CELL_TEMPLATE_OBJECTS}/encode.json names no manifest digest"
+  # The encoder's report lies beside the objects directory, where the overlay root was encoded.
+  manifest="$(acc_overlay_digest "${CELL_TEMPLATE_OBJECTS}")"
+  [[ -n "${manifest}" ]] || acc_die "the overlay root of ${CELL_TEMPLATE_OBJECTS} names no manifest digest"
   "${CELL_REMOTE_IMAGE_BIN}" publish --dir "${CELL_TEMPLATE_OBJECTS}" --origin "${CELL_ORIGIN_CONFIG}" \
     --manifest "${manifest}" --backend "${backend}" > "${reg}" 2>> "${dir}/remote-image.log" \
     || acc_die "the template image was not published: $(tail -2 "${dir}/remote-image.log" | tr '\n' ' ')"
@@ -369,7 +373,8 @@ registration.update(json.loads(sys.argv[2]))
 json.dump(registration, open(sys.argv[3], "w", encoding="utf-8"))
 PY
   status="$(api PUT "/v1/templates/${tenant}/${name}" "@${body}")"
-  if [[ "${status}" =~ ^20[01]$ ]]; then
+  # Each name is new to the run's tenant: its first version is created.
+  if [[ "${status}" == 201 ]]; then
     acc_pass "the template ${tenant}/${name} is registered"
     return 0
   fi
@@ -577,27 +582,27 @@ section_stock() {
   acc_expect "a boot profile at ${vcpus} vCPUs and ${mem} MiB is set" 200 "${status}"
 
   # The controller resolves a failed profile again each round: a snapshot_not_ready recorded well
-  # after the checkpoint was ready is the resolution's own answer, not a stale one.
+  # after the checkpoint was ready is the resolution's own answer, not a stale one. It ends the
+  # wait early, and it is a failure: a ready startup checkpoint is kept warm.
   wait_profile warm-snap "d['ready'] >= 2 or ((d.get('last_failure') or {}).get('reason') == 'snapshot_not_ready' and (d.get('last_failure') or {}).get('at', 0) >= $(( startup_ms + 20000 )))" 180
   snap_ready="$(field 'd.get("ready")')"
   numeric "${snap_ready}" || snap_ready=0
-  reason="$(field '(d.get("last_failure") or {}).get("reason")')"
   if (( snap_ready >= 2 )); then
     acc_pass "the snapshot profile reaches 2"
-  elif [[ "${state}" == succeeded && "${reason}" == snapshot_not_ready ]]; then
-    acc_unported "snapshot stock" \
-      "the API server resolves every restore source to snapshot_not_ready and covers no restore create with a profile, so a startup checkpoint is never kept warm"
+    acc_unported "the snapshot profile's stock is spread over the nodes that hold the least of it" "${stock_lack}"
   else
     acc_fail "the snapshot profile holds ${snap_ready} of 2: $(profile_reads)"
   fi
   if wait_profile warm-boot "d['ready'] >= 1" 180; then
     acc_pass "the boot profile reaches 1"
+    acc_unported "the template profile's stock sits on one node" "${stock_lack}"
   else
     acc_fail "the boot profile holds none within 180 s: $(profile_reads)"
   fi
   boot_ready="$(field 'd.get("ready")')"
   numeric "${boot_ready}" || boot_ready=0
   stock_total=$(( snap_ready + boot_ready ))
+  acc_unported "the nodes hold the stock (${stock_total})" "${stock_lack}"
   wait_quota $(( base_quota + stock_total )) 30
   acc_expect "the tenant is charged for its stock: quota used is ${base_quota} and the ${stock_total} held" \
     "$(( base_quota + stock_total ))" "${quota_now}"
@@ -630,6 +635,9 @@ section_take() {
   acc_expect "a take is served from warm stock" warm "${served:-${status} $(field 'd.get("code")')}"
   [[ -n "${taken}" ]] || return
   acc_note "LATENCY warm take: ${took_ms} ms"
+  acc_unported "the nodes counted the take" "${stock_lack}"
+  acc_unported "the take is served by one node, which held stock of the key" "${stock_lack}"
+  acc_unported "and the idle stock of that node falls by the sandbox it handed over" "${stock_lack}"
   default_digest="$(jread "${dir}/created.json" 'd["effective_network"]["policy_digest"]')"
   q1="$(quota_used)"
   if numeric "${q0}" && numeric "${q1}" && (( q1 == q0 || q1 == q0 + 1 )); then
@@ -656,6 +664,8 @@ section_take() {
   else
     acc_fail "the refill did not restore ${take_count} within 180 s: $(profile_reads)"
   fi
+  acc_unported "a replacement was built by the nodes" "${stock_lack}"
+  acc_unported "the replacement is built on a node that holds less of the key, so the stock is spread as before" "${stock_lack}"
   # Stock plus the one taken, not one above, is what says the take itself was free.
   expected=$(( base_quota + stock_total + 1 ))
   wait_quota "${expected}" 30
@@ -664,6 +674,8 @@ section_take() {
   q2="$(quota_used)"
   create "$(merge "{\"source\":${take_source}}" "${never}")"
   acc_expect "delivery.warm = never is served ${never_served}" "${never_served}" "${served:-${status} $(field 'd.get("code")')}"
+  acc_unported "and takes nothing" "${stock_lack}"
+  acc_unported "and leaves the stock where it was" "${stock_lack}"
   if [[ -n "${sid}" ]]; then
     acc_note "LATENCY create refusing warm delivery (${never_served}): ${took_ms} ms"
     if numeric "${q2}"; then
@@ -767,7 +779,8 @@ section_toolkit() {
   esac
   status="$(api POST /v1/toolkits "{\"source\":{\"url\":\"${CELL_TOOLKIT_SOURCE}\"},\"format\":\"${format}\"}")"
   kit="$(field 'd["toolkit"]["toolkit_id"]')"
-  if [[ ! "${status}" =~ ^20[012]$ || -z "${kit}" ]]; then
+  # A publication answers 202 with the toolkit building and its operation.
+  if [[ "${status}" != 202 || -z "${kit}" ]]; then
     acc_fail "the toolkit was not accepted: ${status} $(head -c 300 "${out}")"
     return
   fi
@@ -815,6 +828,7 @@ section_retirement() {
     q0="$(quota_used)"
     status="$(delete_profile "${id}")"
     acc_expect "the profile ${id} is deleted" 200 "${status}"
+    acc_unported "and the last of the stock goes with it (0 left)" "${stock_lack}"
     numeric "${q0}" || continue
     expected=$(( q0 - held ))
     if wait_quota "${expected}" 60; then
@@ -1207,6 +1221,8 @@ section_mount_slots() {
   create "$(merge "{\"source\":${source},\"mounts\":[$(slot_mount work /mnt/work users/bob shared_write)]}" "${live}")"
   bob="${sid}"
   acc_expect "a take binding the slot to users/bob is served warm" warm "${served:-${status} $(field 'd.get("code")')}"
+  acc_unported "the servers' acquire and the guests' mount at the takes, timed" \
+    "the node times no live_mount_acquire or live_mount_guest phase, only a start's mounts as one"
   # No refill: what the section measures is the two guests' servers.
   delete_profile warm-slot > /dev/null
 
@@ -1271,6 +1287,7 @@ section_unhostable() {
     acc_fail "within 180 s it does not read create_failed with a message: $(profile_reads)"
   fi
   acc_expect "it holds no stock (ready, creating)" "0 0" "$(field 'd.get("ready")') $(field 'd.get("creating")')"
+  acc_unported "and the nodes hold none for it" "${stock_lack}"
   acc_expect "the profile that cannot grow is deleted" 200 "$(delete_profile warm-huge)"
   if numeric "${q0}"; then
     wait_quota "${q0}" 150

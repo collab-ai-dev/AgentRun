@@ -648,6 +648,18 @@ PY
 audit_records() { # <sandbox> <decision> <protocol> [name]
   python3 -c "${audit_program}" "${audit_file}" "$@"
 }
+# The DNS flows the node's egress workers allowed, read from each worker's metrics socket beside
+# its management socket.
+egress_dns_allowed() {
+  local sock n total=0
+  for sock in "${mount_dir}/run"/net/e/*/management.sock; do
+    [[ -S "${sock}" ]] || continue
+    n="$(curl --max-time 5 -sS --fail --unix-socket "${sock%.sock}.metrics" http://localhost/metrics 2> /dev/null \
+      | awk '/^agentrun_egress_flows_total\{/ && /"dns"/ && /"allowed"/ { s += $NF } END { printf "%d", s }')"
+    total=$(( total + ${n:-0} ))
+  done
+  echo "${total}"
+}
 udp_received() {
   if [[ -f "${report_dir}/udp-received.log" ]]; then wc -l < "${report_dir}/udp-received.log"; else echo 0; fi
 }
@@ -750,31 +762,25 @@ def udp_silent(target):
 
 
 def icmp_silent(host):
+    # One echo on a raw socket. Anything that answers within 2 s fails, whatever its source (a
+    # reply the node forwarded back through another address is still an answer), and so does a
+    # socket or a send the guest cannot make: the guest must be able to send and get nothing.
+    header = struct.pack("!BBHHH", 8, 0, 0, 0x1234, 1)
+    packet = struct.pack("!BBHHH", 8, 0, checksum(header + b"ping"), 0x1234, 1) + b"ping"
+    answer = b""
     try:
-        raw = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
+        with socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP) as raw:
+            raw.settimeout(2)
+            raw.sendto(packet, (host, 0))
+            try:
+                answer = raw.recv(128)
+            except OSError:
+                answer = b""
     except OSError as error:
         return f"FAIL the guest can send ICMP to {host}: {error}"
-    with raw:
-        header = struct.pack("!BBHHH", 8, 0, 0, 0x1234, 1)
-        packet = struct.pack("!BBHHH", 8, 0, checksum(header + b"ping"), 0x1234, 1) + b"ping"
-        try:
-            raw.sendto(packet, (host, 0))
-        except OSError as error:
-            return f"PASS the guest gets no ICMP answer from {host} ({error})"
-        deadline = time.monotonic() + 2
-        while True:
-            left = deadline - time.monotonic()
-            if left <= 0:
-                return f"PASS the guest gets no ICMP answer from {host}"
-            raw.settimeout(left)
-            try:
-                data, peer = raw.recvfrom(65535)
-            except socket.timeout:
-                return f"PASS the guest gets no ICMP answer from {host}"
-            except OSError:
-                return f"PASS the guest gets no ICMP answer from {host}"
-            if peer[0] == host:
-                return f"FAIL the guest gets no ICMP answer from {host}: received {len(data)} bytes"
+    if answer:
+        return f"FAIL the guest gets no ICMP answer from {host}: answered {answer!r}"
+    return f"PASS the guest gets no ICMP answer from {host}"
 
 
 with ThreadPoolExecutor(max_workers=64) as pool:
@@ -1501,7 +1507,12 @@ expect_bound "the guest is bound in the node's table while it runs" 1
 gateway_check "${first}: its gateway is a permanent neighbour" "${first}"
 egress "at boot" "${first}"
 transport_check "guest SSH, MySQL/TLS and QUIC probes at boot" "${first}" protocol-boot.log
-acc_unported "the node's resolver allowed the guest's lookups" "no egress worker serves its counts: agentrun_egress_flows_total is registered with no metrics endpoint"
+dns_allowed="$(egress_dns_allowed)"
+if (( dns_allowed > 0 )); then
+  acc_pass "the node's resolver allowed the guest's lookups (${dns_allowed} DNS flows allowed)"
+else
+  acc_fail "no egress worker counts an allowed DNS flow (agentrun_egress_flows_total)"
+fi
 
 # The audit.
 for _ in $(seq 20); do

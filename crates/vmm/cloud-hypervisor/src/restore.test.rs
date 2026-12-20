@@ -29,6 +29,7 @@ fn rewrite() -> ConfigRewrite {
         framebuffer: None,
         pointer_socket: None,
         cpu_profile: None,
+        pmem: Vec::new(),
         disks: vec![
             disk("d0", "/new/tools.erofs", ImageType::Raw),
             DiskConfig {
@@ -135,6 +136,93 @@ fn a_disagreement_refuses_the_rewrite() {
     let mut other = saved();
     other["disks"][1]["id"] = json!("d9");
     assert!(rewrite().apply(&mut other).is_err());
+}
+
+const LOWER_BYTES: u64 = 10_485_760;
+
+fn with_pmem() -> ConfigRewrite {
+    ConfigRewrite {
+        pmem: vec![PmemConfig {
+            id: "pmem0".into(),
+            file: "/this-node/decoded/x.img".into(),
+            size: LOWER_BYTES,
+            discard_writes: true,
+        }],
+        ..rewrite()
+    }
+}
+
+fn saved_with_pmem() -> Value {
+    let mut config = saved();
+    config["pmem"] = json!([{
+        "id": "pmem0",
+        "file": "/other-node/decoded/x.img",
+        "size": LOWER_BYTES,
+        "discard_writes": true,
+        "pci_segment": 0
+    }]);
+    config
+}
+
+fn is_unsupported(error: &DriverError) -> bool {
+    matches!(error, DriverError::Unsupported { .. })
+}
+
+#[test]
+fn a_restore_points_each_pmem_device_at_this_node_s_file() {
+    let mut config = saved_with_pmem();
+    with_pmem().apply(&mut config).unwrap();
+    assert_eq!(
+        config["pmem"],
+        json!([{
+            "id": "pmem0",
+            "file": "/this-node/decoded/x.img",
+            "size": LOWER_BYTES,
+            "discard_writes": true,
+            "pci_segment": 0
+        }])
+    );
+    // The drives move as before.
+    assert_eq!(config["disks"][0]["path"], "/new/tools.erofs");
+    // A checkpoint and a VM with no pmem device both pass, with the list absent or empty.
+    for absent in [None, Some(Value::Null), Some(json!([]))] {
+        let mut config = saved();
+        if let Some(value) = absent.clone() {
+            config["pmem"] = value;
+        }
+        rewrite().apply(&mut config).unwrap();
+    }
+}
+
+#[test]
+fn a_pmem_device_of_another_size_or_id_refuses_the_rewrite() {
+    let refused = |mut config: Value, node: ConfigRewrite| {
+        let error = node.apply(&mut config).unwrap_err();
+        assert!(is_unsupported(&error), "{error}");
+    };
+    let mut size = saved_with_pmem();
+    size["pmem"][0]["size"] = json!(LOWER_BYTES * 2);
+    refused(size, with_pmem());
+    let mut id = saved_with_pmem();
+    id["pmem"][0]["id"] = json!("pmem7");
+    refused(id, with_pmem());
+    // A writable pmem is no lower this node moves.
+    let mut writable = saved_with_pmem();
+    writable["pmem"][0]["discard_writes"] = json!(false);
+    refused(writable, with_pmem());
+    // A count that differs from the layout.
+    let mut more = saved_with_pmem();
+    more["pmem"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": "pmem1", "file": "/other-node/decoded/y.img", "size": LOWER_BYTES, "discard_writes": true}));
+    refused(more, with_pmem());
+    // A checkpoint with pmem and a VM with none, and the other way round.
+    refused(saved_with_pmem(), rewrite());
+    refused(saved(), with_pmem());
+    let mut odd = saved_with_pmem();
+    odd["pmem"] = json!({"id": "pmem0"});
+    refused(odd, with_pmem());
 }
 
 #[test]

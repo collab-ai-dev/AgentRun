@@ -227,6 +227,188 @@ pub fn mutation<T: Serialize>(
     ))
 }
 
+/// Refuses a resume's size above the tenant's ceilings of `vcpus_max` vCPUs and `mem_mib_max`
+/// MiB.
+pub fn check_size_ceiling(
+    vcpus_max: u32,
+    mem_mib_max: u64,
+    vcpus: Option<u32>,
+    mem_mib: Option<u64>,
+) -> Result<()> {
+    if vcpus.is_some_and(|vcpus| vcpus > vcpus_max)
+        || mem_mib.is_some_and(|mem_mib| mem_mib > mem_mib_max)
+    {
+        return Err(ApiError::refused(
+            PublicCode::InvalidRequest,
+            format!("a sandbox of the tenant has at most {vcpus_max} vCPUs and {mem_mib_max} MiB"),
+        ));
+    }
+    Ok(())
+}
+
+/// The resize a resume that named `vcpus` and `mem_mib` still owes a sandbox running at
+/// `resources`: the whole target, each dimension the named one or the current one, or none
+/// where the sandbox runs at it.
+pub fn resize_owed(
+    resources: &internal::ResourceRequest,
+    vcpus: Option<u32>,
+    mem_mib: Option<u64>,
+) -> Option<public::ResizeRequest> {
+    let vcpus = vcpus.unwrap_or(resources.vcpus);
+    let mem_mib = mem_mib.unwrap_or(resources.mem_mib);
+    (vcpus != resources.vcpus || mem_mib != resources.mem_mib).then_some(public::ResizeRequest {
+        vcpus: Some(vcpus),
+        mem_mib: Some(mem_mib),
+    })
+}
+
+/// Checks the size an archived resume names against its restore's spec, as a node checks a local
+/// resume's; answers whether it differs from the spec's. A vCPU change needs `vcpus_max` and a
+/// count in `1..=vcpus_max`, a memory change `mem_resize` and at most its maximum (`409` each). A
+/// cold boot takes a memory whose distance to the maximum is a multiple of 128 MiB (`400`); a
+/// memory restore shrinks memory only of a `grow_and_shrink` boot (`409`) and does not grow one
+/// resource while it shrinks the other (`400`).
+pub fn check_archived_size(
+    spec: &internal::SandboxRestoreSpec,
+    mode: internal::ResumeMode,
+    vcpus: Option<u32>,
+    mem_mib: Option<u64>,
+) -> Result<bool> {
+    let current = &spec.resources;
+    let target_vcpus = vcpus.unwrap_or(current.vcpus);
+    let target_mem = mem_mib.unwrap_or(current.mem_mib);
+    if target_vcpus == current.vcpus && target_mem == current.mem_mib {
+        return Ok(false);
+    }
+    let conflict = |what: &str| ApiError::refused(PublicCode::LifecycleConflict, what);
+    let invalid = |what: &str| ApiError::refused(PublicCode::InvalidRequest, what);
+    if target_vcpus != current.vcpus
+        && (target_vcpus == 0 || spec.vcpus_max.is_none_or(|max| target_vcpus > max))
+    {
+        return Err(conflict("a resume to a vCPU count its boot does not hold"));
+    }
+    if target_mem != current.mem_mib {
+        let Some(resize) = &spec.mem_resize else {
+            return Err(conflict("a resume to a memory its boot does not resize to"));
+        };
+        if target_mem > resize.max_mib {
+            return Err(conflict("a resume to a memory above its boot's maximum"));
+        }
+        match mode {
+            internal::ResumeMode::ColdBoot => {
+                if !(resize.max_mib - target_mem).is_multiple_of(128) {
+                    return Err(invalid(
+                        "a cold boot's memory is its maximum less a multiple of 128 MiB",
+                    ));
+                }
+            }
+            internal::ResumeMode::MemoryRestore => {
+                if target_mem < current.mem_mib
+                    && resize.mode != internal::MemResizeMode::GrowAndShrink
+                {
+                    return Err(conflict(
+                        "a memory restore shrinks only a grow_and_shrink boot: pause it filesystem_only",
+                    ));
+                }
+            }
+        }
+    }
+    if mode == internal::ResumeMode::MemoryRestore {
+        let grows = target_vcpus > current.vcpus || target_mem > current.mem_mib;
+        let shrinks = target_vcpus < current.vcpus || target_mem < current.mem_mib;
+        if grows && shrinks {
+            return Err(invalid(
+                "a resume grows one resource and shrinks the other: send them apart",
+            ));
+        }
+    }
+    Ok(true)
+}
+
+/// The room an archived start is placed with, in vCPUs and MiB. A cold boot boots at the size
+/// the resume names; a memory restore runs at its paused size first and is resized after, so it
+/// needs room for the larger of the two in each dimension.
+pub fn archived_room(
+    paused: &internal::ResourceRequest,
+    mode: internal::ResumeMode,
+    vcpus: Option<u32>,
+    mem_mib: Option<u64>,
+) -> (u32, u64) {
+    let target = (
+        vcpus.unwrap_or(paused.vcpus),
+        mem_mib.unwrap_or(paused.mem_mib),
+    );
+    match mode {
+        internal::ResumeMode::ColdBoot => target,
+        internal::ResumeMode::MemoryRestore => {
+            (target.0.max(paused.vcpus), target.1.max(paused.mem_mib))
+        }
+    }
+}
+
+/// What an archived resume ranks its targets by.
+#[derive(Clone, Copy, Debug)]
+pub struct ArchivedPlacement<'a> {
+    /// The node the sandbox left.
+    pub source: &'a str,
+    /// The incarnation a revert named, which is not tried again.
+    pub reverted: Option<agentrun_identity::Uuid>,
+    /// The archived checkpoint, whose decoded memory image a node may hold.
+    pub artifact: Option<&'a agentrun_identity::ArtifactId>,
+    /// The room the start needs, in vCPUs and MiB.
+    pub room: (u32, u64),
+}
+
+/// The nodes an archived resume tries, best first, at most [`ARCHIVED_RESUME_TARGETS`]. Where
+/// the placement step states facts, a node that is not placeable or whose free room is short of
+/// `room` in a dimension it sells is passed over, and the rest rank calm host pressure first,
+/// then a node that holds a decoded memory image of the checkpoint, then the node the sandbox
+/// left; a node the facts do not name yet ranks after them, and the node refuses what it has no
+/// room for. With no facts, the node the sandbox left ranks first.
+pub fn archived_targets(
+    nodes: impl IntoIterator<Item = Arc<NodeEntry>>,
+    facts: &[Arc<agentrun_scheduling::NodeSnapshot>],
+    placement: &ArchivedPlacement<'_>,
+) -> Vec<Arc<NodeEntry>> {
+    use agentrun_scheduling::{MEMORY, PressureLevel, VCPU};
+    let (vcpus, mem_mib) = placement.room;
+    let need = [
+        (VCPU, u64::from(vcpus).saturating_mul(1_000)),
+        (MEMORY, mem_mib.saturating_mul(1 << 20)),
+    ];
+    let mut ranked: Vec<_> = nodes
+        .into_iter()
+        .filter(|node| placement.reverted != Some(node.instance))
+        .filter_map(|node| {
+            let fact = facts.iter().find(|fact| {
+                fact.key.node_id == node.node_id && fact.key.incarnation.uuid() == node.instance
+            });
+            if let Some(fact) = fact {
+                let room = need.iter().all(|(dimension, wanted)| {
+                    fact.allocatable.get(dimension) == 0 || fact.free.get(dimension) >= *wanted
+                });
+                if !fact.placeable || !room {
+                    return None;
+                }
+            }
+            let rank = (
+                fact.is_none(),
+                fact.map_or(PressureLevel::Normal, |fact| fact.pressure),
+                !fact.is_some_and(|fact| fact.holds_image(placement.artifact)),
+                node.node_id.as_str() != placement.source,
+                node.node_id.to_string(),
+            );
+            Some((rank, node))
+        })
+        .collect();
+    ranked.sort_by(|a, b| a.0.cmp(&b.0));
+    ranked
+        .into_iter()
+        .take(ARCHIVED_RESUME_TARGETS)
+        .map(|(_, node)| node)
+        .collect()
+}
+
 fn explicit_resume() -> ApiError {
     ApiError::refused(
         PublicCode::ExplicitResumeRequired,
@@ -728,6 +910,22 @@ impl ApiService {
         }
         let record: internal::NodeSandboxRecord = crate::store::decode_reply(node.peer(), &reply)?;
         self.owner.publish(&node, &record);
+        // An archived pause answers its operation whichever way the node answered: the archive
+        // commits after the node journaled the pause.
+        if retention == internal::PauseRetention::Archived {
+            let view = self
+                .store
+                .operation(uuid_of(operation))
+                .await?
+                .ok_or_else(|| {
+                    ApiError::refused(PublicCode::Internal, "the pause's operation is not stored")
+                })?;
+            return Ok(Reply {
+                status: StatusCode::ACCEPTED,
+                body: Paused::Operation(Box::new(convert::operation(&view)?)),
+                replayed,
+            });
+        }
         Ok(Reply {
             status: StatusCode::OK,
             body: Paused::Record(Box::new(convert::record(
@@ -748,7 +946,14 @@ impl ApiService {
         request: public::ResumeRequest,
         key: &IdempotencyKey,
     ) -> Result<Reply<public::Sandbox>> {
-        let (_, mutation) = mutation(
+        // A boot has no later resize to hold the ceilings: a size above them is refused first.
+        check_size_ceiling(
+            caller.policy.sandbox_vcpus_max,
+            caller.policy.sandbox_mem_mib_max,
+            request.vcpus,
+            request.mem_mib,
+        )?;
+        let (operation, mutation) = mutation(
             caller.tenant,
             &sandbox,
             DigestRoute::SandboxesResume,
@@ -789,7 +994,6 @@ impl ApiService {
                 .resume_archived(caller, sandbox, &anchor, &request, &body)
                 .await;
         }
-        let bytes = encode("resume", &body)?;
         let path = format!("/internal/v1/sandboxes/{sandbox}:resume");
         let (node, before, answer) = self
             .on_owner_record::<internal::NodeResumeReady>(
@@ -800,16 +1004,80 @@ impl ApiService {
                     path: &path,
                     deadline,
                 },
-                |_| Ok(Some(bytes.clone())),
+                |owner| {
+                    // A vCPU count takes the limits its class gives it.
+                    let mut body = body.clone();
+                    if let Some(vcpus) = request.vcpus {
+                        body.limits = Some(self.create.class_limits(&owner.class, vcpus)?);
+                    }
+                    encode("resume", &body).map(Some)
+                },
             )
             .await?;
         let record = convert::ready_record(&before, &answer.body);
         self.owner.publish(&node, &record);
+        let record = self
+            .resize_after_resume(caller, sandbox, operation, &request, record)
+            .await?;
         Ok(Reply {
             status: StatusCode::OK,
             body: convert::record(&record, Some(&answer.body.data_plane.endpoint))?,
             replayed: answer.replayed,
         })
+    }
+
+    /// Resizes a resumed sandbox to the size its resume named where `record`, the owner's record
+    /// once the resume answered ready, does not have it (a cold boot always has it): through the
+    /// ordinary resize, under the operation derived from the resume's, so a retried resume
+    /// resizes once. Answers the record the sandbox runs at.
+    async fn resize_after_resume(
+        &self,
+        caller: &TenantCaller,
+        sandbox: SandboxId,
+        resume: OperationId,
+        request: &public::ResumeRequest,
+        record: internal::NodeSandboxRecord,
+    ) -> Result<internal::NodeSandboxRecord> {
+        let Some(target) = resize_owed(&record.resources, request.vcpus, request.mem_mib) else {
+            return Ok(record);
+        };
+        let mutation = internal::NodeMutationRequest {
+            request_id: request_uuid(),
+            operation_id: uuid_of(OperationId::resume_resize(resume)),
+            operation_digest: digest_of(DigestRoute::SandboxesResize, &target)?,
+            tenant_id: caller.tenant.to_string(),
+        };
+        let path = format!("/internal/v1/sandboxes/{sandbox}:resize");
+        let (node, answer) = self
+            .on_owner::<internal::NodeSandboxRecord>(
+                caller,
+                sandbox,
+                OwnerCall {
+                    method: Method::POST,
+                    path: &path,
+                    deadline: nodes::VM_WORK,
+                },
+                |owner| {
+                    // A vCPU count the resume named takes the limits its class gives it.
+                    let limits = match request.vcpus {
+                        Some(vcpus) if vcpus != owner.resources.vcpus => {
+                            self.create.class_limits(&owner.class, vcpus)?
+                        }
+                        _ => owner.limits.clone(),
+                    };
+                    let body = internal::NodeResizeRequest {
+                        mutation: mutation.clone(),
+                        budget_ms: u64::try_from(nodes::VM_WORK.as_millis()).unwrap_or(u64::MAX),
+                        vcpus: target.vcpus,
+                        mem_mib: target.mem_mib,
+                        limits,
+                    };
+                    encode("resize", &body).map(Some)
+                },
+            )
+            .await?;
+        self.owner.publish(&node, &answer.body);
+        Ok(answer.body)
     }
 
     /// A cell's fork of a running sandbox, or its snapshot (a fork with no children): a durable
@@ -1050,8 +1318,9 @@ impl ApiService {
     }
 
     /// An archived resume: the anchor's resume is written before any node restores. The targets
-    /// rank the node the sandbox was archived on first (it keeps the checkpoint as a kept copy),
-    /// then every other admitted node; at most [`ARCHIVED_RESUME_TARGETS`] are tried. Each attempt
+    /// are the admitted nodes with room for the start, a memory restore's for the larger of its
+    /// paused size and the size it is resized to, ranked by [`archived_targets`]; at most
+    /// [`ARCHIVED_RESUME_TARGETS`] are tried. Each attempt
     /// writes `Resume` on the anchor at the archived tenancy plus one, under an attempt operation
     /// derived from the request's and the tenancy, then sends the restore. On ready the anchor is
     /// confirmed (best effort; the admin worker settles a pending one); a target that refuses
@@ -1066,6 +1335,25 @@ impl ApiService {
         request: &public::ResumeRequest,
         resume: &internal::NodeResumeRequest,
     ) -> Result<Reply<public::Sandbox>> {
+        // The size applies to the archived start: a cold boot boots at it, with the limits its
+        // class gives its vCPUs; a memory restore restores at the paused size and is resized
+        // after.
+        let mut restore_spec = anchor.restore_spec.clone();
+        let sized = check_archived_size(
+            &restore_spec,
+            anchor.resume_mode,
+            request.vcpus,
+            request.mem_mib,
+        )?;
+        if sized && anchor.resume_mode == internal::ResumeMode::ColdBoot {
+            if let Some(vcpus) = request.vcpus {
+                restore_spec.resources.vcpus = vcpus;
+                restore_spec.limits = self.create.class_limits(&restore_spec.class, vcpus)?;
+            }
+            if let Some(mem_mib) = request.mem_mib {
+                restore_spec.resources.mem_mib = mem_mib;
+            }
+        }
         // A restore that replaces the application waits for its readiness too.
         let deadline = if request.restart_application == Some(true) {
             nodes::RESUME_RESTARTING
@@ -1102,23 +1390,25 @@ impl ApiService {
             ApiError::refused(PublicCode::Internal, "the anchor's tenancy is not a number")
         })?;
         let view = self.nodes.view();
-        let mut targets: Vec<Arc<NodeEntry>> = view
-            .nodes()
-            .filter(|node| {
-                anchor
+        let artifact_id = agentrun_identity::ArtifactId::parse(&anchor.artifact_id).ok();
+        let targets = archived_targets(
+            view.nodes().cloned(),
+            &self.create.placer().node_facts(),
+            &ArchivedPlacement {
+                source: &anchor.source.node_id,
+                reverted: anchor
                     .reverted_owner
                     .as_ref()
-                    .is_none_or(|reverted| reverted.instance_uid != node.instance)
-            })
-            .cloned()
-            .collect();
-        targets.sort_by_key(|node| {
-            (
-                node.node_id.as_str() != anchor.source.node_id,
-                node.node_id.to_string(),
-            )
-        });
-        targets.truncate(ARCHIVED_RESUME_TARGETS);
+                    .map(|reverted| reverted.instance_uid),
+                artifact: artifact_id.as_ref(),
+                room: archived_room(
+                    &anchor.restore_spec.resources,
+                    anchor.resume_mode,
+                    request.vcpus,
+                    request.mem_mib,
+                ),
+            },
+        );
         if targets.is_empty() {
             return Err(ApiError::refused(
                 PublicCode::CapacityUnavailable,
@@ -1165,7 +1455,7 @@ impl ApiService {
                     ready: Some(ready.clone()),
                     held: None,
                 },
-                restore_spec: anchor.restore_spec.clone(),
+                restore_spec: restore_spec.clone(),
                 remote_memory: resume.remote_memory.clone(),
                 rootfs: resume.rootfs.clone(),
                 lease_expires_at: lease_until,
@@ -1211,6 +1501,15 @@ impl ApiService {
                             ));
                         }
                     };
+                    let record = self
+                        .resize_after_resume(
+                            caller,
+                            sandbox,
+                            request_operation,
+                            request,
+                            std::sync::Arc::unwrap_or_clone(record),
+                        )
+                        .await?;
                     return Ok(Reply {
                         status: StatusCode::OK,
                         body: convert::record(&record, Some(&ready.body.data_plane.endpoint))?,

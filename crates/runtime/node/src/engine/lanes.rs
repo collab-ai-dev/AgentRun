@@ -120,6 +120,12 @@ impl Lane {
         self.places.available_permits()
     }
 
+    /// The calls that hold a place now. A closed lane still counts each until it returns: its
+    /// place comes back only then.
+    pub fn busy(&self) -> usize {
+        self.bound.saturating_sub(self.places.available_permits())
+    }
+
     /// Waits for a place, holding no thread, then runs `call` on a blocking thread of the
     /// runtime with the place held until it returns.
     pub async fn run<R, F>(&self, call: F) -> Result<R, LaneError>
@@ -155,6 +161,14 @@ impl Lane {
         self.places.close();
     }
 }
+
+/// Every lane's kind.
+const LANES: [LaneKind; 4] = [
+    LaneKind::Reads,
+    LaneKind::Mutations,
+    LaneKind::Starts,
+    LaneKind::Background,
+];
 
 /// The engine's four lanes.
 #[derive(Debug)]
@@ -197,14 +211,14 @@ impl Lanes {
 
     /// Closes every lane.
     pub fn close(&self) {
-        for kind in [
-            LaneKind::Reads,
-            LaneKind::Mutations,
-            LaneKind::Starts,
-            LaneKind::Background,
-        ] {
+        for kind in LANES {
             self.lane(kind).close();
         }
+    }
+
+    /// The calls that hold a place of any lane now, closed or not.
+    pub fn busy(&self) -> usize {
+        LANES.iter().map(|kind| self.lane(*kind).busy()).sum()
     }
 }
 

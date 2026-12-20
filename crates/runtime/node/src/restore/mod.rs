@@ -222,31 +222,58 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
     if let Some(limits) = input.limits {
         spec.limits = limits;
     }
-    crate::entry::registered::localize_overlay(spec.overlay.as_mut(), &core.settings.shard_dirs());
-    crate::entry::registered::localize_tools(&mut spec.tools, &core.settings.data_dir);
-    let description = VmDescription::new(spec)
-        .map_err(|error| not_started(EngineError::invalid(error.to_string())))?;
-    let claim = core
-        .identity
-        .sign_claim(input.sandbox, Some(input.tenant), input.generation.0)
-        .map_err(not_started)?;
     let unwind = |error: EngineError| {
         if let Err(unwound) = core.assembly.unwind(input.sandbox, input.generation) {
             tracing::warn!(sandbox = %input.sandbox, %unwound, "an unwound restore's layout was not given back");
         }
         RestoreFailure::NotStarted(error)
     };
+    // An image left in another node's decoded store is one this node's VMM may not read: the
+    // restore is refused before the VMM is asked, so the cell moves on to another node.
+    let left = crate::entry::registered::localize_overlay(
+        spec.overlay.as_mut(),
+        &core.settings.shard_dirs(),
+    );
+    if let Some(index) = left.first() {
+        return Err(unwind(EngineError::ArtifactUnavailable {
+            what: format!(
+                "the checkpoint's overlay image {index} is not decoded on this node ({} of {} left)",
+                left.len(),
+                spec.overlay
+                    .as_ref()
+                    .map_or(0, |overlay| overlay.images.len())
+            ),
+            location: snafu::location!(),
+        }));
+    }
+    // The recorded tools drive, from this node's pool: fetched again where the pool let it go.
+    if let Err(error) = crate::entry::pushed_tools::hold_recorded_tools(
+        core,
+        &mut spec.tools,
+        Some(input.checkpoint),
+        input.deadline,
+    ) {
+        return Err(unwind(error));
+    }
+    let description = VmDescription::new(spec)
+        .map_err(|error| not_started(EngineError::invalid(error.to_string())))?;
+    let claim = core
+        .identity
+        .sign_claim(input.sandbox, Some(input.tenant), input.generation.0)
+        .map_err(not_started)?;
     let seed = seed(core).map_err(unwind)?;
     timeline.lap(PhaseLabel::RootfsDeviceOrder);
     let layered = core.assembly.memory_layers(input.sandbox, input.generation);
     // A part the run maps from its device until a filled copy is held: its chain is wanted by
     // the build, which fills the copy the next restore maps.
-    if let Some(part) = core
+    let part_device = core
         .assembly
-        .memory_part_device(input.sandbox, input.generation)
+        .memory_part_device(input.sandbox, input.generation);
+    if let Some(part) = &part_device
         && core.parts.find(part.chain, part.first, part.last).is_none()
     {
-        core.flat_builds.note(part.chain, input.sandbox.tenant());
+        core.flat_builds
+            .note_beside(part.chain, input.sandbox.tenant(), input.checkpoint);
     }
     // A served closure's memory is the remote process's memory device, which the VMM maps.
     let device = match core.assembly.memory_device(input.sandbox, input.generation) {
@@ -293,6 +320,21 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
             lineage: &laid.memory.lineage,
         },
     };
+    let mapped = guard.mapped();
+    tracing::info!(
+        sandbox = %input.sandbox,
+        memory = %memory_map(
+            mapped.is_some(),
+            mapped.is_some_and(|image| image.part.is_some()),
+            part_device.is_some(),
+            device.is_some(),
+            layered
+                .as_ref()
+                .is_some_and(|layered| !layered.layers.is_empty()),
+        ),
+        image = %mapped.map(|image| image.id.to_string()).unwrap_or_default(),
+        "a restore's memory is mapped"
+    );
     // The image's first reads are read ahead while the VMM loads, by the driver, gated there.
     if let Some(mapped) = guard
         .mapped()
@@ -449,6 +491,11 @@ pub(crate) fn guest_failure(sandbox: SandboxId, error: GuestError) -> EngineErro
             sandbox,
             location: snafu::location!(),
         },
+        // An older agent than the request needs: no retry makes it ready.
+        GuestError::Unsupported { reason } => EngineError::Unsupported {
+            what: format!("the guest of {sandbox}: {reason}"),
+            location: snafu::location!(),
+        },
         other => GuestNotReadySnafu {
             sandbox,
             reason: other.to_string(),
@@ -473,3 +520,31 @@ pub(crate) fn end_after_failure<D: Driver + 'static>(
         }
     }
 }
+
+/// How a restore maps its memory, as its line names it: a flat image with the filled part of the
+/// chain's newer generations laid over it (`image+part`), with a device of those generations over
+/// it (`image+part-device`) or alone (`image`); a device of a part alone (`part-device`); the
+/// checkpoint's layers over the closure's device (`layers+device`), the device (`device`), the
+/// layers over their base (`layers`); else the checkpoint's own memory file (`file`).
+pub(crate) fn memory_map(
+    image: bool,
+    filled_part: bool,
+    part_device: bool,
+    device: bool,
+    layers: bool,
+) -> &'static str {
+    match (image, filled_part, part_device, device, layers) {
+        (true, true, _, _, _) => "image+part",
+        (true, false, true, _, _) => "image+part-device",
+        (true, false, false, _, _) => "image",
+        (false, _, true, _, _) => "part-device",
+        (false, _, false, true, true) => "layers+device",
+        (false, _, false, true, false) => "device",
+        (false, _, false, false, true) => "layers",
+        (false, _, false, false, false) => "file",
+    }
+}
+
+#[cfg(test)]
+#[path = "mod.test.rs"]
+mod tests;

@@ -407,6 +407,8 @@ pub mod node_materialize_result;
 pub use self::node_materialize_result::NodeMaterializeResult;
 pub mod node_mount_access;
 pub use self::node_mount_access::NodeMountAccess;
+pub mod node_mount_cache_lookups;
+pub use self::node_mount_cache_lookups::NodeMountCacheLookups;
 pub mod node_mount_cache_preset;
 pub use self::node_mount_cache_preset::NodeMountCachePreset;
 pub mod node_mount_dax;

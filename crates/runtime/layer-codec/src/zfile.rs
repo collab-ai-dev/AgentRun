@@ -459,28 +459,32 @@ impl ZFile {
         self.original_size().saturating_sub(block * size).min(size)
     }
 
+    /// The payload of block `block`'s frame, its CRC32C checked where frames carry one.
+    fn payload<'a>(&self, block: u64, frame: &'a [u8]) -> Result<&'a [u8]> {
+        if !self.record.block_checksums {
+            return Ok(frame);
+        }
+        let Some((payload, crc)) = frame.split_last_chunk::<4>() else {
+            return refuse(
+                "a ZFile",
+                Refusal::FrameLength,
+                "a frame without its CRC32C",
+            );
+        };
+        if crc32c_raw(BLOCK_SALT, payload) != u32::from_le_bytes(*crc) {
+            return refuse(
+                "a ZFile",
+                Refusal::BlockCrc,
+                format!("block {block}'s CRC32C does not match"),
+            );
+        }
+        Ok(payload)
+    }
+
     /// Decodes block `block` from its frame into `out`, checking the frame's CRC32C; the block
     /// must decode to exactly its length.
     pub fn decode_frame(&self, block: u64, frame: &[u8], out: &mut [u8]) -> Result<usize> {
-        let payload = if self.record.block_checksums {
-            let Some((payload, crc)) = frame.split_last_chunk::<4>() else {
-                return refuse(
-                    "a ZFile",
-                    Refusal::FrameLength,
-                    "a frame without its CRC32C",
-                );
-            };
-            if crc32c_raw(BLOCK_SALT, payload) != u32::from_le_bytes(*crc) {
-                return refuse(
-                    "a ZFile",
-                    Refusal::BlockCrc,
-                    format!("block {block}'s CRC32C does not match"),
-                );
-            }
-            payload
-        } else {
-            frame
-        };
+        let payload = self.payload(block, frame)?;
         let want = self.block_len(block) as usize;
         let Some(target) = out.get_mut(..want) else {
             return bad_input("an output shorter than the block");
@@ -540,10 +544,26 @@ impl ZFile {
     }
 
     /// Decodes block `block` from its frame into a buffer of the process's pool, which is not
-    /// zeroed first.
+    /// zeroed first: zstd writes into the buffer's spare room.
     pub fn decode_block(&self, block: u64, frame: &[u8]) -> Result<Decoded> {
-        let mut out = Decoded::buffer(self.block_len(block) as usize);
-        self.decode_frame(block, frame, &mut out)?;
+        let want = self.block_len(block) as usize;
+        if self.record.codec != CODEC_ZSTD {
+            // LZ4 decodes into initialized bytes.
+            let mut out = Decoded::buffer(want);
+            self.decode_frame(block, frame, &mut out)?;
+            return Ok(Decoded::from(out));
+        }
+        let payload = self.payload(block, frame)?;
+        let mut out = Decoded::empty_buffer(want);
+        let decoded = zstd_into(payload, &mut out)
+            .or_else(|error| refuse("a ZFile", Refusal::Zstd, format!("block {block}: {error}")))?;
+        if decoded != want || out.len() != want {
+            return refuse(
+                "a ZFile",
+                Refusal::OriginalSize,
+                format!("block {block} decodes to {decoded} bytes, not {want}"),
+            );
+        }
         Ok(Decoded::from(out))
     }
 
@@ -604,6 +624,72 @@ impl ZFile {
         run.is_none_or(|(from, to)| source.holds(from, to - from))
     }
 
+    /// The frames a read of `length` decoded bytes at `offset` lacks, as ranges of `source`:
+    /// each frame whose block `kept` does not keep and whose bytes `source` does not hold,
+    /// touching frames joined. Reads no byte. A range past the decoded end lacks nothing: its
+    /// read fails at once.
+    pub fn lacking_kept<S: ByteSource + ?Sized>(
+        &self,
+        source: &S,
+        offset: u64,
+        length: u64,
+        kept: Option<&KeptBlocks>,
+    ) -> Vec<std::ops::Range<u64>> {
+        self.lacking_frames(offset, length, kept, |at, len| source.holds(at, len))
+    }
+
+    /// [`ZFile::lacking_kept`] from a thread that may not wait: a frame `source` cannot tell it
+    /// holds without waiting ([`ByteSource::holds_now`]) is lacking.
+    pub fn lacking_kept_now<S: ByteSource + ?Sized>(
+        &self,
+        source: &S,
+        offset: u64,
+        length: u64,
+        kept: Option<&KeptBlocks>,
+    ) -> Vec<std::ops::Range<u64>> {
+        self.lacking_frames(offset, length, kept, |at, len| source.holds_now(at, len))
+    }
+
+    /// The frames of `length` decoded bytes at `offset` no kept block holds and `holds` does
+    /// not, touching frames joined.
+    fn lacking_frames(
+        &self,
+        offset: u64,
+        length: u64,
+        kept: Option<&KeptBlocks>,
+        holds: impl Fn(u64, u64) -> bool,
+    ) -> Vec<std::ops::Range<u64>> {
+        let mut lacking: Vec<std::ops::Range<u64>> = Vec::new();
+        let Some(end) = offset
+            .checked_add(length)
+            .filter(|&end| end <= self.original_size())
+        else {
+            return lacking;
+        };
+        if length == 0 {
+            return lacking;
+        }
+        let size = u64::from(self.block_size());
+        for block in offset / size..=(end - 1) / size {
+            let Some((at, len)) = self.frame_extent(block) else {
+                break;
+            };
+            let is_kept = kept.is_some_and(|kept| {
+                let key = kept.key(at, len, self.block_len(block) as u32, self.representation());
+                kept.cache().contains(&key)
+            });
+            if is_kept || holds(at, u64::from(len)) {
+                continue;
+            }
+            let to = at + u64::from(len);
+            match lacking.last_mut() {
+                Some(run) if run.end == at => run.end = to,
+                _ => lacking.push(at..to),
+            }
+        }
+        lacking
+    }
+
     /// Reads decoded bytes at `offset` into `buf` only from frames `source` holds, waiting on
     /// nothing; answers whether it did. A frame that fails its CRC32C declines too: the read that
     /// may wait withdraws it. On `false` the bytes of `buf` are unspecified.
@@ -648,7 +734,7 @@ impl ZFile {
                 )
             });
             if let Some(kept_block) = key.as_ref().and_then(|(k, key)| k.cache().get(key)) {
-                copy_block(&kept_block, within, out);
+                copy_block(&kept_block, within, out)?;
             } else {
                 let frame = &mut scratch.frame;
                 frame.resize(length as usize, 0);
@@ -660,7 +746,7 @@ impl ZFile {
                     Err(error) if error.refusal() == Some(Refusal::BlockCrc) => return Ok(false),
                     Err(error) => return Err(error),
                 };
-                copy_block(&decoded, within, out);
+                copy_block(&decoded, within, out)?;
                 if let Some((kept, key)) = &key {
                     kept.cache().insert(key, &Arc::new(decoded));
                 }
@@ -699,12 +785,12 @@ impl ZFile {
             };
             let key = kept.key(at, length, block_len as u32, self.representation());
             if let Some(kept_block) = kept.cache().get(&key) {
-                copy_block(&kept_block, within, out);
+                copy_block(&kept_block, within, out)?;
             } else {
                 let mut decoded = Decoded::buffer(block_len);
                 self.read_block(source, block, &mut scratch.frame, &mut decoded)?;
                 let decoded = Decoded::from(decoded);
-                copy_block(&decoded, within, out);
+                copy_block(&decoded, within, out)?;
                 kept.cache().insert(&key, &Arc::new(decoded));
             }
             done += n;
@@ -813,11 +899,25 @@ impl ZFile {
     }
 }
 
-/// Copies the bytes of a decoded `block` from `within` into `out`.
-fn copy_block(block: &[u8], within: usize, out: &mut [u8]) {
-    if let Some(src) = block.get(within..within + out.len()) {
-        out.copy_from_slice(src);
-    }
+/// Copies the bytes of a decoded `block` from `within` into `out`; a block shorter than that
+/// is refused, so a read never answers bytes it did not copy.
+fn copy_block(block: &[u8], within: usize, out: &mut [u8]) -> Result<()> {
+    let Some(src) = within
+        .checked_add(out.len())
+        .and_then(|end| block.get(within..end))
+    else {
+        return refuse(
+            "a ZFile",
+            Refusal::OriginalSize,
+            format!(
+                "a kept block of {} bytes, read to byte {}",
+                block.len(),
+                within.saturating_add(out.len())
+            ),
+        );
+    };
+    out.copy_from_slice(src);
+    Ok(())
 }
 
 /// A block compressor of a ZFile writer.
@@ -862,8 +962,12 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
-/// Decodes one zstd block into `target`; a block that decodes past it is refused.
-fn zstd_into(payload: &[u8], target: &mut [u8]) -> io::Result<usize> {
+/// Decodes one zstd block into `target` (a slice, or a vector's spare room, whose length is
+/// then set to the bytes written); a block that decodes past it is refused.
+fn zstd_into<C: zstd::stream::raw::WriteBuf + ?Sized>(
+    payload: &[u8],
+    target: &mut C,
+) -> io::Result<usize> {
     ZSTD_DECODER.with(|cell| match cell.try_borrow_mut() {
         Ok(mut slot) => {
             if slot.is_none() {
@@ -871,10 +975,10 @@ fn zstd_into(payload: &[u8], target: &mut [u8]) -> io::Result<usize> {
             }
             match slot.as_mut() {
                 Some(decoder) => decoder.decompress_to_buffer(payload, target),
-                None => zstd::bulk::decompress_to_buffer(payload, target),
+                None => zstd::bulk::Decompressor::new()?.decompress_to_buffer(payload, target),
             }
         }
-        Err(_) => zstd::bulk::decompress_to_buffer(payload, target),
+        Err(_) => zstd::bulk::Decompressor::new()?.decompress_to_buffer(payload, target),
     })
 }
 

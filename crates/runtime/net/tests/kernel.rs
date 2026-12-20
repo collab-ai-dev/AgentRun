@@ -438,3 +438,40 @@ fn a_live_update_stages_commits_reads_its_evidence_back_and_closes() {
     let _ = std::fs::remove_file(&path);
     result.unwrap();
 }
+
+/// Needs Linux (network namespaces, `/dev/net/tun`) and root: in a throwaway namespace, a copy of
+/// one TAP's queue is held again as that TAP's queue, and a copy of another TAP's is refused.
+/// Skipped where not root.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_queue_of_another_tap_is_not_taken_back() {
+    use agentrun_net::IfName;
+    use agentrun_net::sys::{NetNamespace, TapQueue};
+
+    if !rustix::process::geteuid().is_root() {
+        eprintln!("skipped: the kernel test needs root");
+        return;
+    }
+    let name = format!("artest-back-{}", std::process::id());
+    let namespace = NetNamespace::create(&name).unwrap();
+    let result = namespace.run(|| {
+        let first = IfName::new("artback0").unwrap();
+        let second = IfName::new("artback1").unwrap();
+        let a = TapQueue::create(&first, 1_500).unwrap();
+        let b = TapQueue::create(&second, 1_500).unwrap();
+        let refused = TapQueue::taken_back(&first, a.index(), b.lend().unwrap()).unwrap_err();
+        assert!(
+            matches!(refused, agentrun_net::NetError::Channel { .. }),
+            "{refused:?}"
+        );
+        let held = TapQueue::taken_back(&first, a.index(), a.lend().unwrap()).unwrap();
+        assert_eq!((held.name(), held.index()), (&first, a.index()));
+        drop(held);
+        a.destroy().unwrap();
+        b.destroy().unwrap();
+    });
+    let path = format!("/run/netns/{name}");
+    let _ = rustix::mount::unmount(path.as_str(), rustix::mount::UnmountFlags::DETACH);
+    let _ = std::fs::remove_file(&path);
+    result.unwrap();
+}

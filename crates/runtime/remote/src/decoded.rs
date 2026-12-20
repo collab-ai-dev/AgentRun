@@ -13,12 +13,12 @@
 //! full credit read within its age writes nothing at all.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
 use agentrun_layer_codec::{BlockKey, Decoded, DecodedBlocks};
-use ahash::{AHashMap, AHashSet, RandomState};
+use ahash::{AHashMap, RandomState};
 
 /// How often the cache is aged.
 pub const AGE_INTERVAL: Duration = Duration::from_secs(60);
@@ -79,14 +79,22 @@ struct Entry {
     small: bool,
 }
 
-/// One shard's blocks and queues.
-#[derive(Debug)]
+/// One shard's blocks, its two queues and its ghosts. Every count is kept as blocks move, so
+/// no step under the shard's write lock walks a queue.
+#[derive(Debug, Default)]
 struct State {
     blocks: AHashMap<BlockKey, Entry>,
     small: VecDeque<BlockKey>,
     main: VecDeque<BlockKey>,
-    ghosts: VecDeque<BlockKey>,
-    ghost_keys: AHashSet<BlockKey>,
+    /// Keys let go from the small queue unread, each with when: a block that comes back while
+    /// its key is here enters the main queue.
+    ghosts: AHashMap<BlockKey, u64>,
+    /// The ghosts in the order they were let go; one a block came back for stays here until it
+    /// is trimmed, told apart by its time.
+    ghost_order: VecDeque<(BlockKey, u64)>,
+    ghost_clock: u64,
+    /// The bytes of the blocks in the small queue, as charged.
+    small_bytes: usize,
     held: usize,
 }
 
@@ -94,7 +102,7 @@ struct State {
 #[repr(align(128))]
 #[derive(Debug)]
 struct Shard {
-    state: std::sync::RwLock<State>,
+    state: RwLock<State>,
     hits: AtomicU64,
     misses: AtomicU64,
     /// The age the shard counts from; a read marks its block with it.
@@ -136,14 +144,7 @@ impl DecodedCache {
         DecodedCache {
             shards: (0..shards)
                 .map(|_| Shard {
-                    state: std::sync::RwLock::new(State {
-                        blocks: AHashMap::new(),
-                        small: VecDeque::new(),
-                        main: VecDeque::new(),
-                        ghosts: VecDeque::new(),
-                        ghost_keys: AHashSet::new(),
-                        held: 0,
-                    }),
+                    state: RwLock::new(State::default()),
                     hits: AtomicU64::new(0),
                     misses: AtomicU64::new(0),
                     age: AtomicU64::new(0),
@@ -188,28 +189,9 @@ impl DecodedCache {
         let mut released = Released::default();
         for shard in &self.shards {
             let now = shard.age.fetch_add(1, Ordering::Relaxed) + 1;
-            let Ok(mut state) = shard.state.write() else {
-                continue;
-            };
-            let idle: Vec<BlockKey> = state
-                .blocks
-                .iter()
-                .filter(|(_, entry)| {
-                    now.saturating_sub(entry.age.load(Ordering::Relaxed)) >= idle_ages
-                })
-                .map(|(key, _)| *key)
-                .collect();
-            for key in idle {
-                if let Some(entry) = state.blocks.remove(&key) {
-                    state.held = state.held.saturating_sub(entry.bytes);
-                    released.blocks += 1;
-                    released.bytes += entry.bytes as u64;
-                }
-            }
-            let kept: AHashSet<BlockKey> = state.blocks.keys().copied().collect();
-            state.small.retain(|key| kept.contains(key));
-            state.main.retain(|key| kept.contains(key));
-            trim_ghosts(&mut state);
+            let freed = release_unread(&mut write(&shard.state), now, idle_ages);
+            released.blocks += freed.blocks;
+            released.bytes += freed.bytes;
         }
         released
     }
@@ -223,10 +205,9 @@ impl DecodedCache {
         for shard in &self.shards {
             report.hits += shard.hits.load(Ordering::Relaxed);
             report.misses += shard.misses.load(Ordering::Relaxed);
-            if let Ok(state) = shard.state.read() {
-                report.held_bytes += state.held as u64;
-                report.blocks += state.blocks.len() as u64;
-            }
+            let state = read(&shard.state);
+            report.held_bytes += state.held as u64;
+            report.blocks += state.blocks.len() as u64;
         }
         report
     }
@@ -252,14 +233,73 @@ impl DecodedCache {
     }
 }
 
-/// Bounds a shard's ghost keys by the blocks it holds.
+/// The shard's state to read: a panic under the lock left the queues as they were between two
+/// steps of one call, so the cache stays usable.
+fn read(lock: &RwLock<State>) -> RwLockReadGuard<'_, State> {
+    lock.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The shard's state to change, whatever panic held its lock before.
+fn write(lock: &RwLock<State>) -> RwLockWriteGuard<'_, State> {
+    lock.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Remembers `key`, let go from the small queue unread, as the newest ghost.
+fn remember(state: &mut State, key: BlockKey) {
+    state.ghost_clock += 1;
+    let when = state.ghost_clock;
+    state.ghosts.insert(key, when);
+    state.ghost_order.push_back((key, when));
+    trim_ghosts(state);
+}
+
+/// Bounds a shard's ghost keys by the blocks it holds, the oldest forgotten first; an order
+/// entry whose key came back since is dropped as it is passed.
 fn trim_ghosts(state: &mut State) {
     let most = state.blocks.len().max(1);
-    while state.ghosts.len() > most {
-        if let Some(key) = state.ghosts.pop_front() {
-            state.ghost_keys.remove(&key);
+    while state.ghost_order.len() > most {
+        let Some((old, when)) = state.ghost_order.pop_front() else {
+            break;
+        };
+        if state.ghosts.get(&old) == Some(&when) {
+            state.ghosts.remove(&old);
         }
     }
+}
+
+/// Lets go of every block last kept or read `idle_ages` or more ages before `now`, out of both
+/// queues; it leaves no ghost, being no sign of a block's worth. A shard left empty gives its
+/// tables' room back.
+fn release_unread(state: &mut State, now: u64, idle_ages: u64) -> Released {
+    let mut released = Released::default();
+    let mut small_freed = 0usize;
+    state.blocks.retain(|_, entry| {
+        if now.saturating_sub(*entry.age.get_mut()) < idle_ages {
+            return true;
+        }
+        released.blocks += 1;
+        released.bytes += entry.bytes as u64;
+        if entry.small {
+            small_freed += entry.bytes;
+        }
+        false
+    });
+    if released.blocks == 0 {
+        return released;
+    }
+    if state.blocks.is_empty() {
+        *state = State::default();
+        return released;
+    }
+    state.held = state
+        .held
+        .saturating_sub(usize::try_from(released.bytes).unwrap_or(usize::MAX));
+    state.small_bytes = state.small_bytes.saturating_sub(small_freed);
+    let blocks = &state.blocks;
+    state.small.retain(|key| blocks.contains_key(key));
+    state.main.retain(|key| blocks.contains_key(key));
+    trim_ghosts(state);
+    released
 }
 
 /// Evicts from the small queue: a block read since it was admitted moves to the main queue, an
@@ -269,18 +309,22 @@ fn evict_small(state: &mut State) -> usize {
         let Some(entry) = state.blocks.get_mut(&key) else {
             continue;
         };
-        if entry.reads.load(Ordering::Relaxed) > 0 {
+        let bytes = entry.bytes;
+        if !entry.small {
+            // A key left behind in the queue by a block that moved on.
+            continue;
+        }
+        state.small_bytes = state.small_bytes.saturating_sub(bytes);
+        if *entry.reads.get_mut() > 0 {
+            // Earned again in the main queue, from no credit.
             entry.small = false;
-            entry.reads.store(0, Ordering::Relaxed);
+            *entry.reads.get_mut() = 0;
             state.main.push_back(key);
             continue;
         }
-        let bytes = entry.bytes;
         state.blocks.remove(&key);
         state.held = state.held.saturating_sub(bytes);
-        state.ghosts.push_back(key);
-        state.ghost_keys.insert(key);
-        trim_ghosts(state);
+        remember(state, key);
         return bytes;
     }
     0
@@ -310,9 +354,7 @@ impl DecodedBlocks for DecodedCache {
     fn get(&self, key: &BlockKey) -> Option<Arc<Decoded>> {
         let shard = self.shard(key);
         // The hit path holds the shard's lock shared and moves no queue.
-        let Ok(state) = shard.state.read() else {
-            return None;
-        };
+        let state = read(&shard.state);
         let Some(entry) = state.blocks.get(key) else {
             drop(state);
             shard.misses.fetch_add(1, Ordering::Relaxed);
@@ -339,22 +381,17 @@ impl DecodedBlocks for DecodedCache {
             // A block larger than its shard is never kept: it would empty the shard.
             return;
         }
-        let Ok(mut state) = shard.state.write() else {
-            return;
-        };
+        let mut state = write(&shard.state);
         // The first insert of a block wins; the others drop theirs.
         if state.blocks.contains_key(key) {
             return;
         }
+        // A block the shard let go of once goes straight to the main queue; its key is taken
+        // before the evictions below, which may forget the oldest ghosts.
+        let returning = state.ghosts.remove(key).is_some();
+        let small_most = shard.capacity * SMALL_TENTHS / 10;
         while state.held + bytes > shard.capacity {
-            let small_most = shard.capacity * SMALL_TENTHS / 10;
-            let small_bytes: usize = state
-                .small
-                .iter()
-                .filter_map(|key| state.blocks.get(key))
-                .map(|entry| entry.bytes)
-                .sum();
-            let released = if small_bytes > small_most {
+            let released = if state.small_bytes > small_most {
                 evict_small(&mut state)
             } else {
                 evict_main(&mut state)
@@ -363,11 +400,6 @@ impl DecodedBlocks for DecodedCache {
                 // Nothing left to evict: the block is not kept.
                 return;
             }
-        }
-        // A block the shard let go of once goes straight to the main queue.
-        let returning = state.ghost_keys.remove(key);
-        if returning {
-            state.ghosts.retain(|ghost| ghost != key);
         }
         let age = shard.age.load(Ordering::Relaxed);
         state.blocks.insert(
@@ -385,7 +417,14 @@ impl DecodedBlocks for DecodedCache {
             state.main.push_back(*key);
         } else {
             state.small.push_back(*key);
+            state.small_bytes += bytes;
         }
+    }
+
+    fn contains(&self, key: &BlockKey) -> bool {
+        // The shard's lock taken shared, as a hit takes it: a check counts no read and marks no
+        // block as read.
+        read(&self.shard(key).state).blocks.contains_key(key)
     }
 }
 

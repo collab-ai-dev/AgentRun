@@ -42,7 +42,7 @@ aio_business_images() {
     return 1
   fi
   rm -rf "${out}"
-  if ! python3 -I "${AIO_SCRIPTS}/aio-business-images.py" --source "${source}" --out "${out}" \
+  if ! python3 -I "${AIO_SCRIPTS}/aio-business-images.py" --layout "${source}" --out "${out}" \
       --count "${count}" --data-mib "${data_mib}" --description "${description}" > /dev/null; then
     aio_log "the business images of ${source} were not written"
     rm -rf "${out}"
@@ -217,6 +217,10 @@ aio_settle_failures() {
 # readiness check of the gateway. The start comes from the producer's report.
 aio_template_tables() {
   local templates="$1" objects="$2" backend="$3" ready_secs="$4" dev_shm_mib="$5"
+  # The reference's start held a prime (the first calls an agent makes), which a startup build
+  # ran so its snapshot held what they touch. The tables go to stdout, the step to stderr.
+  acc_unported "the AIO templates' prime in their start" \
+    "a template start has no prime: a startup build runs its settle commands alone" >&2
   python3 -I - "${templates}" "${objects}" "${backend}" "${ready_secs}" "${dev_shm_mib}" "${AIO_GATEWAY_PORT}" <<'PY'
 import json
 import os
@@ -261,8 +265,8 @@ aio_template_starts() {
   # The reference's start held a prime: the first calls an agent makes (a shell command, a file
   # written, read and listed, the business's service, the file removed, the shell sessions
   # closed), which a startup build ran so its snapshot and first-read record held what they touch.
-  acc_unported "the startup build's prime of the application templates" \
-    "a template start has no prime; a startup build runs its settle commands alone"
+  acc_unported "the AIO templates' prime in their wire start" \
+    "a template start has no prime: a startup build runs its settle commands alone"
   python3 -I - "${templates}" "${ready_secs}" "${dev_shm_mib}" "${out}" "${AIO_GATEWAY_PORT}" <<'PY'
 import json
 import os

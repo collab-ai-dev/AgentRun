@@ -176,7 +176,8 @@ pub trait StoreApi: Send + Sync + 'static {
         request: &ArtifactSealRequest,
     ) -> impl Future<Output = CallResult<InternalArtifactRecord>> + Send;
 
-    /// Indexes a batch of an artifact's objects.
+    /// Indexes a batch of an artifact's objects. No pass calls it yet, and the store grants its
+    /// route to the API server alone: a pass that comes to call it needs the grant first.
     fn index_objects(
         &self,
         artifact_id: &str,

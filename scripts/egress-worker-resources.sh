@@ -24,6 +24,7 @@ import glob
 import hashlib
 import json
 import os
+import pathlib
 import platform
 import subprocess
 import sys
@@ -137,13 +138,17 @@ for worker in workers:
     for task in sorted(glob.glob(f"/proc/{pid}/task/*"), key=lambda path: int(os.path.basename(path))):
         threads.append(f"{os.path.basename(task)} {read(task + '/comm').strip()}")
     socket_path = socket_argument(pid)
-    metrics = ""
-    if socket_path:
-        done = subprocess.run(["curl", "--max-time", "2", "-sS", "--unix-socket", socket_path + ".metrics",
-                               "http://localhost/metrics"], capture_output=True, text=True)
-        metrics = done.stdout if done.returncode == 0 else f"# curl failed: {done.stderr.strip()}\n"
-    else:
-        metrics = "# the worker's command line names no --socket\n"
+    if not socket_path:
+        sys.exit(f"the egress worker {unit} (pid {pid}) names no --socket on its command line")
+    # The worker serves its metrics on a private socket beside its management socket; a worker
+    # whose metrics cannot be read fails the probe.
+    metrics_socket = str(pathlib.Path(socket_path).with_suffix(".metrics"))
+    done = subprocess.run(["curl", "--max-time", "2", "-sS", "--fail", "--unix-socket", metrics_socket,
+                           "http://localhost/metrics"], capture_output=True, text=True)
+    if done.returncode != 0:
+        sys.exit(f"the metrics of the egress worker {unit} (pid {pid}) at {metrics_socket} cannot be read: "
+                 f"{done.stderr.strip()}")
+    metrics = done.stdout
     cgroup = "/sys/fs/cgroup" + systemctl(unit, "ControlGroup")
     memory_current = read(os.path.join(cgroup, "memory.current")).strip()
     try:

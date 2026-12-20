@@ -925,6 +925,15 @@ impl FirecrackerDriver {
                 "this node does not read the checkpoint's restore format",
             ));
         }
+        if let MemorySource::LocalImage { path, .. } | MemorySource::Layers { base: path, .. } =
+            &request.memory
+            && crate::manifest::maps_own_diff(&saved, request.checkpoint, path)
+        {
+            return Err(DriverError::unsupported(
+                "restore",
+                "the checkpoint's memory is a diff: it is never mapped as an image or a base",
+            ));
+        }
         let saved_description = saved
             .description()
             .map_err(|error| DriverError::unsupported("restore", error.to_string()))?;
@@ -1824,6 +1833,28 @@ impl Driver for FirecrackerDriver {
             return Ok(None);
         };
         Ok(crate::manifest::memory_diff_of(&manifest))
+    }
+
+    fn memory_laid_whole(&self, op: OperationId, dir: &Path) -> Result<()> {
+        let _ = op;
+        let mut manifest = CheckpointManifest::read(dir)
+            .map_err(|error| backend("memory_laid_whole", Disposition::NotApplied, error))?
+            .ok_or_else(|| {
+                DriverError::unsupported(
+                    "memory_laid_whole",
+                    format!("{} holds no checkpoint", dir.display()),
+                )
+            })?;
+        if crate::manifest::memory_diff_of(&manifest).is_none() {
+            return Err(DriverError::unsupported(
+                "memory_laid_whole",
+                "the checkpoint's memory is no diff in a file of its own",
+            ));
+        }
+        manifest.memory_form = crate::manifest::MemoryForm::Image;
+        manifest
+            .write(dir)
+            .map_err(|error| backend("memory_laid_whole", Disposition::Indeterminate, error))
     }
 
     fn validate_snapshot(&self, dir: &Path) -> Result<()> {

@@ -31,6 +31,38 @@ fn script(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
 }
 
 #[test]
+fn the_guest_mounts_its_root_read_only_with_dax_and_halts_when_its_init_ends() {
+    for word in [
+        "root=/dev/pmem0",
+        "ro",
+        "rootfstype=erofs",
+        "rootflags=dax=always",
+        "panic=0",
+        "console=ttyS0",
+    ] {
+        assert!(
+            BOOT_ARGS.split_whitespace().any(|arg| arg == word),
+            "{word}"
+        );
+    }
+}
+
+#[test]
+fn a_vmm_that_does_not_start_fails_the_proof() {
+    let dir = tempfile::tempdir().unwrap();
+    let tools = dir.path().join("tools.erofs");
+    fs::write(&tools, b"").unwrap();
+    let why = pmem_device(
+        Path::new("/nonexistent/cloud-hypervisor"),
+        Path::new("/nonexistent/vmlinux"),
+        &tools,
+        &dir.path().join("work"),
+    )
+    .unwrap_err();
+    assert!(why.contains("did not start"), "{why}");
+}
+
+#[test]
 fn the_mark_is_computed_not_named() {
     assert!(marked("[    0.4] erofs: ...\nagentrun-pmem-42\n"));
     assert!(!marked("agentrun-pmem-$((6*7))"));

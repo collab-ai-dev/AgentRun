@@ -167,10 +167,10 @@ fn a_gone_marks_file_goes_once_no_device_carries_it() {
     let node = Node::new();
     let gone = gone_mark(&node.marks);
     let unborne = gone_mark(&node.marks);
-    let dev_id = node.kernel.add_as(MEMORY, gone.value(), FLAGS);
+    // Not added alike: not taken over, swept.
+    let dev_id = node.kernel.add_as(MEMORY, gone.value(), UBLK_F_USER_COPY);
     node.record(dev_id, gone);
-    // Of another shape than the stock keeps: not taken over, swept.
-    let other = node.kernel.add_as(OTHER, gone.value(), FLAGS);
+    let other = node.kernel.add_as(OTHER, gone.value(), UBLK_F_USER_COPY);
     node.record(other, gone);
     let stock = node.open(node.settings(0));
     until("the sweep deletes the gone mark's devices", || {
@@ -190,21 +190,200 @@ fn devices_the_opening_did_not_keep_are_swept_under_the_kept_mark() {
     let old = gone_mark(&node.marks);
     let alike = node.kernel.add_as(MEMORY, old.value(), FLAGS);
     let unlike = node.kernel.add_as(MEMORY, old.value(), UBLK_F_USER_COPY);
-    let other_shape = node.kernel.add_as(OTHER, old.value(), FLAGS);
-    for dev_id in [alike, unlike, other_shape] {
+    let invalid = node.kernel.add_as(
+        DeviceShape {
+            max_io_bytes: 1000,
+            ..DeviceShape::DEFAULT
+        },
+        old.value(),
+        FLAGS,
+    );
+    for dev_id in [alike, unlike, invalid] {
         node.record(dev_id, old);
     }
     let stock = node.open(node.settings(1));
     assert_eq!(stock.available(MEMORY), 1);
     assert!(stock.keeps_mark(old));
     until("the sweep deletes what the opening did not keep", || {
-        !node.kernel.holds(unlike) && !node.kernel.holds(other_shape)
+        !node.kernel.holds(unlike) && !node.kernel.holds(invalid)
     });
     assert!(node.kernel.holds(alike));
     assert!(node.mark_file(old));
     let records = node.records();
     assert!(records.contains_key(&alike));
-    assert!(!records.contains_key(&unlike) && !records.contains_key(&other_shape));
+    assert!(!records.contains_key(&unlike) && !records.contains_key(&invalid));
+    stock.close();
+}
+
+#[test]
+fn a_restart_takes_over_the_stocked_devices_of_every_shape() {
+    let node = Node::new();
+    let old = gone_mark(&node.marks);
+    let disk = DeviceShape {
+        queues: 2,
+        ..DeviceShape::DEFAULT
+    };
+    let memory: Vec<u32> = (0..2)
+        .map(|_| node.kernel.add_as(MEMORY, old.value(), FLAGS))
+        .collect();
+    let disks: Vec<u32> = (0..3)
+        .map(|_| node.kernel.add_as(disk, old.value(), FLAGS))
+        .collect();
+    let all: Vec<u32> = memory.iter().chain(&disks).copied().collect();
+    for &dev_id in &all {
+        node.record(dev_id, old);
+    }
+    // The memory devices are started ahead (no floor), and the disks' floor waits for their
+    // first start: neither shape has a target at the opening.
+    let mut settings = node.settings(0);
+    settings.disk = disk;
+    settings.disk_floor = 3;
+    let stock = node.open(settings);
+    assert!(stock.keeps_mark(old));
+    assert_eq!(stock.available(MEMORY), 2);
+    assert_eq!(stock.available(disk), 3);
+    std::thread::sleep(Duration::from_millis(300));
+    for &dev_id in &all {
+        assert!(node.kernel.holds(dev_id), "device {dev_id} is deleted");
+        assert!(node.records().contains_key(&dev_id));
+    }
+    assert_eq!(node.kernel.adds.load(Ordering::Relaxed), 0);
+    // The disks' first start takes one, and their floor counts the ones held.
+    let info = stock.supply(disk).unwrap();
+    assert!(disks.contains(&info.dev_id));
+    assert_eq!(stock.target(disk), 3);
+    until("the refill adds the taken device back", || {
+        stock.available(disk) == 3
+    });
+    assert_eq!(node.kernel.adds.load(Ordering::Relaxed), 1);
+    // A start ahead takes an adopted memory device.
+    let ahead = stock.supply_ahead(MEMORY).unwrap();
+    assert!(memory.contains(&ahead.dev_id));
+    stock.close();
+}
+
+#[test]
+fn a_held_mark_is_waited_for_and_a_mark_with_no_file_is_never_touched() {
+    let node = Node::new();
+    // A predecessor whose lock a fork's copy of its descriptor holds a moment longer.
+    let held = MarkFile::create(&node.marks).unwrap();
+    let late = held.mark();
+    let late_device = node.kernel.add_as(MEMORY, late.value(), FLAGS);
+    node.record(late_device, late);
+    // A mark whose file is gone.
+    let lost = DeviceMark::new(0xfeed).unwrap();
+    let lost_device = node.kernel.add_as(MEMORY, lost.value(), FLAGS);
+    node.record(lost_device, lost);
+    let letting_go = std::thread::spawn(move || {
+        std::thread::sleep(agentrun_ublk::MARK_LOCK_GAP / 2);
+        drop(held);
+    });
+    let stock = node.open(node.settings(1));
+    letting_go.join().unwrap();
+    assert!(stock.keeps_mark(late), "the held mark is waited for");
+    assert!(node.kernel.holds(late_device));
+    assert!(!stock.keeps_mark(lost));
+    // The mark with no file: its record goes, its device stays.
+    assert!(!node.records().contains_key(&lost_device));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(node.kernel.holds(lost_device));
+    stock.close();
+}
+
+#[test]
+fn a_host_with_no_device_limit_counts_none_and_refills() {
+    let node = Node::new();
+    let class_dir = node.dir.path().join("class");
+    std::fs::create_dir_all(&class_dir).unwrap();
+    std::fs::write(class_dir.join("ublkc7"), "").unwrap();
+    let limit_file = node.dir.path().join("ublks_max");
+    // The driver states no limit: the host counts none, and still counts its devices.
+    let room = room_at(&limit_file, &class_dir).unwrap();
+    assert_eq!((room.limit, room.count), (NO_LIMIT, 1));
+    assert!(room.refill_allowed());
+    std::fs::write(&limit_file, "64\n").unwrap();
+    assert_eq!(room_at(&limit_file, &class_dir).unwrap().limit, 64);
+    std::fs::remove_file(&limit_file).unwrap();
+    let stock = open_on(&node, &limit_file, &class_dir, node.settings(3));
+    until("the stock fills", || stock.available(MEMORY) == 3);
+    stock.close();
+
+    // A count that fails reads as a full host: no refill adds.
+    let node = Node::new();
+    let not_a_dir = node.dir.path().join("class");
+    std::fs::write(&not_a_dir, "").unwrap();
+    assert!(room_at(&limit_file, &not_a_dir).is_err());
+    let stock = open_on(&node, &limit_file, &not_a_dir, node.settings(3));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(node.kernel.adds.load(Ordering::Relaxed), 0);
+    assert_eq!(stock.available(MEMORY), 0);
+    stock.close();
+}
+
+/// A host whose driver states its limit in `limit_file` and lists its devices in `class_dir`.
+#[derive(Debug)]
+struct Files {
+    kernel: Arc<Kernel>,
+    limit_file: PathBuf,
+    class_dir: PathBuf,
+}
+
+impl HostDevices for Files {
+    fn devices(&self) -> agentrun_ublk::Result<Vec<u32>> {
+        HostDevices::devices(self.kernel.as_ref())
+    }
+
+    fn room(&self) -> agentrun_ublk::Result<HostRoom> {
+        room_at(&self.limit_file, &self.class_dir)
+    }
+}
+
+/// `node`'s stock over a host counted from `limit_file` and `class_dir`.
+fn open_on(
+    node: &Node,
+    limit_file: &Path,
+    class_dir: &Path,
+    settings: StockSettings,
+) -> Arc<PlaneStock> {
+    PlaneStock::open(
+        StockParts {
+            control: Arc::clone(&node.kernel) as Arc<dyn ControlCommands>,
+            turns: Arc::clone(&node.turns),
+            caps: caps(),
+            mark: node.mark(),
+            mark_dir: node.marks.clone(),
+            host: Arc::new(Files {
+                kernel: Arc::clone(&node.kernel),
+                limit_file: limit_file.to_path_buf(),
+                class_dir: class_dir.to_path_buf(),
+            }),
+        },
+        settings,
+    )
+}
+
+#[test]
+fn a_deletion_waits_out_the_settle_after_a_start() {
+    let node = Node::new();
+    let gone = gone_mark(&node.marks);
+    // Not recorded: not taken over, the sweep's.
+    let cut_off = node.kernel.add_as(MEMORY, gone.value(), FLAGS);
+    let settle = Duration::from_millis(400);
+    let mut settings = node.settings(0);
+    settings.policy.yield_after_start = settle;
+    let start = node.turns.begin_start();
+    let stock = node.open(settings);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(node.kernel.holds(cut_off), "no deletion while a start runs");
+    let ended = Instant::now();
+    drop(start);
+    until("the sweep deletes the cut-off add", || {
+        !node.kernel.holds(cut_off)
+    });
+    assert!(
+        ended.elapsed() >= settle,
+        "the deletion waited out the settle after the start"
+    );
     stock.close();
 }
 
@@ -418,5 +597,130 @@ fn a_stocked_start_counts_as_a_start_and_a_device_it_did_not_start_is_deleted() 
     let device = serving.bring_up(MEMORY, 4096, Box::new(Empty)).unwrap();
     assert!(node.kernel.holds(device.dev_id()));
     assert!(serving.stock().is_some());
+    stock.close();
+}
+
+/// What a start that fails leaves at its device's ID.
+#[derive(Clone, Copy, Debug)]
+enum Left {
+    /// The start's own device, unstarted: nothing took it down.
+    Own,
+    /// Nothing: the start's take-down deleted its device.
+    Nothing,
+    /// Another process's unstarted device of the mark, recorded: the freed ID was handed on.
+    Another(DeviceMark),
+}
+
+/// A plane over the kernel whose every start fails, leaving `left` at the device's ID.
+#[derive(Debug)]
+struct Failing {
+    kernel: Arc<Kernel>,
+    turns: Arc<DeviceTurns>,
+    records: PathBuf,
+    left: Left,
+    /// The device each start was given.
+    given: Mutex<Vec<u32>>,
+}
+
+impl AddedPlane for Failing {
+    fn mark(&self) -> u64 {
+        0
+    }
+    fn turns(&self) -> &Arc<DeviceTurns> {
+        &self.turns
+    }
+    fn bring_up_added(
+        &self,
+        info: UblkDeviceInfo,
+        _shape: DeviceShape,
+        _size: u64,
+        _backing: Box<dyn BlockBacking>,
+    ) -> Result<Box<dyn PlaneDevice>> {
+        self.given.lock().push(info.dev_id);
+        match self.left {
+            Left::Own => {}
+            Left::Nothing => {
+                let _ = self.kernel.delete(info.dev_id);
+            }
+            Left::Another(mark) => {
+                let _ = self.kernel.delete(info.dev_id);
+                self.kernel.devices.lock().insert(
+                    info.dev_id,
+                    UblkDeviceInfo {
+                        ublksrv_flags: mark.value(),
+                        ..info
+                    },
+                );
+                std::fs::create_dir_all(&self.records).unwrap();
+                std::fs::write(self.records.join(info.dev_id.to_string()), mark.file_name())
+                    .unwrap();
+            }
+        }
+        Err(crate::error::RemoteError::refused("START_DEV failed", true))
+    }
+    fn recover(
+        &self,
+        _record: &DeviceRecord,
+        _backing: Box<dyn BlockBacking>,
+    ) -> Result<Box<dyn PlaneDevice>> {
+        Err(crate::error::RemoteError::refused("no recovery", false))
+    }
+    fn recovery(&self) -> DeviceRecovery {
+        DeviceRecovery::FailIo
+    }
+}
+
+#[test]
+fn a_device_its_start_did_not_start_is_deleted_only_under_its_own_mark() {
+    let node = Node::new();
+    let stock = node.open(node.settings(0));
+    // No refill adds beside the starts.
+    stock.signal_stop();
+    let failing = |left| {
+        StockedPlane::new(
+            Arc::new(Failing {
+                kernel: Arc::clone(&node.kernel),
+                turns: Arc::clone(&node.turns),
+                records: node.records.clone(),
+                left,
+                given: Mutex::new(Vec::new()),
+            }),
+            Arc::clone(&stock),
+            None,
+        )
+    };
+
+    // Another process's unstarted device now has the ID: neither it nor its record is touched.
+    let other = MarkFile::create(&node.marks).unwrap();
+    let plane = failing(Left::Another(other.mark()));
+    assert!(plane.bring_up(MEMORY, 4096, Box::new(Empty)).is_err());
+    let given = plane.plane().given.lock()[0];
+    assert!(node.kernel.holds(given), "another mark's device is left");
+    assert_eq!(
+        node.kernel.info(given).unwrap().ublksrv_flags,
+        other.mark().value()
+    );
+    assert_eq!(
+        node.records().get(&given),
+        Some(&other.mark().file_name()),
+        "its record is left"
+    );
+
+    // The start's own device, still unstarted under this process's mark: it is deleted.
+    let plane = failing(Left::Own);
+    assert!(plane.bring_up(MEMORY, 4096, Box::new(Empty)).is_err());
+    let given = plane.plane().given.lock()[0];
+    assert!(
+        !node.kernel.holds(given),
+        "the start's own device is deleted"
+    );
+
+    // Its take-down deleted it already: nothing more is deleted, and nothing fails.
+    let before = node.kernel.count();
+    let plane = failing(Left::Nothing);
+    let error = plane.bring_up(MEMORY, 4096, Box::new(Empty)).unwrap_err();
+    assert!(error.to_string().contains("START_DEV failed"), "{error}");
+    assert_eq!(node.kernel.count(), before);
+    assert!(!node.kernel.holds(plane.plane().given.lock()[0]));
     stock.close();
 }

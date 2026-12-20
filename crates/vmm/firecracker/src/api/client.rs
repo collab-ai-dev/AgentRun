@@ -5,12 +5,14 @@
 //! exchange runs on its calling thread: it connects, sends the request in one `sendmsg` that
 //! carries the lent descriptors (the rest of a long request follows in plain writes), and reads
 //! the answer by its `Content-Length`, or to the close where none is named. A send and each read
-//! wait at most what is left of the call's bound. A call from the one thread of a
+//! wait at most what is left of the call's bound; a signal that interrupts one (a stop's, or a
+//! debugger's) is no failure, and the step is taken again. An answer in chunks, with a status
+//! outside 100-599 or with two lengths is refused. A call from the one thread of a
 //! current-thread runtime is still refused.
 //!
 //! [`ApiConnection`] keeps its connection across calls, so a restore's calls before its guest
-//! runs share one; a call that fails, or an answer that closes its connection, closes it, and
-//! the next call opens another. [`ApiClient::call`] makes a connection of its own.
+//! runs share one; a call that fails, an answer that closes its connection, or one followed by
+//! bytes no call asked for, closes it, and the next call opens another. [`ApiClient::call`] makes a connection of its own.
 
 use std::io::{self, IoSlice, Read, Write};
 use std::mem::MaybeUninit;
@@ -219,6 +221,38 @@ fn left(deadline: Instant) -> Duration {
         .max(MIN_WAIT)
 }
 
+/// Bounds the stream's next write or read by what is left of the call. A socket whose peer
+/// already closed may refuse a timeout (`EINVAL` on macOS); its next read or write then answers
+/// at once, so the refusal is let pass.
+fn bound(stream: &UnixStream, write: bool, deadline: Instant) -> io::Result<()> {
+    let wait = Some(left(deadline));
+    let set = if write {
+        stream.set_write_timeout(wait)
+    } else {
+        stream.set_read_timeout(wait)
+    };
+    match set {
+        Err(error) if error.kind() == io::ErrorKind::InvalidInput => Ok(()),
+        other => other,
+    }
+}
+
+/// Reads what the stream has, taking the read again where a signal interrupted it.
+fn read_some(
+    mut stream: &UnixStream,
+    chunk: &mut [u8],
+    deadline: Instant,
+) -> std::result::Result<usize, Failed> {
+    loop {
+        bound(stream, false, deadline)?;
+        match stream.read(chunk) {
+            Ok(got) => return Ok(got),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
 /// One exchange over `stream`: the request with its descriptors, then the whole answer.
 fn exchange(
     stream: &UnixStream,
@@ -236,44 +270,46 @@ fn send(
     fds: &[BorrowedFd<'_>],
     deadline: Instant,
 ) -> std::result::Result<(), Failed> {
-    stream.set_write_timeout(Some(left(deadline)))?;
-    let first = if fds.is_empty() {
-        stream.write(request)
-    } else {
-        send_with_fds(stream, request, fds)
-    };
-    let sent = match first {
-        Ok(sent) => sent,
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::BrokenPipe
-                    | io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::NotConnected
-            ) =>
-        {
-            return Err(Failed::NotSent(error));
+    let sent = loop {
+        bound(stream, true, deadline)?;
+        let first = if fds.is_empty() {
+            stream.write(request)
+        } else {
+            send_with_fds(stream, request, fds)
+        };
+        match first {
+            Ok(sent) => break sent,
+            // An interrupted first send sent nothing: it is sent again whole.
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::NotConnected
+                ) =>
+            {
+                return Err(Failed::NotSent(error));
+            }
+            Err(error) => return Err(error.into()),
         }
-        Err(error) => return Err(error.into()),
     };
     let mut rest = &request[sent..];
     while !rest.is_empty() {
-        stream.set_write_timeout(Some(left(deadline)))?;
-        let wrote = stream.write(rest)?;
-        if wrote == 0 {
-            return Err(Failed::Io(io::ErrorKind::WriteZero.into()));
+        bound(stream, true, deadline)?;
+        match stream.write(rest) {
+            Ok(0) => return Err(Failed::Io(io::ErrorKind::WriteZero.into())),
+            Ok(wrote) => rest = &rest[wrote..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error.into()),
         }
-        rest = &rest[wrote..];
     }
     Ok(())
 }
 
 /// Reads one answer: the head, then the body by its `Content-Length`, or to the close where
 /// none is named.
-fn read_answer(
-    mut stream: &UnixStream,
-    deadline: Instant,
-) -> std::result::Result<Received, Failed> {
+fn read_answer(stream: &UnixStream, deadline: Instant) -> std::result::Result<Received, Failed> {
     let not_http = |what: &str| Failed::Io(io::Error::new(io::ErrorKind::InvalidData, what));
     let mut bytes: Vec<u8> = Vec::with_capacity(1024);
     let mut chunk = [0u8; 8192];
@@ -284,8 +320,7 @@ fn read_answer(
         if bytes.len() > MAX_ANSWER_BYTES {
             return Err(not_http("an answer past the bound"));
         }
-        stream.set_read_timeout(Some(left(deadline)))?;
-        let got = stream.read(&mut chunk)?;
+        let got = read_some(stream, &mut chunk, deadline)?;
         if got == 0 {
             return Err(not_http("the connection closed before an answer"));
         }
@@ -302,6 +337,7 @@ fn read_answer(
     let status: u16 = words
         .next()
         .and_then(|code| code.parse().ok())
+        .filter(|code| (100..600).contains(code))
         .ok_or_else(|| not_http("not HTTP"))?;
     let mut length: Option<usize> = None;
     let mut close = version == "HTTP/1.0";
@@ -310,12 +346,17 @@ fn read_answer(
             continue;
         };
         let value = value.trim();
+        let name = name.trim();
         if name.eq_ignore_ascii_case("content-length") {
-            length = Some(
-                value
-                    .parse()
-                    .map_err(|_| not_http("a bad Content-Length"))?,
-            );
+            let named: usize = value
+                .parse()
+                .map_err(|_| not_http("a bad Content-Length"))?;
+            if length.is_some_and(|first| first != named) {
+                return Err(not_http("an answer with two lengths"));
+            }
+            length = Some(named);
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(not_http("an answer in chunks"));
         } else if name.eq_ignore_ascii_case("connection") {
             close = value.eq_ignore_ascii_case("close");
         }
@@ -327,37 +368,38 @@ fn read_answer(
     } else {
         length
     };
-    match length {
+    let keep = match length {
         Some(length) => {
             if length > MAX_ANSWER_BYTES {
                 return Err(not_http("an answer past the bound"));
             }
             while body.len() < length {
-                stream.set_read_timeout(Some(left(deadline)))?;
-                let got = stream.read(&mut chunk)?;
+                let got = read_some(stream, &mut chunk, deadline)?;
                 if got == 0 {
                     return Err(not_http("the connection closed before the whole body"));
                 }
                 body.extend_from_slice(&chunk[..got]);
             }
+            // Bytes past the answer were never asked for: the connection is not reused.
+            let exact = body.len() == length;
             body.truncate(length);
+            !close && exact
         }
         None => loop {
             if body.len() > MAX_ANSWER_BYTES {
                 return Err(not_http("an answer past the bound"));
             }
-            stream.set_read_timeout(Some(left(deadline)))?;
-            let got = stream.read(&mut chunk)?;
+            let got = read_some(stream, &mut chunk, deadline)?;
             if got == 0 {
-                break;
+                break false;
             }
             body.extend_from_slice(&chunk[..got]);
         },
-    }
+    };
     Ok(Received {
         status,
         body: Bytes::from(body),
-        keep: !close && length.is_some(),
+        keep,
     })
 }
 
@@ -391,13 +433,25 @@ fn send_with_fds(stream: &UnixStream, buf: &[u8], fds: &[BorrowedFd<'_>]) -> io:
             "the descriptors do not fit their control message",
         ));
     }
-    rustix::net::sendmsg(
-        stream,
-        &[IoSlice::new(buf)],
-        &mut control,
-        SendFlags::NOSIGNAL,
-    )
-    .map_err(io::Error::from)
+    loop {
+        // An interrupted `sendmsg` sent nothing: the descriptors go again with the bytes.
+        match rustix::net::sendmsg(stream, &[IoSlice::new(buf)], &mut control, no_signal()) {
+            Err(rustix::io::Errno::INTR) => {}
+            other => return other.map_err(io::Error::from),
+        }
+    }
+}
+
+/// A send to a VMM that went away answers `EPIPE` rather than raising `SIGPIPE`.
+#[cfg(target_os = "linux")]
+fn no_signal() -> SendFlags {
+    SendFlags::NOSIGNAL
+}
+
+/// macOS has no per-send flag; the Rust runtime ignores `SIGPIPE`, so a send answers `EPIPE`.
+#[cfg(not(target_os = "linux"))]
+fn no_signal() -> SendFlags {
+    SendFlags::empty()
 }
 
 #[cfg(test)]

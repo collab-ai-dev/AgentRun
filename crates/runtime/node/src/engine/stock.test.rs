@@ -4,6 +4,7 @@ use agentrun_identity::{OperationId, SandboxId, TenantId, Uuid};
 use agentrun_launch::Charge;
 
 use super::{Pick, StockClaim, WarmStock};
+use crate::metrics::NoWarmReason;
 
 const KEY: &str = "boot:t0a1b2c3:none:2x2048:none.1:latency_sensitive:unlimited";
 
@@ -31,9 +32,16 @@ fn a_take_picks_the_oldest_idle_stock_and_a_second_take_the_next() {
     stock.insert(old, tenant(), KEY, 1_000, charge());
     assert_eq!(stock.pick(tenant(), KEY, op(), None), Pick::Taken(old));
     assert_eq!(stock.pick(tenant(), KEY, op(), None), Pick::Taken(new));
-    assert_eq!(stock.pick(tenant(), KEY, op(), None), Pick::NoWarm);
+    // Both taken: the key holds no idle stock.
+    assert_eq!(
+        stock.pick(tenant(), KEY, op(), None),
+        Pick::NoWarm(NoWarmReason::NoStock)
+    );
     // Another key or tenant finds nothing.
-    assert_eq!(stock.pick(tenant(), "other", op(), None), Pick::NoWarm);
+    assert_eq!(
+        stock.pick(tenant(), "other", op(), None),
+        Pick::NoWarm(NoWarmReason::NoStock)
+    );
 }
 
 #[test]
@@ -64,7 +72,10 @@ fn an_offer_holds_stock_for_its_operation_alone() {
     assert_eq!(stock.hold_for_offer(tenant(), KEY, offer), Some(held));
     assert_eq!(stock.hold_for_offer(tenant(), KEY, op()), None);
     // Another operation's take passes it over; the offer's take, naming it, takes it.
-    assert_eq!(stock.pick(tenant(), KEY, op(), None), Pick::NoWarm);
+    assert_eq!(
+        stock.pick(tenant(), KEY, op(), None),
+        Pick::NoWarm(NoWarmReason::Held)
+    );
     assert_eq!(
         stock.pick(tenant(), KEY, offer, Some(held)),
         Pick::Taken(held)
@@ -87,6 +98,27 @@ fn a_released_offer_frees_its_stock() {
     assert_eq!(stock.release_offer(&offer), Some(held));
     assert_eq!(stock.counts()[0].1.ready, 1);
     assert_eq!(stock.pick(tenant(), KEY, op(), None), Pick::Taken(held));
+}
+
+#[test]
+fn stock_a_kill_ends_is_a_shortfall_of_ended_stock() {
+    let stock = WarmStock::new();
+    let (killed, offered) = (sandbox(), sandbox());
+    stock.insert(killed, tenant(), KEY, 1, charge());
+    stock.claim(&killed, StockClaim::Kill).unwrap();
+    assert_eq!(
+        stock.pick(tenant(), KEY, op(), None),
+        Pick::NoWarm(NoWarmReason::Ended)
+    );
+    // An offer's take naming a sandbox the index no longer holds finds it ended.
+    assert_eq!(
+        stock.pick(tenant(), KEY, op(), Some(offered)),
+        Pick::NoWarm(NoWarmReason::Ended)
+    );
+    assert_eq!(
+        stock.pick(tenant(), "other", op(), Some(offered)),
+        Pick::NoWarm(NoWarmReason::Ended)
+    );
 }
 
 #[test]

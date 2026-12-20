@@ -36,11 +36,11 @@ pub struct RemoteSettings {
     pub startup_floor_follows: bool,
     /// The floors' window, in milliseconds.
     pub floor_window_ms: u64,
-    /// How long a raised floor holds, in milliseconds.
+    /// How long a cut floor holds before it may rise again, in milliseconds.
     pub floor_hold_ms: u64,
     /// How much a floor is raised, in percent.
     pub floor_raise_percent: u32,
-    /// The queue at which a floor is raised, in percent of the floor.
+    /// The p50 past which, in percent of the lowest p10, the floor is cut.
     pub floor_queue_percent: u32,
     /// How much a floor is cut, in percent.
     pub floor_cut_percent: u32,

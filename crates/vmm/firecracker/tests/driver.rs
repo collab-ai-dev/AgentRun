@@ -381,6 +381,53 @@ fn a_create_with_a_nic_passes_its_queue() {
 }
 
 #[test]
+fn a_vm_started_on_a_pooled_process_records_the_queue_its_run_was_lent() {
+    use agentrun_vmm_ir::{JailNetwork, JailShape};
+    let node = node();
+    // A VM with no writer of its own is laid out in its process's own directory.
+    let mut spec = networked_spec(node.images().to_str().unwrap()).unwrap();
+    spec.cpu_template = derived_set(b"test-cpu").pinned;
+    let description = VmDescription::new(spec).unwrap();
+    *node.host.jailed.lock() = vec![7];
+    let taken = node
+        .driver
+        .claim_pooled(op(), JailShape::new(JailNetwork::Jailed, false), &|_| true)
+        .unwrap();
+    let tap = EndpointOwner::from_fd(
+        "tap",
+        EndpointKind::TapQueue,
+        fs::File::open("/dev/null").unwrap().into(),
+    )
+    .unwrap();
+    let ns = EndpointOwner::from_path("ns", EndpointKind::Namespace, &node.host.netns).unwrap();
+    let epoch = agentrun_identity::ProcessEpoch::new_v7();
+    let claim = node.claim();
+    let mut request = start(&description, &claim);
+    request.process = Some(taken);
+    request.network = NetworkAttachment::JailTaps {
+        queues: vec![tap.lend(epoch).unwrap()],
+        namespace: ns.lend(epoch).unwrap(),
+    };
+    let kernel = HostPath::new("/kernels/vmlinux").unwrap();
+    let vm = node
+        .driver
+        .create(
+            op(),
+            CreateRequest {
+                start: request,
+                kernel: Some(&kernel),
+                boot_args: "",
+                boot_line: agentrun_vmm_driver::BootLine::default(),
+            },
+        )
+        .unwrap();
+    assert_eq!(vm.backend_id(), taken);
+    // The process was born holding the queue at the same descriptor a restarted node takes it
+    // back from.
+    assert_eq!(vm.manifest().tap_queue_fds, vec![3]);
+}
+
+#[test]
 fn a_request_refused_during_a_boot_ends_the_process_not_applied() {
     let node = node();
     node.host.arm(
@@ -1008,15 +1055,96 @@ fn a_held_vm_that_cannot_take_its_pages_back_does_not_run() {
 
 // ---- restore
 
+/// A booted guest's first capture as an image, the memory a restore maps as it is.
 fn checkpointed(node: &Node, name: &str) -> PathBuf {
+    checkpointed_as(node, name, MemoryForm::Image)
+}
+
+fn checkpointed_as(node: &Node, name: &str, memory: MemoryForm) -> PathBuf {
     let vm = node.create(&node.description()).unwrap();
+    let run_dir = vm.run_dir().to_path_buf();
     let dir = node.checkpoint_dir(name);
     let done = node
         .driver
-        .checkpoint(op(), vm, capture(&dir, MemoryForm::Diff))
+        .checkpoint(op(), vm, capture(&dir, memory))
         .unwrap();
     done.exit.wait(Duration::from_secs(2)).unwrap();
+    // The exit's watcher releases the run directory after the exit: a test that counts the run
+    // directories a restore leaves starts from none.
+    for _ in 0..200 {
+        if !run_dir.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!run_dir.exists());
     dir
+}
+
+#[test]
+fn a_restore_that_maps_its_checkpoint_s_own_diff_is_refused_before_a_vmm_is_taken() {
+    let node = node();
+    let dir = checkpointed_as(&node, "own-diff", MemoryForm::Diff);
+    let manifest = CheckpointManifest::read(&dir).unwrap().unwrap();
+    assert_eq!(manifest.memory_form, ManifestForm::Diff);
+    let description = node.description();
+    let claim = node.claim();
+    let memory = dir.join(MEMORY_FILE);
+    let launches = || {
+        node.host
+            .calls()
+            .iter()
+            .filter(|c| matches!(c, HostCall::Launch { .. }))
+            .count()
+    };
+    let before = launches();
+    // Its own file answers zeros for every page it does not hold: as an image or as a base.
+    for source in [
+        MemorySource::LocalImage {
+            path: &memory,
+            lineage: &[],
+        },
+        MemorySource::Layers {
+            base: &memory,
+            layers: &[],
+            runs: None,
+        },
+    ] {
+        let error = node
+            .driver
+            .restore(
+                op(),
+                RestoreRequest {
+                    start: start(&description, &claim),
+                    checkpoint: &dir,
+                    memory: source,
+                    mode: RestoreMode::Mmap,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error.disposition(), Disposition::NotApplied, "{error:?}");
+    }
+    assert_eq!(launches(), before);
+    assert_eq!(
+        fs::read_dir(node.dir.path().join("vms")).unwrap().count(),
+        0
+    );
+}
+
+#[test]
+fn a_diff_whose_chain_was_laid_out_whole_into_its_file_is_an_image_from_then_on() {
+    let node = node();
+    let dir = checkpointed_as(&node, "laid-whole", MemoryForm::Diff);
+    assert!(node.driver.memory_diff_layout(&dir).unwrap().is_some());
+    node.driver.memory_laid_whole(op(), &dir).unwrap();
+    let manifest = CheckpointManifest::read(&dir).unwrap().unwrap();
+    assert_eq!(manifest.memory_form, ManifestForm::Image);
+    assert!(node.driver.memory_diff_layout(&dir).unwrap().is_none());
+    // An image, or a checkpoint of no Firecracker, is no diff to lay out.
+    for dir in [dir, node.checkpoint_dir("none")] {
+        let error = node.driver.memory_laid_whole(op(), &dir).unwrap_err();
+        assert_eq!(error.disposition(), Disposition::NotApplied, "{error:?}");
+    }
 }
 
 #[test]

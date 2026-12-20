@@ -707,6 +707,17 @@ impl Proc {
         notify: Option<&Path>,
         launch: Launch,
     ) -> Result<Proc, String> {
+        // A worker that takes the slot back stops the slot's nodes next: a process this start
+        // makes is one that stop finds, and none starts after it.
+        crate::slot::unless_abandoned(|| Proc::start(args, log, notify, launch))
+    }
+
+    fn start(
+        args: &[&str],
+        log: &Path,
+        notify: Option<&Path>,
+        launch: Launch,
+    ) -> Result<Proc, String> {
         let kit = kit()?;
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -1312,6 +1323,61 @@ pub fn kill_children() {
 #[cfg(not(target_os = "linux"))]
 pub fn kill_children() {}
 
+/// The processes this one started that still run with `root` in their command line: a node's
+/// own, each started with its node file under its directory.
+#[cfg(target_os = "linux")]
+fn children_naming(root: &Path) -> Vec<i32> {
+    let me = std::process::id();
+    // Its node file, under the directory: no other node's directory has this one as a prefix.
+    let root = format!("{}/", root.display());
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse::<i32>().ok()?;
+            let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+            // The fields after the command's closing parenthesis: the state, then the parent.
+            let parent = stat
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().nth(1))
+                .and_then(|field| field.parse::<u32>().ok())?;
+            // A zombie's command line is empty: it runs no more.
+            let line = std::fs::read(entry.path().join("cmdline")).ok()?;
+            (parent == me && String::from_utf8_lossy(&line).contains(&root)).then_some(pid)
+        })
+        .collect()
+}
+
+/// `SIGKILL`s the processes of the node whose directory is `root`, and waits up to 10 s until none
+/// runs.
+#[cfg(target_os = "linux")]
+pub fn kill_children_of(root: &Path) {
+    let pids = children_naming(root);
+    signal(&pids, rustix::process::Signal::KILL);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && !children_naming(root).is_empty() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A real backend runs on Linux only: elsewhere a node has no process to kill.
+#[cfg(not(target_os = "linux"))]
+pub fn kill_children_of(_root: &Path) {}
+
+/// How many processes of the node whose directory is `root` still run.
+#[cfg(target_os = "linux")]
+pub fn children_of(root: &Path) -> usize {
+    children_naming(root).len()
+}
+
+/// A real backend runs on Linux only: elsewhere a node has no process.
+#[cfg(not(target_os = "linux"))]
+pub fn children_of(_root: &Path) -> usize {
+    0
+}
+
 /// The cgroup of the node of `node_id` over `system_dir`.
 pub fn group_of(node_id: &str, system_dir: &Path) -> PathBuf {
     Path::new("/sys/fs/cgroup").join(agentrun_vmm_driver::jail::cgroup::node_group_name(
@@ -1349,6 +1415,51 @@ pub fn hosts_a_vm(system_dir: &Path, backend: BackendId, now: SystemTime) -> boo
     }
     let changed = std::fs::metadata(run.path()).and_then(|meta| meta.modified());
     !changed.is_ok_and(|at| now.duration_since(at).unwrap_or_default() < BUILDING_AGE)
+}
+
+/// [`hosts_a_vm`]'s own check over a run directory of a system directory of its own: a VMM with
+/// neither the pool marker nor an owner manifest hosts none while its directory changed within
+/// [`BUILDING_AGE`] and one past it; with the stock's pool marker, none; with an owner manifest,
+/// one.
+pub fn hosts_a_vm_self_check() -> Result<(), String> {
+    let system = tempfile::Builder::new()
+        .prefix("hosts-a-vm")
+        .tempdir()
+        .map_err(|e| format!("the VMM count's self-check directory: {e}"))?;
+    let backend = BackendId::new(agentrun_identity::BackendKind::Firecracker, 0x5e1f, 1)
+        .map_err(|e| e.to_string())?;
+    let run = agentrun_vmm_driver::jail::run_dir::RunDir::new(system.path(), backend);
+    run.create(None)
+        .map_err(|e| format!("a run directory: {e}"))?;
+    let write = |path: PathBuf| std::fs::write(&path, b"{}").map_err(|e| format!("{e}"));
+    let fresh = SystemTime::now();
+    let aged = fresh + BUILDING_AGE + Duration::from_secs(10);
+    let check = |holds: bool, what: &str| {
+        if holds {
+            Ok(())
+        } else {
+            Err(format!("the VMM count: {what}"))
+        }
+    };
+    check(
+        !hosts_a_vm(system.path(), backend, fresh),
+        "a VMM the stock is still building is counted as hosting a VM",
+    )?;
+    check(
+        hosts_a_vm(system.path(), backend, aged),
+        "a VMM a failed start left behind is not counted",
+    )?;
+    write(run.pool_marker())?;
+    check(
+        !hosts_a_vm(system.path(), backend, aged),
+        "a stocked VMM is counted as hosting a VM",
+    )?;
+    std::fs::remove_file(run.pool_marker()).map_err(|e| format!("{e}"))?;
+    write(run.owner_manifest())?;
+    check(
+        hosts_a_vm(system.path(), backend, SystemTime::now()),
+        "a VMM with its owner manifest is not counted",
+    )
 }
 
 /// Whether a group or any group under it holds a process.
@@ -1415,6 +1526,28 @@ impl RealHost {
             .into_iter()
             .filter(|backend| hosts_a_vm(&self.system_dir, *backend, SystemTime::now()))
             .collect()
+    }
+
+    /// The stock of empty VMMs: how many VMM processes run no VM, and the memory their cgroup
+    /// leaves are charged, in bytes.
+    pub fn stock(&self) -> (usize, u64) {
+        let now = SystemTime::now();
+        let stocked: Vec<BackendId> = self
+            .vmm_processes()
+            .into_iter()
+            .filter(|backend| !hosts_a_vm(&self.system_dir, *backend, now))
+            .collect();
+        let bytes = stocked
+            .iter()
+            .filter_map(|vmm| {
+                std::fs::read_to_string(self.leaf(*vmm).join("memory.current"))
+                    .ok()?
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            })
+            .sum();
+        (stocked.len(), bytes)
     }
 
     /// The VMM's cgroup leaf: `<cgroup>/vms/<backend_id>`.

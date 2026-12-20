@@ -2044,6 +2044,34 @@ pub struct MountedFilesystem {
     pub tag: String,
 }
 
+/// Which lookups a cached mount keeps: every one, a failed one too (all), or only those of a name that exists (positive). Absent is all. Refused on an uncached mount. Added in 1.4.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum NfsCacheLookups {
+    #[serde(rename = "all")]
+    All,
+    #[serde(rename = "positive")]
+    Positive,
+}
+
+impl NfsCacheLookups {
+    /// Every value, in the schema's order.
+    pub const ALL: [NfsCacheLookups; 2] = [NfsCacheLookups::All, NfsCacheLookups::Positive];
+
+    /// The value's text on the wire.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            NfsCacheLookups::All => "all",
+            NfsCacheLookups::Positive => "positive",
+        }
+    }
+}
+
+impl std::fmt::Display for NfsCacheLookups {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// One live mount the host serves over NFSv3 through the guest's own network. The agent mounts an empty read-only tmpfs at the path first and the export over it, so a write at the path while the export is not mounted fails with EROFS rather than landing in the root's directory.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2057,6 +2085,19 @@ pub struct NfsMount {
     pub read_only: bool,
     /// Whether the guest caches the export's attributes and lookups, with no close-to-open check, for the attribute bounds NFS gives as defaults. The node asks it only of a mount with one writer at most: a read_only mount, or an exclusive one. Otherwise every lookup and attribute is asked of the server. A write reaches the server before it is answered on every mount, cached or not.
     pub cache: bool,
+    /// A cached mount's longest attribute time, of a file and of a directory alike; its first time is the defaults' lower bound or this, the less. Absent keeps the defaults' bounds. Refused on an uncached mount. Added in 1.4.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cache_secs: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cache_lookups: Option<NfsCacheLookups>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -33,15 +33,23 @@ path = "src/crc.rs"
 [dependencies]
 agentrun-allocator.workspace = true
 agentrun-error.workspace = true
+# The cold-cell bench's placed creates ask their resources as a scheduler replica does.
+agentrun-fact-wire.workspace = true
 # The cold-cell bench names checkpoints, sandboxes and digests as the node does.
 agentrun-identity.workspace = true
 # The cold-cell bench shapes its control requests by the node's internal models.
 agentrun-internal-api.workspace = true
+# The cold-cell bench's placed creates: the node's placement service's generated client.
+agentrun-placement-wire.workspace = true
 # The levels bench drives a node's public API.
 agentrun-sdk.workspace = true
 clap.workspace = true
 crc32c.workspace = true
 hex.workspace = true
+# The placed creates' channel in clear over loopback: one pooled HTTP/2 client.
+http.workspace = true
+hyper = { workspace = true, features = ["client", "http2"] }
+hyper-util = { workspace = true, features = ["client-legacy", "http2", "tokio"] }
 jiff.workspace = true
 lz4_flex.workspace = true
 serde.workspace = true
@@ -50,6 +58,9 @@ sha2.workspace = true
 snafu.workspace = true
 # The levels bench's runtime and its bare metrics exchange; the cold cell's commands.
 tokio = { workspace = true, features = ["process"] }
+# The placed creates' gRPC client and the service its channel implements.
+tonic.workspace = true
+tower.workspace = true
 
 # The acceptance scenarios: every process of a node and a cell composed in one process, with the
 # SDK and the CLI as clients (a tools crate may depend on any crate).
@@ -93,6 +104,12 @@ agentrun-vmm-ir = { workspace = true, features = ["test-support"] }
 agentrun-vmm-driver.workspace = true
 agentrun-vmm-simulated.workspace = true
 axum.workspace = true
+# The burst's calls of a guest's services: one HTTP/1.1 request through a port stream, framed by
+# its length and bounded, never read to the guest's close.
+bytes.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
 parking_lot.workspace = true
 rcgen.workspace = true
 # `fs`: the burst evicts the node's files from the page cache; `thread`: the isolation witness's

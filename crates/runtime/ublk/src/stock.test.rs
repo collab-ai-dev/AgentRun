@@ -221,3 +221,28 @@ fn a_release_hands_back_every_device_and_stocks_none() {
     // An add the release overtook is handed back too.
     assert_eq!(s.added(SHAPE, 9, Duration::from_millis(1), now), Some(9));
 }
+
+#[test]
+fn an_adopted_shape_is_kept_and_falls_back_to_its_floor_when_idle() {
+    let now = Instant::now();
+    // Undeclared: the shape is kept with a floor of 0 and a target that covers its devices.
+    let mut s = stock(0);
+    for d in 0..3 {
+        s.adopt(OTHER, d);
+    }
+    assert!(s.shapes().any(|shape| shape == OTHER));
+    assert_eq!((s.floor(OTHER), s.target(OTHER)), (0, 3));
+    assert_eq!(s.refill(OTHER, &ctx(now)), RefillDecision::Idle);
+    // A floor declared later counts the devices already held.
+    s.declare(OTHER, 2);
+    assert_eq!((s.floor(OTHER), s.target(OTHER)), (2, 3));
+    // Idle from the first look on, not from before it.
+    assert!(s.decay(now).is_empty());
+    assert!(s.decay(now + Duration::from_secs(299)).is_empty());
+    assert_eq!(s.decay(now + Duration::from_secs(300)).len(), 1);
+    assert_eq!((s.target(OTHER), s.available(OTHER)), (2, 2));
+    // Of a shape with no floor, every device is the idle shape's surplus.
+    s.adopt(SHAPE, 9);
+    assert_eq!(s.decay(now + Duration::from_secs(300)), vec![9]);
+    assert_eq!(s.target(SHAPE), 0);
+}

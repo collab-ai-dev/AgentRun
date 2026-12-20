@@ -753,7 +753,7 @@ fn served_image(
 
 /// Holds each file of the tools pool `pool` names under `data`, fetched from `origin` through
 /// `remote` before `deadline_ms`; a file held already is not fetched again.
-fn hold_pool(
+pub(crate) fn hold_pool(
     remote: &dyn crate::subsystems::RemoteStore,
     data: &Path,
     origin: &str,
@@ -899,6 +899,7 @@ fn pool_file(
         fs::create_dir_all(dir).map_err(io("create the tools pool", dir))?;
     }
     fs::rename(&fetched, &path).map_err(io("place a pool file", &path))?;
+    crate::entry::pushed_tools::record_copy(data, pin);
     Ok(path)
 }
 

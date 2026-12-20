@@ -147,6 +147,31 @@ impl PageFetch {
         }
     }
 
+    /// The same reader with its data object named as `bind` names it: the copy a grant binds it
+    /// to, for one. Whether the object checks itself is kept whatever `bind` answers.
+    #[must_use]
+    pub fn bind(self, bind: impl Fn(ObjectRef) -> ObjectRef) -> Self {
+        let bound = |object: ObjectRef| ObjectRef {
+            self_checked: object.self_checked,
+            ..bind(object)
+        };
+        match self {
+            PageFetch::Empty => PageFetch::Empty,
+            PageFetch::Raw { object } => PageFetch::Raw {
+                object: bound(object),
+            },
+            PageFetch::Zfile {
+                object,
+                zfile,
+                frames,
+            } => PageFetch::Zfile {
+                object: bound(object),
+                zfile,
+                frames,
+            },
+        }
+    }
+
     /// The data object, if the generation has one.
     pub fn object(&self) -> Option<&ObjectRef> {
         match self {
@@ -218,7 +243,7 @@ impl PageFetch {
                         .await
                         .context(ReadSnafu { generation })?;
                     let decoded =
-                        match zfile.decode_run(&bytes, from, first + a as u64, first + b as u64) {
+                        match decode_lacking(zfile, &bytes, from, first + a as u64, &have[a..=b]) {
                             Err(error) if error.refusal() == Some(Refusal::BlockCrc) => {
                                 // The run a damaged frame came in is let go and fetched again, once.
                                 reader
@@ -229,7 +254,7 @@ impl PageFetch {
                                     .read(object, from, &mut bytes, kind)
                                     .await
                                     .context(ReadSnafu { generation })?;
-                                zfile.decode_run(&bytes, from, first + a as u64, first + b as u64)
+                                decode_lacking(zfile, &bytes, from, first + a as u64, &have[a..=b])
                             }
                             other => other,
                         }
@@ -296,7 +321,10 @@ impl PageFetch {
                     let decoded = zfile
                         .read_frames(source, first + a as u64, first + b as u64)
                         .map_err(BoxError::new)
-                        .context(ReadSnafu { generation })?;
+                        .context(ReadSnafu { generation })?
+                        .into_iter()
+                        .enumerate()
+                        .collect();
                     keep(
                         object,
                         zfile,
@@ -350,7 +378,7 @@ impl PageFetch {
                         return Ok(false);
                     }
                     let decoded =
-                        match zfile.decode_run(&bytes, from, first + a as u64, first + b as u64) {
+                        match decode_lacking(zfile, &bytes, from, first + a as u64, &have[a..=b]) {
                             Ok(decoded) => decoded,
                             // The read that may wait withdraws it.
                             Err(error) if error.refusal() == Some(Refusal::BlockCrc) => {
@@ -452,18 +480,39 @@ fn run_extent(zfile: &ZFile, first: u64, last: u64) -> Result<(u64, u64)> {
     Ok((from, at + u64::from(len) - from))
 }
 
-/// Keeps the frames decoded from block `first`, and places them in `have` (frames kept inside
-/// the run were decoded again rather than split into two fetches).
+/// Decodes, from the encoded run `bytes` that starts at the object's byte `from`, the frame of
+/// each block from `first` that `have` lacks. A frame kept inside the run is fetched with it,
+/// rather than split into two fetches, but not decoded again.
+fn decode_lacking(
+    zfile: &ZFile,
+    bytes: &[u8],
+    from: u64,
+    first: u64,
+    have: &[Option<Arc<Decoded>>],
+) -> agentrun_layer_codec::Result<Vec<(usize, Decoded)>> {
+    let mut decoded = Vec::with_capacity(have.iter().filter(|f| f.is_none()).count());
+    for (i, _) in have.iter().enumerate().filter(|(_, f)| f.is_none()) {
+        let block = first + i as u64;
+        // A run of one block: its frame sliced out of the run and checked.
+        if let Some(frame) = zfile.decode_run(bytes, from, block, block)?.pop() {
+            decoded.push((i, frame));
+        }
+    }
+    Ok(decoded)
+}
+
+/// Keeps the frames decoded from block `first` (each at its place counted from it), and places
+/// them in `have`.
 fn keep(
     object: &ObjectRef,
     zfile: &ZFile,
     frames: &GenerationFrames,
     first: u64,
-    decoded: Vec<Decoded>,
+    decoded: Vec<(usize, Decoded)>,
     have: &mut [Option<Arc<Decoded>>],
 ) -> Result<()> {
     METRICS.decoded_frames(decoded.len() as u64);
-    for (i, frame) in decoded.into_iter().enumerate() {
+    for (i, frame) in decoded {
         let frame = Arc::new(frame);
         if let Some(key) = frame_key(object, zfile, first + i as u64) {
             frames.insert(&key, &frame);
@@ -679,6 +728,8 @@ pub struct Fetched {
 pub struct PlaybackFetch {
     landed: Arc<Landed>,
     task: Option<tokio::task::JoinHandle<Fetched>>,
+    /// The whole error chain of the first warm that failed, set before its reads land.
+    first_failure: Arc<parking_lot::Mutex<Option<String>>>,
 }
 
 impl PlaybackFetch {
@@ -697,6 +748,8 @@ impl PlaybackFetch {
     {
         let landed = Landed::new(reads, &warms);
         let guard = EndOnDrop(Arc::clone(&landed));
+        let first_failure = Arc::new(parking_lot::Mutex::new(None));
+        let failures = Arc::clone(&first_failure);
         let task = runtime.spawn(async move {
             let end_guard = guard;
             let at_once = Arc::new(tokio::sync::Semaphore::new(at_once.max(1)));
@@ -708,10 +761,15 @@ impl PlaybackFetch {
                 let source = Arc::clone(&source);
                 let reader = Arc::clone(&reader);
                 let landed = Arc::clone(&end_guard.0);
+                let failures = Arc::clone(&failures);
                 running.spawn(async move {
                     let warmed = source
                         .warm_object(warm.generation, warm.range.clone(), reader.as_ref())
                         .await;
+                    // Kept before its reads land: a prefault that fails on them finds it.
+                    if let Err(error) = &warmed {
+                        failures.lock().get_or_insert_with(|| error_chain(error));
+                    }
                     landed.warm_ended(&warm.reads);
                     drop(place);
                     (warm.range.end - warm.range.start, warmed)
@@ -738,12 +796,18 @@ impl PlaybackFetch {
         PlaybackFetch {
             landed,
             task: Some(task),
+            first_failure,
         }
     }
 
     /// The reads landed so far.
     pub fn landed(&self) -> &Arc<Landed> {
         &self.landed
+    }
+
+    /// The whole error chain of the first warm that failed so far, waiting for nothing.
+    pub fn first_failure(&self) -> Option<String> {
+        self.first_failure.lock().clone()
     }
 
     /// Waits for the fetch to end and answers what it did.

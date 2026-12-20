@@ -1,5 +1,6 @@
 //! The guest's other parts of a bench: a CPU load for neighbours, an echo server for round
-//! trips and hop timings, and the time to the first outbound packet after a restore.
+//! trips and hop timings, an HTTP/1.0 service that answers and closes, and the time to the first
+//! outbound packet after a restore.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -34,8 +35,55 @@ pub(crate) fn load(threads: usize, duration: Duration, stop: &Arc<AtomicBool>) -
     done.load(Ordering::Relaxed)
 }
 
+/// What [`answer_http`] answers every request: HTTP/1.0 with no length, so its close ends the
+/// body.
+pub(crate) const HTTP_ANSWER: &[u8] =
+    b"HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nagentrun-answer\n";
+
+/// The longest request head [`answer_http`] reads before it answers.
+const HEAD_MAX: usize = 16 * 1024;
+
+/// How long [`answer_http`] waits for a request's head.
+const HEAD_WAIT: Duration = Duration::from_secs(10);
+
 /// Echoes TCP bytes back on every connection until `stop`; each connection without Nagle.
 pub(crate) fn echo_tcp(listener: TcpListener, stop: &Arc<AtomicBool>) -> Result<()> {
+    serve_tcp(listener, stop, echo_stream)
+}
+
+/// Answers every connection's request with [`HTTP_ANSWER`] and closes it, until `stop`. The
+/// request is read to the blank line that ends its head, or to the client's half-close where
+/// that comes first: a client that half-closes after its request still reads the answer.
+pub(crate) fn answer_http(listener: TcpListener, stop: &Arc<AtomicBool>) -> Result<()> {
+    serve_tcp(listener, stop, |stream, _| answer_stream(stream))
+}
+
+fn answer_stream(mut stream: TcpStream) {
+    if stream.set_nonblocking(false).is_err()
+        || stream.set_nodelay(true).is_err()
+        || stream.set_read_timeout(Some(HEAD_WAIT)).is_err()
+    {
+        return;
+    }
+    let mut head = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while head.len() < HEAD_MAX && !head.windows(4).any(|end| end == b"\r\n\r\n") {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => head.extend_from_slice(&chunk[..read]),
+            Err(_) => return,
+        }
+    }
+    // The stream's drop closes it: the close is the end of the answer.
+    let _ = stream.write_all(HTTP_ANSWER);
+}
+
+/// Serves every connection `listener` accepts with `each` on a thread of its own, until `stop`.
+fn serve_tcp(
+    listener: TcpListener,
+    stop: &Arc<AtomicBool>,
+    each: fn(TcpStream, &AtomicBool),
+) -> Result<()> {
     listener.set_nonblocking(true).context(IoSnafu {
         what: "setting the listener non-blocking",
     })?;
@@ -44,7 +92,7 @@ pub(crate) fn echo_tcp(listener: TcpListener, stop: &Arc<AtomicBool>) -> Result<
             match listener.accept() {
                 Ok((stream, _)) => {
                     let stop = Arc::clone(stop);
-                    scope.spawn(move || echo_stream(stream, &stop));
+                    scope.spawn(move || each(stream, &stop));
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(5));

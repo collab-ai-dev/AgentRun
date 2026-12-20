@@ -7,10 +7,12 @@
 //!   plane's [`DeviceTurns`]. Each stocked device has a record `<system_dir>/device-stock/<id>`
 //!   holding the mark it carries.
 //! - At its opening the stock takes over the recorded devices of a predecessor that is gone,
-//!   under its mark's lock, before any refill adds; it keeps that lock for life.
+//!   under its mark's lock, before any refill adds, of every valid shape; it keeps that lock for
+//!   life.
 //! - A `device-sweep` thread deletes what the opening did not keep, removes stale records and
-//!   deletes the unstarted devices of every gone mark, each under the mark's lock, while no
-//!   start runs and after reading the device again.
+//!   deletes the unstarted devices of every gone mark, each under the mark's lock, after reading
+//!   the device again. Every deletion off a start's path (the sweep's, an idle shape's surplus)
+//!   is paced as a refill is: it waits while a device starts and for the settle after the last.
 //! - A release deletes every stocked device and stocks none again; a close ends the refills
 //!   and leaves the stock in the kernel for the next process of the node.
 //! - [`StockedPlane`] is the [`DevicePlane`] whose starts take from the stock.
@@ -19,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -29,8 +32,8 @@ use agentrun_ublk::{
     BlockBacking, CLASS_DIR, ControlCommands, DeviceCapabilities, DeviceMark, DeviceShape,
     DeviceStock, DeviceTurns, HostRoom, LIMIT_PATH, METRICS as UBLK_METRICS, MarkFile, MarkState,
     ObservedDevice, RefillContext, RefillDecision, SWEEP_RETRIES, SWEEP_RETRY_GAP, StockPolicy,
-    StockShape, TURN_WAIT, add_device, count_devices, delete_unstarted, list_devices, probe_mark,
-    read_limit, take_mark,
+    StockShape, add_device, count_devices, delete_unstarted, list_devices, probe_mark, read_limit,
+    take_mark,
 };
 use agentrun_ublk_sys::UblkDeviceInfo;
 use parking_lot::{Condvar, Mutex};
@@ -71,6 +74,30 @@ fn unstarted(info: &UblkDeviceInfo) -> bool {
     .unstarted()
 }
 
+/// Deletes device `dev_id` where it is still unstarted and carries `mark`, read again first:
+/// an ID a deletion freed may name another's device by now, and a device of another mark is
+/// never this process's to delete. Answers whether it is gone: deleted, or no device has the ID.
+pub(crate) fn delete_marked(
+    control: &dyn ControlCommands,
+    dev_id: u32,
+    mark: DeviceMark,
+) -> agentrun_ublk::Result<bool> {
+    let info = match control.info(dev_id) {
+        Ok(info) => info,
+        Err(errno) if errno == rustix::io::Errno::NODEV.raw_os_error() => return Ok(true),
+        Err(_) => return Ok(false),
+    };
+    if info.ublksrv_flags != mark.value() || !unstarted(&info) {
+        return Ok(false);
+    }
+    delete_unstarted(control, dev_id, || Ok(())).map(|()| true)
+}
+
+/// The mark a supplied device carries; this process's own where it carries none.
+pub(crate) fn mark_of(info: &UblkDeviceInfo, own: DeviceMark) -> DeviceMark {
+    DeviceMark::new(info.ublksrv_flags).unwrap_or(own)
+}
+
 /// The shape a device was added with.
 fn shape_of(info: &UblkDeviceInfo) -> DeviceShape {
     DeviceShape {
@@ -98,11 +125,45 @@ impl HostDevices for KernelHost {
     }
 
     fn room(&self) -> agentrun_ublk::Result<HostRoom> {
-        Ok(HostRoom {
-            limit: read_limit(Path::new(LIMIT_PATH))?,
-            count: count_devices(Path::new(CLASS_DIR))?,
-        })
+        room_at(Path::new(LIMIT_PATH), Path::new(CLASS_DIR))
     }
+}
+
+/// The room of a host whose driver states its limit in `limit_file` and whose devices are listed
+/// in `class_dir`. A driver without the limit's parameter states none: the host counts no limit
+/// (warned about once). Any other failure fails, which a refill reads as a full host.
+pub(crate) fn room_at(limit_file: &Path, class_dir: &Path) -> agentrun_ublk::Result<HostRoom> {
+    let limit = match read_limit(limit_file) {
+        Ok(limit) => limit,
+        Err(error) if not_found(&error) => {
+            if !NO_LIMIT_WARNED.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    %error,
+                    "the ublk driver states no device limit; refills count no host limit"
+                );
+            }
+            NO_LIMIT
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(HostRoom {
+        limit,
+        count: count_devices(class_dir)?,
+    })
+}
+
+/// The limit of a driver that states none: refills count no host limit.
+pub(crate) const NO_LIMIT: u32 = u32::MAX;
+
+/// Whether the driver's statement of no limit was warned about.
+static NO_LIMIT_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// Whether `error` is a file that does not exist: a driver without the limit's parameter.
+fn not_found(error: &agentrun_ublk::UblkError) -> bool {
+    matches!(
+        error,
+        agentrun_ublk::UblkError::Io { error, .. } if error.kind() == io::ErrorKind::NotFound
+    )
 }
 
 /// What the stock works with: the plane's control commands, turns, capabilities and mark.
@@ -256,6 +317,13 @@ impl PlaneStock {
             unkept: Mutex::new(Vec::new()),
         });
         this.take_over();
+        // The first count, before any refill: a driver's real limit is checked against the
+        // stocks it could hold.
+        if let Some(room) = this.recount().filter(|room| room.limit != NO_LIMIT) {
+            for warning in room.warnings(this.settings.policy.high_watermark) {
+                tracing::warn!("{warning}");
+            }
+        }
         let shapes: Vec<DeviceShape> = {
             let mut state = this.state.lock();
             this.publish(&state.stock);
@@ -349,15 +417,24 @@ impl PlaneStock {
         &self.parts
     }
 
-    /// Deletes `dev_id` where it is still added and unstarted: a supplied device its start did
-    /// not start. Blocking.
-    pub fn discard_unstarted(&self, dev_id: u32) {
-        if let Ok(info) = self.parts.control.info(dev_id)
-            && unstarted(&info)
-        {
-            let _ = self.remove_record(dev_id);
-            if let Err(error) = delete_unstarted(self.parts.control.as_ref(), dev_id, || Ok(())) {
+    /// Deletes `dev_id`, a supplied device its start did not start and which carried `mark`:
+    /// only where this process holds `mark` and the device read again is still unstarted and
+    /// carries it, since the ID a failed start's own take-down freed may name another process's
+    /// device by now. Its record goes only once it is known gone. Answers whether it is gone.
+    /// Blocking.
+    pub fn discard_unstarted(&self, dev_id: u32, mark: DeviceMark) -> bool {
+        if !self.keeps_mark(mark) {
+            return false;
+        }
+        match delete_marked(self.parts.control.as_ref(), dev_id, mark) {
+            Ok(true) => {
+                let _ = self.remove_record(dev_id);
+                true
+            }
+            Ok(false) => false,
+            Err(error) => {
                 tracing::warn!(dev_id, %error, "a device its start did not start cannot be deleted");
+                false
             }
         }
     }
@@ -479,8 +556,11 @@ impl PlaneStock {
         records
     }
 
-    /// Takes over the recorded devices of every gone predecessor: under its mark's lock, each
-    /// still carrying the mark, unstarted, added alike and of a shape the stock keeps.
+    /// Takes over the recorded devices of every gone predecessor, under its mark's lock: each
+    /// still carrying the mark, unstarted, added alike and of a valid shape, whatever shapes the
+    /// stock keeps so far (an adopted shape is kept from then on, its refill spawned with the
+    /// others'), while the shapes stay within those the stock refills. The records of a mark
+    /// with no file go; its devices are never touched.
     fn take_over(&self) -> usize {
         let own = self.parts.mark;
         let mut by_mark: BTreeMap<DeviceMark, Vec<u32>> = BTreeMap::new();
@@ -493,7 +573,13 @@ impl PlaneStock {
         for (mark, devices) in by_mark {
             let file = match take_mark(&self.parts.mark_dir, mark, std::thread::sleep) {
                 Ok(MarkState::Free(file)) => file,
-                Ok(_) => continue,
+                Ok(MarkState::Held) => continue,
+                Ok(MarkState::NoFile) => {
+                    for dev_id in devices {
+                        let _ = self.remove_record(dev_id);
+                    }
+                    continue;
+                }
                 Err(error) => {
                     tracing::debug!(mark = %mark.file_name(), %error, "a predecessor's mark cannot be read");
                     continue;
@@ -511,7 +597,12 @@ impl PlaneStock {
                         continue;
                     }
                     let shape = shape_of(&info);
-                    if self.parts.caps.adds_alike(info.flags) && state.stock.target(shape) > 0 {
+                    let refilled = state.stock.shapes().any(|s| s == shape)
+                        || state.stock.shapes().count() < self.settings.max_shapes;
+                    if self.parts.caps.adds_alike(info.flags)
+                        && shape.validate().is_ok()
+                        && refilled
+                    {
                         state.stock.adopt(shape, info);
                         adopted += 1;
                     } else {
@@ -605,8 +696,8 @@ impl PlaneStock {
                     self.publish(&state.stock);
                     drop(state);
                     for info in surplus {
-                        if self.parts.turns.wait_no_start(TURN_WAIT) {
-                            self.delete_stocked(info.dev_id);
+                        if self.paced() {
+                            self.delete_stocked(&info);
                         } else {
                             self.state.lock().stock.adopt(shape_of(&info), info);
                         }
@@ -649,7 +740,7 @@ impl PlaneStock {
                 self.publish(&state.stock);
                 drop(state);
                 if let Some(info) = back {
-                    self.delete_stocked(info.dev_id);
+                    self.delete_stocked(&info);
                 }
             }
             Err(reason) => {
@@ -674,8 +765,9 @@ impl PlaneStock {
         }
     }
 
-    /// Reads the host's count. A count that cannot be read lets no refill add.
-    fn recount(&self) {
+    /// Reads the host's count, answering the room it read. A count that cannot be read lets no
+    /// refill add.
+    fn recount(&self) -> Option<HostRoom> {
         let room = self.parts.host.room();
         let now = Instant::now();
         let mut state = self.state.lock();
@@ -684,6 +776,7 @@ impl PlaneStock {
             Ok(room) => {
                 UBLK_METRICS.host_room(room.count, room.limit);
                 state.room = Some((room, now));
+                Some(room)
             }
             Err(error) => {
                 state.room = Some((HostRoom { limit: 0, count: 0 }, now));
@@ -695,15 +788,45 @@ impl PlaneStock {
                     drop(state);
                     tracing::warn!(%error, "the host's ublk devices cannot be counted; refills wait");
                 }
+                None
             }
         }
     }
 
-    /// Deletes a stocked device with its record.
-    fn delete_stocked(&self, dev_id: u32) -> bool {
+    /// Waits while a device starts and for the settle after the last start, as a refill yields:
+    /// the driver serves a deletion as it serves an add, one at a time for the whole host.
+    /// Answers false where the stock stops first.
+    fn paced(&self) -> bool {
+        let settle = self.settings.policy.yield_after_start;
+        loop {
+            let starting = self.parts.turns.starting();
+            let since = self.parts.turns.last_start().map(|at| at.elapsed());
+            let wait = if starting {
+                settle
+            } else {
+                match since {
+                    Some(since) if since < settle => settle - since,
+                    _ => return !self.state.lock().stopped,
+                }
+            };
+            let mut state = self.state.lock();
+            if state.stopped {
+                return false;
+            }
+            let _ = self
+                .wake
+                .wait_for(&mut state, wait.max(Duration::from_millis(1)));
+        }
+    }
+
+    /// Deletes a stocked device with its record, read again first: only where it is still the
+    /// unstarted device of the mark it was stocked with.
+    fn delete_stocked(&self, info: &UblkDeviceInfo) -> bool {
+        let dev_id = info.dev_id;
         let _ = self.remove_record(dev_id);
-        match delete_unstarted(self.parts.control.as_ref(), dev_id, || Ok(())) {
-            Ok(()) => true,
+        let mark = mark_of(info, self.parts.mark);
+        match delete_marked(self.parts.control.as_ref(), dev_id, mark) {
+            Ok(gone) => gone,
             Err(error) => {
                 tracing::debug!(dev_id, %error, "a stocked device cannot be deleted");
                 false
@@ -711,11 +834,11 @@ impl PlaneStock {
         }
     }
 
-    /// Deletes `dev_id` of the gone `mark`, whose lock the caller holds: once no start runs,
+    /// Deletes `dev_id` of the gone `mark`, whose lock the caller holds: paced against starts,
     /// and only where the device read again is still that mark's unstarted device. Answers
     /// whether the device needs nothing more (deleted, gone, or no longer that device).
     fn delete_gone(&self, dev_id: u32, mark: DeviceMark) -> bool {
-        if !self.parts.turns.wait_no_start(TURN_WAIT) {
+        if !self.paced() {
             return false;
         }
         match self.parts.control.info(dev_id) {
@@ -736,15 +859,17 @@ impl PlaneStock {
         }
     }
 
-    /// Whether any device on the host carries `mark`; none where the host cannot be read.
-    fn carried(&self, mark: DeviceMark) -> Option<bool> {
+    /// The marks the host's devices carry, the host read once: one `GET_DEV_INFO` a device.
+    /// None where the host cannot be read.
+    fn borne(&self) -> Option<BTreeSet<u64>> {
         let devices = self.parts.host.devices().ok()?;
-        Some(devices.into_iter().any(|dev_id| {
-            self.parts
-                .control
-                .info(dev_id)
-                .is_ok_and(|info| info.ublksrv_flags == mark.value())
-        }))
+        Some(
+            devices
+                .into_iter()
+                .filter_map(|dev_id| self.parts.control.info(dev_id).ok())
+                .map(|info| info.ublksrv_flags)
+                .collect(),
+        )
     }
 
     /// One sweep; answers whether it should run again (a predecessor named in the records is
@@ -759,6 +884,7 @@ impl PlaneStock {
             }
         }
         // The records first, then the devices: a recorded device was added before its record.
+        // The host's devices are read once here for every mark the pass looks at.
         let records = self.records();
         let devices = match self.parts.host.devices() {
             Ok(devices) => devices,
@@ -796,6 +922,8 @@ impl PlaneStock {
                 by_mark.entry(mark).or_default().push(*dev_id);
             }
         }
+        // Gone marks whose devices are all dealt with, their locks held: their files go below.
+        let mut emptied: Vec<MarkFile> = Vec::new();
         for (mark, devices) in by_mark {
             match probe_mark(&self.parts.mark_dir, mark) {
                 Ok(MarkState::Free(file)) => {
@@ -805,8 +933,8 @@ impl PlaneStock {
                     }
                     if left {
                         again = true;
-                    } else if self.carried(mark) == Some(false) {
-                        let _ = file.remove();
+                    } else {
+                        emptied.push(file);
                     }
                 }
                 Ok(MarkState::Held) => again |= named.contains(&mark),
@@ -816,14 +944,27 @@ impl PlaneStock {
                 }
             }
         }
-        self.remove_unborne_marks(&observed);
+        emptied.extend(self.unborne_marks(&observed));
+        // The host is read once more for all of them, after the deletions: a file goes only
+        // where no device carries its mark, whatever its process added before it went.
+        if !emptied.is_empty()
+            && let Some(borne) = self.borne()
+        {
+            for file in emptied {
+                if !borne.contains(&file.mark().value()) {
+                    let _ = file.remove();
+                }
+            }
+        }
         again
     }
 
-    /// Removes the files of gone marks no device carries.
-    fn remove_unborne_marks(&self, observed: &BTreeMap<u32, UblkDeviceInfo>) {
+    /// The gone marks no device of `observed` carries, their locks taken: their files go once
+    /// the host read again says no device carries them either.
+    fn unborne_marks(&self, observed: &BTreeMap<u32, UblkDeviceInfo>) -> Vec<MarkFile> {
+        let mut unborne = Vec::new();
         let Ok(entries) = std::fs::read_dir(&self.parts.mark_dir) else {
-            return;
+            return unborne;
         };
         let borne: BTreeSet<u64> = observed.values().map(|info| info.ublksrv_flags).collect();
         for entry in entries.filter_map(|entry| entry.ok()) {
@@ -833,12 +974,11 @@ impl PlaneStock {
             if self.keeps_mark(mark) || borne.contains(&mark.value()) {
                 continue;
             }
-            if let Ok(MarkState::Free(file)) = probe_mark(&self.parts.mark_dir, mark)
-                && self.carried(mark) == Some(false)
-            {
-                let _ = file.remove();
+            if let Ok(MarkState::Free(file)) = probe_mark(&self.parts.mark_dir, mark) {
+                unborne.push(file);
             }
         }
+        unborne
     }
 }
 
@@ -880,7 +1020,7 @@ impl StockRelease for PlaneStock {
         self.wake.notify_all();
         let mut deleted = 0u64;
         for info in devices {
-            if self.delete_stocked(info.dev_id) {
+            if self.delete_stocked(&info) {
                 deleted += 1;
             }
         }
@@ -991,10 +1131,12 @@ impl<P: AddedPlane> DevicePlane for StockedPlane<P> {
             return Ok(device.bind(backing));
         }
         let info = self.stock.supply(shape)?;
-        let dev_id = info.dev_id;
+        let (dev_id, mark) = (info.dev_id, mark_of(&info, self.stock.parts().mark));
         self.plane
             .bring_up_added(info, shape, size, backing)
-            .inspect_err(|_| self.stock.discard_unstarted(dev_id))
+            .inspect_err(|_| {
+                self.stock.discard_unstarted(dev_id, mark);
+            })
     }
 
     fn recover(

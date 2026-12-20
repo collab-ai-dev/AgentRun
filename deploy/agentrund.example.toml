@@ -6,9 +6,10 @@
 # its tokens); it does not write a node file from scratch. `agentrund --check --config <file>`
 # validates a copy before the node starts.
 #
-# Every value below is the node's default unless a comment says otherwise. A key left out takes
-# its default. Paths name files the node reads at start: tokens, keys and certificates are never
-# written here.
+# Every bound and size below is the node's default unless a comment says otherwise; the names,
+# paths, addresses and accounts are this example host's, and a section with no defaults says so.
+# A key left out takes its default. Paths name files the node reads at start: tokens, keys and
+# certificates are never written here.
 
 # ----------------------------------------------------------------------------------------------
 # The node: its identity, directories, limits and lanes.
@@ -16,6 +17,11 @@
 [node]
 # The node's ID: lowercase letters, digits and dashes (no underscores).
 node_id = "node-a-01"
+# The host incarnation. Leave it unset to derive it from this host, which is what makes it an
+# incarnation rather than a second node ID: it survives a restart of the node and changes when the
+# host boots. Pin it only where the incarnation is not the host's (a Pod carries its own UID): 32
+# lowercase hex digits of a UUIDv7, without hyphens.
+# instance_uid = "0198bd04a48070008000000000000001"
 # A standalone node serves its own tenants. A managed node registers with a cell: set
 # `managed = true` and uncomment the cell's keys below.
 managed = false
@@ -26,7 +32,7 @@ managed = false
 # fact_transport = "tls"
 # placement_domain = "eu-west"
 # heartbeat_interval_secs = 5
-# consumer_replicas = 4
+# consumer_replicas = 3
 # The node's own state: its store, run directories and template catalog.
 system_dir = "/var/lib/agentrun"
 # Where deltas, decoded templates and hydrated images live, one per disk. The first is the
@@ -34,27 +40,44 @@ system_dir = "/var/lib/agentrun"
 data_dirs = ["/var/lib/agentrun", "/data1/agentrun"]
 # Sockets, pid files and the VMMs' run directories (a tmpfs).
 run_dir = "/run/agentrun"
-max_sandboxes = 2048
-max_concurrent_restores = 512
-# How long a stop waits for in-flight work before it ends what is left.
-stop_drain_secs = 20
-# `auto` confines the network and remote processes and the egress workers where the kernel
-# has Landlock.
+# The most sandboxes the node holds, and the most restores it holds at once, running or waiting
+# for a place of the starts lane. A host that sells more raises both, with
+# `admission.max_network_slots` and the stocks of `[pool]` beside them.
+max_sandboxes = 4096
+max_concurrent_restores = 1024
+# How long a stopping control process drains its runtime and serving, and a stopping network
+# process its connections (1 to 300).
+stop_drain_secs = 10
+# A Landlock ruleset for the network and remote processes and the egress workers. The default is
+# `off`; `auto` here confines them where the kernel has Landlock and runs them unconfined where it
+# does not, and `on` refuses a start without it.
 landlock = "auto"
-control_request_timeout_secs = 10
+# The whole of one exchange with an API server, its bounded body included (1 to 60).
+control_request_timeout_secs = 5
+# Workers of the control process's async runtime.
 runtime_threads = 8
-# 0: one placement worker per CPU.
+# 0 takes as many placement workers as the starts lane has places.
 placement_workers = 0
 
 [node.lanes]
-# 0: as many starts at once as the host has CPUs.
+# 0 is one place of the starts lane for each CPU, at least 32 and at most 256.
 starts = 0
 reads = 16
 mutations = 64
 background = 8
 
+# The bounds of this node's placement, each with its own default. `worker_queue_capacity` holds
+# the creates admitted here that wait for one of `node.placement_workers` (at least that many): one
+# past it is refused as busy and placed on another node. A burst of N restores on one node
+# therefore needs `worker_queue_capacity` of at least N less the placement workers: 256 beside the
+# 240 workers of a 240-CPU host hold 496 of a burst of 1,000. `mailbox_capacity` is the commands
+# the placement actor holds unread; a sender waits while it is full. `event_capacity` is the
+# offers and ticket ends kept for the slowest channel; a channel further behind is ended and
+# reopened. `tickets` is the wait tickets the node holds, and `tickets_per_scheduler`,
+# `tickets_per_tenant`, `live_offers` and `scheduling_classes` are each in 1 to `tickets`. One
+# scheduler replica may hold half the tickets and one tenant a quarter by default; raise them on a
+# node of one replica or one tenant.
 [node.placement]
-# Hold a whole burst: a create that meets a full queue is refused as busy.
 worker_queue_capacity = 256
 mailbox_capacity = 256
 event_capacity = 1024
@@ -65,12 +88,15 @@ live_offers = 256
 scheduling_classes = 256
 
 [admission]
-# The native network's slots: guests with a network of their own at once.
-max_network_slots = 2048
+# The native network's slots: guests with a network of their own at once. With the pooled
+# processes' jails and the uplink they must fit `network.native.ipv4_cidr`.
+max_network_slots = 4096
 
 # ----------------------------------------------------------------------------------------------
 # The control API, its TLS and its bearers.
 
+# The control listener. Its transport is `loopback-cleartext` by default, which serves only a
+# loopback address; a node other hosts dial serves `tls` with the identity below.
 [api]
 listen = "0.0.0.0:2670"
 advertise = "node-a-01.example.net:2670"
@@ -87,7 +113,7 @@ control_token_file = "/etc/agentrun/control.token"
 # A standalone node signs its own tickets with this seed, under this key ID.
 ticket_seed_file = "/etc/agentrun/ticket.seed"
 ticket_kid = "node-a-01-1"
-ticket_ttl_secs = 600
+ticket_ttl_secs = 300
 ticket_clock_skew_secs = 30
 ticket_keys = [
   { kid = "node-a-01-1", public_key_file = "/etc/agentrun/tickets/node-a-01-1.pub" },
@@ -101,34 +127,41 @@ token_file = "/etc/agentrun/tenants/accept01.token"
 # ----------------------------------------------------------------------------------------------
 # The guests' machines, diagnostics and capacity.
 
+# A sandbox's size when its request names none, and the bounds of every size a request names.
+# `max_mem_mib` is also the paged-memory ceiling of one sandbox.
 [machine]
 default_vcpus = 2
 default_mem_mib = 2048
 min_vcpus = 1
-max_vcpus = 32
-min_mem_mib = 256
-max_mem_mib = 65536
+max_vcpus = 16
+min_mem_mib = 128
+max_mem_mib = 32768
 balloon_free_page_reporting = true
 
+# The diagnostics store: how long a record is kept, its most MiB (held to a quarter of
+# `capacity.disk.node_reserve_mib`), and the samples and events kept for each sandbox.
 [diagnostics]
-retention_hours = 48
-max_mib = 2048
-keep_samples = 120
-keep_events = 16
+retention_hours = 72
+max_mib = 1024
+keep_samples = 60
+keep_events = 8
 drain_period_secs = 30
 drain_threads = 4
 period_secs = 5
 top_n = 10
 watermark_percent = 75
 
+# What the node sells of the host: CPUs and memory beyond what the host keeps, each times its
+# overcommit factor.
 [capacity.cpu]
 overcommit = 20
-reserved = 2
+reserved = 1
 
 [capacity.memory]
 overcommit = 8.0
-reserved_mib = 4096
-min_available_mib = 2048
+reserved_mib = 2048
+# The floor of available memory no start's reservation goes below.
+min_available_mib = 1024
 start_reserve_mib = 256
 elevated_used_ratio = 0.85
 elevated_stall_percent = 10
@@ -142,6 +175,8 @@ evict_above = 0.85
 evict_to = 0.75
 high_above = 0.90
 refuse_above = 0.95
+# What the guest volume keeps for the node. The default, 0, keeps a twentieth of it and at most
+# 16 GiB; this host keeps 16 GiB whatever the volume's size.
 node_reserve_mib = 16384
 usage_refresh_secs = 5
 
@@ -170,7 +205,7 @@ memory_mib = 256
 cpu_millicores = 1000
 
 [capacity.components.remote]
-memory_mib = 6144
+memory_mib = 4096
 cpu_millicores = 2000
 
 [capacity.components.network]
@@ -203,8 +238,10 @@ reclaim_min_age_ms = 5000
 # disk_mib_per_sec = 20
 # burst_secs = 1
 
+# Idle and building warm stock's share of the vCPUs and memory the node sells; a warm create past
+# it is refused and the scheduler tries the next node.
 [warm]
-max_fraction = 0.2
+max_fraction = 0.25
 probe_period_secs = 30
 
 [hydration]
@@ -221,7 +258,11 @@ retry_after_secs = 15
 # `full`.
 mode = "soft-dirty"
 disk_object_compression = "lz4"
+# The default is `zstd:1`; `none` here keeps a memory generation's frames as the guest wrote them,
+# so a restore reads them without decoding, at the cost of the bytes zstd would save.
 memory_object_compression = "none"
+# The memory frame pool's threads, 1 to 64: 4 by default, 8 here for a host with CPUs to spare
+# for encoding.
 encode_threads = 8
 
 [reclaim]
@@ -242,6 +283,10 @@ hold_most = 16
 backend = "firecracker"
 # The guest's tools drive: its agent, sentry and helpers, built with the agent.
 tools_drive = "/opt/agentrun/tools/tools-2.6.0.erofs"
+# The tools drive a guest boots from when its template's start runs the e2b SDK daemon (envd),
+# built from the same inputs with the daemon. Optional: a node without it refuses a cold boot that
+# runs the daemon.
+# tools_drive_envd = "/opt/agentrun/tools/tools-envd-2.6.0.erofs"
 virtiofsd = "/opt/agentrun/bin/virtiofsd"
 capture_writes = "direct"
 cgroup_io = "auto"
@@ -251,6 +296,26 @@ cgroup_pids = "auto"
 binary = "/opt/agentrun/bin/firecracker-1a2b3c"
 kernel = "/opt/agentrun/kernels/vmlinux-6.1-4d5e6f"
 # cpu_template_helper = "/opt/agentrun/bin/cpu-template-helper-1a2b3c"
+# The guest's base command line; unset, the node's own, which is the line below. It names no root
+# and no argument the node renders: each driver renders the tools drive as the guest's read-only
+# root.
+#
+# i8042.dumbkbd is load-bearing. The AT keyboard driver probes the PS/2 controller by sending
+# commands and waiting for replies, and a microVM's i8042 exists only to catch the reset pulse, so
+# the probe waits out its timeouts, and the kernel mounts root only after device probing settles.
+# On the acceptance kernel that was a 508 ms stall and 84% of a template create end to end: 599 ms
+# without this word, 98 ms with it. Drop it only from a guest kernel built without
+# CONFIG_KEYBOARD_ATKBD.
+# boot_args = "console=off reboot=k panic=1 i8042.dumbkbd no_timer_check noreplace-smp raid=noautodetect audit=0 quiet"
+# Every VMM runs under an account of its own, with no capability: the VMM of process ID P is user
+# and group `account_base` + P, from 1879048192 up, an account no one else on the host uses. Each
+# is also in `account_group`, which deploy/systemd/agentrun.sysusers.conf makes and to which the
+# rule `agentrund --setup-host` installs gives /dev/userfaultfd.
+# account_base = 1879048192
+# account_group = "agentrun-vmm"
+# Whether a VMM that crashes may dump core. A VMM's core holds its guest's memory, which the host
+# then keeps where its kernel.core_pattern says; false sets a core limit of one byte.
+# core_dumps = true
 disk_queues = 4
 guest_disk_read_ahead_kib = 1024
 burst_restores_at = 10
@@ -258,24 +323,45 @@ written_pages = "auto"
 memory_device = "auto"
 discard_writable_drives = "on"
 
+# The guest kernel's features, each off unless true. The guest kernel's CPU mitigations, for
+# guests outside the sentry, are off by default (mitigations=off); this node keeps them.
 [vmm.firecracker.kernel_features]
 cpu_mitigations = true
 pv_spinlocks = false
 
+# The one guest runtime this node boots. The guest's architecture is the host's where unset, and
+# a node refuses any other.
 [vmm.firecracker.runtime.platform]
 os = "linux"
-architecture = "x86_64"
+# architecture = "x86_64"
 
 [vmm.firecracker.runtime.boot]
 kind = "linux"
 
-# A Cloud Hypervisor node sets `backend = "cloud-hv"`, `[snapshot] mode = "full"`, and:
+# A Cloud Hypervisor node sets `backend = "cloud-hv"`, `[snapshot] mode = "full"`, and the table
+# below. Its `boot_args` is the guest's base command line, the node's own where unset (the line
+# below, i8042.dumbkbd and all), and `api_ready_timeout_ms` how long the VMM's API may take to
+# answer (15000 by default).
 # [vmm.cloud_hv]
 # binary = "/opt/agentrun/bin/cloud-hypervisor-7a8b9c"
 # kernel = "/opt/agentrun/kernels/vmlinux-6.6-cloudhv"
+# boot_args = "console=off reboot=k panic=1 i8042.dumbkbd no_timer_check noreplace-smp raid=noautodetect audit=0 quiet"
+# api_ready_timeout_ms = 15000
 
-# A CPU template catalog, read through the helper of the node's Firecracker release; set both
-# `[cpu] templates` and `[vmm.firecracker] cpu_template_helper`, or neither:
+# The CPU templates this node may pin a guest to.
+#
+# Static node configuration: nothing delivers it, refreshes it or persists it, so this node can
+# say what it presents whether or not a control plane is reachable. Adding a template therefore
+# rolls the node's configuration, which is the accepted cost: a template catalog changes with
+# hardware generations, not with traffic.
+#
+# Left empty (the default), this node derives one template from its own CPU and applies none:
+# identical hosts interoperate and unlike hosts do not. Files are templates in the format of the
+# CPU template helper (`cpu-template-helper template dump` writes one), at most 32, absolute. A
+# Firecracker node reads them through the helper of its release, so it sets both `[cpu] templates`
+# and `[vmm.firecracker] cpu_template_helper`, or neither; a Cloud Hypervisor node writes each
+# qualified template as a CPU profile of its own. Order carries no meaning: a create pins the
+# qualified template that contains every other this host can present.
 # [cpu]
 # templates = ["/etc/agentrun/cpu/baseline.json", "/etc/agentrun/cpu/hide-rdseed.json"]
 
@@ -364,8 +450,19 @@ readahead_percent = 0
 [pool]
 refill_concurrency = 16
 
+# The most added devices the stocks hold together under demand, over every shape of queues: they
+# count against the driver's ublks_max, and the remote process holds two descriptors for each.
 [pool.ublk]
 high_watermark = 4096
+# Every device the remote process adds carries a mark whose lock file it holds while it lives, in
+# a directory every node of the host shares: at each start a sweep deletes the unstarted devices
+# of processes that are gone, and never touches a device whose mark has no file there. The remote
+# process creates the directory where it is missing.
+mark_directory = "/run/agentrun-ublk-marks"
+# Whether devices are started ahead of demand and resized at a start with the driver's
+# UPDATE_SIZE: `auto` where the driver advertises it, `on` refuses a start without it, `off`
+# starts none ahead.
+update_size = "auto"
 
 [pool.ublk.disk]
 low_watermark = 128
@@ -382,9 +479,17 @@ refill_workers = 8
 inline_builds = 8
 
 [pool.process]
+# The floor each non-resizable partition is guaranteed, and the node's total depth.
 low_watermark = 1024
 high_watermark = 2048
-ready_leaves = 1024
+# Empty cgroup leaves kept made for the VMMs a burst starts once the processes above are gone.
+# The kernel makes leaves one at a time and a leaf is never reused, so past this stock a start
+# makes its own. Each leaf holds kernel memory for every CPU of the host while it waits: 0 keeps
+# none. The default is 1024; 2048 here is for extreme performance runs.
+ready_leaves = 2048
+# The share of the low watermark kept for resizable sandboxes, in percent: a resizable sandbox's
+# process is made in a leaf with a vCPU cgroup and the CPU controller, which hold kernel memory
+# for every CPU of the host, so only a share is made ahead.
 resizable_percent = 10
 
 # ----------------------------------------------------------------------------------------------
@@ -397,6 +502,8 @@ internal_allow_file = "/etc/agentrun/internal-allow.list"
 serving_threads = 16
 metrics_listen = "127.0.0.1:2676"
 
+# Native networking: off by default, and required with Firecracker. Its accounts, mark range and
+# claim directory have no default and are required with it.
 [network.native]
 enabled = true
 guest_profile = "dual-stack"
@@ -408,19 +515,34 @@ guest_ipv6_cidr = "fd42:7362:6e62:ffff::/126"
 dns_resolver = "1.1.1.1:53"
 net_uid = 990
 control_uid = 0
+# Where this node's admissions get their marks, in the host's one mark space: the first and the
+# last mark of the range, whose smallest aligned block, with the admission bit 0x80000000 set, is
+# the node's. Two nodes on one host need ranges that cannot both match a mark. This block of
+# 65,536 marks leaves the rest to other nodes ("0x20000-0x2ffff" and on); a node alone on its
+# host may take the whole upper half, "0x80000000-0xffffffff".
 marks = "0x10000-0x1ffff"
 claim_directory = "/run/agentrun-host"
 mtu = 1500
 # The tenants' egress policies: see `native-policy.example.json`.
 policy_directory = "/etc/agentrun/egress-policies"
+# Destinations reached directly, outside the egress workers: none by default, here the cell's
+# control network.
 trusted_direct = ["10.10.0.0/16"]
 
 [network.native.workers]
+# Candidate limits, not measured capacity. Prepared groups keep process startup off admission;
+# running executions retain their group and executable version.
 max_executions = 50
 max_processes = 256
 max_flows = 8192
 memory_max_mib = 256
+# Empty groups kept prepared. An admission is assigned only a prepared group and refused past
+# them, so 0 keeps enough for `node.max_concurrent_restores` at once: 21 groups of 50 for the
+# default 1,024 restores.
+spare_groups = 0
 
+# The data-plane listener the public ingress dials: `loopback-cleartext` on 127.0.0.1:8443 by
+# default, `tls` here with the network process's own identity.
 [network.ingress]
 listen = "0.0.0.0:8443"
 advertise = "node-a-01.example.net:8443"
@@ -493,11 +615,35 @@ steps = ["sync"]
 step_budget_ms = 5000
 hinting_bound_ms = 10000
 
-# A node-local template: a remote root its manifest names.
+# A node-local template: a remote root its manifest names, read once at registration.
 [template.artifacts.acceptance]
 backend = "firecracker"
 remote_rootfs = { manifest_path = "/var/lib/agentrun/kit/acceptance-root.manifest.json" }
 
+# A template's start, in the shape of a registered template's: the application a boot runs, and
+# how its guest runs. TOML has no null, so `cwd` and `user` name a path and a user. `sentry = true`
+# runs every tenant process of the guest in the sentry; `sentry_options` harden it:
+# `cpu_mitigations` keeps the guest kernel's mitigations (default false: mitigations=off), and
+# `indirect_branch_barrier` puts a barrier of the indirect branch predictor at each switch of the
+# sentry's address space. A startup snapshot keeps what its build booted with.
+# [template.artifacts.python-3-13-agent]
+# backend = "firecracker"
+# remote_rootfs = { manifest_path = "/var/lib/agentrun/templates/python-3.13-agent/manifest.json" }
+# [template.artifacts.python-3-13-agent.start]
+# argv = ["/usr/bin/python3", "-m", "http.server", "8080"]
+# env = {}
+# cwd = "/"
+# user = "root"
+# sentry = true
+# sentry_options = { cpu_mitigations = false, indirect_branch_barrier = false }
+# [template.artifacts.python-3-13-agent.start.readiness]
+# period_ms = 200
+# timeout_secs = 60
+# probe = { kind = "tcp", port = 8080 }
+
+# Moving a running sandbox to another node. Migration settings have no defaults: a node that
+# enables moves names every one. The cell's API servers state the same settings, and their example
+# explains each. These values are design goals, not measured.
 [migration]
 deadline_secs = 600
 stop_timeout_secs = 120
@@ -510,6 +656,12 @@ round_residual_ms = 200
 rounds_secs = 30
 hold_margin_secs = 180
 
+# Protection rounds: the owner node snapshots a protected sandbox each period it was busy and
+# publishes the checkpoint, so a host loss resumes it from there. At most `rounds_at_once` rounds
+# run at once; a guest that used less than `busy_cpu_permille` thousandths of one CPU over a period
+# costs no round; a due round waits at most `start_deferral_secs` while starts run. Like
+# migration's, these settings have no defaults: a node that runs the rounds names all three. These
+# values are design goals, not measured.
 [replica]
 rounds_at_once = 2
 busy_cpu_permille = 10

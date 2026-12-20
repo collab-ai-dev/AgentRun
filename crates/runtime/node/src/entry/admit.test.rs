@@ -346,6 +346,8 @@ fn a_start_with_a_nic_claims_a_pooled_process_and_its_slot_before_it_lends() {
     assert_eq!(token, 11);
     assert_eq!(claimed.id(), Some(backend_id));
     assert_eq!(*node.network.pooled_takes.lock(), [(id, 3, 11)]);
+    // The slot counts the process from the claim: it holds the slot's queue before any launch.
+    assert_eq!(*node.network.launched.lock(), [(id, 3, backend_id)]);
     // A start that does not run gives the process back.
     drop(claimed);
     assert_eq!(node.host.given_back(), [backend_id]);

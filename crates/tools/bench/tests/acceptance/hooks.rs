@@ -73,11 +73,12 @@ timeout_ms = 30000
 
 /// The node's rows of `tenant` in `states`.
 fn rows(node: &Node, tenant: &str, states: &[&str]) -> Result<Vec<Value>, String> {
-    let answer = node.internal(
-        "POST",
-        "/internal/v1/sandboxes/query",
-        Some(&json!({"tenant_id": tenant, "cursor": null, "limit": 100, "states": states})),
+    let query = json!({"tenant_id": tenant, "cursor": null, "limit": 100, "states": states});
+    crate::raw::conforms::<agentrun_internal_api::models::NodeSandboxQueryRequest>(
+        &query,
+        "roster query",
     )?;
+    let answer = node.internal("POST", "/internal/v1/sandboxes/query", Some(&query))?;
     ensure!(
         answer.status == 200,
         "the roster query answered {} {}",
@@ -190,7 +191,7 @@ fn try_create_hooked(
     let mut workload: Value = serde_json::from_slice(&request.workload).ctx("the workload")?;
     workload["start"] = json!({"kind": "boot_configured", "template_ref": HOOKED});
     workload["budget_ms"] = json!(60_000);
-    workload["limits"] = Value::Null;
+    crate::raw::conforms::<agentrun_internal_api::models::NodeWorkload>(&workload, "workload")?;
     request.workload = serde_json::to_vec(&workload).ctx("the workload")?;
     request.budget_ms = 60_000;
     Ok(request)

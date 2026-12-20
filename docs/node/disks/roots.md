@@ -204,9 +204,13 @@ process ([node/ublk-devices.md](../ublk-devices.md)):
 process a root backing specification: the source, a held base file where one realizes the
 chain's lowest layers, the undecoded overlay images, and playback hints.
 
-2. The remote process joins the shared immutable device of that chain, which opens and checks the
-chain before it presents the device. A started device of the same shape is reused only after its
-previous members and descriptor leases are gone.
+2. The remote process joins the shared immutable device of that chain and source, which opens and
+checks the chain before it presents the device. The device is keyed by the source, the chain's
+canonical text, the read admission and the device shape: a start of another source over the same
+chain founds a device of its own, reads under its own grants and records its own first reads for
+its next playback. Two sources of one chain therefore hold two devices and two page caches; one
+source's restores of every checkpoint over the chain still share one. A started device of the same
+shape is reused only after its previous members and descriptor leases are gone.
 
 3. The owner record names the device and its descriptor ([format.md](format.md#device-descriptor)).
 

@@ -9,7 +9,7 @@ use agentrun_sdk::models::{
     CreateSandboxRequest, ForkRequest, PauseRequest, ResizeRequest, ResumeRequest, RollbackRequest,
     SnapshotRequest,
 };
-use agentrun_sdk::{Client, ForkOutcome, PauseOutcome, SandboxId, SnapshotOutcome};
+use agentrun_sdk::{Client, PauseOutcome, SandboxId, SnapshotOutcome};
 use serde_json::json;
 
 use crate::cell::{Cell, CellSetup};
@@ -1270,7 +1270,14 @@ fn cell_snapshot() -> Outcome {
 }
 
 fn cell_fork() -> Outcome {
-    let cell = lifecycle_cell()?;
+    // Without publication every child restores on its parent's node: nine sandboxes on one node,
+    // which its ledger admits whatever the host's CPUs and `/tmp`.
+    let cell = Cell::new(&CellSetup {
+        nodes: 3,
+        replicas: 2,
+        node: crate::node::sim_room(),
+        ..CellSetup::default()
+    })?;
     let client = cell.client(0)?;
     cell.block_on(async {
         let id = id_of(&create_running(&client).await?)?;
@@ -1278,40 +1285,11 @@ fn cell_fork() -> Outcome {
             .fork_sandbox(&id, &model::<ForkRequest>(json!({"count": 8}))?)
             .await
             .ctx("fork of 8")?;
-        let children: Vec<String> = match outcome {
-            ForkOutcome::Forked(result) => result
-                .sandboxes
-                .iter()
-                .map(|s| s.sandbox_id.clone())
-                .collect(),
-            ForkOutcome::Accepted(operation) => {
-                let done = client
-                    .wait_operation(
-                        &operation.operation_id,
-                        Duration::from_millis(200),
-                        Duration::from_secs(60),
-                    )
-                    .await
-                    .ctx("wait for the fork")?;
-                let value = serde_json::to_value(&done).ctx("operation")?;
-                ensure!(
-                    value["state"] == json!("succeeded"),
-                    "the fork's operation ends {value}"
-                );
-                value["result"]["sandbox_ids"]
-                    .as_array()
-                    .map(|ids| {
-                        ids.iter()
-                            .filter_map(|v| v.as_str().map(str::to_owned))
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            }
-        };
+        let children =
+            crate::steps::fork_children(&client, outcome, Duration::from_secs(60)).await?;
         ensure!(children.len() == 8, "{} children", children.len());
         for child in &children {
-            let child = SandboxId::parse(child).ctx("child id")?;
-            until_state(&client, &child, &["running"], SETTLE).await?;
+            until_state(&client, child, &["running"], SETTLE).await?;
         }
         Ok(())
     })
@@ -1480,7 +1458,13 @@ fn replica_loss() -> Outcome {
     // Two bursts of eight creates, one on each replica.
     const BURST: usize = 8;
     crate::real::needs_cpus(2 * BURST)?;
-    let mut cell = cell(3, 2)?;
+    // The bursts' sixteen sandboxes fit the nodes' ledgers whatever the host's CPUs and `/tmp`.
+    let mut cell = Cell::new(&CellSetup {
+        nodes: 3,
+        replicas: 2,
+        node: crate::node::sim_room(),
+        ..CellSetup::default()
+    })?;
     let surviving = cell.client(0)?;
     // The dead replica's callers keep what an ambiguous answer lists, so the check can find it.
     let doomed = agentrun_sdk::Client::builder(format!("http://{}", cell.replicas[1].address))

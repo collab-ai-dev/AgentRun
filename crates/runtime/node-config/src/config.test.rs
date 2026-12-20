@@ -440,35 +440,22 @@ fn a_managed_nodes_artifact_root_is_under_no_node_directory() {
 }
 
 #[test]
-fn a_volume_that_holds_guests_holds_a_data_directory() {
+fn a_volume_is_not_judged_by_the_paths_under_its_mount() {
     let volume = |mount: &str, role, reserve_mib| VolumeSettings {
         mount: mount.into(),
         role,
         reserve_mib,
     };
-    let mut c = standalone();
-    c.node.data_dirs = vec!["/data1/agentrun".into()];
-    c.capacity.disk.volumes = vec![
-        volume("/", VolumeRole::Internal, None),
-        volume("/data1", VolumeRole::Sellable, None),
-    ];
-    assert!(violations(&c).is_empty(), "{:?}", violations(&c));
-    c.capacity
-        .disk
-        .volumes
-        .push(volume("/data2", VolumeRole::Mixed, Some(1_024)));
-    assert_eq!(violations(&c), ["capacity.disk.volumes"]);
-    // A data directory on an internal volume sells nothing.
+    // Whether a volume holds a data directory, or a data directory is on an internal volume,
+    // is a matter of devices the node reads at start, not of paths: a directory under `/` may
+    // be a filesystem of its own, and one named under a volume's mount may be another.
     let mut c = standalone();
     c.node.data_dirs = vec!["/var/lib/agentrun".into()];
-    c.capacity.disk.volumes = vec![volume("/", VolumeRole::Internal, None)];
-    assert_eq!(violations(&c), ["node.data_dirs"]);
-    // The deepest mount decides.
-    c.capacity
-        .disk
-        .volumes
-        .push(volume("/var/lib", VolumeRole::Mixed, Some(10)));
-    assert!(violations(&c).is_empty());
+    c.capacity.disk.volumes = vec![
+        volume("/", VolumeRole::Internal, None),
+        volume("/data2", VolumeRole::Mixed, Some(1_024)),
+    ];
+    assert!(violations(&c).is_empty(), "{:?}", violations(&c));
 }
 
 #[test]

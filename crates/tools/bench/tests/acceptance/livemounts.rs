@@ -78,7 +78,7 @@ fn create_request(mounts: Vec<Value>, capture: &str) -> Value {
             "egress_mode": "native",
             "adapter_profile_version": 1,
             "inspection": "http_tls_sni",
-            "policy": {"restrictions": [], "inline": {"allow": {"mode": "all"}, "deny": []}}
+            "policy": crate::isolation::unrestricted()
         },
         "live_fs": {"delivery": "nfs", "capture": capture}
     })

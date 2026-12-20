@@ -207,6 +207,7 @@ impl RemoteService {
         METRICS
             .backings
             .set(i64::try_from(serving).unwrap_or(i64::MAX));
+        crate::metrics::refresh_proportional_set(unix_millis());
         wire::Status {
             pid: self.pid,
             start_time: self.start_time,

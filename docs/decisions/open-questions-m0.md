@@ -343,15 +343,15 @@ snapshot's `xmin`, which every open transaction of the whole cluster holds back,
 other work sees its feeds wait for that work's transactions. **Meanwhile**: the store's tests run again on PostgreSQL one test at a time (a
 test reads its own writes through the horizon), and a store is meant to have its cluster to itself.
 
-### Command forms the operator pages name that the binaries do not take
+### Command forms the operator pages name that the binaries do not take (resolved)
 
 The command-line table of [operations/README.md](../operations/README.md#command-line) gives `agentrund` the forms `--warm-up-templates`,
 `--warm-up-toolkits`, `toolkit-build`, `layer-encode` and `remote-ask`, and `agentrun-agent` the modes `--env-exec`, `--android-init`,
 `--android-ready` and `--android-exec`; [operations/runbooks.md](../operations/runbooks.md) names `agentrun-remote-image publish-tools`. The
-binaries do not take them yet, and the table's `agentrund` row is cut short inside its `remote-ask` form. **Meanwhile**: the documented-commands
-gate reports each of them; it passes once the binaries take them (or the pages drop them). **Resolved**: the binaries take every one of these
-forms (`agentrund` its warm-up flags, `toolkit-build`, `layer-encode` and `remote-ask --socket PATH serving` or `close-backings`; `agentrun-agent`
-its four modes; `agentrun-remote-image publish-tools`), and the `agentrund` row is whole again with both `remote-ask` forms.
+binaries did not take them, and the table's `agentrund` row was cut short inside its `remote-ask` form. **Resolved**: the binaries take every one
+of these forms (`agentrund` its warm-up flags, `toolkit-build`, `layer-encode` and `remote-ask --socket PATH serving` or `close-backings`;
+`agentrun-agent` its four modes; `agentrun-remote-image publish-tools`), and the `agentrund` row is whole again with both `remote-ask` forms; the
+documented-commands gate passes.
 
 ### A standalone node's warm key for a bare template name
 

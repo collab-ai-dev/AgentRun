@@ -294,3 +294,36 @@ fn the_proc_view_reads_this_process() {
     assert!(ProcFs.process_netns(pid).is_some());
     assert!(ProcFs.process_uid(pid).is_some());
 }
+
+#[test]
+fn a_gone_vm_s_run_directory_goes_with_the_framebuffer_its_link_names() {
+    let system = tempfile::tempdir().unwrap();
+    let display = system.path().join("displays");
+    std::fs::create_dir_all(&display).unwrap();
+    let run = system.path().join("vms").join(id(1).to_string());
+    std::fs::create_dir_all(run.join("vmm")).unwrap();
+    let framebuffer = display.join(format!("{}.fb", id(1)));
+    std::fs::write(&framebuffer, b"pixels").unwrap();
+    std::os::unix::fs::symlink(
+        &framebuffer,
+        run.join(crate::jail::run_dir::FRAMEBUFFER_LINK),
+    )
+    .unwrap();
+    std::fs::write(display.join("other.fb"), b"").unwrap();
+    remove_run_dir(&run).unwrap();
+    assert!(!run.exists());
+    assert!(!framebuffer.exists(), "the framebuffer's memory is freed");
+    assert!(display.join("other.fb").exists());
+    // A run directory whose framebuffer went first, or that has none, goes all the same.
+    std::fs::create_dir_all(&run).unwrap();
+    std::os::unix::fs::symlink(
+        &framebuffer,
+        run.join(crate::jail::run_dir::FRAMEBUFFER_LINK),
+    )
+    .unwrap();
+    remove_run_dir(&run).unwrap();
+    assert!(!run.exists());
+    std::fs::create_dir_all(&run).unwrap();
+    remove_run_dir(&run).unwrap();
+    assert!(!run.exists());
+}

@@ -4,8 +4,10 @@
 //!
 //! - [`NetPlane`] observes every committed row change ([`RowObserver`]) and keeps the route table
 //!   the next connection's `State` states whole. A `warm` row is routed as `creating`; an ended or
-//!   removed row is unrouted. Each route carries the row's `auto_resume` and, for a VM with a
-//!   display, its desktop devices beside its VMM.
+//!   removed row is unrouted. Each route carries the row's `auto_resume`, for a VM with a
+//!   display its desktop devices beside its VMM, and for a sandbox whose template runs the SDK
+//!   daemon its SDK route: open with the daemon's credential while the daemon is ready. The
+//!   owner's acknowledgment of a drained close is kept for the daemon's replacement.
 //! - It is the engine's [`NetworkPlane`] (the data plane held around a capture) and its
 //!   [`SessionActivity`] (from the beats).
 //! - It carries the node's native egress admissions: an `Admit` for each admission the node
@@ -32,7 +34,7 @@ use agentrun_node_channel::{ContractVersion, FRAME_HEADER_BYTES, encode_frame, f
 use agentrun_node_store::{NodeState, RowChange, RowObserver, SandboxEntry};
 use agentrun_vmm_driver::jail::run_dir::RunDir;
 use ahash::{AHashMap, AHashSet};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use prost::Message;
 
 use crate::subsystems::{EgressAdmission, NetworkPlane, SessionActivity};
@@ -249,7 +251,7 @@ pub fn route_of(system_dir: &Path, entry: &SandboxEntry, held: bool) -> Option<w
             .execution_id
             .map(|execution| execution.uuid().as_bytes().to_vec())
             .unwrap_or_default(),
-        sdk: None,
+        sdk: crate::envd::sdk_route(record),
         data_plane: if held {
             wire::DataPlane::Held
         } else {
@@ -300,6 +302,9 @@ pub struct NetPlane {
     /// feeds.
     admissions_to: Mutex<Option<Arc<dyn NetLink>>>,
     state: Mutex<PlaneState>,
+    /// The highest epoch of each sandbox's SDK route the owner acknowledged drained.
+    sdk_drained: Mutex<AHashMap<SandboxId, u64>>,
+    sdk_acknowledged: Condvar,
 }
 
 impl std::fmt::Debug for NetPlane {
@@ -319,6 +324,8 @@ impl NetPlane {
             link: Mutex::new(link),
             admissions_to: Mutex::new(None),
             state: Mutex::new(PlaneState::default()),
+            sdk_drained: Mutex::new(AHashMap::new()),
+            sdk_acknowledged: Condvar::new(),
         }
     }
 
@@ -493,6 +500,7 @@ impl NetPlane {
                     state.rows.remove(&sandbox);
                     state.held.remove(&sandbox);
                     state.sessions.remove(&sandbox);
+                    self.sdk_drained.lock().remove(&sandbox);
                     if state.routes.remove(&sandbox).is_none() {
                         return;
                     }
@@ -518,6 +526,18 @@ impl NetPlane {
         if entry.is_some() {
             self.reroute(sandbox, entry);
         }
+    }
+
+    /// The owner says a sandbox's SDK route, closed at an epoch, has nothing in flight.
+    pub fn sdk_closed(&self, closed: &wire::SdkClosed) {
+        let Ok(sandbox) = SandboxId::parse(&closed.sandbox_id) else {
+            return;
+        };
+        let mut drained = self.sdk_drained.lock();
+        let epoch = drained.entry(sandbox).or_insert(closed.epoch);
+        *epoch = (*epoch).max(closed.epoch);
+        drop(drained);
+        self.sdk_acknowledged.notify_all();
     }
 
     /// Takes a beat: each sandbox's session activity.
@@ -603,6 +623,27 @@ impl SessionActivity for NetPlane {
         match self.state.lock().sessions.get(&sandbox) {
             Some(Sessions::IdleSince(ms)) => Some(*ms),
             _ => None,
+        }
+    }
+
+    fn sdk_drained(&self, sandbox: SandboxId, epoch: u64, deadline: std::time::Instant) -> bool {
+        let mut drained = self.sdk_drained.lock();
+        loop {
+            if drained
+                .get(&sandbox)
+                .is_some_and(|acknowledged| *acknowledged >= epoch)
+            {
+                return true;
+            }
+            if self
+                .sdk_acknowledged
+                .wait_until(&mut drained, deadline)
+                .timed_out()
+            {
+                return drained
+                    .get(&sandbox)
+                    .is_some_and(|acknowledged| *acknowledged >= epoch);
+            }
         }
     }
 }
@@ -725,6 +766,11 @@ impl NetConnection {
                         Some(wire::from_net::Message::Retired(retired)) => {
                             if let (Some(plane), Some(key)) = (weak_plane.upgrade(), retired.key) {
                                 plane.retired(&key);
+                            }
+                        }
+                        Some(wire::from_net::Message::SdkClosed(closed)) => {
+                            if let Some(plane) = weak_plane.upgrade() {
+                                plane.sdk_closed(&closed);
                             }
                         }
                         Some(wire::from_net::Message::Refused(refused)) => {

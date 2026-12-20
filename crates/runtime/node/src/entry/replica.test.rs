@@ -5,8 +5,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use agentrun_identity::SandboxId;
 use agentrun_node_store::{NodeState, ReplicaRow};
 
-use super::ReplicaStage;
+use super::{ReplicaStage, outcome_of};
 use crate::kp::{Crash, Point, hook};
+use crate::metrics::{METRICS, ReplicaOutcome};
 use crate::subsystems::ReplicaAnswer;
 use crate::testing::{FakeNode, mutation};
 use crate::{Clock, KillOutcome};
@@ -53,6 +54,11 @@ fn a_protected_run_commits_a_round_each_busy_period() {
     let node = FakeNode::new();
     let id = protected(&node);
     let engine = node.engine();
+    let rounds_of = |outcome| METRICS.replica_rounds_total.get(outcome);
+    let (captured, committed) = (
+        rounds_of(ReplicaOutcome::Captured),
+        rounds_of(ReplicaOutcome::Committed),
+    );
     engine.run_replicas();
     let first = row(&node, id).expect("the run's replica row");
     assert_eq!(first.round, 0);
@@ -69,6 +75,9 @@ fn a_protected_run_commits_a_round_each_busy_period() {
     let rounds = node.archives.rounds.lock().clone();
     assert_eq!(rounds.len(), 1);
     assert_eq!(rounds[0].round, 1);
+    // Other tests count rounds at once: each count grows by at least this run's.
+    assert!(rounds_of(ReplicaOutcome::Captured) > captured);
+    assert!(rounds_of(ReplicaOutcome::Committed) > committed);
     assert_eq!(
         rounds[0].artifact,
         agentrun_identity::ArtifactId::archive(id, 0, rounds[0].operation),
@@ -79,9 +88,11 @@ fn a_protected_run_commits_a_round_each_busy_period() {
         NodeState::Running,
         "it runs on"
     );
-    // A quiet guest costs no round.
+    // A quiet guest costs no round, and its round counts as idle.
+    let idle = rounds_of(ReplicaOutcome::Idle);
     node.clock.advance(30_000);
     turn(&node);
+    assert!(rounds_of(ReplicaOutcome::Idle) > idle);
     assert_eq!(
         row(&node, id).unwrap().round,
         1,
@@ -245,5 +256,21 @@ fn a_crash_at_every_point_of_a_round_commits_it_once_or_not_at_all() {
             "{label}: the guest stopped"
         );
         assert_eq!(node.host.live_of(id).len(), 1, "{label}: VMs");
+    }
+}
+
+#[test]
+fn a_round_the_cell_did_not_commit_counts_as_refused() {
+    assert_eq!(
+        outcome_of(ReplicaAnswer::Committed),
+        ReplicaOutcome::Committed
+    );
+    for answer in [
+        ReplicaAnswer::Stale,
+        ReplicaAnswer::Pending,
+        ReplicaAnswer::Superseded,
+        ReplicaAnswer::Deleted,
+    ] {
+        assert_eq!(outcome_of(answer), ReplicaOutcome::Refused);
     }
 }

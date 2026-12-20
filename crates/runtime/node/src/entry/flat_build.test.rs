@@ -239,10 +239,18 @@ fn a_checkpoint_a_create_restored_with_no_image_is_built_and_its_next_create_map
     assert!(engine.core.flat_builds.is_empty());
 
     create_from(&node, artifact);
+    let wanted = engine.core.flat_builds.due(Instant::now());
     assert_eq!(
-        engine.core.flat_builds.due(Instant::now())[0].chain,
-        chain,
+        wanted[0].chain, chain,
         "a create that found no image wants one"
+    );
+    // Its image is made beside the checkpoint the create restored.
+    let checkpoint = crate::entry::create::load_checkpoint(&engine.core, &artifact)
+        .unwrap()
+        .directory;
+    assert_eq!(
+        wanted[0].beside.as_deref(),
+        Some(std::path::Path::new(&checkpoint))
     );
     let report = engine.build_flat(&|| false);
     assert_eq!((report.built, report.failed), (1, 0));
@@ -545,6 +553,42 @@ fn a_startup_build_s_image_is_linked_as_soon_as_its_recording_ends() {
 }
 
 #[test]
+fn a_startup_s_recorded_image_is_linked_by_the_first_pass_with_no_publication() {
+    let node = whole_memory_node();
+    let (artifact, image) = snapshot(&node);
+    let seed = encode_own(&node, artifact, &image);
+    let store = crate::entry::maintenance::publication_store(&node.settings).unwrap();
+    let chain = agentrun_publication::memory::with_prefetch(
+        &store,
+        seed,
+        vec![agentrun_artifact_format::PageRun {
+            first_page: 0,
+            pages: 1,
+        }],
+    )
+    .unwrap()
+    .identity();
+    // The recording ended and named its chain, and a stop came before the link: no
+    // publication of the checkpoint, nothing offered.
+    node.engine()
+        .store()
+        .node()
+        .write(agentrun_node_store::WriterUse::Metadata, |txn| {
+            txn.put_metadata(
+                &crate::entry::recorder::recorded_key(artifact),
+                &chain.to_string(),
+            )
+        })
+        .unwrap();
+    let engine = node.engine();
+    assert!(engine.core.plan_flat(Some(chain)).is_none());
+    assert_eq!(engine.build_flat(&|| false).linked, 1);
+    assert!(engine.core.plan_flat(Some(chain)).is_some());
+    // A second pass links nothing.
+    assert_eq!(engine.build_flat(&|| false).linked, 0);
+}
+
+#[test]
 fn a_link_a_crash_left_owed_is_made_by_the_first_pass() {
     let node = whole_memory_node();
     let (artifact, image) = snapshot(&node);
@@ -693,4 +737,106 @@ fn a_node_that_lays_no_part_decodes_the_whole_chain() {
 
 fn catalog_images(node: &FakeNode) -> usize {
     node.engine().core.flat.view().len()
+}
+
+/// A node over the data directories `data` and `data/data-2`; answers it and both.
+fn two_data_dirs() -> (FakeNode, std::path::PathBuf, std::path::PathBuf) {
+    let node = FakeNode::with(crate::subsystems::TemplateHooks::default(), |settings| {
+        settings.data_dirs = vec![settings.data_dir.clone(), settings.data_dir.join("data-2")];
+    });
+    let first = node.settings.data_dir.clone();
+    let second = first.join("data-2");
+    (node, first, second)
+}
+
+/// The offered image of all of `chain`'s generations a restore of `checkpoint` maps.
+fn mapped(
+    node: &FakeNode,
+    checkpoint: &std::path::Path,
+    chain: ChainIdentity,
+) -> Option<crate::flat::ImageId> {
+    node.engine()
+        .core
+        .plan_flat_in(checkpoint, Some(chain))
+        .filter(|offer| offer.part.is_none() && offer.remote.is_none())
+        .map(|offer| offer.id)
+}
+
+#[test]
+fn the_image_of_a_checkpoint_in_the_second_data_directory_is_built_there_and_its_restore_stays_there()
+ {
+    let (node, first, second) = two_data_dirs();
+    serving(&node);
+    let chain = seed_generations(&node, true, &[3, 5]);
+    let engine = node.engine();
+    let checkpoint = second.join("snapshots").join("s1");
+    engine
+        .core
+        .flat_builds
+        .note_beside(chain, tenant(), &checkpoint);
+    let wanted = engine.core.flat_builds.due(Instant::now());
+    assert_eq!(wanted[0].beside.as_deref(), Some(checkpoint.as_path()));
+
+    assert_eq!(engine.build_flat(&|| false).built, 1);
+    let flat = second.join("flat-memory");
+    assert!(
+        node.remote.flattens.lock()[0]
+            .output
+            .starts_with(flat.join(crate::flat::STAGING_DIR)),
+        "the decode writes beside the checkpoint"
+    );
+    let view: Vec<_> = engine
+        .core
+        .flat
+        .view()
+        .into_iter()
+        .filter(|image| image.chain == Some(chain))
+        .collect();
+    assert_eq!(view.len(), 1);
+    assert!(view[0].dir.starts_with(&flat), "{}", view[0].dir.display());
+    // A restore of the checkpoint maps it; one in the first data directory maps none.
+    assert_eq!(mapped(&node, &checkpoint, chain), Some(view[0].id));
+    assert_eq!(
+        mapped(&node, &first.join("snapshots").join("s2"), chain),
+        None
+    );
+}
+
+#[test]
+fn a_restore_maps_no_image_of_another_data_directory_and_wants_one_of_its_own() {
+    let (node, first, second) = two_data_dirs();
+    serving(&node);
+    let chain = seed_generations(&node, true, &[3, 5]);
+    let engine = node.engine();
+    // A want that names no checkpoint: its image is made in the first.
+    engine.core.flat_builds.note(chain, tenant());
+    assert_eq!(engine.build_flat(&|| false).built, 1);
+    let in_first = mapped(&node, &first.join("snapshots").join("s1"), chain).unwrap();
+    let checkpoint = second.join("snapshots").join("s2");
+    assert_eq!(mapped(&node, &checkpoint, chain), None);
+
+    // The restore of a checkpoint in the second wants one of its own, which is made there.
+    engine
+        .core
+        .flat_builds
+        .note_beside(chain, tenant(), &checkpoint);
+    assert_eq!(engine.build_flat(&|| false).built, 1);
+    let in_second = mapped(&node, &checkpoint, chain).unwrap();
+    assert_ne!(in_first, in_second);
+    let view = engine.core.flat.view();
+    let dir_of = |id: crate::flat::ImageId| {
+        view.iter()
+            .find(|image| image.id == id)
+            .unwrap()
+            .dir
+            .clone()
+    };
+    assert!(dir_of(in_second).starts_with(second.join("flat-memory")));
+    assert!(dir_of(in_first).starts_with(first.join("flat-memory")));
+    // The first is still offered to a restore of any data directory's.
+    assert!(engine.core.plan_flat(Some(chain)).is_some());
+    assert_eq!(
+        mapped(&node, &first.join("snapshots").join("s1"), chain),
+        Some(in_first)
+    );
 }

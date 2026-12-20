@@ -9,11 +9,13 @@
 #          [--probe-v6 [ADDR]:PORT] [--dns-resolver ADDR:PORT] [--scratch DIR] [--config FILE]
 #          [--data-dir DIR] [--artifact-root DIR] [--endpoint URL] [--template NAME]
 #          [--admin-token-file FILE] [--control-token-file FILE] [--tenant-token-file FILE]
+#          [--firecracker-only]
 #
 # Firecracker comes from scripts/install-firecracker-build.sh (built only if this source is not
-# published). The kernel is the Firecracker recipe of this host's architecture: its recipe digest
-# first, then the published kernel re-verified, and only if that fails a build, on a clone of its
-# own at the pin (the build patches its source and reverts it, so it never touches the checkout
+# published). The kernel is the Firecracker recipe of this host's architecture, and beside it the
+# Cloud Hypervisor recipe's kernel of the same pin, which the cloudhv drills boot (left out with
+# --firecracker-only): for each, its recipe digest first, then the published kernel re-verified,
+# and only if that fails a build, on a clone of its own at the pin (the build patches its source and reverts it, so it never touches the checkout
 # --kernel-source-dir names). Without --kernel-source-dir the pinned tag is cloned from the
 # Amazon Linux kernel repository. Where the host lacks a kernel build tool the build runs in the
 # Firecracker development container.
@@ -80,7 +82,13 @@ AGENTRUN_TEMPLATE=
 AGENTRUN_ADMIN_TOKEN_FILE=
 AGENTRUN_CONTROL_TOKEN_FILE=
 AGENTRUN_TENANT_TOKEN_FILE=
+cloud_hv=1
 while [ $# -gt 0 ]; do
+    if [ "$1" = --firecracker-only ]; then
+        cloud_hv=0
+        shift
+        continue
+    fi
     [ $# -ge 2 ] || usage
     case "$1" in
         --firecracker-install-dir) fc_dir=$2 ;;
@@ -137,12 +145,13 @@ firecracker=$("$here/install-firecracker-build.sh" --install-dir "$fc_dir") \
     || fail "install-firecracker-build.sh did not give a Firecracker of this source"
 fc_source=$("$here/install-firecracker-build.sh" --source-digest) || fail "cannot compute the Firecracker source digest"
 
-# The kernel: the recipe's digest, then the published kernel; a build only if that fails.
+# The kernels: each recipe's digest, then its published kernel; a build only if that fails. The
+# Firecracker recipe is the pair's; the Cloud Hypervisor recipe of the same pin is what the cloudhv
+# drills boot, published beside it.
 pins=(--source-tag "$kernel_tag" --source-commit "$kernel_commit" --version "$kernel_version")
-kernel_recipe=$("$here/guest/build-kernel.sh" --recipe "$recipe" "${pins[@]}" --recipe-digest) \
-    || fail "cannot compute the recipe digest of $recipe at $kernel_tag"
-if ! kernel=$("$here/guest/build-kernel.sh" --recipe "$recipe" "${pins[@]}" --out "$kernel_dir" --no-build 2>"$work/no-build.log"); then
-    say "no kernel of recipe $recipe ($kernel_recipe) is published: $(tail -n 1 "$work/no-build.log")"
+clone=
+clone_source() {
+    [ -z "$clone" ] || return 0
     clone=$work/linux
     if [ -n "$kernel_source" ]; then
         git clone --quiet --no-checkout --no-local "$kernel_source" "$clone" \
@@ -157,18 +166,30 @@ if ! kernel=$("$here/guest/build-kernel.sh" --recipe "$recipe" "${pins[@]}" --ou
         || fail "the clone has no tag $kernel_tag"
     [ "$tagged" = "$kernel_commit" ] || fail "$kernel_tag is $tagged, not $kernel_commit"
     git -C "$clone" -c advice.detachedHead=false checkout --quiet --detach "$kernel_commit"
+}
 
-    build_args=(--recipe "$recipe" --source "$clone" --out "$kernel_dir" --build-dir "$work/build" "${pins[@]}")
+# published_kernel <recipe>: the published kernel of the recipe at the pin, into $published (and
+# its recipe digest into $published_recipe), built where none is published.
+published_kernel() {
+    local recipe=$1 build_args missing tool image_root image_tag image
+    published_recipe=$("$here/guest/build-kernel.sh" --recipe "$recipe" "${pins[@]}" --recipe-digest) \
+        || fail "cannot compute the recipe digest of $recipe at $kernel_tag"
+    if published=$("$here/guest/build-kernel.sh" --recipe "$recipe" "${pins[@]}" --out "$kernel_dir" --no-build 2>"$work/no-build.log"); then
+        return 0
+    fi
+    say "no kernel of recipe $recipe ($published_recipe) is published: $(tail -n 1 "$work/no-build.log")"
+    clone_source
+    build_args=(--recipe "$recipe" --source "$clone" --out "$kernel_dir" --build-dir "$work/build-$recipe" "${pins[@]}")
     missing=
     for tool in $BUILD_TOOLS; do
         command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
     done
     if [ -z "$missing" ]; then
-        "$here/guest/build-kernel.sh" "${build_args[@]}" >&2 || fail "the kernel build failed"
+        "$here/guest/build-kernel.sh" "${build_args[@]}" >&2 || fail "the $recipe kernel build failed"
     else
         # The host lacks$missing: build in the Firecracker development container, given the host
         # network, cleared proxies, the workspace read-only and the kernel and work directories.
-        say "the host lacks$missing; building the kernel in the Firecracker development container"
+        say "the host lacks$missing; building the $recipe kernel in the Firecracker development container"
         command -v docker >/dev/null || fail "the host lacks$missing and has no docker"
         image_root=$(sed -n 's/^DEVCTR_IMAGE_NO_TAG="\([^"]*\)"/\1/p' "$tree_root/upstream/firecracker/tools/devtool" | head -1)
         image_tag=$(sed -n 's/^DEVCTR_IMAGE_TAG=.*:-\([^}]*\)}$/\1/p' "$tree_root/upstream/firecracker/tools/devtool" | head -1)
@@ -189,12 +210,24 @@ if ! kernel=$("$here/guest/build-kernel.sh" --recipe "$recipe" "${pins[@]}" --ou
                 apt-get install -y -q bc flex bison gcc make libelf-dev libssl-dev dwarves >&2
                 git config --global --add safe.directory "*"
                 exec "$@"' kernel-build "$here/guest/build-kernel.sh" "${build_args[@]}" >&2 \
-            || fail "the kernel build in $image failed"
+            || fail "the $recipe kernel build in $image failed"
     fi
-    rm -rf "$clone" "$work/build"
-    kernel=$("$here/guest/build-kernel.sh" --recipe "$recipe" "${pins[@]}" --out "$kernel_dir" --no-build) \
-        || fail "the kernel just built does not verify"
+    rm -rf "$work/build-$recipe"
+    published=$("$here/guest/build-kernel.sh" --recipe "$recipe" "${pins[@]}" --out "$kernel_dir" --no-build) \
+        || fail "the $recipe kernel just built does not verify"
+}
+
+published_kernel "$recipe"
+kernel=$published
+kernel_recipe=$published_recipe
+cloud_hv_kernel=
+cloud_hv_recipe=
+if [ "$cloud_hv" = 1 ]; then
+    published_kernel "cloud-hypervisor-$arch"
+    cloud_hv_kernel=$published
+    cloud_hv_recipe=$published_recipe
 fi
+[ -z "$clone" ] || rm -rf "$clone"
 
 # Qualify the pair again, independently of the installers.
 [ -f "$firecracker" ] && [ ! -L "$firecracker" ] && [ -x "$firecracker" ] || fail "$firecracker is not an executable regular file"
@@ -237,6 +270,25 @@ kernel_sha256=$(sha256 "$kernel")
 kernel_commit_published=$(cat "$kernel.source-commit")
 [ "$kernel_commit_published" = "$kernel_commit" ] || fail "$kernel.source-commit does not hold $kernel_commit"
 
+# The Cloud Hypervisor recipe's kernel, qualified as the pair's is.
+cloud_hv_sha256=
+if [ -n "$cloud_hv_kernel" ]; then
+    case "$(strings "$cloud_hv_kernel" | sed -n 's/^Linux version \([^ ]*\).*/\1/p' | head -1)" in
+        6.18 | 6.18.*) ;;
+        *) fail "$cloud_hv_kernel is not of the 6.18 line" ;;
+    esac
+    for option in $EROFS_OPTIONS; do
+        grep -qxF "$option" "$cloud_hv_kernel.config" || fail "$cloud_hv_kernel.config does not set $option"
+    done
+    [ "$(cat "$cloud_hv_kernel.source-tag")" = "$kernel_tag" ] || fail "$cloud_hv_kernel.source-tag does not hold $kernel_tag"
+    [ "$(cat "$cloud_hv_kernel.source-commit")" = "$kernel_commit" ] || fail "$cloud_hv_kernel.source-commit does not hold $kernel_commit"
+    for file in "$cloud_hv_kernel" "$cloud_hv_kernel.config" "$cloud_hv_kernel.source-tag" "$cloud_hv_kernel.source-commit"; do
+        [ -f "$file" ] && [ ! -L "$file" ] || fail "$file is not a regular file"
+        (((8#$(mode_of "$file") & 0222) == 0)) || fail "$file has a write bit"
+    done
+    cloud_hv_sha256=$(sha256 "$cloud_hv_kernel")
+fi
+
 # The profile: written to a temporary, digested, and linked under its digest, read-only.
 AGENTRUN_FIRECRACKER=$firecracker
 AGENTRUN_FIRECRACKER_SHA256=$fc_sha256
@@ -248,9 +300,14 @@ AGENTRUN_KERNEL_RELEASE=$kernel_release
 AGENTRUN_KERNEL_SOURCE_TAG=$kernel_tag
 AGENTRUN_KERNEL_SOURCE_COMMIT=$kernel_commit
 AGENTRUN_KERNEL_RECIPE_SHA256=$kernel_recipe
+AGENTRUN_CLOUD_HYPERVISOR_KERNEL=$cloud_hv_kernel
+AGENTRUN_CLOUD_HYPERVISOR_KERNEL_SHA256=$cloud_hv_sha256
+AGENTRUN_CLOUD_HYPERVISOR_KERNEL_RECIPE_SHA256=$cloud_hv_recipe
 keys="AGENTRUN_FIRECRACKER AGENTRUN_FIRECRACKER_SHA256 AGENTRUN_FIRECRACKER_SOURCE_SHA256
 AGENTRUN_KERNEL AGENTRUN_KERNEL_SHA256 AGENTRUN_KERNEL_VERSION AGENTRUN_KERNEL_RELEASE
 AGENTRUN_KERNEL_SOURCE_TAG AGENTRUN_KERNEL_SOURCE_COMMIT AGENTRUN_KERNEL_RECIPE_SHA256
+AGENTRUN_CLOUD_HYPERVISOR_KERNEL AGENTRUN_CLOUD_HYPERVISOR_KERNEL_SHA256
+AGENTRUN_CLOUD_HYPERVISOR_KERNEL_RECIPE_SHA256
 AGENTRUN_TOOLS AGENTRUN_ROOTFS AGENTRUN_BUSYBOX AGENTRUN_PROBE_V4 AGENTRUN_PROBE_V6
 AGENTRUN_DNS_RESOLVER AGENTRUN_SCRATCH AGENTRUN_CONFIG AGENTRUN_DATA_DIR AGENTRUN_ARTIFACT_ROOT
 AGENTRUN_ENDPOINT AGENTRUN_TEMPLATE AGENTRUN_ADMIN_TOKEN_FILE AGENTRUN_CONTROL_TOKEN_FILE
@@ -296,5 +353,5 @@ if [ -n "$node_config" ]; then
     fi
 fi
 
-say "Firecracker $fc_version ($fc_source), kernel $kernel_release ($kernel_recipe)"
+say "Firecracker $fc_version ($fc_source), kernel $kernel_release ($kernel_recipe)${cloud_hv_kernel:+, Cloud Hypervisor kernel $cloud_hv_kernel ($cloud_hv_recipe)}"
 echo "$profile"

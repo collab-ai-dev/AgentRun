@@ -156,6 +156,52 @@ async fn create_once(client: &Client, artifact: &str, start: Instant) -> Answere
     }
 }
 
+/// How long the warm-up restore may be refused for capacity while node [`STOPPED`] first takes
+/// in the checkpoint another node published.
+const WARM_UP_BOUND: Duration = Duration::from_secs(120);
+
+/// The warm-up restore on node [`STOPPED`], the other node drained: it brings the checkpoint to
+/// the node before any step stops its remote process. A first restore of a checkpoint the node
+/// never held may be refused as retryable capacity while the node fetches it, so a refusal of
+/// `capacity_unavailable` is sent again a second apart, up to [`WARM_UP_BOUND`]; any other
+/// answer, or the bound, fails the scenario with every answer it had. The steps that follow send
+/// each create once.
+fn warm_up(cell: &Cell, client: &Client, artifact: &str) -> Result<SandboxId, String> {
+    let start = Instant::now();
+    let mut refused = Vec::new();
+    loop {
+        let warm = cell.block_on(create_once(client, artifact, start));
+        if warm.status == 201 {
+            if !refused.is_empty() {
+                eprintln!(
+                    "the warm-up restore was refused {} times before it ran: {refused:?}",
+                    refused.len()
+                );
+            }
+            return warm
+                .sandbox
+                .ok_or_else(|| "the warm-up restore names no sandbox".to_owned());
+        }
+        refused.push(format!(
+            "{:.1?} {} {}",
+            warm.answered, warm.status, warm.code
+        ));
+        if warm.status != 503 || warm.code != "capacity_unavailable" {
+            return Err(format!(
+                "the warm-up restore answered {} {}; its answers: {refused:?}",
+                warm.status, warm.code
+            ));
+        }
+        if start.elapsed() + Duration::from_secs(1) >= WARM_UP_BOUND {
+            return Err(format!(
+                "the warm-up restore was refused for capacity for {} s: {refused:?}",
+                WARM_UP_BOUND.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
 /// The creates sent at `offsets` into a stop of `length` of node [`STOPPED`]'s remote process,
 /// and those sent at `after` past its continue; answers them and when the process continued.
 fn creates_during_stop(
@@ -246,14 +292,7 @@ pub fn stopped_remote_process() -> Outcome {
 
     // Step 1: a short stop only delays the creates.
     let (answers, continued) = drained(&cell, OTHER, || {
-        let warm = cell.block_on(create_once(&client, &artifact, Instant::now()));
-        ensure!(
-            warm.status == 201,
-            "the warm-up restore answered {} {}",
-            warm.status,
-            warm.code
-        );
-        let id = warm.sandbox.ok_or("the warm-up restore names no sandbox")?;
+        let id = warm_up(&cell, &client, &artifact)?;
         ensure!(
             node_of(&cell, &id) == Some(STOPPED),
             "the warm-up restore ran on the other node"

@@ -1706,3 +1706,212 @@ async fn a_startup_build_boots_settles_and_seals_its_staged_checkpoint() {
         refused.body
     );
 }
+
+/// The idle stock the node lists under `key` for the test's tenant.
+async fn idle_stock(router: &axum::Router, key: &str) -> Vec<Value> {
+    let list = call(
+        router,
+        "POST",
+        "/internal/v1/warm:list",
+        Some(CONTROL),
+        &[],
+        Some(json!({"tenant_id": tenant().as_str(), "key": key})),
+    )
+    .await;
+    assert_eq!(list.status, StatusCode::OK, "{:#}", list.body);
+    valid::<internal::NodeWarmListResponse>(&list.body);
+    list.body["sandboxes"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_startup_restore_with_a_warm_spec_builds_restored_stock() {
+    let node = TestNode::new();
+    let router = node.router();
+    let built = node
+        .engine()
+        .build_startup(TEMPLATE, agentrun_domain::Size::new(1, 512).unwrap())
+        .unwrap();
+    let mut body = create_body(&node, Uuid::now_v7());
+    body["workload"]["start"] = json!({
+        "kind": "restore_startup_local",
+        "template_ref": TEMPLATE,
+        "warm": {"key": "restore:k"},
+    });
+    let answer = call(
+        &router,
+        "POST",
+        "/internal/v1/sandboxes",
+        Some(CONTROL),
+        &[],
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::CREATED, "{:#}", answer.body);
+    let stock = idle_stock(&router, "restore:k").await;
+    assert_eq!(stock.len(), 1, "{stock:#?}");
+    let sandbox =
+        agentrun_identity::SandboxId::parse(stock[0]["sandbox_id"].as_str().unwrap()).unwrap();
+    let entry = node.engine().get(sandbox).unwrap();
+    assert_eq!(
+        entry.entry().record.start.checkpoint,
+        Some(built.artifact_id)
+    );
+    // A template with no after_restore hook owes none to the take.
+    assert!(!entry.entry().record.after_restore_owed);
+
+    // A request mount with a warm specification is still refused.
+    body["request_id"] = json!(Uuid::now_v7());
+    body["workload"]["start"]["mounts"] = json!([{
+        "name": "data",
+        "guest_path": "/data",
+        "source": {"kind": "ephemeral", "size_bytes": 67_108_864, "fs": "ext4"},
+        "snapshot_policy": "excluded"
+    }]);
+    let refused = call(
+        &router,
+        "POST",
+        "/internal/v1/sandboxes",
+        Some(CONTROL),
+        &[],
+        Some(body),
+    )
+    .await;
+    assert_eq!(refused.code(), "invalid_request", "{:#}", refused.body);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_registered_startup_restore_with_a_warm_spec_fetches_and_builds_stock() {
+    let resolver = std::sync::Arc::new(Recording::default());
+    let shared = std::sync::Arc::clone(&resolver);
+    let node = TestNode::build(
+        move |_, api| {
+            api.resolver = Some(shared as std::sync::Arc<dyn agentrun_node_api::ArtifactResolver>)
+        },
+        true,
+    );
+    let router = node.router();
+    let built = node
+        .engine()
+        .build_startup(TEMPLATE, agentrun_domain::Size::new(1, 512).unwrap())
+        .unwrap();
+    let start = |artifact: &str| {
+        json!({
+            "kind": "restore_startup_registered",
+            "registered": {
+                "runtime": {},
+                "artifact_id": "art1-t0a1b2c3-fedcba9876543210fedcba9876543210",
+                "manifest_digest": format!("sha256:{}", "c".repeat(64)),
+                "origin": "o",
+                "backend": "simulated",
+                "startups": [],
+                "level": "head",
+                "flat_disk": false,
+                "flat_memory": false,
+            },
+            "source": {
+                "kind": "ready",
+                "ready": {
+                    "artifact_id": artifact,
+                    "kind": "snapshot",
+                    "manifest_digest": format!("sha256:{}", "a".repeat(64)),
+                    "tenant_id": tenant().as_str(),
+                    "compatibility_fingerprint": "f",
+                    "cpu_template": "t2",
+                    "restore_format": {"family": "firecracker", "revision": 1},
+                    "agent_wire": "1.0",
+                    "boot_fingerprint": format!("sha256:{}", "b".repeat(64)),
+                    "ready_revision": 1,
+                    "object_url": "origin://o/roots/sha256:00.01",
+                    "object_access_expires_at": 0,
+                },
+            },
+            "warm": {"key": "restore:registered", "network_open": true},
+        })
+    };
+    // A node that holds the checkpoint restores it as it lies: nothing is fetched.
+    let mut held = create_body(&node, Uuid::now_v7());
+    held["workload"]["start"] = start(&built.artifact_id.to_string());
+    let answer = call(
+        &router,
+        "POST",
+        "/internal/v1/sandboxes",
+        Some(CONTROL),
+        &[],
+        Some(held),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::CREATED, "{:#}", answer.body);
+    assert!(resolver.asked.lock().is_empty(), "nothing was fetched");
+    assert_eq!(idle_stock(&router, "restore:registered").await.len(), 1);
+
+    // A node that does not hold it asks its resolver for the closure once, as a restore does:
+    // the answer is the resolver's refusal, not a refusal of the warm specification.
+    let absent = "art1-t0a1b2c3-0123456789abcdef0123456789abcdef";
+    let mut fetched = create_body(&node, Uuid::now_v7());
+    fetched["workload"]["start"] = start(absent);
+    let answer = call(
+        &router,
+        "POST",
+        "/internal/v1/sandboxes",
+        Some(CONTROL),
+        &[],
+        Some(fetched),
+    )
+    .await;
+    assert_eq!(answer.code(), "artifact_unavailable", "{:#}", answer.body);
+    let asked = resolver.asked.lock();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].0, absent);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_cancels_a_create_held_at_readiness_and_waits_for_its_lane() {
+    use std::time::{Duration, Instant};
+    let node = TestNode::new();
+    // The guest never answers: the create waits at its readiness until it is cancelled.
+    node.host.inject(support::FakeFault::GuestSilent);
+    let engine = node.engine().clone();
+    let sandbox = agentrun_identity::SandboxId::standalone_create(tenant(), node.tag());
+    let mut request = node.boot_request(sandbox);
+    request.budget = Duration::from_secs(60);
+    let create = {
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            let lanes = engine.clone();
+            lanes
+                .lanes()
+                .run(agentrun_node::LaneKind::Starts, move || {
+                    engine.create(request).is_ok()
+                })
+                .await
+        })
+    };
+    // Its VMM runs once its attempt is entered: it waits at the guest's readiness now.
+    let held = Instant::now() + Duration::from_secs(10);
+    while node.host.live_of(sandbox).is_empty() && Instant::now() < held {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(!node.host.live_of(sandbox).is_empty(), "the create started");
+    let starts = engine.lanes().lane(agentrun_node::LaneKind::Starts).busy();
+    assert_eq!(starts, 1, "the create holds its lane");
+
+    let stopping = engine.clone();
+    let asked = Instant::now();
+    let busy = tokio::task::spawn_blocking(move || {
+        stopping.halt_and_drain(Instant::now() + Duration::from_secs(10))
+    })
+    .await
+    .unwrap();
+    assert_eq!(busy, 0, "the stop waited for the lane to drain");
+    assert_eq!(engine.lanes().busy(), 0);
+    assert!(
+        asked.elapsed() < Duration::from_secs(10),
+        "the create was cancelled, not waited out"
+    );
+    let created = create.await.unwrap().unwrap();
+    assert!(!created, "a cancelled create answers no sandbox");
+    assert!(!engine.is_alive());
+}

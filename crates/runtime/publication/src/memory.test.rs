@@ -79,14 +79,21 @@ fn a_seed_reads_back_as_its_image() {
             fs::read(store.object_path(&memory.document_object.name)).unwrap(),
             memory.document.bytes()
         );
-        // The empty generation's one bitmap, then the data generation's two and its index.
+        // The empty generation's one bitmap, then the data generation's two and its index. A
+        // filesystem that seeks no holes gives the data generation every page: its owned
+        // bitmap is then the empty generation's, one object the store holds once.
+        let empty = &document.generations[0];
+        assert_eq!(empty.owned.name, empty.zero.name);
+        let owns_every_page = generation.owned_pages == PAGES;
+        assert_eq!(generation.owned.name == empty.owned.name, owns_every_page);
+        assert_ne!(generation.zero.name, empty.zero.name);
         let bundled = memory.bitmaps_and_indexes();
         let expected = if compression != Compression::None {
             4
         } else {
             3
         };
-        assert_eq!(bundled.len(), expected);
+        assert_eq!(bundled.len(), expected - usize::from(owns_every_page));
     }
 }
 
@@ -845,4 +852,26 @@ fn a_round_carries_the_recorded_order_of_the_chain_it_extends() {
     )
     .unwrap();
     assert_eq!(round.document.document().prefetch, order);
+}
+
+#[test]
+fn layers_over_carry_the_recorded_order_of_the_chain_they_extend() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let disk = crate::testkit::DISK;
+    let parent = lineage(&checkpoint, &store, disk, Compression::Lz4).unwrap();
+    let order = vec![
+        PageRun {
+            first_page: 2,
+            pages: 3,
+        },
+        PageRun {
+            first_page: 9,
+            pages: 1,
+        },
+    ];
+    let parent = with_prefetch(&store, parent.identity(), order.clone()).unwrap();
+    let memory = layers_over(root.path(), &store, parent.identity(), disk, artifact()).unwrap();
+    assert_eq!(memory.document.document().prefetch, order);
 }

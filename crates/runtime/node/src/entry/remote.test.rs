@@ -1140,6 +1140,124 @@ fn a_node_that_serves_no_memory_decodes_a_chained_memory_into_its_file() {
     assert!(left.is_empty(), "{left:?}");
 }
 
+/// Marks the checkpoint `remote` publishes as a running handoff's held capture taken after
+/// rounds: its record names the diff the rounds' chain completes.
+fn published_diff(node: &FakeNode, remote: &mut RemoteCheckpoint) {
+    let file = remote
+        .files
+        .iter_mut()
+        .find(|file| file.name == crate::testing::CHECKPOINT_FILE)
+        .unwrap();
+    let path = node
+        .remote
+        .objects
+        .lock()
+        .get(&file.digest)
+        .cloned()
+        .unwrap();
+    crate::testing::FakeDriver::mark_diff(path.parent().unwrap());
+    file.size = std::fs::metadata(&path).unwrap().len();
+}
+
+/// The directory a fetch placed the closure of `remote` in, and whether its record still names
+/// its memory a diff.
+fn placed_diff(node: &FakeNode, remote: &RemoteCheckpoint) -> (PathBuf, bool) {
+    let engine = node.engine();
+    let record = crate::entry::create::load_checkpoint(&engine.core, &remote.artifact_id).unwrap();
+    let closure = PathBuf::from(&record.directory);
+    assert!(super::is_fetched_closure(&closure));
+    let diff = crate::entry::rounds::is_diff_over_rounds(&engine.core, &closure);
+    (closure, diff)
+}
+
+#[test]
+fn a_held_diff_s_closure_restores_over_the_device_of_the_chain_its_target_serves() {
+    let node = FakeNode::served();
+    let (mut remote, disk, _) = published_served(&node);
+    published_diff(&node, &mut remote);
+    let id = sandbox();
+    let created = node
+        .engine()
+        .create_from_published(
+            remote_request(&node, id, &remote),
+            remote.clone(),
+            vec![disk],
+        )
+        .unwrap();
+    assert_eq!(created.sandbox.state(), NodeState::Running);
+    // The device of the chain stands in the diff file's place, a hole: the record keeps the
+    // diff, which the driver never maps.
+    assert!(node.host.calls().contains(&"restore over a memory device"));
+    assert!(!node.host.calls().contains(&"memory_laid_whole"));
+    let (closure, diff) = placed_diff(&node, &remote);
+    assert!(diff, "the served closure's record still names the diff");
+    assert!(crate::entry::create::served_chain(&closure).is_some());
+}
+
+#[test]
+fn a_held_diff_s_chain_laid_out_whole_on_its_target_restores_as_an_image() {
+    let node = FakeNode::local();
+    let (mut remote, disk, _) = published_served(&node);
+    let manifest = stored_memory_chain(&node, remote.artifact_id, 256);
+    remote.served.as_mut().unwrap().memory = Some(ServedChain {
+        document: agentrun_identity::ObjectDigest::of_bytes(manifest.as_bytes()),
+        manifest,
+    });
+    published_diff(&node, &mut remote);
+    let id = sandbox();
+    let created = node
+        .engine()
+        .create_from_published(
+            remote_request(&node, id, &remote),
+            remote.clone(),
+            vec![disk],
+        )
+        .unwrap();
+    assert_eq!(created.sandbox.state(), NodeState::Running);
+    // The chain was decoded whole into the diff's file, which the record names an image now:
+    // the restore maps it, and no driver refuses it as a diff.
+    assert_eq!(node.remote.flattens.lock().len(), 1);
+    assert!(!node.host.calls().contains(&"restore over a memory device"));
+    assert!(node.host.calls().contains(&"memory_laid_whole"));
+    let (closure, diff) = placed_diff(&node, &remote);
+    assert!(!diff, "the laid-out closure's record names an image");
+    assert!(crate::entry::create::served_chain(&closure).is_none());
+}
+
+#[test]
+fn a_closure_that_carries_a_held_diff_alone_is_refused_before_it_is_placed() {
+    for node in [FakeNode::new(), FakeNode::served(), FakeNode::local()] {
+        let mut remote = published(&node);
+        published_diff(&node, &mut remote);
+        let asked = node.host.calls().len();
+        let error = node
+            .engine()
+            .create_from_remote(remote_request(&node, sandbox(), &remote), remote.clone())
+            .unwrap_err();
+        assert!(
+            matches!(error, EngineError::ArtifactUnavailable { .. }),
+            "{error}"
+        );
+        assert!(agentrun_error::ErrorExt::is_retryable(&error), "{error}");
+        assert!(
+            !node.host.calls()[asked..].contains(&"restore"),
+            "no VMM is asked"
+        );
+        // Nothing of the closure is placed or recorded.
+        assert!(
+            crate::entry::create::load_checkpoint(&node.engine().core, &remote.artifact_id)
+                .is_err()
+        );
+        let placed: Vec<_> = std::fs::read_dir(node.settings.snapshots_dir())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(&remote.artifact_id.to_string()))
+            .collect();
+        assert!(placed.is_empty(), "{placed:?}");
+    }
+}
+
 #[test]
 fn a_lost_backing_ends_its_run_and_only_its_run() {
     let node = FakeNode::served();

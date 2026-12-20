@@ -27,10 +27,33 @@ pub trait CompleteObjects: Send + Sync + fmt::Debug {
     /// not.
     fn read(&self, object: &ObjectRef, offset: u64, buf: &mut [u8]) -> io::Result<bool>;
 
+    /// [`CompleteObjects::read`] from a thread that may not wait: only a file open now, read
+    /// without waiting on the disk. `false` where the store does not hold `object`, where its
+    /// file is not open, or where the read would wait. The default reads nothing.
+    fn read_now(&self, object: &ObjectRef, offset: u64, buf: &mut [u8]) -> io::Result<bool> {
+        let _ = (object, offset, buf);
+        Ok(false)
+    }
+
     /// Whether the store holds `object` whole: no byte is read.
     fn holds(&self, object: &ObjectRef) -> bool {
         let _ = object;
         false
+    }
+
+    /// [`CompleteObjects::holds`] from a thread that may not wait: only a file open now; `false`
+    /// where the store cannot tell without opening one. The default cannot tell.
+    fn holds_now(&self, object: &ObjectRef) -> bool {
+        let _ = object;
+        false
+    }
+
+    /// Whether the store holds `object` whole, where it knows without opening a file or waiting:
+    /// `Some(true)` for a file open now, `Some(false)` for an object it found absent within the
+    /// last 500 ms or cannot name, `None` where it cannot tell. The default cannot tell.
+    fn known_now(&self, object: &ObjectRef) -> Option<bool> {
+        let _ = object;
+        None
     }
 }
 
@@ -148,8 +171,63 @@ impl CompleteObjects for CompleteDirectory {
         Ok(true)
     }
 
+    fn read_now(&self, object: &ObjectRef, offset: u64, buf: &mut [u8]) -> io::Result<bool> {
+        let key = (object.name, object.size, object.copy);
+        let file = match self
+            .open
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+        {
+            Some(Slot::Open(file)) => Arc::clone(file),
+            _ => return Ok(false),
+        };
+        read_file_now(&file, offset, buf)
+    }
+
     fn holds(&self, object: &ObjectRef) -> bool {
         self.file(object).is_ok_and(|file| file.is_some())
+    }
+
+    fn holds_now(&self, object: &ObjectRef) -> bool {
+        let key = (object.name, object.size, object.copy);
+        matches!(
+            self.open
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&key),
+            Some(Slot::Open(_))
+        )
+    }
+
+    fn known_now(&self, object: &ObjectRef) -> Option<bool> {
+        if self.path_of(object).is_none() {
+            return Some(false);
+        }
+        let key = (object.name, object.size, object.copy);
+        match self
+            .open
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+        {
+            Some(Slot::Open(_)) => Some(true),
+            Some(Slot::Absent(at)) if at.elapsed() < ABSENT_MEMORY => Some(false),
+            _ => None,
+        }
+    }
+}
+
+/// Fills `buf` from `offset` of `file` without waiting on the disk: `false` where it would. A
+/// platform with no such read reads plainly: none of its threads serves a guest's device.
+fn read_file_now(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::nowait::read_exact_nowait(file, offset, buf)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        file.read_exact_at(buf, offset).map(|()| true)
     }
 }
 

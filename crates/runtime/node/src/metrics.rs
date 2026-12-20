@@ -79,6 +79,44 @@ pub enum TemplateTargetState {
     Failed,
 }
 
+/// How one round of a sandbox's replica ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "outcome")]
+pub enum ReplicaOutcome {
+    /// The round captured a checkpoint of the guest.
+    Captured,
+    /// The guest was idle: the round captured nothing.
+    Idle,
+    /// The round's capture or publication failed.
+    Failed,
+    /// The cell committed the round's checkpoint as the replica.
+    Committed,
+    /// The cell refused the round's checkpoint: stale, superseded, or the sandbox gone.
+    Refused,
+}
+
+/// Why a take found no warm stock to serve it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "reason")]
+pub enum NoWarmReason {
+    /// The node holds no idle stock of the key.
+    NoStock,
+    /// The request's shape fits no stock of the key.
+    Shape,
+    /// The request's source policy fits no stock of the key.
+    Source,
+    /// The only idle stock of the key is held for another operation's offer.
+    Held,
+    /// The request's effective network does not hold on the node.
+    Network,
+    /// The stock picked ended before the take moved it, at every pick.
+    Ended,
+    /// The request's live mounts find no room with their providers.
+    Mounts,
+    /// The take found no capacity: its restart's place, or its frozen stock's restore.
+    Capacity,
+}
+
 /// 14 edges from 10 µs to 10 s.
 pub const LANE_WAIT_EDGES: [f64; 14] = [
     0.000_01, 0.000_025, 0.000_05, 0.000_1, 0.000_25, 0.000_5, 0.001, 0.002_5, 0.01, 0.05, 0.25,
@@ -106,6 +144,9 @@ pub struct EngineMetrics {
     pub restores_held_peak: Gauge,
     /// Restores the gate refused.
     pub restores_refused_total: Counter,
+    /// Restores whose memory device, opened beside their disks, was not the one their layout
+    /// maps: the early one was closed and the right one opened.
+    pub memory_open_reopened_total: Counter,
     /// Runs a VMM's death ended, by reason.
     pub vmm_deaths_total: Counter<DeathReason, { DeathReason::CARDINALITY }>,
     /// Probes of guest agents, by outcome.
@@ -116,6 +157,8 @@ pub struct EngineMetrics {
     pub own_pause_failures_total: Counter,
     /// Own pauses waiting for their retry.
     pub own_pause_waiting: Gauge,
+    /// Replica rounds, by how each ended.
+    pub replica_rounds_total: Counter<ReplicaOutcome, { ReplicaOutcome::CARDINALITY }>,
     /// Launches waiting for their VMM's exit before they are released.
     pub launch_release_waiting: Gauge,
     /// Launches admitted on the launch ledger.
@@ -188,6 +231,28 @@ pub struct EngineMetrics {
     pub hot_reclaimed_bytes_total: Counter,
     /// Hot jobs not started because the ledger had no room for them.
     pub hot_skipped_for_budget_total: Counter,
+    /// The most takes of warm stock in flight at once since the start.
+    pub warm_takes_in_flight_peak: Gauge,
+    /// Idle warm stock no offer holds.
+    pub warm_ready: Gauge,
+    /// Warm stock being built.
+    pub warm_creating: Gauge,
+    /// The tenants' keys the node holds warm stock of.
+    pub warm_keys: Gauge,
+    /// Takes that handed warm stock over.
+    pub warm_takes_total: Counter,
+    /// Takes that failed once they picked their stock: the stock destroyed or settled.
+    pub warm_take_failures_total: Counter,
+    /// Warm stock built: running stock ready, frozen stock prepared.
+    pub warm_stock_built_total: Counter,
+    /// Probes of idle running stock.
+    pub warm_probes_total: Counter,
+    /// Idle stock a probe round destroyed: its guest did not answer, or the host's pressure.
+    pub warm_probe_destroyed_total: Counter,
+    /// Idle stock whose VMM exited.
+    pub warm_vmm_exits_total: Counter,
+    /// Takes that found no warm stock to serve them, by reason.
+    pub warm_no_warm_total: Counter<NoWarmReason, { NoWarmReason::CARDINALITY }>,
 }
 
 impl std::fmt::Debug for EngineMetrics {

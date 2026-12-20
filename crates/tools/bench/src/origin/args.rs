@@ -19,8 +19,13 @@ pub const PRODUCER_STARTS: [&str; 2] = ["boot", "startup"];
 /// The VMMs a run names.
 pub const BACKENDS: [&str; 2] = ["firecracker", "cloud-hypervisor"];
 
-/// How a restored guest's root is realised on the consumer.
-pub const ROOTFS: [&str; 2] = ["served", "assembled"];
+/// How a restored guest's root may be realised on the consumer: `any` lets the node choose from
+/// both.
+pub const ROOTFS: [&str; 3] = ["served", "assembled", "any"];
+
+/// The levels the placed creates' template is held at on the consumer: `flat` is `full` with its
+/// disk laid out and its memory decoded.
+pub const PLACED_BASES: [&str; 4] = ["flat", "full", "hot", "head"];
 
 /// How a guest's memory resizes.
 pub const RESIZE_MODES: [&str; 2] = ["grow", "grow-and-shrink"];
@@ -61,7 +66,8 @@ pub struct OriginArgs {
     /// The tenant bearer on the consumer: the read-back's execs and the local guests.
     #[arg(long)]
     pub consumer_token_file: Option<PathBuf>,
-    /// The cell's API server, where creates are placed.
+    /// The consumer's placement service, `host:port`, served in clear on loopback: the placed
+    /// creates and their channel go there.
     #[arg(long)]
     pub consumer_placement: Option<String>,
     /// The consumer's node id, as the cell knows it.
@@ -91,17 +97,19 @@ pub struct OriginArgs {
     /// `grow` or `grow-and-shrink`.
     #[arg(long)]
     pub mem_resize_mode: Option<String>,
-    /// The memory each producer guest writes before its checkpoint, in MiB (into `/dev/shm`).
-    #[arg(long, default_value_t = 128)]
-    pub fill_memory_mib: u64,
+    /// The memory each producer guest writes before its checkpoint, in MiB (into `/dev/shm`):
+    /// half the guest, at most 1024, where not given.
+    #[arg(long)]
+    pub fill_memory_mib: Option<u64>,
     /// The disk each producer guest writes before its checkpoint, in MiB.
     #[arg(long, default_value_t = 0)]
     pub fill_disk_mib: u64,
     /// The consumer maps a restored guest's memory from a remote device.
     #[arg(long)]
     pub remote_memory: bool,
-    /// How a restored guest's root is realised: `served` or `assembled`.
-    #[arg(long, default_value = "served")]
+    /// How a restored guest's root may be realised: `served`, `assembled` or `any` (both, the
+    /// node's choice).
+    #[arg(long, default_value = "any")]
     pub rootfs: String,
     /// How long a fill, a pause and a publication may take.
     #[arg(long, default_value_t = 300)]
@@ -111,17 +119,19 @@ pub struct OriginArgs {
     /// The burst's width: the restores sent at once.
     #[arg(long, default_value_t = 1000)]
     pub concurrency: u32,
-    /// The checkpoints the burst restores, in turn.
-    #[arg(long, default_value_t = 1)]
-    pub checkpoints: u32,
+    /// The checkpoints the burst restores, in turn: restore i restores checkpoint i mod N. The
+    /// burst's width where not given, so every restore has a checkpoint of its own.
+    #[arg(long)]
+    pub checkpoints: Option<u32>,
     /// The checkpoints made at once.
     #[arg(long, default_value_t = 8)]
     pub make_concurrency: u32,
-    /// Bursts run and not reported.
-    #[arg(long, default_value_t = 0)]
+    /// Bursts run and not reported. Each burst, warm-up or not, restores checkpoints made for it,
+    /// which the consumer never held.
+    #[arg(long, default_value_t = 1)]
     pub warmup: u32,
     /// Bursts reported.
-    #[arg(long, default_value_t = 1)]
+    #[arg(long, default_value_t = 30)]
     pub samples: u32,
     /// The cell's name in the report.
     #[arg(long)]
@@ -167,14 +177,16 @@ pub struct OriginArgs {
     #[arg(long, default_value_t = 0)]
     pub probe_tail_secs: u64,
 
-    // placed creates, through a cell
-    /// Creates placed through the cell after the burst.
+    // placed creates, over the consumer's placement channel
+    /// Creates sent at once after the bursts, as a scheduler replica sends them: each a direct
+    /// create over the consumer's placement channel, timed to its settle frame.
     #[arg(long, default_value_t = 0)]
     pub placed_creates: u32,
-    /// The cell's API base the placed creates go through, when it is not --consumer-placement.
-    #[arg(long)]
-    pub placed_base: Option<String>,
-    /// The template the placed creates boot.
+    /// The level the consumer holds the placed creates' checkpoints at: `flat`, `full`, `hot` or
+    /// `head`.
+    #[arg(long, default_value = "flat")]
+    pub placed_base: String,
+    /// The template the placed creates name; the burst's template where not given.
     #[arg(long)]
     pub placed_template: Option<String>,
     /// A template registered with the cell whose startups the placed creates restore.
@@ -241,10 +253,18 @@ pub struct OriginArgs {
     /// One archive restored after its fill, instead of a burst.
     #[arg(long)]
     pub warm_restore: bool,
-    /// The burst restores from the warm stock.
+    /// The burst takes from the warm stock: before each burst the consumer builds stock of the
+    /// burst's pushed checkpoints, each stocked guest under a key that names its checkpoint, and
+    /// take i takes stock of checkpoint i mod N, as restore i of a cold burst restores it.
     #[arg(long)]
     pub warm_burst: bool,
-    /// The warm stock across an outage of the remote process.
+    /// The stocked guests built before each warm burst: at least its width, which is the stock
+    /// where not given.
+    #[arg(long)]
+    pub warm_stock: Option<u32>,
+    /// The warm stock across an outage of the remote process: a warm burst whose stock is held
+    /// while the consumer's remote process is killed and started again, before its takes; each
+    /// taken guest's fill must hold its checkpoint's digest.
     #[arg(long)]
     pub warm_outage: bool,
     /// The host's memory is read around the burst.
@@ -253,6 +273,10 @@ pub struct OriginArgs {
     /// A command that prints the remote process's CPU seconds.
     #[arg(long)]
     pub remote_cpu_command: Option<String>,
+    /// A command that prints the process ID of the consumer's remote process: its peak memory, its
+    /// threads and its context switches are read around each burst from `/proc`.
+    #[arg(long)]
+    pub remote_pid_command: Option<String>,
 
     // outages and restarts
     /// A command that kills the consumer's remote process.
@@ -283,6 +307,11 @@ pub struct OriginArgs {
     pub verify_flat_outage: bool,
     #[arg(long)]
     pub verify_missing_outage: bool,
+    /// After the last burst the consumer's control process is killed with every restored guest
+    /// running: its VMMs must live on and its remote process serve on while it is down, and every
+    /// guest must read its fill back unchanged once it is back.
+    #[arg(long)]
+    pub verify_control_outage: bool,
     /// Local guests created while the consumer's remote process is down.
     #[arg(long, default_value_t = 0)]
     pub outage_creates: u32,
@@ -323,7 +352,8 @@ pub struct OriginArgs {
     /// A peer that holds the checkpoints: the restores name it as a holder.
     #[arg(long)]
     pub peer_endpoint: Option<String>,
-    /// After a flat burst, one restored guest is checkpointed and published again.
+    /// After a flat burst, one restored guest is checkpointed and published again, and a guest
+    /// restored from that checkpoint must hold the producer's fill, byte for byte (by SHA-256).
     #[arg(long)]
     pub verify_recapture: bool,
 }
@@ -334,6 +364,50 @@ fn unported(flag: &str, why: &str) -> String {
 }
 
 impl OriginArgs {
+    /// The memory each producer guest writes: as given, else half the guest, at most 1024 MiB.
+    pub fn memory_fill_mib(&self) -> u64 {
+        self.fill_memory_mib
+            .unwrap_or_else(|| (self.mem_mib / 2).min(1024))
+    }
+
+    /// The checkpoints each burst restores: as given, else one for each restore.
+    pub fn checkpoint_count(&self) -> u32 {
+        self.checkpoints.unwrap_or(self.concurrency)
+    }
+
+    /// The backend as the node's wire names it.
+    pub fn wire_backend(&self) -> &'static str {
+        match self.vmm_backend.as_str() {
+            "cloud-hypervisor" => "cloud-hv",
+            _ => "firecracker",
+        }
+    }
+
+    /// The realizations a restore lets the node choose from.
+    pub fn realizations(&self) -> Vec<&'static str> {
+        match self.rootfs.as_str() {
+            "served" => vec!["served"],
+            "assembled" => vec!["assembled"],
+            _ => vec!["served", "assembled"],
+        }
+    }
+
+    /// Whether the bursts take from the warm stock.
+    pub fn warm(&self) -> bool {
+        self.warm_burst || self.warm_outage
+    }
+
+    /// The stocked guests built before each warm burst: as given, else one for each take.
+    pub fn warm_stock_count(&self) -> u32 {
+        self.warm_stock.unwrap_or(self.concurrency)
+    }
+
+    /// Whether each restore of a burst is followed into its guest: a command run there, timed
+    /// from the restore's send. Off where the burst ends at its restores' answers.
+    pub fn burst_usable(&self) -> bool {
+        !self.skip_burst_read_back && self.consumer_token_file.is_some()
+    }
+
     /// Refuses flags that do not interlock, each with the reason.
     pub fn check(&self) -> Result<(), String> {
         for (flag, value, allowed) in [
@@ -349,6 +423,7 @@ impl OriginArgs {
                 &PREDISTRIBUTIONS[..],
             ),
             ("--rootfs", &self.rootfs, &ROOTFS[..]),
+            ("--placed-base", &self.placed_base, &PLACED_BASES[..]),
         ] {
             if !allowed.contains(&value.as_str()) {
                 return Err(format!("{flag} is one of {}", allowed.join(", ")));
@@ -360,12 +435,6 @@ impl OriginArgs {
             return Err(format!(
                 "--mem-resize-mode is one of {}",
                 RESIZE_MODES.join(", ")
-            ));
-        }
-        if self.vmm_backend == "cloud-hypervisor" {
-            return Err(unported(
-                "--vmm-backend cloud-hypervisor",
-                "the node's internal restore names no Cloud Hypervisor backend",
             ));
         }
         for (flag, endpoint) in [
@@ -387,7 +456,7 @@ impl OriginArgs {
         if self.make_concurrency == 0 {
             return Err("--make-concurrency must be greater than zero".to_owned());
         }
-        if self.checkpoints == 0 || self.checkpoints > self.concurrency {
+        if self.checkpoint_count() == 0 || self.checkpoint_count() > self.concurrency {
             return Err("--checkpoints must be between one and the burst's width".to_owned());
         }
         for (flag, missing) in [
@@ -412,8 +481,13 @@ impl OriginArgs {
                     .to_owned(),
             );
         }
-        if self.fill_memory_mib.saturating_mul(2) >= self.mem_mib {
-            return Err("--fill-memory-mib must leave the guest some memory of its own".to_owned());
+        if self.memory_fill_mib() == 0 {
+            return Err("--fill-memory-mib must write something for a restore to read".to_owned());
+        }
+        if self.memory_fill_mib().saturating_mul(2) > self.mem_mib {
+            return Err(
+                "--fill-memory-mib must leave the guest at least half its memory".to_owned(),
+            );
         }
         if self.publish_beside_mib.saturating_mul(2) >= self.mem_mib && self.publish_beside_mib > 0
         {
@@ -456,6 +530,19 @@ impl OriginArgs {
                     .to_owned(),
             );
         }
+        if (self.verify_recapture || self.verify_control_outage)
+            && (self.consumer_token_file.is_none() || self.skip_burst_read_back)
+        {
+            return Err("--verify-recapture and --verify-control-outage read each guest's fill back, which needs --consumer-token-file and a read-back".to_owned());
+        }
+        if (self.verify_recapture || self.verify_control_outage) && self.producer_builds_unfilled {
+            return Err("--verify-recapture and --verify-control-outage compare each guest's fill with its producer's, which --producer-builds-unfilled does not write".to_owned());
+        }
+        if self.verify_control_outage
+            && (self.control_kill.is_none() || self.control_start.is_none())
+        {
+            return Err("--verify-control-outage kills the consumer's control process, which needs --control-kill and --control-start".to_owned());
+        }
         if self.cycles > 1 && self.cycler.is_none() {
             return Err("--cycles above one needs --cycler: a checkpoint a restored guest made is made on a node that restored it, which must not be the consumer under measurement".to_owned());
         }
@@ -468,7 +555,7 @@ impl OriginArgs {
                 "--cycler needs its incarnation and its control and tenant tokens".to_owned(),
             );
         }
-        if self.warm_restore && (self.concurrency > 1 || self.warm_burst) {
+        if self.warm_restore && (self.concurrency > 1 || self.warm()) {
             return Err(
                 "--warm-restore restores one archive after its fill, which a burst does not have"
                     .to_owned(),
@@ -496,6 +583,27 @@ impl OriginArgs {
                     .to_owned(),
             );
         }
+        if self.warm_stock.is_some() && !self.warm() {
+            return Err("--warm-stock sizes the stock of --warm-burst".to_owned());
+        }
+        if self.warm() && self.warm_stock_count() < self.concurrency {
+            return Err(
+                "--warm-stock must be at least the burst's width: each take has stock of its own"
+                    .to_owned(),
+            );
+        }
+        if self.warm() && self.predistribute == "none" {
+            return Err("--warm-burst builds its stock of the pushed checkpoints, which needs --predistribute".to_owned());
+        }
+        if self.warm() && self.consumer_node_id.is_none() {
+            return Err("--warm-burst builds and takes its stock at the consumer's incarnation, which needs --consumer-node-id".to_owned());
+        }
+        if self.warm_outage && self.remote_kill.is_none() {
+            return Err("--warm-outage kills the consumer's remote process under the stock, which needs --remote-kill".to_owned());
+        }
+        if self.warm_outage && (self.restarts > 0 || self.restart_fresh) {
+            return Err("--warm-outage restarts the remote process once between each stock's build and its takes; --restarts and --restart-fresh follow a restored burst".to_owned());
+        }
         if self.verify_disk_outage
             && (self.warm_restore || !self.flat_memory || self.restart_fresh || self.warm_outage)
         {
@@ -522,10 +630,12 @@ impl OriginArgs {
             return Err("--placed-template, --registered-template, --template-start and --aio-usable follow the creates of --placed-creates".to_owned());
         }
         if self.placed_creates > 0
-            && self.consumer_placement.is_none()
-            && self.placed_base.is_none()
+            && (self.consumer_placement.is_none() || self.consumer_node_id.is_none())
         {
-            return Err("--placed-creates go through a cell, which needs --consumer-placement or --placed-base".to_owned());
+            return Err("--placed-creates are sent over the consumer's placement channel, which needs --consumer-placement and --consumer-node-id".to_owned());
+        }
+        if self.aio_usable && (self.business_id.is_none() || self.consumer_token_file.is_none()) {
+            return Err("--aio-usable follows each placed guest until its business service answers its template's id, which needs --business-id and --consumer-token-file".to_owned());
         }
         if self.producer_probe_template.is_some() && self.registered_template.is_none() {
             return Err(
@@ -559,7 +669,7 @@ impl OriginArgs {
                     || self.capture_delta_root.is_some()
                     || self.capture_cgroup.is_some(),
                 "--cold-captures",
-                "it reads each capture's VMM, root writer and memory accounting from the node's records, which this build's nodes do not keep",
+                "it reads each capture's VMM, root writer and memory peak over the capture from the node's records, and no node route answers them: a sandbox's record names no VMM or cgroup leaf, its usage route reads only a running VMM (a pause's capture ends it), and a capture's publication status names no root writer",
             ),
             (
                 self.verify_empty_base
@@ -567,29 +677,29 @@ impl OriginArgs {
                     || self.capture_consumer_deltas.is_some()
                     || self.capture_consumer_cgroup.is_some(),
                 "--verify-empty-base",
-                "it reads the consumer's empty base of each capture, which needs the cold captures",
+                "it reads whether each cold capture's restore on the consumer lies over the empty base, which needs --cold-captures, and a consumer's sandbox record names its memory base only as an artifact, never the empty base",
             ),
             (
                 self.registered_template.is_some() || self.registered_tenant.is_some(),
                 "--registered-template",
-                "its startups are restored through the cell's registration, which the bench does not drive",
+                "its placed creates name the registered template as the cell registered it (its startups, object copies and lower manifests), which only the cell's control store answers (GET /internal/v1/templates/{owner}/{name}); the population runs no control store, and a standalone node answers no registered template (GET /v1/templates/{owner}/{name} is not found)",
             ),
             (
-                self.warm_burst || self.warm_outage,
-                "--warm-burst",
-                "a burst from the warm stock needs the stock's take route to name a pushed checkpoint",
-            ),
-            (
-                self.verify_flat_outage || self.verify_missing_outage,
+                self.verify_flat_outage,
                 "--verify-flat-outage",
-                "it reads the consumer's flat images across an outage from its records, which this build's nodes do not keep",
+                "it reads which flat memory image each restored guest reads from across the remote process's outage; a sandbox's record names no memory image (its memory base is an artifact) and no route of the node answers one",
+            ),
+            (
+                self.verify_missing_outage,
+                "--verify-missing-outage",
+                "it reads which restored guests found their flat memory image missing across the remote process's outage; the node counts restores that found no image (agentrun_flat_memory_misses_total) but names no guest, and a sandbox's record names no memory image",
             ),
             (
                 self.verify_disk_outage
                     || self.outage_data_dir.is_some()
                     || self.outage_cgroup.is_some(),
                 "--verify-disk-outage",
-                "it reads each restored guest's disk accounting from its cgroup across the outage",
+                "it reads, for each restored guest, the data directory (--outage-data-dir) its flat memory image and root lie in and its VMM's leaf under --outage-cgroup across the outage; a sandbox's record names neither its images' data directory nor its VMM, and its usage route answers only the VMM's own counters",
             ),
         ];
         match refusals.into_iter().find(|(asked, _, _)| *asked) {

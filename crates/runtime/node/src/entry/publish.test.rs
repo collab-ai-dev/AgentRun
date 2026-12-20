@@ -842,6 +842,74 @@ fn a_held_capture_after_rounds_is_published_as_the_last_generation_of_their_chai
 }
 
 #[test]
+fn a_source_fallback_after_rounds_restores_at_once_from_the_image_its_publication_wanted() {
+    let node = rounds_node(&[50_000, 20]);
+    node.remote
+        .serves_flattens
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    // The stop's encode seals the held capture's diff over the rounds as `chain`, whose objects
+    // the node's publication store holds whole.
+    let chain = crate::testing::memory_chain(&node, true, &[3, 5]);
+    node.publisher.state.lock().stop_chain = Some(chain);
+    let id = node.create();
+    let paused = node
+        .engine()
+        .handoff_pause(id, mutation(), running_handoff(8))
+        .unwrap();
+    let artifact = paused.checkpoint().unwrap();
+    settle(&node);
+    // The commit ended the held VM: the sandbox is archived on the capture it kept.
+    let engine = node.engine();
+    let view = engine.get(id).unwrap();
+    assert_eq!(view.state(), agentrun_node_store::NodeState::Ended);
+    assert_eq!(view.entry().record.ended_here, Some(false));
+    // The sealed chain was wanted by the build from its encode, before any restore asked.
+    assert!(
+        engine
+            .core
+            .flat_builds
+            .due(std::time::Instant::now())
+            .iter()
+            .any(|wanted| wanted.chain == chain),
+        "the encode wants an image of the sealed chain"
+    );
+    assert_eq!(engine.build_flat(&|| false).built, 1);
+
+    // The targets failed: the source's own attempt, the first restore it is asked, runs over
+    // the chain's image, never the diff alone.
+    let mut request = node.boot_request(id);
+    request.source = crate::StartSource::Checkpoint {
+        artifact_id: artifact,
+    };
+    request.digest = agentrun_identity::SemanticDigest::of_bytes(b"source fallback");
+    let restored = engine
+        .restore_archived(
+            request,
+            crate::ArchivedLease {
+                tenancy: agentrun_identity::Tenancy(2),
+                lease_until_ms: node.clock.now_ms() + 900_000,
+                execution: None,
+            },
+            None,
+            crate::StartOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        restored.sandbox.state(),
+        agentrun_node_store::NodeState::Running
+    );
+    let images: Vec<_> = engine
+        .core
+        .flat
+        .view()
+        .into_iter()
+        .filter(|image| image.chain == Some(chain))
+        .collect();
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].leases, 1, "the run maps the chain's image");
+}
+
+#[test]
 fn a_held_capture_after_rounds_is_never_published_as_an_image_of_its_own() {
     // A driver that names the capture's file as a whole image: the diff holds only the pages
     // written since the last round, so it is still encoded over the rounds' chain.

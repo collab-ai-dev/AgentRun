@@ -66,7 +66,7 @@ state accepts.
 | `limits` | `disk` and `egress` `{bytes_per_sec?, operations_per_sec?}`, each at most the class's ceiling per vCPU times the vCPUs |
 | `env` | At most 128 names and 131,072 bytes; never answered back; with warm stock, only with `restart_application: true` |
 | `timeout_secs` | How long the caller waits for ready: default and ceiling `placement.create_wait_timeout_secs` (60) |
-| `mounts`, `live_fs` | Live mounts ([node/mounts.md](../../node/mounts.md#live-mounts)); a create with a provider's mount (`source.kind: provider`) names `live_fs` (`delivery: nfs`, `capture`), one with none names none: a scratch disk or a filesystem device alone names none |
+| `mounts`, `live_fs` | Live mounts ([node/mounts.md](../../node/mounts.md#live-mounts)); a create with a provider's mount (`source.kind: provider`) names `live_fs` (`delivery: nfs`, `capture`, optional `hold_budget_ms` 1 to 600,000), one with none names none: a scratch disk or a filesystem device alone names none. A cached provider's mount may bound its cache: `cache_secs` (1 to 3,600) and `cache_lookups` (`all`, `positive`); either on a mount that is not cached is `400` |
 | `toolkits`, `exports` | Toolkit mounts (at most 8) and an export path ([node/toolkits-and-exports.md](../../node/toolkits-and-exports.md)) |
 | `diagnostics` | `{enabled, period_secs?, top_n?, watermark_percent?, include_cmdline?}` |
 | `memory_guard.early_kill` | Absent: the node's default |

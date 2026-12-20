@@ -157,13 +157,13 @@ fn device_plane(
         plane.stock_parts(),
         stock_settings.without_started(&ahead_settings),
     );
-    let ahead = (!ahead_settings.kinds.is_empty()).then(|| {
-        StartedAhead::open(
-            std::sync::Arc::clone(&plane) as std::sync::Arc<dyn AheadPlane>,
-            std::sync::Arc::clone(&stock),
-            ahead_settings,
-        )
-    });
+    // Opened where a kind is kept, and where a gone process left devices started ahead: only
+    // its sweep stops those, whether or not this node keeps any.
+    let ahead = StartedAhead::open_where_needed(
+        std::sync::Arc::clone(&plane) as std::sync::Arc<dyn AheadPlane>,
+        std::sync::Arc::clone(&stock),
+        ahead_settings,
+    );
     Ok(Some(StockedPlane::new(plane, stock, ahead)))
 }
 
@@ -314,8 +314,9 @@ pub fn composition(
         producer: node_id.to_owned(),
         channel,
         cell: RemoteCell::of(configuration)?.map(|cell| Arc::new(cell) as Arc<dyn CellCalls>),
-        // The runtime is handed over where the process builds one.
+        // The runtimes are handed over where the process builds them.
         device_reads: None,
+        background: None,
     })
 }
 
@@ -426,6 +427,7 @@ pub fn run(
     progress.enter("build the serving and background runtimes");
     let runtimes = Runtimes::build(&settings.bounds).map_err(boxed("build the runtimes"))?;
     let device_reads = runtimes.device_reads.handle().clone();
+    let background = runtimes.background.handle().clone();
     let shared = &manager;
     runtimes.serving.block_on(async move {
         let manager = shared;
@@ -457,6 +459,7 @@ pub fn run(
             manager,
             mode,
             device_reads,
+            background,
         )
         .await?;
 
@@ -495,6 +498,7 @@ async fn start(
     manager: &Manager,
     mode: RunMode,
     device_reads: tokio::runtime::Handle,
+    background: tokio::runtime::Handle,
 ) -> Result<RemoteProcess> {
     let pid = i32::try_from(std::process::id()).unwrap_or(i32::MAX);
     let start_time = own_start_time();
@@ -508,6 +512,7 @@ async fn start(
         PeerCheck::only(uid),
     )?;
     composition.device_reads = Some(device_reads);
+    composition.background = Some(background);
     #[cfg(target_os = "linux")]
     let composed = compose(
         settings,

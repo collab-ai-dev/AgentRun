@@ -203,13 +203,90 @@ pub fn disk_pressure_bands() -> Outcome {
     })
 }
 
-/// The entries of `<root>/deltas/vms`.
-fn laid_out(root: &Path) -> usize {
-    std::fs::read_dir(root.join("deltas/vms")).map_or(0, |dir| dir.flatten().count())
+/// The runs laid out under `<root>/deltas/vms`: each start's `<sandbox>.g<generation>`. A
+/// pooled VMM's own directory is made in every root and names no run.
+fn runs_in(root: &Path) -> Vec<String> {
+    let Ok(dir) = std::fs::read_dir(root.join("deltas/vms")) else {
+        return Vec::new();
+    };
+    let mut runs: Vec<String> = dir
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            name.rsplit_once(".g").is_some_and(|(_, generation)| {
+                !generation.is_empty() && generation.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        })
+        .collect();
+    runs.sort();
+    runs
+}
+
+/// The shards of `shards` (by their place) that a run of sandbox `id` is laid out in.
+fn shards_of(shards: &[&LoopFs], id: &SandboxId) -> Vec<usize> {
+    let run = format!("{id}.g");
+    (0..shards.len())
+        .filter(|&at| {
+            runs_in(&shards[at].mount)
+                .iter()
+                .any(|name| name.starts_with(&run))
+        })
+        .collect()
 }
 
 fn non_empty(dir: &Path) -> bool {
     std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some())
+}
+
+/// A template that stands on a copy of [`TEMPLATE`]'s disk in another data directory.
+const ELSEWHERE: &str = "base-elsewhere";
+
+/// Holds [`ELSEWHERE`] as a template homed in the data directory `data`: [`TEMPLATE`]'s disk
+/// copied (its holes kept) into `data`'s decoded store, and a record beside [`TEMPLATE`]'s that
+/// names the copy as its disk base. The node reads a template's record on its first use.
+fn home_elsewhere(node: &Node, data: &Path) -> Outcome {
+    let templates = node.configuration.node.system_dir.join("templates");
+    let held = templates.join(format!("{TEMPLATE}.json"));
+    let bytes = std::fs::read(&held).map_err(|e| format!("{}: {e}", held.display()))?;
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", held.display()))?;
+    let base = record
+        .get("disk_base")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("the template's record names no disk base")?
+        .to_owned();
+    let decoded = data.join("decoded");
+    std::fs::create_dir_all(&decoded).map_err(|e| format!("{}: {e}", decoded.display()))?;
+    let copy = decoded.join(format!("{ELSEWHERE}.img"));
+    let copied = std::process::Command::new("cp")
+        .arg("--sparse=always")
+        .arg(&base)
+        .arg(&copy)
+        .status()
+        .map_err(|e| format!("cp: {e}"))?;
+    ensure!(copied.success(), "the copy of {base} answered {copied}");
+    record["reference"] = json!(ELSEWHERE);
+    record["disk_base"] = json!(copy.display().to_string());
+    let bytes = serde_json::to_vec_pretty(&record).map_err(|e| e.to_string())?;
+    let path = templates.join(format!("{ELSEWHERE}.json"));
+    std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Creates a sandbox of `template` by boot; answers it, running.
+async fn boot_of(client: &Client, template: &str) -> Result<SandboxId, String> {
+    let created = client
+        .create_sandbox(&model(json!({
+            "source": {"kind": "boot", "template": template},
+            "class": "latency_sensitive"
+        }))?)
+        .await
+        .map_err(|error| status_text(&error))?;
+    ensure!(
+        state(&created) == "running",
+        "a boot of {template} answers `{}`",
+        state(&created)
+    );
+    id_of(&created)
 }
 
 pub fn relief_across_filesystems() -> Outcome {
@@ -225,13 +302,8 @@ pub fn relief_across_filesystems() -> Outcome {
     node.start()?;
     let client = node.client()?;
     let mut faults = Vec::new();
-    let paused = node.block_on(async {
-        let id = id_of(&crate::steps::create_running(&client).await?)?;
-        let state = pause(&client, &id, json!({})).await?;
-        ensure!(state == "paused", "the pause answers `{state}`");
-        Ok::<_, String>(id)
-    })?;
     let shards = [&d0, &d1];
+    // The template is decoded in one shard, its home, and a boot of it runs there.
     let homes: Vec<usize> = (0..2)
         .filter(|&at| non_empty(&shards[at].mount.join("decoded")))
         .collect();
@@ -244,7 +316,20 @@ pub fn relief_across_filesystems() -> Outcome {
         !non_empty(&system.join("decoded")),
         "the system directory holds a decoded image"
     );
-    let home = shards[homes[0]];
+    let (at, other) = (homes[0], 1 - homes[0]);
+    let paused = node.block_on(async {
+        let id = id_of(&crate::steps::create_running(&client).await?)?;
+        let ran = shards_of(&shards, &id);
+        ensure!(
+            ran == homes,
+            "a boot of the template homed in shard {at} runs in shards {ran:?}"
+        );
+        let state = pause(&client, &id, json!({})).await?;
+        ensure!(state == "paused", "the pause answers `{state}`");
+        Ok::<_, String>(id)
+    })?;
+    home_elsewhere(&node, &shards[other].mount)?;
+    let home = shards[at];
     home.fill_to(0.96)?;
     std::thread::sleep(Duration::from_secs(5));
     let (used, size) = shards
@@ -261,32 +346,57 @@ pub fn relief_across_filesystems() -> Outcome {
         ),
         None => faults.push("the node serves no agentrun_disk_used_ppm (issue 0085)".to_owned()),
     }
-    let before = shards.map(|shard| laid_out(&shard.mount));
-    let refused = node.block_on(create(&client, "latency_sensitive"));
-    match &refused {
-        Err(error)
+    // A start tied to the full home, by the template's images or by the pause's hold, is
+    // refused root_full and lays nothing out.
+    let root_full = |answer: &Result<String, String>| {
+        matches!(answer, Err(error)
             if error.starts_with("503")
                 && error.contains("data directory")
-                && !error.contains("LEDGER_SHORT") => {}
-        other => faults.push(format!(
-            "a boot tied to the full home answered {other:?}, not root_full"
-        )),
+                && !error.contains("LEDGER_SHORT"))
+    };
+    let before = shards.map(|shard| runs_in(&shard.mount));
+    let refused = node.block_on(create(&client, "latency_sensitive"));
+    if !root_full(&refused) {
+        faults.push(format!(
+            "a boot tied to the full home answered {refused:?}, not root_full"
+        ));
     }
-    let after = shards.map(|shard| laid_out(&shard.mount));
+    let resumed = node.block_on(resume_of(&client, &paused));
+    if !root_full(&resumed) {
+        faults.push(format!(
+            "a resume tied to its hold in the full home answered {resumed:?}, not root_full"
+        ));
+    }
+    let after = shards.map(|shard| runs_in(&shard.mount));
     ensure!(
         before == after,
-        "the refused boot laid out a VM: {before:?} then {after:?}"
+        "the refused starts laid out runs: {before:?} then {after:?}"
     );
-    faults.push(
-        "starts tied to nothing are not exercised: the node lays every VM out in its first data directory (issue 0089)"
-            .to_owned(),
-    );
+    // A start tied to the other shard runs there while the home is full.
+    node.block_on(async {
+        let id = boot_of(&client, ELSEWHERE)
+            .await
+            .map_err(|e| format!("a boot of a template homed in shard {other}: {e}"))?;
+        let ran = shards_of(&shards, &id);
+        let _ = client.delete_sandbox(&id).await;
+        ensure!(
+            ran == [other],
+            "a boot of a template homed in shard {other} runs in shards {ran:?}"
+        );
+        Ok::<_, String>(())
+    })?;
     home.fill_to(0.0)?;
     std::thread::sleep(Duration::from_secs(5));
     node.block_on(async {
-        create(&client, "latency_sensitive")
+        let id = boot_of(&client, TEMPLATE)
             .await
             .map_err(|e| format!("a boot after the home emptied: {e}"))?;
+        let ran = shards_of(&shards, &id);
+        let _ = client.delete_sandbox(&id).await;
+        ensure!(
+            ran == homes,
+            "a boot after the home emptied runs in shards {ran:?}, not its home {at}"
+        );
         let read = client.get_sandbox(&paused).await.ctx("get")?;
         ensure!(
             state(&read) == "paused",
@@ -295,6 +405,11 @@ pub fn relief_across_filesystems() -> Outcome {
         );
         Ok::<_, String>(())
     })?;
+    // Every boot and resume of a standalone node is tied; where a start tied to nothing goes is
+    // proved by the node's unit tests.
+    println!(
+        "a start tied to nothing is not exercised here: its ranking is covered by the unit tests"
+    );
     ensure!(faults.is_empty(), "{}", faults.join("; "));
     Ok(())
 }

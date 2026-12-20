@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use agentrun_identity::{BackendId, BackendKind};
+use agentrun_identity::{BackendId, BackendKind, ExecutionGeneration};
 use agentrun_vmm_driver::ExitStatus;
 
 use super::*;
@@ -12,6 +12,7 @@ fn exits_are_taken_in_order_until_the_queue_stops() {
     let exit = |sequence| Exit {
         sandbox: sandbox(),
         backend_id: BackendId::new(BackendKind::Firecracker, 1, sequence).unwrap(),
+        generation: ExecutionGeneration(1),
         status: ExitStatus::KILLED,
     };
     let (first, second) = (exit(1), exit(2));

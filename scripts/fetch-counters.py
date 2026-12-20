@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
-"""Reduces a run's scrapes of the remote process to one row of counter deltas per cell and node.
+"""Print what a node's read engine and peer serving did between two scrapes of its metrics.
 
 Usage:
     python3 -I scripts/fetch-counters.py <metrics dir>
 
-Pairs each `<cell>.<node>.before.prom` with its `<cell>.<node>.after.prom` and prints one
-tab-separated row per pair: the cell, the node, then each column's growth from the first scrape
-to the second. A counter the build does not publish is `-`. The columns keep a fixed order, so
-the reports of two builds line up even where one build has series the other lacks.
+The directory holds <cell>.<node>.before.prom and <cell>.<node>.after.prom, two scrapes of the
+node's remote process's own /metrics endpoint. One tab-separated row per pair goes to standard
+output: the node, the cell, then each column's growth from the first scrape to the second. A
+counter the build does not publish is "-".
+
+The first columns keep the order every fetch report has, so two builds' reports line up: each
+reads the remote process's series of the same meaning, and a column with none is "-". The columns
+after them are the remote process's own read and scheduler counters.
 
 Each read engine family carries `kind` (`memory`, `rootfs`, `fill`): its column is the sum of
-the kinds, and `fetched_{memory,rootfs,fill}_mib` split the fetched bytes by kind.
+the kinds, and `fetched_{memory,rootfs,fill}_mib` split the fetched bytes by kind. The
+scheduler's starts carry `class`: `scheduler_started_{demand,startup,fill,publish}` split them.
 
 Standard library only.
 """
@@ -21,29 +26,61 @@ import sys
 
 MIB = 1 << 20
 KINDS = ("memory", "rootfs", "fill")
+CLASSES = ("demand", "startup", "fill", "publish")
+PREFIX = "agentrun_remote_"
 
-# (column, family, divisor): each column sums every series of its family.
-COLUMNS = (
-    ("fetched_mib", "agentrun_remote_fetched_bytes_total", MIB),
-    ("faulted_mib", "agentrun_remote_read_faulted_bytes_total", MIB),
-    ("local_reads", "agentrun_remote_local_reads_total", 1),
-    ("cache_hit_chunks", "agentrun_remote_cache_hit_chunks_total", 1),
-    ("cache_miss_chunks", "agentrun_remote_cache_miss_chunks_total", 1),
-    ("cache_corrupt_chunks", "agentrun_remote_cache_corrupt_chunks_total", 1),
-    ("cache_read_errors", "agentrun_remote_cache_read_errors_total", 1),
-    ("cache_write_failures", "agentrun_remote_cache_write_failures_total", 1),
-    ("flights", "agentrun_remote_flights_total", 1),
-    ("single_flight_waits", "agentrun_remote_single_flight_waits_total", 1),
-    ("source_attempts", "agentrun_remote_source_attempts_total", 1),
-    ("source_retries", "agentrun_remote_source_retries_total", 1),
-    ("source_failures", "agentrun_remote_source_failures_total", 1),
-    ("hedges", "agentrun_remote_hedges_total", 1),
-    ("readaheads", "agentrun_remote_readaheads_total", 1),
-    ("withdrawals", "agentrun_remote_withdrawals_total", 1),
-    ("startup_floor_holds", "agentrun_remote_scheduler_startup_floor_holds_total", 1),
-    ("ublk_reads", "agentrun_remote_ublk_reads_total", 1),
-    ("decoded_idle_released_blocks", "agentrun_remote_decoded_cache_idle_released_blocks_total", 1),
+# The fixed counts: (column, the remote process's family without its prefix, or None where it
+# has none of that meaning).
+COUNTS = (
+    ("flights", "flights_total"), ("starts", "source_attempts_total"),
+    ("flights_ordered", None), ("flights_race", None), ("flights_prefetch", None),
+    ("flights_fill", None), ("speculative_starts", None), ("speculative_skips", None),
+    ("skips_unavailable", None), ("skips_policy", None), ("skips_disposal", None),
+    ("skips_admission", None), ("primary_wins", None), ("secondary_wins", None),
+    ("primary_failures", None), ("secondary_failures", None), ("secondary_cut", None),
+    ("recoveries", None), ("exhausted", None), ("hedges", "hedges_total"),
+    ("hedge_wins", None), ("body_hedges", None), ("readaheads", "readaheads_total"),
+    ("stream_continuations", None), ("stream_doublings", None),
+    ("body_stall_give_ups", None), ("body_stall_waits", None),
+    ("peer_probe_held", "peer_probe_held"), ("peer_probe_refused", "peer_probe_refused"),
+    ("peer_probe_timeouts", "peer_probe_timeouts"),
+    ("peer_serve_requests", "peer_serve_requests"), ("peer_serve_busy", "peer_serve_busy"),
+    ("peer_serve_busy_background", "peer_serve_busy_background"),
+    ("peer_serve_unauthorized", "peer_serve_unauthorized"),
+    ("peer_serve_not_held", "peer_serve_not_held"),
+    ("peer_serve_read_failures", "peer_serve_read_failures"),
 )
+# The fixed byte counts, shown in MiB under the column's name with _mib for _bytes.
+BYTES = (
+    ("object_storage_received_bytes", None), ("peer_received_bytes", None),
+    ("sparse_received_bytes", None), ("primary_received_bytes", None),
+    ("secondary_received_bytes", None), ("primary_selected_bytes", None),
+    ("secondary_selected_bytes", None), ("discarded_bytes", None), ("readahead_bytes", None),
+    ("peer_serve_bytes", "peer_serve_bytes"),
+)
+# No series of the remote process times a source's first byte per attempt.
+FIRST_BYTE = ("object_first_byte_ms", "peer_first_byte_ms")
+# The remote process's own counts: (column, family, label or None).
+OWN = tuple(
+    (name, name + "_total", None)
+    for name in (
+        "local_reads", "cache_hit_chunks", "cache_miss_chunks", "cache_corrupt_chunks",
+        "cache_read_errors", "cache_write_failures", "cache_writes_skipped",
+        "single_flight_waits", "source_retries", "source_failures", "withdrawals",
+    )
+) + tuple(
+    (f"scheduler_started_{name}", "scheduler_started_total", ("class", name)) for name in CLASSES
+) + (
+    ("scheduler_promoted", "scheduler_promoted_total", None),
+    ("scheduler_queued", "scheduler_queued_total", None),
+    ("startup_floor_holds", "scheduler_startup_floor_holds_total", None),
+    ("ublk_reads", "ublk_reads_total", None),
+    ("decoded_idle_released_blocks", "decoded_cache_idle_released_blocks_total", None),
+)
+OWN_MIB = (
+    ("read_faulted_mib", "read_faulted_bytes_total", None),
+    ("fetched_mib", "fetched_bytes_total", None),
+) + tuple((f"fetched_{kind}_mib", "fetched_bytes_total", ("kind", kind)) for kind in KINDS)
 
 SAMPLE = re.compile(r'^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{[^}]*\})?\s+(\S+)')
 LABEL = re.compile(r'(\w+)="((?:[^"\\]|\\.)*)"')
@@ -69,20 +106,34 @@ def scrape(path):
     return families
 
 
-def total(families, family, kind=None):
-    """The sum of `family`'s series (of `kind` alone where named); None where it is absent."""
+def total(families, family, label=None):
+    """The sum of `family`'s series (of those with `label`, a (name, value) pair, alone where
+    named); None where it is absent."""
     series = families.get(family)
     if series is None:
         return None
     return sum(
         value
         for labels, value in series.items()
-        if kind is None or ("kind", kind) in labels
+        if label is None or label in labels
     )
 
 
-def delta(before, after, family, divisor, kind=None):
-    first, last = total(before, family, kind), total(after, family, kind)
+def named(families, family):
+    """The family's full name in a scrape: a counter is published with or without `_total`."""
+    if family is None:
+        return None
+    for name in (PREFIX + family, PREFIX + family.removesuffix("_total"), PREFIX + family + "_total"):
+        if name in families:
+            return name
+    return PREFIX + family
+
+
+def delta(before, after, family, divisor, label=None):
+    if family is None:
+        return "-"
+    family = named(after, family) if named(after, family) in after else named(before, family)
+    first, last = total(before, family, label), total(after, family, label)
     if first is None or last is None:
         return "-"
     grown = (last - first) / divisor
@@ -100,19 +151,21 @@ def main(argv):
         if name.endswith(".before.prom")
         and os.path.exists(os.path.join(directory, name[: -len(".before.prom")] + ".after.prom"))
     )
-    header = ["cell", "node"] + [column for column, _, _ in COLUMNS]
-    header += [f"fetched_{kind}_mib" for kind in KINDS]
+    header = ["node", "cell"] + [column for column, _ in COUNTS]
+    header += [column.replace("_bytes", "_mib") for column, _ in BYTES]
+    header += list(FIRST_BYTE)
+    header += [column for column, _, _ in OWN] + [column for column, _, _ in OWN_MIB]
     print("\t".join(header))
     for pair in pairs:
         cell, _, node = pair.rpartition(".")
         before = scrape(os.path.join(directory, pair + ".before.prom"))
         after = scrape(os.path.join(directory, pair + ".after.prom"))
-        row = [cell or pair, node if cell else "-"]
-        row += [delta(before, after, family, divisor) for _, family, divisor in COLUMNS]
-        row += [
-            delta(before, after, "agentrun_remote_fetched_bytes_total", MIB, kind)
-            for kind in KINDS
-        ]
+        row = [node if cell else "-", cell or pair]
+        row += [delta(before, after, family, 1) for _, family in COUNTS]
+        row += [delta(before, after, family, MIB) for _, family in BYTES]
+        row += ["-" for _ in FIRST_BYTE]
+        row += [delta(before, after, family, 1, label) for _, family, label in OWN]
+        row += [delta(before, after, family, MIB, label) for _, family, label in OWN_MIB]
         print("\t".join(row))
     return 0
 

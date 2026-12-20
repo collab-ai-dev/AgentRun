@@ -15,16 +15,31 @@
 # The remote process's peak is taken from its VmHWM, reset as the run starts (--reset-peak), since
 # a once-a-second sample misses a peak shorter than a second.
 #
-# A VMM is the node's when its comm is a VMM's and its working directory, its root or its command
-# line lies under one of the --node-dir directories.
+# A VMM is the node's when its comm is a VMM's and, with --cgroup, its cgroup lies in that tree;
+# without it, when its working directory, its root or its command line lies under one of the
+# --node-dir directories.
 #
 # Output: --out FILE, a tab-separated table with a header row, and FILE's stem + .summary.json with
-# the peaks, minima and CPU deltas. Ends at --stop-file's appearance, after --duration seconds, or
-# on SIGINT/SIGTERM, each after a last sample.
-set -euo pipefail
-export LC_ALL=C
+# the peaks, minima and CPU deltas.
+#
+# Beside them, with the remote process's metrics, its decoded cache's held bytes
+# (agentrun_remote_decoded_cache_held_bytes), and with the control and network processes' IDs,
+# their CPU ticks.
+#
+# Sourced, the file defines the library and runs nothing:
+#   memory_require                     the host has what sampling needs
+#   memory_start <directory> <tag> <cgroup tree> <pid of the node's remote process>
+#                [metrics=<the remote process's metrics URL>] [node=<pid of the control process>]
+#                [net=<pid of the network process>] [disk.<name>=<directory>]...
+#                                      samples to <directory>/<tag>.tsv in the background, back
+#                                      once the first sample is written
+#   memory_stop <directory> <tag>      takes a last sample and ends the sampler
+#   memory_table <directory> <tag> <table>
+#                                      appends the tag's summary to the table, one row
+# Run, it is the command line below, which ends at --stop-file's appearance, after --duration
+# seconds, or on SIGINT/SIGTERM, each after a last sample.
 
-usage() {
+_memory_usage() {
   cat >&2 <<'EOF'
 usage: scripts/host-memory.sh --out FILE --node-dir DIR [--node-dir DIR...] [--remote-pid PID]
          [--cgroup DIR] [--dir DIR...] [--interval SECS] [--walk-every N] [--reset-peak]
@@ -33,7 +48,8 @@ usage: scripts/host-memory.sh --out FILE --node-dir DIR [--node-dir DIR...] [--r
   --out FILE        the samples (TSV); the summary goes beside it as <stem>.summary.json
   --node-dir DIR    a directory the node's VMMs work under (its system directory); repeatable
   --remote-pid PID  the node's remote process; its descendants are counted with it
-  --cgroup DIR      the node's VMM cgroup tree [the common parent of its VMMs' cgroups]
+  --cgroup DIR      the node's VMM cgroup tree: a VMM is the node's when its cgroup lies in it
+                    [without it, by --node-dir, and the tree is the common parent of its VMMs']
   --dir DIR         a directory whose size is walked every --walk-every samples; repeatable
   --interval SECS   [1]
   --walk-every N    [5]
@@ -41,65 +57,171 @@ usage: scripts/host-memory.sh --out FILE --node-dir DIR [--node-dir DIR...] [--r
   --stop-file FILE  end once this file exists
   --duration SECS   end after this long
   --vmm-comm NAME   a VMM's process name [firecracker, cloud-hypervisor]; repeatable
+  --metrics URL     the remote process's metrics endpoint: its decoded cache's held bytes
+  --node-pid PID    the control process: its CPU ticks
+  --net-pid PID     the network process: its CPU ticks
 EOF
-  exit 2
 }
 
-out=""
-node_dirs=()
-remote_pid=""
-cgroup=""
-dirs=()
-interval=1
-walk_every=5
-reset_peak=0
-stop_file=""
-duration=""
-comms=()
+memory_require() {
+  if declare -F acc_require_host > /dev/null; then
+    acc_require_host python3
+    return
+  fi
+  [[ $(uname -s) == Linux ]] || { echo "host-memory: it reads /proc: Linux only" >&2; return 1; }
+  # Another account's smaps_rollup and VmHWM need the reader to be root.
+  (( EUID == 0 )) || { echo "host-memory: it reads other accounts' processes: run it as root" >&2; return 1; }
+  command -v python3 > /dev/null || { echo "host-memory: it needs python3" >&2; return 1; }
+}
 
-need() { [[ $# -ge 2 && -n $2 ]] || { echo "$1 needs a value" >&2; usage; }; }
-while (( $# > 0 )); do
-  case $1 in
-    -h|--help) usage ;;
-    --out) need "$@"; out=$2; shift 2 ;;
-    --node-dir) need "$@"; node_dirs+=("$2"); shift 2 ;;
-    --remote-pid) need "$@"; remote_pid=$2; shift 2 ;;
-    --cgroup) need "$@"; cgroup=$2; shift 2 ;;
-    --dir) need "$@"; dirs+=("$2"); shift 2 ;;
-    --interval) need "$@"; interval=$2; shift 2 ;;
-    --walk-every) need "$@"; walk_every=$2; shift 2 ;;
-    --reset-peak) reset_peak=1; shift ;;
-    --stop-file) need "$@"; stop_file=$2; shift 2 ;;
-    --duration) need "$@"; duration=$2; shift 2 ;;
-    --vmm-comm) need "$@"; comms+=("$2"); shift 2 ;;
-    *) echo "unknown argument: $1" >&2; usage ;;
-  esac
-done
+# _memory_parse <options...>: checks the options and sets _memory_out and _memory_args, the
+# sampler's own; status 2 on a usage error.
+_memory_parse() {
+  local out="" remote_pid="" cgroup="" interval=1 walk_every=5 reset_peak=0 stop_file="" duration="" dir
+  local metrics="" node_pid="" net_pid=""
+  local -a node_dirs=() dirs=() comms=()
+  while (( $# > 0 )); do
+    case $1 in
+      --out|--node-dir|--remote-pid|--cgroup|--dir|--interval|--walk-every|--stop-file|--duration|--vmm-comm|--metrics|--node-pid|--net-pid)
+        [[ $# -ge 2 && -n $2 ]] || { echo "host-memory: $1 needs a value" >&2; return 2; } ;;
+    esac
+    case $1 in
+      --out) out=$2; shift 2 ;;
+      --node-dir) node_dirs+=("$2"); shift 2 ;;
+      --remote-pid) remote_pid=$2; shift 2 ;;
+      --cgroup) cgroup=$2; shift 2 ;;
+      --dir) dirs+=("$2"); shift 2 ;;
+      --interval) interval=$2; shift 2 ;;
+      --walk-every) walk_every=$2; shift 2 ;;
+      --reset-peak) reset_peak=1; shift ;;
+      --stop-file) stop_file=$2; shift 2 ;;
+      --duration) duration=$2; shift 2 ;;
+      --vmm-comm) comms+=("$2"); shift 2 ;;
+      --metrics) metrics=$2; shift 2 ;;
+      --node-pid) node_pid=$2; shift 2 ;;
+      --net-pid) net_pid=$2; shift 2 ;;
+      -h|--help) return 2 ;;
+      *) echo "host-memory: unknown argument: $1" >&2; return 2 ;;
+    esac
+  done
+  [[ -n ${out} ]] || { echo "host-memory: --out is required" >&2; return 2; }
+  (( ${#node_dirs[@]} > 0 )) || [[ -n ${cgroup} ]] || { echo "host-memory: --node-dir or --cgroup is required" >&2; return 2; }
+  [[ -z ${remote_pid} || ${remote_pid} =~ ^[1-9][0-9]*$ ]] || { echo "host-memory: --remote-pid takes a process ID" >&2; return 2; }
+  [[ -z ${node_pid} || ${node_pid} =~ ^[1-9][0-9]*$ ]] || { echo "host-memory: --node-pid takes a process ID" >&2; return 2; }
+  [[ -z ${net_pid} || ${net_pid} =~ ^[1-9][0-9]*$ ]] || { echo "host-memory: --net-pid takes a process ID" >&2; return 2; }
+  [[ -z ${metrics} || ${metrics} == http://* ]] || { echo "host-memory: --metrics takes an http:// URL" >&2; return 2; }
+  [[ ${interval} =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "host-memory: --interval takes seconds" >&2; return 2; }
+  [[ ${walk_every} =~ ^[1-9][0-9]*$ ]] || { echo "host-memory: --walk-every takes a positive count" >&2; return 2; }
+  [[ -z ${duration} || ${duration} =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "host-memory: --duration takes seconds" >&2; return 2; }
+  [[ -z ${cgroup} || -d ${cgroup} ]] || { echo "host-memory: ${cgroup} is no cgroup" >&2; return 1; }
+  [[ -z ${remote_pid} ]] || [[ -d /proc/${remote_pid} ]] || { echo "host-memory: process ${remote_pid} is not running" >&2; return 1; }
+  (( ${#comms[@]} > 0 )) || comms=(firecracker cloud-hypervisor)
+  _memory_out=${out}
+  _memory_args=(--out "${out}" --interval "${interval}" --walk-every "${walk_every}")
+  for dir in "${node_dirs[@]}"; do _memory_args+=(--node-dir "$(realpath -m "${dir}")"); done
+  for dir in "${dirs[@]}"; do _memory_args+=(--dir "${dir}"); done
+  for dir in "${comms[@]}"; do _memory_args+=(--vmm-comm "${dir}"); done
+  [[ -z ${remote_pid} ]] || _memory_args+=(--remote-pid "${remote_pid}")
+  [[ -z ${cgroup} ]] || _memory_args+=(--cgroup "$(realpath -m "${cgroup}")")
+  [[ -z ${stop_file} ]] || _memory_args+=(--stop-file "${stop_file}")
+  [[ -z ${duration} ]] || _memory_args+=(--duration "${duration}")
+  (( ! reset_peak )) || _memory_args+=(--reset-peak)
+  [[ -z ${metrics} ]] || _memory_args+=(--metrics "${metrics}")
+  [[ -z ${node_pid} ]] || _memory_args+=(--node-pid "${node_pid}")
+  [[ -z ${net_pid} ]] || _memory_args+=(--net-pid "${net_pid}")
+}
 
-[[ -n ${out} ]] || { echo "--out is required" >&2; usage; }
-(( ${#node_dirs[@]} > 0 )) || { echo "--node-dir is required" >&2; usage; }
-[[ -z ${remote_pid} || ${remote_pid} =~ ^[1-9][0-9]*$ ]] || { echo "--remote-pid takes a process ID" >&2; usage; }
-[[ ${interval} =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "--interval takes seconds" >&2; usage; }
-[[ ${walk_every} =~ ^[1-9][0-9]*$ ]] || { echo "--walk-every takes a positive count" >&2; usage; }
-[[ -z ${duration} || ${duration} =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "--duration takes seconds" >&2; usage; }
-(( ${#comms[@]} > 0 )) || comms=(firecracker cloud-hypervisor)
-[[ $(uname -s) == Linux ]] || { echo "host-memory.sh reads /proc: Linux only" >&2; exit 2; }
-# Another account's smaps_rollup and VmHWM need the reader to be root.
-(( EUID == 0 )) || { echo "host-memory.sh reads other accounts' processes: run it as root" >&2; exit 2; }
-[[ -z ${remote_pid} ]] || [[ -d /proc/${remote_pid} ]] || { echo "process ${remote_pid} is not running" >&2; exit 1; }
-mkdir -p "$(dirname "${out}")"
+memory_start() {
+  local directory=$1 tag=$2 tree=$3 remote_pid=$4 out pid waited=0 word
+  local -a options=()
+  [[ -n ${directory} && -n ${tag} && -n ${tree} ]] \
+    || { echo "memory_start <directory> <tag> <cgroup tree> <remote pid> [key=value...]" >&2; return 1; }
+  shift 4
+  # A tree is named under the cgroup mount, or given as its path.
+  [[ ${tree} == /* ]] || tree="${ACC_CGROUP_MOUNT:-/sys/fs/cgroup}/${tree}"
+  out="${directory}/${tag}.tsv"
+  options=(--out "${out}" --cgroup "${tree}" --reset-peak)
+  [[ -z ${remote_pid} || ${remote_pid} == 0 ]] || options+=(--remote-pid "${remote_pid}")
+  for word in "$@"; do
+    case ${word} in
+      metrics=*) options+=(--metrics "${word#metrics=}") ;;
+      node=*) [[ -z ${word#node=} ]] || options+=(--node-pid "${word#node=}") ;;
+      net=*) [[ -z ${word#net=} ]] || options+=(--net-pid "${word#net=}") ;;
+      disk.*=*) options+=(--dir "${word#*=}") ;;
+      *) echo "memory_start: ${word} is none of metrics=, node=, net=, disk.<name>=" >&2; return 1 ;;
+    esac
+  done
+  _memory_parse "${options[@]}" || return 1
+  mkdir -p "${directory}" || return 1
+  rm -f "${out}" "${out}.stop"
+  _memory_sampler "${_memory_args[@]}" --stop-file "${out}.stop" > "${directory}/${tag}.memory.log" 2>&1 &
+  pid=$!
+  echo "${pid}" > "${out}.pid"
+  # Back once the first sample is written: what follows is sampled.
+  while (( waited < 300 )); do
+    [[ $(wc -l < "${out}" 2> /dev/null || echo 0) -ge 2 ]] && return 0
+    kill -0 "${pid}" 2> /dev/null || { echo "host-memory: the sampler ended: $(tail -n 2 "${directory}/${tag}.memory.log")" >&2; return 1; }
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+  echo "host-memory: no first sample within 30 s" >&2
+  return 1
+}
 
-args=(--out "${out}" --interval "${interval}" --walk-every "${walk_every}")
-for dir in "${node_dirs[@]}"; do args+=(--node-dir "$(realpath -m "${dir}")"); done
-for dir in "${dirs[@]}"; do args+=(--dir "${dir}"); done
-for comm in "${comms[@]}"; do args+=(--vmm-comm "${comm}"); done
-[[ -z ${remote_pid} ]] || args+=(--remote-pid "${remote_pid}")
-[[ -z ${cgroup} ]] || args+=(--cgroup "${cgroup}")
-[[ -z ${stop_file} ]] || args+=(--stop-file "${stop_file}")
-[[ -z ${duration} ]] || args+=(--duration "${duration}")
-(( ! reset_peak )) || args+=(--reset-peak)
+memory_stop() {
+  local out="$1/$2.tsv" pid waited=0
+  [[ -f ${out}.pid ]] || return 0
+  pid=$(cat "${out}.pid")
+  touch "${out}.stop"
+  while kill -0 "${pid}" 2> /dev/null && (( waited < 1200 )); do sleep 0.1; waited=$((waited + 1)); done
+  kill -0 "${pid}" 2> /dev/null && { kill -TERM "${pid}" 2> /dev/null; echo "host-memory: the sampler of ${out} was ended" >&2; }
+  wait "${pid}" 2> /dev/null
+  rm -f "${out}.pid" "${out}.stop"
+}
 
-exec python3 -I - "${args[@]}" <<'PY'
+memory_table() {
+  local directory=$1 tag=$2 table=$3
+  python3 -I - "${table}" "${tag}" "${directory}/${tag}.tsv" <<'PY'
+import json, os, sys
+
+table, label, out = sys.argv[1:4]
+stem = out[: -len(".tsv")] if out.endswith(".tsv") else out
+try:
+    with open(stem + ".summary.json", encoding="utf-8") as handle:
+        summary = json.load(handle)
+except (OSError, ValueError):
+    sys.exit(1)
+peak, low, growth = summary.get("peak") or {}, summary.get("min") or {}, summary.get("growth") or {}
+columns = [
+    ("samples", summary.get("samples")),
+    ("vmms_peak", peak.get("vmms")),
+    ("vmm_pss_peak_kib", peak.get("vmm_pss_kib")),
+    ("vmm_pss_anon_peak_kib", peak.get("vmm_pss_anon_kib")),
+    ("vmm_pss_file_peak_kib", peak.get("vmm_pss_file_kib")),
+    ("remote_pss_peak_kib", peak.get("remote_pss_kib")),
+    ("remote_hwm_kib", summary.get("remote_hwm_kib")),
+    ("cached_peak_kib", peak.get("cached_kib")),
+    ("mem_available_min_kib", low.get("mem_available_kib")),
+    ("dirs_bytes_peak", peak.get("dirs_bytes")),
+    ("host_busy_fraction", summary.get("host_busy_fraction")),
+    ("remote_cpu_ticks", growth.get("remote_cpu_ticks")),
+    ("vmm_cgroup_usage_usec", growth.get("vmm_cgroup_usage_usec")),
+    ("node_cpu_ticks", growth.get("node_cpu_ticks")),
+    ("net_cpu_ticks", growth.get("net_cpu_ticks")),
+    ("decoded_cache_held_peak_bytes", peak.get("decoded_cache_held_bytes")),
+]
+new = not os.path.exists(table) or os.path.getsize(table) == 0
+with open(table, "a", encoding="utf-8") as handle:
+    if new:
+        handle.write("\t".join(["cell"] + [name for name, _ in columns]) + "\n")
+    values = ["-" if value is None else str(value) for _, value in columns]
+    handle.write("\t".join([label.replace("\t", " ")] + values) + "\n")
+PY
+}
+
+# _memory_sampler <the sampler's options>: samples in the foreground.
+_memory_sampler() {
+  python3 -I - "$@" <<'PY'
 import argparse
 import json
 import os
@@ -119,6 +241,9 @@ parser.add_argument("--walk-every", type=int, default=5)
 parser.add_argument("--reset-peak", action="store_true")
 parser.add_argument("--stop-file")
 parser.add_argument("--duration", type=float)
+parser.add_argument("--metrics")
+parser.add_argument("--node-pid", type=int)
+parser.add_argument("--net-pid", type=int)
 opts = parser.parse_args()
 
 # The kernel keeps a comm of 15 bytes: cloud-hypervisor reads as cloud-hyperviso.
@@ -174,6 +299,34 @@ def under_node(pid):
             return True
     command = (read(f"/proc/{pid}/cmdline") or "").replace("\0", " ")
     return any(d in command for d in NODE_DIRS)
+
+
+GAUGES = ("agentrun_remote_decoded_cache_held_bytes",)
+
+
+def gauges():
+    """The remote process's gauges, summed over their series; empty where it does not answer."""
+    import urllib.request
+
+    found = {}
+    try:
+        with urllib.request.urlopen(opts.metrics.rstrip("/") + "/metrics", timeout=2) as response:
+            body = response.read().decode("utf-8", "replace")
+    except (OSError, ValueError):
+        return found
+    for line in body.splitlines():
+        name = line.split("{", 1)[0].split(" ", 1)[0]
+        if name in GAUGES:
+            try:
+                found[name] = found.get(name, 0) + float(line.rsplit(" ", 1)[1])
+            except (IndexError, ValueError):
+                continue
+    return found
+
+
+def in_tree(pid):
+    path = cgroup_of(pid)
+    return bool(path) and (path == opts.cgroup or path.startswith(opts.cgroup.rstrip("/") + "/"))
 
 
 def rollup(pid):
@@ -267,7 +420,7 @@ COLUMNS = [
     "vmm_rss_kib", "vmm_cpu_ticks", "remote_procs", "remote_pss_kib", "remote_pss_anon_kib",
     "remote_pss_file_kib", "remote_rss_kib", "remote_hwm_kib", "remote_cpu_ticks",
     "mem_available_kib", "cached_kib", "host_busy_ticks", "host_total_ticks",
-    "vmm_cgroup_usage_usec", "dirs_bytes",
+    "vmm_cgroup_usage_usec", "dirs_bytes", "decoded_cache_held_bytes", "node_cpu_ticks", "net_cpu_ticks",
 ]
 
 if opts.reset_peak and opts.remote_pid:
@@ -276,7 +429,7 @@ if opts.reset_peak and opts.remote_pid:
         with open(f"/proc/{opts.remote_pid}/clear_refs", "w", encoding="ascii") as handle:
             handle.write("5")
     except OSError as error:
-        print(f"host-memory.sh: could not reset the remote process's peak: {error}", file=sys.stderr)
+        print(f"host-memory: could not reset the remote process's peak: {error}", file=sys.stderr)
 
 known = {}
 cgroup = opts.cgroup
@@ -294,7 +447,7 @@ with open(opts.out, "w", encoding="utf-8") as table_out:
             if state == "Z" or not any(comm.startswith(name) for name in COMMS):
                 continue
             if pid not in known:
-                known[pid] = under_node(pid)
+                known[pid] = in_tree(pid) if opts.cgroup else under_node(pid)
             if known[pid]:
                 vmms.append(pid)
         row = {"time_ms": int(time.time() * 1000), "vmms": len(vmms)}
@@ -326,15 +479,22 @@ with open(opts.out, "w", encoding="utf-8") as table_out:
         row["host_busy_ticks"], row["host_total_ticks"] = host_ticks()
         if not cgroup and vmms:
             cgroup = common_parent([cgroup_of(pid) for pid in vmms])
-        row["vmm_cgroup_usage_usec"] = cgroup_usage(cgroup) if cgroup else None
+        usage_dir = os.path.join(cgroup, "vms") if cgroup and os.path.isdir(os.path.join(cgroup, "vms")) else cgroup
+        row["vmm_cgroup_usage_usec"] = cgroup_usage(usage_dir) if usage_dir else None
         row["dirs_bytes"] = walk(opts.dir) if opts.dir and sample % opts.walk_every == 0 else None
+        if opts.metrics:
+            held = gauges().get("agentrun_remote_decoded_cache_held_bytes")
+            row["decoded_cache_held_bytes"] = None if held is None else int(held)
+        for column, pid in (("node_cpu_ticks", opts.node_pid), ("net_cpu_ticks", opts.net_pid)):
+            if pid and pid in table:
+                row[column] = sum(table[child][3] for child in descendants(table, pid))
         table_out.write("\t".join("-" if row.get(column) is None else str(row[column]) for column in COLUMNS) + "\n")
         table_out.flush()
 
         summary["samples"] += 1
         summary["first"] = summary["first"] or dict(row)
         summary["last"] = dict(row)
-        for column in ("vmm_pss_kib", "vmm_pss_anon_kib", "vmm_pss_file_kib", "remote_pss_kib", "remote_hwm_kib", "cached_kib", "vmms", "dirs_bytes"):
+        for column in ("vmm_pss_kib", "vmm_pss_anon_kib", "vmm_pss_file_kib", "remote_pss_kib", "remote_hwm_kib", "cached_kib", "vmms", "dirs_bytes", "decoded_cache_held_bytes"):
             if row.get(column) is not None:
                 summary["peak"][column] = max(summary["peak"].get(column, 0), row[column])
         if row.get("mem_available_kib") is not None:
@@ -364,7 +524,7 @@ def grown(column):
 summary["cgroup"] = cgroup
 summary["growth"] = {
     column: grown(column)
-    for column in ("host_busy_ticks", "host_total_ticks", "vmm_cgroup_usage_usec", "remote_cpu_ticks")
+    for column in ("host_busy_ticks", "host_total_ticks", "vmm_cgroup_usage_usec", "remote_cpu_ticks", "node_cpu_ticks", "net_cpu_ticks")
 }
 busy, total = summary["growth"]["host_busy_ticks"], summary["growth"]["host_total_ticks"]
 summary["host_busy_fraction"] = round(busy / total, 4) if busy is not None and total else None
@@ -373,5 +533,19 @@ stem = opts.out[: -len(".tsv")] if opts.out.endswith(".tsv") else opts.out
 with open(stem + ".summary.json", "w", encoding="utf-8") as handle:
     json.dump(summary, handle, indent=2, sort_keys=True)
     handle.write("\n")
-print(f"host-memory.sh: {summary['samples']} samples to {opts.out}")
+print(f"host-memory: {summary['samples']} samples to {opts.out}")
 PY
+}
+
+# ---- the command line -------------------------------------------------------------------------
+[[ ${BASH_SOURCE[0]} == "$0" ]] || return 0
+
+set -uo pipefail
+export LC_ALL=C
+_memory_parse "$@"
+status=$?
+if (( status == 2 )); then _memory_usage; exit 2; fi
+(( status == 0 )) || exit "${status}"
+memory_require || exit 2
+mkdir -p "$(dirname "${_memory_out}")" || exit 1
+_memory_sampler "${_memory_args[@]}"

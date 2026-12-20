@@ -326,14 +326,23 @@ pub fn prove_at_start(
 }
 
 /// The Cloud Hypervisor proofs the decision of `wanted` asks before the driver is composed: the
-/// pmem (DAX) proof of `lower_dax`, after its kernel precondition. Its answer is kept in the
-/// system directory's `proofs/` per binary, kernel, tools drive and host kernel.
+/// pmem (DAX) proof of `lower_dax`, after its kernel precondition. It runs only once the binary
+/// qualifies by `prober`'s own probe, which is checked before the proof starts a VMM: a binary
+/// that does not qualify runs none, and the decision refuses it by its own probe. Its answer is
+/// kept in the system directory's `proofs/` per binary, kernel, tools drive and host kernel.
 pub fn cloud_hypervisor_proof_answers(
     prober: &(dyn Prober + Sync),
     wanted: &[(HostCapability, Option<Setting>)],
     configuration: &NodeConfiguration,
 ) -> Vec<(HostCapability, agentrun_capability::ProbeOutcome)> {
     if !start_proofs::asks_proof(wanted, HostCapability::LowerDax) {
+        return Vec::new();
+    }
+    if !prober.probe(HostCapability::CloudHypervisor).present {
+        tracing::warn!(
+            capability = HostCapability::CloudHypervisor.as_str(),
+            "no start-up proof runs: the binary does not qualify"
+        );
         return Vec::new();
     }
     let precondition = prober.precondition(HostCapability::LowerDax);
@@ -1123,9 +1132,15 @@ fn apply_uefi_runtime(
     }
     config.max_phys_bits = profile.address_bits;
     if profile.desktop {
+        // Each VMM maps its framebuffer from here: the directory exists, and every VMM's jail
+        // grants it, before any is spawned.
+        let display_dir = configuration.node.run_dir.join(DISPLAY_DIR);
+        std::fs::create_dir_all(&display_dir)
+            .map_err(|error| DaemonError::io("create", &display_dir, error))?;
+        config.ruleset.display_dir = Some(display_dir.clone());
         config.desktop = Some(agentrun_vmm_cloud_hypervisor::config::DesktopSettings {
             framebuffer_bytes: profile.framebuffer_bytes,
-            display_dir: configuration.node.run_dir.join(DISPLAY_DIR),
+            display_dir,
         });
     }
     Ok(())

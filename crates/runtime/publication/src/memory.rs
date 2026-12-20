@@ -632,7 +632,9 @@ pub fn encode_layers_over(
         state: link_state(store, input.state)?,
         max_generation_depth: MAX_GENERATION_DEPTH,
         producer: input.producer.to_owned(),
-        prefetch: Vec::new(),
+        // The recorded first reads of the chain extended, as a round over a chain carries them:
+        // a read record the node kept replaces them.
+        prefetch: parent.prefetch.clone(),
     }
     .freeze()
     .context(FormatSnafu {

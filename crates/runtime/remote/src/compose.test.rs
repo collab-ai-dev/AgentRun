@@ -13,7 +13,7 @@ use crate::driver::{DevicePlane, PlaneDevice};
 use crate::error::Result;
 use crate::records::backing::DeviceRecord;
 use crate::settings::ProcessSettings;
-use crate::testkit::{content, memory_chain, memory_spec};
+use crate::testkit::{content, copy, memory_chain, memory_spec};
 
 /// A plane whose devices are files; each keeps the backing it serves for the test to read.
 #[derive(Default)]
@@ -115,6 +115,7 @@ fn composition(root: &Path, origin: bool) -> Composition {
         channel: PeerCheck::any(),
         cell: None,
         device_reads: None,
+        background: None,
     }
 }
 
@@ -232,6 +233,94 @@ async fn a_process_with_no_plane_refuses_a_backing_open() {
         .unwrap();
     assert!(!composed.serves_devices);
     assert!(composed.parts.service.origin.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_composed_engine_runs_the_node_file_s_scheduler_and_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut configuration = agentrun_node_config::NodeConfiguration::default();
+    configuration.node.system_dir = dir.path().join("system");
+    configuration.node.run_dir = dir.path().join("run");
+    configuration.remote_block.range_provider.bind_addr = "127.0.0.1:0".parse().unwrap();
+    configuration.remote.demand_ceiling = 48;
+    configuration.remote.background_budget = 24;
+    configuration.remote.startup_floor = 6;
+    configuration.remote.fill_floor = 3;
+    configuration.remote.publish_floor = 2;
+    configuration.remote.window_budget_mib = 96;
+    let mut settings = ProcessSettings::from_section(&configuration.remote(), 32);
+    settings.provider_enabled = false;
+    let composed = compose::<super::NoPlane>(&settings, composition(dir.path(), false), None)
+        .await
+        .unwrap();
+    let engine = composed.parts.service.engine.as_ref().unwrap();
+    let scheduler = engine.scheduler();
+    let rules = scheduler.settings();
+    assert_eq!((rules.demand_ceiling, rules.background_budget), (48, 24));
+    assert_eq!(scheduler.snapshot().floors, [6, 3, 2]);
+    assert_eq!(engine.window_budget().capacity(), 96 << 20);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_engine_the_process_composes_counts_into_the_families_it_serves() {
+    use agentrun_remote_reads::{METRICS, ObjectRef, ReadKind, ReadsKind, RequestClass};
+    static REGISTRY: agentrun_metrics::Registry = agentrun_metrics::Registry::new();
+    for collection in crate::metrics::collections() {
+        REGISTRY.register_collection(*collection);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = settings(dir.path());
+    settings.provider_enabled = false;
+    let composition = composition(dir.path(), true);
+    // The node's origin holds an object the process has never read.
+    let bytes: Vec<u8> = (0..(1 << 20) + 77).map(|i| (i % 251) as u8).collect();
+    let name = content(&bytes);
+    super::open_origin(composition.origin.as_ref().unwrap())
+        .unwrap()
+        .put(
+            &agentrun_origin::PhysicalCopy::new(name, copy()).key(),
+            bytes.clone().into(),
+        )
+        .await
+        .unwrap();
+    let composed = compose::<super::NoPlane>(&settings, composition, None)
+        .await
+        .unwrap();
+    let broker = composed
+        .parts
+        .service
+        .fills
+        .as_ref()
+        .unwrap()
+        .broker(RequestClass::Fill)
+        .unwrap();
+    let before = METRICS.reads_of(ReadsKind::Fill);
+    let object = ObjectRef::new(name, bytes.len() as u64).with_copy(copy());
+    let mut back = vec![0u8; bytes.len()];
+    broker
+        .read(&object, 0, &mut back, ReadKind::Fill)
+        .await
+        .unwrap();
+    assert_eq!(back, bytes, "the read answers the origin's object");
+    let own = broker.stats();
+    assert_eq!(own.fetched_bytes, bytes.len() as u64);
+    assert!(own.source_attempts >= 1);
+    // The composed engine's brokers count into the process's families (other tests count there
+    // too, so each grows by at least this broker's counts)...
+    let after = METRICS.reads_of(ReadsKind::Fill);
+    assert!(after.fetched_bytes - before.fetched_bytes >= own.fetched_bytes);
+    assert!(after.source_attempts - before.source_attempts >= own.source_attempts);
+    // ...and those are the families the process serves.
+    let text = agentrun_metrics::TextEncoder::encode_to_string(&REGISTRY);
+    let served = |series: &str| -> u64 {
+        text.lines()
+            .find_map(|line| line.strip_prefix(series)?.strip_prefix(' ')?.parse().ok())
+            .unwrap_or_else(|| panic!("{series} is not served: {text}"))
+    };
+    assert!(served("agentrun_remote_fetched_bytes_total{kind=\"fill\"}") >= after.fetched_bytes);
+    assert!(
+        served("agentrun_remote_source_attempts_total{kind=\"fill\"}") >= after.source_attempts
+    );
 }
 
 #[test]

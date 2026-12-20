@@ -126,8 +126,17 @@ fn custody_a_replica_and_a_memory_encode_each_refuse_a_release_by_name() {
         .unwrap();
     });
     assert!(refusal(&node).contains("custody"), "{}", refusal(&node));
+    // A custody released holds nothing: its rows stay as history until they age out, and the
+    // release is weighed by the holds that remain.
     write(&node, &|txn| {
-        txn.delete_custody("attempt-1").unwrap();
+        txn.put_custody(&CustodyRow {
+            attempt_id: "attempt-1".to_owned(),
+            phase: "released".to_owned(),
+            updated_at_ms: 2,
+            released_at_ms: Some(2),
+            body: body("custody"),
+        })
+        .unwrap();
     });
 
     write(&node, &|txn| {
@@ -178,4 +187,14 @@ fn custody_a_replica_and_a_memory_encode_each_refuse_a_release_by_name() {
             .unwrap()
     );
     assert!(!row_of(&node, artifact) && !directory.exists());
+    // The released custody's rows stayed, and held nothing.
+    assert!(
+        node.engine()
+            .core
+            .store
+            .node()
+            .read(|view| view.custody_checkpoint(&artifact))
+            .unwrap()
+            .is_some()
+    );
 }

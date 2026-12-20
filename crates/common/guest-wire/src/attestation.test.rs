@@ -7,9 +7,10 @@ fn digest(c: char) -> String {
 fn plain_drive() -> String {
     format!(
         "format=tools-erofs\nschema_version=1\nguest_roots=overlay-layers\nguest_init=/agentrun/init\n\
-         guest_tools=/run/agentrun-tools\ntools_version=2.6.0\nagent_wire_version=1.3\n\
+         guest_tools=/run/agentrun-tools\ntools_version=2.6.0\nagent_wire_version={}\n\
          tools_sha256={}\nbusybox_sha256={}\nagent_sha256={}\nguest_init_sha256={}\n\
          envd_sha256=none\nkernel_input_sha256={}\nagent_features=reclaim,sentry\n",
+        GuestWireVersion::CURRENT,
         digest('a'),
         digest('b'),
         digest('c'),

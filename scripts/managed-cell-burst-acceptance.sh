@@ -44,21 +44,22 @@ dir="${CELL_REPORT_DIR}/burst"
 mkdir -p "${dir}"
 (( ${#placement[@]} > 0 )) && acc_note "the nodes' placement settings: ${placement[*]}"
 
+# The template's manifest, from the encoder's report beside the objects: a drill that cannot
+# register its template cannot run.
+manifest="$(acc_overlay_digest "${CELL_TEMPLATE_OBJECTS}")"
+[[ -n "${manifest}" ]] || acc_die "the overlay root ${CELL_TEMPLATE_OBJECTS} names no manifest"
+
 register() { # <name>: publishes the cell's template image and registers it under the tenant
   local name="$1" reg="${dir}/${1}-registration.json" status
   "${CELL_REMOTE_IMAGE_BIN}" publish --dir "${CELL_TEMPLATE_OBJECTS}" --origin "${CELL_ORIGIN_CONFIG}" \
-    --manifest "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["manifest_digest"])' "${CELL_TEMPLATE_OBJECTS}/encode.json")" \
+    --manifest "${manifest}" \
     --backend "${ACC_TEMPLATE_BACKEND:-firecracker}" > "${reg}" 2>> "${dir}/remote-image.log" \
     || { acc_fail "the template ${name} was not published: $(tail -2 "${dir}/remote-image.log" | tr '\n' ' ')"; return 1; }
   status="$(curl -sS -o "${dir}/${name}-put.json" -w '%{http_code}' -X PUT --max-time 60 \
     -H "Authorization: Bearer $(cat "${CELL_TENANT_TOKEN_FILE}")" -H 'content-type: application/json' \
     --data-binary "@${reg}" "${CELL_API_ENDPOINT}/v1/templates/${CELL_TENANT_ID}/${name}" 2>> "${dir}/curl.log")"
-  if [[ "${status}" =~ ^20[01]$ ]]; then
-    acc_pass "the template ${CELL_TENANT_ID}/${name} is registered"
-  else
-    acc_fail "the template ${CELL_TENANT_ID}/${name} answered ${status}: $(head -c 300 "${dir}/${name}-put.json")"
-    return 1
-  fi
+  acc_expect "the template ${CELL_TENANT_ID}/${name} is registered" 201 "${status}" \
+    || { acc_note "its answer: $(head -c 300 "${dir}/${name}-put.json")"; return 1; }
 }
 
 # The level the bench runs: the cell's own where this tree's bench has it, else the template

@@ -753,6 +753,39 @@ impl Inner {
         }
     }
 
+    /// Makes a macOS guest's framebuffer before its VMM maps it, and names it in the VM's run
+    /// directory, where the node finds the screen; nothing for any other guest. The file goes
+    /// with the run directory.
+    pub(crate) fn make_framebuffer(
+        &self,
+        taken: &Taken,
+        description: &VmDescription,
+    ) -> Result<()> {
+        let Some(desktop) = (description.spec().runtime.os == GuestOs::Macos)
+            .then(|| self.desktop(&taken.run_dir, taken.backend_id))
+            .flatten()
+        else {
+            return Ok(());
+        };
+        // The VMM's own group reads and writes it; the node, unprivileged in a test, keeps its own.
+        let group = if rustix::process::geteuid().is_root() {
+            Some(
+                self.config
+                    .account
+                    .account(taken.spawned.process.pid())?
+                    .gid,
+            )
+        } else {
+            None
+        };
+        make_framebuffer(
+            &desktop.framebuffer,
+            desktop.framebuffer_bytes,
+            group,
+            &taken.run_dir,
+        )
+    }
+
     fn desktop(&self, run_dir: &RunDir, backend_id: BackendId) -> Option<DesktopDevices> {
         self.config.desktop.as_ref().map(|desktop| DesktopDevices {
             framebuffer: desktop.display_dir.join(format!("{backend_id}.fb")),
@@ -929,6 +962,8 @@ impl Inner {
             let manifest =
                 self.prepare(&taken, start, description, MemoryState::BOOTED, deadline)?;
             laps.lap(StartStep::Claim);
+            // A display device maps a file that exists, of its size.
+            self.make_framebuffer(&taken, description)?;
             let run_dir = taken.run_dir.path().to_path_buf();
             let kernel = request.kernel.map(HostPath::as_path);
             let with = self.translation(
@@ -1763,6 +1798,16 @@ impl Driver for CloudHypervisorDriver {
         vm.process.exit_fd()
     }
 
+    fn tap_queues(&self, vm: &ChVm) -> Result<Vec<OwnedFd>> {
+        // The queues reached the VMM over its API socket: they are found among its descriptors
+        // and copied through its pidfd. A VMM with no pidfd has none to take.
+        let Some(pidfd) = vm.process.exit_fd() else {
+            return Ok(Vec::new());
+        };
+        crate::tun_fds::take(vm.process.pid(), pidfd)
+            .map_err(|error| DriverError::io("tap_queues", Disposition::NotApplied, error))
+    }
+
     fn vm_usage(&self, vm: &ChVm) -> Option<VmUsage> {
         vm.leaf.usage().ok()
     }
@@ -1997,6 +2042,26 @@ impl Driver for CloudHypervisorDriver {
         )
     }
 
+    fn memory_laid_whole(&self, op: OperationId, dir: &Path) -> Result<()> {
+        let _ = op;
+        let Some(mut manifest) = crate::manifest::SandboxManifest::read(dir)? else {
+            return Err(DriverError::unsupported(
+                "memory_laid_whole",
+                "no Cloud Hypervisor checkpoint",
+            ));
+        };
+        if crate::manifest::memory_layout_of(&manifest, dir, MemoryForm::Diff).is_none() {
+            return Err(DriverError::unsupported(
+                "memory_laid_whole",
+                "the checkpoint's memory is no diff in a file of its own",
+            ));
+        }
+        manifest.memory_form = crate::manifest::MemoryFormText::Image;
+        manifest
+            .write(dir)
+            .map_err(|error| DriverError::io("memory_laid_whole", Disposition::NotApplied, error))
+    }
+
     fn describe_snapshot(&self, dir: &Path) -> Result<Option<SnapshotDescription>> {
         Ok(
             crate::manifest::SandboxManifest::read(dir)?.map(|manifest| SnapshotDescription {
@@ -2142,6 +2207,66 @@ impl Driver for CloudHypervisorDriver {
     fn give_back_process(&self, op: OperationId, backend_id: BackendId) {
         let _ = op;
         self.inner.give_back_process(backend_id);
+    }
+}
+
+/// Makes the framebuffer file `path` a display device maps: a new regular file of exactly
+/// `bytes`, user 0's and `group`'s (where one is given), read and written by both alone, and
+/// links it from `run_dir`. A file an earlier attempt of the same VMM left goes first, so the size
+/// is always the one asked.
+#[cfg(target_os = "linux")]
+pub(crate) fn make_framebuffer(
+    path: &Path,
+    bytes: u64,
+    group: Option<u32>,
+    run_dir: &RunDir,
+) -> Result<()> {
+    use rustix::fs::{Gid, Mode, OFlags, Uid};
+    let made = (|| -> io::Result<()> {
+        remove_if_there(path)?;
+        let file = rustix::fs::open(
+            path,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )?;
+        rustix::fs::ftruncate(&file, bytes)?;
+        if let Some(gid) = group {
+            rustix::fs::fchown(&file, Some(Uid::ROOT), Some(Gid::from_raw(gid)))?;
+        }
+        rustix::fs::fchmod(&file, Mode::from_raw_mode(0o660))?;
+        let link = run_dir.framebuffer();
+        remove_if_there(&link)?;
+        std::os::unix::fs::symlink(path, &link)
+    })();
+    made.map_err(|error| {
+        DriverError::io(
+            "make the display's framebuffer",
+            Disposition::NotApplied,
+            io::Error::new(error.kind(), format!("{}: {error}", path.display())),
+        )
+    })
+}
+
+/// A desktop guest's framebuffer is made on Linux alone, where its VMM runs.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn make_framebuffer(
+    path: &Path,
+    bytes: u64,
+    group: Option<u32>,
+    run_dir: &RunDir,
+) -> Result<()> {
+    let _ = (path, bytes, group, run_dir);
+    Err(DriverError::unsupported(
+        "make the display's framebuffer",
+        "a desktop guest runs on Linux alone",
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn remove_if_there(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
     }
 }
 

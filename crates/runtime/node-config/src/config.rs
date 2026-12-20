@@ -482,38 +482,8 @@ impl NodeConfiguration {
                 );
             }
         }
-        let volumes = &self.capacity.disk.volumes;
-        for volume in volumes {
-            if volume.role.holds_guests()
-                && !data_dirs.iter().any(|dir| dir.starts_with(&volume.mount))
-            {
-                check.fail(
-                    "capacity.disk.volumes",
-                    format!(
-                        "the volume at {} holds guests and holds no data directory",
-                        volume.mount.display()
-                    ),
-                );
-            }
-        }
-        for dir in &data_dirs {
-            let volume = volumes
-                .iter()
-                .filter(|volume| dir.starts_with(&volume.mount))
-                .max_by_key(|volume| volume.mount.components().count());
-            if let Some(volume) = volume
-                && !volume.role.holds_guests()
-            {
-                check.fail(
-                    "node.data_dirs",
-                    format!(
-                        "{} is on the internal volume {}",
-                        dir.display(),
-                        volume.mount.display()
-                    ),
-                );
-            }
-        }
+        // Which filesystem a directory or a volume is on, and so which volume holds a data
+        // directory, only the host tells: the node checks them by device at start.
     }
 
     /// The tenants a standalone node serves; none on a managed node.

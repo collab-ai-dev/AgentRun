@@ -68,3 +68,27 @@ fn a_socket_s_lock_file_moves_with_it() {
     assert!(run.path().join(&lock).is_file());
     assert!(!run.vmm_dir().exists());
 }
+
+#[test]
+fn a_removed_run_directory_takes_the_framebuffer_its_link_names() {
+    let system = tempfile::tempdir().unwrap();
+    let display = system.path().join("display");
+    std::fs::create_dir_all(&display).unwrap();
+    let run = RunDir::new(system.path(), id());
+    run.create(None).unwrap();
+    let framebuffer = display.join(format!("{}.fb", id()));
+    std::fs::write(&framebuffer, b"pixels").unwrap();
+    std::os::unix::fs::symlink(&framebuffer, run.framebuffer()).unwrap();
+    assert_eq!(run.framebuffer().file_name().unwrap(), FRAMEBUFFER_LINK);
+    // Another file of the display directory stays.
+    std::fs::write(display.join("other.fb"), b"").unwrap();
+    run.remove().unwrap();
+    assert!(!run.path().exists());
+    assert!(!framebuffer.exists());
+    assert!(display.join("other.fb").exists());
+    // A framebuffer already gone is no failure.
+    run.create(None).unwrap();
+    std::os::unix::fs::symlink(&framebuffer, run.framebuffer()).unwrap();
+    run.remove().unwrap();
+    assert!(!run.path().exists());
+}

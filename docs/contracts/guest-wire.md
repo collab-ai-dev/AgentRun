@@ -196,13 +196,13 @@ taken before the request starts.
 The wire has a major and a minor. Its recorded digest covers the four executable files above and every hand-written
 source of the wire crate; the crate's test fails when the encoding changes and the recorded digest does not. A change
 raises the minor where it only adds a frame, a field or a value, and the major otherwise. A change of an input's text
-that changes no frame, field or value records the digest again and keeps the version. The contract is **1.3**: minor 3
-adds the reclaim step `stop_reclaim`.
+that changes no frame, field or value records the digest again and keeps the version. The contract is **1.4**: minor 3
+adds the reclaim step `stop_reclaim`; minor 4 adds a cached NFS mount's bounds, `cache_secs` and `cache_lookups`.
 
 | Rule | Holder |
 |---|---|
 | One major talks at any minor; each end sends only what the lower minor of the two defines | Both ends |
-| An operation that needs a minor refuses before it sends where the peer's minor is lower: a startup build needs minor 1.3 for `stop_reclaim` and fails at once against an older agent | The node |
+| An operation that needs a minor refuses before it sends where the peer's minor is lower: a startup build needs minor 1.3 for `stop_reclaim` and fails at once against an older agent; a mount of NFS that names a cached mount's bound needs minor 1.4, and one that names none mounts on any minor | The node |
 | A node speaks the majors whose host side it carries, and advertises them in its inventory | The node |
 | Placement compares majors | The scheduler |
 | A checkpoint records its agent's wire; a node refuses a checkpoint of a major it does not speak before anything is fetched (from its descriptor, or right after its closure is laid out for a published checkpoint) | The node |

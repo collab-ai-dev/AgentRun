@@ -358,7 +358,7 @@ expect_kept_disk() { # <what> <sandbox-id>
 # The declaration every create sends; the mode goes on the wire as a decimal number.
 scratch_mode=$(( 8#750 ))
 request="${report_dir}/scratch-create.json"
-printf '{"source": {"kind": "boot", "template": "scratchy"}, "mounts": [{"name": "scratch", "guest_path": "/scratch", "source": {"kind": "ephemeral", "size_bytes": 1073741824, "fs": "ext4", "owner": "nobody", "mode": %d}, "snapshot_policy": "excluded"}]}\n' \
+printf '{"source": {"kind": "boot", "template": "scratchy", "vcpus": 1, "mem_mib": 512}, "mounts": [{"name": "scratch", "guest_path": "/scratch", "source": {"kind": "ephemeral", "size_bytes": 1073741824, "fs": "ext4", "owner": "nobody", "mode": %d}, "snapshot_policy": "excluded"}]}\n' \
   "${scratch_mode}" > "${request}"
 template_why="a node's template routes take only provider mount slots, so no template declares a scratch disk; the node builds a base at the first create that names one"
 base_image="${data_dir}/scratch-bases/ext4-1g.img"

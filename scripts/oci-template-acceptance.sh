@@ -371,7 +371,7 @@ for i in "${!oci_names[@]}"; do
   name="${oci_names[$i]}"
   [[ -n "${manifests[$i]}" ]] || continue
   started=$(acc_now_ms)
-  created=$(tenant create --template "${name}" -o json 2>> "${report_dir}/cli.log")
+  created=$(tenant create --template "${name}" --vcpus 1 --mem-mib 512 -o json 2>> "${report_dir}/cli.log")
   printf '%s\n' "${created}" > "${report_dir}/${name}.create.json"
   id=$(printf '%s' "${created}" | sandbox_id)
   if [[ -z "${id}" ]]; then

@@ -5,7 +5,7 @@ use agentrun_artifact_format::{
 };
 use agentrun_layer_codec::SliceError;
 use agentrun_pager::{DeviceKind, GenerationChain, GenerationPages, PageFetch};
-use agentrun_remote_reads::{BoxFuture, ObjectRef, ReadKind};
+use agentrun_remote_reads::{BoxFuture, ByteRoom, ObjectRef, ReadKind};
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
@@ -108,7 +108,7 @@ fn fetch() -> PageFetch {
     PageFetch::open(&generation, None).unwrap()
 }
 
-fn backing(held_pages: u64, reader: Arc<Slow>, room: Arc<DetachedRoom>) -> MemoryReads<Half> {
+fn backing(held_pages: u64, reader: Arc<Slow>, room: ByteRoom) -> MemoryReads<Half> {
     let source = Arc::new(
         DeviceSource::new(
             DeviceKind::Whole,
@@ -139,7 +139,7 @@ async fn a_read_of_held_bytes_is_answered_at_once_and_one_that_must_fetch_is_han
         reads: AtomicUsize::new(0),
         waiting: Mutex::new(Vec::new()),
     });
-    let backing = backing(4, Arc::clone(&reader), Arc::new(DetachedRoom::default()));
+    let backing = backing(4, Arc::clone(&reader), detached_room());
     // The first four pages are held: no read goes out.
     let mut held = vec![0u8; 2 * PAGE_SIZE as usize];
     assert!(backing.read_now(0, &mut held).unwrap());
@@ -181,8 +181,8 @@ async fn a_read_past_the_room_makes_no_buffer_until_it_has_room() {
         waiting: Mutex::new(Vec::new()),
     });
     // Room for one page.
-    let room = Arc::new(DetachedRoom::new(PAGE_SIZE));
-    let backing = backing(0, Arc::clone(&reader), Arc::clone(&room));
+    let room = ByteRoom::new(PAGE_SIZE);
+    let backing = backing(0, Arc::clone(&reader), room.clone());
     let answers: Vec<_> = (0..3).map(|_| Arc::new(Mutex::new(None::<bool>))).collect();
     for (n, answer) in answers.iter().enumerate() {
         let noted = Arc::clone(answer);
@@ -195,7 +195,7 @@ async fn a_read_past_the_room_makes_no_buffer_until_it_has_room() {
     }
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     assert_eq!(reader.waiting.lock().len(), 1);
-    assert_eq!(room.free_bytes(), 0);
+    assert_eq!(room.free(), 0);
     // Each lands as the one before it gives its room back.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while answers.iter().any(|answer| answer.lock().is_none()) {
@@ -204,7 +204,7 @@ async fn a_read_past_the_room_makes_no_buffer_until_it_has_room() {
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     }
     assert!(answers.iter().all(|answer| answer.lock().unwrap()));
-    assert_eq!(room.free_bytes(), PAGE_SIZE);
+    assert_eq!(room.free(), PAGE_SIZE);
 }
 
 #[test]
@@ -224,7 +224,7 @@ fn a_read_whose_runtime_is_gone_is_answered_eio() {
             .unwrap();
         let backing = {
             let _guard = runtime.enter();
-            backing(0, Arc::clone(&reader), Arc::new(DetachedRoom::default()))
+            backing(0, Arc::clone(&reader), detached_room())
         };
         let noted = Arc::clone(&answered);
         let done = Detached::new(move |_, read| *noted.lock() = Some(read.is_ok()));
@@ -233,4 +233,89 @@ fn a_read_whose_runtime_is_gone_is_answered_eio() {
     }
     // The task was dropped with the runtime: its hand-off answered the read.
     assert_eq!(*answered.lock(), Some(false));
+}
+
+fn slow() -> Arc<Slow> {
+    Arc::new(Slow {
+        data: bytes(),
+        go: Notify::new(),
+        reads: AtomicUsize::new(0),
+        waiting: Mutex::new(Vec::new()),
+    })
+}
+
+/// The slot a detached read's answer lands in: its bytes, and whether the read succeeded.
+type Answered = Arc<Mutex<Option<(Vec<u8>, bool)>>>;
+
+/// Hands `pages` pages at 0 to `backing`'s detached read; its answer lands in the slot answered.
+fn hand(backing: &MemoryReads<Half>, pages: u64) -> Answered {
+    let answered = Arc::new(Mutex::new(None));
+    let noted = Arc::clone(&answered);
+    let done = Detached::new(move |buf, read| *noted.lock() = Some((buf, read.is_ok())));
+    assert!(matches!(
+        backing.read_detached(0, (pages * PAGE_SIZE) as usize, done),
+        Handed::Started
+    ));
+    answered
+}
+
+/// Lets `reader` answer until `answered` holds the read's answer.
+async fn answer(reader: &Slow, answered: &Mutex<Option<(Vec<u8>, bool)>>) -> (Vec<u8>, bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(answer) = answered.lock().take() {
+            return answer;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the read never landed"
+        );
+        reader.go.notify_waiters();
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_read_takes_room_for_its_whole_length_when_the_room_is_nearly_full() {
+    let reader = slow();
+    let room = ByteRoom::new(4 * PAGE_SIZE);
+    // 12 KiB of the 16 are held by reads already served.
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        held.push(room.take(PAGE_SIZE).await);
+    }
+    let backing = backing(0, Arc::clone(&reader), room.clone());
+    let answered = hand(&backing, 2);
+    // Its 8 KiB are not free: it neither reads nor makes its buffer.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(reader.waiting.lock().is_empty());
+    // Another 4 KiB go back: its 8 KiB are free, and it reads.
+    drop(held.pop());
+    let (buf, ok) = answer(&reader, &answered).await;
+    assert!(ok);
+    assert_eq!(buf, bytes()[..2 * PAGE_SIZE as usize]);
+    assert_eq!(*reader.waiting.lock(), vec![2 * PAGE_SIZE as usize]);
+    drop(held);
+    assert_eq!(
+        room.free(),
+        4 * PAGE_SIZE,
+        "its room went back with its answer"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_larger_than_the_room_waits_for_the_whole_room() {
+    let reader = slow();
+    let room = ByteRoom::new(4 * PAGE_SIZE);
+    let held = room.take(PAGE_SIZE).await;
+    let backing = backing(0, Arc::clone(&reader), room.clone());
+    // 32 KiB against a room of 16: it waits for all 16.
+    let answered = hand(&backing, PAGES);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(reader.waiting.lock().is_empty());
+    drop(held);
+    let (buf, ok) = answer(&reader, &answered).await;
+    assert!(ok);
+    assert_eq!(buf, bytes(), "it still answers every byte it was asked");
+    assert_eq!(room.free(), 4 * PAGE_SIZE);
 }

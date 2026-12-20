@@ -1,5 +1,7 @@
 use super::*;
-use crate::operations::{ReclaimGuestRequest, ThawGuestRequest};
+use crate::operations::{
+    MountNfsRequest, NfsCacheLookups, NfsMount, ReclaimGuestRequest, ThawGuestRequest,
+};
 
 #[test]
 fn the_table_names_every_operation_of_the_schema_once_in_its_order() {
@@ -64,5 +66,45 @@ fn a_reclaim_stop_needs_wire_1_3() {
     assert_eq!(
         AgentRequest::Probe.required_wire(),
         GuestWireVersion { major: 1, minor: 0 }
+    );
+}
+
+#[test]
+fn a_cached_mount_s_bounds_need_wire_1_4() {
+    let mount = |cache_secs: Option<u32>, cache_lookups: Option<NfsCacheLookups>| NfsMount {
+        name: "vol0".to_owned(),
+        guest_path: "/mnt/vol0".to_owned(),
+        server: "10.0.0.1".to_owned(),
+        port: 2049,
+        read_only: true,
+        cache: true,
+        cache_secs,
+        cache_lookups,
+    };
+    let request = |mounts: Vec<NfsMount>| {
+        AgentRequest::MountNfs(MountNfsRequest {
+            generation: 1,
+            mounts,
+        })
+    };
+    // A mount that names no bound is mounted by an agent that knows none.
+    assert_eq!(
+        request(vec![mount(None, None)]).required_wire(),
+        GuestWireVersion { major: 1, minor: 0 }
+    );
+    let four = GuestWireVersion { major: 1, minor: 4 };
+    assert_eq!(
+        request(vec![mount(None, None), mount(Some(10), None)]).required_wire(),
+        four
+    );
+    assert_eq!(
+        request(vec![mount(None, Some(NfsCacheLookups::Positive))]).required_wire(),
+        four
+    );
+    assert_eq!(four, GuestWireVersion::CURRENT);
+    assert!(
+        GuestWireVersion { major: 1, minor: 3 }
+            .require(four, "mount_nfs")
+            .is_err()
     );
 }

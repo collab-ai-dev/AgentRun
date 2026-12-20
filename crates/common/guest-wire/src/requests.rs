@@ -140,10 +140,19 @@ impl AgentRequest {
         self.rules().remembered
     }
 
-    /// The lowest wire that defines everything this request carries: a reclaim that stops the
+    /// The lowest wire that defines everything this request carries: a mount of NFS that bounds
+    /// a cached mount (`cache_secs`, `cache_lookups`) needs 1.4; a reclaim that stops the
     /// guest's DAMON reclaim needs 1.3; every other request is 1.0.
     pub fn required_wire(&self) -> GuestWireVersion {
         match self {
+            AgentRequest::MountNfs(mount)
+                if mount
+                    .mounts
+                    .iter()
+                    .any(|m| m.cache_secs.is_some() || m.cache_lookups.is_some()) =>
+            {
+                GuestWireVersion { major: 1, minor: 4 }
+            }
             AgentRequest::ReclaimGuest(reclaim)
                 if reclaim.steps.contains(&ReclaimStep::StopReclaim) =>
             {

@@ -53,7 +53,7 @@ use crate::backing::{
     BackingDriver, BackingEvents, ExpectedVmm, Liveness, OpenContext, PresentedDevice,
     ServedBacking,
 };
-use crate::chains::{ChainBacking, Wanted, open_disk_kept_with, open_memory_with};
+use crate::chains::{ChainBacking, WaitingReads, Wanted, open_disk_kept_with, open_memory_with};
 use crate::error::{ReadSnafu, RemoteError, Result};
 use crate::fill::FillSources;
 use crate::records::RecordVersion;
@@ -129,13 +129,29 @@ pub trait DevicePlane: Send + Sync + fmt::Debug {
     }
 }
 
-/// A backing that moves its unit's liveness count with every request it answers, and logs the
-/// reads it fails (the device answers them `EIO`, which a guest mapping meets as a fault).
+/// A backing that moves its unit's liveness count with every request it answers, and counts and
+/// logs every read it fails, whichever path answered it (the device answers them `EIO`, which a
+/// guest mapping meets as a fault).
 struct Counted {
     inner: Box<dyn BlockBacking>,
     liveness: Arc<Liveness>,
     backing: u64,
-    failed: std::sync::atomic::AtomicU64,
+    failed: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Counted {
+    fn new(inner: Box<dyn BlockBacking>, liveness: Arc<Liveness>, backing: u64) -> Self {
+        Counted {
+            inner,
+            liveness,
+            backing,
+            failed: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        }
+    }
+
+    fn failed_read(&self, offset: u64, length: usize, error: &BoxError) {
+        failed_read(&self.failed, self.backing, offset, length, error);
+    }
 }
 
 impl BlockBacking for Counted {
@@ -147,32 +163,18 @@ impl BlockBacking for Counted {
         let read = self.inner.read_at(offset, buf);
         match &read {
             Ok(()) => self.liveness.add(1),
-            Err(error) => {
-                let failed = self
-                    .failed
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                    + 1;
-                // The first failure and each one that doubles the count: a failing chain does
-                // not flood the log.
-                if failed.is_power_of_two() {
-                    tracing::warn!(
-                        backing = self.backing,
-                        offset,
-                        length = buf.len(),
-                        failed,
-                        ?error,
-                        "a device read failed"
-                    );
-                }
-            }
+            Err(error) => self.failed_read(offset, buf.len(), error),
         }
         read
     }
 
     fn read_now(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<bool, BoxError> {
         let read = self.inner.read_now(offset, buf);
-        if matches!(read, Ok(true)) {
-            self.liveness.add(1);
+        match &read {
+            Ok(true) => self.liveness.add(1),
+            // The read waits: it is counted where it is read.
+            Ok(false) => {}
+            Err(error) => self.failed_read(offset, buf.len(), error),
         }
         read
     }
@@ -183,20 +185,57 @@ impl BlockBacking for Counted {
         length: usize,
         done: agentrun_ublk::Detached,
     ) -> agentrun_ublk::Handed {
-        let liveness = Arc::clone(&self.liveness);
-        let done = done.inspect(move |read| {
-            if read.is_ok() {
-                liveness.add(1);
-            }
+        let (liveness, failed, backing) = (
+            Arc::clone(&self.liveness),
+            Arc::clone(&self.failed),
+            self.backing,
+        );
+        // Counted as it is answered; a read its backing gives back is counted where it is read.
+        let done = done.inspect(move |read| match read {
+            Ok(()) => liveness.add(1),
+            Err(error) => failed_read(&failed, backing, offset, length, error),
         });
         self.inner.read_detached(offset, length, done)
     }
 }
 
-/// A memory device's backing that records the image pages each read names before it reads them.
+/// Counts a backing's failed read, and logs the first and each one that doubles the count with
+/// its whole error chain: a failing chain does not flood the log.
+fn failed_read(
+    count: &std::sync::atomic::AtomicU64,
+    backing: u64,
+    offset: u64,
+    length: usize,
+    error: &BoxError,
+) {
+    let failed = count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    crate::metrics::METRICS.device_read_failures_total.inc();
+    if failed.is_power_of_two() {
+        tracing::warn!(
+            backing,
+            offset,
+            length,
+            failed,
+            error = %agentrun_pager::error_chain(error),
+            "a device read failed"
+        );
+    }
+}
+
+/// A memory device's backing that records the image pages each read names: as it is read, or
+/// as it is handed off; a read its backing gives back is recorded where it is read.
 struct Recorded {
     inner: Box<dyn BlockBacking>,
     reads: Arc<ReadRecord>,
+}
+
+impl Recorded {
+    fn record(&self, offset: u64, length: usize) {
+        let page = agentrun_artifact_format::PAGE_SIZE;
+        let end = offset.saturating_add(length as u64);
+        self.reads
+            .record(offset / page, end.div_ceil(page) - offset / page);
+    }
 }
 
 impl BlockBacking for Recorded {
@@ -205,20 +244,14 @@ impl BlockBacking for Recorded {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<(), BoxError> {
-        let page = agentrun_artifact_format::PAGE_SIZE;
-        let end = offset.saturating_add(buf.len() as u64);
-        self.reads
-            .record(offset / page, end.div_ceil(page) - offset / page);
+        self.record(offset, buf.len());
         self.inner.read_at(offset, buf)
     }
 
     fn read_now(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<bool, BoxError> {
         let read = self.inner.read_now(offset, buf);
         if matches!(read, Ok(true)) {
-            let page = agentrun_artifact_format::PAGE_SIZE;
-            let end = offset.saturating_add(buf.len() as u64);
-            self.reads
-                .record(offset / page, end.div_ceil(page) - offset / page);
+            self.record(offset, buf.len());
         }
         read
     }
@@ -229,19 +262,29 @@ impl BlockBacking for Recorded {
         length: usize,
         done: agentrun_ublk::Detached,
     ) -> agentrun_ublk::Handed {
-        let page = agentrun_artifact_format::PAGE_SIZE;
-        let end = offset.saturating_add(length as u64);
-        self.reads
-            .record(offset / page, end.div_ceil(page) - offset / page);
-        self.inner.read_detached(offset, length, done)
+        let handed = self.inner.read_detached(offset, length, done);
+        if matches!(handed, agentrun_ublk::Handed::Started) {
+            self.record(offset, length);
+        }
+        handed
     }
 }
 
-/// A root device's backing that records the disk blocks each read names before it reads them.
+/// A root device's backing that records the disk blocks each read names: as it is read, or as
+/// it is handed off; a read its backing gives back is recorded where it is read.
 struct RecordedDisk {
     inner: Box<dyn BlockBacking>,
     reads: Arc<ReadRecord>,
     block_bytes: u64,
+}
+
+impl RecordedDisk {
+    fn record(&self, offset: u64, length: usize) {
+        let end = offset.saturating_add(length as u64);
+        let first = offset / self.block_bytes;
+        self.reads
+            .record(first, end.div_ceil(self.block_bytes) - first);
+    }
 }
 
 impl BlockBacking for RecordedDisk {
@@ -250,20 +293,14 @@ impl BlockBacking for RecordedDisk {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<(), BoxError> {
-        let end = offset.saturating_add(buf.len() as u64);
-        let first = offset / self.block_bytes;
-        self.reads
-            .record(first, end.div_ceil(self.block_bytes) - first);
+        self.record(offset, buf.len());
         self.inner.read_at(offset, buf)
     }
 
     fn read_now(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<bool, BoxError> {
         let read = self.inner.read_now(offset, buf);
         if matches!(read, Ok(true)) {
-            let end = offset.saturating_add(buf.len() as u64);
-            let first = offset / self.block_bytes;
-            self.reads
-                .record(first, end.div_ceil(self.block_bytes) - first);
+            self.record(offset, buf.len());
         }
         read
     }
@@ -274,11 +311,11 @@ impl BlockBacking for RecordedDisk {
         length: usize,
         done: agentrun_ublk::Detached,
     ) -> agentrun_ublk::Handed {
-        let end = offset.saturating_add(length as u64);
-        let first = offset / self.block_bytes;
-        self.reads
-            .record(first, end.div_ceil(self.block_bytes) - first);
-        self.inner.read_detached(offset, length, done)
+        let handed = self.inner.read_detached(offset, length, done);
+        if matches!(handed, agentrun_ublk::Handed::Started) {
+            self.record(offset, length);
+        }
+        handed
     }
 }
 
@@ -332,10 +369,12 @@ pub struct DeviceDriver<P> {
     peers: Option<Arc<crate::peer::PeerClient>>,
     /// The node's prefault reads: a pool of `remote.prefault_threads_node` threads.
     prefault: Arc<agentrun_pager::PrefaultPool>,
-    /// Where a memory device's reads that must fetch run.
+    /// Where a device's guest reads that must fetch run, and nothing else: no playback fetch,
+    /// warm, read-ahead setting or other background work is spawned on it, so a guest's read
+    /// that waits never queues behind them.
     device_reads: Handle,
-    /// The bytes those reads hold at once.
-    room: Arc<reads::DetachedRoom>,
+    /// The bytes those reads hold at once, shared by every device of the process.
+    room: agentrun_remote_reads::ByteRoom,
     /// The process's decoded block cache, where it keeps one.
     decoded: Option<Arc<dyn agentrun_layer_codec::DecodedBlocks>>,
 }
@@ -367,6 +406,19 @@ pub(crate) fn granted(object: ObjectRef, copies: &[(ObjectName, CopyId)]) -> Obj
         Some((_, copy)) => object.with_copy(*copy),
         None => object,
     }
+}
+
+/// Each layer's object of `document`, in chain order, under the copy its grant names: as its
+/// reads name it.
+fn layer_objects(
+    document: &agentrun_artifact_format::DiskChainDocument,
+    copies: &[(ObjectName, CopyId)],
+) -> Vec<ObjectRef> {
+    document
+        .lowers
+        .iter()
+        .map(|layer| granted(ObjectRef::new(layer.name, layer.encoded_size), copies))
+        .collect()
 }
 
 /// Reads every extent of `wanted` through `broker` in one ask, each object under the copy its
@@ -426,7 +478,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
                 agentrun_pager::POOL_IDLE,
             ),
             device_reads,
-            room: Arc::new(reads::DetachedRoom::default()),
+            room: reads::detached_room(),
             decoded: None,
         }
     }
@@ -538,13 +590,19 @@ impl<P: DevicePlane> DeviceDriver<P> {
         ctx: &OpenContext,
     ) -> Result<Box<dyn ServedBacking>> {
         let shape = self.settings.disk;
-        let key = disks::disk_key(&spec.manifest, spec.read_admission.as_ref(), shape);
+        let key = disks::disk_key(
+            &spec.source,
+            &spec.manifest,
+            spec.read_admission.as_ref(),
+            shape,
+        );
         let member = shared::Member {
             backing: ctx.backing,
             records: ctx.records.clone(),
             events: ctx.events.clone(),
             liveness: Arc::clone(&ctx.liveness),
             place: ctx.place.clone(),
+            first: ctx.resume.is_none(),
         };
         let mut founded = false;
         let membership = self.disks.found_or_join(
@@ -561,7 +619,12 @@ impl<P: DevicePlane> DeviceDriver<P> {
                     |object| broker.byte_source(granted(object, &copies), ReadKind::Guest),
                 )?;
                 let opened = began.elapsed();
-                let backing = ChainBacking::new(reader);
+                let waiting = self.waiting_reads(
+                    broker,
+                    layer_objects(&document, &copies),
+                    crate::metrics::WaitingKind::Disk,
+                );
+                let backing = ChainBacking::waiting(reader, waiting);
                 let block_bytes = read_block_bytes(document.logical_block_size);
                 let record = Arc::new(ReadRecord::new(backing.size().div_ceil(block_bytes)));
                 let recorded: Box<dyn BlockBacking> = Box::new(RecordedDisk {
@@ -740,7 +803,12 @@ impl<P: DevicePlane> DeviceDriver<P> {
                     |wanted| read_granted_at_once(broker, &copies, wanted),
                     |object| broker.byte_source(granted(object, &copies), ReadKind::Guest),
                 )?;
-                (document, Box::new(ChainBacking::new(reader)))
+                let waiting = self.waiting_reads(
+                    broker,
+                    layer_objects(&document, &copies),
+                    crate::metrics::WaitingKind::Image,
+                );
+                (document, Box::new(ChainBacking::waiting(reader, waiting)))
             }
         };
         let block_bytes = read_block_bytes(document.logical_block_size);
@@ -787,6 +855,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
             events: ctx.events.clone(),
             liveness: Arc::clone(&ctx.liveness),
             place: ctx.place.clone(),
+            first: ctx.resume.is_none(),
         };
         let mut founded = None;
         let membership = self.images.found_or_join(
@@ -801,8 +870,16 @@ impl<P: DevicePlane> DeviceDriver<P> {
                     |wanted| read_granted_at_once(broker, &copies, wanted),
                     |object| broker.byte_source(granted(object, &copies), ReadKind::Guest),
                 )?;
-                let (device, record) =
-                    self.bring_image(Box::new(ChainBacking::new(reader)), ctx, resume)?;
+                let waiting = self.waiting_reads(
+                    broker,
+                    layer_objects(&document, &copies),
+                    crate::metrics::WaitingKind::Image,
+                );
+                let (device, record) = self.bring_image(
+                    Box::new(ChainBacking::waiting(reader, waiting)),
+                    ctx,
+                    resume,
+                )?;
                 founded = Some(document);
                 Ok(shared::Founded {
                     device,
@@ -850,6 +927,25 @@ impl<P: DevicePlane> DeviceDriver<P> {
         })
     }
 
+    /// What lets a chain's device reads that wait on a fetch run as tasks of the device reads'
+    /// runtime: `objects` warmed through `broker`, their buffers in the room every device's
+    /// waiting reads share, a read that must block on the serving runtime's blocking threads.
+    fn waiting_reads(
+        &self,
+        broker: &RangeBroker,
+        objects: Vec<ObjectRef>,
+        kind: crate::metrics::WaitingKind,
+    ) -> WaitingReads {
+        WaitingReads {
+            broker: broker.clone(),
+            objects,
+            runtime: self.device_reads.clone(),
+            room: self.room.clone(),
+            blocking: self.runtime.clone(),
+            kind,
+        }
+    }
+
     /// Brings an image's device serving `backing` up in the disk's shape, or takes the one
     /// `resume` names back.
     fn bring_image(
@@ -859,12 +955,11 @@ impl<P: DevicePlane> DeviceDriver<P> {
         resume: Option<&DeviceRecord>,
     ) -> Result<(Box<dyn PlaneDevice>, DeviceRecord)> {
         let size = backing.size();
-        let counted: Box<dyn BlockBacking> = Box::new(Counted {
-            inner: backing,
-            liveness: Arc::clone(&ctx.liveness),
-            backing: ctx.backing,
-            failed: std::sync::atomic::AtomicU64::new(0),
-        });
+        let counted: Box<dyn BlockBacking> = Box::new(Counted::new(
+            backing,
+            Arc::clone(&ctx.liveness),
+            ctx.backing,
+        ));
         match resume {
             Some(record) => {
                 if record.size != size {
@@ -906,12 +1001,11 @@ impl<P: DevicePlane> DeviceDriver<P> {
         ctx: &OpenContext,
     ) -> Result<(Box<dyn PlaneDevice>, DeviceRecord)> {
         let size = backing.size();
-        let counted: Box<dyn BlockBacking> = Box::new(Counted {
-            inner: backing,
-            liveness: Arc::clone(&ctx.liveness),
-            backing: ctx.backing,
-            failed: std::sync::atomic::AtomicU64::new(0),
-        });
+        let counted: Box<dyn BlockBacking> = Box::new(Counted::new(
+            backing,
+            Arc::clone(&ctx.liveness),
+            ctx.backing,
+        ));
         let device = match &ctx.resume {
             Some(record) => {
                 if record.size != size {
@@ -995,6 +1089,7 @@ impl<P: DevicePlane> BackingDriver for DeviceDriver<P> {
             events: ctx.events.clone(),
             liveness: Arc::clone(&ctx.liveness),
             place: ctx.place.clone(),
+            first: ctx.resume.is_none(),
         };
         let shared = Arc::clone(&self.shared);
         // A part over no base the opener maps presents its base too: the generations below the
@@ -1043,6 +1138,7 @@ impl<P: DevicePlane> BackingDriver for DeviceDriver<P> {
         if ctx.resume.is_none() {
             if !spec.manifest.is_empty() {
                 self.disks.not_founding(&disks::disk_key(
+                    &spec.source,
                     &spec.manifest,
                     spec.read_admission.as_ref(),
                     self.settings.disk,
@@ -1149,7 +1245,11 @@ impl<P: DevicePlane> DeviceDriver<P> {
                     .collect();
                 read_granted_at_once(&broker, &copies, &wanted)
             },
-            |object| broker.byte_source(granted(object, &copies), ReadKind::Guest),
+            // Each generation's data object is named under its grant's copy once, here: every
+            // read and warm of it after (waiting reads, the playback's warms) carries the copy,
+            // so bytes only the durable origin holds can be fetched.
+            |object| granted(object, &copies),
+            |object| broker.byte_source(object, ReadKind::Guest),
         )?;
         let opened_in = began.elapsed();
         // A replacement that takes the device back, and a pager's take-over, play nothing back.
@@ -1190,12 +1290,14 @@ impl<P: DevicePlane> DeviceDriver<P> {
         // The chain's objects are held from now until the prefault ends: a fill of one waits.
         let hold =
             (!prefault.is_empty()).then(|| broker.engine().settling().hold(source.objects()));
+        // The fetch and its warms run on the serving runtime: the device reads' runtime is
+        // left to guest reads that wait.
         let fetch = playback::fetch(
             &source,
             Arc::new(broker.clone()),
             &prefault,
             broker.engine().scheduler().settings().background_budget,
-            &self.device_reads,
+            &self.runtime,
         );
         let reads = (kind == DeviceKind::Whole).then(|| {
             Arc::new(ReadRecord::new(
@@ -1213,7 +1315,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
             Arc::clone(&source),
             waiting,
             self.device_reads.clone(),
-            Arc::clone(&self.room),
+            self.room.clone(),
         );
         let backing: Box<dyn BlockBacking> = match &reads {
             Some(reads) => Box::new(Recorded {
@@ -1243,11 +1345,8 @@ impl<P: DevicePlane> DeviceDriver<P> {
         } else {
             &agentrun_ublk::READ_AHEAD_AGAIN
         };
-        device.give_read_ahead(
-            settings.memory_read_ahead_sectors(),
-            again,
-            &self.device_reads,
-        );
+        // Setting read-ahead again is a timed write of the device's queue, not a guest read.
+        device.give_read_ahead(settings.memory_read_ahead_sectors(), again, &self.runtime);
         if !prefault.is_empty() {
             match device.open_block() {
                 Ok(block) => playback::start(
@@ -1263,7 +1362,8 @@ impl<P: DevicePlane> DeviceDriver<P> {
                         agentrun_pager::NODE_PREFAULT_READS,
                     ),
                     Arc::clone(&self.prefault),
-                    fetch.map(|fetch| (fetch, self.device_reads.clone())),
+                    // The prefault waits for the fetch on the runtime it was spawned on.
+                    fetch.map(|fetch| (fetch, self.runtime.clone())),
                     hold,
                 ),
                 Err(error) => {

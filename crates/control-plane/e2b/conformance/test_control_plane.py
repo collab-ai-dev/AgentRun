@@ -6,6 +6,7 @@ import os
 import secrets
 
 from e2b import (
+    ALL_TRAFFIC,
     AuthenticationException,
     Sandbox,
     SandboxException,
@@ -13,6 +14,7 @@ from e2b import (
     SandboxQuery,
     SandboxState,
 )
+from packaging.version import Version
 
 import target
 from target import Skip, check, equal, eventually, left, near, raises, settles
@@ -60,10 +62,14 @@ def case_create():
     equal(info.sandbox_id, sbx.sandbox_id, "the detail's sandbox ID")
     equal(info.state, RUNNING, "the state")
     equal(info.metadata, target.labels(suite="create"), "the metadata")
-    check(info.cpu_count >= 1 and info.memory_mb >= 1, f"the size: {info.cpu_count} vCPU, {info.memory_mb} MiB")
+    check(info.cpu_count >= 1 and info.memory_mb >= 128, f"the size: {info.cpu_count} vCPU, {info.memory_mb} MiB")
     check(info.template_id, "no template ID")
     check(info.envd_version, "no daemon release")
+    check(Version(info.envd_version) >= Version("0.1.0"), f"the daemon release {info.envd_version} is below 0.1.0")
+    equal(info.lifecycle, {"on_timeout": "kill", "auto_resume": False}, "the default lifecycle")
     near(left(info.end_at), 120, "seconds to the deadline")
+    lived = (info.end_at - info.started_at).total_seconds()
+    check(120 <= lived <= 180, f"the deadline is {lived:.0f} s after the start, not 120 to 180")
     return f"{info.cpu_count} vCPU, {info.memory_mb} MiB, envd {info.envd_version}"
 
 
@@ -84,8 +90,9 @@ def case_create_from_the_snapshot_template():
 
 def case_a_create_restores_the_startup_snapshot():
     raise Skip(
-        "not served: the API server's facade reports no startup checkpoint ready, so a create of a template "
-        "with one boots it, and no answer the SDK reads tells a restore from a boot"
+        "not observable: the facade restores a ready startup checkpoint (its unit test "
+        "a_ready_startup_checkpoint_makes_the_start_a_restore_of_the_exact_version), and no answer the SDK reads "
+        "tells a restore from a boot; data_plane.a_restored_daemon_accepts_a_credential_of_its_own is the live check"
     )
 
 
@@ -121,6 +128,24 @@ def case_pause_at_the_deadline():
     raises(SandboxNotFoundException, lambda: Sandbox.set_timeout(sbx.sandbox_id, 60))
     Sandbox.connect(sbx.sandbox_id, timeout=60)
     equal(sbx.get_info().state, RUNNING, "the state after a connect")
+
+
+# ---------------------------------------------------------------- egress shapes
+
+
+def case_egress_deny_all_with_hosts_and_domains_is_served():
+    sbx = target.create(network={"deny_out": [ALL_TRAFFIC], "allow_out": ["1.1.1.1", "10.0.0.0/8", "example.com"]})
+    equal(sbx.get_info().state, RUNNING, "the state")
+
+
+def case_egress_denied_ranges_with_allowed_holes_are_served():
+    sbx = target.create(network={"deny_out": ["10.0.0.0/8"], "allow_out": ["10.1.0.0/16"]})
+    equal(sbx.get_info().state, RUNNING, "the state")
+
+
+def case_egress_an_allow_list_alone_is_served():
+    sbx = target.create(network={"allow_out": ["1.1.1.1"]})
+    equal(sbx.get_info().state, RUNNING, "the state")
 
 
 # ---------------------------------------------------------------- list and query
@@ -264,7 +289,13 @@ def case_refusal_an_unserved_field():
 
 
 def case_refusal_a_domain_without_a_deny_all():
-    raises(SandboxException, lambda: target.create(network={"allow_out": ["example.com"]}), "400:")
+    error = raises(SandboxException, lambda: target.create(network={"allow_out": ["example.com"]}), "400:")
+    check("ALL_TRAFFIC" in str(error), f"the refusal does not name ALL_TRAFFIC: {error}")
+
+
+def case_refusal_an_entry_that_is_no_address_cidr_or_domain():
+    error = raises(SandboxException, lambda: target.create(network={"deny_out": ["not an address"]}), "400:")
+    check("not an address" in str(error), f"the refusal does not name the entry: {error}")
 
 
 def case_refusal_a_timeout_out_of_range():
@@ -302,6 +333,9 @@ CASES = [
     case_set_timeout,
     case_kill_at_the_deadline,
     case_pause_at_the_deadline,
+    case_egress_deny_all_with_hosts_and_domains_is_served,
+    case_egress_denied_ranges_with_allowed_holes_are_served,
+    case_egress_an_allow_list_alone_is_served,
     case_list_by_metadata,
     case_list_by_state,
     case_list_by_page,
@@ -318,6 +352,7 @@ CASES = [
     case_refusal_a_template_without_the_daemon,
     case_refusal_an_unserved_field,
     case_refusal_a_domain_without_a_deny_all,
+    case_refusal_an_entry_that_is_no_address_cidr_or_domain,
     case_refusal_a_timeout_out_of_range,
     case_refusal_a_reserved_environment_name,
     case_refusal_a_body_above_the_limit,

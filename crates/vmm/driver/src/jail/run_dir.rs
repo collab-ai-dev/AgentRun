@@ -31,6 +31,9 @@ pub const VSOCK_SOCKET: &str = "vsock.sock";
 pub const RUN_DIR_MODE: u32 = 0o711;
 /// The `vmm/` directory's mode.
 pub const VMM_SUBDIR_MODE: u32 = 0o700;
+/// A desktop guest's framebuffer: a link to the file its VMM maps, which lies in the node's
+/// display directory.
+pub const FRAMEBUFFER_LINK: &str = "framebuffer";
 
 /// One VM's run directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,6 +91,11 @@ impl RunDir {
         self.path.join(VMM_SUBDIR)
     }
 
+    /// The link to a desktop guest's framebuffer.
+    pub fn framebuffer(&self) -> PathBuf {
+        self.path.join(FRAMEBUFFER_LINK)
+    }
+
     /// Makes the run directory, mode 0711, and its `vmm/` directory, mode 0700, owned by the
     /// VMM's account where one is given (only user 0 can give it).
     pub fn create(&self, vmm_owner: Option<(u32, u32)>) -> io::Result<()> {
@@ -130,7 +138,8 @@ impl RunDir {
         fs::remove_dir(&vmm)
     }
 
-    /// Removes the run directory and everything in it.
+    /// Removes the run directory and everything in it, and the framebuffer its link names: the
+    /// file is the run's, and holds its memory until it goes.
     pub fn remove(&self) -> io::Result<()> {
         crate::discovery::remove_run_dir(&self.path)
     }

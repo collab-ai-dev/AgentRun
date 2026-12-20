@@ -404,6 +404,8 @@ fn a_publication_with_its_source_s_memory_refuses_a_scratch_disk_untouched() {
         snapshot_policy: SnapshotPolicy::Excluded,
         device_profile: None,
         cache: None,
+        cache_secs: None,
+        cache_lookups: None,
     })
     .unwrap();
     node.engine()

@@ -96,6 +96,8 @@ use crate::logger::{IncMetric, debug, error, info, warn};
 use crate::utils::wrap_usize_to_u32;
 use crate::vstate::memory::GuestMemoryMmap;
 
+mod half_close;
+
 /// Trait that vsock connection backends need to implement.
 ///
 /// Used as an alias for `ReadVolatile + Write + WriteVolatile + AsRawFd`
@@ -139,6 +141,8 @@ pub struct VsockConnection<S: VsockConnectionBackend> {
     /// Instant when this connection should be scheduled for immediate termination, due to some
     /// timeout condition having been fulfilled.
     expiry: Option<Instant>,
+    /// What the connection knows of the host stream's two halves.
+    half_close: half_close::HalfClose,
 }
 
 impl<S> VsockChannel for VsockConnection<S>
@@ -194,6 +198,10 @@ where
             return Ok(());
         }
 
+        if self.host_hung_up_after_half_close(&mut pkt.hdr) {
+            return Ok(());
+        }
+
         if self.pending_rx.remove(PendingRx::Rw) {
             // We're due to produce a data packet, by reading the data from the host-side
             // Unix socket.
@@ -224,6 +232,10 @@ where
 
             // Read data from the stream straight to the RX buffer, for maximum throughput.
             match pkt.read_at_offset_from(mem, &mut self.stream, 0, max_len) {
+                Ok(0) if !self.half_close.hung_up() => {
+                    self.host_half_closed(&mut pkt.hdr);
+                    return Ok(());
+                }
                 Ok(read_cnt) => {
                     if read_cnt == 0 {
                         // A 0-length read means the host stream was closed down. In that case,
@@ -301,6 +313,8 @@ where
         METRICS.tx_packets_count.inc();
 
         match self.state {
+            ConnState::LocalHalfClosed => self.send_pkt_to_half_closed(pkt),
+
             // Most frequent case: this is an established connection that needs to forward some
             // data to the host stream. Also works for a connection that has begun shutting
             // down, but the peer still has some data to send.
@@ -397,6 +411,7 @@ where
                 );
             }
         };
+        self.pass_guest_shutdown(&pkt.hdr);
     }
 
     /// Check if the connection has any pending packet addressed to the peer.
@@ -439,6 +454,7 @@ where
         // stream, unless we're in a state which doesn't allow moving data from host to guest.
         match self.state {
             ConnState::Killed | ConnState::LocalClosed | ConnState::PeerClosed(true, _) => (),
+            ConnState::LocalHalfClosed => self.half_close.poll(&mut evset),
             _ if self.need_credit_update_from_peer() => (),
             // An `Rw` indication means the host stream is readable and its data is waiting to
             // be delivered to the guest by `recv_pkt`, which needs a guest RX buffer. While
@@ -453,6 +469,8 @@ where
 
     /// Notify the connection about an event (or set of events) that it was interested in.
     fn notify(&mut self, evset: EventSet) {
+        self.note_hang_up(evset);
+
         if evset.contains(EventSet::IN) {
             // Data can be read from the host stream. Setting a Rw pending indication, so that
             // the muxer will know to call `recv_pkt()` later.
@@ -499,6 +517,7 @@ where
                 // can safely send more data our way.
                 self.pending_rx.insert(PendingRx::CreditUpdate);
             }
+            self.shut_host_write();
         }
     }
 }
@@ -531,6 +550,7 @@ where
             last_fwd_cnt_to_peer: Wrapping(0),
             pending_rx: PendingRxSet::from(PendingRx::Response),
             expiry: None,
+            half_close: half_close::HalfClose::default(),
         }
     }
 
@@ -557,6 +577,7 @@ where
             last_fwd_cnt_to_peer: Wrapping(0),
             pending_rx: PendingRxSet::from(PendingRx::Request),
             expiry: None,
+            half_close: half_close::HalfClose::default(),
         }
     }
 
@@ -1189,6 +1210,7 @@ mod tests {
         stream.read_state = StreamState::Closed;
         ctx.set_stream(stream);
         ctx.notify_epollin();
+        ctx.conn.notify(EventSet::HANG_UP);
         ctx.recv();
         // When the host-side stream is closed, we can neither send not receive any more data.
         // Therefore, the vsock shutdown packet that we'll deliver to the guest must contain both

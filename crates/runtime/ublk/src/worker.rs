@@ -13,6 +13,8 @@
 //! The thread runs over any [`QueueRing`]: the kernel's ring and mapped descriptors on Linux,
 //! a fake in tests. Request data moves by user copy on the queue's character device.
 
+use std::collections::VecDeque;
+use std::fmt;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -30,7 +32,7 @@ use parking_lot::{Condvar, Mutex};
 use snafu::ResultExt;
 
 use crate::error::{ControlGoneSnafu, IoSnafu, Result};
-use crate::metrics::{METRICS, ReadPath, ReadStep, ThreadKind};
+use crate::metrics::{METRICS, ReadPath, ReadStep, ThreadKind, UblkMetrics};
 use crate::queue::{QueueState, TagEvent, TagState, command_token, split_token};
 use crate::request::{
     Answer, BackendSlot, Bound, Detached, Handed, IoOp, errno, is_large_read, map_request, serve,
@@ -45,9 +47,6 @@ pub const INLINE_BUDGET: Duration = Duration::from_micros(100);
 /// The user data of the wake descriptor's poll.
 const WAKE: u64 = u64::MAX;
 
-/// The ring threads this process runs.
-static RING_THREADS: AtomicU64 = AtomicU64::new(0);
-
 /// A read the device I/O pool serves.
 struct PoolJob {
     bound: Arc<Bound>,
@@ -58,39 +57,96 @@ struct PoolJob {
     queued: Instant,
 }
 
+/// The reads handed to the device I/O pool and not yet taken, and whether the pool closed.
+#[derive(Default)]
+struct PoolState {
+    jobs: VecDeque<PoolJob>,
+    closed: bool,
+}
+
+/// What the pool's threads share: its queue, the condition a thread waits on for a job, and
+/// where the pool, its threads and the ring threads it serves are counted.
+struct PoolShared {
+    state: Mutex<PoolState>,
+    ready: Condvar,
+    metrics: &'static UblkMetrics,
+}
+
+impl PoolShared {
+    /// Takes the oldest job, waiting while there is none; `None` once the pool closed and its
+    /// queue is empty.
+    fn next(&self) -> Option<PoolJob> {
+        let mut state = self.state.lock();
+        loop {
+            if let Some(job) = state.jobs.pop_front() {
+                self.metrics.pool_queued(state.jobs.len() as u64);
+                return Some(job);
+            }
+            if state.closed {
+                return None;
+            }
+            self.ready.wait(&mut state);
+        }
+    }
+
+    /// Ends the pool: its threads serve what is queued, then end.
+    fn close(&self) {
+        self.state.lock().closed = true;
+        self.ready.notify_all();
+    }
+}
+
 /// The device I/O pool: threads, shared by every ring thread of the process, that serve the
 /// reads no backing detaches, each on a thread that may block.
-#[derive(Debug)]
 pub struct ReadPool {
-    jobs: Mutex<Option<Sender<PoolJob>>>,
+    shared: Arc<PoolShared>,
     threads: usize,
-    /// Reads handed to it and not yet taken.
-    queued: Arc<AtomicU64>,
+}
+
+impl fmt::Debug for ReadPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReadPool")
+            .field("threads", &self.threads)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ReadPool {
     /// Starts a pool of `threads` threads (at least one), named `ublk-io-<n>`.
     pub fn start(threads: usize) -> Result<Arc<Self>> {
+        Self::start_counted(threads, &METRICS)
+    }
+
+    /// Starts the pool, counting its reads and threads, and its ring threads', in `metrics`.
+    pub(crate) fn start_counted(
+        threads: usize,
+        metrics: &'static UblkMetrics,
+    ) -> Result<Arc<Self>> {
         let threads = threads.max(1);
-        let (tx, rx) = mpsc::channel::<PoolJob>();
-        let rx = Arc::new(Mutex::new(rx));
-        let queued = Arc::new(AtomicU64::new(0));
+        let shared = Arc::new(PoolShared {
+            state: Mutex::new(PoolState::default()),
+            ready: Condvar::new(),
+            metrics,
+        });
         for n in 0..threads {
-            let rx = Arc::clone(&rx);
-            let queued = Arc::clone(&queued);
-            std::thread::Builder::new()
+            let worker = Arc::clone(&shared);
+            metrics.threads(ThreadKind::Pool, 1);
+            let spawned = std::thread::Builder::new()
                 .name(format!("ublk-io-{n}"))
-                .spawn(move || pool_thread(&rx, &queued))
-                .context(IoSnafu {
+                .spawn(move || {
+                    pool_thread(&worker);
+                    metrics.threads(ThreadKind::Pool, -1);
+                });
+            if let Err(error) = spawned {
+                metrics.threads(ThreadKind::Pool, -1);
+                // The threads already started end with the pool that failed to start.
+                shared.close();
+                return Err(error).context(IoSnafu {
                     op: "spawn a device I/O thread",
-                })?;
+                });
+            }
         }
-        METRICS.threads(ThreadKind::Pool, threads as u64);
-        Ok(Arc::new(ReadPool {
-            jobs: Mutex::new(Some(tx)),
-            threads,
-            queued,
-        }))
+        Ok(Arc::new(ReadPool { shared, threads }))
     }
 
     /// The pool's threads.
@@ -98,46 +154,32 @@ impl ReadPool {
         self.threads
     }
 
-    /// Hands `job` to the pool; a pool that stopped answers it `EIO` (its channel drops).
+    /// Hands `job` to the pool and wakes one of its threads.
     fn submit(&self, job: PoolJob) {
-        // The count is kept under the pool's lock, as a read is handed and as it is taken.
-        let jobs = self.jobs.lock();
-        if let Some(jobs) = jobs.as_ref() {
-            let queued = self.queued.fetch_add(1, Ordering::Relaxed) + 1;
-            METRICS.pool_queued(queued);
-            if jobs.send(job).is_err() {
-                let left = self
-                    .queued
-                    .fetch_sub(1, Ordering::Relaxed)
-                    .saturating_sub(1);
-                METRICS.pool_queued(left);
-            }
+        let mut state = self.shared.state.lock();
+        if state.closed {
+            // Dropped, it answers its read `EIO`.
+            return;
         }
+        state.jobs.push_back(job);
+        self.shared.metrics.pool_queued(state.jobs.len() as u64);
+        drop(state);
+        self.shared.ready.notify_one();
     }
 }
 
 impl Drop for ReadPool {
-    /// The pool's threads end once their channel closes.
+    /// The pool's threads serve what is queued, then end; none is waited for, as one may be
+    /// held by a read that waits.
     fn drop(&mut self) {
-        self.jobs.lock().take();
+        self.shared.close();
     }
 }
 
-fn pool_thread(jobs: &Mutex<Receiver<PoolJob>>, queued: &AtomicU64) {
-    loop {
-        let job = {
-            // The count is kept under the pool's lock, as a read is handed and as it is taken.
-            let held = jobs.lock();
-            let job = held.recv();
-            if job.is_ok() {
-                let left = queued.fetch_sub(1, Ordering::Relaxed).saturating_sub(1);
-                METRICS.pool_queued(left);
-            }
-            job
-        };
-        let Ok(job) = job else {
-            return;
-        };
+/// A pool thread: serves jobs until the pool closes.
+fn pool_thread(shared: &PoolShared) {
+    let metrics = shared.metrics;
+    while let Some(job) = shared.next() {
         let PoolJob {
             bound,
             offset,
@@ -145,18 +187,19 @@ fn pool_thread(jobs: &Mutex<Receiver<PoolJob>>, queued: &AtomicU64) {
             done,
             queued: handed,
         } = job;
-        // Its wait for a place is its pool step.
-        METRICS.pool_wait(handed.elapsed());
         let began = Instant::now();
+        metrics.pool_wait(began.saturating_duration_since(handed));
         let mut buf = done.buffer(length);
         let read = catch_unwind(AssertUnwindSafe(|| {
             bound.backing().read_at(offset, &mut buf)
         }));
+        // Its pool step runs from the thread's first look at it to its answer.
+        metrics.read_step(ReadStep::Pool, began.elapsed());
         match read {
             Ok(read) => done.finish(buf, read),
             Err(_) => done.panicked(),
         }
-        METRICS.busy(ThreadKind::Pool, began.elapsed());
+        metrics.busy(ThreadKind::Pool, began.elapsed());
     }
 }
 
@@ -310,16 +353,18 @@ impl QueueThread {
         let (tx, rx) = mpsc::channel();
         let thread_queues = Arc::clone(&queues);
         let notifier = Arc::clone(&notify);
-        METRICS.threads(
-            ThreadKind::Ring,
-            RING_THREADS.fetch_add(1, Ordering::Relaxed) + 1,
-        );
+        let metrics = pool.shared.metrics;
+        metrics.threads(ThreadKind::Ring, 1);
         let thread = std::thread::Builder::new()
             .name(name)
-            .spawn(move || Worker::new(ring, poll, notifier, thread_queues, pool).run(rx))
+            .spawn(move || {
+                Worker::new(ring, poll, notifier, thread_queues, pool).run(rx);
+                metrics.threads(ThreadKind::Ring, -1);
+            })
             .context(IoSnafu {
                 op: "spawn a ublk ring thread",
-            })?;
+            })
+            .inspect_err(|_| metrics.threads(ThreadKind::Ring, -1))?;
         Ok(QueueThread {
             commands: Some(tx),
             wake: notify,
@@ -391,6 +436,8 @@ struct Worker<R: QueueRing> {
     epoch: Instant,
     buffer: Vec<u8>,
     pool: Arc<ReadPool>,
+    /// Where its reads and its busy time are counted: its pool's.
+    metrics: &'static UblkMetrics,
     answers: Receiver<Answered>,
     answer_tx: Sender<Answered>,
     generations: u64,
@@ -409,6 +456,7 @@ impl<R: QueueRing> Worker<R> {
         pool: Arc<ReadPool>,
     ) -> Self {
         let (answer_tx, answers) = mpsc::channel();
+        let metrics = pool.shared.metrics;
         Worker {
             ring,
             wake,
@@ -418,6 +466,7 @@ impl<R: QueueRing> Worker<R> {
             epoch: Instant::now(),
             buffer: Vec::new(),
             pool,
+            metrics,
             answers,
             answer_tx,
             generations: 0,
@@ -454,7 +503,7 @@ impl<R: QueueRing> Worker<R> {
             }
             // The pass that ends here served whatever the last wait brought.
             if let Some(from) = self.serving_from.take() {
-                METRICS.busy(ThreadKind::Ring, from.elapsed());
+                self.metrics.busy(ThreadKind::Ring, from.elapsed());
             }
             // The budget of reads tried on this thread is charged again from here.
             self.spent = Duration::ZERO;
@@ -466,6 +515,10 @@ impl<R: QueueRing> Worker<R> {
                     self.finish(index, QueueEnd::Failed { errno: errno::EIO });
                 }
                 return;
+            }
+            if want == 0 {
+                // No poll armed and none waited for: let other threads run before the next try.
+                std::thread::yield_now();
             }
             self.serving_from = Some(Instant::now());
             completions.clear();
@@ -664,21 +717,22 @@ impl<R: QueueRing> Worker<R> {
             let tried = catch_unwind(AssertUnwindSafe(|| {
                 bound.backing().read_now(request.offset, out)
             }));
-            self.spent += began.elapsed();
+            // The budget counts every try; the ring step only the tries that answer.
             let on_ring = began.elapsed();
-            METRICS.read_step(ReadStep::Ring, on_ring);
+            self.spent += on_ring;
             match tried {
                 Ok(Ok(true)) => {
+                    self.metrics.read_step(ReadStep::Ring, on_ring);
                     let data = self.buffer.get(..length).unwrap_or_default();
                     // The read's counts are added before the commit that answers it.
-                    METRICS.read(ReadPath::Ring);
+                    self.metrics.read(ReadPath::Ring);
                     let commit = Instant::now();
                     let answer = if copy_out(&slot.spec.device, data, at) {
                         request.length as i32
                     } else {
                         -errno::EIO
                     };
-                    METRICS.read_step(ReadStep::Commit, commit.elapsed());
+                    self.metrics.read_step(ReadStep::Commit, commit.elapsed());
                     return Started::Answered(answer);
                 }
                 Ok(Ok(false)) => tried_here = true,
@@ -694,22 +748,24 @@ impl<R: QueueRing> Worker<R> {
             bound.backing().read_detached(request.offset, length, done)
         }));
         match handed {
-            Ok(Handed::Started) => METRICS.read(if tried_here {
+            Ok(Handed::Started) => self.metrics.read(if tried_here {
                 ReadPath::RingThenDetached
             } else {
                 ReadPath::Detached
             }),
             Ok(Handed::NotStarted(done)) => {
-                METRICS.read(if tried_here {
+                self.metrics.read(if tried_here {
                     ReadPath::RingThenPool
                 } else {
                     ReadPath::Pool
                 });
+                // The pool reads it with `read_at`, where the backing counts it: the looks
+                // its wrappers attached to the channel would count it a second time.
                 self.pool.submit(PoolJob {
                     bound,
                     offset: request.offset,
                     length,
-                    done,
+                    done: done.uninspected(),
                     queued: Instant::now(),
                 });
             }
@@ -750,7 +806,7 @@ impl<R: QueueRing> Worker<R> {
             answer,
             at,
         } = answered;
-        METRICS.read_step(ReadStep::Back, at.elapsed());
+        self.metrics.read_step(ReadStep::Back, at.elapsed());
         let commit = Instant::now();
         let Some(slot) = self
             .slots
@@ -782,7 +838,7 @@ impl<R: QueueRing> Worker<R> {
             Answer::Failed { .. } => answer.result(),
         };
         SPARES.here().give_back(buf);
-        METRICS.read_step(ReadStep::Commit, commit.elapsed());
+        self.metrics.read_step(ReadStep::Commit, commit.elapsed());
         self.commit(index, tag, result);
         self.end_if_done(index);
     }

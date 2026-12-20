@@ -51,6 +51,65 @@ fn a_buffer_given_back_is_taken_again_with_its_allocation() {
 }
 
 #[test]
+fn a_buffer_given_back_on_another_thread_is_taken_again() {
+    let pool = Arc::new(BufferPool::new(32 << 20));
+    let buffer = pool.take(64 << 10);
+    let at = buffer.as_ptr() as usize;
+    // Another thread drops it, into a shard that is not this thread's.
+    let other = Arc::clone(&pool);
+    std::thread::spawn(move || other.give_back(buffer))
+        .join()
+        .unwrap();
+    assert_eq!(pool.kept_bytes(), 64 << 10);
+    let again = pool.take(64 << 10);
+    assert_eq!(again.as_ptr() as usize, at, "the allocation is reused");
+    assert_eq!(pool.kept_bytes(), 0);
+}
+
+#[test]
+fn the_pool_keeps_no_more_than_its_bound() {
+    let pool = Arc::new(BufferPool::with_shards(256 << 10, 4));
+    let mut ours: Vec<Vec<u8>> = (0..12).map(|_| pool.take(64 << 10)).collect();
+    // Half given back on another thread, half on this one: each shard keeps one, the rest go.
+    let theirs = ours.split_off(6);
+    let other = Arc::clone(&pool);
+    std::thread::spawn(move || {
+        for buffer in theirs {
+            other.give_back(buffer);
+        }
+    })
+    .join()
+    .unwrap();
+    for buffer in ours {
+        pool.give_back(buffer);
+    }
+    assert_eq!(pool.kept_bytes(), 256 << 10);
+    let held: usize = pool.shards.iter().map(|shard| shard.0.lock().kept).sum();
+    assert_eq!(held, 256 << 10);
+    assert!(
+        pool.shards
+            .iter()
+            .all(|shard| shard.0.lock().kept <= 64 << 10)
+    );
+}
+
+#[test]
+fn an_empty_buffer_reuses_an_allocation_and_zeroes_nothing() {
+    let pool = BufferPool::with_shards(1 << 20, 1);
+    let mut first = pool.take(64 << 10);
+    first[0] = 9;
+    let at = first.as_ptr();
+    pool.give_back(first);
+    let again = pool.take_empty(60 << 10);
+    assert_eq!(again.as_ptr(), at);
+    assert!(again.is_empty());
+    assert!(again.capacity() >= 64 << 10);
+    let fresh = pool.take_empty(10 << 10);
+    assert!(fresh.is_empty());
+    assert!(fresh.capacity() >= 16 << 10);
+}
+
+#[test]
 fn give_back_beyond_a_shards_share_frees_the_buffer() {
     let pool = BufferPool::with_shards(128 << 10, 1);
     let a = pool.take(64 << 10);
@@ -78,16 +137,21 @@ fn kept_bytes_account_takes_and_gives() {
 #[test]
 fn two_threads_take_from_different_shards() {
     let pool = Arc::new(BufferPool::with_shards(4 << 20, 64));
+    let allocated = Arc::new(Barrier::new(2));
     let given = Arc::new(Barrier::new(2));
     let taken = Arc::new(Barrier::new(2));
     let threads: Vec<_> = (0..2)
         .map(|_| {
             let pool = Arc::clone(&pool);
+            let allocated = Arc::clone(&allocated);
             let given = Arc::clone(&given);
             let taken = Arc::clone(&taken);
             std::thread::spawn(move || {
                 let buffer = pool.take(64 << 10);
                 let at = buffer.as_ptr() as usize;
+                // Both allocate before either gives back: a take finds another shard's buffer
+                // where its own has none.
+                allocated.wait();
                 pool.give_back(buffer);
                 given.wait();
                 // Each thread finds the buffer it gave back in its own shard.
@@ -105,14 +169,54 @@ fn two_threads_take_from_different_shards() {
 
 #[test]
 fn a_decoded_block_returns_its_buffer_on_drop() {
-    // The process pool is shared with every other test thread: count on this thread's shard
-    // through the allocation it hands back.
-    let buffer = Decoded::buffer(32 << 10);
-    let at = buffer.as_ptr();
-    let decoded = Decoded::from(buffer);
-    assert_eq!(decoded.len(), 32 << 10);
-    assert!(decoded.capacity() >= 32 << 10);
-    drop(decoded);
-    let again = Decoded::buffer(32 << 10);
-    assert_eq!(again.as_ptr(), at);
+    // The process pool is shared with every other test thread, any of which may take a buffer
+    // from this thread's shard between the drop and the take: one of a few tries reuses it.
+    let reused = (0..4).any(|_| {
+        let buffer = Decoded::buffer(32 << 10);
+        let at = buffer.as_ptr();
+        let decoded = Decoded::from(buffer);
+        assert_eq!(decoded.len(), 32 << 10);
+        assert!(decoded.capacity() >= 32 << 10);
+        drop(decoded);
+        let again = Decoded::from(Decoded::buffer(32 << 10));
+        again.as_ptr() == at
+    });
+    assert!(reused);
+}
+
+#[test]
+fn the_kept_total_never_wraps_while_threads_take_and_give_back_at_once() {
+    // One shard: a take on one thread finds the buffer another gave back an instant before.
+    let pool = Arc::new(BufferPool::with_shards(1 << 20, 1));
+    let bound = 1 << 20;
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watcher = {
+        let (pool, done) = (Arc::clone(&pool), Arc::clone(&done));
+        std::thread::spawn(move || {
+            let mut most = 0;
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                most = most.max(pool.kept_bytes());
+            }
+            most
+        })
+    };
+    let workers: Vec<_> = (0..64)
+        .map(|_| {
+            let pool = Arc::clone(&pool);
+            std::thread::spawn(move || {
+                for _ in 0..20_000 {
+                    let buffer = pool.take(4096);
+                    pool.give_back(buffer);
+                }
+            })
+        })
+        .collect();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    let most = watcher.join().unwrap();
+    assert!(most <= bound, "the kept total read {most}, past the bound");
+    let held: usize = pool.shards.iter().map(|shard| shard.0.lock().kept).sum();
+    assert_eq!(pool.kept_bytes(), held);
 }

@@ -310,7 +310,10 @@ fn publish<D: Driver + 'static>(
             },
             checkpoint,
         )?;
-        published.startup = Some(crate::cell::sealed_descriptor(engine, owner, &checkpoint)?);
+        published.startup = Some(staged_under(
+            crate::cell::sealed_descriptor(engine, owner, &checkpoint)?,
+            &mutation,
+        ));
         return Ok(published);
     }
     // The version as the cell will name it: the source's reference with the published root.
@@ -385,8 +388,19 @@ fn publish<D: Driver + 'static>(
     }
     captured?;
     let descriptor = crate::cell::sealed_descriptor(engine, owner, &checkpoint)?;
-    published.startup = Some(descriptor);
+    published.startup = Some(staged_under(descriptor, &mutation));
     Ok(published)
+}
+
+/// The startup checkpoint's descriptor as the cell seals it: the store staged the artifact under
+/// the publication's operation, and the capture journaled one of its own, which no seal of the
+/// artifact names.
+fn staged_under(
+    mut descriptor: internal::SealedArtifactDescriptor,
+    publication: &Mutation,
+) -> internal::SealedArtifactDescriptor {
+    descriptor.operation_id = publication.operation_id.uuid();
+    descriptor
 }
 
 #[cfg(test)]

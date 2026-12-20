@@ -225,6 +225,11 @@ impl QueueRing for FakeRing {
 /// A ring thread over a fake ring, woken through one end of a socket the ring polls the
 /// other end of.
 pub(crate) fn ring_thread(fake: &Fake) -> QueueThread {
+    ring_thread_on(fake, ReadPool::start(4).unwrap())
+}
+
+/// A ring thread over a fake ring that hands its reads to `pool`.
+fn ring_thread_on(fake: &Fake, pool: Arc<ReadPool>) -> QueueThread {
     let (notify, poll) = UnixStream::pair().unwrap();
     notify.set_nonblocking(true).unwrap();
     poll.set_nonblocking(true).unwrap();
@@ -237,7 +242,7 @@ pub(crate) fn ring_thread(fake: &Fake) -> QueueThread {
         Arc::new(OwnedFd::from(notify)),
         Arc::new(OwnedFd::from(poll)),
         "ublk-ring-test".into(),
-        ReadPool::start(4).unwrap(),
+        pool,
     )
     .unwrap()
 }
@@ -891,6 +896,59 @@ fn a_hand_off_the_backing_refuses_goes_to_the_pool_and_one_that_panics_answers_e
     assert_eq!(handle.join(WAIT), Some(QueueEnd::Stopped));
 }
 
+/// A backing that looks at each read it hands back, and counts the reads it reads.
+struct Inspecting {
+    inspected: Arc<std::sync::atomic::AtomicU64>,
+    read: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl BlockBacking for Inspecting {
+    fn size(&self) -> u64 {
+        SIZE
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<(), BoxError> {
+        self.read.fetch_add(1, Ordering::SeqCst);
+        buf.fill((offset / 512) as u8);
+        Ok(())
+    }
+
+    fn read_detached(&self, _offset: u64, _length: usize, done: Detached) -> Handed {
+        let inspected = Arc::clone(&self.inspected);
+        let done = done.inspect(move |_| {
+            inspected.fetch_add(1, Ordering::SeqCst);
+        });
+        Handed::NotStarted(done)
+    }
+}
+
+#[test]
+fn a_read_its_backing_gives_back_runs_no_inspection() {
+    let fake = Fake::default();
+    let thread = ring_thread(&fake);
+    let (file, device) = char_device();
+    let (inspected, read) = (
+        Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        Arc::new(std::sync::atomic::AtomicU64::new(0)),
+    );
+    let backend = Arc::new(BackendSlot::bound(Box::new(Inspecting {
+        inspected: Arc::clone(&inspected),
+        read: Arc::clone(&read),
+    })));
+    let handle = thread.serve(spec(&device, 0, &backend)).unwrap();
+    fake.request(0, 0, desc(UBLK_IO_OP_READ, 24, 8));
+    assert_eq!(fake.commit(0, 0, 1), 4096);
+    assert_eq!(read_back(&file, 0, 0, 4096), vec![24; 4096]);
+    assert_eq!(read.load(Ordering::SeqCst), 1, "the pool read it once");
+    assert_eq!(
+        inspected.load(Ordering::SeqCst),
+        0,
+        "a read given back is counted where it is read, not by the looks on its way"
+    );
+    fake.abort_all(SHAPE.queue_depth, &[0]);
+    assert_eq!(handle.join(WAIT), Some(QueueEnd::Stopped));
+}
+
 #[test]
 fn a_read_answered_on_the_ring_thread_and_one_handed_to_the_pool_are_counted_by_path_and_step() {
     let fake = Fake::default();
@@ -916,7 +974,8 @@ fn a_read_answered_on_the_ring_thread_and_one_handed_to_the_pool_are_counted_by_
     gated.open(4096);
     fake.request(0, 1, desc(UBLK_IO_OP_READ, 8, 8));
     assert_eq!(fake.commit(0, 1, 1), 4096);
-    assert_eq!(METRICS.reads_of(ReadPath::RingThenPool), before.1 + 1);
+    // Other tests hand reads to the pool at once: the count grows by this one at least.
+    assert!(METRICS.reads_of(ReadPath::RingThenPool) > before.1);
     assert!(METRICS.steps_of(ReadStep::Back).0 > 0);
     assert!(
         METRICS.busy_of(ThreadKind::Ring) > before.4,
@@ -925,4 +984,136 @@ fn a_read_answered_on_the_ring_thread_and_one_handed_to_the_pool_are_counted_by_
     assert!(METRICS.busy_of(ThreadKind::Pool) > 0);
     fake.abort_all(SHAPE.queue_depth, &[0]);
     assert_eq!(handle.join(WAIT), Some(QueueEnd::Stopped));
+}
+
+/// A backing that holds nothing on the ring thread and takes `delay` over each read.
+struct Slow {
+    delay: Duration,
+}
+
+impl BlockBacking for Slow {
+    fn size(&self) -> u64 {
+        SIZE
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<(), BoxError> {
+        std::thread::sleep(self.delay);
+        buf.fill((offset / 512) as u8);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_pooled_read_records_its_wait_and_its_pool_step_apart() {
+    static LOCAL: UblkMetrics = UblkMetrics::new();
+    let fake = Fake::default();
+    let thread = ring_thread_on(&fake, ReadPool::start_counted(1, &LOCAL).unwrap());
+    let (file, device) = char_device();
+    let delay = Duration::from_millis(5);
+    let backend = Arc::new(BackendSlot::bound(Box::new(Slow { delay })));
+    let handle = thread.serve(spec(&device, 0, &backend)).unwrap();
+    fake.request(0, 0, desc(UBLK_IO_OP_READ, 16, 8));
+    assert_eq!(fake.commit(0, 0, 1), 4096);
+    assert_eq!(read_back(&file, 0, 0, 4096), vec![16; 4096]);
+
+    // Tried on the ring thread, declined, read on the pool.
+    assert_eq!(LOCAL.reads_of(ReadPath::RingThenPool), 1);
+    let (steps, nanos) = LOCAL.steps_of(ReadStep::Pool);
+    assert_eq!(steps, 1);
+    assert!(
+        nanos >= delay.as_nanos() as u64,
+        "the pool step is the read on the pool thread: {nanos} ns"
+    );
+    assert_eq!(LOCAL.pool_waits(), 1, "its wait for a pool thread, apart");
+    assert_eq!(
+        LOCAL.steps_of(ReadStep::Ring),
+        (0, 0),
+        "a declined ring try is no ring step"
+    );
+    assert_eq!(LOCAL.steps_of(ReadStep::Back).0, 1);
+    fake.abort_all(SHAPE.queue_depth, &[0]);
+    assert_eq!(handle.join(WAIT), Some(QueueEnd::Stopped));
+}
+
+/// Waits until the threads of `kind` counted in `metrics` are `threads`.
+fn wait_for_threads(metrics: &UblkMetrics, kind: ThreadKind, threads: i64) {
+    let deadline = Instant::now() + WAIT;
+    while metrics.threads_of(kind) != threads {
+        assert!(
+            Instant::now() < deadline,
+            "{kind:?} threads stayed at {}, not {threads}",
+            metrics.threads_of(kind)
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn the_thread_gauges_fall_as_threads_end() {
+    static LOCAL: UblkMetrics = UblkMetrics::new();
+    let pool = ReadPool::start_counted(3, &LOCAL).unwrap();
+    assert_eq!(LOCAL.threads_of(ThreadKind::Pool), 3);
+    let first = ring_thread_on(&Fake::default(), Arc::clone(&pool));
+    let second = ring_thread_on(&Fake::default(), Arc::clone(&pool));
+    assert_eq!(LOCAL.threads_of(ThreadKind::Ring), 2);
+
+    // A ring thread is counted out as its drop joins it.
+    drop(first);
+    assert_eq!(LOCAL.threads_of(ThreadKind::Ring), 1);
+    drop(second);
+    assert_eq!(LOCAL.threads_of(ThreadKind::Ring), 0);
+
+    // The pool's threads end on their own once the last holder lets the pool go.
+    drop(pool);
+    wait_for_threads(&LOCAL, ThreadKind::Pool, 0);
+}
+
+/// A backing whose reads each wait at `meeting` until as many reads have arrived as it counts.
+struct Meeting(Arc<std::sync::Barrier>);
+
+impl BlockBacking for Meeting {
+    fn size(&self) -> u64 {
+        SIZE
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<(), BoxError> {
+        self.0.wait();
+        buf.fill((offset / 512) as u8);
+        Ok(())
+    }
+}
+
+#[test]
+fn the_pool_serves_jobs_on_every_thread() {
+    static LOCAL: UblkMetrics = UblkMetrics::new();
+    let pool = ReadPool::start_counted(4, &LOCAL).unwrap();
+    let slot = BackendSlot::bound(Box::new(Meeting(Arc::new(std::sync::Barrier::new(4)))));
+    let (answers, answered) = mpsc::channel();
+    for n in 0..4u64 {
+        let answers = answers.clone();
+        pool.submit(PoolJob {
+            bound: slot.current().unwrap(),
+            offset: n * 4096,
+            length: 4096,
+            done: Detached::new(move |buf, read| {
+                let _ = answers.send((buf, read.is_ok()));
+            }),
+            queued: Instant::now(),
+        });
+    }
+    // Each read waits for the other three: all four are answered only if they run at once.
+    let mut firsts: Vec<u8> = (0..4)
+        .map(|_| {
+            let (buf, read) = answered.recv_timeout(WAIT).unwrap();
+            assert!(read);
+            assert_eq!(buf.len(), 4096);
+            buf[0]
+        })
+        .collect();
+    firsts.sort_unstable();
+    assert_eq!(firsts, [0, 8, 16, 24]);
+    assert_eq!(LOCAL.steps_of(ReadStep::Pool).0, 4);
+
+    drop(pool);
+    wait_for_threads(&LOCAL, ThreadKind::Pool, 0);
 }

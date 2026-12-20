@@ -34,3 +34,30 @@ fn the_columns_sum_kinds_and_take_the_burst_s_growth() {
     );
     assert_eq!(ready_checkpoints(&control_after), 4.0);
 }
+
+#[test]
+fn the_pager_and_the_memory_open_stages_are_columns_of_the_remote_process() {
+    let before = parse(
+        "agentrun_pager_faults_total 10\n\
+         agentrun_pager_pages_served_total 100\n\
+         agentrun_remote_backing_open_wait_micros_total 1000\n\
+         agentrun_remote_unanswered_seconds 0\n",
+    );
+    let after = parse(
+        "agentrun_pager_faults_total 25\n\
+         agentrun_pager_pages_served_total 400\n\
+         agentrun_pager_zero_pages_total 7\n\
+         agentrun_remote_backing_open_wait_micros_total 4500\n\
+         agentrun_remote_unanswered_seconds 2\n",
+    );
+    let empty = parse("");
+    let reduced = reduce((&empty, &empty), (&before, &after));
+    assert_eq!(reduced["pager_faults"], 15.0);
+    assert_eq!(reduced["pager_pages_served"], 300.0);
+    assert_eq!(reduced["pager_zero_pages"], 7.0);
+    assert_eq!(reduced["backing_open_wait_us"], 3500.0);
+    assert_eq!(
+        reduced["unanswered_seconds"], 2.0,
+        "a gauge is read after the burst"
+    );
+}

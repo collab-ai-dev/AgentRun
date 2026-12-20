@@ -111,9 +111,14 @@ node's); a guest of another architecture than the node's is `node_infeasible`. A
 disk with no kernel; the driver's description check refuses a backend that boots none. The root and each image are decoded into the
 decoded store by their assembly; the pool keeps each pinned file as `<data dir>/tools/<hex>.img`, fetched at its copy, hashed before it is
 placed and made `0444`; a held template's start reads no document. Every boot records its tools image's digest on the row, which the
-facade reads. **Meanwhile**: the pool evicts nothing and the push owner does not hold the images of staged and active releases ahead of
-starts; a registered start carries no application, no sentry and no hooks (the cell sends none of the version's start yet); a replica
-learns a new release at its next policy poll, not at the registration's read-back.
+facade reads. The push owner of a node that reads an origin holds, one file at a time, the pushed images and kernels its guests boot (its
+architecture; for a kernel, also its backend) whose release names a copy, and every pushed toolkit image; once a push's files were each
+tried, and every 10 minutes, it removes each pool file and toolkit image older than an hour that neither the push nor a target's pins name
+(whatever architecture), that no row of the node that has not ended names and that is not the node's configured drive or kernel (by inode).
+A push carrying no `tools` (or no `toolkits`) list lets nothing of that store go. **Meanwhile**: a restore whose checkpoint names an
+evicted drive outside any row fails rather than fetching it again (the checkpoint names no copy); a registered start carries no
+application, no sentry and no hooks (the cell sends none of the version's start yet); a replica learns a new release at its next policy
+poll, not at the registration's read-back.
 
 ### Mount slots and scratch bases of a node-configured template
 

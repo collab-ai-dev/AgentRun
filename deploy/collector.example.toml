@@ -1,20 +1,35 @@
-# agentrun-collector: the cell's garbage collector of origin objects, every section stated.
+# agentrun-collector: the only process that deletes from a durable origin, and only after every
+# admitted node has acknowledged the condemnation; every section stated. One per origin is enough;
+# run two for availability, and the collection tenure lets only one act at a time.
 #
-# Every default runs dry: set `mode = "enforce"` once a dry run's candidates are understood.
-# `agentrun-collector --check --config <file>` checks a copy and reads no secret.
+# Tokens come from the environment: SANDBOX_STORE_TOKEN, the collector's own token for
+# agentrun-store, and SANDBOX_NODE_CONTROL_TOKEN for the nodes' control API, each node's own as
+# `node_id=token` entries separated by whitespace. `agentrun-collector --check --config <file>`
+# checks a copy and reads no secret.
 
 # The cell's store.
 store_url = "https://store.cell-a.example.net:2671"
 
 [collector]
-# `dry_run` counts and deletes nothing; `observe` counts unclaimed candidates; `enforce` deletes.
+# How far collection acts, and the kill switch:
+#   dry_run  records what it would condemn in agentrun-store and tells no node;
+#   observe  runs the whole protocol and deletes nothing, its decided condemnation held by the
+#            nodes until the next round gives it up;
+#   enforce  deletes.
+# Stay in dry_run until the ledger has been read, and in observe until its condemnations have been
+# checked: no node counts what touches a condemned object.
 mode = "dry_run"
 interval_secs = 600
+# 3 to 300.
 lease_ttl_secs = 60
-# An object younger than this is never a candidate.
+# A backstop, never the reason an object goes: only an object older than this may be a
+# candidate. A design goal, not measured.
 min_object_age_secs = 86400
+# 1 to 50000.
 max_candidates = 10000
+# Below lease_ttl_secs.
 call_timeout_secs = 10
+# Each 1 to 1024.
 delete_concurrency = 16
 node_concurrency = 16
 

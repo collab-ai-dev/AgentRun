@@ -124,7 +124,9 @@ impl<S: ByteSource + Send + Sync> BlockBacking for SourceBacking<S> {
 pub enum Handed {
     /// The backing holds the read: it answers through its [`Detached`].
     Started,
-    /// The backing started none: the read is the caller's again, with its answer channel.
+    /// The backing started none: the read is the caller's again, with its answer channel. The
+    /// caller reads it elsewhere with no inspection a wrapper attached on the way: a read is
+    /// counted and recorded where it is read (`read_at`), once.
     NotStarted(Detached),
 }
 
@@ -210,6 +212,13 @@ impl Detached {
         if let Some(answering) = self.answering.take() {
             answering(Vec::new(), Answer::Panicked);
         }
+    }
+
+    /// The same channel with no inspection: a read a backing gave back is read elsewhere, where
+    /// it is counted, and the looks attached on the way would count it again.
+    pub fn uninspected(mut self) -> Self {
+        self.first = None;
+        self
     }
 
     /// Runs `first` with how the read went before it is answered (a counting or recording

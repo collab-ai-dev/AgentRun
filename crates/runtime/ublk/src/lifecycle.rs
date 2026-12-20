@@ -101,6 +101,23 @@ pub fn add_device(
 pub struct StartReport {
     /// `START_DEV`s asked again after `ENOMEM`.
     pub enomem_retries: u32,
+    /// The time each step of the start took, where a served device's start timed them.
+    pub steps: StartSteps,
+}
+
+/// The time each step of a device's start took, so a slow start shows where it waited.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StartSteps {
+    /// `SET_PARAMS`.
+    pub params: Duration,
+    /// Opening the queues' character device.
+    pub open: Duration,
+    /// Arming every queue on its ring thread.
+    pub arm: Duration,
+    /// `START_DEV`, with its asks again after `ENOMEM`.
+    pub start: Duration,
+    /// Checking the node devtmpfs made.
+    pub node: Duration,
 }
 
 /// `START_DEV` of an added device whose queues are armed, served by `pid`. An `ENOMEM` (the
@@ -118,10 +135,12 @@ pub fn start_device(
             Ok(()) => {
                 return Ok(StartReport {
                     enomem_retries: retries,
+                    steps: StartSteps::default(),
                 });
             }
             Err(ENOMEM) if retries < START_ENOMEM_RETRIES => {
                 retries += 1;
+                crate::metrics::METRICS.enomem_retries(1);
                 clock.sleep(START_ENOMEM_STEP * retries);
             }
             Err(errno) => {

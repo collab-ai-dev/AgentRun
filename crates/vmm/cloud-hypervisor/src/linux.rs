@@ -67,6 +67,35 @@ impl LinuxHost {
     pub fn plan(&self, request: &SpawnRequest<'_>) -> io::Result<SpawnPlan> {
         plan_spawn(&self.netns, request)
     }
+
+    /// Spawns `request`'s VMM by `plan`, this host's plan of it ([`LinuxHost::plan`]) or one
+    /// altered from it: the leaf and the directories made, the plan run, the process bound to
+    /// the clone's pidfd and reaped by its exit watcher. [`ChHost::spawn`] runs this host's own
+    /// plan; a binary in the VMM's place that runs other words (a multi-call binary picks its
+    /// program by its first word) is given its own argument list.
+    pub fn spawn_planned(
+        &self,
+        request: &SpawnRequest<'_>,
+        plan: &SpawnPlan,
+    ) -> io::Result<Spawned> {
+        if !request.ready {
+            request.leaf.make(request.resizable)?;
+        } else if request.resizable {
+            request.leaf.make_vcpus()?;
+        }
+        for dir in request.make_dirs {
+            fs::create_dir_all(dir)?;
+        }
+        let leaf = Arc::new(LinuxLeaf::open(request.leaf, request.resizable));
+        let spawned = shared::execute(plan)?;
+        // The watcher reaps the child through the clone's pidfd.
+        let process =
+            LinuxProcess::with_pidfd(spawned.pid, spawned.pidfd, None, true, &self.runtime)?;
+        Ok(Spawned {
+            process,
+            leaf: leaf as Arc<dyn LeafControl>,
+        })
+    }
 }
 
 /// The spawn of `request`'s VMM in the namespace bound at `netns`: no descriptor given, its
@@ -340,24 +369,9 @@ impl LeafControl for LinuxLeaf {
 
 impl ChHost for LinuxHost {
     fn spawn(&self, request: &SpawnRequest<'_>) -> io::Result<Spawned> {
-        if !request.ready {
-            request.leaf.make(request.resizable)?;
-        } else if request.resizable {
-            request.leaf.make_vcpus()?;
-        }
-        for dir in request.make_dirs {
-            fs::create_dir_all(dir)?;
-        }
-        let leaf = Arc::new(LinuxLeaf::open(request.leaf, request.resizable));
+        // The plan touches nothing: a request it refuses makes no leaf.
         let plan = self.plan(request)?;
-        let spawned = shared::execute(&plan)?;
-        // The watcher reaps the child through the clone's pidfd.
-        let process =
-            LinuxProcess::with_pidfd(spawned.pid, spawned.pidfd, None, true, &self.runtime)?;
-        Ok(Spawned {
-            process,
-            leaf: leaf as Arc<dyn LeafControl>,
-        })
+        self.spawn_planned(request, &plan)
     }
 
     fn make_leaf(&self, leaf: &CgroupLeaf) -> io::Result<()> {

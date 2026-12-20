@@ -34,8 +34,10 @@ fn the_read_families_encode_by_path_step_and_thread_kind() {
     LOCAL.read_step(ReadStep::Ring, Duration::from_micros(120));
     LOCAL.read_step(ReadStep::Commit, Duration::from_micros(30));
     LOCAL.pool_wait(Duration::from_micros(300));
+    LOCAL.read_step(ReadStep::Pool, Duration::from_micros(700));
     LOCAL.threads(ThreadKind::Ring, 64);
-    LOCAL.threads(ThreadKind::Pool, 64);
+    LOCAL.threads(ThreadKind::Pool, 65);
+    LOCAL.threads(ThreadKind::Pool, -1);
     LOCAL.busy(ThreadKind::Ring, Duration::from_millis(2));
     LOCAL.pool_queued(7);
     assert_eq!(LOCAL.reads_of(ReadPath::Ring), 2);
@@ -44,11 +46,12 @@ fn the_read_families_encode_by_path_step_and_thread_kind() {
         LOCAL.steps_of(ReadStep::Ring),
         (1, Duration::from_micros(120).as_nanos() as u64)
     );
-    // A pooled read's wait is its pool step.
+    // A pooled read's wait is not its pool step: the step is its read on the pool thread.
     assert_eq!(
         LOCAL.steps_of(ReadStep::Pool),
-        (1, Duration::from_micros(300).as_nanos() as u64)
+        (1, Duration::from_micros(700).as_nanos() as u64)
     );
+    assert_eq!(LOCAL.threads_of(ThreadKind::Pool), 64);
     assert_eq!(
         LOCAL.busy_of(ThreadKind::Ring),
         Duration::from_millis(2).as_nanos() as u64

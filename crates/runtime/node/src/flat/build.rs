@@ -3,6 +3,7 @@
 //! create restored without an image, the most recently restored first; and when a build that
 //! failed may run again.
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -21,12 +22,15 @@ pub const CORRUPT_RETRY_AFTER: Duration = Duration::from_secs(6 * 60 * 60);
 pub const MOST_WANTED: usize = 4_096;
 
 /// A chain the build wants.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Wanted {
     /// The chain.
     pub chain: ChainIdentity,
     /// The tenant whose create restored it last.
     pub tenant: TenantId,
+    /// The checkpoint the image realizes, as its last restore named it: the image is made in
+    /// its data directory. None for a chain only a push names, made in the first.
+    pub beside: Option<PathBuf>,
 }
 
 /// How one build ended.
@@ -50,6 +54,8 @@ struct Want {
     /// The last push names the chain: `Some(true)` where it asks a flat memory image of it.
     pushed: Option<bool>,
     not_before: Option<Instant>,
+    /// The checkpoint directory the last restore that named one restored.
+    beside: Option<PathBuf>,
 }
 
 impl Want {
@@ -84,8 +90,18 @@ impl Builds {
     }
 
     /// A create restored `chain` for `tenant` with no image: the chain is wanted, as its most
-    /// recently restored.
+    /// recently restored. Its image is made where the last checkpoint a restore named is.
     pub fn note(&self, chain: ChainIdentity, tenant: TenantId) {
+        self.note_of(chain, tenant, None);
+    }
+
+    /// [`Builds::note`] of a restore of the checkpoint in `checkpoint`: the image is made in
+    /// its data directory.
+    pub fn note_beside(&self, chain: ChainIdentity, tenant: TenantId, checkpoint: &Path) {
+        self.note_of(chain, tenant, Some(checkpoint));
+    }
+
+    fn note_of(&self, chain: ChainIdentity, tenant: TenantId, checkpoint: Option<&Path>) {
         let mut state = self.state.lock();
         state.notes += 1;
         let restored = state.notes;
@@ -93,6 +109,9 @@ impl Builds {
             Some(want) => {
                 want.tenant = tenant;
                 want.restored = restored;
+                if let Some(checkpoint) = checkpoint {
+                    want.beside = Some(checkpoint.to_path_buf());
+                }
             }
             None => {
                 let restored_only = state
@@ -117,6 +136,7 @@ impl Builds {
                         restored,
                         pushed: None,
                         not_before: None,
+                        beside: checkpoint.map(Path::to_path_buf),
                     },
                 );
             }
@@ -142,6 +162,7 @@ impl Builds {
                 restored: 0,
                 pushed: Some(asked),
                 not_before: None,
+                beside: None,
             });
         }
     }
@@ -161,6 +182,7 @@ impl Builds {
                     Wanted {
                         chain: *chain,
                         tenant: want.tenant,
+                        beside: want.beside.clone(),
                     },
                 )
             })

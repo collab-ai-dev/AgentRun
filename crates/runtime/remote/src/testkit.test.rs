@@ -45,6 +45,41 @@ pub(crate) fn content(bytes: &[u8]) -> ObjectName {
     ObjectName::Content(ObjectDigest::of_bytes(bytes))
 }
 
+/// A temporary directory whose file system can refuse to wait for a read, so a ring thread's
+/// read of a file in it may answer: the system's temporary directory where it can (a tmpfs may
+/// not), else `/var/tmp`, else the running test binary's directory. Off Linux, the system's.
+pub(crate) fn nowait_tempdir() -> tempfile::TempDir {
+    #[cfg(target_os = "linux")]
+    {
+        let beside_binary = std::env::current_exe()
+            .ok()
+            .and_then(|binary| binary.parent().map(Path::to_path_buf));
+        let candidates = [
+            Some(std::env::temp_dir()),
+            Some(PathBuf::from("/var/tmp")),
+            beside_binary,
+        ];
+        for base in candidates.into_iter().flatten() {
+            let Ok(dir) = tempfile::tempdir_in(&base) else {
+                continue;
+            };
+            let probe = dir.path().join("probe");
+            let refuses = std::fs::write(&probe, b"probe")
+                .and_then(|()| std::fs::File::open(&probe))
+                .and_then(|file| agentrun_remote_reads::refuses_waits(&file));
+            if matches!(refuses, Ok(true)) {
+                return dir;
+            }
+        }
+        panic!(
+            "no file system here can refuse to wait for a read: set TMPDIR to a directory of a \
+             disk file system"
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    tempfile::tempdir().unwrap()
+}
+
 fn chain_object(bytes: &[u8]) -> ChainObject {
     ChainObject {
         media_type: "application/octet-stream".to_owned(),
@@ -170,10 +205,7 @@ pub(crate) fn disk_chain(
     size: u64,
     prefetch: &[(u64, u64)],
 ) -> (String, Vec<(ObjectName, Vec<u8>)>) {
-    use agentrun_artifact_format::{
-        BootstrapExtent, DiskChainDocument, DiskLayer, Extent, FilesystemProfile, RootRole,
-    };
-    use agentrun_layer_codec::{LayerEncoder, OpenLayer};
+    use agentrun_layer_codec::LayerEncoder;
 
     let mut lower = LayerEncoder::new(Vec::new(), size).unwrap();
     lower.data(0, &vec![0x11u8; 64 << 10]).unwrap();
@@ -183,9 +215,24 @@ pub(crate) fn disk_chain(
     upper.data(8 << 10, &vec![0x33u8; 4 << 10]).unwrap();
     upper.zero(32 << 10, 4 << 10).unwrap();
     let upper = upper.finish().unwrap().0;
+    disk_chain_of(size, vec![lower, upper], prefetch)
+}
+
+/// The disk chain of `layers` (LSMT layer files stored whole, base first) for a disk of `size`
+/// bytes, with `prefetch` as its prefetch hint: its canonical text and its objects.
+pub(crate) fn disk_chain_of(
+    size: u64,
+    layers: Vec<Vec<u8>>,
+    prefetch: &[(u64, u64)],
+) -> (String, Vec<(ObjectName, Vec<u8>)>) {
+    use agentrun_artifact_format::{
+        BootstrapExtent, DiskChainDocument, DiskLayer, Extent, FilesystemProfile, RootRole,
+    };
+    use agentrun_layer_codec::OpenLayer;
+
     let mut lowers = Vec::new();
     let mut objects = Vec::new();
-    for bytes in [lower, upper] {
+    for bytes in layers {
         let open = OpenLayer::open(bytes.as_slice()).unwrap();
         lowers.push(DiskLayer {
             media_type: "application/vnd.oci.image.layer.v1.tar".to_owned(),
@@ -238,6 +285,10 @@ pub(crate) fn disk_chain(
 pub(crate) struct MemorySource {
     objects: Mutex<HashMap<ObjectName, Bytes>>,
     pub fetches: AtomicU32,
+    /// The copy a request must name, as the durable origin's: a request with none is not here.
+    copy: Option<CopyId>,
+    /// The copy each request named, in order.
+    pub copies: Mutex<Vec<Option<CopyId>>>,
 }
 
 impl MemorySource {
@@ -249,7 +300,25 @@ impl MemorySource {
                     .map(|(n, b)| (n, Bytes::from(b)))
                     .collect(),
             ),
-            fetches: AtomicU32::new(0),
+            ..MemorySource::default()
+        })
+    }
+
+    /// The durable origin holding `objects` under `copy`: a request that names no copy finds
+    /// nothing, as the origin answers an object with no known copy.
+    pub fn origin(
+        objects: impl IntoIterator<Item = (ObjectName, Vec<u8>)>,
+        copy: CopyId,
+    ) -> Arc<Self> {
+        Arc::new(MemorySource {
+            objects: Mutex::new(
+                objects
+                    .into_iter()
+                    .map(|(n, b)| (n, Bytes::from(b)))
+                    .collect(),
+            ),
+            copy: Some(copy),
+            ..MemorySource::default()
         })
     }
 }
@@ -273,6 +342,15 @@ impl RemoteSource for MemorySource {
     ) -> BoxFuture<'_, std::result::Result<Box<dyn SourceBody>, SourceFailure>> {
         Box::pin(async move {
             self.fetches.fetch_add(1, Ordering::Relaxed);
+            self.copies.lock().push(request.object.copy);
+            if let Some(copy) = self.copy
+                && request.object.copy != Some(copy)
+            {
+                return Err(SourceFailure::new(
+                    SourceFault::NotHere,
+                    format!("{} has no known copy on the origin", request.object.name),
+                ));
+            }
             let objects = self.objects.lock();
             let Some(bytes) = objects.get(&request.object.name) else {
                 return Err(SourceFailure::new(SourceFault::NotHere, "not here"));

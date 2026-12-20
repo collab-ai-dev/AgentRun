@@ -244,6 +244,59 @@ fn a_device_is_brought_up_served_resized_and_taken_down() {
     assert_eq!(host.rings.iter().map(QueueThread::queues).sum::<usize>(), 0);
 }
 
+/// A clock that moves on at each look: by nothing at the first, then 1 ms, 2 ms, 3 ms and so
+/// on.
+struct SteppingClock(parking_lot::Mutex<(std::time::Instant, u64)>);
+
+impl Clock for SteppingClock {
+    fn now(&self) -> std::time::Instant {
+        let mut held = self.0.lock();
+        let (at, looks) = &mut *held;
+        *at += Duration::from_millis(*looks);
+        *looks += 1;
+        *at
+    }
+
+    fn sleep(&self, duration: Duration) {
+        self.0.lock().0 += duration;
+    }
+}
+
+#[test]
+fn a_served_device_s_start_reports_each_step() {
+    let host = Host::new();
+    let info = host.add();
+    let stepping = SteppingClock(parking_lot::Mutex::new((std::time::Instant::now(), 0)));
+    let (device, report) = ServedDevice::bring_up_on(
+        Arc::clone(&host.nodes) as Arc<dyn DeviceNodes>,
+        &host.control,
+        &stepping,
+        &DeviceTurns::new(),
+        &host.rings,
+        &caps(),
+        info,
+        disk(),
+        Arc::new(BackendSlot::bound(Box::new(Memory::new()))),
+    )
+    .unwrap();
+    // Each step is the clock's move between its two looks, in the order the start takes them.
+    let ms = Duration::from_millis;
+    assert_eq!(
+        report.steps,
+        StartSteps {
+            params: ms(1),
+            open: ms(2),
+            arm: ms(3),
+            start: ms(4),
+            node: ms(5),
+        }
+    );
+    device
+        .take_down(&host.control, &clock(), &DeviceTurns::new(), || Ok(()))
+        .unwrap();
+    assert_eq!(host.driver.state(info.dev_id), None);
+}
+
 #[test]
 fn a_node_missing_after_the_start_takes_the_device_down_again() {
     let host = Host::new();

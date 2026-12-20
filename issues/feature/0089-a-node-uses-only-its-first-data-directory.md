@@ -22,7 +22,29 @@ A node uses only its first data directory: one delta root, no shard placement, n
 
 ## Proposed solution
 
-Build the missing parts the summary lists, each with unit tests, and run the scenario that names this issue on a real backend.
+Built:
+
+- Each data directory is a shard with its own delta root and stores. `LocalAssembly::place` lays a
+  launch out in the shard of its ties (`Shards::for_launch`), refuses `root_full` when that shard
+  has no room and `split_roots` when the ties lie in two shards; an untied launch goes to the shard
+  FNV-1a ranks first among those with room (`Shards::for_new`).
+- A template gets a home shard when it registers (`entry/home.rs`): its images are decoded there, and
+  a boot is tied to its disk base (`boot_tie`), so it runs in the home.
+- A boot over a base of holes ties nothing: its holes are made in the shard it is placed in.
+- Each shard holds a flat memory image store, and a restore maps an image of its checkpoint's
+  shard.
+- The data filesystems are accounted together (`agentrun_disk_used_ppm` is their sum).
+- `v08.relief-across-filesystems` exercises the placement: a boot runs in its template's home; with
+  the home full, a boot and a paused guest's resume are refused `root_full` and lay nothing out; a
+  template homed in the other shard boots there; once the home empties, boots return to it.
+
+Still open:
+
+- A pulled template is decoded into the first data directory, not into a home.
+- A start tied to nothing is not run in V08: every boot and resume of a standalone node is tied.
+  Its ranking is covered by the unit tests of `Shards::for_launch`.
+
+The issue stays in progress until pulled templates are homed.
 
 ## Alternatives considered
 

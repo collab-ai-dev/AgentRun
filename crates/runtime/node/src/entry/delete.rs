@@ -46,10 +46,10 @@ impl<D: Driver + 'static> Engine<D> {
     /// its checkpoint's files and the export a handoff laid out for it: idempotent, answers
     /// whether a row went. A checkpoint a paused sandbox stands on loses its row alone: its files
     /// stay with the sandbox until it ends, and the sweep then removes them as nothing names
-    /// them. A checkpoint an archive owes, a publication still works on, an attempt
-    /// holds in custody, a replica holds or a memory encode owes is refused, each by name: the
-    /// caller's notice raced a consumer. An export that cannot be reclaimed now is left to the
-    /// sweep, which reclaims each export with no row.
+    /// them. A checkpoint an archive owes, a publication still works on, an attempt holds in a
+    /// custody not yet released, a replica holds or a memory encode owes is refused, each by
+    /// name: the caller's notice raced a consumer. An export that cannot be reclaimed now is
+    /// left to the sweep, which reclaims each export with no row.
     pub fn release_artifact(
         &self,
         tenant: agentrun_identity::TenantId,
@@ -75,9 +75,17 @@ impl<D: Driver + 'static> Engine<D> {
             .store
             .node()
             .read(|view| {
+                // A custody released holds nothing: its rows are history until they age out.
+                let custody = match view.custody_checkpoint(&artifact)? {
+                    Some(checkpoint) => view.custody(&checkpoint.attempt_id)?.is_some_and(|row| {
+                        crate::entry::custody::CustodyPhase::parse(&row.phase)
+                            != Some(crate::entry::custody::CustodyPhase::Released)
+                    }),
+                    None => false,
+                };
                 Ok((
                     !view.archives_of_artifact(&artifact)?.is_empty(),
-                    view.custody_checkpoint(&artifact)?.is_some(),
+                    custody,
                     view.replica_holds(&artifact)?,
                     view.memory_encode(&artifact)?.is_some(),
                 ))
@@ -131,9 +139,11 @@ pub(crate) fn publication_owed<D: Driver + 'static>(
         }))
 }
 
-/// Drops the checkpoint `artifact` at once: the export a handoff laid out for it, its files and
-/// hold, then its record and the recorder's keys of it. Answers whether a record went. An export
-/// that cannot be reclaimed now is the sweep's once the record is gone.
+/// Drops the checkpoint `artifact` at once: the export a handoff laid out for it, its record and
+/// the recorder's keys of it, then its files and hold. Answers whether a record went. Files a
+/// failure leaves belong to no record, so no later restore or release finds a record naming
+/// missing files: the sweep of unclaimed checkpoints takes them, as it reclaims an export that
+/// cannot be reclaimed now.
 pub(crate) fn drop_checkpoint<D: Driver + 'static>(
     core: &Core<D>,
     artifact: agentrun_identity::ArtifactId,
@@ -141,14 +151,21 @@ pub(crate) fn drop_checkpoint<D: Driver + 'static>(
     if let Err(error) = crate::entry::publish::reclaim_export(core, artifact) {
         tracing::info!(%artifact, %error, "a dropped checkpoint's export waits for the sweep");
     }
-    if let Ok(record) = crate::entry::create::load_checkpoint(core, &artifact) {
-        crate::entry::capture::remove_checkpoint(
+    let directory = crate::entry::create::load_checkpoint(core, &artifact)
+        .ok()
+        .map(|record| std::path::PathBuf::from(record.directory));
+    let dropped = drop_record(core, artifact)?;
+    if let Some(directory) = directory
+        && let Err(error) = crate::entry::capture::remove_checkpoint(
             core,
             agentrun_identity::OperationId::new_create(),
-            std::path::Path::new(&record.directory),
-        )?;
+            &directory,
+        )
+    {
+        tracing::warn!(%artifact, %error,
+            "a dropped checkpoint's files were not removed; the sweep of unclaimed checkpoints takes them");
     }
-    drop_record(core, artifact)
+    Ok(dropped)
 }
 
 /// Drops the record of the checkpoint `artifact` and the recorder's keys of it: answers whether

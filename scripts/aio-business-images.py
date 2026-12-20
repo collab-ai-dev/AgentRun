@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Writes one image per business into a new OCI layout beside the All-in-One image.
 
-    scripts/aio-business-images.py --source LAYOUT --out LAYOUT [--count N] [--data-mib N]
+    scripts/aio-business-images.py --layout LAYOUT --out LAYOUT [--count N] [--data-mib N]
                                    [--description FILE]
+
+(--source is taken for --layout.)
 
 Offline and deterministic: the same source and options give the same bytes. The new layout holds
 the AIO image's blobs (hard-linked, copied where the two layouts are on different filesystems)
@@ -11,12 +13,14 @@ and, for each business i from 0 to N-1, one more gzip layer over the AIO image h
   /opt/biz/data.bin                  --data-mib MiB from random.Random(i), so no two businesses
                                      share their data
   /opt/biz/id                        i
-  /opt/biz/server.py                 loads the data as an application loads its code, then
-                                     answers i to GET / on loopback port 9900
+  /opt/biz/server.py                 holds the data resident, as an application holds its code,
+                                     then answers i to GET on the port its command line names
   /opt/gem/supervisord/biz.conf      [program:biz], started and restarted by the image's own
-                                     supervisord, which includes that directory
+                                     supervisord, which includes that directory, on loopback
+                                     port 9900
 
-Every tar entry has mtime 0 and uid/gid 0; the gzip stream has mtime 0. The business's config
+Each layer is a PAX tar: every entry has mtime 0, uid/gid 0 and the owner names root, every file
+mode 0644 and the directory 0755; its gzip stream has mtime 0 at gzip's default level. The business's config
 gains BIZ_ID=<i> and DISABLE_BROWSER=true (the image's own switch that starts neither the browser
 nor the MCP server that drives it). The layout names the AIO image `aio` and business i `biz-<i>`.
 
@@ -45,37 +49,34 @@ GZIP_LAYER_MEDIA = "application/vnd.oci.image.layer.v1.tar+gzip"
 REF_NAME = "org.opencontainers.image.ref.name"
 SUBJECT = "io.containerd.manifest.subject"
 BUSINESS_PORT = 9900
-CHUNK = 1 << 20
 
-SERVER = '''#!/usr/bin/env python3
-"""Business {i}: loads its data as an application loads its code, then answers {i} to GET /."""
-import hashlib
-import http.server
+SERVER = '''import http.server
+import sys
 
-with open("/opt/biz/data.bin", "rb") as data:
-    LOADED = hashlib.sha256(data.read()).hexdigest()
-with open("/opt/biz/id") as ident:
-    ID = ident.read().strip()
+PORT = int(sys.argv[1])
+with open("/opt/biz/id") as handle:
+    ID = handle.read().strip().encode()
+# The business's data, held as an application holds its code.
+with open("/opt/biz/data.bin", "rb") as handle:
+    DATA = handle.read()
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        body = (ID + "\\n").encode()
-        self.send_response(200 if self.path == "/" else 404)
-        self.send_header("content-type", "text/plain")
-        self.send_header("content-length", str(len(body)))
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(ID)))
         self.end_headers()
-        self.wfile.write(body)
+        self.wfile.write(ID)
 
     def log_message(self, *args):
         pass
 
 
-http.server.ThreadingHTTPServer(("127.0.0.1", {port}), Handler).serve_forever()
+http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
 '''
 
 PROGRAM = """[program:biz]
-command=/usr/bin/env python3 /opt/biz/server.py
+command=/usr/bin/env python3 /opt/biz/server.py {port}
 directory=/opt/biz
 autostart=true
 autorestart=true
@@ -168,80 +169,41 @@ def link_blobs(source, out):
                 link_or_copy(os.path.join(directory, name), target)
 
 
-class Hashing(io.RawIOBase):
-    """A writable stream that hashes and counts what passes through it to `sink`."""
-
-    def __init__(self, sink):
-        super().__init__()
-        self.sink = sink
-        self.hash = hashlib.sha256()
-        self.size = 0
-
-    def writable(self):
-        return True
-
-    def write(self, data):
-        view = memoryview(data)
-        self.hash.update(view)
-        self.size += len(view)
-        if self.sink is not None:
-            self.sink.write(view)
-        return len(view)
-
-
-def entry(name, size=0, mode=0o644, kind=tarfile.REGTYPE):
+def entry(name, size=0, mode=0o644, directory=False):
     info = tarfile.TarInfo(name)
-    info.size = size
-    info.mode = mode
-    info.type = kind
     info.mtime = 0
-    info.uid = 0
-    info.gid = 0
-    info.uname = ""
-    info.gname = ""
+    info.uid = info.gid = 0
+    info.uname = info.gname = "root"
+    if directory:
+        info.type = tarfile.DIRTYPE
+        info.mode = 0o755
+    else:
+        info.size = size
+        info.mode = mode
     return info
 
 
-class RandomReader(io.RawIOBase):
-    """`size` bytes of random.Random(seed), read in order."""
-
-    def __init__(self, seed, size):
-        super().__init__()
-        self.random = random.Random(seed)
-        self.left = size
-
-    def readable(self):
-        return True
-
-    def readinto(self, buffer):
-        count = min(len(buffer), self.left, CHUNK)
-        if count == 0:
-            return 0
-        buffer[:count] = self.random.randbytes(count)
-        self.left -= count
-        return count
-
-
 def business_layer(out, i, data_mib):
-    """Writes business i's gzip layer as a blob of `out`; answers (digest, size, diff_id)."""
-    staging = os.path.join(out, "blobs", "sha256", f".layer-{i}.partial")
-    with open(staging, "wb") as raw:
-        compressed = Hashing(raw)
-        with gzip.GzipFile(filename="", mode="wb", fileobj=compressed, mtime=0, compresslevel=6) as zipped:
-            uncompressed = Hashing(zipped)
-            with tarfile.open(fileobj=uncompressed, mode="w|", format=tarfile.USTAR_FORMAT) as tar:
-                tar.addfile(entry("opt/biz/", mode=0o755, kind=tarfile.DIRTYPE))
-                size = data_mib << 20
-                tar.addfile(entry("opt/biz/data.bin", size=size), RandomReader(i, size))
-                ident = f"{i}\n".encode()
-                tar.addfile(entry("opt/biz/id", size=len(ident)), io.BytesIO(ident))
-                server = SERVER.format(i=i, port=BUSINESS_PORT).encode()
-                tar.addfile(entry("opt/biz/server.py", size=len(server), mode=0o755), io.BytesIO(server))
-                program = PROGRAM.encode()
-                tar.addfile(entry("opt/gem/supervisord/biz.conf", size=len(program)), io.BytesIO(program))
-    digest = "sha256:" + compressed.hash.hexdigest()
-    os.rename(staging, blob_path(out, digest))
-    return digest, compressed.size, "sha256:" + uncompressed.hash.hexdigest()
+    """Writes business i's gzip layer as a blob of `out`; answers (digest, size, diff_id).
+
+    Built whole in memory and compressed by gzip.compress, so its bytes are what any builder of
+    the same layer with the same Python writes."""
+    data = random.Random(i).randbytes(data_mib * 1024 * 1024)
+    files = [
+        ("opt/biz/data.bin", data, 0o644),
+        ("opt/biz/id", f"{i}\n".encode(), 0o644),
+        ("opt/biz/server.py", SERVER.encode(), 0o644),
+        ("opt/gem/supervisord/biz.conf", PROGRAM.format(port=BUSINESS_PORT).encode(), 0o644),
+    ]
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w", format=tarfile.PAX_FORMAT) as tar:
+        tar.addfile(entry("opt/biz", directory=True))
+        for name, content, mode in files:
+            tar.addfile(entry(name, size=len(content), mode=mode), io.BytesIO(content))
+    uncompressed = raw.getvalue()
+    compressed = gzip.compress(uncompressed, mtime=0)
+    digest, size = write_blob(out, compressed)
+    return digest, size, "sha256:" + hashlib.sha256(uncompressed).hexdigest()
 
 
 def with_env(env, name, value):
@@ -251,7 +213,7 @@ def with_env(env, name, value):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--source", required=True, help="the AIO image's OCI layout")
+    parser.add_argument("--layout", "--source", dest="source", required=True, help="the AIO image's OCI layout")
     parser.add_argument("--out", required=True, help="a new directory for the business layout")
     parser.add_argument("--count", type=int, default=20, help="businesses (default 20)")
     parser.add_argument("--data-mib", type=int, default=50, help="MiB of data each (default 50)")

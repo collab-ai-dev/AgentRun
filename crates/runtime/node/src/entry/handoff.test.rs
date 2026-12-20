@@ -126,6 +126,53 @@ fn a_refused_commit_is_never_a_rollback_alone() {
 }
 
 #[test]
+fn a_handoff_rolled_back_to_its_source_watches_its_sdk_daemon_again() {
+    let node = FakeNode::new();
+    let id = crate::testing::sandbox();
+    let options = crate::StartOptions {
+        start: Some(serde_json::json!({"envd": true})),
+        ..crate::StartOptions::default()
+    };
+    node.engine()
+        .create_with_options(node.boot_request(id), options)
+        .unwrap();
+    // The daemon's first watch attaches.
+    assert!(node.engine().serve_envd(Duration::from_secs(1)));
+    assert_eq!(node.guest.script.lock().envd_watches.len(), 1);
+    assert!(node.engine().core.envd.due_of(&id).is_none());
+    node.engine()
+        .handoff_pause(id, mutation(), record(true))
+        .unwrap();
+    node.archives.answers.lock().extend([
+        Some(ArchiveAnswer::Refused),
+        None,
+        Some(ArchiveAnswer::Abandoned),
+    ]);
+    let engine = node.engine();
+    for _ in 0..4 {
+        engine.run_archives();
+        for status in engine.owed_publications().unwrap() {
+            engine.turn_publication(status.artifact_id).unwrap();
+        }
+        node.clock.advance(1_100);
+        if state(&node, id) == NodeState::Running {
+            break;
+        }
+    }
+    settle(&node);
+    assert_eq!(state(&node, id), NodeState::Running);
+    // The held VM's daemon, whose watch the hold may have ended, is watched again.
+    let generation = engine.core.row(&id).unwrap().record.execution_generation;
+    let due = engine.core.envd.due_of(&id).unwrap();
+    assert_eq!(
+        (due.kind, due.generation),
+        (crate::envd::DueKind::Watch, generation)
+    );
+    assert!(engine.serve_envd(Duration::from_secs(1)));
+    assert_eq!(node.guest.script.lock().envd_watches.len(), 2);
+}
+
+#[test]
 fn an_abandon_answered_committed_ends_the_held_vm() {
     let node = FakeNode::new();
     let id = node.create();

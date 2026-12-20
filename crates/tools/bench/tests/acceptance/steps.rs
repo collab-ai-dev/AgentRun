@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use agentrun_sdk::data_plane::{ExecRequest, UploadOptions};
 use agentrun_sdk::models::{CreateSandboxRequest, Sandbox};
-use agentrun_sdk::{Client, SandboxId};
+use agentrun_sdk::{Client, ForkOutcome, SandboxId};
 use serde::de::DeserializeOwned;
 
 use crate::node::TEMPLATE;
@@ -25,11 +25,12 @@ impl<T, E: std::fmt::Display> Ctx<T> for Result<T, E> {
 /// Fails with the message unless `holds`.
 #[macro_export]
 macro_rules! ensure {
-    ($holds:expr, $($message:tt)+) => {
-        if !$holds {
+    ($holds:expr, $($message:tt)+) => {{
+        let holds: bool = $holds;
+        if !holds {
             return Err(format!($($message)+));
         }
-    };
+    }};
 }
 
 /// A generated model from its JSON.
@@ -104,6 +105,62 @@ pub async fn exec(client: &Client, id: &SandboxId, argv: &[&str]) -> Result<(i64
         output.exit_code,
         String::from_utf8_lossy(&output.stdout).into_owned(),
     ))
+}
+
+/// Opens `count` connections in `client`'s pool before a burst starts its clock: `count` calls
+/// released at once from behind a barrier, so each takes a connection of its own, which then
+/// stays idle in the pool for the burst's requests. Answers how many of the calls answered.
+pub async fn open_connections(client: &Client, count: usize) -> usize {
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(count));
+    let mut calls = tokio::task::JoinSet::new();
+    for _ in 0..count {
+        let (client, barrier) = (client.clone(), std::sync::Arc::clone(&barrier));
+        calls.spawn(async move {
+            barrier.wait().await;
+            client
+                .list_templates(&agentrun_sdk::PageQuery::default())
+                .await
+                .is_ok()
+        });
+    }
+    let mut answered = 0;
+    while let Some(call) = calls.join_next().await {
+        if matches!(call, Ok(true)) {
+            answered += 1;
+        }
+    }
+    answered
+}
+
+/// The children of a fork: a standalone node answers them; a cell answers the fork's operation,
+/// whose result names them once it succeeds, waited for up to `bound`.
+pub async fn fork_children(
+    client: &Client,
+    outcome: ForkOutcome,
+    bound: Duration,
+) -> Result<Vec<SandboxId>, String> {
+    match outcome {
+        ForkOutcome::Forked(result) => result.sandboxes.iter().map(id_of).collect(),
+        ForkOutcome::Accepted(operation) => {
+            let done = client
+                .wait_operation(&operation.operation_id, Duration::from_millis(200), bound)
+                .await
+                .ctx("wait for the fork")?;
+            let value = serde_json::to_value(&done).ctx("the fork's operation")?;
+            ensure!(
+                value["state"] == serde_json::json!("succeeded"),
+                "the fork's operation ends {value}"
+            );
+            value["result"]["sandbox_ids"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|child| {
+                    SandboxId::parse(child.as_str().unwrap_or_default()).ctx("a child's ID")
+                })
+                .collect()
+        }
+    }
 }
 
 /// Uploads `bytes` to the guest's `path` and reads them back.

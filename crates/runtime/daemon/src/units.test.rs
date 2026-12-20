@@ -233,12 +233,26 @@ fn the_control_unit_bounds_the_capabilities_a_restore_over_a_served_device_needs
             "{capability} is not in the bound: {bound:?}"
         );
     }
-    // Each capability added for a restore says why, in a comment of its own.
+    // Each capability of the bound says why: an item of the comment's list names it before its
+    // reason. Each added for a restore has an item of its own.
+    let reasons: Vec<(Vec<&str>, &str)> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("# - "))
+        .filter_map(|item| item.split_once(": "))
+        .map(|(names, why)| (names.split(", ").collect(), why.trim()))
+        .collect();
+    for capability in &bound {
+        assert!(
+            reasons
+                .iter()
+                .any(|(names, why)| names.contains(&capability.as_str()) && !why.is_empty()),
+            "{capability} has no reason"
+        );
+    }
     for capability in ["CAP_MKNOD", "CAP_FSETID"] {
         assert!(
-            text.lines()
-                .any(|line| line.starts_with(&format!("# {capability}: "))),
-            "{capability} has no reason"
+            reasons.iter().any(|(names, _)| names[..] == [capability]),
+            "{capability} has no reason of its own"
         );
     }
 }

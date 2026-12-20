@@ -6,11 +6,26 @@
 //! it appears. A refused set is logged and the device serves with the host's read-ahead: a
 //! guest never fails for this.
 
+use std::fmt;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use agentrun_error::BoxError;
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
+
+/// Sets a block device's read-ahead: through the kernel's block device on Linux, a fake in
+/// tests.
+pub trait ReadAheadSetter: Send + Sync {
+    /// Sets device `dev_id`'s read-ahead to `sectors` 512-byte sectors on an open it keeps.
+    fn hold(&self, dev_id: u32, sectors: u64) -> Result<Arc<dyn KeptReadAhead>, BoxError>;
+}
+
+/// A read-ahead set on an open a device keeps until it stops.
+pub trait KeptReadAhead: Send + Sync + fmt::Debug {
+    /// Sets it again on that open.
+    fn set(&self) -> Result<(), BoxError>;
+}
 
 /// A device's read-ahead while it serves: the open it was set on, and the task that sets it
 /// again. Dropping it ends the task, then closes the open.
@@ -18,9 +33,8 @@ use tokio::task::JoinHandle;
 pub struct Given {
     /// The open the read-ahead was set on, which the repeats hold weakly and which closes
     /// with this.
-    #[cfg(target_os = "linux")]
     #[allow(dead_code)]
-    hold: Arc<agentrun_ublk::HeldReadAhead>,
+    hold: Arc<dyn KeptReadAhead>,
     again: Option<JoinHandle<()>>,
 }
 
@@ -30,6 +44,66 @@ impl Drop for Given {
         if let Some(again) = self.again.take() {
             again.abort();
         }
+    }
+}
+
+/// Sets block device `dev_id`'s read-ahead to `sectors` through `setter`, and again at each of
+/// `again` (from now) on a task of `runtime` that holds the open only weakly. None where the
+/// set was refused.
+pub fn give_with(
+    setter: &dyn ReadAheadSetter,
+    dev_id: u32,
+    sectors: u64,
+    again: &'static [Duration],
+    runtime: &Handle,
+) -> Option<Given> {
+    let hold = match setter.hold(dev_id, sectors) {
+        Ok(hold) => hold,
+        Err(error) => {
+            tracing::warn!(dev_id, sectors, %error, "a device keeps the host's read-ahead");
+            return None;
+        }
+    };
+    let repeat = (!again.is_empty()).then(|| {
+        let weak: Weak<dyn KeptReadAhead> = Arc::downgrade(&hold);
+        runtime.spawn(async move {
+            let mut before = Duration::ZERO;
+            for at in again {
+                tokio::time::sleep(at.saturating_sub(before)).await;
+                before = *at;
+                // The device may have stopped: its open is gone with it.
+                let Some(hold) = weak.upgrade() else {
+                    return;
+                };
+                if let Err(error) = hold.set() {
+                    tracing::debug!(dev_id, %error, "the read-ahead was not set again");
+                }
+            }
+        })
+    });
+    Some(Given {
+        hold,
+        again: repeat,
+    })
+}
+
+/// The kernel's block devices, whose read-ahead `BLKRASET` sets.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BlockDevices;
+
+#[cfg(target_os = "linux")]
+impl ReadAheadSetter for BlockDevices {
+    fn hold(&self, dev_id: u32, sectors: u64) -> Result<Arc<dyn KeptReadAhead>, BoxError> {
+        let held = agentrun_ublk::HeldReadAhead::hold(dev_id, sectors).map_err(BoxError::new)?;
+        Ok(Arc::new(held))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl KeptReadAhead for agentrun_ublk::HeldReadAhead {
+    fn set(&self) -> Result<(), BoxError> {
+        self.set_again().map_err(BoxError::new)
     }
 }
 
@@ -43,34 +117,7 @@ pub fn give(
     again: &'static [Duration],
     runtime: &Handle,
 ) -> Option<Given> {
-    let hold = match agentrun_ublk::HeldReadAhead::hold(dev_id, sectors) {
-        Ok(hold) => Arc::new(hold),
-        Err(error) => {
-            tracing::warn!(dev_id, sectors, %error, "a device keeps the host's read-ahead");
-            return None;
-        }
-    };
-    let repeat = (!again.is_empty()).then(|| {
-        let weak: Weak<agentrun_ublk::HeldReadAhead> = Arc::downgrade(&hold);
-        runtime.spawn(async move {
-            let mut before = Duration::ZERO;
-            for at in again {
-                tokio::time::sleep(at.saturating_sub(before)).await;
-                before = *at;
-                // The device may have stopped: its open is gone with it.
-                let Some(hold) = weak.upgrade() else {
-                    return;
-                };
-                if let Err(error) = hold.set_again() {
-                    tracing::debug!(dev_id, %error, "the read-ahead was not set again");
-                }
-            }
-        })
-    });
-    Some(Given {
-        hold,
-        again: repeat,
-    })
+    give_with(&BlockDevices, dev_id, sectors, again, runtime)
 }
 
 /// Off Linux no plane sets a read-ahead.

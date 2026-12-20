@@ -332,6 +332,10 @@ mod pooled {
                 .entry(*key)
                 .or_insert_with(|| Arc::clone(block));
         }
+
+        fn contains(&self, key: &BlockKey) -> bool {
+            self.blocks.lock().contains_key(key)
+        }
     }
 
     fn object(n: u8) -> ObjectName {

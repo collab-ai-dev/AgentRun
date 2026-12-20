@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use agentrun_identity::{BackendId, SandboxId};
+use agentrun_identity::{BackendId, ExecutionGeneration, SandboxId};
 use agentrun_vmm_driver::ExitStatus;
 use parking_lot::{Condvar, Mutex};
 
@@ -16,6 +16,8 @@ pub struct Exit {
     pub sandbox: SandboxId,
     /// The VMM.
     pub backend_id: BackendId,
+    /// The run the VMM was launched (or adopted) for.
+    pub generation: ExecutionGeneration,
     /// How it ended.
     pub status: ExitStatus,
 }

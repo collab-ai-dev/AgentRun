@@ -226,6 +226,10 @@ pub struct Member {
     pub liveness: Arc<Liveness>,
     /// The block-file place its open holds, which a founding trades.
     pub place: OpenPlace,
+    /// Whether its open is a first open (not a reopen of a device an earlier process served):
+    /// one told another open founds the device lets its place go and waits holding no thread,
+    /// where a reopen waits in place.
+    pub first: bool,
 }
 
 /// The longest an open told another founds its device waits for that founding's end.
@@ -384,7 +388,9 @@ impl SharedDevices {
 
     /// Founds the device of `key`, or joins the one founded meanwhile, under the key's own
     /// lock: two opens of one set of generations never found two devices. `found` brings the
-    /// device up; it runs only where no presented device of the key stands.
+    /// device up; it runs only where no presented device of the key stands. A first open asks
+    /// after a founding in progress again here, before it takes the key's lock: the opens of a
+    /// root backing's other devices took time since it first asked.
     pub fn found_or_join(
         self: &Arc<Self>,
         key: &str,
@@ -398,6 +404,9 @@ impl SharedDevices {
                 .entry(key.to_owned())
                 .or_insert_with(|| Arc::new(Mutex::new(()))),
         );
+        if member.first && resumed.is_none() {
+            self.not_founding(key)?;
+        }
         let asked = Instant::now();
         let _founding = lock.lock();
         METRICS

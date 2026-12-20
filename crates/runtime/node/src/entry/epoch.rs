@@ -267,7 +267,7 @@ pub(crate) fn retry_retirement<D: Driver + 'static>(core: Weak<Core<D>>) {
                             epoch,
                             closed,
                             readmitted,
-                            "the spent mark epoch was retired while the node served"
+                            "the spent mark epoch was retired while it served, and the next begun"
                         );
                         return;
                     }

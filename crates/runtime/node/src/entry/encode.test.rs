@@ -334,3 +334,84 @@ fn concurrent_callers_encode_once() {
         1
     );
 }
+
+fn restores(node: &FakeNode) -> usize {
+    node.host
+        .calls()
+        .iter()
+        .filter(|call| **call == "restore")
+        .count()
+}
+
+fn is_unavailable(error: &crate::EngineError) -> bool {
+    agentrun_error::ErrorExt::status_code(error)
+        == agentrun_error::StatusCode::Internal(agentrun_error::InternalCode::ArtifactUnavailable)
+}
+
+/// Marks the checkpoint of `id`'s pause as a held capture's diff over rounds.
+fn mark_diff(node: &FakeNode, id: SandboxId) {
+    let entry = node.engine().core.row(&id).unwrap();
+    let directory = entry.record.snapshot.as_ref().unwrap().directory.clone();
+    crate::testing::FakeDriver::mark_diff(std::path::Path::new(&directory));
+}
+
+#[test]
+fn a_paused_diff_whose_encode_settled_resumes_only_over_an_image_of_its_chain() {
+    let node = FakeNode::new();
+    let (id, artifact) = owing(&node);
+    mark_diff(&node, id);
+    let a = chain(artifact, 0xa);
+    let identity = a.identity();
+    node.engine()
+        .settle_memory_encode(artifact, move || Ok(a))
+        .unwrap();
+    // The settle installed the chain and removed its row: the checkpoint alone says it is a diff.
+    assert_eq!(sandbox_chain(&node, id), Some(identity));
+    assert!(row_state(&node, artifact).is_none());
+
+    let asked = restores(&node);
+    let error = node.engine().resume(id, mutation()).unwrap_err();
+    assert!(is_unavailable(&error), "{error}");
+    assert!(agentrun_error::ErrorExt::is_retryable(&error), "{error}");
+    assert_eq!(
+        restores(&node),
+        asked,
+        "the diff's own file is never mapped"
+    );
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Paused);
+    // The refused resume wants an image of the chain.
+    assert!(
+        node.engine()
+            .core
+            .flat_builds
+            .due(std::time::Instant::now())
+            .iter()
+            .any(|wanted| wanted.chain == identity)
+    );
+}
+
+#[test]
+fn a_paused_diff_that_names_no_chain_is_refused_retryably() {
+    let node = FakeNode::new();
+    let id = node.create();
+    node.engine().pause(id, pause()).unwrap();
+    // No encode row and no chain: what a dropped row would leave.
+    mark_diff(&node, id);
+    let asked = restores(&node);
+    let error = node.engine().resume(id, mutation()).unwrap_err();
+    assert!(is_unavailable(&error), "{error}");
+    assert!(agentrun_error::ErrorExt::is_retryable(&error), "{error}");
+    assert_eq!(restores(&node), asked);
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Paused);
+}
+
+#[test]
+fn a_paused_checkpoint_of_every_page_resumes_from_its_own_file() {
+    let node = FakeNode::new();
+    let id = node.create();
+    node.engine().pause(id, pause()).unwrap();
+    assert_eq!(
+        node.engine().resume(id, mutation()).unwrap().state(),
+        NodeState::Running
+    );
+}

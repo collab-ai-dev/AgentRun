@@ -3,44 +3,70 @@
 # the privileged Linux suites, with the drills run in lanes that share nothing a host has one of.
 #
 # usage: scripts/regression.sh [--tree DIR] [--drills all|NAME,...] [--lanes N] [--kvm-slot 0|auto]
-#          [--envd BIN] [--e2b-python PATH] [--suites]
+#          [--envd BIN] [--e2b-python PATH] [--suites] [--source FILE]
 #          [--probe-v4 HOST:PORT] [--probe-v6 [ADDR]:PORT] [--dns-resolver ADDR:PORT]
-#          [--firecracker BINARY] [--kernel VMLINUX] [--tools IMAGE] [--rootfs IMAGE]
-#          [--cloud-hypervisor BINARY] [--cloud-hypervisor-kernel BZIMAGE]
-#          [--report-dir DIR] [--scratch-dir DIR] [--mount-root DIR] [--oci-cache DIR]
+#          [--firecracker BINARY] [--kernel VMLINUX] [--busybox BIN] [--bwrap BIN] [--tools IMAGE]
+#          [--rootfs IMAGE] [--cloud-hypervisor BINARY] [--cloud-hypervisor-kernel KERNEL]
+#          [--kernel-source-dir DIR] [--report-dir DIR] [--scratch-dir DIR] [--images DIR[,DIR...]]
+#          [--mount-root DIR] [--oci-cache DIR] [--ci-tmpdir DIR] [--exec-samples N]
+#          [--transfer-bytes N] [--handoff-stops SPEC]
 #          [--no-build] [--prepare-host]
 #
 #   --tree DIR            the checkout whose binaries and drills are tested (default this one)
 #   --drills all|NAME,... the drills to run (default all); `ci` and `suites` name those items
 #   --lanes N             drills at once (default 3)
-#   --kvm-slot 0|auto     the plane linux-kvm's node takes (default 0)
+#   --kvm-slot 0|auto     the native plane linux-kvm's node takes: auto (the default), the first
+#                         free one, or a number to insist on that plane and stop where it is held
 #   --envd BIN            the e2b daemon (with BIN.manifest beside it) the e2b drills' tools drive
 #                         carries; without it those drills are skipped
 #   --e2b-python PATH     a Python holding the qualified e2b SDK (AGENTRUN_E2B_PYTHON)
 #   --suites              also run the privileged Linux suites, last and alone
+#   --source FILE         the profile the inputs default from, in place of the tree's .env: a
+#                         runtime profile prepare-agentrun-runtime.sh printed, or a machine profile
+#                         (KEY=value lines); every item reads it too. Exported values still win
 #   --probe-v4, --probe-v6, --dns-resolver   reachable endpoints for the nodes' network probes
-#   --firecracker, --kernel, --tools, --rootfs   the published runtime pair, the tools drive and
-#                         the template image every drill takes
+#   --firecracker, --kernel, --rootfs   the published runtime pair and the template image every
+#                         drill takes
+#   --busybox BIN         a static busybox the tools drives are built with, from the tree, so the
+#                         guest agent tested is the tree's
+#   --bwrap BIN           a static bwrap (scripts/guest/build-bubblewrap.sh) every tools drive
+#                         carries; without it build-tools-drive.sh builds one, which fetches the
+#                         pinned bubblewrap release
+#   --tools IMAGE         a prepared tools drive, used only without --busybox; given without
+#                         --busybox, it also sets aside an AGENTRUN_BUSYBOX the environment names
 #   --cloud-hypervisor    a published Cloud Hypervisor; without it, one is built (once, lazily,
 #                         only if a selected drill's name holds `cloudhv`) beside --firecracker
-#   --cloud-hypervisor-kernel   the Cloud Hypervisor recipe's kernel (its own, not Firecracker's)
+#   --cloud-hypervisor-kernel   the Cloud Hypervisor recipe's kernel (its own, not Firecracker's);
+#                         without it, the one prepare-agentrun-runtime.sh published beside --kernel
+#                         at the same pin. Without either, every cloudhv drill fails
+#   --kernel-source-dir DIR   a guest-kernel source checkout, for a --tree whose kernel is not
+#                         built yet (passed to that tree's prepare-agentrun-runtime.sh)
 #   --report-dir DIR      the report (default <scratch>/report)
-#   --scratch-dir DIR     where drills' images and the run's work go, on a real disk
+#   --scratch-dir DIR     where the run's work goes, on a real disk
 #                         (default ${AGENTRUN_SCRATCH:-/var/tmp}/agentrun-regression.<time>)
+#   --images DIR[,DIR...] directories for the drills' scratch images, taken in turn, so drills at
+#                         once spread over disks (default <scratch>/images)
 #   --mount-root DIR      where drills mount their scratch, short and outside /tmp
 #                         (default /mnt/ar-<pid>)
 #   --oci-cache DIR       where the OCI layouts are saved once per host
 #                         (default /var/lib/agentrun/acceptance/oci)
+#   --ci-tmpdir DIR       the temporary directory (TMPDIR) of the ci item, on a disk with room for
+#                         its builds
+#   --exec-samples N      the exec level's samples in linux-kvm (AGENTRUN_EXEC_SAMPLES)
+#   --transfer-bytes N    accepted and not used here: this tree builds no guest transfer bench,
+#                         which linux-kvm reports as not yet ported
+#   --handoff-stops SPEC  cell-migration's stop table (AGENTRUN_HANDOFF_STOPS)
 #   --no-build            use the tree's release binaries as they are
 #   --prepare-host        make the host accounts and the /dev/userfaultfd grant first
 #                         (agentrund --setup-host); off by default
 #
 # Every input flag defaults to its runtime profile variable (AGENTRUN_FIRECRACKER, AGENTRUN_KERNEL,
-# AGENTRUN_TOOLS, AGENTRUN_ROOTFS, AGENTRUN_PROBE_V4, AGENTRUN_PROBE_V6, AGENTRUN_DNS_RESOLVER,
+# AGENTRUN_BUSYBOX, AGENTRUN_BWRAP, AGENTRUN_TOOLS, AGENTRUN_ROOTFS, AGENTRUN_PROBE_V4, AGENTRUN_PROBE_V6, AGENTRUN_DNS_RESOLVER,
 # AGENTRUN_CLOUD_HYPERVISOR, AGENTRUN_CLOUD_HYPERVISOR_KERNEL, AGENTRUN_E2B_PYTHON). The deployment's
-# own keys (AGENTRUN_CONFIG, _DATA_DIR, _ARTIFACT_ROOT, _ENDPOINT, _TEMPLATE, the token files) name
-# another deployment's node and are unset for every item. AGENTRUN_AIO_IMAGE names the AIO image
-# [ghcr.io/agent-infra/sandbox:latest]; AGENTRUN_HANDOFF_STOPS gives cell-migration its stop table.
+# own keys (AGENTRUN_CONFIG, _DATA_DIR, _ARTIFACT_ROOT, _ENDPOINT, the token files) name another
+# deployment's node: every item gets them empty, which no profile an item reads fills again, so
+# linux-kvm runs a node of its own. AGENTRUN_AIO_IMAGE names the AIO image
+# [ghcr.io/agent-infra/sandbox:latest].
 #
 # The phases: first, alone, linux-kvm and linux-kvm-cloudhv (they measure latency, so they run
 # beside nothing); then every other drill in lanes, with ci.sh beside them at the scheduler's own
@@ -67,6 +93,16 @@ export LC_ALL=C
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 self_tree="$(cd "${here}/.." && pwd)"
+# --source FILE is the profile the library reads in place of the tree's .env, so it is taken
+# before the library is sourced, by its absolute name: every item, which sources the library
+# again from its own tree, reads it too.
+for (( arg = 1; arg < $#; arg++ )); do
+  if [[ "${!arg}" == --source ]]; then
+    next=$(( arg + 1 ))
+    source_dir="$(cd "$(dirname "${!next}")" 2>/dev/null && pwd)" || source_dir="$(dirname "${!next}")"
+    export AGENTRUN_ENV_FILE="${source_dir}/$(basename "${!next}")"
+  fi
+done
 cd "${self_tree}" || exit 2
 # shellcheck source=acceptance-lib.sh
 source scripts/acceptance-lib.sh
@@ -148,11 +184,15 @@ usage() {
   sed -n '/^# usage:/,/^#          \[--no-build\]/{s/^# \{0,1\}//;p;}' "$0" >&2
   exit 2
 }
+usage_error() { # <message>
+  echo "regression.sh: $1" >&2
+  usage
+}
 
 tree="${self_tree}"
 drills=all
 lanes=3
-kvm_slot=0
+kvm_slot=auto
 envd=""
 e2b_python="${AGENTRUN_E2B_PYTHON:-}"
 suites=0
@@ -162,15 +202,26 @@ dns_resolver="${AGENTRUN_DNS_RESOLVER:-}"
 firecracker="${AGENTRUN_FIRECRACKER:-}"
 kernel="${AGENTRUN_KERNEL:-}"
 tools="${AGENTRUN_TOOLS:-}"
+busybox="${AGENTRUN_BUSYBOX:-}"
+bwrap="${AGENTRUN_BWRAP:-}"
 rootfs="${AGENTRUN_ROOTFS:-}"
 cloud_hv="${AGENTRUN_CLOUD_HYPERVISOR:-}"
 cloud_hv_kernel="${AGENTRUN_CLOUD_HYPERVISOR_KERNEL:-}"
 report_dir=""
 scratch_dir=""
+images=""
 mount_root="/mnt/ar-$$"
 oci_cache="${AGENTRUN_OCI_CACHE:-/var/lib/agentrun/acceptance/oci}"
+ci_tmpdir=""
+exec_samples=""
+transfer_bytes=""
+handoff_stops="${AGENTRUN_HANDOFF_STOPS:-}"
+kernel_source_dir=""
+source_file=""
 no_build=0
 prepare_host=0
+busybox_given=0
+tools_given=0
 while (( $# > 0 )); do
   case "$1" in
     --tree) tree="${2:-}"; shift 2 || usage ;;
@@ -185,14 +236,24 @@ while (( $# > 0 )); do
     --dns-resolver) dns_resolver="${2:-}"; shift 2 || usage ;;
     --firecracker) firecracker="${2:-}"; shift 2 || usage ;;
     --kernel) kernel="${2:-}"; shift 2 || usage ;;
-    --tools) tools="${2:-}"; shift 2 || usage ;;
+    --tools) tools="${2:-}"; tools_given=1; shift 2 || usage ;;
+    --busybox) busybox="${2:-}"; busybox_given=1; shift 2 || usage ;;
+    --bwrap) bwrap="${2:-}"; shift 2 || usage ;;
     --rootfs) rootfs="${2:-}"; shift 2 || usage ;;
     --cloud-hypervisor) cloud_hv="${2:-}"; shift 2 || usage ;;
     --cloud-hypervisor-kernel) cloud_hv_kernel="${2:-}"; shift 2 || usage ;;
     --report-dir) report_dir="${2:-}"; shift 2 || usage ;;
     --scratch-dir) scratch_dir="${2:-}"; shift 2 || usage ;;
+    --images) images="${2:-}"; shift 2 || usage ;;
     --mount-root) mount_root="${2:-}"; shift 2 || usage ;;
     --oci-cache) oci_cache="${2:-}"; shift 2 || usage ;;
+    --ci-tmpdir) ci_tmpdir="${2:-}"; shift 2 || usage ;;
+    --exec-samples) exec_samples="${2:-}"; shift 2 || usage ;;
+    --transfer-bytes) transfer_bytes="${2:-}"; shift 2 || usage ;;
+    --handoff-stops) handoff_stops="${2:-}"; shift 2 || usage ;;
+    --kernel-source-dir) kernel_source_dir="${2:-}"; shift 2 || usage ;;
+    # Read before the library was sourced; checked here.
+    --source) source_file="${AGENTRUN_ENV_FILE:-}"; shift 2 || usage ;;
     --no-build) no_build=1; shift ;;
     --prepare-host) prepare_host=1; shift ;;
     -h | --help) usage ;;
@@ -223,9 +284,40 @@ if (( suites )); then
   [[ " ${selected[*]} " == *" suites "* ]] || selected+=(suites)
 fi
 (( ${#selected[@]} > 0 )) || usage
-for value in firecracker kernel tools rootfs probe_v4 probe_v6 dns_resolver; do
+for value in firecracker kernel rootfs probe_v4 probe_v6 dns_resolver; do
   [[ -n "${!value}" ]] || { echo "regression.sh: --${value//_/-} is required (or its AGENTRUN_ variable)" >&2; usage; }
 done
+# A --tools given without --busybox is the drive this run boots: a busybox only the environment
+# or a profile names does not override what the command line asked for.
+busybox_set_aside=""
+if (( tools_given && ! busybox_given )) && [[ -n "${busybox}" ]]; then
+  busybox_set_aside="${busybox}"
+  busybox=""
+fi
+[[ -n "${busybox}" || -n "${tools}" ]] \
+  || usage_error "--busybox (the tools drive is built from the tree) or --tools is required"
+[[ -z "${busybox}" || -f "${busybox}" ]] || usage_error "--busybox ${busybox} is not a file"
+[[ -n "${busybox}" || -f "${tools}" ]] || usage_error "--tools ${tools} is not a file"
+[[ -z "${bwrap}" || -f "${bwrap}" ]] || usage_error "--bwrap ${bwrap} is not a file"
+if [[ -n "${source_file}" ]]; then
+  [[ -f "${source_file}" ]] || usage_error "--source ${source_file} is not a file"
+  grep -qE '^[[:space:]]*(export[[:space:]]+)?AGENTRUN_[A-Z0-9_]*=' "${source_file}" \
+    || usage_error "--source ${source_file} is no profile: it holds no AGENTRUN_ KEY=value line"
+fi
+[[ -z "${exec_samples}" || "${exec_samples}" =~ ^[1-9][0-9]*$ ]] || usage_error "--exec-samples takes a positive number"
+[[ -z "${transfer_bytes}" || "${transfer_bytes}" =~ ^[1-9][0-9]*$ ]] || usage_error "--transfer-bytes takes a positive number"
+if [[ -n "${kernel_source_dir}" ]]; then
+  [[ -d "${kernel_source_dir}" ]] || usage_error "--kernel-source-dir ${kernel_source_dir} is not a directory"
+  kernel_source_dir="$(cd "${kernel_source_dir}" && pwd)"
+fi
+image_dirs=()
+if [[ -n "${images}" ]]; then
+  IFS=, read -r -a image_dirs <<< "${images}"
+  (( ${#image_dirs[@]} > 0 )) || usage_error "--images names no directory"
+  for dir in "${image_dirs[@]}"; do
+    [[ -n "${dir}" ]] || usage_error "--images ${images} names an empty directory"
+  done
+fi
 acc_args_checked
 
 stamp="$(printf '%(%Y%m%d-%H%M%S)T' -1)"
@@ -236,6 +328,15 @@ report_dir="${ACC_REPORT_DIR}"
 acc_require_host flock git curl jq tar docker
 mkdir -p "${scratch_dir}/images" "${scratch_dir}/tmp" || acc_die "cannot make ${scratch_dir}"
 scratch_dir="$(cd "${scratch_dir}" && pwd)"
+(( ${#image_dirs[@]} > 0 )) || image_dirs=("${scratch_dir}/images")
+for (( i = 0; i < ${#image_dirs[@]}; i++ )); do
+  mkdir -p "${image_dirs[i]}" || acc_die "cannot make the image directory ${image_dirs[i]}"
+  image_dirs[i]="$(cd "${image_dirs[i]}" && pwd)"
+done
+if [[ -n "${ci_tmpdir}" ]]; then
+  mkdir -p "${ci_tmpdir}" || acc_die "cannot make --ci-tmpdir ${ci_tmpdir}"
+  ci_tmpdir="$(cd "${ci_tmpdir}" && pwd)"
+fi
 run="${scratch_dir}/run"
 mkdir -p "${run}/pids" "${run}/rows" || acc_die "cannot make ${run}"
 mkdir -p -m 0711 "${mount_root}" || acc_die "cannot make the mount root ${mount_root}"
@@ -244,13 +345,28 @@ chmod 0711 "${mount_root}"
 tsv="${report_dir}/regression.tsv"
 printf '# name\tstatus\tseconds\tslot\tresult\n' > "${tsv}"
 
-# What the items must not inherit: the deployment's own node.
-for key in AGENTRUN_CONFIG AGENTRUN_DATA_DIR AGENTRUN_ARTIFACT_ROOT AGENTRUN_ENDPOINT AGENTRUN_TEMPLATE \
-  AGENTRUN_ADMIN_TOKEN_FILE AGENTRUN_CONTROL_TOKEN_FILE AGENTRUN_TENANT_TOKEN_FILE; do
-  unset "${key}"
-done
+# What the items must not inherit: the deployment's own node. Each is exported empty rather than
+# unset, since an item sources the library again, and its profile fills only a value that is
+# unset; empty, linux-kvm runs a node of its own.
+reg_drop_deployment() {
+  local key
+  for key in AGENTRUN_CONFIG AGENTRUN_DATA_DIR AGENTRUN_ARTIFACT_ROOT AGENTRUN_ENDPOINT \
+    AGENTRUN_ADMIN_TOKEN_FILE AGENTRUN_CONTROL_TOKEN_FILE AGENTRUN_TENANT_TOKEN_FILE; do
+    export "${key}="
+  done
+  # A drill's own node holds the template under the name the library gives it.
+  unset AGENTRUN_TEMPLATE
+}
+reg_drop_deployment
 commit="$(git -C "${tree}" rev-parse HEAD 2>/dev/null || echo unknown)"
 acc_note "regression of ${tree} at ${commit}: ${#selected[@]} item(s), report in ${report_dir}"
+[[ -z "${source_file}" ]] || acc_note "the inputs default from the profile ${source_file}"
+[[ -z "${busybox_set_aside}" ]] \
+  || acc_note "NOTE AGENTRUN_BUSYBOX ${busybox_set_aside} is not used: --tools ${tools} was given without --busybox"
+[[ -z "${transfer_bytes}" ]] \
+  || acc_note "NOTE --transfer-bytes ${transfer_bytes} is not used here: this tree builds no guest transfer bench, which linux-kvm reports as not yet ported"
+[[ -z "${kernel_source_dir}" || "${tree}" != "${self_tree}" ]] \
+  || acc_note "NOTE --kernel-source-dir ${kernel_source_dir} is not used here: it serves a --tree whose kernel is not built yet, and the tree under test is this one"
 while IFS= read -r other; do
   [[ -z "${other}" ]] || acc_note "NOTE at start, this host also runs: ${other}"
 done < <(acc_host_others)
@@ -341,20 +457,42 @@ reg_ab_runtime() {
     --kernel-version "${version}" --kernel-tag "${tag}" --kernel-commit "${kernel_commit}" \
     --kernel-install-dir "${kernel_dir}" --runtime-dir "${scratch_dir}/runtime" \
     --tools "${tools}" --rootfs "${rootfs}" --probe-v4 "${probe_v4}" --probe-v6 "${probe_v6}" \
-    --dns-resolver "${dns_resolver}" 2>>"${report_dir}/ab-runtime.log" | tail -1)"
+    --dns-resolver "${dns_resolver}" ${kernel_source_dir:+--kernel-source-dir "${kernel_source_dir}"} \
+    2>>"${report_dir}/ab-runtime.log" | tail -1)"
   [[ -f "${profile}" ]] || acc_die "${tree}'s runtime profile was not made; see ${report_dir}/ab-runtime.log"
   set -a
   # shellcheck source=/dev/null
   source "${profile}"
   set +a
-  unset AGENTRUN_CONFIG AGENTRUN_DATA_DIR AGENTRUN_ARTIFACT_ROOT AGENTRUN_ENDPOINT AGENTRUN_TEMPLATE \
-    AGENTRUN_ADMIN_TOKEN_FILE AGENTRUN_CONTROL_TOKEN_FILE AGENTRUN_TENANT_TOKEN_FILE
+  reg_drop_deployment
   export AGENTRUN_RUNTIME_ENV="${profile}"
   firecracker="${AGENTRUN_FIRECRACKER}"
   kernel="${AGENTRUN_KERNEL}"
+  # The tree's own Cloud Hypervisor recipe kernel, where its profile names one.
+  if grep -q '^AGENTRUN_CLOUD_HYPERVISOR_KERNEL=' "${profile}"; then
+    cloud_hv_kernel="${AGENTRUN_CLOUD_HYPERVISOR_KERNEL}"
+  fi
   acc_note "${tree}'s runtime: ${firecracker} and ${kernel} (profile ${profile})"
 }
 (( ab )) && reg_ab_runtime
+
+# The tools drive every drill boots: with --busybox, built from the tree under test (its own guest
+# agent, the busybox and bwrap given), so the agent tested is the tree's; --tools is used only
+# without --busybox.
+tool_args=()
+if [[ -n "${busybox}" ]]; then
+  tool_args=(--busybox "$(readlink -f "${busybox}")")
+  [[ -n "${bwrap}" ]] && tool_args+=(--bwrap "$(readlink -f "${bwrap}")")
+  [[ -f "${tree}/scripts/guest/build-tools-drive.sh" ]] || acc_die "${tree} has no scripts/guest/build-tools-drive.sh to build its tools drive with"
+  (( ! tools_given )) || acc_note "NOTE --tools ${tools} is not used: the tools drive is built from ${tree} with --busybox"
+  tools="${scratch_dir}/tools/tools.erofs"
+  mkdir -p "$(dirname "${tools}")"
+  acc_note "building ${tree}'s tools drive into ${tools}"
+  (cd "${tree}" && bash scripts/guest/build-tools-drive.sh --arch "$(uname -m)" --out "${tools}" "${tool_args[@]}") \
+    > "${report_dir}/tools.log" 2>&1 \
+    || acc_die "the tools drive did not build: $(tail -2 "${report_dir}/tools.log" | paste -sd ' ' -)"
+fi
+[[ -f "${tools}" ]] || acc_die "the tools drive ${tools} does not exist"
 
 selected_has() { # <substring>: whether a selected item's name holds it
   local item
@@ -380,9 +518,26 @@ if selected_has cloudhv; then
       cloud_hv=""
     fi
   fi
-  [[ -n "${ch_missing}" || -n "${cloud_hv_kernel}" ]] \
-    || ch_missing="no Cloud Hypervisor kernel: name its recipe's bzImage with --cloud-hypervisor-kernel"
-  [[ -n "${ch_missing}" ]] && acc_note "NOTE every cloudhv drill is missing: ${ch_missing}"
+  if [[ -z "${ch_missing}" && -z "${cloud_hv_kernel}" ]]; then
+    # The Cloud Hypervisor recipe's kernel prepare-agentrun-runtime.sh published beside the
+    # Firecracker one, at the pin the Firecracker kernel names.
+    ch_pins=()
+    ch_tag="$(cat "${kernel}.source-tag" 2>/dev/null)"
+    ch_commit="$(cat "${kernel}.source-commit" 2>/dev/null)"
+    ch_line="$(sed -n 's/^kernel\([0-9]*\.[0-9]*\)-.*/\1/p' <<< "${ch_tag}")"
+    [[ -n "${ch_tag}" && -n "${ch_commit}" && -n "${ch_line}" ]] \
+      && ch_pins=(--source-tag "${ch_tag}" --source-commit "${ch_commit}" --version "${ch_line}")
+    cloud_hv_kernel="$("${tree}/scripts/guest/build-kernel.sh" --recipe "cloud-hypervisor-$(uname -m)" \
+      ${ch_pins[@]+"${ch_pins[@]}"} --out "$(dirname "$(dirname "$(readlink -f "${kernel}")")")" --no-build \
+      2> "${report_dir}/cloud-hypervisor-kernel.log" | tail -1)" || cloud_hv_kernel=""
+    if [[ -n "${cloud_hv_kernel}" && -f "${cloud_hv_kernel}" ]]; then
+      acc_note "the cloudhv drills take the Cloud Hypervisor recipe's kernel ${cloud_hv_kernel}"
+    else
+      cloud_hv_kernel=""
+      ch_missing="no Cloud Hypervisor kernel: none is published beside ${kernel} ($(tail -1 "${report_dir}/cloud-hypervisor-kernel.log")); prepare-agentrun-runtime.sh publishes one, or name it with --cloud-hypervisor-kernel"
+    fi
+  fi
+  [[ -n "${ch_missing}" ]] && acc_note "NOTE every cloudhv drill fails: ${ch_missing}"
 fi
 
 # The e2b drills' tools drive: the envd binary checked against its manifest, then a drive built
@@ -406,7 +561,7 @@ if selected_has e2b; then
     tools_envd="${scratch_dir}/tools-envd/tools.erofs"
     mkdir -p "$(dirname "${tools_envd}")"
     if ! (cd "${tree}" && bash scripts/guest/build-tools-drive.sh --arch "$(uname -m)" --out "${tools_envd}" \
-      --envd "${envd}" --envd-version "$(manifest_value envd_version)" \
+      ${tool_args[@]+"${tool_args[@]}"} --envd "${envd}" --envd-version "$(manifest_value envd_version)" \
       --envd-commit "$(manifest_value envd_commit)") > "${report_dir}/tools-envd.log" 2>&1; then
       e2b_skip=""
       tools_envd=""
@@ -504,7 +659,7 @@ reg_argv() {
     cell-join) REG_ARGV+=("${base[@]}" --warm --toolkits --join-warmed) ;;
     cell-migration)
       REG_ARGV+=("${base[@]}" --migration --deepest-chain --pushed-template)
-      [[ -z "${AGENTRUN_HANDOFF_STOPS:-}" ]] || REG_ARGV+=(--handoff-stops "${AGENTRUN_HANDOFF_STOPS}" --size 48G) ;;
+      [[ -z "${handoff_stops}" ]] || REG_ARGV+=(--handoff-stops "${handoff_stops}" --size 48G) ;;
     cell-migration-s3) REG_ARGV+=("${base[@]}" --migration --pushed-template --s3-origin) ;;
     # No rounds before the stop, which then seals everything and joins no runs.
     cell-migration-held) REG_ARGV=(env ACC_MIGRATION_ROUNDS=0 bash "${script}" "${base[@]}" --migration) ;;
@@ -612,6 +767,16 @@ reg_wait_status() {
   return "${status}"
 }
 
+# reg_image_dir <item>: the directory of an item's scratch image: the image directories taken in
+# turn, by the item's place in the run, so drills at once spread over the disks given.
+reg_image_dir() {
+  local i
+  for (( i = 0; i < ${#selected[@]}; i++ )); do
+    [[ "${selected[i]}" == "$1" ]] && break
+  done
+  echo "${image_dirs[i % ${#image_dirs[@]}]}"
+}
+
 # reg_run_item <item> <slot>: one item, start to verdict. <slot> is 0-9, auto, or - for none.
 reg_run_item() {
   local item="$1" slot="$2" started log status=0 pid
@@ -628,10 +793,16 @@ reg_run_item() {
     reg_record "${item}" "${missing%% *}" 0 "${slot}" "${missing#* }"
     return 0
   fi
-  local image="${scratch_dir}/images/${item}.img" mount="${mount_root}/$(reg_tag "${item}")"
+  local image mount="${mount_root}/$(reg_tag "${item}")"
+  image="$(reg_image_dir "${item}")/${item}.img"
   local drill_report="${report_dir}/${item}"
   case "${item}" in
-    ci) REG_ARGV=(bash "${tree}/${script}" --tree "${tree}" --out "${report_dir}/ci") ;;
+    ci)
+      REG_ARGV=(bash "${tree}/${script}" --tree "${tree}" --out "${report_dir}/ci")
+      # The upstream VMM tests make TAP devices, and ci.sh runs beside drills that hold native
+      # planes: they are left out by name, which ci.sh reports as a skip.
+      grep -qs -- '--with LIST' "${tree}/${script}" && REG_ARGV+=(--skip verify:upstream-tests)
+      ;;
     suites) REG_ARGV=(bash "${tree}/${script}" --tree "${tree}" --out "${report_dir}/suites") ;;
     *)
       mkdir -p "${drill_report}"
@@ -650,6 +821,8 @@ reg_run_item() {
     env_args+=(-u ACC_POOL_STOCK)
   fi
   [[ "${item}" == linux-kvm* ]] && env_args+=("AGENTRUN_COMMIT=${commit}")
+  [[ "${item}" == linux-kvm* && -n "${exec_samples}" ]] && env_args+=("AGENTRUN_EXEC_SAMPLES=${exec_samples}")
+  [[ "${item}" == ci && -n "${ci_tmpdir}" ]] && env_args+=("TMPDIR=${ci_tmpdir}")
   local planes
   planes="$(drill_planes "${item}")"
   # Each item is exec'd, so the pid recorded is the item's own and a SIGTERM reaches its teardown.

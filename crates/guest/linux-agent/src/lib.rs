@@ -39,7 +39,7 @@ pub mod within;
 
 /// The wire version line the binary's bytes carry; a tools build reads it from the bytes, so it
 /// works for an agent of another architecture.
-pub const WIRE_VERSION_LINE: &str = "agentrun-agent-wire-version=1.3;";
+pub const WIRE_VERSION_LINE: &str = "agentrun-agent-wire-version=1.4;";
 
 /// Milliseconds since the Unix epoch, by the guest's clock.
 pub fn unix_ms() -> u64 {

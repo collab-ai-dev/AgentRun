@@ -151,6 +151,14 @@ fn refused_mount(
                 "{what}: the node's create was taken: {}",
                 answer.body
             );
+            // A body the node's schema refuses proves nothing of the mount.
+            ensure!(
+                !answer.body["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("breaks the")),
+                "{what}: the node refused the create's body, not its mount: {}",
+                answer.body
+            );
         }
         Err(_) => {}
     }

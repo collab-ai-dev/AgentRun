@@ -1,6 +1,6 @@
 use super::{
-    Host, Pressure, cpuinfo_field, cpuinfo_has_flag, major_minor, meminfo_total, other_runs,
-    parse_stall, stall_ratio,
+    Host, Pressure, StallPpm, cpuinfo_field, cpuinfo_has_flag, major_minor, meminfo_available,
+    meminfo_total, other_runs, parse_stall, stall_ppm, stall_ratio,
 };
 
 const CPUINFO: &str = "processor\t: 0\nvendor_id\t: GenuineIntel\nmodel name\t: Example CPU @ 2.00GHz\nflags\t\t: fpu vme sse4_2 hypervisor\n";
@@ -76,4 +76,37 @@ fn the_host_tables_are_read_where_the_host_has_them() {
         assert!(others.is_none());
         assert!(pressure.is_none());
     }
+}
+
+#[test]
+fn meminfo_available_in_bytes() {
+    let meminfo = "MemTotal:       16314188 kB\nMemAvailable:    8000000 kB\n";
+    assert_eq!(meminfo_available(meminfo), Some(8_000_000 * 1024));
+    assert_eq!(meminfo_available("MemTotal: 1 kB\n"), None);
+}
+
+#[test]
+fn the_stall_is_counted_in_parts_per_million_of_the_wall() {
+    let start = parse_stall("some avg10=0 avg60=0 avg300=0 total=1000\n").unwrap();
+    let end = parse_stall("some avg10=0 avg60=0 avg300=0 total=1250\n").unwrap();
+    assert_eq!(stall_ppm(Some(&start), Some(&end), 1_000_000), Some(250));
+    assert_eq!(stall_ppm(Some(&end), Some(&start), 1_000_000), None);
+    let at = |cpu: u64, io: u64| Pressure {
+        cpu: Some(parse_stall(&format!("some avg10=0 avg60=0 avg300=0 total={cpu}\n")).unwrap()),
+        io: Some(parse_stall(&format!("some avg10=0 avg60=0 avg300=0 total={io}\n")).unwrap()),
+    };
+    assert_eq!(
+        StallPpm::between(Some(&at(0, 0)), Some(&at(500, 20)), 1_000_000),
+        Some(StallPpm { cpu: 500, io: 20 })
+    );
+    let no_io = Pressure {
+        cpu: at(0, 0).cpu,
+        io: None,
+    };
+    assert_eq!(
+        StallPpm::between(Some(&no_io), Some(&at(500, 20)), 1_000_000),
+        None,
+        "a stall unread at either end is no stall"
+    );
+    assert_eq!(StallPpm::between(None, Some(&at(1, 1)), 1_000_000), None);
 }

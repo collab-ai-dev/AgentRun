@@ -173,15 +173,10 @@ pub async fn pass<P: Ports>(
             }
             Build::Sealed(sealed) => {
                 lease.check()?;
-                if let Err(e) = ctx
-                    .store
-                    .seal_artifact(&request.artifact_id, &seal_request(&sealed))
-                    .await
+                if let Some(error) =
+                    publication::seal(ctx, &request.artifact_id, &seal_request(&sealed)).await?
                 {
-                    // A seal whose answer was lost finds the artifact sealed.
-                    if !e.is(InternalErrorCode::LifecycleConflict) {
-                        return Err(call("seal an artifact")(e));
-                    }
+                    return fail_with(&ctx.store, lease, &view, error).await.map(|_| ());
                 }
                 view = milestone(&ctx.store, lease, &view, |u| {
                     u.status = OperationStatus::Running;

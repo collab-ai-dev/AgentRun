@@ -108,19 +108,39 @@ impl<D: Driver + 'static> Engine<D> {
         options.archived = Some(lease);
         let activation_pause = options.activation_pause;
         let sandbox = request.sandbox_id;
+        let from_remote = |remote: &RemoteCheckpoint, disks: &[RemoteDisk]| {
+            if remote.artifact_id != artifact_id {
+                return Err(EngineError::invalid(
+                    "the restore names another checkpoint than its descriptor",
+                ));
+            }
+            let sealing = self.fetch_unheld(&request, remote, disks, options.roots)?;
+            let created = self.create_with(&request, None, None, &options);
+            drop(sealing);
+            created
+        };
         let created = match remote {
             Some((remote, disks)) if !self.holds_checkpoint(&artifact_id) => {
-                if remote.artifact_id != artifact_id {
-                    return Err(EngineError::invalid(
-                        "the restore names another checkpoint than its descriptor",
-                    ));
-                }
-                let sealing = self.fetch_unheld(&request, &remote, &disks, options.roots)?;
-                let created = self.create_with(&request, None, None, &options);
-                drop(sealing);
-                created
+                from_remote(&remote, &disks)
             }
-            _ => self.create_with(&request, None, None, &options),
+            Some((remote, disks)) => match self.create_with(&request, None, None, &options) {
+                // The kept copy went between the check and the attempt, which holds it from
+                // then on (a relief or the sweep of kept copies took it first): the restore
+                // takes the publication it was handed.
+                Err(error @ EngineError::ArtifactUnavailable { .. })
+                    if !self.holds_checkpoint(&artifact_id) =>
+                {
+                    tracing::info!(
+                        %sandbox,
+                        artifact = %artifact_id,
+                        %error,
+                        "the kept copy went before its restore: the publication is fetched"
+                    );
+                    from_remote(&remote, &disks)
+                }
+                created => created,
+            },
+            None => self.create_with(&request, None, None, &options),
         }?;
         if !activation_pause || created.sandbox.state() != NodeState::Running {
             return Ok(created);

@@ -53,6 +53,8 @@ pub(crate) fn fields(mount: &str, path: &str, source: Source) -> DeclarationFiel
         snapshot_policy: SnapshotPolicy::Excluded,
         device_profile: None,
         cache: None,
+        cache_secs: None,
+        cache_lookups: None,
     }
 }
 

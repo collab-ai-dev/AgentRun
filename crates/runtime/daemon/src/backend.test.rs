@@ -1031,6 +1031,40 @@ fn a_cloud_hypervisor_node_runs_its_own_pmem_proof_and_none_of_firecrackers() {
     );
 }
 
+#[test]
+fn an_unqualified_cloud_hypervisor_binary_runs_no_pmem_proof() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut configuration = configured(Configured::CloudHv);
+    configuration.node.system_dir = dir.path().join("system");
+    let proofs = configuration.node.system_dir.join("proofs");
+    let kernel = dir.path().join("vmlinux");
+    let tools = dir.path().join("tools.erofs");
+    std::fs::write(&kernel, b"kernel").unwrap();
+    std::fs::write(&tools, b"tools").unwrap();
+    configuration.vmm.cloud_hv.binary = Some(fake_binary(dir.path(), "cloud-hypervisor", "exit 3"));
+    configuration.vmm.cloud_hv.kernel = Some(kernel);
+    configuration.vmm.tools_drive = Some(tools);
+    let wanted = decided_capabilities(
+        Process::Control,
+        Some(BackendKind::CloudHypervisor),
+        &configuration,
+    );
+    let mut unqualified = ProvingHost::new(true);
+    unqualified.proofs.push((
+        HostCapability::CloudHypervisor,
+        ProbeOutcome::absent("cloud-hypervisor v40.0 is older than the oldest qualified"),
+    ));
+    assert!(
+        cloud_hypervisor_proof_answers(&unqualified, &wanted, &configuration).is_empty(),
+        "a binary that does not qualify runs no proof"
+    );
+    assert!(!proofs.exists(), "no proof touched its directory");
+    // The same binary qualified runs its proof.
+    let found = cloud_hypervisor_proof_answers(&ProvingHost::new(true), &wanted, &configuration);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, HostCapability::LowerDax);
+}
+
 /// A UEFI runtime of `os` whose firmware is `firmware`'s bytes.
 fn uefi_runtime(
     os: agentrun_node_config::GuestOs,
@@ -1082,6 +1116,7 @@ fn a_uefi_node_checks_its_firmware_once_and_takes_its_launch_profile() {
     std::fs::write(&firmware, &bytes).unwrap();
     std::fs::set_permissions(&firmware, std::fs::Permissions::from_mode(0o444)).unwrap();
     let mut configuration = configured(Configured::CloudHv);
+    configuration.node.run_dir = dir.path().join("run");
     configuration.vmm.cloud_hv.binary = Some(binary);
     configuration.vmm.cloud_hv.firmware = Some(firmware.clone());
     configuration.vmm.cloud_hv.runtime = uefi_runtime(GuestOs::Windows, &bytes);
@@ -1128,6 +1163,23 @@ fn a_uefi_node_checks_its_firmware_once_and_takes_its_launch_profile() {
     ]);
     let config = config_of(&macos, &scaling).unwrap();
     assert_eq!(config.max_phys_bits, Some(39));
+    // Its display directory exists and its VMMs' jail grants it before any is spawned.
+    let display = configuration.node.run_dir.join(super::DISPLAY_DIR);
+    assert_eq!(
+        config.ruleset.display_dir.as_deref(),
+        Some(display.as_path())
+    );
+    assert!(display.is_dir());
+    assert_eq!(
+        config.desktop.map(|desktop| desktop.display_dir),
+        Some(display)
+    );
+    // A kernel-booted node has neither a desktop nor a display directory.
+    let mut kernel = configuration.clone();
+    kernel.vmm.cloud_hv.runtime = Default::default();
+    let kernel = config_of(&kernel, &qualified).unwrap();
+    assert!(kernel.desktop.is_none());
+    assert!(kernel.ruleset.display_dir.is_none());
 
     // A firmware that is writable, or not the runtime's, fails the start.
     let mut other = configuration.clone();

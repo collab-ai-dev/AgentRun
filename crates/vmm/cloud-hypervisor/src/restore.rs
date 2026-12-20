@@ -26,7 +26,8 @@ use agentrun_vmm_driver::{DriverError, Result};
 use serde_json::{Map, Value};
 
 use crate::api::model::{
-    DiskConfig, ImageType, MemoryRestoreMode, RateLimiterConfig, RestoreBody, RestoredNet,
+    DiskConfig, ImageType, MemoryRestoreMode, PmemConfig, RateLimiterConfig, RestoreBody,
+    RestoredNet,
 };
 
 /// The checkpoint's Cloud Hypervisor configuration.
@@ -264,6 +265,9 @@ pub struct ConfigRewrite {
     pub cpu_profile: Option<PathBuf>,
     /// Every drive of this VM, as this node lays it out.
     pub disks: Vec<DiskConfig>,
+    /// Every pmem device of this VM, at this node's file of its image: its decoded copy or the
+    /// device that serves it. The checkpoint names the files of the node that captured it.
+    pub pmem: Vec<PmemConfig>,
     /// Each NIC of this VM.
     pub nics: Vec<NicRewrite>,
 }
@@ -303,8 +307,9 @@ fn set_limiter(entry: &mut Map<String, Value>, limiter: &Option<RateLimiterConfi
 impl ConfigRewrite {
     /// Rewrites a checkpoint's configuration for this VM: no filesystem (they are added after the
     /// restore), this VMM's sockets, this node's profile (a checkpoint and a node that disagree on
-    /// having one refuse), each drive at this node's path once its saved engine is checked, and
-    /// the limits of the root, each writable disk and each NIC written whole.
+    /// having one refuse), each pmem device at this node's file once its size is checked, each
+    /// drive at this node's path once its saved engine is checked, and the limits of the root,
+    /// each writable disk and each NIC written whole.
     pub fn apply(&self, config: &mut Value) -> Result<()> {
         let root = object(config, "configuration")?;
         root.insert("fs".to_string(), Value::Array(Vec::new()));
@@ -352,8 +357,58 @@ impl ConfigRewrite {
                 return refuse("the checkpoint has a CPU profile and this node applies none");
             }
         }
+        self.rewrite_pmem(root)?;
         self.rewrite_disks(root)?;
         self.rewrite_nets(root)
+    }
+
+    /// Points each saved pmem device at this node's file of its image. A device is matched by its
+    /// ID; one of another size, or one that is not a read-only lower, is not this VM's.
+    fn rewrite_pmem(&self, root: &mut Map<String, Value>) -> Result<()> {
+        let saved = match root.get_mut("pmem") {
+            Some(Value::Array(pmem)) => pmem,
+            None | Some(Value::Null) if self.pmem.is_empty() => return Ok(()),
+            None | Some(Value::Null) => {
+                return refuse(format!(
+                    "the checkpoint has no pmem device and this VM {}",
+                    self.pmem.len()
+                ));
+            }
+            _ => return refuse("the checkpoint's pmem devices are not a list"),
+        };
+        if saved.len() != self.pmem.len() {
+            return refuse(format!(
+                "the checkpoint has {} pmem devices and this VM {}",
+                saved.len(),
+                self.pmem.len()
+            ));
+        }
+        for entry in saved.iter_mut() {
+            let entry = object(entry, "pmem device")?;
+            let id = entry
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let not_this_vm = || {
+                refuse(format!(
+                    "the checkpoint's pmem device `{id}` is not this VM's"
+                ))
+            };
+            let Some(device) = self.pmem.iter().find(|device| device.id == id) else {
+                return not_this_vm();
+            };
+            let size = entry.get("size").and_then(Value::as_u64);
+            let read_only = entry.get("discard_writes").and_then(Value::as_bool);
+            if size != Some(device.size) || read_only != Some(true) || !device.discard_writes {
+                return not_this_vm();
+            }
+            entry.insert(
+                "file".to_string(),
+                Value::String(device.file.display().to_string()),
+            );
+        }
+        Ok(())
     }
 
     fn rewrite_disks(&self, root: &mut Map<String, Value>) -> Result<()> {

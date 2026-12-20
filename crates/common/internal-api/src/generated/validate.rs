@@ -251,6 +251,7 @@ pub fn validate(name: &str, value: &Value) -> Option<Result<(), Violation>> {
         "NodeMaterializeRequest" => check_node_materialize_request,
         "NodeMaterializeResult" => check_node_materialize_result,
         "NodeMountAccess" => check_node_mount_access,
+        "NodeMountCacheLookups" => check_node_mount_cache_lookups,
         "NodeMountCachePreset" => check_node_mount_cache_preset,
         "NodeMountDax" => check_node_mount_dax,
         "NodeMountDaxMode" => check_node_mount_dax_mode,
@@ -761,6 +762,7 @@ pub const NAMES: &[&str] = &[
     "NodeMaterializeRequest",
     "NodeMaterializeResult",
     "NodeMountAccess",
+    "NodeMountCacheLookups",
     "NodeMountCachePreset",
     "NodeMountDax",
     "NodeMountDaxMode",
@@ -1248,6 +1250,7 @@ pub const ENUMERATIONS: &[(&str, &[&str])] = &[
         "NodeMountAccess",
         &["read_only", "exclusive", "shared_write"],
     ),
+    ("NodeMountCacheLookups", &["all", "positive"]),
     (
         "NodeMountCachePreset",
         &[
@@ -3086,6 +3089,14 @@ impl Validated for models::NodeMountAccess {
 
     fn validate(value: &Value) -> Result<(), Violation> {
         check_node_mount_access(value, &At::Root)
+    }
+}
+
+impl Validated for models::NodeMountCacheLookups {
+    const NAME: &'static str = "NodeMountCacheLookups";
+
+    fn validate(value: &Value) -> Result<(), Violation> {
+        check_node_mount_cache_lookups(value, &At::Root)
     }
 }
 
@@ -12982,6 +12993,11 @@ fn check_node_live_fs(v: &Value, at: &At<'_>) -> R {
             "capture" => {
                 check_node_live_fs_capture(x576, at577)?;
             }
+            "hold_budget_ms" => {
+                refuse(!(is_integer(x576)), at577, "not integer")?;
+                refuse(below(x576, 1), at577, "below 1")?;
+                refuse(above(x576, 600000), at577, "above 600000")?;
+            }
             _ => {
                 return at577.fail("unknown field");
             }
@@ -13185,6 +13201,16 @@ fn check_node_mount_access(v: &Value, at: &At<'_>) -> R {
     Ok(())
 }
 
+fn check_node_mount_cache_lookups(v: &Value, at: &At<'_>) -> R {
+    refuse(!(v.is_string()), at, "not string")?;
+    refuse(
+        !(matches!(v.as_str(), Some("all" | "positive"))),
+        at,
+        "not a value of the enumeration",
+    )?;
+    Ok(())
+}
+
 fn check_node_mount_cache_preset(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_string()), at, "not string")?;
     refuse(
@@ -13275,6 +13301,14 @@ fn check_node_mount_declaration(v: &Value, at: &At<'_>) -> R {
             }
             "cache" => {
                 refuse(!(x591.is_boolean()), at592, "not boolean")?;
+            }
+            "cache_secs" => {
+                refuse(!(is_integer(x591)), at592, "not integer")?;
+                refuse(below(x591, 1), at592, "below 1")?;
+                refuse(above(x591, 3600), at592, "above 3600")?;
+            }
+            "cache_lookups" => {
+                check_node_mount_cache_lookups(x591, at592)?;
             }
             _ => {
                 return at592.fail("unknown field");

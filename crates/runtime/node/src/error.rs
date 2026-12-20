@@ -137,6 +137,25 @@ pub enum EngineError {
         location: Location,
     },
 
+    #[snafu(display("the SDK daemon of {sandbox} did not come up: {reason}"))]
+    EnvdNotReady {
+        sandbox: SandboxId,
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "the SDK daemon of {sandbox} answered its initialization with {status}: {excerpt}"
+    ))]
+    EnvdRefused {
+        sandbox: SandboxId,
+        status: u16,
+        excerpt: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("sandbox {sandbox} cannot be captured: {reason}"))]
     NotCapturable {
         sandbox: SandboxId,
@@ -457,7 +476,9 @@ impl ErrorExt for EngineError {
                 return StatusCode::Public(PublicCode::OwnerUnavailable.answer());
             }
             EngineError::GuestNotReady { .. } => I::GuestNotReady,
-            EngineError::StartFailed { .. } => I::StartFailed,
+            EngineError::StartFailed { .. }
+            | EngineError::EnvdNotReady { .. }
+            | EngineError::EnvdRefused { .. } => I::StartFailed,
             EngineError::SnapshotNotReady { .. } => {
                 return StatusCode::Public(PublicCode::SnapshotNotReady.answer());
             }

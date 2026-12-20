@@ -152,6 +152,8 @@ async fn secret_on_disk(client: &Client, id: &SandboxId, word: &str) -> Result<u
     Ok(count.trim().parse().unwrap_or(0))
 }
 
+/// A boot of the registered template `template` (`<tenant>/<name>`, `@N` for a version: a name
+/// with no tenant is a node-local template).
 async fn boot(client: &Client, template: &str) -> Result<SandboxId, String> {
     id_of(
         &client
@@ -270,14 +272,28 @@ pub fn overlay_templates() -> Outcome {
         let operation_id = operation["operation_id"]
             .as_str()
             .ok_or("the publication names no operation")?;
-        let done = client
+        let waited = client
             .wait_operation(
                 operation_id,
                 Duration::from_secs(2),
                 Duration::from_secs(1200),
             )
-            .await
-            .map_err(|e| format!("the publication never ended: {e} (issue 0182)"))?;
+            .await;
+        let done = match waited {
+            Ok(done) => done,
+            Err(e) => {
+                // The operation's last view (its phase and artifact progress) says which step
+                // of the publication it stopped at.
+                let last = match client.get_operation(operation_id).await {
+                    Ok(view) => serde_json::to_string(&view).unwrap_or_default(),
+                    Err(error) => format!("unread: {error}"),
+                };
+                return Err(format!(
+                    "the publication never ended: {e}; the operation's last view: {last} \
+                     (issue 0182)"
+                ));
+            }
+        };
         let done = serde_json::to_value(&done).ctx("operation")?;
         ensure!(
             done["state"] == json!("succeeded"),
@@ -304,7 +320,7 @@ pub fn overlay_templates() -> Outcome {
         "the published document names layers {layers:?} and metadata {metadata:?} over the source's {source_layers:?}"
     );
     cell.block_on(async {
-        let next = boot(&client, "layered@2").await?;
+        let next = boot(&client, &format!("{tenant}/layered@2")).await?;
         check_root(&client, &next, 3).await?;
         let (_, state) = sh(
             &client,

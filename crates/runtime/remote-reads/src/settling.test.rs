@@ -45,3 +45,27 @@ async fn a_wait_ends_at_its_limit_with_the_object_still_held() {
     assert!(!settling.settled(&name(4), SETTLE_WAIT_LIMIT).await);
     assert_eq!(began.elapsed(), SETTLE_WAIT_LIMIT);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_waiter_returns_the_moment_its_object_settles() {
+    let settling = Settling::new();
+    let hold = settling.hold([name(5)]);
+    let began = tokio::time::Instant::now();
+    let waiter = {
+        let settling = Arc::clone(&settling);
+        tokio::spawn(async move {
+            let settled = settling.settled(&name(5), SETTLE_WAIT_LIMIT).await;
+            (settled, began.elapsed())
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!waiter.is_finished());
+    drop(hold);
+    let (settled, after) = waiter.await.unwrap();
+    assert!(settled);
+    assert_eq!(
+        after,
+        Duration::from_millis(1500),
+        "no later than the release"
+    );
+}

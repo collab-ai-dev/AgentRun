@@ -37,6 +37,64 @@ pub const MAX_DAX_MIB: u64 = 1 << 20;
 pub const MAX_IN_BAND_OPTIONS: usize = 64;
 /// The largest mode of a scratch disk's fresh root.
 pub const MAX_SCRATCH_MODE: u16 = 0o7777;
+/// The longest a cached live mount keeps an attribute where its declaration names no bound.
+pub const DEFAULT_CACHE_SECS: u32 = 60;
+/// The longest bound of a cached live mount's attributes a declaration may name.
+pub const MAX_CACHE_SECS: u32 = 3_600;
+
+/// Which lookups a cached live mount keeps.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheLookups {
+    /// Every lookup, a failed one too: a name another writer adds is seen once the failed
+    /// lookup's directory is asked again.
+    #[default]
+    All,
+    /// Only the lookups of a name that exists: a name another writer adds is seen at once.
+    Positive,
+}
+
+impl CacheLookups {
+    /// The value's text, as NFS's `lookupcache` takes it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            CacheLookups::All => "all",
+            CacheLookups::Positive => "positive",
+        }
+    }
+}
+
+/// What the guest's cache of a live mount keeps: an attribute for up to `secs`, of a file and of
+/// a directory alike, and the `lookups` it names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LiveCache {
+    pub secs: u32,
+    pub lookups: CacheLookups,
+}
+
+impl LiveCache {
+    /// The cache of a mount that names no bound: attributes for 3 to 60 s of a file and 30 to
+    /// 60 s of a directory, the bounds NFS gives as its defaults, and every lookup.
+    pub const DEFAULT: LiveCache = LiveCache {
+        secs: DEFAULT_CACHE_SECS,
+        lookups: CacheLookups::All,
+    };
+
+    /// The cache's NFS options. An attribute's first time is the defaults' lower bound (3 s of a
+    /// file, 30 s of a directory) or the bound, the less, and the kernel doubles it up to the
+    /// bound while the attribute does not change; a file opens with no close-to-open check.
+    pub fn options(self) -> String {
+        let max = self.secs;
+        format!(
+            "acregmin={},acregmax={max},acdirmin={},acdirmax={max},lookupcache={},nocto",
+            max.min(3),
+            max.min(30),
+            self.lookups.as_str()
+        )
+    }
+}
 
 /// The kind of a mount's source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -651,6 +709,12 @@ pub struct DeclarationFields {
     /// A provider's volume alone: whether the guest caches attributes and lookups.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<bool>,
+    /// A cached live mount alone: the longest the guest keeps an attribute, in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_secs: Option<u32>,
+    /// A cached live mount alone: which lookups the guest keeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_lookups: Option<CacheLookups>,
 }
 
 /// A checked mount declaration.
@@ -717,14 +781,16 @@ impl Declaration {
     /// cached unless its declaration says otherwise; another only where its declaration asks
     /// (a `shared_write` mount may not). The node's rule, not the agent's.
     pub fn live_cached(&self) -> bool {
-        match &self.0.source {
-            Source::Provider(provider) => match provider.access {
-                MountAccess::ReadOnly => self.0.cache.unwrap_or(true),
-                MountAccess::Exclusive => self.0.cache.unwrap_or(false),
-                MountAccess::SharedWrite => false,
-            },
-            _ => false,
-        }
+        cached(&self.0)
+    }
+
+    /// What the guest's cache of a live mount keeps, where the node's rule caches it: the
+    /// declaration's bounds, each absent one the default's.
+    pub fn live_cache(&self) -> Option<LiveCache> {
+        self.live_cached().then(|| LiveCache {
+            secs: self.0.cache_secs.unwrap_or(DEFAULT_CACHE_SECS),
+            lookups: self.0.cache_lookups.unwrap_or_default(),
+        })
     }
 
     /// The scratch disk, where the mount is one.
@@ -819,7 +885,39 @@ fn check(fields: &DeclarationFields) -> Result<()> {
             return invalid("a mount's cache", "a guest cache of a shared_write volume");
         }
     }
+    if fields.cache_secs.is_some() || fields.cache_lookups.is_some() {
+        if !matches!(fields.source, Source::Provider(_)) {
+            return invalid(
+                "a mount's cache_secs or cache_lookups",
+                "only a provider's volume names one",
+            );
+        }
+        if !cached(fields) {
+            return invalid(
+                "a mount's cache_secs or cache_lookups",
+                "a bound of a mount the guest does not cache",
+            );
+        }
+    }
+    if let Some(secs) = fields.cache_secs
+        && !(1..=MAX_CACHE_SECS).contains(&secs)
+    {
+        return invalid("a mount's cache_secs", "1 to 3600 seconds");
+    }
     Ok(())
+}
+
+/// Whether the node's rule caches a live mount: a `read_only` one unless it says otherwise, an
+/// `exclusive` one only where it asks, a `shared_write` one never.
+fn cached(fields: &DeclarationFields) -> bool {
+    match &fields.source {
+        Source::Provider(provider) => match provider.access {
+            MountAccess::ReadOnly => fields.cache.unwrap_or(true),
+            MountAccess::Exclusive => fields.cache.unwrap_or(false),
+            MountAccess::SharedWrite => false,
+        },
+        _ => false,
+    }
 }
 
 fn check_profile(profile: &DeviceProfile, access: Option<MountAccess>) -> Result<()> {

@@ -71,11 +71,17 @@ pub fn short_dir(prefix: &str) -> Result<tempfile::TempDir, String> {
     } else {
         PathBuf::from("/tmp")
     };
+    dir_under(&base, prefix)
+}
+
+/// A new directory under `base`, removed at the run's end even when the scenario that made it
+/// never answers.
+pub fn dir_under(base: &std::path::Path, prefix: &str) -> Result<tempfile::TempDir, String> {
     let dir = tempfile::Builder::new()
         .prefix(prefix)
         .disable_cleanup(std::env::var_os("AGENTRUN_ACCEPTANCE_KEEP").is_some())
-        .tempdir_in(&base)
-        .map_err(|e| format!("a directory under /tmp: {e}"))?;
+        .tempdir_in(base)
+        .map_err(|e| format!("a directory under {}: {e}", base.display()))?;
     MADE.lock().push(dir.path().to_path_buf());
     Ok(dir)
 }
@@ -85,6 +91,38 @@ type LiveNode = (String, PathBuf, PathBuf);
 
 /// Every real node not dropped yet: a scenario that never answered still holds its nodes.
 static LIVE: parking_lot::Mutex<Vec<LiveNode>> = parking_lot::Mutex::new(Vec::new());
+
+/// Stops the real nodes named `names` that a scenario that never answered still holds: their
+/// processes, VMMs, egress workers and network names, as the run's end would, so the slot's next
+/// scenario can take the names. Answers how many it stopped, or names those that still run.
+pub fn stop_slot_nodes(names: &[String]) -> Result<usize, String> {
+    let stopped: Vec<LiveNode> = {
+        let mut live = LIVE.lock();
+        let (stopped, kept) = live
+            .drain(..)
+            .partition(|(name, _, _)| names.contains(name));
+        *live = kept;
+        stopped
+    };
+    let mut left = Vec::new();
+    for (name, cgroup, root) in &stopped {
+        // The node's own processes first, so none starts a VMM again.
+        crate::real::kill_children_of(root);
+        crate::real::remove_group(cgroup);
+        crate::real::stop_worker_units(root);
+        crate::real::remove_network_names(name);
+        if cgroup.exists() || crate::real::children_of(root) > 0 {
+            left.push(name.as_str());
+        }
+    }
+    if left.is_empty() {
+        Ok(stopped.len())
+    } else {
+        Err(format!(
+            "the nodes {left:?} of a scenario that never answered do not stop"
+        ))
+    }
+}
 
 /// Removes what the run left: over a real backend the processes, VMMs, egress workers and
 /// network names of the nodes a scenario that never answered still holds, which would hold their
@@ -557,6 +595,22 @@ pub fn merge_node_file(base: &str, extra: &str) -> Result<String, String> {
     toml::to_string(&merged).map_err(|error| format!("the merged node file: {error}"))
 }
 
+/// Node-file lines with which a node over the simulated backend admits the sandboxes a scenario
+/// starts on it whatever the host: the most CPU and disk factors, and no CPU kept for the host.
+/// The simulated backend's guests take no CPU and their disks are sparse placeholders, so these
+/// bound only how many sandboxes the ledger admits; a host of few CPUs (the node keeps one, and
+/// its own processes' requests, from what it sells) or whose `/tmp`, where the nodes' directories
+/// are, is a small tmpfs would otherwise refuse them for capacity the scenario does not test.
+/// Over a real backend the node's own factors stand: its guests take what the node sells.
+pub fn sim_room() -> String {
+    if crate::real::is_real() {
+        String::new()
+    } else {
+        "\n[capacity.cpu]\novercommit = 32\nreserved = 0\n[capacity.disk]\novercommit = 16\n"
+            .to_owned()
+    }
+}
+
 fn merge_table(base: &mut toml::Table, extra: toml::Table) {
     for (key, value) in extra {
         match (base.get_mut(&key), value) {
@@ -718,7 +772,16 @@ impl Node {
             host.run_workload(Arc::clone(&workload) as _);
             Host::Sim(host)
         };
-        let runtime = Runtime::new(&format!("node-{}", setup.name), 2)?;
+        // A real node's processes run apart: its runtime hosts the harness's clients, a burst's
+        // thousand among them, so it has a worker a host CPU (at least 2, at most 64).
+        let threads = if crate::real::is_real() {
+            std::thread::available_parallelism()
+                .map_or(2, std::num::NonZeroUsize::get)
+                .clamp(2, 64)
+        } else {
+            2
+        };
+        let runtime = Runtime::new(&format!("node-{}", setup.name), threads)?;
         let node = Node {
             setup,
             _dir: dir,
@@ -1114,6 +1177,18 @@ impl Node {
             .map_err(|e| e.to_string())
     }
 
+    /// The tenant's client of the node that sends each call once, each bounded by `timeout`: no
+    /// retry turns a retryable refusal into a later answer, so a burst counts every refusal it
+    /// met.
+    pub fn client_once(&self, timeout: Duration) -> Result<agentrun_sdk::Client, String> {
+        agentrun_sdk::Client::builder(format!("http://{}", self.api))
+            .token(TENANT_TOKEN)
+            .request_timeout(timeout)
+            .retry_policy(agentrun_sdk::RetryPolicy::NONE)
+            .build()
+            .map_err(|e| e.to_string())
+    }
+
     /// Runs `future` on the node's runtime.
     pub fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
         self.runtime.block_on(future)
@@ -1224,10 +1299,19 @@ impl Drop for Node {
                 }
             }
             Host::Real(host) => {
-                host.remove();
-                crate::real::stop_worker_units(&self.root);
-                crate::real::remove_network_names(&self.setup.name);
-                LIVE.lock().retain(|(_, _, root)| *root != self.root);
+                // A node no longer live was stopped with its slot, whose names another scenario
+                // may hold by now: only a live one's are its own to remove.
+                let live = {
+                    let mut live = LIVE.lock();
+                    let before = live.len();
+                    live.retain(|(_, _, root)| *root != self.root);
+                    live.len() != before
+                };
+                if live {
+                    host.remove();
+                    crate::real::stop_worker_units(&self.root);
+                    crate::real::remove_network_names(&self.setup.name);
+                }
             }
         }
     }

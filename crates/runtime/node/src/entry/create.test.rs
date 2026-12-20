@@ -665,3 +665,265 @@ fn the_guest_setup_times_its_hook_mounts_and_environment_within_it() {
     let setup = parts.iter().position(|name| name == "create_guest_setup");
     assert!(hook.is_some() && hook < setup, "{parts:?}");
 }
+
+/// The overlay images of the JSON value of a saved VM, wherever its shape nests them.
+fn overlay_images(value: &mut serde_json::Value) -> Option<&mut Vec<serde_json::Value>> {
+    match value {
+        serde_json::Value::Object(map) => {
+            if map.get("overlay").is_some_and(serde_json::Value::is_object) {
+                return map
+                    .get_mut("overlay")
+                    .and_then(|overlay| overlay.get_mut("images"))
+                    .and_then(serde_json::Value::as_array_mut);
+            }
+            map.values_mut().find_map(overlay_images)
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn a_restore_of_an_image_in_another_node_s_decoded_store_is_refused_before_the_vmm_is_asked() {
+    let node = FakeNode::new();
+    let source = sandbox();
+    node.engine().create(node.boot_request(source)).unwrap();
+    let artifact = node
+        .engine()
+        .snapshot(
+            source,
+            crate::SnapshotRequest {
+                mutation: mutation(),
+                hook_timeout_ms: None,
+            },
+        )
+        .unwrap()
+        .artifact_id;
+    // The checkpoint names an image where another node decoded it, and this node holds none.
+    let record = crate::entry::create::load_checkpoint(&node.engine().core, &artifact).unwrap();
+    let file = std::path::Path::new(&record.directory).join(crate::testing::CHECKPOINT_FILE);
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    overlay_images(&mut saved).unwrap()[0]["path"] =
+        serde_json::json!("/var/lib/other-node/system/decoded/sha256-ab.img");
+    std::fs::write(&file, serde_json::to_vec(&saved).unwrap()).unwrap();
+
+    let asked = node.host.calls().len();
+    let mut request = node.boot_request(sandbox());
+    request.source = crate::StartSource::Checkpoint {
+        artifact_id: artifact,
+    };
+    let error = node.engine().create(request).unwrap_err();
+    assert_eq!(
+        agentrun_error::ErrorExt::status_code(&error),
+        agentrun_error::StatusCode::Internal(agentrun_error::InternalCode::ArtifactUnavailable),
+        "{error}"
+    );
+    assert!(
+        !node.host.calls()[asked..].contains(&"restore"),
+        "the VMM is never asked"
+    );
+    // The checkpoint stays, and restores once this node holds the image.
+    assert!(crate::entry::create::load_checkpoint(&node.engine().core, &artifact).is_ok());
+}
+
+// ---- a handoff's held capture taken after rounds, restored on its source
+
+/// A sandbox of the node archived: its row ended, its checkpoint a kept copy.
+fn archived(node: &FakeNode) -> (agentrun_identity::SandboxId, agentrun_identity::ArtifactId) {
+    let id = node.create();
+    let paused = node
+        .engine()
+        .pause(
+            id,
+            crate::PauseRequest {
+                mutation: mutation(),
+                filesystem_only: false,
+                drop_page_cache: false,
+                hook_timeout_ms: None,
+                archived: true,
+            },
+        )
+        .unwrap();
+    for _ in 0..6 {
+        node.clock.advance(1_000);
+        node.engine().run_chores();
+        node.engine().run_archives();
+        for status in node.engine().owed_publications().unwrap() {
+            node.engine().turn_publication(status.artifact_id).unwrap();
+        }
+    }
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Ended);
+    (id, paused.checkpoint().unwrap())
+}
+
+/// Marks the checkpoint `artifact` of `id` as a held capture's diff over the rounds' chain
+/// `parent`, as a running handoff's stop owes it.
+fn diff_over(
+    node: &FakeNode,
+    id: agentrun_identity::SandboxId,
+    artifact: agentrun_identity::ArtifactId,
+    parent: agentrun_identity::ChainIdentity,
+) {
+    crate::entry::encode::owe_encode_over(&node.engine().core, artifact, id, parent).unwrap();
+    assert_eq!(
+        node.engine().pending_parent(artifact).unwrap(),
+        Some(parent)
+    );
+    let checkpoint = crate::entry::create::load_checkpoint(&node.engine().core, &artifact).unwrap();
+    crate::testing::FakeDriver::mark_diff(std::path::Path::new(&checkpoint.directory));
+}
+
+/// Names `chain` as the memory chain of the checkpoint `artifact`.
+fn name_chain(
+    node: &FakeNode,
+    artifact: agentrun_identity::ArtifactId,
+    chain: agentrun_identity::ChainIdentity,
+) {
+    node.engine()
+        .core
+        .store
+        .node()
+        .write(agentrun_node_store::WriterUse::StepRecords, |txn| {
+            let mut row = txn.artifact(&artifact)?.unwrap();
+            let mut record: crate::engine::CheckpointRecord = row.body.decode("artifacts")?;
+            record.memory_chain = Some(serde_json::json!({ "document": chain.to_string() }));
+            row.body = agentrun_node_store::BodyCodec::json("artifacts", &record)?;
+            txn.put_artifact(&row)
+        })
+        .unwrap();
+}
+
+/// The archived restore of `artifact` the cell asks of the node that kept it.
+fn restore_archived(
+    node: &FakeNode,
+    id: agentrun_identity::SandboxId,
+    artifact: agentrun_identity::ArtifactId,
+) -> crate::Result<crate::CreateOutcome> {
+    let mut request = node.boot_request(id);
+    request.source = crate::StartSource::Checkpoint {
+        artifact_id: artifact,
+    };
+    request.digest = agentrun_identity::SemanticDigest::of_bytes(b"archived resume");
+    node.engine().restore_archived(
+        request,
+        crate::ArchivedLease {
+            tenancy: agentrun_identity::Tenancy(1),
+            lease_until_ms: crate::Clock::now_ms(&node.clock) + 900_000,
+            execution: None,
+        },
+        None,
+        crate::StartOptions::default(),
+    )
+}
+
+fn restores(node: &FakeNode) -> usize {
+    node.host
+        .calls()
+        .iter()
+        .filter(|call| **call == "restore")
+        .count()
+}
+
+fn is_unavailable(error: &crate::EngineError) -> bool {
+    agentrun_error::ErrorExt::status_code(error)
+        == agentrun_error::StatusCode::Internal(agentrun_error::InternalCode::ArtifactUnavailable)
+}
+
+/// The row of `id` reads archived: ended, and not here.
+fn still_archived(node: &FakeNode, id: agentrun_identity::SandboxId) {
+    let view = node.engine().get(id).unwrap();
+    assert_eq!(view.state(), NodeState::Ended);
+    assert_eq!(view.entry().record.ended_here, Some(false));
+}
+
+#[test]
+fn a_source_fallback_of_a_held_diff_restores_over_its_rounds_chain() {
+    let node = FakeNode::new();
+    node.remote
+        .serves_flattens
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (id, artifact) = archived(&node);
+    // The rounds' chain, and the chain sealed over it with the capture's diff as its newest
+    // generation.
+    let rounds = crate::testing::memory_chain(&node, true, &[3]);
+    let chain = crate::testing::memory_chain(&node, true, &[3, 5]);
+    diff_over(&node, id, artifact, rounds);
+    name_chain(&node, artifact, chain);
+
+    // No image of the chain yet: refused before a VMM is taken, the chain wanted by the build.
+    let error = restore_archived(&node, id, artifact).unwrap_err();
+    assert!(is_unavailable(&error), "{error}");
+    assert_eq!(restores(&node), 0, "the capture's own file is never mapped");
+    let engine = node.engine();
+    assert!(
+        engine
+            .core
+            .flat_builds
+            .due(std::time::Instant::now())
+            .iter()
+            .any(|wanted| wanted.chain == chain),
+        "the refused restore wants an image of the rounds' chain"
+    );
+    still_archived(&node, id);
+
+    // Once the image is built, the restore maps it: the chain whole, never the diff alone.
+    let built = engine.build_flat(&|| false);
+    assert_eq!((built.built, built.failed), (1, 0));
+    let restored = restore_archived(&node, id, artifact).unwrap();
+    assert_eq!(restored.sandbox.state(), NodeState::Running);
+    assert_eq!(restores(&node), 1);
+    let images: Vec<_> = engine
+        .core
+        .flat
+        .view()
+        .into_iter()
+        .filter(|image| image.chain == Some(chain))
+        .collect();
+    assert_eq!(images.len(), 1);
+    assert_eq!(
+        images[0].leases, 1,
+        "the restored run maps the chain's image"
+    );
+}
+
+#[test]
+fn a_diff_with_no_chain_plan_is_refused_retryably_and_keeps_its_row() {
+    let node = FakeNode::new();
+    let (id, artifact) = archived(&node);
+    let rounds = crate::testing::memory_chain(&node, true, &[3]);
+    diff_over(&node, id, artifact, rounds);
+
+    let asked = node.host.calls().len();
+    let error = restore_archived(&node, id, artifact).unwrap_err();
+    assert!(is_unavailable(&error), "{error}");
+    assert!(agentrun_error::ErrorExt::is_retryable(&error), "{error}");
+    assert!(
+        !node.host.calls()[asked..].contains(&"restore"),
+        "the VMM is never asked"
+    );
+    // The sandbox stays archived on the checkpoint, which stays held.
+    still_archived(&node, id);
+    assert_eq!(
+        node.engine().get(id).unwrap().end_reason(),
+        Some("archived")
+    );
+    assert!(crate::entry::create::load_checkpoint(&node.engine().core, &artifact).is_ok());
+    assert_eq!(
+        node.engine().pending_parent(artifact).unwrap(),
+        Some(rounds)
+    );
+}
+
+#[test]
+fn a_failed_archived_restore_leaves_the_sandbox_archived() {
+    let node = FakeNode::new();
+    let (id, artifact) = archived(&node);
+    node.host
+        .inject(FakeFault::RestoreFails(Disposition::NotApplied));
+    assert!(restore_archived(&node, id, artifact).is_err());
+    // The run never ran here: the row does not say the sandbox ended here, and a later
+    // restore of the kept checkpoint runs.
+    still_archived(&node, id);
+    let restored = restore_archived(&node, id, artifact).unwrap();
+    assert_eq!(restored.sandbox.state(), NodeState::Running);
+}

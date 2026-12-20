@@ -618,3 +618,98 @@ fn a_take_of_stock_carries_the_boot_s_mounts_and_their_policy() {
     });
     assert_eq!(live_mounts_of(&restore), (None, None));
 }
+
+#[test]
+fn a_cache_bound_on_an_uncached_mount_is_refused() {
+    let volume = |access: &str, extra: serde_json::Value| {
+        let mut mount = serde_json::json!({
+            "name": "vol",
+            "guest_path": "/vol",
+            "source": {"kind": "provider", "provider": "fs", "volume": "v1", "access": access},
+            "snapshot_policy": "excluded"
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            mount[key] = value.clone();
+        }
+        mount
+    };
+    let refused = |request: &public::CreateSandboxRequest, naming: &str| {
+        let error = bind_mounts(&mut configured_boot(), request).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                ApiError::Refused { answer, message, .. }
+                    if answer.code == PublicCode::InvalidRequest && message.contains(naming)
+            ),
+            "{error}"
+        );
+    };
+
+    // A cached mount takes its bounds through to the node.
+    let bounded =
+        serde_json::json!({"cache": true, "cache_secs": 600, "cache_lookups": "positive"});
+    let mut start = configured_boot();
+    bind_mounts(
+        &mut start,
+        &create_with(serde_json::json!([volume("exclusive", bounded)]), true),
+    )
+    .unwrap();
+    let (mounts, _) = live_mounts_of(&start.start);
+    let mount = &mounts.unwrap()[0];
+    assert_eq!(mount.cache_secs, Some(600));
+    assert_eq!(
+        mount.cache_lookups,
+        Some(internal::NodeMountCacheLookups::Positive)
+    );
+    // A read_only mount is cached unless it says otherwise.
+    bind_mounts(
+        &mut configured_boot(),
+        &create_with(
+            serde_json::json!([volume("read_only", serde_json::json!({"cache_secs": 1}))]),
+            true,
+        ),
+    )
+    .unwrap();
+
+    for (access, extra) in [
+        (
+            "exclusive",
+            serde_json::json!({"cache": false, "cache_secs": 60}),
+        ),
+        ("exclusive", serde_json::json!({"cache_lookups": "all"})),
+        (
+            "read_only",
+            serde_json::json!({"cache": false, "cache_lookups": "positive"}),
+        ),
+        ("shared_write", serde_json::json!({"cache_secs": 60})),
+    ] {
+        refused(
+            &create_with(serde_json::json!([volume(access, extra)]), true),
+            "not cached",
+        );
+    }
+    for secs in [0, 3_601] {
+        refused(
+            &create_with(
+                serde_json::json!([volume("read_only", serde_json::json!({"cache_secs": secs}))]),
+                true,
+            ),
+            "cache_secs",
+        );
+    }
+
+    // The hold budget is 1 ms to 600 s.
+    let mut request = create_with(
+        serde_json::json!([volume("exclusive", serde_json::json!({}))]),
+        true,
+    );
+    request.live_fs.as_mut().unwrap().hold_budget_ms = Some(600_001);
+    refused(&request, "hold_budget_ms");
+    request.live_fs.as_mut().unwrap().hold_budget_ms = Some(600_000);
+    let mut start = configured_boot();
+    bind_mounts(&mut start, &request).unwrap();
+    assert_eq!(
+        live_mounts_of(&start.start).1.unwrap().hold_budget_ms,
+        Some(600_000)
+    );
+}

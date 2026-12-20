@@ -87,6 +87,23 @@ fn pmem_lowers_and_limits_translate() {
 }
 
 #[test]
+fn a_boot_and_a_restore_name_the_same_pmem_configs() {
+    let mut spec = networked_spec("/c").unwrap();
+    if let Some(overlay) = spec.overlay.as_mut() {
+        overlay.transport = OverlayTransport::Pmem;
+    }
+    let description = VmDescription::new(spec).unwrap();
+    let config = vm_config(&description, &translation(Path::new("/r"))).unwrap();
+    let pmem = pmem_configs(&description.layout());
+    assert_eq!(pmem.len(), 2);
+    assert_eq!(pmem, config.pmem);
+    assert_eq!(
+        pmem.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+        ["pmem0", "pmem1"]
+    );
+}
+
+#[test]
 fn the_command_line_is_bounded_and_ordered() {
     let description = VmDescription::new(resizable_spec("/c").unwrap()).unwrap();
     let line = kernel_cmdline(&description, "console=off", &BootLine::default()).unwrap();

@@ -78,11 +78,11 @@ impl DecodedBlocks for GenerationFrames {
             if frames.iter().any(|(k, _)| k == key) {
                 return;
             }
+            // One insert past the capacity lets one frame go: no allocation for it.
+            let evicted = (frames.len() >= self.capacity)
+                .then(|| frames.pop_front())
+                .flatten();
             frames.push_back((*key, Arc::clone(block)));
-            let mut evicted = Vec::new();
-            while frames.len() > self.capacity {
-                evicted.extend(frames.pop_front());
-            }
             evicted
         };
         // Blocks go back to the pool outside the lock.

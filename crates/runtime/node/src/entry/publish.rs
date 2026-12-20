@@ -1048,6 +1048,11 @@ impl<D: Driver + 'static> Engine<D> {
                 ))
             })?;
         tracing::info!(%artifact, %parent, %chain, "a held capture's diff is encoded over its rounds");
+        // A restore of the capture here, the last attempt of a handoff whose targets fail, maps
+        // an image of this chain and never the diff: the build makes it from now, so that the
+        // fallback finds it at once rather than a refusal that ends the move.
+        core.flat_builds
+            .note_beside(chain, checkpoint.sandbox_id.tenant(), directory);
         Ok(Some((
             agentrun_publication::MemoryPlan::Sealed {
                 file: layout.image,
@@ -1988,6 +1993,21 @@ pub(crate) fn published_memory_chain<D: Driver + 'static>(
         return None;
     }
     job.record.encoded.as_ref()?.memory_chain
+}
+
+/// The chain the node's publication of `artifact` took as sealed for its checkpoint's memory
+/// file, as its job records it from the job's first write: for a held capture taken after
+/// rounds, the rounds' chain with the capture's diff as its newest generation. None where no
+/// job of it is written or its memory plan is not a sealed chain.
+pub(crate) fn sealed_chain<D: Driver + 'static>(
+    core: &Core<D>,
+    artifact: &ArtifactId,
+) -> Option<agentrun_identity::ChainIdentity> {
+    let job = read_job(core, artifact).ok()??;
+    match &job.record.encode.memory {
+        Some(agentrun_publication::MemoryPlan::Sealed { chain, .. }) => Some(*chain),
+        _ => None,
+    }
 }
 
 /// The chain the node's publication of `artifact` made of its checkpoint's own memory image, as

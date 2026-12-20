@@ -206,7 +206,143 @@ fn a_check_of_what_it_holds_counts_no_read() {
     let after = cache.report();
     assert_eq!(
         (after.hits, after.misses),
-        (before.hits + 1, before.misses + 1),
-        "contains reads through get"
+        (before.hits, before.misses),
+        "a check is no read"
     );
+}
+
+/// Each shard's tallies against what it holds: its bytes, its small queue's bytes, and one
+/// queue place a block.
+fn assert_consistent(cache: &DecodedCache) {
+    for shard in &cache.shards {
+        let state = read(&shard.state);
+        let held: usize = state.blocks.values().map(|entry| entry.bytes).sum();
+        let small: usize = state
+            .blocks
+            .values()
+            .filter(|entry| entry.small)
+            .map(|entry| entry.bytes)
+            .sum();
+        assert_eq!(state.held, held, "held bytes");
+        assert_eq!(state.small_bytes, small, "small queue bytes");
+        assert!(state.held <= shard.capacity, "past the shard's bound");
+        assert_eq!(state.small.len() + state.main.len(), state.blocks.len());
+        assert!(state.ghosts.len() <= state.blocks.len().max(1));
+    }
+}
+
+#[test]
+fn a_check_before_a_read_counts_and_marks_nothing() {
+    let cache = DecodedCache::new(MIN_SHARD_BYTES);
+    let checked = key(1, 0, 65_536);
+    cache.insert(&checked, &block(65_536, 1));
+    for _ in 0..10 {
+        assert!(cache.contains(&checked));
+        assert!(!cache.contains(&key(1, 65_536, 65_536)));
+    }
+    let report = cache.report();
+    assert_eq!((report.hits, report.misses), (0, 0));
+    // Checked and never read, it earned no credit: a scan pushes it out of the small queue.
+    for n in 1..200u64 {
+        cache.insert(&key(2, n * 65_536, 65_536), &block(65_536, 2));
+    }
+    assert!(!cache.contains(&checked), "a check credited the block");
+}
+
+#[test]
+fn ageing_some_blocks_leaves_the_queues_consistent() {
+    let cache = DecodedCache::new(MIN_SHARD_BYTES);
+    // Blocks read once stand to enter the main queue; a scan fills the rest.
+    let touched: Vec<BlockKey> = (0..16).map(|n| key(1, n * 65_536, 65_536)).collect();
+    for key in &touched {
+        cache.insert(key, &block(65_536, 1));
+        assert!(cache.get(key).is_some());
+    }
+    for n in 0..80u64 {
+        cache.insert(&key(2, n * 65_536, 65_536), &block(65_536, 2));
+    }
+    assert_consistent(&cache);
+    assert_eq!(cache.age(IDLE_AGES), Released::default());
+    for key in &touched[..8] {
+        let _ = cache.get(key);
+    }
+    let released = cache.age(IDLE_AGES);
+    assert!(
+        released.blocks > 0,
+        "what no read touched for two ages goes"
+    );
+    assert_consistent(&cache);
+
+    // Filled again, eviction bounds the shard exactly: never past it, and within a block of it.
+    let each = (65_536 + ENTRY_OVERHEAD) as u64;
+    for n in 0..200u64 {
+        cache.insert(&key(3, n * 65_536, 65_536), &block(65_536, 3));
+        assert!(cache.report().held_bytes <= MIN_SHARD_BYTES as u64);
+    }
+    assert_consistent(&cache);
+    assert!(cache.report().held_bytes + each > MIN_SHARD_BYTES as u64);
+}
+
+#[test]
+fn a_cache_aged_empty_keeps_and_bounds_blocks_as_before() {
+    let cache = DecodedCache::new(MIN_SHARD_BYTES);
+    for n in 0..100u64 {
+        cache.insert(&key(1, n * 65_536, 65_536), &block(65_536, 1));
+    }
+    assert_eq!(cache.age(IDLE_AGES), Released::default());
+    let released = cache.age(IDLE_AGES);
+    assert!(released.blocks > 0);
+    let report = cache.report();
+    assert_eq!((report.blocks, report.held_bytes), (0, 0));
+    assert_consistent(&cache);
+
+    // Emptied, the shard keeps and bounds blocks as a new one does.
+    for n in 0..200u64 {
+        cache.insert(&key(2, n * 65_536, 65_536), &block(65_536, 2));
+    }
+    let report = cache.report();
+    assert!(report.held_bytes <= MIN_SHARD_BYTES as u64);
+    assert!(report.blocks > 50, "{} blocks", report.blocks);
+    assert!(cache.contains(&key(2, 199 * 65_536, 65_536)));
+    assert_consistent(&cache);
+}
+
+#[test]
+fn neighbouring_blocks_land_in_different_shards() {
+    let cache = DecodedCache::new(64 * MIN_SHARD_BYTES);
+    assert_eq!(cache.shards(), MAX_SHARDS);
+    let shards: std::collections::HashSet<*const Shard> = (0..64u64)
+        .map(|n| std::ptr::from_ref(cache.shard(&key(1, n * 65_536, 65_536))))
+        .collect();
+    assert!(
+        shards.len() >= 16,
+        "64 neighbouring blocks fell in {} shards",
+        shards.len()
+    );
+}
+
+#[test]
+fn what_it_holds_never_passes_its_bound() {
+    let cache = DecodedCache::new(4 * MIN_SHARD_BYTES);
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    for n in 0..4000u64 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let len = [4096usize, 16_384, 65_536][(seed % 3) as usize];
+        let key = key((seed % 4) as u8, (seed >> 8) % 512 * 65_536, len as u32);
+        if seed.is_multiple_of(5) {
+            let _ = cache.get(&key);
+        } else {
+            cache.insert(&key, &block(len, n as u8));
+        }
+        if n % 500 == 499 {
+            let _ = cache.age(IDLE_AGES);
+        }
+        if n % 50 == 0 {
+            assert_consistent(&cache);
+        }
+        assert!(cache.report().held_bytes <= cache.capacity_bytes() as u64);
+    }
+    assert_consistent(&cache);
 }

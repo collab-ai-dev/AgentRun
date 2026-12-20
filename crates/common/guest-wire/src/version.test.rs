@@ -16,7 +16,7 @@ fn parses_major_dot_minor() {
 #[test]
 fn one_major_talks_at_the_lower_minor() {
     let current = GuestWireVersion::CURRENT;
-    assert_eq!(current.to_string(), "1.3");
+    assert_eq!(current.to_string(), "1.4");
     let older = GuestWireVersion { major: 1, minor: 2 };
     assert_eq!(current.admit(older).unwrap(), older);
     assert_eq!(older.admit(current).unwrap(), older);
@@ -53,7 +53,7 @@ fn a_recorded_wire_of_another_major_is_refused() {
 #[test]
 fn the_version_line_is_found_in_an_agent_s_bytes() {
     let line = GuestWireVersion::CURRENT.version_line();
-    assert_eq!(line, "agentrun-agent-wire-version=1.3;");
+    assert_eq!(line, "agentrun-agent-wire-version=1.4;");
     let mut binary = vec![0x7f, b'E', b'L', b'F'];
     binary.extend_from_slice(b"agentrun-agent-wire-version=;junk");
     binary.extend_from_slice(b"agentrun-agent-wire-version=1.2.3;");

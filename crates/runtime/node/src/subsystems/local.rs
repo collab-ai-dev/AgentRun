@@ -899,9 +899,101 @@ fn fold_and_index(
     Ok((chain, folds))
 }
 
+/// The steps of one restore's layout, each the time since the one before, for its perf line.
+struct LayoutLaps {
+    at: std::time::Instant,
+    steps: Vec<(&'static str, u128)>,
+}
+
+impl LayoutLaps {
+    fn new() -> Self {
+        LayoutLaps {
+            at: std::time::Instant::now(),
+            steps: Vec::new(),
+        }
+    }
+
+    /// The time since the last step, as `step`'s.
+    fn lap(&mut self, step: &'static str) {
+        let now = std::time::Instant::now();
+        self.steps
+            .push((step, now.saturating_duration_since(self.at).as_micros()));
+        self.at = now;
+    }
+}
+
+impl std::fmt::Display for LayoutLaps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (n, (step, us)) in self.steps.iter().enumerate() {
+            if n > 0 {
+                f.write_str(" ")?;
+            }
+            write!(f, "{step}={us}us")?;
+        }
+        Ok(())
+    }
+}
+
 /// The name of a run's chain directory.
 fn run_dir_name(sandbox: SandboxId, generation: ExecutionGeneration) -> String {
     format!("{sandbox}.g{}", generation.0)
+}
+
+/// Removes what an earlier start left at a run's name `path`: a link to a process's chain
+/// directory, or a chain directory of its own.
+fn remove_stale_run(path: &Path) -> Result<(), BoxError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            fs::remove_file(path).map_err(io_error("remove a stale run name", path))
+        }
+        Ok(_) => VmDir::at(path)
+            .remove()
+            .map_err(chain_error("remove a stale chain directory")),
+        Err(_) => Ok(()),
+    }
+}
+
+/// A base of holes of `size` bytes in the decoded store of the data directory `data_dir`: the
+/// shard of what lays out over it. Every disk of that size laid out in the shard shares it.
+/// Each attempt stages a file of its own and links it into place, so starts that race to make
+/// it never write one file, and the first one placed is kept: a base a VM already uses is never
+/// replaced. A file of another size at the name is refused, not used.
+fn holes(data_dir: &Path, size: u64) -> Result<PathBuf, BoxError> {
+    static STAGED: AtomicU64 = AtomicU64::new(0);
+    let dir = data_dir.join("decoded");
+    fs::create_dir_all(&dir).map_err(io_error("create the decoded store", &dir))?;
+    let path = dir.join(format!("holes-{size}.img"));
+    if fs::metadata(&path).is_ok_and(|meta| meta.len() == size) {
+        return Ok(path);
+    }
+    let staged = dir.join(format!(
+        ".holes-{size}.{}.{}.tmp",
+        std::process::id(),
+        STAGED.fetch_add(1, Ordering::Relaxed)
+    ));
+    let made = fs::File::create(&staged)
+        .and_then(|file| file.set_len(size))
+        .and_then(|()| fs::hard_link(&staged, &path));
+    let _ = fs::remove_file(&staged);
+    match made {
+        Ok(()) => Ok(path),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            match fs::metadata(&path) {
+                Ok(meta) if meta.len() == size => Ok(path),
+                Ok(meta) => Err(io_error("make a base of holes", &path)(
+                    std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!(
+                            "a file of {} bytes, not {size}, stands at its name",
+                            meta.len()
+                        ),
+                    ),
+                )),
+                Err(error) => Err(io_error("make a base of holes", &path)(error)),
+            }
+        }
+        Err(error) => Err(io_error("make a base of holes", &path)(error)),
+    }
 }
 
 /// The name of a checkpoint directory: the hold's.
@@ -1169,7 +1261,6 @@ impl LocalAssembly {
         Ok(linked)
     }
 
-    /// The base of holes of `size` bytes, made once in the data directory's `decoded/`.
     /// The data directory of the shard holding `path`, else the first.
     fn data_dir_holding(&self, path: &Path) -> &Path {
         self.shards
@@ -1178,27 +1269,6 @@ impl LocalAssembly {
             .unwrap_or_else(|| self.data.path())
     }
 
-    /// A base of holes of `size` bytes in the decoded store of the data directory `data_dir`:
-    /// the shard of what lays out over it.
-    fn holes(&self, data_dir: &Path, size: u64) -> Result<PathBuf, BoxError> {
-        let dir = data_dir.join("decoded");
-        fs::create_dir_all(&dir).map_err(io_error("create the decoded store", &dir))?;
-        let path = dir.join(format!("holes-{size}.img"));
-        if fs::metadata(&path).is_ok_and(|meta| meta.len() == size) {
-            return Ok(path);
-        }
-        let staged = dir.join(format!(".holes-{size}.{}.tmp", std::process::id()));
-        let made = fs::File::create(&staged)
-            .and_then(|file| file.set_len(size))
-            .and_then(|()| fs::rename(&staged, &path));
-        if let Err(error) = made {
-            let _ = fs::remove_file(&staged);
-            return Err(io_error("make a base of holes", &path)(error));
-        }
-        Ok(path)
-    }
-
-    /// A fresh chain directory for a run: one a start that never ran left goes first.
     /// The chain directory a run lays out in: the chain directory of `process`, the VMM process
     /// its start took (made by its spawn), named `vms/<sandbox>.g<generation>` by a link; else a
     /// directory of that name. A stale name of an earlier attempt goes first: a directory with
@@ -1211,17 +1281,16 @@ impl LocalAssembly {
         process: Option<BackendId>,
     ) -> Result<VmDir, BoxError> {
         let name = run_dir_name(sandbox, generation);
+        let path = root.vms().join(&name);
         for stale_root in self.shards.roots() {
-            let path = stale_root.vms().join(&name);
-            match fs::symlink_metadata(&path) {
-                Ok(meta) if meta.file_type().is_symlink() => {
-                    fs::remove_file(&path).map_err(io_error("remove a stale run name", &path))?;
-                }
-                Ok(_) => VmDir::at(&path)
-                    .remove()
-                    .map_err(chain_error("remove a stale chain directory"))?,
-                Err(_) => {}
+            let stale = stale_root.vms().join(&name);
+            // The placed root's name is made by a link below, which finds a stale one itself: a
+            // look first would pass once more through the directory every start of a burst
+            // names its run in.
+            if process.is_some() && stale == path {
+                continue;
             }
+            remove_stale_run(&stale)?;
         }
         let Some(process) = process else {
             return root
@@ -1233,8 +1302,13 @@ impl LocalAssembly {
         let vm = root
             .vm(&own)
             .map_err(chain_error("open a VMM process's chain directory"))?;
-        let path = root.vms().join(&name);
-        symlink(&own, &path).map_err(io_error("name a run's chain directory", &path))?;
+        match symlink(&own, &path) {
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                remove_stale_run(&path)?;
+                symlink(&own, &path).map_err(io_error("name a run's chain directory", &path))?;
+            }
+            linked => linked.map_err(io_error("name a run's chain directory", &path))?,
+        }
         Ok(vm)
     }
 
@@ -1265,7 +1339,7 @@ impl LocalAssembly {
                 DriveRole::TemplateDisk => {
                     let base = match &record.disk_base {
                         Some(base) => base.clone(),
-                        None => self.holes(self.data_dir_holding(vm.path()), slot.size_bytes)?,
+                        None => holes(self.data_dir_holding(vm.path()), slot.size_bytes)?,
                     };
                     (
                         base,
@@ -1382,6 +1456,7 @@ impl LocalAssembly {
         saved: &VmDescription,
         served: Option<&ServedClosure>,
         images: Option<&super::served::ImagesToServe>,
+        laps: &mut LayoutLaps,
     ) -> Result<VmSpec, BoxError> {
         let (mut spec, mut image_nodes) = self.lay_out_disks(
             vm,
@@ -1389,10 +1464,13 @@ impl LocalAssembly {
             saved,
             served.map(|closure| (closure, sandbox, generation)),
             images,
+            laps,
         )?;
+        laps.lap("disks");
         if let Some(closure) = served {
             write_served(closure, vm.path())?;
         }
+        laps.lap("write_served");
         // The images this node does not hold decoded: the devices that serve them, beside the
         // served disk's where the run stands on one, else of a backing of their own.
         if let (Some(images), Some(closure)) = (images, served) {
@@ -1416,9 +1494,11 @@ impl LocalAssembly {
         if let (Some(recording), Some(closure)) = (recording, served) {
             self.map_recording_images(vm, sandbox, generation, closure, &recording, &mut spec);
         }
+        laps.lap("images");
         Ok(spec)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn lay_out_restore_in(
         &self,
         vm: &VmDir,
@@ -1427,6 +1507,7 @@ impl LocalAssembly {
         checkpoint: &Path,
         saved: &VmDescription,
         planned: crate::flat::PlannedMemory<'_>,
+        laps: &mut LayoutLaps,
     ) -> Result<LaidOutRestore, BoxError> {
         let crate::flat::PlannedMemory {
             image: memory,
@@ -1455,6 +1536,7 @@ impl LocalAssembly {
             )?,
             _ => None,
         };
+        laps.lap("closure");
         let name = hold_name(checkpoint)?;
         let hold = self.open_hold(&name).ok();
         // The remote part the held memory chain holds, where it holds one: the run maps it from
@@ -1462,6 +1544,7 @@ impl LocalAssembly {
         let held = hold
             .as_ref()
             .and_then(|hold| held_part(hold, &memory_head(&name)));
+        laps.lap("hold");
         // An image of the generations below the held chain's part lies under the held chain;
         // any other is the run's whole memory.
         let (memory, under) = match memory {
@@ -1494,6 +1577,7 @@ impl LocalAssembly {
             )?,
             None => None,
         };
+        laps.lap("memory_device");
         let disks = self.lay_out_served_disks(
             vm,
             sandbox,
@@ -1502,6 +1586,7 @@ impl LocalAssembly {
             saved,
             served.as_ref(),
             images.as_ref(),
+            laps,
         );
         // The answer is read whatever the disks answered: a failed layout closes its run, and
         // the backing the remote process opened with it.
@@ -1509,6 +1594,7 @@ impl LocalAssembly {
             let open = sent.part().cloned();
             (open, sent.wait())
         });
+        laps.lap("part");
         let spec = disks?;
         let mut early: EarlyMemory = None;
         let mut device = None;
@@ -1684,6 +1770,7 @@ impl LocalAssembly {
         saved: &VmDescription,
         served: Option<(&ServedClosure, SandboxId, ExecutionGeneration)>,
         images: Option<&super::served::ImagesToServe>,
+        laps: &mut LayoutLaps,
     ) -> Result<(VmSpec, Option<Vec<PathBuf>>), BoxError> {
         let name = hold_name(checkpoint)?;
         let slots = saved_slots(saved);
@@ -1715,6 +1802,7 @@ impl LocalAssembly {
                     self.data.path(),
                     disk.chain.manifest.as_bytes(),
                 );
+                laps.lap("disk_record");
                 let (base, nodes) = self.served_runs()?.open_disk(
                     vm,
                     sandbox,
@@ -1723,6 +1811,7 @@ impl LocalAssembly {
                     disk,
                     images.take(),
                 )?;
+                laps.lap("disk_open");
                 if image_nodes.is_none() && !nodes.is_empty() {
                     image_nodes = Some(nodes);
                 }
@@ -1748,6 +1837,7 @@ impl LocalAssembly {
                         .map_err(chain_error("create a writer over a served disk"))?,
                 };
                 name_writer(&mut spec, slot, &writer.path)?;
+                laps.lap("disk_writer");
                 continue;
             }
             if unopened
@@ -2237,7 +2327,8 @@ impl LocalAssembly {
                     %sandbox,
                     asked_first = asked.first,
                     asked_last = asked.last,
-                    "a part opened beside the disks is not the one the layout maps: it opens again"
+                    "a part opened beside the disks is not the one the layout maps: it opens \
+                     again, and the early device closes"
                 );
                 None
             }
@@ -2972,11 +3063,11 @@ impl LocalAssembly {
                         size,
                         "a base image of another size than its disk: every layer is imported"
                     );
-                    (self.holes(shard, size)?, 0)
+                    (holes(shard, size)?, 0)
                 }
             }
             Some(_) => return Err(invalid("a base of more layers than the chain holds")),
-            None => (self.holes(shard, size)?, 0),
+            None => (holes(shard, size)?, 0),
         };
         // 2. The delta of the layers above the image, staged in the delta root's `merging/`.
         let staging = root.merging().join(format!(
@@ -3330,9 +3421,16 @@ impl StartAssembly for LocalAssembly {
         if let Some(image) = memory.image {
             ties.push(Tie::File(&image.image));
         }
+        let mut laps = LayoutLaps::new();
         let root = self.place("a restore", &ties, sandbox, generation, process)?;
+        laps.lap("place");
         let vm = self.fresh_run(root, sandbox, generation, process)?;
-        let laid = self.lay_out_restore_in(&vm, sandbox, generation, checkpoint, saved, memory);
+        laps.lap("fresh_run");
+        let laid = self.lay_out_restore_in(
+            &vm, sandbox, generation, checkpoint, saved, memory, &mut laps,
+        );
+        laps.lap("rest");
+        tracing::debug!(target: "perf", %sandbox, ok = laid.is_ok(), steps = %laps, "a restore's layout");
         if laid.is_err() {
             self.layered.lock().remove(&(sandbox, generation.0));
             if let Some(served) = &self.served {
@@ -3356,7 +3454,7 @@ impl StartAssembly for LocalAssembly {
         let root = self.place("a cold boot", &ties, sandbox, generation, process)?;
         let vm = self.fresh_run(root, sandbox, generation, process)?;
         let laid = self
-            .lay_out_disks(&vm, checkpoint, saved, None, None)
+            .lay_out_disks(&vm, checkpoint, saved, None, None, &mut LayoutLaps::new())
             .and_then(|(spec, _)| {
                 VmDescription::new(spec.clone()).map_err(|error| invalid(error.to_string()))?;
                 Ok(spec)

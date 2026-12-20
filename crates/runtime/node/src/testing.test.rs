@@ -95,6 +95,9 @@ pub enum FakeFault {
     GiveBackFails,
     /// The next shed of a guest's free pages fails with this disposition.
     ShedFails(Disposition),
+    /// The next description of a checkpoint answers, then the checkpoint's files go: a relief
+    /// that takes a kept copy just after a check of it.
+    FilesGoAfterDescribe,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -154,6 +157,8 @@ struct HostState {
     returned_slots: Vec<u64>,
     /// The processes a start gave back.
     given_back: Vec<BackendId>,
+    /// The TAP queues each running VMM holds, which a restarted node takes back.
+    tap_queues: usize,
 }
 
 /// The fake host: its VMMs outlive every engine built over it.
@@ -182,6 +187,11 @@ impl FakeHost {
     /// The processes a start gave back so far.
     pub fn given_back(&self) -> Vec<BackendId> {
         self.state.lock().given_back.clone()
+    }
+
+    /// Every running VMM holds `queues` TAP queues, which a restarted node takes back.
+    pub fn hold_tap_queues(&self, queues: usize) {
+        self.state.lock().tap_queues = queues;
     }
 
     /// Every VMM uses `usec` more CPU time.
@@ -458,6 +468,10 @@ impl Vm for FakeVm {
 struct FakeCheckpoint {
     template: String,
     description: VmDescription,
+    /// A held capture taken after rounds: its own file holds only the pages written since
+    /// their last set, as Firecracker writes it.
+    #[serde(default)]
+    diff: bool,
 }
 
 /// The fake driver over a host.
@@ -620,6 +634,7 @@ impl FakeDriver {
         let bytes = serde_json::to_vec(&FakeCheckpoint {
             template,
             description: description.clone(),
+            diff: false,
         })
         .unwrap();
         fs::write(dir.join(CHECKPOINT_FILE), bytes).unwrap();
@@ -644,6 +659,18 @@ impl FakeDriver {
         serde_json::from_slice(&fs::read(dir.join(CHECKPOINT_FILE)).ok()?).ok()
     }
 
+    /// Marks the checkpoint the fake driver wrote in `dir` as a diff over rounds, as a held
+    /// capture taken after rounds holds its memory.
+    pub fn mark_diff(dir: &Path) {
+        let mut checkpoint = FakeDriver::read_checkpoint(dir).unwrap();
+        checkpoint.diff = true;
+        fs::write(
+            dir.join(CHECKPOINT_FILE),
+            serde_json::to_vec(&checkpoint).unwrap(),
+        )
+        .unwrap();
+    }
+
     /// The VM a checkpoint the fake driver wrote in `dir` saved.
     pub fn saved_vm(dir: &Path) -> Option<VmDescription> {
         FakeDriver::read_checkpoint(dir).map(|checkpoint| checkpoint.description)
@@ -663,6 +690,16 @@ impl FakeDriver {
             Err(failed(operation, Disposition::Gone))
         }
     }
+}
+
+/// Whether `a` and `b` name one file: the same path, or the same device and inode.
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a == b
+        || matches!(
+            (fs::metadata(a), fs::metadata(b)),
+            (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino())
+        )
 }
 
 impl Driver for FakeDriver {
@@ -759,6 +796,16 @@ impl Driver for FakeDriver {
         None
     }
 
+    fn tap_queues(&self, vm: &FakeVm) -> agentrun_vmm_driver::Result<Vec<std::os::fd::OwnedFd>> {
+        let state = self.host.state.lock();
+        if !state.procs.contains_key(&vm.backend_id) {
+            return Ok(Vec::new());
+        }
+        Ok((0..state.tap_queues)
+            .map(|_| std::os::fd::OwnedFd::from(tempfile::tempfile().unwrap()))
+            .collect())
+    }
+
     fn vm_usage(&self, vm: &FakeVm) -> Option<agentrun_vmm_driver::VmUsage> {
         let state = self.host.state.lock();
         let spec = state.procs.get(&vm.backend_id)?.description.spec();
@@ -837,6 +884,17 @@ impl Driver for FakeDriver {
         let Some(saved) = FakeDriver::read_checkpoint(request.checkpoint) else {
             return Err(DriverError::unsupported("restore", "no checkpoint"));
         };
+        // A diff is never mapped as an image or a base, as the real drivers refuse it.
+        if let agentrun_vmm_driver::MemorySource::LocalImage { path, .. }
+        | agentrun_vmm_driver::MemorySource::Layers { base: path, .. } = &request.memory
+            && saved.diff
+            && same_file(path, &request.checkpoint.join(MEMORY_FILE))
+        {
+            return Err(DriverError::unsupported(
+                "restore",
+                "the checkpoint's memory is a diff",
+            ));
+        }
         let description = request
             .start
             .description
@@ -1191,6 +1249,17 @@ impl Driver for FakeDriver {
             return Err(failed("checkpoint_held", disposition));
         }
         let (mut capture, _) = self.write_checkpoint(vm, request.dir);
+        // Rounds that stand leave the held capture only the pages written since their last set.
+        let rounds = self
+            .host
+            .state
+            .lock()
+            .journals
+            .get(&vm.backend_id)
+            .is_some_and(|taken| *taken > 0);
+        if rounds {
+            FakeDriver::mark_diff(request.dir);
+        }
         capture.form = CaptureForm::Held;
         capture.memory = request.memory;
         self.captured(vm, request.memory, false);
@@ -1219,14 +1288,21 @@ impl Driver for FakeDriver {
         &self,
         dir: &Path,
     ) -> agentrun_vmm_driver::Result<Option<SnapshotDescription>> {
-        Ok(
-            FakeDriver::read_checkpoint(dir).map(|checkpoint| SnapshotDescription {
-                format_key: self.format_key.clone(),
-                memory_bytes: checkpoint.description.memory_bytes(),
-                description: checkpoint.description,
-                template: checkpoint.template,
-            }),
-        )
+        let described = FakeDriver::read_checkpoint(dir).map(|checkpoint| SnapshotDescription {
+            format_key: self.format_key.clone(),
+            memory_bytes: checkpoint.description.memory_bytes(),
+            description: checkpoint.description,
+            template: checkpoint.template,
+        });
+        if described.is_some()
+            && self
+                .host
+                .take(|fault| matches!(fault, FakeFault::FilesGoAfterDescribe))
+                .is_some()
+        {
+            let _ = fs::remove_dir_all(dir);
+        }
+        Ok(described)
     }
 
     fn memory_image(
@@ -1257,10 +1333,10 @@ impl Driver for FakeDriver {
         &self,
         dir: &Path,
     ) -> agentrun_vmm_driver::Result<Option<agentrun_vmm_driver::MemoryImageLayout>> {
-        // A checkpoint of no layers holds its memory, or its diff, in its own file.
-        let Some(checkpoint) = FakeDriver::read_checkpoint(dir)
-            .filter(|_| !dir.join(crate::subsystems::MEMORY_BASE).exists())
-        else {
+        // A held capture taken after rounds holds its diff in its own file.
+        let Some(checkpoint) = FakeDriver::read_checkpoint(dir).filter(|checkpoint| {
+            checkpoint.diff && !dir.join(crate::subsystems::MEMORY_BASE).exists()
+        }) else {
             return Ok(None);
         };
         Ok(Some(agentrun_vmm_driver::MemoryImageLayout {
@@ -1271,6 +1347,21 @@ impl Driver for FakeDriver {
             backend: "fake".to_owned(),
             snapshot_format: "fake-v1".to_owned(),
         }))
+    }
+
+    fn memory_laid_whole(&self, _op: OperationId, dir: &Path) -> agentrun_vmm_driver::Result<()> {
+        self.call("memory_laid_whole");
+        let Some(mut checkpoint) =
+            FakeDriver::read_checkpoint(dir).filter(|checkpoint| checkpoint.diff)
+        else {
+            return Err(DriverError::unsupported("memory_laid_whole", "no diff"));
+        };
+        checkpoint.diff = false;
+        fs::write(
+            dir.join(CHECKPOINT_FILE),
+            serde_json::to_vec(&checkpoint).unwrap(),
+        )
+        .map_err(|error| DriverError::io("memory_laid_whole", Disposition::NotApplied, error))
     }
 
     fn memory_layers_layout(
@@ -1485,6 +1576,8 @@ pub struct Script {
     pub environments: BTreeMap<SandboxId, (String, u64, BTreeMap<String, String>)>,
     /// Every environment delivery that changed a map: the sandbox, its key and its mode.
     pub deliveries: Vec<(SandboxId, String, crate::subsystems::EnvironmentMode)>,
+    /// Every read of a guest's environment: the sandbox and its key.
+    pub environment_reads: Vec<(SandboxId, String)>,
     /// Each guest's application generation and phase.
     pub applications: BTreeMap<SandboxId, (u64, String)>,
     /// Every memory guard setting: the sandbox and its early kills.
@@ -1509,6 +1602,9 @@ pub struct Script {
     pub freezes: Vec<(SandboxId, bool)>,
     /// Guests whose agent freezes no filesystem.
     pub no_freeze: Vec<SandboxId>,
+    /// Every hold before a capture asked of a guest (its shed or its sync): the sandbox, whether
+    /// it drops the page cache, and the hold's bound.
+    pub capture_holds: Vec<(SandboxId, bool, Duration)>,
     /// Every placeholder a guest placed: the sandbox and its path.
     pub placeholders: Vec<(SandboxId, String)>,
     /// Every toolkit mount a guest mounted: the sandbox, the server, the port and the mount.
@@ -1535,6 +1631,14 @@ pub struct Script {
     pub commands: Vec<(SandboxId, Vec<String>)>,
     /// How every command ends; none exits 0.
     pub command_end: Option<crate::subsystems::CommandEnd>,
+    /// Every start of an SDK daemon: the sandbox, its key and the metadata document served.
+    pub envd_launches: Vec<(SandboxId, String, String)>,
+    /// Every initialization of an SDK daemon: the sandbox and its body.
+    pub envd_inits: Vec<(SandboxId, String)>,
+    /// Guests whose SDK daemon refuses its initialization (401).
+    pub envd_refuses: Vec<SandboxId>,
+    /// Every watch of an SDK daemon: the sandbox and its execution.
+    pub envd_watches: Vec<(SandboxId, u64)>,
 }
 
 /// A fake guest's diagnostic sample of sequence `seq`, taken by the timer.
@@ -1643,10 +1747,14 @@ impl GuestAgent for FakeGuest {
 
     fn prepare_capture(
         &self,
-        _target: &GuestTarget,
-        _drop_page_cache: bool,
-        _bound: Duration,
+        target: &GuestTarget,
+        drop_page_cache: bool,
+        bound: Duration,
     ) -> Result<(), GuestError> {
+        self.script
+            .lock()
+            .capture_holds
+            .push((target.sandbox_id, drop_page_cache, bound));
         Ok(())
     }
 
@@ -1968,6 +2076,9 @@ impl GuestAgent for FakeGuest {
             (epoch.clone(), 0, BTreeMap::new())
         };
         if delivery.mode == EnvironmentMode::Read {
+            script
+                .environment_reads
+                .push((target.sandbox_id, key.to_owned()));
             return Ok(crate::subsystems::GuestEnvironment {
                 epoch: held_epoch,
                 revision: held_revision,
@@ -2260,6 +2371,65 @@ impl GuestAgent for FakeGuest {
             hooks: None,
         })
     }
+
+    fn launch_envd(
+        &self,
+        target: &GuestTarget,
+        key: &str,
+        document: &str,
+        _request: &agentrun_guest_wire::operations::ExecRequest,
+        _bound: Duration,
+    ) -> Result<crate::subsystems::EnvdLaunch, GuestError> {
+        if !self.host.answers(target.backend_id) {
+            return Err(GuestError::Unanswered {
+                reason: "the guest is silent".into(),
+            });
+        }
+        self.script.lock().envd_launches.push((
+            target.sandbox_id,
+            key.to_owned(),
+            document.to_owned(),
+        ));
+        Ok(crate::subsystems::EnvdLaunch::Running(7))
+    }
+
+    fn initialize_envd(
+        &self,
+        target: &GuestTarget,
+        _port: u16,
+        body: &str,
+        _bound: Duration,
+    ) -> Result<crate::subsystems::HttpAnswer, GuestError> {
+        if !self.host.answers(target.backend_id) {
+            return Err(GuestError::Unanswered {
+                reason: "the guest is silent".into(),
+            });
+        }
+        let mut script = self.script.lock();
+        script.envd_inits.push((target.sandbox_id, body.to_owned()));
+        let status = if script.envd_refuses.contains(&target.sandbox_id) {
+            401
+        } else {
+            204
+        };
+        Ok(crate::subsystems::HttpAnswer {
+            status,
+            excerpt: String::new(),
+        })
+    }
+
+    fn watch_envd(
+        &self,
+        target: &GuestTarget,
+        execution: u64,
+        _ended: Box<dyn FnOnce(crate::subsystems::EnvdWatchEnd) + Send>,
+    ) -> Result<(), GuestError> {
+        self.script
+            .lock()
+            .envd_watches
+            .push((target.sandbox_id, execution));
+        Ok(())
+    }
 }
 
 /// One export table addition: the admission's epoch and mark, and the entries.
@@ -2306,6 +2476,12 @@ pub struct FakeNetwork {
     pub pooled_takes: Mutex<Vec<(SandboxId, u64, u64)>>,
     /// Whether a run refuses a pooled process's slot (it holds one already).
     pub refuse_pooled: std::sync::atomic::AtomicBool,
+    /// Every VMM launch told: the sandbox, its run and the VMM.
+    pub launched: Mutex<Vec<(SandboxId, u64, BackendId)>>,
+    /// Every VMM exit told: the sandbox, its run and the VMM.
+    pub exited: Mutex<Vec<(SandboxId, u64, BackendId)>>,
+    /// Every set of TAP queues taken back from an adopted VMM: the sandbox, its run and how many.
+    pub taken_back: Mutex<Vec<(SandboxId, u64, usize)>>,
 }
 
 impl FakeNetwork {
@@ -2373,6 +2549,25 @@ impl crate::subsystems::NetworkPlane for FakeNetwork {
     fn release(&self, sandbox: SandboxId) -> Result<(), BoxError> {
         self.held.lock().remove(&sandbox);
         Ok(())
+    }
+
+    fn vmm_launched(&self, sandbox: SandboxId, generation: u64, backend: BackendId) {
+        self.launched.lock().push((sandbox, generation, backend));
+    }
+
+    fn vmm_exited(&self, sandbox: SandboxId, generation: u64, backend: BackendId) {
+        self.exited.lock().push((sandbox, generation, backend));
+    }
+
+    fn take_back_queues(
+        &self,
+        sandbox: SandboxId,
+        generation: u64,
+        queues: Vec<std::os::fd::OwnedFd>,
+    ) {
+        self.taken_back
+            .lock()
+            .push((sandbox, generation, queues.len()));
     }
 
     fn admit(&self, admission: &crate::subsystems::EgressAdmission) -> Result<(), BoxError> {
@@ -2576,12 +2771,16 @@ impl StartAssembly for FakeAssembly {
         checkpoint: &Path,
         saved: &VmDescription,
         _process: Option<BackendId>,
-        _memory: crate::flat::PlannedMemory<'_>,
+        memory: crate::flat::PlannedMemory<'_>,
     ) -> Result<LaidOutRestore, BoxError> {
         Ok(LaidOutRestore {
             spec: saved.spec().clone(),
             memory: RestoreMemory {
-                image: checkpoint.join(MEMORY_FILE),
+                // The flat memory image the plan leased, else the checkpoint's own file.
+                image: memory.image.map_or_else(
+                    || checkpoint.join(MEMORY_FILE),
+                    |mapped| mapped.image.clone(),
+                ),
                 lineage: Vec::new(),
             },
             mode: RestoreMode::Mmap,
@@ -3131,6 +3330,8 @@ pub struct PublisherState {
     pub round_encoder: Option<crate::subsystems::RoundEncoder>,
     /// Every stop encoded over rounds: its checkpoint and the chain of the last round.
     pub stop_encodes: Vec<(ArtifactId, agentrun_identity::ChainIdentity)>,
+    /// The chain a stop's encode over rounds answers, where set.
+    pub stop_chain: Option<agentrun_identity::ChainIdentity>,
 }
 
 /// The fake remote process's publication steps: each outcome is recorded under its fence
@@ -3254,6 +3455,9 @@ impl crate::subsystems::Publication for FakePublisher {
         state.stop_encodes.push((stop.artifact, stop.parent));
         if let Some(encoder) = &state.round_encoder {
             return encoder.encode_stop(stop);
+        }
+        if let Some(chain) = state.stop_chain {
+            return Ok(chain);
         }
         Ok(agentrun_identity::ChainIdentity::of_bytes(
             format!("{}:stop", stop.artifact).as_bytes(),
@@ -3838,6 +4042,11 @@ impl FakeNode {
     /// A node whose template's guest holds `hooks`, with its settings changed by `tune`.
     pub fn with(hooks: TemplateHooks, tune: impl FnOnce(&mut EngineSettings)) -> FakeNode {
         FakeNode::build(hooks, tune, false, None)
+    }
+
+    /// [`FakeNode::local`] that runs the mount plane `mounts`.
+    pub fn local_with_mounts(mounts: Arc<dyn crate::subsystems::MountPlane>) -> FakeNode {
+        FakeNode::build(TemplateHooks::default(), |_| {}, true, Some(mounts))
     }
 
     /// A node whose template's guest holds `hooks` and that runs the mount plane `mounts`.
@@ -4524,6 +4733,8 @@ pub fn shared_directory(dir: &Path) -> agentrun_mounts::Declaration {
         snapshot_policy: agentrun_mounts::declaration::SnapshotPolicy::Excluded,
         device_profile: None,
         cache: None,
+        cache_secs: None,
+        cache_lookups: None,
     })
     .unwrap()
 }
@@ -4543,6 +4754,8 @@ pub fn live_mount(name: &str, path: &str, volume: &str) -> agentrun_mounts::Decl
         snapshot_policy: agentrun_mounts::declaration::SnapshotPolicy::Excluded,
         device_profile: None,
         cache: None,
+        cache_secs: None,
+        cache_lookups: None,
     })
     .unwrap()
 }
@@ -4553,6 +4766,7 @@ pub fn mounted(mounts: Vec<agentrun_mounts::Declaration>) -> crate::StartOptions
         mounts: crate::subsystems::LiveMounts {
             mounts,
             live_fs: None,
+            hold_budget_ms: None,
         },
         ..crate::StartOptions::default()
     }

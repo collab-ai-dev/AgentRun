@@ -1,10 +1,12 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use agentrun_node_channel::remote::v1::DeviceRecovery;
-use agentrun_ublk::{BlockBacking, ControlCommands, DeviceShape, DeviceTurns, MarkFile};
+use agentrun_ublk::{
+    BlockBacking, ControlCommands, DeviceMark, DeviceShape, DeviceTurns, MarkFile,
+};
 use agentrun_ublk_sys::UblkDeviceInfo;
 use agentrun_ublk_sys::abi::UBLK_S_DEV_LIVE;
 
@@ -15,12 +17,28 @@ use crate::error::{RemoteError, Result};
 use crate::records::backing::DeviceRecord;
 use crate::testkit::stock::{Kernel, MEMORY, Node};
 
+/// What a start ahead that fails leaves at its device's ID.
+#[derive(Clone, Copy, Debug)]
+enum Failed {
+    /// Nothing: its take-down deleted the device.
+    Nothing,
+    /// Another process's unstarted device of the mark, recorded: the freed ID was handed on.
+    Another(DeviceMark),
+}
+
 /// A plane over the fake kernel that starts devices fenced.
 #[derive(Debug)]
 struct Fakes {
     kernel: Arc<Kernel>,
     turns: Arc<DeviceTurns>,
     fail_resize: Arc<AtomicBool>,
+    /// The resizes its devices took.
+    resizes: Arc<AtomicU32>,
+    /// Where set, every start fails, leaving this at its ID.
+    fail_start: Option<Failed>,
+    /// The records' directory, where another process records the device it added.
+    records: PathBuf,
+    failed: std::sync::atomic::AtomicU32,
 }
 
 #[derive(Debug)]
@@ -29,6 +47,7 @@ struct Fenced {
     size: u64,
     kernel: Arc<Kernel>,
     fail_resize: Arc<AtomicBool>,
+    resizes: Arc<AtomicU32>,
 }
 
 #[derive(Debug)]
@@ -70,6 +89,7 @@ impl FencedDevice for Fenced {
             return Err(RemoteError::refused("UPDATE_SIZE failed", true));
         }
         self.size = size;
+        self.resizes.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
     fn bind(self: Box<Self>, _backing: Box<dyn BlockBacking>) -> Box<dyn PlaneDevice> {
@@ -124,12 +144,30 @@ impl AheadPlane for Fakes {
         size: u64,
     ) -> Result<Box<dyn FencedDevice>> {
         let _start = self.turns.begin_start();
+        if let Some(failed) = self.fail_start {
+            let _ = self.kernel.delete(info.dev_id);
+            if let Failed::Another(mark) = failed {
+                self.kernel.devices.lock().insert(
+                    info.dev_id,
+                    UblkDeviceInfo {
+                        ublksrv_flags: mark.value(),
+                        ublksrv_pid: -1,
+                        ..info
+                    },
+                );
+                std::fs::write(self.records.join(info.dev_id.to_string()), mark.file_name())
+                    .unwrap();
+            }
+            self.failed.fetch_add(1, Ordering::SeqCst);
+            return Err(RemoteError::refused("START_DEV failed", true));
+        }
         self.kernel.start_as(info.dev_id, 1);
         Ok(Box::new(Fenced {
             dev_id: info.dev_id,
             size,
             kernel: Arc::clone(&self.kernel),
             fail_resize: Arc::clone(&self.fail_resize),
+            resizes: Arc::clone(&self.resizes),
         }))
     }
 }
@@ -152,28 +190,66 @@ fn records_dir(node: &Node) -> PathBuf {
 }
 
 fn open(node: &Node, memory: u32) -> Ahead {
-    let plane = Arc::new(Fakes {
-        kernel: Arc::clone(&node.kernel),
-        turns: Arc::clone(&node.turns),
-        fail_resize: Arc::new(AtomicBool::new(false)),
-    });
+    open_failing(node, memory, None)
+}
+
+fn open_failing(node: &Node, memory: u32, fail_start: Option<Failed>) -> Ahead {
+    let plane = fakes(node, fail_start);
     let stock = node.open(node.settings(0));
     let ahead = StartedAhead::open(
         Arc::clone(&plane) as Arc<dyn AheadPlane>,
         Arc::clone(&stock),
-        AheadSettings {
-            kinds: if memory > 0 {
-                vec![(MEMORY, memory)]
-            } else {
-                Vec::new()
-            },
-            records: records_dir(node),
-        },
+        ahead_settings(node, memory),
     );
     Ahead {
         plane,
         stock,
         ahead,
+    }
+}
+
+/// [`StartedAhead::open_where_needed`] over `node`: none where it has no work.
+fn open_where_needed(node: &Node, memory: u32) -> Option<Ahead> {
+    let plane = fakes(node, None);
+    let stock = node.open(node.settings(0));
+    let opened = StartedAhead::open_where_needed(
+        Arc::clone(&plane) as Arc<dyn AheadPlane>,
+        Arc::clone(&stock),
+        ahead_settings(node, memory),
+    );
+    match opened {
+        Some(ahead) => Some(Ahead {
+            plane,
+            stock,
+            ahead,
+        }),
+        None => {
+            stock.close();
+            None
+        }
+    }
+}
+
+fn fakes(node: &Node, fail_start: Option<Failed>) -> Arc<Fakes> {
+    Arc::new(Fakes {
+        kernel: Arc::clone(&node.kernel),
+        turns: Arc::clone(&node.turns),
+        fail_resize: Arc::new(AtomicBool::new(false)),
+        resizes: Arc::new(AtomicU32::new(0)),
+        fail_start,
+        records: records_dir(node),
+        failed: std::sync::atomic::AtomicU32::new(0),
+    })
+}
+
+fn ahead_settings(node: &Node, memory: u32) -> AheadSettings {
+    AheadSettings {
+        kinds: if memory > 0 {
+            vec![(MEMORY, memory)]
+        } else {
+            Vec::new()
+        },
+        records: records_dir(node),
     }
 }
 
@@ -336,6 +412,31 @@ fn a_close_leaves_the_kept_devices_and_the_next_process_stops_them() {
 }
 
 #[test]
+fn a_node_that_keeps_no_kind_still_stops_what_a_gone_process_started_ahead() {
+    let mut node = Node::new();
+    assert!(
+        open_where_needed(&node, 0).is_none(),
+        "no kind kept and no record left: nothing to open"
+    );
+    assert!(!records_dir(&node).exists(), "nor a directory made");
+    let ahead = open(&node, 2);
+    until("two devices are started", || ahead.ahead.kept(MEMORY) == 2);
+    ahead.close();
+    drop(ahead);
+    let left = records(&node);
+    assert_eq!(left.len(), 2);
+    node.restart();
+    // The next process keeps no kind: its sweep still runs.
+    let next = open_where_needed(&node, 0).expect("records were left");
+    until("the sweep stops the gone process's devices", || {
+        left.iter().all(|&dev_id| !node.kernel.holds(dev_id))
+    });
+    until("their records go", || records(&node).is_empty());
+    assert_eq!(next.ahead.kept(MEMORY), 0, "none is started ahead");
+    next.close();
+}
+
+#[test]
 fn a_live_processes_started_devices_are_left() {
     let node = Node::new();
     let live = MarkFile::create(&node.marks).unwrap();
@@ -390,4 +491,90 @@ fn a_stocked_plane_takes_a_device_started_ahead_before_the_stock() {
     let released = plane.stock().unwrap().release().unwrap();
     assert_eq!(released, 1);
     ahead.close();
+}
+
+#[test]
+fn a_failed_start_ahead_leaves_no_device_and_no_record() {
+    // Its take-down deleted the device: nothing is at its ID, and its record goes.
+    let node = Node::new();
+    let ahead = open_failing(&node, 1, Some(Failed::Nothing));
+    until("a start ahead fails", || {
+        ahead.plane.failed.load(Ordering::SeqCst) >= 1
+    });
+    until("its record goes", || records(&node).is_empty());
+    assert_eq!(node.kernel.count(), 0);
+    ahead.close();
+
+    // The freed ID names another process's unstarted device by the time the start fails: the
+    // device and the record the other process wrote of it are left as they are.
+    let node = Node::new();
+    let other = MarkFile::create(&node.marks).unwrap();
+    let ahead = open_failing(&node, 1, Some(Failed::Another(other.mark())));
+    until("a start ahead fails", || {
+        ahead.plane.failed.load(Ordering::SeqCst) >= 1
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    let reused = node.kernel.carrying(other.mark());
+    assert_eq!(reused.len(), 1);
+    assert_eq!(records(&node), reused);
+    let text = std::fs::read_to_string(records_dir(&node).join(reused[0].to_string())).unwrap();
+    assert_eq!(text, other.mark().file_name());
+    assert!(node.kernel.carrying(node.mark()).is_empty());
+    ahead.close();
+}
+
+#[test]
+fn a_take_prefers_a_device_of_its_size() {
+    let node = Node::new();
+    let ahead = open(&node, 2);
+    until("two devices are started", || ahead.ahead.kept(MEMORY) == 2);
+    // A take of another size resizes the newest, and the next starts at that size: one device
+    // of each size is kept.
+    let large = 4 * NOMINAL_BYTES;
+    let first = ahead.ahead.take(MEMORY, large).unwrap();
+    assert_eq!(first.size(), large);
+    until("the next is started at the larger size", || {
+        let mut sizes = ahead.ahead.sizes();
+        sizes.sort_unstable();
+        sizes == vec![NOMINAL_BYTES, large]
+    });
+    let resized = ahead.plane.resizes.load(Ordering::SeqCst);
+    assert_eq!(resized, 1);
+    // The older device is of the size asked: it is taken, not the newest resized.
+    let taken = ahead.ahead.take(MEMORY, NOMINAL_BYTES).unwrap();
+    assert_eq!(taken.size(), NOMINAL_BYTES);
+    assert_eq!(ahead.plane.resizes.load(Ordering::SeqCst), resized);
+    assert!(ahead.ahead.sizes().contains(&large));
+    ahead.close();
+}
+
+#[test]
+fn the_settings_keep_a_kind_for_each_count_and_nothing_of_none() {
+    let node = Node::new();
+    let disk = DeviceShape {
+        queues: 2,
+        ..MEMORY
+    };
+    let mut stock = node.settings(0);
+    stock.disk = disk;
+    let caps = agentrun_ublk::DeviceCapabilities {
+        update_size: true,
+        cachestat: true,
+        ..crate::testkit::stock::caps()
+    };
+    let mut pool = agentrun_node_config::UblkPoolSettings::default();
+    pool.memory.low_watermark = 4;
+    pool.disk.low_watermark = 2;
+    let settings = AheadSettings::new(&pool, &stock, &caps, node.dir.path());
+    assert_eq!(settings.kinds, vec![(MEMORY, 4), (disk, 2)]);
+    assert!(settings.keeps(MEMORY) && settings.keeps(disk));
+    // A count of 0 keeps no kind: a start of its shape is no miss.
+    pool.disk.low_watermark = 0;
+    let settings = AheadSettings::new(&pool, &stock, &caps, node.dir.path());
+    assert_eq!(settings.kinds, vec![(MEMORY, 4)]);
+    assert!(!settings.keeps(disk));
+    // Counts of 0 alone keep nothing, and nothing is started ahead.
+    pool.memory.low_watermark = 0;
+    let settings = AheadSettings::new(&pool, &stock, &caps, node.dir.path());
+    assert!(settings.kinds.is_empty());
 }

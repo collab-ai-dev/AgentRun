@@ -169,3 +169,89 @@ fn a_prefault_reads_a_read_once_it_has_landed() {
         assert_eq!(prefaulted.reads, 2);
     });
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_playback_warm_fetches_under_the_granted_copy() {
+    use agentrun_remote_reads::{
+        BrokerConfig, BrokerKind, BrokerSettings, ChunkStore, Engine, EngineSettings, RangeBroker,
+        ReadKind, RemoteSource, SparseCache,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let chain = memory_chain(32);
+    // Only the durable origin holds the chain, under its grants' copy.
+    let origin =
+        crate::testkit::MemorySource::origin(chain.objects.clone(), crate::testkit::copy());
+    let cache: Arc<dyn ChunkStore> =
+        Arc::new(SparseCache::new(&dir.path().join("sparse")).unwrap());
+    let broker = RangeBroker::new(
+        Engine::new(EngineSettings::default()),
+        BrokerConfig {
+            settings: BrokerSettings {
+                kind: BrokerKind::Memory,
+                ..BrokerSettings::default()
+            },
+            complete: Vec::new(),
+            cache: Some(cache),
+            sources: vec![Arc::clone(&origin) as Arc<dyn RemoteSource>],
+            peers: None,
+        },
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    let copies: Vec<_> = chain
+        .objects
+        .iter()
+        .map(|(name, _)| (*name, crate::testkit::copy()))
+        .collect();
+    let opened = {
+        let (broker, text, copies) = (broker.clone(), chain.text.clone(), copies.clone());
+        std::thread::spawn(move || {
+            crate::chains::open_memory_with(
+                &text,
+                |objects| {
+                    let wanted: Vec<_> = objects
+                        .iter()
+                        .map(|object| (*object, 0, object.size as usize))
+                        .collect();
+                    crate::driver::read_granted_at_once(&broker, &copies, &wanted)
+                },
+                |object| crate::driver::granted(object, &copies),
+                |object| broker.byte_source(object, ReadKind::Guest),
+            )
+        })
+        .join()
+        .unwrap()
+        .unwrap()
+    };
+    let source = Arc::new(
+        agentrun_pager::DeviceSource::new(
+            agentrun_pager::DeviceKind::Whole,
+            opened.chain,
+            opened.readers,
+        )
+        .unwrap(),
+    );
+    let opening = origin.copies.lock().len();
+    let reads: Vec<_> = std::iter::once(0..chain.image.len() as u64).collect();
+    let fetched = super::fetch(
+        &source,
+        Arc::new(broker.clone()),
+        &reads,
+        4,
+        &tokio::runtime::Handle::current(),
+    )
+    .unwrap()
+    .finish()
+    .await;
+    assert_eq!(fetched.failed, 0, "{:?}", fetched.first_failure);
+    assert!(fetched.warms > 0 && fetched.bytes > 0);
+    let copies = origin.copies.lock();
+    assert!(copies.len() > opening, "the warms fetched from the origin");
+    assert!(
+        copies
+            .iter()
+            .all(|copy| *copy == Some(crate::testkit::copy())),
+        "every origin request names the grant's copy: {copies:?}"
+    );
+}

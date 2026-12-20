@@ -19,6 +19,11 @@ pub struct NodeMountDeclaration {
     /// For a provider's volume alone: whether the guest caches the mount's attributes and lookups. Absent is true for a read_only mount and false for another; an exclusive mount may ask true, and true on a shared_write one is refused.
     #[serde(rename = "cache", skip_serializing_if = "Option::is_none")]
     pub cache: Option<bool>,
+    /// For a cached mount alone: the longest the guest keeps an attribute, of a file and of a directory alike. Absent is 60. Refused on a mount that is not cached.
+    #[serde(rename = "cache_secs", skip_serializing_if = "Option::is_none")]
+    pub cache_secs: Option<u32>,
+    #[serde(rename = "cache_lookups", skip_serializing_if = "Option::is_none")]
+    pub cache_lookups: Option<models::NodeMountCacheLookups>,
 }
 
 impl NodeMountDeclaration {
@@ -35,6 +40,8 @@ impl NodeMountDeclaration {
             snapshot_policy,
             device_profile: None,
             cache: None,
+            cache_secs: None,
+            cache_lookups: None,
         }
     }
 }

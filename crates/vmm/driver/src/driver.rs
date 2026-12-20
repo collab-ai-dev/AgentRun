@@ -608,6 +608,14 @@ pub trait Driver: Send + Sync {
         Ok(None)
     }
 
+    /// Records that the memory file of the checkpoint in `dir`, a diff by its record, now holds
+    /// every page: the chain the diff completes was laid out whole into that file. Its memory
+    /// is an image from then on.
+    fn memory_laid_whole(&self, op: OperationId, dir: &Path) -> Result<()> {
+        let _ = (op, dir);
+        unsupported("memory_laid_whole")
+    }
+
     /// Checks that this node can restore a checkpoint.
     fn validate_snapshot(&self, dir: &Path) -> Result<()> {
         let _ = dir;

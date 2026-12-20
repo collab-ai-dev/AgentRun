@@ -379,6 +379,13 @@ auth_epoch = 1
     text
 }
 
+/// The cell runtime's workers: one a host CPU, at least 8 and at most 64.
+fn cell_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(8, std::num::NonZeroUsize::get)
+        .clamp(8, 64)
+}
+
 impl Cell {
     /// A cell as `setup` says: the store, the replicas, the nodes registered, the admin worker.
     pub fn new(setup: &CellSetup) -> Result<Cell, String> {
@@ -386,7 +393,9 @@ impl Cell {
         let root = dir.path().to_path_buf();
         std::fs::create_dir_all(root.join("s")).ctx("the secrets' directory")?;
         let pki = Pki::new()?;
-        let runtime = crate::node::Runtime::new("cell", 2)?;
+        // The cell's replicas, store and admin worker serve on this runtime beside the clients of
+        // a burst: on two workers a burst of a thousand would measure the harness.
+        let runtime = crate::node::Runtime::new("cell", cell_threads())?;
         for (name, value) in [
             ("store-api", STORE_API_TOKEN),
             ("ticket-seed", TICKET_SEED),
@@ -550,6 +559,10 @@ impl Cell {
             kernel["architecture"] = json!(architecture);
             stage["kernels"] = json!([kernel]);
         }
+        crate::raw::conforms::<agentrun_internal_api::models::ToolsReleaseStage>(
+            &stage,
+            "tools release stage",
+        )?;
         for (method, path, body) in [
             (
                 "PUT",
@@ -1127,17 +1140,22 @@ impl Cell {
         target: &str,
         key: &str,
     ) -> Result<crate::raw::Answer, String> {
+        let request = serde_json::json!({
+            "sandbox_id": sandbox,
+            "target_node_id": target,
+            "source_node_id": null
+        });
+        crate::raw::conforms::<agentrun_internal_api::models::MigrationRequest>(
+            &request,
+            "migration",
+        )?;
         crate::raw::call(
             self.replicas[0].address,
             "POST",
             "/internal/v1/migrations",
             MIGRATOR_TOKEN,
             &[("idempotency-key", key)],
-            Some(&serde_json::json!({
-                "sandbox_id": sandbox,
-                "target_node_id": target,
-                "source_node_id": null
-            })),
+            Some(&request),
         )
     }
 
@@ -1196,9 +1214,19 @@ impl Cell {
     /// The tenant's client of replica `index` that sends each call once: no retry turns a
     /// retryable refusal into a later answer.
     pub fn client_once(&self, index: usize) -> Result<agentrun_sdk::Client, String> {
+        self.client_once_within(index, Duration::from_secs(40))
+    }
+
+    /// [`Cell::client_once`] with each call bounded by `timeout`: a burst's call waits longer
+    /// than the slowest step it measures, so no timeout inside the step is counted as its answer.
+    pub fn client_once_within(
+        &self,
+        index: usize,
+        timeout: Duration,
+    ) -> Result<agentrun_sdk::Client, String> {
         agentrun_sdk::Client::builder(format!("http://{}", self.replicas[index].address))
             .token(ACME_TOKEN)
-            .request_timeout(Duration::from_secs(40))
+            .request_timeout(timeout)
             .retry_policy(agentrun_sdk::RetryPolicy::NONE)
             .build()
             .ctx("a cell client")

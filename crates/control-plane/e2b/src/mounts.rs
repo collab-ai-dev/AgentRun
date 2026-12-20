@@ -1,9 +1,11 @@
 //! A create's `volumeMounts` as live mounts: each is a provider's volume the guest mounts over NFS, named
-//! `vol<i>`, kept out of every checkpoint and mounted again at each resume.
+//! `vol<i>`, kept out of every checkpoint and mounted again at each resume. A mount may bound its cache
+//! (`cache_secs`, `cache_lookups`) and name the sandbox's hold budget before each pause (`hold_budget_ms`),
+//! one value for the sandbox; the ranges, and whether a mount is cached, are the native create's rules.
 
 use agentrun_api::models::{
-    LiveFs, LiveFsCapture, LiveFsDelivery, MountAccess, MountDeclaration, MountSnapshotPolicy,
-    MountSource, MountSourceKind,
+    LiveFs, LiveFsCapture, LiveFsDelivery, MountAccess, MountCacheLookups, MountDeclaration,
+    MountSnapshotPolicy, MountSource, MountSourceKind,
 };
 use agentrun_domain::{GuestPath, ProviderName, Volume, check_guest_paths};
 use snafu::ResultExt;
@@ -19,7 +21,8 @@ const SUBPATH_MAX_BYTES: usize = 512;
 
 const FIELD: &str = "volumeMounts";
 
-/// One volume mount's `name`: `<provider>://<volume>[/<subpath>][?secret=<ref>&access=<access>&cache=<bool>]`.
+/// One volume mount's `name`: `<provider>://<volume>[/<subpath>][?<options>]`, the options `secret`, `access`,
+/// `cache`, `cache_secs`, `cache_lookups` and `hold_budget_ms`, each at most once.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VolumeUrl {
     /// The provider.
@@ -34,6 +37,12 @@ pub struct VolumeUrl {
     pub access: Option<MountAccess>,
     /// Whether the guest caches the mount's attributes and lookups; absent is the native default.
     pub cache: Option<bool>,
+    /// The longest a cached mount keeps an attribute, in seconds; absent is the native default.
+    pub cache_secs: Option<u32>,
+    /// Which lookups a cached mount keeps; absent is the native default.
+    pub cache_lookups: Option<MountCacheLookups>,
+    /// How long the sandbox's hold before each pause may take, in milliseconds.
+    pub hold_budget_ms: Option<u32>,
 }
 
 impl VolumeUrl {
@@ -78,6 +87,9 @@ impl VolumeUrl {
             secret: None,
             access: None,
             cache: None,
+            cache_secs: None,
+            cache_lookups: None,
+            hold_budget_ms: None,
         };
         if let Some(query) = query {
             url.options(query)?;
@@ -89,6 +101,9 @@ impl VolumeUrl {
         let mut seen_secret = false;
         let mut seen_access = false;
         let mut seen_cache = false;
+        let mut seen_cache_secs = false;
+        let mut seen_cache_lookups = false;
+        let mut seen_hold_budget = false;
         for pair in query.split('&') {
             let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
             if value.is_empty() {
@@ -98,9 +113,13 @@ impl VolumeUrl {
                 "secret" => &mut seen_secret,
                 "access" => &mut seen_access,
                 "cache" => &mut seen_cache,
+                "cache_secs" => &mut seen_cache_secs,
+                "cache_lookups" => &mut seen_cache_lookups,
+                "hold_budget_ms" => &mut seen_hold_budget,
                 _ => {
                     return invalid(format!(
-                        "{FIELD}: unknown option {key:?}; the options are secret, access and cache"
+                        "{FIELD}: unknown option {key:?}; the options are secret, access, cache, cache_secs, \
+                         cache_lookups and hold_budget_ms"
                     ));
                 }
             };
@@ -128,12 +147,33 @@ impl VolumeUrl {
                         }
                     });
                 }
-                _ => {
+                "cache" => {
                     self.cache = Some(match value {
                         "true" => true,
                         "false" => false,
                         _ => return invalid(format!("{FIELD}: cache is true or false")),
                     });
+                }
+                "cache_secs" => {
+                    let Ok(secs) = value.parse::<u32>() else {
+                        return invalid(format!("{FIELD}: cache_secs is a number of seconds"));
+                    };
+                    self.cache_secs = Some(secs);
+                }
+                "cache_lookups" => {
+                    self.cache_lookups = Some(match value {
+                        "all" => MountCacheLookups::All,
+                        "positive" => MountCacheLookups::Positive,
+                        _ => return invalid(format!("{FIELD}: cache_lookups is all or positive")),
+                    });
+                }
+                _ => {
+                    let Ok(budget) = value.parse::<u32>() else {
+                        return invalid(format!(
+                            "{FIELD}: hold_budget_ms is a number of milliseconds"
+                        ));
+                    };
+                    self.hold_budget_ms = Some(budget);
                 }
             }
         }
@@ -153,8 +193,9 @@ fn is_secret_ref(text: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
 }
 
-/// The live mounts of a create's volume mounts, with the live filesystem that carries them; `None` where the
-/// create names none.
+/// The live mounts of a create's volume mounts, with the live filesystem that carries them and the hold
+/// budget a mount names; `None` where the create names none. Two mounts that name two budgets are refused:
+/// the budget is the sandbox's, one value.
 pub fn live_mounts(
     mounts: &[SandboxVolumeMount],
 ) -> Result<Option<(Vec<MountDeclaration>, LiveFs)>> {
@@ -166,8 +207,20 @@ pub fn live_mounts(
     }
     let mut paths = Vec::with_capacity(mounts.len());
     let mut declarations = Vec::with_capacity(mounts.len());
+    let mut hold_budget_ms: Option<u32> = None;
     for (i, mount) in mounts.iter().enumerate() {
         let url = VolumeUrl::parse(&mount.name)?;
+        if let Some(budget) = url.hold_budget_ms {
+            match hold_budget_ms {
+                Some(named) if named != budget => {
+                    return invalid(format!(
+                        "{FIELD}[{i}] names hold_budget_ms {budget}, and an earlier mount names {named}: \
+                         the budget is the sandbox's, one value"
+                    ));
+                }
+                _ => hold_budget_ms = Some(budget),
+            }
+        }
         let path = GuestPath::parse(&mount.path).context(InvalidFieldSnafu { field: FIELD })?;
         let mut source = MountSource::new(MountSourceKind::Provider);
         source.provider = Some(url.provider.as_str().to_owned());
@@ -182,11 +235,14 @@ pub fn live_mounts(
             MountSnapshotPolicy::Excluded,
         );
         declaration.cache = url.cache;
+        declaration.cache_secs = url.cache_secs;
+        declaration.cache_lookups = url.cache_lookups;
         declarations.push(declaration);
         paths.push(path);
     }
     check_guest_paths(&paths).context(InvalidFieldSnafu { field: FIELD })?;
-    let live_fs = LiveFs::new(LiveFsDelivery::Nfs, LiveFsCapture::RemountOnResume);
+    let mut live_fs = LiveFs::new(LiveFsDelivery::Nfs, LiveFsCapture::RemountOnResume);
+    live_fs.hold_budget_ms = hold_budget_ms;
     Ok(Some((declarations, live_fs)))
 }
 

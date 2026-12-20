@@ -357,8 +357,20 @@ fn a_kill_whose_vmm_outlives_its_sigkill_ends_the_run_and_keeps_the_charge_until
         !engine.ledger_view().exiting.is_zero(),
         "the charge goes back before the VMM's exit"
     );
+    assert!(
+        node.network.exited.lock().is_empty(),
+        "the network hears of no exit before the VMM's"
+    );
     node.host.crash(backend, false);
     engine.run_chores();
+    let launched = node.network.launched.lock().clone();
+    assert_eq!(launched.len(), 1);
+    assert_eq!((launched[0].0, launched[0].2), (id, backend));
+    assert_eq!(
+        *node.network.exited.lock(),
+        launched,
+        "the network hears of the exit of the VMM it was told launched"
+    );
     assert!(engine.ledger_view().exiting.is_zero());
     assert!(engine.ledger_view().committed.is_zero());
     assert!(

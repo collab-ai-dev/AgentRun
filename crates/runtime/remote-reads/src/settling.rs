@@ -71,16 +71,21 @@ impl Settling {
 
     fn release(&self, objects: &[ObjectName]) {
         let mut held = self.held.lock();
+        let mut settled = false;
         for object in objects {
             if let Some(holds) = held.get_mut(object) {
                 *holds -= 1;
                 if *holds == 0 {
                     held.remove(object);
+                    settled = true;
                 }
             }
         }
         drop(held);
-        self.changed.notify_waiters();
+        // A waiter wakes only when an object settled: a hold let go beside another wakes none.
+        if settled {
+            self.changed.notify_waiters();
+        }
     }
 }
 

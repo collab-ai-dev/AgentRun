@@ -8,6 +8,8 @@ use agentrun_launch::{Charge, Resource};
 use ahash::{AHashMap, AHashSet};
 use parking_lot::Mutex;
 
+use crate::metrics::NoWarmReason;
+
 /// What claims a sandbox of stock: it is not idle while claimed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StockClaim {
@@ -56,8 +58,8 @@ pub(crate) enum Pick {
     Taken(SandboxId),
     /// Every idle sandbox of the key is held by a probe.
     StockHeld,
-    /// No idle sandbox of the key serves the take.
-    NoWarm,
+    /// No idle sandbox of the key serves the take, and why.
+    NoWarm(NoWarmReason),
 }
 
 #[derive(Clone, Debug)]
@@ -262,7 +264,12 @@ impl WarmStock {
             return None;
         }
         inner.takes_total += 1;
-        inner.takes_peak = inner.takes_peak.max(inner.takes.len());
+        if inner.takes.len() > inner.takes_peak {
+            inner.takes_peak = inner.takes.len();
+            crate::metrics::METRICS
+                .warm_takes_in_flight_peak
+                .set(i64::try_from(inner.takes_peak).unwrap_or(i64::MAX));
+        }
         Some(TakeGuard {
             stock: self,
             operation,
@@ -281,9 +288,17 @@ impl WarmStock {
     ) -> Pick {
         let mut inner = self.inner.lock();
         let Some(order) = inner.order.get(&(tenant, key.to_owned())).cloned() else {
-            return Pick::NoWarm;
+            return Pick::NoWarm(if only.is_some() {
+                NoWarmReason::Ended
+            } else {
+                NoWarmReason::NoStock
+            });
         };
         let mut probed = false;
+        // What passed stock over: an offer of another operation, or a claim that ends it. The
+        // sandbox an offer's take names that is no longer idle has ended for it.
+        let mut held = false;
+        let mut ending = only.is_some();
         for sandbox in order {
             if only.is_some_and(|only| only != sandbox) {
                 continue;
@@ -296,10 +311,15 @@ impl WarmStock {
                     probed = true;
                     continue;
                 }
-                Some(_) => continue,
+                Some(StockClaim::Kill) => {
+                    ending = true;
+                    continue;
+                }
+                Some(StockClaim::Take(_)) => continue,
                 None => {}
             }
             if entry.held_for.is_some_and(|held| held != operation) {
+                held = true;
                 continue;
             }
             entry.claim = Some(StockClaim::Take(operation));
@@ -310,8 +330,12 @@ impl WarmStock {
         }
         if probed && only.is_none() {
             Pick::StockHeld
+        } else if held {
+            Pick::NoWarm(NoWarmReason::Held)
+        } else if ending {
+            Pick::NoWarm(NoWarmReason::Ended)
         } else {
-            Pick::NoWarm
+            Pick::NoWarm(NoWarmReason::NoStock)
         }
     }
 

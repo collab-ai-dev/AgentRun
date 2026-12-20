@@ -29,7 +29,10 @@ async fn the_handshake_sends_the_current_wire_and_reads_the_agent_build() {
     assert_eq!(connection.agent_build(), "mock-agent/1");
     assert!(!connection.is_closed());
     let hello = seen.lock().control[0].clone();
-    assert_eq!(hello, serde_json::json!({"op": "hello", "wire": "1.3"}));
+    assert_eq!(
+        hello,
+        serde_json::json!({"op": "hello", "wire": GuestWireVersion::CURRENT.to_string()})
+    );
     connection.probe().await.unwrap();
 }
 

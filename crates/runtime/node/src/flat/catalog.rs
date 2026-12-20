@@ -314,14 +314,33 @@ impl FlatCatalog {
         self.offer_among(generations, Some(root))
     }
 
-    /// The `flat-memory/` root of the data directory holding `path`: the longest whose data
-    /// directory is its prefix.
+    /// The `flat-memory/` root of the data directory holding `path`: the only root where the
+    /// catalog has one; else the innermost whose data directory is a prefix of `path`, by name
+    /// and then by canonical path; else the first, so that a build always has a root. None only
+    /// for a catalog of no root.
     pub fn root_for(&self, path: &Path) -> Option<&Path> {
-        self.roots
-            .iter()
-            .filter(|root| root.parent().is_some_and(|dir| path.starts_with(dir)))
-            .max_by_key(|root| root.as_os_str().len())
-            .map(PathBuf::as_path)
+        if let [only] = self.roots.as_slice() {
+            return Some(only.as_path());
+        }
+        let innermost = |path: &Path, canonical: bool| {
+            self.roots
+                .iter()
+                .filter_map(|root| {
+                    let dir = root.parent()?;
+                    let dir = if canonical {
+                        dir.canonicalize().ok()?
+                    } else {
+                        dir.to_path_buf()
+                    };
+                    path.starts_with(&dir)
+                        .then(|| (dir.as_os_str().len(), root.as_path()))
+                })
+                .max_by_key(|(length, _)| *length)
+                .map(|(_, root)| root)
+        };
+        innermost(path, false)
+            .or_else(|| innermost(&path.canonicalize().ok()?, true))
+            .or_else(|| self.roots.first().map(PathBuf::as_path))
     }
 
     fn offer_among(&self, generations: &[GenerationNames], root: Option<&Path>) -> Option<Offer> {
@@ -483,8 +502,18 @@ impl FlatCatalog {
         self.stage_in(root)
     }
 
-    /// [`FlatCatalog::stage`] under the `flat-memory/` `root`, one of the catalog's.
+    /// [`FlatCatalog::stage`] under the `flat-memory/` `root`, one of the catalog's: any other
+    /// directory is refused.
     pub fn stage_in(&self, root: &Path) -> Result<(ImageId, PathBuf)> {
+        if !self.roots.iter().any(|known| known == root) {
+            return Err(EngineError::Unsupported {
+                what: format!(
+                    "a flat memory image staged under {}, which is no root of the catalog",
+                    root.display()
+                ),
+                location: snafu::location!(),
+            });
+        }
         let id = ImageId::new();
         self.state.lock().staged.insert(id);
         let dir = root.join(STAGING_DIR).join(id.to_string());

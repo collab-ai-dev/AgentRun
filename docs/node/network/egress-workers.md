@@ -237,7 +237,8 @@ simultaneously buffered flows can exhaust the worker's memory bound and affect i
 the 51st went to another worker. **Spare groups are measured**: with 2 spare groups, 900 of 1,000 restores of a burst
 failed (M-64), so the default prepares one group for every 50 restores the node admits at once (21 at the defaults);
 an idle spare is a process of about 10 to 20 MiB, 3 threads and 16 descriptors. The other figures are design goals,
-not measured. Each worker serves metrics on a private Unix socket beside its management socket.
+not measured. Each worker serves metrics on a private Unix socket beside its management socket, of the same name with
+the extension `metrics` (`management.metrics`).
 
 ## The worker executable and its unit
 

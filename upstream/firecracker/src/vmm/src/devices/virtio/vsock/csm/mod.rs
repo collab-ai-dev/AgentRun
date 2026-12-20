@@ -45,6 +45,8 @@ pub enum ConnState {
     Established,
     /// The host (AF_UNIX) socket was closed.
     LocalClosed,
+    /// The host (AF_UNIX) socket shut down its write side: the guest can still send to it.
+    LocalHalfClosed,
     /// A VSOCK_OP_SHUTDOWN packet was received from the guest. The tuple represents the guest R/W
     /// indication: (will_not_recv_anymore_data, will_not_send_anymore_data).
     PeerClosed(bool, bool),

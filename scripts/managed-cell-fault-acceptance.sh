@@ -45,9 +45,13 @@ mkdir -p "${dir}"
 out="${dir}/answer.json"
 bearer="$(cat "${CELL_TENANT_TOKEN_FILE}")"
 
+# The API asks an Idempotency-Key of every mutation but a create: a new one per call.
+idempotency_key() { python3 -I -c 'import uuid; print(uuid.uuid4())'; }
 http() { # <method> <path> [body]: prints the status; the answer is in ${out}
   local args=(-sS -o "${out}" -w '%{http_code}' -X "$1" --max-time 60 -H "Authorization: Bearer ${bearer}")
   [[ -n "${3-}" ]] && args+=(-H 'content-type: application/json' --data-binary "$3")
+  [[ "$1" != GET && ! ( "$1" == POST && "$2" == /v1/sandboxes ) ]] \
+    && args+=(-H "Idempotency-Key: $(idempotency_key)")
   : > "${out}"
   curl "${args[@]}" "${CELL_API_ENDPOINT}$2" 2>> "${dir}/curl.log" || echo 000
 }
@@ -68,15 +72,17 @@ resume_process() {
 trap resume_process EXIT
 trap 'resume_process; exit 1' TERM INT
 
-# The template the creates are of.
+# The template the creates are of, its manifest from the encoder's report beside the objects.
 reg="${dir}/registration.json"
-manifest="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["manifest_digest"])' "${CELL_TEMPLATE_OBJECTS}/encode.json")"
+: > "${dir}/deletes.tsv"
+manifest="$(acc_overlay_digest "${CELL_TEMPLATE_OBJECTS}")"
+[[ -n "${manifest}" ]] || acc_die "the overlay root ${CELL_TEMPLATE_OBJECTS} names no manifest"
 "${CELL_REMOTE_IMAGE_BIN}" publish --dir "${CELL_TEMPLATE_OBJECTS}" --origin "${CELL_ORIGIN_CONFIG}" \
   --manifest "${manifest}" --backend "${ACC_TEMPLATE_BACKEND:-firecracker}" > "${reg}" 2>> "${dir}/remote-image.log" \
   || acc_die "the template was not published: $(tail -2 "${dir}/remote-image.log" | tr '\n' ' ')"
 status="$(http PUT "/v1/templates/${CELL_TENANT_ID}/fault" "$(cat "${reg}")")"
-[[ "${status}" =~ ^20[01]$ ]] || acc_die "the template fault answered ${status}: $(head -c 300 "${out}")"
-acc_pass "the template ${CELL_TENANT_ID}/fault is registered"
+[[ "${status}" == 201 ]] || acc_die "the template fault answered ${status}, not 201: $(head -c 300 "${out}")"
+acc_pass "the template ${CELL_TENANT_ID}/fault is registered (201)"
 body="{\"source\":{\"kind\":\"boot\",\"template\":\"${CELL_TENANT_ID}/fault\",\"vcpus\":${CELL_BENCH_VCPUS},\"mem_mib\":${CELL_BENCH_MEM_MIB}}}"
 
 holder() { # <id>: the index of the node whose ingress serves the sandbox, or nothing
@@ -88,6 +94,13 @@ holder() { # <id>: the index of the node whose ingress serves the sandbox, or no
   for (( k = 0; k < nodes; k++ )); do
     [[ "${ingresses[k]##*:}" == "${port}" ]] && { echo "${k}"; return 0; }
   done
+}
+
+end_sandbox() { # <id>: ends it; its status goes to deletes.tsv, which the drill checks at its end
+  local status
+  status="$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE --max-time 60 -H "Authorization: Bearer ${bearer}" \
+    -H "Idempotency-Key: $(idempotency_key)" "${CELL_API_ENDPOINT}/v1/sandboxes/$1" 2>> "${dir}/curl.log" || echo 000)"
+  printf '%s\t%s\n' "$1" "${status}" >> "${dir}/deletes.tsv"
 }
 
 ready() { # <id>: whether the sandbox reads running
@@ -106,8 +119,7 @@ create_once() { # <label>
     id="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("sandbox_id") or d.get("id") or "")' "${out}" 2>/dev/null)"
     if [[ -n "${id}" ]]; then
       k="$(out="${out}" holder "${id}")"
-      curl -sS -o /dev/null -X DELETE --max-time 60 -H "Authorization: Bearer ${bearer}" \
-        "${CELL_API_ENDPOINT}/v1/sandboxes/${id}" 2>> "${dir}/curl.log"
+      end_sandbox "${id}"
     fi
   fi
   [[ "${status}" =~ ^(201|503)$ ]] || cp "${out}" "${dir}/refused.${status}.$(date +%s%N).json" 2>/dev/null
@@ -138,7 +150,7 @@ after_continue() { # <label>: the node serves again
       if [[ "${status}" == 201 ]]; then
         id="$(field sandbox_id)"
         k="$(holder "${id}")"
-        http DELETE "/v1/sandboxes/${id}" > /dev/null
+        end_sandbox "${id}"
         if [[ "${k}" == "${stopped}" ]]; then
           acc_pass "after the ${1} stop ${names[stopped]} takes a create within 20 s of SIGCONT"
           return
@@ -164,7 +176,7 @@ after_continue() { # <label>: the node serves again
     else
       acc_fail "a create two seconds after the ${1} stop's SIGCONT answered ${status} and is not ready"
     fi
-    [[ -n "${id}" ]] && http DELETE "/v1/sandboxes/${id}" > /dev/null
+    [[ -n "${id}" ]] && end_sandbox "${id}"
   fi
 }
 
@@ -180,6 +192,30 @@ creates="$(count 1)"
 acc_expect "creates answered 400 during the stops" 0 "$(count '$2 == 400')"
 acc_expect "creates answered other than 201 or 503 during the stops" 0 "$(count '$2 != 201 && $2 != 503')"
 acc_note "LATENCY fault: ${creates} create(s) during the stops; short: $(count '$1 == "short" && $2 == 201') placed, $(count '$1 == "short" && $2 == 503') refused; long: $(count '$1 == "long" && $2 == 201') placed, $(count '$1 == "long" && $2 == 503') refused"
+# Every sandbox the drill made is ended, and the tenant keeps none of the drill's template.
+acc_expect "the drill's deletes answered other than 200" 0 \
+  "$(awk -F'\t' '$2 != 200 { n++ } END { print n + 0 }' "${dir}/deletes.tsv")"
+left=""
+deadline=$(( $(acc_now_ms) + 60000 ))
+while :; do
+  status="$(http GET /v1/sandboxes)"
+  left="$(python3 -I -c '
+import json, sys
+try:
+    listed = json.load(open(sys.argv[1])).get("sandboxes", [])
+except Exception:
+    listed = None
+if listed is None:
+    print("unread")
+else:
+    print(sum(1 for s in listed if str(s.get("template", "")).startswith(sys.argv[2])))
+' "${out}" "${CELL_TENANT_ID}/fault")"
+  [[ "${status}" == 200 && "${left}" == 0 ]] && break
+  (( $(acc_now_ms) >= deadline )) && break
+  sleep 1
+done
+[[ "${status}" == 200 ]] || acc_fail "the tenant's sandboxes could not be listed after the drill (${status})"
+acc_expect "the tenant's sandboxes of the drill's template left after it" 0 "${left}"
 if (( nodes == 2 )); then
   other=$(( 1 - stopped ))
   if (( $(count "\$1 == \"long\" && \$2 == 201 && \$3 == \"${other}\"") > 0 )); then

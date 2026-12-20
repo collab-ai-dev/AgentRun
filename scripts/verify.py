@@ -652,20 +652,131 @@ def gate_upstream_tests():
         run([sys.executable, os.path.join(ROOT, "scripts", "upstream.py"), "test", tree])
 
 
+# A drill's status check names the one code it expects: an alternation such as '200|202' would pass
+# an answer that changed meaning (a pause that became asynchronous, an update that should have
+# been a create).
+STATUS_ALTERNATION = re.compile(r"(?m)^[^#\n]*\b(?:status_is|acc_expect)\b[^|\n]*'[0-9]{3}\|[0-9]{3}")
+# The same for a range of success codes: a test of a status variable (status, code, st, http_code
+# and the like) against 2*, 2??, 2[0-9][0-9], 20[0-9], ^2[0-9]{2}$ or ^2..$, or a case arm of one.
+SUCCESS_RANGE = r"2(?:\*|\?\??|\.\.?|\[0-9\](?:\[0-9\]|\{2\})?|[0-9](?:\?|\.|\*|\[0-9\]))"
+STATUS_RANGE = re.compile(
+    r"(?m)^[^#\n]*\$\{?(?:st|[A-Za-z_]*(?:status|code)[A-Za-z_]*)\}?\"?[ \t]*(?:==|!=|=~|=)[ \t]*[\"']?\^?\(?"
+    + SUCCESS_RANGE
+    + r"|^[ \t]*\(?(?:[0-9]{3}[ \t]*\|[ \t]*)*"
+    + SUCCESS_RANGE
+    + r"[ \t]*[|)]"
+)
+
+
 def shell_violations(files):
     bad = []
     for path, text in files:
         if re.search(r"(?m)^[^#]*\b(?:sort|join)\b", text) and "LC_ALL=C" not in text:
             bad.append(f"{path}: sorts or joins without exporting LC_ALL=C")
+        for match in STATUS_ALTERNATION.finditer(text):
+            line = text.count("\n", 0, match.start()) + 1
+            bad.append(f"{path}:{line}: an expected status names more than one code")
+        for match in STATUS_RANGE.finditer(text):
+            line = text.count("\n", 0, match.start()) + 1
+            bad.append(f"{path}:{line}: a status is tested against a range of success codes, not the one it expects")
     return bad
+
+
+# What a sourced scripts/acceptance-env.sh must never default: naming one chooses a node to measure,
+# a drill's variant or the busybox a tools drive is built with, and a runner that exports one empty
+# ("none") must find it empty in every drill it starts. The kit's paths are named only where the
+# kit holds them.
+ACCEPTANCE_ENV = os.path.join(ROOT, "scripts", "acceptance-env.sh")
+ENV_CHOICES = (
+    "AGENTRUN_CONFIG", "AGENTRUN_ENDPOINT", "AGENTRUN_DATA_DIR", "AGENTRUN_ARTIFACT_ROOT",
+    "AGENTRUN_ADMIN_TOKEN_FILE", "AGENTRUN_CONTROL_TOKEN_FILE", "AGENTRUN_TENANT_TOKEN_FILE",
+    "AGENTRUN_CLOUD_HYPERVISOR", "AGENTRUN_CLOUD_HYPERVISOR_KERNEL", "AGENTRUN_BUSYBOX",
+    "AGENTRUN_PROBE_V4", "AGENTRUN_PROBE_V6", "AGENTRUN_DNS_RESOLVER",
+)
+ENV_KIT = (
+    ("AGENTRUN_FIRECRACKER", ("bin", "firecracker")), ("AGENTRUN_KERNEL", ("kernels", "vmlinux")),
+    ("AGENTRUN_TOOLS", ("tools.img",)), ("AGENTRUN_ROOTFS", ("rootfs.ext4",)),
+)
+
+
+def sourced_env(env_file, environment):
+    """The keys of ENV_CHOICES and ENV_KIT that a bash holds once it sources env_file."""
+    keys = list(ENV_CHOICES) + [key for key, _ in ENV_KIT]
+    script = 'source "$1" || exit 1; shift; for k in "$@"; do [[ -n "${!k+set}" ]] && printf "%s=%s\\n" "$k" "${!k}"; done; exit 0'
+    result = subprocess.run(
+        ["bash", "-c", script, "acceptance-env", env_file, *keys],
+        env=environment, capture_output=True, text=True, check=False,
+    )
+    if result.returncode != 0:
+        raise GateFailure(f"sourcing {env_file} exited {result.returncode}: {result.stderr.strip()[-400:]}")
+    return dict(line.split("=", 1) for line in result.stdout.splitlines())
+
+
+def env_default_problems(env_file):
+    import tempfile
+
+    problems = []
+    with tempfile.TemporaryDirectory() as tmp:
+        kit = os.path.join(tmp, "kit")
+        os.mkdir(kit)
+        profile = os.path.join(tmp, "profile.env")
+        base = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "AGENTRUN_KIT": kit, "AGENTRUN_ENV_FILE": profile}
+        open(profile, "w").close()
+        held = sourced_env(env_file, base)
+        problems += [f"with nothing named and an empty kit, sourcing sets {k}={v!r}" for k, v in held.items()]
+        with open(profile, "w") as handle:
+            handle.write("AGENTRUN_CONFIG=/profile/node.toml\nAGENTRUN_BUSYBOX=/profile/busybox\n")
+        held = sourced_env(env_file, dict(base, AGENTRUN_CONFIG=""))
+        if held.get("AGENTRUN_CONFIG") != "":
+            problems.append(f"a node file exported empty reads {held.get('AGENTRUN_CONFIG')!r} once sourced")
+        if held.get("AGENTRUN_BUSYBOX") != "/profile/busybox":
+            problems.append(f"the profile's busybox reads {held.get('AGENTRUN_BUSYBOX')!r} once sourced")
+        open(profile, "w").close()
+        os.mkdir(os.path.join(kit, "bin"))
+        open(os.path.join(kit, "bin", "firecracker"), "w").close()
+        held = sourced_env(env_file, dict(base, AGENTRUN_TOOLS="/caller/tools.img"))
+        expected = {"AGENTRUN_FIRECRACKER": os.path.join(kit, "bin", "firecracker"), "AGENTRUN_TOOLS": "/caller/tools.img"}
+        if held != expected:
+            problems.append(f"a kit holding only its Firecracker, with a tools drive named, sources {held}, not {expected}")
+    return problems
+
+
+def planted_env_default():
+    """acceptance-env.sh with a default for a running node's file: the check must report it."""
+    import tempfile
+
+    text = read(ACCEPTANCE_ENV)
+    anchor = "unset -f _acc_env_profile\n"
+    if anchor not in text:
+        raise GateFailure(f"{os.path.relpath(ACCEPTANCE_ENV, ROOT)} no longer reads its profile where the planted check expects")
+    with tempfile.TemporaryDirectory() as tmp:
+        planted = os.path.join(tmp, "acceptance-env.sh")
+        with open(planted, "w") as handle:
+            handle.write(text.replace(anchor, anchor + ': "${AGENTRUN_CONFIG:=/etc/agentrun/node.toml}"\n', 1))
+        return env_default_problems(planted)
 
 
 def gate_shell():
     prove(shell_violations, ([("x.sh", "ls | sort\n")],), "shell")
+    prove(shell_violations, ([("x.sh", "status_is \"a pause\" '200|202' \"${s}\"\n")],), "shell status")
+    for planted in (
+        '[[ "${code}" == 2* ]] || exit 1\n',
+        "  if [[ ${status} != 2[0-9][0-9] ]]; then\n",
+        '[[ "${http_code}" =~ ^20[0-9]$ ]]\n',
+        '[[ $st =~ ^2[0-9]{2}$ ]]\n',
+        "    2?? | 404 | 410) ended=1 ;;\n",
+        "    404 | 2*) ended=1 ;;\n",
+    ):
+        prove(shell_violations, ([("x.sh", planted)],), f"shell status range ({planted.strip()})")
+    for exact in ('[[ "${code}" == 200 ]] || exit 1\n', "    200 | 404 | 410) ended=1 ;;\n", "# == 2*\n"):
+        if shell_violations([("x.sh", exact)]):
+            raise GateFailure(f"the shell status range check reports an exact code: {exact.strip()}")
     scripts = [p for p in text_files(["scripts", "tools", "tests", "deploy"]) if p.endswith(".sh")]
     for path in scripts:
         run(["bash", "-n", path])
     bad = shell_violations([(p, read(p)) for p in scripts])
+    prove(planted_env_default, (), "sourced acceptance defaults")
+    bad += [f"{os.path.relpath(ACCEPTANCE_ENV, ROOT)}: {problem}" for problem in env_default_problems(ACCEPTANCE_ENV)]
     if bad:
         raise GateFailure("; ".join(bad))
 

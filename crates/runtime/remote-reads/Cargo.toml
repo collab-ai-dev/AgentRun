@@ -23,6 +23,11 @@ parking_lot.workspace = true
 snafu.workspace = true
 tokio.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# `preadv2` with `RWF_NOWAIT`: a ring thread's local reads that never wait on the disk.
+rustix.workspace = true
+tracing.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

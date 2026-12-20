@@ -2,9 +2,17 @@
 """Probes the All-in-One image's services in a sandbox, as a client of the image and nothing else.
 
     aio-probe.py --ingress HOST:PORT --sandbox ID (--ticket T | --ticket-file F)
-                 [--mode native|sentry] [--wait-secs 300] [--stable-secs 30]
-                 [--checks ping,shell,...] [--report FILE] [--port 8080]
+                 [--mode native|sentry | --kernel-is TEXT | --kernel-is-not TEXT]
+                 [--wait-secs 300] [--stable-secs 30] [--only ping,shell,...] [--report FILE]
+                 [--port 8080]
     aio-probe.py --direct HOST:PORT ...          the image run elsewhere, no node in between
+
+--checks is taken for --only. --kernel-is TEXT asks that the guest's /proc/version start with
+TEXT, --kernel-is-not TEXT that it does not; --mode sentry and --mode native ask the same of the
+sentry's kernel line.
+
+A call of the image's sandbox API passes only when it answers 200 with a body whose `success` is
+true; any other answer that carries a `success` field must carry it true.
 
 Every request opens a port stream of its own: a raw socket to the node's ingress, a
 `GET /v1/sandboxes/<id>/ports/<port>` with `Connection: Upgrade`, `Upgrade: agentrun-vsock` and
@@ -272,8 +280,28 @@ def post(target, path, body, **kwargs):
 
 
 def ok(response, what):
+    """A 200 answer; one whose JSON body carries `success` must carry it true."""
     if response.status != 200:
         raise ProbeError(f"{what} answered {response.status}: {excerpt(response.body)}")
+    if "json" in response.headers.get("content-type", ""):
+        try:
+            document = response.json()
+        except (ProbeError, ValueError):
+            document = None
+        if isinstance(document, dict) and "success" in document and document["success"] is not True:
+            raise ProbeError(f"{what} did not succeed: {excerpt(response.body, 300)}")
+    return response
+
+
+def api(response, what):
+    """A call of the image's sandbox API: 200, and a JSON body whose `success` is true."""
+    ok(response, what)
+    try:
+        document = response.json()
+    except (ProbeError, ValueError):
+        raise ProbeError(f"{what} answered no JSON: {excerpt(response.body, 300)}") from None
+    if not isinstance(document, dict) or document.get("success") is not True:
+        raise ProbeError(f"{what} did not succeed: {excerpt(response.body, 300)}")
     return response
 
 
@@ -311,10 +339,8 @@ def strings(value):
 
 def shell(target, command, timeout=60):
     """Runs a command through the image's shell service; answers (exit code, output)."""
-    answer = ok(post(target, "/v1/shell/exec", {"command": command, "timeout": timeout}), "/v1/shell/exec")
+    answer = api(post(target, "/v1/shell/exec", {"command": command, "timeout": timeout}), "/v1/shell/exec")
     document = answer.json()
-    if document.get("success") is False:
-        raise ProbeError(f"/v1/shell/exec failed: {excerpt(document.get('message') or answer.body)}")
     data = document.get("data", document)
     output = find(data, "output")
     if output is None:
@@ -429,7 +455,7 @@ def check_ping(target, state):
 
 
 def check_sandbox(target, state):
-    answer = ok(get(target, "/v1/sandbox"), "/v1/sandbox")
+    answer = api(get(target, "/v1/sandbox"), "/v1/sandbox")
     if "Home directory:" not in answer.text():
         raise ProbeError(f"/v1/sandbox names no home directory: {excerpt(answer.body)}")
     return "names its home directory"
@@ -440,11 +466,10 @@ def check_kernel(target, state):
     if code != 0:
         raise ProbeError(f"cat /proc/version exited {code}: {excerpt(output)}")
     version = output.strip()
-    sentry = version.startswith(SENTRY_KERNEL)
-    if state.mode == "sentry" and not sentry:
-        raise ProbeError(f"the kernel is not the sentry's: {excerpt(version)}")
-    if state.mode == "native" and sentry:
-        raise ProbeError(f"a native guest runs the sentry: {excerpt(version)}")
+    if state.kernel_is is not None and not version.startswith(state.kernel_is):
+        raise ProbeError(f"the kernel is not {state.kernel_is!r}: {excerpt(version)}")
+    if state.kernel_is_not is not None and version.startswith(state.kernel_is_not):
+        raise ProbeError(f"the kernel is {state.kernel_is_not!r}: {excerpt(version)}")
     return excerpt(version, 80)
 
 
@@ -460,10 +485,10 @@ def check_shell(target, state):
 
 
 def check_file(target, state):
-    answer = ok(post(target, "/v1/file/read", {"file": "/etc/os-release"}), "/v1/file/read")
+    answer = api(post(target, "/v1/file/read", {"file": "/etc/os-release"}), "/v1/file/read")
     if "PRETTY_NAME" not in answer.text():
         raise ProbeError(f"/etc/os-release reads {excerpt(answer.body)}")
-    listing = ok(post(target, "/v1/file/list", {"path": "/opt/gem"}), "/v1/file/list")
+    listing = api(post(target, "/v1/file/list", {"path": "/opt/gem"}), "/v1/file/list")
     names = [s for s in strings(listing.json()) if s == "run.sh" or s.endswith("/run.sh")]
     if not names:
         raise ProbeError(f"/opt/gem lists no run.sh: {excerpt(listing.body)}")
@@ -471,7 +496,7 @@ def check_file(target, state):
 
 
 def check_jupyter(target, state):
-    answer = ok(
+    answer = api(
         post(target, "/v1/jupyter/execute", {"code": "import sys\nprint(6*7, sys.version_info[0])"}),
         "/v1/jupyter/execute",
     )
@@ -485,7 +510,7 @@ def check_jupyter(target, state):
 
 
 def check_nodejs(target, state):
-    answer = ok(
+    answer = api(
         post(target, "/v1/nodejs/execute", {"code": "console.log(6*7, typeof process.version)"}),
         "/v1/nodejs/execute",
     )
@@ -495,7 +520,7 @@ def check_nodejs(target, state):
 
 
 def check_browser_info(target, state):
-    answer = ok(get(target, "/v1/browser/info"), "/v1/browser/info")
+    answer = api(get(target, "/v1/browser/info"), "/v1/browser/info")
     cdp = find(answer.json(), "cdp_url")
     if not cdp:
         raise ProbeError(f"/v1/browser/info names no cdp_url: {excerpt(answer.body)}")
@@ -819,6 +844,15 @@ CHECK_FUNCTIONS = {name: globals()[f"check_{name}"] for name in CHECKS}
 class State:
     def __init__(self, args):
         self.mode = args.mode
+        # The kernel the guest must and must not run: --kernel-is and --kernel-is-not, else the
+        # sentry's line by --mode.
+        self.kernel_is = args.kernel_is
+        self.kernel_is_not = args.kernel_is_not
+        if self.kernel_is is None and self.kernel_is_not is None:
+            if args.mode == "sentry":
+                self.kernel_is = SENTRY_KERNEL
+            else:
+                self.kernel_is_not = SENTRY_KERNEL
         self.token = base64.b32encode(os.urandom(5)).decode().lower()
         self.stable_secs = args.stable_secs
         self.cdp_url = None
@@ -837,14 +871,19 @@ def main():
     parser.add_argument("--direct", help="the image's gateway run elsewhere, HOST:PORT")
     parser.add_argument("--port", type=int, default=8080, help="the gateway's guest port")
     parser.add_argument("--mode", choices=["native", "sentry"], default="native")
+    parser.add_argument("--kernel-is", help="the guest's /proc/version starts with this")
+    parser.add_argument("--kernel-is-not", help="the guest's /proc/version does not start with this")
     parser.add_argument("--wait-secs", type=float, default=300.0)
     parser.add_argument("--stable-secs", type=float, default=30.0)
     parser.add_argument("--timeout-secs", type=float, default=30.0, help="the bound of one request")
-    parser.add_argument("--checks", default=",".join(CHECKS))
+    parser.add_argument("--only", "--checks", dest="checks", default=",".join(CHECKS))
     parser.add_argument("--report", help="write the report here as JSON")
     args = parser.parse_args()
     if not args.direct and not args.ingress:
         parser.error("give --ingress (with --sandbox and a ticket) or --direct")
+    if args.kernel_is is not None or args.kernel_is_not is not None:
+        if "--mode" in sys.argv[1:] or any(a.startswith("--mode=") for a in sys.argv[1:]):
+            parser.error("--mode and --kernel-is/--kernel-is-not exclude each other")
     wanted = [c.strip() for c in args.checks.split(",") if c.strip()]
     unknown = [c for c in wanted if c not in CHECK_FUNCTIONS]
     if unknown:
@@ -858,6 +897,8 @@ def main():
         "sandbox": args.sandbox,
         "direct": args.direct,
         "mode": args.mode,
+        "kernel_is": state.kernel_is,
+        "kernel_is_not": state.kernel_is_not,
         "wait_secs": args.wait_secs,
         "stable_secs": args.stable_secs,
         "started_at_ms": int(time.time() * 1000),

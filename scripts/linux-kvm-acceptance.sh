@@ -11,24 +11,34 @@
 #          [--size SIZE] [--port-base PORT] [--no-build] [--prepare-host]
 #
 # Two ways to run it:
-#   - against a node already running: AGENTRUN_CONFIG names its node file, AGENTRUN_ENDPOINT
-#     reaches it and AGENTRUN_ADMIN_TOKEN_FILE, AGENTRUN_TENANT_TOKEN_FILE and
-#     AGENTRUN_CONTROL_TOKEN_FILE are its credentials. The file must name the exact immutable
-#     pair checked here, and exactly one running agentrund must have started from it since it
-#     last changed. This is how a drill hands its own node over, and how a lab node is measured.
-#   - on a node of its own otherwise: one native plane claimed (ACC_SLOT, 0 or auto), a scratch
-#     filesystem at --mount (image --image, default 16G), the node file built from
-#     deploy/agentrund.example.toml by editing keys, its three processes started and, at the end,
-#     torn down by the run's own records.
+#   - against a node already running, when the caller names one: AGENTRUN_CONFIG (not empty)
+#     names its node file, AGENTRUN_ENDPOINT reaches it and AGENTRUN_ADMIN_TOKEN_FILE,
+#     AGENTRUN_TENANT_TOKEN_FILE and AGENTRUN_CONTROL_TOKEN_FILE are its credentials. The file must
+#     name the exact immutable pair checked here, and exactly one running agentrund must have
+#     started from it since it last changed; the backend it runs is the one its file names. This
+#     is how a drill hands its own node over, and how a deployed node is measured:
+#     `eval "$(sudo scripts/acceptance-env.sh ...)"` prepares that node and prints these exports
+#     (AGENTRUN_TEMPLATE_MANIFEST too). The run asks the node's own doctor, reads its info and
+#     puts its template again through the admin route before the levels.
+#   - on a node of its own otherwise (AGENTRUN_CONFIG unset or empty, as regression.sh runs it):
+#     one native plane claimed (ACC_SLOT, 0 or auto), a scratch filesystem at --mount (image
+#     --image, default 16G), the node file built from deploy/agentrund.example.toml by editing
+#     keys, its three processes started and, at the end, torn down by the run's own records.
+#     --cloud-hypervisor makes it the linux-kvm-cloudhv population; only the flag chooses it.
 #
-# Every flag defaults to its runtime profile variable (AGENTRUN_FIRECRACKER, AGENTRUN_KERNEL,
+# Every other flag defaults to its runtime profile variable (AGENTRUN_FIRECRACKER, AGENTRUN_KERNEL,
 # AGENTRUN_TOOLS, AGENTRUN_ROOTFS, AGENTRUN_PROBE_V4, AGENTRUN_PROBE_V6, AGENTRUN_DNS_RESOLVER,
-# AGENTRUN_CLOUD_HYPERVISOR, AGENTRUN_CLOUD_HYPERVISOR_KERNEL); --report-dir to
-# AGENTRUN_ACCEPTANCE_DIR. The levels read AGENTRUN_TEMPLATE [acceptance], AGENTRUN_SAMPLES [30],
+# AGENTRUN_CLOUD_HYPERVISOR_KERNEL); --report-dir to AGENTRUN_ACCEPTANCE_DIR. The levels read
+# AGENTRUN_TEMPLATE [acceptance; a node of its own always holds `acceptance`], AGENTRUN_SAMPLES [30],
 # AGENTRUN_EXEC_SAMPLES [AGENTRUN_SAMPLES], AGENTRUN_POOL_SIZE [4], AGENTRUN_BASELINES
-# [crates/tools/bench/baselines], AGENTRUN_EXCLUSIVE_HOST, AGENTRUN_COMMIT,
+# [crates/tools/bench/baselines: a directory of baseline files, or one file every level is judged
+# by], AGENTRUN_EXCLUSIVE_HOST, AGENTRUN_COMMIT,
 # AGENTRUN_BURST_CONCURRENCY [AGENTRUN_BURST_SAMPLES=256] and AGENTRUN_DENSITY_BATCH
 # [AGENTRUN_DENSITY_SAMPLES=3, AGENTRUN_DENSITY_SETTLE_SECS=20].
+#
+# Before the levels, unless --no-build: every test target of the workspace compiles, with warnings
+# denied (the Linux-only suites compile nowhere else). A node handed over is asked for its own
+# doctor report first.
 #
 # It measures latency, so it refuses to start beside another node and warns when one appeared
 # before it ended. Steps the tree keeps but cannot take yet fail by name (not yet ported): the
@@ -56,8 +66,8 @@ rootfs="${AGENTRUN_ROOTFS:-}"
 probe_v4="${AGENTRUN_PROBE_V4:-}"
 probe_v6="${AGENTRUN_PROBE_V6:-}"
 dns_resolver="${AGENTRUN_DNS_RESOLVER:-}"
-cloud_hv="${AGENTRUN_CLOUD_HYPERVISOR:-}"
-cloud_hv_kernel="${AGENTRUN_CLOUD_HYPERVISOR_KERNEL:-}"
+cloud_hv=""
+cloud_hv_kernel=""
 size=16G
 port_base=""
 no_build=0
@@ -90,11 +100,17 @@ while (( $# > 0 )); do
 done
 existing=0
 [[ -n "${AGENTRUN_CONFIG:-}" ]] && existing=1
-# A node handed over that runs on Cloud Hypervisor names its pair in its own file.
-if (( existing )) && [[ -z "${cloud_hv}" && -f "${AGENTRUN_CONFIG}" ]] \
-  && [[ "$(acc_toml_get "${AGENTRUN_CONFIG}" vmm backend firecracker 2>/dev/null)" == cloud-hv ]]; then
-  cloud_hv="$(acc_toml_get "${AGENTRUN_CONFIG}" vmm.cloud_hv binary "")"
-  cloud_hv_kernel="$(acc_toml_get "${AGENTRUN_CONFIG}" vmm.cloud_hv kernel "")"
+if (( existing )); then
+  # A node handed over runs the backend its own file names, with the pair that file names.
+  [[ -z "${cloud_hv}" ]] \
+    || { echo "linux-kvm-acceptance.sh: --cloud-hypervisor: the node AGENTRUN_CONFIG names runs the backend its file names" >&2; usage; }
+  if [[ -f "${AGENTRUN_CONFIG}" ]] \
+    && [[ "$(acc_toml_get "${AGENTRUN_CONFIG}" vmm backend firecracker 2>/dev/null)" == cloud-hv ]]; then
+    cloud_hv="$(acc_toml_get "${AGENTRUN_CONFIG}" vmm.cloud_hv binary "")"
+    cloud_hv_kernel="$(acc_toml_get "${AGENTRUN_CONFIG}" vmm.cloud_hv kernel "")"
+  fi
+elif [[ -n "${cloud_hv}" ]]; then
+  [[ -n "${cloud_hv_kernel}" ]] || cloud_hv_kernel="${AGENTRUN_CLOUD_HYPERVISOR_KERNEL:-}"
 fi
 if [[ -n "${cloud_hv}" ]]; then
   drill=linux-kvm-cloudhv
@@ -153,6 +169,46 @@ if (( existing )); then
   acc_require_file AGENTRUN_ADMIN_TOKEN_FILE "${admin_token}"
   acc_require_file AGENTRUN_TENANT_TOKEN_FILE "${tenant_token}"
   acc_require_file AGENTRUN_CONTROL_TOKEN_FILE "${control_token}"
+  if "${bin}/agentrund" --doctor --config "${node_config}" > "${report_dir}/node-doctor.log" 2>&1; then
+    acc_pass "agentrund --doctor accepts the node's host"
+  else
+    acc_fail "agentrund --doctor refuses the node's host: $(tail -2 "${report_dir}/node-doctor.log" | paste -sd ' ' -)"
+  fi
+  # The node's info, and its template put through the admin route: the manifest
+  # AGENTRUN_TEMPLATE_MANIFEST names (scripts/acceptance-env.sh exports it), or the one the
+  # running node's file names for the template, put again as the same content.
+  template="${AGENTRUN_TEMPLATE:-acceptance}"
+  declared="$(acc_toml_get "${node_config}" "template.artifacts.${template}.remote_rootfs" manifest_path "")"
+  manifest="${AGENTRUN_TEMPLATE_MANIFEST:-${declared}}"
+  [[ -n "${manifest}" && -s "${manifest}" ]] \
+    || acc_die "no remote rootfs manifest for the template ${template}: set AGENTRUN_TEMPLATE_MANIFEST"
+  status="$(acc_http GET "${endpoint}/v1/info" "${admin_token}" "" "${report_dir}/info.json")"
+  if [[ "${status}" == 200 ]]; then
+    acc_pass "the node's info ($(python3 -I -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d.get("node_id") or d.get("version") or "read")' "${report_dir}/info.json" 2>/dev/null || echo read))"
+  else
+    acc_fail "GET /v1/info answered ${status}: $(head -c 300 "${report_dir}/info.json" 2>/dev/null)"
+  fi
+  template_body="{\"backend\": \"${ACC_TEMPLATE_BACKEND:-firecracker}\", \"rootfs\": {\"path\": \"${manifest}\"}, \"mounts\": []}"
+  # A template the node's file declares was registered when the node started. One it does not
+  # declare is registered by its first put (201) and held by every later one; the node offers no
+  # read of a single template, so that first put says which it was.
+  if [[ -z "${declared}" ]]; then
+    status="$(acc_http PUT "${endpoint}/v1/templates/${template}" "${admin_token}" "${template_body}" \
+      "${report_dir}/template-register.json")"
+    case "${status}" in
+      201) acc_pass "the template ${template} is registered from ${manifest}" ;;
+      200) acc_pass "the template ${template} was already held as ${manifest}" ;;
+      *) acc_fail "PUT /v1/templates/${template} answered ${status}: $(head -c 300 "${report_dir}/template-register.json" 2>/dev/null)" ;;
+    esac
+  fi
+  # Now held: the same content put again is held as it is.
+  status="$(acc_http PUT "${endpoint}/v1/templates/${template}" "${admin_token}" "${template_body}" \
+    "${report_dir}/template-put.json")"
+  if [[ "${status}" == 200 ]]; then
+    acc_pass "the template ${template} is held as ${manifest}, put again as the same content"
+  else
+    acc_fail "PUT /v1/templates/${template} of the content it holds answered ${status}, not 200: $(head -c 300 "${report_dir}/template-put.json" 2>/dev/null)"
+  fi
   # The node is its caller's; another node on the host is the caller's to judge.
   if ! acc_alone "at start"; then
     while IFS= read -r other; do acc_note "WARN not alone on this host at start: ${other}"; done < <(acc_host_others)
@@ -288,6 +344,7 @@ EOF
   admin_token="${secrets}/admin-token"
   tenant_token="${secrets}/tenant-token"
   control_token="${secrets}/control-token"
+  template=acceptance
 fi
 
 # The levels: the same runs and flags as the source bench's authoritative single-node acceptance.
@@ -296,16 +353,30 @@ bench="${bin}/agentrun-bench"
 samples="${AGENTRUN_SAMPLES:-30}"
 baselines="${AGENTRUN_BASELINES:-${PWD}/crates/tools/bench/baselines}"
 common=(--endpoint "${endpoint}" --token-file "${tenant_token}" --admin-token-file "${admin_token}"
-  --control-token-file "${control_token}" --template "${AGENTRUN_TEMPLATE:-acceptance}"
-  --pool-size "${AGENTRUN_POOL_SIZE:-4}" --require-authoritative)
-[[ "${AGENTRUN_EXCLUSIVE_HOST:-0}" == 1 ]] && common+=(--exclusive-host)
+  --control-token-file "${control_token}" --template "${template}"
+  --pool-size "${AGENTRUN_POOL_SIZE:-4}")
+# A host attested exclusive decides: a run the bench finds not authoritative there (another run
+# seen, a stall past the baseline's) fails. On a host not attested, every run is shared by
+# definition, so the bench is not asked to require authority: a correct measurement passes, and a
+# level past its baseline is a warning.
+authority=()
+if [[ "${AGENTRUN_EXCLUSIVE_HOST:-0}" == 1 ]]; then
+  authority=(--require-authoritative)
+  common+=(--exclusive-host "${authority[@]}")
+else
+  acc_note "NOTE the levels are advisory: the host was not attested exclusive (AGENTRUN_EXCLUSIVE_HOST is not 1)"
+fi
 [[ -n "${AGENTRUN_COMMIT:-}" ]] && common+=(--commit "${AGENTRUN_COMMIT}")
 
 level() { # <name> <bench flags...>: one level to <name>.json, judged by its baseline where one exists
   local name="$1" status=0
   shift
   local -a judge=()
-  [[ -f "${baselines}/${name}.json" ]] && judge=(--baselines "${baselines}/${name}.json")
+  # A baseline file, or a directory of them read as one: the bench picks the level's entry by
+  # its host key, and judges nothing where it holds none.
+  if [[ -e "${baselines}" ]]; then
+    judge=(--baselines "${baselines}")
+  fi
   "${bench}" "${common[@]}" "$@" ${judge[@]+"${judge[@]}"} --output "${report_dir}/${name}.json" \
     > "${report_dir}/${name}.log" 2>&1 || status=$?
   case "${status}" in
@@ -317,6 +388,7 @@ level() { # <name> <bench flags...>: one level to <name>.json, judged by its bas
         acc_note "WARN the ${name} level is past its baseline (advisory: the host was not attested exclusive)"
       fi
       ;;
+    4) acc_fail "the ${name} level is not authoritative on a host attested exclusive: $(grep -m1 'does not count' "${report_dir}/${name}.log")" ;;
     *) acc_fail "the ${name} level failed (${status}): $(tail -1 "${report_dir}/${name}.log")" ;;
   esac
 }
@@ -339,6 +411,16 @@ ported_step() {
   fi
 }
 
+# Every test target compiles, the Linux-only ones included, before anything is measured.
+if (( ! no_build )); then
+  if cargo test --locked --workspace --no-run --config 'build.rustflags=["-Dwarnings"]' \
+    > "${report_dir}/test-build.log" 2>&1; then
+    acc_pass "every test target of the workspace compiles"
+  else
+    acc_fail "the workspace's test targets do not compile: $(grep -m1 -E '^error' "${report_dir}/test-build.log" || tail -1 "${report_dir}/test-build.log")"
+  fi
+fi
+
 level template --level template --samples "${samples}"
 level snapshot --level snapshot --samples "${samples}"
 level warm --level warm --samples "${samples}"
@@ -348,7 +430,7 @@ if [[ -n "${AGENTRUN_BURST_CONCURRENCY:-}" ]]; then
 fi
 if [[ -n "${AGENTRUN_DENSITY_BATCH:-}" ]]; then
   level density --level density --vcpus 2 --mem-mib 2048 --batch-size "${AGENTRUN_DENSITY_BATCH}" \
-    --warmup "${AGENTRUN_DENSITY_SAMPLES:-3}" --density-settle-secs "${AGENTRUN_DENSITY_SETTLE_SECS:-20}"
+    --samples "${AGENTRUN_DENSITY_SAMPLES:-3}" --density-settle-secs "${AGENTRUN_DENSITY_SETTLE_SECS:-20}"
 fi
 ported_step "the sandboxed-exec level" "${report_dir}/sandboxed-exec.log" \
   "${bench}" "${common[@]}" --level sandboxed-exec --samples "${samples}" --output "${report_dir}/sandboxed-exec.json"
@@ -359,14 +441,17 @@ for what in confinement exec transfer; do
   if [[ -x "${guest_bench}" ]]; then
     ported_step "the guest ${what} bench" "${report_dir}/guest-${what}.log" \
       "${guest_bench}" --endpoint "${endpoint}" --token-file "${tenant_token}" \
-      --template "${AGENTRUN_TEMPLATE:-acceptance}" --require-authoritative --output "${report_dir}/guest-${what}.json"
+      --template "${template}" ${authority[@]+"${authority[@]}"} --output "${report_dir}/guest-${what}.json"
   else
     acc_unported "the guest ${what} bench" "crates/tools/bench builds no agentrun-bench-guest-${what}"
   fi
 done
 
-# The address-space switcher's self-tests, on the runtime's own kernel.
-if [[ -x scripts/aspace-selftests.sh ]]; then
+# The address-space switcher's self-tests, on the runtime's own kernel. A PVM host runs the PVM
+# recipe's guest kernel, which carries no switcher.
+if [[ -d /sys/module/kvm_pvm ]]; then
+  acc_note "SKIP the address-space switcher's self-tests: the PVM guest kernel carries no switcher"
+elif [[ -x scripts/aspace-selftests.sh ]]; then
   ported_step "the address-space switcher's self-tests" "${report_dir}/aspace-selftests.log" \
     scripts/aspace-selftests.sh --firecracker "${firecracker}" --kernel "${kernel}"
 else

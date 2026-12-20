@@ -2,16 +2,20 @@
 //! HTTP/1.1 exchange with its control bearer.
 //!
 //! Routes: `POST /v1/sandboxes` (creates, boots and restores), `DELETE /v1/sandboxes/{id}`,
-//! `POST /v1/sandboxes/{id}:snapshot`, the guest agent's exec, `PUT|GET|DELETE
-//! /v1/warm-profiles/{name}`, all under the tenant's bearer; `GET /metrics` under the control
-//! bearer; and the remote process's `GET /metrics` on its own listener, which asks no bearer.
+//! `POST /v1/sandboxes/{id}:snapshot`, the guest agent's exec, `GET /v1/warm-profiles` and
+//! `PUT|GET|DELETE /v1/warm-profiles/{name}`, all under the tenant's bearer; `GET /metrics` under
+//! the control bearer; and the remote process's `GET /metrics` on its own listener, which asks no
+//! bearer.
+//!
+//! The client retries nothing, as the reference's: a refusal or a failed call is the run's first
+//! error, never a number that hides its retries.
 
 use std::net::{SocketAddr, ToSocketAddrs as _};
 use std::time::{Duration, Instant};
 
 use agentrun_sdk::data_plane::{ExecRequest, RunAs};
 use agentrun_sdk::models::{CreateSandboxRequest, WarmProfileRequest};
-use agentrun_sdk::{Client, SandboxId, SnapshotOutcome};
+use agentrun_sdk::{Client, PageQuery, RetryPolicy, SandboxId, SnapshotOutcome};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -20,6 +24,10 @@ use crate::levels::metrics::{self, Scrape};
 
 /// The longest answer the bench reads from a metrics route.
 const MAX_ANSWER: usize = 64 << 20;
+/// The warm profiles a page of the list holds.
+const PROFILE_PAGE: u32 = 100;
+/// The pages of warm profiles the bench reads before it gives up.
+const PROFILE_PAGES: usize = 100;
 
 /// What a create answered.
 #[derive(Clone, Debug)]
@@ -74,6 +82,7 @@ impl Node {
     ) -> Result<Node> {
         let client = Client::builder(endpoint)
             .token(token)
+            .retry_policy(RetryPolicy::NONE)
             .request_timeout(create_timeout)
             .build()
             .map_err(|error| {
@@ -98,6 +107,11 @@ impl Node {
     /// The SDK client, under the tenant's bearer.
     pub fn client(&self) -> &Client {
         &self.client
+    }
+
+    /// Whether the run reads the node's metrics: it names the control bearer.
+    pub fn reads_metrics(&self) -> bool {
+        self.control.is_some()
     }
 
     /// Creates by `request`; the span is the request's alone.
@@ -226,12 +240,42 @@ impl Node {
     /// The ready stock of warm profile `name`: 0 while it holds none or is not set.
     pub async fn warm_ready(&self, name: &str) -> u64 {
         match self.client.get_warm_profile(name).await {
-            Ok(profile) => serde_json::to_value(&profile)
-                .ok()
-                .and_then(|profile| profile["ready"].as_u64())
-                .unwrap_or(0),
+            Ok(profile) => profile.ready,
             Err(_) => 0,
         }
+    }
+
+    /// Every warm profile of the tenant, by name, with the stock it holds or builds: running and
+    /// frozen, ready and being made.
+    pub async fn warm_stock(&self) -> Result<Vec<(String, u64)>> {
+        let mut stock = Vec::new();
+        let mut page = PageQuery::limit(PROFILE_PAGE);
+        for _ in 0..PROFILE_PAGES {
+            let list = self
+                .client
+                .list_warm_profiles(&page)
+                .await
+                .map_err(|error| node_error("the warm profiles", &error))?;
+            stock.extend(list.profiles.into_iter().map(|profile| {
+                (
+                    profile.profile_id,
+                    profile
+                        .ready
+                        .saturating_add(profile.creating)
+                        .saturating_add(profile.frozen_ready)
+                        .saturating_add(profile.frozen_creating),
+                )
+            }));
+            match list.next_cursor {
+                Some(cursor) => page.cursor = Some(cursor),
+                None => return Ok(stock),
+            }
+        }
+        NodeSnafu {
+            what: "the warm profiles",
+            reason: format!("more than {PROFILE_PAGES} pages"),
+        }
+        .fail()
     }
 
     /// Removes warm profile `name`; one not set is no error.

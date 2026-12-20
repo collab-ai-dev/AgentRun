@@ -5,6 +5,8 @@
 //!   the network benches' connect and round-trip timings).
 //! - `load`: CPU load on some threads, the neighbours a probe runs beside.
 //! - `echo`: a TCP or UDP echo server, the far end of a round trip or a hop.
+//! - `answer`: an HTTP/1.0 service that answers each request and closes, the far end of a port
+//!   stream whose end is checked.
 //! - `first-packet`: the time until a first TCP connect succeeds, after a restore.
 //! - `vsock-connect`, `dns-query`, `sweep`, `udp-ask`: what the guest reaches (isolation checks);
 //!   each answers one JSON line, the last one written.
@@ -87,6 +89,12 @@ enum Command {
         /// Echo UDP rather than TCP.
         #[arg(long)]
         udp: bool,
+    },
+    /// Answer each HTTP request with HTTP/1.0 and close.
+    Answer {
+        /// Where to listen.
+        #[arg(long)]
+        listen: SocketAddr,
     },
     /// Dial a vsock port.
     VsockConnect {
@@ -339,6 +347,19 @@ fn run(args: Args) -> Result<()> {
             }
             GuestReport {
                 command: "echo",
+                cpus: cpus(),
+                windows: Vec::new(),
+                operations: 0,
+                elapsed_ms: 0.0,
+            }
+        }
+        Command::Answer { listen } => {
+            let listener = TcpListener::bind(listen).context(IoSnafu {
+                what: "binding the HTTP listener",
+            })?;
+            serve::answer_http(listener, &stop)?;
+            GuestReport {
+                command: "answer",
                 cpus: cpus(),
                 windows: Vec::new(),
                 operations: 0,

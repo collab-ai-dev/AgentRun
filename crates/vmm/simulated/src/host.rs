@@ -246,7 +246,8 @@ impl SimHost {
     }
 
     /// Runs `workload` behind the agent port of every guest this host starts from now on, in
-    /// place of the built-in agent that runs no workload.
+    /// place of the built-in agent that runs no workload, and behind the forward port where the
+    /// workload serves forwards.
     pub fn run_workload(&self, workload: Arc<dyn GuestWorkload>) {
         *self.inner.workload.lock() = Some(workload);
     }

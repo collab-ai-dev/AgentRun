@@ -519,7 +519,7 @@ restore() { # <label>: prints the new sandbox's ID
     --data "${body}" "${endpoint}/internal/v1/sandboxes/${new}:restore" 2>> "${cli_log}")
   printf 'restore of %s as %s (rootfs %s): %s %s\n' "${label}" "${new}" "${rootfs}" "${status}" \
     "$(head -c 2000 "${answer}" 2>/dev/null)" >> "${cli_log}"
-  if [[ ${status} != 2[0-9][0-9] ]]; then
+  if [[ ${status} != 200 ]]; then
     acc_fail "${label}: the restore was refused (${status}): $(head -c 400 "${answer}" 2>/dev/null)"
     return 1
   fi
@@ -744,9 +744,6 @@ teardown() {
   acc_close_backings "${run_dir}"
   acc_stop_checked node-remote
   acc_stop_checked node-net
-  acc_check_exit_log node
-  acc_check_exit_log node-remote
-  acc_check_exit_log node-net
   # The store's data directory is on the scratch: its container goes before the scratch does.
   stop_store
   [[ -d ${config_dir} ]] && cp -r "${config_dir}" "${report_dir}/" 2>/dev/null
@@ -764,7 +761,9 @@ teardown() {
 }
 
 # ---------------------------------------------------------------------------------------------
-# The steps. A step returns non-zero only when what follows cannot run without it.
+# The steps, run top to bottom: a failed check fails the run and the steps after it still run. A
+# step returns non-zero only when it ends early; the run dies only where what follows has nothing
+# to read (no published checkpoint, no restored guest).
 
 booted="" restored="" first_sums=""
 
@@ -943,12 +942,23 @@ step_5() {
   else
     acc_fail "step 5: with no origin, the untouched memory streamed and read back differ: ${fresh:-no answer}"
   fi
-  acc_unported "step 5: how the restore mapped its memory (a filled part or a device)" \
-    "the node logs no line naming how a restore mapped its memory; the drill can only branch on whether a backing serves it"
-  # A part filled before the restore maps with no device: no process serves it.
+  # The node's line names how the restore mapped its memory: a filled part (or an image) with no
+  # device, which no process serves, or a device a backing serves.
+  local mapped
+  mapped=$(acc_log_plain "${node_log}" | grep -F "a restore's memory is mapped" | grep -F "${restored}" \
+    | tail -n 1 | grep -oE 'memory="?[a-z+-]+' | tail -n 1 | sed -E 's/^memory="?//')
   if [[ $(sandbox_backings "${restored}") == 0 ]]; then
-    acc_note "step 5: no memory backing serves the guest: its filled part maps with no device"
+    if [[ ${mapped} == image || ${mapped} == image+part ]]; then
+      acc_pass "step 5: the restore mapped its memory with no device (${mapped}): no backing serves the guest"
+    else
+      acc_fail "step 5: no backing serves the guest, but its restore's line names ${mapped:-no mapping}"
+    fi
   else
+    if [[ ${mapped} == *device* ]]; then
+      acc_pass "step 5: the restore mapped its memory from a device (${mapped})"
+    else
+      acc_fail "step 5: a backing serves the guest, but its restore's line names ${mapped:-no mapping}"
+    fi
     pager=$(pager_pid "${restored}")
     if [[ -n ${pager} ]]; then
       kill -KILL "${pager}"
@@ -1000,7 +1010,10 @@ step_6() {
   # The next daemon adopts a guest that never stopped being served.
   acc_expect "step 6: the next daemon adopts the same VMM" "${vmm}" "$(vmm_pid "${restored}")"
   expect_sums "step 6: the guest reads back everything" "${first_sums}" "${restored}"
-  (( served_disk )) && expect_disk "step 6: the disk reads back past the page cache" "${restored}"
+  if (( served_disk )); then
+    expect_disk "step 6: the disk reads back past the page cache" "${restored}"
+  fi
+  return 0
 }
 
 step_7() {
@@ -1014,7 +1027,13 @@ step_7() {
 }
 
 run_steps() {
-  step_1 && step_2 && step_3 && step_4 && step_5 && step_6 && step_7
+  step_1 || acc_die "step 1 published no checkpoint, which every later step restores"
+  step_2 || acc_die "step 2 ended early: every later step reads the guest it restores, through its remote process"
+  step_3
+  step_4
+  step_5
+  step_6
+  step_7
 }
 
 # ---------------------------------------------------------------------------------------------

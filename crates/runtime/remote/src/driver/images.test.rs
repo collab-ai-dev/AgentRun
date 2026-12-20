@@ -55,6 +55,31 @@ fn a_held_image_reads_its_file_and_refuses_another_size() {
 }
 
 #[test]
+fn a_held_image_answers_a_cached_read_now() {
+    let dir = crate::testkit::nowait_tempdir();
+    let path = dir.path().join("image.erofs");
+    let mut bytes = vec![0u8; 64 << 10];
+    bytes[16_384..20_480].fill(0xa7);
+    std::fs::write(&path, &bytes).unwrap();
+    let held = HeldImage::open(&path, 64 << 10).unwrap();
+    let mut buf = vec![0u8; 4096];
+    let answered = held.read_now(16_384, &mut buf).unwrap();
+    // Bytes just written are in the page cache: a Linux ring thread answers them. Elsewhere no
+    // read can say it would not wait (RWF_NOWAIT is Linux's), so none is answered now.
+    #[cfg(target_os = "linux")]
+    {
+        assert!(answered);
+        assert!(buf.iter().all(|byte| *byte == 0xa7));
+    }
+    #[cfg(not(target_os = "linux"))]
+    assert!(!answered);
+    // The pool's read serves it either way.
+    buf.fill(0);
+    held.read_at(16_384, &mut buf).unwrap();
+    assert!(buf.iter().all(|byte| *byte == 0xa7));
+}
+
+#[test]
 fn a_record_is_found_by_its_image_and_checked_against_its_chain() {
     let (text, _) = crate::testkit::disk_chain(4 << 20, &[]);
     let document = DiskChainDocument::decode(text.as_bytes())

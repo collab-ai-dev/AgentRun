@@ -189,7 +189,8 @@ pub(crate) struct Filesystem {
 
 /// The filesystem `dir` is on; none where the directory cannot be read.
 pub(crate) fn filesystem_of(dir: &Path) -> Option<Filesystem> {
-    let device = rustix::fs::stat(dir).ok()?.st_dev;
+    // `dev()` answers `st_dev` as u64 on every Unix (macOS keeps it as an i32).
+    let device = std::os::unix::fs::MetadataExt::dev(&std::fs::metadata(dir).ok()?);
     let stat = rustix::fs::statvfs(dir).ok()?;
     Some(Filesystem {
         device,
@@ -209,17 +210,117 @@ fn guest_dirs(configuration: &NodeConfiguration, data_dir: &Path) -> Vec<PathBuf
     dirs
 }
 
+/// Checks at start what only the host's filesystems tell, each directory and mount told apart by
+/// its device (`filesystem_of`), never by its path: one data directory on each filesystem, and
+/// one configured hydration directory on each; each `capacity.disk.volumes` mount on a filesystem
+/// of its own; a volume that holds guests on a data directory's filesystem, and an internal one
+/// on none. A data directory's filesystem no volume names is `mixed`, as the guest volume sells
+/// it, whichever data directory it holds. A data directory or a mount that cannot be measured is
+/// refused, as is a hydration directory none of whose ancestors can (one not made yet is judged
+/// by the directory it will be made in).
+pub(crate) fn resolve_filesystems(
+    configuration: &NodeConfiguration,
+    filesystem_of: &dyn Fn(&Path) -> Option<Filesystem>,
+) -> Result<()> {
+    use agentrun_node_config::VolumeRole as Named;
+    let unmeasured = |dir: &Path| {
+        DaemonError::refused(format!(
+            "the filesystem of {} cannot be measured",
+            dir.display()
+        ))
+    };
+    let device = |dir: &Path| {
+        filesystem_of(dir)
+            .map(|filesystem| filesystem.device)
+            .ok_or_else(|| unmeasured(dir))
+    };
+    let made_in = |dir: &Path| {
+        dir.ancestors()
+            .find_map(|ancestor| filesystem_of(ancestor).map(|filesystem| filesystem.device))
+            .ok_or_else(|| unmeasured(dir))
+    };
+    let data_dirs = configuration.node.data_dirs();
+    let data_devices = one_per_filesystem("node.data_dirs", &data_dirs, &device)?;
+    one_per_filesystem("hydration.dirs", &configuration.hydration.dirs, &made_in)?;
+    let volumes = &configuration.capacity.disk.volumes;
+    let mut named: Vec<(u64, &agentrun_node_config::VolumeSettings)> =
+        Vec::with_capacity(volumes.len());
+    for volume in volumes {
+        let on = device(&volume.mount)?;
+        if let Some((_, earlier)) = named.iter().find(|(device, _)| *device == on) {
+            return Err(DaemonError::refused(format!(
+                "capacity.disk.volumes names {} and {}, which are one filesystem",
+                earlier.mount.display(),
+                volume.mount.display()
+            )));
+        }
+        let holds_data = data_devices.contains(&on);
+        if volume.role.holds_guests() && !holds_data {
+            return Err(DaemonError::refused(format!(
+                "the volume at {} holds guests and holds no data directory",
+                volume.mount.display()
+            )));
+        }
+        if volume.role == Named::Internal && holds_data {
+            let dir = data_dirs
+                .iter()
+                .zip(&data_devices)
+                .find(|(_, device)| **device == on)
+                .map_or_else(|| volume.mount.clone(), |(dir, _)| dir.clone());
+            return Err(DaemonError::refused(format!(
+                "{} is on the internal volume {}",
+                dir.display(),
+                volume.mount.display()
+            )));
+        }
+        named.push((on, volume));
+    }
+    Ok(())
+}
+
+/// The device of each of `dirs`, the entries of `setting`, by `device`: two on one filesystem
+/// would be one disk ranked and swept as two, and are refused.
+fn one_per_filesystem(
+    setting: &str,
+    dirs: &[PathBuf],
+    device: &dyn Fn(&Path) -> Result<u64>,
+) -> Result<Vec<u64>> {
+    let mut devices: Vec<u64> = Vec::with_capacity(dirs.len());
+    for (index, dir) in dirs.iter().enumerate() {
+        let on = device(dir)?;
+        if let Some(earlier) = devices.iter().position(|seen| *seen == on) {
+            return Err(DaemonError::refused(format!(
+                "{setting} names {} and {}, which are one filesystem",
+                dirs[earlier].display(),
+                dirs[index].display()
+            )));
+        }
+        devices.push(on);
+    }
+    Ok(devices)
+}
+
 /// The guest volume: every data directory's filesystem, counted once, with the role
-/// `capacity.disk.volumes` names for it (the volume of the longest mount the directory lies
-/// under); a filesystem it names no role for is `mixed`, keeping a tenth for the host. An
-/// `internal` volume sells nothing. A directory on a filesystem counted already adds nothing, so
-/// no disk is sold twice; one whose filesystem cannot be read is left out.
+/// `capacity.disk.volumes` names for it: the volume whose mount is on the same device, never one
+/// whose mount is merely a prefix of the directory's path. A filesystem it names no role for is
+/// `mixed`, keeping a tenth for the host. An `internal` volume sells nothing. A directory on a
+/// filesystem counted already adds nothing, so no disk is sold twice; one whose filesystem
+/// cannot be read is left out.
 pub(crate) fn guest_volumes(
     configuration: &NodeConfiguration,
     dirs: &[PathBuf],
     filesystem_of: &dyn Fn(&Path) -> Option<Filesystem>,
 ) -> Vec<GuestVolume> {
     use agentrun_node_config::VolumeRole as Named;
+    let named: Vec<(u64, &agentrun_node_config::VolumeSettings)> = configuration
+        .capacity
+        .disk
+        .volumes
+        .iter()
+        .filter_map(|volume| {
+            filesystem_of(&volume.mount).map(|filesystem| (filesystem.device, volume))
+        })
+        .collect();
     let mut counted: Vec<u64> = Vec::with_capacity(dirs.len());
     let mut volumes = Vec::with_capacity(dirs.len());
     for dir in dirs {
@@ -231,13 +332,10 @@ pub(crate) fn guest_volumes(
             continue;
         }
         counted.push(filesystem.device);
-        let named = configuration
-            .capacity
-            .disk
-            .volumes
+        let named = named
             .iter()
-            .filter(|volume| dir.starts_with(&volume.mount))
-            .max_by_key(|volume| volume.mount.components().count());
+            .find(|(device, _)| *device == filesystem.device)
+            .map(|(_, volume)| *volume);
         let size_mib = filesystem.size_mib;
         let role = match named.map(|volume| (volume.role, volume.reserve_mib)) {
             None => agentrun_launch::VolumeRole::Mixed {
@@ -985,6 +1083,8 @@ impl<B: Backend> ControlProcess<B> {
         {
             std::fs::create_dir_all(dir).map_err(|error| DaemonError::io("create", dir, error))?;
         }
+        // Each directory and volume is judged by the filesystem it is on, once they exist.
+        resolve_filesystems(&configuration, &filesystem_of)?;
         let ceiling = sellable(&configuration, B::KIND, &data_dir)?;
         let cpus = std::thread::available_parallelism()
             .map_or(1, |cpus| u32::try_from(cpus.get()).unwrap_or(u32::MAX));
@@ -1603,7 +1703,24 @@ impl<B: Backend> ControlProcess<B> {
         }
         let engine = self.engine.clone();
         let _ = tokio::task::spawn_blocking(move || engine.end_process_stock()).await;
-        self.engine.halt();
+        // The starts still in flight are cancelled, and the stop waits, for what is left of
+        // its drain and at least a second, until every lane's calls return: a call still
+        // running when the runtime shuts down would find its timers gone.
+        let remaining = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .max(Duration::from_secs(1));
+        let until = std::time::Instant::now() + remaining;
+        let engine = self.engine.clone();
+        match tokio::task::spawn_blocking(move || engine.halt_and_drain(until)).await {
+            Ok(0) => {}
+            Ok(busy) => {
+                tracing::warn!(busy, "engine calls still run as the process stops");
+            }
+            Err(error) => {
+                tracing::warn!(%error, "the engine's drain did not run; it halts at once");
+                self.engine.halt();
+            }
+        }
     }
 }
 

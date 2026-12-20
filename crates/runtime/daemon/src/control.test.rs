@@ -550,36 +550,151 @@ fn a_node_of_two_data_disks_sells_the_disk_of_both() {
     );
 }
 
+/// Mounts and directories on four filesystems: `/data` (the host's), and `/data/a`, `/data/b`
+/// and `/data/nvme1` each a disk of its own mounted under it; anything else is not measured.
+fn mounted(path: &std::path::Path) -> Option<super::Filesystem> {
+    let device = match path.to_str()? {
+        "/data" => 0x0800,
+        "/data/a" => 0x0801,
+        "/data/b" => 0x0811,
+        "/data/nvme1" => 0x0821,
+        _ => return None,
+    };
+    Some(super::Filesystem {
+        device,
+        size_mib: 1_000_000,
+    })
+}
+
 #[test]
-fn a_guest_volume_takes_the_role_its_longest_mount_names() {
+fn a_guest_volume_takes_the_role_of_the_volume_on_its_device() {
     use agentrun_node_config::{VolumeRole, VolumeSettings};
     use std::path::PathBuf;
+    let volume = |mount: &str, role, reserve_mib| VolumeSettings {
+        mount: PathBuf::from(mount),
+        role,
+        reserve_mib,
+    };
     let mut configuration = NodeConfiguration::default();
     configuration.capacity.disk.volumes = vec![
-        VolumeSettings {
-            mount: PathBuf::from("/data"),
-            role: VolumeRole::Mixed,
-            reserve_mib: Some(1_024),
-        },
-        VolumeSettings {
-            mount: PathBuf::from("/data/b"),
-            role: VolumeRole::Sellable,
-            reserve_mib: None,
-        },
+        volume("/data", VolumeRole::Mixed, Some(1_024)),
+        volume("/data/b", VolumeRole::Sellable, None),
     ];
     let dirs = [PathBuf::from("/data/a"), PathBuf::from("/data/b")];
-    let volumes = super::guest_volumes(&configuration, &dirs, &three_disks);
+    let volumes = super::guest_volumes(&configuration, &dirs, &mounted);
+    // `/data/a` is a disk of its own: the volume named at the parent mount is another device
+    // and gives it no role, so it is `mixed` with a tenth kept.
     assert_eq!(
         volumes.iter().map(|volume| volume.role).collect::<Vec<_>>(),
         [
-            agentrun_launch::VolumeRole::Mixed { reserve_mib: 1_024 },
+            agentrun_launch::VolumeRole::Mixed {
+                reserve_mib: 100_000
+            },
             agentrun_launch::VolumeRole::Sellable,
         ]
     );
     // A directory whose filesystem cannot be read is left out.
+    assert!(super::guest_volumes(&configuration, &[PathBuf::from("/data/x")], &mounted).is_empty());
+
+    // At start the volume at `/data`, which holds guests, holds no data directory: refused.
+    configuration.node.data_dirs = dirs.to_vec();
+    let refused = super::resolve_filesystems(&configuration, &mounted).unwrap_err();
     assert!(
-        super::guest_volumes(&configuration, &[PathBuf::from("/data/x")], &three_disks).is_empty()
+        refused
+            .to_string()
+            .contains("/data holds guests and holds no data directory"),
+        "{refused}"
     );
+    // An internal volume there is the host's own, and a data directory on its own disk under
+    // it is not on it.
+    configuration.capacity.disk.volumes[0].role = VolumeRole::Internal;
+    configuration.node.data_dirs = vec![PathBuf::from("/data/b"), PathBuf::from("/data/a")];
+    super::resolve_filesystems(&configuration, &mounted).unwrap();
+    // An internal volume on a data directory's device is refused.
+    configuration.capacity.disk.volumes[1].role = VolumeRole::Internal;
+    let refused = super::resolve_filesystems(&configuration, &mounted).unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("/data/b is on the internal volume /data/b"),
+        "{refused}"
+    );
+    // A data directory's filesystem no named volume covers is `mixed`, the first's as any
+    // other's: the node starts, and sells it with a tenth kept.
+    for dirs in [dirs.to_vec(), vec![dirs[1].clone(), dirs[0].clone()]] {
+        configuration.node.data_dirs = dirs.clone();
+        configuration.capacity.disk.volumes = vec![
+            volume("/data", VolumeRole::Internal, None),
+            volume("/data/b", VolumeRole::Sellable, None),
+        ];
+        super::resolve_filesystems(&configuration, &mounted).unwrap();
+        let unnamed = super::guest_volumes(&configuration, &dirs, &mounted)
+            .into_iter()
+            .zip(&dirs)
+            .find(|(_, dir)| dir.as_path() == std::path::Path::new("/data/a"))
+            .map(|(volume, _)| volume.role);
+        assert_eq!(
+            unnamed,
+            Some(agentrun_launch::VolumeRole::Mixed {
+                reserve_mib: 100_000
+            })
+        );
+    }
+    // Two volumes on one filesystem, and a mount that cannot be measured, are refused.
+    configuration.capacity.disk.volumes = vec![
+        volume("/data/a", VolumeRole::Sellable, None),
+        volume("/data/a", VolumeRole::Mixed, None),
+    ];
+    assert!(super::resolve_filesystems(&configuration, &mounted).is_err());
+    configuration.capacity.disk.volumes = vec![volume("/elsewhere", VolumeRole::Internal, None)];
+    let refused = super::resolve_filesystems(&configuration, &mounted).unwrap_err();
+    assert!(
+        refused.to_string().contains("cannot be measured"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn two_data_directories_on_one_filesystem_are_refused_at_start() {
+    use std::path::PathBuf;
+    let mut configuration = NodeConfiguration::default();
+    configuration.node.data_dirs = vec![
+        PathBuf::from("/data/a"),
+        PathBuf::from("/data/b"),
+        PathBuf::from("/data/c"),
+    ];
+    let refused = super::resolve_filesystems(&configuration, &three_disks).unwrap_err();
+    let message = refused.to_string();
+    assert!(
+        message.contains("node.data_dirs names /data/a and /data/c, which are one filesystem"),
+        "{message}"
+    );
+    configuration.node.data_dirs.pop();
+    super::resolve_filesystems(&configuration, &three_disks).unwrap();
+    // A data directory that cannot be measured is refused, not left unsold.
+    configuration.node.data_dirs.push(PathBuf::from("/data/x"));
+    let refused = super::resolve_filesystems(&configuration, &three_disks).unwrap_err();
+    assert!(
+        refused.to_string().contains("/data/x cannot be measured"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn two_hydration_directories_on_one_filesystem_are_refused_at_start() {
+    use std::path::PathBuf;
+    let mut configuration = NodeConfiguration::default();
+    configuration.node.data_dirs = vec![PathBuf::from("/data/a"), PathBuf::from("/data/b")];
+    configuration.hydration.dirs = vec![PathBuf::from("/fast/a"), PathBuf::from("/fast/c")];
+    let refused = super::resolve_filesystems(&configuration, &three_disks).unwrap_err();
+    let message = refused.to_string();
+    assert!(
+        message.contains("hydration.dirs names /fast/a and /fast/c, which are one filesystem"),
+        "{message}"
+    );
+    // One on each filesystem; one not made yet is judged by where it will be made.
+    configuration.hydration.dirs = vec![PathBuf::from("/fast/a"), PathBuf::from("/b/hydrated")];
+    super::resolve_filesystems(&configuration, &three_disks).unwrap();
 }
 
 #[test]

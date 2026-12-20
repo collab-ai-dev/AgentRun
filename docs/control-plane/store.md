@@ -183,7 +183,7 @@ constraint, so the database refuses a row that breaks it, whatever wrote the row
 | Table | Columns | Writer |
 |---|---|---|
 | `template_names` | PK (`owner`, `name`), `distribution_level`, `flat_disk`, `flat_memory` (0 or 1; checked: `flat_disk` 1 only at `disk` and `full`, `flat_memory` 1 only at `full`) | API server |
-| `templates` | PK (`owner`, `name`, `version`), `artifact_id`, `tools_release`, `body` (start, application, envd, mount slots) | API server; the row stays after its artifact is deleted, so a number is never reused |
+| `templates` | PK (`owner`, `name`, `version`), `artifact_id`, `tools_release`, `body` (start, application, envd, mount slots) | API server; the admin worker for a publication's version. The row stays after its artifact is deleted, so a number is never reused |
 | `template_startups` | PK (`owner`, `name`, `version`, `node_class`), `artifact_id`, `state`, `made_by` (`boot` or `source_capture`) | Admin worker |
 | `template_catalog_marks` | PK (`owner`, `name`), `stamp` | Every write that changes a catalog entry |
 | `toolkit_hosts` | `host` PK | Operator |
@@ -233,7 +233,7 @@ Every store route, its request and answer types are in [contracts/schemas/intern
 | Role | Routes |
 |---|---|
 | API server | Tenants and policies, node registration and watch, operations, archives and handoffs, anchors, artifact reads, templates, network policies, the toolkit catalog, a toolkit's delete and push flag, tools release reads |
-| Admin worker | Pending operations and leases, node contact, the reap tenure, artifact staging and transitions, toolkit settlement, the pushed toolkits, the toolkit allowlist, tools releases, archived counts and anchor states, evacuation progress, node notices, node retirement |
+| Admin worker | Pending operations and leases, node contact, the reap tenure, artifact staging and transitions, a published version's registration, toolkit settlement, the pushed toolkits, the toolkit allowlist, tools releases, archived counts and anchor states, evacuation progress, node notices, node retirement |
 | Collector | An origin's tenure, copies, condemnations |
 | Scraper | `/internal/v1/metrics` |
 

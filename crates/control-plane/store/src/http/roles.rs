@@ -14,8 +14,9 @@ pub enum AccessRole {
     ApiServer,
     /// Pending operations and leases, the node snapshot and node contact, the reap tenure, the
     /// tenant policy snapshot (quota reconciliation reads it), artifact staging and transitions,
-    /// toolkit settlement, the pushed toolkits, the toolkit allowlist, tools releases, archived
-    /// counts and anchor states, evacuation progress, node notices, node retirement.
+    /// a published version's registration, toolkit settlement, the pushed toolkits, the toolkit
+    /// allowlist, tools releases, archived counts and anchor states, evacuation progress, node
+    /// notices, node retirement.
     AdminWorker,
     /// An origin's tenure, copies, condemnations, and the node snapshot (the admitted
     /// incarnations a condemnation is delivered to).

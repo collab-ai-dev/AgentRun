@@ -384,6 +384,17 @@ impl<S: ByteSource> DeviceSource<S> {
                     data_page,
                 } => {
                     let (fetch, _) = self.readers.get(generation).ok_or_else(past)?;
+                    // A raw generation's packed pages are the device's pages: they are read in
+                    // place, with no buffer between.
+                    if let PageFetch::Raw { object } = fetch {
+                        reader
+                            .read(object, data_page * PAGE_SIZE, here, kind)
+                            .await
+                            .context(crate::error::ReadSnafu { generation })?;
+                        out = rest;
+                        device_page += n;
+                        continue;
+                    }
                     let mut filled = 0u64;
                     let read = fetch
                         .fetch(generation, reader, data_page, n, kind, |at, piece| {
@@ -472,6 +483,12 @@ impl<S: ByteSource> DeviceSource<S> {
         if range.is_empty() {
             return Ok(());
         }
+        if range.end > object.size {
+            return Err(PagerError::refused(
+                "a warm",
+                "a range past the generation's data object",
+            ));
+        }
         reader
             .warm(object, range.start, range.end - range.start)
             .await
@@ -481,6 +498,11 @@ impl<S: ByteSource> DeviceSource<S> {
     /// Warms the object bytes of `length` device bytes at `offset`: a raw run's pages, a
     /// ZFile's whole frames, nothing for zero or unowned pages.
     pub async fn warm(&self, offset: u64, length: u64, reader: &dyn DataReader) -> Result<()> {
+        // A range past the device is refused rather than warmed as nothing.
+        offset
+            .checked_add(length)
+            .filter(|&end| end <= self.len())
+            .ok_or_else(past)?;
         for (generation, range) in self.object_ranges(offset, length) {
             self.warm_object(generation, range, reader).await?;
         }

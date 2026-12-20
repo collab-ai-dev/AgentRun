@@ -53,27 +53,32 @@ The run
   --no-build                   use the release binaries as they are
   --prepare-host               make the VMM accounts and the userfaultfd grant (agentrund --setup-host)
   --cloud-hypervisor-kernel F  the Cloud Hypervisor guest kernel (same as --kernel)
-  --disk-gib N                 the template disk's size [8]
+  --disk-gib N                 the template disk's size [4]
+  --template-cache DIR         keep the rootfs's overlay root here across runs, keyed by its bytes
 
 The matrix (each a comma-separated list)
-  --rootfs-source LIST         image | remote [image]
-  --realization LIST           served | assembled [served]; a remote source is always served
-  --memory-backend LIST        device [device]
+  --rootfs-sources LIST        image | remote [image,remote] (also --rootfs-source)
+  --rootfs-realizations LIST   served | assembled | any [any] (also --realization): what a
+                               restore lets the node realize the root as; a remote source is
+                               always served, so any is served there
+  --memory-backends LIST       device [device] (also --memory-backend)
   --mem-mib LIST               guest sizes [4096]
-  --rtt-ms LIST                the store link's round trip [1]
-  --loss-percent LIST          loss on the store's responses [0]
+  --rtt-ms LIST                the store link's round trip [1,5,25]
+  --loss-percent LIST          loss on the store's responses [0,0.1]
 
 The guest and its fills
   --vcpus N  --vcpus-max N  --mem-max-mib N  --mem-resize-mode MODE  --resize-after-restore
   --fill-memory-mib N          [half the guest, at most 1024]
   --fill-disk-mib N            [16]
-  --fill-wait-secs N
+  --fill-wait-secs N           [900]
 
 The burst
   --concurrency N              restores at once in each sample [1]
   --checkpoints N              restore i restores archive i mod N [the burst's width]
   --same-checkpoint            --checkpoints 1
-  --make-concurrency N  --warmup N  --samples N  --late-settle-secs N
+  --make-concurrency N  --late-settle-secs N
+  --warmup N                   bursts run and not reported [1]
+  --samples N                  bursts reported [30]
   --predistribute LEVEL        none | head | hot | full [none]
   --predistribute-wait-secs N
   --flat-disk / --no-flat-disk the consumer holds each archive's disk laid out [on with full]
@@ -86,7 +91,7 @@ The burst
   --before-burst CMD           run CMD before each burst
   --drop-caches-before-burst   write back every relevant filesystem and drop the page cache first
   --disk-reread  --probe-tail-secs N
-  --push-fence N               the first fence; advanced by one each cell [1]
+  --push-fence N               the fence before the first cell; advanced by one each cell [0]
   --max-concurrent-restores N  the consumer's bound [1024]; a burst wider than it is refused
 
 Playback
@@ -95,33 +100,53 @@ Playback
   --playback-install MODE      source | true | false [source]
   --prefetch-pages N           the pager's span [0: the node's]
   --readahead-pages N          how wide a memory fault reads [the node file's]
-  --hedge on|off  --readahead-stream on|off  --window-kib N  --update-size auto|on|off
+  --hedge on|off  --update-size auto|on|off
+  --stream-readahead on|off    a source stream reads ahead (also --readahead-stream)
+  --stream-max-window-bytes N  a source stream's widest window (also --window-kib N)
 
 The producer, placed creates and the application arm
   --producer-start boot|startup  [boot]; startup needs --predistribute none
   --snapshot-mode MODE         soft-dirty | anon | full [soft-dirty; anon on Cloud Hypervisor]
-  --placed-creates             the burst is creates sent over the consumer's placement channel
+  --placed-creates [N]         after the burst, N creates through the consumer's placement
+                               channel [the burst's width]
   --placed-base flat|full|hot|head  --placed-template NAME  --registered-template NAME
-  --registered-tenant NAME  --producer-probe-template  --producer-holds-whole
-  --producer-builds-unfilled  --template-start JSON
-  --aio DIR                    the application templates' kit directory; sources aio-templates.sh
+  --registered-tenant NAME  --producer-probe-template [NAME]  --template-start JSON
+  --producer-holds-whole       (also --aio-producer-holds-whole)
+  --producer-builds-unfilled   (also --aio-producer-builds-unfilled)
+  --aio DIR                    the application templates: a kit scripts/lab/kit-app-templates.sh
+                               made, or the All-in-One image's OCI layout, from which the run
+                               makes the kit under the scratch; sources aio-templates.sh
+  --aio-templates N  --aio-data-mib N  --aio-ready-secs N  --aio-build-settle-secs N
+  --dev-shm-mib N              the kit made from a layout: its count [20], each business's data
+                               [50], readiness [300], settle [60] and /dev/shm [2048]
+  --aio-producer-configured    the producer's node file declares the application templates too
   --aio-template NAME          [biz-0]
   --usable-timeout-secs N
 
 Cycles, warm, outages and captures
-  --cycles N  --cycler-memory BACKEND
-  --warm-restore  --warm-burst N  --warm-outage
-  --remote-kill  --control-kill  --restart-fresh  --restarts N
-  --verify-disk-outage  --verify-flat-outage  --verify-missing-outage  --outage-creates
+  --cycles N
+  --cycler-memory BACKEND      what serves the cycler, which makes the checkpoint [the cell's]
+  --warm-restore
+  --warm-burst [N]             each burst takes from N guests [its width] the consumer stocked of
+                               its pushed checkpoints (needs --predistribute)
+  --warm-outage                a warm burst whose stock is held across a kill of the remote process
+  --remote-kill                the consumer's remote process is killed and started again
+  --remote-restart [SIGNAL]    the same, ended by SIGNAL [KILL]
+  --remote-cpus LIST           the consumer's remote process alone runs on these CPUs
+  --remote-malloc-conf CONF    the consumer's remote process runs under MALLOC_CONF=CONF
+  --control-kill  --restart-fresh  --restarts N
+  --verify-disk-outage  --verify-flat-outage  --verify-missing-outage  --verify-control-outage
+  --outage-creates [N]         local creates while the remote process is down [1]
   --outage-cgroup DIR  --local-template NAME  --publish-beside-mib N
   --cold-captures N  --capture-mode MODE  --capture-cgroup DIR  --capture-consumer-cgroup DIR
   --verify-empty-base  --verify-recapture
 
 The origin and the store
   --origin-endpoint URL  --origin-region R [us-east-1]  --origin-bucket B
-  --origin-prefix-base P [agentrun-origin-populations/]  --origin-addressing path|virtual_host
-  --fetch-config FILE  --source-profile NAME  --peers
-  --store-image IMAGE [minio/minio]  --store-numa N [0]  --store-cpus LIST [the NUMA node's]
+  --origin-prefix P [agentrun-pop/]  (also --origin-prefix-base)
+  --origin-addressing path|virtual_host
+  --fetch-config FILE  --source-profile NAME  --peers [on|off]
+  --store-image IMAGE [quay.io/minio/minio:latest]  --store-numa N [1]  --store-cpus LIST [the NUMA node's]
   --store-memory SIZE [8g]  --store-tmpfs [SIZE]  --store-dir DIR [<mount>/store]
   --grow-connections N         descriptors the store and its proxy grow to before a burst [4096]
 
@@ -132,11 +157,18 @@ Nodes
   --node-memory-gib NODE=N     shrink a node's apparent host
   --node-setting NODE:TABLE.KEY=VALUE
   --remote-setting KEY=V  --remote-memory-setting KEY=V  --pool-setting KEY=V   (the consumer's)
+  --background-budget N        the remote process's background requests (remote.background_budget)
+  --device-queues N            each memory device's queues (remote_memory.device_queues)
+  --maintenance-secs N         the read path's maintenance pass (remote_block.maintenance_interval_secs)
+  --memory-compression C       lz4 | zstd:N | none: what a memory generation is encoded with
+  --jail-stock LOW[,HIGH]      network slots kept ready (pool.slot)
+  --process-pool LOW[,HIGH]    VMM processes kept ready (pool.process)
   --prefault-threads N  --prefault-threads-node N  --ublk-copy MODE  --ublk-batch MODE
 
 Observation
-  --trace                      foreground latency from outside the processes (trace-latency.sh)
-  --memory                     the consumer's memory once a second (host-memory.sh)
+  --trace                      foreground latency of the consumer's VMMs from outside the processes,
+                               every fault and read (trace-latency.sh): trace.tsv
+  --memory                     the consumer's memory once a second (host-memory.sh): memory.tsv
   --host-memory                every node's, and the bench's own host-memory reading
   --remote-cpu-command CMD
 
@@ -151,33 +183,40 @@ EOF
 
 # ---- defaults ---------------------------------------------------------------------------------
 image=""; mount_dir=""; size=80G; scratch_fs=${ACC_SCRATCH_FS:-ext4}; report_dir=""; port_base=""
-no_build=0; prepare_host=0; disk_gib=8
+no_build=0; prepare_host=0; disk_gib=4; template_cache=""
 firecracker=${AGENTRUN_FIRECRACKER:-}; cloud_hypervisor=""; kernel=${AGENTRUN_KERNEL:-}
 tools=${AGENTRUN_TOOLS:-}; rootfs=""; root_manifest=""
 probe_v4=${AGENTRUN_PROBE_V4:-}; probe_v6=${AGENTRUN_PROBE_V6:-}; dns_resolver=${AGENTRUN_DNS_RESOLVER:-}
-rootfs_sources=(image); realizations=(served); memory_backends=(device); mem_sizes=(4096)
-rtts=(1); losses=(0)
+# The reference matrix: both rootfs sources, any realization, three round trips and two losses.
+rootfs_sources=(image remote); realizations=(any); memory_backends=(device); mem_sizes=(4096)
+rtts=(1 5 25); losses=(0 0.1)
 vcpus=""; vcpus_max=""; mem_max_mib=""; mem_resize_mode=""; resize_after_restore=0
-fill_memory_mib=""; fill_disk_mib=16; fill_wait_secs=""
-concurrency=1; checkpoints=""; make_concurrency=""; warmup=""; samples=""; late_settle_secs=""
+fill_memory_mib=""; fill_disk_mib=16; fill_wait_secs=900
+concurrency=1; checkpoints=""; make_concurrency=""; warmup=1; samples=30; late_settle_secs=""
 predistribute=none; predistribute_wait_secs=""; flat_disk=""; flat_memory=0
 hot_memory_cap_mib=""; hot_disk_cap_mib=""; hot_budget_gib=""; hydration_max_gib=""
 skip_burst_read_back=0; connect_in_burst=0; before_burst=""; drop_caches=0; disk_reread=0
-probe_tail_secs=""; push_fence=1; max_concurrent_restores=""
+probe_tail_secs=""; push_fence=0; max_concurrent_restores=""
 playback=recorded_or_newest; rootfs_playback=true; playback_install=source; prefetch_pages=0
-readahead_pages=""; hedge=""; readahead_stream=""; window_kib=""; update_size=""
+readahead_pages=""; hedge=""; readahead_stream=""; window_kib=""; stream_max_window=""; update_size=""
 producer_start=boot; snapshot_mode=""; placed_creates=0; placed_base=""; placed_template=""
 registered_template=""; registered_tenant=""; producer_probe_template=0; producer_holds_whole=0
+placed_count=""; probe_template=acceptance
 producer_builds_unfilled=0; template_start=""; aio_dir=""; aio_template=biz-0; usable_timeout_secs=""
-cycles=1; cycler_memory=device; warm_restore=0; warm_burst=""; warm_outage=0
-remote_kill=0; control_kill=0; restart_fresh=0; restarts=""; verify_disk_outage=0
+aio_templates=""; aio_data_mib=""; aio_ready_secs=""; aio_settle_secs=""; dev_shm_mib=""
+aio_producer_configured=0
+cycles=1; cycler_memory=""; warm_restore=0; warm_burst=""; warm_outage=0
+remote_kill=0; remote_signal=KILL; remote_cpus=""; remote_malloc_conf=""
+control_kill=0; restart_fresh=0; restarts=""; verify_disk_outage=0; verify_control_outage=0
 verify_flat_outage=0; verify_missing_outage=0; outage_creates=0; outage_cgroup=""; local_template=""
 publish_beside_mib=""; cold_captures=0; capture_mode=""; capture_cgroup=""; capture_consumer_cgroup=""
 verify_empty_base=0; verify_recapture=0
 origin_endpoint=""; origin_region=us-east-1; origin_bucket=""
-origin_prefix_base=agentrun-origin-populations/; origin_addressing=path
+origin_prefix_base=agentrun-pop/; origin_addressing=path
 fetch_config=""; source_profile=""; peers=0
-store_image=${AGENTRUN_STORE_IMAGE:-minio/minio}; store_numa=0; store_cpus=""; store_memory=8g
+background_budget=""; device_queues=""; maintenance_secs=""; memory_compression=""
+jail_stock=""; process_pool=""
+store_image=${AGENTRUN_STORE_IMAGE:-quay.io/minio/minio:latest}; store_numa=1; store_cpus=""; store_memory=8g
 store_tmpfs=0; store_tmpfs_size=16g; store_dir=""; grow_connections=4096
 prefault_threads=""; prefault_threads_node=""; ublk_copy=""; ublk_batch=""
 trace=0; memory=0; host_memory=0; remote_cpu_command=""
@@ -213,9 +252,10 @@ while (( $# > 0 )); do
     --probe-v4) op_need "$@"; probe_v4=$2; shift 2 ;;
     --probe-v6) op_need "$@"; probe_v6=$2; shift 2 ;;
     --dns-resolver) op_need "$@"; dns_resolver=$2; shift 2 ;;
-    --rootfs-source) op_need "$@"; op_list rootfs_sources "$2"; shift 2 ;;
-    --realization) op_need "$@"; op_list realizations "$2"; shift 2 ;;
-    --memory-backend) op_need "$@"; op_list memory_backends "$2"; shift 2 ;;
+    --template-cache) op_need "$@"; template_cache=${2%/}; shift 2 ;;
+    --rootfs-source|--rootfs-sources) op_need "$@"; op_list rootfs_sources "$2"; shift 2 ;;
+    --realization|--rootfs-realizations) op_need "$@"; op_list realizations "$2"; shift 2 ;;
+    --memory-backend|--memory-backends) op_need "$@"; op_list memory_backends "$2"; shift 2 ;;
     --mem-mib) op_need "$@"; op_list mem_sizes "$2"; shift 2 ;;
     --rtt-ms) op_need "$@"; op_list rtts "$2"; shift 2 ;;
     --loss-percent) op_need "$@"; op_list losses "$2"; shift 2 ;;
@@ -257,36 +297,63 @@ while (( $# > 0 )); do
     --prefetch-pages) op_need "$@"; prefetch_pages=$2; shift 2 ;;
     --readahead-pages) op_need "$@"; readahead_pages=$2; shift 2 ;;
     --hedge) op_need "$@"; hedge=$2; shift 2 ;;
-    --readahead-stream) op_need "$@"; readahead_stream=$2; shift 2 ;;
+    --readahead-stream|--stream-readahead) op_need "$@"; readahead_stream=$2; shift 2 ;;
     --window-kib) op_need "$@"; window_kib=$2; shift 2 ;;
+    --stream-max-window-bytes) op_need "$@"; stream_max_window=$2; shift 2 ;;
     --update-size) op_need "$@"; update_size=$2; shift 2 ;;
     --producer-start) op_need "$@"; producer_start=$2; shift 2 ;;
     --snapshot-mode) op_need "$@"; snapshot_mode=$2; shift 2 ;;
-    --placed-creates) placed_creates=1; shift ;;
+    --placed-creates)
+      placed_creates=1
+      if [[ $# -ge 2 && $2 =~ ^[1-9][0-9]*$ ]]; then placed_count=$2; shift; fi
+      shift ;;
     --placed-base) op_need "$@"; placed_base=$2; shift 2 ;;
     --placed-template) op_need "$@"; placed_template=$2; shift 2 ;;
     --registered-template) op_need "$@"; registered_template=$2; shift 2 ;;
     --registered-tenant) op_need "$@"; registered_tenant=$2; shift 2 ;;
-    --producer-probe-template) producer_probe_template=1; shift ;;
-    --producer-holds-whole) producer_holds_whole=1; shift ;;
-    --producer-builds-unfilled) producer_builds_unfilled=1; shift ;;
+    --producer-probe-template)
+      producer_probe_template=1
+      if [[ $# -ge 2 && -n $2 && $2 != -* ]]; then probe_template=$2; shift; fi
+      shift ;;
+    --producer-holds-whole|--aio-producer-holds-whole) producer_holds_whole=1; shift ;;
+    --producer-builds-unfilled|--aio-producer-builds-unfilled) producer_builds_unfilled=1; shift ;;
     --template-start) op_need "$@"; template_start=$2; shift 2 ;;
     --aio) op_need "$@"; aio_dir=${2%/}; shift 2 ;;
     --aio-template) op_need "$@"; aio_template=$2; shift 2 ;;
+    --aio-templates) op_need "$@"; aio_templates=$2; shift 2 ;;
+    --aio-data-mib) op_need "$@"; aio_data_mib=$2; shift 2 ;;
+    --aio-ready-secs) op_need "$@"; aio_ready_secs=$2; shift 2 ;;
+    --aio-build-settle-secs) op_need "$@"; aio_settle_secs=$2; shift 2 ;;
+    --dev-shm-mib) op_need "$@"; dev_shm_mib=$2; shift 2 ;;
+    --aio-producer-configured) aio_producer_configured=1; shift ;;
     --usable-timeout-secs) op_need "$@"; usable_timeout_secs=$2; shift 2 ;;
     --cycles) op_need "$@"; cycles=$2; shift 2 ;;
     --cycler-memory) op_need "$@"; cycler_memory=$2; shift 2 ;;
     --warm-restore) warm_restore=1; shift ;;
-    --warm-burst) op_need "$@"; warm_burst=$2; shift 2 ;;
-    --warm-outage) warm_outage=1; shift ;;
+    --warm-burst)
+      warm_burst=on
+      if [[ $# -ge 2 && $2 =~ ^[0-9]+$ ]]; then warm_burst=$2; shift; fi
+      shift ;;
+    # The warm outage is a restart of the remote process under the stock: it kills as --remote-kill.
+    --warm-outage) warm_outage=1; remote_kill=1; shift ;;
     --remote-kill) remote_kill=1; shift ;;
+    --remote-restart)
+      remote_kill=1
+      if [[ $# -ge 2 && $2 =~ ^(SIG)?[A-Za-z0-9]+$ && $2 != --* ]]; then remote_signal=${2#SIG}; shift; fi
+      shift ;;
+    --remote-cpus) op_need "$@"; remote_cpus=$2; shift 2 ;;
+    --remote-malloc-conf) op_need "$@"; remote_malloc_conf=$2; shift 2 ;;
     --control-kill) control_kill=1; shift ;;
     --restart-fresh) restart_fresh=1; shift ;;
     --restarts) op_need "$@"; restarts=$2; shift 2 ;;
     --verify-disk-outage) verify_disk_outage=1; shift ;;
     --verify-flat-outage) verify_flat_outage=1; shift ;;
     --verify-missing-outage) verify_missing_outage=1; shift ;;
-    --outage-creates) outage_creates=1; shift ;;
+    --verify-control-outage) verify_control_outage=1; shift ;;
+    --outage-creates)
+      outage_creates=1
+      if [[ $# -ge 2 && $2 =~ ^[1-9][0-9]*$ ]]; then outage_creates=$2; shift; fi
+      shift ;;
     --outage-cgroup) op_need "$@"; outage_cgroup=$2; shift 2 ;;
     --local-template) op_need "$@"; local_template=$2; shift 2 ;;
     --publish-beside-mib) op_need "$@"; publish_beside_mib=$2; shift 2 ;;
@@ -299,11 +366,20 @@ while (( $# > 0 )); do
     --origin-endpoint) op_need "$@"; origin_endpoint=${2%/}; shift 2 ;;
     --origin-region) op_need "$@"; origin_region=$2; shift 2 ;;
     --origin-bucket) op_need "$@"; origin_bucket=$2; shift 2 ;;
-    --origin-prefix-base) op_need "$@"; origin_prefix_base=$2; shift 2 ;;
+    --origin-prefix-base|--origin-prefix) op_need "$@"; origin_prefix_base=$2; shift 2 ;;
     --origin-addressing) op_need "$@"; origin_addressing=$2; shift 2 ;;
     --fetch-config) op_need "$@"; fetch_config=$2; shift 2 ;;
     --source-profile) op_need "$@"; source_profile=$2; shift 2 ;;
-    --peers) peers=1; shift ;;
+    --peers)
+      peers=1
+      if [[ $# -ge 2 && $2 =~ ^(on|off|true|false)$ ]]; then [[ $2 == on || $2 == true ]] || peers=0; shift; fi
+      shift ;;
+    --background-budget) op_need "$@"; background_budget=$2; shift 2 ;;
+    --device-queues) op_need "$@"; device_queues=$2; shift 2 ;;
+    --maintenance-secs) op_need "$@"; maintenance_secs=$2; shift 2 ;;
+    --memory-compression) op_need "$@"; memory_compression=$2; shift 2 ;;
+    --jail-stock) op_need "$@"; jail_stock=$2; shift 2 ;;
+    --process-pool) op_need "$@"; process_pool=$2; shift 2 ;;
     --store-image) op_need "$@"; store_image=$2; shift 2 ;;
     --store-numa) op_need "$@"; store_numa=$2; shift 2 ;;
     --store-cpus) op_need "$@"; store_cpus=$2; shift 2 ;;
@@ -397,7 +473,7 @@ fi
   || op_usage_error "--port-base must be a positive number that leaves ten ports below 65536"
 op_one_of --scratch-fs "${scratch_fs}" ext4 xfs
 for value in "${rootfs_sources[@]}"; do op_one_of --rootfs-source "${value}" image remote; done
-for value in "${realizations[@]}"; do op_one_of --realization "${value}" served assembled; done
+for value in "${realizations[@]}"; do op_one_of --rootfs-realizations "${value}" served assembled any; done
 for value in "${mem_sizes[@]}"; do op_number --mem-mib "${value}" 128; done
 for value in "${rtts[@]}"; do [[ ${value} =~ ^[0-9]+(\.[0-9]+)?$ ]] || op_usage_error "--rtt-ms takes milliseconds"; done
 for value in "${losses[@]}"; do [[ ${value} =~ ^[0-9]+(\.[0-9]+)?$ ]] || op_usage_error "--loss-percent takes a percentage"; done
@@ -406,7 +482,7 @@ for value in "${losses[@]}"; do [[ ${value} =~ ^[0-9]+(\.[0-9]+)?$ ]] || op_usag
 op_number --concurrency "${concurrency}" 1
 op_number --cycles "${cycles}" 1
 op_number --fill-disk-mib "${fill_disk_mib}"
-op_number --push-fence "${push_fence}" 1
+op_number --push-fence "${push_fence}"
 op_number --disk-gib "${disk_gib}" 1
 op_number --prefetch-pages "${prefetch_pages}"
 op_number --grow-connections "${grow_connections}"
@@ -421,16 +497,36 @@ op_one_of --playback-install "${playback_install}" source true false
 op_one_of --producer-start "${producer_start}" boot startup
 op_one_of --origin-addressing "${origin_addressing}" path virtual_host
 [[ -z ${hedge} ]] || op_one_of --hedge "${hedge}" on off
-[[ -z ${readahead_stream} ]] || op_one_of --readahead-stream "${readahead_stream}" on off
 [[ -z ${update_size} ]] || op_one_of --update-size "${update_size}" auto on off
 [[ -z ${placed_base} ]] || op_one_of --placed-base "${placed_base}" flat full hot head
 [[ -z ${snapshot_mode} ]] || op_one_of --snapshot-mode "${snapshot_mode}" soft-dirty anon full
 for value in fill_memory_mib vcpus vcpus_max mem_max_mib make_concurrency warmup samples late_settle_secs \
   predistribute_wait_secs hot_memory_cap_mib hot_disk_cap_mib hot_budget_gib hydration_max_gib probe_tail_secs \
-  max_concurrent_restores readahead_pages window_kib warm_burst restarts publish_beside_mib cold_captures \
-  fill_wait_secs usable_timeout_secs; do
+  max_concurrent_restores readahead_pages window_kib restarts publish_beside_mib cold_captures \
+  fill_wait_secs usable_timeout_secs aio_templates aio_data_mib aio_ready_secs dev_shm_mib \
+  background_budget device_queues maintenance_secs prefault_threads prefault_threads_node; do
   [[ -z ${!value} ]] || op_number "--${value//_/-}" "${!value}"
 done
+[[ -z ${aio_settle_secs} ]] || op_number --aio-build-settle-secs "${aio_settle_secs}"
+[[ -z ${stream_max_window} ]] || op_number --stream-max-window-bytes "${stream_max_window}" 1
+[[ -z ${stream_max_window} || -z ${window_kib} ]] \
+  || op_usage_error "--stream-max-window-bytes and --window-kib name one setting (remote_read.stream.max_window_bytes)"
+[[ -z ${window_kib} ]] || stream_max_window=$(( window_kib * 1024 ))
+[[ -z ${readahead_stream} ]] || op_one_of --stream-readahead "${readahead_stream}" on off true false
+case ${readahead_stream} in true) readahead_stream=on ;; false) readahead_stream=off ;; esac
+for value in jail_stock process_pool; do
+  [[ -z ${!value} || ${!value} =~ ^[0-9]+(,[0-9]+)?$ ]] || op_usage_error "--${value//_/-} takes LOW or LOW,HIGH"
+done
+case ${memory_compression} in
+  ""|lz4|none) ;;
+  zstd) memory_compression=zstd:1 ;;
+  zstd:[0-9]|zstd:1[0-9]|zstd:2[0-2]) ;;
+  *) op_usage_error "--memory-compression takes lz4, none or zstd:N (N from 1 to 22)" ;;
+esac
+kill -l "${remote_signal}" > /dev/null 2>&1 || op_usage_error "--remote-restart names no signal: ${remote_signal}"
+[[ -z ${template_cache} ]] || template_cache=$(realpath -m "${template_cache}")
+[[ -z ${remote_cpus} ]] || [[ ${remote_cpus} =~ ^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$ ]] \
+  || op_usage_error "--remote-cpus takes a CPU list such as 0-3,8"
 # The flat images the push asks the consumer to hold are laid out from what --predistribute full
 # holds; the burst waits for what is asked.
 [[ -n ${flat_disk} ]] || { [[ ${predistribute} == full ]] && flat_disk=on || flat_disk=off; }
@@ -454,9 +550,19 @@ restores_bound=${max_concurrent_restores:-1024}
 if (( resize_after_restore )) && [[ -z ${mem_max_mib} || ${mem_resize_mode} != grow-and-shrink ]]; then
   op_usage_error "--resize-after-restore needs --mem-max-mib and --mem-resize-mode grow-and-shrink"
 fi
+aio_layout=""
 if [[ -n ${aio_dir} ]]; then
   # The application arm's usable figures follow the creates of a placed burst.
   placed_creates=1
+  # An OCI layout (the All-in-One image's) becomes the kit once the image tools are built; a kit
+  # made already is taken as it is, and the knobs of its making do not apply to it.
+  if [[ -f ${aio_dir}/index.json && -f ${aio_dir}/oci-layout ]]; then
+    aio_layout=${aio_dir}
+  elif [[ -n ${aio_templates}${aio_data_mib}${aio_ready_secs}${aio_settle_secs}${dev_shm_mib} ]]; then
+    op_usage_error "--aio-templates, --aio-data-mib, --aio-ready-secs, --aio-build-settle-secs and --dev-shm-mib make the kit from an OCI layout; ${aio_dir} is no layout"
+  fi
+elif [[ -n ${aio_templates}${aio_data_mib}${aio_ready_secs}${aio_settle_secs}${dev_shm_mib} ]] || (( aio_producer_configured )); then
+  op_usage_error "the application templates' knobs need --aio"
 fi
 if [[ -n ${placed_template}${registered_template}${template_start} ]] && (( ! placed_creates )); then
   op_usage_error "--placed-template, --registered-template, --template-start and --aio-usable follow the creates of --placed-creates"
@@ -509,6 +615,22 @@ if value is None:
     sys.exit(1)
 print(str(value).lower() if isinstance(value, bool) else value)
 PY
+}
+op_stock() { # <file> <table> <LOW[,HIGH]|empty> <the example's high>: a stock's low and high marks
+  local file=$1 table=$2 low high
+  [[ -n $3 ]] || return 0
+  low=${3%%,*}
+  if [[ $3 == *,* ]]; then high=${3#*,}; else high=$(( low > $4 ? low : $4 )); fi
+  (( high >= low )) || acc_die "${table}: a high mark of ${high} below the low ${low}"
+  acc_toml_set "${file}" "${table}" low_watermark "${low}"
+  acc_toml_set "${file}" "${table}" high_watermark "${high}"
+}
+op_aio_kit_check() { # the application templates' kit holds what the run reads of it
+  acc_require_file "--aio's template list" "${aio_dir}/templates.json"
+  acc_require_file "--aio's node tables" "${aio_dir}/templates-${vmm_backend}.toml"
+  acc_require_file "--aio's settle table" "${aio_dir}/settle.toml"
+  jq -e --arg name "${aio_template}" '.templates[] | select(.name == $name) | .id' "${aio_dir}/templates.json" > /dev/null \
+    || acc_die "--aio-template ${aio_template} is none of ${aio_dir}/templates.json's"
 }
 op_table_present() { # <file> <table>: whether `[table]` stands in the file
   grep -qxF "[$2]" "$1"
@@ -604,7 +726,7 @@ fi
 nodes_source=""
 tables_written=0
 quiet_sampler_pid=""
-observer_pids=()
+observer_tag=""; observer_traced=0; observer_sampled=()
 perf_flag_ours=0
 first_remote_start_s=""
 cells_run=0
@@ -756,8 +878,19 @@ node_config() { # <node> <rootfs source>: the node's file, from the example by e
     [[ -z ${readahead_pages} ]] || acc_toml_set "${file}" remote memory_read_ahead_kib "$(( readahead_pages * 4 ))"
     [[ -z ${hedge} ]] || acc_toml_set "${file}" remote_read.hedge enabled "$([[ ${hedge} == on ]] && echo true || echo false)"
     [[ -z ${readahead_stream} ]] || acc_toml_set "${file}" remote_read.stream readahead "$([[ ${readahead_stream} == on ]] && echo true || echo false)"
-    [[ -z ${window_kib} ]] || acc_toml_set "${file}" remote_read.stream max_window_bytes "$(( window_kib * 1024 ))"
+    [[ -z ${stream_max_window} ]] || acc_toml_set "${file}" remote_read.stream max_window_bytes "${stream_max_window}"
     [[ -z ${update_size} ]] || acc_toml_set "${file}" pool.ublk update_size "$(op_q "${update_size}")"
+    [[ -z ${background_budget} ]] || acc_toml_set "${file}" remote background_budget "${background_budget}"
+    [[ -z ${device_queues} ]] || acc_toml_set "${file}" remote_memory device_queues "${device_queues}"
+    [[ -z ${maintenance_secs} ]] || acc_toml_set "${file}" remote_block maintenance_interval_secs "${maintenance_secs}"
+  fi
+  # What a memory generation is encoded with, wherever one is captured.
+  [[ -z ${memory_compression} ]] || acc_toml_set "${file}" snapshot memory_object_compression "$(op_q "${memory_compression}")"
+  if [[ ${node} == consumer ]]; then
+    # The stocks a burst takes from: network slots and VMM processes kept ready, the most each
+    # grows to at least what is kept ready.
+    op_stock "${file}" pool.slot "${jail_stock}" 2048
+    op_stock "${file}" pool.process "${process_pool}" 2048
   fi
   if [[ ${node} == consumer ]]; then
     for entry in "${remote_settings[@]}"; do
@@ -775,7 +908,8 @@ node_config() { # <node> <rootfs source>: the node's file, from the example by e
   # manifest), the application templates, the tenant and the disks the node may sell.
   origin_block "${file}"
   acc_overlay_tables "${file}" acceptance
-  if [[ -n ${aio_dir} ]]; then
+  # The application templates: the consumer's and the cycler's, and the producer's when asked.
+  if [[ -n ${aio_dir} ]] && { [[ ${node} != producer ]] || (( aio_producer_configured )); }; then
     cat "${aio_dir}/templates-${vmm_backend}.toml" "${aio_dir}/settle.toml" >> "${file}" \
       || acc_die "cannot append the application templates' tables to ${file}"
   fi
@@ -820,7 +954,13 @@ op_node_start() { # <node>: a node is three processes, as its three systemd unit
   fi
   [[ -n ${first_remote_start_s} ]] || first_remote_start_s=$(date +%s)
   started[${node}]=1
-  acc_start_remote "${node}" "${report_dir}/${node}-remote.log" "${bin}/agentrund" "${file}" "${index}"
+  # The consumer's remote process alone may run on CPUs of its own and under an allocator setting.
+  if [[ ${node} == consumer ]] && [[ -n ${remote_cpus}${remote_malloc_conf} ]]; then
+    ACC_CPUS=${remote_cpus:-${ACC_CPUS:-}} ACC_REMOTE_MALLOC_CONF=${remote_malloc_conf:-${ACC_REMOTE_MALLOC_CONF:-}} \
+      acc_start_remote "${node}" "${report_dir}/${node}-remote.log" "${bin}/agentrund" "${file}" "${index}"
+  else
+    acc_start_remote "${node}" "${report_dir}/${node}-remote.log" "${bin}/agentrund" "${file}" "${index}"
+  fi
   acc_wait_remote "${run}" "${node}-remote" 120 \
     || acc_die "the ${node}'s remote process did not serve: $(op_tail "${report_dir}/${node}-remote.log")"
   acc_start_net "${node}" "${report_dir}/${node}-net.log" "${bin}/agentrund" "${file}" "${index}"
@@ -1121,49 +1261,83 @@ op_perf_flag_drop() { # within the cell's own time: holding it while waiting sta
 }
 
 # ---- observation ------------------------------------------------------------------------------
+op_cgroup_root() { # <node>: the node's cgroup tree, as its id and system directory name it
+  local names node_id system_dir candidate dir
+  names=$(acc_node_names "${report_dir}/$1.log" 2> /dev/null) || return 1
+  IFS=$'\t' read -r node_id system_dir _ <<< "${names}"
+  for candidate in "${system_dir}" "$(realpath -m "${system_dir}")"; do
+    dir="${ACC_CGROUP_MOUNT:-/sys/fs/cgroup}/agentrun-${node_id}-$(printf '%s' "${candidate}" | sha256sum | cut -c1-8)"
+    [[ -d ${dir} ]] && { echo "${dir}"; return 0; }
+  done
+  return 1
+}
+
+op_net_pid() { # <node>: the node's network process, as its metrics listener names it
+  [[ -n ${net_metrics[$1]:-} ]] || return 0
+  ss -ltnpH "sport = :${net_metrics[$1]##*:}" 2>/dev/null | grep -oE 'pid=[0-9]+' | head -n 1 | cut -d= -f2
+}
+
 op_observers_start() { # <tag>: the optional modes, from outside the node's processes
-  local tag=$1 node pid dir stop="${report_dir}/.observers.stop" waited=0
-  local -a watched=(consumer) dirs=()
-  observer_pids=()
-  rm -f "${stop}"
+  local tag=$1 node pid tree name dir mtag
+  local -a watched=(consumer) extra=()
+  observer_tag=${tag}
+  observer_traced=0
+  observer_sampled=()
   (( host_memory )) && watched=("${nodes[@]}")
   if (( trace )); then
     pid=$(op_remote_pid consumer)
-    scripts/trace-latency.sh --out "${report_dir}/trace/${tag}" --node-dir "${mount_dir}/consumer" \
-      ${pid:+--remote-pid "${pid}"} --stop-file "${stop}" > "${report_dir}/trace/${tag}.log" 2>&1 &
-    observer_pids+=($!)
-    # The probes attach before the cell starts, or its first faults go untimed.
-    while [[ ! -e ${report_dir}/trace/${tag}/ready ]] && (( waited < 60 )); do
-      kill -0 "${observer_pids[-1]}" 2> /dev/null || break
-      sleep 1; waited=$((waited + 1))
-    done
-    [[ -e ${report_dir}/trace/${tag}/ready ]] || acc_note "${tag}: the latency trace did not attach: $(op_tail "${report_dir}/trace/${tag}.log" 2)"
+    # The node's VMMs by the cgroup tree they run in; the probes attach before the cell starts,
+    # or its first faults go untimed.
+    if ! tree=$(op_cgroup_root consumer); then
+      acc_fail "${tag}: the consumer's cgroup tree was not found: the cell's latency is not traced"
+    elif trace_start "${report_dir}/trace" "${tag}" "${tree}" "${pid:-0}" 2>> "${report_dir}/trace/${tag}.log"; then
+      observer_traced=1
+    else
+      acc_fail "${tag}: the latency trace did not attach: $(op_tail "${report_dir}/trace/${tag}.log" 2)"
+    fi
   fi
   if (( memory || host_memory )); then
     for node in "${watched[@]}"; do
-      dirs=()
-      while read -r dir; do [[ -z ${dir} ]] || dirs+=(--dir "${dir}"); done < <(op_data_dirs "${node}"; hydration_list "${node}")
+      # The consumer's row is the cell's; another node's is the cell's with its name.
+      mtag=${tag}
+      [[ ${node} == consumer ]] || mtag="${tag}-${node}"
+      if ! tree=$(op_cgroup_root "${node}"); then
+        acc_fail "${tag}: the ${node}'s cgroup tree was not found: its memory is not sampled"
+        continue
+      fi
+      extra=(metrics="http://${remote_metrics[${node}]}" node="$(op_control_pid "${node}")" net="$(op_net_pid "${node}")")
+      name=0
+      while read -r dir; do
+        [[ -z ${dir} ]] || { extra+=("disk.${name}=${dir}"); name=$((name + 1)); }
+      done < <(op_data_dirs "${node}"; hydration_list "${node}")
       pid=$(op_remote_pid "${node}")
-      scripts/host-memory.sh --out "${report_dir}/memory/${tag}.${node}.tsv" --node-dir "${mount_dir}/${node}" \
-        ${pid:+--remote-pid "${pid}"} --reset-peak --stop-file "${stop}" "${dirs[@]}" \
-        > "${report_dir}/memory/${tag}.${node}.log" 2>&1 &
-      observer_pids+=($!)
+      if memory_start "${report_dir}/memory" "${mtag}" "${tree}" "${pid:-0}" "${extra[@]}" \
+          2>> "${report_dir}/memory/${mtag}.err"; then
+        observer_sampled+=("${mtag}")
+      else
+        acc_fail "${tag}: the ${node}'s memory is not sampled: $(op_tail "${report_dir}/memory/${mtag}.err" 1)"
+      fi
     done
   fi
 }
 
-op_observers_stop() {
-  local pid waited
-  (( ${#observer_pids[@]} )) || return 0
-  touch "${report_dir}/.observers.stop"
-  for pid in "${observer_pids[@]}"; do
-    waited=0
-    while kill -0 "${pid}" 2> /dev/null && (( waited < 120 )); do sleep 1; waited=$((waited + 1)); done
-    kill -0 "${pid}" 2> /dev/null && { kill -TERM "${pid}" 2> /dev/null; acc_note "an observer (pid ${pid}) did not end on its own"; }
-    wait "${pid}" 2> /dev/null
+op_observers_stop() { # ends what op_observers_start began and adds the cell's rows to trace.tsv and memory.tsv
+  local mtag tag=${observer_tag:-}
+  [[ -n ${tag} ]] || return 0
+  if (( observer_traced )); then
+    trace_stop "${report_dir}/trace" "${tag}" 2>> "${report_dir}/trace/${tag}.log"
+    trace_table "${report_dir}/trace" "${tag}" "${report_dir}/trace.tsv" \
+      || acc_fail "${tag}: the latency trace wrote no table"
+    [[ ! -s ${report_dir}/trace/${tag}.notes ]] || acc_note "${tag}: $(tr '\n' ' ' < "${report_dir}/trace/${tag}.notes")"
+  fi
+  for mtag in "${observer_sampled[@]}"; do
+    memory_stop "${report_dir}/memory" "${mtag}"
+    memory_table "${report_dir}/memory" "${mtag}" "${report_dir}/memory.tsv" \
+      || acc_fail "${mtag}: the memory summary was not written"
   done
-  observer_pids=()
-  rm -f "${report_dir}/.observers.stop"
+  observer_tag=""
+  observer_traced=0
+  observer_sampled=()
 }
 
 # ---- the cell ---------------------------------------------------------------------------------
@@ -1180,7 +1354,13 @@ op_cell_label() { # <source> <realization> <memory> <guest MiB> <rtt> <loss>: ev
   (( ! peers )) || label+="peers=on "
   [[ -z ${hedge} ]] || label+="hedge=${hedge} "
   [[ -z ${readahead_stream} ]] || label+="readahead-stream=${readahead_stream} "
-  [[ -z ${window_kib} ]] || label+="window=${window_kib}KiB "
+  [[ -z ${stream_max_window} ]] || label+="window=$(( stream_max_window / 1024 ))KiB "
+  [[ -z ${background_budget} ]] || label+="background-budget=${background_budget} "
+  [[ -z ${device_queues} ]] || label+="device-queues=${device_queues} "
+  [[ -z ${maintenance_secs} ]] || label+="maintenance=${maintenance_secs}s "
+  [[ -z ${memory_compression} ]] || label+="memory-compression=${memory_compression} "
+  [[ -z ${jail_stock} ]] || label+="jail-stock=${jail_stock} "
+  [[ -z ${process_pool} ]] || label+="process-pool=${process_pool} "
   [[ -z ${update_size} ]] || label+="update_size=${update_size} "
   [[ -z ${ublk_batch} ]] || label+="batch_io=${ublk_batch} "
   label+="rootfs=$1 realization=$2 memory=$3 guest=$4MiB "
@@ -1189,7 +1369,7 @@ op_cell_label() { # <source> <realization> <memory> <guest MiB> <rtt> <loss>: ev
   [[ -z ${mem_max_mib} ]] || label+="mem-max=${mem_max_mib}MiB "
   [[ -z ${mem_resize_mode} ]] || label+="mem-resize=${mem_resize_mode} "
   label+="rtt=$5ms loss=$6% playback=${playback} rootfs-playback=${rootfs_playback} install=${playback_install}"
-  label+=" readahead=${readahead_pages:-${node_readahead_pages}}p cycles=${cycles} cycler=$( (( cycles > 1 )) && echo "${cycler_memory}" || echo none)"
+  label+=" readahead=${readahead_pages:-${node_readahead_pages}}p cycles=${cycles} cycler=$( (( cycles > 1 )) && echo "${cycler_memory:-cell}" || echo none)"
   # Then a flag for every option away from its default.
   (( concurrency == 1 )) || label+=" concurrency=${concurrency}"
   (( checkpoints == concurrency )) || label+=" checkpoints=${checkpoints}"
@@ -1226,7 +1406,10 @@ op_cell_label() { # <source> <realization> <memory> <guest MiB> <rtt> <loss>: ev
   (( ! warm_restore )) || label+=" warm-restore=on"
   [[ -z ${warm_burst} ]] || label+=" warm-burst=${warm_burst}"
   (( ! warm_outage )) || label+=" warm-outage=on"
-  (( ! remote_kill )) || label+=" remote-kill=on"
+  (( ! remote_kill )) || label+=" remote-kill=${remote_signal}"
+  [[ -z ${remote_cpus} ]] || label+=" remote-cpus=$(cpu_count "${remote_cpus}")"
+  [[ -z ${remote_malloc_conf} ]] || label+=" remote-malloc-conf=${remote_malloc_conf}"
+  (( ! aio_producer_configured )) || label+=" aio-producer-configured=on"
   (( ! control_kill )) || label+=" control-kill=on"
   (( ! restart_fresh )) || label+=" restart-fresh=on"
   [[ -z ${restarts} ]] || label+=" restarts=${restarts}"
@@ -1264,21 +1447,50 @@ op_cell_label() { # <source> <realization> <memory> <guest MiB> <rtt> <loss>: ev
 op_outage_scripts() { # the commands the bench ends and starts the consumer's processes with
   local run="${mount_dir}/consumer/run" file="${config_dir}/consumer.toml" port
   port=$(op_api_port consumer)
+  # The pair the bench restarts the consumer's remote process with, timed to the millisecond: the
+  # stop returns once the process's record lock on remote.lock is free, polled every millisecond,
+  # and the start polls the new process's serving answer every 10 ms (for up to 300 s), failing at
+  # once if the process died. The stop finds the process by the lock it holds and sends it
+  # ${remote_signal}.
+  local restart_cpus=${remote_cpus:-${node_cpus_of[consumer]:-}}
   cat > "${config_dir}/consumer-remote-kill.sh" <<EOF
-#!/bin/sh
-# Ends the consumer's remote process as a crash would, by the lock its run directory holds.
-exec fuser -s -k -KILL '${run}/remote.lock'
+#!/usr/bin/env bash
+pids=\$(fuser '${run}/remote.lock' 2> /dev/null | tr -s ' ' '\n' | grep -E '^[0-9]+\$')
+[[ -n \${pids} ]] || exit 1
+# shellcheck disable=SC2086
+kill -${remote_signal} \${pids} || exit 1
+# Gone once its lock is free, which is what its replacement takes. Not once its leader is a zombie:
+# the leader exits before the other threads, and the lock goes only as the last of them closes the
+# process's descriptor table, so a replacement started earlier finds the lock held and exits. A
+# record lock: flock(1) does not see it.
+exec python3 -I -c '
+import fcntl, sys, time
+deadline = time.monotonic() + 120
+with open(sys.argv[1], "r+") as lock:
+    while True:
+        try:
+            fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            if time.monotonic() > deadline:
+                sys.exit(1)
+            time.sleep(0.001)
+            continue
+        fcntl.lockf(lock, fcntl.LOCK_UN)
+        sys.exit(0)
+' '${run}/remote.lock'
 EOF
   cat > "${config_dir}/consumer-remote-start.sh" <<EOF
-#!/bin/sh
+#!/usr/bin/env bash
 # Starts the consumer's remote process again and waits until it serves.
 cd '${repo}' || exit 1
-setsid nohup env RUST_LOG='${ACC_REMOTE_LOG:-agentrun=info,warn}' '${bin}/agentrund' remote --config '${file}' \
+setsid nohup ${restart_cpus:+taskset -c '${restart_cpus}'} env RUST_LOG='${ACC_REMOTE_LOG:-agentrun=info,warn}' \\
+  ${remote_malloc_conf:+MALLOC_CONF='${remote_malloc_conf}'} '${bin}/agentrund' remote --config '${file}' \\
   >> '${report_dir}/consumer-remote.log' 2>&1 < /dev/null &
-i=0
-while [ "\$i" -lt 120 ]; do
+pid=\$!
+for (( i = 0; i < 30000; i++ )); do
   '${bin}/agentrund' remote-ask --socket '${run}/remote.sock' serving > /dev/null 2>&1 && exit 0
-  i=\$((i + 1)); sleep 1
+  kill -0 "\${pid}" 2> /dev/null || exit 1
+  sleep 0.01
 done
 exit 1
 EOF
@@ -1303,6 +1515,22 @@ done
 exit 1
 EOF
   chmod 0755 "${config_dir}"/consumer-{remote,control}-{kill,start}.sh
+}
+
+op_remote_pid_script() { # the command the bench reads the consumer's remote process's ID with:
+  # the process that holds the record lock of its run directory, else the one that listens on its
+  # metrics port; its peak memory and threads around each burst are read from /proc by that ID
+  local run="${mount_dir}/consumer/run"
+  cat > "${config_dir}/consumer-remote-pid.sh" <<EOF
+#!/usr/bin/env bash
+pid=\$(fuser '${run}/remote.lock' 2> /dev/null | tr -s ' ' '\n' | grep -E '^[0-9]+\$' | head -n 1)
+if [[ -z \${pid} ]]; then
+  pid=\$(ss -ltnpH 'sport = :${remote_metrics[consumer]##*:}' 2> /dev/null | grep -oE 'pid=[0-9]+' | head -n 1 | cut -d= -f2)
+fi
+[[ -n \${pid} ]] || exit 1
+echo "\${pid}"
+EOF
+  chmod 0755 "${config_dir}/consumer-remote-pid.sh"
 }
 
 op_before_burst_file() { # the command each burst runs first: --before-burst's, then with
@@ -1342,12 +1570,12 @@ op_bench_args() { # <label> <tag> <realization> <memory> <guest MiB>: fills benc
     --consumer-node-id "${node_id[consumer]}"
     --placement-domain "${placement_domain}"
     --template acceptance
-    --vmm-backend "${vmm_backend}"
+    --vmm-backend "$([[ ${vmm_backend} == cloud-hv ]] && echo cloud-hypervisor || echo "${vmm_backend}")"
     --mem-mib "${mem}"
     --fill-memory-mib "$(op_fill_memory "${mem}")"
     --fill-disk-mib "${fill_disk_mib}"
-    --remote-memory "${memory_backend}"
     --rootfs "${realization}"
+    --remote-pid-command "${config_dir}/consumer-remote-pid.sh"
     --concurrency "${concurrency}"
     --checkpoints "${checkpoints}"
     --cell "${label}"
@@ -1356,6 +1584,8 @@ op_bench_args() { # <label> <tag> <realization> <memory> <guest MiB>: fills benc
     --origin-id "${origin_id}"
     --push-fence "${push_fence}"
   )
+  # The memory backends the matrix runs map memory from the device; the bench names that by a switch.
+  [[ ${memory_backend} != device ]] || bench_args+=(--remote-memory)
   [[ -z ${vcpus} ]] || bench_args+=(--vcpus "${vcpus}")
   [[ -z ${vcpus_max} ]] || bench_args+=(--vcpus-max "${vcpus_max}")
   [[ -z ${mem_max_mib} ]] || bench_args+=(--mem-max-mib "${mem_max_mib}")
@@ -1373,14 +1603,17 @@ op_bench_args() { # <label> <tag> <realization> <memory> <guest MiB>: fills benc
   [[ -z ${before_burst}$( (( drop_caches )) && echo on) ]] || bench_args+=(--before-burst "$(op_before_burst_file)")
   (( ! disk_reread )) || bench_args+=(--disk-reread)
   [[ -z ${probe_tail_secs} ]] || bench_args+=(--probe-tail-secs "${probe_tail_secs}")
+  # The registered templates (and the producer's probe of them) are refused up front as not yet
+  # ported, and so not passed: the bench would refuse the whole cell for them.
   if (( placed_creates )); then
-    bench_args+=(--placed-creates --placed-base "${placed_base}" --consumer-placement "127.0.0.1:$((port_base + 6))")
+    bench_args+=(
+      --placed-creates "${placed_count:-${concurrency}}"
+      --placed-base "${placed_base}"
+      --consumer-placement "127.0.0.1:$((port_base + 6))"
+    )
     [[ -z ${placed_template} ]] || bench_args+=(--placed-template "${placed_template}")
-    [[ -z ${registered_template} ]] || bench_args+=(--registered-template "${registered_template}")
-    [[ -z ${registered_tenant} ]] || bench_args+=(--registered-tenant "${registered_tenant}")
     [[ -z ${template_start} ]] || bench_args+=(--template-start "${template_start}")
   fi
-  (( ! producer_probe_template )) || bench_args+=(--producer-probe-template)
   (( ! producer_holds_whole )) || bench_args+=(--producer-holds-whole)
   (( ! producer_builds_unfilled )) || bench_args+=(--producer-builds-unfilled)
   if [[ -n ${aio_dir} ]]; then
@@ -1404,46 +1637,32 @@ op_bench_args() { # <label> <tag> <realization> <memory> <guest MiB>: fills benc
       --cycler-instance "${incarnation[cycler]}"
       --cycler-control-token-file "${secrets_dir}/cycler/control-token"
       --cycler-token-file "${secrets_dir}/cycler/tenant-token"
-      --cycler-memory "${cycler_memory}"
     )
   fi
   (( ! resize_after_restore )) || bench_args+=(--resize-after-restore)
   (( ! warm_restore )) || bench_args+=(--warm-restore)
-  [[ -z ${warm_burst} ]] || bench_args+=(--warm-burst "${warm_burst}")
-  (( ! warm_outage )) || bench_args+=(--warm-outage)
   (( ! host_memory )) || bench_args+=(--host-memory)
   [[ -z ${remote_cpu_command} ]] || bench_args+=(--remote-cpu-command "${remote_cpu_command}")
   if (( remote_kill )); then
     bench_args+=(--remote-kill "${config_dir}/consumer-remote-kill.sh" --remote-start "${config_dir}/consumer-remote-start.sh")
   fi
-  if (( control_kill )); then
+  if (( control_kill || verify_control_outage )); then
     bench_args+=(--control-kill "${config_dir}/consumer-control-kill.sh" --control-start "${config_dir}/consumer-control-start.sh")
   fi
+  (( ! verify_control_outage )) || bench_args+=(--verify-control-outage)
   (( ! restart_fresh )) || bench_args+=(--restart-fresh)
   [[ -z ${restarts} ]] || bench_args+=(--restarts "${restarts}")
-  if (( verify_disk_outage || verify_flat_outage || verify_missing_outage || outage_creates )); then
-    bench_args+=(--outage-data-dir "${mount_dir}/consumer/data")
-    [[ -z ${outage_cgroup} ]] || bench_args+=(--outage-cgroup "${outage_cgroup}")
+  # A warm burst takes from stock the consumer builds of each burst's pushed checkpoints: N stocked
+  # guests where given, else one for each take. The outage inspections and the cold captures are
+  # refused up front as not yet ported, and so not passed: the bench would refuse every cell.
+  if [[ -n ${warm_burst} ]] || (( warm_outage )); then
+    bench_args+=(--warm-burst)
+    [[ -z ${warm_burst} || ${warm_burst} == on ]] || bench_args+=(--warm-stock "${warm_burst}")
+    (( ! warm_outage )) || bench_args+=(--warm-outage)
   fi
-  (( ! verify_disk_outage )) || bench_args+=(--verify-disk-outage)
-  (( ! verify_flat_outage )) || bench_args+=(--verify-flat-outage)
-  (( ! verify_missing_outage )) || bench_args+=(--verify-missing-outage)
-  (( ! outage_creates )) || bench_args+=(--outage-creates)
+  (( ! outage_creates )) || bench_args+=(--outage-creates "${outage_creates}")
   [[ -z ${local_template} ]] || bench_args+=(--local-template "${local_template}")
   [[ -z ${publish_beside_mib} ]] || bench_args+=(--publish-beside-mib "${publish_beside_mib}")
-  if (( cold_captures > 0 )); then
-    bench_args+=(
-      --cold-captures "${cold_captures}"
-      --capture-data-dir "${mount_dir}/producer/data"
-      --capture-delta-root "${mount_dir}/producer/data"
-      --capture-consumer-data "${mount_dir}/consumer/data"
-      --capture-consumer-deltas "${mount_dir}/consumer/data"
-    )
-    [[ -z ${capture_mode} ]] || bench_args+=(--capture-mode "${capture_mode}")
-    [[ -z ${capture_cgroup} ]] || bench_args+=(--capture-cgroup "${capture_cgroup}")
-    [[ -z ${capture_consumer_cgroup} ]] || bench_args+=(--capture-consumer-cgroup "${capture_consumer_cgroup}")
-  fi
-  (( ! verify_empty_base )) || bench_args+=(--verify-empty-base)
   (( ! verify_recapture )) || bench_args+=(--verify-recapture)
   [[ -z ${fetch_config} ]] || bench_args+=(--fetch-config "${fetch_config}")
   [[ -z ${source_profile} ]] || bench_args+=(--source-profile "${source_profile}")
@@ -1453,10 +1672,15 @@ op_bench_args() { # <label> <tag> <realization> <memory> <guest MiB>: fills benc
 op_headline() { # <report>: the cell's figures straight out of its report
   jq -r '
     def ms: if . == null then "-" else ((. / 100 | round) / 10 | tostring) end;
-    def mib: if . == null then "-" else (. / 1048576 | floor | tostring) end;
-    [ "restore p50 \(.restore_us.p50 | ms) ms, p99 \(.restore_us.p99 | ms) ms",
-      (select(.burst_restore_us != null) | "each restore p50 \(.burst_restore_us.p50 | ms) p99 \(.burst_restore_us.p99 | ms), pager peak \(.pager_peak_mib // (.pager_peak_bytes | mib)) MiB"),
-      (select(.placed_usable_us != null) | "usable p50 \(.placed_usable_us.p50 | ms) p99 \(.placed_usable_us.p99 | ms), the last after \(.placed_usable_us.max // .placed_usable_last_us | ms) ms")
+    def rank($q): sort | if length == 0 then null else .[([([(($q * length) | ceil), 1] | max), length] | min) - 1] end;
+    [ (.bursts // []) as $bursts
+      | "\(.samples // ($bursts | length)) burst(s): wall p50 \(.restore_us.p50 | ms) ms, p99 \(.restore_us.p99 | ms) ms; each restore p50 \(.burst_restore_us.p50 | ms) p99 \(.burst_restore_us.p99 | ms); failed \([$bursts[].failed] | add // 0)",
+      (select((.usable_us.count // 0) > 0) | "each usable p50 \(.usable_us.p50 | ms) p99 \(.usable_us.p99 | ms)"),
+      (select(.warm_restore_us != null) | "warm restore \(.warm_restore_us | ms) ms"),
+      ([$bursts[] | .warm | select(. != null)] as $warm | select($warm | length > 0)
+        | "warm takes \([$warm[].taken] | add) of \([$warm[].built] | add) stocked, \([$warm[].no_warm] | add) found none, \([$warm[].digest_mismatches | length] | add) fill(s) mismatched"),
+      (select((.placed_usable_us.count // 0) > 0) | "placed usable p50 \(.placed_usable_us.p50 | ms) p99 \(.placed_usable_us.p99 | ms), the last after \(.placed_usable_us.max | ms) ms"),
+      (select(.control_outage != null) | "control outage down \(.control_outage.down_ms | round) ms, \(.control_outage.failures | length) failure(s)")
     ] | join("; ")' "$1" 2> /dev/null
 }
 
@@ -1577,17 +1801,13 @@ run_cell() { # <source> <realization> <memory backend> <guest MiB> <rtt> <loss>
     store_start || { acc_fail "${tag}: no store; the cell was not run"; return 1; }
     op_grow_descriptors
   fi
-  if [[ -n ${aio_dir} ]]; then
-    aio_publish_templates "${aio_dir}" "${bin}" "${store_endpoint}" "${store_region}" "${store_bucket}" "${store_prefix}" \
-      >> "${report_dir}/aio-publish.log" 2>&1 \
-      || { acc_fail "${tag}: the application templates were not published: $(op_tail "${report_dir}/aio-publish.log" 2)"; return 1; }
-  fi
   if [[ -z ${origin_endpoint} ]]; then
     op_shape "${rtt}" "${loss}" || { acc_fail "${tag}: the store's link was not shaped: $(op_tail "${report_dir}/store.log" 1)"; return 1; }
   fi
   op_ublk_list > "${report_dir}/ublk/${tag}.before.tsv"
   op_scrape "${tag}" before
-  # A new bench process resets its revisions, so each cell needs a fresh fence.
+  # A new bench process resets its revisions, so each cell needs a fresh fence: the first is one
+  # past --push-fence.
   push_fence=$((push_fence + 1))
   op_bench_args "${label}" "${tag}" "${realization}" "${memory_backend}" "${mem}"
 
@@ -1628,20 +1848,24 @@ run_cell() { # <source> <realization> <memory backend> <guest MiB> <rtt> <loss>
 # ---- the tables -------------------------------------------------------------------------------
 write_tables() {
   tables_written=1
+  # Each column from the summary the bench's report writes: a reported burst (warmups are not
+  # reported) is a sample (samples); restore_us is the bursts' walls, each its slowest restore;
+  # burst_restore_us is every restore of every reported burst; usable_us every restore's time to its
+  # guest's first answer; read_back_us every read-back; the warm restore is one sample
+  # (warm_restore_us); the placed usable figures are the placed creates' (placed_usable_us); a
+  # restart column is the median span its process was down (restarts[].down_ms). Percentiles are
+  # nearest-rank, as the report's own.
   python3 -I - "${report_dir}/cells" > "${report_dir}/populations.tsv" <<'PY'
-import json, os, sys
+import json, math, os, sys
 
 cells = sys.argv[1]
 
 
-def pick(doc, *paths):
-    for path in paths:
-        value = doc
-        for part in path.split("."):
-            value = value.get(part) if isinstance(value, dict) else None
-        if value is not None:
-            return value
-    return None
+def rank(values, q):
+    values = sorted(v for v in values if isinstance(v, (int, float)))
+    if not values:
+        return None
+    return values[min(len(values), max(1, math.ceil(q * len(values)))) - 1]
 
 
 def figure(value):
@@ -1652,10 +1876,22 @@ def figure(value):
     return str(value)
 
 
+def down_ms(values):
+    # A process's restarts: the median of the spans it was down, in ms to a tenth.
+    middle = rank(values or [], 0.50)
+    return "-" if middle is None else f"{middle:.1f}"
+
+
+def summary(doc, key, field):
+    value = doc.get(key)
+    return value.get(field) if isinstance(value, dict) and value.get("count") else None
+
+
 columns = [
     "cell", "samples", "restore_us_p50", "restore_us_p99", "burst_restore_us_p50", "burst_restore_us_p99",
+    "usable_us_p50", "usable_us_p99", "read_back_us_p50", "read_back_us_p99",
     "warm_restore_us_p50", "warm_restore_us_p99", "placed_usable_us_p50", "placed_usable_us_p99",
-    "usable_last_us", "quiet", "tag",
+    "usable_last_us", "remote_restart_ms", "control_restart_ms", "quiet", "tag",
 ]
 print("\t".join(columns))
 for name in sorted(os.listdir(cells)):
@@ -1667,9 +1903,12 @@ for name in sorted(os.listdir(cells)):
             doc = json.load(handle)
     except (OSError, ValueError):
         continue
-    samples = pick(doc, "samples", "sample_count")
-    if isinstance(samples, list):
-        samples = len(samples)
+    bursts = [burst for burst in doc.get("bursts") or [] if isinstance(burst, dict)]
+    warm = doc.get("warm_restore_us")
+    down = {}
+    for restart in doc.get("restarts") or []:
+        if isinstance(restart, dict) and isinstance(restart.get("down_ms"), (int, float)):
+            down.setdefault(restart.get("process"), []).append(restart["down_ms"])
     quiet = "-"
     try:
         with open(os.path.join(cells, tag + ".quiet"), encoding="utf-8") as handle:
@@ -1677,17 +1916,23 @@ for name in sorted(os.listdir(cells)):
     except OSError:
         pass
     row = [
-        str(doc.get("cell", tag)).replace("\t", " "),
-        figure(samples),
-        figure(pick(doc, "restore_us.p50")),
-        figure(pick(doc, "restore_us.p99")),
-        figure(pick(doc, "burst_restore_us.p50")),
-        figure(pick(doc, "burst_restore_us.p99")),
-        figure(pick(doc, "warm_restore_us.p50", "warm_restore_us")),
-        figure(pick(doc, "warm_restore_us.p99")),
-        figure(pick(doc, "placed_usable_us.p50", "usable_us.p50")),
-        figure(pick(doc, "placed_usable_us.p99", "usable_us.p99")),
-        figure(pick(doc, "placed_usable_us.max", "placed_usable_last_us", "usable_us.max")),
+        str(doc.get("cell") or tag).replace("\t", " "),
+        figure(doc.get("samples", len(bursts))),
+        figure(summary(doc, "restore_us", "p50")),
+        figure(summary(doc, "restore_us", "p99")),
+        figure(summary(doc, "burst_restore_us", "p50")),
+        figure(summary(doc, "burst_restore_us", "p99")),
+        figure(summary(doc, "usable_us", "p50")),
+        figure(summary(doc, "usable_us", "p99")),
+        figure(summary(doc, "read_back_us", "p50")),
+        figure(summary(doc, "read_back_us", "p99")),
+        figure(warm),
+        figure(warm),
+        figure(summary(doc, "placed_usable_us", "p50")),
+        figure(summary(doc, "placed_usable_us", "p99")),
+        figure(summary(doc, "placed_usable_us", "max")),
+        down_ms(down.get("remote")),
+        down_ms(down.get("control")),
         quiet,
         tag,
     ]
@@ -1752,6 +1997,17 @@ acc_note "origin-populations: ${nodes[*]} on ${#nodes[@]} claimed planes (slot $
 host_tools=(curl jq python3 fuser ss mount umount mountpoint findmnt docker nsenter tc e2fsck resize2fs truncate od stat)
 (( ! trace )) || host_tools+=(bpftrace)
 acc_require_host "${host_tools[@]}"
+# The observers are libraries: each starts and stops beside the cell and adds its rows to a table.
+if (( trace )); then
+  # shellcheck source=scripts/trace-latency.sh
+  source scripts/trace-latency.sh || acc_die "scripts/trace-latency.sh does not source"
+  trace_require 2> "${report_dir}/trace/require.log" || acc_die "--trace: $(op_tail "${report_dir}/trace/require.log" 1)"
+fi
+if (( memory || host_memory )); then
+  # shellcheck source=scripts/host-memory.sh
+  source scripts/host-memory.sh || acc_die "scripts/host-memory.sh does not source"
+  memory_require 2> "${report_dir}/memory/require.log" || acc_die "--memory: $(op_tail "${report_dir}/memory/require.log" 1)"
+fi
 if [[ ${vmm_backend} == cloud-hv ]]; then
   acc_require_cloud_hypervisor "${cloud_hypervisor}" "${kernel}"
   vmm_binary=${ACC_CLOUD_HYPERVISOR:-$(readlink -f "${cloud_hypervisor}")}
@@ -1770,30 +2026,56 @@ else
   acc_require_file "--root-manifest" "${root_manifest}"
 fi
 [[ -z ${fetch_config} ]] || acc_require_file "--fetch-config" "${fetch_config}"
-if [[ -n ${aio_dir} ]]; then
-  acc_require_file "--aio's template list" "${aio_dir}/templates.json"
-  acc_require_file "--aio's node tables" "${aio_dir}/templates-${vmm_backend}.toml"
-  acc_require_file "--aio's settle table" "${aio_dir}/settle.toml"
-  [[ -f scripts/aio-templates.sh ]] || acc_die "--aio publishes through scripts/aio-templates.sh, which this tree lacks"
-  # shellcheck source=scripts/aio-templates.sh
-  source scripts/aio-templates.sh
-  declare -F aio_publish_templates > /dev/null || acc_die "scripts/aio-templates.sh defines no aio_publish_templates"
+if [[ -n ${aio_layout} ]]; then
+  [[ -x scripts/lab/kit-app-templates.sh ]] || acc_die "--aio names an OCI layout, whose kit scripts/lab/kit-app-templates.sh makes, which this tree lacks"
+elif [[ -n ${aio_dir} ]]; then
+  op_aio_kit_check
 fi
 
-# The knobs this copy keeps flag for flag but AgentRun has no setting for.
-[[ -z ${prefault_threads} ]] || acc_unported "--prefault-threads" "AgentRun names no prefault thread setting"
-[[ -z ${prefault_threads_node} ]] || acc_unported "--prefault-threads-node" "AgentRun names no per-node prefault thread setting"
+# The knobs this copy keeps flag for flag but AgentRun has no setting for, each refused once here
+# so that the cells still measure what they can.
+(( ${prefault_threads:-0} > 0 )) && acc_unported "--prefault-threads ${prefault_threads}" \
+  "an AgentRun memory device's page-cache fill has no limit of its own on its reads in flight, and the node file names none (remote.prefault_threads)"
+(( ${prefault_threads_node:-0} > 0 )) && acc_unported "--prefault-threads-node ${prefault_threads_node}" \
+  "an AgentRun remote process fixes its prefault reads in flight at 32, and the node file names no other (remote.prefault_threads_node)"
 case ${ublk_copy} in
-  ""|user|copy) ;;
-  *) acc_unported "--ublk-copy ${ublk_copy}" "an AgentRun device moves data by user copy alone" ;;
+  ""|user) ;;
+  *) acc_unported "--ublk-copy ${ublk_copy}" \
+       "an AgentRun device moves its requests' data by the driver's user copy alone, with no buffer per tag to choose (remote_block.device.user_copy)" ;;
 esac
 case ${ublk_batch} in
   ""|off) ;;
-  *) acc_unported "--ublk-batch ${ublk_batch}" "an AgentRun device takes no batch command" ;;
+  *) acc_unported "--ublk-batch ${ublk_batch}" \
+       "an AgentRun device takes one command per tag and none of the driver's batch commands (remote_block.device.batch_io)" ;;
 esac
 for node in "${!node_memory_gib_of[@]}"; do
-  acc_unported "--node-memory-gib ${node}=${node_memory_gib_of[${node}]}" "an AgentRun node has no capacity.memory.physical_mib to shrink its apparent host with"
+  acc_unported "${node}'s memory of ${node_memory_gib_of[${node}]} GiB (--node-memory-gib ${node}=${node_memory_gib_of[${node}]})" \
+    "an AgentRun node reads the host's memory and takes no other size (capacity.memory.physical_mib)"
 done
+# The cycler's restores are the bench's, which name the cell's own memory backend: the device.
+[[ -z ${cycler_memory} || ${cycler_memory} == device ]] || (( cycles <= 1 )) \
+  || acc_unported "--cycler-memory ${cycler_memory}" "the bench restores the cycler's guests with the cell's own memory backend, and a restore names only the device"
+# The steps the bench keeps the flags of but cannot run: passed to it, each would refuse every cell.
+# Each reads what no record or route of the node answers; the reasons are the bench's own.
+capture_lacks="it reads each capture's VMM, root writer and memory peak over the capture from the node's records, and no node route answers them: a sandbox's record names no VMM or cgroup leaf, its usage route reads only a running VMM (a pause's capture ends it), and a capture's publication status names no root writer"
+(( cold_captures > 0 )) && acc_unported "--cold-captures ${cold_captures}" "${capture_lacks}"
+(( verify_empty_base )) && acc_unported "--verify-empty-base" \
+  "it reads whether each cold capture's restore on the consumer lies over the empty base, which needs --cold-captures, and a consumer's sandbox record names its memory base only as an artifact, never the empty base"
+[[ -n ${capture_mode}${capture_cgroup}${capture_consumer_cgroup} ]] && (( cold_captures == 0 )) \
+  && acc_unported "--capture-mode, --capture-cgroup and --capture-consumer-cgroup" "${capture_lacks}"
+disk_outage_lacks="it reads, for each restored guest, the data directory its flat memory image and root lie in and its VMM's leaf under --outage-cgroup across the outage; a sandbox's record names neither its images' data directory nor its VMM, and its usage route answers only the VMM's own counters"
+(( verify_disk_outage )) && acc_unported "--verify-disk-outage" "${disk_outage_lacks}"
+[[ -n ${outage_cgroup} ]] && (( ! verify_disk_outage )) && acc_unported "--outage-cgroup ${outage_cgroup}" "${disk_outage_lacks}"
+(( verify_flat_outage )) && acc_unported "--verify-flat-outage" \
+  "it reads which flat memory image each restored guest reads from across the remote process's outage; a sandbox's record names no memory image (its memory base is an artifact) and no route of the node answers one"
+(( verify_missing_outage )) && acc_unported "--verify-missing-outage" \
+  "it reads which restored guests found their flat memory image missing across the remote process's outage; the node counts restores that found no image (agentrun_flat_memory_misses_total) but names no guest, and a sandbox's record names no memory image"
+[[ -z ${registered_template}${registered_tenant} ]] && (( ! producer_probe_template )) \
+  || acc_unported "--registered-template" \
+    "its placed creates name the registered template as the cell registered it (its startups, object copies and lower manifests), which only the cell's control store answers (GET /internal/v1/templates/{owner}/{name}); the population runs no control store, and a standalone node answers no registered template (GET /v1/templates/{owner}/{name} is not found)"
+[[ -z ${aio_dir} ]] \
+  || acc_unported "--aio's registered templates" \
+    "an AgentRun node registers a template only with the image manifests and object copies its registration recorded, which a name and a manifest digest do not carry"
 
 # Ten loopback ports from the base: three APIs, three ingresses, the consumer's placement channel,
 # the store and two range providers.
@@ -1954,7 +2236,11 @@ if [[ -n ${rootfs} ]]; then
       && resize2fs "${mount_dir}/rootfs.ext4" \
       && chmod 0444 "${mount_dir}/rootfs.ext4"
   } > "${report_dir}/resize.log" 2>&1 || acc_die "the rootfs could not be grown to ${disk_gib} GiB: $(op_tail "${report_dir}/resize.log")"
-  acc_overlay_root "${mount_dir}/rootfs.ext4" "${mount_dir}" "${bin}"
+  # Built into a directory of its own (it must not exist yet); with --template-cache a root encoded
+  # before from the same bytes is copied from there.
+  [[ -z ${template_cache} ]] || export AGENTRUN_OVERLAY_CACHE=${template_cache}/overlay-roots
+  acc_overlay_root "${mount_dir}/rootfs.ext4" "${mount_dir}/overlay-root" "${bin}" > "${report_dir}/overlay-root.log" 2>&1 \
+    || acc_die "the rootfs did not become an overlay root: $(op_tail "${report_dir}/overlay-root.log")"
 else
   # A root encoded already, read where it lies: its objects sit beside its manifest.
   ACC_OVERLAY_MANIFEST=$(readlink -f "${root_manifest}")
@@ -1964,9 +2250,27 @@ fi
 [[ -n ${ACC_OVERLAY_MANIFEST:-} && -f ${ACC_OVERLAY_MANIFEST} ]] || acc_die "no overlay root manifest to name the template by"
 acc_note "template acceptance: ${ACC_OVERLAY_MANIFEST}"
 
+# ---- the application templates' kit, made from an OCI layout -----------------------------------
+if [[ -n ${aio_layout} ]]; then
+  acc_note "making the application templates' kit from ${aio_layout} (aio-kit.log)"
+  # Under --template-cache the kit outlives the run, keyed by the layout and its knobs.
+  kit_out=${template_cache:-${mount_dir}}/aio-kit
+  kit_args=(--oci "${aio_layout}" --out "${kit_out}" --bin "${bin}" --tenant accept01)
+  [[ -z ${aio_templates} ]] || kit_args+=(--templates "${aio_templates}")
+  [[ -z ${aio_data_mib} ]] || kit_args+=(--data-mib "${aio_data_mib}")
+  [[ -z ${aio_ready_secs} ]] || kit_args+=(--ready-secs "${aio_ready_secs}")
+  [[ -z ${aio_settle_secs} ]] || kit_args+=(--settle-secs "${aio_settle_secs}")
+  [[ -z ${dev_shm_mib} ]] || kit_args+=(--dev-shm-mib "${dev_shm_mib}")
+  scripts/lab/kit-app-templates.sh "${kit_args[@]}" > "${report_dir}/aio-kit.log" 2>&1 \
+    || acc_die "the application templates' kit was not made: $(op_tail "${report_dir}/aio-kit.log")"
+  aio_dir=$(readlink -f "${kit_out}/current")
+  op_aio_kit_check
+fi
+
 # ---- the node files and the host ---------------------------------------------------------------
 for node in "${nodes[@]}"; do node_config "${node}" "${rootfs_sources[0]}"; done
-(( ! remote_kill && ! control_kill )) || op_outage_scripts
+(( ! remote_kill && ! control_kill && ! verify_control_outage )) || op_outage_scripts
+op_remote_pid_script
 
 # ---- the nodes ---------------------------------------------------------------------------------
 op_nodes_start "${rootfs_sources[0]}"
@@ -1975,7 +2279,9 @@ op_nodes_start "${rootfs_sources[0]}"
 for rootfs_source in "${rootfs_sources[@]}"; do
   [[ ${rootfs_source} == "${nodes_source}" ]] || op_nodes_restart "${rootfs_source}"
   for realization in "${realizations[@]}"; do
-    if [[ ${rootfs_source} == remote && ${realization} != served ]]; then
+    # Any realization lets the node choose from both, as an API server's create asks; a remote
+    # root is always served, its only one.
+    if [[ ${rootfs_source} == remote && ${realization} == assembled ]]; then
       acc_note "rootfs=remote realization=${realization}: a remote root is always served; skipped"
       continue
     fi

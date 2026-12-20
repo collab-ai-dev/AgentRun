@@ -244,6 +244,14 @@ pub(crate) fn owe_stop<D: Driver + 'static>(
     crate::entry::encode::owe_encode_over(core, run.artifact_id, sandbox, parent)
 }
 
+/// Whether the checkpoint in `directory` holds its memory as a diff over a handoff's rounds:
+/// its own file holds only the pages written since their last set, so its memory is whole only
+/// over the chain its publication sealed over them. Read from the checkpoint itself, it stands
+/// whatever became of the encode the stop owed.
+pub(crate) fn is_diff_over_rounds<D: Driver + 'static>(core: &Core<D>, directory: &Path) -> bool {
+    matches!(core.driver.memory_diff_layout(directory), Ok(Some(_)))
+}
+
 /// Removes a pause's rounds once its checkpoint no longer needs them.
 pub(crate) fn remove_rounds(directory: &Path) {
     let dir = rounds_dir(directory);

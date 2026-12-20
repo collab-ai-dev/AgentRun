@@ -86,7 +86,14 @@ fn a_device_serves_its_backing_and_goes_away() {
     device
         .take_down(&control, &SystemClock, &turns, || Ok(()))
         .unwrap();
-    assert!(control.info(dev_id).is_err());
+    // The kernel gives a freed ID to the next device added, which a test running beside this one
+    // may add at once: the device this test marked is gone.
+    assert!(
+        !control
+            .info(dev_id)
+            .is_ok_and(|info| info.ublksrv_flags == mark.value()),
+        "the device is deleted"
+    );
 }
 
 /// A writable device over memory carries a filesystem: `mkfs.ext4` (with its discards) writes

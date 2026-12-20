@@ -38,6 +38,14 @@ pub(crate) struct KernelState {
     pub fail_taps: usize,
     /// Fail hub transactions of this kind.
     pub fail_hub: Option<&'static str>,
+    /// Fail the hub transaction of this kind once this many of its kind were applied.
+    pub fail_hub_after: Option<(&'static str, usize)>,
+    /// TAPs whose one queue a process outside the node holds: an attach to one is refused.
+    pub busy: BTreeSet<String>,
+    /// Every queue taken back from a VMM and kept.
+    pub taken_back: usize,
+    /// Fail the next lends of a queue.
+    pub fail_lends: usize,
     /// Fail sweeps.
     pub fail_sweep: bool,
     /// Fail root transactions of this kind, applying nothing.
@@ -117,6 +125,26 @@ struct FakeQueue {
     name: String,
     index: u32,
     state: Arc<Mutex<KernelState>>,
+    /// Whether the slot holds the queue: a found TAP holds none until it attaches at its first
+    /// need or takes one back.
+    held: Mutex<bool>,
+}
+
+impl FakeQueue {
+    /// Attaches the queue where the slot holds none: refused while an outside process holds the
+    /// TAP's one queue.
+    fn hold(&self) -> Result<(), BoxError> {
+        let mut held = self.held.lock();
+        if !*held {
+            let mut state = self.state.lock();
+            if state.busy.contains(&self.name) {
+                return Err(refused("the TAP's queue is attached (busy)"));
+            }
+            state.attached.push(self.name.clone());
+            *held = true;
+        }
+        Ok(())
+    }
 }
 
 fn descriptor() -> Result<OwnedFd, BoxError> {
@@ -129,16 +157,35 @@ impl SlotQueue for FakeQueue {
     }
 
     fn lend(&self) -> Result<OwnedFd, BoxError> {
+        {
+            let mut state = self.state.lock();
+            if state.fail_lends > 0 {
+                state.fail_lends -= 1;
+                return Err(refused("no copy of the queue"));
+            }
+        }
+        self.hold()?;
         descriptor()
     }
 
     fn reset(&self) -> Result<(), BoxError> {
-        Ok(())
+        self.hold()
     }
 
     fn destroy(self: Box<Self>) -> Result<(), BoxError> {
         self.state.lock().taps.remove(&self.name);
         Ok(())
+    }
+
+    fn take_back(&self, queue: OwnedFd) -> Result<bool, BoxError> {
+        drop(queue);
+        let mut held = self.held.lock();
+        if *held {
+            return Ok(false);
+        }
+        self.state.lock().taken_back += 1;
+        *held = true;
+        Ok(true)
     }
 }
 
@@ -147,13 +194,14 @@ fn refused(what: &str) -> BoxError {
 }
 
 impl FakeKernel {
-    fn queue(&self, name: &IfName) -> Box<dyn SlotQueue> {
+    fn queue(&self, name: &IfName, held: bool) -> Box<dyn SlotQueue> {
         let mut state = self.state.lock();
         state.next_index += 1;
         Box::new(FakeQueue {
             name: name.as_str().to_owned(),
             index: state.next_index,
             state: Arc::clone(&self.state),
+            held: Mutex::new(held),
         })
     }
 }
@@ -171,7 +219,7 @@ impl HubKernel for FakeKernel {
             }
             state.made += 1;
         }
-        Ok(self.queue(name))
+        Ok(self.queue(name, true))
     }
 
     fn attach_tap(&self, name: &IfName) -> Result<Box<dyn SlotQueue>, BoxError> {
@@ -180,9 +228,12 @@ impl HubKernel for FakeKernel {
             if !state.taps.contains(name.as_str()) {
                 return Err(refused("no such TAP"));
             }
+            if state.busy.contains(name.as_str()) {
+                return Err(refused("the TAP's queue is attached (busy)"));
+            }
             state.attached.push(name.as_str().to_owned());
         }
-        Ok(self.queue(name))
+        Ok(self.queue(name, true))
     }
 
     fn find_tap(&self, name: &IfName) -> Result<Box<dyn SlotQueue>, BoxError> {
@@ -193,12 +244,19 @@ impl HubKernel for FakeKernel {
             }
             state.found.push(name.as_str().to_owned());
         }
-        Ok(self.queue(name))
+        Ok(self.queue(name, false))
     }
 
     fn hub(&self, transaction: &Transaction, what: &'static str) -> Result<(), BoxError> {
         let mut state = self.state.lock();
         if state.fail_hub == Some(what) {
+            return Err(refused(what));
+        }
+        if let Some((kind, after)) = state.fail_hub_after
+            && kind == what
+            && state.hub.iter().filter(|done| **done == what).count() == after
+        {
+            state.fail_hub_after = None;
             return Err(refused(what));
         }
         state.hub.push(what);

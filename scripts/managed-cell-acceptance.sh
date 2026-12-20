@@ -204,6 +204,11 @@ while (( $# > 0 )); do
   esac
 done
 
+# Each node's network process runs under the deployed unit, with its descriptor store, so the hot
+# upgrade and the unit restart run. ACC_NET_UNIT=0 runs the bare process on a host that has no
+# systemd.
+export ACC_NET_UNIT="${ACC_NET_UNIT:-1}"
+
 # ---------------------------------------------------------------------------------------------
 # Which sections share a cell: the refusals are the specification of it.
 
@@ -378,6 +383,12 @@ node_link() { if (( $1 == 0 )); then echo "/run/ar-cell-${port_base}"; else echo
 node_log() { if (( $1 == 0 )); then echo "${report_dir}/node.log"; else echo "${report_dir}/$(node_stem "$1").log"; fi; }
 remote_log() { if (( $1 == 0 )); then echo "${report_dir}/remote.log"; else echo "${report_dir}/$(node_stem "$1")-remote.log"; fi; }
 net_log() { if (( $1 == 0 )); then echo "${report_dir}/net.log"; else echo "${report_dir}/$(node_stem "$1")-net.log"; fi; }
+peer_imports() { # <index>: the closures the node's remote process logged importing from a peer
+  local log
+  log="$(remote_log "$1")"
+  [[ -f "${log}" ]] || { echo 0; return; }
+  acc_log_plain "${log}" | grep -cF "a closure was imported from a peer"
+}
 node_toml() { echo "${config_dir}/$(node_stem "$1").toml"; }
 node_run() { echo "${mount_dir}/$(node_stem "$1")/run"; }
 node_url() { echo "${node_scheme}://127.0.0.1:$(node_api_port "$1")"; }
@@ -599,11 +610,17 @@ check() { # <description> <command...>: a step that passes when the command succ
   if "$@"; then acc_pass "${description}"; else acc_fail "${description}"; fi
 }
 
-status_is() { # <description> <expected regex> <actual>
-  if [[ "$3" =~ ^($2)$ ]]; then
+status_is() { # <description> <expected status code> <actual>: one exact code, never a choice of codes
+  # Returns non-zero on any other code, so a step that cannot go on past a refusal stops there.
+  if [[ ! "$2" =~ ^[0-9]{3}$ ]]; then
+    acc_fail "$1: a status check names one code, not ${2}"
+    return 1
+  fi
+  if [[ "$3" == "$2" ]]; then
     acc_pass "$1 ($3)"
   else
     acc_fail "$1: expected $2, got $3: $(head -c 400 "${last}" 2>/dev/null)"
+    return 1
   fi
 }
 
@@ -1256,8 +1273,10 @@ make_certificates() {
 }
 
 make_deny_file() {
-  # The shipped file minus the documentation ranges the DNS witness lives in.
-  grep -vxF -e '2001:db8::/32' -e '203.0.113.0/24' deploy/deny.always.example > "${config_dir}/deny.always"
+  # The shipped file minus the documentation ranges the DNS witness lives in, and the one the warm
+  # drill's egress policy and the e2b drill's inline policy name.
+  grep -vxF -e '2001:db8::/32' -e '203.0.113.0/24' -e '192.0.2.0/24' \
+    deploy/deny.always.example > "${config_dir}/deny.always"
   : > "${config_dir}/internal-allow.list"
   mkdir -p "${config_dir}/egress-policies"
 }
@@ -1491,6 +1510,8 @@ write_api_config() { # <file> <port> <replica id> <boot snapshot file>
     mc_toml_table "${f}" e2b
     acc_toml_set "${f}" e2b path_prefix "$(toml_str "${e2b_prefix}")"
     acc_toml_set "${f}" e2b sdk_domain "$(toml_str "${e2b_domain}")"
+  else
+    acc_toml_drop "${f}" e2b
   fi
   if (( replicas_drill )); then
     quota_mode=approx; quota_limit=12; degrade=local_rate_limit
@@ -1696,7 +1717,7 @@ start_store() {
   acc_wait_port "${store_port}" "$( (( store_replicas )) && echo store-proxy || echo store)" 120 \
     || acc_die "the store did not listen"
   mc_until 60 store_healthy || acc_die "the store does not answer /healthz"
-  (( tls )) && acc_unported "the store's hop under --tls" "agentrun-store serves cleartext only; it takes no TLS identity"
+  (( tls )) && acc_unported "agentrun-store over mutual TLS" "agentrun-store serves cleartext only: it takes no TLS identity or transport"
 }
 store_healthy() { [[ "$(mc_http "${work}/healthz.json" GET "${store_url}/healthz" -)" == 200 ]]; }
 stop_store() {
@@ -2120,9 +2141,9 @@ check_exit_snapshots() {
   elif [[ "${admin_started:-0}" == 1 ]]; then
     acc_fail "agentrun-admin wrote no exit metrics snapshot at ${snapshot}"
   fi
-  acc_unported "the store's exit metrics snapshot" "agentrun-store takes no exit metrics file"
-  acc_unported "the API server's exit metrics snapshot" "agentrun-api-server takes no exit metrics file"
-  acc_unported "the proxy's exit metrics snapshot" "agentrun-ingress takes no exit metrics file"
+  acc_unported "agentrun-store: the exit snapshot" "agentrun-store takes no metrics exit file"
+  acc_unported "agentrun-api-server: the exit snapshot" "agentrun-api-server's configuration has no [metrics] exit_file"
+  acc_unported "agentrun-ingress: the exit snapshot" "agentrun-ingress's configuration has no [metrics] exit_file"
   local k lost=""
   [[ -f "${report_dir}/host-loss/lost-node" ]] && lost="$(cat "${report_dir}/host-loss/lost-node")"
   for (( k = 0; k < nodes; k++ )); do
@@ -2130,7 +2151,7 @@ check_exit_snapshots() {
       acc_note "SKIP ${node_ids[k]}'s exit snapshot: the host-loss drill killed it"
       continue
     fi
-    acc_unported "${node_ids[k]:-$(node_stem "$k")}'s exit metrics snapshot" "agentrund writes no exit metrics snapshot"
+    acc_unported "the node's exit snapshot (${node_ids[k]:-$(node_stem "$k")})" "agentrund writes no exit snapshot beside its run state"
   done
 }
 
@@ -2171,11 +2192,6 @@ teardown() {
       acc_close_backings "$(node_run "$k")"
       acc_stop_checked "$(node_stem "$k")-remote"
     done
-    for (( k = 0; k < nodes; k++ )); do
-      acc_check_exit_log "$(node_stem "$k")"
-    done
-    acc_check_exit_log api-server
-    acc_check_exit_log admin
     [[ -d "${config_dir}" ]] && cp -r "${config_dir}" "${report_dir}/" 2>/dev/null
     [[ -d "${mount_dir}/metrics" ]] && cp -r "${mount_dir}/metrics" "${report_dir}/" 2>/dev/null
     acc_scratch_destroy "${vmm_binary}"
@@ -2247,7 +2263,7 @@ if (( paused_relief )); then
 fi
 if (( toolkits )); then
   status="$(store_call "${secrets}/store-admin-token" PUT /internal/v1/toolkits/hosts "{\"hosts\":[\"${host_v4}\"]}")"
-  status_is "the store takes the toolkit source allowlist" '200|204' "${status}"
+  status_is "the store takes the toolkit source allowlist" 200 "${status}"
 fi
 (( live_mounts || s3_origin )) && start_s3
 acc_tools_release "${bin}" "${origin_toml}" "${store_url}" "${secrets}/store-admin-token" cell-tools \
@@ -2320,7 +2336,7 @@ section_snapshot_source() {
   # a node restoring its own snapshot holds to exactly.
   status="$(node_admin 0 POST /v1/templates/acceptance/startup \
     "{\"vcpus\":${default_vcpus},\"mem_mib\":${default_mem_mib}}")"
-  status_is "the node builds its startup snapshot at the deployment's default shape" '200|201' "${status}"
+  status_is "the node builds its startup snapshot at the deployment's default shape" 200 "${status}"
   status="$(create "$(restore_body)")"
   status_is "a restore once the snapshot exists answers 201" 201 "${status}"
   acc_expect "it is served from the snapshot" snapshot "$(field served_from)"
@@ -2389,10 +2405,10 @@ section_dns_restore() {
   resolves_both "the restore" "${id}"
   check "the witness logged queries at its IPv4 address" eval 'witness_logged udp 4 && witness_logged tcp 4'
   status="$(pause "${id}" '{"retention":"node_local"}')"
-  status_is "a node-local pause is accepted" '200|202' "${status}"
+  status_is "a node-local pause answers" 200 "${status}"
   wait_state "${id}" paused 60 || acc_fail "the sandbox did not pause"
   status="$(resume "${id}")"
-  status_is "the resume answers" '200|202' "${status}"
+  status_is "the resume answers" 200 "${status}"
   wait_state "${id}" running 60 || acc_fail "the sandbox did not run again"
   resolves_eventually "after a node-local pause and resume" "${id}"
   stop_net "${k}"
@@ -2402,7 +2418,7 @@ section_dns_restore() {
     hot_upgrade "${k}"
     resolves_eventually "after a hot upgrade" "${id}"
   else
-    acc_note "SKIP a hot upgrade: it hands the network process's unit to a successor, and ACC_NET_UNIT is not 1"
+    acc_note "SKIP a hot upgrade: it hands the network process's unit to a successor, and ACC_NET_UNIT=0 was asked for"
   fi
   stop_control "${k}"
   start_control "${k}"
@@ -2643,8 +2659,6 @@ section_node_restart_plane_down() {
   else
     acc_fail "the ticket does not upgrade once the control process is back"
   fi
-  acc_unported "the network process's routes and control connection as metrics" \
-    "agentrund's network process exports neither its routes nor its control connection"
   restart_control_plane
 }
 
@@ -2724,14 +2738,13 @@ section_net_grace() {
   else
     acc_fail "traffic is still degraded after the network process came back"
   fi
-  acc_unported "the network process's being up as a metric" "agentrund exports no metric of its network process being up"
 }
 
 dialer_pid=""
 section_net_unit_restart() {
   acc_note "a network-process restart under its unit refuses no connection"
   if [[ "${ACC_NET_UNIT:-0}" != 1 ]]; then
-    acc_note "SKIP a network-process restart keeps its listeners only through its unit's descriptor store"
+    acc_note "SKIP a network-process restart keeps its listeners only through its unit's descriptor store, and ACC_NET_UNIT=0 was asked for"
     return
   fi
   local k unit old new ticket log deadline tls_spec=""
@@ -2802,10 +2815,10 @@ section_lifecycle() {
   # The tenant archives at once, and a cell with an origin commits that archive in well under a
   # second, before a poll sees the pause: these pauses stay on the node.
   status="$(pause "${first}" '{"retention":"node_local"}')"
-  status_is "a node-local pause is accepted" '200|202' "${status}"
+  status_is "a node-local pause answers" 200 "${status}"
   if wait_state "${first}" paused 60; then acc_pass "the sandbox paused on its node"; else acc_fail "the sandbox did not pause"; fi
   status="$(resume "${first}")"
-  status_is "a resume is accepted" '200|202' "${status}"
+  status_is "a resume answers" 200 "${status}"
   if wait_state "${first}" running 60; then acc_pass "the sandbox runs again"; else acc_fail "the sandbox did not resume"; fi
   k="$(owner_index "${first}")"
   k="${k:-0}"
@@ -2893,6 +2906,7 @@ section_vcpu_resize() {
   check_vcpu_size "${id}" 1
   status="$(resize "${id}" '{"vcpus":4}')"
   status_is "a resize to 4 vCPUs answers 200" 200 "${status}"
+  acc_expect "with the record at 4" 4 "$(jv "${last}" vcpus)"
   check_vcpu_size "${id}" 4
   guest "${id}" 'for c in /sys/devices/system/cpu/cpu[1-7]/online; do echo 1 > "$c"; done;
     for i in 1 2 3 4 5 6 7 8; do (while :; do :; done) & echo $! >> /tmp/spinners; done' > /dev/null
@@ -3015,10 +3029,10 @@ section_memory_grow() {
   wait_state "${id}" running 60
   # Less memory takes a stop.
   status="$(pause "${id}" '{"kind":"filesystem_only","retention":"node_local"}')"
-  status_is "a pause to the disk alone is accepted" '200|202' "${status}"
+  status_is "a pause to the disk alone answers" 200 "${status}"
   wait_state "${id}" paused 60
   status="$(resume "${id}" '{"mem_mib":640}')"
-  status_is "a resume of the disk alone at 640 MiB answers" '200|202' "${status}"
+  status_is "a resume of the disk alone at 640 MiB answers" 200 "${status}"
   wait_state "${id}" running 120
   sandbox_get "${id}" > /dev/null
   acc_expect "the record says 640 MiB" 640 "$(field mem_mib)"
@@ -3206,12 +3220,16 @@ artifact_state() { # <artifact id>
   jv "${last}" state
 }
 
+condemned_unported() { # <step> <the count the step reads>
+  acc_unported "$1" "agentrund's metrics have no $2"
+}
+
 section_collection() {
   (( collection )) || return
   acc_note "collection"
   local status artifact blob root blob_digest root_digest purged
   status="$(pause "${first}" '{"retention":"archived"}')"
-  status_is "the first sandbox's archive is accepted" '200|202' "${status}"
+  status_is "the first sandbox's archive is accepted" 202 "${status}"
   mc_until 120 eval "[[ \"\$(anchor \"${first}\" > /dev/null; jv \"\${last}\" state)\" == archived ]]" \
     || acc_fail "the first sandbox's anchor is not archived"
   anchor "${first}" > /dev/null
@@ -3238,10 +3256,13 @@ section_collection() {
   acc_expect "the enforcing condemnation deleted" true "$(jv - deleted <<< "${purged}")"
   acc_expect "it took no archive record" "[]" "$(jv - artifacts <<< "${purged}")"
   acc_expect "the archive its anchor holds survives, ready" ready "$(artifact_state "${artifact}")"
-  acc_unported "the node's condemnation holdings and touches" "agentrund exports no metric of the condemnations it holds or touches"
+  condemned_unported "the node let the purged observation go" "gauge of the condemnations it holds"
   status="$(resume "${first}")"
-  status_is "the archive resumes" '200|202' "${status}"
+  status_is "the archive resumes" 200 "${status}"
   wait_state "${first}" running 120 || acc_fail "the archived sandbox did not run again"
+  condemned_unported "no restore or publication touched what the node did not claim" \
+    "count of the condemned objects a restore or publication touched"
+  condemned_unported "no restore was refused" "count of the reads of a condemned object it refused"
   # The confirm follows the answer, unawaited.
   if mc_until 60 eval "[[ \"\$(artifact_state '${artifact}')\" == deleting ]]"; then
     acc_pass "the resumed archive's artifact goes deleting"
@@ -3310,37 +3331,65 @@ section_memory_shrink() {
     acc_fail "a shrinkable create was not served: $(head -c 300 "${last}")"
     return
   fi
+  sandbox_get "${id}" > /dev/null
+  acc_expect "its record says how its memory resizes" grow_and_shrink "$(field mem_resize.mode)"
   boot_kb="$(memtotal_kb "${id}")"
   status="$(resize "${id}" '{"mem_mib":2048}')"
   status_is "a grow to 2048 MiB answers 200" 200 "${status}"
+  if [[ "${boot_kb}" =~ ^[0-9]+$ ]]; then
+    acc_expect "the guest has 1536 MiB more" 1572864 "$(( $(memtotal_kb "${id}") - boot_kb ))"
+  else
+    acc_fail "the guest's MemTotal at boot did not read (${boot_kb:-nothing})"
+  fi
+  # Kept in memory: a guest's /dev/shm holds a quarter of what it has, so the drill gives it room
+  # for the file.
   md5="$(guest "${id}" 'mount -o remount,size=320m /dev/shm && head -c 268435456 /dev/urandom > /dev/shm/kept && md5sum /dev/shm/kept | cut -d" " -f1' | tr -d '\r')"
   [[ -n "${md5}" ]] || acc_fail "the guest wrote no kept file"
+  # The node checks the size against the boot shape: below the boot memory is unsupported (409).
   status="$(resize "${id}" '{"mem_mib":384}')"
-  status_is "a shrink below boot answers 409" 409 "${status}"
+  status_is "a shrink below what it booted with is refused" 409 "${status}"
   shrink_and_check "${id}" "booted" "${boot_kb}" "${md5}"
-  resize "${id}" '{"mem_mib":512}' > /dev/null
-  pause "${id}" '{"retention":"node_local"}' > /dev/null
-  wait_state "${id}" paused 60
-  resume "${id}" > /dev/null
-  wait_state "${id}" running 60
-  resize "${id}" '{"mem_mib":1024}' > /dev/null
+
+  # Paused at 1024 MiB; a memory restore of a grow_and_shrink boot runs at its paused size and is
+  # resized to the size its resume names.
+  status="$(pause "${id}" '{"retention":"node_local"}')"
+  status_is "a node-local pause of it answers" 200 "${status}"
+  wait_state "${id}" paused 60 || acc_fail "its pause did not finish: $(head -c 300 "${last}")"
+  status="$(resume "${id}" '{"mem_mib":512}')"
+  status_is "a resume that names less memory answers" 200 "${status}"
+  wait_state "${id}" running 60 || acc_fail "its resume did not finish: $(head -c 300 "${last}")"
+  sandbox_get "${id}" > /dev/null
+  acc_expect "and runs at it" 512 "$(field mem_mib)"
+  status="$(resize "${id}" '{"mem_mib":1024}')"
+  status_is "it grows again" 200 "${status}"
   shrink_and_check "${id}" "restored from a local image" "${boot_kb}" "${md5}"
+
   if (( origin )); then
     status="$(pause "${id}" '{"retention":"archived"}')"
-    status_is "an archived pause is accepted" '200|202' "${status}"
-    wait_state "${id}" paused 120
-    status="$(api POST "/v1/sandboxes/${id}/connect" '{}')"
-    acc_expect "an archived record reads explicit_resume_required until resumed" explicit_resume_required "$(field code)"
-    status="$(resume "${id}")"
-    status_is "the archive resumes" '200|202' "${status}"
-    wait_state "${id}" running 120
-    status="$(resize "${id}" '{"mem_mib":1536}')"
-    status_is "a grow to 1536 MiB after the archive answers 200" 200 "${status}"
-    shrink_and_check "${id}" "resumed from its archive" "${boot_kb}" "${md5}"
+    status_is "an archived pause of it is accepted" 202 "${status}"
+    # Paused is not archived: a resume before the archive commits is served from the node's local
+    # image, and what follows is about a resume of the archive.
+    if mc_until 120 anchor_state_is "${id}" archived; then
+      acc_pass "its archive commits"
+      status="$(api POST "/v1/sandboxes/${id}/connect" '{}')"
+      acc_expect "an archived record reads explicit_resume_required until resumed" explicit_resume_required "$(field code)"
+      status="$(resume "${id}" '{"mem_mib":1536}')"
+      status_is "a resume of its archive that names more memory answers" 200 "${status}"
+      if wait_state "${id}" running 120; then
+        sandbox_get "${id}" > /dev/null
+        acc_expect "and runs at it" 1536 "$(field mem_mib)"
+        shrink_and_check "${id}" "resumed from its archive" "${boot_kb}" "${md5}"
+      else
+        acc_fail "its resume did not finish: $(head -c 300 "${last}")"
+      fi
+    else
+      acc_fail "its archive did not commit within 120 s: the anchor reads $(anchor "${id}" > /dev/null; jv "${last}" state)"
+    fi
   else
     acc_note "SKIP a shrink of a sandbox resumed from its archive: this cell has no origin"
   fi
-  kill_sandbox "${id}" > /dev/null
+  status="$(kill_sandbox "${id}")"
+  status_is "the sandbox whose memory shrinks is killed" 200 "${status}"
 }
 
 section_first_reads() {
@@ -3379,12 +3428,37 @@ section_metrics() {
     status_is "$(node_stem "$k")'s /metrics answers its control token" 200 "${status}"
     scrape_check "$(node_stem "$k")" "${file}" agentrun_events_total agentrun_http_requests_total \
       agentrun_phase_duration_seconds agentrun_launch_plans agentrun_disk_pressure agentrun_native_marks_remaining
+    acc_unported "the node's /metrics: whether its network process is up" \
+      "agentrund's node metrics have no gauge of its network process's being up"
     url="$(acc_metrics_url "$(node_toml "$k")" network)"
     file="${work}/net-${k}.prom"
     status="$(mc_http "${file}" GET "${url}/metrics" -)"
     status_is "$(node_stem "$k")'s network process serves its metrics" 200 "${status}"
     scrape_check "$(node_stem "$k")'s network process" "${file}" agentrun_net_sessions_open
+    acc_unported "the network process's /metrics: its routes and its control connection" \
+      "agentrund's network process has no gauge of its routes or of its connection to the control process"
   done
+  # Each egress worker serves its metrics on a private socket beside its management socket
+  # (net/e/<worker>/management.metrics); one worker of each node is read.
+  local sock workers=0
+  for (( k = 0; k < nodes; k++ )); do
+    [[ -f "$(pid_file_of "$(node_stem "$k")")" ]] || continue
+    for sock in "$(node_run "$k")"/net/e/*/management.sock; do
+      [[ -S "${sock}" ]] || continue
+      workers=$(( workers + 1 ))
+      file="${work}/egress-${k}.prom"
+      if curl --max-time 5 -sS --fail --unix-socket "${sock%.sock}.metrics" \
+        http://localhost/metrics -o "${file}" 2> "${file}.err"; then
+        acc_pass "$(node_stem "$k")'s egress worker serves its metrics beside its management socket"
+        scrape_check "$(node_stem "$k")'s egress worker" "${file}" agentrun_egress_admissions \
+          agentrun_egress_flows_open agentrun_egress_flows_total agentrun_log_events_dropped_total
+      else
+        acc_fail "$(node_stem "$k")'s egress worker's metrics at ${sock%.sock}.metrics did not read: $(tail -1 "${file}.err")"
+      fi
+      break
+    done
+  done
+  (( workers > 0 )) || acc_note "SKIP an egress worker's /metrics: no node runs an egress worker"
   file="${work}/store.prom"
   status="$(mc_http "${file}" GET "${store_url}/internal/v1/metrics" "${secrets}/store-scraper-token")"
   status_is "the store's metrics answer the scraper's token" 200 "${status}"
@@ -3397,6 +3471,8 @@ section_metrics() {
   status="$(mc_http "${file}" GET "${api_url}/internal/v1/metrics" "${secrets}/metrics-scraper-token")"
   status_is "the API server's metrics answer the scraper's token" 200 "${status}"
   scrape_check "the API server" "${file}" agentrun_events_total
+  acc_unported "agentrun-api-server's /internal/v1/metrics: its policy snapshot's age, its template reads and its warm refills" \
+    "agentrun-api-server has no family of its policy snapshot's age, of its template reads or of its warm refills"
   status="$(mc_http "${work}/denied.json" GET "${api_url}/internal/v1/metrics" "${secrets}/node-identity-token")"
   status_is "the API server's metrics refuse a node's identity" 401 "${status}"
   file="${work}/proxy.prom"
@@ -3405,7 +3481,9 @@ section_metrics() {
   scrape_check "the proxy" "${file}" agentrun_events_total agentrun_http_requests_total agentrun_http_request_duration_seconds
   status="$(mc_http "${work}/denied.json" GET "${proxy_url}/metrics" -)"
   if [[ "${status}" != 200 ]]; then acc_pass "the proxy's public listener serves no /metrics (${status})"; else acc_fail "the proxy's public listener serves /metrics"; fi
-  acc_unported "the tenant's metrics through the CLI" "the agentrun CLI has no metrics command"
+  acc_unported "agentrun metrics --output" "the agentrun CLI has no metrics command"
+  acc_unported "the dump is private to its owner" "the agentrun CLI has no metrics command"
+  acc_unported "agentrun metrics --path against agentrun-store" "the agentrun CLI has no metrics command"
 }
 
 section_kill() {
@@ -3418,7 +3496,7 @@ section_kill() {
   url="$(mint_ingress "${first}")"
   ticket="$(mint_connect "${first}")"
   status="$(kill_sandbox "${first}")"
-  status_is "the first sandbox is killed" '200|204' "${status}"
+  status_is "the first sandbox is killed" 200 "${status}"
   if mc_until 30 eval "! upgraded '${k}' '${first}' '${ticket}'"; then
     acc_pass "after the kill a connect ticket reaches nothing"
   else
@@ -3521,8 +3599,8 @@ PY
 
 section_migration() {
   acc_note "migration"
-  acc_unported "a wait until every admitted node reported its capacity" \
-    "the API server logs no line when every admitted node has reported"
+  acc_unported "the API server has a capacity report from every node of the cell" \
+    "agentrun-api-server logs no line when every admitted node reports to it, and serves no view of the reports"
   sleep 15
   local id status k t before after mid expires
   if ! id="$(new_sandbox "$(boot_body)")"; then
@@ -3570,8 +3648,9 @@ section_migration() {
   # A move and a move back.
   anchor "${id}" > /dev/null
   expires="$(field expires_at)"
-  local api_log_size key
+  local api_log_size key imports_before
   api_log_size="$(stat -c %s "$(api_log)")"
+  imports_before="$(peer_imports "${t}")"
   key="move-${id}-$(acc_now_ms)"
   read -r status outcome <<< "$(move "${id}" "${t}" "" "${key}")"
   mid="$(cat "${work}/last-migration")"
@@ -3584,6 +3663,18 @@ section_migration() {
   else
     acc_fail "the API server logged no a handoff's target holds its closure"
   fi
+  acc_unported "and sealed the guest's memory at the stop with no join" \
+    "agentrund logs no line for a sealed memory layer, nor the pages its stop joined (join_pages)"
+  # The target imports the closure from the source while the guest is stopped; its remote process
+  # logs each import from a peer.
+  local imports
+  imports=$(( $(peer_imports "${t}") - imports_before ))
+  if (( imports > 0 )); then
+    acc_pass "the target imported the checkpoint from a peer"
+  else
+    acc_fail "the target imported the checkpoint from a peer: its remote process logged no import"
+  fi
+  acc_expect "the target imported it once" 1 "${imports}"
   if mc_until 20 eval "(( \$(roots_count ${k}) <= ${before} ))"; then acc_pass "no root is left on the source"; else acc_fail "roots are left on the source"; fi
   acc_expect "no custody attempt is left on the target" 0 "$(attempts_count "${t}")"
   anchor "${id}" > /dev/null
@@ -3643,6 +3734,8 @@ section_source_lost() { # <id>: the source is lost after the handoff committed
   # The handoff committed: the source is lost.
   kill -KILL "$(pid_of "$(node_stem "$k")")" "$(pid_of "$(node_stem "$k")-remote")" 2>/dev/null
   lost_at="$(acc_now_ms)"
+  acc_unported "the source was lost before the handoff settled on its target" \
+    "agentrun-api-server logs no line when a handoff settles on its target"
   kill -CONT "${target_remote}"
   migration_wait "${mid}" 240 > /dev/null
   acc_expect "the move completes from the target's own copy" completed "$(field status)"
@@ -3662,6 +3755,8 @@ section_source_lost() { # <id>: the source is lost after the handoff committed
   else
     acc_fail "the restarted source runs the moved sandbox (${state})"
   fi
+  acc_unported "a restarted node offers again the checkpoints it holds for peers" \
+    "agentrund writes no published/*.peer.json record and logs no line when it offers its held checkpoints again"
   # Placement weighs a node that came back once its next state frame arrived and its fault score
   # decayed.
   local deadline moved=0
@@ -3744,6 +3839,9 @@ section_handoff_stops() {
   else
     acc_fail "handoff stops: a move did not complete (handoff-stops.tsv)"
   fi
+  # The image column names the kind of move only.
+  acc_unported "handoff-stops.tsv's image column: whether a move's target restored over the part its rounds filled" \
+    "agentrund's line for an installed rounds' part (\"the rounds' part is sealed and installed\") names the checkpoint, never the migration"
   for id in "${ids[@]}"; do kill_sandbox "${id}" > /dev/null; done
   if mc_until 60 eval "(( \$(find '$(node_data_dir 0)'/flat-memory/images -mindepth 1 -maxdepth 1 2>/dev/null | wc -l) <= ${images_before} ))"; then
     acc_pass "handoff stops: no decoded image of a guest that left stays"
@@ -3760,7 +3858,8 @@ handoff_touch_ms() { # <id> <file>: the host-timed read of the file minus an emp
 }
 
 section_deepest_chain() {
-  acc_unported "the deepest chain" "agentrund logs no depth of the chain it encodes for a guest, and no fold of a handoff's first round"
+  acc_unported "a move of a guest at the deepest chain" \
+    "agentrund logs no depth (generations) of the memory chain it encodes for a guest, nor a fold of a handoff's first round"
   return
   # The intended steps, runnable once those lines exist: a climb to 63 of 64 generations by moving
   # a guest back and forth, then one more move that must fold the chain.
@@ -3785,7 +3884,7 @@ register_pushed() { # <name>: publishes the cell's template image and registers 
     > "${reg}" 2>> "${report_dir}/remote-image.log" || { acc_fail "agentrun-remote-image publish failed"; return 1; }
   local status
   status="$(api PUT "/v1/templates/${tenant_id}/$1" "$(cat "${reg}")")"
-  status_is "the template ${tenant_id}/$1 is registered" '200|201' "${status}"
+  status_is "the template ${tenant_id}/$1 is registered" 201 "${status}"
 }
 
 operation_wait() { # <operation id> [secs]: polls until it settles; prints the state
@@ -3811,7 +3910,9 @@ section_pushed_template() {
   pushed_at_hot
   pushed_at_head
   status="$(api PUT "/v1/templates/${tenant_id}/pushed/distribution" '{"level":"full"}')"
-  status_is "the template goes to full" '200|202' "${status}"
+  status_is "the template goes to full" 200 "${status}"
+  acc_unported "each node that holds the startup snapshot whole and did not build it decodes it into a flat image" \
+    "agentrund's line for a decode (\"a flat memory image is built\" chain= image=) names no checkpoint"
   if ! id="$(new_sandbox "{\"source\":{\"kind\":\"restore\",\"from\":{\"kind\":\"startup\"},\"template\":\"${tenant_id}/pushed\"}}")"; then
     acc_fail "a restore of the pushed template was not served: $(head -c 300 "${last}")"
     return
@@ -3827,6 +3928,10 @@ section_pushed_template() {
     else
       acc_fail "its source logged no a handoff's rounds ended with rounds 1 to 9"
     fi
+    acc_unported "and each of its rounds cut the guest's disk" \
+      "agentrund logs a round's refused cut (\"a round's root cut was refused\") only at debug, below the node's log filter"
+    acc_unported "its target placed the rounds into a part over its image of the template" \
+      "agentrund's line for it (\"the rounds' part is sealed and installed\" artifact= chain=) names no migration"
   done
   sum="$(guest "${id}" 'sha256sum /dev/shm/pushed | cut -d" " -f1' | tr -d '\r')"
   acc_expect "the 64 MiB the guest wrote is unchanged" "${before}" "${sum}"
@@ -3834,8 +3939,8 @@ section_pushed_template() {
 }
 
 pushed_at_hot() {
-  acc_unported "a pushed template at hot" \
-    "agentrund logs no word of whether a pushed startup checkpoint it laid out holds only the chain, and no line of how a restore maps a part over its base's device"
+  acc_unported "the template at hot, laid out on two nodes that did not build it, and guests moved there over its base's device" \
+    "agentrund's line for a pushed startup checkpoint it laid out (\"a pushed startup checkpoint is ready\" artifact=) does not say whether it holds only the memory chain, and no line says how a restore maps a part over its base's device"
   return
   # Two guests at hot must map one base device.
   api PUT "/v1/templates/${tenant_id}/pushed/distribution" '{"level":"hot"}' > /dev/null
@@ -3848,7 +3953,8 @@ pushed_at_hot() {
 }
 
 pushed_at_head() {
-  acc_unported "a template at head" "agentrund names no checkpoint in a decode's line"
+  acc_unported "the template at head, laid out on two nodes that did not build it, holding its chain and filling none of its data" \
+    "agentrund's line for a pushed startup checkpoint it laid out (\"a pushed startup checkpoint is ready\" artifact=) does not say whether it holds only the memory chain, and no line names a chain's fill by its job (job=memory-...)"
   return
   # Holders fill none of a chain at head.
   api PUT "/v1/templates/${tenant_id}/pushed/distribution" '{"level":"head"}' > /dev/null
@@ -3856,8 +3962,8 @@ pushed_at_head() {
 }
 
 section_live_mounts_migration() {
-  acc_unported "live mounts with a migration" \
-    "the public API's mount declaration names no access, subpath, secret_ref, cache_secs or cache_lookups, and its live_fs no hold_budget_ms"
+  acc_unported "live mounts" \
+    "the public API's mount declaration (source.kind provider, access, subpath, secret_ref) names no cache_secs or cache_lookups, and its live_fs no hold_budget_ms"
   local live_mounts_ported=0
   (( live_mounts_ported )) || return
   # The intended steps: a guest with a shared-write mount of the livemount bucket moves with an
@@ -3868,6 +3974,10 @@ section_live_mounts_migration() {
   move "${id}" "$(next_node "$(owner_index "${id}")")" > /dev/null
   acc_expect "the mount follows the move" before "$(guest "${id}" 'cat /mnt/live/moved.txt' | tr -d '\r')"
   kill_sandbox "${id}" > /dev/null
+}
+
+policy_reads_unported() { # <step>
+  acc_unported "$1" "agentrund's metrics count no inline network policy reads by their source (closure, control_plane)"
 }
 
 section_inline_policy() {
@@ -3884,12 +3994,19 @@ section_inline_policy() {
   read -r status _ <<< "$(move "${id}" "${t}")"
   acc_expect "it moves to a node that never held the policy" completed "${status}"
   resolves_both "after the move" "${id}"
+  policy_reads_unported "its new node read the policy from the checkpoint's closure"
+  local i
+  for (( i = 0; i < nodes; i++ )); do
+    policy_reads_unported "${node_ids[i]} read no inline policy from the control plane"
+  done
   pause "${id}" '{"retention":"archived"}' > /dev/null
   wait_state "${id}" paused 120 || acc_fail "the inline-policy sandbox did not archive"
   resume "${id}" > /dev/null
   wait_state "${id}" running 120 || acc_fail "the inline-policy sandbox did not resume"
   resolves_both "after an archive and a resume" "${id}"
-  acc_unported "inline-policy reads by source" "agentrund exports no count of inline-policy reads by source (closure, control plane)"
+  for (( i = 0; i < nodes; i++ )); do
+    policy_reads_unported "${node_ids[i]} read no inline policy from the control plane"
+  done
   sleep 3
   local status
   status="$(api GET "/v1/sandboxes/${id}/usage")"
@@ -3936,7 +4053,7 @@ section_evacuation() {
   status="$(mc_http "${work}/e.json" POST "${api_url}/internal/v1/evacuations" - "{\"node_id\":\"${node_ids[victim]}\",\"deadline_secs\":180}")"
   status_is "an evacuation with no credential answers 401" 401 "${status}"
   status="$(node_admin "${victim}" POST /v1/drain '{}')"
-  status_is "the victim is drained" '200|202|204' "${status}"
+  status_is "the victim is drained" 200 "${status}"
   # The API server learns of the drain from the node's next state frame.
   if mc_until 60 eval "[[ \"\$(evacuate '${node_ids[victim]}')\" == 202 ]]"; then
     acc_pass "the evacuation is accepted once the drain is heard"
@@ -3967,6 +4084,8 @@ section_evacuation() {
     local owner
     owner="$(anchor_owner "${paused_id}")"
     if [[ -n "${owner}" && "${owner}" != "${node_ids[victim]}" ]]; then acc_pass "its anchor followed it to ${owner}"; else acc_fail "its anchor is at ${owner:-nothing}"; fi
+    acc_unported "and its new node started no VM for it" \
+      "agentrund logs no line when it keeps a handed-over checkpoint as a paused sandbox without a VM"
     resume "${paused_id}" > /dev/null
     if wait_state "${paused_id}" running 120; then acc_pass "it resumes on another node"; else acc_fail "it did not resume after the evacuation"; fi
   fi
@@ -3991,11 +4110,11 @@ section_evacuation() {
     if [[ "$(owner_index "${id}")" != "${victim}" ]]; then acc_pass "nothing is placed on the drained node after its restart"; else acc_fail "a create was placed on the drained node"; fi
     kill_sandbox "${id}" > /dev/null
   fi
-  node_admin "${victim}" DELETE /v1/drain > /dev/null
+  status_is "the drained node is undrained" 200 "$(node_admin "${victim}" DELETE /v1/drain)"
   # Placement ranks nodes by the host memory each measured, and the drill's nodes share one host:
   # every other node is drained so a create can land only on the undrained one.
   for (( k = 0; k < nodes; k++ )); do
-    (( k == victim )) || node_admin "$k" POST /v1/drain '{}' > /dev/null
+    (( k == victim )) || status_is "node ${k} is drained for the placement check" 200 "$(node_admin "$k" POST /v1/drain '{}')"
   done
   local landed=0
   deadline=$(( $(acc_now_ms) + 20000 ))
@@ -4008,8 +4127,9 @@ section_evacuation() {
     sleep 2
   done
   if (( landed )); then acc_pass "an undrained node takes a create within 20 s"; else acc_fail "the undrained node took no create within 20 s"; fi
+  # Every later step places on these nodes again.
   for (( k = 0; k < nodes; k++ )); do
-    (( k == victim )) || node_admin "$k" DELETE /v1/drain > /dev/null
+    (( k == victim )) || status_is "node ${k} is undrained after the placement check" 200 "$(node_admin "$k" DELETE /v1/drain)"
   done
   for id in "${ids[@]}"; do kill_sandbox "${id}" > /dev/null; done
 }
@@ -4039,6 +4159,16 @@ publish_toolkit() { # <source url> [format]: a toolkit whose files are 1000:1000
 
 export_toolkit() { # <sandbox> <toolkit> <name>: prints the status; the exports in ${last}
   api POST "/v1/sandboxes/$1/exports" "{\"toolkit\":\"$2\",\"as\":\"$3\"}"
+}
+
+# delete_toolkit <toolkit> <what>: a deletion later steps count on, since a tenant holds five
+# toolkits: anything but 200 fails, saying what it was for. A toolkit that never published (an
+# empty ID, already failed) is skipped.
+delete_toolkit() {
+  [[ -n "$1" ]] || return 0
+  local status
+  status="$(api DELETE "/v1/toolkits/$1")"
+  [[ "${status}" == 200 ]] || acc_fail "$2: the deletion of toolkit $1 answered ${status}, not 200: $(head -c 300 "${last}")"
 }
 
 guest_put() { # <id> <guest path> <local file>: copies a file into the guest
@@ -4246,7 +4376,7 @@ section_toolkits() {
 
   acc_note "toolkits: a pause to the disk alone and a cold boot"
   status="$(pause "${id}" '{"kind":"filesystem_only","retention":"node_local"}')"
-  status_is "a pause to the disk alone is accepted" '200|202' "${status}"
+  status_is "a pause to the disk alone answers" 200 "${status}"
   wait_state "${id}" paused 120 || acc_fail "the toolkit guest did not pause to its disk"
   status="$(resume "${id}")"
   status_is "the cold boot answers" 200 "${status}"
@@ -4296,7 +4426,7 @@ section_toolkits() {
       else
         status_is "the 17th export is refused" 409 "${status}"
       fi
-      api DELETE "/v1/toolkits/${kit}" > /dev/null
+      delete_toolkit "${kit}" "kit-${i}, deleted once exported"
     done
     acc_expect "the guest lists 16 exports" 16 "$(guest "${restored}" 'ls /mnt/exports | wc -l' | tr -d '\r ')"
     kill_sandbox "${restored}" > /dev/null
@@ -4304,7 +4434,7 @@ section_toolkits() {
     acc_fail "a restore with a toolkit mount was not served: $(head -c 300 "${last}")"
   fi
   kill_sandbox "${id}" > /dev/null
-  for kit in "${harness}" "${model}" "${skilltar}"; do api DELETE "/v1/toolkits/${kit}" > /dev/null; done
+  for kit in "${harness}" "${model}" "${skilltar}"; do delete_toolkit "${kit}" "the toolkits section's end"; done
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -4403,7 +4533,7 @@ PY
   done
   acc_note "MEASURE toolkit measure: egress workers with ${#ids[@]} sandboxes, eight of them mounting: $(egress_footprint)"
   for id in "${ids[@]}"; do kill_sandbox "${id}" > /dev/null; done
-  for id in "${skill}" "${harness}"; do api DELETE "/v1/toolkits/${id}" > /dev/null; done
+  for id in "${skill}" "${harness}"; do delete_toolkit "${id}" "the toolkit measure's end"; done
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -4838,9 +4968,11 @@ section_replicas() {
   start_api_bare 2 && mc_until 120 api_ready 2 || acc_fail "the second replica is not ready with Redis stopped"
   status="$(create_on 2)"
   status_is "a replica started with Redis stopped serves a create on its local bucket" 201 "${status}"
+  acc_unported "and says that Redis does not answer" "agentrun-api-server logs no line when Redis does not answer"
   first_guest="$(field sandbox_id)"
   [[ -n "${first_guest}" ]] && ids+=("${first_guest}")
   start_redis
+  acc_unported "the replica connects once Redis answers" "agentrun-api-server logs no line when it connects to Redis"
 
   # The replica writes its boot snapshot every two seconds; one taken before the store stops is
   # what it boots from.
@@ -4863,6 +4995,8 @@ section_replicas() {
   fi
   start_store
   mc_until 120 api_ready 2 || acc_fail "the second replica is not ready once the store is back"
+  acc_unported "the replica registers its tenants once the store returns" \
+    "agentrun-api-server logs no line once every tenant it started from its boot snapshot is registered"
 
   acc_note "replicas: a tenant bearer rotated on disk"
   old_token="${work}/tenant-token.old"
@@ -4899,8 +5033,16 @@ section_replicas() {
     status="$(create_on "${k}" "${secrets}/tenant-extra-token")"
     status_is "replica ${k} places the appended tenant's create" 201 "${status}"
     id="$(field sandbox_id)"
-    [[ -n "${id}" ]] && mc_http "${work}/extra-kill.json" DELETE "$(replica_url "${k}")/v1/sandboxes/${id}" \
-      "${secrets}/tenant-extra-token" > /dev/null
+    if [[ -n "${id}" ]]; then
+      # Another tenant's sandbox is absent, never denied: the cell's tenant reads it as 404.
+      status="$(mc_http "${work}/foreign.json" GET "$(replica_url "${k}")/v1/sandboxes/${id}" "${secrets}/tenant-token")"
+      status_is "replica ${k} answers another tenant's sandbox 404" 404 "${status}"
+      status="$(mc_http "${work}/foreign.json" POST "$(replica_url "${k}")/v1/sandboxes/${id}:pause" \
+        "${secrets}/tenant-token" '{"retention":"node_local"}')"
+      status_is "replica ${k} answers a pause of another tenant's sandbox 404" 404 "${status}"
+      status="$(mc_http "${last}" DELETE "$(replica_url "${k}")/v1/sandboxes/${id}" "${secrets}/tenant-extra-token")"
+      status_is "replica ${k} ends the appended tenant's sandbox for its owner" 200 "${status}"
+    fi
   done
   for k in 1 2; do
     boot="${mount_dir}/api-boot.json"
@@ -4918,12 +5060,16 @@ section_replicas() {
   start_admin
   sleep 10
   if acc_alive admin; then acc_pass "the admin worker keeps running with Redis stopped"; else acc_fail "the admin worker ended with Redis stopped: $(acc_log_plain "${report_dir}/admin.log" | tail -2 | tr '\n' ' ')"; fi
+  acc_unported "and says that Redis does not answer" "agentrun-admin logs no line when Redis does not answer"
+  acc_unported "its quota round fails and says so while Redis is away" \
+    "agentrun-admin counts no failed quota round, and logs one only at debug (\"the quota reconcile failed\")"
   start_redis
   if mc_until 60 reconciled; then
     acc_pass "it reconciles quota once Redis returns (agentrun_admin_quota_reconciles_total $(admin_reconciles))"
   else
     acc_fail "agentrun_admin_quota_reconciles_total is $(admin_reconciles) a minute after Redis returned"
   fi
+  acc_unported "agentrun-admin connects once Redis answers" "agentrun-admin logs no line when it connects to Redis"
 
   acc_note "replicas: a reset from scratch"
   stop_admin
@@ -5005,6 +5151,15 @@ print(count)
 PY
 }
 
+drive_holders() { # <hex>: how many live nodes hold the tools image of that digest in their pool
+  local k n=0
+  for (( k = 0; k < nodes; k++ )); do
+    node_up "$k" || continue
+    [[ -f "$(tools_pool "$k")/$1.img" ]] && n=$(( n + 1 ))
+  done
+  echo "${n}"
+}
+
 pool_inodes() { # every live node's tools images, "<path> <inode>" a line
   local k
   for (( k = 0; k < nodes; k++ )); do
@@ -5040,8 +5195,17 @@ section_tools_release() {
   acc_expect "the same registration again pins the second release" cell-tools-2 "$(field tools_release)"
   v2="$(field version)"
   acc_expect "it is the next version" "$(( v1 + 1 ))" "${v2}"
-  acc_unported "every node holds a newly activated tools release by the push" \
-    "agentrund keeps only the templates of a target push and drops its tools images; its pool fills only when a pinned template starts or is pulled"
+  # The push places the second release's drive in every node's tools pool within a pass of
+  # agentrun-admin, though no template of the push pinned it when it was staged.
+  local hex held
+  hex="$(sha256sum "${second}" | cut -d' ' -f1)"
+  for (( k = 0; k < nodes; k++ )); do
+    node_up "$k" || continue
+    held=0
+    mc_until 60 test -f "$(tools_pool "$k")/${hex}.img" && held=1
+    acc_expect "${node_ids[k]:-$(node_stem "$k")} holds the second release's drive by the push" 1 "${held}"
+  done
+  acc_expect "no guest runs the second release's drive yet" 0 "$(holding "${second}")"
 
   if id="$(boot_version "${ref}@${v1}")"; then
     acc_expect "a boot of version ${v1} runs no guest on the second drive" 0 "$(holding "${second}")"
@@ -5090,11 +5254,14 @@ section_tools_release() {
   status_is "the template's distribution is withdrawn" 200 "${status}"
   status="$(store_call "${secrets}/store-admin-token" POST /internal/v1/tools-releases/cell-tools-2:retire)"
   status_is "the second release is retired" 200 "${status}"
-  acc_unported "every node evicts a retired release's image within 60 s, and a boot of its version fetches it again" \
-    "agentrund removes no image from its tools pool: nothing evicts an image no release holds"
+  local evicted=0
+  mc_until 60 eval "(( \$(drive_holders ${hex}) == 0 ))" && evicted=1
+  acc_expect "every node evicted the retired release's drive once the push dropped it" 1 "${evicted}"
   if id="$(boot_version "${ref}@${v2}")"; then
-    acc_pass "a version pinning the retired release still boots"
-    kill_sandbox "${id}" > /dev/null
+    acc_expect "a boot of version ${v2}, which still pins it, fetches it again and runs it" 1 "$(holding "${second}")"
+    acc_expect "and a node holds it again" 1 "$(( $(drive_holders "${hex}") > 0 ))"
+    status="$(kill_sandbox "${id}")"
+    status_is "the boot of the retired release is killed" 200 "${status}"
   else
     acc_fail "a version pinning the retired release did not boot: $(tail -1 "${report_dir}/creates.log")"
   fi
@@ -5114,6 +5281,8 @@ section_tools_release() {
     stop_control "$k"
     start_control "$k" "${ACC_NODE_MINOR_BIN}"
   done
+  acc_unported "every node runs a build of the same agent wire major at a newer minor" \
+    "agentrund logs no line naming the agent wires it speaks (agent_wires=)"
   if [[ -n "${paused}" ]]; then
     resume "${paused}" > /dev/null
     if wait_state "${paused}" running 120 && [[ "$(guest "${paused}" 'echo answered' | tr -d '\r')" == answered ]]; then
@@ -5210,6 +5379,9 @@ section_join_warmed() {
     "$(jpy "${report}" 'len([i for i in d["items"] if i["kind"] == "template" and i["state"] == "held"])')"
   acc_expect "it holds every pushed toolkit" "${ntoolkits}" \
     "$(jpy "${report}" 'len([i for i in d["items"] if i["kind"] == "toolkit" and i["state"] == "held"])')"
+  acc_unported "a startup snapshot laid out, and its fills in" \
+    "agentrund's warm-up report lists templates and toolkit images only, no startup snapshot or fill"
+  acc_unported "the tools image the templates pin" "agentrund's warm-up report lists no tools image"
   local hex
   hex="$(jpy "${pushed}" 'd["toolkits"][0]["digest"].split(":")[-1]' 2>/dev/null)"
   [[ -n "${hex}" ]] && kit_image="$(find "${mount_dir}/${stem}" -path '*/toolkits/*' -name "*${hex}*" -type f 2>/dev/null | head -1)"
@@ -5218,6 +5390,8 @@ section_join_warmed() {
   live_nodes="${nodes}"
   if mc_until 120 join_held "${j}" "${ntemplates}"; then
     acc_pass "started for real, ${stem} holds every template at its first push (${ntemplates})"
+    acc_unported "its remote process fetched nothing from a source for the set" \
+      "agentrund's remote process counts no bytes its reads fetched from a source"
   else
     acc_fail "${stem} holds $(metric_value "${work}/join.prom" agentrun_template_targets 'state="held"') of ${ntemplates} templates"
   fi
@@ -5238,6 +5412,10 @@ section_join_warmed() {
   else
     acc_fail "the warm-up laid out no toolkit image under ${mount_dir}/${stem}"
   fi
+  # A restart of the joined node.
+  acc_unported "the node keeps every template it pulled across the restart" \
+    "agentrund logs no line when a saved template is not held again"
+  acc_unported "and pulls none again" "agentrund logs no line when it pulls a registered template"
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -5279,6 +5457,11 @@ export_cell() {
   if (( warm || fault || burst || e2b )) && [[ -z "${ACC_OVERLAY_OBJECTS:-}" ]]; then
     acc_overlay_root "${mount_dir}/rootfs.ext4" "${mount_dir}/overlay-cell" "${bin}" \
       || acc_fail "the cell's template image was not encoded for its sub-drill"
+  fi
+  # A sub-drill that cannot register its template cannot run.
+  if (( warm || fault || burst || e2b )); then
+    [[ -n "${ACC_OVERLAY_OBJECTS:-}" ]] && acc_overlay_digest "${ACC_OVERLAY_OBJECTS}" > /dev/null \
+      || acc_die "the cell has no encoded template image for its sub-drill to register"
   fi
   export CELL_API_ENDPOINT="${api_url}" CELL_TENANT_TOKEN_FILE="${secrets}/tenant-token"
   # A sub-drill speaks to an API that answers over TLS through the cell's authority.
@@ -5333,8 +5516,57 @@ export_cell() {
   export CELL_E2B_REACH_NAME="${CELL_E2B_REACH_NAME:-example.com}"
 }
 
+envd_sampled() { # <id>: the sandbox's usage carries the SDK daemon's figures
+  [[ "$(api GET "/v1/sandboxes/$1/usage")" == 200 && -n "$(jv "${last}" envd.cpu_count)" ]]
+}
+
+e2b_inline_archived_resume() { # after the e2b drill, which registered its template e2b
+  acc_note "an e2b sandbox with an inline policy, archived and resumed"
+  local id status i file="${work}/e2b-inline.json" metrics="${work}/e2b-metrics.json"
+  status="$(mc_http "${file}" POST "${api_url}${e2b_prefix}/sandboxes" - \
+    '{"templateID":"e2b","timeout":300,"network":{"denyOut":["192.0.2.0/24"]}}' \
+    -H "X-API-KEY: $(cat "${secrets}/e2b-key")")"
+  status_is "an e2b create that narrows its egress answers" 201 "${status}"
+  [[ "${status}" == 201 ]] || { acc_note "$(head -c 300 "${file}")"; return; }
+  id="$(jv "${file}" sandboxID)"
+  mc_until 60 envd_sampled "${id}" || acc_fail "its usage carries no figures of the SDK daemon: $(head -c 300 "${last}")"
+  status="$(mc_http "${metrics}" GET "${api_url}${e2b_prefix}/sandboxes/${id}/metrics" - "" \
+    -H "X-API-KEY: $(cat "${secrets}/e2b-key")")"
+  status_is "its e2b metrics answer" 200 "${status}"
+  if [[ "$(jpy "${metrics}" 'len(d) == 1 and d[0]["cpuCount"] >= 1 and d[0]["memTotal"] > 0' 2>/dev/null)" == True ]]; then
+    acc_pass "as one sample of the SDK daemon's figures"
+  else
+    acc_fail "the e2b metrics are not one sample of the daemon's figures: $(head -c 300 "${metrics}")"
+  fi
+  status="$(pause "${id}" '{"retention":"archived"}')"
+  status_is "it pauses into an archive" 202 "${status}"
+  mc_until 120 anchor_state_is "${id}" archived
+  acc_expect "and is archived" archived "$(jv "${last}" state)"
+  status="$(resume "${id}")"
+  status_is "its resume from the archive answers" 200 "${status}"
+  if wait_state "${id}" running 120; then
+    acc_pass "and the sandbox runs again"
+  else
+    acc_fail "the archived e2b sandbox did not resume: $(head -c 300 "${last}")"
+  fi
+  for (( i = 0; i < nodes; i++ )); do
+    policy_reads_unported "${node_ids[i]} read no inline policy from the control plane"
+  done
+  status="$(kill_sandbox "${id}")"
+  status_is "the e2b sandbox with an inline policy is ended" 200 "${status}"
+}
+
 # ---------------------------------------------------------------------------------------------
-# The run: the other nodes join, the default path, then at most one mode that ends the run.
+# The run: the first create and the node's own snapshot with one node, the other nodes join, then
+# either one mode that ends the run or the default path.
+
+# The first node alone: the first create lands on it, and the restores of the startup snapshot it
+# builds are placed on it.
+live_nodes=1
+section_first_create
+section_snapshot_source
+section_dns_restore
+section_recorded_restore
 
 live_nodes="${nodes}"
 (( join_warmed )) && live_nodes=$(( nodes - 1 ))
@@ -5344,12 +5576,42 @@ for (( k = 1; k < nodes; k++ )); do
   start_node "$k"
 done
 (( nodes > 1 )) && acc_note "the cell has ${nodes} nodes: ${node_ids[*]}"
-(( collection_skipped )) && acc_note "SKIP the collection: it runs on one node, and this cell has ${nodes}"
 
-section_first_create
-section_snapshot_source
-section_dns_restore
-section_recorded_restore
+# A mode runs from the cell as it stands now and ends the run; the teardown (on EXIT) records
+# the result.
+if (( migration || warm || e2b || fault || burst || host_loss || replicas_drill || store_drill || lifecycle )); then
+  export_cell
+  if (( migration )); then
+    section_migration
+  elif (( warm )); then
+    sub_drill --warm scripts/managed-cell-warm-acceptance.sh
+    section_tools_release
+    (( join_warmed )) && section_join_warmed
+    (( toolkit_measure )) && section_toolkit_measure
+  elif (( e2b )); then
+    sub_drill --e2b scripts/managed-cell-e2b-acceptance.sh
+    e2b_inline_archived_resume
+  elif (( fault )); then
+    sub_drill --fault scripts/managed-cell-fault-acceptance.sh
+  elif (( burst )); then
+    # The bursts count the cell's room from none, so the first sandbox is ended before they start.
+    status="$(kill_sandbox "${first}")"
+    status_is "the first sandbox is ended so the bursts start from none" 200 "${status}"
+    sub_drill --burst scripts/managed-cell-burst-acceptance.sh "${placement[@]/#/--placement=}"
+  elif (( host_loss )); then
+    sub_drill --host-loss scripts/replica-acceptance.sh
+  elif (( replicas_drill )); then
+    section_replicas
+  elif (( store_drill )); then
+    section_store_drill
+  elif (( lifecycle )); then
+    section_lifecycle_races
+  fi
+  exit 0
+fi
+
+# The default path.
+(( collection_skipped )) && acc_note "SKIP the collection: it runs on one node, and this cell has ${nodes}"
 section_recorded_after_end
 section_silent_node
 section_tag_twice
@@ -5369,28 +5631,4 @@ section_memory_shrink
 section_first_reads
 section_metrics
 section_kill
-
-export_cell
-if (( migration )); then
-  section_migration
-elif (( warm )); then
-  sub_drill --warm scripts/managed-cell-warm-acceptance.sh
-  section_tools_release
-  (( join_warmed )) && section_join_warmed
-  (( toolkit_measure )) && section_toolkit_measure
-elif (( e2b )); then
-  sub_drill --e2b scripts/managed-cell-e2b-acceptance.sh
-elif (( fault )); then
-  sub_drill --fault scripts/managed-cell-fault-acceptance.sh
-elif (( burst )); then
-  sub_drill --burst scripts/managed-cell-burst-acceptance.sh "${placement[@]/#/--placement=}"
-elif (( host_loss )); then
-  sub_drill --host-loss scripts/replica-acceptance.sh
-elif (( replicas_drill )); then
-  section_replicas
-elif (( store_drill )); then
-  section_store_drill
-elif (( lifecycle )); then
-  section_lifecycle_races
-fi
 # The teardown (on EXIT) stops the cell and prints the result.

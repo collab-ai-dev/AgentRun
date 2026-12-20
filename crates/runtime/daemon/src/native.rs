@@ -35,7 +35,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use agentrun_error::BoxError;
-use agentrun_identity::{ExecutionId, NodeId, OperationId, SandboxId, SemanticDigest, Uuid};
+use agentrun_identity::{
+    BackendId, ExecutionId, NodeId, OperationId, SandboxId, SemanticDigest, Uuid,
+};
 use agentrun_net::nft::model::Transaction;
 use agentrun_net::{
     AdmissionMark, Binding, FragmentLimits, GATEWAY_MAC, GUEST_MAC, GuestLink, HostNames,
@@ -621,10 +623,18 @@ pub(crate) fn state_held_slots(slots: &SlotBook, topology: &SlotTopology) -> usi
                 .claimed(&sandbox)
                 .map(|(_, claimed)| (sandbox, claimed))
         })
-        .filter(|(sandbox, claimed)| {
-            topology.slot_bound(*sandbox, &claimed.tap, &claimed.generation)
-        })
+        .filter(|(sandbox, claimed)| state_slot(topology, *sandbox, claimed))
         .count()
+}
+
+/// States a slot's facts to the plane; a slot whose hub is not found is logged, since its
+/// admissions name no hub and their worker refuses them. Answers whether it was stated.
+fn state_slot(topology: &SlotTopology, sandbox: SandboxId, claimed: &Claimed) -> bool {
+    let stated = topology.slot_bound(sandbox, &claimed.tap, &claimed.generation);
+    if !stated {
+        tracing::warn!(%sandbox, tap = %claimed.tap, "a slot's hub was not found: its admissions name no hub");
+    }
+    stated
 }
 
 fn component(what: &str) -> impl FnOnce(BoxError) -> BoxError + '_ {
@@ -812,34 +822,53 @@ impl NativeNetwork {
             return None;
         }
         let pass = SweepPass::new(generations.clone());
-        let mut deleted = match self.kernel.sweep(&pass) {
-            Ok(()) => true,
-            Err(error) => {
-                tracing::warn!(%error, "a sweep pass failed: its generations wait for the next");
-                false
-            }
-        };
-        if deleted {
-            // Whatever a failed step left of the generations' elements, in the hub and in the
-            // policy table.
-            let mut hub = Transaction::new();
-            for generation in &generations {
-                hub.append(self.tables.retire(generation));
-            }
-            if let Err(error) = self.kernel.hub(&hub, "a sweep's hub elements") {
-                tracing::warn!(%error, "a sweep's hub elements were not removed");
-                deleted = false;
-            }
-            let purges = self.policy.lock().purge(&generations);
-            for purge in purges {
-                if let Err(error) = self.kernel.root(&purge, "a sweep's policy elements") {
-                    tracing::warn!(%error, "a sweep's policy elements were not removed");
-                    deleted = false;
-                }
+        if let Err(error) = self.kernel.sweep(&pass) {
+            tracing::warn!(%error, "a sweep pass failed: its generations wait for the next");
+            self.slots.swept(&generations, false);
+            return Some(false);
+        }
+        // Whatever a failed step left of the generations' elements, in the hub and in the policy
+        // table, `PURGE_BATCH` generations a transaction: a pass of thousands in one batch
+        // outgrows the netlink socket's buffer and fails whole, every pass after it larger
+        // still. A chunk that fails sends only its own generations to the next pass.
+        let mut done = Vec::with_capacity(generations.len());
+        let mut failed = Vec::new();
+        for chunk in generations.chunks(agentrun_net::PURGE_BATCH) {
+            if self.retire_elements(chunk) {
+                done.extend_from_slice(chunk);
+            } else {
+                failed.extend_from_slice(chunk);
             }
         }
-        self.slots.swept(&generations, deleted);
-        Some(deleted)
+        if !done.is_empty() {
+            self.slots.swept(&done, true);
+        }
+        if !failed.is_empty() {
+            self.slots.swept(&failed, false);
+        }
+        Some(failed.is_empty())
+    }
+
+    /// Removes what `generations` left in the hub and in the policy table, in one transaction
+    /// each. Answers whether both were removed.
+    fn retire_elements(&self, generations: &[SlotGeneration]) -> bool {
+        let mut removed = true;
+        let mut hub = Transaction::new();
+        for generation in generations {
+            hub.append(self.tables.retire(generation));
+        }
+        if let Err(error) = self.kernel.hub(&hub, "a sweep's hub elements") {
+            tracing::warn!(%error, generations = generations.len(), "a sweep's hub elements were not removed");
+            removed = false;
+        }
+        let purges = self.policy.lock().purge(generations);
+        for purge in purges {
+            if let Err(error) = self.kernel.root(&purge, "a sweep's policy elements") {
+                tracing::warn!(%error, generations = generations.len(), "a sweep's policy elements were not removed");
+                removed = false;
+            }
+        }
+        removed
     }
 
     /// The source of the slots the driver's jailed pooled processes are born holding.
@@ -876,8 +905,7 @@ impl NativeNetwork {
         let known = self.slots.claimed(&sandbox);
         let claimed = self.slots.claim(sandbox, run, deadline)?;
         if known.as_ref().map(|(held_run, held)| (*held_run, held)) != Some((run, &claimed)) {
-            self.topology
-                .slot_bound(sandbox, &claimed.tap, &claimed.generation);
+            state_slot(&self.topology, sandbox, &claimed);
         }
         if let Some(digest) = digest {
             self.bind(sandbox, &claimed, digest)?;
@@ -1363,6 +1391,32 @@ impl NetworkPlane for NativeNetwork {
         Ok(())
     }
 
+    fn vmm_launched(&self, sandbox: SandboxId, generation: u64, backend: BackendId) {
+        self.slots.vmm_launched(&sandbox, generation, backend);
+    }
+
+    fn vmm_exited(&self, sandbox: SandboxId, generation: u64, backend: BackendId) {
+        self.slots.vmm_exited(&sandbox, generation, backend);
+    }
+
+    fn take_back_queues(
+        &self,
+        sandbox: SandboxId,
+        generation: u64,
+        queues: Vec<std::os::fd::OwnedFd>,
+    ) {
+        // A VMM's copies of one queue are one queue: the first its slot keeps serves.
+        for queue in queues {
+            match self.slots.take_back(&sandbox, generation, queue) {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(%sandbox, %error, "a queue taken back from a VMM is not its slot's");
+                }
+            }
+        }
+    }
+
     fn assign(&self, admission: &EgressAdmission) -> std::result::Result<(), String> {
         self.feeds
             .assign(
@@ -1379,8 +1433,7 @@ impl NetworkPlane for NativeNetwork {
     fn take_pooled(&self, sandbox: SandboxId, generation: u64, token: u64) -> bool {
         match self.slots.take_pooled(sandbox, generation, token) {
             Some(claimed) => {
-                self.topology
-                    .slot_bound(sandbox, &claimed.tap, &claimed.generation);
+                state_slot(&self.topology, sandbox, &claimed);
                 true
             }
             None => false,

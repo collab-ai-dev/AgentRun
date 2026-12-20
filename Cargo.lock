@@ -129,9 +129,14 @@ dependencies = [
  "agentrun-vmm-ir",
  "agentrun-vmm-simulated",
  "axum",
+ "bytes",
  "clap",
  "crc32c",
  "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "jiff",
  "lz4_flex",
  "parking_lot",
@@ -148,6 +153,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "tonic",
+ "tower",
  "tracing-subscriber",
 ]
 
@@ -1074,6 +1080,7 @@ dependencies = [
  "ahash",
  "parking_lot",
  "prost",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1369,9 +1376,11 @@ dependencies = [
  "crc32c",
  "http",
  "parking_lot",
+ "rustix",
  "snafu",
  "tempfile",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

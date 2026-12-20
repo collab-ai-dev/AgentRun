@@ -153,6 +153,7 @@ impl<D: Driver + 'static> Engine<D> {
                         tracing::debug!(%error, "a refill of stock stopped");
                     }
                 }
+                engine.note_warm_stock();
             }
         })?);
 
@@ -260,6 +261,28 @@ impl<D: Driver + 'static> Engine<D> {
                         if let Some(exit) = engine.core.chores.next(Duration::from_millis(500)) {
                             engine.handle_exit(exit);
                         }
+                    }
+                },
+            )?);
+        }
+
+        // The SDK daemons: a few workers attach their watches and replace the one that ended,
+        // so a guest that does not answer holds one of them. The first starts with a watch of
+        // each ready daemon, which a restart of the process held none of.
+        for index in 0..crate::envd::WORKERS {
+            threads.push(self.spawn(
+                if index == 0 {
+                    "engine-envd-0"
+                } else {
+                    "engine-envd"
+                },
+                &stopper,
+                move |engine, stopper| {
+                    if index == 0 {
+                        engine.watch_envd_rows();
+                    }
+                    while !stopper.stopped() && engine.is_alive() {
+                        engine.serve_envd(Duration::from_millis(500));
                     }
                 },
             )?);

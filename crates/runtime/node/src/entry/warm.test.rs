@@ -269,6 +269,103 @@ fn stock_restored_from_a_checkpoint_owes_its_hook_to_the_take() {
 }
 
 #[test]
+fn restored_stock_from_a_published_checkpoint_is_taken_and_runs_its_owed_hook() {
+    let node = FakeNode::with(
+        TemplateHooks {
+            before_checkpoint: false,
+            after_restore: true,
+        },
+        |_| {},
+    );
+    let engine = node.engine();
+    let remote = node.publish_remote();
+    assert!(remote.after_restore);
+    let key = "restore:published:none.1:latency_sensitive:unlimited";
+    let build = super::StockBuild {
+        key: key.to_owned(),
+        network_open: false,
+        frozen: false,
+    };
+    let id = sandbox();
+    let built = engine
+        .build_stock_from_published(
+            node.remote_request(id, &remote),
+            build.clone(),
+            remote.clone(),
+            Vec::new(),
+            crate::StartOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(built.sandbox.state(), NodeState::Warm);
+    assert_eq!(built.served_from, ServedFrom::Snapshot);
+    assert_eq!(
+        node.remote
+            .fetches
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the closure is fetched once"
+    );
+    let ran = |node: &FakeNode| {
+        node.guest
+            .script
+            .lock()
+            .hooks
+            .iter()
+            .filter(|(sandbox, point, _)| *sandbox == id && *point == HookPoint::AfterRestore)
+            .count()
+    };
+    assert_eq!(ran(&node), 0, "a build owes the hook");
+    assert!(engine.get(id).unwrap().entry().record.after_restore_owed);
+    // A second build on the node that now holds the checkpoint fetches nothing.
+    let second = sandbox();
+    engine
+        .build_stock_from_published(
+            node.remote_request(second, &remote),
+            build,
+            remote.clone(),
+            Vec::new(),
+            crate::StartOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        node.remote
+            .fetches
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert_eq!(engine.warm_index().list().len(), 2);
+    let taken = engine.take(take(key)).unwrap();
+    let taken_id = taken.sandbox.sandbox_id();
+    let hooks = node
+        .guest
+        .script
+        .lock()
+        .hooks
+        .iter()
+        .filter(|(sandbox, point, _)| *sandbox == taken_id && *point == HookPoint::AfterRestore)
+        .count();
+    assert_eq!(hooks, 1, "the take runs it once");
+    assert!(!taken.sandbox.entry().record.after_restore_owed);
+    // Stock is never built with a request mount, nor resizable.
+    let mut resizable = node.remote_request(sandbox(), &remote);
+    resizable.vcpus_resize = Some(agentrun_domain::VcpusResize::new(4).unwrap());
+    assert!(matches!(
+        engine.build_stock_from_published(
+            resizable,
+            super::StockBuild {
+                key: key.to_owned(),
+                network_open: false,
+                frozen: false,
+            },
+            remote,
+            Vec::new(),
+            crate::StartOptions::default(),
+        ),
+        Err(EngineError::InvalidRequest { .. })
+    ));
+}
+
+#[test]
 fn a_profile_refills_its_stock() {
     let node = FakeNode::new();
     let engine = node.engine();
@@ -559,6 +656,53 @@ fn a_take_that_restarts_the_application_delivers_the_environment() {
 }
 
 #[test]
+fn a_take_that_restarts_the_application_reads_the_guest_s_map_only_for_a_ready_sdk_daemon() {
+    let node = FakeNode::new();
+    // Stock of a template that runs no SDK daemon: the restart is the take's one exchange more.
+    let plain = build(&node);
+    let mut request = take(KEY);
+    request.restart_application = true;
+    node.engine().take(request).unwrap();
+    {
+        let script = node.guest.script.lock();
+        assert_eq!(script.restarts.len(), 1);
+        assert!(
+            script
+                .environment_reads
+                .iter()
+                .all(|(sandbox, _)| *sandbox != plain),
+            "{:?}",
+            script.environment_reads
+        );
+    }
+
+    // Stock whose ready daemon takes the caller's environment as the guest then holds it.
+    let served = sandbox();
+    let options = crate::StartOptions {
+        start: Some(serde_json::json!({"envd": true})),
+        ..crate::StartOptions::default()
+    };
+    node.engine()
+        .build_warm_with(warm_request(node.boot_request(served), KEY), options)
+        .unwrap();
+    let inits = node.guest.script.lock().envd_inits.len();
+    let mut request = take(KEY);
+    request.restart_application = true;
+    let taken = node.engine().take(request).unwrap();
+    assert_eq!(taken.sandbox.sandbox_id(), served);
+    let script = node.guest.script.lock();
+    assert_eq!(
+        script
+            .environment_reads
+            .iter()
+            .filter(|(sandbox, _)| *sandbox == served)
+            .count(),
+        1
+    );
+    assert_eq!(script.envd_inits.len(), inits + 1);
+}
+
+#[test]
 fn a_take_whose_application_does_not_restart_destroys_the_stock() {
     let node = FakeNode::new();
     let id = build(&node);
@@ -677,4 +821,53 @@ fn stock_names_its_key_until_it_is_taken() {
     let taken = engine.take(take(KEY)).unwrap();
     assert_eq!(taken.sandbox.warm_key(), None);
     assert_eq!(engine.get(id).unwrap().warm_key(), None);
+}
+
+/// The count of takes that found no warm stock for `reason`.
+fn no_warm(reason: crate::metrics::NoWarmReason) -> u64 {
+    crate::metrics::METRICS.warm_no_warm_total.get(reason)
+}
+
+#[test]
+fn takes_builds_and_shortfalls_are_counted() {
+    use crate::metrics::{METRICS, NoWarmReason};
+    // The families are the process's: other tests move them too, so each is read as a floor.
+    let node = FakeNode::new();
+    let (built, taken, no_stock) = (
+        METRICS.warm_stock_built_total.value(),
+        METRICS.warm_takes_total.value(),
+        no_warm(NoWarmReason::NoStock),
+    );
+    let id = build(&node);
+    assert!(METRICS.warm_stock_built_total.value() > built);
+    node.engine().note_warm_stock();
+    assert!(METRICS.warm_ready.value() >= 1);
+    assert!(METRICS.warm_keys.value() >= 1);
+    node.engine().take(take(KEY)).unwrap();
+    assert!(METRICS.warm_takes_total.value() > taken);
+    assert!(METRICS.warm_takes_in_flight_peak.value() >= 1);
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Running);
+    assert!(matches!(
+        node.engine().take(take(KEY)),
+        Err(EngineError::NoWarm { .. })
+    ));
+    assert!(no_warm(NoWarmReason::NoStock) > no_stock);
+}
+
+#[test]
+fn a_take_whose_live_mounts_find_no_room_is_a_shortfall_of_mounts() {
+    use crate::metrics::NoWarmReason;
+    let dir = tempfile::tempdir().unwrap();
+    let node = FakeNode::with_mounts(
+        TemplateHooks::default(),
+        crate::testing::live_mounts(dir.path(), 1),
+    );
+    build(&node);
+    build(&node);
+    let options =
+        crate::testing::mounted(vec![crate::testing::live_mount("data", "/data", "vol-a")]);
+    node.engine().take_with(take(KEY), options.clone()).unwrap();
+    let mounts = no_warm(NoWarmReason::Mounts);
+    node.engine().take_with(take(KEY), options).unwrap_err();
+    assert!(no_warm(NoWarmReason::Mounts) > mounts);
 }

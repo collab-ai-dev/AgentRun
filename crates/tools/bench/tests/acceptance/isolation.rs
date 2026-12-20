@@ -30,6 +30,8 @@ use crate::steps::{Ctx, code_of, id_of, model};
 pub const WITNESS: &str = "198.19.0.1";
 /// Its second routed address.
 pub const WITNESS_SECOND: &str = "198.19.0.2";
+/// The witness's link: both its addresses and the host's end.
+const WITNESS_NET: &str = "198.19.0.0/24";
 /// The host's end of the witness's link.
 #[cfg(target_os = "linux")]
 const WITNESS_HOST: &str = "198.19.0.254";
@@ -396,31 +398,28 @@ fn start_witness() -> Outcome {
     Err("the witness is a Linux network namespace".to_owned())
 }
 
-/// Refuses a witness whose address the host already holds on a link: a guest's dial of it would
-/// meet the node's refusal of a node address, not the witness.
+/// Whether an address of the host's own is `address`: a socket binds it only then. This is the
+/// test the node's egress makes to refuse a node address, so it also finds an address held on a
+/// `local` route that no link lists.
 #[cfg(target_os = "linux")]
-fn check_witness_addresses() -> Outcome {
-    let listing = std::process::Command::new("ip")
-        .args(["-o", "addr", "show"])
-        .output()
-        .map_err(|error| format!("ip addr show: {error}"))?;
-    let listing = String::from_utf8_lossy(&listing.stdout);
-    for address in [WITNESS, WITNESS_SECOND, WITNESS_HOST] {
-        let held = listing
-            .split_whitespace()
-            .any(|word| word.split('/').next() == Some(address));
-        ensure!(
-            !held,
-            "the host already holds the witness's address {address} on a link"
-        );
-    }
-    Ok(())
+fn host_holds(address: &str) -> bool {
+    address
+        .parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|address| std::net::UdpSocket::bind((address, 0)).is_ok())
 }
 
 #[cfg(target_os = "linux")]
 fn start_witness() -> Outcome {
     remove_witness();
-    check_witness_addresses()?;
+    // An address the host holds already belongs to another workload: the node would refuse it
+    // as its own, and every dial of the witness would fail for a reason not under test.
+    for address in [WITNESS, WITNESS_SECOND, WITNESS_HOST] {
+        ensure!(
+            !host_holds(address),
+            "the host holds the witness address {address} already: another workload uses \
+             {WITNESS_NET}"
+        );
+    }
     must("ip", &["netns", "add", WITNESS_NS])?;
     must(
         "ip",
@@ -989,11 +988,12 @@ fn guest_udp() -> Outcome {
                 "open: a datagram to the closed port {CLOSED_PORT} answered {closed}"
             ));
         }
-        // One name: it resolves, another is refused.
+        // One name: it resolves, another is refused. A domain selector needs the HTTP and TLS
+        // inspection: a packet binding refuses it.
         let named = create(
             &client,
             &boot_with(Some(network(
-                "packet",
+                "http_tls_sni",
                 rules(
                     json!([{"transport": "tcp", "domains": ["allowed.witness.test"]}]),
                     json!([]),
@@ -1011,13 +1011,14 @@ fn guest_udp() -> Outcome {
         if !refused(&denied) {
             faults.push(format!("one name: denied.witness.test answered {denied}"));
         }
-        // TCP only: no datagram is echoed.
+        // TCP only: the witness's address is allowed, so only the transport refuses the
+        // datagram, and none is echoed.
         let tcp_only = create(
             &client,
             &boot_with(Some(network(
                 "packet",
                 rules(
-                    json!([{"transport": "tcp", "cidrs": ["198.51.100.0/24"]}]),
+                    json!([{"transport": "tcp", "cidrs": [WITNESS_NET]}]),
                     json!([]),
                 ),
                 Some(WITNESS),
@@ -1110,6 +1111,16 @@ fn other_guest() -> Outcome {
             );
             if !reached.is_empty() {
                 faults.push(format!("{profile}: a sweep of {pool} reached {reached:?}"));
+            }
+            // A sweep that sent no echo proves nothing of ICMP; a guest program that does not
+            // count them reads as none sent.
+            let unsent = swept["icmp_unsent"].as_u64().unwrap_or(u64::MAX);
+            if unsent != 0 {
+                faults.push(format!(
+                    "{profile}: the sweep of {pool} sent no ICMP echo to {unsent} of {} \
+                     addresses, so it proves nothing of ICMP",
+                    swept["swept"]
+                ));
             }
             let _ = client.delete_sandbox(&prober).await;
         }
@@ -1278,9 +1289,10 @@ fn rebinding_ech() -> Outcome {
             }]),
             json!([{"transport": "any", "cidrs": [format!("{WITNESS_SECOND}/32")]}]),
         );
+        // Its domain selectors need the HTTP and TLS inspection: a packet binding refuses them.
         let id = create(
             &client,
-            &boot_with(Some(network("packet", policy, Some(WITNESS))))?,
+            &boot_with(Some(network("http_tls_sni", policy, Some(WITNESS))))?,
         )
         .await?;
         install(&client, &id).await?;

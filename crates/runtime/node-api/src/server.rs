@@ -59,6 +59,8 @@ pub(crate) struct Shared<D: Driver + 'static> {
     pub(crate) startups: Arc<crate::startups::PushedStartups>,
     /// The distribution owner of pushed templates.
     pub(crate) templates: Arc<crate::distribution::PushedTemplates>,
+    /// The owner of the pushed tools, kernels and toolkit images.
+    pub(crate) tools: Arc<crate::tools_push::PushedTools>,
     /// Counts the asks for a report at once, which every fact stream follows.
     pub(crate) reports_asked: tokio::sync::watch::Sender<u64>,
 }
@@ -268,6 +270,7 @@ impl<D: Driver + 'static> NodeApi<D> {
                 prepares: crate::prepare::StartupBuilds::new(),
                 startups: crate::startups::PushedStartups::new(),
                 templates: crate::distribution::PushedTemplates::new(),
+                tools: crate::tools_push::PushedTools::new(),
                 reports_asked: tokio::sync::watch::Sender::new(0),
             }),
         })

@@ -2,7 +2,7 @@
 //! with a type that does nothing for a node that runs no such plane.
 
 use agentrun_error::BoxError;
-use agentrun_identity::{ArtifactId, OperationId, SandboxId};
+use agentrun_identity::{ArtifactId, BackendId, OperationId, SandboxId};
 use agentrun_mounts::live::GuestLiveMount;
 use agentrun_mounts::{Declaration, LiveFsCapture};
 
@@ -131,7 +131,7 @@ pub struct NativeGuest {
 
 /// The native network as the lifecycle drives it: a slot's egress closes before a capture or a
 /// kill and opens again where the guest runs on; the network is handed to a started VM and
-/// released after its VMM exited.
+/// released once its run ended, and what it lent a VMM goes back only after that VMM exited.
 pub trait NetworkPlane: Send + Sync {
     /// Hands the network to a started VM.
     fn hand_over(&self, sandbox: SandboxId) -> Result<(), BoxError>;
@@ -139,8 +139,27 @@ pub trait NetworkPlane: Send + Sync {
     fn close_egress(&self, sandbox: SandboxId) -> Result<(), BoxError>;
     /// Opens the sandbox's egress again: a capture failed with the guest running.
     fn open_egress(&self, sandbox: SandboxId) -> Result<(), BoxError>;
-    /// Releases the sandbox's network after its run ended.
+    /// Releases the sandbox's network after its run ended. A VMM that took its network may
+    /// still be exiting: what it was lent goes back only after [`NetworkPlane::vmm_exited`].
     fn release(&self, sandbox: SandboxId) -> Result<(), BoxError>;
+
+    /// The VMM `backend` of run `generation` of `sandbox` was launched (or adopted at a
+    /// restart): it holds what the run was lent until its exit is told.
+    fn vmm_launched(&self, _sandbox: SandboxId, _generation: u64, _backend: BackendId) {}
+
+    /// The VMM `backend` of run `generation` of `sandbox` exited.
+    fn vmm_exited(&self, _sandbox: SandboxId, _generation: u64, _backend: BackendId) {}
+
+    /// Copies of the TAP queues a VMM adopted at a restart holds, taken back from it for run
+    /// `generation` of `sandbox`: the run's network holds its queue again, which the stopped
+    /// process's exit closed. A plane with no queue to hold drops them.
+    fn take_back_queues(
+        &self,
+        _sandbox: SandboxId,
+        _generation: u64,
+        _queues: Vec<std::os::fd::OwnedFd>,
+    ) {
+    }
 
     /// Queues an admission the node recorded open; nothing waits for it to be served. Its
     /// queueing never fails: an error is the kernel's refusal of the admission's binding or
@@ -308,6 +327,10 @@ pub struct LiveMounts {
     /// The `live_fs` capture policy; none takes the plane's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_fs: Option<LiveFsCapture>,
+    /// How long the guest's hold before each pause may take (`live_fs.hold_budget_ms`); none
+    /// takes the node's reclaim step budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_budget_ms: Option<u32>,
 }
 
 impl LiveMounts {
@@ -539,6 +562,13 @@ pub trait SessionActivity: Send + Sync {
     fn has_open_session(&self, sandbox: SandboxId) -> bool;
     /// When the sandbox's last data-plane session closed, in Unix milliseconds.
     fn last_session_close_ms(&self, sandbox: SandboxId) -> Option<i64>;
+
+    /// Waits until the owner acknowledged that the sandbox's SDK route, closed at `epoch`, has
+    /// nothing in flight, or `deadline` passes; answers whether it did. A plane with no data
+    /// plane has nothing in flight.
+    fn sdk_drained(&self, _sandbox: SandboxId, _epoch: u64, _deadline: std::time::Instant) -> bool {
+        true
+    }
 }
 
 /// A node with no data plane: no session is ever open.

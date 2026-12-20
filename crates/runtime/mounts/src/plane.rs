@@ -861,14 +861,18 @@ impl MountPlane {
                         gateway_port: port,
                         server_port: *server_port,
                     });
-                    let cached = declaration.live_cached();
+                    let cache = declaration.live_cache();
+                    // A bound goes to the guest only where the declaration names it: an agent
+                    // that knows none still mounts a mount that names none.
                     armed.guest.live.push(GuestLiveMount {
                         name: declaration.name().clone(),
                         guest_path: declaration.guest_path().clone(),
                         gateway_port: port,
                         read_only: declaration.read_only(),
-                        cached,
-                        options: nfs_options(declaration.read_only(), cached),
+                        cached: cache.is_some(),
+                        cache_secs: cache.and(declaration.fields().cache_secs),
+                        cache_lookups: cache.and(declaration.fields().cache_lookups),
+                        options: nfs_options(declaration.read_only(), cache),
                         generation,
                     });
                 }

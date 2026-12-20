@@ -9,20 +9,22 @@
 //! - **A claim** ([`SlotBook::claim`]) gives a sandbox's run a ready slot at once; with none it
 //!   builds the run's own slot under an inline permit, or waits for a refill until its
 //!   deadline. A run keeps its slot until its release, which hands the slot back to the stock:
-//!   it is ready for a recycle once its VMM exited (the engine releases after that) and its
-//!   egress worker confirmed its last admission's retirement.
+//!   it is ready for a recycle once every VMM lent its queue for the run has exited (as the
+//!   engine reports) and its egress worker confirmed its last admission's retirement.
 //! - **The sweep** takes the retired generations when a pass is due, and gives them back to
 //!   the IPAM once the pass deleted what they left.
 //! - **Restart**: at stop every slot the process holds stays in the hub and is recorded in
 //!   `<system_dir>/slot-stock.json`; the next start reads the record once, removes it, holds
-//!   each slot's generation again and attaches to its TAP. A slot whose plan digest is another
-//!   is queued for destruction.
+//!   each slot's generation again, finds each held slot's TAP by name with nothing attached and
+//!   attaches to each stocked slot's TAP. A held slot then takes back a copy of the queue each
+//!   adopted VMM holds; one with no copy taken back is attached at its first need. A slot whose
+//!   plan digest is another is queued for destruction.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use agentrun_error::BoxError;
-use agentrun_identity::{SandboxId, Uuid};
+use agentrun_identity::{BackendId, SandboxId, Uuid};
 use agentrun_net::{
     HostNames, HubTables, IfName, Ipam, ReleaseTicket, SlotElements, SlotGeneration, SlotStock,
     StockSettings, Work, Zone, pass_due,
@@ -84,6 +86,18 @@ struct Held {
     run: u64,
     /// The run's last admission, whose retirement frees the slot.
     admission: Option<(u64, u32)>,
+    /// The VMMs that hold a copy of the slot's queue: each reported launched for the run (or
+    /// adopted at a start) and not reported exited yet. A run has one or two.
+    vmms: Vec<BackendId>,
+}
+
+/// A slot released while a VMM lent its queue for the run still ran: the stock hears of the
+/// exit once the last of them exited.
+#[derive(Debug)]
+struct Exiting {
+    ticket: ReleaseTicket,
+    vmms: Vec<BackendId>,
+    at: Instant,
 }
 
 #[derive(Debug)]
@@ -95,6 +109,9 @@ struct Book {
     unconfirmed: AHashMap<(u64, u32), Instant>,
     /// Released slots waiting for their admission's confirmation.
     awaiting: AHashMap<(u64, u32), ReleaseTicket>,
+    /// Released slots waiting for the exit of the VMMs that hold their queue, by the sandbox and
+    /// run that held them.
+    exiting: AHashMap<(SandboxId, u64), Exiting>,
     /// An allocation found the pools spent while generations waited for the sweep.
     pool_spent: bool,
     /// Ready slots lent to pooled VMM processes born holding their queues, by token: beside
@@ -198,6 +215,7 @@ impl SlotBook {
                 held: AHashMap::new(),
                 unconfirmed: AHashMap::new(),
                 awaiting: AHashMap::new(),
+                exiting: AHashMap::new(),
                 pool_spent: false,
                 pooled: AHashMap::new(),
                 next_token: 1,
@@ -222,6 +240,11 @@ impl SlotBook {
         (book.stock.released(), book.stock.doomed())
     }
 
+    /// Released slots waiting for the exit of a VMM that holds their queue.
+    pub fn exiting(&self) -> usize {
+        self.book.lock().exiting.len()
+    }
+
     /// Generations waiting for the sweep.
     pub fn sweeping(&self) -> usize {
         self.book.lock().ipam.waiting_for_sweep()
@@ -243,6 +266,22 @@ impl SlotBook {
     /// The sandboxes whose runs hold a slot.
     pub fn holders(&self) -> Vec<SandboxId> {
         self.book.lock().held.keys().copied().collect()
+    }
+
+    /// Holds `queue`, a copy of its slot's queue taken back from an adopted VMM of run `run` of
+    /// `sandbox`, where the run's slot holds none: the VMM's exit then detaches nothing, and the
+    /// slot's recycle attaches nothing. Answers whether it was kept.
+    pub fn take_back(
+        &self,
+        sandbox: &SandboxId,
+        run: u64,
+        queue: std::os::fd::OwnedFd,
+    ) -> Result<bool, BoxError> {
+        let book = self.book.lock();
+        match book.held.get(sandbox) {
+            Some(held) if held.run == run => held.slot.queue.take_back(queue),
+            _ => Ok(false),
+        }
     }
 
     /// A copy of the TAP queue of the slot `sandbox`'s run holds, for its VMM.
@@ -370,12 +409,17 @@ impl SlotBook {
             let Book {
                 unconfirmed,
                 awaiting,
+                exiting,
                 stock,
                 ..
             } = &mut *book;
             unconfirmed.retain(|_, at| now.saturating_duration_since(*at) < UNCONFIRMED_FOR);
             // A release whose confirmation never came is destroyed by the stock meanwhile.
             awaiting.retain(|key, _| unconfirmed.contains_key(key));
+            // So is a release whose VMM's exit never came.
+            exiting.retain(|_, entry| {
+                now.saturating_duration_since(entry.at) < agentrun_net::RELEASE_READY
+            });
             stock.next_work(now)
         };
         match work {
@@ -429,7 +473,7 @@ impl SlotBook {
                 });
             }
             if let Some(earlier) = book.held.remove(&sandbox) {
-                Self::give_back(&mut book, earlier, Instant::now());
+                Self::give_back(&mut book, sandbox, earlier, Instant::now());
             }
         }
         book.stock.start_began(Instant::now());
@@ -446,6 +490,7 @@ impl SlotBook {
                 slot,
                 run,
                 admission: None,
+                vmms: Vec::new(),
             },
         );
         Ok(claimed)
@@ -497,8 +542,10 @@ impl SlotBook {
                 Some(agentrun_vmm_driver::PooledSlot { token, queue })
             }
             Err(error) => {
-                tracing::warn!(%error, "a slot's queue was not lent to a pooled process");
-                book.stock.returned_unused(slot);
+                // A queue that cannot be lent now is not stocked again: the next take would
+                // find it as broken. A refill worker destroys it.
+                tracing::warn!(tap = %slot.tap, %error, "a slot's queue was not lent to a pooled process: it is destroyed");
+                book.stock.doom(slot);
                 None
             }
         }
@@ -531,7 +578,7 @@ impl SlotBook {
         }
         let slot = book.pooled.remove(&token)?;
         if let Some(earlier) = book.held.remove(&sandbox) {
-            Self::give_back(&mut book, earlier, Instant::now());
+            Self::give_back(&mut book, sandbox, earlier, Instant::now());
         }
         let claimed = Claimed {
             tap: slot.tap.clone(),
@@ -543,6 +590,7 @@ impl SlotBook {
                 slot,
                 run,
                 admission: None,
+                vmms: Vec::new(),
             },
         );
         Some(claimed)
@@ -570,19 +618,73 @@ impl SlotBook {
         }
     }
 
-    /// Releases the slot `sandbox`'s run holds, after its VMM exited; answers the generation it
-    /// served.
+    /// Releases the slot `sandbox`'s run holds, once the run ended; answers the generation it
+    /// served. The slot is ready once its admission is retired and every VMM that holds its
+    /// queue exited: a killed VMM may still be exiting.
     pub fn release(&self, sandbox: &SandboxId) -> Option<SlotGeneration> {
         let mut book = self.book.lock();
         let held = book.held.remove(sandbox)?;
         let generation = held.slot.generation;
-        Self::give_back(&mut book, held, Instant::now());
+        Self::give_back(&mut book, *sandbox, held, Instant::now());
         Some(generation)
     }
 
-    fn give_back(book: &mut Book, held: Held, now: Instant) {
+    /// The engine launched (or adopted) the VMM `backend` for run `run` of `sandbox`: it holds
+    /// the queue of the slot the run holds, if any, until its exit is reported. A launch of
+    /// another run, or of a sandbox that holds no slot (a VM with no network), is not counted.
+    pub fn vmm_launched(&self, sandbox: &SandboxId, run: u64, backend: BackendId) {
+        let mut book = self.book.lock();
+        if let Some(held) = book.held.get_mut(sandbox)
+            && held.run == run
+            && !held.vmms.contains(&backend)
+        {
+            held.vmms.push(backend);
+        }
+    }
+
+    /// The VMM `backend` of run `run` of `sandbox` exited: the run's slot, released or not,
+    /// counts it gone. A released slot is ready once the last VMM that held its queue exited and
+    /// its admission is retired. An exit of a VMM never counted changes nothing.
+    pub fn vmm_exited(&self, sandbox: &SandboxId, run: u64, backend: BackendId) {
+        let mut book = self.book.lock();
+        let Book {
+            held,
+            exiting,
+            stock,
+            ..
+        } = &mut *book;
+        if let Some(held) = held.get_mut(sandbox)
+            && held.run == run
+        {
+            held.vmms.retain(|vmm| *vmm != backend);
+            return;
+        }
+        let key = (*sandbox, run);
+        let Some(entry) = exiting.get_mut(&key) else {
+            return;
+        };
+        entry.vmms.retain(|vmm| *vmm != backend);
+        if entry.vmms.is_empty() {
+            stock.exited(entry.ticket);
+            exiting.remove(&key);
+        }
+    }
+
+    fn give_back(book: &mut Book, sandbox: SandboxId, held: Held, now: Instant) {
         let ticket = book.stock.release(held.slot, now);
-        book.stock.exited(ticket);
+        if held.vmms.is_empty() {
+            book.stock.exited(ticket);
+        } else {
+            let entry = Exiting {
+                ticket,
+                vmms: held.vmms,
+                at: now,
+            };
+            // A run holds one slot, released once: an entry of the same run found here is a
+            // stale one. It is dropped without its exit, so the stock destroys its slot at the
+            // release bound rather than recycle a queue a VMM may still hold.
+            book.exiting.insert((sandbox, held.run), entry);
+        }
         match held.admission {
             Some(key) if book.unconfirmed.contains_key(&key) => {
                 book.awaiting.insert(key, ticket);
@@ -670,7 +772,8 @@ impl SlotBook {
 
     /// The start's takeover of the slots an earlier process recorded: the record is read once
     /// and removed; each slot's generation is held again before its TAP is attached (a stocked
-    /// slot's) or found by its name (a held slot's, attached at its first need); a slot of this
+    /// slot's) or found by its name (a held slot's, which takes back the queue its adopted VMM
+    /// holds, or is attached at its first need where it takes none back); a slot of this
     /// plan is stocked again (up to the high watermark) or held again by its run, and every
     /// other, a held slot no run takes again among them, is queued for destruction.
     pub fn take_over(&self) -> TakenOver {
@@ -738,6 +841,7 @@ impl SlotBook {
                             slot,
                             run,
                             admission: None,
+                            vmms: Vec::new(),
                         },
                     );
                     taken.held += 1;

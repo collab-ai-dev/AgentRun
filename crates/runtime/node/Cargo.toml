@@ -35,6 +35,7 @@ agentrun-vmm-ir.workspace = true
 ahash.workspace = true
 parking_lot.workspace = true
 prost.workspace = true
+ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

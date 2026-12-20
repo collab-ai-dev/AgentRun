@@ -403,9 +403,9 @@ refused_for_disk() { # <what> <sandbox arguments...>
 
 acc_note "normal: two sandboxes, one paused over a probe it wrote"
 await_pressure 0
-create "a create at normal pressure (paused)" --template acceptance
+create "a create at normal pressure (paused)" --template acceptance --vcpus 1 --mem-mib 512
 paused="${created}"
-create "a create at normal pressure (running)" --template acceptance
+create "a create at normal pressure (running)" --template acceptance --vcpus 1 --mem-mib 512
 running="${created}"
 probe_sum="$(tenant exec "${paused}" -- sh -c \
   'head -c 16777216 /dev/urandom > /root/probe && sync && md5sum /root/probe' 2>> "${report_dir}/cli.log" \
@@ -422,7 +422,7 @@ acc_note "the paused sandbox's checkpoint: ${checkpoint} bytes"
 acc_note "critical: filled to ${critical_fill}"
 fill_to "${critical_fill}"
 await_pressure 3
-refused_for_disk "a create at critical pressure" create --template acceptance
+refused_for_disk "a create at critical pressure" create --template acceptance --vcpus 1 --mem-mib 512
 refused_for_disk "a pause of the running sandbox at critical pressure" pause "${running}"
 refused_for_disk "a resume of the paused sandbox at critical pressure" resume "${paused}"
 succeeds "a running sandbox keeps serving at critical pressure" tenant exec "${running}" -- true
@@ -434,14 +434,14 @@ acc_note "high: filled to ${high_fill}"
 fill_to "${high_fill}"
 await_pressure 2
 refused "a best-effort create at high pressure" "503 capacity_unavailable" \
-  "HOST_PRESSURE: the host is at high pressure" create --template acceptance --class best-effort
-create "a latency-sensitive create at high pressure" --template acceptance --class latency-sensitive
+  "HOST_PRESSURE: the host is at high pressure" create --template acceptance --vcpus 1 --mem-mib 512 --class best-effort
+create "a latency-sensitive create at high pressure" --template acceptance --vcpus 1 --mem-mib 512 --class latency-sensitive
 [[ -n "${created}" ]] && succeeds "delete ${created}" tenant delete "${created}"
 
 acc_note "elevated: filled to ${elevated_fill}"
 fill_to "${elevated_fill}"
 await_pressure 1
-create "a create at elevated pressure" --template acceptance
+create "a create at elevated pressure" --template acceptance --vcpus 1 --mem-mib 512
 [[ -n "${created}" ]] && succeeds "delete ${created}" tenant delete "${created}"
 evicted="$(metric agentrun_disk_evicted_bytes_total)"
 # A few sweeps' worth of eviction passes over the band, and nothing authoritative goes.

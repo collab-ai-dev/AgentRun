@@ -8,7 +8,9 @@
 # names the machine and where its runtime goes:
 #   AGENTRUN_REMOTE_HOST           the ssh destination (required)
 #   AGENTRUN_REMOTE_CHECKOUT       the remote checkout this work is synced into (required)
-#   AGENTRUN_REMOTE_SSH_OPTIONS    extra ssh options, split on spaces
+#   AGENTRUN_REMOTE_SSH_OPTIONS    extra ssh options, split on spaces (`-6` for a host reached over
+#                                  IPv6 alone); they come before the defaults `-o BatchMode=yes
+#                                  -o ConnectTimeout=10`, so an `-o` of the profile wins
 #   AGENTRUN_REMOTE_VMM_DIR        Firecracker install directory (default <checkout>/../bin)
 #   AGENTRUN_REMOTE_KERNEL_DIR     kernel install directory (default <checkout>/../kernels)
 #   AGENTRUN_REMOTE_RUNTIME_DIR    runtime profile directory (default <checkout>/../runtime)
@@ -60,7 +62,10 @@ checkout=${AGENTRUN_REMOTE_CHECKOUT:?the profile names no AGENTRUN_REMOTE_CHECKO
 round=${checkout%/}
 round=${round%/*}
 read -r -a ssh_options <<<"${AGENTRUN_REMOTE_SSH_OPTIONS:-}"
-remote() { ssh ${ssh_options[@]+"${ssh_options[@]}"} "$host" "cd $(printf %q "$checkout") && $1"; }
+# Unattended: a host that asks for a password or a host key fails at once instead of waiting on a
+# prompt, and a host that does not answer fails each poll within ten seconds.
+ssh_options+=(-o BatchMode=yes -o ConnectTimeout=10)
+remote() { ssh "${ssh_options[@]}" "$host" "cd $(printf %q "$checkout") && $1"; }
 pin() { sed -n "s/^$1=//p" "$tree_root/scripts/guest/build-kernel.sh" | head -1; }
 kernel_tag=${AGENTRUN_KERNEL_TAG:-$(pin AL_TAG)}
 kernel_commit=${AGENTRUN_KERNEL_COMMIT:-$(pin AL_COMMIT)}

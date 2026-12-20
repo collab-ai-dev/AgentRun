@@ -12,19 +12,41 @@ fn the_ith_mount_is_at_port_2049_plus_i() {
 
 #[test]
 fn the_options_follow_the_access_and_the_cache() {
-    let uncached = nfs_options(false, false);
+    let uncached = nfs_options(false, None);
     assert_eq!(
         uncached,
         "vers=3,hard,nolock,noacl,nosharecache,nodev,nosuid,sync,noac,lookupcache=none"
     );
-    let cached_ro = nfs_options(true, true);
+    let cached_ro = nfs_options(true, Some(LiveCache::DEFAULT));
     assert!(cached_ro.contains(",ro,"));
     assert!(
         cached_ro.ends_with("acregmin=3,acregmax=60,acdirmin=30,acdirmax=60,lookupcache=all,nocto")
     );
     assert!(!cached_ro.split(',').any(|option| option == "noac"));
     assert!(uncached.split(',').any(|option| option == "noac"));
-    assert!(nfs_options(false, true).contains("nosharecache"));
+    assert!(nfs_options(false, Some(LiveCache::DEFAULT)).contains("nosharecache"));
+}
+
+#[test]
+fn a_cached_mount_s_options_follow_its_bound() {
+    let long = LiveCache {
+        secs: 600,
+        lookups: CacheLookups::Positive,
+    };
+    assert!(
+        nfs_options(false, Some(long)).ends_with(
+            "acregmin=3,acregmax=600,acdirmin=30,acdirmax=600,lookupcache=positive,nocto"
+        )
+    );
+    // A bound below the defaults' lower bounds starts there too.
+    let short = LiveCache {
+        secs: 2,
+        lookups: CacheLookups::All,
+    };
+    assert!(
+        nfs_options(true, Some(short))
+            .ends_with("acregmin=2,acregmax=2,acdirmin=2,acdirmax=2,lookupcache=all,nocto")
+    );
 }
 
 #[test]

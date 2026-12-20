@@ -110,6 +110,8 @@ fn declaration(
         snapshot_policy: SnapshotPolicy::Excluded,
         device_profile: None,
         cache: request.cache,
+        cache_secs: None,
+        cache_lookups: None,
     })
 }
 

@@ -19,7 +19,8 @@
 //!   is asked its status; a target with no record of it is sent the restore (the deadline
 //!   inherited, activated as the handoff's mode); a run it proves is confirmed; a refusal or a
 //!   failure reverts the attempt and the next candidate gets the same plan, the source's own
-//!   last. Spent attempts or window leave the checkpoint archived (`exhaust`).
+//!   last. The source's own attempt refused retryably as `artifact_unavailable` is asked again
+//!   until its lease ends. Spent attempts or window leave the checkpoint archived (`exhaust`).
 //! - **A replica restore** (`:recover`): an archived resume whose source is the replica,
 //!   admitted by the store only while the owner's incarnation is withdrawn; a refused target is
 //!   reverted, and the next target restores the replica as the archive it then is.
@@ -820,6 +821,10 @@ impl ApiService {
                                 self.confirm(sandbox, recovery, &attempt).await?;
                                 Ok(Step::Settled)
                             }
+                            Err(error) if source_waits(recovery, &attempt, &error) => {
+                                tracing::info!(%sandbox, error = %error, "a handoff's source waits for what its restore needs; it is asked again");
+                                Ok(Step::Wait)
+                            }
                             Err(error) if refused_for_good(&error) => {
                                 tracing::info!(%sandbox, error = %error, "a handoff's target refused its restore");
                                 self.revert_on(&target, sandbox, &attempt).await?;
@@ -1437,6 +1442,26 @@ fn refused_for_good(error: &ApiError) -> bool {
                 | internal::InternalErrorCode::Internal
         )
     })
+}
+
+/// Whether the refusal `error` of `attempt`'s restore leaves the attempt to be asked again: the
+/// source's own attempt, the last, refused retryably as `artifact_unavailable` (its restore
+/// waits for the image its build makes of the chain its rounds sealed). Its lease bounds the
+/// wait: past it, the attempt is fenced and reverted.
+fn source_waits(
+    recovery: &internal::HandoffRecovery,
+    attempt: &internal::HandoffAttempt,
+    error: &ApiError,
+) -> bool {
+    attempt.owner == recovery.source
+        && matches!(
+            error,
+            ApiError::Answered {
+                code: internal::InternalErrorCode::ArtifactUnavailable,
+                retryable: true,
+                ..
+            }
+        )
 }
 
 /// The restore operation of a handoff's `n`-th attempt.

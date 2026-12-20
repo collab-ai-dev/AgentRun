@@ -122,9 +122,18 @@ fn a_removal_retries_every_200_ms_up_to_50_times() {
         at += REMOVAL_RETRY;
     }
     assert_eq!(pool.pass(at).remove, Some(7));
-    pool.removal_failed(&7, at);
+    assert!(pool.removal_failed(&7, at), "the last attempt gives up");
     assert_eq!(pool.retired(), 0);
-    assert_eq!(pool.abandoned(), [7]);
+    assert_eq!(pool.abandoned(), 1);
+}
+
+#[test]
+fn a_stock_of_none_never_makes_a_leaf() {
+    let now = Instant::now();
+    let mut pool: LeafPool<u32, u32> = LeafPool::new(0);
+    assert!(!pool.pass(now).make);
+    assert_eq!(pool.take(), None);
+    assert_eq!(pool.next_work(now), None);
 }
 
 #[test]
@@ -271,6 +280,64 @@ fn a_keepers_thread_fills_the_stock_and_wakes_on_a_take_and_a_retirement() {
     keeper.stop();
     keeper.drain();
     assert_eq!(removed.lock().len(), 5);
+}
+
+#[test]
+fn a_keeper_whose_makes_fail_leaves_the_creates_to_make_their_own() {
+    let refuse = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let refused = Arc::clone(&refuse);
+    let keeper = LeafKeeper::new(
+        1,
+        Box::new(move || {
+            if refused.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(io::Error::other("cpu.weight refused"));
+            }
+            Ok((
+                BackendId::new(BackendKind::Firecracker, 7, 1).unwrap(),
+                1u64,
+            ))
+        }),
+        Box::new(|_: &u64| Ok(())),
+    );
+    assert!(keeper.run_pass());
+    assert_eq!(keeper.take(), None);
+    assert_eq!(keeper.failed_makes(), 1);
+    // Held back: the next pass does not ask again at once.
+    assert!(!keeper.run_pass());
+    refuse.store(false, std::sync::atomic::Ordering::SeqCst);
+    std::thread::sleep(MAKE_HOLD + Duration::from_millis(5));
+    assert!(keeper.run_pass());
+    assert_eq!(keeper.failed_makes(), 0);
+    assert!(keeper.take().is_some());
+}
+
+#[test]
+fn a_removal_of_a_leaf_already_gone_counts_it_removed() {
+    let keeper = LeafKeeper::new(
+        0,
+        Box::new(|| Err(io::Error::other("no make is planned"))),
+        Box::new(|_: &u64| Err(io::Error::from(io::ErrorKind::NotFound))),
+    );
+    keeper.retire(3, false);
+    assert!(keeper.run_pass());
+    assert_eq!((keeper.retired(), keeper.abandoned()), (0, 0));
+}
+
+#[test]
+fn a_removal_that_gives_up_is_counted() {
+    let mut pool: LeafPool<u32, u32> = LeafPool::new(0);
+    let now = Instant::now();
+    pool.retire(4, now, false);
+    let mut at = now;
+    let mut gave_up = 0;
+    for _ in 0..REMOVAL_ATTEMPTS {
+        assert_eq!(pool.pass(at).remove, Some(4));
+        gave_up += usize::from(pool.removal_failed(&4, at));
+        at += REMOVAL_RETRY;
+    }
+    assert_eq!(gave_up, 1, "it gives up once");
+    assert_eq!((pool.abandoned(), pool.retired()), (1, 0));
+    assert_eq!(pool.pass(at).remove, None);
 }
 
 #[test]
@@ -492,4 +559,39 @@ fn a_ready_leaf_is_plain_and_a_resizable_spawn_adds_its_vcpu_child_and_the_tree_
         tree.leaf_names().unwrap(),
         [first.to_string(), second.to_string()]
     );
+}
+
+/// Needs Linux's path bound: a leaf whose path leaves no room for `cpu.weight` under the
+/// kernel's longest path is made as a directory, then refused its weight. The make removes the
+/// directory it made.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_half_made_leaf_is_removed() {
+    // Linux refuses a path of this many bytes or more, its end included.
+    const PATH_MAX: usize = 4096;
+    let fs = FakeCgroupFs::new();
+    let id = BackendId::new(BackendKind::Firecracker, 1, 1).unwrap();
+    // The mount is deep enough that the leaf's path fits and its `cpu.weight` does not.
+    let probe = CgroupTree::new(fs.mount.path(), "n1", Path::new("/var/lib/agentrun"));
+    let fixed = probe.leaf(id).path().as_os_str().len() - fs.mount.path().as_os_str().len();
+    let mut pad = PATH_MAX - 6 - fs.mount.path().as_os_str().len() - fixed;
+    let mut mount = fs.mount.path().to_path_buf();
+    while pad > 0 {
+        let take = pad.saturating_sub(1).min(200);
+        if take == 0 {
+            break;
+        }
+        mount.push("d".repeat(take));
+        pad -= take + 1;
+    }
+    let tree = CgroupTree::new(&mount, "n1", Path::new("/var/lib/agentrun"));
+    std::fs::create_dir_all(tree.vms()).unwrap();
+    let leaf = tree.leaf(id);
+    let length = leaf.path().as_os_str().len();
+    assert!(
+        length < PATH_MAX && length + "/cpu.weight".len() >= PATH_MAX,
+        "{length}"
+    );
+    assert!(leaf.make(false).is_err());
+    assert!(!leaf.path().exists(), "the half-made leaf was removed");
 }

@@ -92,8 +92,10 @@ socket's name; a desktop guest's framebuffer and pointer sockets move the same w
 profile file, and a checkpoint and a node that disagree on having a profile refuse the restore (the VMM saves `"Host"`, or
 no profile, where none applied, else `{"File": <path>}`; any other shape refuses); the tools drive's path
 moves to the slot of the guest's boot; the root disk's path, `image_type`, `direct` and `backing_files` follow this node's
-layout of the chain, after the saved engine is checked; each data drive moves the same way; and the disk limit of the
-root and of each writable disk, and the egress limit of each NIC, are written whole.
+layout of the chain, after the saved engine is checked; each data drive moves the same way; each pmem device's `file`
+moves to this node's file of its image (its decoded copy or the device that serves it), matched by its ID after its size
+is checked and its writes are checked discarded, and a checkpoint whose pmem devices are not the VM's refuses the
+restore; and the disk limit of the root and of each writable disk, and the egress limit of each NIC, are written whole.
 
 4. It writes the file atomically and sends `vm.restore` with `source_url` naming `restore/`.
 

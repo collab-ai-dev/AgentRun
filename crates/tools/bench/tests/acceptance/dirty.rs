@@ -122,18 +122,20 @@ fn migrate_forced(
     key: &str,
 ) -> Result<crate::raw::Answer, String> {
     let other = &cell.nodes[1 - source].setup.name;
+    let request = json!({
+        "sandbox_id": id.to_string(),
+        "target_node_id": other,
+        "source_node_id": null,
+        "on_timeout": "force_complete"
+    });
+    crate::raw::conforms::<agentrun_internal_api::models::MigrationRequest>(&request, "migration")?;
     crate::raw::call_within(
         cell.replicas[0].address,
         "POST",
         "/internal/v1/migrations",
         crate::cell::MIGRATOR_TOKEN,
         &[("idempotency-key", key)],
-        Some(&json!({
-            "sandbox_id": id.to_string(),
-            "target_node_id": other,
-            "source_node_id": null,
-            "on_timeout": "force_complete"
-        })),
+        Some(&request),
         Duration::from_secs(60),
     )
 }
@@ -236,12 +238,14 @@ fn stall_round_two(log: std::path::PathBuf, pid: u32, bound: Duration) -> Stall 
     let mut reader = std::io::BufReader::new(file);
     let deadline = Instant::now() + bound;
     let mut seen = 0;
-    let mut line = String::new();
+    let mut line = Vec::new();
     while Instant::now() < deadline {
         line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => std::thread::sleep(Duration::from_millis(5)),
-            Ok(_) if line.contains("/dirty-pages/harvest") => {
+        // A line is read as bytes: a VMM's log line need not be UTF-8.
+        match reader.read_until(b'\n', &mut line) {
+            // The answer follows the request within a millisecond or so: the tail polls as often.
+            Ok(0) | Err(_) => std::thread::sleep(Duration::from_millis(1)),
+            Ok(_) if String::from_utf8_lossy(&line).contains("/dirty-pages/harvest") => {
                 seen += 1;
                 if seen == 2 {
                     let Some(target) = rustix::process::Pid::from_raw(pid as i32) else {
@@ -250,7 +254,9 @@ fn stall_round_two(log: std::path::PathBuf, pid: u32, bound: Duration) -> Stall 
                     stall.stopped =
                         rustix::process::kill_process(target, rustix::process::Signal::STOP)
                             .is_ok();
-                    stall.pending = !line.contains("Status code");
+                    // What the log holds once the VMM stopped: an answer after the request means
+                    // the harvest was answered first, and the stall injects nothing.
+                    stall.pending = !answered(&mut reader);
                     std::thread::sleep(STALL);
                     let _ = rustix::process::kill_process(target, rustix::process::Signal::CONT);
                     return stall;
@@ -262,7 +268,35 @@ fn stall_round_two(log: std::path::PathBuf, pid: u32, bound: Duration) -> Stall 
     stall
 }
 
+/// Whether the rest of a VMM's log answers a request: a line of its answer's status. The rest is
+/// read as bytes, so a part that is not UTF-8 never hides an answer that follows it.
+fn answered(rest: &mut impl std::io::Read) -> bool {
+    let mut after = Vec::new();
+    let _ = rest.read_to_end(&mut after);
+    String::from_utf8_lossy(&after).contains("Status code")
+}
+
+/// The stall's own check: an answer is seen past bytes that are not UTF-8, and no answer is no
+/// answer.
+fn answered_self_check() -> Outcome {
+    let tail = |bytes: &[u8]| answered(&mut std::io::Cursor::new(bytes.to_vec()));
+    ensure!(
+        tail(b"\xff\xfe a binary dump\n... Status code: 204\n"),
+        "an answer after bytes that are not UTF-8 is not seen"
+    );
+    ensure!(
+        tail(b"Status code: 204\n"),
+        "an answer of a UTF-8 tail is not seen"
+    );
+    ensure!(
+        !tail(b"\xff\xfe a request with no answer\n"),
+        "a tail with no answer reads as answered"
+    );
+    Ok(())
+}
+
 pub fn late_harvest() -> Outcome {
+    answered_self_check()?;
     crate::real::refused_on(
         &[crate::real::Backend::CloudHypervisor],
         "the late harvest is Firecracker's `PUT /dirty-pages/harvest`",

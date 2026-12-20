@@ -117,3 +117,46 @@ fn the_remote_keys_reach_the_read_engine() {
     assert_eq!(rules.hold, Duration::from_secs(1));
     assert_eq!((rules.raise_percent, rules.cut_percent), (150, 25));
 }
+
+#[test]
+fn the_engine_hedges_at_the_node_file_s_quantile() {
+    let configuration = NodeConfiguration::default();
+    let defaults = ProcessSettings::from_section(&configuration.remote(), 32);
+    assert_eq!(defaults.engine.hedge_quantile, 0.95);
+
+    let mut configuration = NodeConfiguration::default();
+    configuration.remote_read.hedge.quantile = 0.9;
+    let settings = ProcessSettings::from_section(&configuration.remote(), 32);
+    assert_eq!(settings.engine.hedge_quantile, 0.9);
+    // The rest of the engine is the node file's as before.
+    assert_eq!(settings.engine.scheduler, defaults.engine.scheduler);
+}
+
+#[test]
+fn the_engine_s_lanes_are_the_permit_classes_the_blocking_threads_count() {
+    let configuration = NodeConfiguration::default();
+    let settings = ProcessSettings::from_section(&configuration.remote(), 32);
+    let (engine, bounds) = (settings.engine, settings.bounds);
+    assert_eq!(
+        engine.waiting_read_threads as u64,
+        bounds.waiting_read_threads
+    );
+    assert_eq!(
+        engine.cache_looks as u64,
+        crate::bound::BACKGROUND_CACHE_LOOKS
+    );
+    assert_eq!(
+        engine.guest_cache_writes as u64,
+        crate::bound::GUEST_CACHE_WRITES
+    );
+    assert_eq!(
+        engine.background_cache_writes as u64,
+        crate::bound::BACKGROUND_CACHE_WRITES
+    );
+    // Every lane's permits are among the serving runtime's blocking threads.
+    let lanes = engine.waiting_read_threads
+        + engine.cache_looks
+        + engine.guest_cache_writes
+        + engine.background_cache_writes;
+    assert!(bounds.blocking_threads().unwrap() >= lanes as u64);
+}

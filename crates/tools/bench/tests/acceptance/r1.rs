@@ -232,7 +232,10 @@ pub fn catalog() -> Vec<Scenario> {
             "1,000 creates of startup checkpoints on one node of the release's host class",
             crate::burst::burst_1000,
         )
-        .within(Duration::from_secs(3600)),
+        // 20 settled startup builds one after another (a few minutes each), a probe of each
+        // template, then six bursts (two arms, each cold, first reads and whole), each with its
+        // idle window, marks, deletes and residue.
+        .within(Duration::from_secs(4 * 3600)),
         Scenario::run(
             "r1.measure.timings",
             "R1",
@@ -246,7 +249,20 @@ pub fn catalog() -> Vec<Scenario> {
             burst_simulated,
         )
         .within(Duration::from_secs(300)),
+        Scenario::run(
+            "r1.harness.self-check",
+            "R1",
+            "The harness's own readings: a stocked or building VMM is not counted as hosting a VM, and a scenario whose slot was taken back starts no process past a start under way",
+            harness_self_check,
+        ),
     ]
+}
+
+/// The harness's own checks of what the scenarios over a real backend lean on: the count of a
+/// node's VMMs that host a VM, and the take-back of a slot from a scenario that never answered.
+fn harness_self_check() -> Outcome {
+    crate::real::hosts_a_vm_self_check()?;
+    crate::slot::self_check()
 }
 
 fn node() -> Result<Node, String> {
@@ -1468,6 +1484,19 @@ fn restart_network_process() -> Outcome {
     })
 }
 
+/// The remote process's reads answered on a ring thread.
+const RING_READS: &str = "agentrun_remote_ublk_reads_total{path=\"ring\"}";
+
+/// A re-read of the guest's root past its page cache: the caches dropped, then every file of the
+/// root's system directories read whole.
+const RE_READ: &str = "sync; echo 3 > /proc/sys/vm/drop_caches; \
+     tar cf - /bin /sbin /lib /usr 2>/dev/null | wc -c";
+
+/// The remote process's ring-thread reads, 0 where it counts none yet; its scrape must answer.
+fn ring_reads(node: &Node) -> Result<f64, String> {
+    Ok(node.remote_metrics()?.value(RING_READS).unwrap_or(0.0))
+}
+
 fn restart_remote_process() -> Outcome {
     let mut node = node()?;
     let client = node.client()?;
@@ -1487,12 +1516,33 @@ fn restart_remote_process() -> Outcome {
                 .is_ok_and(|metrics| metrics.0.contains("agentrun_remote_"))
         },
     )?;
+    // The adopted guest's root reads are served by the restarted process, on its ring threads:
+    // reads past the guest's dropped page cache move its ring count. Only a real backend serves
+    // a guest's root through the remote process's devices.
+    let ring_before = if crate::real::is_real() {
+        Some(ring_reads(&node)?)
+    } else {
+        None
+    };
     node.block_on(async {
         let (code, _) = exec(&client, &id, &["/bin/sh", "-c", "true"]).await?;
         ensure!(
             code == 0,
             "exec after the remote process restarted answered {code}"
         );
+        if let Some(before) = ring_before {
+            let (code, out) = exec(&client, &id, &["/bin/sh", "-c", RE_READ]).await?;
+            ensure!(
+                code == 0,
+                "the guest's re-read of its root answered {code}: {out}"
+            );
+            let after = ring_reads(&node)?;
+            ensure!(
+                after > before,
+                "the restarted remote process counted no read of the adopted guest's root on its \
+                 ring threads ({RING_READS} {before} before the re-read, {after} after)"
+            );
+        }
         let fresh = id_of(&create_running(&client).await?)?;
         let paused = pause(&client, &fresh, json!({})).await?;
         ensure!(
@@ -1537,7 +1587,11 @@ async fn until_ready(client: &Client, count: u64) -> Outcome {
 }
 
 fn warm_take_burst() -> Outcome {
-    let node = node()?;
+    // Four stock of two vCPUs fit the warm share of what the node sells whatever the host's CPUs.
+    let mut setup = crate::node::NodeSetup::standalone("node-a");
+    setup.extra = crate::node::sim_room();
+    let mut node = Node::new(setup)?;
+    node.start()?;
     let client = node.client()?;
     node.block_on(async {
         set_profile(&client, 4).await?;
@@ -1567,16 +1621,17 @@ fn warm_take_burst() -> Outcome {
 
 /// The node's warm rows of the tenant, read through its roster query as a cell reads them.
 fn warm_rows(node: &Node) -> Result<Vec<serde_json::Value>, String> {
-    let answer = node.internal(
-        "POST",
-        "/internal/v1/sandboxes/query",
-        Some(&json!({
-            "tenant_id": crate::node::TENANT,
-            "cursor": null,
-            "limit": 100,
-            "states": ["warm"]
-        })),
+    let query = json!({
+        "tenant_id": crate::node::TENANT,
+        "cursor": null,
+        "limit": 100,
+        "states": ["warm"]
+    });
+    crate::raw::conforms::<agentrun_internal_api::models::NodeSandboxQueryRequest>(
+        &query,
+        "roster query",
     )?;
+    let answer = node.internal("POST", "/internal/v1/sandboxes/query", Some(&query))?;
     ensure!(
         answer.status == 200,
         "the roster query answered {} {}",
@@ -1591,11 +1646,9 @@ fn warm_rows(node: &Node) -> Result<Vec<serde_json::Value>, String> {
 
 /// The idle stock of `key` the node lists: stock a probe claims is left out.
 fn idle_stock(node: &Node, key: &str) -> Result<usize, String> {
-    let answer = node.internal(
-        "POST",
-        "/internal/v1/warm:list",
-        Some(&json!({"tenant_id": crate::node::TENANT, "key": key})),
-    )?;
+    let list = json!({"tenant_id": crate::node::TENANT, "key": key});
+    crate::raw::conforms::<agentrun_internal_api::models::NodeWarmListRequest>(&list, "warm list")?;
+    let answer = node.internal("POST", "/internal/v1/warm:list", Some(&list))?;
     ensure!(
         answer.status == 200,
         "the warm list answered {} {}",
@@ -1657,22 +1710,20 @@ fn warm_stock_held() -> Outcome {
     let request_id =
         serde_json::to_value(agentrun_identity::OperationId::new_create()).ctx("a request ID")?;
     let answer = claimed.and_then(|()| {
-        node.internal(
-            "POST",
-            "/internal/v1/warm:take",
-            Some(&json!({
-                "request_id": request_id,
-                "expected_instance": row["owner"],
-                "operation_id": operation,
-                "tenant_id": crate::node::TENANT,
-                "key": key,
-                "resources": row["resources"],
-                "effective_lifecycle": {},
-                "network": network,
-                "labels": {},
-                "budget_ms": 10_000
-            })),
-        )
+        let take = json!({
+            "request_id": request_id,
+            "expected_instance": row["owner"],
+            "operation_id": operation,
+            "tenant_id": crate::node::TENANT,
+            "key": key,
+            "resources": row["resources"],
+            "effective_lifecycle": {},
+            "network": network,
+            "labels": {},
+            "budget_ms": 10_000
+        });
+        crate::raw::conforms::<agentrun_internal_api::models::NodeTakeRequest>(&take, "take")?;
+        node.internal("POST", "/internal/v1/warm:take", Some(&take))
     });
     for vmm in node.host.live() {
         node.host.continue_vmm(vmm);

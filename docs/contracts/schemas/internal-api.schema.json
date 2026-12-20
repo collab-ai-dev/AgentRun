@@ -8059,6 +8059,13 @@
     },
     "capture": {
      "$ref": "#/$defs/NodeLiveFsCapture"
+    },
+    "hold_budget_ms": {
+     "type": "integer",
+     "format": "int32",
+     "minimum": 1,
+     "maximum": 600000,
+     "description": "How long the guest's hold before each pause may take: the sync that writes back what the workload stored, through a shared mapping of a live mount's file among it, before the capture. Absent is the node's reclaim step budget. A pause does not wait for the hold past it."
     }
    }
   },
@@ -8217,6 +8224,14 @@
     "shared_write"
    ]
   },
+  "NodeMountCacheLookups": {
+   "type": "string",
+   "enum": [
+    "all",
+    "positive"
+   ],
+   "description": "Which lookups a cached live mount keeps: every one, a failed one too (all), or only those of a name that exists (positive)."
+  },
   "NodeMountCachePreset": {
    "type": "string",
    "enum": [
@@ -8285,6 +8300,17 @@
     "cache": {
      "type": "boolean",
      "description": "For a provider's volume alone: whether the guest caches the mount's attributes and lookups. Absent is true for a read_only mount and false for another; an exclusive mount may ask true, and true on a shared_write one is refused."
+    },
+    "cache_secs": {
+     "type": "integer",
+     "format": "int32",
+     "minimum": 1,
+     "maximum": 3600,
+     "description": "For a cached mount alone: the longest the guest keeps an attribute, of a file and of a directory alike. Absent is 60. Refused on a mount that is not cached."
+    },
+    "cache_lookups": {
+     "$ref": "#/$defs/NodeMountCacheLookups",
+     "description": "For a cached mount alone: which lookups the guest keeps. Absent is all. Refused on a mount that is not cached."
     }
    }
   },

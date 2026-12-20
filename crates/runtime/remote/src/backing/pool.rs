@@ -6,10 +6,14 @@
 //!   thread, and gives it back on that thread as its work ends — never when its answer's task
 //!   is next scheduled on a runtime the burst's fetches keep busy.
 //! - **Threads** are made as jobs need them and kept between jobs; one idle for
-//!   [`IDLE_END`] ends.
+//!   [`IDLE_END`] ends. A thread counts itself idle before its job's place goes back, so the
+//!   open that takes the place finds it and makes no thread: the threads standing stay within
+//!   the places. A thread is made with its job as its first: one that cannot be made drops the
+//!   job, which nothing runs later.
 //! - **A founding trades its place**: an open that founds a shared device gives its block-file
 //!   place back for one of [`FOUNDING_PLACES`] where one is free, so the opens behind it do not
 //!   wait out its chain's open and its device's start. One that finds none free keeps its place.
+//!   The thread of a job that traded its place ends with the job.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -33,6 +37,17 @@ pub const FOUNDING_PLACES: usize = 128;
 /// A job of the pool: it answers the place it held as its work ended, which the pool gives back
 /// at once on the same thread.
 pub type Job = Box<dyn FnOnce() -> OpenPlace + Send>;
+
+/// Makes a thread named `name` running `body`, or fails, `body` then dropped unrun.
+type Spawner = fn(String, Box<dyn FnOnce() + Send>) -> io::Result<()>;
+
+/// The threads of the pool: named, and left to end on their own.
+fn spawn_named(name: String, body: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name(name)
+        .spawn(body)
+        .map(|_| ())
+}
 
 #[derive(Debug, Default)]
 enum Held {
@@ -122,6 +137,7 @@ pub struct BlockFilePool {
     idle_end: Duration,
     queue: Mutex<Queue>,
     ready: Condvar,
+    spawn: Spawner,
 }
 
 impl fmt::Debug for BlockFilePool {
@@ -138,6 +154,11 @@ impl fmt::Debug for BlockFilePool {
 impl BlockFilePool {
     /// A pool whose threads are named `name` and end after `idle_end` without a job.
     pub fn new(name: &'static str, idle_end: Duration) -> Arc<Self> {
+        Self::with_spawner(name, idle_end, spawn_named)
+    }
+
+    /// As [`BlockFilePool::new`], its threads made by `spawn`.
+    fn with_spawner(name: &'static str, idle_end: Duration, spawn: Spawner) -> Arc<Self> {
         Arc::new(BlockFilePool {
             name,
             idle_end,
@@ -148,14 +169,17 @@ impl BlockFilePool {
                 spawned: 0,
             }),
             ready: Condvar::new(),
+            spawn,
         })
     }
 
-    /// Runs `job` on a thread of the pool: an idle one where one waits, else a new one.
+    /// Runs `job` on a thread of the pool: an idle one no queued job has claimed where one
+    /// waits, else a new one made with `job` as its first. Where that thread cannot be made the
+    /// job is dropped unrun and the error answered: nothing runs it later.
     pub fn run(self: &Arc<Self>, job: Job) -> io::Result<()> {
         let mut queue = self.queue.lock();
-        queue.jobs.push_back(job);
-        if queue.idle >= queue.jobs.len() {
+        if queue.idle > queue.jobs.len() {
+            queue.jobs.push_back(job);
             drop(queue);
             self.ready.notify_one();
             return Ok(());
@@ -165,19 +189,14 @@ impl BlockFilePool {
         let spawned = queue.spawned;
         drop(queue);
         let pool = Arc::clone(self);
-        let made = std::thread::Builder::new()
-            .name(format!("{}-{spawned}", self.name))
-            .spawn(move || pool.serve());
-        if let Err(error) = made {
-            let mut queue = self.queue.lock();
-            queue.threads -= 1;
-            // The job stays queued where a thread of the pool will take it; with none, it goes.
-            if queue.threads == 0 {
-                queue.jobs.clear();
-            }
-            return Err(error);
+        let made = (self.spawn)(
+            format!("{}-{spawned}", self.name),
+            Box::new(move || pool.serve(job)),
+        );
+        if made.is_err() {
+            self.queue.lock().threads -= 1;
         }
-        Ok(())
+        made
     }
 
     /// The threads the pool keeps now.
@@ -190,30 +209,52 @@ impl BlockFilePool {
         self.queue.lock().idle
     }
 
-    fn serve(&self) {
+    /// A thread's life: `first`, then each job it takes, until it waits [`IDLE_END`] idle or
+    /// its job traded its place.
+    fn serve(&self, first: Job) {
+        let mut job = first;
         loop {
-            let job = {
-                let mut queue = self.queue.lock();
-                loop {
-                    if let Some(job) = queue.jobs.pop_front() {
-                        break Some(job);
-                    }
-                    queue.idle += 1;
-                    let waited = self.ready.wait_for(&mut queue, self.idle_end);
-                    queue.idle -= 1;
-                    if waited.timed_out() && queue.jobs.is_empty() {
-                        queue.threads -= 1;
-                        break None;
-                    }
+            // The place goes back on this thread as the work ends.
+            let place = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
+                Ok(place) => Some(place),
+                Err(_) => {
+                    tracing::warn!(pool = self.name, "a block-file job panicked");
+                    None
                 }
             };
-            let Some(job) = job else {
+            if let Some(place) = place.as_ref().filter(|place| place.traded()) {
+                // A founding's place: the thread ends with its job, so the threads standing
+                // stay within the block-file places.
+                place.give_back();
+                self.queue.lock().threads -= 1;
                 return;
-            };
-            // The place goes back on this thread as the work ends.
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
-                Ok(place) => place.give_back(),
-                Err(_) => tracing::warn!(pool = self.name, "a block-file job panicked"),
+            }
+            // Idle before the place goes back: the open that takes it finds this thread.
+            self.queue.lock().idle += 1;
+            if let Some(place) = place {
+                place.give_back();
+            }
+            match self.next() {
+                Some(next) => job = next,
+                None => return,
+            }
+        }
+    }
+
+    /// The next job of a thread counted idle; none once it waited `idle_end` with no job, the
+    /// thread then counted gone.
+    fn next(&self) -> Option<Job> {
+        let mut queue = self.queue.lock();
+        loop {
+            if let Some(job) = queue.jobs.pop_front() {
+                queue.idle -= 1;
+                return Some(job);
+            }
+            let waited = self.ready.wait_for(&mut queue, self.idle_end);
+            if waited.timed_out() && queue.jobs.is_empty() {
+                queue.idle -= 1;
+                queue.threads -= 1;
+                return None;
             }
         }
     }

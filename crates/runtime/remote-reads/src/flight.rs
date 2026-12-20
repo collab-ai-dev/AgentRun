@@ -14,6 +14,7 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 
 use crate::budget::RoomGuard;
+use crate::metrics::{EngineMetrics, METRICS};
 use crate::object::CHUNK;
 
 /// How a flight ended.
@@ -41,10 +42,55 @@ pub(crate) enum WriteState {
 #[derive(Debug)]
 struct State {
     segments: Vec<Bytes>,
+    buffers: Buffers,
     delivered: u64,
     end: Option<FlightEnd>,
     write: WriteState,
+    /// The run's cache write wrote every chunk of it.
+    stored: bool,
     withdrawn: bool,
+}
+
+impl State {
+    /// Ends the fetch; a fetch already ended keeps its end unless `replace`.
+    fn set_end(&mut self, end: FlightEnd, replace: bool) {
+        if replace || self.end.is_none() {
+            self.end = Some(end);
+        }
+        self.buffers.end();
+    }
+}
+
+/// The response buffers a flight keeps, counted in the families while it keeps them.
+#[derive(Debug)]
+struct Buffers {
+    count: usize,
+    bytes: u64,
+    ended: bool,
+    metrics: &'static EngineMetrics,
+}
+
+impl Buffers {
+    fn keep(&mut self, bytes: u64) {
+        self.count += 1;
+        self.bytes += bytes;
+        self.metrics.response_buffer_kept(bytes);
+    }
+
+    /// The fetch ended: its buffers outlive it from here.
+    fn end(&mut self) {
+        if !self.ended {
+            self.ended = true;
+            self.metrics.response_buffers_ended(self.bytes);
+        }
+    }
+}
+
+impl Drop for Buffers {
+    fn drop(&mut self) {
+        self.metrics
+            .response_buffers_dropped(self.count, self.bytes, self.ended);
+    }
 }
 
 /// One fetch of a run.
@@ -83,9 +129,16 @@ impl Flight {
             len,
             state: Mutex::new(State {
                 segments: Vec::new(),
+                buffers: Buffers {
+                    count: 0,
+                    bytes: 0,
+                    ended: false,
+                    metrics: &METRICS,
+                },
                 delivered: 0,
                 end: None,
                 write: WriteState::NotBegun,
+                stored: false,
                 withdrawn: false,
             }),
             progress: Notify::new(),
@@ -96,6 +149,14 @@ impl Flight {
             ahead,
             budget: Mutex::new(None),
         }
+    }
+
+    /// The same flight, its response buffers counted in `metrics` rather than the process's
+    /// families.
+    #[cfg(test)]
+    pub(crate) fn counting_into(mut self, metrics: &'static EngineMetrics) -> Self {
+        self.state.get_mut().buffers.metrics = metrics;
+        self
     }
 
     /// The flight's ID, unique in its broker.
@@ -131,6 +192,11 @@ impl Flight {
     /// How it ended, if it did.
     pub fn end(&self) -> Option<FlightEnd> {
         self.state.lock().end.clone()
+    }
+
+    /// Whether a reader withdrew its run.
+    pub(crate) fn is_withdrawn(&self) -> bool {
+        self.state.lock().withdrawn
     }
 
     /// Whether a guest waits on it (it fetches as demand).
@@ -176,9 +242,21 @@ impl Flight {
         *self.budget.lock() = guard;
     }
 
-    /// Takes `bytes` that start at object offset `offset`: the part that extends the delivered
-    /// prefix is kept, the rest discarded. Answers the bytes kept.
+    /// [`Flight::deliver_counted`] with no count.
+    #[cfg(test)]
     pub(crate) fn deliver(&self, offset: u64, bytes: Bytes) -> u64 {
+        self.deliver_counted(offset, bytes, |_| {})
+    }
+
+    /// Takes `bytes` that start at object offset `offset`: the part that extends the delivered
+    /// prefix is kept, the rest discarded. `counted` is told the bytes kept before any reader
+    /// can take them, so a reader that has its bytes sees them counted. Answers the bytes kept.
+    pub(crate) fn deliver_counted(
+        &self,
+        offset: u64,
+        bytes: Bytes,
+        counted: impl FnOnce(u64),
+    ) -> u64 {
         let mut state = self.state.lock();
         if state.end.is_some() {
             return 0;
@@ -197,11 +275,13 @@ impl Flight {
         }
         let take = (available - skip).min(self.len - state.delivered);
         let (from, to) = (skip as usize, (skip + take) as usize);
+        counted(take);
         state.segments.push(bytes.slice(from..to));
+        state.buffers.keep(take);
         state.delivered += take;
         let complete = state.delivered == self.len;
         if complete {
-            state.end = Some(FlightEnd::Complete);
+            state.set_end(FlightEnd::Complete, false);
         }
         drop(state);
         if complete {
@@ -213,19 +293,27 @@ impl Flight {
 
     /// Ends the flight (a failure or a withdrawal); a flight already ended keeps its end.
     pub(crate) fn finish(&self, end: FlightEnd) {
-        {
-            let mut state = self.state.lock();
-            if state.end.is_none() {
-                state.end = Some(end);
-            }
-        }
+        self.state.lock().set_end(end, false);
         *self.budget.lock() = None;
         self.progress.notify_waiters();
     }
 
     /// Copies the delivered bytes at object offset `offset` into `buf`; answers the bytes copied.
     pub fn copy_out(&self, offset: u64, buf: &mut [u8]) -> usize {
+        self.copy_from(&self.state.lock(), offset, buf)
+    }
+
+    /// [`Flight::copy_out`] of a run not withdrawn: a withdrawn run copies nothing. The check and
+    /// the copy are one step, so no byte of a run withdrawn before it is copied.
+    pub(crate) fn copy_kept(&self, offset: u64, buf: &mut [u8]) -> usize {
         let state = self.state.lock();
+        if state.withdrawn {
+            return 0;
+        }
+        self.copy_from(&state, offset, buf)
+    }
+
+    fn copy_from(&self, state: &State, offset: u64, buf: &mut [u8]) -> usize {
         let Some(mut relative) = offset.checked_sub(self.start) else {
             return 0;
         };
@@ -324,10 +412,21 @@ impl Flight {
         true
     }
 
-    /// Marks the cache write over (or never to happen).
-    pub(crate) fn end_write(&self) {
-        self.state.lock().write = WriteState::Done;
+    /// Marks the cache write over (or never to happen); `stored` where it wrote the whole run.
+    pub(crate) fn end_write(&self, stored: bool) {
+        {
+            let mut state = self.state.lock();
+            state.write = WriteState::Done;
+            state.stored = stored;
+        }
         self.write_done.notify_waiters();
+    }
+
+    /// Whether the run's cache write wrote the whole run: `false` while it runs, and where it was
+    /// skipped (no write-behind room, no cache), failed or withdrawn.
+    pub(crate) fn stored(&self) -> bool {
+        let state = self.state.lock();
+        state.stored && !state.withdrawn
     }
 
     /// Withdraws the run: answers whether its write runs (and must be waited for).
@@ -335,7 +434,7 @@ impl Flight {
         let writing = {
             let mut state = self.state.lock();
             state.withdrawn = true;
-            state.end = Some(FlightEnd::Withdrawn);
+            state.set_end(FlightEnd::Withdrawn, true);
             state.write == WriteState::Writing
         };
         *self.budget.lock() = None;

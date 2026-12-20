@@ -248,11 +248,25 @@ check() { # <description> <command...>: a step that passes when the command succ
   if "$@"; then acc_pass "${description}"; else acc_fail "${description}"; fi
 }
 
-status_is() { # <description> <expected regex> <actual>
-  if [[ "$3" =~ ^($2)$ ]]; then
+status_is() { # <description> <expected status code> <actual>: one exact code, never a choice of codes
+  # Returns non-zero on any other code, so a step that cannot go on past a refusal stops there.
+  if [[ ! "$2" =~ ^[0-9]{3}$ ]]; then
+    acc_fail "$1: a status check names one code, not ${2}"
+    return 1
+  fi
+  if [[ "$3" == "$2" ]]; then
     acc_pass "$1 ($3)"
   else
     acc_fail "$1: expected $2, got $3: $(head -c 300 "${last}" 2>/dev/null)"
+    return 1
+  fi
+}
+
+state_in() { # <description> <states, separated by |> <actual>: a state among those named
+  if [[ "$3" =~ ^($2)$ ]]; then
+    acc_pass "$1 ($3)"
+  else
+    acc_fail "$1: expected one of $2, got $3"
   fi
 }
 
@@ -330,7 +344,10 @@ create() { # <body> [token]: one create; ${st}, ${last}, the sandbox in ${sid}; 
 
 end_sandbox() { # <id>: a sandbox no later step reads is ended at once, so the node holds no more guests than it must
   [[ -n "${1:-}" ]] || return 0
-  http "${work}/end.json" DELETE "${api_url}/v1/sandboxes/$1" "${tenant_token}" > /dev/null
+  local status
+  status="$(http "${work}/end.json" DELETE "${api_url}/v1/sandboxes/$1" "${tenant_token}")"
+  # A kill answers 200; a sandbox left behind holds a guest every later step pays for.
+  [[ "${status}" == 200 ]] || acc_note "the kill of $1 answered ${status}: $(head -c 200 "${work}/end.json")"
 }
 
 sandbox_state() { # <id>
@@ -477,6 +494,15 @@ published() { # <label> <sandbox> <body>: a publication followed to its end; sta
   fi
   acc_fail "${label}: the publication ended ${op_state:-unanswered}: $(jv "${ops_dir}/${pub_op}.json" error)"
   return 1
+}
+
+layers_unported="AgentRun's origin keeps no manifest and its template record names none, so a version's layers are not read"
+
+capture_unported() { # <label>: what a publication with its memory captured, which nothing names
+  acc_unported "$1: the snapshot is the capture, made from its source" \
+    "AgentRun's template_publish operation records no result and its startup checkpoint names no producer"
+  acc_unported "$1: the version keeps its source's layers" "${layers_unported}"
+  acc_unported "$1: and its disk stands on its source's" "${layers_unported}"
 }
 
 upload() { # <label> <out>: the overlay root acc_overlay_root last made, uploaded to the cell's origin;
@@ -669,6 +695,7 @@ write_api_config() {
   acc_toml_set "${f}" metrics_scraper token_file "$(toml_str "${secrets}/metrics-scraper-token")"
   acc_toml_drop "${f}" operator
   acc_toml_set "${f}" migration token_file "$(toml_str "${secrets}/migrator-token")"
+  acc_toml_drop "${f}" e2b
   acc_toml_drop "${f}" tenants
   acc_toml_drop "${f}" nodes
   {
@@ -920,8 +947,8 @@ section_hot() {
   acc_note "hot: the level a name has from its first registration"
   check "within 60 s ${node_ids[0]} holds drill-base's manifest without being asked" \
     mc_until 60 holds drill-base any "${node_ids[0]}"
-  acc_unported "the node logs the template it pulled" \
-    "agentrund logs no line when it pulls a registered template's manifest or blocks"
+  acc_unported "node_a pulled the template's manifest" \
+    "AgentRun's node logs no line naming a registered template it pulled"
   create "$(boot_body "$(tref drill-base)")"
   acc_expect "a boot of drill-base answers" 201 "${st}"
   acc_expect "it is served from the template" template "$(jv "${last}" served_from)"
@@ -946,6 +973,8 @@ section_full() {
   acc_note "${node_ids[1]} started at $(node_url 1)"
   check "within 120 s both nodes hold drill-base's manifest" \
     mc_until 120 holds drill-base any "${node_ids[0]}" "${node_ids[1]}"
+  acc_unported "node_b had pulled the template ahead of the start" \
+    "AgentRun's node logs no line naming a registered template it pulled"
   check "within 600 s both nodes hold every block of drill-base" \
     mc_until 600 holds drill-base full "${node_ids[0]}" "${node_ids[1]}"
   local k fills served=0 value
@@ -966,7 +995,7 @@ section_drain() {
   acc_note "node-a drains"
   local status deadline landed=""
   status="$(http "${last}" POST "$(node_url 0)/v1/drain" "${secrets}/admin-token" '{}')"
-  status_is "${node_ids[0]} is drained" '200|202|204' "${status}"
+  status_is "${node_ids[0]} is drained" 200 "${status}"
   # The API server hears of the drain with the node's next state frame.
   deadline=$(( $(acc_now_ms) + 60000 ))
   while (( $(acc_now_ms) < deadline )); do
@@ -1109,8 +1138,8 @@ section_start() {
   for id in $(jpy "${last}" '" ".join(d.get("sandbox_ids") or [])'); do
     end_sandbox "${id}"
   done
-  acc_unported "the node logs a start that never became ready" \
-    "agentrund logs no line of an application start whose readiness never passed"
+  acc_unported "its node naming why" \
+    "AgentRun's node logs no line naming a start whose application was never ready"
 }
 
 section_no_start() {
@@ -1149,8 +1178,10 @@ section_publication() {
   call "${tenant_token}" GET "/v1/templates/${tenant_id}/drill-published"
   acc_expect "drill-published: its record reads" 200 "${st}"
   acc_note "drill-published: version $(jv "${last}" version), startup snapshot $(jv "${last}" startups.0.artifact_id)"
-  acc_unported "the template_publish operation names what it built" \
-    "its resource is the sandbox and it records no result: neither the version nor the startup snapshot it built is named, so the drill reads them off the template record"
+  acc_unported "and names the version it registered" \
+    "AgentRun's template_publish operation records no result: its resource is the sandbox it published"
+  acc_unported "naming the startup snapshot the node built" \
+    "AgentRun's template_publish operation records no result: its resource is the sandbox it published"
   publish "${source}" "${body}" "${key}"
   acc_expect "drill-published: a retry under the same key answers" 202 "${st}"
   acc_expect "drill-published: the same operation" "${op:-none}" "${pub_op}"
@@ -1170,13 +1201,13 @@ section_publication() {
   sleep 10
   if [[ -n "${op}" ]]; then
     http "${ops_dir}/${op}.json" GET "${api_url}/v1/operations/${op}" "${tenant_token}" > /dev/null
-    status_is "drill-unanswered: ten seconds later its operation is still open" 'accepted|running' \
+    state_in "drill-unanswered: ten seconds later its operation is still open" 'accepted|running' \
       "$(jv "${ops_dir}/${op}.json" state)"
   fi
   release_process node-b || acc_fail "${node_ids[1]}'s control process could not be let go"
   check "${node_ids[1]} comes back (/livez 200)" mc_until 60 node_live 1
   # Never ended: it may be mid-capture once its node is back, but it is not gone or going.
-  status_is "drill-unanswered: its source was never ended" 'running|snapshotting|pausing|paused|resuming' \
+  state_in "drill-unanswered: its source was never ended" 'running|snapshotting|pausing|paused|resuming' \
     "$(sandbox_state "${source}")"
   # The held publication may still be under way on the node that came back; a second one of the
   # same source waits for it, bounded, so the fresh one is not refused for the first.
@@ -1185,8 +1216,14 @@ section_publication() {
     acc_note "drill-unanswered: the held publication then ended ${op_state:-unanswered}"
   fi
   published "drill-unanswered: a fresh publication" "${source}" "{\"name\":\"drill-unanswered\",\"origin\":\"${origin_id}\"}"
-  acc_unported "a publication whose deadline passes ends operation_outcome_ambiguous" \
-    "the template_publish operation carries no deadline"
+  acc_unported "the deadline passes, after the publication was accepted" \
+    "AgentRun's template_publish operation carries no deadline"
+  acc_unported "with its outcome unknown" \
+    "AgentRun's template_publish operation carries no deadline, so none ends as operation_outcome_ambiguous"
+  acc_unported "the ended operation stays ended" \
+    "AgentRun's template_publish operation carries no deadline, so nothing ended it"
+  acc_unported "and registered no version" \
+    "AgentRun's template_publish operation carries no deadline, so nothing ends it before its node answers"
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -1212,7 +1249,7 @@ print("\n".join(seen))
     [[ -n "${id}" ]] || continue
     call "${tenant_token}" DELETE "/v1/sandboxes/${id}"
     case "${st}" in
-      2?? | 404 | 410) ended=$(( ended + 1 )) ;;
+      200 | 404 | 410) ended=$(( ended + 1 )) ;;
       *) failed=$(( failed + 1 )); printf '%s %s %s\n' "${id}" "${st}" "$(head -c 200 "${last}")" >> "${report_dir}/room.log" ;;
     esac
   done
@@ -1294,8 +1331,7 @@ for direct in report.get("direct") or []:
   else
     acc_fail "drill-layered: its record's startups[0].artifact_id is ${art:-absent}"
   fi
-  acc_unported "drill-layered's layers are drill-overlay's and one more" \
-    "the origin keeps no manifests and the template record names none, so a version's layers cannot be compared"
+  acc_unported "the version keeps its source's layer and adds one" "${layers_unported}"
   create "$(restore_body "$(tref drill-layered)")"
   id="${sid}"
   acc_expect "drill-layered: a restore answers" 201 "${st}"
@@ -1338,6 +1374,7 @@ section_memory() {
   fi
   guest "${source}" "echo ${token1} > /dev/shm/held && echo ${token1} > /root/held && sync" > /dev/null
   published "drill-held" "${source}" "{\"name\":\"drill-held\",\"origin\":\"${origin_id}\",\"memory\":\"source\"}"
+  capture_unported drill-held
   end_sandbox "${source}"
   call "${tenant_token}" GET "/v1/templates/${tenant_id}/drill-held"
   acc_expect "drill-held: the version holds exactly one startup snapshot" 1 "$(jpy "${last}" 'len(d["startups"])')"
@@ -1359,6 +1396,7 @@ section_memory() {
     guest "${restored}" "echo ${token2} > /dev/shm/again && echo ${token2} > /root/again && sync" > /dev/null
     published "drill-held-again" "${restored}" \
       "{\"name\":\"drill-held-again\",\"origin\":\"${origin_id}\",\"memory\":\"source\"}"
+    capture_unported drill-held-again
     end_sandbox "${restored}"
     create "$(restore_body "$(tref drill-held-again)")"
     again="${sid}"

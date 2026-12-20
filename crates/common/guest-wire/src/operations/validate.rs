@@ -122,6 +122,7 @@ pub fn validate(name: &str, value: &Value) -> Option<Result<(), Violation>> {
         "MountToolkitsRequest" => check_mount_toolkits_request,
         "MountToolkitsResponse" => check_mount_toolkits_response,
         "MountedFilesystem" => check_mounted_filesystem,
+        "NfsCacheLookups" => check_nfs_cache_lookups,
         "NfsMount" => check_nfs_mount,
         "NoConfinement" => check_no_confinement,
         "OomKill" => check_oom_kill,
@@ -297,6 +298,7 @@ pub const NAMES: &[&str] = &[
     "MountToolkitsRequest",
     "MountToolkitsResponse",
     "MountedFilesystem",
+    "NfsCacheLookups",
     "NfsMount",
     "NoConfinement",
     "OomKill",
@@ -422,6 +424,7 @@ pub const ENUMERATIONS: &[(&str, &[&str])] = &[
     ("HookPoint", &["before_checkpoint", "after_restore"]),
     ("HookReason", &["checkpoint", "restored", "source_resumed"]),
     ("MemoryMetricScope", &["guest_visible_not_host_resident"]),
+    ("NfsCacheLookups", &["all", "positive"]),
     ("OomScope", &["cgroup", "guest", "early"]),
     ("OutputStream", &["stdout", "stderr", "pty"]),
     ("OutputStreamName", &["stdout", "stderr", "pty"]),
@@ -1117,6 +1120,14 @@ impl Validated for models::MountedFilesystem {
 
     fn validate(value: &Value) -> Result<(), Violation> {
         check_mounted_filesystem(value, &At::Root)
+    }
+}
+
+impl Validated for models::NfsCacheLookups {
+    const NAME: &'static str = "NfsCacheLookups";
+
+    fn validate(value: &Value) -> Result<(), Violation> {
+        check_nfs_cache_lookups(value, &At::Root)
     }
 }
 
@@ -7122,6 +7133,16 @@ fn check_mounted_filesystem(v: &Value, at: &At<'_>) -> R {
     Ok(())
 }
 
+fn check_nfs_cache_lookups(v: &Value, at: &At<'_>) -> R {
+    refuse(!(v.is_string()), at, "not string")?;
+    refuse(
+        !(matches!(v.as_str(), Some("all" | "positive"))),
+        at,
+        "not a value of the enumeration",
+    )?;
+    Ok(())
+}
+
 fn check_nfs_mount(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "name"), at, "missing field name")?;
@@ -7165,6 +7186,14 @@ fn check_nfs_mount(v: &Value, at: &At<'_>) -> R {
             }
             "cache" => {
                 refuse(!(x541.is_boolean()), at542, "not boolean")?;
+            }
+            "cache_secs" => {
+                refuse(!(is_integer(x541)), at542, "not integer")?;
+                refuse(below(x541, 1), at542, "below 1")?;
+                refuse(above(x541, 3600), at542, "above 3600")?;
+            }
+            "cache_lookups" => {
+                check_nfs_cache_lookups(x541, at542)?;
             }
             _ => {
                 return at542.fail("unknown field");

@@ -324,3 +324,14 @@ fn a_read_s_object_bytes_are_named_by_generation_in_device_order() {
         DeviceSource::new(DeviceKind::Part, chain().window(1, 1).unwrap(), readers()).unwrap();
     assert_eq!(part.object_ranges(0, 4 * page), vec![(1, 0..3 * page)]);
 }
+
+#[tokio::test]
+async fn a_warm_past_the_device_is_refused() {
+    let source = DeviceSource::new(DeviceKind::Whole, chain(), readers()).unwrap();
+    let objects = crate::fetch::tests::Objects::default();
+    // Sixteen pages: a warm that ends past them names nothing, and is refused rather than done.
+    assert!(source.warm(16 * 4096, 4096, &objects).await.is_err());
+    assert!(source.warm(15 * 4096, 2 * 4096, &objects).await.is_err());
+    assert!(source.warm(u64::MAX, 2, &objects).await.is_err());
+    assert!(objects.reads.lock().is_empty());
+}

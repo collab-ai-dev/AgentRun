@@ -110,6 +110,120 @@ pub const COLUMNS: &[Column] = &[
         Process::Remote,
         "agentrun_remote_scheduler_startup_floor_holds_total",
     ),
+    // The pager: what the remote process's fault loops served, and how.
+    delta(
+        "pager_faults",
+        Process::Remote,
+        "agentrun_pager_faults_total",
+    ),
+    delta(
+        "pager_pages_served",
+        Process::Remote,
+        "agentrun_pager_pages_served_total",
+    ),
+    delta(
+        "pager_zero_pages",
+        Process::Remote,
+        "agentrun_pager_zero_pages_total",
+    ),
+    delta(
+        "pager_removed_ranges",
+        Process::Remote,
+        "agentrun_pager_removed_ranges_total",
+    ),
+    delta(
+        "pager_deferred_installs",
+        Process::Remote,
+        "agentrun_pager_deferred_installs_total",
+    ),
+    delta(
+        "pager_coalesced_faults",
+        Process::Remote,
+        "agentrun_pager_coalesced_faults_total",
+    ),
+    delta(
+        "pager_playback_pages",
+        Process::Remote,
+        "agentrun_pager_playback_pages_total",
+    ),
+    delta(
+        "pager_decoded_frames",
+        Process::Remote,
+        "agentrun_pager_decoded_frames_total",
+    ),
+    delta(
+        "pager_kept_frame_reads",
+        Process::Remote,
+        "agentrun_pager_kept_frame_reads_total",
+    ),
+    // The stages of a restore's memory open in the remote process: its backings and devices.
+    delta(
+        "backing_opens",
+        Process::Remote,
+        "agentrun_remote_backing_opens_total",
+    ),
+    delta(
+        "backing_open_room_us",
+        Process::Remote,
+        "agentrun_remote_backing_open_room_micros_total",
+    ),
+    delta(
+        "backing_open_wait_us",
+        Process::Remote,
+        "agentrun_remote_backing_open_wait_micros_total",
+    ),
+    delta(
+        "backing_open_work_us",
+        Process::Remote,
+        "agentrun_remote_backing_open_work_micros_total",
+    ),
+    delta(
+        "backing_open_device_us",
+        Process::Remote,
+        "agentrun_remote_backing_open_device_micros_total",
+    ),
+    delta(
+        "backing_open_answer_us",
+        Process::Remote,
+        "agentrun_remote_backing_open_answer_micros_total",
+    ),
+    delta(
+        "device_founds",
+        Process::Remote,
+        "agentrun_remote_device_founds_total",
+    ),
+    delta(
+        "device_found_us",
+        Process::Remote,
+        "agentrun_remote_device_found_micros_total",
+    ),
+    delta(
+        "device_stock_hits",
+        Process::Remote,
+        "agentrun_remote_device_stock_hits_total",
+    ),
+    delta(
+        "device_ahead_misses",
+        Process::Remote,
+        "agentrun_remote_device_ahead_misses_total",
+    ),
+    delta(
+        "peer_dials",
+        Process::Remote,
+        "agentrun_remote_peer_dials_total",
+    ),
+    delta(
+        "peer_serve_bytes",
+        Process::Remote,
+        "agentrun_remote_peer_serve_bytes",
+    ),
+    Column {
+        column: "unanswered_seconds",
+        process: Process::Remote,
+        family: "agentrun_remote_unanswered_seconds",
+        only: None,
+        reduce: Reduce::After,
+    },
     delta(
         "hydration_filled_bytes",
         Process::Control,

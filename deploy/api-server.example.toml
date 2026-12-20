@@ -54,10 +54,17 @@ clock_skew_allowance_ms = 1000
 url = "https://store.cell-a.example.net:2671"
 token_file = "/etc/agentrun/api/store.token"
 
-# Rate limits and the directory, shared by every replica. Without it each replica limits alone.
+# The derived state every replica shares: the approximate quota's counters and the directory of
+# sandbox owners. Without it each replica keeps its own in memory, and an `approx` quota is refused.
 [redis]
 url = "redis://redis.cell-a.example.net:6379"
+# 1 to 128 of [A-Za-z0-9:_-].
 key_prefix = "agentrun:cell-a:"
+# Every call's deadline, 1 to 1000 ms.
+deadline_ms = 50
+# How long a directory key outlives the publish that last wrote it, 1 to 86400 s. The directory
+# holds hints, so a key that expires costs one owner question.
+directory_ttl_secs = 3600
 
 [ticket]
 signing_key_id = "cell-a-1"
@@ -76,8 +83,45 @@ token_file = "/etc/agentrun/api/metrics-scraper.token"
 [operator]
 token_file = "/etc/agentrun/api/operator.token"
 
+# Moving a running sandbox to another node, and the credential of the party that starts and steps
+# those moves (agentrun-admin's handoff round is one). The token admits the migration routes and no
+# other route; one per line, and no token may be a tenant's, a node's, the data plane's or the warm
+# controller's. `deadline_secs` is how long a migration is watched before agentrun-admin steps it,
+# `stop_timeout_secs` how long after the source stops its commit may still arrive (1 to 3600),
+# `restore_lease_secs` how long a restore stays admissible at its target (60 to 3600),
+# `retry_attempts` the attempts in all with the source's own included (2 to 16), and
+# `retry_window_secs` how long after the commit a recovery may go on giving attempts (1 to 86400).
+# A running sandbox's memory is copied in up to `rounds` rounds (0 to 32, 0 takes none) while it
+# runs, before its stop: a round of no more than `round_residual_mib` that took no more than
+# `round_residual_ms` is the last, and the rounds run for `rounds_secs` at most, which with
+# `stop_timeout_secs` must be shorter than `deadline_secs`. Rounds that end otherwise did not
+# converge, and the migration's `on_timeout` says what follows. Before a running sandbox stops, its
+# target holds the room it takes for `deadline_secs` and `hold_margin_secs` (at least
+# `restore_lease_secs`), and a target that cannot hold it refuses the migration while the sandbox
+# runs. The section names every setting or none: one that names none admits the migrator's calls
+# and refuses every move. Remove the section to admit no migration. Design goals, not measured.
 [migration]
 token_file = "/etc/agentrun/api/migration.token"
+deadline_secs = 600
+stop_timeout_secs = 120
+restore_lease_secs = 120
+retry_attempts = 3
+retry_window_secs = 600
+rounds = 8
+round_residual_mib = 32
+round_residual_ms = 200
+rounds_secs = 30
+hold_margin_secs = 180
+
+# The e2b-compatible API: the part of e2b's REST API the official e2b SDKs manage sandboxes with,
+# served on this listener under `path_prefix`. Point an SDK at it with
+# `E2B_API_URL=<public endpoint><path_prefix>` and a tenant's `e2b_key_file` key as `E2B_API_KEY`.
+# Remove the section to serve none.
+[e2b]
+path_prefix = "/e2b"
+# The public ingress's SDK domain, under which the SDK reaches a sandbox's daemon as
+# `49983-<sandbox>.<domain>`; the host of `api_server.ingress_endpoint` where unset.
+sdk_domain = "sdk.cell-a.example.net"
 
 # A class may cap each guest's disk and egress; a tenant's create names its class.
 [classes.best_effort.limits]
@@ -86,14 +130,68 @@ burst_secs = 1
 
 # The tenants of the cell. The tenant of every drill is `accept01`.
 [[tenants]]
+# The operator's name for the tenant. Boot registers it with agentrun-store, which draws the
+# tenant's ID the first time and answers the same ID after; the ID is what the tenant's sandbox IDs
+# carry.
 name = "accept01"
+# The tenant's bearer tokens, one per line, all of the credential epoch `auth_epoch` (above 0).
 token_file = "/etc/agentrun/api/tenants/accept01.token"
 auth_epoch = 1
+# Set true to refuse every call of the tenant's and every new ticket at once.
+revoked = false
+# The tenant's e2b API key (`e2b_` and 64 lowercase hex digits) for the e2b-compatible API, valid
+# only beside `[e2b]`; it authorizes what the bearer token does.
+e2b_key_file = "/etc/agentrun/api/tenants/accept01.e2b-key"
+# The quota is off by default. `approx` here: a create takes one charge in Redis's counters while
+# the tenant holds fewer than `quota_limit` plus `quota_margin`, and a full counter answers
+# `429 quota_exceeded`; it needs `[redis]` and a limit above 0.
+quota_mode = "approx"
+quota_limit = 1000
+quota_margin = 10
+# What a create of an approximate quota meets while Redis does not answer. The default,
+# `local_rate_limit`, admits from a token bucket in each replica of `local_bucket_capacity`,
+# refilled at `local_refill_per_second`; `fail_closed` here refuses it with 503.
+redis_degrade = "fail_closed"
+local_bucket_capacity = 10
+local_refill_per_second = 1.0
+archive_target = "object_storage"
+# How long a pause that names no retention stays on its node before the node archives it: 0, the
+# default, archives at once; 600 here. A pause resumed before the delay passes resumes locally
+# with no store operation.
+archive_after_secs = 600
+# Fairness: the tenant's weight, and the most operations queued, admitted and not settled, and
+# running sandboxes. 10000 running sandboxes is the default; this tenant is held to 1024.
 scheduling_weight = 1
+max_queued_operations = 1000
+max_admitted_operations = 1024
 max_running_sandboxes = 1024
+# How many children one fork of the tenant's may ask for.
 fork_max = 100
+# The most one sandbox of the tenant's may ask for. A create or a fork above either is refused,
+# and a sandbox that already exists is never judged again, so lowering one strands nothing.
 sandbox_vcpus_max = 32
 sandbox_mem_mib_max = 65536
+# Which kind of node the tenant's sandboxes run on: `any` places them on every node; `hardware`
+# keeps them on nodes whose KVM uses the CPU's virtualization extensions, and `pvm` on PVM nodes.
+# A paused sandbox's memory restores only on the kind it ran on.
+virt = "any"
+
+# The tenant's request rate, by group of routes: a group left out is not checked, and a tenant
+# with no table is not checked at all. Each budget is `rate` requests a `period_secs` (1 unset,
+# at most 3600) with a `burst` (`rate` unset). Each replica holds the budget divided by
+# `placement.replicas`, in its own memory. A refusal is `429 rate_limited` with `Retry-After`.
+# `enforced`, the default, refuses the requests past a budget; `shadow` here counts and admits
+# them, to size a budget against real traffic first.
+[tenants.rate_limits]
+mode = "shadow"
+list = { rate = 20, burst = 40 }
+read = { rate = 100, burst = 200 }
+create = { rate = 50, burst = 100 }
+delete = { rate = 50, burst = 100 }
+ticket = { rate = 100, burst = 200 }
+mutate = { rate = 50, burst = 100 }
+# Each sandbox's own budget of pauses, not divided among the replicas.
+pause_per_sandbox = { limit = 10, period_secs = 60 }
 
 # The nodes the cell admits, each by its incarnation and its two bearers.
 [[nodes]]

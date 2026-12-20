@@ -208,6 +208,13 @@ page cache. A filesystem that answers `EOPNOTSUPP` or `ENOTTY` to the map is wal
 
 Without step 2 a handoff's stop would lose the last set's pages.
 
+The Diff is whole only over that chain. A restore of the checkpoint on its source, which is the last attempt
+of a handoff whose targets failed, maps a flat image of the chain the publication sealed: the rounds' generations
+with the Diff as the newest. Where the node holds no such image, the restore is refused `artifact_unavailable`
+before anything is admitted or a VMM is taken, and the chain is wanted by the flat build. A restore never maps the
+Diff file as an image or as a base. An archived restore that fails before its run starts leaves the row ended but
+not ended here, so the sandbox stays archived on the checkpoint.
+
 ## Given-back ranges
 
 A guest whose memory Firecracker maps privately from files gives pages back through free page reporting, and the VMM maps

@@ -158,6 +158,37 @@ impl<S: ByteSource> OpenLayer<S> {
         }
     }
 
+    /// The ranges of the object a read of `length` decoded layer-file bytes at `offset` lacks
+    /// before it reads from held bytes alone: of a ZFile layer, its frames no kept block holds
+    /// and the source does not hold, touching frames joined; of a layer stored whole, its bytes
+    /// where the source does not hold them all. Reads no byte.
+    pub fn lacking_layer(&self, offset: u64, length: u64) -> Vec<std::ops::Range<u64>> {
+        self.lacking_of(offset, length, false)
+    }
+
+    /// [`OpenLayer::lacking_layer`] from a thread that may not wait: bytes the source cannot
+    /// tell it holds without waiting ([`ByteSource::holds_now`]) are lacking.
+    pub fn lacking_layer_now(&self, offset: u64, length: u64) -> Vec<std::ops::Range<u64>> {
+        self.lacking_of(offset, length, true)
+    }
+
+    fn lacking_of(&self, offset: u64, length: u64, now: bool) -> Vec<std::ops::Range<u64>> {
+        let window = Window::new(&self.source, self.payload.offset, self.payload.length);
+        let kept = self.kept.as_ref();
+        let lacking = match &self.zfile {
+            Some(zfile) if now => zfile.lacking_kept_now(&window, offset, length, kept),
+            Some(zfile) => zfile.lacking_kept(&window, offset, length, kept),
+            None if now && window.holds_now(offset, length) => Vec::new(),
+            None if !now && window.holds(offset, length) => Vec::new(),
+            None => std::iter::once(offset..offset.saturating_add(length)).collect(),
+        };
+        let base = self.payload.offset;
+        lacking
+            .into_iter()
+            .map(|range| base.saturating_add(range.start)..base.saturating_add(range.end))
+            .collect()
+    }
+
     /// Reads decoded layer-file bytes at `offset` only from bytes the source holds and blocks
     /// this layer keeps; answers whether it did.
     pub fn read_layer_held(
@@ -433,6 +464,59 @@ impl<S: ByteSource> ChainReader<S> {
             i += 1;
         }
         true
+    }
+
+    /// What a read of `length` bytes of the disk at `offset` lacks before it reads from what its
+    /// layers hold alone: for each piece a layer maps as data, the layer's position and the
+    /// ranges of its object to fetch (whole frames of a ZFile layer, less those whose blocks are
+    /// kept or held), touching ranges of one layer joined, in disk order. Empty where the read
+    /// waits on nothing. Reads no byte. A range past the disk lacks nothing: its read fails at
+    /// once.
+    pub fn lacking(&self, offset: u64, length: u64) -> Vec<(u8, std::ops::Range<u64>)> {
+        self.lacking_of(offset, length, false)
+    }
+
+    /// [`ChainReader::lacking`] from a thread that may not wait (a device's ring thread): it
+    /// opens no file and makes no read that may wait, and bytes a layer's source cannot tell it
+    /// holds without waiting ([`ByteSource::holds_now`]) are lacking, so the read that fetches
+    /// them looks again where it may wait.
+    pub fn lacking_now(&self, offset: u64, length: u64) -> Vec<(u8, std::ops::Range<u64>)> {
+        self.lacking_of(offset, length, true)
+    }
+
+    fn lacking_of(&self, offset: u64, length: u64, now: bool) -> Vec<(u8, std::ops::Range<u64>)> {
+        let mut out: Vec<(u8, std::ops::Range<u64>)> = Vec::new();
+        let Some(end) = offset
+            .checked_add(length)
+            .filter(|&end| end <= self.virtual_size)
+        else {
+            return out;
+        };
+        let mut i = self.view.partition_point(|m| m.end() * SECTOR <= offset);
+        while let Some(m) = self.view.get(i).filter(|m| m.offset() * SECTOR < end) {
+            let lo = offset.max(m.offset() * SECTOR);
+            let hi = end.min(m.end() * SECTOR);
+            if !m.zeroed()
+                && let Some(layer) = self.layers.get(usize::from(m.tag()))
+            {
+                let media = m.media_offset() * SECTOR + (lo - m.offset() * SECTOR);
+                for range in layer.lacking_of(media, hi - lo, now) {
+                    match out.last_mut() {
+                        Some((tag, prior))
+                            if *tag == m.tag()
+                                && range.start <= prior.end
+                                && prior.start <= range.end =>
+                        {
+                            prior.start = prior.start.min(range.start);
+                            prior.end = prior.end.max(range.end);
+                        }
+                        _ => out.push((m.tag(), range)),
+                    }
+                }
+            }
+            i += 1;
+        }
+        out
     }
 
     /// Reads the disk's bytes at `offset` only from what its layers hold; answers whether it

@@ -888,12 +888,23 @@ acc_require_socket_fit() {
 }
 
 # acc_vmm_accounts: each VMM runs under an account of its own (its base plus its process id) in
-# the group agentrun.sysusers.conf makes; the host must have that group. Prints its gid.
+# the group agentrun.sysusers.conf makes, and opens /dev/userfaultfd through that group. A host
+# without the group gets it from the sysusers file (as agentrund --setup-host would), and the
+# device is given to the group, mode 0660. Prints nothing on standard output, which a drill keeps
+# for its own report.
 acc_vmm_accounts() {
-  local group="${ACC_VMM_GROUP:-agentrun-vmm}" entry
-  entry="$(getent group "${group}")" \
-    || acc_die "the host has no ${group} group: its VMM accounts are made by agentrund --setup-host (a drill's --prepare-host)"
-  cut -d: -f3 <<< "${entry}"
+  local group="${ACC_VMM_GROUP:-agentrun-vmm}" sysusers="${ACC_TREE}/deploy/systemd/agentrun.sysusers.conf"
+  if ! getent group "${group}" > /dev/null; then
+    command -v systemd-sysusers > /dev/null \
+      || acc_die "the host has no ${group} group, and making it needs systemd-sysusers (or agentrund --setup-host, a drill's --prepare-host)"
+    # An absolute path: a relative one is looked for in sysusers.d, not here.
+    systemd-sysusers "${sysusers}" >&2 || acc_die "systemd-sysusers refused ${sysusers}"
+  fi
+  getent group "${group}" > /dev/null || acc_die "the host has no ${group} group after ${sysusers}"
+  if [[ -c /dev/userfaultfd && "$(stat -c %G:%a /dev/userfaultfd)" != "${group}:660" ]]; then
+    chgrp "${group}" /dev/userfaultfd && chmod 0660 /dev/userfaultfd \
+      || acc_die "cannot give /dev/userfaultfd to ${group}"
+  fi
 }
 
 # ----------------------------------------------------------------------------------------------
@@ -909,13 +920,15 @@ acc_scratch_create() {
 
 # acc_scratch_create_fs <image> <mount> <size> [fs]: makes <image> (which must not exist; a name
 # without a directory goes under ACC_SCRATCH_DIR), formats it ext4 or xfs (whose reflinks a node
-# uses only to copy less), and mounts it at <mount> (absent or an empty directory). Sets
+# uses only to copy less) with its tables written up front, and mounts it at <mount> (absent or an
+# empty directory) through a loop that reads and writes the image directly. Sets
 # ACC_SCRATCH_MOUNT, ACC_MOUNT and ACC_RUN_DIR (<mount>/run, where every pid file goes).
-# ACC_SCRATCH_PREALLOCATE=1 allocates the image's blocks up front.
+# ACC_SCRATCH_PREALLOCATE=1 allocates the image's blocks up front. A drill cannot run without its
+# scratch, so every failure here dies (and the drill's EXIT trap removes what was made).
 acc_scratch_create_fs() {
-  local image="$1" mount="${2%/}" size="$3" fs="${4:-${ACC_SCRATCH_FS:-ext4}}"
-  [[ -n "${image}" && -n "${mount}" && -n "${size}" ]] || { echo "acc_scratch_create needs <image> <mount> <size> [fs]" >&2; return 2; }
-  [[ -z "${ACC_SCRATCH_MOUNT:-}" ]] || { echo "this run already has its scratch at ${ACC_SCRATCH_MOUNT}" >&2; return 1; }
+  local image="$1" mount="${2%/}" size="$3" fs="${4:-${ACC_SCRATCH_FS:-ext4}}" loop
+  [[ -n "${image}" && -n "${mount}" && -n "${size}" ]] || acc_die "acc_scratch_create needs <image> <mount> <size> [fs]"
+  [[ -z "${ACC_SCRATCH_MOUNT:-}" ]] || acc_die "this run already has its scratch at ${ACC_SCRATCH_MOUNT}"
   if [[ "${image}" != */* && -n "${ACC_SCRATCH_DIR:-}" ]]; then
     image="${ACC_SCRATCH_DIR%/}/${image}"
   fi
@@ -923,36 +936,56 @@ acc_scratch_create_fs() {
   mount="$(realpath -m "${mount}")"
   case "${fs}" in
     ext4 | xfs) ;;
-    *) echo "a scratch filesystem is ext4 or xfs, not ${fs}" >&2; return 2 ;;
+    *) acc_die "a scratch filesystem is ext4 or xfs, not ${fs}" ;;
   esac
-  [[ ! -e "${image}" ]] || { echo "${image} exists: a scratch image must be new" >&2; return 1; }
+  acc_require_host "mkfs.${fs}" losetup
+  [[ ! -e "${image}" ]] || acc_die "${image} exists: a scratch image must be new"
   if [[ -e "${mount}" ]]; then
-    [[ -d "${mount}" ]] || { echo "${mount} is not a directory" >&2; return 1; }
-    [[ -z "$(ls -A "${mount}")" ]] || { echo "${mount} is not empty" >&2; return 1; }
-    ! mountpoint -q "${mount}" || { echo "${mount} is a mount point already" >&2; return 1; }
+    [[ -d "${mount}" ]] || acc_die "${mount} is not a directory"
+    [[ -z "$(ls -A "${mount}")" ]] || acc_die "${mount} is not empty"
+    ! mountpoint -q "${mount}" || acc_die "${mount} is a mount point already"
     ACC_SCRATCH_MADE_MOUNT=0
   else
     ACC_SCRATCH_MADE_MOUNT=1
   fi
   acc_require_socket_fit "${mount}"
-  mkdir -p "$(dirname "${image}")" || return 1
+  mkdir -p "$(dirname "${image}")" || acc_die "cannot make the directory of ${image}"
   if [[ "${ACC_SCRATCH_PREALLOCATE:-0}" == 1 ]]; then
-    fallocate -l "${size}" "${image}" || { rm -f "${image}"; return 1; }
+    # A sparse loop backing can allocate the backing filesystem's metadata under the memory cgroup
+    # of the VMM whose write reached it; its extents reserved before any VMM starts keep that
+    # allocation out of every guest's allowance.
+    fallocate -l "${size}" "${image}" || { rm -f "${image}"; acc_die "cannot preallocate ${image}"; }
   else
-    truncate -s "${size}" "${image}" || { rm -f "${image}"; return 1; }
+    truncate -s "${size}" "${image}" || { rm -f "${image}"; acc_die "cannot make ${image}"; }
   fi
   ACC_SCRATCH_IMAGE="${image}"
+  # The inode tables and the journal are written now: initialised lazily, they would be written in
+  # the background while the run measures.
   case "${fs}" in
-    ext4) mkfs.ext4 -q -F -m 0 -E nodiscard "${image}" ;;
+    ext4) mkfs.ext4 -q -F -m 0 -E nodiscard,lazy_itable_init=0,lazy_journal_init=0 "${image}" ;;
     xfs) mkfs.xfs -q -f -m reflink=1 "${image}" ;;
-  esac || { echo "mkfs.${fs} failed on ${image}" >&2; rm -f "${image}"; ACC_SCRATCH_IMAGE=""; return 1; }
-  mkdir -p "${mount}" || return 1
+  esac || { rm -f "${image}"; ACC_SCRATCH_IMAGE=""; acc_die "mkfs.${fs} failed on ${image}"; }
+  # A drill sets its teardown after its scratch exists, so each failure from here on undoes what
+  # this call made before it dies.
+  mkdir -p "${mount}" || { rm -f "${image}"; ACC_SCRATCH_IMAGE=""; acc_die "cannot make the mount point ${mount}"; }
   if ! mount -o loop,noatime "${image}" "${mount}"; then
-    echo "cannot mount ${image} at ${mount}" >&2
     rm -f "${image}"
     ACC_SCRATCH_IMAGE=""
     (( ACC_SCRATCH_MADE_MOUNT )) && rmdir "${mount}" 2>/dev/null
-    return 1
+    acc_die "cannot mount ${image} at ${mount}"
+  fi
+  # The loop reads and writes its image directly, as a disk would. A buffered loop writes each
+  # block again into the image's page cache, charged to the cgroup that wrote it and allocated
+  # without I/O, so the kernel cannot reclaim it: a VMM held to its memory that writes its memory
+  # file is ended.
+  loop="$(findmnt -n -o SOURCE "${mount}")"
+  losetup --direct-io=on "${loop}" 2>/dev/null
+  if [[ "$(cat "/sys/block/${loop#/dev/}/loop/dio" 2>/dev/null)" != 1 ]]; then
+    umount "${mount}"
+    rm -f "${image}"
+    ACC_SCRATCH_IMAGE=""
+    (( ACC_SCRATCH_MADE_MOUNT )) && rmdir "${mount}" 2>/dev/null
+    acc_die "${loop:-the loop} does not read ${image} directly: the filesystem under it must take O_DIRECT at the loop's 512-byte sectors"
   fi
   ACC_SCRATCH_MOUNT="${mount}"
   ACC_SCRATCH_FS_TYPE="${fs}"
@@ -1336,10 +1369,12 @@ _acc_record_value() {
 }
 
 # acc_start_node <name> <log> <command...>: the control process, under its unit's bound
-# (agentrund.service), its node's names recorded for the teardown.
+# (agentrund.service), its node's names recorded for the teardown. The host's VMM group and its
+# grant of /dev/userfaultfd are made first where missing (acc_vmm_accounts).
 acc_start_node() {
   local name="$1" log="$2"
   shift 2
+  acc_vmm_accounts
   acc_node_record "${log}" "$@"
   acc_unit_bounds "${ACC_TREE}/deploy/systemd/agentrund.service"
   acc_start "${name}" "${log}" ${ACC_BOUNDS[@]+"${ACC_BOUNDS[@]}"} "$@"
@@ -2097,6 +2132,19 @@ for direct in report.get("direct") or []:
   _acc_overlay_found "${work}"
 }
 
+# acc_overlay_digest <objects dir>: the manifest digest of an overlay root, from the encoder's
+# report acc_overlay_root writes beside its objects directory (<work>/report.json). Prints nothing
+# and answers status 1 where the report or its manifest is missing.
+acc_overlay_digest() {
+  local objects="${1%/}" report digest
+  report="$(dirname "${objects}")/report.json"
+  [[ -f "${report}" ]] || { echo "no encoder's report beside ${objects} (${report})" >&2; return 1; }
+  digest="$(acc_json "${report}" manifest_digest 2>/dev/null)"
+  [[ -n "${digest}" ]] || { echo "the encoder's report ${report} names no manifest" >&2; return 1; }
+  [[ -f "${objects}/${digest}" ]] || { echo "${objects} holds no manifest ${digest}" >&2; return 1; }
+  printf '%s\n' "${digest}"
+}
+
 _acc_overlay_found() {
   local work="$1" digest
   digest="$(acc_json "${work}/report.json" manifest_digest)" || { echo "the encoder's report names no manifest" >&2; return 1; }
@@ -2198,9 +2246,9 @@ acc_tools_release() {
   body="$("${bin}/agentrun-remote-image" "${args[@]}" 2> "${ACC_REPORT_DIR:-/tmp}/tools-release-${name}.log")" \
     || acc_die "the tools release ${name} could not be stored: $(tail -n 2 "${ACC_REPORT_DIR:-/tmp}/tools-release-${name}.log" | tr '\n' ' ')"
   code="$(acc_http PUT "${store}/internal/v1/tools-releases/${name}" "${token}" "${body}")"
-  [[ "${code}" == 2* ]] || acc_die "staging the tools release ${name} answered ${code}"
+  [[ "${code}" == 200 ]] || acc_die "staging the tools release ${name} answered ${code}"
   code="$(acc_http POST "${store}/internal/v1/tools-releases/${name}:activate" "${token}")"
-  [[ "${code}" == 2* ]] || acc_die "activating the tools release ${name} answered ${code}"
+  [[ "${code}" == 200 ]] || acc_die "activating the tools release ${name} answered ${code}"
   acc_note "the tools release ${name} holds $(basename "${ACC_TOOLS}") and is active"
 }
 

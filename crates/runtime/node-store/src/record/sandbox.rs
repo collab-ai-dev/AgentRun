@@ -9,7 +9,7 @@ use agentrun_identity::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::record::section::Section;
+use crate::record::section::{SecretSection, Section};
 use crate::record::state::NodeState;
 use crate::record::text::{generation, tenancy, text_enum};
 
@@ -226,9 +226,9 @@ pub struct SandboxRecord {
     /// The live filesystems.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_fs: Option<Section>,
-    /// The SDK daemon's run.
+    /// The SDK daemon's run, with its credential: it never prints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub envd: Option<Section>,
+    pub envd: Option<SecretSection>,
     /// The phase a recovered rejection reports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement_phase: Option<String>,
