@@ -534,6 +534,39 @@ fn capget_and_capset() {
 
 #[test]
 fn a_new_thread_and_a_forked_process_take_the_calling_threads_name() {
+    // A thread with a name of its own beside the process's: what it makes takes its name.
+    {
+        let world = World::new();
+        world.host.set_spawn(SpawnMode::Answer(0));
+        let mut ctx = world.context();
+        ctx.process.state.lock().set_comm(b"proc");
+        let mut own = [0u8; 16];
+        own[..6].copy_from_slice(b"worker");
+        *ctx.thread.proc.name.lock() = own;
+        let flags = clone::CLONE_THREAD | clone::CLONE_SIGHAND | clone::CLONE_VM;
+        let tid = ok(sys(
+            &mut ctx,
+            clone::clone,
+            [flags, 0x7000_0000, 0, 0, 0, 0],
+        )) as i32;
+        let made = world.kernel.table.lock().thread(tid).cloned().unwrap();
+        assert_eq!(&made.proc.name.lock()[..7], b"worker\0");
+        assert_eq!(ctx.process.state.lock().comm(), b"proc");
+        // The process's comm file shows the process's name, the thread's its own.
+        assert_eq!(
+            crate::pseudo::proc::small(&ctx, &ctx.process, None, "comm"),
+            Ok(b"proc\n".to_vec())
+        );
+        assert_eq!(
+            crate::pseudo::proc::small(&ctx, &ctx.process, Some(&made), "comm"),
+            Ok(b"worker\n".to_vec())
+        );
+        let pid = ok(clone::fork(&mut ctx)) as i32;
+        let child = world.kernel.table.lock().process(pid).cloned().unwrap();
+        assert_eq!(child.state.lock().comm(), b"worker");
+        let first = world.kernel.table.lock().thread(pid).cloned().unwrap();
+        assert_eq!(&first.proc.name.lock()[..7], b"worker\0");
+    }
     let world = World::new();
     world.host.set_spawn(SpawnMode::Answer(0));
     let ctx = world.context();
@@ -588,34 +621,43 @@ fn a_new_thread_and_a_forked_process_take_the_calling_threads_name() {
 fn a_child_takes_a_user_and_keeps_an_ambient_capability_of_its_root() {
     use crate::task::cred::CAP_NET_BIND_SERVICE;
     const CAP_SYS_TIME: u32 = 25;
-    let world = World::new();
-    let mut ctx = world.context();
-    let space = world.space_of(&ctx);
-    // The sequence of a Go child with a user and ambient capabilities.
-    ok(sys(
-        &mut ctx,
-        prctl::prctl,
-        [u64::from(prctl::PR_SET_KEEPCAPS), 1, 0, 0, 0, 0],
-    ));
-    ok(sys(&mut ctx, creds::setuid, [1000, 0, 0, 0, 0, 0]));
-    space.poke(0x100, &creds::CAP_V3.to_le_bytes());
-    space.poke(0x104, &0i32.to_le_bytes());
-    ok(sys(&mut ctx, creds::capget, [0x100, 0x200, 0, 0, 0, 0]));
-    let mut data = [0u8; 24];
-    space.read(0x200, &mut data).unwrap();
-    let with = |data: &[u8; 24], cap: u32| -> [u8; 24] {
-        let mut d = *data;
+    // A capability of the tenant's root set is kept and raised; one outside it is refused.
+    for (cap, allowed) in [(CAP_NET_BIND_SERVICE, true), (CAP_SYS_TIME, false)] {
+        let world = World::new();
+        let mut ctx = world.context();
+        let space = world.space_of(&ctx);
+        // The sequence of a Go child with a user and ambient capabilities.
+        assert_eq!(
+            sys(
+                &mut ctx,
+                prctl::prctl,
+                [u64::from(prctl::PR_SET_KEEPCAPS), 1, 0, 0, 0, 0],
+            ),
+            Ok(0)
+        );
+        assert_eq!(sys(&mut ctx, creds::setgroups, [0, 0, 0, 0, 0, 0]), Ok(0));
+        assert_eq!(sys(&mut ctx, creds::setgid, [65534, 0, 0, 0, 0, 0]), Ok(0));
+        assert_eq!(sys(&mut ctx, creds::setuid, [65534, 0, 0, 0, 0, 0]), Ok(0));
+        // With keepcaps, the change of user keeps the permitted set and clears the effective.
+        let c = ctx.thread.creds.get();
+        assert_eq!(c.caps.permitted, crate::task::cred::ROOT_CAPS);
+        assert_eq!(c.caps.effective, 0);
+        space.poke(0x100, &creds::CAP_V3.to_le_bytes());
+        space.poke(0x104, &0i32.to_le_bytes());
+        ok(sys(&mut ctx, creds::capget, [0x100, 0x200, 0, 0, 0, 0]));
+        let mut data = [0u8; 24];
+        space.read(0x200, &mut data).unwrap();
+        // The bit in the permitted and inheritable words.
         let (word, bit) = ((cap / 32) as usize, 1u32 << (cap % 32));
         for set in [1, 2] {
             let at = word * 12 + set * 4;
-            let v = u32::from_le_bytes(d[at..at + 4].try_into().unwrap()) | bit;
-            d[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            let v = u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) | bit;
+            data[at..at + 4].copy_from_slice(&v.to_le_bytes());
         }
-        d
-    };
-    let raise = |ctx: &mut ThreadContext, cap: u32| {
-        sys(
-            ctx,
+        space.poke(0x300, &data);
+        let set = sys(&mut ctx, creds::capset, [0x100, 0x300, 0, 0, 0, 0]);
+        let raise = sys(
+            &mut ctx,
             prctl::prctl,
             [
                 u64::from(prctl::PR_CAP_AMBIENT),
@@ -625,23 +667,18 @@ fn a_child_takes_a_user_and_keeps_an_ambient_capability_of_its_root() {
                 0,
                 0,
             ],
-        )
-    };
-    // A capability of the tenant's root set: kept, and raised.
-    space.poke(0x300, &with(&data, CAP_NET_BIND_SERVICE));
-    ok(sys(&mut ctx, creds::capset, [0x100, 0x300, 0, 0, 0, 0]));
-    assert_eq!(raise(&mut ctx, CAP_NET_BIND_SERVICE), Ok(0));
-    assert_ne!(
-        ctx.thread.creds.get().caps.ambient & (1 << CAP_NET_BIND_SERVICE),
-        0
-    );
-    // One outside it: refused at the set and at the raise.
-    space.poke(0x300, &with(&data, CAP_SYS_TIME));
-    assert_eq!(
-        sys(&mut ctx, creds::capset, [0x100, 0x300, 0, 0, 0, 0]),
-        Err(Errno::EPERM)
-    );
-    assert_eq!(raise(&mut ctx, CAP_SYS_TIME), Err(Errno::EPERM));
+        );
+        if allowed {
+            assert_eq!((set, raise), (Ok(0), Ok(0)), "{cap}");
+            assert_ne!(ctx.thread.creds.get().caps.ambient & (1 << cap), 0);
+        } else {
+            assert_eq!(
+                (set, raise),
+                (Err(Errno::EPERM), Err(Errno::EPERM)),
+                "{cap}"
+            );
+        }
+    }
 }
 
 #[test]

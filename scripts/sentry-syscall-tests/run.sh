@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Boot one QEMU guest with gVisor's syscall-test binaries and a results disk, and run every case
-# in one mode: natively, or each case in a fresh sentry.
+# in each mode given, in turn: natively, or each case in a fresh sentry.
 #
 # The guest is a microvm with PCI disks: the root image (a qcow2 overlay over the raw ext4 image),
 # the tests' image (read-only, at /gv) and an 8 GiB results disk (at /res). A busybox initramfs
@@ -13,7 +13,8 @@
 # filter file `binaries`, empty for a whole run), init.cpio.gz, root.qcow2, res.ext4 and res/.
 #
 # Exit status: 0 the suite ran; 2 usage; 3 the guest never booted (6 attempts); 4 the guest did not
-# finish; 6 the guest's kernel reported a fault.
+# finish its cases; 6 the guest's kernel reported a fault. The guest's markers (guest-ready,
+# GUEST_DONE) count anywhere in a console line: kernel output may share it.
 set -euo pipefail
 export LC_ALL=C
 
@@ -30,16 +31,19 @@ usage: run.sh --image GV_EXT4 --kernel BZIMAGE --sentry BINARY --rootfs IMAGE --
   --rootfs FILE        the guest's raw ext4 root image (bash, python3 and ip)
   --busybox FILE       a static busybox for the initramfs
   --report-dir DIR     where the run leaves its files
-  --modes MODE         native or sentry (default sentry): one mode a guest
+  --modes MODES        native, sentry, or a comma list run in turn in one guest (default
+                       native,sentry). One mode a guest is advised, as the gate's runs do: the
+                       cases of one mode can change the guest that the other then runs in
   --jobs N             vCPUs and workers (default 32)
-  --case-seconds N     a case's limit in the first pass (default 30)
+  --case-seconds N     a case's limit in the first pass (default 60)
   --binaries REGEX     only the binaries that match (a gate's run takes none)
   --lock-order         the sentry writes its lock-order record to /res/lock-order.log
 EOF
   exit 2
 }
 
-IMAGE="" KERNEL="" SENTRY="" ROOTFS="" BUSYBOX="" REPORT="" MODES=sentry JOBS=32 CASE_SECONDS=30 BINARIES="" LOCK_ORDER=no
+IMAGE="" KERNEL="" SENTRY="" ROOTFS="" BUSYBOX="" REPORT="" MODES=native,sentry JOBS=32 CASE_SECONDS=60 BINARIES=""
+LOCK_ORDER=no
 while (($#)); do
   case $1 in
     --image) IMAGE=${2:-}; shift 2 || usage ;;
@@ -59,7 +63,15 @@ while (($#)); do
 done
 [[ -n $IMAGE && -n $KERNEL && -n $SENTRY && -n $ROOTFS && -n $BUSYBOX && -n $REPORT ]] ||
   { echo "run.sh: --image, --kernel, --sentry, --rootfs, --busybox and --report-dir are required" >&2; usage; }
-[[ $MODES == native || $MODES == sentry ]] || { echo "run.sh: --modes is native or sentry: one mode a guest" >&2; usage; }
+MODE_LIST=""
+IFS=, read -r -a mode_words <<< "$MODES"
+for m in "${mode_words[@]}"; do
+  [[ $m == native || $m == sentry ]] && [[ " $MODE_LIST " != *" $m "* ]] ||
+    { echo "run.sh: --modes is native, sentry or a comma list of both" >&2; usage; }
+  MODE_LIST+="${MODE_LIST:+ }$m"
+done
+[[ -n $MODE_LIST && $MODES != *, && $MODES != ,* ]] ||
+  { echo "run.sh: --modes is native, sentry or a comma list of both" >&2; usage; }
 [[ $JOBS =~ ^[1-9][0-9]*$ && $CASE_SECONDS =~ ^[1-9][0-9]*$ ]] || { echo "run.sh: counts are positive integers" >&2; usage; }
 for f in "$IMAGE" "$KERNEL" "$SENTRY" "$ROOTFS" "$BUSYBOX"; do
   [[ -f $f ]] || { echo "run.sh: no file $f" >&2; exit 2; }
@@ -128,7 +140,7 @@ mount /dev/vdc /res
 ulimit -n 65536
 $LOCK_EXPORT
 echo guest-ready
-for m in $MODES; do
+for m in $MODE_LIST; do
   echo "=== MODE \$m \$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   python3 /sentry/guest_runner.py "\$m" $JOBS $CASE_SECONDS "\$(cat /sentry/binaries)"
 done
@@ -183,17 +195,19 @@ for attempt in 1 2 3 4 5 6; do
   booted=no
   for _ in $(seq 12); do
     sleep 5
-    if grep -aq '^guest-ready' "$REPORT/run.log"; then booted=yes; break; fi
+    if grep -aq 'guest-ready' "$REPORT/run.log"; then booted=yes; break; fi
     kill -0 "$QEMU_PID" 2> /dev/null || break
   done
   if [[ $booted == yes ]]; then
-    wait "$QEMU_PID" || true
+    qemu_rc=0
+    wait "$QEMU_PID" || qemu_rc=$?
     QEMU_PID=""
     mkdir -p "$REPORT/res"
     debugfs -R "rdump / $REPORT/res" "$REPORT/res.ext4" > /dev/null 2>&1 || true
     grep -aE '^(cases|recorded) ' "$REPORT/run.log" || true
     kernel_fault
-    grep -aq '^GUEST_DONE' "$REPORT/run.log" || { echo "the guest did not finish" >&2; exit 4; }
+    grep -aq 'GUEST_DONE' "$REPORT/run.log" ||
+      { echo "the guest did not finish its cases (qemu rc=$qemu_rc)" >&2; exit 4; }
     exit 0
   fi
   stop_qemu

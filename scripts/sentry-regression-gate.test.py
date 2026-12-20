@@ -213,6 +213,14 @@ class GateTest(unittest.TestCase):
         out = self.assertFails("agent-drills", "1 of 2 drills pass")
         self.assertIn("      status 101\n", out)
 
+    def test_the_agent_drills_count_the_lines_that_start_a_drill(self):
+        text = self.r.drills(("one", True), ("two", True))
+        self.r.write("agent-drills/res/out/agent-drill.native.1.out", "======== drill: the sentry's log\n" + text)
+        out = self.assertPasses()
+        self.assertIn("pass  agent-drills           2 of 2 drills pass\n", out)
+        self.r.write("agent-drills/res/out/agent-drill.native.1.out", "=== sentry::tests::three\nstatus 101\n" + text)
+        self.assertFails("agent-drills", "2 of 3 drills pass")
+
     def test_the_agent_drills_hold_their_own_binary(self):
         self.r.write("agent-drills/digests", f"kernel {KERNEL}\nsentry {SENTRY}\noci {REFSENTRY}\n")
         self.assertFails("agent-drills", "is not the agent-drills of the inputs")
@@ -412,6 +420,34 @@ class GateTest(unittest.TestCase):
         census((124, 124), 7)
         self.assertFails("census", "regression: census\tnode")
 
+    def test_a_census_note_that_holds_the_word_regression_fails_its_part(self):
+        table = self.r.read("census/res/results.tsv")
+        rows = [line for line in table.splitlines(keepends=True) if not line.startswith("shell\t")]
+        rows += [f"shell\t{mode}\t{n}\t0\t1\toutput\t-\n" for n in (1, 2) for mode in ("native", "sentry")]
+        self.r.write("census/res/results.tsv", "".join(rows))
+        for mode in ("native", "sentry"):
+            self.r.write(f"census/res/out/shell.{mode}.1.out", "one\ntwo\n")
+            self.r.write(f"census/res/out/shell.{mode}.2.out", "one\ntwo REGRESSIONS\n")
+        self.assertPasses()
+        for mode in ("native", "sentry"):
+            self.r.write(f"census/res/out/shell.{mode}.2.out", "one\nthe REGRESSION word\n")
+        out = self.assertFails("census", "regression: census\t+the REGRESSION word")
+        self.assertNotIn("regression: census\tshell", out)
+
+    def test_a_runtime_argument_of_another_form_fails_its_part(self):
+        rt = "python3.12.3"
+        runtimes = [f"{t}={self.r.path(f'rt-{t}')},{self.r.path(f'native-{t}', 'res', 'native.tsv')}"
+                    for t in gate.RUNTIMES if t != rt]
+        code, out = self.gate(self.r.args(**{"--runtime": runtimes + [f"{rt}={self.r.path(f'rt-{rt}')}"]}))
+        self.assertEqual(code, 1, out)
+        self.assertRegex(out, re.compile(rf"^FAIL\s+runtime {re.escape(rt)}\s+'{re.escape(rt)}=.*' is not "
+                                         r"NAME=RUN_DIR,NATIVE_TSV\[,REFERENCE_TSV\]", re.M))
+        self.assertNotIn(f"runtime {rt}         not run", out)
+        self.assertRegex(out, re.compile(r"^pass\s+runtime go1\.22\s", re.M))
+        self.assertTrue(out.endswith("SENTRY REGRESSION FAILS\n"), out)
+        self.assertFails("runtime ruby3.3", "'ruby3.3=a,b' is not NAME=RUN_DIR,NATIVE_TSV[,REFERENCE_TSV] with NAME one of",
+                         self.r.args() + ["--runtime", "ruby3.3=a,b"])
+
     def test_a_run_again_is_named_before_the_verdict(self):
         out = self.assertPasses()
         self.assertNotIn("ran again", out)
@@ -468,6 +504,22 @@ class ParseTest(unittest.TestCase):
             ("python3.12.3", "test_x::A.test_f(x)", "skips"),
             ("?", "REGRESSION a line of another form", "a line the gate does not read"),
         ])
+
+    def test_a_census_line_is_bad_where_the_word_regression_stands_in_it(self):
+        names, notes, verdicts = gate.census_lines([
+            "workload         verdict      runs (mode round: status seconds)",
+            "shell            REGRESSION   n1:0 1s s1:1 1s",
+            "    round 1: the output differs from the native one:",
+            "    +a line that says REGRESSION in the middle",
+            "    -REGRESSIONS, NO-REGRESSION and REGRESSION: are other words",
+            "node             flaky        n1:0 1s s1:124 1s n2:0 1s s2:0 1s",
+            "curl             native-fail  n1:7 1s s1:7 1s",
+            "git              pass         n1:0 1s s1:0 1s",
+            "workloads 4, regressions 1 REGRESSION ",
+        ])
+        self.assertEqual(names, ["shell", "+a line that says REGRESSION in the middle"])
+        self.assertEqual(notes, ["flaky: node (n1:0 1s s1:124 1s n2:0 1s s2:0 1s)", "no answer: curl (n1:7 1s s1:7 1s)"])
+        self.assertEqual(verdicts, {"shell": "REGRESSION", "node": "flaky", "curl": "native-fail", "git": "pass"})
 
     def test_what_is_a_fault_of_the_guest_kernel(self):
         for line in FAULTS + QUIET:

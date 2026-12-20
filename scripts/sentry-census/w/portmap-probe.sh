@@ -1,94 +1,92 @@
 # census: compare=output
 # Which process holds which socket, as lsof -i, ss -p, netstat -p, fuser and psutil find it, and as an
-# agent asks what listens on a port. A parent and its child (forked first, so neither inherits the
-# other's sockets) each hold a TCP listener over IPv4 (ports 22090, 22094) and IPv6 (22091, 22095),
-# a UDP socket of each family (22092, 22093, 22096, 22097), a Unix listener, and a TCP connection to
-# the parent's listener. Each socket is looked up the way each tool does: the inode from the link
-# (socket:[inode]) and from the stat of /proc/<pid>/fd/<n>, found in /proc/net/tcp, tcp6, udp, udp6 and
-# unix (also through /proc/<pid>/net), and ss -p run for real. Each line is a verdict, never a port,
-# an inode or a process id.
+# agent asks what listens on a port. A holder, a job of the shell, holds a TCP listener over IPv4 and one
+# over IPv6, a connection to the first and its accepted end, a UDP socket and a Unix listener. A finder,
+# another process, reads the holder's sockets the way each tool does: the inode from the stat and from
+# the link (socket:[inode]) of /proc/<pid>/fd/<n>, looked up in /proc/net/tcp, tcp6, udp and unix. Then
+# ss -p is asked for each, the finder runs again from a shell of its own, and the holder's /proc entry
+# goes with its end. Each line is a verdict, never a port, an inode or a process id.
 export LC_ALL=C
-d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; cd "$d" || exit 1
-python3 - <<'PY'
-import json, os, re, socket, stat, subprocess
-STATES = {"01": "ESTABLISHED", "0A": "LISTEN", "07": "CLOSE"}
-def make(tag, base):
-    s = {}
-    for label, fam, kind, host, port in (("tcp listener", socket.AF_INET, socket.SOCK_STREAM, "127.0.0.1", base),
-                                         ("tcp6 listener", socket.AF_INET6, socket.SOCK_STREAM, "::1", base + 1),
-                                         ("udp", socket.AF_INET, socket.SOCK_DGRAM, "127.0.0.1", base + 2),
-                                         ("udp6", socket.AF_INET6, socket.SOCK_DGRAM, "::1", base + 3)):
-        s[label] = socket.socket(fam, kind)
-        s[label].setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        s[label].bind((host, port))
-        if kind == socket.SOCK_STREAM:
-            s[label].listen(8)
-    s["unix listener"] = socket.socket(socket.AF_UNIX)
-    s["unix listener"].bind(tag + ".sock")
-    s["unix listener"].listen(8)
-    s["tcp client"] = socket.create_connection(("127.0.0.1", 22090), timeout=10)
-    return s
-ident = lambda s: [os.fstat(s.fileno()).st_ino, s.fileno()]
-up, down = os.pipe(), os.pipe()
-child = os.fork()
-if child == 0:
-    os.read(down[0], 1)
-    mine = make("child", 22094)
-    os.write(up[1], json.dumps({k: ident(v) for k, v in mine.items()}).encode() + b"\n")
-    os.read(down[0], 1)
-    os._exit(0)
-mine = make("parent", 22090)
-mine["tcp accepted"] = mine["tcp listener"].accept()[0]
-os.write(down[1], b"g")
-theirs = json.loads(os.fdopen(up[0]).readline())
-mine["tcp accepted from the child"] = mine["tcp listener"].accept()[0]
-who = {os.getpid(): "parent", child: "child"}
-def holders(by_stat):
-    held = {}
-    for p in filter(str.isdigit, os.listdir("/proc")):
-        try:
-            fds = os.listdir(f"/proc/{p}/fd")
-        except OSError:
-            continue
-        for fd in fds:
-            try:
-                st = os.stat(f"/proc/{p}/fd/{fd}")
-                n = st.st_ino if by_stat and stat.S_ISSOCK(st.st_mode) else int(re.fullmatch(r"socket:\[(\d+)\]", os.readlink(f"/proc/{p}/fd/{fd}")).group(1))
-            except (OSError, AttributeError):
-                continue
-            held.setdefault(n, set()).add(who.get(int(p), "another"))
-    return held
-def tables(pid):
-    t = {}
-    for name in ("tcp", "tcp6", "udp", "udp6", "unix"):
-        for line in open(f"/proc/{pid}/net/{name}").read().splitlines()[1:]:
-            f = line.split()
-            if name == "unix":
-                t[int(f[6])] = (name, "LISTEN" if int(f[3], 16) & 0x10000 else "state " + f[5], "")
-            else:
-                t[int(f[9])] = (name, STATES.get(f[3], f[3]), f[1].rsplit(":", 1)[1])
-    return t
-by_link, by_stat, net = holders(False), holders(True), tables("self")
-try:
-    ss = subprocess.run(["ss", "-Hanpe", "-A", "inet,unix"], capture_output=True, text=True, timeout=30).stdout.splitlines()
-except OSError:
-    ss = []
-def ss_holder(n):
-    pids = {int(p) for l in ss if re.search(rf"(\s|ino:){n}(\s|$)", l) for p in re.findall(r"pid=(\d+)", l)}
-    return "+".join(sorted(who.get(p, "another") for p in pids)) or "none"
-name = lambda held, n: "+".join(sorted(held.get(n, ()))) or "none"
-for owner, pid, socks in (("parent", os.getpid(), {k: ident(v) for k, v in mine.items()}), ("child", child, theirs)):
-    own_net = tables(pid)
-    for label, (n, fd) in socks.items():
-        st, link = os.stat(f"/proc/{pid}/fd/{fd}"), os.readlink(f"/proc/{pid}/fd/{fd}")
-        agree = stat.S_ISSOCK(st.st_mode) and st.st_ino == n and link == f"socket:[{n}]"
-        table, state, _ = net.get(n, ("none", "-", ""))
-        print(f"{owner} {label}: link and stat agree {agree}, in /proc/net/{table} {state}, lsof/netstat {name(by_link, n)}, "
-              f"fuser {name(by_stat, n)}, psutil {own_net.get(n, ('none',))[0]}, ss -p {ss_holder(n)}")
-for owner, port, fam in (("parent", 22090, "tcp"), ("parent", 22091, "tcp6"), ("child", 22094, "tcp"), ("child", 22095, "tcp6")):
-    found = [n for n, (t, st, p) in net.items() if t == fam and st == "LISTEN" and p == f"{port:04X}"]
-    print(f"who listens on the {owner}'s {fam} port: {' '.join(name(by_link, n) for n in found) or 'nobody'}")
-os.write(down[1], b"x")
-print("child exit:", os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))
+d=$(mktemp -d)
+trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$d"' EXIT
+cat > "$d/hold.py" <<'PY'
+import os
+import socket
+import sys
+import time
+
+d = sys.argv[1]
+t4 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+t4.bind(("127.0.0.1", 0))
+t4.listen(8)
+t6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+t6.bind(("::1", 0))
+t6.listen(8)
+client = socket.create_connection(t4.getsockname())
+accepted, _ = t4.accept()
+u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+u.bind(("127.0.0.1", 0))
+x = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+x.bind(os.path.join(d, "unix.sock"))
+x.listen(1)
+with open(os.path.join(d, "ports"), "w") as f:
+    f.write("%d %d %d\n" % (t4.getsockname()[1], t6.getsockname()[1], u.getsockname()[1]))
+os.rename(os.path.join(d, "ports"), os.path.join(d, "ready"))
+time.sleep(60)
 PY
-echo "rc=$?"
+cat > "$d/find.py" <<'PY'
+import os
+import stat
+import sys
+
+pid, d = sys.argv[1], sys.argv[2]
+ports = {int(p) for p in open(os.path.join(d, "ready")).read().split()}
+STATES = {"0A": "LISTEN", "01": "ESTABLISHED"}
+inodes, agree = set(), True
+for fd in os.listdir(f"/proc/{pid}/fd"):
+    path = f"/proc/{pid}/fd/{fd}"
+    try:
+        st, link = os.stat(path), os.readlink(path)
+    except OSError:
+        continue
+    if stat.S_ISSOCK(st.st_mode):
+        inodes.add(st.st_ino)
+        agree = agree and link == f"socket:[{st.st_ino}]"
+print(f"sockets by stat: {len(inodes)} links agree: {agree}")
+found = []
+for table in ("tcp", "tcp6", "udp"):
+    for row in open(f"/proc/net/{table}").read().splitlines()[1:]:
+        f = row.split()
+        if int(f[9]) in inodes and int(f[1].rsplit(":", 1)[1], 16) in ports:
+            found.append(table if table == "udp" else f"{table} {STATES.get(f[3], f[3])}")
+print("found in /proc/net:", "; ".join(sorted(found)))
+unix = False
+for row in open("/proc/net/unix").read().splitlines()[1:]:
+    f = row.split()
+    if int(f[6]) in inodes and len(f) > 7 and f[7].endswith("/unix.sock"):
+        unix = True
+print("unix listener found:", unix)
+PY
+python3 "$d/hold.py" "$d" &
+h=$!
+for _ in $(seq 100); do [ -e "$d/ready" ] && break; sleep 0.1; done
+read -r p4 p6 pu < "$d/ready"
+
+echo "== the holder's own sockets"
+python3 "$d/find.py" "$h" "$d"
+
+echo "== ss -p"
+users="users:((\"python3\",pid=$h,"
+names() { if grep -F "$1" | grep -qF "$users"; then echo yes; else echo no; fi; }
+echo "ss -tlnp names the IPv4 listener's process: $(ss -tlnp 2>/dev/null | names ":$p4 ")"
+echo "ss -tlnp names the IPv6 listener's process: $(ss -tlnp 2>/dev/null | names "[::1]:$p6 ")"
+echo "ss -tnp names the connection's process: $(ss -tnp state established 2>/dev/null | names "$users")"
+echo "ss -ulnp names the UDP socket's process: $(ss -ulnp 2>/dev/null | names ":$pu ")"
+
+echo "== a child of the holder sees the same table"
+sh -c 'python3 "$1/find.py" "$2" "$1"' sh "$d" "$h"
+
+echo "== after the end"
+kill "$h"
+wait "$h"
+if [ -e "/proc/$h" ]; then echo "the holder's directory: still there"; else echo "the holder's directory: gone"; fi

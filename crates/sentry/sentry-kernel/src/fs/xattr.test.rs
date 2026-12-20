@@ -574,6 +574,7 @@ fn sentry_rules_by_node() {
         dev: crate::pseudo::trees::pts_identity(0, 0).0,
         ..chr
     };
+    assert!(crate::pseudo::trees::is_devpts(pts.dev));
     assert!(!tree_keeps(Some(Tree::Dev), &pts, Class::Acl));
     assert!(!tree_keeps(Some(Tree::Dev), &pts, Class::User));
 }
@@ -593,4 +594,103 @@ fn a_followed_descriptors_link_reads_the_names_of_its_file() {
     let of_file = list(&mut c, nr::LISTXATTR, b"/etc/f", 256);
     assert_eq!(of_link, of_file);
     assert!(of_file.is_ok_and(|l| !l.is_empty()));
+}
+
+#[test]
+fn the_calls_through_a_followed_descriptors_link_act_on_its_file_and_agree() {
+    let mut c = world();
+    let f = c
+        .open(b"/etc/f", O_RDONLY, 0)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let g = c
+        .open(b"/ro/g", O_RDONLY, 0)
+        .unwrap_or_else(|e| panic!("{e}"));
+    // The file's name goes: the link still leads to it, as Linux's does.
+    assert_eq!(c.two_paths(nr::RENAME, b"/etc/f", b"/etc/moved"), Ok(0));
+    // The `l` forms act on the link itself, as Linux's: no value, no change of a user name, no
+    // names.
+    let flink = format!("/proc/self/fd/{f}");
+    let flink = flink.as_bytes();
+    assert_eq!(
+        get(&mut c, nr::LGETXATTR, flink, b"user.a", 16),
+        Err(Errno::ENODATA)
+    );
+    assert_eq!(
+        set(&mut c, nr::LSETXATTR, flink, b"user.b", b"2", 0),
+        Err(Errno::EPERM)
+    );
+    assert_eq!(list(&mut c, nr::LLISTXATTR, flink, 256), Ok(Vec::new()));
+    // `/proc` read-only: a change through the link is the file's, on the file's own mount.
+    let t = c.str(b"/proc");
+    let ro = crate::fs::mount::MS_REMOUNT | crate::fs::mount::MS_BIND | crate::fs::mount::MS_RDONLY;
+    assert_eq!(c.call(nr::MOUNT, &[0, t, 0, u64::from(ro), 0]), Ok(0));
+    let link = format!("/proc/self/fd/{f}");
+    let link = link.as_bytes();
+    assert_eq!(set(&mut c, nr::SETXATTR, link, b"user.b", b"2", 0), Ok(0));
+    assert_eq!(
+        get(&mut c, nr::GETXATTR, link, b"user.b", 16),
+        Ok(b"2".to_vec())
+    );
+    assert_eq!(
+        get(&mut c, nr::GETXATTR, b"/etc/moved", b"user.b", 16),
+        Ok(b"2".to_vec())
+    );
+    let of_link = list(&mut c, nr::LISTXATTR, link, 256);
+    assert_eq!(of_link, list(&mut c, nr::LISTXATTR, b"/etc/moved", 256));
+    let buf = c.alloc(256);
+    let n = c
+        .call(nr::FLISTXATTR, &[f as u64, buf, 256])
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(of_link, Ok(c.read(buf, n as usize)));
+    assert!(of_link.is_ok_and(|l| l.windows(7).any(|w| w == b"user.b\0")));
+    assert_eq!(remove(&mut c, nr::REMOVEXATTR, link, b"user.b"), Ok(0));
+    assert_eq!(
+        get(&mut c, nr::GETXATTR, b"/etc/moved", b"user.b", 16),
+        Err(Errno::ENODATA)
+    );
+    // A file opened on a read-only mount refuses the change, through its link too.
+    let glink = format!("/proc/self/fd/{g}");
+    assert_eq!(
+        set(&mut c, nr::SETXATTR, glink.as_bytes(), b"user.b", b"2", 0),
+        Err(Errno::EROFS)
+    );
+    // A closed descriptor: no link to follow, for each of the three.
+    assert_eq!(c.call(nr::CLOSE, &[f as u64]), Ok(0));
+    assert_eq!(
+        get(&mut c, nr::GETXATTR, link, b"user.a", 16),
+        Err(Errno::ENOENT)
+    );
+    assert_eq!(
+        set(&mut c, nr::SETXATTR, link, b"user.b", b"2", 0),
+        Err(Errno::ENOENT)
+    );
+    assert_eq!(list(&mut c, nr::LISTXATTR, link, 256), Err(Errno::ENOENT));
+}
+
+#[test]
+fn the_calls_through_a_followed_pipes_link_answer_as_the_descriptors_own() {
+    let mut c = world();
+    let fds = c.alloc(8);
+    assert_eq!(c.call(nr::PIPE2, &[fds, 0]), Ok(0));
+    let b = c.read(fds, 8);
+    let r = i32::from_ne_bytes([b[0], b[1], b[2], b[3]]);
+    let link = format!("/proc/self/fd/{r}");
+    let link = link.as_bytes();
+    // Each of the three goes to the pipe itself, as the `f` form does: what the guest kernel
+    // answers for a pipe is Linux's own.
+    let n = c.str(b"user.a");
+    let buf = c.alloc(16);
+    let fget = c.call(nr::FGETXATTR, &[r as u64, n, buf, 16]);
+    assert_eq!(
+        get(&mut c, nr::GETXATTR, link, b"user.a", 16).map(|v| v.len() as u64),
+        fget
+    );
+    let v = c.bytes(b"1");
+    let fset = c.call(nr::FSETXATTR, &[r as u64, n, v, 1, 0]);
+    assert_eq!(set(&mut c, nr::SETXATTR, link, b"user.a", b"1", 0), fset);
+    let flist = c.call(nr::FLISTXATTR, &[r as u64, buf, 16]);
+    assert_eq!(
+        list(&mut c, nr::LISTXATTR, link, 16).map(|l| l.len() as u64),
+        flist
+    );
 }

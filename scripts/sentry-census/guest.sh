@@ -3,12 +3,12 @@
 # every workload in each of its modes and rounds, sample the sentry while it runs, write the results
 # disk, power off.
 #
-# /sentry holds what the host staged: params (shell assignments), w/ (the workloads and their C
-# sources), the sentry, the optional fuzzer and OCI runtime, nas/ (rclone and fusermount3) and
-# sentry-binds.sh. The results disk (/dev/vdb, at /res) gets meta, results.tsv and out/: each run's
-# output, its usage samples, the .observe file of a remote-files workload and the identity of a
-# one-user sentry. The console gets === START, === RESULT, === AGAIN, === SKIP, === IDENTITY,
-# "=== the ..." for a setup step that failed, and GUEST_DONE.
+# /sentry holds what the host staged: params (shell assignments; LOCK_ORDER and ONE_USER are yes or
+# no), w/ (the workloads and their C sources), the sentry, the optional fuzzer and OCI runtime, nas/
+# (rclone and fusermount3) and sentry-binds.sh. The results disk (/dev/vdb, at /res) gets meta,
+# results.tsv and out/: each run's output, its usage samples, the .observe file of a remote-files
+# workload and the identity of a one-user sentry. The console gets === START, === RESULT, === AGAIN,
+# === SKIP, === IDENTITY, "=== the ..." for a setup step that failed, and GUEST_DONE.
 #
 # This is process 1: nothing here may end the shell before the power-off.
 
@@ -26,7 +26,7 @@ NAS_BIN=/sentry/nas
 CTL=/srv/nas-ctl
 SOCK=$CTL/control.sock
 OUT=/res/out
-SLEEP_FIFO=/run/census-sleep
+SLEEP_FIFO=/sentry/sleep.fifo
 
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 say() { echo "$*"; }
@@ -43,14 +43,15 @@ ln -sfn /proc/self/fd /dev/fd
 ln -sfn /proc/self/fd/0 /dev/stdin
 ln -sfn /proc/self/fd/1 /dev/stdout
 ln -sfn /proc/self/fd/2 /dev/stderr
-mount -t tmpfs -o mode=755 tmpfs /run || say "=== the /run mount"
-mkdir -p /run/sshd /run/sentry-root /run/lock
+mount -t tmpfs tmpfs /run || say "=== the /run mount"
+mkdir -p /run/sshd /run/sentry-root
 mount -t tmpfs -o mode=1777 tmpfs /tmp || say "=== the /tmp mount"
 chmod 1777 /tmp
 mkfifo -m 600 "$SLEEP_FIFO"
 echo 1 > /proc/sys/kernel/sysrq
 hostname census
-printf '127.0.0.1 localhost census\n::1 localhost ip6-localhost ip6-loopback\n' > /etc/hosts
+# The exported image's /etc/hosts is empty: without these names `localhost` resolves nowhere.
+printf '127.0.0.1\tlocalhost\tcensus\n::1\tlocalhost\tip6-localhost\tip6-loopback\n' > /etc/hosts
 mkdir -p /srv
 
 ip link set lo up
@@ -72,7 +73,7 @@ if [ -n "$PROXY" ]; then
   export no_proxy=localhost,127.0.0.1,::1${NO_PROXY_HOSTS:+,$NO_PROXY_HOSTS}
   export NO_PROXY=$no_proxy
 fi
-[ "$LOCK_ORDER" = no ] || export AGENTRUN_SENTRY_LOCK_ORDER_LOG=/res/lock-order.log
+[ "$LOCK_ORDER" != yes ] || export AGENTRUN_SENTRY_LOCK_ORDER_LOG=/res/lock-order.log
 
 /usr/sbin/sshd || say "=== sshd"
 
@@ -82,18 +83,24 @@ if ! mount /dev/vdb /res; then
   echo o > /proc/sysrq-trigger
   sleep 30
 fi
-mkdir -p "$OUT"
+# A workload of user 1000 writes beside its output.
+mkdir -p "$OUT" && chmod 0777 "$OUT"
 md5=$(md5sum "$SENTRY_BIN" 2> /dev/null | cut -d' ' -f1)
+proxy=no
+[ -z "$PROXY" ] || proxy=yes
+one_user=no
+[ "$ONE_USER" != yes ] || one_user=yes
 {
   echo "kernel $(uname -r)"
   echo "sentry_md5 ${md5:-$SENTRY_MD5}"
   echo "workloads $WORKLOADS"
   echo "modes $MODES"
   echo "rounds $ROUNDS"
-  echo "proxy ${PROXY:--}"
-  echo "no_proxy ${NO_PROXY_HOSTS:--}"
+  # Never the proxy's address: it is a private value of the host.
+  echo "proxy $proxy"
+  echo "no_proxy ${NO_PROXY_HOSTS:-none}"
   echo "cpus $(nproc)"
-  echo "one_user $ONE_USER"
+  echo "one_user $one_user"
   echo "fuzz_seconds $FUZZ_SECONDS"
   echo "fuzz_seed ${FUZZ_SEED:--}"
   echo "workload_seconds $WORKLOAD_SECONDS"
@@ -113,12 +120,12 @@ SENTRY=("$SENTRY_BIN" --confine /run/sentry-root $(sentry_binds "$SENTRY_BIN" / 
 header() { sed -n "s/^# census: .*\b$2=\([^ ]*\).*/\1/p" "$1" | head -1; }
 
 # ---------------------------------------------------------------- the sampler
-# Polls every 0.2 s with builtins alone, so it forks nothing that it would count. Every tenth poll
-# it writes a sample of mark "-"; a new number in /tmp/census-mark is sampled 3 s later (the
-# sentry's idle threads end after 2) under that mark and acknowledged in /tmp/census-ack. A sample
+# Polls every 0.2 s, and every tenth poll writes a sample of mark "-". When /tmp/census-mark holds a
+# new value it waits 3 s without polling (the sentry's idle threads end after 2), writes a sample
+# under that mark and acknowledges it in /tmp/census-ack (through a new file and a rename). A sample
 # is: mark, the sentry's processes (first argument the sentry's path), their descriptors, threads
 # and resident KiB, the guest's MemAvailable KiB, and with a cgroup its held KiB. With --one-user
-# it looks for the serving sentry until it finds it and writes its identity.
+# it looks for the serving sentry until it first finds one and writes its identity.
 
 PIDS=()
 sentry_pids() {
@@ -169,8 +176,8 @@ sample() { # sample MARK USAGE CG
   fi
 }
 
-identity() { # identity FILE: 0 when the serving sentry was found and its identity written
-  local file=$1 p q k v rest broker verdict=ok line
+identity() { # identity FILE: 0 when a serving sentry was found and its identity written
+  local file=$1 p k broker ppid line want found seen=0 verdict
   local -a args lines
   local -A serving=()
   sentry_pids
@@ -180,34 +187,34 @@ identity() { # identity FILE: 0 when the serving sentry was found and its identi
     for k in "${args[@]}"; do [ "$k" = --netns-broker ] && broker=1; done
     ((broker)) || serving[$p]=1
   done
-  for p in "${!serving[@]}"; do
-    q=""
-    while read -r k v rest; do
-      [ "$k" = PPid: ] && { q=$v; break; }
-    done 2> /dev/null < "/proc/$p/status"
-    [ -n "$q" ] && [ -n "${serving[$q]:-}" ] || continue
-    lines=()
+  # A serving sentry is a sentry (not the maker of network namespaces) whose parent is one too.
+  # Each one found overwrites the file: the last one wins.
+  for p in "${PIDS[@]}"; do
+    [ -n "${serving[$p]:-}" ] || continue
+    ppid="" lines=()
     while IFS= read -r line; do
       case $line in
+        PPid:*) ppid=${line#PPid:} ppid=${ppid//[[:space:]]/} ;;
         Uid:* | Gid:* | CapInh:* | CapPrm:* | CapEff:* | CapBnd:* | CapAmb:* | NoNewPrivs:*) lines+=("$line") ;;
       esac
     done 2> /dev/null < "/proc/$p/status"
-    ((${#lines[@]} == 8)) || verdict=bad
-    for line in "${lines[@]}"; do
-      case $line in
-        Uid:* | Gid:*) [[ $line =~ ^[UG]id:[[:space:]]+1000[[:space:]]+1000[[:space:]]+1000[[:space:]]+1000$ ]] || verdict=bad ;;
-        Cap*) [[ $line =~ ^Cap[A-Za-z]+:[[:space:]]0000000000000000$ ]] || verdict=bad ;;
-        NoNewPrivs:*) [[ $line =~ ^NoNewPrivs:[[:space:]]+1$ ]] || verdict=bad ;;
-      esac
+    [ -n "$ppid" ] && [ -n "${serving[$ppid]:-}" ] && ((${#lines[@]})) || continue
+    verdict=ok
+    for want in $'Uid:\t1000\t1000\t1000\t1000' $'Gid:\t1000\t1000\t1000\t1000' \
+      $'CapInh:\t0000000000000000' $'CapPrm:\t0000000000000000' $'CapEff:\t0000000000000000' \
+      $'CapBnd:\t0000000000000000' $'CapAmb:\t0000000000000000' $'NoNewPrivs:\t1'; do
+      found=0
+      for line in "${lines[@]}"; do [ "$line" = "$want" ] && { found=1; break; }; done
+      ((found)) || verdict=bad
     done
     printf '%s\n' "${lines[@]}" "$verdict" > "$file"
-    return 0
+    seen=1
   done
-  return 1
+  ((seen))
 }
 
 sampler() { # sampler USAGE CG IDENTITY_FILE_OR_EMPTY
-  local usage=$1 cg=$2 ident=$3 stop=0 polls=0 m="" last="" pending="" due=0 t sl
+  local usage=$1 cg=$2 ident=$3 stop=0 polls=0 m="" last="" sl
   trap 'stop=1' TERM
   exec {sl}<> "$SLEEP_FIFO"
   : > "$usage"
@@ -216,17 +223,14 @@ sampler() { # sampler USAGE CG IDENTITY_FILE_OR_EMPTY
     ((stop)) && break
     polls=$((polls + 1))
     if [ -n "$ident" ] && identity "$ident"; then ident=""; fi
-    t=${EPOCHREALTIME/./}
-    if [ -z "$pending" ]; then
-      m=""
-      read -r m 2> /dev/null < /tmp/census-mark
-      if [[ $m =~ ^[0-9]+$ ]] && [ "$m" != "$last" ]; then
-        pending=$m due=$((t + 3000000))
-      fi
-    elif ((t >= due)); then
-      sample "$pending" "$usage" "$cg"
-      printf '%s\n' "$pending" > /tmp/census-ack
-      last=$pending pending=""
+    m=""
+    read -r m 2> /dev/null < /tmp/census-mark
+    if [ -n "$m" ] && [ "$m" != "$last" ]; then
+      read -r -t 3 -u "$sl" _
+      ((stop)) && break
+      sample "$m" "$usage" "$cg"
+      printf '%s\n' "$m" > /tmp/census-ack.new && mv -f /tmp/census-ack.new /tmp/census-ack
+      last=$m
     fi
     ((polls % 10 == 0)) && sample - "$usage" "$cg"
   done
@@ -242,14 +246,19 @@ cg_start() { # cg_start NAME
     CG_MOUNTED=yes
   fi
   echo +memory > /sys/fs/cgroup/cgroup.subtree_control 2> /dev/null
-  mkdir -p "/sys/fs/cgroup/$1" || { say "=== the cgroup $1"; return 1; }
+  # A plain mkdir: a cgroup left from an earlier run is not reused, and the run has no held column,
+  # which the steady check refuses.
+  mkdir "/sys/fs/cgroup/$1" 2> /dev/null || { say "=== the cgroup $1"; return 1; }
   CENSUS_CG=/sys/fs/cgroup/$1
 }
 cg_end() {
+  local p
   if [ -n "$CENSUS_CG" ]; then
     echo 1 > "$CENSUS_CG/cgroup.kill" 2> /dev/null
     for _ in $(seq 50); do
-      grep -q '^populated 0' "$CENSUS_CG/cgroup.events" 2> /dev/null && break
+      p=""
+      read -r p 2> /dev/null < "$CENSUS_CG/cgroup.procs"
+      [ -z "$p" ] && break
       sleep 0.1
     done
     rmdir "$CENSUS_CG" 2> /dev/null || say "=== the cgroup $CENSUS_CG stays"
@@ -613,15 +622,15 @@ service_end() { # service_end NAME MODE ROUND: copy the .observe file, then take
 
 # ---------------------------------------------------------------- one run
 
-print_failure() {
+print_failure() { # each line cut to 200 characters
   local out=$1 n
   n=$(wc -l < "$out")
   if ((n <= 40)); then
-    cat "$out"
+    cut -c1-200 "$out"
   else
-    head -30 "$out"
+    head -30 "$out" | cut -c1-200
     echo "... ($((n - 40)) lines)"
-    tail -10 "$out"
+    tail -10 "$out" | cut -c1-200
   fi
 }
 
@@ -631,8 +640,6 @@ run_one() { # run_one NAME MODE ROUND USER COMPARE STEADY BINDS
   local ident="" uid=1000 gid=1000 home=/home/user who=user limit=$WORKLOAD_SECONDS rc t0 t1 ms sampler_pid m
   local -a who_args
   if [ "$user" = root ]; then uid=0 gid=0 home=/root who=root; fi
-  # The fuzz's time limit takes its fuzzing time on top, as the guest's whole time limit does.
-  [ "$name" = fuzz ] && limit=$((WORKLOAD_SECONDS + FUZZ_SECONDS))
   if [ "$ONE_USER" = yes ]; then who_args=(--tenant-user "$uid:$gid"); else who_args=(--uid "$uid" --gid "$gid"); fi
   [ "$ONE_USER" = yes ] && [ "$mode" = sentry ] && ident=$OUT/$name.sentry.$round.identity
   [ -z "$ident" ] || rm -f "$ident"
@@ -682,11 +689,13 @@ run_one() { # run_one NAME MODE ROUND USER COMPARE STEADY BINDS
     matrix) matrix_end ;;
     nas | overlay) service_end "$name" "$mode" "$round" ;;
   esac
-  rm -f /tmp/census-mark /tmp/census-ack
-  # The sentry sets nodev and nosuid on its own copies alone; this remount is a guard that changes
-  # nothing when that holds.
+  rm -f /tmp/census-mark /tmp/census-ack /tmp/census-ack.new
+  # A sentry that made the view's mounts nodev and nosuid in the guest's namespace would leave them
+  # so for every later run: the flags are restored after each sentry run.
   if [ "$mode" = sentry ]; then
-    for m in / /tmp /run /dev/shm; do mount -o remount,bind,dev,suid "$m" 2> /dev/null; done
+    for m in / /tmp /run /dev/shm; do
+      mount -o remount,bind,dev,suid "$m" 2> /dev/null || say "=== the flags of $m stay"
+    done
   fi
 
   ms=$(((t1 - t0) / 1000))
@@ -710,21 +719,21 @@ for ((round = 1; round <= ROUNDS; round++)); do
     own=$(header "$script" modes)
     own=${own:-native,sentry}
     compare=$(header "$script" compare)
-    [ "$compare" = output ] || compare=status
+    compare=${compare:-status}
     steady=$(header "$script" usage)
     steady=${steady:--}
     binds=$(header "$script" binds)
     binds=${binds:--}
     net=$(header "$script" net)
+    net=${net:-no}
     if [ "$ONE_USER" = yes ] && [ "$user" = root ]; then
-      [ "$round" = 1 ] && say "=== SKIP $name: a tenant with no root runs no workload of root"
+      say "=== SKIP $name: a tenant with no root runs no workload of root"
       continue
     fi
-    # The modes that --modes and the header both allow, native first: the native run is the
-    # control of the sentry's run right after it.
+    # The modes of --modes, in its order, that the header allows.
     run_modes=""
-    for mode in native sentry; do
-      case ",$MODES," in *",$mode,"*) case ",$own," in *",$mode,"*) run_modes="$run_modes $mode" ;; esac ;; esac
+    for mode in ${MODES//,/ }; do
+      case ",$own," in *",$mode,"*) run_modes="$run_modes $mode" ;; esac
     done
     failed=0
     for mode in $run_modes; do

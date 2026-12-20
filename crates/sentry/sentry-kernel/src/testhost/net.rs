@@ -8,6 +8,9 @@
 //!   message, ends; a socket's end hangs up its peer, a pipe write end's end hangs up its read end
 //!   (`POLLHUP`).
 //! - **Readiness** follows each socket's queue through the host's ready map.
+//! - **Room and errors**: a stream socket may have a room (the bytes its sends still take, none at
+//!   0), a pending error its next send answers once, and the reset that error leaves, after which
+//!   every send answers `EPIPE`.
 //! - **Scripts** make the next call of a name fail, and the log keeps what the world was asked.
 
 use std::collections::{HashMap, VecDeque};
@@ -15,7 +18,7 @@ use std::sync::Mutex;
 
 use super::{FD_PIPES, HostLog, TestHost, locked};
 use crate::net::{FileStat, HostNet, InMsg, OutMsg};
-use crate::platform::{Errno, POLLHUP, POLLIN, POLLOUT, SysResult};
+use crate::platform::{Errno, POLLERR, POLLHUP, POLLIN, POLLOUT, SysResult};
 
 /// The first memfd of a System V segment.
 pub const FD_IPC_MEMFD: i32 = 3000;
@@ -45,6 +48,8 @@ pub enum NetCall {
     Shutdown(i32, i32),
     HelperSocket(i32, i32, i32, i32),
     Ioctl(i32, u32),
+    /// An accept of the listener at the first number that made the second.
+    Accept(i32, i32),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -69,6 +74,12 @@ struct Sock {
     shut_rd: bool,
     shut_wr: bool,
     hung_up: bool,
+    /// The bytes the socket's sends still take; `None` takes every send whole.
+    room: Option<usize>,
+    /// The error the next send answers once, shown as `POLLERR` until then.
+    error: Option<Errno>,
+    /// The connection was reset by the error a send answered: every later send answers `EPIPE`.
+    reset: bool,
 }
 
 #[derive(Debug)]
@@ -178,6 +189,17 @@ impl NetScript {
             .iter()
             .filter_map(|c| match c {
                 NetCall::HelperSocket(_, f, t, p) => Some((*f, *t, *p)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every accept: the listener's number and the number it made.
+    pub fn accepts(&self) -> Vec<(i32, i32)> {
+        locked(&self.calls)
+            .iter()
+            .filter_map(|c| match c {
+                NetCall::Accept(l, n) => Some((*l, *n)),
                 _ => None,
             })
             .collect()
@@ -297,12 +319,18 @@ impl World {
         else {
             return Vec::new();
         };
-        let mut r = POLLOUT;
+        let mut r = if s.room == Some(0) { 0 } else { POLLOUT };
         if !s.rx.is_empty() || !s.backlog.is_empty() || s.hung_up || s.shut_rd {
             r |= POLLIN;
         }
         if s.hung_up {
             r |= POLLHUP;
+        }
+        if s.error.is_some() {
+            r |= POLLERR;
+        }
+        if s.reset {
+            r |= POLLOUT | POLLHUP;
         }
         self.numbers_of(o).into_iter().map(|f| (f, r)).collect()
     }
@@ -357,6 +385,24 @@ impl TestHost {
         }
         drop(w);
         out
+    }
+
+    /// Gives socket number `fd` a room: its sends take at most `room` bytes more in all, and a
+    /// send at a room of 0 answers `EAGAIN` (no `POLLOUT`); `None` takes every send whole.
+    pub fn set_room(&self, fd: i32, room: Option<usize>) -> SysResult<()> {
+        self.with_world(|w| {
+            w.sock(fd)?.room = room;
+            Ok(())
+        })
+    }
+
+    /// Plants `errno` as socket number `fd`'s pending error: it shows `POLLERR`, and its next send
+    /// answers it once and leaves the connection reset.
+    pub fn plant_error(&self, fd: i32, errno: Errno) -> SysResult<()> {
+        self.with_world(|w| {
+            w.sock(fd)?.error = Some(errno);
+            Ok(())
+        })
     }
 
     fn make_socket(&self, family: i32, ty: i32, protocol: i32) -> SysResult<i32> {
@@ -486,7 +532,7 @@ impl HostNet for TestHost {
     }
 
     fn net_accept(&self, fd: i32) -> SysResult<(i32, Vec<u8>)> {
-        self.with_world(|w| {
+        let (n, addr) = self.with_world(|w| {
             let s = w.sock(fd)?;
             if !s.listening {
                 return Err(Errno::EINVAL);
@@ -502,7 +548,9 @@ impl HostNet for TestHost {
                 o.refs -= 1;
             }
             Ok((n, addr))
-        })
+        })?;
+        self.net.call(NetCall::Accept(fd, n));
+        Ok((n, addr))
     }
 
     fn net_connect(&self, fd: i32, addr: &[u8]) -> SysResult<()> {
@@ -559,9 +607,18 @@ impl HostNet for TestHost {
         self.with_world(|w| {
             let me = *w.fds.get(&fd).ok_or(Errno::EBADF)?;
             let s = w.sock_obj(me)?;
-            if s.shut_wr {
+            if let Some(e) = s.error.take() {
+                s.reset = true;
+                return Err(e);
+            }
+            if s.reset || s.shut_wr {
                 return Err(Errno::EPIPE);
             }
+            let take = match s.room {
+                Some(0) => return Err(Errno::EAGAIN),
+                Some(room) => room.min(msg.data.len()),
+                None => msg.data.len(),
+            };
             let (ty, family, peer, from) = (
                 s.ty,
                 s.family,
@@ -596,12 +653,16 @@ impl HostNet for TestHost {
                 .get(&(1, 16))
                 .is_some_and(|v| v.iter().any(|&b| b != 0));
             dest.rx.push_back(Message {
-                data: msg.data.to_vec(),
+                data: msg.data[..take].to_vec(),
                 from,
                 objs,
                 creds,
             });
-            Ok(msg.data.len())
+            let s = w.sock_obj(me)?;
+            if let Some(room) = s.room.as_mut() {
+                *room -= take;
+            }
+            Ok(take)
         })
     }
 
@@ -891,3 +952,7 @@ impl HostNet for TestHost {
         Ok(40)
     }
 }
+
+#[cfg(test)]
+#[path = "net.test.rs"]
+mod tests;

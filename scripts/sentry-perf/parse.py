@@ -7,8 +7,9 @@ outputs again on the host). Standard library only; Python 3.8 or later.
 import json
 import re
 
-# A second group of a `more` regex names the unit the tool printed.
-TIME_UNITS = {"ns": 1e-9, "us": 1e-6, "µs": 1e-6, "ms": 1e-3, "s": 1.0, "m": 60.0, "h": 3600.0}
+# A second group of a `more` regex names the unit the tool printed; it and the figure's unit are
+# one of these, else the figure is none.
+TIME_UNITS = {"ns": 1e-9, "us": 1e-6, "ms": 1e-3, "s": 1.0, "m": 60.0, "h": 3600.0}
 
 CLIENT_ERRORS = re.compile(r"Socket errors:.*|Non-2xx.*|Failed requests:\s+[1-9]\d*")
 WRK_SOCKET_ERRORS = re.compile(r"Socket errors: connect (\d+), read (\d+), write (\d+), timeout (\d+)")
@@ -74,7 +75,12 @@ def client_errors(case, out):
 
 
 def parse_more(case, out):
-    """{name: {"value", "unit"}} of the case's further figures; a missing figure is its default or None."""
+    """{name: {"value", "unit"}} of the case's further figures, each times its scale.
+
+    A regex figure that the output lacks is its default times the scale, else None. With a second
+    group the figure is converted from the printed unit to the figure's unit; a second group that
+    did not match, or a unit outside TIME_UNITS, gives None. A json figure without JSON in the
+    output, or without the path, is None."""
     figures = {}
     for spec in case.get("more", []) or []:
         name, unit = spec.get("name"), spec.get("unit", "")
@@ -85,19 +91,15 @@ def parse_more(case, out):
                 m = re.search(spec["regex"], out)
                 if m:
                     value = float(m.group(1))
-                    if m.re.groups >= 2 and m.group(2):
-                        printed = TIME_UNITS[m.group(2)]
-                        wanted = TIME_UNITS.get(unit, 1.0)
-                        value = value * printed / wanted
+                    if m.re.groups >= 2:
+                        value = value * TIME_UNITS[m.group(2)] / TIME_UNITS[unit]
                     value *= scale
                 elif "default" in spec:
-                    value = float(spec["default"])
+                    value = float(spec["default"]) * scale
             elif spec.get("json"):
                 data = first_json(out)
                 if data is not None:
                     value = float(lookup(data, spec["json"])) * scale
-                elif "default" in spec:
-                    value = float(spec["default"])
         except (KeyError, IndexError, TypeError, ValueError):
             value = None
         figures[name] = {"value": value, "unit": unit}

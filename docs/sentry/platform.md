@@ -407,7 +407,7 @@ buffer is writable: the rare path in the sentry gives back the entries that do n
 | `preadv`, `pwritev` | Only as the plain call of one range | As `read` | 0 |  |
 | `lseek` | Itself | Every error | 0 | Not a pipe, FIFO or socket |
 | `fstat`, and `newfstatat` with an empty path | `fstat` | Every error | 0 | Not `AT_FDCWD`, not in a child user namespace, not `O_PATH`, a real file |
-| `getdents64` | Itself, the count clamped to 65,536 bytes (a larger buffer is still carried) | Every error | 0 | A real directory; the whole buffer writable |
+| `getdents64` | Itself, the count clamped to 65,536 bytes (a larger buffer is still carried); a count above `INT_MAX` goes as 0, which takes no entry, as the kernel's signed count | Every error | 0 | A real directory; the whole buffer writable |
 | `getrandom` | Itself, the count clamped to 1 MiB | Every error | 0 | More than 0 bytes |
 | `mincore` | Itself | `EFAULT` | 0 |  |
 | `sendto` | Itself, with `MSG_DONTWAIT` and `MSG_NOSIGNAL` added | `EAGAIN` | 0 | Non-blocking, no address, no control |

@@ -678,6 +678,8 @@ fn options_round_trip_and_refuse_in_order() {
         ),
         Ok(0)
     );
+    // Exactly one request with no effect in all, whatever it names: no other option made one.
+    assert_eq!(world.log.of("request with no effect").len(), 1);
     assert!(
         world
             .kernel
@@ -1653,9 +1655,11 @@ fn a_send_and_a_receive_with_no_address_are_left_to_the_enter() {
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let (a, b) = pair(&world, &mut ctx, SOCK_STREAM);
     let (raw_a, raw_b) = (raw_of(&mut ctx, a), raw_of(&mut ctx, b));
+    // The calls armed since the last look; the thread's flag says the same, and both reset.
     let take_armed = |ctx: &mut ThreadContext| {
         let armed = std::mem::take(&mut *space.armed.lock().unwrap());
-        ctx.carry.armed = false;
+        let flag = std::mem::replace(&mut ctx.carry.armed, false);
+        assert_eq!(flag, !armed.is_empty(), "the armed flag for {armed:?}");
         armed
     };
     poke(&world, &ctx, DATA, b"ping");
@@ -1707,7 +1711,15 @@ fn a_send_and_a_receive_with_no_address_are_left_to_the_enter() {
         ),
         Ok(0)
     );
-    assert_eq!(take_armed(&mut ctx)[0].2, 11);
+    assert_eq!(
+        take_armed(&mut ctx),
+        [(
+            crate::sys::nr::RECVFROM,
+            [raw_b as u64, DATA, 4, dontwait, 0, 0],
+            11,
+            0
+        )]
+    );
     // A peek stays in the sentry.
     assert_eq!(
         call(
@@ -1733,6 +1745,17 @@ fn a_send_and_a_receive_with_no_address_are_left_to_the_enter() {
         Ok(4)
     );
     assert!(take_armed(&mut ctx).is_empty());
+    // A send that does not wait toward an end with `SO_PASSCRED` carries a credential token: the
+    // sentry serves it.
+    assert_eq!(
+        call(
+            &mut ctx,
+            calls::sendto,
+            &[a as u64, DATA, 4, dontwait, 0, 0]
+        ),
+        Ok(4)
+    );
+    assert!(take_armed(&mut ctx).is_empty());
     let (c, d) = pair(&world, &mut ctx, SOCK_STREAM);
     setopt(
         &world,
@@ -1752,8 +1775,24 @@ fn a_send_and_a_receive_with_no_address_are_left_to_the_enter() {
         Err(Errno::EAGAIN)
     );
     assert!(take_armed(&mut ctx).is_empty());
-    // A redo answers the error the enter met first.
+    // A redo answers the error the enter met first, the waiting forms too.
     ctx.carry.serve_yourself = true;
+    ctx.carry.standing_error = Some(Errno::ECONNRESET);
+    assert_eq!(
+        call(&mut ctx, calls::recvfrom, &[b as u64, DATA, 16, 0, 0, 0]),
+        Err(Errno::ECONNRESET)
+    );
+    assert!(take_armed(&mut ctx).is_empty());
+    ctx.carry.standing_error = Some(Errno::ECONNRESET);
+    assert_eq!(
+        call(
+            &mut ctx,
+            calls::sendto,
+            &[a as u64, DATA, 4, MSG_NOSIGNAL as u64, 0, 0]
+        ),
+        Err(Errno::ECONNRESET)
+    );
+    assert!(take_armed(&mut ctx).is_empty());
     ctx.carry.standing_error = Some(Errno::ECONNRESET);
     assert_eq!(
         call(
@@ -1816,6 +1855,39 @@ fn a_message_moves_between_the_sockets_and_the_applications_pages() {
             "direct {direct}"
         );
     }
+    // A byte stream, by the space's requests.
+    let world = World::new();
+    let mut ctx = world.context();
+    world.space_moves_sockets(&ctx);
+    let (a, b) = pair(&world, &mut ctx, SOCK_STREAM);
+    poke(&world, &ctx, DATA, b"ping");
+    assert_eq!(
+        call(&mut ctx, calls::sendto, &[a as u64, DATA, 4, 0, 0, 0]),
+        Ok(4)
+    );
+    assert_eq!(
+        call(
+            &mut ctx,
+            calls::recvfrom,
+            &[b as u64, DATA + 16, 16, 0, 0, 0]
+        ),
+        Ok(4)
+    );
+    assert_eq!(peek(&world, &ctx, DATA + 16, 4), b"ping");
+    send_hdr(&world, &ctx, b"abcdef", None, &[]);
+    assert_eq!(call(&mut ctx, calls::sendmsg, &[a as u64, HDR, 0]), Ok(6));
+    poke(&world, &ctx, DATA, &[0; 6]);
+    recv_hdr(&world, &ctx, 6, 0);
+    assert_eq!(call(&mut ctx, calls::recvmsg, &[b as u64, HDR, 0]), Ok(6));
+    assert_eq!(peek(&world, &ctx, DATA, 6), b"abcdef");
+    assert_eq!(
+        call(
+            &mut ctx,
+            calls::recvfrom,
+            &[b as u64, DATA, 16, MSG_DONTWAIT as u64, 0, 0]
+        ),
+        Err(Errno::EAGAIN)
+    );
 }
 
 #[test]
@@ -1839,10 +1911,299 @@ fn a_receive_with_no_name_keeps_the_headers_name_length() {
     assert_eq!(i32_at(&h, 8), 77);
     assert_eq!(u64::from_le_bytes(h[40..48].try_into().unwrap()), 0);
     assert_eq!(i32_at(&h, 48), 0);
+    // The same with `MSG_DONTWAIT`.
+    poke(&world, &ctx, DATA, b"hi");
+    call(&mut ctx, calls::sendto, &[a as u64, DATA, 2, 0, 0, 0]).unwrap();
+    recv_hdr(&world, &ctx, 16, 0);
+    let mut h = peek(&world, &ctx, HDR, 56);
+    h[..8].copy_from_slice(&0u64.to_le_bytes());
+    h[8..12].copy_from_slice(&77i32.to_le_bytes());
+    h[48..52].copy_from_slice(&u32::MAX.to_le_bytes());
+    poke(&world, &ctx, HDR, &h);
+    assert_eq!(
+        call(
+            &mut ctx,
+            calls::recvmsg,
+            &[b as u64, HDR, MSG_DONTWAIT as u64]
+        ),
+        Ok(2)
+    );
+    let h = peek(&world, &ctx, HDR, 56);
+    assert_eq!(i32_at(&h, 8), 77);
+    assert_eq!(u64::from_le_bytes(h[40..48].try_into().unwrap()), 0);
+    assert_eq!(i32_at(&h, 48), 0);
     // With a name, its length is written.
     call(&mut ctx, calls::sendto, &[a as u64, DATA, 3, 0, 0, 0]).unwrap();
     recv_hdr(&world, &ctx, 16, 0);
     assert_eq!(call(&mut ctx, calls::recvmsg, &[b as u64, HDR, 0]), Ok(3));
     let h = peek(&world, &ctx, HDR, 56);
     assert_ne!(i32_at(&h, 8), 128);
+}
+
+/// A Unix stream pair on a space that moves sockets, whose first end takes 1,000 bytes, and a
+/// send header of one 8,192-byte range: the two numbers and the first end's real descriptor.
+fn stream_with_room(world: &World, ctx: &mut ThreadContext) -> (i32, i32, i32) {
+    world.space_moves_sockets(ctx);
+    let (a, b) = pair(world, ctx, SOCK_STREAM);
+    let raw = raw_of(ctx, a);
+    world.host.set_room(raw, Some(1000)).unwrap();
+    send_hdr(world, ctx, &[7; 8192], None, &[]);
+    (a, b, raw)
+}
+
+fn send_request(asked: u64, answer: SysResult<u64>) -> crate::testhost::Request {
+    crate::testhost::Request {
+        op: crate::testhost::RequestOp::Send,
+        asked,
+        answer,
+    }
+}
+
+#[test]
+fn a_blocking_sendmsg_that_meets_an_error_in_its_wait_answers_the_part_and_leaves_it() {
+    use crate::signals::SIGPIPE;
+    let world = World::new();
+    let mut ctx = world.context();
+    let (a, _b, raw) = stream_with_room(&world, &mut ctx);
+    // The peer resets the connection while the send waits for room.
+    world.host.on_wait(raw, move |h| {
+        h.plant_error(raw, Errno::ECONNRESET).unwrap();
+    });
+    assert_eq!(
+        call(&mut ctx, calls::sendmsg, &[a as u64, HDR, 0]),
+        Ok(1000)
+    );
+    assert_eq!(
+        world.space_of(&ctx).requests(raw),
+        [
+            send_request(8192, Ok(1000)),
+            send_request(7192, Err(Errno::EAGAIN))
+        ]
+    );
+    assert!(!ctx.thread.signals.pending.has(SIGPIPE));
+    assert_eq!(
+        call(&mut ctx, calls::sendmsg, &[a as u64, HDR, 0]),
+        Err(Errno::ECONNRESET)
+    );
+    assert!(!ctx.thread.signals.pending.has(SIGPIPE));
+    assert_eq!(
+        call(&mut ctx, calls::sendmsg, &[a as u64, HDR, 0]),
+        Err(Errno::EPIPE)
+    );
+    assert!(ctx.thread.signals.pending.has(SIGPIPE));
+}
+
+#[test]
+fn a_blocking_sendmsg_that_meets_room_in_its_wait_goes_on_sending() {
+    let world = World::new();
+    let mut ctx = world.context();
+    let (a, _b, raw) = stream_with_room(&world, &mut ctx);
+    world.host.on_wait(raw, move |h| {
+        h.set_room(raw, None).unwrap();
+    });
+    assert_eq!(
+        call(&mut ctx, calls::sendmsg, &[a as u64, HDR, 0]),
+        Ok(8192)
+    );
+    assert_eq!(
+        world.space_of(&ctx).requests(raw),
+        [
+            send_request(8192, Ok(1000)),
+            send_request(7192, Err(Errno::EAGAIN)),
+            send_request(7192, Ok(7192)),
+        ]
+    );
+}
+
+/// What an accept's name buffer meets.
+#[derive(Clone, Copy, Debug)]
+enum NameBuffer {
+    Valid,
+    ReadOnly,
+    Unmapped,
+}
+
+/// One accept (`accept`, or `accept4` with `SOCK_CLOEXEC`) of a connection to a fresh listener,
+/// its name buffer at NAME, on a traced thread or on a space that defers its writes to the
+/// thread's return (and keeps a faulting one to fail there).
+fn accept_into(traced: bool, four: bool, buffer: NameBuffer) {
+    use crate::testhost::{HostLog, SpaceLog};
+    let what = format!("traced {traced}, accept4 {four}, {buffer:?}");
+    let world = World::new();
+    let mut ctx = world.context();
+    let space = world.space_of(&ctx);
+    let l = socket(&mut ctx, AF_UNIX, SOCK_STREAM, 0).unwrap();
+    bind_to(&world, &mut ctx, l, &abstract_addr(b"acc")).unwrap();
+    call(&mut ctx, calls::listen, &[l as u64, 8]).unwrap();
+    let c = socket(&mut ctx, AF_UNIX, SOCK_STREAM, 0).unwrap();
+    bind_to(&world, &mut ctx, c, &abstract_addr(b"cli")).unwrap();
+    connect_to(&world, &mut ctx, c, &abstract_addr(b"acc")).unwrap();
+    let raw_l = raw_of(&mut ctx, l);
+    poke(&world, &ctx, NAME, &[0; 16]);
+    poke(&world, &ctx, LEN, &16i32.to_le_bytes());
+    match buffer {
+        NameBuffer::Valid => {}
+        NameBuffer::ReadOnly => space.read_only(NAME, 128),
+        NameBuffer::Unmapped => space.fault_at(NAME),
+    }
+    if traced {
+        ctx.thread
+            .set_work(crate::task::thread::WORK_TRACED, false, false, false);
+    } else {
+        space
+            .defers
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        space
+            .defers_faults
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    let numbers = fds::table(&mut ctx).numbers();
+    let lowest = (0..).find(|n| !numbers.contains(n)).unwrap();
+    let open = world.host.net.open_numbers();
+    let logged = world.host.log().len();
+    let answer = if four {
+        call(
+            &mut ctx,
+            calls::accept4,
+            &[l as u64, NAME, LEN, SOCK_CLOEXEC as u64],
+        )
+    } else {
+        call(&mut ctx, calls::accept, &[l as u64, NAME, LEN])
+    };
+    let accepted: Vec<i32> = world
+        .host
+        .net
+        .accepts()
+        .into_iter()
+        .filter(|&(of, _)| of == raw_l)
+        .map(|(_, n)| n)
+        .collect();
+    assert_eq!(accepted.len(), 1, "{what}");
+    if let NameBuffer::Valid = buffer {
+        // The peer's name and length, and the lowest free number.
+        assert_eq!(answer, Ok(lowest as u64), "{what}");
+        assert_eq!(i32_at(&peek(&world, &ctx, LEN, 4), 0), 6, "{what}");
+        assert_eq!(peek(&world, &ctx, NAME, 6), abstract_addr(b"cli"), "{what}");
+        assert_eq!(
+            fds::file(&mut ctx, lowest).unwrap().raw(),
+            Some(accepted[0]),
+            "{what}"
+        );
+        return;
+    }
+    assert_eq!(answer, Err(Errno::EFAULT), "{what}");
+    // No number was taken: the table is as it was, the lowest free number still free.
+    assert_eq!(fds::table(&mut ctx).numbers(), numbers, "{what}");
+    assert_eq!(
+        fds::file(&mut ctx, lowest).map(|_| ()),
+        Err(Errno::EBADF),
+        "{what}"
+    );
+    // The accepted descriptor was closed: the peer reads the end of the stream.
+    assert!(
+        world.host.log()[logged..].contains(&HostLog::Close(accepted[0])),
+        "{what}"
+    );
+    assert_eq!(world.host.net.open_numbers(), open, "{what}");
+    // Nothing is left to fail at the thread's return, and the name was never left to it.
+    assert_eq!(space.flush_writes(), Ok(()), "{what}");
+    assert!(
+        !space
+            .log()
+            .iter()
+            .any(|e| matches!(e, SpaceLog::Deferred(at, _) if *at == NAME)),
+        "{what}"
+    );
+    space.clear_fault();
+    assert_eq!(
+        call(
+            &mut ctx,
+            calls::recvfrom,
+            &[c as u64, DATA, 16, MSG_DONTWAIT as u64, 0, 0]
+        ),
+        Ok(0),
+        "{what}"
+    );
+    // The next descriptor takes the lowest free number.
+    assert_eq!(
+        socket(&mut ctx, AF_UNIX, SOCK_STREAM, 0),
+        Ok(lowest),
+        "{what}"
+    );
+}
+
+#[test]
+fn an_accept_whose_name_faults_answers_efault_installs_nothing_and_closes_the_connection() {
+    for traced in [true, false] {
+        for four in [false, true] {
+            for buffer in [NameBuffer::ReadOnly, NameBuffer::Unmapped] {
+                accept_into(traced, four, buffer);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_accept_whose_name_lands_takes_the_lowest_free_number() {
+    for traced in [true, false] {
+        for four in [false, true] {
+            accept_into(traced, four, NameBuffer::Valid);
+        }
+    }
+}
+
+#[test]
+fn a_waitall_receive_keeps_the_part_that_landed_and_puts_the_rest_after_it() {
+    for (call_of, held) in [("recvmsg", false), ("recvfrom", false), ("recvmsg", true)] {
+        let what = format!("{call_of}, rest held by the sentry {held}");
+        let world = World::new();
+        let mut ctx = world.context();
+        world.space_moves_sockets(&ctx);
+        let (a, b) = pair(&world, &mut ctx, SOCK_STREAM);
+        let (raw_a, raw_b) = (raw_of(&mut ctx, a), raw_of(&mut ctx, b));
+        // The first part lands in the pages by the space's request.
+        poke(&world, &ctx, DATA, b"head-");
+        assert_eq!(
+            call(&mut ctx, calls::sendto, &[a as u64, DATA, 5, 0, 0, 0]),
+            Ok(5)
+        );
+        poke(&world, &ctx, DATA, &[0; 16]);
+        // The rest comes while the receive waits: it lands after the first part, or, where the
+        // space no longer moves sockets, the sentry holds it and writes it there.
+        let space = world.space_of(&ctx);
+        world.host.on_wait(raw_b, move |h| {
+            if held {
+                *space.sockets.lock().unwrap() = None;
+            }
+            let msg = OutMsg {
+                name: None,
+                data: b"tail.",
+                control: &[],
+                flags: 0,
+            };
+            assert_eq!(h.net_sendmsg(raw_a, &msg), Ok(5));
+        });
+        let got = if call_of == "recvmsg" {
+            recv_hdr(&world, &ctx, 10, 0);
+            call(
+                &mut ctx,
+                calls::recvmsg,
+                &[b as u64, HDR, MSG_WAITALL as u64],
+            )
+        } else {
+            call(
+                &mut ctx,
+                calls::recvfrom,
+                &[b as u64, DATA, 10, MSG_WAITALL as u64, 0, 0],
+            )
+        };
+        assert_eq!(got, Ok(10), "{what}");
+        assert_eq!(peek(&world, &ctx, DATA, 10), b"head-tail.", "{what}");
+        let requests = world.space_of(&ctx).requests(raw_b);
+        let landed = requests
+            .iter()
+            .filter(|r| r.op == crate::testhost::RequestOp::Recv && r.answer == Ok(5))
+            .count();
+        assert_eq!(landed, if held { 1 } else { 2 }, "{what}: {requests:?}");
+    }
 }

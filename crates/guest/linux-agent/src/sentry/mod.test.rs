@@ -905,20 +905,26 @@ fn a_sentry_the_agent_ends_is_dead_when_the_end_returns_and_not_when_a_reader_no
 // ---- The drills: a real sentry over the guest's kernel. Linux only, and ignored: a guest runs
 // them as root, with the switcher kernel, the test binary run with `--ignored`.
 
-/// Retries `release(path, true)` every 100 ms while it answers busy, at most 50 times: a
-/// leader's end comes before the sentry closed the files of every process of its group.
+/// One `release(path, true)`.
+#[cfg(target_os = "linux")]
+async fn release_once(sentry: &AgentSentry, path: &str) -> Result<(), Released> {
+    let releasing = sentry.clone();
+    let place = path.to_owned();
+    tokio::task::spawn_blocking(move || releasing.release(&place, true))
+        .await
+        .unwrap()
+}
+
+/// Retries `release(path, true)` 100 ms apart while it answers busy, at most 50 attempts in all
+/// (49 retries): a leader's end comes before the sentry closed the files of every process of its
+/// group. Any other failure is answered at once.
 #[cfg(target_os = "linux")]
 async fn release_strictly(sentry: &AgentSentry, path: &str) -> Result<(), Released> {
-    let mut tries = 0;
+    let mut attempts = 0;
     loop {
-        let releasing = sentry.clone();
-        let place = path.to_owned();
-        let released = tokio::task::spawn_blocking(move || releasing.release(&place, true))
-            .await
-            .unwrap();
-        match released {
-            Err(Released::Busy(_)) if tries < 50 => {
-                tries += 1;
+        attempts += 1;
+        match release_once(sentry, path).await {
+            Err(Released::Busy(_)) if attempts < 50 => {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             released => return released,
@@ -1080,12 +1086,7 @@ async fn a_mount_reaches_the_sentry_below_the_bind_point_and_leaves_it_strictly(
     .unwrap()
     .unwrap();
     assert_eq!(&said.0, b"held\n");
-    let busy = {
-        let releasing = drill.sentry.clone();
-        tokio::task::spawn_blocking(move || releasing.release("/mnt/drill-late", true))
-            .await
-            .unwrap()
-    };
+    let busy = release_once(&drill.sentry, "/mnt/drill-late").await;
     assert!(matches!(busy, Err(Released::Busy(_))), "{busy:?}");
     assert_eq!(
         cat_inside(&running, "/mnt/drill-late/f").await,
@@ -1110,9 +1111,13 @@ async fn a_mount_reaches_the_sentry_below_the_bind_point_and_leaves_it_strictly(
     assert_ne!(code, 0, "the late mount stayed in the view");
     println!("drill: the late mount left strictly");
 
-    release_strictly(&drill.sentry, "/mnt/drill-early")
-        .await
-        .unwrap_or_else(|released| panic!("the early mount did not leave: {released:?}"));
+    // The early mount entered before any process and no tenant ever held it: one strict
+    // release takes it at once, with no retry.
+    let released = release_once(&drill.sentry, "/mnt/drill-early").await;
+    assert!(
+        matches!(released, Ok(())),
+        "the early mount did not leave at the first strict release: {released:?}"
+    );
     drill::unmount(&early);
     let (_, code) = cat_inside(&running, "/mnt/drill-early/f").await;
     assert_ne!(code, 0, "the early mount stayed in the view");
@@ -1196,12 +1201,14 @@ async fn a_tenant_with_no_root_runs_in_a_sentry_of_its_one_user_with_no_capabili
     assert_eq!(out.trim(), "refused");
     println!("drill: the user owns what it makes and cannot write /etc");
 
-    // Refused identities.
+    // Refused identities: a full spawn request, its descriptor and its target included, is still
+    // refused and starts nothing.
     for (uid, gid) in [(0, 0), (1001, 1000), (1000, 0)] {
+        let (_output, write) = std::io::pipe().unwrap();
         let spawned = drill::spawn_inside(
             &running,
-            drill::spawn_of(&["/bin/true"], uid, gid, Vec::new()),
-            &[],
+            drill::spawn_of(&["/bin/true"], uid, gid, vec![1]),
+            &[OwnedFd::from(write)],
         )
         .await;
         assert!(spawned.is_err(), "a spawn as {uid}:{gid} was taken");

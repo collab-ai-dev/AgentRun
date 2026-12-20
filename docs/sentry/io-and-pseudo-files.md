@@ -160,7 +160,7 @@ The switcher counts each such write for `/proc/<pid>/io`. Evidence (sandbox-lab)
 | `readahead` | Not open for reading, or path-only, `EBADF`; not regular or memfd `EINVAL`; then `fadvise(WILLNEED)` |
 | `fadvise64` | The guest's; a sentry file: a negative length or an advice outside 0 to 5 `EINVAL`, else 0 |
 | `sync_file_range` | The guest's; a sentry file: flags outside 1, 2 and 4, a negative offset, or an end that is negative or before the offset `EINVAL`; then a file that is not regular, block, directory or link `ESPIPE`; else 0 |
-| `getdents64`, `getdents` | An `O_PATH` descriptor `EBADF`; a file that is no directory `ENOTDIR`, whatever the count; a count above `INT_MAX` `EINVAL`; the count is capped at 65,536. A real directory: carried at the enter when the whole buffer is writable, else the guest fills the writable part, and a buffer that faults part way keeps the whole entries that fit and seeks back (`EFAULT` when none fits). Old `getdents` is the 64-bit form converted in place: the name one byte sooner, the type in the last byte. A pseudo directory renders again at offset 0, begins with `.` and `..`, gives each entry a position (its index, or in a directory of numbers alone listed ascending, `fd`, `fdinfo` and `task`, its number plus 2, so a listing that changes between two reads skips no entry), numbers entries `d_ino = position + 1000`, `d_off = position + 1`, record length `(19 + name + 8) & !7`; `EINVAL` when the first entry does not fit the count, `EFAULT` when it fits the count and not the writable part |
+| `getdents64`, `getdents` | An `O_PATH` descriptor `EBADF`; a file that is no directory `ENOTDIR`, whatever the count; a count above `INT_MAX` takes no entry, as a count of 0 (the kernel's count is signed): `EINVAL` while an entry is left, 0 at the end; the count is capped at 65,536. A real directory: carried at the enter when the whole buffer is writable (a count above `INT_MAX` goes as 0), else the guest fills the writable part, and a buffer that faults part way keeps the whole entries that fit and seeks back (`EFAULT` when none fits). Old `getdents` is the 64-bit form converted in place: the name one byte sooner, the type in the last byte. A pseudo directory renders again at offset 0, begins with `.` and `..`, gives each entry a position (its index, or in a directory of numbers alone listed ascending, `fd`, `fdinfo` and `task`, its number plus 2, so a listing that changes between two reads skips no entry), numbers entries `d_ino = position + 1000`, `d_off = position + 1`, record length `(19 + name + 8) & !7`; `EINVAL` when the first entry does not fit the count, `EFAULT` when it fits the count and not the writable part |
 | `lseek` | An `O_PATH` descriptor `EBADF`; a whence above 4 (`SEEK_HOLE`) `EINVAL` for every file; then the kind's rule of the table above |
 
 ## poll and select
@@ -436,7 +436,7 @@ exclude each other.
 | Bound | 16,384 ranges a shard: a lock that would grow past it `ENOLCK`. **One owner holds at most a quarter of a shard's room** (4,096 ranges over all its files): a lock that adds ranges past it `ENOLCK`, so one process cannot fill a shard and refuse every other's locks there |
 | Owners | A POSIX lock's owner is the descriptor table (a fork's copy gets a new one); an OFD lock's owner is the open file (reported pid -1). Each owner counts its ranges, so a close reads one atomic |
 | Region | Base by `whence` (0; the position; the size, 0 for a pseudo file), else `EINVAL`; a start past `OFFSET_MAX` from the base `EOVERFLOW`; a negative start `EINVAL`; a positive length ends at `start + len - 1` (overflow `EOVERFLOW`), a negative one covers `[start + len, start - 1]` (underflow `EINVAL`), 0 runs to `OFFSET_MAX`; then a type other than `F_RDLCK`, `F_WRLCK` and `F_UNLCK` `EINVAL`. The 32-byte `struct flock` is read first (`EFAULT`) |
-| `F_GETLK`, `F_OFD_GETLK` | POSIX with `F_UNLCK` `EINVAL`; OFD with a pid `EINVAL`; the first overlapping range of another owner where either side writes; if none, the guest's `F_GETLK` on the real descriptor reports a holder outside the sentry (pid 0) |
+| `F_GETLK`, `F_OFD_GETLK` | POSIX with `F_UNLCK` `EINVAL`; OFD with a pid `EINVAL`; the first overlapping range of another owner where either side writes; if none, the guest's `F_GETLK` on the real descriptor reports a holder outside the sentry (pid 0). The answer lands at the thread's return ([platform.md](platform.md#results-that-land-at-the-enter)) |
 | `F_SETLK`, `F_SETLKW`, `F_OFD_*` | A read lock needs a descriptor open for reading and a write lock one open for writing, else `EBADF`; access mode 3 takes neither. Under the shard lock: a conflict is "busy"; a blocking POSIX request walks the wait graph at most 10 steps and answers `EDEADLK` when it returns to the owner (OFD locks take no part); an unlock of nothing makes no guest call; the owner's ranges join and split; then the range is also taken on the real descriptor with `F_SETLK` (a guest refusal is "busy outside"), and an unlock frees only the gaps no other sentry owner holds; every waiter of the file is woken |
 | Waiting | Busy: sleep until a wake. Busy outside: retry every 10 ms. An interrupt `ERESTARTSYS`. Non-blocking: `EAGAIN`. A POSIX lock whose descriptor another thread closed meanwhile is undone and answers `EBADF` |
 | Release | Any close of a descriptor of the file drops the table's POSIX ranges on it; the table's end drops all; the last drop of an open file ends its OFD locks; an unshare of a table that is not shared keeps them |
@@ -446,8 +446,9 @@ exclude each other.
 **`flock`** goes to the guest kernel: each open file description is a distinct real description, so the guest itself excludes tenants.
 The checks come before the descriptor lookup: an operation with `LOCK_MAND` answers 0, as the kernel ignores a mandatory lock; an
 operation other than `LOCK_SH`, `LOCK_EX` or `LOCK_UN` (with or without `LOCK_NB`) answers `EINVAL`. Then an `O_PATH` descriptor answers
-`EBADF`, and a lock through access mode 3 `EBADF`. A blocking `flock` retries with `LOCK_NB` every 10 ms (`ERESTARTSYS` on an
-interrupt). On a sentry tree file it is a sentry lock of the whole file, owned by the open file.
+`EBADF`, and a lock through access mode 3 `EBADF`. A blocking `flock` retries with `LOCK_NB` every 10 ms until it takes the lock or a
+signal interrupts it (`ERESTARTSYS`, so the restart rules answer `EINTR` or wait again, as Linux's blocking `flock`); no other end of
+a pause ends the request. On a sentry tree file it is a sentry lock of the whole file, owned by the open file.
 
 ## inotify and O_ASYNC
 
@@ -478,7 +479,8 @@ the instance as natively.
 terminal, a pseudo file) keeps the flag and **sends nothing**: it has no real descriptor, never enters the watcher's map and adds
 nothing to the published kinds (below). The owner (`F_SETOWN`, `F_SETOWN_EX` with kinds 0 to 2) must exist in the
 caller's PID namespace as a thread, a process or a group (`ESRCH`); `F_SETOWN` of `INT_MIN` `EINVAL`; `F_GETOWN` shows a group as
-negative, and 0 once the owner is gone or invisible. Delivery needs the setter's effective uid 0, or its effective or real uid equal to
+negative, and 0 once the owner is gone or invisible; `F_GETOWN_EX` writes its kind and ID as a result that lands at the thread's
+return. Delivery needs the setter's effective uid 0, or its effective or real uid equal to
 the target's saved or real uid. A signal names the descriptor number that set the flag, even after that number closes.
 
 The signal of an event: with no `F_SETSIG` signal, `SIGIO` with code `SI_KERNEL`. With one, that signal with the event's code
@@ -697,7 +699,7 @@ memory places of `stat` show only to a reader that holds it. An ended process sh
 | `cmdline`, `environ` | The address space's argument and environment ranges |
 | `comm` | The name and a newline; writable by a thread of the same process only (`EINVAL`): the first 15 bytes up to a NUL. A thread's `task/<tid>/comm` opens for writing for each thread of its own process, whatever its owner |
 | `exe` | A link to the path that the process's last exec opened. The exec stores the path as given and walks nothing. The first reader that resolves paths as the process does (the same view, and neither the reader nor the process's first thread below a root of its own) walks that path once, following each link, and the process keeps the walked path until its next exec; every later reader reads the kept path. A reader of another view or root, before that first walk, and a walk that fails, read the path as given |
-| `cwd`, `root` | Links to the first thread's working directory and to the thread's root (`/` with none) |
+| `cwd`, `root` | Magic links to the first thread's working directory and to the thread's root (`/` with none). Each keeps the place's whole view path: a reader with a root of its own reads it below that root, and whole where that root does not reach it, as Linux's `d_path`; a walk through it goes on from the place itself, outside the reader's root or in a detached tree too |
 | `fd/N` | `pipe:[ino]`, `socket:[ino]`, a path, a terminal path, a namespace link, `anon_inode:[fscontext]`; a path-only object of an anonymous object shows that object's link; an `epoll`, signalfd, pidfd or message queue without a path shows `anon_inode:[N]`, where N is the descriptor's own number (Linux shows the kind, `anon_inode:[eventpoll]`: a known difference) |
 | `fdinfo/N` | `pos`, `flags` (octal, the shown status with `O_CLOEXEC`), `mnt_id` (the view mount that holds the file's path, or 1), `ino`; a pidfd adds `Pid` and `NSpid` (-1 once reaped or once its thread ended, 0 when invisible); `pos` and `ino` are 0 for a sentry file |
 | `stat` | The kernel's format: state `t`, `Z`, `T`, `R` or `S`; `tty_nr` (136, index) for a terminal of any devpts instance; `PF_EXITING` for an ended process; the start time in ticks of 100 a second; the memory places only for a reader that may inspect, else `1 1 0` and zeros |
@@ -849,7 +851,8 @@ newline and a backslash as `\040`, `\011`, `\012` and `\134`. **`uid_map` and `g
 
 **Modes and owners**: every sentry directory `0555` but a process's `ns`, `0511` as in Linux (Linux uses `0500` for `fd` and
 `fdinfo`); files `0444`, the writable ones `0644` (`oom_score_adj`, `comm`, `uid_map`, `gid_map`, `setgroups`, `coredump_filter`, the
-writable sysctls), `mem` `0600`; links `0777` with the target's length as size (`fd` links size 0). A `/proc/<pid>` directory and its
+writable sysctls), `mem` `0600`; links `0777`, a magic link (`exe`, `cwd`, `root`, an `ns` link, `fd/N`) with size 0 as in Linux, another with its
+target's length as size. A `/proc/<pid>` directory and its
 directories (`task`, `fd`, `fdinfo`, `ns`, `net`) are owned by the task's effective IDs, its files by them when the process is
 dumpable, else by 0, mapped into the reader's namespace. A `/sys` file has size 4,096.
 
@@ -1024,6 +1027,7 @@ pipe while the terminal is full
 | No flow control on terminals; `ECHOKE` and `ECHOPRT` not served | As gVisor's terminal ([Terminals](#terminals)) |
 | A hang-up at the session leader's end is not recorded on the terminal | Only the master's last close hangs a slave up |
 | `fd/N` of an unlinked real file shows no ` (deleted)` | Nothing tracks an unlink |
+| `self` and `thread-self` show their target's length as size, where Linux shows 0; an `fd/N` link has mode `0777`, where Linux gives `0500`, `0300` or `0700` by the open's access and size 64 | Kept as the source has it; no call reads a link's size for more than a hint |
 | `fd/N` of an `epoll`, a signalfd or a pidfd shows `anon_inode:[N]` with the descriptor's number, where Linux names the kind (`anon_inode:[eventpoll]`, `anon_inode:[signalfd]`, `anon_inode:[pidfd]`) | Kept as the source has it |
 | A `sendfile` that the sentry copies and whose input fails a read after a piece moved answers the error, and neither a given offset nor a real input's position moves past the bytes that went (Linux answers the count) | Kept as the source has it |
 | `smaps` counts every mapped page resident and private; `status` and `statm` show the guest's real counts | The sentry cannot read an application space's page tables; the switcher answers counts for a whole space only |

@@ -234,6 +234,7 @@ with no request ([platform.md](platform.md#results-that-land-at-the-enter)). The
 | Files | `readlink`, `readlinkat`, `getcwd` | The text |
 | Files | `getdents`, `getdents64` | The entries, where the sentry reads them itself and the application may write the whole buffer |
 | Files | `ioctl` | The value of `FIONREAD`, of `TIOCOUTQ` of a socket, of `FS_IOC_GETFLAGS` and `FS_IOC_FSGETXATTR`, and of the terminal requests that answer a value or a structure |
+| Files | `fcntl` | The lock of `F_GETLK` and `F_OFD_GETLK`; the owner of `F_GETOWN_EX` |
 | Waits | `poll`, `ppoll` | The array of entries |
 | Waits | `select`, `pselect6` | The sets |
 | Waits | `epoll_wait`, `epoll_pwait`, `epoll_pwait2` | The events |

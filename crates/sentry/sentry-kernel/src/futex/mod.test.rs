@@ -434,6 +434,23 @@ fn pi_locks_hand_over_and_a_word_takes_one_kind_of_call() {
     assert_eq!(
         futex(
             &mut c,
+            &[WORD, u64::from(FUTEX_WAKE_BITSET) | PRIVATE, 1, 0, 0, 2]
+        ),
+        err(Errno::EINVAL)
+    );
+    // A requeue that wakes nobody reaches the requeue part alone.
+    for to in [WORD, WORD2] {
+        assert_eq!(
+            futex(
+                &mut c,
+                &[WORD, u64::from(FUTEX_REQUEUE) | PRIVATE, 0, 1, to]
+            ),
+            err(Errno::EINVAL)
+        );
+    }
+    assert_eq!(
+        futex(
+            &mut c,
             &[WORD, u64::from(FUTEX_REQUEUE) | PRIVATE, 1, 1, WORD]
         ),
         err(Errno::EINVAL)
@@ -583,40 +600,75 @@ fn unlock_pi(ctx: &mut ThreadContext, word: u64) -> i64 {
 
 #[test]
 fn a_word_marked_for_a_pi_waiter_refuses_a_plain_call_from_the_first_mark() {
-    let world = World::new();
-    let (ctxs, space) = sharing(&world, 3);
-    let mut ctxs = ctxs.into_iter();
-    let mut owner = ctxs.next().unwrap();
-    let mut locker = ctxs.next().unwrap();
-    let mut caller = ctxs.next().unwrap();
     let lock = u64::from(FUTEX_LOCK_PI) | PRIVATE;
-    for _ in 0..200 {
-        assert_eq!(futex(&mut owner, &[WORD, lock]), 0);
+    for round in 0..200 {
+        let world = World::new();
+        let (ctxs, space) = sharing(&world, 2);
+        let mut ctxs = ctxs.into_iter();
+        let mut owner = ctxs.next().unwrap();
+        let mut locker = ctxs.next().unwrap();
+        // The owner takes the lock with no call: its thread id in the word.
+        space.poke(WORD, &(owner.thread.id() as u32).to_ne_bytes());
         let waiter = std::thread::spawn(move || {
             let r = futex(&mut locker, &[WORD, lock]);
             (r, locker)
         });
-        // Once the word carries the waiters' mark, a plain wake finds the PI waiter.
-        wait_for(|| space.word(WORD) & FUTEX_WAITERS != 0);
+        // Spin, not sleep: the plain wake comes right after the mark shows.
+        let start = Instant::now();
+        while space.word(WORD) & FUTEX_WAITERS == 0 {
+            assert!(start.elapsed() < Duration::from_secs(10), "timed out");
+            std::hint::spin_loop();
+        }
         assert_eq!(
-            futex(&mut caller, &[WORD, u64::from(FUTEX_WAKE) | PRIVATE, 1]),
-            err(Errno::EINVAL)
+            futex(&mut owner, &[WORD, u64::from(FUTEX_WAKE) | PRIVATE, 1]),
+            err(Errno::EINVAL),
+            "round {round}: the mark was there, the waiter was not"
         );
         assert_eq!(unlock_pi(&mut owner, WORD), 0);
-        let (r, back) = waiter.join().unwrap();
+        let (r, mut locker) = waiter.join().unwrap();
         assert_eq!(r, 0);
-        locker = back;
         assert_eq!(unlock_pi(&mut locker, WORD), 0);
         assert_eq!(space.word(WORD), 0);
+        assert_eq!(
+            world.kernel.futex.table().pi_waiters.load(Ordering::SeqCst),
+            0
+        );
     }
-    assert_eq!(
-        world.kernel.futex.table().pi_waiters.load(Ordering::SeqCst),
-        0
-    );
 }
 
 #[test]
 fn a_shared_call_of_a_word_a_pi_waiter_holds_answers_as_a_private_one() {
+    // A shared PI waiter: every plain shared call of its word is refused.
+    {
+        let world = World::new();
+        let (ctxs, space) = sharing(&world, 3);
+        let mut ctxs = ctxs.into_iter();
+        let mut owner = ctxs.next().unwrap();
+        let mut locker = ctxs.next().unwrap();
+        let mut caller = ctxs.next().unwrap();
+        let owner_tid = owner.thread.id() as u32;
+        space.poke(WORD, &owner_tid.to_ne_bytes());
+        let waiter =
+            std::thread::spawn(move || futex(&mut locker, &[WORD, u64::from(FUTEX_LOCK_PI)]));
+        wait_for(|| space.word(WORD) == owner_tid | FUTEX_WAITERS);
+        assert_eq!(
+            futex(&mut caller, &[WORD, u64::from(FUTEX_WAKE), 1]),
+            err(Errno::EINVAL)
+        );
+        assert_eq!(
+            futex(
+                &mut caller,
+                &[WORD, u64::from(FUTEX_WAKE_BITSET), 1, 0, 0, 2]
+            ),
+            err(Errno::EINVAL)
+        );
+        assert_eq!(
+            futex(&mut caller, &[WORD, u64::from(FUTEX_REQUEUE), 0, 1, WORD]),
+            err(Errno::EINVAL)
+        );
+        assert_eq!(futex(&mut owner, &[WORD, u64::from(FUTEX_UNLOCK_PI)]), 0);
+        assert_eq!(waiter.join().unwrap(), 0);
+    }
     let world = World::new();
     let (ctxs, space) = sharing(&world, 3);
     let mut ctxs = ctxs.into_iter();
@@ -717,21 +769,23 @@ fn a_wake_takes_the_thread_of_a_sleeping_waiter_and_not_of_a_looking_one() {
 
 #[test]
 fn a_wake_during_the_look_makes_no_call() {
+    const ROUNDS: usize = 10_000;
     let world = World::new();
     let (ctxs, _space) = sharing(&world, 2);
     let mut ctxs = ctxs.into_iter();
     let mut a = ctxs.next().unwrap();
     let mut b = ctxs.next().unwrap();
     let key = key_of(&*a.space, WORD, true).unwrap();
-    // A long look, so a wake that comes at once arrives inside it however loaded the host is.
-    world
-        .kernel
-        .futex
-        .spin
-        .set(1_000_000_000)
-        .unwrap_or_else(|_| panic!("the look was read before"));
-    let mut quiet = false;
-    for _ in 0..200 {
+    // The default look, as a host with more than one CPU has it.
+    assert_eq!(world.kernel.futex.wait_spin_ns(&*world.host), WAIT_SPIN_NS);
+    // A round whose waiter never parked had its wake land in the look (or before it): it must
+    // make no call. A round whose look ended first, as on a loaded host where the two threads
+    // did not run at once, says nothing and is tried again.
+    let begun = Instant::now();
+    let mut caught = 0;
+    let mut rounds = 0;
+    while caught == 0 && rounds < ROUNDS && begun.elapsed() < Duration::from_secs(30) {
+        rounds += 1;
         let (parks, unparks) = (
             world.host.parks.load(Ordering::SeqCst),
             world.host.unparks.load(Ordering::SeqCst),
@@ -742,10 +796,22 @@ fn a_wake_during_the_look_makes_no_call() {
         });
         // Spin, not sleep, until the waiter is queued: the wake must come inside its look.
         let start = Instant::now();
-        while queued(&world, &key) != 1 {
+        let queued_waiter = loop {
+            let front = world
+                .kernel
+                .futex
+                .table()
+                .shard(&key)
+                .queues
+                .lock()
+                .get(&key)
+                .and_then(|q| q.front().cloned());
+            if let Some(w) = front {
+                break w;
+            }
             assert!(start.elapsed() < Duration::from_secs(10), "timed out");
             std::hint::spin_loop();
-        }
+        };
         assert_eq!(
             futex(&mut b, &[WORD, u64::from(FUTEX_WAKE) | PRIVATE, 1]),
             1
@@ -753,14 +819,23 @@ fn a_wake_during_the_look_makes_no_call() {
         let (r, back) = waiter.join().unwrap();
         assert_eq!(r, 0);
         a = back;
-        if world.host.parks.load(Ordering::SeqCst) == parks
-            && world.host.unparks.load(Ordering::SeqCst) == unparks
-        {
-            quiet = true;
-            break;
+        if queued_waiter.parked.load(Ordering::SeqCst) {
+            continue;
         }
+        caught += 1;
+        assert_eq!(
+            (
+                world.host.parks.load(Ordering::SeqCst),
+                world.host.unparks.load(Ordering::SeqCst)
+            ),
+            (parks, unparks),
+            "round {rounds}: a wake within the look made a call"
+        );
     }
-    assert!(quiet, "no wake arrived during the look");
+    assert!(
+        caught > 0,
+        "no wake came within the look in {rounds} rounds"
+    );
 }
 
 #[cfg(target_arch = "x86_64")]

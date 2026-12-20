@@ -605,3 +605,55 @@ fn timerfd_checks_its_flags_and_time_before_the_descriptor() {
         0
     );
 }
+
+/// The nanoseconds `clock_gettime(clock)` reads.
+fn clock_ns(ctx: &mut ThreadContext, clock: u64) -> i64 {
+    assert_eq!(sys(ctx, nr::CLOCK_GETTIME, &[clock, BUF]), 0, "{clock:#x}");
+    let b = peek(ctx, BUF, 16);
+    i64::from_ne_bytes(b[0..8].try_into().unwrap()) * 1_000_000_000
+        + i64::from_ne_bytes(b[8..16].try_into().unwrap())
+}
+
+#[test]
+fn a_processs_scheduling_clock_by_pid_reads_its_run_time() {
+    let world = World::new();
+    let mut a = world.context();
+    let mut b = world.context();
+    b.thread.set_host_tid(5001);
+    world.host.set_runtime(4242, 250_000);
+    world.host.set_cpu(4242, 3_000_000, 1_000_000);
+    world.host.set_runtime(5001, 700_000);
+    world.host.set_cpu(5001, 0, 0);
+    // As Linux's `clock_getcpuclockid`: the scheduling clock of a process is its run time, to
+    // the nanosecond, the same as `CLOCK_PROCESS_CPUTIME_ID`; the profiling one counts its user
+    // and system time.
+    let clock = |pid: i32, kind: i64| (((!i64::from(pid)) << 3) | kind) as u64;
+    let me = a.process.id();
+    assert_eq!(clock_ns(&mut a, 2), 250_000);
+    assert_eq!(clock_ns(&mut a, clock(me, 2)), 250_000);
+    assert_eq!(clock_ns(&mut a, clock(0, 2)), 250_000);
+    assert_eq!(clock_ns(&mut a, clock(me, 0)), 4_000_000);
+    // Another process's, by its pid.
+    let other = b.process.id();
+    assert_ne!(other, me);
+    assert_eq!(clock_ns(&mut a, clock(other, 2)), 700_000);
+    assert_eq!(clock_ns(&mut a, clock(other, 0)), 0);
+    assert_eq!(clock_ns(&mut b, 2), 700_000);
+}
+
+#[test]
+fn a_cpu_clock_id_reads_only_its_low_32_bits() {
+    let world = World::new();
+    let mut ctx = world.context();
+    world.host.set_runtime(4242, 250_000);
+    // As Linux takes a `clockid_t`: the id zero-extended, sign-extended or with any upper half
+    // names the same clock.
+    let own = ((!0i64) << 3) | 2;
+    let low = u64::from(own as u32);
+    for clock in [low, own as u64, low | 0xdead_beef_0000_0000] {
+        assert_eq!(clock_ns(&mut ctx, clock), 250_000, "{clock:#x}");
+    }
+    for clock in [2u64, 0xdead_beef_0000_0002] {
+        assert_eq!(clock_ns(&mut ctx, clock), 250_000, "{clock:#x}");
+    }
+}

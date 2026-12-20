@@ -1,6 +1,7 @@
 //! The record of when a queued waiter's wake arrived, measured from the start of its look: 128
 //! buckets of 125 ns (the first 16 µs), the arrivals past them, and the looks that ended unwoken.
-//! The record is process-wide; only a build with the `futex-histogram` feature writes it.
+//! The record is process-wide (in a unit-test build, each thread's own, so tests that run at once
+//! never write one record); only a build with the `futex-histogram` feature writes it.
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,41 +11,78 @@ pub const WIDTH_NS: u64 = 125;
 /// The buckets.
 pub const BUCKETS: usize = 128;
 
-static CAUGHT: [AtomicU64; BUCKETS] = [const { AtomicU64::new(0) }; BUCKETS];
-static OVER: AtomicU64 = AtomicU64::new(0);
-static MISSED: AtomicU64 = AtomicU64::new(0);
-static LOOK_NS: AtomicU64 = AtomicU64::new(0);
+/// The counts and the look's length.
+struct Record {
+    caught: [AtomicU64; BUCKETS],
+    over: AtomicU64,
+    missed: AtomicU64,
+    look_ns: AtomicU64,
+}
+
+impl Record {
+    const fn new() -> Record {
+        Record {
+            caught: [const { AtomicU64::new(0) }; BUCKETS],
+            over: AtomicU64::new(0),
+            missed: AtomicU64::new(0),
+            look_ns: AtomicU64::new(0),
+        }
+    }
+}
+
+#[cfg(not(test))]
+static RECORD: Record = Record::new();
+
+#[cfg(test)]
+thread_local! {
+    static RECORD: Record = const { Record::new() };
+}
+
+/// Runs `f` on the record.
+#[inline]
+fn with_record<T>(f: impl FnOnce(&Record) -> T) -> T {
+    #[cfg(not(test))]
+    {
+        f(&RECORD)
+    }
+    #[cfg(test)]
+    {
+        RECORD.with(f)
+    }
+}
 
 /// The marks the report gives the running share of.
 const MARKS: [u64; 7] = [500, 1_000, 2_000, 3_000, 5_000, 10_000, 16_000];
 
 /// Records the length of the look the waiters take.
 pub fn set_look(ns: u64) {
-    LOOK_NS.store(ns, Ordering::Relaxed);
+    with_record(|r| r.look_ns.store(ns, Ordering::Relaxed));
 }
 
 /// A wake that arrived `ns` into the look.
 pub fn caught(ns: u64) {
     let bucket = usize::try_from(ns / WIDTH_NS).unwrap_or(usize::MAX);
-    match CAUGHT.get(bucket) {
+    with_record(|r| match r.caught.get(bucket) {
         Some(count) => count.fetch_add(1, Ordering::Relaxed),
-        None => OVER.fetch_add(1, Ordering::Relaxed),
-    };
+        None => r.over.fetch_add(1, Ordering::Relaxed),
+    });
 }
 
 /// A look that ended with no wake.
 pub fn missed() {
-    MISSED.fetch_add(1, Ordering::Relaxed);
+    with_record(|r| r.missed.fetch_add(1, Ordering::Relaxed));
 }
 
 /// The buckets' counts, the arrivals past them, and the looks that ended unwoken.
 pub fn counts() -> (Vec<u64>, u64, u64) {
-    let buckets = CAUGHT.iter().map(|c| c.load(Ordering::Relaxed)).collect();
-    (
-        buckets,
-        OVER.load(Ordering::Relaxed),
-        MISSED.load(Ordering::Relaxed),
-    )
+    with_record(|r| {
+        let buckets = r.caught.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+        (
+            buckets,
+            r.over.load(Ordering::Relaxed),
+            r.missed.load(Ordering::Relaxed),
+        )
+    })
 }
 
 /// The record as lines: a header, the running share of all waits by each mark, the share
@@ -64,7 +102,7 @@ pub fn report() -> String {
     let _ = writeln!(
         out,
         "FUTEXWAKE look_ns={} width_ns={WIDTH_NS} waits={waits} caught={} over={over} missed={missed}",
-        LOOK_NS.load(Ordering::Relaxed),
+        with_record(|r| r.look_ns.load(Ordering::Relaxed)),
         waits - over - missed,
     );
     let last_start = WIDTH_NS * (BUCKETS as u64 - 1);

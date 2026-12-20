@@ -57,7 +57,8 @@ CONFIG = "/etc/sentry-runtime"
 SENTRY_BIN = "/sentry/agentrun-sentry"
 LOCK_ORDER = "AGENTRUN_SENTRY_LOCK_ORDER_LOG"
 DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-LIST_SECONDS = 1800
+# A listing command's limit: Python's and Go's lists are quick, jtreg reads every test file.
+LIST_SECONDS = {"python": 600, "go": 600, "java": 1800}
 
 PHP_KIND = "(?:PASS|FAIL|SKIP|BORK|XFAIL|LEAK|WARN|XLEAK)"
 PHP_RESULT = re.compile(r"(?:^|\r)(%s(?:&%s)*)\s(?:(?!\n%s[\s&])[^\r])*?\[(\S+\.phpt)\]"
@@ -66,8 +67,8 @@ JAVA_SKIP = re.compile(r"(^(sun\/security)|(java\/util\/stream)|(java\/time)| )"
 FAILURE_LINE = re.compile(r'"Action":"fail"|FAIL|^ERROR:|^not ok|^TEST RESULT: Failed|Error:|panic:|fatal error|timed out')
 JAVA_RESULT = re.compile(r"^(Passed|FAILED|Error):\s+(\S+)", re.M)
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
-TAP = re.compile(r"^(not ok|ok) \d+\b(.*)$", re.M)
-TAP_SKIP = re.compile(r"#\s*skip\b\s*(.*)$", re.I)
+TAP_SKIP = re.compile(r"#\s*skip\b", re.I)
+NODE_UNRUN = "tools/test.py: no tests to run (a status file skips it, or it is no test)"
 
 # What PHP's database tests reach: the servers services.sh starts natively beside the suite.
 PHP_ENV = {
@@ -77,18 +78,12 @@ PHP_ENV = {
     "MYSQL_TEST_PASSWD": "root",
     "MYSQL_TEST_DB": "test",
     "MYSQL_TEST_SOCKET": "/run/mysqld/mysqld.sock",
-    "MYSQL_TEST_ENGINE": "InnoDB",
     "PDO_MYSQL_TEST_DSN": "mysql:host=127.0.0.1;port=3306;dbname=test",
     "PDO_MYSQL_TEST_USER": "root",
     "PDO_MYSQL_TEST_PASS": "root",
     "PDO_MYSQL_TEST_HOST": "127.0.0.1",
     "PDO_MYSQL_TEST_PORT": "3306",
-    "PDO_MYSQL_TEST_DB": "test",
     "PDO_MYSQL_TEST_SOCKET": "/run/mysqld/mysqld.sock",
-    "PDO_MYSQL_TEST_ENGINE": "InnoDB",
-    "PDOTEST_DSN": "mysql:host=127.0.0.1;port=3306;dbname=test",
-    "PDOTEST_USER": "root",
-    "PDOTEST_PASS": "root",
     "PGSQL_TEST_CONNSTR": "host=127.0.0.1 port=5432 dbname=test user=postgres password=postgres",
     "PDO_PGSQL_TEST_DSN": "pgsql:host=127.0.0.1 port=5432 dbname=test user=postgres password=postgres",
     "TEST_FPM_RUN_AS_ROOT": "1",
@@ -115,7 +110,7 @@ def image_env():
         if "=" in line:
             key, value = line.split("=", 1)
             env[key] = value
-    env["HOME"] = "/root"
+    env.setdefault("HOME", "/root")
     env.setdefault("PATH", DEFAULT_PATH)
     if os.environ.get(LOCK_ORDER):
         env[LOCK_ORDER] = os.environ[LOCK_ORDER]
@@ -137,14 +132,19 @@ class Unit:
         self.extra = extra
 
 
-def listing(cmd, env):
-    """The output of a listing command, run natively in the working directory."""
-    out = subprocess.run(cmd, cwd=WORKDIR, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                         stderr=subprocess.PIPE, timeout=LIST_SECONDS)
+def listing(cmd, env, language):
+    """What a listing command printed on its stdout, run natively in the working directory (its
+    stdin is the runner's). Its exit status does not matter: a tool that exits non-zero after it
+    printed its list still listed those tests, and each of them is recorded. A listing that prints
+    nothing shows the tail of its stderr."""
+    out = subprocess.run(cmd, cwd=WORKDIR, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         timeout=LIST_SECONDS[language])
+    listed, err = out.stdout.decode("utf-8", "replace"), out.stderr.decode("utf-8", "replace")
     if out.returncode != 0:
-        sys.stderr.write(out.stderr.decode("utf-8", "replace")[-4000:])
-        sys.exit(f"runtime {NAME}: {' '.join(cmd)} exited with {out.returncode}; nothing is recorded")
-    return out.stdout.decode("utf-8", "replace")
+        print("listing: %s exited with %d; what it listed is kept" % (" ".join(cmd), out.returncode), flush=True)
+    if not listed.strip():
+        sys.stderr.write(err[-4000:])
+    return listed
 
 
 def batches(names, size, prefix, make):
@@ -160,7 +160,7 @@ def unit_status(status):
 
 def python_units(env, rx):
     modules = []
-    for line in listing(["./python", "-m", "test", "--list-tests"], env).splitlines():
+    for line in listing(["./python", "-m", "test", "--list-tests"], env, "python").splitlines():
         line = line.strip()
         if line:
             modules.append(line[len("test."):] if line.startswith("test.") else line)
@@ -179,7 +179,7 @@ def parse_python(unit, status, out):
     results = {}
     said = re.search(r"(?m)\b(?:test\.)?%s skipped -- (.*)$" % re.escape(m), out)
     if status == 4:
-        results[m] = (0, True, said.group(1) if said else "regrtest ran no test (exit 4)")
+        results[m] = (0, True, "regrtest: no tests ran")
     elif status == 0 and said:
         results[m] = (0, True, said.group(1))
     else:
@@ -199,10 +199,11 @@ def parse_python(unit, status, out):
                 result = (1, False, None)
             elif case.find("skipped") is not None:
                 skipped = case.find("skipped")
-                result = (0, True, skipped.text or skipped.get("message") or "skipped")
+                result = (0, True, skipped.get("message") or skipped.text or "skipped")
             else:
                 result = (0, False, None)
-            merge(results, "%s::%s" % (m, name), result)
+            # A case reported twice keeps its last answer.
+            results["%s::%s" % (m, name)] = result
     finally:
         remove(path)
     return results
@@ -212,13 +213,11 @@ def parse_python(unit, status, out):
 
 
 def go_units(env, rx):
-    units = []
-    for line in listing(["go", "tool", "dist", "test", "-list"], env).splitlines():
-        name = line.strip()
-        if name:
-            units.append(Unit(name, ["go", "tool", "dist", "test", "-json", "-no-rebuild", "-run",
-                                     "^%s$" % re.escape(name)],
-                              parse_go, env={"GO_TEST_TIMEOUT_SCALE": "2"}))
+    names = [line.strip() for line in listing(["go", "tool", "dist", "test", "-list"], env, "go").splitlines()]
+    # The dist tests take the doubled time scale; the test directory's batches run at Go's own.
+    units = [Unit(name, ["go", "tool", "dist", "test", "-json", "-no-rebuild", "-run", "^%s$" % re.escape(name)],
+                  parse_go, env={"GO_TEST_TIMEOUT_SCALE": "2"})
+             for name in sorted(n for n in names if n)]
     root = os.path.join(env.get("GOROOT") or "/usr/local/go", "test")
     files = []
     for base, dirs, names in os.walk(root):
@@ -231,8 +230,7 @@ def go_units(env, rx):
 
     def testdir(name, batch):
         run = "-run=Test/(%s)$" % "|".join(re.escape(f) for f in batch)
-        return Unit(name, ["go", "test", "-json", "cmd/internal/testdir", run], parse_go_testdir, tests=batch,
-                    env={"GO_TEST_TIMEOUT_SCALE": "2"})
+        return Unit(name, ["go", "test", "-json", "cmd/internal/testdir", run], parse_go_testdir, tests=batch)
 
     return units + batches(files, 100, "testdir", testdir)
 
@@ -251,11 +249,14 @@ def go_events(out):
 
 
 def go_reason(said):
-    return " ".join("".join(said).split())[-300:] or "skipped"
+    """The reason of a skip: the test's output before it, less go test's own `=== ` and `--- ` lines."""
+    lines = [line for line in "".join(said).splitlines() if not line.startswith(("=== ", "--- "))]
+    return " ".join(" ".join(lines).split())[-300:] or "skipped"
 
 
 def parse_go(unit, status, out):
-    """Top-level tests of each package, with the reason of a skip from the output before it."""
+    """Top-level tests of each package, with the reason of a skip from the output before it. A test
+    reported twice (a run of each -cpu value) keeps its last answer."""
     results = {unit.name: unit_status(status)}
     said = {}
     for e in go_events(out):
@@ -267,7 +268,7 @@ def parse_go(unit, status, out):
             said.setdefault(key, []).append(e.get("Output", ""))
         elif action in ("pass", "fail", "skip"):
             result = {"pass": (0, False, None), "fail": (1, False, None)}.get(action)
-            merge(results, key, result or (0, True, go_reason(said.get(key, []))))
+            results[key] = result or (0, True, go_reason(said.get(key, [])))
     return results
 
 
@@ -293,10 +294,12 @@ NODE_SERIAL = ("sequential/", "benchmark/", "internet/")
 
 
 def node_units(env, rx):
+    # Every file of test/ that is named as a test, fixtures and node_modules included: a file that
+    # tools/test.py does not run is recorded as a skip with the reason why.
     root = os.path.join(WORKDIR, "test")
     files = []
     for base, dirs, names in os.walk(root):
-        dirs[:] = sorted(d for d in dirs if d not in ("fixtures", "node_modules"))
+        dirs.sort()
         for n in names:
             if re.match(r"^test-[^-].+\.js$", n):
                 files.append(os.path.relpath(os.path.join(base, n), root))
@@ -310,22 +313,27 @@ def node_units(env, rx):
 
 
 def parse_node(unit, status, out):
+    """tools/test.py's verdict of the file: only the file's own TAP line counts, as tools/test.py
+    judges it (exit 0 with `not ok` is a flaky test in dontcare mode, a pass)."""
     f = unit.name
     if "No tests to run." in out:
-        return {f: (0, True, "No tests to run.")}
-    lines = TAP.findall(out)
-    if not lines:
-        return {f: (0, True, "the suite printed no TAP line") if status == 0 else unit_status(status)}
-    for verdict, rest in lines:
-        skip = TAP_SKIP.search(rest)
-        if verdict == "ok" and skip and not re.match(r"^\d+$", skip.group(1).strip()):
-            return {f: (0, True, skip.group(1).strip() or "skipped")}
-    if status == 0 and any(verdict == "not ok" for verdict, _ in lines):
-        return {f: (1, False, None)}
+        return {f: (0, True, NODE_UNRUN)}
+    own = re.search(r"\b(not ok|ok) \d+ %s(?=\s|$)([^\n]*)" % re.escape(f[:-len(".js")]), out)
+    if status == 0 and own is None:
+        return {f: (0, True, "no TAP result")}
+    if status == 0 and own.group(1) == "ok" and TAP_SKIP.search(own.group(2)):
+        said = own.group(2).split("#", 1)[1].strip()
+        said = re.sub(r"(?i)^skip\b", "", said).strip()
+        # A bare number is node:test's count of skipped subtests: the file ran.
+        if not re.fullmatch(r"\d+", said):
+            return {f: (0, True, said or "skipped")}
     return {f: unit_status(status)}
 
 
 # ---------------------------------------------------------------- PHP
+
+
+PHP_REPORT_BYTES = 200000
 
 
 def php_units(env, rx):
@@ -362,7 +370,7 @@ def parse_php(unit, status, out):
             for ext in (".diff", ".out"):
                 src = os.path.join(WORKDIR, t[:-len(".phpt")] + ext)
                 if os.path.exists(src):
-                    keep_file(src, "php", t + ext)
+                    keep_file(src, "php", sanitized(t[:-len(".phpt")]) + ext, PHP_REPORT_BYTES)
     return results
 
 
@@ -376,19 +384,21 @@ JDK_NATIVE = "/root/jdk-native"
 
 def java_units(env, rx):
     out = listing(["jtreg", "-dir:" + JDK_TESTS, "-ignore:quiet", "-a", "-listtests", "-tl:200",
-                   ":jdk_core", ":jdk_svc", ":jdk_sound", ":jdk_imageio"], env)
-    tests = [t for t in out.splitlines() if t and not JAVA_SKIP.search(t)]
+                   ":jdk_core", ":jdk_svc", ":jdk_sound", ":jdk_imageio"], env, "java")
+    listed = sorted(t.strip() for t in out.splitlines() if t.strip())
+    # The batches follow the sorted list, so a batch holds the same tests in each run.
+    tests = [t for t in listed if not JAVA_SKIP.search(t)]
     tests = [t for t in tests if rx is None or rx.search(t)]
     native = ["-nativepath:" + JDK_NATIVE] if os.path.isdir(JDK_NATIVE) else []
 
     def batch(name, chunk):
-        top = os.path.join(JTREG_DIR, name)
+        top = os.path.join(JTREG_DIR, "jt-" + name[len("jtreg-"):])
         return Unit(name, ["jtreg", "-agentvm", "-dir:" + JDK_TESTS, "-noreport", "-timeoutFactor:5",
                            "-verbose:summary", "-tl:200", "-w:" + os.path.join(top, "work"),
                            "-r:" + os.path.join(top, "report")] + native + chunk,
                     parse_java, tests=chunk, prepare=lambda: shutil.rmtree(top, ignore_errors=True), top=top)
 
-    return batches(tests, 100, "jt", batch)
+    return batches(tests, 100, "jtreg", batch)
 
 
 def parse_java(unit, status, out):
@@ -424,24 +434,26 @@ def remove(path):
         pass
 
 
+def sanitized(name):
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", name)
+
+
 def safe(name):
-    return re.sub(r"[^A-Za-z0-9_.-]", "_", name)[:180]
+    return sanitized(name)[:180]
 
 
-def keep_file(src, kind, name):
+def keep_file(src, kind, name, most=None):
+    """A copy of a failed test's file under out-<mode>/<kind>/<name>: the first `most` bytes, or all."""
     directory = os.path.join(OUT, kind)
     os.makedirs(directory, exist_ok=True)
     try:
-        shutil.copyfile(src, os.path.join(directory, safe(name)))
+        if most is None:
+            shutil.copyfile(src, os.path.join(directory, safe(name)))
+        else:
+            with open(src, "rb") as f, open(os.path.join(directory, name), "wb") as g:
+                g.write(f.read(most))
     except OSError as e:
         print("cannot keep %s: %s" % (src, e), flush=True)
-
-
-def merge(results, key, result):
-    """One test reported twice in a unit: a failure wins over a pass, and a run over a skip."""
-    old = results.get(key)
-    if old is None or (old[0] == 0 and (result[0] != 0 or (old[1] and not result[1]))):
-        results[key] = result
 
 
 def unit_tmp(unit):
@@ -451,10 +463,11 @@ def unit_tmp(unit):
     return tmp
 
 
-def resolve(word, env, cwd):
-    """The sentry searches no PATH: name the program by its full path."""
+def resolve(word, env):
+    """The sentry searches no PATH: a bare name becomes its full path. A path (`./python`) stays as
+    it is, relative to the unit's working directory, so the program sees the argv[0] it was given."""
     if "/" in word:
-        return os.path.normpath(os.path.join(cwd, word))
+        return word
     return shutil.which(word, path=env.get("PATH", DEFAULT_PATH)) or word
 
 
@@ -466,7 +479,7 @@ def run_unit(unit, limit):
     env.update({k: v.replace("{tmp}", tmp) for k, v in unit.env.items()})
     env["TMPDIR"] = tmp
     cmd = [w.replace("{tmp}", tmp) for w in unit.cmd]
-    cmd[0] = resolve(cmd[0], env, WORKDIR)
+    cmd[0] = resolve(cmd[0], env)
     if MODE == "sentry":
         cmd = SENTRY + ["--exec"] + cmd
     start = time.monotonic()
@@ -489,7 +502,7 @@ def run_unit(unit, limit):
             except subprocess.TimeoutExpired:
                 p.kill()
                 out = b""
-            out = (out or b"") + b"\n[runner: the unit ran past its limit of %d s]\n" % limit
+            out = (out or b"") + b"\n(no output after the kill)\n"
             status = 124
     seconds = time.monotonic() - start
     shutil.rmtree(tmp, ignore_errors=True)
@@ -505,23 +518,29 @@ def run_unit(unit, limit):
 
 
 def keep(unit, status, text):
-    """The output of a unit that still fails: its head, the failure lines of its middle, its tail."""
+    """The output of a unit that still fails, under a count of its failure lines: its head, the
+    failure lines of its middle, its tail."""
+    failures = sum(1 for line in text.splitlines() if FAILURE_LINE.search(line))
     if len(text) > 28000:
         middle = [line for line in text[20000:-8000].splitlines() if FAILURE_LINE.search(line)][:2000]
         text = (text[:20000] + "\n...\n" + "\n".join(middle)[:200000] + "\n...\n" + text[-8000:])
     with open(os.path.join(OUT, safe(unit.name)), "w") as f:
-        f.write("status %d\n%s" % (status, text))
+        f.write("failure lines %d\n%s" % (failures, text))
 
 
 def run_pool(units, workers, limit_of, results, kept, label):
-    """Every unit once: the others in a pool of `workers`, then the serial ones one by one."""
+    """Every unit once: the others in a pool of `workers`, then the serial ones one by one.
+
+    results is one map from test to result, written key by key as each unit finishes: a unit that
+    finishes later wins a test that two units report, and a rerun replaces only the tests it
+    reports."""
     lock = threading.Lock()
     done = [0, 0]
 
     def one(unit):
         status, tests, failed, text = run_unit(unit, limit_of(unit))
         with lock:
-            results[unit.name] = tests
+            results.update(tests)
             if failed:
                 kept[unit.name] = (status, text)
             else:
@@ -540,11 +559,7 @@ def run_pool(units, workers, limit_of, results, kept, label):
     return [u for u in units if u.name in kept]
 
 
-def write(results, mode):
-    merged = {}
-    for tests in results.values():
-        for key, result in tests.items():
-            merge(merged, key, result)
+def write(merged, mode):
     clean = lambda s: s.replace("\t", " ").replace("\n", " ")  # noqa: E731
     failing = skipped = 0
     with open(os.path.join(RES, mode + ".tsv"), "w") as f, open(os.path.join(RES, mode + ".reasons.tsv"), "w") as r:

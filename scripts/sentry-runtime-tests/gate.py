@@ -11,20 +11,21 @@ tests that gVisor's own runner excludes, which only label the counts.
 
 Each test of the sentry run falls in one category:
     pass            passed natively and in the sentry
+    skip-in-sentry  (named for the counts; such a test is known or a regression)
     ran-in-sentry   skipped natively, passed in the sentry
     skip-both       skipped natively and in the sentry
     fail-natively   failed natively: no verdict
     known           failed or skipped in the sentry alone, and listed
-    skip-in-sentry  (named for the counts; such a test is known or a regression)
     regression      failed or skipped in the sentry alone, and not listed
     sentry-only     no native result: no verdict
 A unit's own line (a module's or a package's status) whose failed cases are each known is known.
 
-Prints `<runtime>: N tests (on gVisor's lists of excluded tests: X)`, one count line a category,
-`now passes, remove from the list: <runtime><TAB><test>` for each listed test that passes, and
-`REGRESSION: <runtime><TAB><test> (skips)` or `(status S)`. With --list CATEGORY, each test of the
-category as `category<TAB>test<TAB>native X<TAB>sentry Y[<TAB>gvisor-excluded]`. Exit 1 with a
-regression, else 0; 2 on bad arguments.
+Prints `<runtime>: N tests (on gVisor's lists of excluded tests: X)` once, naming the run's (first)
+runtime, then one count line a category indented by two spaces, `now passes, remove from the list:
+<runtime><TAB><test>` for each listed test that passes, and `REGRESSION: <runtime><TAB><test> (skips)`
+or `(status S)`. With --list CATEGORY, each test of the category as
+`category<TAB>test<TAB>native X<TAB>sentry Y[<TAB>gvisor-excluded]`, where a result is `-` (none),
+`skip` or the status. Exit 1 with a regression, else 0; 2 on bad arguments.
 
 Standard library only; regressions.py imports load, classify and known from here.
 """
@@ -43,11 +44,11 @@ KNOWN = os.path.join(HERE, "known-failures.tsv")
 GVISOR = os.path.join(HERE, "gvisor-excludes.tsv")
 CATEGORIES = (
     "pass",
+    "skip-in-sentry",
     "ran-in-sentry",
     "skip-both",
     "fail-natively",
     "known",
-    "skip-in-sentry",
     "regression",
     "sentry-only",
 )
@@ -111,9 +112,9 @@ def excluded(path):
 
 def shown(result):
     if result is None:
-        return "none"
+        return "-"
     status, skipped = result
-    return f"{status} skip" if skipped else str(status)
+    return "skip" if skipped else str(status)
 
 
 def main(argv):
@@ -145,13 +146,14 @@ def main(argv):
         expr = labels.get(k[0])
         return bool(expr and expr.fullmatch(k[1]))
 
-    for runtime in sorted({k[0] for k in out}):
-        keys = [k for k in out if k[0] == runtime]
-        print(f"{runtime}: {len(keys)} tests (on gVisor's lists of excluded tests: {sum(map(labelled, keys))})")
-        for category in CATEGORIES:
-            of = [k for k in keys if out[k] == category]
-            if of or category in ALWAYS:
-                print(f"{category}: {len(of)} (on gVisor's lists: {sum(map(labelled, of))})")
+    # A run is one runtime's: one header names it, and the count lines below it are indented.
+    runtimes = sorted({k[0] for k in out})
+    print(f"{runtimes[0] if runtimes else '-'}: {len(out)} tests "
+          f"(on gVisor's lists of excluded tests: {sum(map(labelled, out))})")
+    for category in CATEGORIES:
+        of = [k for k in out if out[k] == category]
+        if of or category in ALWAYS:
+            print(f"  {category}: {len(of)} (on gVisor's lists: {sum(map(labelled, of))})")
     for k in sorted(cases):
         if sentry.get(k) == (0, False):
             print(f"now passes, remove from the list: {k[0]}\t{k[1]}")

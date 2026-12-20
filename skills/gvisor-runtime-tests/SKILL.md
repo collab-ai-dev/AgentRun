@@ -72,7 +72,12 @@ The switcher kernel under test, smoked with this sentry:
 ## 5. The native baseline
 
 `$G/native-<runtime>.tsv` holds the native results of this kernel, this image and this memory. Make it again when
-one of those changed, on a quiet host:
+one of those changed. It runs in a guest of its own (one mode per guest), beside the suite's sentry run where the
+host holds both guests.
+
+**Quiet host.** A native baseline made on a loaded host fails more cases natively, and the gate holds such a case in
+neither direction, so make each native baseline on a quiet host: no guest of another run, no build and no benchmark
+beside it. Runs in the sentry need no quiet host: no part records a latency.
 
 ```sh
 bash scripts/sentry-runtime-tests/run.sh --image "$RT/$RUNTIME.ext4" --kernel "$BZIMAGE" --sentry "$SENTRY" \
@@ -93,6 +98,8 @@ debugfs -c -R 'ls -l /' "$D/res.ext4"      # a live run's results disk, read-onl
 
 run.sh exits 0 (ran), 2 (usage), 3 (never booted), 4 (no `GUEST_DONE`), 5 (the runner failed: `RUNNER_EXIT` not
 0, a service that did not answer, or a suite that listed no unit) or 6 (a kernel fault).
+
+Timing on 2026-11-13, minutes in the sentry / natively: Python 2/2, PHP 3/2, Node.js 12/8, Go 28/2.
 
 ## 7. Gate
 
@@ -115,7 +122,7 @@ category's count also says how many tests gVisor's own exclude lists name; those
 
 ## 8. Chase what fails
 
-1. **Status 124 first.** Run each timed-out unit alone before calling it a failure.
+1. **Status 124 first.** Run each timed-out unit alone, and count it only if it fails again.
 2. **Run the regressions again**, alone and without the retry pass:
    ```sh
    RE=$(python3 scripts/sentry-runtime-tests/regressions.py "$G/native-$RUNTIME.tsv" "$D/res/sentry.tsv" --regex)
@@ -125,11 +132,14 @@ category's count also says how many tests gVisor's own exclude lists name; those
    `docs/sentry/known-failures/runtimes.tsv` first, then from `scripts/sentry-runtime-tests/known-failures.tsv`.
 4. **Status 159** (128 + 31) is a sentry that died of `SIGSYS`: its own filter killed it. Rebuild with
    `report-refused-calls` to name the call.
-5. **After a broad change**, diff two runs test for test:
+5. **Sentry deaths**: the sentry's own lines start `agentrun-sentry:`; find the units that kept one with
+   `grep -rl 'agentrun-sentry:' "$D/res/out-sentry"`.
+6. **After a broad change**, diff two runs test for test:
    `python3 scripts/sentry-syscall-tests/diff-runs.py "$BEFORE/res/sentry.tsv" "$D/res/sentry.tsv"`.
-6. **Read what fails natively**: `gate.py ... --list fail-natively` lists each with its statuses; a jump there is a
-   broken native guest, not a better sentry.
-7. **A pin move** of the images: regenerate the exclude labels, never edit them by hand:
+7. **Read what fails natively**: `gate.py ... --list fail-natively` lists each with its statuses; a jump there is a
+   broken native guest, not a better sentry. Read each one: a cause of the image or of the guest goes in the
+   evidence; a cause of the runner gets a fix of the runner.
+8. **A pin move** of the images: regenerate the exclude labels, never edit them by hand:
    `python3 scripts/sentry-runtime-tests/gvisor-excludes.py --gvisor "$GVISOR" > scripts/sentry-runtime-tests/gvisor-excludes.tsv`.
 
 Where the run keeps failure output: `res/out-<mode>/<unit>` (the first 20,000 characters, the failure lines of the
@@ -148,6 +158,16 @@ bash scripts/sentry-symbolize.sh dump.txt "$SENTRY_FULL"       # the unstripped 
 
 The kernel's and the sentry's SHA-256, the image's manifest, the label, gate.py's output, each regression with
 its cause, and each list change with its reason.
+
+## Rules
+
+- Keep each run in `$G/runs/`, a new report directory each time.
+- Never stop or remove another run's processes or files.
+- A functional result gives no latency number.
+- A suite passes only with no regression.
+- Never edit `gvisor-excludes.tsv` by hand: regenerate it (step 8, item 8).
+- Never add a test to `known-failures.tsv` without its reason in the evidence: a decision or a limit of the test
+  guest. A defect is fixed, never listed.
 
 ## Units at `9ee2906f5`
 

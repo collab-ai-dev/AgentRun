@@ -3,12 +3,19 @@ id: 214
 title: "Blocking waits stop writing the shared host's count; the pipe round trip's allocations go"
 type: performance
 labels: [type/performance, area/sentry, priority/p2, needs/x86-kvm]
-status: closed
+status: in-progress
 opened: 2026-12-17
 milestone: S9
-closed: 2026-12-17
-resolution: "fixed in the commit that adds this file (blocking waits borrow the host; up to four I/O ranges on the stack; the wait's poll list kept on a line of its own; futex shards CachePadded)"
 ---
+
+## Status on this tree
+
+This record was closed with "fixed in the commit that adds this file (blocking waits borrow the host; up to four I/O ranges on the stack; the wait's poll list kept on a line of its own; futex shards CachePadded)". The builds and runs it cites are KVM runs of an earlier tree, not of
+this one, so they do not validate it. The change it describes is in this tree; the record stays in progress
+until runs of this tree meet its acceptance, the perf cases `pipe_latency_4proc` (at or below 1.01) and `messaging_threads` (no worse than 0.984 and 1.002), and it is closed again only with those
+run IDs.
+Reopen it as open if a case misses its target; attach the instruction, cycle and locked-instruction
+difference that locates the gap.
 
 ## Summary
 

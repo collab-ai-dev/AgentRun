@@ -245,6 +245,7 @@ fn the_end_of_a_tracee_of_another_parent_is_told_once_and_leaves_the_tracer() {
     let mut tracee = world.context();
     let tid = tracee.thread.id();
     assert_eq!(ptrace(&mut tracer, PTRACE_SEIZE, tid, 0, 0), 0);
+    assert_ne!(tracee.thread.work() & crate::task::thread::WORK_TRACED, 0);
     tracee.process.state.lock().exiting = Some(crate::task::ExitStatus::Exited(9));
     exit_event(&mut tracee);
     assert!(tracee.process.state.lock().held_for_tracer);

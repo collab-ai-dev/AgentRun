@@ -15,6 +15,9 @@
 //!   than 64 remain, then the held tail stored;
 //! - above 512: the last 8 bytes held, `rep movsq` of `n / 8` words, the held tail stored.
 //!
+//! The bounds are tested smallest first (16, then 32, 64 and 512), so the short copies most calls
+//! make take the fewest compares.
+//!
 //! `sentry_memmove` copies forward (as `sentry_memcpy`) when the destination does not start inside
 //! the source (`dst - src`, unsigned, is at least `n`) and when `n` is at most 64, since every class
 //! up to 64 bytes loads all its bytes before it stores. Otherwise it holds the first 64 source
@@ -28,10 +31,8 @@ core::arch::global_asm!(
     ".p2align 4",
     "sentry_memcpy:",
     "    mov rax, rdi",
-    "    cmp rdx, 64",
-    "    ja .Lsentry_mc_long",
     "    cmp rdx, 16",
-    "    ja .Lsentry_mc_17_64",
+    "    ja .Lsentry_mc_17_up",
     "    cmp rdx, 8",
     "    jae .Lsentry_mc_8_16",
     "    cmp rdx, 4",
@@ -61,15 +62,17 @@ core::arch::global_asm!(
     "    mov qword ptr [rdi], rcx",
     "    mov qword ptr [rdi + rdx - 8], r8",
     "    ret",
-    ".Lsentry_mc_17_64:",
+    ".Lsentry_mc_17_up:",
     "    cmp rdx, 32",
-    "    ja .Lsentry_mc_33_64",
+    "    ja .Lsentry_mc_33_up",
     "    movdqu xmm0, xmmword ptr [rsi]",
     "    movdqu xmm1, xmmword ptr [rsi + rdx - 16]",
     "    movdqu xmmword ptr [rdi], xmm0",
     "    movdqu xmmword ptr [rdi + rdx - 16], xmm1",
     "    ret",
-    ".Lsentry_mc_33_64:",
+    ".Lsentry_mc_33_up:",
+    "    cmp rdx, 64",
+    "    ja .Lsentry_mc_long",
     "    movdqu xmm0, xmmword ptr [rsi]",
     "    movdqu xmm1, xmmword ptr [rsi + 16]",
     "    movdqu xmm2, xmmword ptr [rsi + rdx - 32]",

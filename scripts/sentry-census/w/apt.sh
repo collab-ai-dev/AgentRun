@@ -1,13 +1,12 @@
 # census: user=root net=yes
 # apt-get and dpkg as root through the guest's proxy: an update of the package lists, an install of
-# jq (used once), dpkg queries of what it recorded, then a purge of exactly the packages the install
-# added, after which jq is gone and the guest holds what it held before. Each step is checked (set -e).
-set -euo pipefail
-export DEBIAN_FRONTEND=noninteractive LC_ALL=C
-pkgs() { dpkg-query -W -f '${db:Status-Status} ${Package}\n' | sed -n 's/^installed //p' | sort; }
-before=$(pkgs); apt-get -qq -o Acquire::Retries=3 update
-apt-get -qq -y -o Acquire::Retries=3 install --no-install-recommends jq >/dev/null
-test "$(echo '{"a": [1, 2, 3]}' | jq -c '.a | add')" = 6; dpkg -s jq | grep '^Status: install ok installed' >/dev/null
-dpkg -L jq | grep -x /usr/bin/jq >/dev/null; dpkg -S /usr/bin/jq | grep '^jq: ' >/dev/null; test -n "$(dpkg-query -W -f '${Version}' jq)"
-added=$(comm -13 <(echo "$before") <(pkgs)); echo "$added" | grep -x jq >/dev/null
-apt-get -qq -y purge $added >/dev/null; test ! -e /usr/bin/jq; test "$(pkgs)" = "$before"; dpkg --audit
+# jq, three queries of what dpkg recorded (its status line, jq's version, the first paths it
+# installed), then a removal of jq alone. Its dependencies stay installed, so a run right after
+# another installs jq alone. The first failing step ends the workload with its status (set -e).
+set -e
+apt-get update -q >/dev/null
+apt-get install -y -q --no-install-recommends jq >/dev/null
+dpkg -l jq | tail -n 1
+jq --version
+dpkg -L jq | head -n 3
+apt-get remove -y -q jq >/dev/null

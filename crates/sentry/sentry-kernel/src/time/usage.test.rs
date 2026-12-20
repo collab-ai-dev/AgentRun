@@ -280,22 +280,25 @@ fn a_threads_end_adds_the_io_its_page_counted_once() {
 fn the_processs_cpu_clock_keeps_the_run_time_of_a_thread_shorter_than_a_tick() {
     let world = World::new();
     let first = world.context();
-    let host_tid = 7_250;
-    let second = second_thread(&world, &first, 9_250, host_tid);
-    world.host.set_cpu(first.thread.host_tid(), 0, 0);
-    world.host.set_runtime(first.thread.host_tid(), 0);
-    // 250 µs of run time, and no tick of user or system time.
-    world.host.set_cpu(host_tid, 0, 0);
+    let host_tid = 5_001;
+    let mut second = second_thread(&world, &first, 77, host_tid);
+    // The test's own host thread, the first thread's and the second's: no tick of user or
+    // system time.
+    let own = world.host.gettid();
+    for tid in [own, first.thread.host_tid(), host_tid] {
+        world.host.set_cpu(tid, 0, 0);
+    }
+    // 250 µs of run time on the second.
     world.host.set_runtime(host_tid, 250_000);
     let before = process_runtime(&world.kernel, &first.process);
     assert_eq!(before, 250_000);
-    crate::proc::exit::end_thread_with(
-        &world.kernel,
-        &first.process,
-        &second.thread,
-        crate::proc::exit::EndCounts::Own(usage(0, 0, 0, [0, 0])),
-    );
-    assert_eq!(first.process.state.lock().ended_run_ns, 250_000);
+    // The second thread ends through the real end path, its own read of its usage all zeros.
+    world.host.set_usage(own, usage(0, 0, 0, [0, 0]));
+    crate::proc::thread_end(&mut second);
+    let s = first.process.state.lock();
+    assert_eq!((s.ended_user_ns, s.ended_sys_ns), (0, 0));
+    assert_eq!(s.ended_run_ns, 250_000);
+    drop(s);
     let after = process_runtime(&world.kernel, &first.process);
-    assert!(after >= before, "{after} < {before}");
+    assert_eq!(after, before);
 }

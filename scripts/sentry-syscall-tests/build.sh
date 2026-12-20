@@ -61,8 +61,8 @@ docker run --rm --network host "${proxy[@]}" -v "$WORK:/gv" -w /gv ubuntu:26.04 
   set -e
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq
-  apt-get install -y -qq --no-install-recommends g++ make python3 libabsl-dev libgtest-dev libgmock-dev libcap-dev \
-    linux-libc-dev libfuse3-dev > /dev/null
+  apt-get install -y -qq g++ make python3 libabsl-dev libgtest-dev libgmock-dev libcap-dev linux-libc-dev \
+    libfuse3-dev > /dev/null
   python3 generate_makefile.py
   make -k -j $JOBS -f Makefile.gen all > make.log 2>&1 || true
   chown -R $(id -u):$(id -g) /gv

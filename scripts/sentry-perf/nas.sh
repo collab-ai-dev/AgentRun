@@ -6,9 +6,11 @@
 #
 # Each nas case's setup starts one server over /work/nas-src and mounts it (NFS at /work/nas, FUSE
 # at /work/fuse); its cleanup stops everything, so no other case runs beside a server. The servers
-# are rclone's, from /opt/bench/nas-tools beside this script. Exit 1 when the mount point is not
-# mounted, 2 on a bad argument.
-set -u
+# are rclone's, from /opt/bench/nas-tools beside this script. Any failed step (the data, the copy,
+# the server, the mount, the warm pass, the stop) ends the script non-zero, so the case's setup
+# fails instead of measuring a broken volume: exit 1 when the mount point is not mounted, 2 on a bad
+# argument, else the failed step's status.
+set -euo pipefail
 export LC_ALL=C
 TOOLS=$(cd "$(dirname "$0")" && pwd)
 export PATH="$TOOLS:$PATH"
@@ -23,9 +25,9 @@ stop() {
   for f in /work/nas-*.pid; do
     [ -e "$f" ] || continue
     pid=$(cat "$f")
-    kill "$pid" 2> /dev/null
+    kill "$pid" 2> /dev/null || true
     for _ in $(seq 50); do kill -0 "$pid" 2> /dev/null || break; sleep 0.1; done
-    kill -9 "$pid" 2> /dev/null
+    kill -9 "$pid" 2> /dev/null || true
     rm -f "$f"
   done
   rm -rf /work/nas-src /work/nas-cache /work/nas /work/fuse /work/nas-gen /work/nas-tree.tar
@@ -48,16 +50,20 @@ data() {
     wfile) head -c 67108864 /dev/zero > "$SRC/wfile" ;;
     wtree)
       # 300 files in d0..d14/f0..f19; file f of directory d holds 4096 * (1 + (20d + f) mod 4)
-      # bytes of the SHA-256 of "<d>-<f>" repeated; tarred for the case to unpack.
-      mkdir -p /work/nas-gen
-      for d in $(seq 0 14); do
-        mkdir -p "/work/nas-gen/d$d"
-        for f in $(seq 0 19); do
-          size=$((4096 * (1 + (20 * d + f) % 4)))
-          sum=$(printf '%s' "$d-$f" | sha256sum | cut -d' ' -f1)
-          yes "$sum" | tr -d '\n' | head -c "$size" > "/work/nas-gen/d$d/f$f"
-        done
-      done
+      # bytes: the 32-byte binary SHA-256 digest of the text "<d>-<f>", repeated and cut to size;
+      # tarred for the case to unpack.
+      python3 - << 'PY'
+import hashlib
+import os
+
+for d in range(15):
+    os.makedirs("/work/nas-gen/d%d" % d, exist_ok=True)
+    for f in range(20):
+        size = 4096 * (1 + (20 * d + f) % 4)
+        digest = hashlib.sha256(("%d-%d" % (d, f)).encode()).digest()
+        with open("/work/nas-gen/d%d/f%d" % (d, f), "wb") as out:
+            out.write((digest * (size // len(digest) + 1))[:size])
+PY
       tar -C /work/nas-gen -cf /work/nas-tree.tar .
       ;;
     *) echo "nas.sh: no data kind $1" >&2; exit 2 ;;
@@ -70,19 +76,20 @@ start() {
   stop
   mkdir -p "$SRC" "$CACHE"
   data "$kind"
+  # The server's log lies in the cache directory, which stop removes; one pid file.
   if [ "$server" = fuse ]; then
     point=/work/fuse
     mkdir -p "$point"
     rclone mount "$SRC" "$point" --allow-other --vfs-cache-mode writes --cache-dir "$CACHE" \
-      > /work/nas-fuse.log 2>&1 &
-    echo $! > /work/nas-fuse.pid
+      --log-file "$CACHE/log" < /dev/null > /dev/null 2>&1 &
+    echo $! > /work/nas-server.pid
     wait_for 10 mountpoint -q "$point"
   else
     point=/work/nas
     mkdir -p "$point"
     rclone serve nfs "$SRC" --addr "127.0.0.1:$PORT" --vfs-cache-mode full --cache-dir "$CACHE" \
-      > /work/nas-nfs.log 2>&1 &
-    echo $! > /work/nas-nfs.pid
+      --log-file "$CACHE/log" < /dev/null > /dev/null 2>&1 &
+    echo $! > /work/nas-server.pid
     wait_for 10 bash -c "echo > /dev/tcp/127.0.0.1/$PORT"
     if [ "$server" = nfs-cached ]; then
       opts="ro,acregmin=3,acregmax=60,acdirmin=30,acdirmax=60,lookupcache=all,nocto"
@@ -96,11 +103,11 @@ start() {
     echo "nas.sh: $point is not mounted" >&2
     exit 1
   fi
-  # One warm pass: read big once, or walk the tree's names (no file is read: each uncached read
-  # costs the server milliseconds that every arm's first pass would pay alike).
+  # One warm pass: read big once, or walk the names of the mount's files (no file is read: each
+  # uncached read costs the server milliseconds that every arm's first pass would pay alike).
   case "$kind" in
     big) cat "$point/big" > /dev/null ;;
-    tree) find "$point/tree" > /dev/null ;;
+    tree) find "$point" -type f > /dev/null ;;
   esac
   return 0
 }

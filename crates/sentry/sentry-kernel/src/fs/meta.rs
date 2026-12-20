@@ -229,20 +229,19 @@ pub fn sys_lstat(ctx: &mut ThreadContext) -> SysResult<u64> {
     write_stat(ctx, buf, &f.stat)
 }
 
-/// `fstat(fd, buf)`.
+/// `fstat(fd, buf)`. The call counts toward the file's slot as `read` does, before it is
+/// carried or served.
 pub fn sys_fstat(ctx: &mut ThreadContext) -> SysResult<u64> {
     let (fd, buf) = (ctx.arg_i32(0), ctx.arg(1));
     let f = by_fd(ctx, if fd == AT_FDCWD { -1 } else { fd })?;
-    if let Some(file) = &f.file
-        && crate::io::carry::fstat(ctx, file, buf)
-    {
-        return Ok(0);
+    if let Some(file) = &f.file {
+        super::slots::at_file_call(ctx, fd, file);
+        if crate::io::carry::fstat(ctx, file, buf) {
+            return Ok(0);
+        }
     }
     let s = stat_file(ctx, &f)?;
     write_stat(ctx, buf, &s)?;
-    if let Some(file) = &f.file {
-        super::slots::at_file_call(ctx, fd, file);
-    }
     Ok(0)
 }
 
@@ -1079,12 +1078,13 @@ pub fn sys_fstatfs(ctx: &mut ThreadContext) -> SysResult<u64> {
     Ok(0)
 }
 
-/// The count of a directory read: above `INT_MAX` `EINVAL`, capped at 64 KiB.
-fn dents_count(count: u32) -> SysResult<usize> {
+/// The count of a directory read, capped at 64 KiB. The kernel keeps the count signed, so one
+/// above `INT_MAX` takes no entry, as a count of 0: `EINVAL` while an entry is left, 0 at the end.
+fn dents_count(count: u32) -> usize {
     if count > i32::MAX as u32 {
-        return Err(Errno::EINVAL);
+        return 0;
     }
-    Ok((count as usize).min(65_536))
+    (count as usize).min(65_536)
 }
 
 /// Fills `out` with `getdents64` records of the directory `fd` names.
@@ -1101,7 +1101,7 @@ fn dents64_of(ctx: &mut ThreadContext, file: &Arc<OpenFile>, count: u32) -> SysR
     if !matches!(file.kind, FileKind::Directory | FileKind::PseudoDir) {
         return Err(Errno::ENOTDIR);
     }
-    let count = dents_count(count)?;
+    let count = dents_count(count);
     let Some(real) = file.real.as_ref() else {
         if let Some(records) = file.object.as_ref().and_then(|o| o.dirents(ctx, count)) {
             return records;

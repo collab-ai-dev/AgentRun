@@ -13,7 +13,7 @@ usage() {
 (($# == 0)) || usage
 
 NAME=$(cat /etc/sentry-runtime/name 2> /dev/null || true)
-[[ $NAME == php* ]] || exit 0
+[[ $NAME == php* ]] || { echo "services: none for $NAME"; exit 0; }
 
 # wait_for WHAT COMMAND...: up to 120 tries, 0.5 s apart.
 wait_for() {
@@ -35,16 +35,18 @@ if ! command -v mariadbd > /dev/null || [[ -z $PG_CTL ]]; then
   exit 0
 fi
 
-# MariaDB.
+# MariaDB: ready once a query over its socket answers.
 SOCK=/run/mysqld/mysqld.sock
-mkdir -p /run/mysqld
-chown mysql:mysql /run/mysqld
+LOG=/var/log/mysql/runtime-tests.err
+mkdir -p /run/mysqld /var/log/mysql
+chown mysql:mysql /run/mysqld /var/log/mysql
 if [[ ! -d /var/lib/mysql/mysql ]]; then
-  mariadb-install-db --user=mysql --datadir=/var/lib/mysql > /tmp/mariadb-install.log 2>&1
+  mariadb-install-db --user=mysql --datadir=/var/lib/mysql >> "$LOG" 2>&1
 fi
-setsid mariadbd --user=mysql --bind-address=127.0.0.1 --port=3306 --socket="$SOCK" --max-connections=1000 \
-  --skip-log-bin --innodb-flush-log-at-trx-commit=0 > /tmp/mariadbd.log 2>&1 < /dev/null &
-wait_for "MariaDB's socket $SOCK" test -S "$SOCK"
+setsid mariadbd --user=mysql --datadir=/var/lib/mysql --log-error="$LOG" --bind-address=127.0.0.1 --port=3306 \
+  --socket="$SOCK" --max-connections=1000 --skip-log-bin --innodb-flush-log-at-trx-commit=0 \
+  >> "$LOG" 2>&1 < /dev/null &
+wait_for "MariaDB on its socket $SOCK" mariadb --socket="$SOCK" -uroot -e 'SELECT 1'
 mariadb --socket="$SOCK" -uroot <<'SQL'
 CREATE DATABASE IF NOT EXISTS test;
 ALTER USER 'root'@'localhost' IDENTIFIED VIA mysql_native_password USING PASSWORD('root') OR unix_socket;

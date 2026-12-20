@@ -1,51 +1,68 @@
 # census: compare=output
-# Gitea (/usr/local/bin/gitea) on SQLite as user 1000, on 127.0.0.1:22070 with its data in a private
-# directory: an administrator made by the command line, a repository made through the API, a push
-# over HTTP with that account (Gitea's hooks run), and an anonymous clone over HTTP; commits have
-# fixed names and dates, so the ids printed are the native ones. Each line is an id, a count or a
-# verdict.
-export LC_ALL=C
+# Gitea (/usr/local/bin/gitea) on SQLite as user 1000, on 127.0.0.1:3001 with its data in a private
+# directory: an administrator made by the command line, a repository made through the API, a push of
+# a 50-file commit over HTTP with that account (Gitea's hooks run), an anonymous clone over HTTP and
+# the refs that ls-remote lists. The server is the shell's own job, so the trap's kill ends it.
+set -e
 unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
-d=$(mktemp -d); pid=; trap '[ -n "$pid" ] && kill "$pid" 2>/dev/null; wait; rm -rf "$d"' EXIT
-git() { GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GIT_AUTHOR_NAME=census GIT_AUTHOR_EMAIL=census@example.com \
-  GIT_AUTHOR_DATE='2026-01-01T00:00:00Z' GIT_COMMITTER_NAME=census GIT_COMMITTER_EMAIL=census@example.com GIT_COMMITTER_DATE='2026-01-01T00:00:00Z' command git "$@"; }
-u=http://127.0.0.1:22070; pw=Census-pass-2026; c="$d/app.ini"
-cat > "$c" <<EOF
+d=$(mktemp -d)
+trap 'kill %1 2>/dev/null; wait; cd /; rm -rf "$d"' EXIT
+ini=$d/custom/conf/app.ini
+mkdir -p "$d/custom/conf"
+cat > "$ini" <<INI
 APP_NAME = census
+RUN_MODE = prod
 WORK_PATH = $d
+
 [database]
 DB_TYPE = sqlite3
-PATH = $d/data/gitea.db
+PATH = $d/gitea.db
+
 [server]
 HTTP_ADDR = 127.0.0.1
-HTTP_PORT = 22070
-ROOT_URL = $u/
+HTTP_PORT = 3001
+ROOT_URL = http://127.0.0.1:3001/
 DISABLE_SSH = true
 OFFLINE_MODE = true
-APP_DATA_PATH = $d/data
+
 [repository]
 ROOT = $d/repos
+
 [security]
 INSTALL_LOCK = true
+
 [service]
 DISABLE_REGISTRATION = true
+
 [log]
-MODE = console
-LEVEL = warn
-EOF
-g() { gitea --config "$c" --work-path "$d" "$@"; }
-g migrate >"$d/migrate" 2>&1 || { tail -5 "$d/migrate"; exit 1; }
-g admin user create --username census --password "$pw" --email census@example.com --admin --must-change-password=false >"$d/admin" 2>&1; echo "admin rc=$?"
-g web >"$d/web" 2>&1 & pid=$!
-for _ in $(seq 150); do curl -fs -o /dev/null "$u/api/healthz" && break; sleep 0.2; done
-curl -fsS -u "census:$pw" -H 'Content-Type: application/json' -d '{"name": "demo", "default_branch": "main"}' "$u/api/v1/user/repos" |
-  python3 -c 'import json, sys; r = json.load(sys.stdin); print("repo:", r["full_name"], "empty:", r["empty"])'
-git init -q -b main "$d/w"; for i in $(seq 1 20); do seq 1 "$i" > "$d/w/f$i"; git -C "$d/w" add -A; git -C "$d/w" commit -qm "commit $i"; done
-git -C "$d/w" push -q "http://census:$pw@127.0.0.1:22070/census/demo.git" main 2>"$d/push"; echo "push rc=$?"
-echo "pushed head: $(git -C "$d/w" rev-parse HEAD)"
-git clone -q "$u/census/demo.git" "$d/c"; echo "clone rc=$? head: $(git -C "$d/c" rev-parse HEAD) commits: $(git -C "$d/c" rev-list --count HEAD)"
-diff -r -x .git "$d/w" "$d/c" && echo "clone matches: yes"
-for _ in $(seq 100); do b=$(curl -fs "$u/api/v1/repos/census/demo/branches" | python3 -c 'import json, sys; print(",".join(x["name"] for x in json.load(sys.stdin)))' 2>/dev/null); [ "$b" = main ] && break; sleep 0.2; done
-echo "branches: $b"; echo "raw f20 lines: $(curl -fs "$u/api/v1/repos/census/demo/raw/f20?ref=main" | wc -l)"
-curl -fs "$u/api/v1/repos/census/demo/commits?sha=main&limit=1&stat=false" | python3 -c 'import json, sys; print("api head:", json.load(sys.stdin)[0]["sha"])'
-kill "$pid"; wait "$pid"; pid=
+MODE = file
+ROOT_PATH = $d/log
+INI
+gitea --work-path "$d" --custom-path "$d/custom" --config "$ini" migrate >/dev/null 2>&1
+gitea --work-path "$d" --custom-path "$d/custom" --config "$ini" admin user create --username census \
+  --password census-pass-1 --email census@example.com --admin --must-change-password=false >/dev/null
+gitea --work-path "$d" --custom-path "$d/custom" --config "$ini" web >"$d/web.log" 2>&1 &
+up=no
+for _ in $(seq 1 240); do
+  if curl -fs -o /dev/null http://127.0.0.1:3001/api/healthz; then up=yes; break; fi
+  sleep 0.5
+done
+if [ "$up" != yes ]; then
+  echo "gitea never answered"
+  tail -n 30 "$d/web.log" "$d"/log/* 2>/dev/null || true
+  exit 1
+fi
+curl -fsS -u census:census-pass-1 -H 'Content-Type: application/json' -d '{"name": "r", "auto_init": false}' \
+  http://127.0.0.1:3001/api/v1/user/repos | python3 -c 'import json, sys; print(json.load(sys.stdin)["full_name"])'
+cd "$d"
+git init -q w
+cd w
+git config user.email census@example.com
+git config user.name census
+for i in $(seq 1 50); do echo "line $i" > "f$i"; done
+git add -A
+git commit -qm one
+git push -q http://census:census-pass-1@127.0.0.1:3001/census/r.git HEAD:refs/heads/main 2>&1 | grep -v '^remote:' || true
+git clone -q http://127.0.0.1:3001/census/r.git "$d/c"
+ls "$d/c" | wc -l
+git ls-remote http://127.0.0.1:3001/census/r.git | cut -f 2

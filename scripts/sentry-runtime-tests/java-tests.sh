@@ -50,15 +50,19 @@ tar -xzf "$JTREG_ARCHIVE" --strip-components=1 -C /root/jtreg
 bases=("${CODE_TOOLS_URL_BASE:-https://github.com/openjdk}")
 for m in "${MIRRORS[@]}"; do bases+=("${m}https://github.com/openjdk"); done
 built=""
+log=/tmp/jtreg-build.log
 for base in "${bases[@]}"; do
   echo "java-tests: building jtreg with its tools from $base"
   rm -rf /root/jtreg/build
   if (cd /root/jtreg && CODE_TOOLS_URL_BASE=$base CURL_OPTIONS="-s -f -L --retry 3 --retry-all-errors" \
-    bash make/build.sh --jdk "$JHOME"); then
+    bash make/build.sh --jdk "$JHOME") > "$log" 2>&1; then
     built=$base
     break
   fi
+  echo "java-tests: jtreg did not build with the tools of $base; the end of its log:"
+  tail -n 3 "$log"
 done
+rm -f "$log"
 [[ -n $built ]] || die "jtreg did not build from any source of its tools"
 JTREG=/root/jtreg/build/images/jtreg/bin/jtreg
 [[ -x $JTREG ]] || die "the jtreg build left no $JTREG"
@@ -78,12 +82,19 @@ COMMON=(-O1 -fPIC -w -D_GNU_SOURCE -D_REENTRANT -DLINUX
 
 extra() { # the flags of one file beyond the common ones
   case $1 in
-    libDirectIO) echo "-ljava" ;;
-    libstringPlatformChars) echo "-ljava" ;;
-    libNativeThread) echo "-pthread" ;;
-    libExplicitAttach | libImplicitAttach) echo "-ljvm -pthread" ;;
+    libstringPlatformChars | libDirectIO | libNewDirectByteBuffer | libGetXSpace | libInheritedChannel)
+      echo "-ljava" ;;
+    libNativeThread | libImplicitAttach | libAsyncStackWalk | libAsyncInvokers | libLinkerInvoker* | \
+      libLoaderLookupInvoker)
+      echo "-pthread" ;;
+    libExplicitAttach) echo "-ljvm -pthread" ;;
+    libTracePinnedThreads) echo "-ljvm" ;;
+    libCreationTimeHelper) echo "-ldl" ;;
+    libFib) echo "-g" ;;
     exelauncher) echo "-ldl" ;;
-    exeJliLaunchTest) echo "-I$SRC/share/native/libjli -I$SRC/unix/native/libjli -ljli" ;;
+    exeJliLaunchTest)
+      echo "-I$SRC/share/native/libjli -I$SRC/unix/native/libjli -I$SRC/linux/native/libjli" \
+        "-I/root/jdk/src/hotspot/share/include -I/root/jdk/src/hotspot/os/posix/include -ljli" ;;
     exeCallerAccessTest | exeNullCallerTest) echo "-ljvm" ;;
     *) ;;
   esac

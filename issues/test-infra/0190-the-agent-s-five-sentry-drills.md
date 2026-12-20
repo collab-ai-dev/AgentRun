@@ -3,12 +3,17 @@ id: 190
 title: "The agent's five sentry drills: written"
 type: test-infra
 labels: [type/test-infra, area/sentry, area/guest, area/harness, priority/p2, needs/x86-kvm]
-status: closed
+status: in-progress
 opened: 2026-12-17
 milestone: S10
-closed: 2026-12-17
-resolution: "fixed in the commit that adds this file (the five drills written; the control server reads SO_PEERCRED itself)"
 ---
+
+## Status on this tree
+
+This record was closed with "fixed in the commit that adds this file (the five drills written; the control server reads SO_PEERCRED itself)". The builds and runs it cites are KVM runs of an earlier tree, not of
+this one, so they do not validate it. The change it describes is in this tree; the record stays in progress
+until runs of this tree meet its acceptance, the agent-drills part of the regression (5 of 5 drills), and it is closed again only with those
+run IDs.
 
 ## Summary
 

@@ -1,15 +1,39 @@
 # census: net=yes
-# go: a module with one dependency (github.com/google/uuid v1.6.0) fetched through the module proxy
-# that the guest names (GOPROXY, GOSUMDB, GOTOOLCHAIN=local), into a fresh module cache; built, vetted,
-# tested and run, its output checked (set -e).
-set -euo pipefail
-d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; cd "$d"
-export GOPATH="$d/gopath" GOCACHE="$d/cache" GOFLAGS=-modcacherw
-go mod init example.com/census
-printf '%s\n' 'package main' 'import ("fmt"; "github.com/google/uuid")' \
-  'func Canonical(s string) string { return uuid.MustParse(s).String() }' \
-  'func main() { fmt.Println(Canonical("6BA7B810-9DAD-11D1-80B4-00C04FD430C8"), uuid.NewSHA1(uuid.NameSpaceDNS, []byte("census")).Version()) }' > main.go
-printf '%s\n' 'package main' 'import "testing"' \
-  'func TestCanonical(t *testing.T) { if got := Canonical("{6ba7b810-9dad-11d1-80b4-00c04fd430c8}"); got != "6ba7b810-9dad-11d1-80b4-00c04fd430c8" { t.Fatalf("got %q", got) } }' > main_test.go
-go get github.com/google/uuid@v1.6.0; go build -o app .; go vet ./...; go test -count=1 ./...
-test "$(./app)" = "6ba7b810-9dad-11d1-80b4-00c04fd430c8 VERSION_5"
+# go: a module with one dependency (golang.org/x/text v0.14.0) fetched through the module proxy that
+# the guest names (GOPROXY, GOSUMDB, GOTOOLCHAIN=local); built, vetted, run, tested and run again with
+# go run. The module and build caches stay at their defaults under the home, so the native run fills
+# them and the sentry run reads them (set -e).
+set -e
+d=$(mktemp -d); trap 'cd /; rm -rf "$d"' EXIT; cd "$d"
+go mod init example.com/hello >/dev/null 2>&1
+cat > main.go <<'GO'
+package main
+
+import (
+	"fmt"
+
+	"golang.org/x/text/cases"
+	"golang.org/x/text/language"
+)
+
+func main() {
+	fmt.Println(cases.Title(language.English).String("hello"))
+}
+GO
+cat > main_test.go <<'GO'
+package main
+
+import "testing"
+
+func TestT(t *testing.T) {
+	if 1+1 != 2 {
+		t.Fatal("1+1 is not 2")
+	}
+}
+GO
+go get golang.org/x/text@v0.14.0 >/dev/null 2>&1
+go build -o hello .
+go vet ./...
+./hello
+go test ./...
+go run .

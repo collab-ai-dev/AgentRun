@@ -6,7 +6,7 @@ Usage:
 
 Each test is classified as gate.py classifies it, against the known list beside this script.
 Without --regex: one `runtime<TAB>test<TAB>status` line per regression, where the status is the
-sentry's, followed by ` skip` for a test that skipped in the sentry alone. With --regex: one line
+sentry's (0 for a test that skipped in the sentry alone). With --regex: one line
 `^(<unit or file>|...)$` for run.sh's --tests, each name escaped, where a case `x::y` picks its unit
 `x`; an empty line when there is no regression. Exit 0, or 2 on a usage error.
 
@@ -41,8 +41,7 @@ def main(argv):
         print("^(%s)$" % "|".join(re.escape(u) for u in units) if units else "")
         return 0
     for runtime, test in found:
-        status, skipped = sentry[(runtime, test)]
-        print("%s\t%s\t%d%s" % (runtime, test, status, " skip" if skipped else ""))
+        print("%s\t%s\t%d" % (runtime, test, sentry[(runtime, test)][0]))
     return 0
 
 

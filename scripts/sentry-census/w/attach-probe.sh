@@ -1,79 +1,69 @@
 # census: compare=output
-# HotSpot's attach, played by two Python processes as a JVM and jcmd play it on Linux: the attacher
-# makes the file .attach_pid<pid> in the target's working directory through /proc/<pid>/cwd and
-# sends SIGQUIT; the target binds its socket with mode 0600 and renames it into place; the attacher
-# checks the socket's kind, mode and owner through /proc/<pid>/root, connects through that path,
-# and finds the target's id in its namespace on the NSpid line of /proc/<pid>/status. No line
-# holds a pid or a path.
-d=$(mktemp -d) || exit 1
-trap 'rm -rf "$d"' EXIT
-mkdir "$d/cwd" "$d/tmp"
-python3 - "$d" <<'PY'
-import os, signal, socket, stat, sys, time
+# HotSpot's attach path, played by one Python process as a JVM and jcmd play it on Linux: the
+# socket .java_pid is bound under a temporary name, made mode 0600 and renamed into place; its mode
+# is read by its plain path and through /proc/self/root and /proc/<pid>/root; the attach file is
+# made through /proc/<pid>/cwd; a client connects through /proc/<pid>/root; NSpid names the
+# process's own id alone. Each check prints "<name> ok <value>" or "<name> <ERRNO>"; no line holds
+# a pid or a path. The directory is named after the pid, which the first process of every sentry
+# shares, so a directory that an earlier round left is removed first; it is never removed after.
+python3 - <<'PY'
+import errno
+import os
+import shutil
+import socket
+import stat
 
-d = sys.argv[1]
-ready_r, ready_w = os.pipe()
-signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGQUIT})
-pid = os.fork()
-if pid == 0:
-    os.chdir(d + "/cwd")
-    os.write(ready_w, b"r")
-    signal.sigwait({signal.SIGQUIT})
-    me = os.getpid()
-    if not os.path.exists(f".attach_pid{me}"):
-        os._exit(3)
-    path = f"{d}/tmp/.java_pid{me}"
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.bind(path + ".tmp")
-    os.chmod(path + ".tmp", 0o600)
-    os.rename(path + ".tmp", path)
-    s.listen(1)
-    c, _ = s.accept()
-    request = c.recv(256)
-    c.sendall(b"0\n" + (b"ok" if request.startswith(b"1\0jcmd\0") else b"bad"))
-    c.close()
-    os._exit(0)
+pid = os.getpid()
+d = "/tmp/attach-probe-%d" % pid
+shutil.rmtree(d, ignore_errors=True)
+os.mkdir(d)
+path = d + "/.java_pid"
+server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+server.bind(path + ".tmp")
+server.listen(5)
+os.chmod(path + ".tmp", 0o600)
+os.rename(path + ".tmp", path)
+proc_root = "/proc/%d/root" % pid
 
-os.read(ready_r, 1)
-proc = f"/proc/{pid}"
-print("the target's cwd through /proc/<pid>/cwd is its own:", os.readlink(proc + "/cwd") == d + "/cwd")
-print("the target's root through /proc/<pid>/root:", os.readlink(proc + "/root") == "/")
-with open(proc + "/status") as f:
-    nspid = [line.split()[1:] for line in f if line.startswith("NSpid:")]
-print("NSpid of the target: one id, its pid:", nspid == [[str(pid)]])
-with open("/proc/self/status") as f:
-    own = [line.split()[1:] for line in f if line.startswith("NSpid:")]
-print("NSpid of the caller: one id, its pid:", own == [[str(os.getpid())]])
-try:
-    os.close(os.open(f"{proc}/cwd/.attach_pid{pid}", os.O_CREAT | os.O_WRONLY, 0o600))
-    print("the attach file through /proc/<pid>/cwd: made, in the target's directory:",
-          os.path.exists(f"{d}/cwd/.attach_pid{pid}"))
-except OSError as e:
-    print("the attach file through /proc/<pid>/cwd:", e.__class__.__name__, e.errno)
-os.kill(pid, signal.SIGQUIT)
-talked = False
-sock = f"{proc}/root{d}/tmp/.java_pid{pid}"
-for _ in range(1000):
-    if os.path.exists(sock):
-        break
-    time.sleep(0.01)
-try:
-    st = os.stat(sock)
-    print("the socket through /proc/<pid>/root: a socket", stat.S_ISSOCK(st.st_mode),
-          "mode", oct(stat.S_IMODE(st.st_mode)), "the caller's own", st.st_uid == os.geteuid())
-    c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    c.connect(sock)
-    c.sendall(b"1\0jcmd\0VM.version\0\0\0")
-    reply = b""
-    while chunk := c.recv(256):
-        reply += chunk
-    print("a connect through /proc/<pid>/root and a request: the reply", reply)
-    talked = True
-except OSError as e:
-    print("the socket through /proc/<pid>/root:", e.__class__.__name__, e.errno)
-if os.path.exists(f"{d}/cwd/.attach_pid{pid}"):
-    os.unlink(f"{d}/cwd/.attach_pid{pid}")
-if not talked:
-    os.kill(pid, signal.SIGKILL)
-print("the target's status:", os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+
+def check(name, fn):
+    try:
+        value = fn()
+    except OSError as e:
+        print(name, errno.errorcode.get(e.errno, e.errno), flush=True)
+        return
+    print(name, "ok", value, flush=True)
+
+
+def create_via_cwd():
+    os.chdir(d)
+    fd = os.open("/proc/%d/cwd/.attach_pid" % pid, os.O_CREAT | os.O_WRONLY, 0o600)
+    os.close(fd)
+    return 0
+
+
+def connect_via_root():
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        client.connect(proc_root + path)
+    finally:
+        client.close()
+    return 0
+
+
+def nspid():
+    with open("/proc/self/status") as f:
+        return [line.split()[1:] == [str(pid)] for line in f if line.startswith("NSpid:")]
+
+
+check("stat", lambda: oct(os.stat(path).st_mode))
+check("lstat", lambda: oct(os.lstat(path).st_mode))
+check("stat self root", lambda: oct(os.stat("/proc/self/root" + path).st_mode))
+check("stat pid root", lambda: oct(os.stat(proc_root + path).st_mode))
+check("is sock pid root", lambda: stat.S_ISSOCK(os.stat(proc_root + path).st_mode))
+check("writable pid root tmp", lambda: os.access(proc_root + "/tmp", os.W_OK))
+check("create via pid cwd", create_via_cwd)
+check("stat attach file", lambda: os.path.exists(d + "/.attach_pid"))
+check("connect pid root", connect_via_root)
+check("nspid", nspid)
 PY

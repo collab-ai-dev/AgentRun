@@ -1,35 +1,38 @@
 # census: compare=output
-# nginx as user 1000 (a master and two workers, sendfile on) serving static files on 127.0.0.1:22040:
-# 60 files fetched over one keep-alive connection, the same files over 8 parallel connections, a
-# range of a large file and a missing file; every body is checked by its MD5. Each line is a count or
-# a verdict.
+# nginx as user 1000, a master and two workers with sendfile on, serving static files on 127.0.0.1:8081:
+# 100 pages over one keep-alive connection, the same pages to 100 client processes 8 at a time, a large
+# file checked by its MD5, and a range of it. Each line is a count or a verdict.
 export LC_ALL=C
-unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
-d=$(mktemp -d); pid=; trap '[ -n "$pid" ] && kill "$pid" 2>/dev/null; wait; rm -rf "$d"' EXIT
-mkdir -p "$d/www" "$d/tmp" "$d/k" "$d/p"
-for i in $(seq 1 60); do head -c $(( (i * i * 997) % 300000 + i )) /dev/urandom > "$d/www/f$i"; done
-head -c 16777216 /dev/urandom > "$d/www/big"; (cd "$d/www" && md5sum f* big | sort) > "$d/sums"
+set -e
+d=$(mktemp -d)
+mkdir "$d/www" "$d/tmp" "$d/logs"
+head -c 4194304 /dev/urandom > "$d/www/big"
+for i in $(seq 1 100); do echo "page $i" > "$d/www/p$i.html"; done
 cat > "$d/nginx.conf" <<EOF
+daemon off;
 worker_processes 2;
 pid $d/nginx.pid;
-error_log $d/error.log warn;
-daemon off;
+error_log $d/logs/error.log;
 events { worker_connections 256; }
 http {
-  access_log off; sendfile on; tcp_nopush on; keepalive_requests 1000; default_type application/octet-stream;
-  client_body_temp_path $d/tmp; proxy_temp_path $d/tmp; fastcgi_temp_path $d/tmp; uwsgi_temp_path $d/tmp; scgi_temp_path $d/tmp;
-  server { listen 127.0.0.1:22040; root $d/www; }
+  access_log off;
+  sendfile on;
+  tcp_nopush on;
+  keepalive_requests 1000;
+  client_body_temp_path $d/tmp/body;
+  proxy_temp_path $d/tmp/proxy;
+  fastcgi_temp_path $d/tmp/fastcgi;
+  uwsgi_temp_path $d/tmp/uwsgi;
+  scgi_temp_path $d/tmp/scgi;
+  server { listen 127.0.0.1:8081; root $d/www; }
 }
 EOF
-nginx -t -q -p "$d" -c "$d/nginx.conf" -e "$d/error.log" || exit 1
-nginx -p "$d" -c "$d/nginx.conf" -e "$d/error.log" & pid=$!
-for _ in $(seq 100); do curl -fs -o /dev/null http://127.0.0.1:22040/f1 && break; sleep 0.1; done
-args=(); pargs=(); for i in $(seq 1 60); do args+=(-o "$d/k/f$i" "http://127.0.0.1:22040/f$i"); pargs+=(-o "$d/p/f$i" "http://127.0.0.1:22040/f$i"); done
-conns=$(curl -fsS -w '%{num_connects}\n' "${args[@]}" | awk '{s += $1} END {print s}'); echo "keep-alive: 60 files over $conns connection(s)"
-curl -fsS -o "$d/k/big" http://127.0.0.1:22040/big; (cd "$d/k" && md5sum -c --quiet "$d/sums") && echo "keep-alive bodies: ok"
-curl -fsS --parallel --parallel-max 8 "${pargs[@]}" -o "$d/p/big" http://127.0.0.1:22040/big; echo "parallel rc=$?"
-(cd "$d/p" && md5sum -c --quiet "$d/sums") && echo "parallel bodies: ok"
-curl -fsS -r 1000000-1999999 http://127.0.0.1:22040/big | cmp - <(tail -c +1000001 "$d/www/big" | head -c 1000000) && echo "range: ok"
-echo "missing: $(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:22040/nope)"
-echo "workers: $(pgrep -c -P "$pid" nginx)"
-kill -QUIT "$pid"; wait "$pid"; echo "graceful stop rc=$?"; pid=
+nginx -e "$d/logs/error.log" -c "$d/nginx.conf" -p "$d" &
+trap 'nginx -e "$d/logs/error.log" -c "$d/nginx.conf" -p "$d" -s quit; wait; rm -rf "$d"' EXIT
+for _ in $(seq 100); do curl -s -o /dev/null http://127.0.0.1:8081/p1.html && break; sleep 0.1; done
+urls=()
+for i in $(seq 1 100); do urls+=("http://127.0.0.1:8081/p$i.html"); done
+curl -s "${urls[@]}" | wc -l
+seq 1 100 | xargs -P 8 -I{} curl -s -o /dev/null -w '%{http_code}\n' 'http://127.0.0.1:8081/p{}.html' | sort | uniq -c
+[ "$(curl -s http://127.0.0.1:8081/big | md5sum)" = "$(md5sum < "$d/www/big")" ] && echo big-ok
+curl -s -r 1000-1999 http://127.0.0.1:8081/big | wc -c

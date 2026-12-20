@@ -147,20 +147,20 @@ nodejs22.2.0	^pummel/test\-child\-process\-spawn\-loop\.js$	Broken test
 nodejs22.2.0	^tick\-processor/test\-tick\-processor\-builtin\.js$	Broken test
 nodejs22.2.0	^v8\-updates/test\-linux\-perf\.js$	Broken test
 python3.12.3	^test_os::(.*\.)?(TestScandir.test_attributes)$	TODO(b/271473320): Un-exclude once this bug is fixed. Fails with overlay.
-python3.12.3	^test_asyncio.test_base_events::(.*\.)?(BaseEventLoopWithSelectorTests\.test_create_connection_service_name)$	Broken test. Fails with runc too.
+python3.12.3	^test_asyncio\.test_base_events::(.*\.)?(BaseEventLoopWithSelectorTests\.test_create_connection_service_name)$	Broken test. Fails with runc too.
 python3.12.3	^test_fcntl::(.*\.)?(TestFcntl\.test_fcntl_64_bit)$	TODO(b/162978767): Un-exclude once this bug is fixed.
 python3.12.3	^test_pathlib::(.*\.)?(PathSubclassTest\.test_is_mount)$	TODO(b/341776233): Un-exclude once this bug is fixed.
 python3.12.3	^test_pathlib::(.*\.)?(PathTest\.test_is_mount)$	TODO(b/341776233): Un-exclude once this bug is fixed.
 python3.12.3	^test_pathlib::(.*\.)?(PosixPathTest\.test_is_mount)$	TODO(b/341776233): Un-exclude once this bug is fixed.
 python3.12.3	^test_posix::(.*\.)?(PosixTester\.test_sched_priority)$	TODO(b/76174079): Un-exclude once this bug is fixed.
 python3.12.3	^test_posix::(.*\.)?(PosixTester\.test_sched_rr_get_interval)$	TODO(b/76174079): Un-exclude once this bug is fixed.
-python3.12.3	^test_posix::(.*\.)?(PosixTester\.test_get_and_set_scheduler_and_param)$	TODO(b/76174079): Un-exclude once this bug is fixed.
+python3.12.3	^test_posix::(.*\.)?(PosixTester\.test_get_and_set_scheduler_and_param)$	sched_setparam(2) is not supported.
 python3.12.3	^test_posix::(.*\.)?(TestPosixSpawn\.test_setscheduler_only_param)$	TODO(b/76174079): Un-exclude once this bug is fixed.
 python3.12.3	^test_posix::(.*\.)?(TestPosixSpawnP\.test_setscheduler_only_param)$	TODO(b/76174079): Un-exclude once this bug is fixed.
 python3.12.3	^test_resource::(.*\.)?(ResourceTest\.test_prlimit)$	TODO(b/76174079): Un-exclude once this bug is fixed.
 python3.12.3	^test_socket::(.*\.)?(BasicUDPLITETest\..*)$	TODO(b/271949964): Un-exclude test cases as they are fixed.
-python3.12.3	^test_socket::(.*\.)?(GeneralModuleTests\.testGetServBy)$	TODO(b/271949964): Un-exclude test cases as they are fixed.
-python3.12.3	^test_socket::(.*\.)?(GeneralModuleTests\.testGetaddrinfo)$	TODO(b/271949964): Un-exclude test cases as they are fixed.
+python3.12.3	^test_socket::(.*\.)?(GeneralModuleTests\.testGetServBy)$	Broken test.
+python3.12.3	^test_socket::(.*\.)?(GeneralModuleTests\.testGetaddrinfo)$	Broken test.
 python3.12.3	^test_socket::(.*\.)?(RecvmsgIntoRFC3542AncillaryUDP6Test\.testSecondCmsgTrunc1)$	TODO(b/271949964): Un-exclude test cases as they are fixed.
 python3.12.3	^test_socket::(.*\.)?(RecvmsgIntoRFC3542AncillaryUDP6Test\.testSecondCmsgTrunc2Int)$	TODO(b/271949964): Un-exclude test cases as they are fixed.
 python3.12.3	^test_socket::(.*\.)?(RecvmsgIntoRFC3542AncillaryUDP6Test\.testSecondCmsgTruncInData)$	TODO(b/271949964): Un-exclude test cases as they are fixed.

@@ -214,7 +214,8 @@ fn filled(vectors: &Vectors) -> Filled {
 
 /// `readv`, `preadv` and their second forms: one filled range goes as the plain read of that
 /// range; more go as the call itself with the application's own array, where not positioned and
-/// the target is a file, a non-blocking pipe or a socket whose read is the guest's.
+/// the target is a file, a pipe or FIFO (blocking or not: a blocking one's `EAGAIN` comes back to
+/// wait in the sentry, as a single read's does) or a socket whose read is the guest's.
 pub fn readv(ctx: &mut ThreadContext, file: &OpenFile, vectors: &Vectors, at: Option<u64>) -> bool {
     match filled(vectors) {
         Filled::None => false,
@@ -222,8 +223,7 @@ pub fn readv(ctx: &mut ThreadContext, file: &OpenFile, vectors: &Vectors, at: Op
         Filled::More => {
             let goes = at.is_none()
                 && match file.kind {
-                    FileKind::Regular | FileKind::MemFd => true,
-                    k if pipe_like(k) => nonblocking(file),
+                    FileKind::Regular | FileKind::MemFd | FileKind::Pipe | FileKind::Fifo => true,
                     FileKind::Socket => crate::net::calls::read_is_guests(file),
                     _ => false,
                 };
@@ -234,7 +234,8 @@ pub fn readv(ctx: &mut ThreadContext, file: &OpenFile, vectors: &Vectors, at: Op
 
 /// `writev`, `pwritev` and their second forms: one filled range goes as the plain write of that
 /// range; more go as the call itself with the application's own array, where not positioned, no
-/// `RLIMIT_FSIZE` holds, and the target is a file or non-blocking (a socket's bytes the guest's).
+/// `RLIMIT_FSIZE` holds, and the target is a file or non-blocking (a socket's bytes the guest's):
+/// a blocking pipe stays in the sentry until every byte is written.
 pub fn writev(
     ctx: &mut ThreadContext,
     file: &OpenFile,
@@ -333,7 +334,8 @@ pub fn fstat(ctx: &mut ThreadContext, file: &OpenFile, buf: u64) -> bool {
 }
 
 /// `getdents64` of a real directory into a buffer the application may write whole: every error
-/// passes. The count is cut to 64 KiB.
+/// passes. The count is cut to 64 KiB; one above `INT_MAX` goes as 0, which takes no entry, as
+/// the kernel's signed count takes none.
 pub fn getdents64(ctx: &mut ThreadContext, file: &OpenFile, buf: u64, count: u64) -> bool {
     if file.kind != FileKind::Directory || file.is_path() {
         return false;
@@ -341,6 +343,7 @@ pub fn getdents64(ctx: &mut ThreadContext, file: &OpenFile, buf: u64, count: u64
     let Some(fd) = file.raw() else {
         return false;
     };
+    let count = if count > i32::MAX as u64 { 0 } else { count };
     let Some(end) = buf.checked_add(count) else {
         return false;
     };

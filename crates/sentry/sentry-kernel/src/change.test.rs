@@ -58,9 +58,12 @@ fn watches_that_went_leave_a_source_that_never_changes() {
     }
     assert!(source.watches.lock().len() <= 64);
     source.changed();
-    assert!(kept.iter().all(|w| w.pending()));
+    assert!(kept.iter().all(|w| w.take()));
     assert_eq!(source.watches.lock().len(), 5);
     let more: Vec<Arc<ChangeWatch>> = (0..1000).map(|_| source.watch(&host)).collect();
+    assert_eq!(source.watches.lock().len(), 1005);
+    source.changed();
+    assert!(more.iter().all(|w| w.take()));
     assert_eq!(source.watches.lock().len(), 1005);
     drop(more);
 }

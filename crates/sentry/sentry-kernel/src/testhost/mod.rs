@@ -92,6 +92,8 @@ pub enum HostLog {
 }
 
 type Hook = Box<dyn FnOnce() + Send>;
+/// An action a test runs in the host's first wait on a number.
+type WaitHook = Box<dyn FnOnce(&TestHost) + Send>;
 
 thread_local! {
     static TID: Cell<i32> = const { Cell::new(0) };
@@ -112,6 +114,7 @@ pub struct TestHost {
     next_eventfd: AtomicI32,
     next_pipe: AtomicI32,
     ready: Mutex<HashMap<i32, i16>>,
+    wait_hooks: Mutex<HashMap<i32, WaitHook>>,
     log: Mutex<Vec<HostLog>>,
     wear_fails: AtomicUsize,
     fpu_fails: AtomicBool,
@@ -149,6 +152,7 @@ impl TestHost {
             next_eventfd: AtomicI32::new(0),
             next_pipe: AtomicI32::new(FD_PIPES),
             ready: Mutex::new(HashMap::new()),
+            wait_hooks: Mutex::new(HashMap::new()),
             log: Mutex::new(Vec::new()),
             wear_fails: AtomicUsize::new(0),
             fpu_fails: AtomicBool::new(false),
@@ -250,6 +254,31 @@ impl TestHost {
     pub fn set_ready(&self, fd: i32, revents: i16) {
         locked(&self.ready).insert(fd, revents);
         self.notify();
+    }
+
+    /// Runs `action` once: the first time a poll that may wait (its timeout is not zero) lists
+    /// descriptor `fd` and finds it not ready, before that poll waits. A poll of a zero timeout
+    /// never runs it. It stands for what happens while a call waits, with no timed helper thread.
+    pub fn on_wait(&self, fd: i32, action: impl FnOnce(&TestHost) + Send + 'static) {
+        locked(&self.wait_hooks).insert(fd, Box::new(action));
+    }
+
+    /// Runs the wait hooks of the entries of a poll that is about to wait, none of which is
+    /// ready; each hook runs with no lock of the host held.
+    fn run_wait_hooks(&self, fds: &[PollEntry]) {
+        let hooks: Vec<WaitHook> = {
+            let mut h = locked(&self.wait_hooks);
+            if h.is_empty() {
+                return;
+            }
+            fds.iter()
+                .filter(|e| e.revents == 0)
+                .filter_map(|e| h.remove(&e.fd))
+                .collect()
+        };
+        for hook in hooks {
+            hook(self);
+        }
     }
 
     /// What the core asked.
@@ -381,6 +410,7 @@ impl HostCore for TestHost {
         if n > 0 || timeout_ns == Some(0) {
             return Ok(n);
         }
+        self.run_wait_hooks(fds);
         self.wait(timeout_ns, || {
             let mut probe: Vec<PollEntry> = fds.to_vec();
             self.readiness(&mut probe) == 0
@@ -568,6 +598,26 @@ pub enum SpaceLog {
     Deferred(u64, usize),
 }
 
+/// The operation of a request a test space was asked of a number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestOp {
+    /// An `IO` request: `IO_READ`, `IO_WRITE`, `IO_PREAD` or `IO_PWRITE`.
+    Io(u32),
+    /// A direct socket send.
+    Send,
+    /// A direct socket receive.
+    Recv,
+}
+
+/// One request a test space was asked of a number: its operation, the bytes asked and the
+/// answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Request {
+    pub op: RequestOp,
+    pub asked: u64,
+    pub answer: SysResult<u64>,
+}
+
 static NEXT_SPACE: AtomicUsize = AtomicUsize::new(1);
 
 type KickHook = Box<dyn FnMut(i32) -> SysResult<()> + Send>;
@@ -607,6 +657,8 @@ pub struct TestSpace {
     /// The sockets the space's direct socket requests reach; none by default (the space offers
     /// no such request).
     pub sockets: Mutex<Option<std::sync::Weak<dyn SocketHost>>>,
+    /// Every request of a number, in order.
+    requests: Mutex<Vec<(i32, Request)>>,
 }
 
 /// The sockets a test space's direct requests move messages through: the host's.
@@ -665,7 +717,22 @@ impl TestSpace {
             defers_faults: AtomicBool::new(false),
             failing: Mutex::new(Vec::new()),
             sockets: Mutex::new(None),
+            requests: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The requests the space was asked of number `fd`, in order.
+    pub fn requests(&self, fd: i32) -> Vec<Request> {
+        locked(&self.requests)
+            .iter()
+            .filter(|(n, _)| *n == fd)
+            .map(|(_, r)| *r)
+            .collect()
+    }
+
+    /// Logs a request of number `fd` and its answer.
+    fn log_request(&self, fd: i32, op: RequestOp, asked: u64, answer: SysResult<u64>) {
+        locked(&self.requests).push((fd, Request { op, asked, answer }));
     }
 
     /// The host the space's direct socket requests reach, while it offers them.
@@ -1047,3 +1114,7 @@ impl Default for World {
         World::new()
     }
 }
+
+#[cfg(test)]
+#[path = "mod.test.rs"]
+mod tests;

@@ -582,7 +582,8 @@ fn take_lock(
 }
 
 /// The pause of a request that asks again: [`FLOCK_RETRY_NS`], or `ERESTARTSYS` where a signal
-/// ends it.
+/// ends it. Any other end of the pause asks again, as a blocking lock of the kernel ends only
+/// with the lock or a signal.
 fn retry_pause(ctx: &ThreadContext, host: &Arc<dyn crate::platform::Host>) -> SysResult<()> {
     let deadline = Deadline {
         at_ns: crate::platform::monotonic_ns(&**host) + FLOCK_RETRY_NS,
@@ -593,7 +594,6 @@ fn retry_pause(ctx: &ThreadContext, host: &Arc<dyn crate::platform::Host>) -> Sy
         .block_until(host, Some(deadline), Watch::Park, |_| None::<()>)
     {
         Err(WaitEnd::Interrupted) => Err(Errno::ERESTARTSYS),
-        Err(WaitEnd::Error(e)) => Err(e),
         _ => Ok(()),
     }
 }

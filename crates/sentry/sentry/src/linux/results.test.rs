@@ -48,8 +48,24 @@ fn results_kept_are_the_results_that_wait() {
         (0x3000, vec![9]),
         (0x4000, (1..=8).collect()),
     ];
-    for (addr, bytes) in &results {
+    // The count rises with each kept result; each takes its length rounded up to 8.
+    let totals = [16, 160, 168, 176];
+    for (k, (addr, bytes)) in results.iter().enumerate() {
         assert!(keep(&m, &mut p, 7, *addr, bytes));
+        assert_eq!(
+            p,
+            Pending {
+                count: k as u32 + 1,
+                used: totals[k],
+                serial: 7
+            },
+            "keep {k}"
+        );
+        let count = m
+            .word32(offsets::RESULT_COPY_COUNT)
+            .expect("count")
+            .load(Ordering::Acquire);
+        assert_eq!(count, k as u32 + 1, "keep {k}");
     }
     assert_eq!(
         p,
@@ -59,16 +75,25 @@ fn results_kept_are_the_results_that_wait() {
             serial: 7
         }
     );
-    let count = m
-        .word32(offsets::RESULT_COPY_COUNT)
-        .expect("count")
-        .load(Ordering::Acquire);
-    assert_eq!(count, 4);
     assert_eq!(waiting(&m, &p).expect("waiting"), results.to_vec());
     let mut word = [0u8; 8];
     assert!(m.load_bytes(DATA_PAGE_OFFSET + RESULT_COPY_START + 8, &mut word));
     assert_eq!(word[..5], [8, 9, 10, 11, 12]);
     assert_eq!(word[5..], [0xEE; 3]);
+    // A full room reads back: an empty result, another space's and one past what is left are
+    // refused.
+    let mut f = Pending::NONE;
+    assert!(!keep(&m, &mut f, 7, 0x5000, &[]));
+    assert!(keep(&m, &mut f, 7, 0x5000, &[1; 2040]));
+    assert!(!keep(&m, &mut f, 8, 0x6000, &[2; 8]));
+    // 9 bytes need 16, and only 8 are left.
+    assert!(!keep(&m, &mut f, 7, 0x6000, &[2; 9]));
+    assert!(keep(&m, &mut f, 7, 0x6000, &[2; 8]));
+    assert_eq!((f.count, f.used), (2, 2048));
+    assert_eq!(
+        waiting(&m, &f).expect("waiting"),
+        [(0x5000, vec![1; 2040]), (0x6000, vec![2; 8])]
+    );
     // A fifth result, an empty one, another space's and one past the room are refused.
     assert!(!keep(&m, &mut p, 7, 0x5000, &[1]));
     let mut q = Pending::NONE;

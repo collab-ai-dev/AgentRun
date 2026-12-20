@@ -180,11 +180,19 @@ fn own_page<'a>() -> Option<&'a ThreadPage> {
 #[inline(never)]
 fn attach_own<'a>(shared: &Shared) -> SysResult<&'a ThreadPage> {
     let page = Box::new(attach(shared)?);
-    let ptr: *const ThreadPage = &raw const *page;
-    PAGE.with(|cell| *cell.borrow_mut() = Some(page));
+    // The pointer is taken from the box where it rests in `PAGE`, after the move into it, never
+    // from the box before the move.
+    let ptr: *const ThreadPage = PAGE.with(|cell| {
+        let mut held = cell.borrow_mut();
+        let page = held.insert(page);
+        &raw const **page
+    });
     OWN.set(ptr);
-    // SAFETY: as for `own_page`: the box `PAGE` now holds is at `ptr` and stays there until
-    // `forget_thread`, which this call's caller does not reach.
+    // SAFETY: `ptr` was derived from the box in its final place, `PAGE` of this thread, and
+    // nothing moves or retags that box afterwards: `PAGE` is touched again only by
+    // `forget_thread`, which nulls `OWN` before it drops the box. So the page at `ptr` lives and
+    // stays put until `forget_thread`, which this call's caller does not reach while it holds the
+    // reference. Only shared references to the page are made (its mutable state is in cells).
     Ok(unsafe { &*ptr })
 }
 

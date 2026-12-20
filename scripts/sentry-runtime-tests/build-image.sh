@@ -4,7 +4,9 @@
 #
 # The image's working directory and environment, which Docker would give each test, are written to
 # /etc/sentry-runtime/{workdir,env}, with the runtime's name in /etc/sentry-runtime/name, for the
-# guest's runner. A manifest beside the image records where each part came from.
+# guest's runner. A manifest beside the image records where each part came from. Each docker build's
+# output also goes to NAME.build.log in the work directory; a failed build prints the log's last 30
+# lines.
 #
 # Docker Hub may reset a connection while it resolves a base image: run the build again.
 set -euo pipefail
@@ -23,7 +25,8 @@ usage: build-image.sh --gvisor DIR --runtime NAME --work-dir DIR [options]
   --env KEY=VALUE     an ENV line after the first FROM of the runtime's Dockerfile (repeatable),
                       for example CODE_TOOLS_URL_BASE=https://github.com/openjdk
   --mirror PREFIX     a prefix put before a github.com URL, tried after github.com (repeatable)
-  --cache-dir DIR     archives and test data kept between builds (~/.cache/sentry-runtime-tests)
+  --cache-dir DIR     archives and test data kept between builds
+                      (default ${XDG_CACHE_HOME:-~/.cache}/sentry-runtime-tests)
 
 The proxy variables (http_proxy, https_proxy, no_proxy and their upper-case forms) are passed to
 each docker build as build arguments.
@@ -36,7 +39,7 @@ die() {
   exit 1
 }
 
-GVISOR="" RT="" WORK="" CACHE="${HOME:-/root}/.cache/sentry-runtime-tests"
+GVISOR="" RT="" WORK="" CACHE="${XDG_CACHE_HOME:-${HOME:-/root}/.cache}/sentry-runtime-tests"
 ENVS=() MIRRORS=()
 while (($#)); do
   case $1 in
@@ -72,10 +75,21 @@ done
 TAG=sentry-runtime-$RT
 STEPS=()
 EXTRA=()
+BUILD_LOG=$WORK/$RT.build.log
+: > "$BUILD_LOG"
+
+# docker_build ARGS...: one docker build, its output teed into the build log.
+docker_build() {
+  if ! docker build --network host "${BUILD_ARGS[@]}" "$@" 2>&1 | tee -a "$BUILD_LOG"; then
+    echo "build-image: a docker build failed; the last lines of $BUILD_LOG:" >&2
+    tail -n 30 "$BUILD_LOG" >&2
+    exit 1
+  fi
+}
 
 # A layer over the current image, from a Dockerfile written into its own directory.
 layer() { # layer DIR
-  docker build --network host "${BUILD_ARGS[@]}" -t "$TAG" "$1"
+  docker_build -t "$TAG" "$1"
 }
 
 # The commit an archive of `git archive` names. git reads the tar's first header and leaves, so gzip
@@ -85,14 +99,14 @@ tar_commit() {
 }
 
 # fetch_github_archive REPO TAG DEST: the tag's archive, whose tar names the commit the tag names.
+# The cache keeps it as <repository's name>-<tag>.tar.gz with the commit in <...>.commit.
 fetch_github_archive() {
   local repo=$1 tag=$2 dest=$3 key commit="" base got url
-  key=$CACHE/archives/${repo//\//_}/$tag.tar.gz
-  mkdir -p "$(dirname "$key")"
+  key=$CACHE/${repo##*/}-$tag.tar.gz
   if [[ -f $key && -f $key.commit ]] && gzip -t "$key" 2> /dev/null &&
     [[ $(tar_commit "$key") == "$(cat "$key.commit")" ]]; then
     cp "$key" "$dest"
-    SOURCE="cache ($(cat "$key.source" 2> /dev/null || echo unknown))"
+    SOURCE="cache $key"
     return 0
   fi
   for base in https://github.com "${MIRRORS[@]/%/https://github.com}"; do
@@ -115,7 +129,6 @@ fetch_github_archive() {
     fi
     mv "$key.part" "$key"
     echo "$commit" > "$key.commit"
-    echo "$url" > "$key.source"
     cp "$key" "$dest"
     SOURCE=$url
     return 0
@@ -137,7 +150,7 @@ if ((${#ENVS[@]})); then
   awk -v envs="$envs" '{ print } !done && /^FROM[ \t]/ { print envs; done = 1 }' "$CTX/$DOCKERFILE" > "$CTX/$DOCKERFILE.new"
   mv "$CTX/$DOCKERFILE.new" "$CTX/$DOCKERFILE"
 fi
-docker build --network host "${BUILD_ARGS[@]}" -f "$CTX/$DOCKERFILE" -t "$TAG:base" "$CTX"
+docker_build -f "$CTX/$DOCKERFILE" -t "$TAG:base" "$CTX"
 
 # The runner's layer: what guest_runner.py and the guest's setup call.
 L=$WORK/$RT.layer

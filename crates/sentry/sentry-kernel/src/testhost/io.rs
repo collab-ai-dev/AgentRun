@@ -218,6 +218,19 @@ pub fn regular_file(bytes: &[u8]) -> i32 {
     })))
 }
 
+/// A second open of the registry file `raw`: a new number on the same bytes, as a second
+/// `open` of one file gives; `None` where `raw` is no file.
+pub fn file_again(raw: i32) -> Option<i32> {
+    let Some(Object::File(f)) = object(raw) else {
+        return None;
+    };
+    Some(add(Object::File(Arc::new(FileDesc {
+        bytes: Arc::clone(&f.bytes),
+        pos: Mutex::new(0),
+        append: false,
+    }))))
+}
+
 /// The bytes of a registry file.
 pub fn file_bytes(fd: i32) -> Vec<u8> {
     match object(fd) {
@@ -1087,41 +1100,21 @@ impl HostIo for TestHost {
 }
 
 impl SpaceIo for TestSpace {
+    /// A number of the registry is served against its object; any other number, on a space whose
+    /// direct socket requests reach a host, is that host's socket: `IO_WRITE` gathers the ranges
+    /// and sends them with `MSG_DONTWAIT`, `IO_READ` receives into them. Every request is logged
+    /// under its number.
     fn io(&self, op: u32, fd: i32, ranges: &[(u64, u64)], offset: u64) -> SysResult<u64> {
-        let object = object(fd).ok_or(Errno::EBADF)?;
         let total: u64 = ranges.iter().map(|r| r.1).sum();
-        let positioned = matches!(op, IO_PREAD | IO_PWRITE);
-        // The switcher refuses an offset on a request that is not positioned.
-        if !positioned && offset != 0 {
-            return Err(Errno::EINVAL);
-        }
-        let at = positioned.then_some(offset);
-        match op {
-            IO_READ | IO_PREAD => {
-                let mut buf = vec![0u8; total as usize];
-                let n = object_read(&object, &mut buf, at)?;
-                let mut done = 0usize;
-                for &(addr, len) in ranges {
-                    if done == n {
-                        break;
-                    }
-                    let k = (len as usize).min(n - done);
-                    SpaceCore::write(self, addr, &buf[done..done + k])?;
-                    done += k;
-                }
-                Ok(n as u64)
-            }
-            IO_WRITE | IO_PWRITE => {
-                let mut buf = Vec::with_capacity(total as usize);
-                for &(addr, len) in ranges {
-                    let start = buf.len();
-                    buf.resize(start + len as usize, 0);
-                    SpaceCore::read(self, addr, &mut buf[start..])?;
-                }
-                object_write(&object, &buf, at).map(|n| n as u64)
-            }
-            _ => Err(Errno::EINVAL),
-        }
+        let answer = match object(fd) {
+            Some(object) => self.object_io(&object, op, ranges, offset),
+            None => match self.socket_host() {
+                Some(host) => self.socket_io(&*host, op, fd, ranges, offset),
+                None => Err(Errno::EBADF),
+            },
+        };
+        self.log_request(fd, super::RequestOp::Io(op), total, answer);
+        answer
     }
 
     fn net_send(
@@ -1148,7 +1141,10 @@ impl SpaceIo for TestSpace {
             };
             host.send_msg(fd, &msg).map(|n| n as u64)
         };
-        Some(send())
+        let answer = send();
+        let total: u64 = ranges.iter().map(|r| r.1).sum();
+        self.log_request(fd, super::RequestOp::Send, total, answer);
+        Some(answer)
     }
 
     fn net_recv(
@@ -1183,7 +1179,108 @@ impl SpaceIo for TestSpace {
                 msg_flags: m.flags,
             })
         };
-        Some(recv())
+        let answer = recv();
+        self.log_request(
+            fd,
+            super::RequestOp::Recv,
+            total,
+            answer.as_ref().map(|r| r.bytes).map_err(|e| *e),
+        );
+        Some(answer)
+    }
+}
+
+/// `MSG_DONTWAIT`: a socket's `IO` request never waits.
+const MSG_DONTWAIT: i32 = 0x40;
+
+impl TestSpace {
+    /// An `IO` request against a registry object.
+    fn object_io(
+        &self,
+        object: &Object,
+        op: u32,
+        ranges: &[(u64, u64)],
+        offset: u64,
+    ) -> SysResult<u64> {
+        let total: u64 = ranges.iter().map(|r| r.1).sum();
+        let positioned = matches!(op, IO_PREAD | IO_PWRITE);
+        // The switcher refuses an offset on a request that is not positioned.
+        if !positioned && offset != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let at = positioned.then_some(offset);
+        match op {
+            IO_READ | IO_PREAD => {
+                let mut buf = vec![0u8; total as usize];
+                let n = object_read(object, &mut buf, at)?;
+                self.scatter(ranges, &buf[..n])?;
+                Ok(n as u64)
+            }
+            IO_WRITE | IO_PWRITE => {
+                let buf = self.gather(ranges)?;
+                object_write(object, &buf, at).map(|n| n as u64)
+            }
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
+    /// An `IO` request against a socket of the host the space's socket requests reach: a socket
+    /// has no position.
+    fn socket_io(
+        &self,
+        host: &dyn super::SocketHost,
+        op: u32,
+        fd: i32,
+        ranges: &[(u64, u64)],
+        offset: u64,
+    ) -> SysResult<u64> {
+        let total: u64 = ranges.iter().map(|r| r.1).sum();
+        match op {
+            IO_PREAD | IO_PWRITE => Err(Errno::ESPIPE),
+            _ if offset != 0 => Err(Errno::EINVAL),
+            IO_WRITE => {
+                let data = self.gather(ranges)?;
+                let msg = crate::net::OutMsg {
+                    name: None,
+                    data: &data,
+                    control: &[],
+                    flags: MSG_DONTWAIT,
+                };
+                host.send_msg(fd, &msg).map(|n| n as u64)
+            }
+            IO_READ => {
+                let (n, m) = host.recv_msg(fd, total as usize, 0, MSG_DONTWAIT)?;
+                self.scatter(ranges, &m.data)?;
+                Ok(n as u64)
+            }
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
+    /// The bytes of the ranges, in order.
+    fn gather(&self, ranges: &[(u64, u64)]) -> SysResult<Vec<u8>> {
+        let total: u64 = ranges.iter().map(|r| r.1).sum();
+        let mut buf = Vec::with_capacity(total as usize);
+        for &(addr, len) in ranges {
+            let start = buf.len();
+            buf.resize(start + len as usize, 0);
+            SpaceCore::read(self, addr, &mut buf[start..])?;
+        }
+        Ok(buf)
+    }
+
+    /// Writes `data` over the ranges, in order, until it ends.
+    fn scatter(&self, ranges: &[(u64, u64)], data: &[u8]) -> SysResult<()> {
+        let mut done = 0usize;
+        for &(addr, len) in ranges {
+            if done == data.len() {
+                break;
+            }
+            let k = (len as usize).min(data.len() - done);
+            SpaceCore::write(self, addr, &data[done..done + k])?;
+            done += k;
+        }
+        Ok(())
     }
 }
 
@@ -1247,3 +1344,7 @@ pub fn open_tree(
     let file = crate::pseudo::trees::open(ctx, tree, inner, flags)?;
     crate::io::file::install(ctx, &file, false)
 }
+
+#[cfg(test)]
+#[path = "io.test.rs"]
+mod tests;

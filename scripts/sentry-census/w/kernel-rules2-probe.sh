@@ -11,9 +11,10 @@
 # Each line is an answer, never a time or an id. The program's mode "show" prints the
 # parent-death signal and dump flag of its own process: it is the image the exec checks start,
 # once with the effective uid 1000, so the directory and the program are made searchable.
+set -u
 d=$(mktemp -d /tmp/kernel-rules2-probe.XXXXXX) || exit 1
 trap 'rm -rf "$d"' EXIT
-mkdir "$d/t" || exit 1
+chmod 0755 "$d" || exit 1
 cat > "$d/p.c" <<'C'
 #define _GNU_SOURCE
 #include <errno.h>
@@ -87,56 +88,68 @@ static const char *K(long fd)
 	return S_ISDIR(st.st_mode) ? "a directory" : S_ISLNK(st.st_mode) ? "a link" : "a file";
 }
 
+static const char *tdir;
+static char pathbuf[8][PATH_MAX];
+static int pathnext;
+
+/* The absolute path of a name in the directory of the checks. */
+static const char *P(const char *name)
+{
+	char *b = pathbuf[pathnext++ & 7];
+	snprintf(b, sizeof pathbuf[0], "%s/%s", tdir, name);
+	return b;
+}
+
 static long fsize(void)
 {
 	struct stat st;
-	return stat("f", &st) ? -1 : (long)st.st_size;
+	return stat(P("f"), &st) ? -1 : (long)st.st_size;
 }
 
 static void slash(void)
 {
 	struct stat st;
 	const char *k;
-	mkdir("d", 0755);
-	int fd = open("f", O_CREAT | O_WRONLY, 0644);
+	mkdir(P("d"), 0755);
+	int fd = open(P("f"), O_CREAT | O_WRONLY, 0644);
 	if (fd >= 0) {
 		(void)!write(fd, "data\n", 5);
 		close(fd);
 	}
-	symlink("d", "link");
-	symlink("f", "flink");
-	printf("slash: link, O_DIRECTORY|O_NOFOLLOW: %s\n", K(open("link", O_RDONLY | O_DIRECTORY | O_NOFOLLOW)));
-	printf("slash: link, O_NOFOLLOW: %s\n", K(open("link", O_RDONLY | O_NOFOLLOW)));
-	printf("slash: link/, O_DIRECTORY|O_NOFOLLOW: %s\n", K(open("link/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW)));
-	printf("slash: link/, O_NOFOLLOW: %s\n", K(open("link/", O_RDONLY | O_NOFOLLOW)));
-	printf("slash: link/, O_PATH|O_NOFOLLOW: %s\n", K(open("link/", O_PATH | O_NOFOLLOW)));
-	printf("slash: link/, O_DIRECTORY: %s\n", K(open("link/", O_RDONLY | O_DIRECTORY)));
-	k = K(open("f/", O_WRONLY | O_TRUNC));
+	(void)!symlink("d", P("link"));
+	(void)!symlink("f", P("flink"));
+	printf("slash: link, O_DIRECTORY|O_NOFOLLOW: %s\n", K(open(P("link"), O_RDONLY | O_DIRECTORY | O_NOFOLLOW)));
+	printf("slash: link, O_NOFOLLOW: %s\n", K(open(P("link"), O_RDONLY | O_NOFOLLOW)));
+	printf("slash: link/, O_DIRECTORY|O_NOFOLLOW: %s\n", K(open(P("link/"), O_RDONLY | O_DIRECTORY | O_NOFOLLOW)));
+	printf("slash: link/, O_NOFOLLOW: %s\n", K(open(P("link/"), O_RDONLY | O_NOFOLLOW)));
+	printf("slash: link/, O_PATH|O_NOFOLLOW: %s\n", K(open(P("link/"), O_PATH | O_NOFOLLOW)));
+	printf("slash: link/, O_DIRECTORY: %s\n", K(open(P("link/"), O_RDONLY | O_DIRECTORY)));
+	k = K(open(P("f/"), O_WRONLY | O_TRUNC));
 	printf("slash: f/, O_WRONLY|O_TRUNC: %s, size %ld\n", k, fsize());
-	printf("slash: f/, O_RDONLY: %s\n", K(open("f/", O_RDONLY)));
-	k = K(open("flink/", O_WRONLY | O_TRUNC));
+	printf("slash: f/, O_RDONLY: %s\n", K(open(P("f/"), O_RDONLY)));
+	k = K(open(P("flink/"), O_WRONLY | O_TRUNC));
 	printf("slash: flink/, O_WRONLY|O_TRUNC: %s, size %ld\n", k, fsize());
-	printf("slash: f/, O_CREAT: %s\n", K(open("f/", O_CREAT | O_WRONLY, 0644)));
+	printf("slash: f/, O_CREAT: %s\n", K(open(P("f/"), O_CREAT | O_WRONLY, 0644)));
 	struct open_how how;
 	memset(&how, 0, sizeof how);
 	how.flags = O_WRONLY | O_TRUNC;
 	how.resolve = RESOLVE_NO_MAGICLINKS;
-	k = K(syscall(SYS_openat2, AT_FDCWD, "f/", &how, sizeof how));
+	k = K(syscall(SYS_openat2, AT_FDCWD, P("f/"), &how, sizeof how));
 	printf("slash: f/, openat2 O_TRUNC under a scope: %s, size %ld\n", k, fsize());
-	RP("slash: lchown link/", lchown("link/", 1234, 1234));
-	long du = stat("d", &st) ? -1 : (long)st.st_uid;
-	long lu = lstat("link", &st) ? -1 : (long)st.st_uid;
+	RP("slash: lchown link/", lchown(P("link/"), 1234, 1234));
+	long du = stat(P("d"), &st) ? -1 : (long)st.st_uid;
+	long lu = lstat(P("link"), &st) ? -1 : (long)st.st_uid;
 	printf("slash: the directory's owner %ld, the link's %ld\n", du, lu);
 	struct timespec tm[2] = { { 1000, 0 }, { 2000, 0 } };
-	RP("slash: utimensat link/ with no follow", utimensat(AT_FDCWD, "link/", tm, AT_SYMLINK_NOFOLLOW));
-	long dm = stat("d", &st) ? -1 : (long)st.st_mtime;
-	int lc = lstat("link", &st) == 0 && st.st_mtime == 2000;
+	RP("slash: utimensat link/ with no follow", utimensat(AT_FDCWD, P("link/"), tm, AT_SYMLINK_NOFOLLOW));
+	long dm = stat(P("d"), &st) ? -1 : (long)st.st_mtime;
+	int lc = lstat(P("link"), &st) == 0 && st.st_mtime == 2000;
 	printf("slash: the directory's mtime %ld, the link's changed %s\n", dm, yesno(lc));
 	char b[64];
-	RP("slash: readlink link/", readlink("link/", b, sizeof b));
-	RP("slash: readlink flink/", readlink("flink/", b, sizeof b));
-	RP("slash: access link/ with no follow", faccessat(AT_FDCWD, "link/", X_OK, AT_SYMLINK_NOFOLLOW));
-	RP("slash: chmod flink/", chmod("flink/", 0600));
+	RP("slash: readlink link/", readlink(P("link/"), b, sizeof b));
+	RP("slash: readlink flink/", readlink(P("flink/"), b, sizeof b));
+	RP("slash: access link/ with no follow", faccessat(AT_FDCWD, P("link/"), X_OK, AT_SYMLINK_NOFOLLOW));
+	RP("slash: chmod flink/", chmod(P("flink/"), 0600));
 }
 
 /* poll for POLLIN and epoll_wait for one event, both with the timeout 0. */
@@ -532,10 +545,7 @@ int main(int argc, char **argv)
 	if (!self)
 		self = argv[0];
 	umask(022);
-	if (chdir(argv[2])) {
-		printf("chdir: %s\n", en(errno));
-		return 1;
-	}
+	tdir = argv[2];
 	slash();
 	signalfds();
 	execs();
@@ -548,9 +558,10 @@ int main(int argc, char **argv)
 	return 0;
 }
 C
-if ! gcc -w -O1 -pthread -o "$d/p" "$d/p.c" 2>"$d/gcc.txt"; then
+if ! gcc -O1 -pthread -o "$d/p" "$d/p.c" 2>"$d/gcc.txt"; then
 	printf 'gcc: %s\n' "$(head -c 400 "$d/gcc.txt")"
 	exit 1
 fi
-chmod 0755 "$d" "$d/p" || exit 1
+chmod 0755 "$d/p" || exit 1
+mkdir "$d/t" || exit 1
 "$d/p" all "$d/t"

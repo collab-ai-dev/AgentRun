@@ -12,7 +12,11 @@ expression is a full-match regex of a test name as guest_runner.py records it:
     go1.22        ^(<name>|<package>::.*)$      the unit, or any test of its package
     java21        ^<name>(#.*)?$                the test file, or any of its ids
     nodejs22.2.0  ^<name>$                      the test file
-    python3.12.3  ^<module>::(.*\\.)?(<case>)$  gVisor's case expression, kept as a regex
+    python3.12.3  ^<module>::(.*\\.)?(<case>)$  the module escaped, gVisor's case expression kept
+                                                as a regex
+
+A Python case's reason is the trailing `// note` on its own line, else the last full-line comment
+before it, else "excluded".
 
 These names only label the tests (gate.py counts them apart); they excuse nothing.
 """
@@ -67,7 +71,8 @@ def expression(runtime, name):
 
 
 def python_rows(path):
-    """The cases of python.go's exclude map: a comment line sets the reason of the cases after it."""
+    """The cases of python.go's exclude map. A comment line sets the reason of the cases after it;
+    a trailing note after a case's string is the reason of that line's cases alone."""
     out = []
     inside = False
     module = None
@@ -89,14 +94,16 @@ def python_rows(path):
                 module, rest = m.group(1), m.group(2)
             else:
                 rest = line
-            # A trailing note after a case's string is a comment of that line alone: it sets no reason.
+            # A trailing note after a case's string is the reason of that line's cases; it sets no
+            # reason for the lines after it.
             note = rest.find("//", rest.rfind('"') + 1)
             code = rest if note < 0 else rest[:note]
+            own = rest[note + 2:].strip() if note >= 0 else ""
             for body in CASE.findall(code):
                 if module is None:
                     sys.exit(f"gvisor-excludes: a case outside any module in {path}: {line.strip()}")
                 case = go_unescape(body)
-                out.append((f"^{module}::(.*\\.)?({case})$", reason))
+                out.append((f"^{re.escape(module)}::(.*\\.)?({case})$", own or reason))
     if not inside:
         sys.exit(f"gvisor-excludes: {path} holds no `var exclude` map")
     return out

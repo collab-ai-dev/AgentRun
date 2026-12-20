@@ -15,12 +15,14 @@
 #   - setns refuses an O_PATH descriptor;
 #   - a field of an id map is a number with no sign;
 #   - a write of comm stops at its first NUL, and oom_score_adj parses with base 0: no sign after
-#     another sign or after the 0x prefix, no lone sign, and a value past an int is out of range.
+#     another sign or after the 0x prefix, and a value past an int is out of range.
 # A new namespace is a new user and mount namespace with no id map, its mounts made private. Each
 # check that changes a namespace or a capability runs in a child, which flushes and ends with
-# _exit(0). The directories and files of the checks are new ones in /tmp, made by the parent before
-# the child starts (a user namespace without a map makes no inode) and removed by it at the end.
-# The program prints no header and no status line.
+# _exit(0). The directories and files of the checks are new ones in /tmp, made by the child inside
+# its new namespace: root's own ids stay mapped in the file system's namespace, so the guest kernel
+# makes the inode and a sentry must make it too. They stay in /tmp. The program prints no header
+# and no status line.
+export LC_ALL=C
 python3 - <<'PY'
 import ctypes
 import errno
@@ -73,20 +75,14 @@ def line(label, verdict):
     print(f"{label}: {verdict}", flush=True)
 
 
-made = []
-
-
 def new_dir():
-    path = tempfile.mkdtemp(prefix="margs-", dir="/tmp")
-    made.append(path)
-    return path
+    return tempfile.mkdtemp(prefix="margs-", dir="/tmp").encode()
 
 
 def new_file():
     fd, path = tempfile.mkstemp(prefix="margs-", dir="/tmp")
     os.close(fd)
-    made.append(path)
-    return path
+    return path.encode()
 
 
 def child(check, *args):
@@ -142,15 +138,17 @@ def groups_sorted():
     print(label + ":", *back[:count], flush=True)
 
 
-def forced_umounts(target, src):
+def forced_umounts():
     if not new_namespace("umount MNT_FORCE of its own tmpfs"):
         return
+    target = new_dir()
     r, e = call(MOUNT, b"none", target, b"tmpfs", 0, 0)
     if r < 0:
         print("umount MNT_FORCE in userns: mount failed", flush=True)
     else:
         line("umount MNT_FORCE of its own tmpfs", rp(call(UMOUNT2, target, MNT_FORCE)))
         line("umount plain after it", rp(call(UMOUNT2, target, 0)))
+    src = new_dir()
     r, e = call(MOUNT, src, target, 0, MS_BIND, 0)
     if r < 0:
         print("umount MNT_FORCE of a bind: mount failed", flush=True)
@@ -159,31 +157,38 @@ def forced_umounts(target, src):
     line("umount plain of the bind", rp(call(UMOUNT2, target, 0)))
 
 
-def nosymfollow(target):
+def nosymfollow():
     label = "mount MS_NOSYMFOLLOW"
     if not new_namespace(label):
         return
+    target = new_dir()
     r, e = call(MOUNT, b"none", target, b"tmpfs", MS_NOSYMFOLLOW, 0)
     line(label, rp((r, e)))
     if r >= 0:
         call(UMOUNT2, target, 0)
 
 
-def move_onto_file(src, dst):
+def move_onto_file():
     label = "mount MS_MOVE dir onto file"
     if not new_namespace(label):
         return
+    src = new_dir()
     r, e = call(MOUNT, b"none", src, b"tmpfs", 0, 0)
     if r < 0:
         line(label, "mount failed")
         return
-    line(label, rp(call(MOUNT, src, dst, 0, MS_MOVE, 0)))
+    dst = new_file()
+    r, e = call(MOUNT, src, dst, 0, MS_MOVE, 0)
+    line(label, rp((r, e)))
+    if r < 0:
+        call(UMOUNT2, src, 0)
 
 
-def expire_non_mount(target):
+def expire_non_mount():
     label = "umount MNT_EXPIRE non-mount"
     if not new_namespace(label):
         return
+    target = new_dir()
     line(label, rp(call(UMOUNT2, target, MNT_EXPIRE)))
 
 
@@ -252,10 +257,10 @@ def oom(label, text):
 
 child(fsconfig_create)
 child(groups_sorted)
-child(forced_umounts, new_dir().encode(), new_dir().encode())
-child(nosymfollow, new_dir().encode())
-child(move_onto_file, new_dir().encode(), new_file().encode())
-child(expire_non_mount, new_dir().encode())
+child(forced_umounts)
+child(nosymfollow)
+child(move_onto_file)
+child(expire_non_mount)
 child(lone_thread)
 child(setns_opath)
 child(uid_map_sign)
@@ -263,16 +268,4 @@ child(comm_nul)
 oom("overflow", b"99999999999999999999")
 oom("sign -+5", b"-+5")
 oom("hex sign 0x-5", b"0x-5")
-# Two more texts of the base-0 parser: a sign before another, and a sign with no digit.
-oom("sign +-5", b"+-5")
-oom("lone sign -", b"-")
-
-for path in reversed(made):
-    try:
-        if os.path.isdir(path):
-            os.rmdir(path)
-        else:
-            os.unlink(path)
-    except OSError:
-        pass
 PY

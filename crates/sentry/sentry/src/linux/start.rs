@@ -100,11 +100,11 @@ pub fn run(o: &Options) -> i32 {
     let log = Arc::new(make_log(o.log_fd));
     keep_log(&log);
     install_panic_hook();
-    match start_sentry(o, &log, vdso) {
-        Ok(code) => {
-            report_wake_arrivals();
-            code
-        }
+    let started = start_sentry(o, &log, vdso);
+    // A measurement build leaves its record of wake arrivals whether the start held or failed.
+    report_wake_arrivals();
+    match started {
+        Ok(code) => code,
         Err(e) => {
             log.write(
                 Level::Error,

@@ -2,13 +2,15 @@
  * The single-call sweep of the performance comparison (group `calls` of cases.toml).
  *
  *   call-sweep list              the case names, one a line, in the order of cases.toml
- *   call-sweep version           the version; a new case or a changed case raises it
+ *   call-sweep version           the version; a new case or a changed call raises it, and
+ *                                every calls case's `needs` names its marker
  *   call-sweep <case> <turns>    SWEEP <case> <turns> <ns a turn, one decimal>
  *
  * A turn is one common system call, or a small pair that undoes itself, with arguments that
- * end it at once. Every call is a raw syscall() but sigaction, mmap, munmap and getpid, which
- * go through the C library. The fixtures are made once before any turn; a warm run of
- * min(turns, 1000) turns is not timed; then CLOCK_MONOTONIC brackets <turns> turns.
+ * end it at once. Every call is a raw syscall() but sigaction, the mmap and munmap of
+ * mmap_munmap, and getpid, which go through the C library. The fixtures are made once before any
+ * turn; a warm run of min(turns, 1000) turns is not timed; then CLOCK_MONOTONIC brackets <turns>
+ * turns.
  *
  * Build: cc -O2 -static -o call-sweep call_sweep.c
  */
@@ -42,7 +44,7 @@
 #include <sys/wait.h>
 #include <linux/stat.h>
 
-#define VERSION "1"
+#define VERSION "2"
 #define S(...) syscall(__VA_ARGS__)
 #define CASE(name, ...) \
   static void c_##name(long n) { for (long i = 0; i < n; i++) { (void)i; __VA_ARGS__; } }
@@ -209,7 +211,7 @@ CASE(mprotect_toggle, S(SYS_mprotect, buf + 4096 - ((unsigned long)buf & 4095), 
 CASE(madvise_normal, S(SYS_madvise, buf, 4096, MADV_NORMAL))
 CASE(brk_0, S(SYS_brk, 0))
 CASE(mincore_page, unsigned char v; S(SYS_mincore, (void *)((unsigned long)buf & ~4095UL), 4096, &v))
-CASE(munmap_nothing, munmap((void *)0x700000000000UL, 4096))
+CASE(munmap_nothing, S(SYS_munmap, 0x700000000000UL, 4096))
 
 /* Waits and events */
 CASE(poll_1, struct pollfd p = {pfd[0], POLLIN, 0}; S(SYS_poll, &p, 1, 0))

@@ -538,6 +538,42 @@ fn smaps_counts_dirty_clean_and_anonymous_pages_and_its_rollup_splits_pss() {
     assert_eq!(r[at + 3], "Pss_Shmem:             4 kB");
     assert!(has(&rollup, "Anonymous", 16));
     assert!(has(&rollup, "Private_Clean", 12));
+    // A read-only private anonymous range is clean yet anonymous, and the stack is dirty.
+    let (_world, mut ctx) = io_world();
+    {
+        let map = ctx.process.mm.map.get();
+        let mut m = map.lock();
+        assert!(m.insert(Mapping::anon(0x10_0000, 0x10_2000, 1)));
+        assert!(m.insert(Mapping::named(0x20_0000, 0x20_1000, 3, Named::Stack)));
+    }
+    let smaps = cat(&mut ctx, Tree::Proc, b"/self/smaps");
+    let blocks: Vec<&str> = smaps.split("VmFlags").collect();
+    assert!(has(blocks[0], "Pss_Dirty", 0), "{}", blocks[0]);
+    assert!(has(blocks[0], "Private_Clean", 8), "{}", blocks[0]);
+    assert!(has(blocks[0], "Private_Dirty", 0), "{}", blocks[0]);
+    assert!(has(blocks[0], "Anonymous", 8), "{}", blocks[0]);
+    assert!(has(blocks[1], "Private_Dirty", 4), "{}", blocks[1]);
+    assert!(has(blocks[1], "Anonymous", 4), "{}", blocks[1]);
+    assert!(!smaps.contains("Pss_Anon"), "{smaps}");
+    let rollup = cat(&mut ctx, Tree::Proc, b"/self/smaps_rollup");
+    let r: Vec<&str> = rollup.lines().collect();
+    let at = r
+        .iter()
+        .position(|l| l.starts_with("Pss_Anon:"))
+        .unwrap_or_else(|| panic!("no Pss_Anon in {rollup}"));
+    assert!(at > 0, "{rollup}");
+    assert_eq!(r[at - 1], format!("{:<16}{:>8} kB", "Pss_Dirty:", 4));
+    for (name, kb) in [
+        ("Rss", 12),
+        ("Pss_Anon", 12),
+        ("Pss_File", 0),
+        ("Pss_Shmem", 0),
+        ("Private_Clean", 8),
+        ("Private_Dirty", 4),
+        ("Anonymous", 12),
+    ] {
+        assert!(has(&rollup, name, kb), "{name} {kb}: {rollup}");
+    }
 }
 
 #[test]
@@ -893,14 +929,25 @@ fn the_places_of_a_process_are_shown_below_the_readers_root() {
     let pid = ctx.process.id();
     let root = format!("/{pid}/root");
     let cwd = format!("/{pid}/cwd");
-    assert_eq!(link(&ctx, Tree::Proc, root.as_bytes()), b"/");
-    assert_eq!(link(&ctx, Tree::Proc, cwd.as_bytes()), b"/");
+    // What a reader reads: the magic link's place, below the reader's root.
+    let shown = |ctx: &ThreadContext, inner: &str| {
+        below_reader_root(ctx, link(ctx, Tree::Proc, inner.as_bytes()))
+    };
+    assert_eq!(shown(&ctx, &root), b"/");
+    assert_eq!(shown(&ctx, &cwd), b"/");
     ctx.thread.fs.context.get().update(|s| {
         s.root = Some(Arc::from(&b"/a"[..]));
         s.cwd = Arc::from(&b"/a/b"[..]);
     });
-    assert_eq!(link(&ctx, Tree::Proc, root.as_bytes()), b"/");
-    assert_eq!(link(&ctx, Tree::Proc, cwd.as_bytes()), b"/b");
+    assert_eq!(shown(&ctx, &root), b"/");
+    assert_eq!(shown(&ctx, &cwd), b"/b");
+    // The links keep the whole place, which a walk goes on from.
+    for (inner, place) in [(&root, &b"/a"[..]), (&cwd, &b"/a/b"[..])] {
+        match PseudoTrees.lookup(&ctx, Tree::Proc, inner.as_bytes()) {
+            Ok(ViewNode::Magic(Some(text))) => assert_eq!(text, place, "{inner}"),
+            other => panic!("{inner}: not a magic link: {other:?}"),
+        }
+    }
     // A name past a place's link is left to the walk.
     for past in ["cwd/x", "root/x", "exe/x", "fd/0/x", "ns/net/x"] {
         let p = format!("/{pid}/{past}");
@@ -925,10 +972,7 @@ fn the_cgroup_directory_with_no_cgroup2_is_empty() {
         panic!("not a directory: {node:?}");
     };
     let names = list(&ctx, &dir).unwrap();
-    assert!(
-        names.iter().all(|(n, _)| n == b"." || n == b".."),
-        "{names:?}"
-    );
+    assert!(names.is_empty(), "{names:?}");
     assert!(resolve(&ctx, Tree::Sys, b"/fs/cgroup/memory.max").is_err());
 }
 

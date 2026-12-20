@@ -900,14 +900,16 @@ fn a_signalfd_reads_one_record_and_mirrors_what_waits() {
 fn a_forced_fault_reaches_its_handler_with_no_queue_entry() {
     let world = World::new();
     let mut ctx = world.context();
-    handle(&world, &mut ctx, SIGSEGV, 0, 0);
+    handle(&world, &mut ctx, SIGSEGV, SA_SIGINFO, 0);
+    handle(&world, &mut ctx, SIGBUS, SA_SIGINFO, 0);
     ctx.regs.rsp = RSP;
     ctx.regs.rip = RIP;
     force_fault(&mut ctx, SIGSEGV, 1, 14, 0x10, 4);
     assert!(ctx.thread.signals.pending.is_empty());
+    assert!(!ctx.thread.signals.pending.has(SIGSEGV));
     assert_eq!(ctx.signals.forced.map(|i| i.signo), Some(SIGSEGV));
     // A second forced signal waits in the thread's queue.
-    force_fault(&mut ctx, SIGBUS, 2, 14, 0x20, 4);
+    force_fault(&mut ctx, SIGBUS, 2, 6, 0x20, 0);
     assert!(ctx.thread.signals.pending.has(SIGBUS));
     assert_eq!(ctx.thread.signals.pending.len(), 1);
     deliver(&mut ctx);
@@ -915,12 +917,32 @@ fn a_forced_fault_reaches_its_handler_with_no_queue_entry() {
     assert_eq!(ctx.regs.rip, HANDLER);
     assert_eq!(ctx.regs.rdi, u64::from(SIGSEGV));
     assert!(ctx.signals.forced.is_none());
+    // The handler's siginfo names the forced fault.
+    let info = peek(&ctx, ctx.regs.rsi, 24);
+    assert_eq!(
+        i32::from_ne_bytes(info[0..4].try_into().unwrap()),
+        SIGSEGV as i32
+    );
+    assert_eq!(i32::from_ne_bytes(info[8..12].try_into().unwrap()), 1);
+    assert_eq!(word(&info, 16), 0x10);
+    // The queued one is delivered next.
+    deliver(&mut ctx);
+    assert!(!ctx.result.ends);
+    assert!(!ctx.thread.signals.pending.has(SIGBUS));
 }
 
 #[test]
 fn a_stop_signal_after_a_continue_holds_the_process_again() {
     let world = World::new();
+    let parent = world.context();
     let mut child = world.context();
+    child.process.state.lock().parent = Arc::downgrade(&parent.process);
+    // The parent blocks SIGCHLD, so the one the stop sends stays pending.
+    parent
+        .thread
+        .signals
+        .blocked
+        .store(bit(SIGCHLD), Ordering::SeqCst);
     // A continue of a running process raises the sequence and asks for no attention.
     send_process(
         &world.kernel,
@@ -950,6 +972,17 @@ fn a_stop_signal_after_a_continue_holds_the_process_again() {
     assert!(sender.join().unwrap(), "the stop held the process");
     assert!(!child.result.ends);
     assert_eq!(child.process.signals.continue_seq.load(Ordering::SeqCst), 2);
+    // The parent heard the stop.
+    let stopped = parent
+        .process
+        .signals
+        .pending
+        .take_signal(SIGCHLD)
+        .unwrap_or_else(|| panic!("no SIGCHLD"));
+    assert_eq!(
+        (stopped.code, stopped.status),
+        (CLD_STOPPED, SIGSTOP as i32)
+    );
 }
 
 #[test]
@@ -967,4 +1000,53 @@ fn signalfds_that_went_leave_a_process_that_no_signal_reaches() {
     let list = ctx.process.signals.signalfds.lock();
     assert!(list.len() <= 64, "{}", list.len());
     assert_eq!(list.iter().filter(|w| w.strong_count() > 0).count(), 1);
+}
+
+#[test]
+fn a_continue_and_a_stop_that_land_while_the_taker_waits_for_the_lock_hold_the_process() {
+    let world = World::new();
+    let parent = world.context();
+    let mut child = world.context();
+    child.process.state.lock().parent = Arc::downgrade(&parent.process);
+    parent
+        .thread
+        .signals
+        .blocked
+        .store(bit(SIGCHLD), Ordering::SeqCst);
+    // The thread owes a stop, so its delivery takes the state lock after its first read of the
+    // continue sequence.
+    child.thread.stop_pending.store(true, Ordering::SeqCst);
+    let kernel = Arc::clone(&world.kernel);
+    let process = Arc::clone(&child.process);
+    let (holding, held_now) = std::sync::mpsc::channel();
+    let helper = std::thread::spawn(move || {
+        let s = process.state.lock();
+        holding.send(()).unwrap();
+        // The taker reads the sequence and waits for the lock; under it a continue raises the
+        // sequence, as a sent one does, and a stop comes after it.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        process.signals.continue_seq.fetch_add(1, Ordering::SeqCst);
+        let _ = process
+            .signals
+            .pending
+            .push(SigInfo::kernel(SIGSTOP), u64::MAX, false);
+        drop(s);
+        let mut held = false;
+        for _ in 0..5000 {
+            if process.state.lock().signals.stop == (Stop::Stopped { signo: SIGSTOP }) {
+                held = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        send_process(&kernel, &process, SigInfo::kernel(SIGCONT), false).unwrap();
+        held
+    });
+    held_now.recv().unwrap();
+    // The sequence the taker holds is the one read under the lock: the stop after the continue
+    // holds the process, as Linux's does.
+    deliver(&mut child);
+    assert!(helper.join().unwrap(), "the stop held the process");
+    assert!(!child.result.ends);
+    assert_eq!(child.process.signals.continue_seq.load(Ordering::SeqCst), 2);
 }

@@ -68,22 +68,39 @@ fn an_open_file_of_a_tree_has_the_identity_of_its_node() {
         let st = crate::pseudo::trees::stat_of(ctx, tree, inner, &node).unwrap();
         (st.dev, st.ino)
     };
-    for name in [
-        b"/null".as_slice(),
-        b"/zero",
-        b"/full",
-        b"/random",
-        b"/urandom",
-    ] {
-        let fd = open_tree(&mut ctx, Tree::Dev, name, O_RDONLY).unwrap();
+    // The node the files subsystem looks up: a plain one with an inode of its own.
+    let of_lookup = |ctx: &ThreadContext, tree: Tree, inner: &[u8]| match crate::fs::trees::lookup(
+        ctx, tree, inner,
+    ) {
+        Ok(crate::fs::trees::Node::Plain(st)) => {
+            assert_ne!(st.ino, 0, "{}", String::from_utf8_lossy(inner));
+            (st.dev, st.ino)
+        }
+        other => panic!("{}: {other:?}", String::from_utf8_lossy(inner)),
+    };
+    let mem = format!("/{}/mem", ctx.process.id()).into_bytes();
+    let names: [(Tree, &[u8]); 6] = [
+        (Tree::Dev, b"/null"),
+        (Tree::Dev, b"/zero"),
+        (Tree::Dev, b"/full"),
+        (Tree::Dev, b"/random"),
+        (Tree::Dev, b"/urandom"),
+        (Tree::Proc, &mem),
+    ];
+    for (tree, name) in names {
+        let fd = open_tree(&mut ctx, tree, name, O_RDONLY).unwrap();
+        let got = fstat(&mut ctx, fd);
         assert_eq!(
-            fstat(&mut ctx, fd),
-            of_path(&ctx, Tree::Dev, name),
+            got,
+            of_path(&ctx, tree, name),
+            "{}",
+            String::from_utf8_lossy(name)
+        );
+        assert_eq!(
+            got,
+            of_lookup(&ctx, tree, name),
             "{}",
             String::from_utf8_lossy(name)
         );
     }
-    let mem = format!("/{}/mem", ctx.process.id()).into_bytes();
-    let fd = open_tree(&mut ctx, Tree::Proc, &mem, O_RDONLY).unwrap();
-    assert_eq!(fstat(&mut ctx, fd), of_path(&ctx, Tree::Proc, &mem));
 }

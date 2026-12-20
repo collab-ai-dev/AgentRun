@@ -277,13 +277,13 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0181](test-infra/0181-v18-unknown-transfer-commit-fails-under-whole-workspace-load.md) | test-infra | v18.unknown-transfer-commit fails once under a whole-workspace test run: the migration never held the source's VM | open | p3 | none |
 | [0182](bug/0182-further-11-and-12-fail-on-real-backends.md) | bug | further.11's publication never ends and further.12's applications stay running, never ready, on both real backends | in-progress | p2 | M8 |
 | [0183](bug/0183-a-take-whose-caller-leaves-is-never-killed-on-real-backends.md) | bug | A take whose caller leaves after the take's commit is never killed on a real backend: the taken sandbox stays running past 70 s | open | p2 | M8 |
-| [0184](performance/0184-the-path-walk-copied-a-path-several-times-a-call.md) | performance | The path walk copied a path several times a call | closed | p2 | S9 |
+| [0184](performance/0184-the-path-walk-copied-a-path-several-times-a-call.md) | performance | The path walk copied a path several times a call | in-progress | p2 | S9 |
 | [0185](bug/0185-a-terminal-s-stat-by-descriptor-named-a-device-its-path-does-not.md) | bug | A terminal's stat by descriptor named a device its path does not | closed | p2 | S10 |
 | [0186](test-infra/0186-the-sentry-s-lock-order-build-never-opened-its-log.md) | test-infra | The sentry's lock-order build never opened its log | closed | p2 | S10 |
 | [0187](bug/0187-the-view-s-nodev-was-never-enforced-and-a-change-through-proc-fd-ignored-its-mount.md) | bug | The view's `nodev` was never enforced, and a change through `/proc/self/fd/N` ignored the mount its open went through | closed | p2 | S10 |
 | [0188](bug/0188-an-xattr-get-of-a-dev-pts-node-answered-enodata.md) | bug | An xattr get of a node of `/dev/pts` answered `ENODATA` where native answers `ENOTSUP` | closed | p2 | S10 |
-| [0189](bug/0189-the-remaining-census-and-runtime-differences.md) | bug | The remaining census and runtime differences (umbrella record) | closed | p2 | S10 |
-| [0190](test-infra/0190-the-agent-s-five-sentry-drills.md) | test-infra | The agent's five sentry drills: written | closed | p2 | S10 |
+| [0189](bug/0189-the-remaining-census-and-runtime-differences.md) | bug | The remaining census and runtime differences (umbrella record) | in-progress | p2 | S10 |
+| [0190](test-infra/0190-the-agent-s-five-sentry-drills.md) | test-infra | The agent's five sentry drills: written | in-progress | p2 | S10 |
 | [0191](bug/0191-a-process-s-proc-directory-named-root-as-owner.md) | bug | A process's `/proc` directory named root as owner and refused a reader that shared no user namespace | closed | p2 | S10 |
 | [0192](bug/0192-a-working-directory-deeper-than-a-path-refused-its-next-name.md) | bug | A working directory deeper than one path could hold refused its next name | closed | p2 | S10 |
 | [0193](bug/0193-a-file-named-through-proc-self-fd-was-the-tree-s-to-answer-for.md) | bug | A file named through `/proc/self/fd` was the tree's to answer for, not its own place's | closed | p2 | S10 |
@@ -297,14 +297,14 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0201](bug/0201-a-descriptor-in-a-lazily-unmounted-tree-showed-and-walked-its-old-path.md) | bug | A descriptor held in a lazily unmounted tree showed, and walked, its old path | closed | p2 | S10 |
 | [0202](bug/0202-fifteen-census-probes-answered-other-than-native.md) | bug | Fifteen census probes answered other than native | closed | p2 | S10 |
 | [0203](bug/0203-gvisor-and-runtime-tests-failed-where-the-reference-passes.md) | bug | gVisor and runtime tests failed where the reference sentry passes | closed | p2 | S10 |
-| [0204](performance/0204-a-served-call-cost-128-more-user-instructions-than-the-reference.md) | performance | A served call cost 128 more user instructions than the reference | closed | p2 | S9 |
+| [0204](performance/0204-a-served-call-cost-128-more-user-instructions-than-the-reference.md) | performance | A served call cost 128 more user instructions than the reference | in-progress | p2 | S9 |
 | [0210](test-infra/0210-the-sentry-s-regression-has-no-runner-in-this-tree.md) | test-infra | The sentry's gate had no runner in this tree: driver, gate and suites ported | in-progress | p2 | S10 |
 | [0211](bug/0211-a-census-fuzz-seed-drove-the-sentry-to-the-oom-killer.md) | bug | A census fuzz seed drove the sentry to the guest's OOM killer | in-progress | p2 | S10 |
 | [0212](performance/0212-51-of-139-single-calls-cost-more-than-the-reference.md) | performance | 51 of 139 single calls cost more than the reference | in-progress | p2 | S9 |
 | [0213](performance/0213-the-futex-wait-looks-for-its-wake-before-it-sleeps.md) | performance | The futex wait looks for its wake before it sleeps | in-progress | p2 | S9 |
-| [0214](performance/0214-blocking-waits-stop-writing-the-shared-host-s-count.md) | performance | Blocking waits stop writing the shared host's count; the pipe round trip's allocations go | closed | p2 | S9 |
-| [0215](performance/0215-ask-the-open-file-what-it-is-without-an-indirect-call.md) | performance | A Unix-socket round trip: ask the open file what it is without an indirect call | closed | p2 | S9 |
-| [0216](performance/0216-three-per-call-objects-on-cache-lines-of-their-own.md) | performance | The simplest served call: three per-call objects on two cache lines of their own | closed | p2 | S9 |
+| [0214](performance/0214-blocking-waits-stop-writing-the-shared-host-s-count.md) | performance | Blocking waits stop writing the shared host's count; the pipe round trip's allocations go | in-progress | p2 | S9 |
+| [0215](performance/0215-ask-the-open-file-what-it-is-without-an-indirect-call.md) | performance | A Unix-socket round trip: ask the open file what it is without an indirect call | in-progress | p2 | S9 |
+| [0216](performance/0216-three-per-call-objects-on-cache-lines-of-their-own.md) | performance | The simplest served call: three per-call objects on two cache lines of their own | in-progress | p2 | S9 |
 | [0217](bug/0217-a-sentry-the-agent-stopped-is-reported-live.md) | bug | A sentry the agent stopped is reported live until its reader notices | closed | p2 | S10 |
 | [0218](performance/0218-a-futex-wait-that-finds-its-word-changed-costs-more.md) | performance | A futex wait that finds its word changed costs about 1 % more | open | p3 | S9 |
 | [0219](feature/0219-a-memory-device-keeps-the-hosts-read-ahead.md) | feature | A memory device keeps the host's read-ahead: the remote process never gives it its own | closed | p1 | M6 |
@@ -330,3 +330,14 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0239](bug/0239-two-data-directories-on-one-filesystem-are-counted-once-not-refused.md) | bug | Two data directories on one filesystem are counted once, where the design has the node refuse to start | closed | p2 | M2 |
 | [0240](test-infra/0240-a-burst-s-instance-check-reads-the-shell-service-s-echo-once-in-thousands.md) | test-infra | r1.burst.1000's instance check failed once in about 6,000 reads: the image's shell service answered its terminal's echo along with the output | closed | p3 | none |
 | [0241](feature/0241-configured-peer-origins-are-never-probed.md) | feature | Configured peer origins are never probed, and the design leaves open what a probe asks and what a read does with its outcome | open | p3 | M6 |
+| [0242](bug/0242-a-blocking-socket-write-lost-an-error-that-came-while-it-waited.md) | bug | A blocking socket write lost an error that came while it waited for room | in-progress | p0 | S10 |
+| [0243](bug/0243-accept-left-the-new-descriptor-installed-when-the-address-faulted.md) | bug | accept left the new descriptor installed when the peer's address could not be written | in-progress | p0 | S10 |
+| [0244](performance/0244-a-readv-of-several-ranges-on-a-blocking-pipe-was-not-carried.md) | performance | A readv of several ranges on a blocking pipe or FIFO was served by the sentry instead of carried | in-progress | p0 | S9 |
+| [0245](performance/0245-a-carried-fstat-never-counted-toward-the-file-slot.md) | performance | A carried fstat never counted toward the switcher's file slot | in-progress | p0 | S9 |
+| [0246](bug/0246-the-futex-histogram-build-wrote-no-wake-report-on-a-failed-start.md) | bug | The futex-histogram build wrote no wake report when the start failed | closed | p2 | S9 |
+| [0247](bug/0247-attach-own-took-the-page-pointer-before-moving-its-box.md) | bug | attach_own took the thread page's pointer before moving its box into place | closed | p1 | S10 |
+| [0248](test-infra/0248-the-sentry-s-test-kits-are-back-on-their-validated-scenarios.md) | test-infra | The sentry's test kits are back on their validated scenarios | in-progress | p0 | S10 |
+| [0249](test-infra/0249-weakened-sentry-unit-tests-assert-what-they-asserted-again.md) | test-infra | Weakened sentry unit tests assert what they asserted again | closed | p1 | S10 |
+| [0250](test-infra/0250-behaviour-main-changed-is-pinned-against-linux.md) | test-infra | Behaviour main changed is pinned against Linux | closed | p1 | S10 |
+| [0251](bug/0251-a-directory-with-a-mount-below-it-cannot-be-renamed.md) | bug | A directory with a mount below it cannot be renamed | closed | p3 | S10 |
+| [0252](bug/0252-cwd-and-root-of-a-process-outside-the-reader-s-root-lead-to-the-wrong-place.md) | bug | Following cwd or root of a process outside the reader's root walks the shown text | closed | p3 | S10 |

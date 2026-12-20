@@ -21,7 +21,8 @@ regression fails its part.
 
 Prints `pass|FAIL <part> <detail>` for each part, notes indented by 6, a `note` line where parts
 ran again, and last `SENTRY REGRESSION PASSES` or `SENTRY REGRESSION FAILS`. Exit 0 when every part
-passes, 1 when one fails or is missing, 2 on a usage error.
+passes, 1 when one fails or is missing (a --runtime that is not NAME=RUN_DIR,NATIVE_TSV[,REFERENCE_TSV]
+fails its part), 2 on a usage error (a required input not named).
 
 Standard library only.
 """
@@ -51,6 +52,7 @@ EXIT_STATUS = {2: "a usage error", 3: "the guest never booted", 4: "the guest di
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 MD5 = re.compile(r"^[0-9a-f]{32}$")
 SUMMARY = re.compile(r"^workloads (\d+), regressions (\d+)", re.M)
+CENSUS_BAD = re.compile(r"(?:^|\s)REGRESSION(?:\s|$)")   # the word, with a space or a line's end on each side
 
 
 class Gate:
@@ -336,22 +338,26 @@ def md5_held(run_dir, inputs):
 
 
 def census_lines(lines):
-    """(regressed names, notes, {name: verdict}) of the census comparison's lines."""
+    """(bad lines, notes, {name: verdict}) of the census comparison's lines.
+
+    A line is bad where the word REGRESSION stands in it with a space or a line's end on each side,
+    on any line but the summary (`workloads N, ...`), a note's line among them: a bad workload line
+    gives its workload's name, a bad note its own text. Verdicts and the flaky and no-answer notes
+    come from the workload lines alone (not indented, not the title)."""
     names, notes, verdicts = [], [], {}
     for line in lines:
-        if not line.strip() or line.startswith(" ") or line.startswith("workload"):
+        if not line.strip() or line.startswith("workloads"):
             continue
         words = line.split()
-        if len(words) < 2:
-            continue
-        verdicts[words[0]] = words[1]
-        cells = " ".join(words[2:])
-        if "REGRESSION" in line:
-            names.append(words[0])
-        elif words[1] == "flaky":
-            notes.append(f"flaky: {words[0]} ({cells})")
-        elif words[1] == "native-fail":
-            notes.append(f"no answer: {words[0]} ({cells})")
+        verdict = not line.startswith(" ") and not line.startswith("workload") and len(words) >= 2
+        if verdict:
+            verdicts[words[0]] = words[1]
+        if CENSUS_BAD.search(line):
+            names.append(words[0] if verdict else line.strip())
+        elif verdict and words[1] == "flaky":
+            notes.append(f"flaky: {words[0]} ({' '.join(words[2:])})")
+        elif verdict and words[1] == "native-fail":
+            notes.append(f"no answer: {words[0]} ({' '.join(words[2:])})")
     return names, notes, verdicts
 
 
@@ -392,7 +398,7 @@ def census(gate, inputs, run, kind, part):
                    else "; no run checked the sentry's identity")
         if not alone:
             detail = "res/meta does not say one_user yes; " + detail
-        ok = code == 0 and regressed == 0 and not missing and checked > 0 and alone
+        ok = code == 0 and regressed == 0 and not names and not missing and checked > 0 and alone
         return gate.report(part, ok, detail, new, notes=notes)
     want = {"fuzz"} if kind == "fuzz" else set(every)
     listed = set(info.get("workloads", []))
@@ -416,8 +422,8 @@ def census(gate, inputs, run, kind, part):
         detail += f"; the fuzz had {'no recorded' if seconds is None else seconds} seconds, not {FUZZ_SECONDS}"
     if not seeded:
         detail += f"; the fuzz's first line is '{first}', not '{FUZZ_FIRST[kind]}'"
-    ok = (code == 0 and regressed == 0 and not missing and not extra and not unanswered and bool(fuzz)
-          and seconds is not None and seconds >= FUZZ_SECONDS and seeded)
+    ok = (code == 0 and regressed == 0 and not names and not missing and not extra and not unanswered
+          and bool(fuzz) and seconds is not None and seconds >= FUZZ_SECONDS and seeded)
     return gate.report(part, ok, detail, new, notes=notes)
 
 
@@ -493,7 +499,7 @@ def agent_drills(gate, inputs, run):
     mine = [r for r in rows(table) if r[0] == "agent-drill"]
     outputs = sorted(glob.glob(os.path.join(run, "res", "out", "agent-drill.native.*.out")))
     text = read(outputs[0]).splitlines() if outputs else []
-    drills = sum(1 for line in text if line.startswith("==="))
+    drills = sum(1 for line in text if line.startswith("=== "))
     passed = sum(1 for line in text if "DRILL PASSES" in line)
     statuses_ = [line.strip() for line in text if line.startswith("status ") and line.strip() != "status 0"][:5]
     ok = bool(mine) and all(len(r) > 3 and r[3] == "0" for r in mine) and drills > 0 and passed == drills
@@ -505,12 +511,14 @@ def agent_drills(gate, inputs, run):
 
 
 def runtime_arg(text):
+    """(name, run, native, reference, why): why the text is no NAME=RUN_DIR,NATIVE_TSV[,REFERENCE_TSV]
+    of a runtime, or None. A bad one is a FAIL of its part, not a usage error."""
     name, _, rest = text.partition("=")
     paths = rest.split(",")
     if name not in RUNTIMES or len(paths) not in (2, 3) or not all(paths):
-        raise argparse.ArgumentTypeError(f"{text!r} is not NAME=RUN_DIR,NATIVE_TSV[,REFERENCE_TSV] "
-                                         f"with NAME one of {', '.join(RUNTIMES)}")
-    return name, paths[0], paths[1], paths[2] if len(paths) == 3 else None
+        return name, None, None, None, (f"{text!r} is not NAME=RUN_DIR,NATIVE_TSV[,REFERENCE_TSV] "
+                                        f"with NAME one of {', '.join(RUNTIMES)}")
+    return name, paths[0], paths[1], paths[2] if len(paths) == 3 else None, None
 
 
 def parser():
@@ -523,7 +531,7 @@ def parser():
     p.add_argument("--census-fuzz", required=True)
     p.add_argument("--census-one-user", required=True)
     p.add_argument("--census-soak")
-    p.add_argument("--runtime", action="append", default=[], type=runtime_arg)
+    p.add_argument("--runtime", action="append", default=[])
     p.add_argument("--lock-order", action="append", default=[])
     p.add_argument("--agent-drills", required=True)
     p.add_argument("--ran-again", default="")
@@ -551,12 +559,16 @@ def main(argv, out=None):
     census(gate, inputs, args.census_one_user, "one-user", "census-one-user")
     if args.census_soak:
         census_soak(gate, inputs, args.census_soak)
-    given = {r[0] for r in args.runtime}
+    runtimes = [runtime_arg(text) for text in args.runtime]
+    given = {r[0] for r in runtimes}
     for name in RUNTIMES:
         if name not in given:
             gate.report(f"runtime {name}", False, "not run")
-    for name, run, native, reference in args.runtime:
-        runtime(gate, inputs, name, run, native, reference)
+    for name, run, native, reference, why in runtimes:
+        if why:
+            gate.report(f"runtime {name}".rstrip(), False, why)
+        else:
+            runtime(gate, inputs, name, run, native, reference)
     lock_order(gate, inputs, args.lock_order)
     agent_drills(gate, inputs, args.agent_drills)
     if args.ran_again.split():

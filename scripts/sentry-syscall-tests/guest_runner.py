@@ -7,9 +7,11 @@ Usage:
 The binaries are /gv/bin/*_test (those that the regex matches, when one is given). Each binary's
 cases come from --gtest_list_tests; each case runs as `<binary> --gtest_filter=<case>`, natively or
 in a fresh sentry, with the environment replaced by PATH, HOME and LANG (and the lock-order
-variable where it is set) and a scratch directory of its own as TEST_TMPDIR and TMPDIR. The cases
-of some binaries run in a network namespace of their own, in both modes; the binaries of external
-networking run last, with a default route that is removed after them.
+variable where it is set) and a scratch directory of its own (mkdtemp's mode 0700, as gVisor's
+native runner makes it) as TEST_TMPDIR and TMPDIR. A case's stdin is the runner's: the guest's
+console. The cases of some binaries run in a network namespace of their own, in both modes; the
+binaries of external networking run last, with a default route that is removed after them (a route
+that cannot be set ends the mode's run, which then writes no results).
 
 A first pass runs every case with <jobs> workers and <seconds> a case; each failed case runs again
 with fewer workers and 30 s, and the second answer is recorded. A timed-out case is killed by its
@@ -17,7 +19,7 @@ process group (status 124); a negative status is the signal that ended it.
 
 Writes /res/<mode>.tsv (binary, case, status, seconds; sorted), /res/<mode>-skipped.tsv (binary,
 case, the place and the condition of gtest's skip) and /res/out-<mode>/<binary.case> (the status
-and the output of each case that still fails).
+and the output of each case that still fails: above 6000 bytes, its first 6000 and its last 2000).
 """
 
 import concurrent.futures
@@ -43,6 +45,7 @@ SCRATCH = "/tmp/gvt"
 SENTRY_BIN = "/sentry/agentrun-sentry"
 RETRY_LIMIT = 30
 LIST_LIMIT = 60
+KEEP_HEAD, KEEP_TAIL = 6000, 2000
 CASE_LIMITS = {("alarm_test", "AlarmTest.Restart"): 60}
 ISOLATED = re.compile(r"_isolated_test$|^proc_net_test$|^socket_stress_test$|^socket_inet_loopback_nogotsan_test$"
                       r"|^socket_ipv[46]_udp_unbound_loopback(_nogotsan|_netlink)?_test$|^socket_ip_unbound_netlink_test$"
@@ -75,6 +78,8 @@ def skip_reason(out):
 
 
 def cases_of(binary):
+    """The cases a binary lists, whatever its exit status: a binary that exits non-zero after it
+    printed its list still listed those cases."""
     try:
         listed = subprocess.run([os.path.join(BIN, binary), "--gtest_list_tests"], cwd="/tmp", env=ENV,
                                 capture_output=True, timeout=LIST_LIMIT)
@@ -82,11 +87,10 @@ def cases_of(binary):
         say(f"cannot list {binary} {error}")
         return []
     if listed.returncode != 0:
-        say(f"cannot list {binary} status {listed.returncode}")
-        return []
+        say(f"the list of {binary} exited with {listed.returncode}; its listed cases are kept")
     cases, suite = [], None
     for line in listed.stdout.decode("utf-8", "replace").splitlines():
-        if not line.strip():
+        if not line.strip() or line.startswith("Running"):
             continue
         if not line.startswith(" "):
             suite = line.split("#", 1)[0].strip()
@@ -99,8 +103,9 @@ def run_case(binary, case, limit=None):
     """(status, seconds, output) of one case."""
     limit = max(limit or LIMIT, CASE_LIMITS.get((binary, case), 0))
     os.makedirs(SCRATCH, exist_ok=True)
-    tmp = tempfile.mkdtemp(prefix="c.", dir=SCRATCH)
-    os.chmod(tmp, 0o777)
+    # mkdtemp's 0700, as gVisor's native runner leaves it: the known failures were recorded with it.
+    # A case that drops to another user cannot reach its files here and fails in both modes.
+    tmp = tempfile.mkdtemp(dir=SCRATCH)
     env = dict(ENV, TEST_TMPDIR=tmp, TMPDIR=tmp)
     target = [os.path.join(BIN, binary), f"--gtest_filter={case}"]
     if binary == "setgid_test":
@@ -110,8 +115,8 @@ def run_case(binary, case, limit=None):
         cmd = NETNS + cmd
     start = time.monotonic()
     try:
-        proc = subprocess.Popen(cmd, cwd="/tmp", env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, start_new_session=True)
+        proc = subprocess.Popen(cmd, cwd="/tmp", env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                start_new_session=True)
     except OSError as error:
         shutil.rmtree(tmp, ignore_errors=True)
         return 127, 0.0, f"cannot start: {error}\n".encode()
@@ -139,8 +144,8 @@ def keep(binary, case, status, out):
     os.makedirs(directory, exist_ok=True)
     with open(os.path.join(directory, name), "wb") as f:
         f.write(f"status {status}\n".encode())
-        if len(out) > 8000:
-            f.write(out[:6000] + b"\n...\n" + out[-2000:])
+        if len(out) > KEEP_HEAD:
+            f.write(out[:KEEP_HEAD] + b"\n...\n" + out[-KEEP_TAIL:])
         else:
             f.write(out)
 
@@ -204,7 +209,7 @@ def main(argv):
     external = [k for k in cases if EXTERNAL.search(k[0])]
     if external:
         route = ["ip", "route", "replace", "default", "via", "10.0.2.2", "dev", "eth0"]
-        subprocess.run(route, check=False)
+        subprocess.run(route, check=True)
         try:
             run_all(external, results, skipped)
         finally:

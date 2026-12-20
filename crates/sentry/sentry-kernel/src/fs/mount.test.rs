@@ -924,6 +924,11 @@ fn a_detaching_unmount_moves_its_holders_to_a_detached_place() {
         read_file(&mut c, format!("{dir_link}/sub/g").as_bytes()),
         Ok(b"deep".to_vec())
     );
+    // `..` at the detached tree's root stays at that root.
+    assert_eq!(
+        read_file(&mut c, format!("{dir_link}/../f").as_bytes()),
+        Ok(b"data".to_vec())
+    );
     assert_eq!(
         read_file(&mut c, format!("{sub_link}/../f").as_bytes()),
         Ok(b"data".to_vec())

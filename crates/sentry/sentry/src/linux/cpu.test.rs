@@ -16,6 +16,7 @@ fn canonical_addresses_are_the_two_halves() {
 #[test]
 fn only_a_canonical_gs_base_is_written() {
     let held = gs_base();
+    assert!(canonical(held), "{held:#x}");
     // The held base is taken with no write.
     assert!(set_gs_base(held));
     assert_eq!(gs_base(), held);

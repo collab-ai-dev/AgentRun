@@ -6,7 +6,7 @@ Usage:
 
 The results files hold `binary<TAB>case<TAB>status<TAB>seconds` lines. The list holds
 `binary<TAB>case` or `binary<TAB>*` (a whole binary); lines that start with # and empty lines are
-comments. A regression is a case with native status 0 and sentry status other than 0 whose binary
+comments. A missing list is an empty one. A regression is a case with native status 0 and sentry status other than 0 whose binary
 and name the list does not hold; a case with no native result is no regression.
 
 Prints `pass natively and in the sentry: P; known failures: K`, then
@@ -14,8 +14,8 @@ Prints `pass natively and in the sentry: P; known failures: K`, then
 passes, then `REGRESSION: <binary><TAB><case> (status S)` for each regression. Exit 1 with a
 regression, else 0; 2 on bad arguments.
 
-With --write the list is written again: its comments, the whole binaries sorted, then every case
-of the gap. Use it only while the list holds no single case of its own, or to follow fixes.
+With --write the list is written again: its comments and empty lines, the whole binaries sorted,
+then every case of the gap. Use it only while the list holds no single case of its own, or to follow fixes.
 
 Standard library only; runtime gate.py imports known() from here.
 """
@@ -33,25 +33,32 @@ def results(path):
     return out
 
 
+def lines_of(path):
+    """The lines of a list, or none when there is no list."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return [line.rstrip("\n") for line in f]
+    except FileNotFoundError:
+        return []
+
+
 def known(path):
     """(cases, wholes): the listed (first, second) pairs, and the first fields listed whole."""
     cases, wholes = set(), set()
-    with open(path, encoding="utf-8", errors="replace") as f:
-        for line in f:
-            line = line.rstrip("\n")
-            if not line.strip() or line.startswith("#"):
-                continue
-            fields = line.split("\t")
-            if len(fields) >= 2 and fields[1] == "*":
-                wholes.add(fields[0])
-            elif len(fields) >= 2:
-                cases.add((fields[0], fields[1]))
+    for line in lines_of(path):
+        if not line.strip() or line.startswith("#"):
+            continue
+        fields = line.split("\t")
+        if len(fields) >= 2 and fields[1] == "*":
+            wholes.add(fields[0])
+        elif len(fields) >= 2:
+            cases.add((fields[0], fields[1]))
     return cases, wholes
 
 
 def comments(path):
-    with open(path, encoding="utf-8", errors="replace") as f:
-        return [line.rstrip("\n") for line in f if line.startswith("#")]
+    """The lines --write keeps: comments and empty lines, in their order."""
+    return [line for line in lines_of(path) if line.startswith("#") or not line.strip()]
 
 
 def main(argv):

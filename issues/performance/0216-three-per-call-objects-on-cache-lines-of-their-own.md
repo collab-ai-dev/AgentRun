@@ -3,12 +3,19 @@ id: 216
 title: "The simplest served call: three per-call objects on two cache lines of their own"
 type: performance
 labels: [type/performance, area/sentry, priority/p2, needs/x86-kvm]
-status: closed
+status: in-progress
 opened: 2026-12-17
 milestone: S9
-closed: 2026-12-17
-resolution: "fixed in the commit that adds this file (ThreadPage, Record and LinuxSpace aligned to 128 bytes)"
 ---
+
+## Status on this tree
+
+This record was closed with "fixed in the commit that adds this file (ThreadPage, Record and LinuxSpace aligned to 128 bytes)". The builds and runs it cites are KVM runs of an earlier tree, not of
+this one, so they do not validate it. The change it describes is in this tree; the record stays in progress
+until runs of this tree meet its acceptance, the perf cases `null_call` and `null_call_4proc` (at or below 1.005), and it is closed again only with those
+run IDs.
+Reopen it as open if a case misses its target; attach the instruction, cycle and locked-instruction
+difference that locates the gap.
 
 ## Summary
 
