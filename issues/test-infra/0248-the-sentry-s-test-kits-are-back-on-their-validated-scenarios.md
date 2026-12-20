@@ -1,5 +1,5 @@
 ---
-id: 225
+id: 248
 title: "The sentry's test kits are back on their validated scenarios"
 type: test-infra
 labels: [type/test-infra, area/sentry, area/harness, priority/p0, needs/x86-kvm]
@@ -91,4 +91,4 @@ timer-probe's and xattr-probe's "+" rows, and userns-probe's two extra steps.
   `scripts/sentry-regression.sh`, `scripts/sentry-regression-gate.py`, `scripts/sentry-test-host.sh`
 - `skills/sentry-census/`, `skills/sentry-perf-compare/`, `skills/gvisor-syscall-tests/`,
   `skills/gvisor-runtime-tests/`, `skills/sentry-regression/`, `skills/aspace-fuzz/`
-- `docs/sentry/gates.md`, `docs/sentry/census-probes.md`; issues 0210, 0219 to 0222
+- `docs/sentry/gates.md`, `docs/sentry/census-probes.md`; issues 0210, 0242 to 0245

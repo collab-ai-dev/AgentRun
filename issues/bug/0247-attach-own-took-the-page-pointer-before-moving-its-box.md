@@ -1,5 +1,5 @@
 ---
-id: 224
+id: 247
 title: "attach_own took the thread page's pointer before moving its box into place"
 type: bug
 labels: [type/bug, area/sentry, priority/p1]

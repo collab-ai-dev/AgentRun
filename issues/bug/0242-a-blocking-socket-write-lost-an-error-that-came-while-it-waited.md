@@ -1,5 +1,5 @@
 ---
-id: 219
+id: 242
 title: "A blocking socket write lost an error that came while it waited for room"
 type: bug
 labels: [type/bug, area/sentry, priority/p0, needs/x86-kvm]

@@ -1,5 +1,5 @@
 ---
-id: 228
+id: 251
 title: "A directory with a mount below it cannot be renamed"
 type: bug
 labels: [type/bug, area/sentry, priority/p3]
@@ -57,4 +57,4 @@ it only if a workload needs it.
 
 ## References
 
-- `crates/sentry/sentry-kernel/src/fs/` (rename and the view's mount places); issue 0227
+- `crates/sentry/sentry-kernel/src/fs/` (rename and the view's mount places); issue 0250

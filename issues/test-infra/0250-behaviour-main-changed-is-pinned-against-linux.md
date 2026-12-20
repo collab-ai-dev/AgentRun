@@ -1,5 +1,5 @@
 ---
-id: 227
+id: 250
 title: "Behaviour main changed is pinned against Linux"
 type: test-infra
 labels: [type/test-infra, area/sentry, priority/p1]
@@ -55,7 +55,7 @@ comparison.
 
 ## Proposed next steps
 
-Issues 0228 (recorded as a known difference) and 0229 (fixed) hold the two differences found on the way.
+Issues 0251 (recorded as a known difference) and 0252 (fixed) hold the two differences found on the way.
 
 ## Acceptance criteria
 

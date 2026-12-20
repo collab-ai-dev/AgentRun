@@ -1,5 +1,5 @@
 ---
-id: 229
+id: 252
 title: "Following cwd or root of a process outside the reader's root walks the shown text"
 type: bug
 labels: [type/bug, area/sentry, priority/p3]
@@ -64,4 +64,4 @@ None.
 
 ## References
 
-- `crates/sentry/sentry-kernel/src/pseudo/trees.rs`, `fs/mount.rs`; issue 0227
+- `crates/sentry/sentry-kernel/src/pseudo/trees.rs`, `fs/mount.rs`; issue 0250

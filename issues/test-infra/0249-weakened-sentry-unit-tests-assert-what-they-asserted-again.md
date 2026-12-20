@@ -1,5 +1,5 @@
 ---
-id: 226
+id: 249
 title: "Weakened sentry unit tests assert what they asserted again"
 type: test-infra
 labels: [type/test-infra, area/sentry, priority/p1]
@@ -28,7 +28,7 @@ None; they run on the development host.
 ## Evidence
 
 - `agentrun-sentry-kernel`: 905 tests pass (888 before this work; the 17 new ones are the K1–K4 and test-host tests
-  of issues 0219 to 0222), in the default build and with `--features futex-histogram`. Clippy `-D warnings` is clean
+  of issues 0242 to 0245), in the default build and with `--features futex-histogram`. Clippy `-D warnings` is clean
   in both.
 - `agentrun-sentry`: 141 of 142 pass; the one failure is the network-namespace loopback test, which needs a privilege
   this host lacks (pre-existing). `agentrun-linux-agent`: 213 pass, 6 ignored drills compile, 2 mount-namespace tests
@@ -36,7 +36,7 @@ None; they run on the development host.
 - No restored assertion failed against main's code, so no production change was needed for them, except:
   - the futex histogram's record is each thread's own in a test build (production keeps the process-wide record), so
     the exact deltas hold when the futex tests run in parallel under the feature build;
-  - the vectored carry test needed the K3 fix (issue 0221).
+  - the vectored carry test needed the K3 fix (issue 0244).
 - `a_wake_during_the_look_makes_no_call` runs with the default 5 µs look; a round whose look ended before the wake
   (a descheduled waiter on a loaded host) is retried, and a round that caught the wake must make no host call.
 - The exhaustive path tests run 3,280 and 5,592,404 strings in about 2.3 s together in a debug build.
