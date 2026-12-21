@@ -182,7 +182,7 @@ nf_fit_node_file() { # <node file>
   acc_toml_drop "${file}" network.ingress.tls
   : > "${config_dir}/internal-allow.list"
   acc_toml_set "${file}" network internal_allow_file "\"${config_dir}/internal-allow.list\""
-  acc_toml_set "${file}" network.audit file "\"${data_dir}/egress-audit.jsonl\""
+  acc_toml_set "${file}" network.audit file "\"${mount_dir}/run/net/egress-audit.jsonl\""
   acc_toml_drop "${file}" capacity.disk.volumes
   acc_toml_set "${file}" capacity.disk node_reserve_mib 0
   acc_toml_set "${file}" hydration dirs '[]'
@@ -428,9 +428,9 @@ done
 acc_note "a pause to the disk alone"
 succeeds "the guest writes a synced and an unsynced marker to its root" \
   tenant exec "${id}" -- sh -c 'echo synced > /root/disk-marker && sync && echo unsynced > /root/unsynced-marker'
-# The root's overlay skips its syncs.
+# The root's overlay skips its syncs; a kernel that names the sync mode spells it fsync=volatile.
 acc_expect "the root overlay's options carry volatile" volatile "$(in_guest "${id}" \
-  'awk '\''$2 == "/" && $3 == "overlay" {o = $4} END {print o}'\'' /proc/mounts | tr , "\n" | grep -x volatile || echo absent')"
+  'awk '\''$2 == "/" && $3 == "overlay" {o = $4} END {print o}'\'' /proc/mounts | tr , "\n" | grep -qxE "(fsync=)?volatile" && echo volatile || echo absent')"
 timed pause-disk-only succeeds "a pause to the disk alone" tenant pause --kind filesystem-only "${id}"
 snapshot="$(newest_snapshot)"
 acc_expect "the disk-only snapshot holds drive-0.img" yes "$(holds "${snapshot}" drive-0.img)"

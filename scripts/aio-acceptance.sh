@@ -236,7 +236,7 @@ local_node_edits() { # <toml>
   acc_toml_set "${toml}" network.ingress transport '"loopback-cleartext"'
   acc_toml_drop "${toml}" network.ingress.tls
   acc_toml_set "${toml}" network internal_allow_file "\"${config}/internal-allow.list\""
-  acc_toml_set "${toml}" network.audit file "\"${mount_dir}/node/egress-audit.jsonl\""
+  acc_toml_set "${toml}" network.audit file "\"${mount_dir}/run/net/egress-audit.jsonl\""
   acc_toml_drop "${toml}" capacity.disk.volumes
   acc_toml_set "${toml}" capacity.disk node_reserve_mib 0
   acc_toml_set "${toml}" hydration dirs "[\"${data}/hydrated\"]"

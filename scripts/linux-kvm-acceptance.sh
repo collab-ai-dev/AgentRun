@@ -278,10 +278,28 @@ else
   acc_node_dirs "${node_config}" "${mount_dir}/node"
   acc_toml_set "${node_config}" node run_dir "\"${mount_dir}/run\""
   acc_toml_set "${node_config}" api listen "\"127.0.0.1:${port_base}\""
+  # The shipped example names a production host: a TLS identity, its disks as volumes, a host
+  # reserve larger than a scratch, its own paths and addresses. This run reaches its node over
+  # http on loopback and keeps everything the node writes on its scratch.
+  acc_toml_set "${node_config}" api transport '"loopback-cleartext"'
+  acc_toml_set "${node_config}" api advertise "\"127.0.0.1:${port_base}\""
+  acc_toml_drop "${node_config}" tls
+  acc_toml_set "${node_config}" network.ingress transport '"loopback-cleartext"'
+  acc_toml_drop "${node_config}" network.ingress.tls
+  : > "${config_dir}/internal-allow.list"
+  acc_toml_set "${node_config}" network internal_allow_file "\"${config_dir}/internal-allow.list\""
+  acc_toml_set "${node_config}" network.audit file "\"${mount_dir}/run/net/egress-audit.jsonl\""
+  acc_toml_drop "${node_config}" capacity.disk.volumes
+  acc_toml_set "${node_config}" capacity.disk node_reserve_mib 0
+  acc_toml_set "${node_config}" hydration dirs '[]'
+  acc_toml_set "${node_config}" remote_block sparse_cache_dir "\"${mount_dir}/node/sparse-chunks\""
+  acc_toml_drop "${node_config}" artifact_storage.origin
   acc_toml_set "${node_config}" vmm.firecracker binary "\"$(readlink -f "${firecracker}")\""
   acc_toml_set "${node_config}" vmm.firecracker kernel "\"$(readlink -f "${kernel}")\""
   if [[ -n "${cloud_hv}" ]]; then
     acc_toml_set "${node_config}" vmm backend '"cloud-hv"'
+    # The example carries the Cloud Hypervisor table commented out.
+    grep -qxF '[vmm.cloud_hv]' "${node_config}" || printf '\n[vmm.cloud_hv]\n' >> "${node_config}"
     acc_toml_set "${node_config}" vmm.cloud_hv binary "\"$(readlink -f "${cloud_hv}")\""
     acc_toml_set "${node_config}" vmm.cloud_hv kernel "\"$(readlink -f "${cloud_hv_kernel}")\""
     acc_toml_set "${node_config}" snapshot mode '"anon"'
@@ -345,6 +363,16 @@ EOF
   tenant_token="${secrets}/tenant-token"
   control_token="${secrets}/control-token"
   template=acceptance
+  # The snapshot level restores the template's startup checkpoint, which a node builds only when
+  # asked: built here at the shape every level boots (the bench's 2 vCPUs and 2048 MiB).
+  status="$(acc_http POST "${endpoint}/v1/templates/${template}/startup" "${admin_token}" \
+    '{"vcpus": 2, "mem_mib": 2048}' "${report_dir}/startup.json")"
+  if [[ "${status}" == 200 ]]; then
+    acc_pass "the startup checkpoint of ${template} is built"
+  else
+    acc_fail "the startup checkpoint of ${template} was not built (${status}):" \
+      "$(head -c 300 "${report_dir}/startup.json" 2>/dev/null)"
+  fi
 fi
 
 # The levels: the same runs and flags as the source bench's authoritative single-node acceptance.

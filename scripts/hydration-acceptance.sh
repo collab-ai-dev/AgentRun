@@ -540,7 +540,9 @@ start_node() {
 # beside a live one would contend for the same backings.
 start_remote() {
   local running i
-  running=$(cat "${run_dir}/node-remote.pid" 2>/dev/null)
+  # The record holds the pid and its start time: the library reads it, and a pid another
+  # process took since reads as none.
+  running=$(_acc_pid_of node-remote 2>/dev/null)
   for ((i = 0; i < 40; i++)); do
     [[ -n ${running} ]] && kill -0 "${running}" 2>/dev/null || break
     sleep 0.25
@@ -557,7 +559,7 @@ start_remote() {
 }
 remote_pid() { # the running remote process
   local pid
-  pid=$(cat "${run_dir}/node-remote.pid" 2>/dev/null)
+  pid=$(_acc_pid_of node-remote 2>/dev/null)
   [[ -n ${pid} ]] || pid=$(pager_pid "${restored}")
   echo "${pid}"
 }
@@ -702,6 +704,7 @@ write_node_file() {
   acc_toml_set "${f}" network.ingress transport '"loopback-cleartext"'
   acc_toml_drop "${f}" network.ingress.tls
   acc_toml_set "${f}" network internal_allow_file "\"${config_dir}/internal-allow.list\""
+  acc_toml_set "${f}" network.audit file "\"${run_dir}/net/egress-audit.jsonl\""
   acc_toml_set "${f}" remote_block sparse_cache_dir "\"${data}/sparse-chunks\""
   acc_toml_set "${f}" remote_block.range_provider enabled false
   acc_toml_drop "${f}" capacity.disk.volumes

@@ -245,6 +245,12 @@ acc_toml_set "${node_config}" artifact_storage root "\"${mount_dir}/artifacts\""
 acc_toml_drop "${node_config}" template.artifacts
 acc_toml_set "${node_config}" network deny_always_file "\"${config}/deny.always\""
 acc_toml_set "${node_config}" network internal_allow_file "\"${config}/internal-allow\""
+# The example names a production host's disk volumes: this node measures its scratch alone.
+acc_toml_drop "${node_config}" capacity.disk.volumes
+acc_toml_set "${node_config}" capacity.disk node_reserve_mib 0
+# Nor the production host's hydration and chunk directories: none on the scratch.
+acc_toml_set "${node_config}" hydration dirs '[]'
+acc_toml_set "${node_config}" remote_block sparse_cache_dir "\"${mount_dir}/node/sparse-chunks\""
 acc_toml_set "${node_config}" network.ingress listen "\"127.0.0.1:${ingress_port}\""
 acc_toml_set "${node_config}" network.ingress advertise "\"127.0.0.1:${ingress_port}\""
 acc_toml_set "${node_config}" network.ingress transport '"loopback-cleartext"'
@@ -317,7 +323,7 @@ start_node() {
 # standard output as the id.
 create_guest() {
   local answer id
-  answer="$(tenant --attempts 1 sandbox create --template acceptance --mem-mib 512 2>&1)"
+  answer="$(tenant --attempts 1 sandbox create --template acceptance --vcpus 1 --mem-mib 512 2>&1)"
   printf '%s\n' "${answer}" >> "${report_dir}/cli.log"
   id="$(sandbox_id <<< "${answer}")"
   if [[ -z "${id}" ]]; then
@@ -514,7 +520,7 @@ spend_marks() {
 # A create of a node whose marks are spent is a retryable refusal.
 expect_refused() { # <label>
   local label="$1" answer id
-  answer="$(tenant --attempts 1 sandbox create --template acceptance --mem-mib 512 2>&1)"
+  answer="$(tenant --attempts 1 sandbox create --template acceptance --vcpus 1 --mem-mib 512 2>&1)"
   printf '== %s\n%s\n' "${label}" "${answer}" >> "${report_dir}/cli.log"
   id="$(sandbox_id <<< "${answer}")"
   if [[ -n "${id}" ]]; then

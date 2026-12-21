@@ -587,7 +587,7 @@ node_config() { # <index>: the node's file, from the shipped example by editing 
   link="$(node_link "$k")"
   run="$(node_run "$k")"
   data="${mount_dir}/${stem}/data"
-  mkdir -p "${data}" "${run}" "${mount_dir}/${stem}/audit"
+  mkdir -p "${data}" "${run}"
   # A short name for the data directory: a guest's sockets live under it, and a unix socket path
   # holds 107 bytes.
   ln -sfn "${data}" "${link}"
@@ -620,13 +620,16 @@ node_config() { # <index>: the node's file, from the shipped example by editing 
   acc_toml_drop "${toml}" template.artifacts
   acc_toml_set "${toml}" network deny_always_file "$(toml_str "${config_dir}/deny.always")"
   acc_toml_set "${toml}" network internal_allow_file "$(toml_str "${config_dir}/internal-allow.list")"
+  # The example names a production host's disk volumes: this node measures its scratch alone.
+  acc_toml_drop "${toml}" capacity.disk.volumes
+  acc_toml_set "${toml}" capacity.disk node_reserve_mib 0
   acc_toml_set "${toml}" network.ingress listen "$(toml_str "127.0.0.1:$(node_ingress_port "$k")")"
   acc_toml_set "${toml}" network.ingress advertise "$(toml_str "127.0.0.1:$(node_ingress_port "$k")")"
   acc_toml_set "${toml}" network.ingress forwarded_metadata_key_file "$(toml_str "${secrets}/ingress-forwarding-key")"
   acc_toml_set "${toml}" network.ingress transport '"loopback-cleartext"'
   acc_toml_drop "${toml}" network.ingress.tls
   acc_toml_set "${toml}" network.native dns_resolver "$(toml_str "${dns_resolver}")"
-  acc_toml_set "${toml}" network.audit file "$(toml_str "${mount_dir}/${stem}/audit/egress-audit.jsonl")"
+  acc_toml_set "${toml}" network.audit file "$(toml_str "${run}/net/egress-audit.jsonl")"
   acc_native_plane "${toml}" "${k}"
   # The network process's account is named before any process starts.
   acc_net_unit_prepare "${toml}" "${k}"
@@ -735,6 +738,9 @@ start_api() {
     "${bin}/agentrun-api-server" --config "${config_dir}/api-server.toml"
   acc_wait_port "${api_port}" api-server 120 \
     || acc_die "the API server did not listen: $(tail -n 3 "${report_dir}/api-server.log" | tr '\n' ' ')"
+}
+# An API server is ready once one live node is admitted, so after node-a runs.
+api_ready() {
   acc_wait_ready "${api_port}" api-server 120 \
     || acc_die "the API server is not ready: $(tail -n 3 "${report_dir}/api-server.log" | tr '\n' ' ')"
 }
@@ -872,11 +878,14 @@ tenant_id="$(acc_register_tenant "${store_url}" "${secrets}/store-token" "${tena
 other_id="$(acc_register_tenant "${store_url}" "${secrets}/store-token" "${other_name}")"
 [[ "${other_id}" =~ ^[a-z0-9]{8}$ ]] || acc_die "the store drew no ID for the tenant ${other_name}: ${other_id}"
 acc_note "tenants: ${tenant_name} ${tenant_id}, ${other_name} ${other_id}"
+# A version boots its tools release's kernel for the backend: the release carries this run's.
+ACC_TOOLS_KERNELS="${ACC_TOOLS_KERNELS:-firecracker:$(uname -m):${kernel}}"
 acc_tools_release "${bin}" "${origin_toml}" "${store_url}" "${secrets}/store-admin-token" template-tools \
   || acc_die "the tools release template-tools was not stored, staged and activated"
 start_api
 start_admin
 start_node 0
+api_ready
 acc_note "the cell is up: API ${api_url}, store ${store_url}, ${node_ids[0]} at $(node_url 0); ${node_ids[1]} waits"
 
 # ---------------------------------------------------------------------------------------------
@@ -902,13 +911,14 @@ section_registration() {
   acc_expect "drill-base: the same manifest again answers the version that holds it" 200 "${st}"
   acc_expect "drill-base: the same version" 1 "$(jv "${last}" version)"
 
-  # Versions, on a name of their own: an empty 8 MiB filesystem is a second manifest.
+  # Versions, on a name of their own: an empty filesystem of the builder's
+  # smallest disk, 16 MiB, is a second manifest.
   local small="${work}/small.ext4" small_reg="${regs_dir}/drill-small.json"
-  truncate -s 8M "${small}" && mkfs.ext4 -q -F -b 4096 "${small}" || acc_die "the 8 MiB filesystem was not made"
+  truncate -s 16M "${small}" && mkfs.ext4 -q -F -b 4096 "${small}" || acc_die "the 16 MiB filesystem was not made"
   ACC_OVERLAY_TENANT="${tenant_id}" acc_overlay_root "${small}" "${mount_dir}/overlay-drill-small" "${bin}" \
-    || acc_die "the 8 MiB filesystem did not become an overlay root"
+    || acc_die "the 16 MiB filesystem did not become an overlay root"
   upload drill-small "${small_reg}" \
-    || acc_die "the 8 MiB root was not uploaded: $(tail -n 2 "${report_dir}/upload-drill-small.log" | tr '\n' ' ')"
+    || acc_die "the 16 MiB root was not uploaded: $(tail -n 2 "${report_dir}/upload-drill-small.log" | tr '\n' ' ')"
   register drill-versions "${base_reg}"
   acc_expect "drill-versions: the rootfs is version 1" 1 "$(jv "${last}" version)"
   register drill-versions "${small_reg}"

@@ -488,7 +488,7 @@ local_node_edits() { # <toml>
   acc_toml_set "${toml}" network.ingress transport '"loopback-cleartext"'
   acc_toml_drop "${toml}" network.ingress.tls
   acc_toml_set "${toml}" network internal_allow_file "\"${config}/internal-allow.list\""
-  acc_toml_set "${toml}" network.audit file "\"${mount_dir}/node/egress-audit.jsonl\""
+  acc_toml_set "${toml}" network.audit file "\"${mount_dir}/run/net/egress-audit.jsonl\""
   acc_toml_drop "${toml}" capacity.disk.volumes
   acc_toml_set "${toml}" capacity.disk node_reserve_mib 0
   acc_toml_set "${toml}" hydration dirs "[\"${data}/hydrated\"]"
@@ -513,6 +513,9 @@ acc_toml_set "${node_toml}" artifact_storage.origin kind '"filesystem"'
 acc_toml_set "${node_toml}" artifact_storage.origin id "\"${origin_id}\""
 acc_toml_set "${node_toml}" artifact_storage.origin root "\"${origin_root}\""
 acc_toml_drop "${node_toml}" template.artifacts
+# The drive-booted source boots its images as drives; the example's automatic choice maps them as
+# pmem on a node that holds them decoded. The restart below turns the mapping on.
+acc_toml_set "${node_toml}" remote_block lower_dax '"off"'
 acc_toml_set "${node_toml}" network deny_always_file "\"${config}/deny.always\""
 acc_toml_set "${node_toml}" network.ingress listen "\"127.0.0.1:${ingress_port}\""
 acc_toml_set "${node_toml}" network.ingress advertise "\"127.0.0.1:${ingress_port}\""

@@ -745,7 +745,9 @@ restart_node() { # [command to run while the node is down...]
 # beside a live one would contend for the same backings.
 start_remote() {
   local running i
-  running=$(cat "${run_dir}/node-remote.pid" 2>/dev/null)
+  # The record holds the pid and its start time: the library reads it, and a pid another
+  # process took since reads as none.
+  running=$(_acc_pid_of node-remote 2>/dev/null)
   for ((i = 0; i < 40; i++)); do
     [[ -n ${running} ]] && kill -0 "${running}" 2>/dev/null || break
     sleep 0.25
@@ -906,6 +908,7 @@ write_node_file() {
   acc_toml_set "${f}" network.ingress transport '"loopback-cleartext"'
   acc_toml_drop "${f}" network.ingress.tls
   acc_toml_set "${f}" network internal_allow_file "\"${config_dir}/internal-allow.list\""
+  acc_toml_set "${f}" network.audit file "\"${run_dir}/net/egress-audit.jsonl\""
   acc_toml_set "${f}" artifact_storage.origin root "\"${origin}\""
   acc_toml_set "${f}" hydration dirs "[\"${data}/hydrated\"]"
   acc_toml_set "${f}" remote_block sparse_cache_dir "\"${data}/sparse-chunks\""
@@ -1455,10 +1458,13 @@ step_16() {
   kill_sandbox "${extra_guests[0]:-}"
   await_value "step 16: no memory backing is left" 0 30 memory_backings
   await_value "step 16: no lease is left" 0 20 leases
+  # Each restore by its own pid: a bare wait would also wait for the node's processes.
+  local -a restores=()
   for i in 1 2 3 4; do
     (restore_raw fourth '["served", "assembled"]' > "${ops}/parallel-${i}.id") &
+    restores+=("$!")
   done
-  wait
+  wait "${restores[@]}"
   for i in 1 2 3 4; do
     id=$(head -n 1 "${ops}/parallel-${i}.id" 2>/dev/null)
     [[ -n ${id} ]] && ids+=("${id}")

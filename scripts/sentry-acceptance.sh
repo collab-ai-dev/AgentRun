@@ -233,7 +233,7 @@ nf_fit_node_file() { # <node file>
   acc_toml_drop "${file}" network.ingress.tls
   : > "${config_dir}/internal-allow.list"
   acc_toml_set "${file}" network internal_allow_file "\"${config_dir}/internal-allow.list\""
-  acc_toml_set "${file}" network.audit file "\"${data_dir}/egress-audit.jsonl\""
+  acc_toml_set "${file}" network.audit file "\"${mount_dir}/run/net/egress-audit.jsonl\""
   acc_toml_drop "${file}" capacity.disk.volumes
   acc_toml_set "${file}" capacity.disk node_reserve_mib 0
   acc_toml_set "${file}" hydration dirs '[]'

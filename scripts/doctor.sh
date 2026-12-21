@@ -11,6 +11,7 @@
 #
 # Environment (each optional):
 #   AGENTRUN_CONFIG          a node file; the node's own doctor reads its settings (--config wins)
+#                            and runs only with one: without it, it would judge settings no node has
 #   AGENTRUN_DATA_DIR        the node's data directory [/var/lib/agentrun]
 #   AGENTRUN_ARTIFACT_ROOT   the node's artifact root [<data dir>/artifacts]
 #   AGENTRUN_ACCEPTANCE_BIN  where agentrund is [${CARGO_TARGET_DIR:-<tree>/target}/release]
@@ -414,9 +415,12 @@ elif command -v agentrund > /dev/null 2>&1; then
 fi
 if [ -z "${agentrund}" ]; then
     record WARN agentrund "no agentrund in ${bin} or on PATH: the node's own doctor did not run"
+elif [ -z "${config}" ]; then
+    # Without a node file the node's doctor judges its defaults: no binaries, no VMM account, no
+    # network profile, which every host refuses. A drill runs it with the file it then writes.
+    record WARN agentrund "no node file is named: the node's own doctor did not run"
 else
-    args=(--doctor --json)
-    [ -z "${config}" ] || args+=(--config "${config}")
+    args=(--doctor --json --config "${config}")
     status=0
     "${agentrund}" "${args[@]}" > "${node_report}" 2> "${node_report}.err" || status=$?
     if ! python3 -I -c 'import json, sys; json.load(open(sys.argv[1]))' "${node_report}" 2> /dev/null; then

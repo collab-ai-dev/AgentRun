@@ -247,7 +247,7 @@ chv_fit_node_file() { # <node file>
   acc_toml_drop "${file}" network.ingress.tls
   : > "${config_dir}/internal-allow.list"
   acc_toml_set "${file}" network internal_allow_file "\"${config_dir}/internal-allow.list\""
-  acc_toml_set "${file}" network.audit file "\"${data_dir}/egress-audit.jsonl\""
+  acc_toml_set "${file}" network.audit file "\"${mount_dir}/run/net/egress-audit.jsonl\""
   acc_toml_drop "${file}" capacity.disk.volumes
   acc_toml_set "${file}" capacity.disk node_reserve_mib 0
   acc_toml_set "${file}" hydration dirs '[]'
@@ -609,7 +609,10 @@ fi
 # over the disk must clear the marker the mount left on it.
 if [[ -n "${ls_restore}" ]]; then
   root_opts="$(guest "${ls_restore}" cat /proc/mounts | awk '$2 == "/" { o = $4 } END { print o }')"
-  acc_expect "the root's overlay is volatile" volatile "$(chv_has_option "${root_opts}" volatile)"
+  # A kernel that names the overlay's sync mode spells the option fsync=volatile.
+  root_volatile="$(chv_has_option "${root_opts}" volatile \
+    || chv_has_option "${root_opts}" fsync=volatile)"
+  acc_expect "the root's overlay is volatile" volatile "${root_volatile#fsync=}"
   succeeds "a marker is written with no sync" guest "${ls_restore}" sh -c "echo unsynced-${ls_restore} > /root/unsynced-marker"
   succeeds "a sandbox pauses to its disk alone" tenant pause "${ls_restore}" --kind filesystem-only
   succeeds "a sandbox paused to its disk resumes by a boot" tenant resume "${ls_restore}"

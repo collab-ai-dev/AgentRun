@@ -1332,7 +1332,7 @@ node_config() { # <index>: the node's file, from the shipped example by editing 
   link="$(node_link "$k")"
   run="$(node_run "$k")"
   data="${mount_dir}/${stem}/data"
-  mkdir -p "${data}" "${run}" "${mount_dir}/${stem}/audit"
+  mkdir -p "${data}" "${run}"
   ln -sfn "${data}" "${link}"
   cp deploy/agentrund.example.toml "${toml}"
   acc_node_dirs "${toml}" "${link}" ${ACC_DELTA_ROOT:+"${ACC_DELTA_ROOT}/${stem}"}
@@ -1386,6 +1386,9 @@ node_config() { # <index>: the node's file, from the shipped example by editing 
   acc_toml_drop "${toml}" template.artifacts
   acc_toml_set "${toml}" network deny_always_file "$(toml_str "${config_dir}/deny.always")"
   acc_toml_set "${toml}" network internal_allow_file "$(toml_str "${config_dir}/internal-allow.list")"
+  # The example names a production host's disk volumes: this node measures its scratch alone.
+  acc_toml_drop "${toml}" capacity.disk.volumes
+  acc_toml_set "${toml}" capacity.disk node_reserve_mib 0
   acc_toml_set "${toml}" network.ingress listen "$(toml_str "127.0.0.1:$(node_ingress_port "$k")")"
   acc_toml_set "${toml}" network.ingress advertise "$(toml_str "127.0.0.1:$(node_ingress_port "$k")")"
   acc_toml_set "${toml}" network.ingress forwarded_metadata_key_file "$(toml_str "${secrets}/ingress-forwarding-key")"
@@ -1401,7 +1404,7 @@ node_config() { # <index>: the node's file, from the shipped example by editing 
   acc_toml_set "${toml}" network.native dns_resolver "$(toml_str "${dns_resolver}")"
   acc_toml_set "${toml}" network.native policy_directory "$(toml_str "${config_dir}/egress-policies")"
   acc_toml_set "${toml}" network.native guest_profile "$(toml_str "${guest_profile}")"
-  acc_toml_set "${toml}" network.audit file "$(toml_str "${mount_dir}/${stem}/audit/egress-audit.jsonl")"
+  acc_toml_set "${toml}" network.audit file "$(toml_str "${run}/net/egress-audit.jsonl")"
   acc_native_plane "${toml}" "${k}"
   # The network process's account is named before any process starts: the warm drill's
   # running-configuration check compares a process's start with its file's modification time.
@@ -1731,12 +1734,19 @@ stop_store() {
 }
 
 api_log() { if [[ "${1:-1}" == 2 ]]; then echo "${report_dir}/api-server-2.log"; else echo "${report_dir}/api-server.log"; fi; }
-start_api() { # [replica 1|2]
+# An API server is ready once one live node is admitted: the cell's first start waits for it to
+# listen (listen), and for it to be ready after its first node runs (api_ready).
+start_api() { # [replica 1|2] [listen]
   local replica="${1:-1}" name=api-server f="${config_dir}/api-server.toml" port="${api_port}"
   if [[ "${replica}" == 2 ]]; then name=api-server-2; f="${config_dir}/api-server-2.toml"; port="${api2_port}"; fi
   acc_start "${name}" "$(api_log "${replica}")" env RUST_LOG=agentrun=info,agentrun_cp_api::migration=debug,warn \
     "${bin}/agentrun-api-server" --config "${f}"
   acc_wait_port "${port}" "${name}" 120 || acc_die "${name} did not listen: $(tail -3 "$(api_log "${replica}")" | tr '\n' ' ')"
+  [[ "${2:-}" == listen ]] || api_ready "${replica}"
+}
+api_ready() { # [replica 1|2]
+  local replica="${1:-1}" name=api-server port="${api_port}"
+  if [[ "${replica}" == 2 ]]; then name=api-server-2; port="${api2_port}"; fi
   acc_wait_ready "${port}" "${name}" 120 || acc_die "${name} is not ready: $(tail -3 "$(api_log "${replica}")" | tr '\n' ' ')"
 }
 stop_api() { # [replica]
@@ -1776,7 +1786,8 @@ node_env() { # <index>: the environment of the node's processes
   local -a envs=()
   (( toolkits )) && envs+=(SSL_CERT_FILE="${work}/ca-bundle.pem")
   [[ -n "${rclone}" ]] && envs+=(PATH="$(dirname "$(readlink -f "${rclone}")"):${PATH}" AGENTRUN_RCLONE="$(readlink -f "${rclone}")")
-  printf '%s\n' "${envs[@]}"
+  # Nothing at all when it is empty: printf with no argument still prints its newline.
+  if (( ${#envs[@]} > 0 )); then printf '%s\n' "${envs[@]}"; fi
 }
 
 start_remote() { # <index>
@@ -2266,13 +2277,21 @@ if (( toolkits )); then
   status_is "the store takes the toolkit source allowlist" 200 "${status}"
 fi
 (( live_mounts || s3_origin )) && start_s3
+# A version boots its tools release's kernel for the backend: the release carries this run's.
+if [[ -n "${cloud_hv}" ]]; then
+  ACC_TOOLS_KERNELS="${ACC_TOOLS_KERNELS:-cloud-hv:$(uname -m):${cloud_hv_kernel}}"
+else
+  ACC_TOOLS_KERNELS="${ACC_TOOLS_KERNELS:-firecracker:$(uname -m):${kernel}}"
+fi
 acc_tools_release "${bin}" "${origin_toml}" "${store_url}" "${secrets}/store-admin-token" cell-tools \
   || acc_die "the tools release cell-tools was not stored, staged and activated"
-start_api 1
-(( api_replicas )) && start_api 2
+start_api 1 listen
+(( api_replicas )) && start_api 2 listen
 start_admin
 admin_started=1
 start_node 0
+api_ready 1
+(( api_replicas )) && api_ready 2
 start_proxy
 acc_note "the cell is up: store ${store_url}, API ${api_url}, proxy ${proxy_url}, ${node_ids[0]} at $(node_url 0)"
 
