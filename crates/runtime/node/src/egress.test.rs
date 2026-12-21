@@ -162,6 +162,26 @@ fn a_failed_candidate_is_not_tried_again_and_the_active_version_serves_on() {
     assert!(supervisor.assign(execution(1)).is_ok());
 }
 
+/// A refused start may leave its unit behind (a service manager that made the unit and saw its
+/// first start fail restarts it by its policy), and the group's record is the only thing that
+/// names it: the unit is stopped before the record goes.
+#[test]
+fn a_refused_start_stops_the_unit_it_may_have_left() {
+    let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let launches = Arc::new(Launches::default());
+    let supervisor = supervisor(dir.path(), &launches, 1);
+    *launches.refuse.lock() = true;
+    supervisor.offer_version(version(1));
+    assert_eq!(supervisor.prepare_all(), 0);
+    let stopped = launches.stopped.lock().clone();
+    assert_eq!(stopped.len(), 1, "the refused group's unit is stopped");
+    assert!(stopped[0].starts_with("agentrun-egress-"));
+    let records = std::fs::read_dir(dir.path().join("groups"))
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(records, 0, "no record outlives the refused start");
+}
+
 #[test]
 fn a_restart_takes_every_recorded_group_back_under_its_version() {
     let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());

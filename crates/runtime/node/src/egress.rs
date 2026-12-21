@@ -397,6 +397,12 @@ impl EgressSupervisor {
         // The record first: a restart finds every group that could hold an execution.
         self.write_record(&record)?;
         if let Err(error) = self.launcher.start(&record) {
+            // A refused start may have left its unit, restarting by its policy, and the record
+            // is the only thing that names it: the unit is stopped before the record goes.
+            if let Err(stop) = self.launcher.stop(&record.unit) {
+                let unit = &record.unit;
+                tracing::warn!(%unit, error = %stop, "a refused egress worker did not stop");
+            }
             let _ = std::fs::remove_file(self.groups_dir().join(format!("{id}.json")));
             if candidate {
                 let mut state = self.state.lock();
