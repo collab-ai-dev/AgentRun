@@ -21,7 +21,7 @@ use agentrun_identity::{OperationId, SchedulerInstanceId};
 use agentrun_placement_wire::placement::v1 as wire;
 use agentrun_scheduling::{
     DomainId, MAX_ANSWERS_PER_TURN, NODE_MAILBOX_CAPACITY, NodeKey, PlacementSettings, Round,
-    TenantTerms, Turn, UnixMs, WaitTicket, Wake, WarmKeyText, engine_ready,
+    StockKey, TenantTerms, Turn, UnixMs, WaitTicket, Wake, engine_ready,
 };
 use ahash::{AHashMap, AHashSet};
 use arc_swap::ArcSwap;
@@ -48,6 +48,7 @@ use crate::metrics::{PLACEMENT_METRICS, Requeue, Resync, TurnPart};
 use crate::nodes::{LastList, NodeList};
 use crate::redeem::{Redeem, Redemption};
 use crate::slot::{FactReader, Inbox, Read, Slot, Update};
+use crate::takes::{Reservation, StockCount, TakeAnswer, TakeBoard};
 use crate::view::{NodeView, Pulse, RangeInventory};
 use crate::wait::{OfferWait, WaitEvent, WaitStep};
 use agentrun_fact_wire::Gap;
@@ -256,6 +257,7 @@ struct Shared<D: NodeDialer> {
     published: Published,
     board: FaultBoard,
     claims: InFlightClaims,
+    takes: TakeBoard,
     dialer: D,
     keyring: Arc<dyn Keyring>,
     membership: Arc<dyn Membership>,
@@ -293,6 +295,7 @@ impl<D: NodeDialer> Shared<D> {
             },
             board: FaultBoard::new(),
             claims: InFlightClaims::new(),
+            takes: TakeBoard::new(),
             dialer: parts.dialer,
             keyring: parts.keyring,
             membership: parts.membership,
@@ -333,19 +336,6 @@ impl<D: NodeDialer> Drop for PlacementWorker<D> {
             connection.task.abort();
         }
     }
-}
-
-/// One node's warm stock of one key of a tenant, as the node last reported it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WarmHeld {
-    /// The node.
-    pub node: NodeKey,
-    /// The key.
-    pub key: String,
-    /// Idle stock ready to take.
-    pub ready: u64,
-    /// Stock being built.
-    pub creating: u64,
 }
 
 /// The parts a worker runs over.
@@ -406,19 +396,37 @@ impl<D: NodeDialer> PlacementWorker<D> {
             )
     }
 
-    /// The warm stock of `tenant` each live, undrained node last reported, by key.
-    pub fn warm_stock(&self, tenant: agentrun_identity::TenantId) -> Vec<WarmHeld> {
-        let now = self.shared.clock.now();
-        self.shared.view.with(|view| warm_held(view, tenant, now))
+    /// Reserves one sandbox of `key` for the take of `operation` at the best node that holds one
+    /// and is not among `asked`; its answer is told with [`PlacementWorker::take_answered`].
+    pub fn reserve_stock(
+        &self,
+        key: &StockKey,
+        operation: OperationId,
+        asked: &[NodeKey],
+    ) -> Option<Reservation> {
+        let shared = &self.shared;
+        let now = shared.clock.now();
+        shared
+            .takes
+            .reserve(&shared.board, key, &operation, asked, now)
     }
 
-    /// Counts one sandbox this replica took of `held`, stock of `tenant` that
-    /// [`PlacementWorker::warm_stock`] answered, until its node reports it gone.
-    pub fn stock_taken(&self, tenant: agentrun_identity::TenantId, held: &WarmHeld) {
-        let now = self.shared.clock.now();
-        self.shared
-            .view
-            .with(|view| count_take(view, &self.shared.claims, tenant, held, now));
+    /// What the node of `reservation` answered the take it was made for.
+    pub fn take_answered(&self, reservation: Reservation, answer: TakeAnswer) {
+        let shared = &self.shared;
+        shared
+            .takes
+            .answered(&shared.board, reservation, answer, shared.clock.now());
+    }
+
+    /// The idle stock of `key` the live, undrained nodes last reported.
+    pub fn stock_count(&self, key: &StockKey) -> StockCount {
+        self.shared.takes.count(key, self.shared.clock.now())
+    }
+
+    /// The live, undrained nodes that report any stock of `key`.
+    pub fn stock_nodes(&self, key: &StockKey) -> Vec<NodeKey> {
+        self.shared.takes.nodes(key, self.shared.clock.now())
     }
 
     /// Whether the operator's drain of `node` held in the last round, as its live stream stated
@@ -505,53 +513,6 @@ fn stopped() -> Outcome {
     )))
 }
 
-/// Counts a take of `held` in `claims`, unless `view` holds a report that shows it already: one
-/// may come before the take's own answer.
-fn count_take(
-    view: &NodeView,
-    claims: &InFlightClaims,
-    tenant: agentrun_identity::TenantId,
-    held: &WarmHeld,
-    now: UnixMs,
-) {
-    let (Ok(key), Some(state)) = (WarmKeyText::parse(&held.key), view.state(&held.node)) else {
-        return;
-    };
-    let key = (tenant, key);
-    let ready = state.warm().get(&key).map_or(0, |stock| stock.ready);
-    if ready >= held.ready {
-        claims.take(&held.node, key, state.state_seq(), now);
-    }
-}
-
-/// The idle stock of `tenant` on the nodes that can serve a take at `now`: live ones that do not
-/// drain.
-fn warm_held(view: &NodeView, tenant: agentrun_identity::TenantId, now: UnixMs) -> Vec<WarmHeld> {
-    let mut held = Vec::new();
-    for node in view.membership() {
-        if !view.is_live_at(node, now) {
-            continue;
-        }
-        let Some(state) = view.state(node) else {
-            continue;
-        };
-        if state.host().is_some_and(|host| host.draining) {
-            continue;
-        }
-        for ((owner, key), stock) in state.warm().iter() {
-            if *owner == tenant {
-                held.push(WarmHeld {
-                    node: node.clone(),
-                    key: key.as_str().to_owned(),
-                    ready: stock.ready,
-                    creating: stock.creating,
-                });
-            }
-        }
-    }
-    held
-}
-
 /// Tells the door when a caller stops waiting, however it stops.
 struct Leaves<D: NodeDialer> {
     operation: OperationId,
@@ -636,6 +597,7 @@ fn close<D: NodeDialer>(shared: &Shared<D>, key: &NodeKey) {
     }
     shared.view.with(|view| {
         view.detach(key);
+        shared.takes.withdraw(key);
         tell_detached(shared, key);
     });
     forget(shared, key);
@@ -681,6 +643,7 @@ impl<D: NodeDialer> Drop for ChannelEnd<D> {
         let current = shared.view.with(|view| {
             let current = view.ended(&slot.node, &slot.pulse);
             if current {
+                shared.takes.withdraw(&slot.node);
                 tell_detached(shared, &slot.node);
             }
             current
@@ -721,9 +684,11 @@ async fn connect<D: NodeDialer>(shared: &Arc<Shared<D>>, target: NodeTarget) -> 
     .await
     .map_err(too_long)??;
     let (mailbox, mailbox_rx) = mpsc::channel(NODE_MAILBOX_CAPACITY);
-    let pulse = shared
-        .view
-        .with(|view| view.attach(target.key.clone(), shared.clock.now()));
+    let pulse = shared.view.with(|view| {
+        let pulse = view.attach(target.key.clone(), shared.clock.now());
+        shared.takes.open(target.key.clone(), pulse.clone());
+        pulse
+    });
     // The loop starts once its connection is registered, so its end always finds it.
     let (registered, registered_rx) = oneshot::channel();
     let end = ChannelEnd {
@@ -916,21 +881,21 @@ async fn apply_facts<D: NodeDialer>(
 
 fn apply_update<D: NodeDialer>(shared: &Shared<D>, slot: &Slot, update: Update) {
     let full = update.full;
-    let state_seq = update.facts.state.state_seq();
-    let taken = shared.view.with(|view| {
-        let taken = view.put(&slot.node, &slot.pulse, update, shared.clock.now());
-        if taken && full {
+    let stock = shared.view.with(|view| {
+        if !view.put(&slot.node, &slot.pulse, update, shared.clock.now()) {
+            return None;
+        }
+        if full {
             let _ = shared
                 .results
                 .send(Turned::Event(Box::new(NodeEvent::Attached {
                     node: slot.node.clone(),
                 })));
         }
-        taken
+        view.stock_view(&slot.node)
     });
-    // After the view: a take is counted twice for a moment, and never not at all.
-    if taken {
-        shared.claims.settle_takes(&slot.node, state_seq);
+    if let Some(stock) = stock {
+        shared.takes.publish(&slot.node, stock);
     }
 }
 
@@ -1014,6 +979,7 @@ fn turn<D: NodeDialer>(
                 view,
                 board: &shared.board,
                 claims: &shared.claims,
+                takes: &shared.takes,
             };
             match turned {
                 Turned::Result(result) => engine.apply_result(*result, &mut ctx, now),
@@ -1046,6 +1012,7 @@ fn turn<D: NodeDialer>(
                 view,
                 board: &shared.board,
                 claims: &shared.claims,
+                takes: &shared.takes,
             };
             let cell = engine.look(&mut ctx, now);
             publish(&shared.published, view);
@@ -1113,7 +1080,12 @@ async fn dispatch<D: NodeDialer>(shared: Arc<Shared<D>>, order: Order) {
         })),
     );
     // The order goes with the choice: the node list is not held while a node is asked.
-    let choice = order.choose(&shared.board, &shared.claims, shared.clock.now());
+    let choice = order.choose(
+        &shared.board,
+        &shared.claims,
+        &shared.takes,
+        shared.clock.now(),
+    );
     if choice.then.is_some() && shared.door.has_left(operation) {
         let unsent = choice.withdraw(Requeue::ChannelEnded, &shared.claims);
         end.with(Turned::Result(Box::new(unsent)));

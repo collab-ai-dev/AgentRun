@@ -28,6 +28,7 @@ use agentrun_scheduling::{
 use crate::nodes::HolderIndex;
 pub use crate::nodes::NodeList;
 use crate::slot::Update;
+use crate::takes::StockView;
 use agentrun_fact_wire::{DrainProgress, Facts, Inventory, NodeState};
 
 /// What admission reads of the view: taken once a round, and complete without it.
@@ -75,7 +76,8 @@ const REFRESH_EVERY_MS: u64 = 100;
 pub struct Pulse(Arc<AtomicU64>);
 
 impl Pulse {
-    fn new(at: UnixMs) -> Self {
+    /// Of a channel that opened at `at`.
+    pub fn new(at: UnixMs) -> Self {
         Pulse(Arc::new(AtomicU64::new(at.0)))
     }
 
@@ -693,6 +695,26 @@ impl NodeView {
     /// Whether a node is live at `now`, whether or not a round has looked at it since.
     pub fn is_live_at(&self, key: &NodeKey, now: UnixMs) -> bool {
         self.compute_live(key, now)
+    }
+
+    /// What the node of an open channel holds of idle stock, and what a take ranks it by.
+    pub fn stock_view(&self, key: &NodeKey) -> Option<StockView> {
+        let entry = self.nodes.get(key).filter(|entry| entry.facts.is_open())?;
+        let inventory = entry.facts.inventory.as_ref()?;
+        let state = &entry.facts.state;
+        let host = state.host().copied().unwrap_or_default();
+        Some(StockView {
+            pulse: entry.pulse.clone(),
+            silent_after_ms: self.silent_beats.saturating_mul(inventory.beat_ms),
+            stock: if inventory.traits.domain == self.domain {
+                state.warm().clone()
+            } else {
+                SharedMap::new()
+            },
+            draining: host.draining,
+            pressure: host.pressure,
+            traffic_degraded: host.traffic_degraded,
+        })
     }
 
     /// A node's beat, from its inventory.

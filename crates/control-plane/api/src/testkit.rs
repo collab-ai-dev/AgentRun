@@ -134,6 +134,31 @@ type CallKey = (String, String, String);
 type Call = (String, String, String, Option<Vec<u8>>);
 
 /// A scripted answer: its status, body and headers.
+/// What a node of the channel `pulse` reports of its idle stock: key, ready, being built.
+pub(crate) fn stock_of(
+    pulse: &agentrun_cp_placement::view::Pulse,
+    stock: impl IntoIterator<Item = (agentrun_scheduling::StockKey, u64, u64)>,
+) -> agentrun_cp_placement::takes::StockView {
+    agentrun_cp_placement::takes::StockView {
+        pulse: pulse.clone(),
+        silent_after_ms: 15_000,
+        stock: stock
+            .into_iter()
+            .map(|(key, ready, creating)| {
+                let held = agentrun_scheduling::WarmStock {
+                    ready,
+                    creating,
+                    oldest_ready_age_secs: None,
+                };
+                (key, held)
+            })
+            .collect(),
+        draining: false,
+        pressure: agentrun_scheduling::PressureLevel::Normal,
+        traffic_degraded: false,
+    }
+}
+
 type ScriptedAnswer = (http::StatusCode, Vec<u8>, Vec<(String, String)>);
 
 /// A transport that answers from a script, by origin, method and path (the query included), and

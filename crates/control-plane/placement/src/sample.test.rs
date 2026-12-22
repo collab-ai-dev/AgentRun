@@ -119,6 +119,7 @@ impl Fixture {
             demand: self.demand(op),
             tried: &self.tried,
             carried: &[],
+            taken: None,
         };
         let lookup = Lookup {
             board: &self.board,

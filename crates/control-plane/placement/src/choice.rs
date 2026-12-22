@@ -29,6 +29,7 @@ use crate::error::{Result, SchedulingSnafu, WireSnafu};
 use crate::metrics::{PLACEMENT_METRICS, Requeue};
 use crate::redeem::Redeem;
 use crate::sample::{Lookup, Probe, assess_node, sample};
+use crate::takes::TakeBoard;
 use crate::view::NodeList;
 
 /// One grant on its way out: everything its choice reads that the round knew.
@@ -70,11 +71,19 @@ impl Order {
     }
 
     /// Chooses at `now`. A direct create claims its room before anyone else can choose.
-    pub fn choose(self, board: &FaultBoard, claims: &InFlightClaims, now: UnixMs) -> Choice {
+    pub fn choose(
+        self,
+        board: &FaultBoard,
+        claims: &InFlightClaims,
+        takes: &TakeBoard,
+        now: UnixMs,
+    ) -> Choice {
+        let taken = self.create.stock_key().map(|key| takes.taken(key));
         let probe = Probe {
             demand: self.create.demand(self.grant.domain()),
             tried: &self.tried,
             carried: self.create.carried(),
+            taken: taken.as_ref(),
         };
         let lookup = Lookup {
             board,

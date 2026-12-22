@@ -45,6 +45,7 @@ use crate::metrics::{
 };
 use crate::redeem::Redeem;
 use crate::sample::census;
+use crate::takes::TakeBoard;
 use crate::track::{Filed, Track};
 use crate::view::{Cell, NodeList, NodeView, running_of};
 use agentrun_placement_wire::convert::{self, NodeRejection, NodeReply, Offer};
@@ -544,6 +545,8 @@ pub struct Context<'a> {
     pub board: &'a FaultBoard,
     /// The in-flight account.
     pub claims: &'a InFlightClaims,
+    /// The take board.
+    pub takes: &'a TakeBoard,
 }
 
 #[derive(Clone, Debug)]
@@ -3021,7 +3024,7 @@ impl PlacementEngine {
                 chosen.push(effect);
                 continue;
             };
-            let choice = order.choose(ctx.board, ctx.claims, now);
+            let choice = order.choose(ctx.board, ctx.claims, ctx.takes, now);
             self.apply_result(choice.told, ctx, now);
             chosen.append(&mut self.effects);
             chosen.extend(choice.then);

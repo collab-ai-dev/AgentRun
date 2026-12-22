@@ -12,6 +12,7 @@ use agentrun_cp_derived::Acquire;
 use agentrun_cp_placement::engine::{
     CreateKind, Outcome, PlaceRequest, Reason, StockTake, Unplaceable,
 };
+use agentrun_cp_placement::takes::{Reservation, TakeAnswer};
 use agentrun_domain::{Budget, ReturnMargin, Size, TtlSecs};
 use agentrun_error::{Condition, PublicAnswer, PublicCode};
 use agentrun_identity::{OperationId, SandboxId, TenantId, Uuid};
@@ -30,6 +31,9 @@ use crate::sim::{Phase, Simulation};
 
 /// How long an API server waits for a stock build.
 pub const STOCK_BUILD_TIMEOUT_MS: u64 = 30_000;
+
+/// The nodes a take asks at most.
+const TAKE_ASKS: usize = 3;
 
 /// When a take that was not answered is looked for at its node, from its exchange's end.
 const LOST_TAKE_LOOKS_MS: [u64; 3] = [250, 1_000, 3_000];
@@ -136,6 +140,10 @@ pub struct CreateRecord {
     pub acquired_at: Option<UnixMs>,
     /// The warm key it may take from.
     pub warm_key: Option<WarmKeyText>,
+    /// The sandbox of stock its take has reserved.
+    pub reserved: Option<Reservation>,
+    /// The nodes its take has asked.
+    pub asked: Vec<NodeKey>,
     /// The warm controller's build, for a stock build.
     pub stock: Option<StockBuild>,
     /// Repeats of a stock build's operation, answered with it.
@@ -233,6 +241,8 @@ impl Simulation {
                 charge: Charge::Nothing,
                 acquired_at: None,
                 warm_key: tenant.warm_key.clone(),
+                reserved: None,
+                asked: Vec::new(),
                 stock: None,
                 waiters: Vec::new(),
                 submitted: false,
@@ -251,39 +261,34 @@ impl Simulation {
             let wait = self.q.rng().between(1, timeout);
             self.q.at(now.plus(wait), Event::ClientLeave(operation));
         }
-        if let Some(key) = tenant.warm_key.clone()
-            && self.try_take(r, operation, tenant.id, key)
-        {
+        if self.try_take(operation) {
             return;
         }
         self.place(operation);
     }
 
-    /// Asks a node the replica sees holding idle stock of the key for a take; answers whether
-    /// one was asked.
-    fn try_take(
-        &mut self,
-        r: usize,
-        operation: OperationId,
-        tenant: TenantId,
-        key: WarmKeyText,
-    ) -> bool {
-        let view = self.replicas[r].view();
-        let holders: Vec<NodeKey> = view
-            .attached()
-            .filter(|node| view.is_live(node))
-            .filter(|node| {
-                view.state(node).is_some_and(|state| {
-                    let held = state.warm().get(&(tenant, key.clone()));
-                    held.is_some_and(|stock| stock.ready > 0)
-                })
-            })
-            .cloned()
-            .collect();
-        let Some(pick) = self.q.rng().pick(holders.len()) else {
+    /// Has a create's take ask the next node its replica sees holding idle stock of its key;
+    /// answers whether one was asked.
+    fn try_take(&mut self, operation: OperationId) -> bool {
+        let now = self.clock.now();
+        let Some(record) = self.creates.get_mut(&operation) else {
             return false;
         };
-        let node = holders[pick].clone();
+        let (r, generation) = record.replica;
+        let (Some(key), tenant) = (record.warm_key.clone(), record.tenant) else {
+            return false;
+        };
+        let replica = &self.replicas[r];
+        if !replica.up || replica.generation != generation || record.asked.len() == TAKE_ASKS {
+            return false;
+        }
+        let held = (tenant, key.clone());
+        let Some(reserved) = replica.reserve_stock(&held, &operation, &record.asked, now) else {
+            return false;
+        };
+        let node = reserved.node().clone();
+        record.asked.push(node.clone());
+        record.reserved = Some(reserved);
         self.stats.takes += 1;
         self.send_call(
             node,
@@ -297,7 +302,8 @@ impl Simulation {
         true
     }
 
-    /// A take's answer (`None` when the call got none): the taken sandbox, or on to placement.
+    /// A take's answer (`None` when the call got none): the taken sandbox, or on to the next node
+    /// that holds stock, and to placement.
     /// After a take that was not answered the create goes on under an operation of its own, and
     /// what the take took is looked for and killed.
     pub(crate) fn take_answered(
@@ -306,11 +312,20 @@ impl Simulation {
         node: &NodeKey,
         answer: Option<Option<SandboxId>>,
     ) {
-        let Some(record) = self.creates.get(&operation) else {
+        let now = self.clock.now();
+        let Some(record) = self.creates.get_mut(&operation) else {
             return;
         };
         let replica = record.replica;
         let waits = record.outcome.is_none();
+        if let Some(reserved) = record.reserved.take() {
+            let answer = match answer {
+                None => TakeAnswer::Unanswered,
+                Some(None) => TakeAnswer::NoneLeft,
+                Some(Some(_)) => TakeAnswer::Taken,
+            };
+            self.replicas[replica.0].take_answered(reserved, answer, now);
+        }
         match answer {
             None => {
                 let lost = LostTake {
@@ -335,7 +350,11 @@ impl Simulation {
                     },
                 );
             }
-            Some(None) if waits => self.place(operation),
+            Some(None) if waits => {
+                if !self.try_take(operation) {
+                    self.place(operation);
+                }
+            }
             Some(_) => {}
         }
     }
@@ -825,6 +844,8 @@ impl Simulation {
                 charge: Charge::Nothing,
                 acquired_at: None,
                 warm_key: Some(key),
+                reserved: None,
+                asked: Vec::new(),
                 stock: Some(StockBuild { slot }),
                 waiters: Vec::new(),
                 submitted: false,

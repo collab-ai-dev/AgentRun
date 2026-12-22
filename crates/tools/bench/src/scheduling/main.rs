@@ -1,7 +1,8 @@
 //! `agentrun-bench-scheduling`: the scheduler's benches. `cell` runs the production placement
 //! worker against production placement actors over mock ledgers and a simulated link, for up to
 //! thousands of nodes and several replicas, in wall or in virtual time; `round` is the cell that
-//! shows what an engine's rounds cost, `placement` times one placement's parts alone. Each writes its report as JSON (to `--output`, else
+//! shows what an engine's rounds cost, `placement` times one placement's parts alone, `threads`
+//! runs them on many threads at once. Each writes its report as JSON (to `--output`, else
 //! standard output) and in a few lines to standard error.
 //!
 //! Exit codes: 0 every check of the run held; 1 one did not; 2 the flags were refused; 3 the run
@@ -22,6 +23,7 @@ mod parts;
 mod readings;
 mod report;
 mod scenario;
+mod threads;
 
 use std::process::ExitCode;
 
@@ -87,6 +89,12 @@ fn run(cli: &Cli) -> Result<bool> {
         }
         Command::Placement(args) => {
             let report = parts::run(args)?;
+            eprintln!("{}", report.text());
+            store(cli, origin, report)?;
+            Ok(true)
+        }
+        Command::Threads(args) => {
+            let report = threads::run(args)?;
             eprintln!("{}", report.text());
             store(cli, origin, report)?;
             Ok(true)

@@ -87,15 +87,6 @@ fn sum_of(claims: &[Claim]) -> Arc<ResourceVector> {
     })
 }
 
-/// One sandbox this replica took of a node's idle stock, which no report of the node shows yet.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Taken {
-    key: StockKey,
-    /// The node's state the view held when the take was answered: a later one shows the take.
-    state_seq: u64,
-    expires: UnixMs,
-}
-
 type Shard = CachePadded<Mutex<AHashMap<NodeKey, AtNode>>>;
 
 /// The in-flight account.
@@ -104,7 +95,6 @@ pub struct InFlightClaims {
     shards: Vec<Shard>,
     /// How many claims all shards hold.
     claims: AtomicUsize,
-    taken: Mutex<AHashMap<NodeKey, Vec<Taken>>>,
     /// Held while a build of stock chooses its node and claims it.
     picks: Mutex<()>,
 }
@@ -123,7 +113,6 @@ impl InFlightClaims {
                 .map(|_| CachePadded::new(Mutex::new(AHashMap::new())))
                 .collect(),
             claims: AtomicUsize::new(0),
-            taken: Mutex::new(AHashMap::new()),
             picks: Mutex::new(()),
         }
     }
@@ -229,50 +218,11 @@ impl InFlightClaims {
             });
             self.claims.fetch_sub(ended, Ordering::AcqRel);
         }
-        self.taken.lock().retain(|_, of| {
-            of.retain(|take| now < take.expires);
-            !of.is_empty()
-        });
     }
 
     /// Ends every claim at a node that detached.
     pub fn forget(&self, node: &NodeKey) {
         self.retain(node, |_| false);
-        self.taken.lock().remove(node);
-    }
-
-    /// Counts a sandbox this replica took of `node`'s idle stock of `key`, where the view holds
-    /// the node's state `state_seq`: until a later state arrives, for at most [`STOCK_PICK_MS`].
-    pub fn take(&self, node: &NodeKey, key: StockKey, state_seq: u64, now: UnixMs) {
-        let mut taken = self.taken.lock();
-        let of = taken.entry(node.clone()).or_default();
-        of.retain(|take| now < take.expires);
-        of.push(Taken {
-            key,
-            state_seq,
-            expires: now.plus(STOCK_PICK_MS),
-        });
-    }
-
-    /// Ends the takes of `node`'s stock that its state `state_seq` shows.
-    pub fn settle_takes(&self, node: &NodeKey, state_seq: u64) {
-        let mut taken = self.taken.lock();
-        if let Some(of) = taken.get_mut(node) {
-            of.retain(|take| state_seq <= take.state_seq);
-            if of.is_empty() {
-                taken.remove(node);
-            }
-        }
-    }
-
-    /// The idle stock of `key` this replica took of `node` that no report of the node shows yet: a
-    /// take's replacement, placed at once, finds the node the take left short.
-    pub fn stock_taken(&self, node: &NodeKey, key: &StockKey, now: UnixMs) -> u64 {
-        self.taken.lock().get(node).map_or(0, |of| {
-            of.iter()
-                .filter(|take| take.key == *key && now < take.expires)
-                .count() as u64
-        })
     }
 
     /// The sum of the claims at `node`; none where nothing is on its way there.

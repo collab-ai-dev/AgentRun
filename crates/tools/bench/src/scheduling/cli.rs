@@ -30,6 +30,8 @@ pub(crate) enum Command {
     /// The cost of one placement's parts, on one thread: the choice of a node, the census of a
     /// shape, a report applied, the node list of a round.
     Placement(PartsArgs),
+    /// What many threads of a replica do at once: choices, takes of warm stock, reports.
+    Threads(ThreadsArgs),
 }
 
 /// The cell, its load and its faults. Durations are milliseconds; a range is `MIN:MAX`.
@@ -298,6 +300,21 @@ pub(crate) struct PartsArgs {
     /// The ended operations an engine remembers beside the one a round admits.
     #[arg(long, default_value_t = 500_000)]
     pub(crate) ended: usize,
+}
+
+/// The parts of a replica that many threads run at once.
+#[derive(Clone, Debug, Args)]
+pub(crate) struct ThreadsArgs {
+    #[arg(long, default_value_t = 5_000)]
+    pub(crate) nodes: u32,
+    #[arg(long, value_delimiter = ',', default_value = "1,2,4,8")]
+    pub(crate) threads: Vec<u32>,
+    /// The tenants each reporting node holds something of.
+    #[arg(long, default_value_t = 200)]
+    pub(crate) tenants: usize,
+    /// How long each part runs.
+    #[arg(long, default_value_t = 500)]
+    pub(crate) millis: u64,
 }
 
 /// The engine's rounds at several sizes of the cell.

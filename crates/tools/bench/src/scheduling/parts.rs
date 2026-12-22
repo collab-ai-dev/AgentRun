@@ -75,15 +75,15 @@ pub(crate) struct Sized {
 
 /// A node of the bench: its room, and its reports as production encodes them.
 pub(crate) struct Source {
-    key: NodeKey,
+    pub(crate) key: NodeKey,
     ledger: CapacityLedger,
     feed: StateFeed,
     stream: FeedStream,
     revision: u64,
     tenants: Vec<TenantId>,
     /// The replica's end of its channel, once it has one.
-    reader: FactReader,
-    pulse: Option<Pulse>,
+    pub(crate) reader: FactReader,
+    pub(crate) pulse: Option<Pulse>,
 }
 
 pub(crate) fn failed<E>(what: &'static str) -> impl FnOnce(E) -> crate::error::Error
@@ -168,6 +168,13 @@ impl Source {
         Ok(FactPayload::state(report))
     }
 
+    /// The report of a node one tenant of which moved.
+    pub(crate) fn moved(&mut self) -> Result<FactPayload> {
+        let tenant = self.tenants[self.revision as usize % self.tenants.len()];
+        self.hold(tenant, Charge::new(1, 0, 1, 0, 0))?;
+        self.report()
+    }
+
     /// Has the channel's reader read `payload` and `view` take what it made.
     fn feed(&mut self, view: &mut NodeView, payload: &FactPayload) -> Result<()> {
         let read = self
@@ -246,7 +253,7 @@ impl Creates {
         })
     }
 
-    fn demand(&self, operation: OperationId) -> CreateDemand<'_> {
+    pub(crate) fn demand(&self, operation: OperationId) -> CreateDemand<'_> {
         CreateDemand {
             operation,
             domain: &self.domain,
@@ -313,6 +320,7 @@ fn size(nodes: usize, args: &PartsArgs) -> Result<Sized> {
             demand: creates.demand(operation(round)),
             tried: &tried,
             carried: &[],
+            taken: None,
         };
         let reach = reach(pressure, 2, 2_048, &settings);
         black_box(sample(
@@ -344,6 +352,7 @@ fn size(nodes: usize, args: &PartsArgs) -> Result<Sized> {
             demand: creates.demand(operation(round)),
             tried: &tried,
             carried: &[],
+            taken: None,
         };
         let mut selector = Selector::new();
         for node in list.iter() {
@@ -395,6 +404,7 @@ fn size(nodes: usize, args: &PartsArgs) -> Result<Sized> {
             demand: creates.demand(operation(round)),
             tried: &tried,
             carried: &[],
+            taken: None,
         };
         let reach = reach(Pressure::Low, 2, 2_048, &settings);
         let sample = sample(&list, &probe, &seen, reach, AttemptSummary::default());

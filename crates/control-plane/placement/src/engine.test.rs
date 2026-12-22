@@ -35,6 +35,7 @@ struct Harness {
     view: testkit::FedView,
     board: FaultBoard,
     claims: InFlightClaims,
+    takes: TakeBoard,
 }
 
 impl Harness {
@@ -49,6 +50,7 @@ impl Harness {
             view: open_view(nodes, 0, UnixMs(0)),
             board: FaultBoard::new(),
             claims: InFlightClaims::new(),
+            takes: TakeBoard::new(),
         }
     }
 
@@ -57,6 +59,7 @@ impl Harness {
             view: &mut self.view,
             board: &self.board,
             claims: &self.claims,
+            takes: &self.takes,
         };
         self.engine.round(&mut ctx, UnixMs(now)).unwrap();
         self.engine.take_chosen(&mut ctx, UnixMs(now))
@@ -67,6 +70,7 @@ impl Harness {
             view: &mut self.view,
             board: &self.board,
             claims: &self.claims,
+            takes: &self.takes,
         };
         self.engine.apply_result(result, &mut ctx, UnixMs(now));
         self.engine.take_chosen(&mut ctx, UnixMs(now))
@@ -77,6 +81,7 @@ impl Harness {
             view: &mut self.view,
             board: &self.board,
             claims: &self.claims,
+            takes: &self.takes,
         };
         self.engine.apply_event(event, &mut ctx, UnixMs(now));
         self.engine.take_chosen(&mut ctx, UnixMs(now))
@@ -392,11 +397,21 @@ fn a_take_s_replacement_goes_to_the_node_the_take_left_short() {
                     .view
                     .apply(node, &testkit::stock_report(2, 128, "k1", 1), UnixMs(1))
                     .unwrap();
+                let stock = harness.view.stock_view(node).unwrap();
+                harness.takes.open(node.clone(), stock.pulse.clone());
+                harness.takes.publish(node, stock);
             }
             // No report shows the take when its replacement is placed: the nodes read alike.
-            harness
-                .claims
-                .take(&nodes[short], stock_key("k1"), 2, UnixMs(5));
+            let mut others = nodes.clone();
+            let short_of = others.remove(short);
+            let taken = harness.takes.reserve(
+                &harness.board,
+                &stock_key("k1"),
+                &operation(9),
+                &others,
+                UnixMs(5),
+            );
+            assert_eq!(taken.unwrap().node(), &short_of);
             harness
                 .engine
                 .submit(stock_build(1, "k1"), UnixMs(5))

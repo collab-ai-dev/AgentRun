@@ -11,11 +11,11 @@ use std::time::Duration;
 use agentrun_cp_placement::client::{Keyring, NodeDialer, NodeTarget};
 use agentrun_cp_placement::engine::{Outcome, PlaceRequest, Reason, Unplaceable};
 use agentrun_cp_placement::nodes::NodeList;
+use agentrun_cp_placement::takes::{Reservation, StockCount, TakeAnswer};
 use agentrun_cp_placement::view::RangeInventory;
-pub use agentrun_cp_placement::worker::WarmHeld;
 use agentrun_cp_placement::worker::{Membership, PlacementWorker, Strays};
 use agentrun_identity::{InstanceId, OperationId, SandboxId, TenantId};
-use agentrun_scheduling::{NodeKey, TenantTerms};
+use agentrun_scheduling::{NodeKey, StockKey, TenantTerms};
 
 use crate::error::{ApiError, Result};
 use crate::nodes::{NodeClient, NodeTable};
@@ -34,17 +34,34 @@ pub trait Placer: Send + Sync + std::fmt::Debug + 'static {
     /// Installs a tenant's fairness terms.
     fn set_terms(&self, tenant: TenantId, terms: TenantTerms) -> Result<()>;
 
-    /// The warm stock of `tenant` the live nodes last reported; none where the step reads no
-    /// facts.
-    fn warm_stock(&self, tenant: TenantId) -> Vec<WarmHeld> {
-        let _ = tenant;
-        Vec::new()
+    /// Reserves one idle sandbox of `key` for the take of `operation`, at the best node that
+    /// holds one and is not among `asked`; none where the step reads no facts. No other take is
+    /// given it, and the replacement of a take goes where the take left the stock short.
+    fn reserve_stock(
+        &self,
+        key: &StockKey,
+        operation: OperationId,
+        asked: &[NodeKey],
+    ) -> Option<Reservation> {
+        let _ = (key, operation, asked);
+        None
     }
 
-    /// Counts one sandbox taken of `held`, stock of `tenant` the step answered, until its node
-    /// reports it gone: the replacement of a take goes where the take left the stock short.
-    fn stock_taken(&self, tenant: TenantId, held: &WarmHeld) {
-        let _ = (tenant, held);
+    /// What the node of `reservation` answered.
+    fn take_answered(&self, reservation: Reservation, answer: TakeAnswer) {
+        let _ = (reservation, answer);
+    }
+
+    /// The idle stock of `key` the live nodes last reported.
+    fn stock_count(&self, key: &StockKey) -> StockCount {
+        let _ = key;
+        StockCount::default()
+    }
+
+    /// The live nodes that report any stock of `key`.
+    fn stock_nodes(&self, key: &StockKey) -> Vec<NodeKey> {
+        let _ = key;
+        Vec::new()
     }
 
     /// Whether the operator's drain of `node` holds, as its live fact stream last stated; none
@@ -97,12 +114,25 @@ impl<D: NodeDialer> Placer for WorkerPlacer<D> {
         self.worker.is_ready()
     }
 
-    fn warm_stock(&self, tenant: TenantId) -> Vec<WarmHeld> {
-        self.worker.warm_stock(tenant)
+    fn reserve_stock(
+        &self,
+        key: &StockKey,
+        operation: OperationId,
+        asked: &[NodeKey],
+    ) -> Option<Reservation> {
+        self.worker.reserve_stock(key, operation, asked)
     }
 
-    fn stock_taken(&self, tenant: TenantId, held: &WarmHeld) {
-        self.worker.stock_taken(tenant, held);
+    fn take_answered(&self, reservation: Reservation, answer: TakeAnswer) {
+        self.worker.take_answered(reservation, answer);
+    }
+
+    fn stock_count(&self, key: &StockKey) -> StockCount {
+        self.worker.stock_count(key)
+    }
+
+    fn stock_nodes(&self, key: &StockKey) -> Vec<NodeKey> {
+        self.worker.stock_nodes(key)
     }
 
     fn operator_drain(&self, node: &NodeKey) -> Option<bool> {

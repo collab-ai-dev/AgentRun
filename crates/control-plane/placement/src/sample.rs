@@ -19,6 +19,7 @@ use agentrun_scheduling::{
     Selector, Subject, UnixMs, assess, catalog_agrees, ranks_whole_list, settled_by_traits,
     spread_places, unmet_constraint, unmet_trait,
 };
+use ahash::AHashMap;
 
 use crate::board::FaultBoard;
 use crate::claims::InFlightClaims;
@@ -47,6 +48,8 @@ pub struct Probe<'a> {
     pub tried: &'a BTreeSet<NodeKey>,
     /// The subjects whose fault scores the create carries.
     pub carried: &'a [Subject],
+    /// Of the stock it builds, what takes left each node short of since its last report.
+    pub taken: Option<&'a AHashMap<NodeKey, u64>>,
 }
 
 /// What a create's walk came to.
@@ -72,7 +75,11 @@ pub fn assess_node(node: &NodeSnapshot, probe: &Probe<'_>, lookup: &Lookup<'_>) 
     let stock = probe.demand.stock_key.map(|key| {
         (
             lookup.claims.stock_sent(&node.key, key, lookup.now),
-            lookup.claims.stock_taken(&node.key, key, lookup.now),
+            probe
+                .taken
+                .and_then(|taken| taken.get(&node.key))
+                .copied()
+                .unwrap_or_default(),
         )
     });
     let (stock_sent, stock_taken) = stock.unwrap_or_default();

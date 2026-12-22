@@ -7,6 +7,7 @@ use std::time::Instant;
 use agentrun_cp_placement::board::FaultBoard;
 use agentrun_cp_placement::claims::InFlightClaims;
 use agentrun_cp_placement::engine::{Context, CreateKind, PlaceRequest, PlacementEngine};
+use agentrun_cp_placement::takes::TakeBoard;
 use agentrun_cp_placement::view::NodeView;
 use agentrun_identity::{OperationId, SchedulerInstanceId, TenantId};
 use agentrun_scheduling::{DomainId, PlacementSettings, TenantTerms};
@@ -33,6 +34,7 @@ struct Driven {
     view: NodeView,
     board: FaultBoard,
     claims: InFlightClaims,
+    takes: TakeBoard,
     tenant: TenantId,
     entered: usize,
 }
@@ -60,6 +62,7 @@ impl Driven {
             view: cell(nodes, 1, false)?.0,
             board: FaultBoard::new(),
             claims: InFlightClaims::new(),
+            takes: TakeBoard::new(),
             tenant,
             entered: 0,
         })
@@ -92,6 +95,7 @@ impl Driven {
             view: &mut self.view,
             board: &self.board,
             claims: &self.claims,
+            takes: &self.takes,
         };
         let began = Instant::now();
         let round = self.engine.round(&mut context, NOW);

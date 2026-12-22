@@ -16,12 +16,13 @@ use agentrun_cp_placement::engine::{
 };
 use agentrun_cp_placement::redeem::Redeem;
 use agentrun_cp_placement::slot::{FactReader, Read, Update};
+use agentrun_cp_placement::takes::{Reservation, TakeAnswer, TakeBoard};
 use agentrun_cp_placement::view::{NodeView, Pulse};
 use agentrun_cp_placement::wait::OfferWait;
 use agentrun_fact_wire::FactPayload;
 use agentrun_identity::{OperationId, SchedulerInstanceId, TenantId};
 use agentrun_scheduling::{
-    DomainId, MAX_COMMANDS_PER_TURN, NodeKey, PlacementSettings, ResourceVector, Round,
+    DomainId, MAX_COMMANDS_PER_TURN, NodeKey, PlacementSettings, ResourceVector, Round, StockKey,
     TenantTerms, Turn, UnixMs, Wake,
 };
 use snafu::ResultExt;
@@ -95,6 +96,7 @@ pub struct Replica {
     view: NodeView,
     board: FaultBoard,
     claims: InFlightClaims,
+    takes: TakeBoard,
     settings: PlacementSettings,
     started: UnixMs,
     last_round: UnixMs,
@@ -149,6 +151,7 @@ impl Replica {
             view: NodeView::new(DomainId::default_domain(), settings.node_silent_beats),
             board: FaultBoard::new(),
             claims: InFlightClaims::new(),
+            takes: TakeBoard::new(),
             settings,
             started: now,
             last_round: now,
@@ -268,9 +271,11 @@ impl Replica {
     /// A channel to `node` opened at `epoch`: its facts start over.
     pub fn attach(&mut self, node: NodeKey, epoch: u64, now: UnixMs) {
         self.dialing.remove(&node);
+        let pulse = self.view.attach(node.clone(), now);
+        self.takes.open(node.clone(), pulse.clone());
         let channel = Channel {
             epoch,
-            pulse: self.view.attach(node.clone(), now),
+            pulse,
             reader: FactReader::new(node.clone(), self.settings.node_silent_beats),
             waiting: None,
         };
@@ -282,10 +287,27 @@ impl Replica {
         self.channels.remove(node);
         self.dialing.remove(node);
         self.view.detach(node);
+        self.takes.withdraw(node);
         self.board.forget(&node.node_id);
         self.claims.forget(node);
         self.pending
             .push_back(Turned::Event(NodeEvent::Detached { node: node.clone() }));
+    }
+
+    /// Reserves a sandbox of `key` for a take, as the API server does before it asks a node.
+    pub fn reserve_stock(
+        &self,
+        key: &StockKey,
+        operation: &OperationId,
+        asked: &[NodeKey],
+        now: UnixMs,
+    ) -> Option<Reservation> {
+        self.takes.reserve(&self.board, key, operation, asked, now)
+    }
+
+    /// What a node answered to the take of `reservation`.
+    pub fn take_answered(&self, reservation: Reservation, answer: TakeAnswer, now: UnixMs) {
+        self.takes.answered(&self.board, reservation, answer, now);
     }
 
     /// The nodes it holds a channel to.
@@ -348,13 +370,15 @@ impl Replica {
         if let Some(channel) = self.channels.get_mut(&node)
             && let Some(update) = channel.waiting.take()
         {
-            let (full, state_seq) = (update.full, update.facts.state.state_seq());
+            let full = update.full;
             if self.view.put(&node, &channel.pulse, update, now) {
                 if full {
                     self.pending
                         .push_back(Turned::Event(NodeEvent::Attached { node: node.clone() }));
                 }
-                self.claims.settle_takes(&node, state_seq);
+                if let Some(stock) = self.view.stock_view(&node) {
+                    self.takes.publish(&node, stock);
+                }
             }
         }
         true
@@ -382,6 +406,7 @@ impl Replica {
             view: &mut self.view,
             board: &self.board,
             claims: &self.claims,
+            takes: &self.takes,
         };
         for _ in 0..plan.answers {
             let Some(turned) = self.pending.pop_front() else {

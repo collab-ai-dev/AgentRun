@@ -6,6 +6,7 @@
 //!   generated tonic client and a transport trait ([`client::TlsDialer`] in production).
 //! - [`board`], [`claims`], [`acquisition`], [`sample`]: the fault board, the in-flight account,
 //!   shape pressure, and the sample and census of a create.
+//! - [`takes`]: which nodes hold idle stock of a key, and the takes that reserved some of it.
 //! - [`create`] and [`choice`]: a create with what is worked out from it once, and the choice of
 //!   where one dispatch of it goes; no I/O.
 //! - [`engine`]: the operation table, turns and rounds, and what each answer does; no I/O.
@@ -31,6 +32,7 @@ pub mod nodes;
 pub mod redeem;
 pub mod sample;
 pub mod slot;
+pub mod takes;
 mod track;
 pub mod view;
 pub mod wait;

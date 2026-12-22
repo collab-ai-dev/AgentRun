@@ -173,36 +173,6 @@ fn stock(tenant: &str, text: &str) -> StockKey {
 }
 
 #[test]
-fn stock_taken_counts_until_a_later_state_of_its_node() {
-    let claims = InFlightClaims::new();
-    let node = key("node-a", 1);
-    let other = key("node-b", 1);
-    let warm = |text: &str| stock("aaaaaaaa", text);
-    claims.take(&node, warm("k1"), 7, UnixMs(0));
-    claims.take(&node, warm("k1"), 8, UnixMs(0));
-    claims.take(&node, warm("k2"), 7, UnixMs(0));
-    claims.take(&other, warm("k1"), 1, UnixMs(0));
-    let taken =
-        |node: &NodeKey, key: &str, at: u64| claims.stock_taken(node, &warm(key), UnixMs(at));
-    assert_eq!(taken(&node, "k1", 1), 2);
-    assert_eq!(taken(&node, "k2", 1), 1);
-    let elsewhere = stock("bbbbbbbb", "k1");
-    assert_eq!(claims.stock_taken(&node, &elsewhere, UnixMs(1)), 0);
-    // The state the take was counted against does not show it; a later one does.
-    claims.settle_takes(&node, 7);
-    assert_eq!(taken(&node, "k1", 1), 2);
-    claims.settle_takes(&node, 8);
-    assert_eq!(taken(&node, "k1", 1), 1);
-    assert_eq!(taken(&node, "k2", 1), 0);
-    // A node that reports nothing new is not counted short for ever.
-    assert_eq!(taken(&node, "k1", 4_999), 1);
-    assert_eq!(taken(&node, "k1", 5_000), 0);
-    assert_eq!(taken(&other, "k1", 1), 1);
-    claims.forget(&other);
-    assert_eq!(taken(&other, "k1", 1), 0);
-}
-
-#[test]
 fn a_build_is_stock_of_its_tenant_and_key_for_five_seconds() {
     let claims = InFlightClaims::new();
     let node = key("node-a", 1);

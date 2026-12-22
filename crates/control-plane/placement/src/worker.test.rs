@@ -1,5 +1,3 @@
-use agentrun_fact_wire::FactPayload;
-
 use super::*;
 use crate::testkit;
 
@@ -18,72 +16,6 @@ fn a_worker_config_starts_at_the_defaults() {
     let config = WorkerConfig::new(scheduler, DomainId::default_domain());
     assert_eq!(config.settings, PlacementSettings::default());
     assert_eq!(config.supervise_every, Duration::from_secs(1));
-}
-
-#[test]
-fn a_take_sees_the_stock_of_its_own_tenant_on_nodes_that_can_serve_it() {
-    let node = testkit::key("node-0", 1);
-    let mut view = testkit::open_view(2, 0, UnixMs(0));
-    view.apply(&node, &testkit::stock_report(2, 0, "k1", 20), UnixMs(0))
-        .unwrap();
-    let held = |view: &NodeView, tenant, at| warm_held(view, testkit::tenant(tenant), UnixMs(at));
-    let stock = WarmHeld {
-        node: node.clone(),
-        key: "k1".to_owned(),
-        ready: 20,
-        creating: 0,
-    };
-    assert_eq!(held(&view, 0, 1), std::slice::from_ref(&stock));
-    // Another tenant's take sees none of it, under the same key neither.
-    assert!(held(&view, 1, 1).is_empty());
-    // Three silent beats end a node's liveness, whether or not a round ran.
-    assert_eq!(held(&view, 0, 14_999), [stock]);
-    assert!(held(&view, 0, 15_001).is_empty());
-
-    let mut draining = view.clone();
-    let mut report = testkit::full_report(3, 1, &[], &[]);
-    report.host = Some(testkit::host(true));
-    report.warm = None;
-    draining
-        .apply(&node, &FactPayload::state(report), UnixMs(1))
-        .unwrap();
-    assert!(held(&draining, 0, 1).is_empty());
-
-    let mut left = view.clone();
-    left.set_membership([testkit::key("node-1", 1)].into());
-    assert!(held(&left, 0, 1).is_empty());
-
-    view.detach(&node);
-    assert!(held(&view, 0, 1).is_empty());
-}
-
-#[test]
-fn a_take_is_counted_once_whichever_of_its_answer_and_its_report_comes_first() {
-    let mut view = testkit::open_view(1, 0, UnixMs(0));
-    let node = testkit::key("node-0", 1);
-    let claims = InFlightClaims::new();
-    let key = (testkit::tenant(0), WarmKeyText::parse("k1").unwrap());
-    let held = WarmHeld {
-        node: node.clone(),
-        key: "k1".to_owned(),
-        ready: 2,
-        creating: 0,
-    };
-    view.apply(&node, &testkit::stock_report(2, 0, "k1", 2), UnixMs(1))
-        .unwrap();
-    count_take(&view, &claims, testkit::tenant(0), &held, UnixMs(2));
-    assert_eq!(claims.stock_taken(&node, &key, UnixMs(2)), 1);
-    // Another tenant's stock of the same key text is not what was taken.
-    count_take(&view, &claims, testkit::tenant(1), &held, UnixMs(2));
-    assert_eq!(claims.stock_taken(&node, &key, UnixMs(2)), 1);
-    claims.settle_takes(&node, 3);
-    assert_eq!(claims.stock_taken(&node, &key, UnixMs(2)), 0);
-
-    // The node's report of a take overtook its answer: the stock it states is short already.
-    view.apply(&node, &testkit::stock_report(3, 0, "k1", 1), UnixMs(3))
-        .unwrap();
-    count_take(&view, &claims, testkit::tenant(0), &held, UnixMs(4));
-    assert_eq!(claims.stock_taken(&node, &key, UnixMs(4)), 0);
 }
 
 #[tokio::test]
@@ -290,6 +222,7 @@ async fn a_dispatch_that_sends_nothing_holds_no_room() {
                 view,
                 board: &shared.board,
                 claims: &shared.claims,
+                takes: &shared.takes,
             };
             engine.round(&mut ctx, now).unwrap();
         });
