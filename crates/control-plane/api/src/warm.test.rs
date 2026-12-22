@@ -462,7 +462,11 @@ mod restore {
     }
 
     impl Placer for Recorder {
-        fn place(&self, request: PlaceRequest) -> BoxFuture<'_, Outcome> {
+        fn place(
+            &self,
+            request: PlaceRequest,
+            _wait: std::time::Duration,
+        ) -> BoxFuture<'_, Outcome> {
             Box::pin(async move {
                 self.placed.lock().push(request.clone());
                 let node = node_key();

@@ -8,7 +8,7 @@ use agentrun_internal_api::models::{
     TemplateTargetAck, WarmCreated, WarmResolution, WarmStockKilled, WarmStockList,
 };
 use agentrun_placement_wire::placement::v1 as wire;
-use agentrun_scheduling::{NodeKey, WaitTicket, WarmKeyText};
+use agentrun_scheduling::{NodeKey, TicketTerminalReason, WaitTicket, WarmKeyText};
 
 use crate::admin::{AdminLoop, StreamFrame};
 use crate::exec::Slot;
@@ -35,7 +35,7 @@ pub enum NodePush {
     /// A ticket refused.
     TicketRejected(OperationId, Box<wire::Rejection>),
     /// A ticket ended.
-    TicketTerminated(OperationId),
+    TicketTerminated(OperationId, WaitTicketId, TicketTerminalReason),
 }
 
 /// A reply to a call.

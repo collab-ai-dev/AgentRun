@@ -55,6 +55,8 @@ pub enum Inbound {
     TicketRejected {
         /// The operation.
         operation: OperationId,
+        /// The ticket; none from a node that does not name it.
+        ticket: Option<WaitTicketId>,
         /// The refusal, as read in the ticket admission phase.
         rejection: NodeRejection,
     },
@@ -264,6 +266,9 @@ impl ChannelSession {
             },
             Payload::TicketRejected(rejection) => Inbound::TicketRejected {
                 operation: operation(&rejection.operation_id)?,
+                ticket: (!rejection.ticket_id.is_empty())
+                    .then(|| ticket(&rejection.ticket_id))
+                    .transpose()?,
                 rejection: convert::rejection(rejection, RejectionPhase::TicketAdmission),
             },
             Payload::TicketTerminated(terminated) => Inbound::TicketTerminated {

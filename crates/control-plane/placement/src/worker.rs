@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agentrun_identity::{OperationId, SchedulerInstanceId};
 use agentrun_placement_wire::placement::v1 as wire;
@@ -20,7 +20,7 @@ use agentrun_scheduling::{
     PlacementSettings, Round, TenantTerms, Turn, UnixMs, WaitTicket, Wake, WarmKeyText,
     engine_ready,
 };
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use parking_lot::Mutex;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -35,9 +35,17 @@ use crate::engine::{
     TicketsOutcome, Unplaceable,
 };
 use crate::error::{ChannelEndedSnafu, Result};
-use crate::view::{Applied, NodeView};
+use crate::metrics::{PLACEMENT_METRICS, Resync, TurnPart};
+use crate::view::{Applied, NodeView, Pulse};
+use crate::wait::{OfferWait, WaitEvent, WaitStep};
 use agentrun_fact_wire::{DrainProgress, FactEvent, FactPayload};
-use agentrun_placement_wire::convert::{NodeRejection, Offer};
+use agentrun_placement_wire::convert::Offer;
+
+/// How long a caller whose time ended waits for the engine to say what its create left.
+const LAST_WORD: Duration = Duration::from_secs(1);
+
+/// The events of one ticket wait that may lie unread.
+const WAIT_MAILBOX: usize = 64;
 
 /// The admitted nodes, as the control store lists them.
 pub trait Membership: Send + Sync + 'static {
@@ -103,14 +111,85 @@ enum Command {
     Decline(OperationId, agentrun_identity::OfferId),
 }
 
-/// What a ticket dispatch hears from the channels.
+/// What a ticket dispatch hears.
 #[derive(Debug)]
 enum TicketEvent {
-    Offer(Box<Offer>),
-    Rejected(NodeKey, NodeRejection),
-    Terminated(NodeKey),
-    Committed(NodeKey, Box<wire::CreateReply>),
+    /// Something a channel brought.
+    Heard(WaitEvent),
+    /// The caller left.
     Abort,
+}
+
+/// Who waits on tickets: the wait of each operation, and the operations that wait at each node.
+#[derive(Debug, Default)]
+struct Routes {
+    waits: AHashMap<OperationId, Route>,
+    at_node: AHashMap<NodeKey, AHashSet<OperationId>>,
+}
+
+#[derive(Debug)]
+struct Route {
+    dispatch: u64,
+    nodes: Vec<NodeKey>,
+    sender: mpsc::Sender<TicketEvent>,
+}
+
+impl Routes {
+    fn open(&mut self, operation: OperationId, route: Route) {
+        self.close(operation, None);
+        for node in &route.nodes {
+            self.at_node
+                .entry(node.clone())
+                .or_default()
+                .insert(operation);
+        }
+        self.waits.insert(operation, route);
+    }
+
+    /// Closes the wait of `operation`, where it is that of `dispatch` or none is named.
+    fn close(&mut self, operation: OperationId, dispatch: Option<u64>) {
+        if dispatch.is_some_and(|dispatch| {
+            self.waits
+                .get(&operation)
+                .is_none_or(|route| route.dispatch != dispatch)
+        }) {
+            return;
+        }
+        let Some(route) = self.waits.remove(&operation) else {
+            return;
+        };
+        for node in route.nodes {
+            if let Some(waiting) = self.at_node.get_mut(&node) {
+                waiting.remove(&operation);
+                if waiting.is_empty() {
+                    self.at_node.remove(&node);
+                }
+            }
+        }
+    }
+
+    /// Hands `event` to the wait of `operation`; answers it back where nobody waits.
+    fn send(&self, operation: OperationId, event: TicketEvent) -> Option<TicketEvent> {
+        let Some(route) = self.waits.get(&operation) else {
+            return Some(event);
+        };
+        match route.sender.try_send(event) {
+            Ok(()) => None,
+            Err(
+                mpsc::error::TrySendError::Full(event) | mpsc::error::TrySendError::Closed(event),
+            ) => Some(event),
+        }
+    }
+
+    /// Tells every wait at `node` that its channel ended.
+    fn channel_ended(&self, node: &NodeKey) {
+        for operation in self.at_node.get(node).into_iter().flatten() {
+            let _ = self.send(
+                *operation,
+                TicketEvent::Heard(WaitEvent::ChannelEnded { node: node.clone() }),
+            );
+        }
+    }
 }
 
 /// What waits for the engine.
@@ -122,10 +201,15 @@ enum Turned {
 
 #[derive(Debug)]
 enum EngineCommand {
+    /// The caller left.
     Cancel(OperationId),
+    /// The caller's time ended, and it waits to hear what the create left.
+    Expire(OperationId),
 }
 
 struct Connection<S> {
+    /// Where the node was dialled: another address is dialled anew.
+    address: String,
     client: NodeClient<S>,
     mailbox: mpsc::Sender<Command>,
     epoch: u64,
@@ -152,7 +236,7 @@ struct Shared<D: NodeDialer> {
     connections: Mutex<BTreeMap<NodeKey, Connection<D::Service>>>,
     dialing: Mutex<BTreeSet<NodeKey>>,
     waiters: Mutex<AHashMap<OperationId, oneshot::Sender<Outcome>>>,
-    routes: Mutex<AHashMap<OperationId, mpsc::Sender<TicketEvent>>>,
+    routes: Mutex<Routes>,
     results: mpsc::UnboundedSender<Turned>,
     commands: mpsc::UnboundedSender<EngineCommand>,
     arrival: Notify,
@@ -244,7 +328,7 @@ impl<D: NodeDialer> PlacementWorker<D> {
             connections: Mutex::new(BTreeMap::new()),
             dialing: Mutex::new(BTreeSet::new()),
             waiters: Mutex::new(AHashMap::new()),
-            routes: Mutex::new(AHashMap::new()),
+            routes: Mutex::new(Routes::default()),
             results,
             commands,
             arrival: Notify::new(),
@@ -350,25 +434,59 @@ impl<D: NodeDialer> PlacementWorker<D> {
     /// The create boundary's placement step: queues the create, and answers the placed sandbox
     /// or why it was not placed. A caller that stops waiting cancels the operation.
     pub async fn place(&self, request: PlaceRequest) -> Outcome {
+        let (waiter, _guard) = self.submit(request)?;
+        waiter.await.unwrap_or_else(|_| stopped())
+    }
+
+    /// [`PlacementWorker::place`] for at most `wait`. Past it the answer says what the create may
+    /// have left: with an attempt whose end is not known it is ambiguous, and names the attempt.
+    pub async fn place_within(&self, request: PlaceRequest, wait: Duration) -> Outcome {
+        let deadline = tokio::time::Instant::now() + wait;
+        let (mut waiter, guard) = self.submit(request)?;
+        if let Ok(outcome) = tokio::time::timeout_at(deadline, &mut waiter).await {
+            return outcome.unwrap_or_else(|_| stopped());
+        }
+        guard.expire();
+        match tokio::time::timeout(LAST_WORD, waiter).await {
+            Ok(outcome) => outcome.unwrap_or_else(|_| stopped()),
+            // The engine did not get to say: a sandbox may exist.
+            Err(_) => stopped(),
+        }
+    }
+
+    fn submit(
+        &self,
+        request: PlaceRequest,
+    ) -> std::result::Result<(oneshot::Receiver<Outcome>, CancelOnDrop), Unplaceable> {
         let operation = request.operation;
         let (tx, rx) = oneshot::channel();
-        self.shared.waiters.lock().insert(operation, tx);
         let now = self.shared.clock.now();
-        let submitted = self.shared.core.lock().engine.submit(request, now);
-        if let Err(why) = submitted {
-            self.shared.waiters.lock().remove(&operation);
-            return Err(Unplaceable::before_any_attempt(why));
+        {
+            // The waiter enters with its operation: a second submission of the operation is
+            // refused before it can touch the first one's.
+            let mut core = self.shared.core.lock();
+            core.engine
+                .submit(request, now)
+                .map_err(Unplaceable::before_any_attempt)?;
+            self.shared.waiters.lock().insert(operation, tx);
         }
         self.shared.arrival.notify_one();
-        let mut guard = CancelOnDrop {
-            operation,
-            commands: self.shared.commands.clone(),
-            armed: true,
-        };
-        let outcome = rx.await;
-        guard.armed = false;
-        outcome.unwrap_or(Err(Unplaceable::before_any_attempt(Reason::Cancelled)))
+        Ok((
+            rx,
+            CancelOnDrop {
+                operation,
+                commands: self.shared.commands.clone(),
+                armed: true,
+            },
+        ))
     }
+}
+
+/// The answer to a caller whose engine stopped, or did not say in time how its create ended.
+fn stopped() -> Outcome {
+    Err(Unplaceable::before_any_attempt(Reason::Unplaced(
+        agentrun_scheduling::Unplaced::OutcomeAmbiguous,
+    )))
 }
 
 /// Counts a take of `held` in `claims`, unless `view` holds a report that shows it already: one
@@ -410,6 +528,14 @@ struct CancelOnDrop {
     armed: bool,
 }
 
+impl CancelOnDrop {
+    /// The caller's time ended: the engine ends the operation and answers what it left.
+    fn expire(mut self) {
+        self.armed = false;
+        let _ = self.commands.send(EngineCommand::Expire(self.operation));
+    }
+}
+
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         if self.armed {
@@ -421,8 +547,9 @@ impl Drop for CancelOnDrop {
 // ---- The supervisor.
 
 async fn supervise<D: NodeDialer>(shared: Arc<Shared<D>>) {
+    // The first pass is at once: a replica that starts has no node.
     let mut tick = tokio::time::interval(shared.config.supervise_every);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tick.tick().await;
         supervise_once(&shared).await;
@@ -433,15 +560,20 @@ async fn supervise_once<D: NodeDialer>(shared: &Arc<Shared<D>>) {
     let targets = shared.membership.admitted();
     let keys: BTreeSet<NodeKey> = targets.iter().map(|target| target.key.clone()).collect();
     let gone = shared.core.lock().view.set_membership(keys.clone());
-    // Detach a node that left or changed its incarnation.
-    let stale: Vec<NodeKey> = shared
-        .connections
-        .lock()
-        .keys()
-        .filter(|key| !keys.contains(*key))
-        .cloned()
-        .collect();
-    for key in stale.iter().chain(gone.iter()) {
+    // Detach a node that left, changed its incarnation, or is reached elsewhere now.
+    let mut stale: BTreeSet<NodeKey> = gone.into_iter().collect();
+    {
+        let addresses: BTreeMap<&NodeKey, &str> = targets
+            .iter()
+            .map(|target| (&target.key, target.address.as_str()))
+            .collect();
+        for (key, connection) in &*shared.connections.lock() {
+            if addresses.get(key) != Some(&connection.address.as_str()) {
+                stale.insert(key.clone());
+            }
+        }
+    }
+    for key in &stale {
         close(shared, key);
     }
     for target in targets {
@@ -471,6 +603,7 @@ fn detached<D: NodeDialer>(shared: &Shared<D>, key: &NodeKey) {
     shared.core.lock().view.detach(key);
     shared.board.forget(&key.node_id);
     shared.claims.forget(key);
+    shared.routes.lock().channel_ended(key);
     let _ = shared
         .results
         .send(Turned::Event(Box::new(NodeEvent::Detached {
@@ -507,7 +640,7 @@ async fn connect<D: NodeDialer>(shared: &Arc<Shared<D>>, target: NodeTarget) -> 
         }
     };
     let (mailbox, mailbox_rx) = mpsc::channel(NODE_MAILBOX_CAPACITY);
-    shared
+    let pulse = shared
         .core
         .lock()
         .view
@@ -517,6 +650,7 @@ async fn connect<D: NodeDialer>(shared: &Arc<Shared<D>>, target: NodeTarget) -> 
     let task = tokio::spawn(channel_loop(
         Arc::clone(shared),
         target.key.clone(),
+        pulse,
         session,
         stream,
         outbound,
@@ -526,6 +660,7 @@ async fn connect<D: NodeDialer>(shared: &Arc<Shared<D>>, target: NodeTarget) -> 
     let previous = shared.connections.lock().insert(
         target.key.clone(),
         Connection {
+            address: target.address,
             client,
             mailbox,
             epoch,
@@ -541,9 +676,14 @@ async fn connect<D: NodeDialer>(shared: &Arc<Shared<D>>, target: NodeTarget) -> 
 
 // ---- A node's placement channel.
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the parts of one channel, each owned by its task"
+)]
 async fn channel_loop<D: NodeDialer>(
     shared: Arc<Shared<D>>,
     key: NodeKey,
+    pulse: Pulse,
     mut session: ChannelSession,
     mut stream: tonic::Streaming<wire::NodeFrame>,
     outbound: mpsc::Sender<wire::SchedulerFrame>,
@@ -557,6 +697,9 @@ async fn channel_loop<D: NodeDialer>(
         tokio::select! {
             frame = stream.message() => match frame {
                 Ok(Some(frame)) => {
+                    // Before anything waits for a lock: a node is not silent because this
+                    // replica is busy.
+                    pulse.beat(shared.clock.now());
                     if let Err(error) = inbound(&shared, &key, &mut session, &frame, &outbound) {
                         break Some(error);
                     }
@@ -611,47 +754,60 @@ fn inbound<D: NodeDialer>(
 ) -> Result<()> {
     let now = shared.clock.now();
     let inbound = session.receive(frame)?;
-    shared.core.lock().view.heard(key, now);
     match inbound {
         Inbound::HelloAck => {}
         Inbound::Fact(payload) => apply_fact(shared, key, session, &payload, outbound, now)?,
         Inbound::TicketAck { .. } => {}
         Inbound::TicketRejected {
             operation,
+            ticket,
             rejection,
-        } => route(
-            shared,
+        } => {
+            let _ = shared.routes.lock().send(
+                operation,
+                TicketEvent::Heard(WaitEvent::Rejected {
+                    node: key.clone(),
+                    ticket,
+                    rejection,
+                }),
+            );
+        }
+        Inbound::TicketTerminated {
             operation,
-            TicketEvent::Rejected(key.clone(), rejection),
-        ),
-        Inbound::TicketTerminated { operation, .. } => {
-            route(shared, operation, TicketEvent::Terminated(key.clone()));
+            ticket,
+            reason,
+        } => {
+            let _ = shared.routes.lock().send(
+                operation,
+                TicketEvent::Heard(WaitEvent::Terminated { ticket, reason }),
+            );
         }
         Inbound::TicketCommitted { operation, reply } => {
-            let sender = shared.routes.lock().get(&operation).cloned();
-            match sender {
-                Some(sender) => {
-                    let _ = sender.try_send(TicketEvent::Committed(key.clone(), reply));
-                }
-                None => {
-                    let _ = shared
-                        .results
-                        .send(Turned::Event(Box::new(NodeEvent::Settled {
-                            node: key.clone(),
-                            reply: *reply,
-                        })));
-                }
+            let unheard = shared.routes.lock().send(
+                operation,
+                TicketEvent::Heard(WaitEvent::Committed {
+                    node: key.clone(),
+                    reply,
+                }),
+            );
+            if let Some(TicketEvent::Heard(WaitEvent::Committed { node, reply })) = unheard {
+                let _ = shared
+                    .results
+                    .send(Turned::Event(Box::new(NodeEvent::Settled {
+                        node,
+                        reply: *reply,
+                    })));
             }
         }
         Inbound::Offer(offer) => {
             let operation = offer.operation;
-            let offer_id = offer.offer_id;
-            let sender = shared.routes.lock().get(&operation).cloned();
-            let delivered =
-                sender.is_some_and(|sender| sender.try_send(TicketEvent::Offer(offer)).is_ok());
-            if !delivered {
+            let unheard = shared.routes.lock().send(
+                operation,
+                TicketEvent::Heard(WaitEvent::Offer { offer, at: now }),
+            );
+            if let Some(TicketEvent::Heard(WaitEvent::Offer { offer, .. })) = unheard {
                 // Nobody waits for it: decline it, one-way.
-                let frame = session.decline_offer(operation, offer_id);
+                let frame = session.decline_offer(operation, offer.offer_id);
                 let _ = outbound.try_send(frame);
             }
         }
@@ -665,12 +821,6 @@ fn inbound<D: NodeDialer>(
         }
     }
     Ok(())
-}
-
-fn route<D: NodeDialer>(shared: &Shared<D>, operation: OperationId, event: TicketEvent) {
-    if let Some(sender) = shared.routes.lock().get(&operation) {
-        let _ = sender.try_send(event);
-    }
 }
 
 fn apply_fact<D: NodeDialer>(
@@ -700,6 +850,10 @@ fn apply_fact<D: NodeDialer>(
             let first = core.view.gap_since(key) == Some(now);
             drop(core);
             if first {
+                PLACEMENT_METRICS
+                    .state_resyncs_total
+                    .with(Resync::Gap)
+                    .inc();
                 let _ = outbound.try_send(session.resync());
             }
         }
@@ -742,8 +896,8 @@ async fn engine_loop<D: NodeDialer>(
     mut commands: mpsc::UnboundedReceiver<EngineCommand>,
 ) {
     let interval = Duration::from_millis(shared.config.settings.round_interval_ms);
-    let mut tick = tokio::time::interval(interval);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut pending_results: Vec<Turned> = Vec::new();
     let mut pending_commands: Vec<EngineCommand> = Vec::new();
     loop {
@@ -769,7 +923,19 @@ async fn engine_loop<D: NodeDialer>(
         while let Ok(command) = commands.try_recv() {
             pending_commands.push(command);
         }
+        PLACEMENT_METRICS
+            .result_backlog_largest
+            .record(i64::try_from(pending_results.len() + results.len()).unwrap_or(i64::MAX));
         let now = shared.clock.now();
+        let mut part = Instant::now();
+        let mut observe = |of: TurnPart| {
+            let ended = Instant::now();
+            PLACEMENT_METRICS
+                .turn_seconds
+                .with(of)
+                .observe_duration(ended.duration_since(part));
+            part = ended;
+        };
         let effects = {
             let mut core = shared.core.lock();
             let due = Round::is_due(
@@ -798,23 +964,37 @@ async fn engine_loop<D: NodeDialer>(
                     Turned::Event(event) => core.engine.apply_event(*event, &mut ctx, now),
                 }
             }
+            observe(TurnPart::Results);
             for command in pending_commands.drain(..plan.commands.min(MAX_COMMANDS_PER_TURN)) {
                 match command {
                     EngineCommand::Cancel(operation) => core.engine.cancel(operation, now),
+                    EngineCommand::Expire(operation) => core.engine.expire(operation, now),
                 }
             }
+            observe(TurnPart::Commands);
             if plan.round && due {
                 if let Err(error) = core.engine.round(&mut ctx, now) {
                     tracing::error!(%error, "a placement round failed");
                 }
                 core.last_round = now;
+                PLACEMENT_METRICS
+                    .live_nodes_lowest
+                    .record(i64::try_from(core.view.live_nodes()).unwrap_or(i64::MAX));
             }
             core.last_turn = now;
+            observe(TurnPart::Admission);
+            if core.engine.take_wake()
+                || !pending_results.is_empty()
+                || !pending_commands.is_empty()
+            {
+                shared.arrival.notify_one();
+            }
             core.engine.take_effects()
         };
         for effect in effects {
             carry_out(&shared, effect);
         }
+        observe(TurnPart::Other);
     }
     shared.applier_running.store(false, Ordering::Release);
 }
@@ -848,25 +1028,27 @@ fn carry_out<D: NodeDialer>(shared: &Arc<Shared<D>>, effect: Effect) {
             node,
             request,
         } => {
+            let mut end = Ending::new(
+                shared,
+                Turned::Result(Box::new(DispatchResult::Direct {
+                    operation,
+                    dispatch,
+                    node: node.clone(),
+                    outcome: no_answer(&node),
+                })),
+            );
             let shared = Arc::clone(shared);
             tokio::spawn(async move {
                 let outcome = match client_of(&shared, &node) {
                     Some(client) => client.try_create(*request).await,
-                    None => CallOutcome::Unknown(
-                        ChannelEndedSnafu {
-                            node: node.to_string(),
-                        }
-                        .build(),
-                    ),
+                    None => CallOutcome::NotSent,
                 };
-                let _ = shared
-                    .results
-                    .send(Turned::Result(Box::new(DispatchResult::Direct {
-                        operation,
-                        dispatch,
-                        node,
-                        outcome,
-                    })));
+                end.with(Turned::Result(Box::new(DispatchResult::Direct {
+                    operation,
+                    dispatch,
+                    node,
+                    outcome,
+                })));
             });
         }
         Effect::Tickets {
@@ -876,40 +1058,56 @@ fn carry_out<D: NodeDialer>(shared: &Arc<Shared<D>>, effect: Effect) {
             create,
             reprobe_ms,
         } => {
-            let (sender, receiver) = mpsc::channel(64);
-            shared.routes.lock().insert(operation, sender);
-            let shared = Arc::clone(shared);
-            tokio::spawn(async move {
-                let outcome =
-                    collect_offer(&shared, operation, &tickets, &create, reprobe_ms, receiver)
-                        .await;
-                shared.routes.lock().remove(&operation);
-                let _ = shared
-                    .results
-                    .send(Turned::Result(Box::new(DispatchResult::Tickets {
+            let (sender, receiver) = mpsc::channel(WAIT_MAILBOX);
+            shared.routes.lock().open(
+                operation,
+                Route {
+                    dispatch,
+                    nodes: tickets
+                        .iter()
+                        .map(|ticket| ticket.parts().node.clone())
+                        .collect(),
+                    sender,
+                },
+            );
+            let wait = TicketDispatch {
+                end: Ending::new(
+                    shared,
+                    Turned::Result(Box::new(DispatchResult::Tickets {
                         operation,
                         dispatch,
-                        outcome,
-                    })));
-            });
+                        outcome: TicketsOutcome::Aborted,
+                    })),
+                ),
+                shared: Arc::clone(shared),
+                operation,
+                dispatch,
+                tickets,
+                create,
+                reprobe_ms,
+            };
+            tokio::spawn(wait.run(receiver));
         }
         Effect::Query { node, operation } => {
+            let mut end = Ending::new(
+                shared,
+                Turned::Event(Box::new(NodeEvent::Query {
+                    node: node.clone(),
+                    operation,
+                    answer: channel_ended(&node),
+                })),
+            );
             let shared = Arc::clone(shared);
             tokio::spawn(async move {
                 let answer = match client_of(&shared, &node) {
                     Some(client) => client.query_operation(operation).await,
-                    None => ChannelEndedSnafu {
-                        node: node.to_string(),
-                    }
-                    .fail(),
+                    None => channel_ended(&node),
                 };
-                let _ = shared
-                    .results
-                    .send(Turned::Event(Box::new(NodeEvent::Query {
-                        node,
-                        operation,
-                        answer,
-                    })));
+                end.with(Turned::Event(Box::new(NodeEvent::Query {
+                    node,
+                    operation,
+                    answer,
+                })));
             });
         }
         Effect::Cancel {
@@ -921,10 +1119,7 @@ fn carry_out<D: NodeDialer>(shared: &Arc<Shared<D>>, effect: Effect) {
             tokio::spawn(async move {
                 let answer = match client_of(&shared, &node) {
                     Some(client) => client.cancel_create(operation, tenant).await,
-                    None => ChannelEndedSnafu {
-                        node: node.to_string(),
-                    }
-                    .fail(),
+                    None => channel_ended(&node),
                 };
                 let _ = shared
                     .results
@@ -935,7 +1130,9 @@ fn carry_out<D: NodeDialer>(shared: &Arc<Shared<D>>, effect: Effect) {
                     })));
             });
         }
-        Effect::Abort { operation } => route(shared, operation, TicketEvent::Abort),
+        Effect::Abort { operation } => {
+            let _ = shared.routes.lock().send(operation, TicketEvent::Abort);
+        }
         Effect::Stray {
             node,
             operation,
@@ -949,113 +1146,191 @@ fn carry_out<D: NodeDialer>(shared: &Arc<Shared<D>>, effect: Effect) {
     }
 }
 
-/// Sends the tickets, takes the first valid offer and redeems it; cancels the other tickets
-/// and declines the other offers, one-way.
-async fn collect_offer<D: NodeDialer>(
-    shared: &Arc<Shared<D>>,
-    operation: OperationId,
-    tickets: &[WaitTicket],
-    create: &wire::CreateWithOfferRequest,
-    reprobe_ms: u64,
-    mut events: mpsc::Receiver<TicketEvent>,
-) -> TicketsOutcome {
-    let mut outstanding: BTreeSet<NodeKey> = BTreeSet::new();
-    let mut refusals = Vec::new();
-    for ticket in tickets {
-        let node = ticket.parts().node.clone();
-        let sent = mailbox_of(shared, &node).is_some_and(|mailbox| {
-            mailbox
-                .try_send(Command::Ticket(Box::new(ticket.clone())))
-                .is_ok()
-        });
-        if sent {
-            outstanding.insert(node);
+fn channel_ended<T>(node: &NodeKey) -> Result<T> {
+    ChannelEndedSnafu {
+        node: node.to_string(),
+    }
+    .fail()
+}
+
+fn no_answer(node: &NodeKey) -> CallOutcome {
+    CallOutcome::Unknown(
+        ChannelEndedSnafu {
+            node: node.to_string(),
+        }
+        .build(),
+    )
+}
+
+/// What the engine hears when a task ends. However the task ends, it hears something: a task that
+/// panicked leaves the outcome it started with, which is that nothing is known, so the operation
+/// keeps its charge and its node is asked.
+struct Ending {
+    results: mpsc::UnboundedSender<Turned>,
+    turned: Option<Turned>,
+}
+
+impl Ending {
+    fn new<D: NodeDialer>(shared: &Shared<D>, unless_told: Turned) -> Self {
+        Ending {
+            results: shared.results.clone(),
+            turned: Some(unless_told),
         }
     }
-    let not_after = tickets
-        .first()
-        .map_or(UnixMs(0), |ticket| ticket.parts().not_after);
-    let now = shared.clock.now();
-    let wait = reprobe_ms.min(not_after.since(now));
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(wait);
-    let outcome = loop {
-        if outstanding.is_empty() {
-            break TicketsOutcome::Dropped {
-                refusals: std::mem::take(&mut refusals),
+
+    /// What the engine hears instead, now.
+    fn with(&mut self, turned: Turned) {
+        self.turned = None;
+        let _ = self.results.send(turned);
+    }
+
+    /// What the engine hears if the task ends without another word.
+    fn unless_told(&mut self, turned: Turned) {
+        self.turned = Some(turned);
+    }
+}
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        if let Some(turned) = self.turned.take() {
+            let _ = self.results.send(turned);
+        }
+    }
+}
+
+/// One dispatch on wait tickets.
+struct TicketDispatch<D: NodeDialer> {
+    end: Ending,
+    shared: Arc<Shared<D>>,
+    operation: OperationId,
+    dispatch: u64,
+    tickets: Vec<WaitTicket>,
+    create: Arc<wire::CreateWithOfferRequest>,
+    reprobe_ms: u64,
+}
+
+impl<D: NodeDialer> TicketDispatch<D> {
+    fn result(&self, outcome: TicketsOutcome) -> Turned {
+        Turned::Result(Box::new(DispatchResult::Tickets {
+            operation: self.operation,
+            dispatch: self.dispatch,
+            outcome,
+        }))
+    }
+
+    /// Sends the tickets, takes the first valid offer and redeems it; then cancels the tickets
+    /// left and declines the other offers, one-way.
+    async fn run(mut self, mut events: mpsc::Receiver<TicketEvent>) {
+        let mut wait = OfferWait::new(&self.tickets);
+        let outcome = self.wait(&mut wait, &mut events).await;
+        self.shared
+            .routes
+            .lock()
+            .close(self.operation, Some(self.dispatch));
+        // The caller is answered first; the losers are released after it.
+        let result = self.result(outcome);
+        self.end.with(result);
+        for (node, ticket) in wait.close() {
+            if let Some(mailbox) = mailbox_of(&self.shared, &node) {
+                let _ = mailbox.try_send(Command::CancelTicket(self.operation, ticket));
+            }
+        }
+        // What came while an offer was redeemed.
+        while let Ok(event) = events.try_recv() {
+            match event {
+                TicketEvent::Heard(WaitEvent::Offer { offer, .. }) => self.decline(&offer),
+                TicketEvent::Heard(WaitEvent::Committed { node, reply }) => {
+                    let _ = self
+                        .shared
+                        .results
+                        .send(Turned::Event(Box::new(NodeEvent::Settled {
+                            node,
+                            reply: *reply,
+                        })));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn decline(&self, offer: &Offer) {
+        if let Some(mailbox) = mailbox_of(&self.shared, &offer.node) {
+            let _ = mailbox.try_send(Command::Decline(self.operation, offer.offer_id));
+        }
+    }
+
+    async fn wait(
+        &mut self,
+        wait: &mut OfferWait,
+        events: &mut mpsc::Receiver<TicketEvent>,
+    ) -> TicketsOutcome {
+        for ticket in &self.tickets {
+            let node = &ticket.parts().node;
+            let sent = mailbox_of(&self.shared, node).is_some_and(|mailbox| {
+                mailbox
+                    .try_send(Command::Ticket(Box::new(ticket.clone())))
+                    .is_ok()
+            });
+            if !sent {
+                wait.unsent(node);
+            }
+        }
+        if wait.waits_at().next().is_none() {
+            return TicketsOutcome::Dropped {
+                refusals: Vec::new(),
             };
         }
-        let event = tokio::select! {
-            event = events.recv() => event,
-            () = tokio::time::sleep_until(deadline) => break TicketsOutcome::Reprobe {
-                refusals: std::mem::take(&mut refusals),
-            },
-        };
-        match event {
-            None | Some(TicketEvent::Abort) => break TicketsOutcome::Aborted,
-            Some(TicketEvent::Rejected(node, rejection)) => {
-                outstanding.remove(&node);
-                refusals.push((node, rejection));
-            }
-            Some(TicketEvent::Terminated(node)) => {
-                outstanding.remove(&node);
-            }
-            Some(TicketEvent::Committed(node, reply)) => {
-                outstanding.remove(&node);
-                break TicketsOutcome::Committed {
-                    node,
-                    reply: *reply,
-                    refusals: std::mem::take(&mut refusals),
-                };
-            }
-            Some(TicketEvent::Offer(offer)) => {
-                let valid = tickets.iter().any(|ticket| {
-                    ticket.parts().node == offer.node
-                        && ticket.parts().generation == offer.generation
-                });
-                if !valid || !outstanding.contains(&offer.node) {
-                    if let Some(mailbox) = mailbox_of(shared, &offer.node) {
-                        let _ = mailbox.try_send(Command::Decline(operation, offer.offer_id));
-                    }
-                    continue;
+        let not_after = UnixMs(self.create.not_after_unix_ms);
+        let left = not_after.since(self.shared.clock.now());
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(self.reprobe_ms.min(left));
+        loop {
+            let event = tokio::select! {
+                // An offer that is here wins over the timer.
+                biased;
+                event = events.recv() => event,
+                () = tokio::time::sleep_until(deadline) => return wait.reprobe(),
+            };
+            let Some(TicketEvent::Heard(event)) = event else {
+                return TicketsOutcome::Aborted;
+            };
+            match wait.on(event, self.shared.clock.now()) {
+                WaitStep::Wait => {}
+                WaitStep::Decline(offer) => self.decline(&offer),
+                WaitStep::End(outcome) => return *outcome,
+                WaitStep::Redeem(offer) => {
+                    let outcome = self.redeem(&offer, not_after).await;
+                    return wait.redeemed(offer, outcome);
                 }
-                outstanding.remove(&offer.node);
-                let mut request = create.clone();
-                request.offer = Some(offer.wire.clone());
-                let outcome = match client_of(shared, &offer.node) {
-                    Some(client) => client.create_with_offer(request).await,
-                    None => CallOutcome::Unknown(
-                        ChannelEndedSnafu {
-                            node: offer.node.to_string(),
-                        }
-                        .build(),
-                    ),
-                };
-                break TicketsOutcome::Redeemed {
-                    offer,
-                    outcome,
-                    refusals: std::mem::take(&mut refusals),
-                };
             }
         }
-    };
-    // Cancel the tickets still out, one-way: a node's TTL covers a lost cancel.
-    for ticket in tickets {
-        let node = &ticket.parts().node;
-        if outstanding.contains(node)
-            && let Some(mailbox) = mailbox_of(shared, node)
-        {
-            let _ = mailbox.try_send(Command::CancelTicket(operation, ticket.parts().ticket_id));
-        }
     }
-    // Decline offers that arrive late.
-    while let Ok(event) = events.try_recv() {
-        if let TicketEvent::Offer(offer) = event
-            && let Some(mailbox) = mailbox_of(shared, &offer.node)
-        {
-            let _ = mailbox.try_send(Command::Decline(operation, offer.offer_id));
-        }
+
+    async fn redeem(&mut self, offer: &Offer, not_after: UnixMs) -> CallOutcome {
+        let Some(client) = client_of(&self.shared, &offer.node) else {
+            return CallOutcome::NotSent;
+        };
+        // The engine knows of the attempt before the call leaves.
+        let _ = self
+            .shared
+            .results
+            .send(Turned::Result(Box::new(DispatchResult::Redeeming {
+                operation: self.operation,
+                dispatch: self.dispatch,
+                node: offer.node.clone(),
+                warm_sandbox: offer.warm_sandbox,
+            })));
+        let unless_told = self.result(TicketsOutcome::Redeemed {
+            offer: Box::new(offer.clone()),
+            outcome: no_answer(&offer.node),
+            refusals: Vec::new(),
+        });
+        self.end.unless_told(unless_told);
+        let mut request = (*self.create).clone();
+        request.offer = Some(offer.wire.clone());
+        request.budget_ms = not_after.since(self.shared.clock.now());
+        client.create_with_offer(request).await
     }
-    outcome
 }
 
 #[cfg(test)]

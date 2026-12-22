@@ -15,13 +15,13 @@ use agentrun_cp_placement::engine::{
     Context, DispatchResult, Effect, NodeEvent, PlaceRequest, PlacementEngine, Reason,
 };
 use agentrun_cp_placement::view::{Applied, NodeView};
+use agentrun_cp_placement::wait::OfferWait;
 use agentrun_fact_wire::{FactEvent, FactPayload};
 use agentrun_identity::{OperationId, SchedulerInstanceId, TenantId};
-use agentrun_placement_wire::convert::NodeRejection;
 use agentrun_placement_wire::placement::v1 as wire;
 use agentrun_scheduling::{
     DomainId, MAX_COMMANDS_PER_TURN, NodeKey, PlacementSettings, ResourceVector, Round,
-    TenantTerms, Turn, UnixMs, WaitTicket, Wake,
+    TenantTerms, Turn, UnixMs, Wake,
 };
 use snafu::ResultExt;
 
@@ -36,19 +36,22 @@ pub enum Turned {
     Event(NodeEvent),
 }
 
+/// How a caller left.
+#[derive(Clone, Copy, Debug)]
+enum Leave {
+    Cancel(OperationId),
+    Expire(OperationId),
+}
+
 /// A ticket dispatch in flight: the offer collection of one operation.
 #[derive(Debug)]
 pub struct Collection {
     /// The dispatch the result belongs to.
     pub dispatch: u64,
-    /// One ticket per node.
-    pub tickets: Vec<WaitTicket>,
+    /// Which offer it takes, and when it ends.
+    pub wait: OfferWait,
     /// The create to redeem an offer with.
     pub create: Arc<wire::CreateWithOfferRequest>,
-    /// The nodes whose ticket is still out.
-    pub outstanding: BTreeSet<NodeKey>,
-    /// Ticket refusals met on the way.
-    pub refusals: Vec<(NodeKey, NodeRejection)>,
     /// The call of the redeem in flight, where an offer was taken.
     pub redeeming: Option<u64>,
 }
@@ -84,7 +87,7 @@ pub struct Replica {
     /// When the engine last turned.
     pub last_turn: UnixMs,
     pending: VecDeque<Turned>,
-    commands: VecDeque<OperationId>,
+    commands: VecDeque<Leave>,
     arrival: bool,
     /// Whether a turn is scheduled.
     pub turn_scheduled: bool,
@@ -176,7 +179,13 @@ impl Replica {
 
     /// A caller left: the engine cancels the operation at its next turn.
     pub fn cancel(&mut self, operation: OperationId) {
-        self.commands.push_back(operation);
+        self.commands.push_back(Leave::Cancel(operation));
+    }
+
+    /// A caller's time ended: the engine ends the operation at its next turn, and answers what it
+    /// may have left.
+    pub fn expire(&mut self, operation: OperationId) {
+        self.commands.push_back(Leave::Expire(operation));
     }
 
     /// Something for the engine arrived.
@@ -318,10 +327,13 @@ impl Replica {
             }
         }
         for _ in 0..plan.commands.min(MAX_COMMANDS_PER_TURN) {
-            let Some(operation) = self.commands.pop_front() else {
+            let Some(command) = self.commands.pop_front() else {
                 break;
             };
-            self.engine.cancel(operation, now);
+            match command {
+                Leave::Cancel(operation) => self.engine.cancel(operation, now),
+                Leave::Expire(operation) => self.engine.expire(operation, now),
+            }
         }
         if plan.round && due {
             let headroom = ctx.view.totals().headroom.clone();
@@ -334,6 +346,7 @@ impl Replica {
             report.rounded = true;
         }
         self.last_turn = now;
+        self.arrival |= self.engine.take_wake();
         report.effects = self.engine.take_effects();
         Ok(report)
     }

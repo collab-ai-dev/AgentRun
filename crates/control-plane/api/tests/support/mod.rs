@@ -691,7 +691,7 @@ impl FakePlacer {
 }
 
 impl Placer for FakePlacer {
-    fn place(&self, request: PlaceRequest) -> BoxFuture<'_, Outcome> {
+    fn place(&self, request: PlaceRequest, _wait: std::time::Duration) -> BoxFuture<'_, Outcome> {
         Box::pin(async move {
             self.requests.lock().push(request.clone());
             let script = self

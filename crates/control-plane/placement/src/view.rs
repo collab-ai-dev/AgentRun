@@ -10,9 +10,14 @@
 //!
 //! Each node's [`NodeSnapshot`] is a shared handle rebuilt only when the node changed, so a round
 //! takes the node list without copying what did not move.
+//!
+//! When a node was last heard outlives its channel ([`NodeView::last_heard`]): a channel that ends
+//! says nothing about the node, only silence does. The time of a frame is stamped through the
+//! node's [`Pulse`], which needs no access to the view.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use agentrun_identity::TenantId;
 use agentrun_scheduling::{
@@ -49,25 +54,49 @@ impl LiveTotals {
     }
 }
 
-fn strip(vector: ResourceVector) -> ResourceVector {
-    if vector.iter().all(|(_, quantity)| quantity > 0) {
-        return vector;
+/// The beat of a node that has not stated its own.
+pub const DEFAULT_BEAT_MS: u64 = 5_000;
+
+/// How often a round looks at every node's liveness.
+const REFRESH_EVERY_MS: u64 = 100;
+
+/// When a node was last heard, shared by the view and the reader of the node's channel: the
+/// reader stamps each frame as it comes, so a node never looks silent because the view was busy.
+#[derive(Clone, Debug)]
+pub struct Pulse(Arc<AtomicU64>);
+
+impl Pulse {
+    fn new(at: UnixMs) -> Self {
+        Pulse(Arc::new(AtomicU64::new(at.0)))
     }
-    let entries = vector
-        .iter()
-        .filter(|(_, quantity)| *quantity > 0)
-        .map(|(name, quantity)| (name.clone(), quantity))
-        .collect();
-    ResourceVector::from_sorted(entries).unwrap_or(vector)
+
+    /// The node was heard at `now`.
+    pub fn beat(&self, now: UnixMs) {
+        self.0.fetch_max(now.0, Ordering::AcqRel);
+    }
+
+    /// When the node was last heard.
+    pub fn at(&self) -> UnixMs {
+        UnixMs(self.0.load(Ordering::Acquire))
+    }
+}
+
+/// When a node was last heard, and the beat it promised.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Heard {
+    /// Its last frame of any kind.
+    pub at: UnixMs,
+    /// Its beat.
+    pub beat_ms: u64,
 }
 
 fn add(sum: &mut ResourceVector, more: &ResourceVector) {
-    let added = sum.checked_add(more).unwrap_or_else(|_| sum.clone());
-    *sum = strip(added);
+    // A node whose totals overflow the sum adds nothing.
+    let _ = sum.checked_add_assign(more);
 }
 
 fn sub(sum: &mut ResourceVector, less: &ResourceVector) {
-    *sum = strip(sum.saturating_sub(less));
+    sum.saturating_sub_assign(less);
 }
 
 fn add_usage(
@@ -105,11 +134,37 @@ struct Scalars {
 #[derive(Clone, Debug)]
 struct NodeEntry {
     facts: FactConsumer,
-    last_frame: UnixMs,
+    pulse: Pulse,
+    /// The beat it stated on its last channel, until this one states it.
+    last_beat_ms: Option<u64>,
     live: bool,
     gap_since: Option<UnixMs>,
     refusals: RefusalMemory,
     snapshot: Option<Arc<NodeSnapshot>>,
+}
+
+impl NodeEntry {
+    fn beat_ms(&self) -> Option<u64> {
+        self.facts
+            .inventory()
+            .map(|inventory| inventory.beat_ms)
+            .or(self.last_beat_ms)
+    }
+
+    fn compute_live(
+        &self,
+        member: bool,
+        domain: &DomainId,
+        silent_beats: u64,
+        now: UnixMs,
+    ) -> bool {
+        member
+            && self.facts.is_open()
+            && self.facts.inventory().is_some_and(|inventory| {
+                inventory.domain == *domain
+                    && now.since(self.pulse.at()) < silent_beats.saturating_mul(inventory.beat_ms)
+            })
+    }
 }
 
 /// What applying a fact did.
@@ -129,8 +184,17 @@ pub struct NodeView {
     domain: DomainId,
     silent_beats: u64,
     membership: BTreeSet<NodeKey>,
+    /// Raised by every change of the membership.
+    membership_epoch: u64,
     nodes: BTreeMap<NodeKey, NodeEntry>,
+    /// When each member whose channel ended was last heard.
+    departed: BTreeMap<NodeKey, Heard>,
+    /// The nodes whose capacity revision rose since the engine last asked.
+    reported: BTreeSet<NodeKey>,
     totals: LiveTotals,
+    /// The most of each resource one live node holds; none until it is worked out again.
+    bound: Option<ResourceVector>,
+    refreshed: Option<UnixMs>,
 }
 
 impl NodeView {
@@ -140,8 +204,13 @@ impl NodeView {
             domain,
             silent_beats: u64::from(silent_beats.max(1)),
             membership: BTreeSet::new(),
+            membership_epoch: 0,
             nodes: BTreeMap::new(),
+            departed: BTreeMap::new(),
+            reported: BTreeSet::new(),
             totals: LiveTotals::default(),
+            bound: None,
+            refreshed: None,
         }
     }
 
@@ -153,6 +222,11 @@ impl NodeView {
     /// The membership: the admitted `(node, incarnation)` set.
     pub fn membership(&self) -> &BTreeSet<NodeKey> {
         &self.membership
+    }
+
+    /// The number of times the membership changed.
+    pub fn membership_epoch(&self) -> u64 {
+        self.membership_epoch
     }
 
     /// The live totals, kept in place.
@@ -173,31 +247,40 @@ impl NodeView {
             .filter(|key| !membership.contains(*key))
             .cloned()
             .collect();
-        self.membership = membership;
+        if self.membership != membership {
+            self.membership = membership;
+            self.membership_epoch += 1;
+        }
         for key in &gone {
             self.detach(key);
         }
+        let membership = &self.membership;
+        self.departed.retain(|key, _| membership.contains(key));
         gone
     }
 
     /// Starts a node's facts over for a new channel: its last state stays out until the
-    /// channel's opening frames arrive.
-    pub fn attach(&mut self, key: NodeKey, now: UnixMs) {
+    /// channel's opening frames arrive. Answers the pulse the channel's reader stamps.
+    pub fn attach(&mut self, key: NodeKey, now: UnixMs) -> Pulse {
         self.detach(&key);
+        let pulse = Pulse::new(now);
         self.nodes.insert(
             key.clone(),
             NodeEntry {
+                last_beat_ms: self.departed.remove(&key).map(|heard| heard.beat_ms),
                 facts: FactConsumer::new(key, false),
-                last_frame: now,
+                pulse: pulse.clone(),
                 live: false,
                 gap_since: None,
                 refusals: RefusalMemory::new(),
                 snapshot: None,
             },
         );
+        pulse
     }
 
-    /// Drops every fact of a node: a lost channel drops the node's state at once.
+    /// Drops every fact of a node: a lost channel drops the node's state at once. When a member
+    /// was last heard stays, for as long as it is a member.
     pub fn detach(&mut self, key: &NodeKey) -> bool {
         let Some(entry) = self.nodes.get(key) else {
             return false;
@@ -205,13 +288,49 @@ impl NodeView {
         if entry.live {
             self.withdraw(key);
         }
-        self.nodes.remove(key).is_some()
+        let Some(entry) = self.nodes.remove(key) else {
+            return false;
+        };
+        if self.membership.contains(key) {
+            self.departed.insert(
+                key.clone(),
+                Heard {
+                    at: entry.pulse.at(),
+                    beat_ms: entry.beat_ms().unwrap_or(DEFAULT_BEAT_MS),
+                },
+            );
+        }
+        true
+    }
+
+    /// Whether the view holds a channel to the node.
+    pub fn is_attached(&self, key: &NodeKey) -> bool {
+        self.nodes.contains_key(key)
+    }
+
+    /// When the node was last heard, also after its channel ended; none for a node that is no
+    /// member or was never dialled, of which silence says nothing.
+    pub fn last_heard(&self, key: &NodeKey) -> Option<Heard> {
+        match self.nodes.get(key) {
+            Some(entry) => Some(Heard {
+                at: entry.pulse.at(),
+                beat_ms: entry.beat_ms().unwrap_or(DEFAULT_BEAT_MS),
+            }),
+            None => self.departed.get(key).copied(),
+        }
+    }
+
+    /// Whether the node said nothing for its silent beats.
+    pub fn is_silent(&self, key: &NodeKey, now: UnixMs) -> bool {
+        self.last_heard(key).is_some_and(|heard| {
+            now.since(heard.at) >= self.silent_beats.saturating_mul(heard.beat_ms)
+        })
     }
 
     /// Records a frame of any kind from the node at `now`: it keeps the node live.
     pub fn heard(&mut self, key: &NodeKey, now: UnixMs) {
         if let Some(entry) = self.nodes.get_mut(key) {
-            entry.last_frame = entry.last_frame.max(now);
+            entry.pulse.beat(now);
         }
         self.refresh_node(key, now);
     }
@@ -224,7 +343,7 @@ impl NodeView {
         let Some(entry) = self.nodes.get_mut(key) else {
             return Ok(Applied::NotAttached);
         };
-        entry.last_frame = entry.last_frame.max(now);
+        entry.pulse.beat(now);
         let was_live = entry.live;
         let before = was_live.then(|| self.scalars(key)).flatten();
         let before_tenants: Option<BTreeMap<TenantId, ResourceVector>> = match payload {
@@ -234,10 +353,21 @@ impl NodeView {
         let Some(entry) = self.nodes.get_mut(key) else {
             return Ok(Applied::NotAttached);
         };
+        let revision = |facts: &FactConsumer| {
+            facts
+                .state()
+                .totals()
+                .map_or(0, |totals| totals.capacity_revision)
+        };
+        let revision_before = revision(&entry.facts);
         let event = entry.facts.apply(payload).context(FactsSnafu)?;
         entry.snapshot = None;
+        if revision(&entry.facts) != revision_before {
+            self.reported.insert(key.clone());
+        }
         match &event {
             FactEvent::Inventory { .. } => {
+                self.bound = None;
                 // Every inventory the view applies clears the node's refusal memory.
                 entry.refusals.clear();
                 entry.gap_since = None;
@@ -300,6 +430,7 @@ impl NodeView {
         if let Some(entry) = self.nodes.get_mut(key) {
             entry.live = live;
             entry.snapshot = None;
+            self.bound = None;
         }
     }
 
@@ -379,16 +510,14 @@ impl NodeView {
     }
 
     fn compute_live(&self, key: &NodeKey, now: UnixMs) -> bool {
-        let Some(entry) = self.nodes.get(key) else {
-            return false;
-        };
-        let Some(inventory) = entry.facts.inventory() else {
-            return false;
-        };
-        self.membership.contains(key)
-            && inventory.domain == self.domain
-            && entry.facts.is_open()
-            && now.since(entry.last_frame) < self.silent_beats.saturating_mul(inventory.beat_ms)
+        self.nodes.get(key).is_some_and(|entry| {
+            entry.compute_live(
+                self.membership.contains(key),
+                &self.domain,
+                self.silent_beats,
+                now,
+            )
+        })
     }
 
     fn refresh_node(&mut self, key: &NodeKey, now: UnixMs) {
@@ -407,22 +536,80 @@ impl NodeView {
         }
     }
 
-    /// Moves every node's liveness to `now`: a node silent past its beats leaves the totals.
+    /// Moves every node's liveness to `now`: a node silent past its beats leaves the totals, and
+    /// one heard again joins them.
     pub fn refresh(&mut self, now: UnixMs) {
-        let keys: Vec<NodeKey> = self.nodes.keys().cloned().collect();
-        for key in keys {
+        self.refreshed = Some(now);
+        let moved: Vec<NodeKey> = self
+            .nodes
+            .iter()
+            .filter(|(key, entry)| {
+                // An attached node is a member: one that leaves the membership is detached.
+                entry.live
+                    != entry.compute_live(
+                        self.membership.contains(*key),
+                        &self.domain,
+                        self.silent_beats,
+                        now,
+                    )
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in moved {
             self.refresh_node(&key, now);
         }
+    }
+
+    /// [`NodeView::refresh`] and the end of expired refusals, at most every
+    /// [`REFRESH_EVERY_MS`]: arrivals start rounds faster than any node goes silent.
+    pub fn keep(&mut self, now: UnixMs) {
+        if self
+            .refreshed
+            .is_some_and(|last| now >= last && now.since(last) < REFRESH_EVERY_MS)
+        {
+            return;
+        }
+        self.refresh(now);
+        self.prune_refusals(now);
+    }
+
+    /// Takes the nodes whose capacity revision rose since the last call.
+    pub fn take_reported(&mut self) -> BTreeSet<NodeKey> {
+        std::mem::take(&mut self.reported)
+    }
+
+    /// The capacity revision of the node's last report; 0 before it.
+    pub fn capacity_revision(&self, key: &NodeKey) -> u64 {
+        self.state(key)
+            .and_then(NodeState::totals)
+            .map_or(0, |totals| totals.capacity_revision)
+    }
+
+    /// The most of each resource one live node holds, a draining one included: its drain ends,
+    /// so a create only it can hold waits for it. None while no node is live.
+    pub fn bound(&mut self) -> Option<&ResourceVector> {
+        if self.bound.is_none() {
+            let mut bound = ResourceVector::new();
+            let mut live = false;
+            for entry in self.nodes.values().filter(|entry| entry.live) {
+                if let Some(inventory) = entry.facts.inventory() {
+                    live = true;
+                    bound.raise_to(&inventory.allocatable);
+                }
+            }
+            self.bound = live.then_some(bound);
+        }
+        self.bound.as_ref()
+    }
+
+    /// How many nodes are live.
+    pub fn live_nodes(&self) -> usize {
+        self.nodes.values().filter(|entry| entry.live).count()
     }
 
     /// Whether a node is live.
     pub fn is_live(&self, key: &NodeKey) -> bool {
         self.nodes.get(key).is_some_and(|entry| entry.live)
-    }
-
-    /// When a node's channel last delivered a frame.
-    pub fn last_frame(&self, key: &NodeKey) -> Option<UnixMs> {
-        self.nodes.get(key).map(|entry| entry.last_frame)
     }
 
     /// Since when a node's state has a gap no full report closed.
@@ -496,7 +683,7 @@ impl NodeView {
             .collect()
     }
 
-    /// Prunes every node's expired refusals: at the start of every admission turn.
+    /// Prunes every node's expired refusals; one that expired is never read.
     pub fn prune_refusals(&mut self, now: UnixMs) {
         for entry in self.nodes.values_mut() {
             entry.refusals.prune(now);
@@ -563,12 +750,11 @@ fn scalars_of(facts: &FactConsumer) -> Scalars {
         free_of(inventory, state)
     };
     Scalars {
-        capacity: strip(inventory.allocatable.clone()),
-        headroom: strip(headroom),
+        capacity: inventory.allocatable.clone(),
+        headroom,
     }
 }
 
-/// A node's free room: allocatable less committed and offered.
 /// The most providers a replica's discovery index holds.
 pub const MAX_RANGE_PROVIDERS: usize = 2_048;
 
@@ -611,6 +797,7 @@ fn hex32(text: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+/// A node's free room: allocatable less committed and offered.
 fn free_of(inventory: &Inventory, state: &NodeState) -> ResourceVector {
     match state.totals() {
         Some(totals) => inventory

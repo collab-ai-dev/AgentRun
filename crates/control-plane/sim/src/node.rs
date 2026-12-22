@@ -16,8 +16,8 @@ use agentrun_identity::{
 use agentrun_placement_wire::convert;
 use agentrun_placement_wire::placement::v1 as wire;
 use agentrun_scheduling::{
-    MEMORY, NodeKey, RejectionCode, RejectionPhase, ResourceVector, SANDBOX, UnixMs, VCPU,
-    WaitTicket, WarmKeyText,
+    MEMORY, NodeKey, RejectionCode, RejectionPhase, ResourceVector, SANDBOX, TicketTerminalReason,
+    UnixMs, VCPU, WaitTicket, WaitTicketParts, WarmKeyText,
 };
 use serde::{Deserialize, Serialize};
 
@@ -246,6 +246,10 @@ pub enum NodeOut {
         scheduler: SchedulerInstanceId,
         /// The operation.
         operation: OperationId,
+        /// The ticket.
+        ticket: WaitTicketId,
+        /// Why.
+        reason: TicketTerminalReason,
     },
     /// Sets a timer.
     Timer {
@@ -354,6 +358,7 @@ pub fn rejection(
         subject: None,
         holdings_revision: 0,
         retry_after_ms,
+        ticket_id: String::new(),
     }
 }
 
@@ -721,12 +726,15 @@ impl SimNode {
         let refuse = |code, retry| NodeOut::TicketRejected {
             scheduler: parts.scheduler,
             operation: parts.operation,
-            rejection: rejection(
-                parts.operation,
-                code,
-                RejectionPhase::TicketAdmission,
-                retry,
-            ),
+            rejection: wire::Rejection {
+                ticket_id: parts.ticket_id.to_string(),
+                ..rejection(
+                    parts.operation,
+                    code,
+                    RejectionPhase::TicketAdmission,
+                    retry,
+                )
+            },
         };
         if parts.node != self.key() {
             out.push(refuse(RejectionCode::NodeIncarnationMismatch, 0));
@@ -762,8 +770,11 @@ impl SimNode {
             return out;
         }
         // A ticket of the same operation replaces an older generation's.
-        self.tickets
-            .retain(|t| t.ticket.parts().operation != parts.operation);
+        self.end_tickets(
+            |held| held.operation == parts.operation,
+            TicketTerminalReason::GenerationSuperseded,
+            &mut out,
+        );
         out.push(NodeOut::Timer {
             at: parts.not_after,
             timer: NodeTimer::TicketExpire(parts.ticket_id),
@@ -832,20 +843,47 @@ impl SimNode {
         }
     }
 
-    /// Ends a ticket its scheduler cancelled.
-    pub fn cancel_ticket(&mut self, operation: OperationId, ticket: WaitTicketId) {
-        let mut released = Vec::new();
-        self.tickets.retain(|t| {
-            let hit =
-                t.ticket.parts().operation == operation && t.ticket.parts().ticket_id == ticket;
-            if hit && let Some(offer) = t.offered {
-                released.push(offer);
+    /// Ends the tickets `which` names with their offers, and tells their schedulers.
+    fn end_tickets(
+        &mut self,
+        which: impl Fn(&WaitTicketParts) -> bool,
+        reason: TicketTerminalReason,
+        out: &mut Vec<NodeOut>,
+    ) {
+        for held in std::mem::take(&mut self.tickets) {
+            let parts = held.ticket.parts();
+            if !which(parts) {
+                self.tickets.push_back(held);
+                continue;
             }
-            !hit
-        });
-        for offer in released {
-            self.offers.remove(&offer);
+            if let Some(offer) = held.offered {
+                self.offers.remove(&offer);
+            }
+            out.push(NodeOut::TicketTerminated {
+                scheduler: parts.scheduler,
+                operation: parts.operation,
+                ticket: parts.ticket_id,
+                reason,
+            });
         }
+    }
+
+    /// Ends a ticket its scheduler cancelled.
+    pub fn cancel_ticket(
+        &mut self,
+        operation: OperationId,
+        ticket: WaitTicketId,
+        now: UnixMs,
+    ) -> Vec<NodeOut> {
+        let mut out = Vec::new();
+        self.end_tickets(
+            |held| held.operation == operation && held.ticket_id == ticket,
+            TicketTerminalReason::Cancelled,
+            &mut out,
+        );
+        // The room of its offer goes to the next ticket.
+        self.serve_tickets(now, &mut out);
+        out
     }
 
     /// Releases an offer its scheduler declined.
@@ -862,8 +900,11 @@ impl SimNode {
             .is_some_and(|o| o.operation == operation)
         {
             self.offers.remove(&offer);
-            self.tickets
-                .retain(|t| !(t.ticket.parts().operation == operation && t.offered == Some(offer)));
+            self.end_tickets(
+                |held| held.operation == operation,
+                TicketTerminalReason::Cancelled,
+                &mut out,
+            );
             self.serve_tickets(now, &mut out);
         }
         out
@@ -1124,24 +1165,12 @@ impl SimNode {
                 }
             }
             NodeTimer::TicketExpire(id) => {
-                let mut ended = Vec::new();
-                self.tickets.retain(|t| {
-                    let parts = t.ticket.parts();
-                    let hit = parts.ticket_id == id && parts.not_after <= now;
-                    if hit {
-                        ended.push((parts.scheduler, parts.operation, t.offered));
-                    }
-                    !hit
-                });
-                for (scheduler, operation, offered) in ended {
-                    if let Some(offer) = offered {
-                        self.offers.remove(&offer);
-                    }
-                    out.push(NodeOut::TicketTerminated {
-                        scheduler,
-                        operation,
-                    });
-                }
+                self.end_tickets(
+                    |held| held.ticket_id == id && held.not_after <= now,
+                    TicketTerminalReason::TicketExpired,
+                    &mut out,
+                );
+                self.serve_tickets(now, &mut out);
             }
         }
         out
@@ -1258,15 +1287,7 @@ impl SimNode {
         let mut out = Vec::new();
         self.draining = draining;
         if draining {
-            for t in std::mem::take(&mut self.tickets) {
-                if let Some(offer) = t.offered {
-                    self.offers.remove(&offer);
-                }
-                out.push(NodeOut::TicketTerminated {
-                    scheduler: t.ticket.parts().scheduler,
-                    operation: t.ticket.parts().operation,
-                });
-            }
+            self.end_tickets(|_| true, TicketTerminalReason::NodeDraining, &mut out);
         } else {
             self.serve_tickets(now, &mut out);
         }

@@ -219,6 +219,7 @@ fn rejection(
         subject: None,
         holdings_revision: 0,
         retry_after_ms: 0,
+        ticket_id: String::new(),
     }
 }
 
@@ -387,11 +388,16 @@ impl NodePlacement for FakeNode {
                         let behavior = node.state.on_ticket.lock().clone();
                         match behavior {
                             OnTicket::Reject(code) => {
-                                node.push(wire::node_frame::Payload::TicketRejected(rejection(
-                                    &ticket.operation_id,
-                                    code,
-                                    wire::RejectionPhase::TicketAdmission,
-                                )))
+                                node.push(wire::node_frame::Payload::TicketRejected(
+                                    wire::Rejection {
+                                        ticket_id: ticket.ticket_id.clone(),
+                                        ..rejection(
+                                            &ticket.operation_id,
+                                            code,
+                                            wire::RejectionPhase::TicketAdmission,
+                                        )
+                                    },
+                                ))
                                 .await;
                             }
                             OnTicket::Offer(delay) => {

@@ -6,6 +6,7 @@
 //! place carries its attempt ledger, so the boundary names every attempt's sandbox.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use agentrun_cp_placement::client::{Keyring, NodeDialer, NodeTarget};
 use agentrun_cp_placement::engine::{Outcome, PlaceRequest, Reason, Unplaceable};
@@ -21,8 +22,9 @@ use crate::transport::BoxFuture;
 /// The placement step.
 pub trait Placer: Send + Sync + std::fmt::Debug + 'static {
     /// Queues a create and answers the placed sandbox, or why it was not placed with every node
-    /// an attempt of it went to. Dropping the future cancels the operation.
-    fn place(&self, request: PlaceRequest) -> BoxFuture<'_, Outcome>;
+    /// an attempt of it went to. Past `wait` the create ends, and the answer says whether an
+    /// attempt may have left a sandbox. Dropping the future cancels the operation.
+    fn place(&self, request: PlaceRequest, wait: Duration) -> BoxFuture<'_, Outcome>;
 
     /// Whether the engine can run a round: it turned lately and one admitted node is live.
     fn is_ready(&self) -> bool;
@@ -84,9 +86,9 @@ impl<D: NodeDialer> WorkerPlacer<D> {
 }
 
 impl<D: NodeDialer> Placer for WorkerPlacer<D> {
-    fn place(&self, request: PlaceRequest) -> BoxFuture<'_, Outcome> {
+    fn place(&self, request: PlaceRequest, wait: Duration) -> BoxFuture<'_, Outcome> {
         // The worker's answer carries its attempt ledger: a failed create names each attempt.
-        Box::pin(self.worker.place(request))
+        Box::pin(self.worker.place_within(request, wait))
     }
 
     fn is_ready(&self) -> bool {
@@ -129,7 +131,7 @@ impl<D: NodeDialer> Placer for WorkerPlacer<D> {
 pub struct NoPlacement;
 
 impl Placer for NoPlacement {
-    fn place(&self, _request: PlaceRequest) -> BoxFuture<'_, Outcome> {
+    fn place(&self, _request: PlaceRequest, _wait: Duration) -> BoxFuture<'_, Outcome> {
         Box::pin(async {
             Err(Unplaceable::before_any_attempt(Reason::Unplaced(
                 agentrun_scheduling::Unplaced::NoCapacity,
@@ -180,7 +182,7 @@ impl StrayReaper {
         node: &NodeKey,
         operation: OperationId,
         sandbox: SandboxId,
-        backoff: std::time::Duration,
+        backoff: Duration,
     ) -> bool {
         let instance = node.incarnation.uuid();
         let Ok(key) = agentrun_domain::IdempotencyKey::parse(&format!("stray-{operation}")) else {
@@ -240,7 +242,7 @@ impl StrayReaper {
                 }
             }
             tokio::time::sleep(wait).await;
-            wait = (wait * 2).min(std::time::Duration::from_secs(2));
+            wait = (wait * 2).min(Duration::from_secs(2));
         }
         false
     }
@@ -259,7 +261,7 @@ impl Strays for StrayReaper {
                 &node,
                 operation,
                 sandbox,
-                std::time::Duration::from_millis(200),
+                Duration::from_millis(200),
             )
             .await;
         });

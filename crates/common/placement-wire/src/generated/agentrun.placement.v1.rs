@@ -442,6 +442,9 @@ pub struct Rejection {
     /// node_busy only
     #[prost(uint64, tag = "7")]
     pub retry_after_ms: u64,
+    /// a refused ticket's; empty for the refusal of a create
+    #[prost(string, tag = "8")]
+    pub ticket_id: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct RejectionSubject {

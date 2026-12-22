@@ -260,6 +260,7 @@ message Rejection {
   RejectionSubject subject = 5;       // optional
   uint64 holdings_revision = 6;
   uint64 retry_after_ms = 7;          // node_busy only
+  string ticket_id = 8;               // a refused ticket's; empty for the refusal of a create
 }
 
 message RejectionSubject {

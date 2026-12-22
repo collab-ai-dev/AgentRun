@@ -103,11 +103,14 @@ pub(crate) fn enqueue<D: Driver + 'static>(
         Err(refusal) => push(
             shared,
             scheduler,
-            wire::node_frame::Payload::TicketRejected(rejection(
-                &ticket.operation_id,
-                &refusal,
-                RefusalPhase::TicketAdmission,
-            )),
+            wire::node_frame::Payload::TicketRejected(wire::Rejection {
+                ticket_id: ticket.ticket_id.clone(),
+                ..rejection(
+                    &ticket.operation_id,
+                    &refusal,
+                    RefusalPhase::TicketAdmission,
+                )
+            }),
         ),
     }
 }

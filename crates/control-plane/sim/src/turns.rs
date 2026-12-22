@@ -1,6 +1,7 @@
 //! Each replica's engine turns, and what the worker does with the effects a turn answers.
 
-use agentrun_cp_placement::engine::Effect;
+use agentrun_cp_placement::client::CallOutcome;
+use agentrun_cp_placement::engine::{DispatchResult, Effect};
 use agentrun_identity::OperationId;
 use agentrun_scheduling::NodeKey;
 
@@ -8,6 +9,7 @@ use crate::error::Result;
 use crate::event::Event;
 use crate::invariants::ViolationKind;
 use crate::net::CallKind;
+use crate::replica::Turned;
 use crate::sim::Simulation;
 
 impl Simulation {
@@ -66,6 +68,9 @@ impl Simulation {
         if report.rounded {
             self.check_grants(r, &granted);
         }
+        if self.replicas[r].has_work() {
+            self.wake(r);
+        }
         Ok(())
     }
 
@@ -79,9 +84,21 @@ impl Simulation {
                 node,
                 request,
             } => {
+                if !self.replicas[r].channels.contains_key(&node) {
+                    self.engine_hears(
+                        (r, generation),
+                        Turned::Result(DispatchResult::Direct {
+                            operation,
+                            dispatch,
+                            node,
+                            outcome: CallOutcome::NotSent,
+                        }),
+                    );
+                    return;
+                }
                 self.stats.direct_creates += 1;
                 self.attempted(operation, &node);
-                let timeout = self.placement.node_request_timeout_ms;
+                let timeout = self.call_budget_ms(request.budget_ms);
                 self.send_call(
                     node,
                     CallKind::TryCreate {
@@ -129,6 +146,12 @@ impl Simulation {
                 sandbox,
             } => self.stray(&node, operation, sandbox),
         }
+    }
+
+    /// A create call's bound: the request timeout, or what is left of the caller's budget where
+    /// that is less.
+    pub(crate) fn call_budget_ms(&self, budget_ms: u64) -> u64 {
+        self.placement.node_request_timeout_ms.min(budget_ms.max(1))
     }
 
     /// A ready sandbox the operation went on without: killed at the node that holds it.

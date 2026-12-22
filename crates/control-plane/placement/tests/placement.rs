@@ -424,3 +424,110 @@ async fn many_creates_from_many_callers_are_each_placed_once() {
         .sum();
     assert_eq!(sent, 40);
 }
+
+#[tokio::test]
+async fn a_create_whose_time_ends_names_the_attempt_it_may_have_left() {
+    let cell = cell(&[("node-a", 0)], settings()).await;
+    cell.nodes[0].on_create(OnCreate::Slow(Duration::from_secs(5)));
+    let wait = Duration::from_millis(100);
+    let why = cell
+        .worker
+        .place_within(request(1, 64), wait)
+        .await
+        .unwrap_err();
+    assert_eq!(why.reason, Reason::Unplaced(Unplaced::OutcomeAmbiguous));
+    assert_eq!(why.attempts, vec![cell.nodes[0].key()]);
+    // It is ended at its node, and the sandbox it made is a stray to kill.
+    let node = &cell.nodes[0];
+    eventually(|| node.seen(|seen| !seen.cancels.is_empty())).await;
+    eventually(|| cell.strays.strays.lock().len() == 1).await;
+}
+
+#[tokio::test]
+async fn a_create_whose_time_ends_with_nothing_sent_is_refused_for_good() {
+    let cell = cell_with_room_but_fragmented().await;
+    for node in &cell.nodes {
+        node.on_ticket(OnTicket::Hold);
+    }
+    let wait = Duration::from_millis(100);
+    let why = cell
+        .worker
+        .place_within(request(1, 64), wait)
+        .await
+        .unwrap_err();
+    assert_eq!(why.reason, Reason::DeadlineExceeded);
+    assert!(why.attempts.is_empty());
+    let tickets = |cancelled: bool| -> usize {
+        cell.nodes
+            .iter()
+            .map(|node| {
+                node.seen(|seen| {
+                    if cancelled {
+                        seen.cancelled_tickets.len()
+                    } else {
+                        seen.tickets.len()
+                    }
+                })
+            })
+            .sum()
+    };
+    eventually(|| tickets(true) > 0 && tickets(true) == tickets(false)).await;
+}
+
+#[tokio::test]
+async fn a_second_submission_of_an_operation_leaves_the_first_its_answer() {
+    let cell = cell(&[("node-a", 0)], settings()).await;
+    cell.nodes[0].on_create(OnCreate::CreatingThenReady(Duration::from_millis(100)));
+    let first = cell.worker.place(request(1, 64));
+    let second = async {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        cell.worker.place(request(1, 64)).await
+    };
+    let (first, second) = tokio::join!(first, second);
+    assert_eq!(second.unwrap_err().reason, Reason::Duplicate);
+    assert_eq!(first.unwrap().node, cell.nodes[0].key());
+}
+
+#[tokio::test]
+async fn a_call_waits_no_longer_than_the_create_has_left() {
+    let mut slow = settings();
+    slow.node_request_timeout_ms = 30_000;
+    let cell = cell(&[("node-a", 0)], slow).await;
+    let node = &cell.nodes[0];
+    node.on_create(OnCreate::Slow(Duration::from_secs(20)));
+    let mut short = request(1, 64);
+    short.not_after = short.arrival.plus(200);
+    let begun = std::time::Instant::now();
+    let placed = cell.worker.place(short).await;
+    assert!(placed.is_ok(), "the question found it: {placed:?}");
+    assert!(begun.elapsed() < Duration::from_secs(5));
+    let asked = node.seen(|seen| (seen.try_creates[0].budget_ms, seen.queries.len()));
+    assert!(asked.0 <= 200 && asked.1 >= 1, "{asked:?}");
+}
+
+#[tokio::test]
+async fn a_wait_whose_channels_ended_does_not_wait_for_its_re_probe() {
+    let mut patient = settings();
+    patient.ticket_reprobe_ms = 60_000;
+    let names = [("node-a", 200), ("node-b", 200)];
+    let cell = cell(&names, patient).await;
+    for node in &cell.nodes {
+        node.on_ticket(OnTicket::Hold);
+    }
+    let all = |cell: &Cell| -> usize {
+        cell.nodes
+            .iter()
+            .map(|node| node.seen(|seen| seen.tickets.len()))
+            .sum()
+    };
+    let place = cell.worker.place(request(1, 64));
+    let ends = async {
+        eventually(|| all(&cell) >= 1).await;
+        for node in &cell.nodes {
+            node.on_ticket(OnTicket::Offer(Duration::from_millis(5)));
+            node.end_channel();
+        }
+    };
+    let (placed, ()) = tokio::join!(tokio::time::timeout(Duration::from_secs(8), place), ends);
+    assert!(placed.unwrap().is_ok());
+}

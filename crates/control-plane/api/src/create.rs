@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_api::models as public;
-use agentrun_cp_placement::engine::{PlaceRequest, Reason, Unplaceable};
+use agentrun_cp_placement::engine::{PlaceRequest, Reason};
 use agentrun_domain::{Budget, ReturnMargin, TemplatePin};
 use agentrun_error::{Condition, PublicCode};
 use agentrun_identity::{ArtifactId, OperationId, SandboxId, TenantId};
@@ -576,22 +576,17 @@ impl CreateBoundary {
         };
         let charge = self.quota.acquire(caller.tenant, &caller.policy).await?;
         let wait = Duration::from_millis(timeout_ms.saturating_sub(spent_ms));
-        let why = match tokio::time::timeout(wait, self.placer.place(place)).await {
+        let why = match self.placer.place(place, wait).await {
             // Stock is not a public sandbox: its build answers the ID it built.
-            Ok(Ok(placed)) if mode.warm.is_some() => return Ok(Created::Stock(placed.sandbox)),
-            Ok(Ok(placed)) => {
+            Ok(placed) if mode.warm.is_some() => return Ok(Created::Stock(placed.sandbox)),
+            Ok(placed) => {
                 return self
                     .ready(placed, start.served_from)
                     .map(|sandbox| Created::Sandbox(Box::new(sandbox)));
             }
-            Ok(Err(why)) => why,
-            // The step was dropped with its operation: what it dispatched is not known here, and
-            // the charge waits for the next reconcile.
-            Err(_) => {
-                return Err(refusal(&Reason::DeadlineExceeded));
-            }
+            Err(why) => why,
         };
-        if leaves_no_sandbox(&why) {
+        if why.leaves_no_sandbox() {
             self.quota.release(charge).await;
         }
         let attempts = self.attempt_ids(caller.tenant, operation, &why.attempts);
@@ -1709,21 +1704,6 @@ pub fn registered_ref(record: &internal::StoreTemplateRecord) -> internal::Regis
         copies: record.copies.clone(),
         lower_manifests: record.lower_manifests.clone(),
     }
-}
-
-/// Whether a create the placement step did not place left no sandbox: it dispatched nothing, or
-/// every attempt it dispatched ended for sure. Only then is its quota charge given back.
-pub fn leaves_no_sandbox(why: &Unplaceable) -> bool {
-    why.attempts.is_empty()
-        || !matches!(
-            why.reason,
-            Reason::Unplaced(Unplaced::OutcomeAmbiguous)
-                | Reason::Failed {
-                    class: FailureClass::Ambiguous,
-                    ..
-                }
-                | Reason::Cancelled
-        )
 }
 
 /// The public refusal of a create the placement step did not place.

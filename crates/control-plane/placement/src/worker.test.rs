@@ -95,3 +95,77 @@ fn a_caller_that_stops_waiting_cancels_its_operation() {
     });
     assert!(received.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn a_task_that_dies_tells_the_engine_what_it_started_with_and_one_that_ends_tells_once() {
+    let (results, mut heard) = mpsc::unbounded_channel();
+    let turned = |operation| {
+        Turned::Event(Box::new(NodeEvent::Query {
+            node: testkit::key("node-0", 1),
+            operation,
+            answer: Ok(None),
+        }))
+    };
+    let ending = |operation| Ending {
+        results: results.clone(),
+        turned: Some(turned(operation)),
+    };
+    let told = |turned: Turned| match turned {
+        Turned::Event(event) => match *event {
+            NodeEvent::Query { operation, .. } => operation,
+            other => panic!("{other:?}"),
+        },
+        Turned::Result(result) => panic!("{result:?}"),
+    };
+    let (first, second) = (OperationId::new_create(), OperationId::new_create());
+    let dies = ending(first);
+    let died = tokio::spawn(async move {
+        let _dies = dies;
+        panic!("a defect of the dispatch");
+    })
+    .await;
+    assert!(died.unwrap_err().is_panic());
+    assert_eq!(told(heard.recv().await.unwrap()), first);
+    let mut ends = ending(first);
+    ends.with(turned(second));
+    drop(ends);
+    assert_eq!(told(heard.recv().await.unwrap()), second);
+    assert!(heard.try_recv().is_err());
+}
+
+#[test]
+fn a_wait_is_closed_by_its_own_dispatch_and_found_by_its_nodes() {
+    let (node, other) = (testkit::key("node-0", 1), testkit::key("node-1", 1));
+    let operation = OperationId::new_create();
+    let mut routes = Routes::default();
+    let route = |dispatch, nodes: &[&NodeKey]| {
+        let (sender, receiver) = mpsc::channel(1);
+        let nodes = nodes.iter().map(|node| (*node).clone()).collect();
+        (
+            Route {
+                dispatch,
+                nodes,
+                sender,
+            },
+            receiver,
+        )
+    };
+    let (first, _first) = route(1, &[&node]);
+    routes.open(operation, first);
+    let (second, mut hears) = route(2, &[&other]);
+    routes.open(operation, second);
+    // The first wait's end does not close the second.
+    routes.close(operation, Some(1));
+    routes.channel_ended(&node);
+    assert!(hears.try_recv().is_err());
+    routes.channel_ended(&other);
+    assert!(matches!(
+        hears.try_recv(),
+        Ok(TicketEvent::Heard(WaitEvent::ChannelEnded { .. }))
+    ));
+    // A full mailbox answers the event back: its offer is declined, not lost.
+    assert!(routes.send(operation, TicketEvent::Abort).is_none());
+    assert!(routes.send(operation, TicketEvent::Abort).is_some());
+    routes.close(operation, Some(2));
+    assert!(routes.waits.is_empty() && routes.at_node.is_empty());
+}

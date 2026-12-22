@@ -137,6 +137,20 @@ impl InFlightClaims {
         }
     }
 
+    /// Ends every claim that expired: one whose call never told its end.
+    pub fn sweep(&self, now: UnixMs) {
+        for shard in &self.shards {
+            shard.lock().retain(|_, claims| {
+                claims.retain(|_, claim| now < claim.expires);
+                !claims.is_empty()
+            });
+        }
+        self.taken.lock().retain(|_, of| {
+            of.retain(|take| now < take.expires);
+            !of.is_empty()
+        });
+    }
+
     /// Ends every claim at a node that detached.
     pub fn forget(&self, node: &NodeKey) {
         self.shard(node).lock().remove(node);

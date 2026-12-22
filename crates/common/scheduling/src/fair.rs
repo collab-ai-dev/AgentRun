@@ -173,6 +173,8 @@ pub struct FairScheduler {
     limited: BTreeSet<TenantId>,
     /// Creates queued again after the bound shrank below them: the next round ends those.
     oversized: BTreeSet<OperationId>,
+    /// How many charges are in each phase, in the order of [`ChargePhase`].
+    phases: [usize; 3],
     /// The sum of the `admitted` and `creating` charges of every tenant.
     unreported: ResourceVector,
 }
@@ -346,6 +348,11 @@ impl FairScheduler {
         self.charges.get(&operation).map(|charge| charge.phase)
     }
 
+    /// How many charges are in `phase`.
+    pub fn charges_in(&self, phase: ChargePhase) -> usize {
+        self.phases[phase as usize]
+    }
+
     /// The sum of the `admitted` and `creating` charges: what this replica has admitted that no
     /// report shows yet. A round's room is the live headroom less this.
     pub fn unreported_charges(&self) -> &ResourceVector {
@@ -372,11 +379,12 @@ impl FairScheduler {
             book.admitted = 0;
             book.creating = 0;
         }
+        self.phases = [0; 3];
         for charge in self.charges.values() {
             let create = &charge.entry.create;
             let book = self.tenants.entry(create.tenant).or_default();
             book.charged.checked_add_assign(&create.request)?;
-            count_phase(book, charge.phase, true);
+            count_phase(&mut self.phases, book, charge.phase, true);
         }
         let tenants: Vec<TenantId> = self.tenants.keys().copied().collect();
         for tenant in tenants {
@@ -508,11 +516,11 @@ impl FairScheduler {
         let tenant = charge.entry.create.tenant;
         let request = charge.entry.create.request.clone();
         let book = self.tenants.entry(tenant).or_default();
-        count_phase(book, before, false);
+        count_phase(&mut self.phases, book, before, false);
         let mut sums_hold = true;
         match after {
             Some(phase) => {
-                count_phase(book, phase, true);
+                count_phase(&mut self.phases, book, phase, true);
                 if let Some(charge) = self.charges.get_mut(&operation) {
                     charge.phase = phase;
                 }
@@ -602,7 +610,7 @@ impl FairScheduler {
         let book = self.tenants.entry(tenant).or_default();
         book.charged = charged;
         self.unreported = unreported;
-        count_phase(book, ChargePhase::Admitted, true);
+        count_phase(&mut self.phases, book, ChargePhase::Admitted, true);
         self.charges.insert(
             operation,
             Charge {
@@ -753,7 +761,13 @@ impl FairScheduler {
     }
 }
 
-fn count_phase(book: &mut TenantBook, phase: ChargePhase, enter: bool) {
+fn count_phase(phases: &mut [usize; 3], book: &mut TenantBook, phase: ChargePhase, enter: bool) {
+    let all = &mut phases[phase as usize];
+    *all = if enter {
+        all.saturating_add(1)
+    } else {
+        all.saturating_sub(1)
+    };
     let counter = match phase {
         ChargePhase::Admitted => &mut book.admitted,
         ChargePhase::Creating => &mut book.creating,

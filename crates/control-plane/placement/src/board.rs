@@ -9,9 +9,13 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use agentrun_identity::NodeId;
-use agentrun_scheduling::{Answer, FaultBand, FaultEntry, Gate, NodeKey, Subject, UnixMs};
+use agentrun_scheduling::{
+    Answer, FailureClass, FaultBand, FaultEntry, Gate, NodeKey, RejectionCode, Subject, UnixMs,
+};
 use crossbeam_utils::CachePadded;
 use parking_lot::Mutex;
+
+use crate::metrics::{Evidence, PLACEMENT_METRICS};
 
 /// The number of shards of the board and of the in-flight account.
 pub const SHARDS: usize = 64;
@@ -25,6 +29,39 @@ pub fn shard_of(node: &NodeId) -> usize {
             (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
         });
     (hash % SHARDS as u64) as usize
+}
+
+/// How many nodes the board holds something against.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Marked {
+    /// Nodes no create is sent to but a trial.
+    pub tripped: i64,
+    /// Nodes ranked behind the healthy ones.
+    pub degraded: i64,
+    /// Subjects held against a node.
+    pub subjects: i64,
+}
+
+/// What an answer says of its node, for the count.
+fn evidence(answer: &Answer<'_>) -> Option<Evidence> {
+    match answer {
+        Answer::NoAnswer
+        | Answer::TakeFault
+        | Answer::Rejected {
+            code: RejectionCode::NodeFault,
+            ..
+        }
+        | Answer::Failed {
+            class: FailureClass::HostFault | FailureClass::Ambiguous,
+        } => Some(Evidence::Fault),
+        Answer::TakeBusy
+        | Answer::Rejected {
+            code: RejectionCode::NodeBusy,
+            ..
+        } => Some(Evidence::Busy),
+        Answer::Accepted | Answer::Taken => Some(Evidence::Success),
+        Answer::Rejected { .. } | Answer::Failed { .. } => None,
+    }
 }
 
 type Shard = CachePadded<Mutex<BTreeMap<NodeId, FaultEntry>>>;
@@ -108,7 +145,19 @@ impl FaultBoard {
         holdings_revision: u64,
         now: UnixMs,
     ) {
+        let says = evidence(&answer);
+        if let Some(says) = says {
+            PLACEMENT_METRICS.node_evidence_total.with(says).inc();
+        }
+        let bad = matches!(says, Some(Evidence::Fault | Evidence::Busy));
+        if !bad && self.is_empty() {
+            return;
+        }
         let mut shard = self.shard(&node.node_id).lock();
+        if !bad && !shard.contains_key(&node.node_id) {
+            // Nothing is held against the node, and this holds nothing against it.
+            return;
+        }
         let replaced = match shard.get(&node.node_id) {
             Some(entry) => entry.incarnation() != node.incarnation,
             None => {
@@ -159,6 +208,22 @@ impl FaultBoard {
             self.entries.fetch_sub(1, Ordering::AcqRel);
         }
         was_out
+    }
+
+    /// How many nodes the board holds something against; one load in a healthy cell.
+    pub fn census(&self, now: UnixMs) -> Marked {
+        let mut marked = Marked::default();
+        if self.is_empty() {
+            return marked;
+        }
+        for shard in &self.shards {
+            for entry in shard.lock().values() {
+                marked.tripped += i64::from(entry.node_score().is_tripped_at(now));
+                marked.degraded += i64::from(entry.node_score().band_at(now) != FaultBand::CLEAR);
+                marked.subjects += entry.subjects().count() as i64;
+            }
+        }
+        marked
     }
 
     /// Forgets a node that detached.

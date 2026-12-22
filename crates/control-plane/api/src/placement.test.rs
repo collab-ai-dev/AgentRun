@@ -45,17 +45,20 @@ fn each_node_s_channel_carries_its_own_admitted_token() {
 #[tokio::test]
 async fn a_replica_with_no_placement_names_no_attempt() {
     let why = NoPlacement
-        .place(PlaceRequest {
-            operation: agentrun_identity::OperationId::new_create(),
-            tenant: TenantId::parse("tenant01").unwrap(),
-            arrival: agentrun_scheduling::UnixMs(0),
-            not_after: agentrun_scheduling::UnixMs(1),
-            request: agentrun_scheduling::ResourceVector::new(),
-            meanings: Vec::new(),
-            constraints: agentrun_scheduling::PlacementConstraints::default(),
-            workload: Vec::new(),
-            warm_key: None,
-        })
+        .place(
+            PlaceRequest {
+                operation: agentrun_identity::OperationId::new_create(),
+                tenant: TenantId::parse("tenant01").unwrap(),
+                arrival: agentrun_scheduling::UnixMs(0),
+                not_after: agentrun_scheduling::UnixMs(1),
+                request: agentrun_scheduling::ResourceVector::new(),
+                meanings: Vec::new(),
+                constraints: agentrun_scheduling::PlacementConstraints::default(),
+                workload: Vec::new(),
+                warm_key: None,
+            },
+            std::time::Duration::from_secs(1),
+        )
         .await
         .unwrap_err();
     assert_eq!(

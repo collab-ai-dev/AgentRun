@@ -1,4 +1,4 @@
-use agentrun_cp_placement::engine::{Reason, Unplaceable};
+use agentrun_cp_placement::engine::Reason;
 use agentrun_error::{HttpStatus, OperationKind, PublicCode};
 use agentrun_scheduling::{FailureClass, NodeErrorCode, RejectionCode, Unplaced};
 
@@ -94,44 +94,6 @@ fn the_default_network_is_native_with_an_empty_selection() {
 }
 
 use agentrun_api::validate::Validated;
-
-#[test]
-fn only_a_create_that_left_no_sandbox_gives_its_quota_charge_back() {
-    let node = agentrun_scheduling::NodeKey::new(
-        agentrun_identity::NodeId::parse("nodea").unwrap(),
-        agentrun_identity::InstanceId::from_uuid(agentrun_identity::Uuid::from_bytes(
-            1u128.to_be_bytes(),
-        )),
-    );
-    let after = |reason: Reason, attempts: Vec<NodeKey>| Unplaceable { reason, attempts };
-    // Nothing dispatched: nothing can be left.
-    assert!(leaves_no_sandbox(&after(
-        Reason::Unplaced(Unplaced::OutcomeAmbiguous),
-        Vec::new()
-    )));
-    // Every attempt ended for sure.
-    assert!(leaves_no_sandbox(&after(
-        Reason::Unplaced(Unplaced::NoCapacity),
-        vec![node.clone()]
-    )));
-    assert!(leaves_no_sandbox(&after(
-        Reason::DeadlineExceeded,
-        vec![node.clone()]
-    )));
-    // An attempt may still hold a sandbox: the charge waits for the reconcile.
-    assert!(!leaves_no_sandbox(&after(
-        Reason::Unplaced(Unplaced::OutcomeAmbiguous),
-        vec![node.clone()]
-    )));
-    assert!(!leaves_no_sandbox(&after(
-        Reason::Failed {
-            class: FailureClass::Ambiguous,
-            code: NodeErrorCode::Ambiguous,
-        },
-        vec![node.clone()]
-    )));
-    assert!(!leaves_no_sandbox(&after(Reason::Cancelled, vec![node])));
-}
 
 fn node(
     name: &str,

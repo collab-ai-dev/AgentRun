@@ -150,21 +150,6 @@ pub struct CreateRecord {
     pub dwell_ms: u64,
 }
 
-/// Whether a create that was not placed leaves no sandbox and no unknown attempt, so its quota
-/// charge goes back.
-pub fn leaves_no_sandbox(why: &Unplaceable) -> bool {
-    why.attempts.is_empty()
-        || !matches!(
-            why.reason,
-            Reason::Unplaced(Unplaced::OutcomeAmbiguous)
-                | Reason::Failed {
-                    class: FailureClass::Ambiguous,
-                    ..
-                }
-                | Reason::Cancelled
-        )
-}
-
 /// Whether a create that was not placed is ambiguous.
 pub fn ambiguous(why: &Reason) -> bool {
     matches!(
@@ -617,7 +602,7 @@ impl Simulation {
                         );
                     }
                 }
-                if leaves_no_sandbox(&why) {
+                if why.leaves_no_sandbox() {
                     self.release(t, charge);
                 }
                 let outcome = if ambiguous(&why.reason) {
@@ -701,9 +686,8 @@ impl Simulation {
         self.wake(r);
     }
 
-    /// The API server stops waiting at the create's timeout: the caller is answered
-    /// `capacity_unavailable`, the operation is cancelled in the engine, and its charge waits for
-    /// the next reconcile (what it dispatched is not known here).
+    /// The create's time ends at the API server: the engine ends the operation and answers what it
+    /// may have left. A replica that is gone answers nothing, so its caller is refused here.
     pub(crate) fn client_timeout(&mut self, operation: OperationId) {
         let Some(record) = self.creates.get_mut(&operation) else {
             return;
@@ -711,10 +695,15 @@ impl Simulation {
         if record.outcome.is_some() {
             return;
         }
-        record.timed_out = true;
         let (r, generation) = record.replica;
         let submitted = record.submitted;
         self.stats.timed_out += 1;
+        if submitted && self.replicas[r].up && self.replicas[r].generation == generation {
+            self.replicas[r].expire(operation);
+            self.wake(r);
+            return;
+        }
+        record.timed_out = true;
         self.answer(
             operation,
             ClientOutcome::Refused {
@@ -722,10 +711,6 @@ impl Simulation {
                 sandboxes: Vec::new(),
             },
         );
-        if submitted && self.replicas[r].up && self.replicas[r].generation == generation {
-            self.replicas[r].cancel(operation);
-            self.wake(r);
-        }
     }
 
     /// A tenant deletes its sandbox.

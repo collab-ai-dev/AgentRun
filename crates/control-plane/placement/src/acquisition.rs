@@ -63,6 +63,21 @@ impl Acquisition {
         }
     }
 
+    /// How many tracked shapes stand at each pressure.
+    pub fn census(&self) -> [(Pressure, i64); 3] {
+        let mut census = [
+            (Pressure::Low, 0),
+            (Pressure::Suspect, 0),
+            (Pressure::High, 0),
+        ];
+        for state in self.shapes.values() {
+            for (pressure, shapes) in &mut census {
+                *shapes += i64::from(*pressure == state.pressure());
+            }
+        }
+        census
+    }
+
     /// Forgets shapes idle for [`SHAPE_IDLE_MS`].
     pub fn prune(&mut self, now: UnixMs) {
         self.shapes

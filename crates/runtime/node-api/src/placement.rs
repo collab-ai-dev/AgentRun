@@ -319,6 +319,7 @@ fn wire_rejection(operation: &str, refusal: &Refusal, phase: RefusalPhase) -> wi
         subject: refusal.subject().map(subject),
         holdings_revision: 0,
         retry_after_ms: refusal.retry_after_ms().unwrap_or(0),
+        ticket_id: String::new(),
     }
 }
 

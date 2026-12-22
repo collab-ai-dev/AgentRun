@@ -7,6 +7,7 @@
 //! - [`board`], [`claims`], [`acquisition`], [`sample`]: the fault board, the in-flight account,
 //!   shape pressure, and the sample and census of a create.
 //! - [`engine`]: the operation table, turns and rounds, and what each answer does; no I/O.
+//! - [`wait`]: the wait of one dispatch on its tickets; no I/O.
 //! - [`worker`]: the supervisor, node channels, dispatch tasks and the create's placement step.
 
 #![forbid(unsafe_code)]
@@ -20,7 +21,9 @@ pub mod engine;
 mod error;
 pub mod metrics;
 pub mod sample;
+mod track;
 pub mod view;
+pub mod wait;
 pub mod worker;
 
 pub use error::{PlacementError, Result};

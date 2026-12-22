@@ -125,6 +125,8 @@ pub enum CallOutcome {
     /// No answer: a transport status, a timeout, or a reply that could not be read. The
     /// create may have happened.
     Unknown(PlacementError),
+    /// The call never left: this replica had no connection to the node.
+    NotSent,
 }
 
 /// How a cancel ended.
@@ -178,12 +180,26 @@ impl<S: PlacementService> NodeClient<S> {
         request
     }
 
+    /// A create call's bound: the request timeout, or what is left of the caller's budget where
+    /// that is less. The node reads it too, and stops as well.
+    fn call_budget(&self, budget_ms: u64) -> Duration {
+        self.timeout.min(Duration::from_millis(budget_ms.max(1)))
+    }
+
     async fn bounded<T>(
         &self,
         what: &'static str,
         call: impl Future<Output = std::result::Result<tonic::Response<T>, tonic::Status>>,
     ) -> Result<T> {
-        match tokio::time::timeout(self.timeout, call).await {
+        Self::within(self.timeout, what, call).await
+    }
+
+    async fn within<T>(
+        timeout: Duration,
+        what: &'static str,
+        call: impl Future<Output = std::result::Result<tonic::Response<T>, tonic::Status>>,
+    ) -> Result<T> {
+        match tokio::time::timeout(timeout, call).await {
             Ok(Ok(response)) => Ok(response.into_inner()),
             Ok(Err(status)) => Err(status).context(TransportSnafu { what }),
             Err(_) => TimeoutSnafu { what }.fail(),
@@ -211,9 +227,11 @@ impl<S: PlacementService> NodeClient<S> {
     /// A direct create.
     pub async fn try_create(&self, mut request: wire::TryCreateRequest) -> CallOutcome {
         request.version = Some(PLACEMENT);
+        let budget = self.call_budget(request.budget_ms);
         let mut client = self.inner.clone();
-        let request = self.request(request);
-        Self::outcome(self.bounded("try create", client.try_create(request)).await)
+        let mut request = self.request(request);
+        request.set_timeout(budget);
+        Self::outcome(Self::within(budget, "try create", client.try_create(request)).await)
     }
 
     /// Redeems a ready offer.
@@ -222,11 +240,17 @@ impl<S: PlacementService> NodeClient<S> {
         mut request: wire::CreateWithOfferRequest,
     ) -> CallOutcome {
         request.version = Some(PLACEMENT);
+        let budget = self.call_budget(request.budget_ms);
         let mut client = self.inner.clone();
-        let request = self.request(request);
+        let mut request = self.request(request);
+        request.set_timeout(budget);
         Self::outcome(
-            self.bounded("create with offer", client.create_with_offer(request))
-                .await,
+            Self::within(
+                budget,
+                "create with offer",
+                client.create_with_offer(request),
+            )
+            .await,
         )
     }
 

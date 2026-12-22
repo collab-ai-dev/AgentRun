@@ -327,8 +327,10 @@ node's report reaches the reply's capacity revision, on a refusal, on detach, or
 
 **Queued path.** Send a `WaitTicket` to each chosen node; an offer arrives on the node's offer pump; offer collection takes the first valid offer, moves the operation to
 `committing` and sends `CreateWithOffer` (or `TakeWarm` for an offer of warm stock); then it cancels the other tickets and declines the other offers, one-way (a node's TTL covers a
-lost one). An operation whose tickets bring no offer within `ticket_reprobe_ms` (5,000) returns to the queue and walks the view again; one whose tickets were all dropped for a reason
-that allows another returns at once.
+lost one). An operation whose tickets bring no offer within `ticket_reprobe_ms` (5,000) returns to the queue and walks the view again; one with no ticket left at a node it has a channel to
+returns at once. The wait matches every event by the ticket it names, so the end of an earlier generation's ticket does not end the next wait at the same node; a ticket that ends
+`generation_superseded` has a newer holder and returns nothing to the queue. An offer that comes back on a new channel for a ticket still held is used; one older than its own TTL since
+it was received is skipped. The engine is told of a redeem before its call leaves, so the attempt is known while the answer is out.
 
 ## Attempts and retries
 
@@ -340,15 +342,35 @@ An operation keeps a ledger of attempts (node, `not_after`, admission knowledge:
 | Host fault | Retry while `create_retries` (1) and the budget last; else fail `host_faults` |
 | Guest fault, invalid, ambiguous | Fail |
 
-A node's final refusal (`invalid_request`, `duplicate_conflict`, `sender_mismatch`) fails the create with `400 invalid_request`, whose message
-names the refusal's code and detail; a create's later settlement and a query's answer are read in the phase its attempt was sent in. Each
-create's end is logged at `info` where the cell runs: the operation, its node or why none took it, and its attempt count.
+A refusal `invalid_request` is final: it fails the create with `400 invalid_request`, whose message names the refusal's code and detail. `duplicate_conflict` and `sender_mismatch`
+say that the node read the create as another request or another sender's, which is a defect of the replica and not of the caller: the create leaves the node out and queues again, and
+ends `internal` when every refusal it met was one of these. A create's later settlement and a query's answer are read in the phase its attempt was sent in. Each create's end is logged
+at `debug` where the cell runs: the operation, its node or why none took it, and its attempt count; the counters of
+[operations/metrics.md](../operations/metrics.md#control-plane) carry the rates.
 
-An unknown attempt waits for its node's answer until its node is lost or the request deadline plus `clock_skew_allowance_ms` (1,000), then ends `outcome_ambiguous` with a cancel
-queued at its node. **A node is lost for an attempt** when it was silent for `node_silent_beats` (3) beats and the direct way to it failed (a `QueryOperation` during the silence got no
-answer, or its channel ended and no dial brought it back). A beat is the period the node states in its inventory (`node.heartbeat_interval_secs`, 5 s), so a node is silent after 15 s at the default; a control process restart keeps the node's incarnation and its channel is dialed again within a second, so a restart shorter than the silence loses no attempt, and the attempt's answer comes from `QueryOperation` once the channel is back. A lost node's attempt is passed over and cancelled, and the create returns to the queue while retries and budget last. The engine asks
-`QueryOperation` only when an answer was lost, when the node attaches, and once a second as a backstop; it sends `CancelCreate` with a backoff from 200 ms to 2 s until answered. A
-ready answer for an attempt the operation went on without is a stray sandbox to kill.
+An attempt is **open** from its call's lost answer, or from the node's `creating`, until its end is known. An open attempt ends by its node's word, by the loss of its node, or at the
+request deadline plus `clock_skew_allowance_ms` (1,000), where the create ends `outcome_ambiguous` with a cancel queued at its node.
+
+**A node is lost for an attempt** when it was silent for `node_silent_beats` (3) beats since its last frame and the direct way to it failed too: its channel ended and no dial brought it back, or a
+`QueryOperation` sent since that frame got no answer. Neither alone is a loss: silence may be a late beat, and a channel that ended is dialled again within a second. The rule covers an
+attempt its node accepted as well as one with no answer. A beat is the period the node states in its inventory (`node.heartbeat_interval_secs`, 5 s), so a node is silent after 15 s at the
+default. Loss is judged once per node and round, not once per attempt.
+
+| The attempt's node | The create |
+|---|---|
+| Lost, or has no record of the create | Cancels it there and queues again while retries last; else ends `outcome_ambiguous` |
+| Left the membership | The same, at once; the cancel is sent once |
+| Came back as another incarnation | Queues again as after a host fault: everything the old incarnation ran is dead, so nothing is cancelled |
+
+The engine asks `QueryOperation` when an answer was lost, when the node attaches, one second after a node's `creating`, and once a second as a backstop: one question at a time for an
+attempt, at most 64 a round. It sends `CancelCreate` with a backoff from 200 ms to 2 s until answered, and at the latest 5 s after the node can no longer begin the create (the deadline plus
+the skew); then the cancel **lapses** and the tenant's room comes back. A cancel the node may have missed is sent again at once when
+its node attaches or speaks again after a silence. A ready answer for an attempt the operation went on
+without is a stray sandbox to kill, and its kill ends the attempt.
+
+**A create that ends for want of a node or of time while an attempt of it may have left a sandbox ends `outcome_ambiguous`,** whatever ended it, so the caller looks before it creates again.
+An attempt leaves that doubt when its node refuses, fails or cancels it for certain. The engine ends every operation by its own deadline, also where its caller's word was lost, and a caller
+whose time ended is answered by the engine, with the attempts that may have left something.
 
 ## Approximate quota
 
@@ -405,7 +427,7 @@ where it is tried, the rest its fallbacks.
 
 4. A create sent and not answered keeps its charge until its node answers or is lost; once its call ended with no answer it
 leaves the tenant's `max_admitted_operations` (without this a tenant stalls for as long as a node is being judged). An
-attempt its node has no record of is passed over at once: a node keeps a record from the moment it takes a create.
+attempt its node has no record of is passed over at once, with a cancel: a node keeps a record from the moment it takes a create, and the cancel stops one still on the wire.
 
 5. Pressure, traffic and faults rank and never exclude.
 
