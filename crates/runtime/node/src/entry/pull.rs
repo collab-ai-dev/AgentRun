@@ -636,8 +636,9 @@ impl<D: Driver + 'static> Engine<D> {
             },
             Joined::Lead(flight) => {
                 let pulled = self.fetch_template(pull, deadline);
-                flight.land(pulled.as_ref().map(drop).map_err(ToString::to_string));
+                // Before it lands: a start that comes after a failed pull pulls again.
                 core.pulls.flights.lock().remove(reference);
+                flight.land(pulled.as_ref().map(drop).map_err(ToString::to_string));
                 if let Some(taken) = core.pulls.places.lock().get_mut(origin) {
                     *taken = taken.saturating_sub(1);
                 }
