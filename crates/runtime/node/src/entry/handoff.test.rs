@@ -723,6 +723,26 @@ fn a_crash_in_a_round_ends_the_delivery_and_recovery_runs_the_guest_on() {
 
 // ---- what a guest's first round lies over
 
+/// Changes the record of the checkpoint `artifact` by `change`.
+fn rewrite_record(
+    node: &FakeNode,
+    artifact: agentrun_identity::ArtifactId,
+    change: impl Fn(&mut crate::engine::CheckpointRecord),
+) {
+    node.engine()
+        .core
+        .store
+        .node()
+        .write(agentrun_node_store::WriterUse::StepRecords, |txn| {
+            let mut row = txn.artifact(&artifact)?.unwrap();
+            let mut record: crate::engine::CheckpointRecord = row.body.decode("artifacts")?;
+            change(&mut record);
+            row.body = agentrun_node_store::BodyCodec::json("artifacts", &record)?;
+            txn.put_artifact(&row)
+        })
+        .unwrap();
+}
+
 /// Names `chain` as the memory chain an encode installed on `artifact`'s row, and, where `held`,
 /// as one the publisher's store holds whole.
 fn install_chain(
@@ -731,19 +751,9 @@ fn install_chain(
     held: bool,
 ) -> agentrun_identity::ChainIdentity {
     let chain = agentrun_identity::ChainIdentity::of_bytes(artifact.to_string().as_bytes());
-    let engine = node.engine();
-    engine
-        .core
-        .store
-        .node()
-        .write(agentrun_node_store::WriterUse::StepRecords, |txn| {
-            let mut row = txn.artifact(&artifact)?.unwrap();
-            let mut record: crate::engine::CheckpointRecord = row.body.decode("artifacts")?;
-            record.memory_chain = Some(serde_json::json!({ "document": chain.to_string() }));
-            row.body = agentrun_node_store::BodyCodec::json("artifacts", &record)?;
-            txn.put_artifact(&row)
-        })
-        .unwrap();
+    rewrite_record(node, artifact, |record| {
+        record.memory_chain = Some(serde_json::json!({ "document": chain.to_string() }));
+    });
     if held {
         node.publisher.state.lock().held_chains.push(chain);
     }
@@ -927,6 +937,140 @@ fn a_guest_restored_from_a_checkpoint_the_node_published_lays_its_first_round_ov
         "over the published chain"
     );
     assert!(encodes[0].4, "another checkpoint's chain, as the lineage");
+}
+
+/// A layered node that carries rounds, encoded into its publication store, and a running guest
+/// whose last capture lies over a served closure: the guest, the checkpoint, and the document of
+/// the chain the closure serves.
+fn guest_over_a_served_closure() -> (
+    FakeNode,
+    SandboxId,
+    agentrun_identity::ArtifactId,
+    agentrun_artifact_format::Frozen<agentrun_artifact_format::MemoryChainDocument>,
+) {
+    let node = FakeNode::layered();
+    {
+        let mut state = node.publisher.state.lock();
+        state.encodes_rounds = true;
+        state.round_encoder = Some(crate::subsystems::RoundEncoder::of(&node.settings));
+    }
+    node.archives
+        .peers
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    node.host.take_rounds(&[20]);
+    let (checkpoint, served) = crate::entry::publish::tests::served_layers(&node, None);
+    let id = crate::entry::create::load_checkpoint(&node.engine().core, &checkpoint)
+        .unwrap()
+        .sandbox_id;
+    (node, id, checkpoint, served)
+}
+
+/// Hands the guest `id` off and answers the chain its first round lay over.
+fn first_round_over(node: &FakeNode, id: SandboxId) -> agentrun_identity::ChainIdentity {
+    node.engine()
+        .handoff_pause(id, mutation(), rounds_record(8, "abort"))
+        .unwrap();
+    assert!(calls(node, "take_round") > 0, "the guest takes rounds");
+    let encodes = node.publisher.state.lock().round_encodes.clone();
+    assert!(encodes[0].4, "another checkpoint's chain, as the lineage");
+    agentrun_identity::ChainIdentity::from_bytes(*encodes[0].2.unwrap().as_bytes())
+}
+
+/// Asserts that `chain` is the served chain with the checkpoint's memory layers as one more
+/// generation, held whole.
+fn assert_holds_the_layers(
+    node: &FakeNode,
+    chain: agentrun_identity::ChainIdentity,
+    checkpoint: agentrun_identity::ArtifactId,
+    served: &agentrun_artifact_format::MemoryChainDocument,
+) {
+    let store = crate::entry::maintenance::publication_store(&node.settings).unwrap();
+    let encoded = agentrun_publication::memory::sealed_chain(&store, chain, checkpoint).unwrap();
+    let generations = &encoded.document.document().generations;
+    let below = served.generations.len();
+    assert_eq!(generations.len(), below + 1, "the layers are a generation");
+    assert_eq!(generations[..below], served.generations[..]);
+    assert!(agentrun_publication::memory::holds_whole(&store, chain, 2).unwrap());
+}
+
+#[test]
+fn a_guest_over_unpublished_layers_of_a_served_closure_lays_its_first_round_over_the_layers() {
+    let (node, id, checkpoint, served) = guest_over_a_served_closure();
+    // A round takes no page the VMM maps from a layer: over the served chain alone the target
+    // would run without them.
+    let chain = first_round_over(&node, id);
+    assert_ne!(chain, served.identity());
+    assert_holds_the_layers(&node, chain, checkpoint, served.document());
+}
+
+#[test]
+fn a_guest_over_layers_whose_publication_ended_lays_its_first_round_over_the_published_chain() {
+    let (node, id, checkpoint, served) = guest_over_a_served_closure();
+    let engine = node.engine();
+    let store = crate::entry::maintenance::publication_store(&node.settings).unwrap();
+    engine
+        .ensure_publication(crate::entry::publish::tests::order(
+            checkpoint,
+            agentrun_identity::OperationId::new_create(),
+        ))
+        .unwrap();
+    // The chain the publication's encode names: one of its own, told from the layers' encode.
+    let layers = crate::entry::publish::sealed_chain(&engine.core, &checkpoint).unwrap();
+    let published = agentrun_publication::memory::with_prefetch(
+        &store,
+        layers,
+        vec![agentrun_artifact_format::PageRun {
+            first_page: 0,
+            pages: 1,
+        }],
+    )
+    .unwrap()
+    .identity();
+    assert_ne!(published, layers);
+    node.publisher
+        .state
+        .lock()
+        .outcomes
+        .push(agentrun_publication::PublicationOutcome::Encoded {
+            content: agentrun_publication::EncodedContent {
+                manifest_digest: agentrun_identity::ContentDigest::of_bytes(b"root"),
+                manifest: "{}".to_owned(),
+                memory_chain: Some(published),
+                rootfs_chain: None,
+                objects: 1,
+                bytes: 1,
+            },
+        });
+    while engine
+        .publication_status(checkpoint)
+        .unwrap()
+        .is_none_or(|status| status.phase != crate::entry::publish::JobPhase::Published)
+    {
+        engine.turn_publication(checkpoint).unwrap();
+    }
+    engine.publication_readied(checkpoint).unwrap();
+    let chain = first_round_over(&node, id);
+    assert_eq!(chain, published, "the job ended and its chain is held");
+    assert_holds_the_layers(&node, chain, checkpoint, served.document());
+}
+
+#[test]
+fn a_guest_restored_from_a_fetched_closure_lays_its_first_round_over_the_served_chain() {
+    let (node, id, checkpoint, served) = guest_over_a_served_closure();
+    let engine = node.engine();
+    // The checkpoint is the closure itself, as a fetch lays it out: what it serves is the
+    // checkpoint's whole memory.
+    let record = crate::entry::create::load_checkpoint(&engine.core, &checkpoint).unwrap();
+    let captured = std::path::PathBuf::from(&record.directory);
+    let fetched = captured.with_file_name(format!(
+        "{}{checkpoint}",
+        crate::entry::remote::FETCHED_CLOSURE
+    ));
+    std::fs::rename(&captured, &fetched).unwrap();
+    rewrite_record(&node, checkpoint, |record| {
+        record.directory = fetched.to_string_lossy().into_owned();
+    });
+    assert_eq!(first_round_over(&node, id), served.identity());
 }
 
 /// Writes into the checkpoint `artifact` a served record the node cannot hold: the closure of a

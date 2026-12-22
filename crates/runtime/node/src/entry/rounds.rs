@@ -283,10 +283,10 @@ pub(crate) enum RoundsOutcome {
 }
 
 /// What a handoff's first round lies over: `Some(None)` for a booted guest's (a seed),
-/// `Some(Some(chain))` for the memory chain of the checkpoint the guest's record of written
-/// pages starts at; none where the guest takes no round. A guest takes rounds where the plan
-/// budgets them, the publisher carries them, the closure goes to the node's peers, the VM takes
-/// them and shares no RAM (a virtiofs mount), and the node knows what its memory lies over.
+/// `Some(Some(chain))` for a chain of the whole memory of the checkpoint the guest's record of
+/// written pages starts at; none where the guest takes no round. A guest takes rounds where the
+/// plan budgets them, the publisher carries them, the closure goes to the node's peers, the VM
+/// takes them and shares no RAM (a virtiofs mount), and the node knows what its memory lies over.
 fn first_parent<D: Driver + 'static>(
     core: &Core<D>,
     entry: &SandboxEntry,
@@ -318,32 +318,49 @@ fn first_parent<D: Driver + 'static>(
                 return None;
             }
             let record = crate::entry::create::load_checkpoint(core, &checkpoint).ok();
-            // A closure restored over the remote process's devices names its chain in its
-            // served record.
-            let served = record.as_ref().and_then(served_of);
+            let held = |chain: &ChainIdentity| core.publication.holds_chain(*chain);
             let chain = record
                 .as_ref()
-                .and_then(|record| {
-                    record
-                        .memory_chain
-                        .as_ref()
-                        .and_then(crate::entry::encode::identity_of)
-                })
+                .and_then(|record| record.memory_chain.as_ref())
+                .and_then(crate::entry::encode::identity_of)
+                .filter(held)
                 // A checkpoint the node published itself: the chain its encode made.
-                .or_else(|| crate::entry::publish::published_memory_chain(core, &checkpoint))
                 .or_else(|| {
-                    served
+                    crate::entry::publish::published_memory_chain(core, &checkpoint).filter(held)
+                })
+                .or_else(|| {
+                    record
                         .as_ref()
-                        .and_then(|closure| closure.memory.as_ref())
-                        .map(|chain| ChainIdentity::from_bytes(*chain.document.as_bytes()))
+                        .and_then(|record| served_memory(core, record, checkpoint))
+                        .filter(held)
                 });
-            match chain {
-                Some(chain) if core.publication.holds_chain(chain) => Some(Some(chain)),
-                _ => {
-                    tracing::debug!(%sandbox, %checkpoint, "the chain a guest's memory lies over is not held whole; it takes no round");
-                    None
-                }
+            if chain.is_none() {
+                tracing::debug!(%sandbox, %checkpoint, "the chain a guest's memory lies over is not held whole; it takes no round");
             }
+            chain.map(Some)
+        }
+    }
+}
+
+/// The whole memory of `checkpoint` as a chain, where it lies over a served closure: the served
+/// chain, where the checkpoint is that closure, fetched; the memory layers its hold keeps as one
+/// generation over that chain, where it is a capture of a run that stood on the closure and
+/// carries its record. A round takes the pages the VMM wrote and none it maps from a layer, so
+/// rounds over the served chain alone would lose every page of the layers.
+fn served_memory<D: Driver + 'static>(
+    core: &Core<D>,
+    record: &crate::engine::CheckpointRecord,
+    checkpoint: agentrun_identity::ArtifactId,
+) -> Option<ChainIdentity> {
+    let served = crate::entry::create::served_chain(Path::new(&record.directory))?;
+    if crate::entry::remote::is_fetched_closure(Path::new(&record.directory)) {
+        return Some(served);
+    }
+    match crate::entry::publish::layers_over_served(core, record, checkpoint, served) {
+        Ok(chain) => chain,
+        Err(error) => {
+            tracing::info!(%checkpoint, %error, "a checkpoint's memory layers were not encoded for a guest's rounds");
+            None
         }
     }
 }
