@@ -1,3 +1,5 @@
+use agentrun_fact_wire::FactPayload;
+
 use super::*;
 use crate::testkit;
 
@@ -271,9 +273,9 @@ async fn a_dispatch_that_sends_nothing_holds_no_room() {
         let (config, parts) = parts();
         let mut engine =
             PlacementEngine::new(config.settings, config.scheduler, config.domain.clone()).unwrap();
-        let (shared, mut heard) = Shared::new(config, parts);
+        let (shared, mut heard, _) = Shared::new(config, parts);
         let now = UnixMs(10);
-        *shared.view.lock() = testkit::open_view(1, 0, now);
+        *shared.view.lock() = testkit::open_view(1, 0, now).into_view();
         let request = create(now);
         let operation = request.operation;
         let _waits = shared

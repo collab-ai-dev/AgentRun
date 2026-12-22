@@ -9,7 +9,8 @@ use std::time::Instant;
 use agentrun_cp_placement::board::FaultBoard;
 use agentrun_cp_placement::claims::InFlightClaims;
 use agentrun_cp_placement::sample::{Lookup, Probe, assess_node, census, sample};
-use agentrun_cp_placement::view::NodeView;
+use agentrun_cp_placement::slot::{FactReader, Read};
+use agentrun_cp_placement::view::{NodeView, Pulse};
 use agentrun_fact_wire::convert::wire_resource_vector;
 use agentrun_fact_wire::node::v1 as facts;
 use agentrun_fact_wire::{FACT_PLANE, FactPayload};
@@ -55,8 +56,10 @@ pub(crate) struct Sized {
     nodes_looked_at_full: f64,
     census_us: Quantiles,
     census_full_us: Quantiles,
-    /// A report that moves one tenant, applied, at a node that holds `tenants` of them.
-    apply_us: Quantiles,
+    /// A report that moves one tenant, at a node that holds `tenants` of them: read by its
+    /// channel's task, and taken by the view under its lock.
+    read_us: Quantiles,
+    put_us: Quantiles,
     tenants: usize,
     /// The node list of a round after one such report.
     list_us: Quantiles,
@@ -74,6 +77,9 @@ struct Source {
     stream: FeedStream,
     revision: u64,
     tenants: Vec<TenantId>,
+    /// The replica's end of its channel, once it has one.
+    reader: FactReader,
+    pulse: Option<Pulse>,
 }
 
 fn failed<E>(what: &'static str) -> impl FnOnce(E) -> crate::error::Error
@@ -89,7 +95,9 @@ impl Source {
         let id = NodeId::parse(&format!("node-{index:06}")).map_err(failed("naming a node"))?;
         let incarnation = InstanceId::from_uuid(uuid(0x0190_f5a8_0000, index as u64));
         let mut source = Source {
-            key: NodeKey::new(id, incarnation),
+            key: NodeKey::new(id.clone(), incarnation),
+            reader: FactReader::new(NodeKey::new(id, incarnation), 3),
+            pulse: None,
             ledger: CapacityLedger::new(NODE),
             feed: StateFeed::new(1).map_err(failed("building a catalog"))?,
             stream: FeedStream::new(
@@ -156,6 +164,20 @@ impl Source {
         Ok(FactPayload::state(report))
     }
 
+    /// Has the channel's reader read `payload` and `view` take what it made.
+    fn feed(&mut self, view: &mut NodeView, payload: &FactPayload) -> Result<()> {
+        let read = self
+            .reader
+            .read(payload, NOW)
+            .map_err(failed("reading a report"))?;
+        if let (Read::Update(update), Some(pulse)) = (read, &self.pulse)
+            && view.put(&self.key, pulse, update, NOW)
+        {
+            return Ok(());
+        }
+        crate::error::refuse("a report", "the view did not take it")
+    }
+
     fn inventory(&self, index: usize) -> Result<FactPayload> {
         let sells = NODE
             .to_resource_vector()
@@ -184,10 +206,9 @@ fn cell(nodes: usize, tenants: usize, full: bool) -> Result<(NodeView, Vec<Sourc
     let mut view = NodeView::new(DomainId::default_domain(), 3);
     view.set_membership(sources.iter().map(|source| source.key.clone()).collect());
     for (index, source) in sources.iter_mut().enumerate() {
-        view.attach(source.key.clone(), NOW);
+        source.pulse = Some(view.attach(source.key.clone(), NOW));
         for payload in [source.inventory(index)?, source.report()?] {
-            view.apply(&source.key, &payload, NOW)
-                .map_err(failed("applying a report"))?;
+            source.feed(&mut view, &payload)?;
         }
     }
     view.refresh(NOW);
@@ -377,18 +398,28 @@ fn size(nodes: usize, args: &PartsArgs) -> Result<Sized> {
         let source = &mut sources[round % nodes];
         let tenant = source.tenants[round % source.tenants.len()];
         source.hold(tenant, Charge::new(1, 0, 1, 0, 0))?;
-        reports.push((source.key.clone(), source.report()?));
+        reports.push((round % nodes, source.report()?));
     }
-    let mut refused = None;
     let mut lists = Vec::with_capacity(reports.len());
-    let apply = timed(rounds, |round| {
-        let (key, payload) = &reports[round];
-        if let Err(error) = view.apply(key, payload, NOW) {
-            refused = Some(error);
+    let (mut reads, mut puts) = (Vec::with_capacity(rounds), Vec::with_capacity(rounds));
+    let nanos = |began: Instant| u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    for (round, (at, payload)) in reports.iter().enumerate() {
+        let source = &mut sources[*at];
+        let began = Instant::now();
+        let read = source.reader.read(payload, NOW);
+        let took = nanos(began);
+        let (Read::Update(update), Some(pulse)) =
+            (read.map_err(failed("reading a report"))?, &source.pulse)
+        else {
+            return crate::error::refuse("a report", "it left a gap");
+        };
+        let began = Instant::now();
+        black_box(view.put(&source.key, pulse, update, NOW));
+        // The first ones warm the memory.
+        if round >= rounds.div_ceil(10) {
+            reads.push(took);
+            puts.push(nanos(began));
         }
-    });
-    if let Some(error) = refused {
-        return Err(failed("applying a report")(error));
     }
     for round in 0..rounds {
         // One node moved since the last list.
@@ -396,11 +427,10 @@ fn size(nodes: usize, args: &PartsArgs) -> Result<Sized> {
         let tenant = source.tenants[round % source.tenants.len()];
         source.hold(tenant, Charge::new(1, 0, 1, 0, 0))?;
         let payload = source.report()?;
-        view.apply(&source.key, &payload, NOW)
-            .map_err(failed("applying a report"))?;
+        source.feed(&mut view, &payload)?;
         let began = Instant::now();
         black_box(view.nodes());
-        lists.push(u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        lists.push(nanos(began));
     }
     Ok(Sized {
         nodes,
@@ -413,7 +443,8 @@ fn size(nodes: usize, args: &PartsArgs) -> Result<Sized> {
         nodes_looked_at_full,
         census_us: census_open,
         census_full_us: census_full,
-        apply_us: apply,
+        read_us: Quantiles::of(reads, 1e3).unwrap_or_default(),
+        put_us: Quantiles::of(puts, 1e3).unwrap_or_default(),
         tenants: args.tenants,
         list_us: Quantiles::of(lists, 1e3).unwrap_or_default(),
         burst_nodes: got.iter().filter(|creates| **creates > 0).count(),
@@ -431,12 +462,12 @@ impl PartsReport {
     pub(crate) fn text(&self) -> String {
         let mut text = String::from(
             "nodes  choice p50/p99 us  full p50/p99 us (looked at)  census p50 us (full)  \
-             apply p50/p99 us  list p50 us  burst (nodes, most)",
+             read p50, put p50/p99 us  list p50 us  burst (nodes, most)",
         );
         for of in &self.sizes {
             text.push_str(&format!(
                 "\n{:5}  {:7.1} / {:7.1}  {:7.1} / {:7.1} ({:.0} / {:.0})  {:7.1} ({:.1})  \
-                 {:6.1} / {:6.1}  {:7.1}  {} / {}",
+                 {:5.1}, {:5.1} / {:5.1}  {:7.1}  {} / {}",
                 of.nodes,
                 of.choice_us.p50,
                 of.choice_us.p99,
@@ -446,8 +477,9 @@ impl PartsReport {
                 of.nodes_looked_at_full,
                 of.census_us.p50,
                 of.census_full_us.p50,
-                of.apply_us.p50,
-                of.apply_us.p99,
+                of.read_us.p50,
+                of.put_us.p50,
+                of.put_us.p99,
                 of.list_us.p50,
                 of.burst_nodes,
                 of.burst_most,

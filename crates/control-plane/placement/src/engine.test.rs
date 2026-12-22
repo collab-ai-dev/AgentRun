@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 
 use super::*;
 use crate::error::TimeoutSnafu;
-use crate::testkit::{self, MEMORY as MEMORY_ORDINAL, occupancy, open_view, tenant};
+use crate::testkit::{self, open_view, tenant};
 use agentrun_fact_wire::FactPayload;
 
 fn scheduler() -> SchedulerInstanceId {
@@ -32,7 +32,7 @@ fn request(n: u8, memory: u64) -> PlaceRequest {
 
 struct Harness {
     engine: PlacementEngine,
-    view: NodeView,
+    view: testkit::FedView,
     board: FaultBoard,
     claims: InFlightClaims,
 }
@@ -271,9 +271,7 @@ fn a_create_is_placed_directly_and_its_charge_settles_with_the_report() {
     );
 
     // A report at the commit's capacity revision settles the charge and the claim.
-    let mut report = testkit::full_report(2, 5, &[], &[]);
-    report.totals.as_mut().unwrap().committed = Some(occupancy(&[(MEMORY_ORDINAL, 64)]));
-    report.tenants = None;
+    let report = testkit::committed_report(2, 5, 64);
     harness
         .view
         .apply(&node, &FactPayload::state(report), UnixMs(30))
@@ -1171,9 +1169,7 @@ fn under_high_pressure_a_create_waits_on_tickets_and_redeems_an_offer() {
     big.request = ResourceVector::of(&[("memory", 250), ("sandbox", 1)]).unwrap();
     let keys: Vec<NodeKey> = harness.view.attached().cloned().collect();
     for key in &keys {
-        let mut report = testkit::full_report(2, 2, &[], &[]);
-        report.totals.as_mut().unwrap().committed = Some(occupancy(&[(MEMORY_ORDINAL, 10)]));
-        report.tenants = None;
+        let report = testkit::committed_report(2, 2, 10);
         harness
             .view
             .apply(key, &FactPayload::state(report), UnixMs(1))
@@ -1459,9 +1455,7 @@ fn ticketed(harness: &mut Harness) -> (u64, NodeKey, Offer) {
     big.request = ResourceVector::of(&[("memory", 250), ("sandbox", 1)]).unwrap();
     let keys: Vec<NodeKey> = harness.view.attached().cloned().collect();
     for key in &keys {
-        let mut report = testkit::full_report(2, 2, &[], &[]);
-        report.totals.as_mut().unwrap().committed = Some(occupancy(&[(MEMORY_ORDINAL, 10)]));
-        report.tenants = None;
+        let report = testkit::committed_report(2, 2, 10);
         harness
             .view
             .apply(key, &FactPayload::state(report), UnixMs(1))
@@ -1686,9 +1680,7 @@ impl Harness {
                 .apply(node, &FactPayload::inventory(inventory), UnixMs(now))
                 .unwrap();
         }
-        let mut report = testkit::full_report(revision, revision, &[], &[]);
-        report.totals.as_mut().unwrap().committed = Some(occupancy(&[(MEMORY_ORDINAL, committed)]));
-        report.tenants = None;
+        let report = testkit::committed_report(revision, revision, committed);
         self.view
             .apply(node, &FactPayload::state(report), UnixMs(now))
             .unwrap();
@@ -2792,7 +2784,7 @@ fn sent(effects: &[Effect]) -> Vec<(OperationId, u64, NodeKey)> {
 fn one_reports(nodes: usize) -> (Harness, Vec<NodeKey>) {
     let mut harness = Harness::direct(nodes);
     let keys: Vec<NodeKey> = harness.view.attached().cloned().collect();
-    harness.view = NodeView::new(DomainId::default_domain(), 3);
+    harness.view = testkit::FedView::new();
     harness.view.set_membership(keys.iter().cloned().collect());
     harness.reports(&keys[0], 1, 0, 0, true);
     (harness, keys)

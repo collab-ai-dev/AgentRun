@@ -15,7 +15,7 @@ use crate::codec::{FactPayload, inflate};
 use crate::error::{FencedSnafu, Result, malformed};
 use crate::inventory::Inventory;
 use crate::roster::{RosterOutcome, RosterView};
-use crate::state::{Changes, Dictionaries, NodeState, ReportOutcome};
+use crate::state::{Changes, Dictionaries, Gap, NodeState, ReportOutcome};
 
 /// What a fact did to the consumer.
 #[derive(Clone, Debug, PartialEq)]
@@ -30,9 +30,25 @@ pub enum FactEvent {
     /// A state report was applied.
     State(Changes),
     /// A state report did not apply: the consumer asks for a full report.
-    Gap(&'static str),
+    Gap(Gap),
     /// A roster delta was read.
     Roster(RosterOutcome),
+}
+
+/// A node's inventory and state at one instant.
+#[derive(Clone, Debug, Default)]
+pub struct Facts {
+    /// The inventory, once one arrived.
+    pub inventory: Option<Arc<Inventory>>,
+    /// The state; not initialized until a full report.
+    pub state: NodeState,
+}
+
+impl Facts {
+    /// Whether they name the node's room: an inventory, and a full report under its catalog.
+    pub fn is_open(&self) -> bool {
+        self.inventory.is_some() && self.state.is_initialized()
+    }
 }
 
 /// The facts of one node, as one stream delivers them.
@@ -75,6 +91,15 @@ impl FactConsumer {
     /// The applied state.
     pub fn state(&self) -> &NodeState {
         &self.state
+    }
+
+    /// What the stream made of the node so far, to hand on: it shares the consumer's state and
+    /// stays as it is.
+    pub fn facts(&self) -> Facts {
+        Facts {
+            inventory: self.inventory.clone(),
+            state: self.state.clone(),
+        }
     }
 
     /// The roster, on a fact stream once a reset arrived.

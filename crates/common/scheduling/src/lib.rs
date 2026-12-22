@@ -32,6 +32,7 @@ mod fair;
 mod fairness;
 mod fault;
 mod grant;
+mod name;
 mod node;
 mod operation;
 mod quota;

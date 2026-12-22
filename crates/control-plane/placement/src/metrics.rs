@@ -384,8 +384,8 @@ pub struct PlacementMetrics {
     pub live_nodes_lowest: Lowest,
     /// The most results and answers that waited for the engine since the last scrape.
     pub result_backlog_largest: Largest,
-    /// The age of the oldest node report not yet applied.
-    pub fact_slot_oldest_milliseconds: Gauge,
+    /// The longest a node report waited to be applied since the last scrape.
+    pub fact_slot_oldest_milliseconds: Largest,
     /// The time each step of a placement took; none includes the node's start.
     #[metric(buckets = STEP_EDGES)]
     pub step_seconds: Histogram<16, Step, { Step::CARDINALITY }>,

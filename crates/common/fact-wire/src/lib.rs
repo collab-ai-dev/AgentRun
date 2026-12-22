@@ -24,13 +24,14 @@ pub mod digest;
 mod error;
 pub mod inventory;
 pub mod roster;
+pub mod shared_map;
 pub mod state;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 mod version;
 
 pub use codec::{FactPayload, MAX_FRAME_BYTES, MAX_INFLATED_BYTES, compress, inflate};
-pub use consumer::{FactConsumer, FactEvent};
+pub use consumer::{FactConsumer, FactEvent, Facts};
 pub use dictionary::{
     Dictionary, TENANT_ORDINALS, TenantDictionary, WARM_KEY_ORDINALS, WarmKeyDictionary,
 };
@@ -38,8 +39,9 @@ pub use digest::{CanonicalRosterEntry, SetDigest};
 pub use error::{Error, Result};
 pub use inventory::{Catalog, Inventory, MountProvider};
 pub use roster::{RosterEntry, RosterOutcome, RosterView};
+pub use shared_map::SharedMap;
 pub use state::{
-    Changes, Counts, Dictionaries, Disk, DrainProgress, Holding, Holdings, Host, NodeState,
+    Changes, Counts, Dictionaries, Disk, DrainProgress, Gap, Holding, Holdings, Host, NodeState,
     ReportOutcome, Totals, WarmStock,
 };
 pub use version::FACT_PLANE;

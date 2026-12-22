@@ -24,12 +24,8 @@ use agentrun_scheduling::{
     DomainId, NodeKey, NodeSnapshot, RefusalMemory, ResourceVector, SANDBOX, UnixMs, WarmKeyText,
 };
 
-use snafu::ResultExt;
-
-use crate::error::{FactsSnafu, Result};
-use agentrun_fact_wire::{
-    Changes, DrainProgress, FactConsumer, FactEvent, FactPayload, Inventory, NodeState,
-};
+use crate::slot::Update;
+use agentrun_fact_wire::{DrainProgress, Facts, Inventory, NodeState};
 
 /// The nodes a round places on, in the order of their keys: shared handles, so a dispatch keeps
 /// the list it was granted under while the view goes on.
@@ -87,6 +83,11 @@ impl Pulse {
     /// The node was heard at `now`.
     pub fn beat(&self, now: UnixMs) {
         self.0.fetch_max(now.0, Ordering::AcqRel);
+    }
+
+    /// Whether both are of one channel.
+    pub fn is(&self, other: &Pulse) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 
     /// When the node was last heard.
@@ -155,7 +156,7 @@ struct Scalars {
 /// One node of the view.
 #[derive(Clone, Debug)]
 struct NodeEntry {
-    facts: FactConsumer,
+    facts: Facts,
     pulse: Pulse,
     /// The beat it stated on its last channel, until this one states it.
     last_beat_ms: Option<u64>,
@@ -165,7 +166,6 @@ struct NodeEntry {
     /// is ever reached.
     fell_at: Option<UnixMs>,
     live: bool,
-    gap_since: Option<UnixMs>,
     refusals: Arc<RefusalMemory>,
     snapshot: Option<Arc<NodeSnapshot>>,
     /// Its provider inventory as last stated.
@@ -175,7 +175,8 @@ struct NodeEntry {
 impl NodeEntry {
     fn beat_ms(&self) -> Option<u64> {
         self.facts
-            .inventory()
+            .inventory
+            .as_ref()
             .map(|inventory| inventory.beat_ms)
             .or(self.last_beat_ms)
     }
@@ -189,22 +190,11 @@ impl NodeEntry {
     ) -> bool {
         member
             && self.facts.is_open()
-            && self.facts.inventory().is_some_and(|inventory| {
+            && self.facts.inventory.as_ref().is_some_and(|inventory| {
                 inventory.domain == *domain
                     && now.since(self.pulse.at()) < silent_beats.saturating_mul(inventory.beat_ms)
             })
     }
-}
-
-/// What applying a fact did.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Applied {
-    /// The fact applied.
-    Applied(FactEvent),
-    /// The node's incarnation is not in the membership: the fact was dropped.
-    NotMember,
-    /// The view holds no channel to the node: the fact was dropped.
-    NotAttached,
 }
 
 /// The node view.
@@ -310,15 +300,14 @@ impl NodeView {
         let pulse = Pulse::new(now);
         let departed = self.departed.remove(&key);
         self.nodes.insert(
-            key.clone(),
+            key,
             NodeEntry {
                 last_beat_ms: departed.map(|before| before.heard.beat_ms),
                 counted_to: departed.map_or(0, |before| before.counted_to),
                 fell_at: departed.and_then(|before| before.fell_at),
-                facts: FactConsumer::new(key, false),
+                facts: Facts::default(),
                 pulse: pulse.clone(),
                 live: false,
-                gap_since: None,
                 refusals: Arc::default(),
                 snapshot: None,
                 range: None,
@@ -334,7 +323,8 @@ impl NodeView {
             return false;
         };
         if entry.live {
-            self.withdraw(key);
+            let facts = entry.facts.clone();
+            self.withdraw(key, &facts);
         }
         let Some(entry) = self.nodes.remove(key) else {
             return false;
@@ -389,110 +379,94 @@ impl NodeView {
         self.refresh_node(key, now);
     }
 
-    /// Applies one fact payload of a node's channel at `now`.
-    pub fn apply(&mut self, key: &NodeKey, payload: &FactPayload, now: UnixMs) -> Result<Applied> {
+    /// Takes what the reader of the channel `pulse` is of made of its node's facts. Answers
+    /// whether it was taken: a node outside the membership and a channel that is not the node's
+    /// current one change nothing.
+    pub fn put(&mut self, key: &NodeKey, pulse: &Pulse, update: Update, now: UnixMs) -> bool {
         if !self.membership.contains(key) {
-            return Ok(Applied::NotMember);
+            return false;
         }
-        let Some(entry) = self.nodes.get_mut(key) else {
-            return Ok(Applied::NotAttached);
+        let Some(entry) = self
+            .nodes
+            .get_mut(key)
+            .filter(|entry| entry.pulse.is(pulse))
+        else {
+            return false;
         };
-        entry.pulse.beat(now);
-        let was_live = entry.live;
-        let before = was_live.then(|| self.scalars(key)).flatten();
-        let before_tenants: Option<BTreeMap<TenantId, ResourceVector>> = match payload {
-            FactPayload::Inventory(_) if was_live => Some(self.tenant_map(key)),
-            _ => None,
+        let before = std::mem::replace(&mut entry.facts, update.facts);
+        entry.snapshot = None;
+        self.list = None;
+        if update.inventory {
+            self.bound = None;
+            entry.refusals = Arc::default();
+        }
+        let same_range = match (
+            before.state.range_provider(),
+            entry.facts.state.range_provider(),
+        ) {
+            (Some(before), Some(after)) => std::ptr::eq(before, after),
+            (None, None) => true,
+            _ => false,
         };
-        let Some(entry) = self.nodes.get_mut(key) else {
-            return Ok(Applied::NotAttached);
-        };
-        let revision = |facts: &FactConsumer| {
+        if !same_range {
+            entry.range = range_of(key, &entry.facts.state).map(Arc::new);
+            self.ranges = None;
+        }
+        let revision = |facts: &Facts| {
             facts
-                .state()
+                .state
                 .totals()
                 .map_or(0, |totals| totals.capacity_revision)
         };
-        let revision_before = revision(&entry.facts);
-        let event = entry.facts.apply(payload).context(FactsSnafu)?;
-        entry.snapshot = None;
-        self.list = None;
         let reported = revision(&entry.facts);
-        if reported != revision_before {
+        if reported != revision(&before) || update.fell {
             self.reported.insert(key.clone());
-            if reported > 0 && reported < entry.counted_to {
+            if update.fell || (reported > 0 && reported < entry.counted_to) {
                 entry.fell_at = Some(now);
                 self.fell.insert(key.clone());
             }
             entry.counted_to = reported;
         }
-        match &event {
-            FactEvent::Inventory { .. } => {
-                self.bound = None;
-                // Every inventory the view applies clears the node's refusal memory.
-                entry.refusals = Arc::default();
-                entry.gap_since = None;
-            }
-            FactEvent::State(changes) => {
-                entry.gap_since = None;
-                if changes.full
-                    || matches!(payload, FactPayload::State(report) if report.range_provider.is_some())
-                {
-                    entry.range = range_of(key, entry.facts.state()).map(Arc::new);
-                    self.ranges = None;
-                }
-            }
-            FactEvent::Gap(_) => {
-                entry.gap_since.get_or_insert(now);
-            }
-            FactEvent::Roster(_) => {}
-        }
-        let now_live = self.compute_live(key, now);
-        match (was_live, now_live) {
+        let after = entry.facts.clone();
+        match (entry.live, self.compute_live(key, now)) {
             (true, true) => {
-                let after = self.scalars(key).unwrap_or_default();
-                let before = before.unwrap_or_default();
-                if before != after {
-                    sub(&mut self.totals.capacity, &before.capacity);
-                    add(&mut self.totals.capacity, &after.capacity);
-                    sub(&mut self.totals.headroom, &before.headroom);
-                    add(&mut self.totals.headroom, &after.headroom);
+                let (was, is) = (scalars_of(&before), scalars_of(&after));
+                if was != is {
+                    sub(&mut self.totals.capacity, &was.capacity);
+                    add(&mut self.totals.capacity, &is.capacity);
+                    sub(&mut self.totals.headroom, &was.headroom);
+                    add(&mut self.totals.headroom, &is.headroom);
                 }
-                match (&event, before_tenants) {
-                    (FactEvent::State(changes), _) => self.move_tenants(key, changes),
-                    (_, Some(before_tenants)) => {
-                        for (tenant, held) in &before_tenants {
-                            self.sub_usage(*tenant, held);
-                        }
-                        for (tenant, held) in self.tenant_map(key) {
-                            self.add_usage(tenant, &held);
-                        }
+                for (tenant, was, is) in NodeState::moved_tenants(&before.state, &after.state) {
+                    if let Some(was) = was {
+                        self.sub_usage(*tenant, was);
                     }
-                    _ => {}
+                    if let Some(is) = is {
+                        self.add_usage(*tenant, is);
+                    }
                 }
             }
             (true, false) => {
-                // The node left the totals by this fact: take out what it held before.
-                let before = before.unwrap_or_default();
-                sub(&mut self.totals.capacity, &before.capacity);
-                sub(&mut self.totals.headroom, &before.headroom);
-                let held_before = match (&event, before_tenants) {
-                    (FactEvent::State(changes), _) => self.tenants_before(key, changes),
-                    (_, Some(before_tenants)) => before_tenants,
-                    _ => self.tenant_map(key),
-                };
-                for (tenant, held) in &held_before {
-                    self.sub_usage(*tenant, held);
-                }
-                self.set_live(key, false);
+                // The node leaves the totals by this fact: with what it held before.
+                self.withdraw(key, &before);
             }
             (false, true) => {
                 self.set_live(key, true);
-                self.contribute(key);
+                self.contribute(&after);
             }
             (false, false) => {}
         }
-        Ok(Applied::Applied(event))
+        true
+    }
+
+    /// Detaches a node whose channel `pulse` is of ended. Answers whether it did: the end of an
+    /// earlier channel changes nothing.
+    pub fn ended(&mut self, key: &NodeKey, pulse: &Pulse) -> bool {
+        let current = self
+            .nodes
+            .get(key)
+            .is_some_and(|entry| entry.pulse.is(pulse));
+        current && self.detach(key)
     }
 
     fn set_live(&mut self, key: &NodeKey, live: bool) {
@@ -521,77 +495,21 @@ impl NodeView {
         sub_usage(&mut self.totals.usage, tenant, held);
     }
 
-    fn move_tenants(&mut self, key: &NodeKey, changes: &Changes) {
-        let Some(entry) = self.nodes.get(key) else {
-            return;
-        };
-        let mut after = Vec::with_capacity(changes.tenants.len());
-        for tenant in changes.tenants.keys() {
-            after.push((
-                *tenant,
-                entry
-                    .facts
-                    .state()
-                    .tenant(tenant)
-                    .cloned()
-                    .unwrap_or_default(),
-            ));
-        }
-        for (tenant, held) in &changes.tenants {
-            self.sub_usage(*tenant, held);
-        }
-        for (tenant, held) in &after {
+    fn contribute(&mut self, facts: &Facts) {
+        let scalars = scalars_of(facts);
+        add(&mut self.totals.capacity, &scalars.capacity);
+        add(&mut self.totals.headroom, &scalars.headroom);
+        for (tenant, held) in facts.state.tenants() {
             self.add_usage(*tenant, held);
         }
     }
 
-    fn tenants_before(
-        &self,
-        key: &NodeKey,
-        changes: &Changes,
-    ) -> BTreeMap<TenantId, ResourceVector> {
-        let mut before = self.tenant_map(key);
-        for (tenant, held) in &changes.tenants {
-            before.insert(*tenant, held.clone());
-        }
-        before
-    }
-
-    fn tenant_map(&self, key: &NodeKey) -> BTreeMap<TenantId, ResourceVector> {
-        self.nodes.get(key).map_or_else(BTreeMap::new, |entry| {
-            entry
-                .facts
-                .state()
-                .tenants()
-                .map(|(tenant, held)| (*tenant, held.clone()))
-                .collect()
-        })
-    }
-
-    fn scalars(&self, key: &NodeKey) -> Option<Scalars> {
-        let entry = self.nodes.get(key)?;
-        Some(scalars_of(&entry.facts))
-    }
-
-    fn contribute(&mut self, key: &NodeKey) {
-        let Some(scalars) = self.scalars(key) else {
-            return;
-        };
-        add(&mut self.totals.capacity, &scalars.capacity);
-        add(&mut self.totals.headroom, &scalars.headroom);
-        for (tenant, held) in self.tenant_map(key) {
-            self.add_usage(tenant, &held);
-        }
-    }
-
-    fn withdraw(&mut self, key: &NodeKey) {
-        let Some(scalars) = self.scalars(key) else {
-            return;
-        };
+    fn withdraw(&mut self, key: &NodeKey, facts: &Facts) {
+        let scalars = scalars_of(facts);
         sub(&mut self.totals.capacity, &scalars.capacity);
         sub(&mut self.totals.headroom, &scalars.headroom);
-        for (tenant, held) in self.tenant_map(key) {
-            self.sub_usage(tenant, &held);
+        for (tenant, held) in facts.state.tenants() {
+            self.sub_usage(*tenant, held);
         }
         self.set_live(key, false);
     }
@@ -611,13 +529,12 @@ impl NodeView {
         let Some(entry) = self.nodes.get(key) else {
             return;
         };
-        let was_live = entry.live;
-        let now_live = self.compute_live(key, now);
-        match (was_live, now_live) {
-            (true, false) => self.withdraw(key),
+        let (was_live, facts) = (entry.live, entry.facts.clone());
+        match (was_live, self.compute_live(key, now)) {
+            (true, false) => self.withdraw(key, &facts),
             (false, true) => {
                 self.set_live(key, true);
-                self.contribute(key);
+                self.contribute(&facts);
             }
             _ => {}
         }
@@ -694,7 +611,7 @@ impl NodeView {
             let mut bound = ResourceVector::new();
             let mut live = false;
             for entry in self.nodes.values().filter(|entry| entry.live) {
-                if let Some(inventory) = entry.facts.inventory() {
+                if let Some(inventory) = entry.facts.inventory.as_ref() {
                     live = true;
                     bound.raise_to(&inventory.allocatable);
                 }
@@ -719,11 +636,6 @@ impl NodeView {
         self.compute_live(key, now)
     }
 
-    /// Since when a node's state has a gap no full report closed.
-    pub fn gap_since(&self, key: &NodeKey) -> Option<UnixMs> {
-        self.nodes.get(key).and_then(|entry| entry.gap_since)
-    }
-
     /// A node's beat, from its inventory.
     pub fn beat_ms(&self, key: &NodeKey) -> Option<u64> {
         self.inventory(key).map(|inventory| inventory.beat_ms)
@@ -733,12 +645,12 @@ impl NodeView {
     pub fn inventory(&self, key: &NodeKey) -> Option<&Arc<Inventory>> {
         self.nodes
             .get(key)
-            .and_then(|entry| entry.facts.inventory())
+            .and_then(|entry| entry.facts.inventory.as_ref())
     }
 
     /// A node's applied state.
     pub fn state(&self, key: &NodeKey) -> Option<&NodeState> {
-        self.nodes.get(key).map(|entry| entry.facts.state())
+        self.nodes.get(key).map(|entry| &entry.facts.state)
     }
 
     /// Changes what is remembered of a node's refusals: the next node list carries it, and a
@@ -844,7 +756,7 @@ impl NodeView {
             let scalars = scalars_of(&entry.facts);
             add(&mut totals.capacity, &scalars.capacity);
             add(&mut totals.headroom, &scalars.headroom);
-            for (tenant, held) in entry.facts.state().tenants() {
+            for (tenant, held) in entry.facts.state.tenants() {
                 add_usage(&mut totals.usage, *tenant, held);
             }
         }
@@ -852,11 +764,11 @@ impl NodeView {
     }
 }
 
-fn scalars_of(facts: &FactConsumer) -> Scalars {
-    let Some(inventory) = facts.inventory() else {
+fn scalars_of(facts: &Facts) -> Scalars {
+    let Some(inventory) = &facts.inventory else {
         return Scalars::default();
     };
-    let state = facts.state();
+    let state = &facts.state;
     let draining = state.host().is_some_and(|host| host.draining);
     let headroom = if draining {
         ResourceVector::new()
@@ -951,8 +863,8 @@ fn free_of(inventory: &Inventory, state: &NodeState) -> ResourceVector {
 }
 
 fn build_snapshot(entry: &NodeEntry) -> Option<NodeSnapshot> {
-    let inventory = entry.facts.inventory()?;
-    let state = entry.facts.state();
+    let inventory = entry.facts.inventory.as_ref()?;
+    let state = &entry.facts.state;
     let host = state.host().copied().unwrap_or_default();
     let mut warm_stock: BTreeMap<WarmKeyText, u64> = BTreeMap::new();
     for ((_, key), stock) in state.warm() {
@@ -991,7 +903,10 @@ fn build_snapshot(entry: &NodeEntry) -> Option<NodeSnapshot> {
                 .collect()
         }),
         holdings_revision: state.holdings().map_or(0, |holdings| holdings.revision),
-        images: state.images().cloned().unwrap_or_default(),
+        images: state
+            .images()
+            .map(|images| (**images).clone())
+            .unwrap_or_default(),
         capacity_revision: state.totals().map_or(0, |totals| totals.capacity_revision),
         host_memory: host.host_memory,
         warm_stock,

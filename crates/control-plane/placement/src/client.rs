@@ -8,6 +8,7 @@
 //! a transport status or a timeout has an unknown outcome.
 
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_error::BoxError;
@@ -18,6 +19,7 @@ use agentrun_placement_wire::placement::v1::node_placement_client::NodePlacement
 use agentrun_scheduling::NodeKey;
 use agentrun_tls::{GrpcChannel, PooledConnector};
 use snafu::{IntoError, ResultExt};
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio_stream::Stream;
 use tonic::codegen::http::Uri;
 use tonic::codegen::{Body, Bytes, StdError};
@@ -139,6 +141,11 @@ pub enum CancelAnswer {
     Ready,
 }
 
+/// The creates and takes of one node out at once. A connection carries 200 calls, the channel
+/// among them: what a node that hangs has not answered leaves room for asking about it and for
+/// cancels.
+const CREATES_OUT: usize = 160;
+
 /// A client of one node's placement service.
 #[derive(Clone, Debug)]
 pub struct NodeClient<S> {
@@ -146,6 +153,7 @@ pub struct NodeClient<S> {
     inner: NodePlacementClient<S>,
     token: Option<MetadataValue<Ascii>>,
     timeout: Duration,
+    creates: Arc<Semaphore>,
 }
 
 impl<S: PlacementService> NodeClient<S> {
@@ -163,6 +171,7 @@ impl<S: PlacementService> NodeClient<S> {
             inner: NodePlacementClient::new(service),
             token,
             timeout,
+            creates: Arc::new(Semaphore::new(CREATES_OUT)),
         })
     }
 
@@ -193,6 +202,24 @@ impl<S: PlacementService> NodeClient<S> {
     /// workload's own.
     fn call_budget(&self, budget_ms: u64) -> Option<Duration> {
         (budget_ms > 0).then(|| self.timeout.min(Duration::from_millis(budget_ms)))
+    }
+
+    /// Waits for a place among the creates out, within the create's own bound. Answers the place
+    /// and the bound of the call; `budget_ms` loses what the wait took. None: the create is not
+    /// sent.
+    async fn leaves(&self, budget_ms: &mut u64) -> Option<(SemaphorePermit<'_>, Duration)> {
+        let bound = self.call_budget(*budget_ms)?;
+        if let Ok(place) = self.creates.try_acquire() {
+            return Some((place, bound));
+        }
+        let began = tokio::time::Instant::now();
+        let place = tokio::time::timeout(bound, self.creates.acquire())
+            .await
+            .ok()?
+            .ok()?;
+        let waited = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+        *budget_ms = budget_ms.saturating_sub(waited.saturating_add(1));
+        Some((place, self.call_budget(*budget_ms)?))
     }
 
     async fn bounded<T>(
@@ -236,7 +263,7 @@ impl<S: PlacementService> NodeClient<S> {
     /// A direct create.
     pub async fn try_create(&self, mut request: wire::TryCreateRequest) -> CallOutcome {
         request.version = Some(PLACEMENT);
-        let Some(budget) = self.call_budget(request.budget_ms) else {
+        let Some((_place, budget)) = self.leaves(&mut request.budget_ms).await else {
             return CallOutcome::NotSent;
         };
         let mut client = self.inner.clone();
@@ -250,7 +277,7 @@ impl<S: PlacementService> NodeClient<S> {
         mut request: wire::CreateWithOfferRequest,
     ) -> CallOutcome {
         request.version = Some(PLACEMENT);
-        let Some(budget) = self.call_budget(request.budget_ms) else {
+        let Some((_place, budget)) = self.leaves(&mut request.budget_ms).await else {
             return CallOutcome::NotSent;
         };
         let mut client = self.inner.clone();
@@ -268,7 +295,7 @@ impl<S: PlacementService> NodeClient<S> {
     /// Takes the sandbox of idle stock an offer names.
     pub async fn take_warm(&self, mut request: wire::TakeWarmRequest) -> CallOutcome {
         request.version = Some(PLACEMENT);
-        let Some(budget) = self.call_budget(request.budget_ms) else {
+        let Some((_place, budget)) = self.leaves(&mut request.budget_ms).await else {
             return CallOutcome::NotSent;
         };
         let mut client = self.inner.clone();

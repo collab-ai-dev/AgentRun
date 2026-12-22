@@ -131,7 +131,7 @@ impl Channel {
         if let Some(fact) = fact
             && let FactEvent::Gap(why) = self.consumer.apply(&fact).unwrap()
         {
-            panic!("a gap: {why}");
+            panic!("a gap: {why:?}");
         }
         Ok(payload)
     }

@@ -121,7 +121,7 @@ impl Simulation {
                 node,
                 request,
             } => {
-                if request.budget_ms == 0 || !self.replicas[r].channels.contains_key(&node) {
+                if request.budget_ms == 0 || !self.replicas[r].epoch(&node).is_some() {
                     self.engine_hears(
                         (r, generation),
                         Turned::Result(DispatchResult::Direct {

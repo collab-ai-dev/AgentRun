@@ -1,5 +1,5 @@
 //! The placement worker of a scheduler replica: the supervisor that keeps a placement channel to
-//! each admitted node, the fact applier, the engine's turns, the dispatch tasks, and the step of
+//! each admitted node and gives what it reports to the applier, the engine's turns, the dispatch tasks, and the step of
 //! the create boundary that turns a create into a placed sandbox.
 //!
 //! One task owns the engine, and no lock is around it. It runs one turn at a time: it applies
@@ -25,12 +25,13 @@ use agentrun_scheduling::{
 };
 use ahash::{AHashMap, AHashSet};
 use arc_swap::ArcSwap;
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::Mutex;
 use snafu::ResultExt;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 
+use crate::applier::{SharedView, apply_slots};
 use crate::board::FaultBoard;
 use crate::channel::{ChannelSession, Inbound};
 use crate::choice::{Choice, Order};
@@ -42,12 +43,13 @@ use crate::engine::{
     Context, DispatchResult, Effect, NodeEvent, Outcome, PlaceRequest, PlacementEngine, Reason,
     TicketsOutcome, Unplaceable, Unsent,
 };
-use crate::error::{ChannelEndedSnafu, Result, SchedulingSnafu};
+use crate::error::{ChannelEndedSnafu, Result, SchedulingSnafu, TimeoutSnafu};
 use crate::metrics::{PLACEMENT_METRICS, Requeue, Resync, TurnPart};
 use crate::redeem::{Redeem, Redemption};
-use crate::view::{Applied, NodeList, NodeView, Pulse, RangeInventory};
+use crate::slot::{FactReader, Inbox, Read, Slot, Update};
+use crate::view::{NodeList, NodeView, Pulse, RangeInventory};
 use crate::wait::{OfferWait, WaitEvent, WaitStep};
-use agentrun_fact_wire::{FactEvent, FactPayload};
+use agentrun_fact_wire::Gap;
 use agentrun_placement_wire::convert::Offer;
 
 /// How long a caller whose time ended waits for the engine to say what its create left.
@@ -213,27 +215,8 @@ struct Connection<S> {
     address: String,
     client: NodeClient<S>,
     mailbox: mpsc::Sender<Command>,
-    epoch: u64,
+    pulse: Pulse,
     task: JoinHandle<()>,
-}
-
-/// The view behind its lock. Only the engine's task, whoever applies reports and the supervisor
-/// take it, each for one node or for the first half of a round.
-struct SharedView(Mutex<NodeView>);
-
-impl SharedView {
-    fn lock(&self) -> MutexGuard<'_, NodeView> {
-        self.0.lock()
-    }
-
-    /// Runs `with` under the lock and hands it on: an applier takes it so often that whoever
-    /// waits beside it would wait long.
-    fn with<R>(&self, with: impl FnOnce(&mut NodeView) -> R) -> R {
-        let mut view = self.0.lock();
-        let result = with(&mut view);
-        MutexGuard::unlock_fair(view);
-        result
-    }
 }
 
 /// What handlers read: the state of the last round, and whether the engine turns.
@@ -283,6 +266,7 @@ struct Shared<D: NodeDialer> {
     dialing: Mutex<BTreeSet<NodeKey>>,
     routes: Mutex<Routes>,
     results: mpsc::UnboundedSender<Turned>,
+    inbox: Inbox,
     epoch: AtomicU64,
 }
 
@@ -290,12 +274,17 @@ impl<D: NodeDialer> Shared<D> {
     fn new(
         config: WorkerConfig,
         parts: WorkerParts<D>,
-    ) -> (Arc<Self>, mpsc::UnboundedReceiver<Turned>) {
+    ) -> (
+        Arc<Self>,
+        mpsc::UnboundedReceiver<Turned>,
+        mpsc::UnboundedReceiver<Arc<Slot>>,
+    ) {
         let view = NodeView::new(config.domain.clone(), config.settings.node_silent_beats);
         let (results, heard) = mpsc::unbounded_channel();
+        let (inbox, waiting) = Inbox::new();
         let now = parts.clock.now();
         let shared = Arc::new(Shared {
-            view: SharedView(Mutex::new(view)),
+            view: SharedView::new(view),
             door: Door::new(),
             published: Published {
                 nodes: ArcSwap::from_pointee(Arc::from([])),
@@ -314,10 +303,11 @@ impl<D: NodeDialer> Shared<D> {
             dialing: Mutex::new(BTreeSet::new()),
             routes: Mutex::new(Routes::default()),
             results,
+            inbox,
             epoch: AtomicU64::new(0),
             config,
         });
-        (shared, heard)
+        (shared, heard, waiting)
     }
 }
 
@@ -384,15 +374,16 @@ impl<D: NodeDialer> PlacementWorker<D> {
     pub fn start(config: WorkerConfig, parts: WorkerParts<D>) -> Result<Self> {
         let engine =
             PlacementEngine::new(config.settings, config.scheduler, config.domain.clone())?;
-        let (shared, results) = Shared::new(config, parts);
+        let (shared, results, waiting) = Shared::new(config, parts);
         // The guard goes in with the task: one that ends before its first turn closes the door
         // too.
         let closes = Closes(Arc::clone(&shared));
         let engine_task = tokio::spawn(engine_loop(closes, engine, results));
         let supervisor = tokio::spawn(supervise(Arc::clone(&shared)));
+        let applier = tokio::spawn(apply_facts(Arc::clone(&shared), waiting));
         Ok(PlacementWorker {
             shared,
-            tasks: vec![engine_task, supervisor],
+            tasks: vec![engine_task, supervisor, applier],
         })
     }
 
@@ -640,18 +631,22 @@ async fn supervise_once<D: NodeDialer>(shared: &Arc<Shared<D>>) {
     }
 }
 
+/// Ends the channel to a node that left the membership or is reached elsewhere now.
 fn close<D: NodeDialer>(shared: &Shared<D>, key: &NodeKey) {
-    if let Some(connection) = shared.connections.lock().remove(key) {
+    let connection = shared.connections.lock().remove(key);
+    if let Some(connection) = connection {
         connection.task.abort();
     }
-    detached(shared, key);
+    shared.view.with(|view| {
+        view.detach(key);
+        tell_detached(shared, key);
+    });
+    forget(shared, key);
 }
 
-fn detached<D: NodeDialer>(shared: &Shared<D>, key: &NodeKey) {
-    shared.view.with(|view| view.detach(key));
-    shared.board.forget(&key.node_id);
-    shared.claims.forget(key);
-    shared.routes.lock().channel_ended(key);
+/// The engine hears it under the view's lock: what it hears of a node is in the order of what
+/// the view went through.
+fn tell_detached<D: NodeDialer>(shared: &Shared<D>, key: &NodeKey) {
     let _ = shared
         .results
         .send(Turned::Event(Box::new(NodeEvent::Detached {
@@ -659,11 +654,60 @@ fn detached<D: NodeDialer>(shared: &Shared<D>, key: &NodeKey) {
         })));
 }
 
+fn forget<D: NodeDialer>(shared: &Shared<D>, key: &NodeKey) {
+    shared.board.forget(&key.node_id);
+    shared.claims.forget(key);
+    shared.routes.lock().channel_ended(key);
+}
+
+/// Gives a channel up when its task ends, however it ends: the supervisor dials the node again.
+struct ChannelEnd<D: NodeDialer> {
+    shared: Arc<Shared<D>>,
+    slot: Arc<Slot>,
+}
+
+impl<D: NodeDialer> Drop for ChannelEnd<D> {
+    fn drop(&mut self) {
+        let (shared, slot) = (&self.shared, &self.slot);
+        {
+            let mut connections = shared.connections.lock();
+            if !connections
+                .get(&slot.node)
+                .is_some_and(|connection| connection.pulse.is(&slot.pulse))
+            {
+                // The supervisor closed it, or another took its place.
+                return;
+            }
+            // This task ends itself: dropping its handle does not abort it.
+            connections.remove(&slot.node);
+        }
+        let current = shared.view.with(|view| {
+            let current = view.ended(&slot.node, &slot.pulse);
+            if current {
+                tell_detached(shared, &slot.node);
+            }
+            current
+        });
+        if current {
+            forget(shared, &slot.node);
+        }
+    }
+}
+
 async fn connect<D: NodeDialer>(shared: &Arc<Shared<D>>, target: NodeTarget) -> Result<()> {
-    let service = shared
-        .dialer
-        .dial(&target)
+    // One bound for the dial and the opening: a node that takes connections and answers nothing
+    // is given up like one that takes none.
+    let opens_by = tokio::time::Instant::now()
+        + Duration::from_millis(shared.config.settings.node_connect_timeout_ms);
+    let too_long = |_| {
+        TimeoutSnafu {
+            what: "placement channel",
+        }
+        .build()
+    };
+    let service = tokio::time::timeout_at(opens_by, shared.dialer.dial(&target))
         .await
+        .map_err(too_long)?
         .map_err(|error| dial_error(&target, error))?;
     let token = shared.keyring.control_token(&target.key);
     let timeout = Duration::from_millis(shared.config.settings.node_request_timeout_ms);
@@ -673,30 +717,24 @@ async fn connect<D: NodeDialer>(shared: &Arc<Shared<D>>, target: NodeTarget) -> 
     // The hello takes the first sequence; the loop continues from it.
     let (outbound, outbound_rx) = mpsc::channel(NODE_MAILBOX_CAPACITY);
     let _ = outbound.try_send(session.hello());
-    let stream = tokio::time::timeout(
-        Duration::from_millis(shared.config.settings.node_connect_timeout_ms),
+    let stream = tokio::time::timeout_at(
+        opens_by,
         client.open_channel(ReceiverStream::new(outbound_rx)),
     )
-    .await;
-    let stream = match stream {
-        Ok(stream) => stream?,
-        Err(_) => {
-            return crate::error::TimeoutSnafu {
-                what: "placement channel",
-            }
-            .fail();
-        }
-    };
+    .await
+    .map_err(too_long)??;
     let (mailbox, mailbox_rx) = mpsc::channel(NODE_MAILBOX_CAPACITY);
     let pulse = shared
         .view
         .with(|view| view.attach(target.key.clone(), shared.clock.now()));
     // The loop starts once its connection is registered, so its end always finds it.
     let (registered, registered_rx) = oneshot::channel();
+    let end = ChannelEnd {
+        shared: Arc::clone(shared),
+        slot: Slot::new(target.key.clone(), pulse.clone()),
+    };
     let task = tokio::spawn(channel_loop(
-        Arc::clone(shared),
-        target.key.clone(),
-        pulse,
+        end,
         session,
         stream,
         outbound,
@@ -709,7 +747,7 @@ async fn connect<D: NodeDialer>(shared: &Arc<Shared<D>>, target: NodeTarget) -> 
             address: target.address,
             client,
             mailbox,
-            epoch,
+            pulse,
             task,
         },
     );
@@ -722,20 +760,16 @@ async fn connect<D: NodeDialer>(shared: &Arc<Shared<D>>, target: NodeTarget) -> 
 
 // ---- A node's placement channel.
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the parts of one channel, each owned by its task"
-)]
 async fn channel_loop<D: NodeDialer>(
-    shared: Arc<Shared<D>>,
-    key: NodeKey,
-    pulse: Pulse,
+    end: ChannelEnd<D>,
     mut session: ChannelSession,
     mut stream: tonic::Streaming<wire::NodeFrame>,
     outbound: mpsc::Sender<wire::SchedulerFrame>,
     mut mailbox: mpsc::Receiver<Command>,
     registered: oneshot::Receiver<()>,
 ) {
+    let (shared, slot) = (&end.shared, &end.slot);
+    let mut reader = FactReader::new(slot.node.clone(), shared.config.settings.node_silent_beats);
     if registered.await.is_err() {
         return;
     }
@@ -743,16 +777,17 @@ async fn channel_loop<D: NodeDialer>(
         tokio::select! {
             frame = stream.message() => match frame {
                 Ok(Some(frame)) => {
-                    // Before anything waits for a lock: a node is not silent because this
-                    // replica is busy.
-                    pulse.beat(shared.clock.now());
-                    if let Err(error) = inbound(&shared, &key, &mut session, &frame, &outbound) {
+                    // Before it is read: a node is not silent because this replica is busy.
+                    slot.pulse.beat(shared.clock.now());
+                    if let Err(error) =
+                        inbound(shared, slot, &mut session, &mut reader, &frame, &outbound)
+                    {
                         break Some(error);
                     }
                 }
                 Ok(None) => break None,
                 Err(status) => {
-                    tracing::info!(node = %key, %status, "placement channel ended");
+                    tracing::info!(node = %slot.node, %status, "placement channel ended");
                     break None;
                 }
             },
@@ -767,42 +802,42 @@ async fn channel_loop<D: NodeDialer>(
                     Command::Decline(operation, offer) => session.decline_offer(operation, offer),
                 };
                 if outbound.try_send(frame).is_err() {
-                    break Some(ChannelEndedSnafu { node: key.to_string() }.build());
+                    break Some(ChannelEndedSnafu { node: slot.node.to_string() }.build());
                 }
             }
         }
     };
     if let Some(error) = why {
-        tracing::warn!(node = %key, %error, "placement channel refused a frame");
-    }
-    let mine = {
-        let mut connections = shared.connections.lock();
-        let mine = connections
-            .get(&key)
-            .is_some_and(|connection| connection.epoch == session.epoch());
-        if mine {
-            // This task ends itself: dropping its handle does not abort it.
-            connections.remove(&key);
-        }
-        mine
-    };
-    if mine {
-        detached(&shared, &key);
+        tracing::warn!(node = %slot.node, %error, "placement channel refused a frame");
     }
 }
 
 fn inbound<D: NodeDialer>(
     shared: &Arc<Shared<D>>,
-    key: &NodeKey,
+    slot: &Arc<Slot>,
     session: &mut ChannelSession,
+    reader: &mut FactReader,
     frame: &wire::NodeFrame,
     outbound: &mpsc::Sender<wire::SchedulerFrame>,
 ) -> Result<()> {
-    let now = shared.clock.now();
+    let (now, key) = (shared.clock.now(), &slot.node);
     let inbound = session.receive(frame)?;
     match inbound {
         Inbound::HelloAck => {}
-        Inbound::Fact(payload) => apply_fact(shared, key, session, &payload, outbound, now)?,
+        Inbound::Fact(payload) => match reader.read(&payload, now)? {
+            Read::Update(update) => slot.put(update, now, &shared.inbox),
+            Read::Resync(gap) => {
+                let reason = match gap {
+                    Gap::Base(_) => Resync::Gap,
+                    Gap::Digest(_) => Resync::Digest,
+                    Gap::Entry(_) => Resync::UnknownEntry,
+                };
+                PLACEMENT_METRICS.state_resyncs_total.with(reason).inc();
+                tracing::debug!(node = %key, ?gap, "asking for a full report");
+                let _ = outbound.try_send(session.resync());
+            }
+            Read::Waiting => {}
+        },
         Inbound::TicketAck { .. } => {}
         Inbound::TicketRejected {
             operation,
@@ -869,67 +904,37 @@ fn inbound<D: NodeDialer>(
     Ok(())
 }
 
-fn apply_fact<D: NodeDialer>(
-    shared: &Arc<Shared<D>>,
-    key: &NodeKey,
-    session: &mut ChannelSession,
-    payload: &FactPayload,
-    outbound: &mpsc::Sender<wire::SchedulerFrame>,
-    now: UnixMs,
-) -> Result<()> {
-    let mut view = shared.view.lock();
-    let applied = view.apply(key, payload, now)?;
-    match applied {
-        Applied::Applied(FactEvent::Gap(_)) => {
-            let silent = u64::from(shared.config.settings.node_silent_beats)
-                .saturating_mul(view.beat_ms(key).unwrap_or(5_000));
-            if view
-                .gap_since(key)
-                .is_some_and(|since| now.since(since) >= silent)
-            {
-                return ChannelEndedSnafu {
-                    node: key.to_string(),
-                }
-                .fail();
-            }
-            let first = view.gap_since(key) == Some(now);
-            drop(view);
-            if first {
-                PLACEMENT_METRICS
-                    .state_resyncs_total
-                    .with(Resync::Gap)
-                    .inc();
-                let _ = outbound.try_send(session.resync());
-            }
+// ---- What the nodes reported.
+
+async fn apply_facts<D: NodeDialer>(
+    shared: Arc<Shared<D>>,
+    inbox: mpsc::UnboundedReceiver<Arc<Slot>>,
+) {
+    let now = || shared.clock.now();
+    apply_slots(inbox, now, |slot, update| {
+        apply_update(&shared, slot, update);
+    })
+    .await;
+}
+
+fn apply_update<D: NodeDialer>(shared: &Shared<D>, slot: &Slot, update: Update) {
+    let full = update.full;
+    let state_seq = update.facts.state.state_seq();
+    let taken = shared.view.with(|view| {
+        let taken = view.put(&slot.node, &slot.pulse, update, shared.clock.now());
+        if taken && full {
+            let _ = shared
+                .results
+                .send(Turned::Event(Box::new(NodeEvent::Attached {
+                    node: slot.node.clone(),
+                })));
         }
-        Applied::Applied(FactEvent::State(changes)) => {
-            if let Some(state) = view.state(key) {
-                shared.claims.settle_takes(key, state.state_seq());
-            }
-            // A report that fails the scheduler's checks detaches the node.
-            let problem = view.inventory(key).and_then(|inventory| {
-                view.state(key)
-                    .and_then(|state| state.check(&inventory.allocatable))
-            });
-            if let Some(problem) = problem {
-                tracing::warn!(node = %key, problem, "inconsistent state report");
-                return ChannelEndedSnafu {
-                    node: key.to_string(),
-                }
-                .fail();
-            }
-            if changes.full {
-                drop(view);
-                let _ = shared
-                    .results
-                    .send(Turned::Event(Box::new(NodeEvent::Attached {
-                        node: key.clone(),
-                    })));
-            }
-        }
-        Applied::Applied(_) | Applied::NotMember | Applied::NotAttached => {}
+        taken
+    });
+    // After the view: a take is counted twice for a moment, and never not at all.
+    if taken {
+        shared.claims.settle_takes(&slot.node, state_seq);
     }
-    Ok(())
 }
 
 // ---- The engine's turns.

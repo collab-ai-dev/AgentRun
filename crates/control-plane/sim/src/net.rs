@@ -630,7 +630,7 @@ impl Simulation {
         self.held.retain(|_, (stream, _)| stream.node() != n);
         self.reporters.retain(|(node, _), _| *node != n);
         for r in 0..self.replicas.len() {
-            if self.replicas[r].up && self.replicas[r].channels.contains_key(&key) {
+            if self.replicas[r].up && self.replicas[r].epoch(&key).is_some() {
                 self.stats.channels_ended += 1;
                 self.detached(r, &key);
                 self.wake(r);
@@ -679,7 +679,7 @@ impl Simulation {
 
     /// Sends a one-way message to a node over replica `r`'s channel.
     fn channel_send(&mut self, r: usize, key: &NodeKey, msg: ChannelMsg) -> bool {
-        if !self.replicas[r].channels.contains_key(key) {
+        if !self.replicas[r].epoch(key).is_some() {
             return false;
         }
         let Some(n) = self.node_for(key) else {
@@ -738,7 +738,7 @@ impl Simulation {
         self.reporters.retain(|(node, _), _| *node != n);
         // Every channel to the node ends.
         for r in 0..self.replicas.len() {
-            let Some(epoch) = self.replicas[r].channels.get(&key).copied() else {
+            let Some(epoch) = self.replicas[r].epoch(&key) else {
                 continue;
             };
             let generation = self.replicas[r].generation;
@@ -922,11 +922,12 @@ impl Simulation {
             return;
         }
         let now = self.clock.now();
-        // The frame keeps its node live as it arrives, however long its state waits.
-        replica.heard(&key, now);
-        let first = replica.facts.is_empty();
-        replica.facts.push_back((key, epoch, payload));
-        if first {
+        // It is read as it arrives, and keeps its node live however long its state waits.
+        let first = replica.facts_waiting() == 0;
+        let outcome = replica.read_fact(&key, &payload, now);
+        self.fact_read(r, &key, epoch, outcome);
+        let replica = &mut self.replicas[r];
+        if first && replica.facts_waiting() > 0 {
             let at = replica.free_at(now);
             if at > now {
                 self.q.at(
@@ -947,23 +948,18 @@ impl Simulation {
         if !self.replicas[r].up || self.replicas[r].generation != generation {
             return;
         }
-        let waiting = self.replicas[r].facts.len();
+        let waiting = self.replicas[r].facts_waiting();
         self.stats.facts_waiting_largest = self.stats.facts_waiting_largest.max(waiting as u64);
-        while let Some((key, epoch, payload)) = self.replicas[r].facts.pop_front() {
-            if self.replicas[r].channel_is(&key, epoch) {
-                self.apply_fact(r, &key, &payload);
-            }
+        let now = self.clock.now();
+        while self.replicas[r].take_facts(now) {
+            self.replicas[r].spend(self.config.service.report_us, now);
         }
         self.wake(r);
     }
 
-    fn apply_fact(&mut self, r: usize, key: &NodeKey, payload: &FactPayload) {
-        let now = self.clock.now();
-        let epoch = self.replicas[r].channels.get(key).copied().unwrap_or(0);
-        let outcome = self.replicas[r].apply_fact(key, payload, now);
-        self.replicas[r].spend(self.config.service.report_us, now);
+    fn fact_read(&mut self, r: usize, key: &NodeKey, epoch: u64, outcome: FactOutcome) {
         match outcome {
-            FactOutcome::Applied => {}
+            FactOutcome::Read => {}
             FactOutcome::Resync => {
                 self.stats.resyncs += 1;
                 if let Some(n) = self.node_for(key) {
@@ -1026,7 +1022,7 @@ impl Simulation {
             }
         }
         for key in membership {
-            if self.replicas[r].channels.contains_key(&key)
+            if self.replicas[r].epoch(&key).is_some()
                 || !self.replicas[r].dialing.insert(key.clone())
             {
                 continue;
@@ -1271,7 +1267,7 @@ impl Simulation {
     fn redeem(&mut self, r: usize, operation: OperationId, offer: Box<Offer>) {
         let now = self.clock.now();
         let generation = self.replicas[r].generation;
-        let sent = self.replicas[r].channels.contains_key(&offer.node);
+        let sent = self.replicas[r].epoch(&offer.node).is_some();
         let Some(c) = self.replicas[r].collections.get_mut(&operation) else {
             return;
         };

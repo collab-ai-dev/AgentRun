@@ -3,6 +3,7 @@
 use std::fmt;
 
 use crate::error::{OverflowSnafu, Result, invalid};
+use crate::name::{Met, Name, Names};
 
 /// A sandbox slot (a count).
 pub const SANDBOX: &str = "sandbox";
@@ -20,7 +21,13 @@ pub const MAX_RESOURCE_NAME_LEN: usize = 64;
 
 /// A resource's name: a lowercase letter, then up to 63 lowercase letters, digits and `_`.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ResourceName(Box<str>);
+pub struct ResourceName(Name);
+
+thread_local! {
+    static MET: Met = const { Met::new(std::collections::BTreeSet::new()) };
+}
+
+static RESOURCE_NAMES: Names = Names::new(&MET);
 
 impl ResourceName {
     /// Parses a resource name.
@@ -34,24 +41,24 @@ impl ResourceName {
         if !valid {
             return invalid("resource name", "not a lowercase name of at most 64 bytes");
         }
-        Ok(ResourceName(text.into()))
+        Ok(ResourceName(RESOURCE_NAMES.name(text)))
     }
 
     /// The name's text.
     pub fn as_str(&self) -> &str {
-        &self.0
+        self.0.as_str()
     }
 }
 
 impl fmt::Display for ResourceName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(self.as_str())
     }
 }
 
 impl fmt::Debug for ResourceName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&*self.0, f)
+        fmt::Debug::fmt(self.as_str(), f)
     }
 }
 
@@ -100,6 +107,24 @@ impl ResourceVector {
             .map_or(0, |index| self.entries[index].1)
     }
 
+    /// The quantity of `name`; 0 when the vector does not name it. A vector has about five
+    /// entries: comparing the pointers of all of them is less than a search by text.
+    #[inline]
+    pub fn quantity(&self, name: &ResourceName) -> u64 {
+        self.entries
+            .iter()
+            .find(|(entry, _)| entry == name)
+            .map_or(0, |(_, quantity)| *quantity)
+    }
+
+    #[inline]
+    fn index_of(&self, name: &ResourceName) -> std::result::Result<usize, usize> {
+        match self.entries.iter().position(|(entry, _)| entry == name) {
+            Some(index) => Ok(index),
+            None => Err(self.entries.partition_point(|(entry, _)| entry < name)),
+        }
+    }
+
     /// The entries, sorted by name.
     pub fn iter(&self) -> impl Iterator<Item = (&ResourceName, u64)> {
         self.entries
@@ -126,16 +151,13 @@ impl ResourceVector {
     pub fn fits_in(&self, room: &ResourceVector) -> bool {
         self.entries
             .iter()
-            .all(|(name, quantity)| *quantity <= room.get(name.as_str()))
+            .all(|(name, quantity)| *quantity <= room.quantity(name))
     }
 
     /// Whether `room` less `held` holds this request, building no vector.
     pub fn fits_in_less(&self, room: &ResourceVector, held: &ResourceVector) -> bool {
         self.entries.iter().all(|(name, quantity)| {
-            *quantity
-                <= room
-                    .get(name.as_str())
-                    .saturating_sub(held.get(name.as_str()))
+            *quantity <= room.quantity(name).saturating_sub(held.quantity(name))
         })
     }
 
@@ -144,7 +166,7 @@ impl ResourceVector {
     pub fn copies_in(&self, room: &ResourceVector) -> Option<u64> {
         self.entries
             .iter()
-            .map(|(name, quantity)| room.get(name.as_str()) / quantity)
+            .map(|(name, quantity)| room.quantity(name) / quantity)
             .min()
     }
 
@@ -160,7 +182,7 @@ impl ResourceVector {
         let overflows = other
             .entries
             .iter()
-            .any(|(name, quantity)| self.get(name.as_str()).checked_add(*quantity).is_none());
+            .any(|(name, quantity)| self.quantity(name).checked_add(*quantity).is_none());
         if overflows {
             return OverflowSnafu {
                 what: "resource quantity",
@@ -168,7 +190,7 @@ impl ResourceVector {
             .fail();
         }
         for (name, quantity) in &other.entries {
-            match self.entries.binary_search_by(|(entry, _)| entry.cmp(name)) {
+            match self.index_of(name) {
                 Ok(index) => self.entries[index].1 += quantity,
                 Err(index) => self.entries.insert(index, (name.clone(), *quantity)),
             }
@@ -199,7 +221,7 @@ impl ResourceVector {
             return;
         }
         for (name, quantity) in &mut self.entries {
-            *quantity = quantity.saturating_sub(other.get(name.as_str()));
+            *quantity = quantity.saturating_sub(other.quantity(name));
         }
         self.entries.retain(|(_, quantity)| *quantity > 0);
     }
@@ -207,7 +229,7 @@ impl ResourceVector {
     /// Raises each quantity to `other`'s where that is more.
     pub fn raise_to(&mut self, other: &ResourceVector) {
         for (name, quantity) in &other.entries {
-            match self.entries.binary_search_by(|(entry, _)| entry.cmp(name)) {
+            match self.index_of(name) {
                 Ok(index) => self.entries[index].1 = self.entries[index].1.max(*quantity),
                 Err(index) => self.entries.insert(index, (name.clone(), *quantity)),
             }

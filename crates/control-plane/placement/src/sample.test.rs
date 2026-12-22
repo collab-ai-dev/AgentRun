@@ -6,14 +6,13 @@ use agentrun_scheduling::{
 
 use super::*;
 use crate::testkit::open_view;
-use crate::view::NodeView;
 
 fn operation(n: u8) -> OperationId {
     OperationId::from_uuid(Uuid::from_bytes([n; 16]))
 }
 
 struct Fixture {
-    view: NodeView,
+    view: crate::testkit::FedView,
     board: FaultBoard,
     claims: InFlightClaims,
     settings: PlacementSettings,

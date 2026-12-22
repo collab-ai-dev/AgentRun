@@ -13,7 +13,7 @@ fn catalog() -> Catalog {
 fn applied(outcome: ReportOutcome) -> Changes {
     match outcome {
         ReportOutcome::Applied(changes) => changes,
-        ReportOutcome::Gap(why) => panic!("gap: {why}"),
+        ReportOutcome::Gap(why) => panic!("gap: {why:?}"),
     }
 }
 
@@ -256,7 +256,14 @@ fn holdings_and_warm_stock_move_by_their_digests() {
     applied(state.apply(&report, &catalog, &mut dictionaries).unwrap());
     let holdings = state.holdings().unwrap();
     assert_eq!(holdings.revision, 3);
-    assert!(holdings.templates["aaaaaaaa/base@1"].flags.realized);
+    assert!(
+        holdings
+            .templates
+            .get("aaaaaaaa/base@1")
+            .unwrap()
+            .flags
+            .realized
+    );
     assert_eq!(state.warm().count(), 1);
 
     let mut report = change(2, 1);

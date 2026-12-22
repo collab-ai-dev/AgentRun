@@ -7,6 +7,7 @@ use agentrun_identity::{InstanceId, NodeId};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::{Result, SchedulingError, invalid};
+use crate::name::{Met, Name, Names};
 
 /// An instant as Unix milliseconds. Every time the policy reads is a parameter of this type; the
 /// crate never reads a clock.
@@ -40,7 +41,13 @@ pub const MAX_DOMAIN_ID_LEN: usize = 63;
 /// A placement domain: 1 to 63 characters of `[a-z0-9-]`, first and last alphanumeric. Every
 /// create carries its domain, and only nodes of that domain take it.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct DomainId(Box<str>);
+pub struct DomainId(Name);
+
+thread_local! {
+    static MET: Met = const { Met::new(std::collections::BTreeSet::new()) };
+}
+
+static DOMAINS: Names = Names::new(&MET);
 
 impl DomainId {
     /// The domain of a node that names none.
@@ -62,17 +69,17 @@ impl DomainId {
         if !allowed(first) || !allowed(last) {
             return invalid("domain ID", "a hyphen at either end");
         }
-        Ok(DomainId(text.into()))
+        Ok(DomainId(DOMAINS.name(text)))
     }
 
     /// The default domain.
     pub fn default_domain() -> Self {
-        DomainId(Self::DEFAULT.into())
+        DomainId(DOMAINS.name(Self::DEFAULT))
     }
 
     /// The ID's text.
     pub fn as_str(&self) -> &str {
-        &self.0
+        self.0.as_str()
     }
 }
 
@@ -80,7 +87,7 @@ macro_rules! text_value {
     ($name:ident) => {
         impl fmt::Display for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                fmt::Display::fmt(&self.0, f)
+                fmt::Display::fmt(self.as_str(), f)
             }
         }
 
@@ -111,7 +118,7 @@ text_value!(DomainId);
 
 impl fmt::Debug for DomainId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "DomainId({})", self.0)
+        write!(f, "DomainId({})", self.as_str())
     }
 }
 

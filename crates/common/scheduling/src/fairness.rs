@@ -176,7 +176,7 @@ impl FairShare {
         let dominant = usage
             .iter()
             .filter_map(|(name, used)| {
-                let total = capacity.get(name.as_str());
+                let total = capacity.quantity(name);
                 (total > 0).then(|| Ratio {
                     num: u128::from(used),
                     den: u128::from(total),
@@ -323,7 +323,7 @@ impl TenantTerms {
     /// Whether holding `usage` keeps every resource within the maximum share of `capacity`.
     pub fn within_max_share(&self, usage: &ResourceVector, capacity: &ResourceVector) -> bool {
         usage.iter().all(|(name, used)| {
-            let total = capacity.get(name.as_str());
+            let total = capacity.quantity(name);
             total == 0
                 || u128::from(used) * u128::from(PPM)
                     <= u128::from(self.max_share.ppm()) * u128::from(total)

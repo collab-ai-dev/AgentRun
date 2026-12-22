@@ -15,5 +15,5 @@ fn each_part_is_timed_on_a_cell_that_does_what_it_says() {
     assert!(of.nodes_looked_at < 40.0, "{of:?}");
     assert!((of.nodes_looked_at_full - 40.0).abs() < 1e-9, "{of:?}");
     assert!(of.burst_nodes > 1 && of.burst_most < 40, "{of:?}");
-    assert!(of.apply_us.p50 > 0.0 && of.census_us.p50 > 0.0);
+    assert!(of.read_us.p50 > 0.0 && of.put_us.p50 > 0.0 && of.census_us.p50 > 0.0);
 }

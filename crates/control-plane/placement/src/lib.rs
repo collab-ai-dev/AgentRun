@@ -1,7 +1,7 @@
 //! The placement engine of a scheduler replica.
 //!
-//! - [`view`]: the node view over the fact wire's consumer, its live totals kept in place, and
-//!   each node's snapshot.
+//! - [`slot`] and [`view`]: what a channel's reader makes of its node's facts, and the node view
+//!   that takes it: its live totals kept in place, and each node's snapshot.
 //! - [`channel`] and [`client`]: the placement channel's protocol and the node calls, over the
 //!   generated tonic client and a transport trait ([`client::TlsDialer`] in production).
 //! - [`board`], [`claims`], [`acquisition`], [`sample`]: the fault board, the in-flight account,
@@ -16,6 +16,7 @@
 #![forbid(unsafe_code)]
 
 pub mod acquisition;
+mod applier;
 pub mod board;
 pub mod channel;
 pub mod choice;
@@ -28,6 +29,7 @@ mod error;
 pub mod metrics;
 pub mod redeem;
 pub mod sample;
+pub mod slot;
 mod track;
 pub mod view;
 pub mod wait;

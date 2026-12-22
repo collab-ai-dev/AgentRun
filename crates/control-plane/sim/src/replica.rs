@@ -15,9 +15,10 @@ use agentrun_cp_placement::engine::{
     Context, DispatchResult, Effect, NodeEvent, PlaceRequest, PlacementEngine, Reason,
 };
 use agentrun_cp_placement::redeem::Redeem;
-use agentrun_cp_placement::view::{Applied, NodeView};
+use agentrun_cp_placement::slot::{FactReader, Read, Update};
+use agentrun_cp_placement::view::{NodeView, Pulse};
 use agentrun_cp_placement::wait::OfferWait;
-use agentrun_fact_wire::{FactEvent, FactPayload};
+use agentrun_fact_wire::FactPayload;
 use agentrun_identity::{OperationId, SchedulerInstanceId, TenantId};
 use agentrun_scheduling::{
     DomainId, MAX_COMMANDS_PER_TURN, NodeKey, PlacementSettings, ResourceVector, Round,
@@ -69,6 +70,16 @@ pub struct TurnReport {
     pub answers: u64,
 }
 
+/// A replica's channel to one node.
+#[derive(Debug)]
+struct Channel {
+    epoch: u64,
+    pulse: Pulse,
+    reader: FactReader,
+    /// What its reader made and the view has not taken.
+    waiting: Option<Update>,
+}
+
 /// One scheduler replica.
 #[derive(Debug)]
 pub struct Replica {
@@ -94,12 +105,12 @@ pub struct Replica {
     arrival: bool,
     /// Until when its engine holds its state, in microseconds of simulated time.
     busy_until_us: u64,
-    /// What nodes stated while the engine held its state, in order.
-    pub facts: VecDeque<(NodeKey, u64, Box<FactPayload>)>,
+    /// The nodes with facts the view has not taken, each once, in the order they came.
+    waiting: VecDeque<NodeKey>,
     /// Whether a turn is scheduled.
     pub turn_scheduled: bool,
-    /// The nodes it holds a channel to, with each channel's epoch.
-    pub channels: BTreeMap<NodeKey, u64>,
+    /// The nodes it holds a channel to.
+    channels: BTreeMap<NodeKey, Channel>,
     /// Channels being dialled.
     pub dialing: BTreeSet<NodeKey>,
     /// The epoch of the next channel.
@@ -146,7 +157,7 @@ impl Replica {
             commands: VecDeque::new(),
             arrival: false,
             busy_until_us: 0,
-            facts: VecDeque::new(),
+            waiting: VecDeque::new(),
             turn_scheduled: false,
             channels: BTreeMap::new(),
             dialing: BTreeSet::new(),
@@ -257,8 +268,13 @@ impl Replica {
     /// A channel to `node` opened at `epoch`: its facts start over.
     pub fn attach(&mut self, node: NodeKey, epoch: u64, now: UnixMs) {
         self.dialing.remove(&node);
-        self.view.attach(node.clone(), now);
-        self.channels.insert(node, epoch);
+        let channel = Channel {
+            epoch,
+            pulse: self.view.attach(node.clone(), now),
+            reader: FactReader::new(node.clone(), self.settings.node_silent_beats),
+            waiting: None,
+        };
+        self.channels.insert(node, channel);
     }
 
     /// A node's channel ended: its facts, fault entry and claims go, and the engine hears.
@@ -272,64 +288,76 @@ impl Replica {
             .push_back(Turned::Event(NodeEvent::Detached { node: node.clone() }));
     }
 
+    /// The nodes it holds a channel to.
+    pub fn connected(&self) -> impl Iterator<Item = &NodeKey> {
+        self.channels.keys()
+    }
+
+    /// The epoch of the live channel to `node`.
+    pub fn epoch(&self, node: &NodeKey) -> Option<u64> {
+        self.channels.get(node).map(|channel| channel.epoch)
+    }
+
     /// Whether `epoch` is the live channel to `node`.
     pub fn channel_is(&self, node: &NodeKey, epoch: u64) -> bool {
-        self.channels.get(node) == Some(&epoch)
+        self.epoch(node) == Some(epoch)
     }
 
     /// Any frame from `node` arrived: it keeps the node live.
     pub fn heard(&mut self, node: &NodeKey, now: UnixMs) {
-        self.view.heard(node, now);
+        if let Some(channel) = self.channels.get(node) {
+            channel.pulse.beat(now);
+        }
     }
 
-    /// Applies one fact of `node`'s channel, as the fact applier does. Answers whether the
-    /// channel must end (a report the scheduler's checks refuse, or a gap past the silent
-    /// beats), and whether the node must send a full report.
-    pub fn apply_fact(
-        &mut self,
-        node: &NodeKey,
-        payload: &FactPayload,
-        now: UnixMs,
-    ) -> FactOutcome {
-        self.view.heard(node, now);
-        let applied = match self.view.apply(node, payload, now) {
-            Ok(applied) => applied,
-            Err(_) => return FactOutcome::End,
+    /// Reads one fact of `node`'s channel, as its reader does whatever the engine is at: what it
+    /// makes of it waits for the view, over what waits already.
+    pub fn read_fact(&mut self, node: &NodeKey, payload: &FactPayload, now: UnixMs) -> FactOutcome {
+        let Some(channel) = self.channels.get_mut(node) else {
+            return FactOutcome::Read;
         };
-        match applied {
-            Applied::Applied(FactEvent::Gap(_)) => {
-                let silent = u64::from(self.settings.node_silent_beats)
-                    .saturating_mul(self.view.beat_ms(node).unwrap_or(5_000));
-                if self
-                    .view
-                    .gap_since(node)
-                    .is_some_and(|since| now.since(since) >= silent)
-                {
-                    return FactOutcome::End;
-                }
-                if self.view.gap_since(node) == Some(now) {
-                    FactOutcome::Resync
-                } else {
-                    FactOutcome::Applied
-                }
-            }
-            Applied::Applied(FactEvent::State(changes)) => {
-                let problem = self.view.inventory(node).and_then(|inventory| {
-                    self.view
-                        .state(node)
-                        .and_then(|state| state.check(&inventory.allocatable))
+        channel.pulse.beat(now);
+        match channel.reader.read(payload, now) {
+            Ok(Read::Update(update)) => {
+                channel.waiting = Some(match channel.waiting.take() {
+                    Some(older) => older.then(update),
+                    None => {
+                        self.waiting.push_back(node.clone());
+                        update
+                    }
                 });
-                if problem.is_some() {
-                    return FactOutcome::End;
-                }
-                if changes.full {
+                FactOutcome::Read
+            }
+            Ok(Read::Resync(_)) => FactOutcome::Resync,
+            Ok(Read::Waiting) => FactOutcome::Read,
+            Err(_) => FactOutcome::End,
+        }
+    }
+
+    /// How many nodes have facts the view has not taken.
+    pub fn facts_waiting(&self) -> usize {
+        self.waiting.len()
+    }
+
+    /// The view takes the facts that wait longest, as the applier has it do. Answers whether any
+    /// did.
+    pub fn take_facts(&mut self, now: UnixMs) -> bool {
+        let Some(node) = self.waiting.pop_front() else {
+            return false;
+        };
+        if let Some(channel) = self.channels.get_mut(&node)
+            && let Some(update) = channel.waiting.take()
+        {
+            let (full, state_seq) = (update.full, update.facts.state.state_seq());
+            if self.view.put(&node, &channel.pulse, update, now) {
+                if full {
                     self.pending
                         .push_back(Turned::Event(NodeEvent::Attached { node: node.clone() }));
                 }
-                FactOutcome::Applied
+                self.claims.settle_takes(&node, state_seq);
             }
-            Applied::Applied(_) | Applied::NotMember | Applied::NotAttached => FactOutcome::Applied,
         }
+        true
     }
 
     /// One turn at `now`, woken by a tick or by what arrived.
@@ -391,11 +419,11 @@ impl Replica {
     }
 }
 
-/// What applying a fact asks of the channel.
+/// What a fact asks of its channel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FactOutcome {
-    /// Applied, or dropped as the view drops it.
-    Applied,
+    /// Nothing.
+    Read,
     /// A gap: the node must send a full report.
     Resync,
     /// The channel ends.

@@ -189,9 +189,11 @@ impl NodeSnapshot {
         let sold = request
             .iter()
             .map(|(name, asked)| {
-                let name = name.as_str();
-                let total = self.allocatable.get(name);
-                let room = self.free.get(name).saturating_sub(claims.get(name));
+                let total = self.allocatable.quantity(name);
+                let room = self
+                    .free
+                    .quantity(name)
+                    .saturating_sub(claims.quantity(name));
                 share_ppm(
                     u128::from(total.saturating_sub(room)) + u128::from(asked),
                     total,
@@ -510,8 +512,7 @@ pub fn assess(
     if !demand.request.fits_in(&node.allocatable) {
         return Assessment::Infeasible(Infeasibility::TooSmall);
     }
-    let room = node.free.saturating_sub(context.claims);
-    let room_now = demand.request.fits_in(&room);
+    let room_now = demand.request.fits_in_less(&node.free, context.claims);
     let standing = if context.tried {
         Standing::Tried
     } else if context.gate == Gate::Shut {

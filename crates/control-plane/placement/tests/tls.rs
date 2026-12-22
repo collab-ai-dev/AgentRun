@@ -8,10 +8,11 @@ mod support;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agentrun_cp_placement::client::{NodeDialer, NodeTarget, TlsDialer};
+use agentrun_cp_placement::client::{CallOutcome, NodeClient, NodeDialer, NodeTarget, TlsDialer};
 use agentrun_cp_placement::engine::PlaceRequest;
 use agentrun_cp_placement::worker::{Membership, PlacementWorker, WorkerConfig, WorkerParts};
 use agentrun_identity::{OperationId, SchedulerInstanceId, Uuid};
+use agentrun_placement_wire::placement::v1 as wire;
 use agentrun_placement_wire::placement::v1::node_placement_server::NodePlacementServer;
 use agentrun_scheduling::{DomainId, PlacementConstraints, PlacementSettings, ResourceVector};
 use agentrun_tls::{
@@ -24,7 +25,9 @@ use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose, SanType,
 };
-use support::{FakeMembership, FakeNode, NodeTokens, clock, eventually, now, tenant, token_of};
+use support::{
+    FakeMembership, FakeNode, NodeTokens, OnCreate, clock, eventually, now, tenant, token_of,
+};
 
 struct Pki {
     ca_pem: String,
@@ -150,6 +153,58 @@ async fn a_create_is_placed_over_mutual_tls_on_a_local_socket() {
         node.seen(|seen| seen.tokens.last().cloned().flatten()),
         Some(format!("Bearer {}", token_of(&node.key())))
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn creates_a_node_does_not_answer_hold_up_neither_questions_nor_cancels() {
+    let pki = Pki::new();
+    let node = FakeNode::new("node-a", 0);
+    node.on_create(OnCreate::Slow(Duration::from_secs(60)));
+    let port = serve(node.clone(), pki.identity("node-a")).await;
+    let dialer = TlsDialer::new(PooledConnector::new(
+        pki.identity("scheduler"),
+        ConnectorSettings::default(),
+    ));
+    let target = NodeTarget {
+        key: node.key(),
+        address: format!("localhost:{port}"),
+    };
+    let service = dialer.dial(&target).await.unwrap();
+    let client = NodeClient::new(node.key(), service, None, Duration::from_secs(5)).unwrap();
+    // More than one connection carries.
+    let creates: Vec<_> = (0..300)
+        .map(|_| {
+            let client = client.clone();
+            tokio::spawn(async move {
+                client
+                    .try_create(wire::TryCreateRequest {
+                        operation_id: OperationId::new_create().to_string(),
+                        budget_ms: 2_000,
+                        ..wire::TryCreateRequest::default()
+                    })
+                    .await
+            })
+        })
+        .collect();
+    eventually(|| node.seen(|seen| seen.bounds.len() >= 160)).await;
+    let operation = OperationId::new_create();
+    tokio::time::timeout(Duration::from_millis(1_000), async {
+        client.query_operation(operation).await.unwrap();
+        client.cancel_create(operation, tenant()).await.unwrap();
+    })
+    .await
+    .expect("behind the creates");
+    // The creates past the bound were never sent, and say so.
+    let mut unsent = 0;
+    for create in creates {
+        match create.await.unwrap() {
+            CallOutcome::NotSent => unsent += 1,
+            CallOutcome::Unknown(_) => {}
+            CallOutcome::Answered(reply) => panic!("{reply:?}"),
+        }
+    }
+    // A place freed as the first ones time out may still go to one of them.
+    assert!((1..=140).contains(&unsent), "{unsent}");
 }
 
 #[tokio::test]

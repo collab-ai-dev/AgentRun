@@ -1,22 +1,24 @@
 use std::collections::BTreeMap;
 
+use agentrun_fact_wire::FactPayload;
 use agentrun_fact_wire::node::v1 as facts;
 use proptest::prelude::*;
 
 use super::*;
 use crate::testkit::{
-    self, MEMORY, SANDBOX, VCPU, full_report, held, key, occupancy, tenant, tenants_digest,
+    self, Fed, FedView, MEMORY, SANDBOX, VCPU, full_report, held, key, occupancy, tenant,
+    tenants_digest,
 };
 
-fn view() -> NodeView {
-    NodeView::new(DomainId::default_domain(), 3)
+fn view() -> FedView {
+    FedView::new()
 }
 
 fn members(keys: &[NodeKey]) -> BTreeSet<NodeKey> {
     keys.iter().cloned().collect()
 }
 
-fn open(view: &mut NodeView, node: &NodeKey, report: facts::StateReport, now: UnixMs) {
+fn open(view: &mut FedView, node: &NodeKey, report: facts::StateReport, now: UnixMs) {
     view.attach(node.clone(), now);
     view.apply(
         node,
@@ -103,7 +105,7 @@ fn facts_of_another_incarnation_are_dropped_and_leaving_detaches() {
             UnixMs(1)
         )
         .unwrap(),
-        Applied::NotMember
+        Fed::Dropped
     );
     let gone = view.set_membership(members(std::slice::from_ref(&a2)));
     assert_eq!(gone, vec![a.clone()]);
@@ -115,7 +117,7 @@ fn facts_of_another_incarnation_are_dropped_and_leaving_detaches() {
             UnixMs(1)
         )
         .unwrap(),
-        Applied::NotAttached
+        Fed::Dropped
     );
 }
 
@@ -169,7 +171,7 @@ fn an_inventory_clears_refusal_memory_and_snapshots_are_shared() {
 }
 
 #[test]
-fn a_gap_keeps_the_last_state_and_is_remembered() {
+fn a_gap_keeps_the_last_state() {
     let mut view = view();
     let a = key("node-a", 1);
     view.set_membership(members(std::slice::from_ref(&a)));
@@ -185,9 +187,8 @@ fn a_gap_keeps_the_last_state_and_is_remembered() {
         beat_seq: 5,
         ..facts::StateReport::default()
     };
-    let applied = view.apply(&a, &FactPayload::state(gap), UnixMs(7)).unwrap();
-    assert!(matches!(applied, Applied::Applied(FactEvent::Gap(_))));
-    assert_eq!(view.gap_since(&a), Some(UnixMs(7)));
+    let fed = view.apply(&a, &FactPayload::state(gap), UnixMs(7)).unwrap();
+    assert_eq!(fed, Fed::Gap);
     assert!(view.is_live(&a));
     assert_eq!(view.totals().usage[&tenant(0)].get("vcpu"), 1_000);
     view.apply(
@@ -196,7 +197,6 @@ fn a_gap_keeps_the_last_state_and_is_remembered() {
         UnixMs(9),
     )
     .unwrap();
-    assert_eq!(view.gap_since(&a), None);
     assert!(view.totals().usage.is_empty());
 }
 
@@ -303,7 +303,7 @@ fn dict() -> Vec<facts::TenantDictEntry> {
         .collect()
 }
 
-fn run(view: &mut NodeView, model: &mut Model, now: &mut u64, step: &Step) {
+fn run(view: &mut FedView, model: &mut Model, now: &mut u64, step: &Step) {
     let at = UnixMs(*now);
     match step {
         Step::Members(mask) => {
@@ -372,9 +372,7 @@ fn run(view: &mut NodeView, model: &mut Model, now: &mut u64, step: &Step) {
                 tenant_dict: dict(),
                 ..facts::StateReport::default()
             };
-            if let Ok(Applied::Applied(FactEvent::State(_))) =
-                view.apply(&key, &FactPayload::state(report), at)
-            {
+            if let Ok(Fed::Taken) = view.apply(&key, &FactPayload::state(report), at) {
                 model.insert(*node, holdings);
             }
         }
@@ -410,9 +408,7 @@ fn run(view: &mut NodeView, model: &mut Model, now: &mut u64, step: &Step) {
                 tenant_dict: dict(),
                 ..facts::StateReport::default()
             };
-            if let Ok(Applied::Applied(FactEvent::State(_))) =
-                view.apply(&key, &FactPayload::state(report), at)
-            {
+            if let Ok(Fed::Taken) = view.apply(&key, &FactPayload::state(report), at) {
                 model.insert(*node, next);
             }
         }
@@ -436,9 +432,7 @@ fn run(view: &mut NodeView, model: &mut Model, now: &mut u64, step: &Step) {
                 }),
                 ..facts::StateReport::default()
             };
-            if let Ok(Applied::Applied(FactEvent::State(_))) =
-                view.apply(&key, &FactPayload::state(report), at)
-            {
+            if let Ok(Fed::Taken) = view.apply(&key, &FactPayload::state(report), at) {
                 model.insert(*node, next);
             }
         }
@@ -589,7 +583,7 @@ fn a_cell_names_each_tenant_whose_holdings_moved_once() {
         full_report(1, 1, &[(1, tenant(1), two)], &[]),
         UnixMs(0),
     );
-    let moved = |view: &mut NodeView| -> BTreeMap<TenantId, u32> {
+    let moved = |view: &mut FedView| -> BTreeMap<TenantId, u32> {
         view.cell()
             .unwrap()
             .moved

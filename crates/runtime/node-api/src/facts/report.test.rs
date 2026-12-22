@@ -96,7 +96,7 @@ impl Reader {
             .unwrap()
         {
             ReportOutcome::Applied(_) => {}
-            ReportOutcome::Gap(why) => panic!("a gap: {why}"),
+            ReportOutcome::Gap(why) => panic!("a gap: {why:?}"),
         }
     }
 
