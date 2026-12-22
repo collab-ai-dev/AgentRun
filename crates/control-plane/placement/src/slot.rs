@@ -81,7 +81,6 @@ impl FactReader {
     /// Reads one payload at `now`. An error ends the channel: a malformed payload, a report that
     /// fails the scheduler's checks, or a gap the node did not close within its silent beats.
     pub fn read(&mut self, payload: &FactPayload, now: UnixMs) -> Result<Read> {
-        let node = self.consumer.node().to_string();
         let mut update = match self.consumer.apply(payload).context(FactsSnafu)? {
             FactEvent::Inventory { .. } => Update {
                 inventory: true,
@@ -101,7 +100,7 @@ impl FactReader {
                     return Ok(Read::Resync(gap));
                 };
                 if now.since(since) >= self.silent_beats.saturating_mul(beat_ms) {
-                    return ChannelEndedSnafu { node }.fail();
+                    return self.ended();
                 }
                 return Ok(Read::Waiting);
             }
@@ -114,14 +113,19 @@ impl FactReader {
             && let Some(inventory) = &update.facts.inventory
             && let Some(problem) = update.facts.state.check(&inventory.allocatable)
         {
-            tracing::warn!(%node, problem, "inconsistent state report");
-            return ChannelEndedSnafu { node }.fail();
+            tracing::warn!(node = %self.consumer.node(), problem, "inconsistent state report");
+            return self.ended();
         }
         if let Some(totals) = update.facts.state.totals() {
             update.fell = totals.capacity_revision < self.revision;
             self.revision = totals.capacity_revision;
         }
         Ok(Read::Update(update))
+    }
+
+    fn ended(&self) -> Result<Read> {
+        let node = self.consumer.node().to_string();
+        ChannelEndedSnafu { node }.fail()
     }
 }
 

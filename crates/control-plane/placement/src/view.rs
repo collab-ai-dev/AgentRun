@@ -29,7 +29,7 @@ use crate::nodes::HolderIndex;
 pub use crate::nodes::NodeList;
 use crate::slot::Update;
 use crate::takes::StockView;
-use agentrun_fact_wire::{DrainProgress, Facts, Inventory, NodeState};
+use agentrun_fact_wire::{DrainProgress, Facts, Held, Inventory, NodeState};
 
 /// What admission reads of the view: taken once a round, and complete without it.
 #[derive(Clone, Debug)]
@@ -123,24 +123,20 @@ fn sub(sum: &mut ResourceVector, less: &ResourceVector) {
     sum.saturating_sub_assign(less);
 }
 
-fn add_usage(
-    usage: &mut BTreeMap<TenantId, ResourceVector>,
-    tenant: TenantId,
-    held: &ResourceVector,
-) {
+fn add_usage(usage: &mut BTreeMap<TenantId, ResourceVector>, tenant: TenantId, held: Held<'_>) {
     if held.is_zero() {
         return;
     }
-    add(usage.entry(tenant).or_default(), held);
+    // A node whose quantities overflow the sum adds nothing.
+    let _ = usage
+        .entry(tenant)
+        .or_default()
+        .checked_add_each(held.iter());
 }
 
-fn sub_usage(
-    usage: &mut BTreeMap<TenantId, ResourceVector>,
-    tenant: TenantId,
-    held: &ResourceVector,
-) {
+fn sub_usage(usage: &mut BTreeMap<TenantId, ResourceVector>, tenant: TenantId, held: Held<'_>) {
     if let Some(sum) = usage.get_mut(&tenant) {
-        sub(sum, held);
+        sum.saturating_sub_each(held.iter());
         if sum.is_empty() {
             usage.remove(&tenant);
         }
@@ -547,12 +543,12 @@ impl NodeView {
         }
     }
 
-    fn add_usage(&mut self, tenant: TenantId, held: &ResourceVector) {
+    fn add_usage(&mut self, tenant: TenantId, held: Held<'_>) {
         self.moved.insert(tenant);
         add_usage(&mut self.totals.usage, tenant, held);
     }
 
-    fn sub_usage(&mut self, tenant: TenantId, held: &ResourceVector) {
+    fn sub_usage(&mut self, tenant: TenantId, held: Held<'_>) {
         self.moved.insert(tenant);
         sub_usage(&mut self.totals.usage, tenant, held);
     }

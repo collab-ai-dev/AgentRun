@@ -17,6 +17,7 @@ use snafu::{ResultExt, ensure};
 
 use crate::convert::{memory_backend_name, resource_vector, root_realization_name};
 use crate::error::{FencedSnafu, IdentitySnafu, Result, SchedulingSnafu, malformed};
+use crate::held::{Held, Row};
 
 /// A node's resource catalog: its descriptors by ordinal, and the order of their names.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -26,6 +27,8 @@ pub struct Catalog {
     names: Vec<ResourceName>,
     /// For each ordinal, the rank of its name in name order.
     rank: Vec<usize>,
+    /// The names in name order.
+    columns: Arc<[ResourceName]>,
 }
 
 impl AsRef<Catalog> for Catalog {
@@ -98,6 +101,7 @@ impl Catalog {
         meanings.sort();
         let catalog = Catalog {
             revision: wire.revision,
+            columns: order.iter().map(|at| names[*at].clone()).collect(),
             names,
             rank,
         };
@@ -127,15 +131,25 @@ impl Catalog {
         }
     }
 
-    /// Decodes an occupancy vector: entries by ascending ordinal, each known to the catalog.
-    /// The vector comes out sorted by name with no sort, from each ordinal's rank.
-    pub fn vector(&self, occupancy: Option<&facts::OccupancyVector>) -> Result<ResourceVector> {
-        let Some(occupancy) = occupancy else {
-            return Ok(ResourceVector::new());
+    /// The names in name order: what the quantities of a [`Held`](crate::Held) are of.
+    pub fn columns(&self) -> &Arc<[ResourceName]> {
+        &self.columns
+    }
+
+    /// Decodes an occupancy vector into its row: entries by ascending ordinal, each known to the
+    /// catalog. Building one asks for no memory where it packs.
+    pub(crate) fn row(&self, occupancy: Option<&facts::OccupancyVector>) -> Result<Row> {
+        let mut in_place = [0u64; 8];
+        let mut more = Vec::new();
+        let by_rank = match in_place.get_mut(..self.names.len()) {
+            Some(row) => row,
+            None => {
+                more.resize(self.names.len(), 0);
+                more.as_mut_slice()
+            }
         };
-        let mut by_rank: Vec<Option<u64>> = vec![None; self.names.len()];
         let mut previous = None;
-        for entry in &occupancy.entries {
+        for entry in occupancy.iter().flat_map(|of| &of.entries) {
             if previous.is_some_and(|previous| entry.catalog_ordinal <= previous) {
                 return malformed("occupancy", "ordinals that do not ascend");
             }
@@ -143,20 +157,15 @@ impl Catalog {
             let Some(rank) = self.rank.get(entry.catalog_ordinal as usize) else {
                 return malformed("occupancy", "an ordinal the catalog does not name");
             };
-            by_rank[*rank] = Some(entry.quantity);
+            by_rank[*rank] = entry.quantity;
         }
-        let mut order: Vec<usize> = vec![0; self.names.len()];
-        for (ordinal, rank) in self.rank.iter().enumerate() {
-            order[*rank] = ordinal;
-        }
-        let entries = by_rank
-            .into_iter()
-            .zip(order)
-            .filter_map(|(quantity, ordinal)| {
-                quantity.map(|quantity| (self.names[ordinal].clone(), quantity))
-            })
-            .collect();
-        ResourceVector::from_sorted(entries).context(SchedulingSnafu)
+        Ok(Row::of(by_rank))
+    }
+
+    /// Decodes an occupancy vector: entries by ascending ordinal, each known to the catalog.
+    pub fn vector(&self, occupancy: Option<&facts::OccupancyVector>) -> Result<ResourceVector> {
+        let row = self.row(occupancy)?;
+        Held::new(&self.columns, &row).to_vector()
     }
 }
 

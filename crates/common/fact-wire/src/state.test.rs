@@ -17,6 +17,13 @@ fn applied(outcome: ReportOutcome) -> Changes {
     }
 }
 
+/// The tenants whose holdings moved, with what each held before.
+fn moved(before: &NodeState, after: &NodeState) -> Vec<(TenantId, Option<ResourceVector>)> {
+    NodeState::moved_tenants(before, after)
+        .map(|(tenant, was, _)| (*tenant, was.map(|was| was.to_vector().unwrap())))
+        .collect()
+}
+
 fn change(state_seq: u64, base_seq: u64) -> facts::StateReport {
     facts::StateReport {
         state_seq,
@@ -39,10 +46,7 @@ fn a_full_report_replaces_the_state() {
     );
     let changes = applied(state.apply(&report, &catalog, &mut dictionaries).unwrap());
     assert!(changes.full);
-    assert_eq!(
-        changes.tenants.keys().copied().collect::<Vec<_>>(),
-        vec![tenant(0)]
-    );
+    assert_eq!(moved(&NodeState::new(), &state), [(tenant(0), None)]);
     assert!(state.is_initialized());
     assert_eq!(state.state_seq(), 4);
     let totals = state.totals().unwrap();
@@ -53,8 +57,8 @@ fn a_full_report_replaces_the_state() {
     );
     assert_eq!(totals.offered, held(&[(MEMORY, 8)]));
     assert_eq!(
-        state.tenant(&tenant(0)),
-        Some(&held(&[(SANDBOX, 1), (VCPU, 2_000), (MEMORY, 16)]))
+        state.tenant(&tenant(0)).unwrap(),
+        held(&[(SANDBOX, 1), (VCPU, 2_000), (MEMORY, 16)])
     );
     assert_eq!(
         state.check(&held(&[(SANDBOX, 100), (VCPU, 64_000), (MEMORY, 256)])),
@@ -88,12 +92,15 @@ fn a_change_report_moves_tenants_in_place() {
         removed: vec![1],
         digest: tenants_digest(&[(tenant(0), t0_after.clone())]),
     });
+    let before = state.clone();
     let changes = applied(state.apply(&report, &catalog, &mut dictionaries).unwrap());
     assert!(!changes.full);
-    assert_eq!(changes.tenants.get(&tenant(0)), Some(&held(t0)));
-    assert_eq!(changes.tenants.get(&tenant(1)), Some(&held(t1)));
-    assert_eq!(state.tenant(&tenant(0)), Some(&t0_after));
-    assert_eq!(state.tenant(&tenant(1)), None);
+    assert_eq!(
+        moved(&before, &state),
+        [(tenant(0), Some(held(t0))), (tenant(1), Some(held(t1)))]
+    );
+    assert_eq!(state.tenant(&tenant(0)).unwrap(), t0_after);
+    assert!(state.tenant(&tenant(1)).is_none());
     assert_eq!(state.state_seq(), 2);
 }
 
@@ -208,8 +215,8 @@ fn an_ordinal_names_another_tenant_only_after_a_full_report_said_so() {
     assert!(state.apply(&second, &catalog, &mut dictionaries).is_err());
     second.tenants_reset = true;
     state.apply(&second, &catalog, &mut dictionaries).unwrap();
-    assert_eq!(state.tenant(&tenant(1)), Some(&held(&entries)));
-    assert_eq!(state.tenant(&tenant(0)), None);
+    assert_eq!(state.tenant(&tenant(1)).unwrap(), held(&entries));
+    assert!(state.tenant(&tenant(0)).is_none());
 }
 
 #[test]
@@ -310,12 +317,13 @@ fn whole_sections_replace_and_absent_ones_stay() {
     assert_eq!(state.counts().unwrap().running, 4);
     assert_eq!(state.images().unwrap().len(), 1);
     // A beat with nothing changed carries its sequences alone.
+    let before = state.clone();
     let changes = applied(
         state
             .apply(&change(2, 1), &catalog, &mut dictionaries)
             .unwrap(),
     );
-    assert!(!changes.sections && changes.tenants.is_empty());
+    assert!(!changes.sections && moved(&before, &state).is_empty());
     assert_eq!(state.mounts(), Some(&[3][..]));
     assert_eq!(state.beat_seq(), 2);
     let mut report = change(3, 2);

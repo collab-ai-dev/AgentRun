@@ -126,7 +126,7 @@ impl ResourceVector {
     }
 
     /// The entries, sorted by name.
-    pub fn iter(&self) -> impl Iterator<Item = (&ResourceName, u64)> {
+    pub fn iter(&self) -> impl Iterator<Item = (&ResourceName, u64)> + Clone {
         self.entries
             .iter()
             .map(|(name, quantity)| (name, *quantity))
@@ -179,20 +179,27 @@ impl ResourceVector {
 
     /// Adds `other`; a sum past 64 bits changes nothing.
     pub fn checked_add_assign(&mut self, other: &ResourceVector) -> Result<()> {
-        let overflows = other
-            .entries
-            .iter()
-            .any(|(name, quantity)| self.quantity(name).checked_add(*quantity).is_none());
+        self.checked_add_each(other.iter())
+    }
+
+    /// Adds these quantities, each of another resource; a sum past 64 bits changes nothing.
+    pub fn checked_add_each<'a>(
+        &mut self,
+        more: impl Iterator<Item = (&'a ResourceName, u64)> + Clone,
+    ) -> Result<()> {
+        let overflows = more
+            .clone()
+            .any(|(name, quantity)| self.quantity(name).checked_add(quantity).is_none());
         if overflows {
             return OverflowSnafu {
                 what: "resource quantity",
             }
             .fail();
         }
-        for (name, quantity) in &other.entries {
+        for (name, quantity) in more.filter(|(_, quantity)| *quantity > 0) {
             match self.index_of(name) {
                 Ok(index) => self.entries[index].1 += quantity,
-                Err(index) => self.entries.insert(index, (name.clone(), *quantity)),
+                Err(index) => self.entries.insert(index, (name.clone(), quantity)),
             }
         }
         Ok(())
@@ -217,13 +224,22 @@ impl ResourceVector {
 
     /// Takes `other` off, each quantity at least 0.
     pub fn saturating_sub_assign(&mut self, other: &ResourceVector) {
-        if other.is_empty() {
-            return;
+        self.saturating_sub_each(other.iter());
+    }
+
+    /// Takes these quantities off, each of another resource; none falls below 0.
+    pub fn saturating_sub_each<'a>(&mut self, less: impl Iterator<Item = (&'a ResourceName, u64)>) {
+        let mut emptied = false;
+        for (name, quantity) in less {
+            if let Ok(index) = self.index_of(name) {
+                let left = &mut self.entries[index].1;
+                *left = left.saturating_sub(quantity);
+                emptied |= *left == 0;
+            }
         }
-        for (name, quantity) in &mut self.entries {
-            *quantity = quantity.saturating_sub(other.quantity(name));
+        if emptied {
+            self.entries.retain(|(_, quantity)| *quantity > 0);
         }
-        self.entries.retain(|(_, quantity)| *quantity > 0);
     }
 
     /// Raises each quantity to `other`'s where that is more.

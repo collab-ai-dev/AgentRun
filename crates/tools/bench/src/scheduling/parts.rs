@@ -80,7 +80,7 @@ pub(crate) struct Source {
     feed: StateFeed,
     stream: FeedStream,
     revision: u64,
-    tenants: Vec<TenantId>,
+    pub(crate) tenants: Vec<TenantId>,
     /// The replica's end of its channel, once it has one.
     pub(crate) reader: FactReader,
     pub(crate) pulse: Option<Pulse>,
@@ -96,9 +96,25 @@ where
 
 impl Source {
     fn new(index: usize, tenants: usize, full: bool) -> Result<Self> {
+        let mut source = Source::empty(index, tenants)?;
+        // Use in steps over the cell, or all of it.
+        let used = if full { 64 } else { index % 61 };
+        for held in 0..used {
+            let tenant = source.tenants[held % source.tenants.len()];
+            source.hold(tenant, CREATE)?;
+        }
+        // Every tenant holds something, or its report would not name it.
+        for tenant in source.tenants.clone() {
+            source.hold(tenant, Charge::new(1, 0, 1, 0, 0))?;
+        }
+        Ok(source)
+    }
+
+    /// The node `index`, of which `tenants` tenants hold nothing yet.
+    pub(crate) fn empty(index: usize, tenants: usize) -> Result<Self> {
         let id = NodeId::parse(&format!("node-{index:06}")).map_err(failed("naming a node"))?;
         let incarnation = InstanceId::from_uuid(uuid(0x0190_f5a8_0000, index as u64));
-        let mut source = Source {
+        Ok(Source {
             key: NodeKey::new(id.clone(), incarnation),
             reader: FactReader::new(NodeKey::new(id, incarnation), 3),
             pulse: None,
@@ -117,21 +133,10 @@ impl Source {
             tenants: (0..tenants as u64)
                 .filter_map(|tenant| TenantId::from_value(1_000 + tenant))
                 .collect(),
-        };
-        // Use in steps over the cell, or all of it.
-        let used = if full { 64 } else { index % 61 };
-        for held in 0..used {
-            let tenant = source.tenants[held % source.tenants.len()];
-            source.hold(tenant, CREATE)?;
-        }
-        // Every tenant holds something, or its report would not name it.
-        for tenant in source.tenants.clone() {
-            source.hold(tenant, Charge::new(1, 0, 1, 0, 0))?;
-        }
-        Ok(source)
+        })
     }
 
-    fn hold(&mut self, tenant: TenantId, charge: Charge) -> Result<()> {
+    pub(crate) fn hold(&mut self, tenant: TenantId, charge: Charge) -> Result<()> {
         self.ledger
             .accept(
                 OperationId::new_create(),
@@ -142,7 +147,7 @@ impl Source {
             .or_else(|refusal| crate::error::refuse("a tenant's room", refusal.to_string()))
     }
 
-    fn report(&mut self) -> Result<FactPayload> {
+    pub(crate) fn report(&mut self) -> Result<FactPayload> {
         self.revision += 1;
         let room = RoomStanding {
             revision: self.revision,
@@ -189,7 +194,7 @@ impl Source {
         crate::error::refuse("a report", "the view did not take it")
     }
 
-    fn inventory(&self, index: usize) -> Result<FactPayload> {
+    pub(crate) fn inventory(&self, index: usize) -> Result<FactPayload> {
         let sells = NODE
             .to_resource_vector()
             .map_err(failed("naming what a node sells"))?;

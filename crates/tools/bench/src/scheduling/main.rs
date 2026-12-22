@@ -2,7 +2,8 @@
 //! worker against production placement actors over mock ledgers and a simulated link, for up to
 //! thousands of nodes and several replicas, in wall or in virtual time; `round` is the cell that
 //! shows what an engine's rounds cost, `placement` times one placement's parts alone, `threads`
-//! runs them on many threads at once. Each writes its report as JSON (to `--output`, else
+//! runs them on many threads at once, `facts` tells what a replica keeps of each node and what a
+//! report costs it. Each writes its report as JSON (to `--output`, else
 //! standard output) and in a few lines to standard error.
 //!
 //! Exit codes: 0 every check of the run held; 1 one did not; 2 the flags were refused; 3 the run
@@ -16,6 +17,7 @@ mod clock;
 mod draw;
 mod ended;
 mod error;
+mod facts;
 mod link;
 mod load;
 mod node;
@@ -89,6 +91,12 @@ fn run(cli: &Cli) -> Result<bool> {
         }
         Command::Placement(args) => {
             let report = parts::run(args)?;
+            eprintln!("{}", report.text());
+            store(cli, origin, report)?;
+            Ok(true)
+        }
+        Command::Facts(args) => {
+            let report = facts::run(args)?;
             eprintln!("{}", report.text());
             store(cli, origin, report)?;
             Ok(true)

@@ -101,7 +101,9 @@ impl Reader {
     }
 
     fn held(&self, tenant: TenantId) -> Option<ResourceVector> {
-        self.state.tenant(&tenant).cloned()
+        self.state
+            .tenant(&tenant)
+            .map(|held| held.to_vector().unwrap())
     }
 }
 

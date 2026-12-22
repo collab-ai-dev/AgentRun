@@ -32,6 +32,8 @@ pub(crate) enum Command {
     Placement(PartsArgs),
     /// What many threads of a replica do at once: choices, takes of warm stock, reports.
     Threads(ThreadsArgs),
+    /// What a replica keeps of each node, and what a node's report costs it.
+    Facts(FactsArgs),
 }
 
 /// The cell, its load and its faults. Durations are milliseconds; a range is `MIN:MAX`.
@@ -315,6 +317,20 @@ pub(crate) struct ThreadsArgs {
     /// How long each part runs.
     #[arg(long, default_value_t = 500)]
     pub(crate) millis: u64,
+}
+
+/// The nodes' reports at a replica.
+#[derive(Clone, Debug, Args)]
+pub(crate) struct FactsArgs {
+    #[arg(long, default_value_t = 2_000)]
+    pub(crate) nodes: usize,
+    /// The reports of one moved tenant that are timed.
+    #[arg(long, default_value_t = 4_000)]
+    pub(crate) rounds: usize,
+    /// The shapes of a node, `TENANTS/TEMPLATES`. The memory of a shape is right only where it is
+    /// the one shape of the run.
+    #[arg(long, value_delimiter = ',', default_value = "200/100")]
+    pub(crate) shapes: Vec<String>,
 }
 
 /// The engine's rounds at several sizes of the cell.

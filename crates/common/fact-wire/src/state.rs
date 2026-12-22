@@ -14,8 +14,8 @@ use std::sync::Arc;
 use crate::node::v1 as facts;
 use agentrun_identity::{ArtifactId, TenantId};
 use agentrun_scheduling::{
-    Holding, HoldingFlags, HostMemory, PressureLevel, ResourceVector, SharedMap, StockKey,
-    WarmKeyText, WarmStock,
+    Holding, HoldingFlags, HostMemory, PressureLevel, ResourceName, ResourceVector, SharedMap,
+    StockKey, WarmKeyText, WarmStock,
 };
 use snafu::ResultExt;
 
@@ -23,6 +23,7 @@ use crate::alike::TEXTS;
 use crate::dictionary::{TenantDictionary, WarmKeyDictionary};
 use crate::digest::{holding_entry_hash, readiness_byte, tenant_entry_hash, warm_entry_hash};
 use crate::error::{Result, SchedulingSnafu, malformed};
+use crate::held::{Held, Row};
 use crate::inventory::Catalog;
 
 /// The totals section: revisions, committed and offered room, tickets and offers.
@@ -99,12 +100,6 @@ pub struct Disk {
     pub free_artifact_bytes: u64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct TenantEntry {
-    held: ResourceVector,
-    hash: u64,
-}
-
 /// A node's applied state. A copy shares every section with it: what a reader hands on costs a
 /// few pointers, whatever the node holds.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -113,10 +108,12 @@ pub struct NodeState {
     state_seq: u64,
     beat_seq: u64,
     totals: Option<Totals>,
-    tenants: SharedMap<TenantId, TenantEntry>,
+    /// What the quantities of the tenants' rows are of.
+    columns: Arc<[ResourceName]>,
+    tenants: SharedMap<TenantId, Row>,
     tenants_digest: u64,
     /// What the tenants hold together; none where the sum does not fit.
-    held: Option<ResourceVector>,
+    held: Option<Row>,
     host: Option<Host>,
     counts: Option<Counts>,
     holdings: Option<Holdings>,
@@ -154,8 +151,6 @@ pub enum ReportOutcome {
 pub struct Changes {
     /// The report was full.
     pub full: bool,
-    /// Tenants whose holdings changed, with what they held before.
-    pub tenants: BTreeMap<TenantId, ResourceVector>,
     /// Any section other than the tenants changed.
     pub sections: bool,
 }
@@ -221,7 +216,7 @@ fn totals(wire: &facts::StateTotals, catalog: &Catalog) -> Result<Totals> {
     })
 }
 
-fn tenant_hash(tenant: &TenantId, held: &ResourceVector) -> u64 {
+fn tenant_hash(tenant: &TenantId, held: Held<'_>) -> u64 {
     tenant_entry_hash(
         tenant.as_str(),
         held.iter()
@@ -346,15 +341,22 @@ impl NodeState {
     }
 
     /// What each tenant holds.
-    pub fn tenants(&self) -> impl Iterator<Item = (&TenantId, &ResourceVector)> {
+    pub fn tenants(&self) -> impl Iterator<Item = (&TenantId, Held<'_>)> {
         self.tenants
             .iter()
-            .map(|(tenant, entry)| (tenant, &entry.held))
+            .map(|(tenant, row)| (tenant, Held::new(&self.columns, row)))
+    }
+
+    /// How many tenants hold anything.
+    pub fn tenant_count(&self) -> usize {
+        self.tenants.len()
     }
 
     /// What one tenant holds.
-    pub fn tenant(&self, tenant: &TenantId) -> Option<&ResourceVector> {
-        self.tenants.get(tenant).map(|entry| &entry.held)
+    pub fn tenant(&self, tenant: &TenantId) -> Option<Held<'_>> {
+        self.tenants
+            .get(tenant)
+            .map(|row| Held::new(&self.columns, row))
     }
 
     /// The tenants whose holdings differ between `before` and `after`, with what each held and
@@ -362,18 +364,18 @@ impl NodeState {
     pub fn moved_tenants<'a>(
         before: &'a NodeState,
         after: &'a NodeState,
-    ) -> impl Iterator<
-        Item = (
-            &'a TenantId,
-            Option<&'a ResourceVector>,
-            Option<&'a ResourceVector>,
-        ),
-    > {
+    ) -> impl Iterator<Item = (&'a TenantId, Option<Held<'a>>, Option<Held<'a>>)> {
         SharedMap::changes(&before.tenants, &after.tenants)
             .into_iter()
-            .map(|change| {
-                let held = |entry: Option<&'a TenantEntry>| entry.map(|entry| &entry.held);
-                (change.key, held(change.before), held(change.after))
+            .map(move |change| {
+                let held = |of: &'a NodeState, row: Option<&'a Row>| {
+                    row.map(|row| Held::new(&of.columns, row))
+                };
+                (
+                    change.key,
+                    held(before, change.before),
+                    held(after, change.after),
+                )
             })
     }
 
@@ -412,6 +414,10 @@ impl NodeState {
         if report.tenants_reset {
             dictionaries.tenants.clear();
         }
+        if full {
+            dictionaries.tenants.expect(report.tenant_dict.len());
+            dictionaries.warm_keys.expect(report.warm_keys.len());
+        }
         for entry in &report.tenant_dict {
             let tenant = TenantId::parse(&entry.tenant_id)
                 .or_else(|_| malformed("tenant dictionary", "a tenant ID that does not parse"))?;
@@ -434,10 +440,18 @@ impl NodeState {
                     "the base is not the state held",
                 )));
             }
+            if self.columns != *catalog.columns() {
+                return Ok(ReportOutcome::Gap(Gap::Base(
+                    "the state held is of another catalog",
+                )));
+            }
         }
         let empty;
         let base: &NodeState = if full {
-            empty = NodeState::default();
+            empty = NodeState {
+                columns: Arc::clone(catalog.columns()),
+                ..NodeState::default()
+            };
             &empty
         } else {
             self
@@ -478,12 +492,10 @@ impl NodeState {
             ..Changes::default()
         };
         if full {
-            for (tenant, entry) in self.tenants.iter() {
-                changes.tenants.insert(*tenant, entry.held.clone());
-            }
+            self.columns = Arc::clone(catalog.columns());
             self.tenants = SharedMap::new();
             self.tenants_digest = 0;
-            self.held = Some(ResourceVector::new());
+            self.held = Some(Row::default());
             self.warm = SharedMap::new();
             self.warm_digest = 0;
             self.totals = None;
@@ -499,42 +511,28 @@ impl NodeState {
         }
         if let Some((staged, digest)) = tenants {
             if self.held.is_none() && self.tenants.is_empty() {
-                self.held = Some(ResourceVector::new());
+                self.held = Some(Row::default());
             }
             for tenant in staged.removed {
                 if let Some(old) = self.tenants.remove(&tenant) {
-                    self.moves(&old.held, None);
-                    changes.tenants.entry(tenant).or_insert(old.held);
+                    self.moves(&old, &Row::default());
                 }
             }
             if self.tenants.is_empty() {
                 // All at once: a map filled entry by entry is copied and split on its way.
-                for (tenant, entry) in &staged.upserts {
-                    self.moves(&ResourceVector::new(), Some(&entry.held));
-                    changes.tenants.entry(*tenant).or_default();
-                }
+                self.held = sum_of(
+                    self.columns.len(),
+                    staged.upserts.iter().map(|(_, row)| row),
+                );
                 self.tenants = staged.upserts.into_iter().collect();
             } else {
-                for (tenant, entry) in staged.upserts {
-                    let new = entry.held.clone();
-                    let old = self
-                        .tenants
-                        .insert(tenant, entry)
-                        .map(|old| old.held)
-                        .unwrap_or_default();
-                    self.moves(&old, Some(&new));
-                    changes.tenants.entry(tenant).or_insert(old);
+                for (tenant, row) in staged.upserts {
+                    let old = self.tenants.insert(tenant, row.clone()).unwrap_or_default();
+                    self.moves(&old, &row);
                 }
             }
             self.tenants_digest = digest;
         }
-        // A tenant whose holdings came back equal did not move.
-        changes
-            .tenants
-            .retain(|tenant, before| match self.tenants.get(tenant) {
-                Some(entry) => entry.held != *before,
-                None => !before.is_zero(),
-            });
         if let Some((staged, revision, digest)) = holdings {
             let section = self.holdings.get_or_insert_with(Holdings::default);
             for template in staged.removed {
@@ -611,14 +609,18 @@ impl NodeState {
     }
 
     /// Counts one tenant's holdings anew in what all of them hold.
-    fn moves(&mut self, before: &ResourceVector, after: Option<&ResourceVector>) {
-        self.held = self.held.take().and_then(|mut held| {
-            held.saturating_sub_assign(before);
-            match after {
-                Some(after) => held.checked_add(after).ok(),
-                None => Some(held),
-            }
-        });
+    fn moves(&mut self, before: &Row, after: &Row) {
+        let Some(held) = &self.held else {
+            return;
+        };
+        let sum = (0..self.columns.len())
+            .map(|column| {
+                held.get(column)
+                    .saturating_sub(before.get(column))
+                    .checked_add(after.get(column))
+            })
+            .collect::<Option<Vec<u64>>>();
+        self.held = sum.map(|sum| Row::of(&sum));
     }
 
     /// Drops the state: the next report must be full.
@@ -635,13 +637,13 @@ impl NodeState {
             return Some("committed plus offered exceeds allocatable");
         }
         if !self.tenants.is_empty() || !totals.committed.is_zero() {
-            let nothing = ResourceVector::new();
+            let nothing = Row::default();
             let held = if self.tenants.is_empty() {
                 &nothing
             } else {
                 self.held.as_ref()?
             };
-            if !nonzero(held).eq(nonzero(&totals.committed)) {
+            if Held::new(&self.columns, held) != totals.committed {
                 return Some("the tenants do not hold what the totals commit");
             }
         }
@@ -649,17 +651,22 @@ impl NodeState {
     }
 }
 
-fn nonzero(vector: &ResourceVector) -> impl Iterator<Item = (&str, u64)> {
-    vector
-        .iter()
-        .filter(|(_, quantity)| *quantity > 0)
-        .map(|(name, quantity)| (name.as_str(), quantity))
+/// What the rows hold together; none where a sum does not fit.
+fn sum_of<'a>(columns: usize, rows: impl Iterator<Item = &'a Row>) -> Option<Row> {
+    let mut sum = vec![0u64; columns];
+    for row in rows {
+        for (column, sum) in sum.iter_mut().enumerate() {
+            *sum = sum.checked_add(row.get(column))?;
+        }
+    }
+    Some(Row::of(&sum))
 }
 
 type GapOr<T> = std::result::Result<T, Gap>;
 
 trait Stage {
-    fn tenants_held(&self) -> &SharedMap<TenantId, TenantEntry>;
+    fn columns(&self) -> &[ResourceName];
+    fn tenants_held(&self) -> &SharedMap<TenantId, Row>;
     fn tenants_digest(&self) -> u64;
     fn holdings(&self) -> Option<&Holdings>;
     fn warm_held(&self) -> &SharedMap<StockKey, WarmStock>;
@@ -671,7 +678,7 @@ trait Stage {
         section: &facts::TenantSection,
         catalog: &Catalog,
         dictionaries: &Dictionaries,
-    ) -> Result<GapOr<(Staged<TenantId, TenantEntry>, u64)>> {
+    ) -> Result<GapOr<(Staged<TenantId, Row>, u64)>> {
         let mut digest = self.tenants_digest();
         let mut touched = BTreeSet::new();
         let mut removed = Vec::with_capacity(section.removed.len());
@@ -683,7 +690,7 @@ trait Stage {
             let Some(old) = self.tenants_held().get(&tenant) else {
                 return Ok(Err(Gap::Entry("a removal of a tenant not held")));
             };
-            digest = digest.wrapping_sub(old.hash);
+            digest = digest.wrapping_sub(tenant_hash(&tenant, Held::new(self.columns(), old)));
             removed.push(tenant);
         }
         let mut upserts = Vec::with_capacity(section.upserts.len());
@@ -692,13 +699,12 @@ trait Stage {
             if !touched.insert(tenant) {
                 return malformed("tenant section", "a tenant named twice");
             }
-            let held = catalog.vector(upsert.held.as_ref())?;
-            let hash = tenant_hash(&tenant, &held);
+            let row = catalog.row(upsert.held.as_ref())?;
             if let Some(old) = self.tenants_held().get(&tenant) {
-                digest = digest.wrapping_sub(old.hash);
+                digest = digest.wrapping_sub(tenant_hash(&tenant, Held::new(self.columns(), old)));
             }
-            digest = digest.wrapping_add(hash);
-            upserts.push((tenant, TenantEntry { held, hash }));
+            digest = digest.wrapping_add(tenant_hash(&tenant, Held::new(catalog.columns(), &row)));
+            upserts.push((tenant, row));
         }
         if digest != section.digest {
             return Ok(Err(Gap::Digest("the tenant digest differs")));
@@ -796,7 +802,10 @@ trait Stage {
 }
 
 impl Stage for NodeState {
-    fn tenants_held(&self) -> &SharedMap<TenantId, TenantEntry> {
+    fn columns(&self) -> &[ResourceName] {
+        &self.columns
+    }
+    fn tenants_held(&self) -> &SharedMap<TenantId, Row> {
         &self.tenants
     }
     fn tenants_digest(&self) -> u64 {
