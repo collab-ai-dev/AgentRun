@@ -61,7 +61,8 @@ pub use auth::Credentials;
 pub use control::ControlVerbs;
 pub use error::{NodeApiError, Result};
 pub use facts::{
-    FactStreamServer, Holding, Holdings, ProviderInventorySource, RosterFeed, TemplateHoldings,
+    FactStreamServer, FeedState, FeedStream, Holding, Holdings, ProviderInventorySource,
+    RosterFeed, StateFeed, TemplateHoldings,
 };
 pub use placement::PlacementServer;
 pub use public::PublicRoutes;

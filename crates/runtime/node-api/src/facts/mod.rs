@@ -10,6 +10,7 @@
 //! since the one it sent last. `sequence` rises strictly; a payload over 512 bytes is deflated
 //! where that makes it smaller.
 
+mod feed;
 mod holdings;
 pub(crate) mod inventory;
 mod provider;
@@ -30,6 +31,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
+pub use feed::{FeedState, FeedStream, StateFeed};
 pub use holdings::{Holding, Holdings, TemplateHoldings};
 pub(crate) use inventory::inventory;
 pub use provider::ProviderInventorySource;

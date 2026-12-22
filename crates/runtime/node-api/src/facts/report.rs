@@ -21,7 +21,10 @@ use agentrun_fact_wire::node::v1 as facts;
 use agentrun_fact_wire::{TENANT_ORDINALS, WARM_KEY_ORDINALS};
 use agentrun_identity::TenantId;
 use agentrun_launch::{Charge, PressureLevel};
-use agentrun_node::{CHECKPOINT_KIND, DrainProgress, Engine, PlacementActor, SNAPSHOT_KIND};
+use agentrun_node::{
+    CHECKPOINT_KIND, DrainProgress, Engine, HostStanding, PlacementActor, RoomStanding,
+    SNAPSHOT_KIND,
+};
 use agentrun_scheduling::standard_catalog;
 use agentrun_vmm_driver::Driver;
 use ahash::AHashMap;
@@ -333,15 +336,43 @@ impl StateSnapshot {
     /// what did not change since `before` is shared with it.
     pub(crate) fn read<D: Driver + 'static>(
         engine: &Engine<D>,
-        actor: &PlacementActor<D>,
+        actor: &PlacementActor<Engine<D>>,
         catalog: &CatalogIndex,
         before: &StateSnapshot,
         warm: Arc<Warm>,
         vitals: Arc<Vitals>,
     ) -> Result<Self> {
-        let (queue_revision, tickets, offers) = actor.queue();
+        let queue = actor.queue();
         let (host, room) = engine.node_standing(actor.stopped());
-        let progress = match engine.drain_progress() {
+        Self::of(
+            queue,
+            &host,
+            &room,
+            engine.drain_progress(),
+            catalog,
+            before,
+            warm,
+            vitals,
+        )
+    }
+
+    /// The state of a node with this queue, host and room; what did not change since `before` is
+    /// shared with it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the parts of one state, each read from its own owner"
+    )]
+    pub(crate) fn of(
+        (queue_revision, tickets, offers): (u64, usize, usize),
+        host: &HostStanding,
+        room: &RoomStanding,
+        progress: DrainProgress,
+        catalog: &CatalogIndex,
+        before: &StateSnapshot,
+        warm: Arc<Warm>,
+        vitals: Arc<Vitals>,
+    ) -> Result<Self> {
+        let progress = match progress {
             DrainProgress::Open => facts::DrainProgress::Open,
             DrainProgress::Draining => facts::DrainProgress::Draining,
             DrainProgress::Empty => facts::DrainProgress::Empty,

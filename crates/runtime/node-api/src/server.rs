@@ -42,7 +42,7 @@ pub(crate) struct Shared<D: Driver + 'static> {
     pub(crate) roster: Arc<RosterFeed>,
     pub(crate) publisher: StatePublisher,
     pub(crate) placement: PlacementState,
-    pub(crate) actor: Arc<agentrun_node::PlacementActor<D>>,
+    pub(crate) actor: Arc<agentrun_node::PlacementActor<Engine<D>>>,
     pub(crate) streams: Arc<AtomicUsize>,
     pub(crate) inventory_revision: u64,
     /// The inventory's moves within the process, as the remote process starts or stops serving.
@@ -273,7 +273,7 @@ impl<D: Driver + 'static> NodeApi<D> {
     }
 
     /// The engine's placement actor, which the placement channel drives.
-    pub fn placement_actor(&self) -> &Arc<agentrun_node::PlacementActor<D>> {
+    pub fn placement_actor(&self) -> &Arc<agentrun_node::PlacementActor<Engine<D>>> {
         &self.shared.actor
     }
 

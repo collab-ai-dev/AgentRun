@@ -36,7 +36,7 @@ fn op() -> OperationId {
     OperationId::from_uuid(Uuid::now_v7())
 }
 
-fn actor(node: &FakeNode) -> PlacementActor<FakeDriver> {
+fn actor(node: &FakeNode) -> PlacementActor<crate::Engine<FakeDriver>> {
     PlacementActor::new(
         node.engine().clone(),
         ActorSettings {

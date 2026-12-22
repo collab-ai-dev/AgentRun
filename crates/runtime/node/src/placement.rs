@@ -27,12 +27,132 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use agentrun_identity::{OfferId, OperationId, SandboxId, TenantId};
-use agentrun_launch::{Charge, PressureLevel, Refusal, RefusalCode};
+use agentrun_launch::{Charge, LedgerView, PressureLevel, Refusal, RefusalCode};
 use agentrun_vmm_driver::Driver;
 use ahash::AHashMap;
 use parking_lot::Mutex;
 
 use crate::engine::{AcceptedCreate, Engine, FenceReason, HeldStock};
+
+/// What the actor decides by and moves: the node's room, its idle stock, and whether it takes
+/// placements at all. The engine is it in production; a scale harness gives the actor a room of
+/// its own.
+pub trait PlacementRoom: Send + Sync + 'static {
+    /// The room a redeemed offer leaves its create.
+    type Accepted: Send;
+    /// The hold a redeemed offer of stock leaves its take.
+    type Stock: Send;
+
+    /// A number above every capacity revision an earlier process of the node used.
+    fn capacity_revision(&self) -> u64;
+    /// Tells whoever reports on the node that something moved.
+    fn moved(&self);
+    /// Whether the node drains.
+    fn drains(&self) -> bool;
+    /// Refuses a charge the node does not hold even empty.
+    fn fits_empty(&self, charge: &Charge) -> Result<(), Refusal>;
+    /// The room now.
+    fn room(&self) -> LedgerView;
+    /// The pressure a start would meet; the refusal where the host lets none through.
+    fn pressure(&self) -> Result<PressureLevel, Refusal>;
+    /// Refuses an offer whose guest the host's memory does not hold beside `promised` bytes.
+    fn check_offer(
+        &self,
+        pressure: PressureLevel,
+        guest_mib: u64,
+        promised: u64,
+    ) -> Result<(), Refusal>;
+    /// The host memory the start of a guest of `guest_mib` reserves, in bytes.
+    fn start_reservation(&self, guest_mib: u64) -> u64;
+    /// Reserves `room` for the offer of `operation`.
+    fn reserve_offer(&self, operation: OperationId, room: Charge) -> Result<(), Refusal>;
+    /// Gives the room of `operation`'s offer back.
+    fn release_offer(&self, operation: &OperationId);
+    /// The room of `operation`'s offer becomes its create's.
+    fn accept_offer(
+        &self,
+        operation: OperationId,
+        tenant: TenantId,
+        guest_mib: u64,
+    ) -> Result<Self::Accepted, Refusal>;
+    /// Holds idle stock of `tenant`'s `key` for the offer of `operation`.
+    fn hold_stock(&self, tenant: TenantId, key: &str, operation: OperationId) -> Option<SandboxId>;
+    /// Ends the hold of `operation`'s offer of stock.
+    fn release_stock(&self, operation: &OperationId);
+    /// The hold the redeemed offer of `operation` leaves its take.
+    fn held_stock(&self, operation: OperationId) -> Self::Stock;
+}
+
+impl<D: Driver + 'static> PlacementRoom for Engine<D> {
+    type Accepted = AcceptedCreate<D>;
+    type Stock = HeldStock<D>;
+
+    fn capacity_revision(&self) -> u64 {
+        Engine::capacity_revision(self)
+    }
+
+    fn moved(&self) {
+        self.moves().note();
+    }
+
+    fn drains(&self) -> bool {
+        self.fence().has(FenceReason::Drain)
+    }
+
+    fn fits_empty(&self, charge: &Charge) -> Result<(), Refusal> {
+        Engine::fits_empty(self, charge)
+    }
+
+    fn room(&self) -> LedgerView {
+        self.ledger_view()
+    }
+
+    fn pressure(&self) -> Result<PressureLevel, Refusal> {
+        self.offer_pressure()
+    }
+
+    fn check_offer(
+        &self,
+        pressure: PressureLevel,
+        guest_mib: u64,
+        promised: u64,
+    ) -> Result<(), Refusal> {
+        Engine::check_offer(self, pressure, guest_mib, promised)
+    }
+
+    fn start_reservation(&self, guest_mib: u64) -> u64 {
+        Engine::start_reservation(self, guest_mib)
+    }
+
+    fn reserve_offer(&self, operation: OperationId, room: Charge) -> Result<(), Refusal> {
+        Engine::reserve_offer(self, operation, room)
+    }
+
+    fn release_offer(&self, operation: &OperationId) {
+        self.with_book(|book| book.release_offer(operation));
+    }
+
+    fn accept_offer(
+        &self,
+        operation: OperationId,
+        tenant: TenantId,
+        guest_mib: u64,
+    ) -> Result<AcceptedCreate<D>, Refusal> {
+        Engine::accept_offer(self, operation, tenant, guest_mib)
+    }
+
+    fn hold_stock(&self, tenant: TenantId, key: &str, operation: OperationId) -> Option<SandboxId> {
+        self.warm_index().hold_for_offer(tenant, key, operation)
+    }
+
+    fn release_stock(&self, operation: &OperationId) {
+        self.warm_index().release_offer(operation);
+    }
+
+    fn held_stock(&self, operation: OperationId) -> HeldStock<D> {
+        Engine::held_stock(self, operation)
+    }
+}
 
 /// The bounds and timers of the placement actor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -301,13 +421,13 @@ impl State {
 }
 
 /// The placement actor.
-pub struct PlacementActor<D: Driver + 'static> {
-    engine: Engine<D>,
+pub struct PlacementActor<R: PlacementRoom> {
+    node: R,
     settings: ActorSettings,
     state: Mutex<State>,
 }
 
-impl<D: Driver + 'static> std::fmt::Debug for PlacementActor<D> {
+impl<R: PlacementRoom> std::fmt::Debug for PlacementActor<R> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let state = self.state.lock();
         f.debug_struct("PlacementActor")
@@ -336,13 +456,13 @@ fn offer_ttl(settings: &ActorSettings, operation: &OperationId) -> Duration {
     Duration::from_millis(base + draw % (2 * jitter + 1))
 }
 
-impl<D: Driver + 'static> PlacementActor<D> {
-    /// The actor of `engine`.
-    pub fn new(engine: Engine<D>, settings: ActorSettings) -> Self {
+impl<R: PlacementRoom> PlacementActor<R> {
+    /// The actor of `node`.
+    pub fn new(node: R, settings: ActorSettings) -> Self {
         // The fences and the queue's revisions count on from above an earlier process's.
-        let first = engine.capacity_revision();
+        let first = node.capacity_revision();
         PlacementActor {
-            engine,
+            node,
             settings,
             state: Mutex::new(State {
                 fence: first,
@@ -354,14 +474,14 @@ impl<D: Driver + 'static> PlacementActor<D> {
 
     /// Runs one turn, and tells the node's reporters where the tickets, the offers or the
     /// actor's standing moved.
-    fn turn<R>(&self, turn: impl FnOnce(&mut State) -> R) -> R {
+    fn turn<T>(&self, turn: impl FnOnce(&mut State) -> T) -> T {
         let mut state = self.state.lock();
         let before = (state.revision, state.stopped);
         let out = turn(&mut state);
         let moved = before != (state.revision, state.stopped);
         drop(state);
         if moved {
-            self.engine.moves().note();
+            self.node.moved();
         }
         out
     }
@@ -374,7 +494,7 @@ impl<D: Driver + 'static> PlacementActor<D> {
             held.channels += 1;
             held.away_since = None;
         }
-        self.engine.moves().note();
+        self.node.moved();
     }
 
     /// A channel of `scheduler` ended. With its last one its live offers go, as no create that
@@ -476,8 +596,8 @@ impl<D: Driver + 'static> PlacementActor<D> {
                 return Ok(vec![Self::queued(held, state.revision)]);
             }
         }
-        self.engine.fits_empty(&request.charge)?;
-        if self.engine.fence().has(FenceReason::Drain) {
+        self.node.fits_empty(&request.charge)?;
+        if self.node.drains() {
             return Err(Refusal::new(RefusalCode::NodeDraining, "the node drains"));
         }
         self.check_places(state, &request)?;
@@ -602,7 +722,7 @@ impl<D: Driver + 'static> PlacementActor<D> {
                 self.check(state);
                 return events;
             }
-            let draining = self.engine.fence().has(FenceReason::Drain);
+            let draining = self.node.drains();
             let over: Vec<(OperationId, TicketEnd)> = state
                 .tickets
                 .iter()
@@ -643,7 +763,7 @@ impl<D: Driver + 'static> PlacementActor<D> {
     /// Redeems the live offer `claim` names: its ID, fence, generation and resource digest must
     /// be the live offer's, within its TTL. Its room and host memory are the caller's from here
     /// on. An offer of stock holds no room, and is redeemed by its take.
-    pub fn redeem(&self, claim: &OfferClaim, now: Instant) -> Result<AcceptedCreate<D>, Refusal> {
+    pub fn redeem(&self, claim: &OfferClaim, now: Instant) -> Result<R::Accepted, Refusal> {
         self.turn(|state| {
             let invalid = || {
                 Refusal::new(
@@ -672,7 +792,7 @@ impl<D: Driver + 'static> PlacementActor<D> {
             self.forget_offer(state, &claim.operation);
             let ticket = state.remove(&claim.operation).ok_or_else(invalid)?;
             let accepted =
-                self.engine
+                self.node
                     .accept_offer(claim.operation, ticket.request.tenant, guest_mib)?;
             self.check(state);
             Ok(accepted)
@@ -687,14 +807,14 @@ impl<D: Driver + 'static> PlacementActor<D> {
         operation: &OperationId,
         sandbox: &SandboxId,
         now: Instant,
-    ) -> Option<HeldStock<D>> {
+    ) -> Option<R::Stock> {
         self.turn(|state| {
             state.offers.get(operation).filter(|offer| {
                 offer.view.warm_sandbox == Some(*sandbox) && offer.expires_at > now
             })?;
             self.forget_offer(state, operation);
             state.remove(operation);
-            Some(self.engine.held_stock(*operation))
+            Some(self.node.held_stock(*operation))
         })
     }
 
@@ -718,9 +838,9 @@ impl<D: Driver + 'static> PlacementActor<D> {
             return;
         };
         if offer.view.warm_sandbox.is_some() {
-            self.engine.warm_index().release_offer(operation);
+            self.node.release_stock(operation);
         } else {
-            self.engine.with_book(|book| book.release_offer(operation));
+            self.node.release_offer(operation);
         }
     }
 
@@ -737,8 +857,8 @@ impl<D: Driver + 'static> PlacementActor<D> {
             .keys()
             .filter_map(|class| Some((Self::head(state, class)?, *class)))
             .collect();
-        let pressure = self.engine.offer_pressure();
-        let mut free = self.engine.ledger_view().free();
+        let pressure = self.node.pressure();
+        let mut free = self.node.room().free();
         let mut made = 0;
         while made < self.settings.offers_per_turn && state.offers.len() < self.settings.live_offers
         {
@@ -795,11 +915,10 @@ impl<D: Driver + 'static> PlacementActor<D> {
         now: Instant,
     ) -> Option<Offer> {
         let request = &ticket.request;
-        let stock = request.warm_key.as_deref().and_then(|key| {
-            self.engine
-                .warm_index()
-                .hold_for_offer(request.tenant, key, request.operation)
-        });
+        let stock = request
+            .warm_key
+            .as_deref()
+            .and_then(|key| self.node.hold_stock(request.tenant, key, request.operation));
         let memory_bytes = if stock.is_some() {
             0
         } else {
@@ -807,13 +926,13 @@ impl<D: Driver + 'static> PlacementActor<D> {
             if !request.charge.fits_within(free) {
                 return None;
             }
-            self.engine
+            self.node
                 .check_offer(level, request.guest_mib, state.promised_bytes)
                 .ok()?;
-            self.engine
+            self.node
                 .reserve_offer(request.operation, request.charge)
                 .ok()?;
-            self.engine.start_reservation(request.guest_mib)
+            self.node.start_reservation(request.guest_mib)
         };
         state.fence += 1;
         let ttl = offer_ttl(&self.settings, &request.operation);
@@ -840,7 +959,7 @@ impl<D: Driver + 'static> PlacementActor<D> {
         if state.stopped {
             return;
         }
-        let view = self.engine.ledger_view();
+        let view = self.node.room();
         if view.held_and_offered_fit() || (view.offers == 0 && view.accepts == 0) {
             return;
         }

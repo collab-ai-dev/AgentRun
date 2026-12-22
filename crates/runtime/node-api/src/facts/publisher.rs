@@ -119,7 +119,7 @@ impl StatePublisher {
     pub(crate) fn publish<D: Driver + 'static>(
         &self,
         engine: &Engine<D>,
-        actor: &PlacementActor<D>,
+        actor: &PlacementActor<Engine<D>>,
         beat: bool,
     ) -> Result<()> {
         // Held to the end: the states are published in the order they were read in.
