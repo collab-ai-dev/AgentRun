@@ -1,7 +1,9 @@
 use std::sync::Arc;
 use std::sync::Barrier;
 
-use super::{BufferPool, CLASSES, Decoded, MIN_BYTES, class_bytes, class_holding, class_of};
+use super::{
+    BufferPool, CLASSES, Decoded, MIN_BYTES, THREAD_SHARD, class_bytes, class_holding, class_of,
+};
 
 #[test]
 fn a_class_holds_its_size_and_the_next_one_up_takes_the_class_above() {
@@ -134,15 +136,15 @@ fn kept_bytes_account_takes_and_gives() {
     assert_eq!(pool.kept_bytes(), 16 << 10);
 }
 
-#[test]
-fn two_threads_take_from_different_shards() {
-    let pool = Arc::new(BufferPool::with_shards(4 << 20, 64));
+/// Two threads that each take a buffer of `pool` at once, give it back and take again: the shard
+/// of each, and whether it took its own buffer again.
+fn take_again_on_two_threads(pool: &Arc<BufferPool>) -> Vec<(usize, bool)> {
     let allocated = Arc::new(Barrier::new(2));
     let given = Arc::new(Barrier::new(2));
     let taken = Arc::new(Barrier::new(2));
     let threads: Vec<_> = (0..2)
         .map(|_| {
-            let pool = Arc::clone(&pool);
+            let pool = Arc::clone(pool);
             let allocated = Arc::clone(&allocated);
             let given = Arc::clone(&given);
             let taken = Arc::clone(&taken);
@@ -158,13 +160,25 @@ fn two_threads_take_from_different_shards() {
                 let again = pool.take(64 << 10);
                 let same = again.as_ptr() as usize == at;
                 taken.wait();
-                same
+                (THREAD_SHARD.with(|n| *n) % pool.shards.len(), same)
             })
         })
         .collect();
-    for thread in threads {
-        assert!(thread.join().unwrap());
-    }
+    threads
+        .into_iter()
+        .map(|thread| thread.join().unwrap())
+        .collect()
+}
+
+#[test]
+fn two_threads_take_from_different_shards() {
+    // The other tests' threads draw shard numbers from the same count: two threads whose numbers
+    // came 64 apart share a shard, and say nothing of two shards. Another two draw again.
+    let apart = (0..8)
+        .map(|_| take_again_on_two_threads(&Arc::new(BufferPool::with_shards(4 << 20, 64))))
+        .find(|threads| threads[0].0 != threads[1].0)
+        .expect("two threads on different shards");
+    assert!(apart.iter().all(|(_, same)| *same), "{apart:?}");
 }
 
 #[test]
