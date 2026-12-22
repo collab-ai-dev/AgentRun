@@ -30,8 +30,22 @@ path = "src/origin/main.rs"
 name = "agentrun-bench-crc"
 path = "src/crc.rs"
 
+# The scheduler's benches: the production placement worker against production placement actors
+# over mock ledgers, and the cost of its parts.
+[[bin]]
+name = "agentrun-bench-scheduling"
+path = "src/scheduling/main.rs"
+
+[features]
+# The scheduling bench's `--virtual-time`: a paused clock, which only tokio's test utilities have.
+virtual-time = ["tokio/test-util"]
+
 [dependencies]
+# The scheduling bench's maps of a mock node, on the path of every create.
+ahash.workspace = true
 agentrun-allocator.workspace = true
+# The scheduling bench runs the production placement worker.
+agentrun-cp-placement.workspace = true
 agentrun-error.workspace = true
 # The cold-cell bench's placed creates ask their resources as a scheduler replica does.
 agentrun-fact-wire.workspace = true
@@ -39,25 +53,37 @@ agentrun-fact-wire.workspace = true
 agentrun-identity.workspace = true
 # The cold-cell bench shapes its control requests by the node's internal models.
 agentrun-internal-api.workspace = true
+# The scheduling bench's mock nodes: the production capacity ledger, placement actor and state
+# reports.
+agentrun-launch.workspace = true
+agentrun-metrics.workspace = true
+agentrun-node.workspace = true
+agentrun-node-api.workspace = true
 # The cold-cell bench's placed creates: the node's placement service's generated client.
 agentrun-placement-wire.workspace = true
+agentrun-scheduling.workspace = true
 # The levels bench drives a node's public API.
 agentrun-sdk.workspace = true
 clap.workspace = true
 crc32c.workspace = true
 hex.workspace = true
-# The placed creates' channel in clear over loopback: one pooled HTTP/2 client.
+# The placed creates' channel in clear over loopback: one pooled HTTP/2 client; the scheduling
+# bench's link carries the frames of a gRPC body.
 http.workspace = true
 hyper = { workspace = true, features = ["client", "http2"] }
 hyper-util = { workspace = true, features = ["client-legacy", "http2", "tokio"] }
 jiff.workspace = true
 lz4_flex.workspace = true
+parking_lot.workspace = true
+# The scheduling bench's mock nodes derive the class of a ticket from its encoded resources.
+prost.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 snafu.workspace = true
 # The levels bench's runtime and its bare metrics exchange; the cold cell's commands.
 tokio = { workspace = true, features = ["process"] }
+tokio-stream.workspace = true
 # The placed creates' gRPC client and the service its channel implements.
 tonic.workspace = true
 tower.workspace = true
@@ -120,7 +146,8 @@ socket2.workspace = true
 # The OCI scenarios' derived image layers.
 tar.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["process", "fs"] }
+# `test-util`: the scheduling bench's cells in virtual time.
+tokio = { workspace = true, features = ["process", "fs", "test-util"] }
 tokio-util.workspace = true
 # Scenario node-file lines merge over the harness's own tables.
 toml.workspace = true

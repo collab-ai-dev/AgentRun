@@ -1,0 +1,107 @@
+{
+  "schema": 1,
+  "node_classes": [
+    {
+      "name": "large",
+      "percent": 100,
+      "resources": {
+        "vcpus": 240,
+        "memory_mib": 511204
+      }
+    }
+  ],
+  "workloads": [
+    {
+      "name": "1-1",
+      "percent": 19,
+      "resources": {
+        "vcpus": 1,
+        "memory_mib": 1024
+      }
+    },
+    {
+      "name": "1-2",
+      "percent": 25,
+      "resources": {
+        "vcpus": 1,
+        "memory_mib": 2048
+      }
+    },
+    {
+      "name": "2-4",
+      "percent": 25,
+      "resources": {
+        "vcpus": 2,
+        "memory_mib": 4096
+      }
+    },
+    {
+      "name": "4-8",
+      "percent": 12,
+      "resources": {
+        "vcpus": 4,
+        "memory_mib": 8192
+      }
+    },
+    {
+      "name": "8-16",
+      "percent": 6,
+      "resources": {
+        "vcpus": 8,
+        "memory_mib": 16384
+      }
+    },
+    {
+      "name": "16-32",
+      "percent": 3,
+      "resources": {
+        "vcpus": 16,
+        "memory_mib": 32768
+      }
+    },
+    {
+      "name": "32-64",
+      "percent": 1,
+      "resources": {
+        "vcpus": 32,
+        "memory_mib": 65536
+      }
+    },
+    {
+      "name": "64-128",
+      "percent": 1,
+      "resources": {
+        "vcpus": 64,
+        "memory_mib": 131072
+      }
+    },
+    {
+      "name": "2-8",
+      "percent": 4,
+      "resources": {
+        "vcpus": 2,
+        "memory_mib": 8192
+      }
+    },
+    {
+      "name": "4-16",
+      "percent": 2,
+      "resources": {
+        "vcpus": 4,
+        "memory_mib": 16384
+      }
+    },
+    {
+      "name": "8-8",
+      "percent": 2,
+      "resources": {
+        "vcpus": 8,
+        "memory_mib": 8192
+      }
+    }
+  ],
+  "probe": {
+    "vcpus": 64,
+    "memory_mib": 131072
+  }
+}

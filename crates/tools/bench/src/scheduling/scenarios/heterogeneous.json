@@ -1,0 +1,49 @@
+{
+  "schema": 1,
+  "node_classes": [
+    {
+      "name": "baseline",
+      "percent": 60,
+      "resources": {
+        "vcpus": 64,
+        "memory_mib": 131072
+      },
+      "oversubscription": 1.5
+    },
+    {
+      "name": "vector",
+      "percent": 40,
+      "resources": {
+        "vcpus": 128,
+        "memory_mib": 524288
+      },
+      "oversubscription": 1.25,
+      "capabilities": [
+        "cpu.avx512"
+      ]
+    }
+  ],
+  "workloads": [
+    {
+      "name": "baseline",
+      "percent": 70,
+      "resources": {
+        "vcpus": 2,
+        "memory_mib": 4096
+      }
+    },
+    {
+      "name": "vector",
+      "percent": 30,
+      "resources": {
+        "vcpus": 8,
+        "memory_mib": 16384
+      },
+      "requires": "cpu.avx512"
+    }
+  ],
+  "probe": {
+    "vcpus": 48,
+    "memory_mib": 49152
+  }
+}

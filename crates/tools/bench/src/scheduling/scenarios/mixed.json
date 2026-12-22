@@ -1,0 +1,51 @@
+{
+  "schema": 1,
+  "node_classes": [
+    {
+      "name": "standard",
+      "percent": 100,
+      "resources": {
+        "vcpus": 64,
+        "memory_mib": 65536
+      }
+    }
+  ],
+  "workloads": [
+    {
+      "name": "large",
+      "percent": 10,
+      "resources": {
+        "vcpus": 48,
+        "memory_mib": 49152
+      }
+    },
+    {
+      "name": "cpu",
+      "percent": 30,
+      "resources": {
+        "vcpus": 8,
+        "memory_mib": 1024
+      }
+    },
+    {
+      "name": "memory",
+      "percent": 30,
+      "resources": {
+        "vcpus": 1,
+        "memory_mib": 8192
+      }
+    },
+    {
+      "name": "small",
+      "percent": 30,
+      "resources": {
+        "vcpus": 1,
+        "memory_mib": 1024
+      }
+    }
+  ],
+  "probe": {
+    "vcpus": 48,
+    "memory_mib": 49152
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "node_classes": [
+    {
+      "name": "large",
+      "percent": 100,
+      "resources": {
+        "vcpus": 240,
+        "memory_mib": 511204
+      }
+    }
+  ],
+  "workloads": [
+    {
+      "name": "standard",
+      "percent": 100,
+      "resources": {
+        "vcpus": 2,
+        "memory_mib": 4096
+      }
+    }
+  ],
+  "probe": {
+    "vcpus": 64,
+    "memory_mib": 131072
+  }
+}
