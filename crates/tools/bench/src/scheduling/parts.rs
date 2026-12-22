@@ -1,0 +1,475 @@
+//! The cost of one placement's parts, on one thread and with nothing else running: the choice of
+//! a node, the census of a shape, a node's report applied, the node list of a round.
+
+use std::collections::BTreeSet;
+use std::hint::black_box;
+use std::sync::Arc;
+use std::time::Instant;
+
+use agentrun_cp_placement::board::FaultBoard;
+use agentrun_cp_placement::claims::InFlightClaims;
+use agentrun_cp_placement::sample::{Lookup, Probe, assess_node, census, sample};
+use agentrun_cp_placement::view::NodeView;
+use agentrun_fact_wire::convert::wire_resource_vector;
+use agentrun_fact_wire::node::v1 as facts;
+use agentrun_fact_wire::{FACT_PLANE, FactPayload};
+use agentrun_identity::{InstanceId, NodeId, NodeTag, OperationId, TenantId};
+use agentrun_launch::{AdmitConditions, CapacityLedger, Charge};
+use agentrun_node::{HostStanding, RoomStanding, RowTally};
+use agentrun_node_api::{FeedStream, StateFeed};
+use agentrun_scheduling::{
+    Answer, AttemptSummary, CreateDemand, DomainId, NodeKey, NodeSnapshot, PlacementConstraints,
+    PlacementSettings, RefusalQuery, ResourceMeaning, ResourceVector, Selection, Selector, UnixMs,
+    WorkloadDigest, shape_digest, standard_catalog,
+};
+use serde::Serialize;
+
+use crate::cli::PartsArgs;
+use crate::draw::{mix, uuid};
+use crate::error::{PartSnafu, Result};
+use crate::report::Quantiles;
+
+const NOW: UnixMs = UnixMs(1_800_000_000_000);
+
+/// What a node of the bench has: 1,000 sandboxes, 128 vCPUs, 512 GiB, 1,000 network slots.
+const NODE: Charge = Charge::new(1_000, 128_000, 512 * 1_024, 4_000 * 1_024, 1_000);
+
+/// What a create asks: 2 vCPUs and 2 GiB.
+const CREATE: Charge = Charge::new(1, 2_000, 2_048, 4_096, 1);
+
+/// One size of the cell.
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct Sized {
+    nodes: usize,
+    /// The nodes ranked whole, for each of them.
+    rank_whole_ns_a_node: f64,
+    /// A create's choice by its sample.
+    choice_us: Quantiles,
+    /// The same where a tenth of the nodes holds this replica's claims.
+    choice_with_claims_us: Quantiles,
+    /// The same where a tenth of the nodes answered with a fault.
+    choice_with_faults_us: Quantiles,
+    /// The same where no node has room.
+    choice_full_us: Quantiles,
+    nodes_looked_at: f64,
+    nodes_looked_at_full: f64,
+    census_us: Quantiles,
+    census_full_us: Quantiles,
+    /// A report that moves one tenant, applied, at a node that holds `tenants` of them.
+    apply_us: Quantiles,
+    tenants: usize,
+    /// The node list of a round after one such report.
+    list_us: Quantiles,
+    /// One create for each node, chosen one after another with their claims and no report: how
+    /// many nodes got any, and the most one got.
+    burst_nodes: usize,
+    burst_most: usize,
+}
+
+/// A node of the bench: its room, and its reports as production encodes them.
+struct Source {
+    key: NodeKey,
+    ledger: CapacityLedger,
+    feed: StateFeed,
+    stream: FeedStream,
+    revision: u64,
+    tenants: Vec<TenantId>,
+}
+
+fn failed<E>(what: &'static str) -> impl FnOnce(E) -> crate::error::Error
+where
+    E: agentrun_error::ErrorExt + Send + Sync + 'static,
+{
+    use snafu::IntoError as _;
+    move |error| PartSnafu { what }.into_error(agentrun_error::BoxError::new(error))
+}
+
+impl Source {
+    fn new(index: usize, tenants: usize, full: bool) -> Result<Self> {
+        let id = NodeId::parse(&format!("node-{index:06}")).map_err(failed("naming a node"))?;
+        let incarnation = InstanceId::from_uuid(uuid(0x0190_f5a8_0000, index as u64));
+        let mut source = Source {
+            key: NodeKey::new(id, incarnation),
+            ledger: CapacityLedger::new(NODE),
+            feed: StateFeed::new(1).map_err(failed("building a catalog"))?,
+            stream: FeedStream::new(
+                [
+                    facts::StateSection::Totals,
+                    facts::StateSection::Tenants,
+                    facts::StateSection::Host,
+                    facts::StateSection::Counts,
+                ]
+                .map(|section| section as i32),
+            ),
+            revision: 1,
+            tenants: (0..tenants as u64)
+                .filter_map(|tenant| TenantId::from_value(1_000 + tenant))
+                .collect(),
+        };
+        // Use in steps over the cell, or all of it.
+        let used = if full { 64 } else { index % 61 };
+        for held in 0..used {
+            let tenant = source.tenants[held % source.tenants.len()];
+            source.hold(tenant, CREATE)?;
+        }
+        // Every tenant holds something, or its report would not name it.
+        for tenant in source.tenants.clone() {
+            source.hold(tenant, Charge::new(1, 0, 1, 0, 0))?;
+        }
+        Ok(source)
+    }
+
+    fn hold(&mut self, tenant: TenantId, charge: Charge) -> Result<()> {
+        self.ledger
+            .accept(
+                OperationId::new_create(),
+                tenant,
+                charge,
+                AdmitConditions::OPEN,
+            )
+            .or_else(|refusal| crate::error::refuse("a tenant's room", refusal.to_string()))
+    }
+
+    fn report(&mut self) -> Result<FactPayload> {
+        self.revision += 1;
+        let room = RoomStanding {
+            revision: self.revision,
+            view: self.ledger.view(),
+            tenants: self
+                .ledger
+                .tenants()
+                .map(|(of, held)| (*of, *held))
+                .collect(),
+            rows: RowTally::default(),
+        };
+        let state = self
+            .feed
+            .publish((0, 0, 0), &HostStanding::default(), &room, true)
+            .map_err(failed("building a state"))?;
+        let Some(state) = state else {
+            return crate::error::refuse("a beat", "published nothing");
+        };
+        let report = self
+            .stream
+            .report(&state, false)
+            .map_err(failed("encoding a state"))?;
+        Ok(FactPayload::state(report))
+    }
+
+    fn inventory(&self, index: usize) -> Result<FactPayload> {
+        let sells = NODE
+            .to_resource_vector()
+            .map_err(failed("naming what a node sells"))?;
+        Ok(FactPayload::inventory(facts::NodeInventory {
+            version: Some(FACT_PLANE),
+            node_id: self.key.node_id.to_string(),
+            instance_uid: self.key.incarnation.to_string(),
+            node_tag: NodeTag::from_value(index as u64)
+                .map(|tag| tag.to_string())
+                .unwrap_or_default(),
+            inventory_revision: 1,
+            catalog: Some(self.feed.catalog().clone()),
+            allocatable: Some(wire_resource_vector(&sells)),
+            beat_interval_secs: 5,
+            ..facts::NodeInventory::default()
+        }))
+    }
+}
+
+/// A view of `nodes` nodes, and what reports to it.
+fn cell(nodes: usize, tenants: usize, full: bool) -> Result<(NodeView, Vec<Source>)> {
+    let mut sources = (0..nodes)
+        .map(|index| Source::new(index, tenants, full))
+        .collect::<Result<Vec<_>>>()?;
+    let mut view = NodeView::new(DomainId::default_domain(), 3);
+    view.set_membership(sources.iter().map(|source| source.key.clone()).collect());
+    for (index, source) in sources.iter_mut().enumerate() {
+        view.attach(source.key.clone(), NOW);
+        for payload in [source.inventory(index)?, source.report()?] {
+            view.apply(&source.key, &payload, NOW)
+                .map_err(failed("applying a report"))?;
+        }
+    }
+    view.refresh(NOW);
+    Ok((view, sources))
+}
+
+/// The creates of the bench: one shape, an operation each.
+struct Creates {
+    domain: DomainId,
+    request: ResourceVector,
+    meanings: Vec<ResourceMeaning>,
+    constraints: PlacementConstraints,
+    shape: agentrun_scheduling::ShapeDigest,
+}
+
+impl Creates {
+    fn new() -> Result<Self> {
+        let request = CREATE
+            .to_resource_vector()
+            .map_err(failed("naming what a create asks"))?;
+        let meanings: Vec<ResourceMeaning> = standard_catalog()
+            .and_then(|catalog| catalog.iter().map(|of| of.meaning()).collect())
+            .map_err(failed("naming the resources"))?;
+        let constraints = PlacementConstraints::default();
+        Ok(Creates {
+            domain: DomainId::default_domain(),
+            shape: shape_digest(&request, &meanings, &constraints),
+            request,
+            meanings,
+            constraints,
+        })
+    }
+
+    fn demand(&self, operation: OperationId) -> CreateDemand<'_> {
+        CreateDemand {
+            operation,
+            domain: &self.domain,
+            request: &self.request,
+            meanings: &self.meanings,
+            constraints: &self.constraints,
+            template_key: None,
+            refusal: RefusalQuery {
+                shape: self.shape,
+                workload: WorkloadDigest([0; 16]),
+                subjects: &[],
+                holds_image: false,
+            },
+            stock_key: None,
+        }
+    }
+}
+
+fn operation(index: usize) -> OperationId {
+    OperationId::from_uuid(uuid(7, index as u64))
+}
+
+/// Times `rounds` calls after a tenth more to warm up.
+fn timed(rounds: usize, mut call: impl FnMut(usize)) -> Quantiles {
+    let warm = rounds.div_ceil(10);
+    for round in 0..warm {
+        call(round);
+    }
+    let times = (warm..warm + rounds)
+        .map(|round| {
+            let began = Instant::now();
+            call(round);
+            u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX)
+        })
+        .collect();
+    Quantiles::of(times, 1e3).unwrap_or_default()
+}
+
+fn size(nodes: usize, args: &PartsArgs) -> Result<Sized> {
+    let rounds = args.rounds.max(1);
+    let creates = Creates::new()?;
+    let settings = PlacementSettings::default();
+    let tried = BTreeSet::new();
+    let (mut view, mut sources) = cell(nodes, args.tenants, false)?;
+    let list = view.nodes();
+    let (board, claims) = (FaultBoard::new(), InFlightClaims::new());
+    let (claimed, faulted) = (InFlightClaims::new(), FaultBoard::new());
+    for (index, source) in sources
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| mix(*index as u64).is_multiple_of(10))
+    {
+        claimed.claim(
+            &source.key,
+            operation(1_000_000 + index),
+            creates.request.clone(),
+            None,
+            NOW,
+        );
+        faulted.weigh(&source.key, Answer::NoAnswer, &[], 0, NOW);
+    }
+    let choose = |list: &[Arc<NodeSnapshot>], lookup: &Lookup<'_>, round: usize| {
+        let probe = Probe {
+            demand: creates.demand(operation(round)),
+            tried: &tried,
+            carried: &[],
+        };
+        black_box(sample(list, &probe, lookup, AttemptSummary::default())).1
+    };
+    let count = |list: &[Arc<NodeSnapshot>], lookup: &Lookup<'_>, round: usize| {
+        let probe = Probe {
+            demand: creates.demand(operation(round)),
+            tried: &tried,
+            carried: &[],
+        };
+        black_box(census(list, &probe, lookup, list.len(), 0));
+    };
+    let lookup = |board, claims| Lookup {
+        view: &view,
+        board,
+        claims,
+        settings: &settings,
+        now: NOW,
+    };
+    let clear = lookup(&board, &claims);
+    let whole = timed(rounds.div_ceil(10), |round| {
+        let probe = Probe {
+            demand: creates.demand(operation(round)),
+            tried: &tried,
+            carried: &[],
+        };
+        let mut selector = Selector::new();
+        for node in &list {
+            selector.offer(assess_node(node, &probe, &clear));
+        }
+        black_box(selector.finish(AttemptSummary::default()));
+    });
+    let mut walked = 0;
+    let choice = timed(rounds, |round| walked += choose(&list, &clear, round));
+    let calls = (rounds + rounds.div_ceil(10)) as f64;
+    let nodes_looked_at = walked as f64 / calls;
+    let with_claims = lookup(&board, &claimed);
+    let choice_with_claims = timed(rounds, |round| {
+        choose(&list, &with_claims, round);
+    });
+    let with_faults = lookup(&faulted, &claims);
+    let choice_with_faults = timed(rounds, |round| {
+        choose(&list, &with_faults, round);
+    });
+    let census_open = timed(rounds, |round| count(&list, &clear, round));
+
+    let (mut full_view, _) = cell(nodes, 1, true)?;
+    let full = full_view.nodes();
+    let shut = Lookup {
+        view: &full_view,
+        ..clear
+    };
+    let mut walked = 0;
+    let slow = rounds.div_ceil(10);
+    let choice_full = timed(slow, |round| walked += choose(&full, &shut, round));
+    let nodes_looked_at_full = walked as f64 / (slow + slow.div_ceil(10)) as f64;
+    let census_full = timed(slow, |round| count(&full, &shut, round));
+
+    // One create for each node, each seeing the claims before it.
+    let burst = InFlightClaims::new();
+    let mut got = vec![0usize; nodes];
+    let place: std::collections::BTreeMap<_, _> = sources
+        .iter()
+        .enumerate()
+        .map(|(index, source)| (source.key.clone(), index))
+        .collect();
+    let seen = lookup(&board, &burst);
+    for round in 0..nodes {
+        let probe = Probe {
+            demand: creates.demand(operation(round)),
+            tried: &tried,
+            carried: &[],
+        };
+        let (selection, _) = sample(&list, &probe, &seen, AttemptSummary::default());
+        if let Selection::Candidates { immediate, .. } = selection
+            && let Some(best) = immediate.first()
+        {
+            burst.claim(
+                best.node(),
+                operation(round),
+                creates.request.clone(),
+                None,
+                NOW,
+            );
+            got[place[best.node()]] += 1;
+        }
+    }
+
+    // Reports that move one tenant each, made before they are timed.
+    let mut reports = Vec::new();
+    for round in 0..rounds + rounds.div_ceil(10) {
+        let source = &mut sources[round % nodes];
+        let tenant = source.tenants[round % source.tenants.len()];
+        source.hold(tenant, Charge::new(1, 0, 1, 0, 0))?;
+        reports.push((source.key.clone(), source.report()?));
+    }
+    let mut refused = None;
+    let mut lists = Vec::with_capacity(reports.len());
+    let apply = timed(rounds, |round| {
+        let (key, payload) = &reports[round];
+        if let Err(error) = view.apply(key, payload, NOW) {
+            refused = Some(error);
+        }
+    });
+    if let Some(error) = refused {
+        return Err(failed("applying a report")(error));
+    }
+    for round in 0..rounds {
+        // One node moved since the last list.
+        let source = &mut sources[round % nodes];
+        let tenant = source.tenants[round % source.tenants.len()];
+        source.hold(tenant, Charge::new(1, 0, 1, 0, 0))?;
+        let payload = source.report()?;
+        view.apply(&source.key, &payload, NOW)
+            .map_err(failed("applying a report"))?;
+        let began = Instant::now();
+        black_box(view.nodes());
+        lists.push(u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX));
+    }
+    Ok(Sized {
+        nodes,
+        rank_whole_ns_a_node: whole.p50 * 1e3 / nodes as f64,
+        choice_us: choice,
+        choice_with_claims_us: choice_with_claims,
+        choice_with_faults_us: choice_with_faults,
+        choice_full_us: choice_full,
+        nodes_looked_at,
+        nodes_looked_at_full,
+        census_us: census_open,
+        census_full_us: census_full,
+        apply_us: apply,
+        tenants: args.tenants,
+        list_us: Quantiles::of(lists, 1e3).unwrap_or_default(),
+        burst_nodes: got.iter().filter(|creates| **creates > 0).count(),
+        burst_most: got.iter().copied().max().unwrap_or_default(),
+    })
+}
+
+/// The parts at each size.
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct PartsReport {
+    pub(crate) sizes: Vec<Sized>,
+}
+
+impl PartsReport {
+    pub(crate) fn text(&self) -> String {
+        let mut text = String::from(
+            "nodes  choice p50/p99 us  full p50/p99 us (looked at)  census p50 us (full)  \
+             apply p50/p99 us  list p50 us  burst (nodes, most)",
+        );
+        for of in &self.sizes {
+            text.push_str(&format!(
+                "\n{:5}  {:7.1} / {:7.1}  {:7.1} / {:7.1} ({:.0} / {:.0})  {:7.1} ({:.1})  \
+                 {:6.1} / {:6.1}  {:7.1}  {} / {}",
+                of.nodes,
+                of.choice_us.p50,
+                of.choice_us.p99,
+                of.choice_full_us.p50,
+                of.choice_full_us.p99,
+                of.nodes_looked_at,
+                of.nodes_looked_at_full,
+                of.census_us.p50,
+                of.census_full_us.p50,
+                of.apply_us.p50,
+                of.apply_us.p99,
+                of.list_us.p50,
+                of.burst_nodes,
+                of.burst_most,
+            ));
+        }
+        text
+    }
+}
+
+pub(crate) fn run(args: &PartsArgs) -> Result<PartsReport> {
+    let sizes = args
+        .nodes
+        .iter()
+        .map(|nodes| size(*nodes as usize, args))
+        .collect::<Result<_>>()?;
+    Ok(PartsReport { sizes })
+}
+
+#[cfg(test)]
+#[path = "parts.test.rs"]
+mod tests;

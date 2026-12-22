@@ -173,28 +173,67 @@ pub(crate) struct Ran {
     pub(crate) broken_links: u64,
     pub(crate) lost_nodes: u64,
     pub(crate) joined_nodes: u64,
-    /// The time the workers of each kind of runtime ran, in cores.
+    /// The cores each part kept busy while creates arrived.
     pub(crate) busy: Busy,
 }
 
-/// How many cores each part of the harness kept busy under load.
+/// How many cores each part of a run kept busy.
 #[derive(Clone, Copy, Debug, Default, serde::Serialize)]
 pub(crate) struct Busy {
+    /// The turns of the engines, all replicas' together: one engine cannot pass one core.
+    pub(crate) engines: f64,
+    /// The runtimes of the replicas, the engines' turns among them.
     pub(crate) schedulers: f64,
     pub(crate) nodes: f64,
     pub(crate) load: f64,
 }
 
-fn busy_of(runtimes: &[Handle]) -> Duration {
-    runtimes
-        .iter()
-        .map(|runtime| {
-            let metrics = runtime.metrics();
-            (0..metrics.num_workers())
-                .map(|worker| metrics.worker_total_busy_duration(worker))
-                .sum::<Duration>()
-        })
-        .sum()
+/// What each part has done so far, in time on a core.
+struct Work([Duration; 4]);
+
+impl Work {
+    fn read(grounds: &Grounds) -> Self {
+        use agentrun_cp_placement::metrics::TurnPart;
+        let busy = |runtimes: &[Handle]| {
+            runtimes
+                .iter()
+                .map(|runtime| {
+                    let metrics = runtime.metrics();
+                    (0..metrics.num_workers())
+                        .map(|worker| metrics.worker_total_busy_duration(worker))
+                        .sum::<Duration>()
+                })
+                .sum()
+        };
+        let turns = [
+            TurnPart::Results,
+            TurnPart::Commands,
+            TurnPart::Admission,
+            TurnPart::Other,
+        ];
+        let turns = turns
+            .into_iter()
+            .map(|part| PLACEMENT_METRICS.turn_seconds.sum_of(part))
+            .sum();
+        Work([
+            Duration::from_nanos(turns),
+            busy(&grounds.replicas),
+            busy(&grounds.batches),
+            busy(std::slice::from_ref(&grounds.load)),
+        ])
+    }
+
+    fn since(&self, before: &Work, took: Duration) -> Busy {
+        let cores = |of: usize| {
+            self.0[of].saturating_sub(before.0[of]).as_secs_f64() / took.as_secs_f64().max(1e-9)
+        };
+        Busy {
+            engines: cores(0),
+            schedulers: cores(1),
+            nodes: cores(2),
+            load: cores(3),
+        }
+    }
 }
 
 /// Waits until `cond` holds, by the cell's time: a wait never spins, so virtual time moves.
@@ -478,11 +517,7 @@ pub(crate) async fn run(args: &CellArgs, grounds: &Grounds) -> Result<Ran> {
     tokio::time::sleep(Duration::from_millis(250)).await;
     let _ = Readings::of(&PLACEMENT_METRICS, PREFIX);
     let before = Readings::of(&PLACEMENT_METRICS, PREFIX);
-    let busy = [
-        busy_of(&grounds.replicas),
-        busy_of(&grounds.batches),
-        busy_of(std::slice::from_ref(&grounds.load)),
-    ];
+    let before_load = Work::read(grounds);
     let samples = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let mut watching = Tasks::default();
     clock.start_load();
@@ -522,19 +557,13 @@ pub(crate) async fn run(args: &CellArgs, grounds: &Grounds) -> Result<Ran> {
                 what: "sending the creates",
             })?;
     }
+    // Read while the load is on: what follows is waiting.
+    let busy = Work::read(grounds).since(&before_load, started.elapsed());
     // A caller's budget ends every create; one that is not answered past it is a finding.
     let _ = tokio::time::timeout(load.deadline + ANSWER_SLACK, load.answered()).await;
     let wall = started.elapsed();
     let lasted_ms = clock.load_ms().unwrap_or_default();
     let readings = Readings::of(&PLACEMENT_METRICS, PREFIX);
-    let cores = |now: Duration, before: Duration| {
-        now.saturating_sub(before).as_secs_f64() / wall.as_secs_f64().max(1e-9)
-    };
-    let busy = Busy {
-        schedulers: cores(busy_of(&grounds.replicas), busy[0]),
-        nodes: cores(busy_of(&grounds.batches), busy[1]),
-        load: cores(busy_of(std::slice::from_ref(&grounds.load)), busy[2]),
-    };
     let live = |tally: &Tally| {
         tally
             .admitted

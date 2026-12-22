@@ -27,6 +27,9 @@ pub(crate) enum Command {
     /// The cost of an engine's rounds: one replica, no offers, one node that never answers and
     /// one answer in a hundred ten times late.
     Round(RoundArgs),
+    /// The cost of one placement's parts, on one thread: the choice of a node, the census of a
+    /// shape, a report applied, the node list of a round.
+    Placement(PartsArgs),
 }
 
 /// The cell, its load and its faults. Durations are milliseconds; a range is `MIN:MAX`.
@@ -279,6 +282,19 @@ impl CellArgs {
         .filter_map(|(overrides, name)| overrides.then_some(name))
         .collect()
     }
+}
+
+/// The parts of a placement at several sizes of the cell.
+#[derive(Clone, Debug, Args)]
+pub(crate) struct PartsArgs {
+    #[arg(long, value_delimiter = ',', default_value = "200,1000,5000")]
+    pub(crate) nodes: Vec<u32>,
+    /// How often each part is timed, after a tenth more to warm up.
+    #[arg(long, default_value_t = 2_000)]
+    pub(crate) rounds: usize,
+    /// The tenants each node holds something of.
+    #[arg(long, default_value_t = 200)]
+    pub(crate) tenants: usize,
 }
 
 /// The engine's rounds at several sizes of the cell.

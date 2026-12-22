@@ -176,8 +176,7 @@ pub(crate) struct CellReport {
     pub(crate) shapes: BTreeMap<String, Shape>,
     /// How long a submission held its caller's thread.
     pub(crate) door_us: Option<Quantiles>,
-    /// The part of one core the engines' turns took: all replicas' together.
-    pub(crate) engine_cores: f64,
+    /// Cores kept busy while the creates arrived.
     pub(crate) busy_cores: Busy,
     pub(crate) messages: Messages,
     /// Creates more than one node admitted, and attempts the scheduler went on without.
@@ -320,7 +319,6 @@ impl CellReport {
             latency_ms,
             shapes,
             door_us: Quantiles::of(doors, 1e3),
-            engine_cores: ran.readings.total("turn_seconds") / ran.wall.as_secs_f64().max(1e-9),
             busy_cores: ran.busy,
             messages,
             admitted_twice: ran.tally.admitted_twice(),
@@ -449,7 +447,7 @@ impl CellReport {
         let mut text = format!(
             "{} nodes, {} replicas, {} time: {} of {} ready, {} failed, {} timed out, {} not sent\n\
              live nodes at least {}, backlog at most {}, {:.0} ready/s, p50 {:.1} ms, p99 {:.1} ms\n\
-             engines {:.3} cores; runtimes: schedulers {:.2}, nodes {:.2}, load {:.2} cores",
+             cores while creates arrived: engines {:.3}; runtimes: schedulers {:.2}, nodes {:.2}, load {:.2}",
             self.args.nodes,
             self.args.schedulers,
             self.time,
@@ -463,7 +461,7 @@ impl CellReport {
             self.throughput.ready_per_second,
             latency.p50,
             latency.p99,
-            self.engine_cores,
+            self.busy_cores.engines,
             self.busy_cores.schedulers,
             self.busy_cores.nodes,
             self.busy_cores.load,

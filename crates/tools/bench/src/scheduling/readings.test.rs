@@ -37,5 +37,5 @@ fn a_reading_counts_what_came_since_the_one_before() {
     assert_eq!(spread.p50, Some(0.01));
     // The largest is past the last bucket: no bound is known.
     assert_eq!(spread.p99, None);
-    assert!((since.total("wait_seconds") - 0.515).abs() < 1e-6);
+    assert!((spread.total - 0.515).abs() < 1e-6);
 }

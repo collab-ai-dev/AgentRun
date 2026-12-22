@@ -146,15 +146,6 @@ impl Readings {
             .sum()
     }
 
-    /// The sum of a family's observations, over its labels.
-    pub(crate) fn total(&self, family: &str) -> f64 {
-        self.spreads
-            .iter()
-            .filter(|(name, _)| name.split('{').next() == Some(family))
-            .map(|(_, spread)| spread.total)
-            .sum()
-    }
-
     pub(crate) fn gauge(&self, name: &str) -> i64 {
         self.gauges.get(name).copied().unwrap_or_default()
     }
