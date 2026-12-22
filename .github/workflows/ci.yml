@@ -73,8 +73,12 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'package-lock.json') }}
       - name: Every gate but the upstream tests (the upstream job) and the third-party policy (the deny job)
         shell: bash
+        # The musl cross-check needs a musl C compiler, which the macOS image has none of: the Linux
+        # runner checks the same targets.
         run: |
-          gates=$(python3 scripts/verify.py --list | sed 's/ (skippable)$//' | grep -vxF -e upstream-tests -e cargo-deny | paste -sd, -)
+          elsewhere=(-e upstream-tests -e cargo-deny)
+          if [[ "$RUNNER_OS" == macOS ]]; then elsewhere+=(-e musl); fi
+          gates=$(python3 scripts/verify.py --list | sed 's/ (skippable)$//' | grep -vxF "${elsewhere[@]}" | paste -sd, -)
           python3 scripts/verify.py --only "$gates"
 
   upstream:
@@ -93,6 +97,10 @@ jobs:
           sudo modprobe tun || true
           ls -l /dev/kvm /dev/net/tun
           sudo -n true
+      - name: libseccomp, which Firecracker's own binary links
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libseccomp-dev
       - name: Toolchain (pinned by rust-toolchain.toml; each subtree's own pin installs on first use)
         run: rustup show active-toolchain || rustup toolchain install
       - uses: actions/cache@v4
