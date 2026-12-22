@@ -4,7 +4,7 @@ use crate::test_support::{
     self, MEMORY, SANDBOX, VCPU, full_report, held, occupancy, tenant, tenants_digest,
 };
 
-fn catalog() -> Catalog {
+fn catalog() -> Arc<Catalog> {
     Inventory::decode(&test_support::inventory("node-a", 1), None)
         .unwrap()
         .catalog
@@ -264,7 +264,7 @@ fn holdings_and_warm_stock_move_by_their_digests() {
             .flags
             .realized
     );
-    assert_eq!(state.warm().count(), 1);
+    assert_eq!(state.warm().len(), 1);
 
     let mut report = change(2, 1);
     report.holdings = Some(facts::HoldingsSection {
@@ -284,7 +284,7 @@ fn holdings_and_warm_stock_move_by_their_digests() {
     applied(state.apply(&report, &catalog, &mut dictionaries).unwrap());
     assert!(state.holdings().unwrap().templates.is_empty());
     assert_eq!(state.holdings().unwrap().revision, 4);
-    assert_eq!(state.warm().count(), 0);
+    assert_eq!(state.warm().len(), 0);
 }
 
 #[test]

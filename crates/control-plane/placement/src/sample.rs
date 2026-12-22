@@ -1,23 +1,29 @@
 //! The sample a create ranks, and the census its shape's pressure observes.
 //!
 //! A create looks at a sample, not every node: a pseudo-random walk of the node list picked by
-//! the operation applies the filters and stops at the fourth node that can host the create now,
-//! or at the end of the list. A create ranks the whole list when the list holds 16 nodes or
+//! the operation applies the filters and stops once it found what the create can use, or at the
+//! end of the list. What that is, its [`Reach`] says: nodes with room now for one that is sent at
+//! once, any node that could ever hold it for one that leaves tickets, so a cell without room is
+//! not read whole for each create. A create ranks the whole list when the list holds 16 nodes or
 //! fewer, names a memory image, or builds stock. A create that names a template walks the
-//! template's holders first until it has found the sample size of them, then walks the list.
+//! template's holders first, then the list without them.
+//!
+//! "No node can ever hold it" is an answer only of a walk that reached the end.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
 use agentrun_scheduling::{
     Assessment, AttemptSummary, CENSUS_NODES, CENSUS_WHOLE_BELOW_FEASIBLE,
-    CENSUS_WHOLE_BELOW_IMMEDIATE, Census, CreateDemand, NodeContext, NodeKey, NodeSnapshot,
-    PlacementSettings, SAMPLE_IMMEDIATE, SampleWalk, Selection, Selector, Standing, Subject,
-    UnixMs, assess, ranks_whole_list,
+    CENSUS_WHOLE_BELOW_IMMEDIATE, Census, CreateDemand, HOLDERS_WITHIN, Need, NodeContext, NodeKey,
+    NodeSnapshot, NodeTraits, PlacementSettings, Reach, ResourceVector, SampleWalk, Selection,
+    Selector, Subject, UnixMs, assess, catalog_agrees, ranks_whole_list, settled_by_traits,
+    unmet_constraint, unmet_trait,
 };
 
 use crate::board::FaultBoard;
 use crate::claims::InFlightClaims;
+use crate::metrics::{PLACEMENT_METRICS, WalkEnd};
+use crate::nodes::{Ask, NodeList};
 
 /// What a sample reads besides the node list.
 #[derive(Clone, Copy, Debug)]
@@ -43,134 +49,306 @@ pub struct Probe<'a> {
     pub carried: &'a [Subject],
 }
 
+/// What a create's walk came to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sample {
+    /// What the create does.
+    pub selection: Selection,
+    /// How many nodes it looked at.
+    pub looked: usize,
+    /// How it ended.
+    pub end: WalkEnd,
+}
+
 /// Assesses one node for one create.
 pub fn assess_node(node: &NodeSnapshot, probe: &Probe<'_>, lookup: &Lookup<'_>) -> Assessment {
-    let claims = lookup.claims.sum(&node.key, lookup.now);
+    let nothing = ResourceVector::new();
+    let held = lookup.claims.held(&node.key);
     let refusals = &*node.refusals;
+    let (gate, band) =
+        lookup
+            .board
+            .look(&node.key, probe.carried, node.holdings_revision, lookup.now);
+    let stock = probe.demand.stock_key.map(|key| {
+        (
+            lookup.claims.stock_sent(&node.key, key, lookup.now),
+            lookup.claims.stock_taken(&node.key, key, lookup.now),
+        )
+    });
+    let (stock_sent, stock_taken) = stock.unwrap_or_default();
     let context = NodeContext {
         now: lookup.now,
-        claims: &claims,
+        claims: held.as_deref().unwrap_or(&nothing),
         refusals,
-        band: lookup
-            .board
-            .band(&node.key, probe.carried, node.holdings_revision, lookup.now),
-        gate: lookup.board.gate(&node.key, lookup.now),
+        band,
+        gate,
         tried: probe.tried.contains(&node.key),
-        at_warm_ceiling: probe.demand.stock_key.is_some() && refusals.at_warm_ceiling(lookup.now),
-        stock_sent: probe.demand.stock_key.map_or(0, |key| {
-            lookup.claims.stock_sent(&node.key, key, lookup.now)
-        }),
-        stock_taken: probe.demand.stock_key.map_or(0, |key| {
-            lookup.claims.stock_taken(&node.key, key, lookup.now)
-        }),
+        at_warm_ceiling: stock.is_some() && refusals.at_warm_ceiling(lookup.now),
+        stock_sent,
+        stock_taken,
     };
     assess(node, &context, &probe.demand, lookup.settings)
 }
 
-/// The walk of one create over `nodes`: the selection, and how many nodes it looked at.
+/// One walk under way.
+struct Walk<'a> {
+    nodes: &'a NodeList,
+    probe: &'a Probe<'a>,
+    lookup: &'a Lookup<'a>,
+    selector: Selector,
+    looked: usize,
+}
+
+impl Walk<'_> {
+    fn look(&mut self, place: usize) {
+        let node = &self.nodes[place];
+        self.looked += 1;
+        self.selector.offer(
+            &self.probe.demand.operation,
+            &node.key,
+            assess_node(node, self.probe, self.lookup),
+        );
+    }
+
+    /// The holders of the create's template, until enough of them serve it: their places, in
+    /// order.
+    fn holders(&mut self, reach: Reach) -> Vec<usize> {
+        let mut visited = Vec::new();
+        let Some(template) = self.probe.demand.template_key else {
+            return visited;
+        };
+        let holders = self.nodes.holders(template);
+        for step in SampleWalk::new(&self.probe.demand.operation, 1, holders.len()) {
+            let found = match reach.need {
+                Need::Static => self.selector.usable_found(),
+                Need::Immediate | Need::ImmediateWithin(_) if visited.len() >= HOLDERS_WITHIN => {
+                    break;
+                }
+                Need::Immediate | Need::ImmediateWithin(_) => self.selector.immediate_found(),
+            };
+            if found >= reach.count {
+                break;
+            }
+            if let Some(place) = holders.place(step) {
+                visited.push(place);
+                self.look(place);
+            }
+        }
+        visited.sort_unstable();
+        visited
+    }
+
+    /// The list without the nodes in `visited`. Answers whether it ended before the list did.
+    fn list(&mut self, reach: Reach, visited: &[usize]) -> bool {
+        let usable_before = self.selector.usable_found();
+        let immediate_before = self.selector.immediate_found();
+        let looked_before = self.looked;
+        for place in SampleWalk::new(&self.probe.demand.operation, 0, self.nodes.len()) {
+            let usable = self.selector.usable_found() - usable_before;
+            let immediate = self.selector.immediate_found() - immediate_before;
+            let looked = self.looked - looked_before;
+            let served = match reach.need {
+                Need::Static => true,
+                Need::Immediate => immediate >= reach.count,
+                Need::ImmediateWithin(most) => immediate >= reach.count || looked >= most,
+            };
+            if served && usable >= reach.count {
+                return true;
+            }
+            if visited.binary_search(&place).is_err() {
+                self.look(place);
+            }
+        }
+        false
+    }
+}
+
+/// The walk of one create over `nodes`, as far as `reach` says.
 pub fn sample(
-    nodes: &[Arc<NodeSnapshot>],
+    nodes: &NodeList,
     probe: &Probe<'_>,
     lookup: &Lookup<'_>,
+    reach: Reach,
     attempts: AttemptSummary,
-) -> (Selection, usize) {
-    let mut selector = Selector::new();
+) -> Sample {
+    let mut walk = Walk {
+        nodes,
+        probe,
+        lookup,
+        selector: Selector::new(),
+        looked: 0,
+    };
     let whole = ranks_whole_list(
         nodes.len(),
         probe.demand.constraints.memory_image.is_some(),
         probe.demand.stock_key.is_some(),
     );
-    let mut walked = 0;
-    if whole {
-        for node in nodes {
-            selector.offer(assess_node(node, probe, lookup));
+    let end = if whole {
+        for place in 0..nodes.len() {
+            walk.look(place);
         }
-        return (selector.finish(attempts), nodes.len());
+        WalkEnd::Whole
+    } else {
+        let visited = walk.holders(reach);
+        if walk.list(reach, &visited) {
+            WalkEnd::Found
+        } else {
+            WalkEnd::Exhausted
+        }
+    };
+    PLACEMENT_METRICS
+        .nodes_assessed_total
+        .add(walk.looked as u64);
+    PLACEMENT_METRICS.walks_total.with(end).inc();
+    Sample {
+        selection: walk.selector.finish(attempts),
+        looked: walk.looked,
+        end,
     }
-    let mut visited = vec![false; nodes.len()];
-    if let Some(template) = probe.demand.template_key {
-        let holders: Vec<usize> = nodes
-            .iter()
-            .enumerate()
-            .filter(|(_, node)| {
-                node.holdings
-                    .as_ref()
-                    .is_some_and(|holdings| holdings.contains_key(template))
-            })
-            .map(|(index, _)| index)
-            .collect();
-        for step in SampleWalk::new(&probe.demand.operation, 1, holders.len()) {
-            if selector.immediate_found() >= SAMPLE_IMMEDIATE {
-                break;
-            }
-            let index = holders[step];
-            visited[index] = true;
-            walked += 1;
-            selector.offer(assess_node(&nodes[index], probe, lookup));
-        }
-    }
-    let found_before = selector.immediate_found();
-    for index in SampleWalk::new(&probe.demand.operation, 0, nodes.len()) {
-        if selector.immediate_found() >= found_before + SAMPLE_IMMEDIATE {
-            break;
-        }
-        if visited[index] {
-            continue;
-        }
-        walked += 1;
-        selector.offer(assess_node(&nodes[index], probe, lookup));
-    }
-    (selector.finish(attempts), walked)
 }
 
-/// The census a grant's shape observes: up to [`CENSUS_NODES`] nodes, or every node where few
-/// could host the shape; a sampled census is scaled to the whole list.
+/// How many kinds of node a census keeps the verdict of: a cell whose nodes are all of a kind of
+/// their own costs no search.
+const VERDICTS: usize = 16;
+
+/// Whether the nodes of each kind can serve a create at all. Nodes of one kind share their
+/// traits, so it is asked once for each.
+struct Verdicts<'a> {
+    demand: &'a CreateDemand<'a>,
+    settled: bool,
+    last: Option<(usize, bool)>,
+    known: Vec<(usize, bool)>,
+}
+
+impl<'a> Verdicts<'a> {
+    fn new(demand: &'a CreateDemand<'a>) -> Self {
+        Verdicts {
+            demand,
+            settled: settled_by_traits(demand.constraints),
+            last: None,
+            known: Vec::new(),
+        }
+    }
+
+    fn serve(&mut self, nodes: &NodeList, place: usize) -> bool {
+        let kind = nodes.traits_at(place);
+        let verdict = match self.last {
+            Some((last, verdict)) if last == kind => verdict,
+            _ => {
+                let known = self.known.iter().find(|(known, _)| *known == kind);
+                let verdict = match known {
+                    Some((_, verdict)) => *verdict,
+                    None => {
+                        let verdict = self.kind_serves(&nodes[place].traits);
+                        if self.known.len() < VERDICTS {
+                            self.known.push((kind, verdict));
+                        }
+                        verdict
+                    }
+                };
+                self.last = Some((kind, verdict));
+                verdict
+            }
+        };
+        verdict
+            && (self.settled
+                || unmet_constraint(
+                    &nodes[place],
+                    self.demand.constraints,
+                    self.demand.template_key,
+                )
+                .is_none())
+    }
+
+    fn kind_serves(&self, traits: &NodeTraits) -> bool {
+        traits.domain == *self.demand.domain
+            && catalog_agrees(&traits.catalog, self.demand.meanings)
+            && (!self.settled || unmet_trait(traits, self.demand.constraints).is_none())
+    }
+}
+
+/// What a census counted.
+#[derive(Clone, Copy, Debug, Default)]
+struct Count {
+    feasible: u64,
+    immediate: u64,
+    copies: u64,
+}
+
+impl Count {
+    fn of(
+        places: impl Iterator<Item = usize>,
+        nodes: &NodeList,
+        ask: &Ask<'_>,
+        verdicts: &mut Verdicts<'_>,
+    ) -> Self {
+        let mut count = Count::default();
+        for place in places {
+            let Some(copies) = nodes.copies(place, ask) else {
+                continue;
+            };
+            if !verdicts.serve(nodes, place) {
+                continue;
+            }
+            count.feasible += 1;
+            count.immediate += u64::from(copies > 0);
+            count.copies = count.copies.saturating_add(copies);
+        }
+        count
+    }
+
+    fn scaled(self, total: usize, looked: usize) -> Self {
+        let scale = |value: u64| {
+            u64::try_from(u128::from(value) * total as u128 / looked as u128).unwrap_or(u64::MAX)
+        };
+        Count {
+            feasible: scale(self.feasible),
+            immediate: scale(self.immediate),
+            copies: scale(self.copies),
+        }
+    }
+}
+
+/// The census a grant's shape observes: how many nodes could host the create, how many have room
+/// for it and for how many copies, as their reports say. What this replica has on its way and
+/// what nodes refused are not in it: a refusal reaches the pressure as its own signal.
+///
+/// It counts [`CENSUS_NODES`] nodes and scales them to the list. Where few of those could host
+/// the shape a guess says little, and every node is counted.
 pub fn census(
-    nodes: &[Arc<NodeSnapshot>],
-    probe: &Probe<'_>,
-    lookup: &Lookup<'_>,
+    nodes: &NodeList,
+    demand: &CreateDemand<'_>,
     membership: usize,
     parked: u64,
 ) -> Census {
-    let mut census = Census {
+    let ask = nodes.ask(demand.request);
+    let mut verdicts = Verdicts::new(demand);
+    let total = nodes.len();
+    let sampled = (total > CENSUS_NODES && demand.constraints.pinned_node.is_none())
+        .then(|| {
+            let walk = SampleWalk::new(&demand.operation, 2, total).take(CENSUS_NODES);
+            Count::of(walk, nodes, &ask, &mut verdicts)
+        })
+        .filter(|count| {
+            count.feasible as usize >= CENSUS_WHOLE_BELOW_FEASIBLE
+                && count.immediate as usize >= CENSUS_WHOLE_BELOW_IMMEDIATE
+        })
+        .map(|count| count.scaled(total, CENSUS_NODES));
+    let count = sampled.unwrap_or_else(|| {
+        let places = match &demand.constraints.pinned_node {
+            Some(pinned) => nodes.places_of(pinned),
+            None => 0..total,
+        };
+        Count::of(places, nodes, &ask, &mut verdicts)
+    });
+    Census {
+        fit_slots: count.copies,
         parked,
+        listed: total as u64,
         membership: membership as u64,
-        ..Census::default()
-    };
-    let mut listed = 0u64;
-    for index in SampleWalk::new(&probe.demand.operation, 2, nodes.len()) {
-        if listed as usize >= CENSUS_NODES
-            && census.feasible as usize >= CENSUS_WHOLE_BELOW_FEASIBLE
-            && census.immediate as usize >= CENSUS_WHOLE_BELOW_IMMEDIATE
-        {
-            break;
-        }
-        listed += 1;
-        let node = &nodes[index];
-        let Assessment::Feasible(candidate) = assess_node(node, probe, lookup) else {
-            continue;
-        };
-        census.feasible += 1;
-        if candidate.standing == Standing::Immediate {
-            census.immediate += 1;
-            let room = node
-                .free
-                .saturating_sub(&lookup.claims.sum(&node.key, lookup.now));
-            census.fit_slots += probe.demand.request.copies_in(&room).unwrap_or(0);
-        }
+        immediate: count.immediate,
+        feasible: count.feasible,
     }
-    let total = nodes.len() as u64;
-    if listed > 0 && listed < total {
-        let scale = |value: u64| {
-            u64::try_from(u128::from(value) * u128::from(total) / u128::from(listed))
-                .unwrap_or(u64::MAX)
-        };
-        census.fit_slots = scale(census.fit_slots);
-        census.immediate = scale(census.immediate);
-        census.feasible = scale(census.feasible);
-    }
-    census.listed = total;
-    census
 }
 
 #[cfg(test)]

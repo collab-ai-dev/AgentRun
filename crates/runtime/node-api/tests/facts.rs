@@ -147,11 +147,17 @@ async fn a_stream_opens_with_the_inventory_a_full_report_and_a_roster_reset() {
     assert_eq!(inventory.tag, node.tag());
     assert!(
         inventory
+            .traits
             .capabilities
             .contains(&"backend.simulated".to_owned())
     );
-    assert!(inventory.capabilities.contains(&"virt.hardware".to_owned()));
-    assert_eq!(inventory.root_realizations, ["assembled"]);
+    assert!(
+        inventory
+            .traits
+            .capabilities
+            .contains(&"virt.hardware".to_owned())
+    );
+    assert_eq!(inventory.traits.root_realizations, ["assembled"]);
     let FactEvent::State(changes) = stream.next().await else {
         panic!("then a full report");
     };
@@ -508,14 +514,18 @@ async fn the_inventory_names_the_origin_the_restore_format_and_the_peer_key_and_
         panic!("the first fact is the inventory");
     };
     assert_eq!(decoded.tag, tag);
-    assert_eq!(decoded.origins, ["origin-a"], "the configured origin, once");
     assert_eq!(
-        decoded.restore_formats.len(),
+        decoded.traits.origins,
+        ["origin-a"],
+        "the configured origin, once"
+    );
+    assert_eq!(
+        decoded.traits.restore_formats.len(),
         1,
         "the driver's restore format"
     );
     assert!(
-        !decoded.cpu_templates.is_empty(),
+        !decoded.traits.cpu_templates.is_empty(),
         "the driver's CPU templates"
     );
     let FactEvent::State(changes) = stream.next().await else {
@@ -528,7 +538,7 @@ async fn the_inventory_names_the_origin_the_restore_format_and_the_peer_key_and_
         .expect("a node with a holdings source states them");
     assert!(holdings.templates.contains_key("t0a1b2c3/base@1"));
     assert_eq!(state.images().map(|images| images.len()), Some(0));
-    assert_eq!(state.warm().count(), 0);
+    assert_eq!(state.warm().len(), 0);
 }
 
 /// A stream of a node whose beat is a minute away: what it says before is said of a change.

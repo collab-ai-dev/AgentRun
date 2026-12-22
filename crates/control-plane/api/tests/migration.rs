@@ -5,15 +5,13 @@
 
 mod support;
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use agentrun_identity::SandboxId;
 use agentrun_scheduling::{
-    DISK, DomainId, MEMORY, NATIVE_NETWORK_SLOTS, NodeSnapshot, PressureLevel, ResourceVector,
-    SANDBOX, VCPU,
+    DISK, MEMORY, NATIVE_NETWORK_SLOTS, NodeSnapshot, ResourceVector, SANDBOX, VCPU,
 };
 use axum::http::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -88,35 +86,13 @@ fn stated(node: &FakeNode, disk_mib: u64) -> Arc<NodeSnapshot> {
         .unwrap()
     };
     Arc::new(NodeSnapshot {
-        key: node.key(),
-        domain: DomainId::default_domain(),
-        kind: None,
-        tag: agentrun_identity::NodeTag::from_value(1).unwrap(),
-        live: true,
-        placeable: true,
-        operator_drain: false,
-        capabilities: Vec::new(),
-        cpu_templates: Vec::new(),
-        restore_formats: Vec::new(),
-        origins: Vec::new(),
-        memory_backends: Vec::new(),
-        withdrawn_memory_backends: Vec::new(),
-        root_realizations: Vec::new(),
-        withdrawn_root_realizations: Vec::new(),
-        agent_wire_majors: Vec::new(),
-        mounts: Vec::new(),
-        catalog: Vec::new(),
-        allocatable: vector(1 << 20),
         free: vector(disk_mib),
-        pressure: PressureLevel::Normal,
-        traffic_degraded: false,
-        holdings: None,
-        holdings_revision: 1,
-        images: BTreeMap::new(),
-        capacity_revision: 1,
-        host_memory: None,
-        warm_stock: BTreeMap::new(),
-        refusals: std::sync::Arc::default(),
+        ..NodeSnapshot::open(
+            node.key(),
+            agentrun_identity::NodeTag::from_value(1).unwrap(),
+            Arc::default(),
+            vector(1 << 20),
+        )
     })
 }
 

@@ -228,6 +228,11 @@ enum Step {
         node: usize,
         draining: bool,
     },
+    /// The node holds the templates of the mask: the first two realized, the others by name.
+    Holds {
+        node: usize,
+        mask: u8,
+    },
     BadBase(usize),
     Heard(usize),
     Advance(u64),
@@ -261,6 +266,7 @@ fn step() -> impl Strategy<Value = Step> {
         }),
         (0..3usize, 0..3usize).prop_map(|(node, tenant)| Step::Remove { node, tenant }),
         (0..3usize, any::<bool>()).prop_map(|(node, draining)| Step::Drain { node, draining }),
+        (0..3usize, 0..16u8).prop_map(|(node, mask)| Step::Holds { node, mask }),
         (0..3usize).prop_map(Step::BadBase),
         (0..3usize).prop_map(Step::Heard),
         (0..9_000u64).prop_map(Step::Advance),
@@ -301,6 +307,28 @@ fn dict() -> Vec<facts::TenantDictEntry> {
             tenant_id: tenant(t).to_string(),
         })
         .collect()
+}
+
+const TEMPLATES: [&str; 4] = ["t/a@1", "t/b@1", "t/c@1", "t/d@1"];
+
+fn holding(template: usize) -> facts::TemplateHolding {
+    facts::TemplateHolding {
+        template: TEMPLATES[template].to_owned(),
+        identity_digest: format!("sha256:{}", "a".repeat(64)),
+        realized: template < 2,
+        ..facts::TemplateHolding::default()
+    }
+}
+
+fn holding_hash(held: &facts::TemplateHolding) -> u64 {
+    use agentrun_fact_wire::digest::{holding_entry_hash, readiness_byte};
+    let readiness = readiness_byte(false, false, held.realized, false, false, false);
+    holding_entry_hash(&held.template, &held.identity_digest, readiness)
+}
+
+/// A list as its values were when it was taken.
+fn copied(list: &crate::nodes::NodeList) -> Vec<NodeSnapshot> {
+    list.iter().map(|node| (**node).clone()).collect()
 }
 
 fn run(view: &mut FedView, model: &mut Model, now: &mut u64, step: &Step) {
@@ -450,6 +478,40 @@ fn run(view: &mut FedView, model: &mut Model, now: &mut u64, step: &Step) {
             };
             let _ = view.apply(&key, &FactPayload::state(report), at);
         }
+        Step::Holds { node, mask } => {
+            let key = node_key(*node);
+            let Some(state) = view.state(&key).filter(|state| state.is_initialized()) else {
+                return;
+            };
+            let held = |template: &usize| mask & (1 << template) != 0;
+            let removed = state.holdings().map_or(Vec::new(), |holdings| {
+                (0..4)
+                    .filter(|template| !held(template))
+                    .map(|template| TEMPLATES[template].to_owned())
+                    .filter(|template| holdings.templates.contains_key(template.as_str()))
+                    .collect()
+            });
+            let revision = state.holdings().map_or(0, |holdings| holdings.revision) + 1;
+            let upserts: Vec<_> = (0..4).filter(held).map(holding).collect();
+            let mut digest = 0u64;
+            for held in &upserts {
+                digest = digest.wrapping_add(holding_hash(held));
+            }
+            let report = facts::StateReport {
+                state_seq: state.state_seq() + 1,
+                base_seq: state.state_seq(),
+                beat_seq: state.state_seq() + 1,
+                holdings: Some(facts::HoldingsSection {
+                    revision,
+                    upserts,
+                    removed,
+                    digest,
+                }),
+                ..facts::StateReport::default()
+            };
+            let fed = view.apply(&key, &FactPayload::state(report), at);
+            assert!(matches!(fed, Ok(Fed::Taken)), "{fed:?}");
+        }
         Step::BadBase(node) => {
             let report = facts::StateReport {
                 state_seq: 1_000,
@@ -472,17 +534,42 @@ proptest! {
 
     #[test]
     fn the_view_kept_in_place_equals_the_view_built_whole(
-        steps in proptest::collection::vec(step(), 1..80),
+        // Whether a round takes the list after the step: what moved before then adds up.
+        steps in proptest::collection::vec((step(), any::<bool>()), 1..80),
     ) {
         let mut view = view();
         view.set_membership((0..3).map(node_key).collect());
         let mut model = Model::new();
         let mut now = 0;
-        for step in &steps {
+        let mut held = Vec::new();
+        for (step, takes) in &steps {
             run(&mut view, &mut model, &mut now, step);
             prop_assert_eq!(view.totals(), &view.rebuild_totals(), "after {:?}", step);
-            let kept: Vec<NodeSnapshot> = view.nodes().iter().map(|node| (**node).clone()).collect();
-            prop_assert_eq!(kept, view.nodes_rebuilt(), "after {:?}", step);
+            if !takes {
+                continue;
+            }
+            let list = view.nodes();
+            prop_assert_eq!(copied(&list), view.nodes_rebuilt(), "after {:?}", step);
+            for template in TEMPLATES {
+                let holders = list.holders(template);
+                let mut places: Vec<usize> =
+                    (0..holders.len()).filter_map(|index| holders.place(index)).collect();
+                places.sort_unstable();
+                let scan: Vec<usize> = (0..list.len())
+                    .filter(|place| {
+                        let holdings = list[*place].holdings.as_ref();
+                        holdings
+                            .and_then(|held| held.get(template))
+                            .is_some_and(|held| held.flags.realized)
+                    })
+                    .collect();
+                prop_assert_eq!(places, scan, "{} after {:?}", template, step);
+            }
+            held.push((copied(&list), list));
+        }
+        // Whoever held a list has the nodes it was given.
+        for (was, list) in held {
+            prop_assert_eq!(was, copied(&list));
         }
     }
 }

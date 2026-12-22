@@ -294,3 +294,31 @@ fn the_mechanism_follows_pressure_size_and_stock() {
     };
     assert_eq!(mechanism(&scarce_stock, &no_offers), Mechanism::Declined);
 }
+
+#[test]
+fn a_walk_goes_as_far_as_its_mechanism_has_a_use_for() {
+    let settings = PlacementSettings::default();
+    let of =
+        |pressure, vcpus, settings: &PlacementSettings| reach(pressure, vcpus, 1_024, settings);
+    let four = |need| Reach { need, count: 4 };
+    assert_eq!(of(Pressure::Low, 2, &settings), four(Need::Immediate));
+    assert_eq!(of(Pressure::Suspect, 2, &settings), four(Need::Immediate));
+    // Three tickets, and a choice among four nodes for them.
+    assert_eq!(of(Pressure::High, 2, &settings), four(Need::Static));
+    let large = settings.large_above_vcpus + 1;
+    for pressure in [Pressure::Low, Pressure::High] {
+        assert_eq!(
+            of(pressure, large, &settings),
+            Reach {
+                need: Need::ImmediateWithin(LARGE_WITHIN),
+                count: 8,
+            }
+        );
+    }
+    // Without offers a node without room serves nothing.
+    let without = PlacementSettings {
+        offers_enabled: false,
+        ..settings
+    };
+    assert_eq!(of(Pressure::High, large, &without), four(Need::Immediate));
+}

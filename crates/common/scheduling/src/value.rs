@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use agentrun_identity::{InstanceId, NodeId};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -48,6 +49,12 @@ thread_local! {
 }
 
 static DOMAINS: Names = Names::new(&MET);
+
+impl Default for DomainId {
+    fn default() -> Self {
+        DomainId::default_domain()
+    }
+}
 
 impl DomainId {
     /// The domain of a node that names none.
@@ -157,18 +164,23 @@ pub const MAX_WARM_KEY_TEXT_LEN: usize = 240;
 /// `agentrun_domain::WarmKey`; its canonical text (`WarmKey::as_str`) always makes a
 /// `WarmKeyText`, so `WarmKeyText::parse(key.as_str())` is the conversion.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct WarmKeyText(Box<str>);
+pub struct WarmKeyText(Arc<str>);
 
 impl WarmKeyText {
     /// Parses a warm key's text.
     pub fn parse(text: &str) -> Result<Self> {
+        Self::parse_shared(text.into())
+    }
+
+    /// Parses a warm key's text and keeps the copy it is given.
+    pub fn parse_shared(text: Arc<str>) -> Result<Self> {
         if text.is_empty() || text.len() > MAX_WARM_KEY_TEXT_LEN {
             return invalid("warm key", "not 1 to 240 bytes");
         }
         if !text.bytes().all(|byte| byte.is_ascii_graphic()) {
             return invalid("warm key", "a byte that is not printable ASCII");
         }
-        Ok(WarmKeyText(text.into()))
+        Ok(WarmKeyText(text))
     }
 
     /// The key's text.

@@ -8,11 +8,12 @@
 use std::sync::Arc;
 
 use agentrun_api::models as public;
+use agentrun_cp_placement::nodes::NodeList;
 use agentrun_domain::{IdempotencyKey, PageLimit};
 use agentrun_error::PublicCode;
 use agentrun_identity::{DigestRoute, TemplateName, TenantId};
 use agentrun_internal_api::models as internal;
-use agentrun_scheduling::{HoldingFlags, NodeSnapshot};
+use agentrun_scheduling::{Holding, SharedMap};
 use base64::Engine as _;
 use http::{Method, StatusCode};
 
@@ -297,7 +298,7 @@ pub fn template_version(record: &internal::StoreTemplateRecord) -> Result<public
 /// level and settled form of its latest version, from the holdings they last reported.
 fn distribution(
     record: &internal::StoreTemplateRecord,
-    nodes: &[Arc<NodeSnapshot>],
+    nodes: &NodeList,
 ) -> Result<public::TemplateDistribution> {
     let level: Option<public::DistributionLevel> = record
         .distribution
@@ -349,19 +350,15 @@ impl Held {
     fn of<'a>(
         artifact: &str,
         level: Option<public::DistributionLevel>,
-        nodes: impl IntoIterator<
-            Item = (
-                &'a str,
-                Option<&'a std::collections::BTreeMap<String, HoldingFlags>>,
-            ),
-        >,
+        nodes: impl IntoIterator<Item = (&'a str, Option<&'a SharedMap<Arc<str>, Holding>>)>,
     ) -> Self {
         let mut sets: [std::collections::BTreeSet<&str>; 6] = Default::default();
         let full = level == Some(public::DistributionLevel::Full);
         for (node, holdings) in nodes {
-            let Some(flags) = holdings.and_then(|holdings| holdings.get(artifact)) else {
+            let Some(held) = holdings.and_then(|holdings| holdings.get(artifact)) else {
                 continue;
             };
+            let flags = held.flags;
             let whole = flags.encoded || flags.realized;
             for (index, holds) in [
                 flags.head,
@@ -1133,7 +1130,7 @@ impl Resources {
         caller: &TenantCaller,
         owner: &str,
         name: &str,
-        nodes: &[Arc<NodeSnapshot>],
+        nodes: &NodeList,
     ) -> Result<Answer> {
         let record = self.template(caller, owner, name, None).await?;
         Answer::ok(&distribution(&record, nodes)?)
@@ -1147,7 +1144,7 @@ impl Resources {
         name: &str,
         request: Option<public::TemplateDistributionRequest>,
         key: &IdempotencyKey,
-        nodes: &[Arc<NodeSnapshot>],
+        nodes: &NodeList,
     ) -> Result<Answer> {
         check_key(DigestRoute::TemplatesDistribution, &request, key)?;
         let template = Self::template_name(owner, name)?;

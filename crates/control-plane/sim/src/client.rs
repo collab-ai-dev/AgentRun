@@ -274,9 +274,8 @@ impl Simulation {
             .filter(|node| view.is_live(node))
             .filter(|node| {
                 view.state(node).is_some_and(|state| {
-                    state
-                        .warm()
-                        .any(|((t, k), stock)| *t == tenant && *k == key && stock.ready > 0)
+                    let held = state.warm().get(&(tenant, key.clone()));
+                    held.is_some_and(|stock| stock.ready > 0)
                 })
             })
             .cloned()

@@ -62,7 +62,7 @@ fn a_take_is_counted_once_whichever_of_its_answer_and_its_report_comes_first() {
     let mut view = testkit::open_view(1, 0, UnixMs(0));
     let node = testkit::key("node-0", 1);
     let claims = InFlightClaims::new();
-    let key = WarmKeyText::parse("k1").unwrap();
+    let key = (testkit::tenant(0), WarmKeyText::parse("k1").unwrap());
     let held = WarmHeld {
         node: node.clone(),
         key: "k1".to_owned(),
@@ -314,6 +314,6 @@ async fn a_dispatch_that_sends_nothing_holds_no_room() {
             "{result:?}"
         );
         assert!(heard.try_recv().is_err(), "told once");
-        assert_eq!(shared.claims.count(&testkit::key("node-0", 1), now), 0);
+        assert_eq!(shared.claims.count(&testkit::key("node-0", 1)), 0);
     }
 }

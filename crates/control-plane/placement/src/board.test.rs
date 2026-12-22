@@ -10,7 +10,7 @@ fn a_healthy_board_is_empty_and_open() {
     let board = FaultBoard::new();
     let node = key("node-a", 1);
     assert!(board.is_empty());
-    assert_eq!(board.band(&node, &[], 0, UnixMs(0)), FaultBand::CLEAR);
+    assert_eq!(board.look(&node, &[], 0, UnixMs(0)).1, FaultBand::CLEAR);
     assert_eq!(board.gate(&node, UnixMs(0)), Gate::Open);
     assert!(!board.take_trial(&node, UnixMs(0)));
 }
@@ -21,7 +21,7 @@ fn faults_trip_a_node_and_a_success_clears_its_entry() {
     let node = key("node-a", 1);
     board.weigh(&node, Answer::NoAnswer, &[], 0, UnixMs(0));
     assert_eq!(board.len(), 1);
-    assert_eq!(board.band(&node, &[], 0, UnixMs(0)).get(), 4);
+    assert_eq!(board.look(&node, &[], 0, UnixMs(0)).1.get(), 4);
     board.weigh(&node, Answer::NoAnswer, &[], 0, UnixMs(0));
     assert_eq!(board.gate(&node, UnixMs(0)), Gate::Trial);
     assert!(board.take_trial(&node, UnixMs(0)));
@@ -56,7 +56,7 @@ fn another_incarnation_replaces_the_entry() {
     );
     assert_eq!(board.len(), 1);
     assert_eq!(board.gate(&old, UnixMs(0)), Gate::Open);
-    assert_eq!(board.band(&new, &[], 0, UnixMs(0)).get(), 2);
+    assert_eq!(board.look(&new, &[], 0, UnixMs(0)).1.get(), 2);
     board.forget(&new.node_id);
     assert!(board.is_empty());
 }

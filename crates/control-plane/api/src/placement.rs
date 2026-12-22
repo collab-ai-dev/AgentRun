@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use agentrun_cp_placement::client::{Keyring, NodeDialer, NodeTarget};
 use agentrun_cp_placement::engine::{Outcome, PlaceRequest, Reason, Unplaceable};
-use agentrun_cp_placement::view::{NodeList, RangeInventory};
+use agentrun_cp_placement::nodes::NodeList;
+use agentrun_cp_placement::view::RangeInventory;
 pub use agentrun_cp_placement::worker::WarmHeld;
 use agentrun_cp_placement::worker::{Membership, PlacementWorker, Strays};
 use agentrun_identity::{InstanceId, OperationId, SandboxId, TenantId};
@@ -56,7 +57,7 @@ pub trait Placer: Send + Sync + std::fmt::Debug + 'static {
     /// The facts of each node the step's view holds (liveness, free room, origins, holdings);
     /// none where the step reads no facts.
     fn node_facts(&self) -> NodeList {
-        Arc::from([])
+        NodeList::default()
     }
 
     /// The provider inventory each node the step's view holds last stated; none where the step

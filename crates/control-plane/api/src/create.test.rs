@@ -236,11 +236,19 @@ fn a_startup_build_runs_on_the_node_with_the_most_memory_of_a_class_the_version_
     let small = node("nodea", Some(("fc", 1)), &["t1"], 2048);
     let large = node("nodeb", Some(("fc", 1)), &["t2"], 8192);
     let classless = node("nodec", None, &["t1"], 65536);
-    let picked = pick_build_node(&record, &[&small, &large, &classless], &[], 1024 * MIB).unwrap();
+    let picked = pick_build_node(
+        &record,
+        &[&small, &large, &classless],
+        &NodeList::default(),
+        1024 * MIB,
+    )
+    .unwrap();
     assert_eq!(picked.node_id, large.node_id);
-    let picked = pick_build_node(&record, &[&small, &large], &[], 4096 * MIB).unwrap();
+    let picked =
+        pick_build_node(&record, &[&small, &large], &NodeList::default(), 4096 * MIB).unwrap();
     assert_eq!(picked.node_id, large.node_id);
-    let refused = pick_build_node(&record, &[&small], &[], 4096 * MIB).unwrap_err();
+    let refused =
+        pick_build_node(&record, &[&small], &NodeList::default(), 4096 * MIB).unwrap_err();
     assert_eq!(
         refused.public_answer(OperationKind::Other).code,
         PublicCode::CapacityUnavailable
@@ -252,16 +260,21 @@ fn a_startup_build_runs_on_the_node_with_the_most_memory_of_a_class_the_version_
         .collect();
     let record = version(&full);
     let ninth = node("noded", Some(("fc", 1)), &["t9"], 8192);
-    let picked = pick_build_node(&record, &[&small, &ninth], &[], MIB).unwrap();
+    let picked = pick_build_node(&record, &[&small, &ninth], &NodeList::default(), MIB).unwrap();
     assert_eq!(
         picked.node_id, small.node_id,
         "t1 is held, t9 would be a ninth"
     );
-    let refused = pick_build_node(&record, &[&ninth], &[], MIB).unwrap_err();
+    let refused = pick_build_node(&record, &[&ninth], &NodeList::default(), MIB).unwrap_err();
     assert_eq!(
         refused.public_answer(OperationKind::Other).code,
         PublicCode::InvalidRequest
     );
+}
+
+/// The list the placement step keeps of these.
+fn list<const N: usize>(facts: [Arc<agentrun_scheduling::NodeSnapshot>; N]) -> NodeList {
+    facts.into_iter().collect()
 }
 
 /// The placement step's facts of `node`: placeable, reading `origins`, with `free_mib` free,
@@ -272,44 +285,24 @@ fn facts(
     free_mib: u64,
     held: Option<(&str, agentrun_scheduling::HoldingFlags)>,
 ) -> Arc<agentrun_scheduling::NodeSnapshot> {
-    let memory = ResourceVector::of(&[(MEMORY, free_mib * MIB)]).unwrap();
-    Arc::new(agentrun_scheduling::NodeSnapshot {
-        key: NodeKey::new(
-            node.node_id.clone(),
-            agentrun_identity::InstanceId::from_uuid(node.instance),
-        ),
-        domain: agentrun_scheduling::DomainId::default_domain(),
-        kind: None,
-        tag: agentrun_identity::NodeTag::from_value(1).unwrap(),
-        live: true,
-        placeable: true,
-        operator_drain: false,
-        capabilities: Vec::new(),
+    use agentrun_scheduling::{Holding, NodeSnapshot, NodeTraits};
+    let traits = NodeTraits {
         cpu_templates: node.cpu_templates.clone(),
-        restore_formats: Vec::new(),
         origins: origins.iter().map(|o| (*o).to_owned()).collect(),
-        memory_backends: Vec::new(),
-        withdrawn_memory_backends: Vec::new(),
-        root_realizations: Vec::new(),
-        withdrawn_root_realizations: Vec::new(),
-        agent_wire_majors: Vec::new(),
-        mounts: Vec::new(),
-        catalog: Vec::new(),
-        allocatable: memory.clone(),
-        free: memory,
-        pressure: agentrun_scheduling::PressureLevel::Normal,
-        traffic_degraded: false,
-        holdings: Some(
-            held.map(|(key, flags)| (key.to_owned(), flags))
-                .into_iter()
-                .collect(),
-        ),
-        holdings_revision: 1,
-        images: BTreeMap::new(),
-        capacity_revision: 1,
-        host_memory: None,
-        warm_stock: BTreeMap::new(),
-        refusals: std::sync::Arc::default(),
+        ..NodeTraits::default()
+    };
+    let held = held.map(|(key, flags)| (Arc::from(key), Holding { flags, hash: 0 }));
+    Arc::new(NodeSnapshot {
+        holdings: Some(held.into_iter().collect()),
+        ..NodeSnapshot::open(
+            NodeKey::new(
+                node.node_id.clone(),
+                agentrun_identity::InstanceId::from_uuid(node.instance),
+            ),
+            agentrun_identity::NodeTag::from_value(1).unwrap(),
+            Arc::new(traits),
+            ResourceVector::of(&[(MEMORY, free_mib * MIB)]).unwrap(),
+        )
     })
 }
 
@@ -332,20 +325,20 @@ fn a_startup_build_runs_nearest_the_template_s_bytes_then_on_the_most_free_memor
     let nodes = [&a, &b, &c];
 
     // The node that holds the template realized, though another has more free memory.
-    let view = [
+    let view = list([
         facts(&a, &["s3-main"], 8192, None),
         facts(&b, &["s3-main"], 2048, Some((&key, realized))),
         facts(&c, &["s3-main"], 4096, Some((&key, registered))),
-    ];
+    ]);
     let picked = pick_build_node(&record, &nodes, &view, 1024 * MIB).unwrap();
     assert_eq!(picked.node_id, b.node_id);
 
     // At one distance, the most free memory; the table's sold memory counts for nothing.
-    let view = [
+    let view = list([
         facts(&a, &["s3-main"], 2048, Some((&key, registered))),
         facts(&b, &["s3-main"], 3072, Some((&key, registered))),
         facts(&c, &["s3-main"], 1024, None),
-    ];
+    ]);
     let picked = pick_build_node(&record, &nodes, &view, 1024 * MIB).unwrap();
     assert_eq!(picked.node_id, b.node_id);
 
@@ -353,17 +346,17 @@ fn a_startup_build_runs_nearest_the_template_s_bytes_then_on_the_most_free_memor
     // placeable, and one the view does not show are not taken.
     let mut draining = (*facts(&a, &["s3-main"], 8192, Some((&key, realized)))).clone();
     draining.placeable = false;
-    let view = [
+    let view = list([
         Arc::new(draining),
         facts(&b, &["s3-other"], 8192, Some((&key, realized))),
         facts(&c, &["s3-main"], 512, Some((&key, realized))),
-    ];
+    ]);
     let refused = pick_build_node(&record, &nodes, &view, 1024 * MIB).unwrap_err();
     assert_eq!(
         refused.public_answer(OperationKind::Other).code,
         PublicCode::CapacityUnavailable
     );
-    let view = [facts(&c, &["s3-main"], 2048, None)];
+    let view = list([facts(&c, &["s3-main"], 2048, None)]);
     let picked = pick_build_node(&record, &[&a, &c], &view, 1024 * MIB).unwrap();
     assert_eq!(
         picked.node_id, c.node_id,
@@ -373,7 +366,7 @@ fn a_startup_build_runs_nearest_the_template_s_bytes_then_on_the_most_free_memor
     // Another incarnation of a node is not the node of the table.
     let mut old = a.clone();
     old.instance = agentrun_identity::Uuid::now_v7();
-    let view = [facts(&old, &["s3-main"], 8192, Some((&key, realized)))];
+    let view = list([facts(&old, &["s3-main"], 8192, Some((&key, realized)))]);
     assert!(pick_build_node(&record, &[&a], &view, 1024 * MIB).is_err());
 }
 

@@ -739,8 +739,8 @@ impl Placer for FakePlacer {
         self.drains.lock().get(node).copied()
     }
 
-    fn node_facts(&self) -> agentrun_cp_placement::view::NodeList {
-        self.facts.lock().clone().into()
+    fn node_facts(&self) -> agentrun_cp_placement::nodes::NodeList {
+        self.facts.lock().iter().cloned().collect()
     }
 }
 

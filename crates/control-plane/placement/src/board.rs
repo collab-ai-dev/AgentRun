@@ -104,23 +104,25 @@ impl FaultBoard {
         self.len() == 0
     }
 
-    /// A create's band at `node`: clear with one load in a healthy cell.
-    pub fn band(
+    /// The gate of `node` and the band it has for a create that carries `carried`: open and clear
+    /// with one load in a healthy cell, under one lock in any other.
+    pub fn look(
         &self,
         node: &NodeKey,
         carried: &[Subject],
         holdings_revision: u64,
         now: UnixMs,
-    ) -> FaultBand {
+    ) -> (Gate, FaultBand) {
+        let clear = (Gate::Open, FaultBand::CLEAR);
         if self.is_empty() {
-            return FaultBand::CLEAR;
+            return clear;
         }
         let shard = self.shard(&node.node_id).lock();
         shard
             .get(&node.node_id)
             .filter(|entry| entry.incarnation() == node.incarnation)
-            .map_or(FaultBand::CLEAR, |entry| {
-                entry.band(carried, holdings_revision, now)
+            .map_or(clear, |entry| {
+                (entry.gate(now), entry.band(carried, holdings_revision, now))
             })
     }
 

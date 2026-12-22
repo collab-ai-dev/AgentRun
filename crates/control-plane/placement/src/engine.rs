@@ -44,7 +44,7 @@ use crate::metrics::{
     StrayReason,
 };
 use crate::redeem::Redeem;
-use crate::sample::{Lookup, Probe, census};
+use crate::sample::census;
 use crate::track::{Filed, Track};
 use crate::view::{Cell, NodeList, NodeView, running_of};
 use agentrun_placement_wire::convert::{self, NodeRejection, NodeReply, Offer};
@@ -839,6 +839,11 @@ fn millis(ms: u64) -> Duration {
 
 /// How often the engine forgets idle shapes and expired claims.
 const KEEP_EVERY_MS: u64 = 1_000;
+
+/// The most shapes a round counts the cell for: creates that each pin a node of their own, or name
+/// an image of their own, share no count, and past this many a create goes by what was last seen
+/// of its request.
+const CENSUSES_PER_ROUND: usize = 32;
 
 /// The placement engine.
 #[derive(Debug)]
@@ -2558,7 +2563,7 @@ impl PlacementEngine {
     /// One admission round at `now`: both its halves, with the view held for the whole of it.
     pub fn round(&mut self, ctx: &mut Context<'_>, now: UnixMs) -> Result<()> {
         let cell = self.look(ctx, now);
-        self.admit(cell, ctx.board, ctx.claims, now)
+        self.admit(cell, now)
     }
 
     /// The half of a round that reads and keeps the view: ends what is over, and takes what
@@ -2601,17 +2606,11 @@ impl PlacementEngine {
 
     /// The half of a round that grants: it reads what [`PlacementEngine::look`] took and not the
     /// view, so reports go on being applied beside it.
-    pub fn admit(
-        &mut self,
-        cell: Option<Cell>,
-        board: &FaultBoard,
-        claims: &InFlightClaims,
-        now: UnixMs,
-    ) -> Result<()> {
+    pub fn admit(&mut self, cell: Option<Cell>, now: UnixMs) -> Result<()> {
         // 6. Load newly queued operations into the fairness, at most the queue load limit.
         self.load_pending(now);
         let admitted = match cell {
-            Some(cell) => self.grant(cell, board, claims, now),
+            Some(cell) => self.grant(cell, now),
             // No live node: everything waits.
             None => Ok(()),
         };
@@ -2699,13 +2698,7 @@ impl PlacementEngine {
         }
     }
 
-    fn grant(
-        &mut self,
-        cell: Cell,
-        board: &FaultBoard,
-        claims: &InFlightClaims,
-        now: UnixMs,
-    ) -> Result<()> {
+    fn grant(&mut self, cell: Cell, now: UnixMs) -> Result<()> {
         // 7. Read the live headroom and usage.
         self.unobserved.extend(cell.moved);
         self.fair
@@ -2737,7 +2730,7 @@ impl PlacementEngine {
         PLACEMENT_METRICS
             .grants_total
             .add(grants.grants.len() as u64);
-        let mut pressures: BTreeMap<ShapeDigest, (Pressure, bool)> = BTreeMap::new();
+        let mut pressures: AHashMap<ShapeDigest, (Pressure, bool)> = AHashMap::new();
         for grant in grants.grants {
             let Some(op) = self.operations.get(&grant.operation()) else {
                 continue;
@@ -2745,18 +2738,12 @@ impl PlacementEngine {
             let create = Arc::clone(&op.request);
             let of_shape = match pressures.get(&create.shape()) {
                 Some(known) => *known,
-                None => {
-                    let observed = self.observe_shape(
-                        &create,
-                        &cell.nodes,
-                        cell.membership,
-                        board,
-                        claims,
-                        now,
-                    );
+                None if pressures.len() < CENSUSES_PER_ROUND => {
+                    let observed = self.observe_shape(&create, &cell.nodes, cell.membership, now);
                     pressures.insert(create.shape(), observed);
                     observed
                 }
+                None => self.pressure_of(&create.request),
             };
             self.dispatch(grant, create, &cell.nodes, of_shape, now);
         }
@@ -2769,30 +2756,24 @@ impl PlacementEngine {
         create: &Create,
         nodes: &NodeList,
         membership: usize,
-        board: &FaultBoard,
-        claims: &InFlightClaims,
         now: UnixMs,
     ) -> (Pressure, bool) {
-        let probe = Probe {
-            demand: create.demand(&self.domain),
-            tried: &BTreeSet::new(),
-            carried: create.carried(),
-        };
-        let lookup = Lookup {
-            board,
-            claims,
-            settings: &self.settings,
-            now,
-        };
         let shape = &create.request;
-        let counted = census(nodes, &probe, &lookup, membership, self.parked(shape));
+        let demand = create.demand(&self.domain);
+        let counted = census(nodes, &demand, membership, self.parked(shape));
         // A shape no node can hold is refused by name: it says nothing of the room there is.
-        let pressure = if counted.feasible == 0 {
-            self.acquisition.pressure(shape)
-        } else {
-            self.acquisition.observe(shape, &counted, now)
-        };
-        (pressure, self.acquisition.is_calm(shape))
+        if counted.feasible > 0 {
+            self.acquisition.observe(shape, &counted, now);
+        }
+        self.pressure_of(shape)
+    }
+
+    /// The pressure of a shape as it was last observed, and whether it is calm.
+    fn pressure_of(&self, shape: &ResourceVector) -> (Pressure, bool) {
+        (
+            self.acquisition.pressure(shape),
+            self.acquisition.is_calm(shape),
+        )
     }
 
     fn load_pending(&mut self, now: UnixMs) {
@@ -3014,7 +2995,7 @@ impl PlacementEngine {
             create,
             tried: op.tried.clone(),
             summary: op.summary(),
-            nodes: Arc::clone(nodes),
+            nodes: nodes.clone(),
             pressure,
             calm,
             settings: self.settings,

@@ -16,6 +16,7 @@
 
 #![forbid(unsafe_code)]
 
+mod alike;
 pub mod codec;
 pub mod consumer;
 pub mod convert;
@@ -24,7 +25,6 @@ pub mod digest;
 mod error;
 pub mod inventory;
 pub mod roster;
-pub mod shared_map;
 pub mod state;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
@@ -37,12 +37,11 @@ pub use dictionary::{
 };
 pub use digest::{CanonicalRosterEntry, SetDigest};
 pub use error::{Error, Result};
-pub use inventory::{Catalog, Inventory, MountProvider};
+pub use inventory::{Catalog, Inventory};
 pub use roster::{RosterEntry, RosterOutcome, RosterView};
-pub use shared_map::SharedMap;
 pub use state::{
-    Changes, Counts, Dictionaries, Disk, DrainProgress, Gap, Holding, Holdings, Host, NodeState,
-    ReportOutcome, Totals, WarmStock,
+    Changes, Counts, Dictionaries, Disk, DrainProgress, Gap, Holdings, Host, NodeState,
+    ReportOutcome, Totals,
 };
 pub use version::FACT_PLANE;
 

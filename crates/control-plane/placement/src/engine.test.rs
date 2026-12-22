@@ -253,7 +253,7 @@ fn a_create_is_placed_directly_and_its_charge_settles_with_the_report() {
     assert_eq!(wire.budget_ms, 59_990);
     assert_eq!(wire.scheduler_instance_id, scheduler().to_string());
     assert_eq!(harness.engine.state(op), Some(OperationState::Committing));
-    assert_eq!(harness.claims.sum(&node, UnixMs(10)).get("memory"), 64);
+    assert_eq!(harness.claims.held(&node).unwrap().get("memory"), 64);
 
     let effects = harness.result(
         answered(op, dispatch, node.clone(), accepted(op, true, 5)),
@@ -278,7 +278,7 @@ fn a_create_is_placed_directly_and_its_charge_settles_with_the_report() {
         .unwrap();
     harness.round(40);
     assert_eq!(harness.engine.fairness().charge_phase(op), None);
-    assert!(harness.claims.sum(&node, UnixMs(40)).is_empty());
+    assert!(harness.claims.held(&node).is_none());
 }
 
 #[test]
@@ -298,7 +298,7 @@ fn a_refused_create_returns_to_the_queue_and_tries_another_node() {
     assert!(settled(&effects).is_none());
     assert_eq!(harness.engine.state(op), Some(OperationState::Queued));
     assert_eq!(harness.remembered(&first), 1);
-    assert!(harness.claims.sum(&first, UnixMs(20)).is_empty());
+    assert!(harness.claims.held(&first).is_none());
     let (_, _, second, wire) = try_create(&harness.round(30));
     assert_ne!(first, second);
     assert_eq!(wire.generation, 2);
@@ -314,6 +314,11 @@ fn stock_build(n: u8, key: &str) -> PlaceRequest {
 
 fn warm_key(text: &str) -> WarmKeyText {
     WarmKeyText::parse(text).unwrap()
+}
+
+/// The stock of the tenant [`stock_build`] builds for.
+fn stock_key(text: &str) -> agentrun_scheduling::StockKey {
+    (stock_build(1, text).tenant, warm_key(text))
 }
 
 /// Half full nodes, where a create goes to the fullest: what a pick adds to a node's use draws the
@@ -369,7 +374,7 @@ fn stock_builds_of_one_key_in_one_round_are_spread_over_the_nodes() {
         // Another key is spread on its own, and a pick counts for five seconds at most.
         let node = sent.keys().next().unwrap();
         let counted =
-            |key: &str, at: u64| harness.claims.stock_sent(node, &warm_key(key), UnixMs(at));
+            |key: &str, at: u64| harness.claims.stock_sent(node, &stock_key(key), UnixMs(at));
         assert_eq!(counted("k1", 5_009), 6);
         assert_eq!(counted("k1", 5_010), 0);
         assert_eq!(counted("k2", 11), 0);
@@ -391,7 +396,7 @@ fn a_take_s_replacement_goes_to_the_node_the_take_left_short() {
             // No report shows the take when its replacement is placed: the nodes read alike.
             harness
                 .claims
-                .take(&nodes[short], warm_key("k1"), 2, UnixMs(5));
+                .take(&nodes[short], stock_key("k1"), 2, UnixMs(5));
             harness
                 .engine
                 .submit(stock_build(1, "k1"), UnixMs(5))
@@ -428,7 +433,7 @@ fn a_refused_stock_build_ends_and_a_node_at_its_warm_ceiling_comes_last_for_the_
     // One attempt: whoever asked for the stock asks again later.
     assert_eq!(refused(&effects), Some(Err(&DECLINED)));
     assert_eq!(ledger(&effects), std::slice::from_ref(&first));
-    assert!(harness.claims.sum(&first, UnixMs(20)).is_empty());
+    assert!(harness.claims.held(&first).is_none());
     assert_eq!(harness.engine.fairness().charge_phase(op), None);
     // Builds of other keys are told by the mark.
     for n in 2..=8 {
@@ -643,7 +648,7 @@ fn a_take_that_finds_no_sandbox_spends_nothing_and_its_node_may_be_asked_again()
         let effects = harness.result(took(op, dispatch, &node, end(op)), 20);
         assert!(settled(&effects).is_none(), "{effects:?}");
         assert_eq!(harness.engine.state(op), Some(OperationState::Queued));
-        assert!(harness.claims.sum(&node, UnixMs(20)).is_empty());
+        assert!(harness.claims.held(&node).is_none());
         let (_, tickets, _) = tickets_of(&harness.round(30));
         assert_eq!(tickets[0].parts().node, node);
         assert_eq!(tickets[0].parts().generation.get(), 2);
@@ -2392,7 +2397,7 @@ fn a_create_never_sent_goes_back_to_the_queue_with_nothing_spent() {
         20,
     );
     assert!(settled(&effects).is_none());
-    assert!(harness.claims.sum(&node, UnixMs(20)).is_empty());
+    assert!(harness.claims.held(&node).is_none());
     // The same node is asked once its channel is back.
     let (_, dispatch, again, _) = try_create(&harness.round(30));
     assert_eq!(again, node);
@@ -2707,7 +2712,7 @@ fn a_node_whose_count_began_again_leaves_no_charge_waiting() {
         70,
     );
     assert_eq!(harness.charges(), 0);
-    assert!(harness.claims.sum(&node, UnixMs(70)).is_empty());
+    assert!(harness.claims.held(&node).is_none());
 
     // A create sent after the fall waits for its own report again.
     let (next, dispatch, _) = harness.sends(3, 80);
@@ -2737,13 +2742,13 @@ fn a_charge_and_its_claim_stay_until_a_report_reaches_the_create() {
         harness.beat(now);
         harness.round(now);
         assert_eq!(harness.charges(), 1, "round {round}");
-        let claimed = harness.claims.sum(&node, UnixMs(now));
+        let claimed = harness.claims.held(&node).unwrap();
         assert_eq!(claimed.get("memory"), 64, "round {round}");
     }
     harness.reports(&node, 2, 64, 2_100, false);
     harness.round(2_110);
     assert_eq!(harness.charges(), 0);
-    assert!(harness.claims.sum(&node, UnixMs(2_110)).is_empty());
+    assert!(harness.claims.held(&node).is_none());
 }
 
 // ---- what a round does with the nodes it knows

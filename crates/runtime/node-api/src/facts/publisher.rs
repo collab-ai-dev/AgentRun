@@ -13,7 +13,7 @@ use std::time::Duration;
 use agentrun_fact_wire::Inventory;
 use agentrun_fact_wire::node::v1 as facts;
 use agentrun_node::{Engine, LaneKind, PlacementActor};
-use agentrun_scheduling::{HoldingFlags, NodeSnapshot};
+use agentrun_scheduling::{Holding, HoldingFlags, NodeSnapshot};
 use agentrun_vmm_driver::Driver;
 use parking_lot::Mutex;
 use snafu::{OptionExt, ResultExt};
@@ -188,20 +188,28 @@ fn traits(inventory: &facts::NodeInventory, vitals: &Vitals) -> Result<NodeSnaps
             holdings
                 .templates
                 .keys()
-                .map(|template| (template.clone(), HoldingFlags::default()))
+                .map(|template| {
+                    let held = Holding {
+                        flags: HoldingFlags::default(),
+                        hash: 0,
+                    };
+                    (Arc::from(template.as_str()), held)
+                })
                 .collect()
         }),
         holdings_revision: vitals
             .holdings
             .as_ref()
             .map_or(0, |holdings| holdings.revision),
-        images: vitals
-            .images
-            .iter()
-            .filter_map(|(image, mapped)| {
-                Some((agentrun_identity::ArtifactId::parse(image).ok()?, *mapped))
-            })
-            .collect(),
+        images: Arc::new(
+            vitals
+                .images
+                .iter()
+                .filter_map(|(image, mapped)| {
+                    Some((agentrun_identity::ArtifactId::parse(image).ok()?, *mapped))
+                })
+                .collect(),
+        ),
         ..inventory.snapshot()
     })
 }

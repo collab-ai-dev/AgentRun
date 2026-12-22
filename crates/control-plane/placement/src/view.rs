@@ -8,8 +8,8 @@
 //! a report moves only the tenants it names. [`NodeView::rebuild_totals`] computes the same totals
 //! from scratch; the two are always equal.
 //!
-//! Each node's [`NodeSnapshot`] is a shared handle rebuilt only when the node changed, so a round
-//! takes the node list without copying what did not move.
+//! The [`NodeList`] a round places on is kept too: a node that changed is put in its place anew,
+//! and only one that comes or goes has the list made again.
 //!
 //! When a node was last heard outlives its channel ([`NodeView::last_heard`]): a channel that ends
 //! says nothing about the node, only silence does. The time of a frame is stamped through the
@@ -21,15 +21,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use agentrun_identity::TenantId;
 use agentrun_scheduling::{
-    DomainId, NodeKey, NodeSnapshot, RefusalMemory, ResourceVector, SANDBOX, UnixMs, WarmKeyText,
+    DomainId, Holding, NodeKey, NodeSnapshot, RefusalMemory, ResourceVector, SANDBOX, SharedMap,
+    UnixMs,
 };
 
+use crate::nodes::HolderIndex;
+pub use crate::nodes::NodeList;
 use crate::slot::Update;
 use agentrun_fact_wire::{DrainProgress, Facts, Inventory, NodeState};
-
-/// The nodes a round places on, in the order of their keys: shared handles, so a dispatch keeps
-/// the list it was granted under while the view goes on.
-pub type NodeList = Arc<[Arc<NodeSnapshot>]>;
 
 /// What admission reads of the view: taken once a round, and complete without it.
 #[derive(Clone, Debug)]
@@ -167,7 +166,10 @@ struct NodeEntry {
     fell_at: Option<UnixMs>,
     live: bool,
     refusals: Arc<RefusalMemory>,
-    snapshot: Option<Arc<NodeSnapshot>>,
+    /// Its number in the index of template holders.
+    ordinal: u32,
+    /// Where it stands in the kept list; none while it is not in it.
+    place: Option<usize>,
     /// Its provider inventory as last stated.
     range: Option<Arc<RangeInventory>>,
 }
@@ -191,7 +193,7 @@ impl NodeEntry {
         member
             && self.facts.is_open()
             && self.facts.inventory.as_ref().is_some_and(|inventory| {
-                inventory.domain == *domain
+                inventory.traits.domain == *domain
                     && now.since(self.pulse.at()) < silent_beats.saturating_mul(inventory.beat_ms)
             })
     }
@@ -217,8 +219,13 @@ pub struct NodeView {
     moved: BTreeSet<TenantId>,
     /// How many nodes are live.
     live: usize,
-    /// The node list as last built; none once a node of it changed.
-    list: Option<NodeList>,
+    /// The node list as last handed out.
+    list: NodeList,
+    /// The places of the kept list whose node changed since.
+    dirty: BTreeSet<usize>,
+    /// A node came into the list or left it: it is made again.
+    relist: bool,
+    holders: HolderIndex,
     /// The provider inventories as last collected; none once one of them changed.
     ranges: Option<Arc<[Arc<RangeInventory>]>>,
     /// The most of each resource one live node holds; none until it is worked out again.
@@ -241,7 +248,10 @@ impl NodeView {
             totals: LiveTotals::default(),
             moved: BTreeSet::new(),
             live: 0,
-            list: None,
+            list: NodeList::default(),
+            dirty: BTreeSet::new(),
+            relist: false,
+            holders: HolderIndex::default(),
             ranges: None,
             bound: None,
             refreshed: None,
@@ -299,6 +309,7 @@ impl NodeView {
         self.detach(&key);
         let pulse = Pulse::new(now);
         let departed = self.departed.remove(&key);
+        let ordinal = self.holders.join();
         self.nodes.insert(
             key,
             NodeEntry {
@@ -309,7 +320,8 @@ impl NodeView {
                 pulse: pulse.clone(),
                 live: false,
                 refusals: Arc::default(),
-                snapshot: None,
+                ordinal,
+                place: None,
                 range: None,
             },
         );
@@ -329,7 +341,8 @@ impl NodeView {
         let Some(entry) = self.nodes.remove(key) else {
             return false;
         };
-        self.list = None;
+        self.relist |= entry.place.is_some();
+        self.holders.leave(entry.ordinal, templates(&entry.facts));
         self.ranges = None;
         if self.membership.contains(key) {
             self.departed.insert(
@@ -394,8 +407,10 @@ impl NodeView {
             return false;
         };
         let before = std::mem::replace(&mut entry.facts, update.facts);
-        entry.snapshot = None;
-        self.list = None;
+        self.holders
+            .moved(entry.ordinal, templates(&before), templates(&entry.facts));
+        self.dirty.extend(entry.place);
+        self.relist |= entry.place.is_some() != entry.facts.is_open();
         if update.inventory {
             self.bound = None;
             entry.refusals = Arc::default();
@@ -479,8 +494,7 @@ impl NodeView {
                 };
             }
             entry.live = live;
-            entry.snapshot = None;
-            self.list = None;
+            self.dirty.extend(entry.place);
             self.bound = None;
         }
     }
@@ -658,8 +672,7 @@ impl NodeView {
     pub fn remember(&mut self, key: &NodeKey, change: impl FnOnce(&mut RefusalMemory)) {
         if let Some(entry) = self.nodes.get_mut(key) {
             change(Arc::make_mut(&mut entry.refusals));
-            entry.snapshot = None;
-            self.list = None;
+            self.dirty.extend(entry.place);
         }
     }
 
@@ -690,7 +703,7 @@ impl NodeView {
     /// What admission reads; none while no node takes creates.
     pub fn cell(&mut self) -> Option<Cell> {
         let nodes = self.nodes();
-        if !nodes.iter().any(|node| node.placeable) {
+        if !nodes.takes_creates() {
             return None;
         }
         let bound = self.bound().cloned();
@@ -711,42 +724,40 @@ impl NodeView {
         })
     }
 
-    /// The node list of a round: every node whose stream has opened, as shared handles; only
-    /// the nodes that changed are rebuilt.
+    /// The node list of a round: every node whose stream has opened. Only what changed since the
+    /// last one is made again, and that one stays as it is for whoever holds it.
     pub fn nodes(&mut self) -> NodeList {
-        if let Some(list) = &self.list {
-            return Arc::clone(list);
-        }
-        let mut list = Vec::with_capacity(self.nodes.len());
-        for entry in self.nodes.values_mut() {
-            if !entry.facts.is_open() {
-                continue;
-            }
-            let snapshot = match &entry.snapshot {
-                Some(snapshot) => Arc::clone(snapshot),
-                None => {
-                    let Some(snapshot) = build_snapshot(entry) else {
-                        continue;
-                    };
-                    let snapshot = Arc::new(snapshot);
-                    entry.snapshot = Some(Arc::clone(&snapshot));
-                    snapshot
+        let dirty = std::mem::take(&mut self.dirty);
+        if std::mem::take(&mut self.relist) {
+            let before = self.list.clone();
+            let mut listed = Vec::with_capacity(self.nodes.len());
+            for entry in self.nodes.values_mut() {
+                let kept = entry
+                    .place
+                    .take()
+                    .filter(|place| !dirty.contains(place))
+                    .map(|place| Arc::clone(&before[place]));
+                if let Some(node) = kept.or_else(|| snapshot_of(entry).map(Arc::new)) {
+                    entry.place = Some(listed.len());
+                    listed.push((entry.ordinal, node));
                 }
-            };
-            list.push(snapshot);
+            }
+            self.list.list(listed);
+        } else {
+            for place in dirty {
+                let snapshot = self.nodes.get(&self.list[place].key).and_then(snapshot_of);
+                if let Some(snapshot) = snapshot {
+                    self.list.replace(place, Arc::new(snapshot));
+                }
+            }
         }
-        let list: NodeList = list.into();
-        self.list = Some(Arc::clone(&list));
-        list
+        self.list.hold(&self.holders);
+        self.list.clone()
     }
 
-    /// The node list built whole, with no shared handle: what [`NodeView::nodes`] must equal.
+    /// Every node as the list must show it, made from its facts alone.
     pub fn nodes_rebuilt(&self) -> Vec<NodeSnapshot> {
-        self.nodes
-            .values()
-            .filter(|entry| entry.facts.is_open())
-            .filter_map(build_snapshot)
-            .collect()
+        self.nodes.values().filter_map(snapshot_of).collect()
     }
 
     /// The totals computed from scratch over the live nodes.
@@ -762,6 +773,11 @@ impl NodeView {
         }
         totals
     }
+}
+
+/// The templates a node's facts say it holds; none until it publishes its holdings.
+fn templates(facts: &Facts) -> Option<&SharedMap<Arc<str>, Holding>> {
+    facts.state.holdings().map(|holdings| &holdings.templates)
 }
 
 fn scalars_of(facts: &Facts) -> Scalars {
@@ -862,56 +878,36 @@ fn free_of(inventory: &Inventory, state: &NodeState) -> ResourceVector {
     }
 }
 
-fn build_snapshot(entry: &NodeEntry) -> Option<NodeSnapshot> {
+/// The node as the list shows it; none until its stream has opened. It shares with the facts
+/// everything but its room.
+fn snapshot_of(entry: &NodeEntry) -> Option<NodeSnapshot> {
+    if !entry.facts.is_open() {
+        return None;
+    }
     let inventory = entry.facts.inventory.as_ref()?;
     let state = &entry.facts.state;
     let host = state.host().copied().unwrap_or_default();
-    let mut warm_stock: BTreeMap<WarmKeyText, u64> = BTreeMap::new();
-    for ((_, key), stock) in state.warm() {
-        let sum = warm_stock.entry(key.clone()).or_insert(0);
-        *sum = sum.saturating_add(stock.ready.saturating_add(stock.creating));
-    }
-    let mut snapshot = inventory.snapshot();
-    // The report counts the mounts in the inventory's order.
-    for (provider, held) in inventory
-        .mount_providers
-        .iter()
-        .zip(state.mounts().unwrap_or(&[]))
-    {
-        if let Some(room) = snapshot
-            .mounts
-            .iter_mut()
-            .find(|room| room.provider == provider.name)
-        {
-            room.held = *held;
-        }
-    }
     Some(NodeSnapshot {
+        key: inventory.key.clone(),
+        tag: inventory.tag,
+        traits: Arc::clone(&inventory.traits),
         live: entry.live,
         placeable: entry.live && !host.draining,
         operator_drain: state
             .host()
             .is_some_and(|host| host.drain_progress != DrainProgress::Open),
+        allocatable: inventory.allocatable.clone(),
         free: free_of(inventory, state),
         pressure: host.pressure,
         traffic_degraded: host.traffic_degraded,
-        holdings: state.holdings().map(|holdings| {
-            holdings
-                .templates
-                .iter()
-                .map(|(template, holding)| (template.clone(), holding.flags))
-                .collect()
-        }),
+        mounts_held: inventory.mounts_held(state.mounts().unwrap_or(&[])),
+        holdings: templates(&entry.facts).cloned(),
         holdings_revision: state.holdings().map_or(0, |holdings| holdings.revision),
-        images: state
-            .images()
-            .map(|images| (**images).clone())
-            .unwrap_or_default(),
+        images: state.images().cloned().unwrap_or_default(),
         capacity_revision: state.totals().map_or(0, |totals| totals.capacity_revision),
         host_memory: host.host_memory,
-        warm_stock,
+        warm_stock: state.warm().clone(),
         refusals: Arc::clone(&entry.refusals),
-        ..snapshot
     })
 }
 

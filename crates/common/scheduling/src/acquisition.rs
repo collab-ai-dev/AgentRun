@@ -19,6 +19,7 @@
 //! that is not short of room but not free of doubt builds no stock. An untracked shape is
 //! `suspect`. Pressure changes the mechanism only, never order or charge.
 
+use crate::candidate::SAMPLE_IMMEDIATE;
 use crate::fairness::PPM;
 use crate::settings::PlacementSettings;
 use crate::value::UnixMs;
@@ -332,6 +333,59 @@ pub fn mechanism(input: &MechanismInput, settings: &PlacementSettings) -> Mechan
             fanout: 1,
             room_first: false,
         },
+    }
+}
+
+/// How many nodes a large create's walk looks at before nodes without room are enough for it.
+pub const LARGE_WITHIN: usize = 256;
+
+/// How many holders of a template a create that needs room now looks at before it goes on to the
+/// whole list.
+pub const HOLDERS_WITHIN: usize = 256;
+
+/// What a create looks for in the node list, by what it can use there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Need {
+    /// Nodes that could ever hold it: a wait ticket may stand at any of them.
+    Static,
+    /// Nodes with room for it now.
+    Immediate,
+    /// Nodes with room for it now, or any that could ever hold it once the walk looked at so many.
+    ImmediateWithin(usize),
+}
+
+/// How far a create's walk of the node list goes: until it found `count` nodes of its need.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Reach {
+    /// What it looks for.
+    pub need: Need,
+    /// How many of them.
+    pub count: usize,
+}
+
+/// How far the walk of a create goes that asks for `vcpus` and `memory_mib` under `pressure`: as
+/// far as the [`mechanism`] that follows has a use for.
+pub fn reach(
+    pressure: Pressure,
+    vcpus: u32,
+    memory_mib: u64,
+    settings: &PlacementSettings,
+) -> Reach {
+    let of = |need, asked: u32| Reach {
+        need,
+        count: SAMPLE_IMMEDIATE.max(asked as usize),
+    };
+    if !settings.offers_enabled {
+        of(Need::Immediate, 1)
+    } else if settings.is_large(vcpus, memory_mib) {
+        of(
+            Need::ImmediateWithin(LARGE_WITHIN),
+            settings.large_ticket_fanout,
+        )
+    } else if pressure == Pressure::High {
+        of(Need::Static, settings.ticket_fanout)
+    } else {
+        of(Need::Immediate, 1)
     }
 }
 

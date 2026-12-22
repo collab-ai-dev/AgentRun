@@ -52,7 +52,7 @@ fn a_state_is_published_where_it_moved_or_at_a_beat() {
 fn a_reader_of_the_reports_holds_the_state_that_was_published() {
     let mut feed = StateFeed::new(1).unwrap();
     let host = HostStanding::default();
-    let catalog = Catalog::decode(Some(feed.catalog())).unwrap();
+    let catalog = Catalog::decode(Some(feed.catalog())).unwrap().0;
     let (mut state, mut dictionaries) = (Applied::new(), Dictionaries::default());
     let mut stream = FeedStream::new(ALL);
     let rooms: [&[(u64, u64)]; 4] = [&[(1, 512)], &[(1, 512), (2, 1_024)], &[(2, 1_024)], &[]];

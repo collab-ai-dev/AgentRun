@@ -1422,7 +1422,7 @@ pub(crate) fn judge<D: Driver + 'static>(
         .map(agentrun_placement_wire::convert::meaning)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| Refusal::new(RefusalCode::InvalidRequest, error.to_string()))?;
-    if !catalog_agrees(&traits.catalog, &meanings) {
+    if !catalog_agrees(&traits.traits.catalog, &meanings) {
         return refuse(
             RefusalCode::CatalogIncompatible,
             "a resource the node reads differently".to_owned(),

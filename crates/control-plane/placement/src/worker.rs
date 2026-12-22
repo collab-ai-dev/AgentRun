@@ -45,9 +45,10 @@ use crate::engine::{
 };
 use crate::error::{ChannelEndedSnafu, Result, SchedulingSnafu, TimeoutSnafu};
 use crate::metrics::{PLACEMENT_METRICS, Requeue, Resync, TurnPart};
+use crate::nodes::{LastList, NodeList};
 use crate::redeem::{Redeem, Redemption};
 use crate::slot::{FactReader, Inbox, Read, Slot, Update};
-use crate::view::{NodeList, NodeView, Pulse, RangeInventory};
+use crate::view::{NodeView, Pulse, RangeInventory};
 use crate::wait::{OfferWait, WaitEvent, WaitStep};
 use agentrun_fact_wire::Gap;
 use agentrun_placement_wire::convert::Offer;
@@ -221,7 +222,7 @@ struct Connection<S> {
 
 /// What handlers read: the state of the last round, and whether the engine turns.
 struct Published {
-    nodes: ArcSwap<NodeList>,
+    nodes: LastList,
     ranges: ArcSwap<Arc<[Arc<RangeInventory>]>>,
     live: AtomicUsize,
     last_turn: AtomicU64,
@@ -229,9 +230,7 @@ struct Published {
 
 impl Published {
     fn node(&self, key: &NodeKey) -> Option<Arc<agentrun_scheduling::NodeSnapshot>> {
-        let nodes = self.nodes.load();
-        let index = nodes.binary_search_by(|node| node.key.cmp(key)).ok()?;
-        Some(Arc::clone(&nodes[index]))
+        self.nodes.get().get(key).cloned()
     }
 }
 
@@ -287,7 +286,7 @@ impl<D: NodeDialer> Shared<D> {
             view: SharedView::new(view),
             door: Door::new(),
             published: Published {
-                nodes: ArcSwap::from_pointee(Arc::from([])),
+                nodes: LastList::default(),
                 ranges: ArcSwap::from_pointee(Arc::from([])),
                 live: AtomicUsize::new(0),
                 last_turn: AtomicU64::new(now.0),
@@ -435,7 +434,7 @@ impl<D: NodeDialer> PlacementWorker<D> {
     /// The facts of each opened node of the view in the last round: its liveness, free room,
     /// origins and holdings. In the order of the nodes' keys.
     pub fn node_facts(&self) -> NodeList {
-        Arc::clone(&self.shared.published.nodes.load())
+        self.shared.published.nodes.get()
     }
 
     /// The provider inventory each opened node of the view had stated by the last round.
@@ -518,10 +517,8 @@ fn count_take(
     let (Ok(key), Some(state)) = (WarmKeyText::parse(&held.key), view.state(&held.node)) else {
         return;
     };
-    let ready = state
-        .warm()
-        .find(|((owner, of), _)| *owner == tenant && *of == key)
-        .map_or(0, |(_, stock)| stock.ready);
+    let key = (tenant, key);
+    let ready = state.warm().get(&key).map_or(0, |stock| stock.ready);
     if ready >= held.ready {
         claims.take(&held.node, key, state.state_seq(), now);
     }
@@ -541,7 +538,7 @@ fn warm_held(view: &NodeView, tenant: agentrun_identity::TenantId, now: UnixMs) 
         if state.host().is_some_and(|host| host.draining) {
             continue;
         }
-        for ((owner, key), stock) in state.warm() {
+        for ((owner, key), stock) in state.warm().iter() {
             if *owner == tenant {
                 held.push(WarmHeld {
                     node: node.clone(),
@@ -1054,7 +1051,7 @@ fn turn<D: NodeDialer>(
             publish(&shared.published, view);
             cell
         });
-        if let Err(error) = engine.admit(cell, &shared.board, &shared.claims, now) {
+        if let Err(error) = engine.admit(cell, now) {
             tracing::error!(%error, "a placement round failed");
         }
         *last_round = now;
@@ -1079,10 +1076,7 @@ fn turn<D: NodeDialer>(
 
 /// Publishes what a round looked at, where it is not what was published before.
 fn publish(published: &Published, view: &mut NodeView) {
-    let nodes = view.nodes();
-    if !Arc::ptr_eq(&nodes, &published.nodes.load()) {
-        published.nodes.store(Arc::new(nodes));
-    }
+    published.nodes.put(&view.nodes());
     let ranges = view.range_inventories();
     if !Arc::ptr_eq(&ranges, &published.ranges.load()) {
         published.ranges.store(Arc::new(ranges));

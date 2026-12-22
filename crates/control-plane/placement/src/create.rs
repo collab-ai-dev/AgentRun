@@ -4,8 +4,8 @@
 use std::ops::Deref;
 
 use agentrun_scheduling::{
-    CreateDemand, DomainId, PlacementConstraints, RefusalQuery, ShapeDigest, Subject, UnixMs,
-    WorkloadDigest, shape_digest, workload_digest,
+    CreateDemand, DomainId, MEMORY, PlacementConstraints, RefusalQuery, ShapeDigest, StockKey,
+    Subject, UnixMs, VCPU, WorkloadDigest, shape_digest, workload_digest,
 };
 
 use crate::engine::{PlaceRequest, Reason};
@@ -20,6 +20,8 @@ pub struct Create {
     /// The subjects that keep a fault score.
     carried: Vec<Subject>,
     template_key: Option<String>,
+    /// The stock a build adds to.
+    stock_key: Option<StockKey>,
 }
 
 impl Deref for Create {
@@ -63,6 +65,7 @@ impl Create {
                 .collect(),
             subjects,
             template_key: template.or_else(registered),
+            stock_key: request.build_key().map(|key| (request.tenant, key.clone())),
             request,
         })
     }
@@ -87,6 +90,21 @@ impl Create {
         &self.carried
     }
 
+    /// The stock it adds to, for a build.
+    pub fn stock_key(&self) -> Option<&StockKey> {
+        self.stock_key.as_ref()
+    }
+
+    /// The whole vCPUs it asks for.
+    pub fn vcpus(&self) -> u32 {
+        u32::try_from(self.request.request.get(VCPU) / 1_000).unwrap_or(u32::MAX)
+    }
+
+    /// The memory it asks for, in MiB.
+    pub fn memory_mib(&self) -> u64 {
+        self.request.request.get(MEMORY) >> 20
+    }
+
     /// What it asks of the nodes of `domain`.
     pub fn demand<'a>(&'a self, domain: &'a DomainId) -> CreateDemand<'a> {
         CreateDemand {
@@ -102,7 +120,7 @@ impl Create {
                 subjects: &self.subjects,
                 holds_image: false,
             },
-            stock_key: self.request.build_key(),
+            stock_key: self.stock_key.as_ref(),
         }
     }
 }

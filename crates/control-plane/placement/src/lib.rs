@@ -27,6 +27,7 @@ mod door;
 pub mod engine;
 mod error;
 pub mod metrics;
+pub mod nodes;
 pub mod redeem;
 pub mod sample;
 pub mod slot;

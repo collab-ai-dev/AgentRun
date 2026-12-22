@@ -39,20 +39,23 @@ mod quota;
 mod refusal;
 mod resource;
 mod settings;
+pub mod shared_map;
 mod ticket;
 mod turn;
 mod value;
 
 pub use acquisition::{
     CENSUS_NODES, CENSUS_WHOLE_BELOW_FEASIBLE, CENSUS_WHOLE_BELOW_IMMEDIATE, Census, HIGH_HOLD_MS,
-    MAX_TRACKED_SHAPES, Mechanism, MechanismInput, Pressure, RECOVERY_HOLD_MS,
-    RECOVERY_OBSERVATIONS, REFUSAL_WEIGHT_PPM, SHAPE_IDLE_MS, ShapePressure, Signals, mechanism,
+    HOLDERS_WITHIN, LARGE_WITHIN, MAX_TRACKED_SHAPES, Mechanism, MechanismInput, Need, Pressure,
+    RECOVERY_HOLD_MS, RECOVERY_OBSERVATIONS, REFUSAL_WEIGHT_PPM, Reach, SHAPE_IDLE_MS,
+    ShapePressure, Signals, mechanism, reach,
 };
 pub use analysis::{
-    Assessment, BestOf, CreateDemand, HoldingFlags, HostMemory, Infeasibility,
-    LOCALITY_BUCKET_LIMIT, MountRoom, NodeContext, NodeSnapshot, RestoreFormat, SampleWalk,
-    Selection, Selector, Unmet, assess, fill_rank, ranks_whole_list, shape_digest,
-    unmet_constraint, workload_digest,
+    Assessment, BestOf, CreateDemand, Holding, HoldingFlags, HostMemory, Infeasibility,
+    LOCALITY_BUCKET_LIMIT, MountProvider, NodeContext, NodeSnapshot, NodeTraits, RestoreFormat,
+    SampleWalk, Selection, Selector, StockKey, Unmet, WarmStock, assess, fill_rank,
+    ranks_whole_list, settled_by_traits, shape_digest, unmet_constraint, unmet_trait,
+    workload_digest,
 };
 pub use catalog::{
     AccountingPolicy, AllocationModel, CATALOG_PROFILE_REVISION, MIB, ResourceDescriptor,
@@ -68,7 +71,7 @@ pub use refusal::{
 
 pub use candidate::{
     AttemptSummary, Candidate, MemoryDistance, RANK_WHOLE_LIST_AT_MOST, RankKey, SAMPLE_IMMEDIATE,
-    SELECTOR_KEEP, Standing, TemplateDistance, Unplaced, stable_tie,
+    SELECTOR_KEEP, Score, Standing, TemplateDistance, Unplaced, stable_tie,
 };
 pub use error::{Result, SchedulingError};
 pub use fair::{CancelOutcome, Decision, EnqueueRefusal, FairScheduler, QueuedCreate, RoundGrants};
@@ -91,6 +94,7 @@ pub use resource::{
     ResourceVector, SANDBOX, VCPU,
 };
 pub use settings::PlacementSettings;
+pub use shared_map::SharedMap;
 pub use ticket::{
     MountDemand, PlacementConstraints, TicketArrival, TicketTerminalReason, WaitTicket,
     WaitTicketParts,

@@ -1,6 +1,8 @@
 use agentrun_api::models as public;
 use agentrun_internal_api::models as internal;
 
+use agentrun_scheduling::HoldingFlags;
+
 use super::*;
 
 #[test]
@@ -128,9 +130,11 @@ fn an_artifact_manifest_is_checked_against_the_digest_of_its_own_encoding() {
 
 #[test]
 fn a_distribution_counts_each_node_holding_each_level_and_form_once() {
-    use std::collections::BTreeMap;
     let artifact = "art1-tenant01-0190f0e87c1a70008000000000000001";
-    let of = |flags: HoldingFlags| BTreeMap::from([(artifact.to_owned(), flags)]);
+    let holding = |name: &str, flags: HoldingFlags| -> SharedMap<Arc<str>, Holding> {
+        std::iter::once((Arc::from(name), Holding { flags, hash: 0 })).collect()
+    };
+    let of = |flags: HoldingFlags| holding(artifact, flags);
     let head = of(HoldingFlags {
         head: true,
         ..HoldingFlags::default()
@@ -147,7 +151,7 @@ fn a_distribution_counts_each_node_holding_each_level_and_form_once() {
         flat_disk: true,
         ..HoldingFlags::default()
     });
-    let other = BTreeMap::from([("art1-other".to_owned(), HoldingFlags::default())]);
+    let other = holding("art1-other", HoldingFlags::default());
     let nodes = [
         ("node-c", Some(&warmed)),
         ("node-a", Some(&head)),

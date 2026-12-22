@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use agentrun_cp_placement::board::FaultBoard;
 use agentrun_cp_placement::claims::InFlightClaims;
+use agentrun_cp_placement::nodes::NodeList;
 use agentrun_cp_placement::sample::{Lookup, Probe, assess_node, census, sample};
 use agentrun_cp_placement::slot::{FactReader, Read};
 use agentrun_cp_placement::view::{NodeView, Pulse};
@@ -19,9 +20,9 @@ use agentrun_launch::{AdmitConditions, CapacityLedger, Charge};
 use agentrun_node::{HostStanding, RoomStanding, RowTally};
 use agentrun_node_api::{FeedStream, StateFeed};
 use agentrun_scheduling::{
-    Answer, AttemptSummary, CreateDemand, DomainId, NodeKey, NodeSnapshot, PlacementConstraints,
-    PlacementSettings, RefusalQuery, ResourceMeaning, ResourceVector, Selection, Selector, UnixMs,
-    WorkloadDigest, shape_digest, standard_catalog,
+    Answer, AttemptSummary, CreateDemand, DomainId, NodeKey, PlacementConstraints,
+    PlacementSettings, Pressure, RefusalQuery, ResourceMeaning, ResourceVector, Selection,
+    Selector, UnixMs, WorkloadDigest, reach, shape_digest, standard_catalog,
 };
 use serde::Serialize;
 
@@ -50,8 +51,10 @@ pub(crate) struct Sized {
     choice_with_claims_us: Quantiles,
     /// The same where a tenth of the nodes answered with a fault.
     choice_with_faults_us: Quantiles,
-    /// The same where no node has room.
+    /// The same where no node has room and nobody knows it yet.
     choice_full_us: Quantiles,
+    /// The same where that is known and the create leaves tickets.
+    choice_tickets_us: Quantiles,
     nodes_looked_at: f64,
     nodes_looked_at_full: f64,
     census_us: Quantiles,
@@ -298,27 +301,35 @@ fn size(nodes: usize, args: &PartsArgs) -> Result<Sized> {
         claimed.claim(
             &source.key,
             operation(1_000_000 + index),
-            creates.request.clone(),
+            Arc::new(creates.request.clone()),
             None,
             NOW,
         );
         faulted.weigh(&source.key, Answer::NoAnswer, &[], 0, NOW);
     }
-    let choose = |list: &[Arc<NodeSnapshot>], lookup: &Lookup<'_>, round: usize| {
+    let choose = |list: &NodeList, lookup: &Lookup<'_>, pressure: Pressure, round: usize| {
         let probe = Probe {
             demand: creates.demand(operation(round)),
             tried: &tried,
             carried: &[],
         };
-        black_box(sample(list, &probe, lookup, AttemptSummary::default())).1
+        let reach = reach(pressure, 2, 2_048, &settings);
+        black_box(sample(
+            list,
+            &probe,
+            lookup,
+            reach,
+            AttemptSummary::default(),
+        ))
+        .looked
     };
-    let count = |list: &[Arc<NodeSnapshot>], lookup: &Lookup<'_>, round: usize| {
-        let probe = Probe {
-            demand: creates.demand(operation(round)),
-            tried: &tried,
-            carried: &[],
-        };
-        black_box(census(list, &probe, lookup, list.len(), 0));
+    let count = |list: &NodeList, round: usize| {
+        black_box(census(
+            list,
+            &creates.demand(operation(round)),
+            list.len(),
+            0,
+        ));
     };
     let lookup = |board, claims| Lookup {
         board,
@@ -335,32 +346,39 @@ fn size(nodes: usize, args: &PartsArgs) -> Result<Sized> {
         };
         let mut selector = Selector::new();
         for node in list.iter() {
-            selector.offer(assess_node(node, &probe, &clear));
+            let assessment = assess_node(node, &probe, &clear);
+            selector.offer(&probe.demand.operation, &node.key, assessment);
         }
         black_box(selector.finish(AttemptSummary::default()));
     });
     let mut walked = 0;
-    let choice = timed(rounds, |round| walked += choose(&list, &clear, round));
+    let choice = timed(rounds, |round| {
+        walked += choose(&list, &clear, Pressure::Low, round)
+    });
     let calls = (rounds + rounds.div_ceil(10)) as f64;
     let nodes_looked_at = walked as f64 / calls;
     let with_claims = lookup(&board, &claimed);
     let choice_with_claims = timed(rounds, |round| {
-        choose(&list, &with_claims, round);
+        choose(&list, &with_claims, Pressure::Low, round);
     });
     let with_faults = lookup(&faulted, &claims);
     let choice_with_faults = timed(rounds, |round| {
-        choose(&list, &with_faults, round);
+        choose(&list, &with_faults, Pressure::Low, round);
     });
-    let census_open = timed(rounds, |round| count(&list, &clear, round));
+    let census_open = timed(rounds, |round| count(&list, round));
 
     let (mut full_view, _) = cell(nodes, 1, true)?;
     let full = full_view.nodes();
-    let shut = Lookup { ..clear };
-    let mut walked = 0;
     let slow = rounds.div_ceil(10);
-    let choice_full = timed(slow, |round| walked += choose(&full, &shut, round));
+    let tickets = timed(rounds, |round| {
+        choose(&full, &clear, Pressure::High, round);
+    });
+    let mut walked = 0;
+    let choice_full = timed(slow, |round| {
+        walked += choose(&full, &clear, Pressure::Low, round);
+    });
     let nodes_looked_at_full = walked as f64 / (slow + slow.div_ceil(10)) as f64;
-    let census_full = timed(slow, |round| count(&full, &shut, round));
+    let census_full = timed(slow, |round| count(&full, round));
 
     // One create for each node, each seeing the claims before it.
     let burst = InFlightClaims::new();
@@ -377,14 +395,15 @@ fn size(nodes: usize, args: &PartsArgs) -> Result<Sized> {
             tried: &tried,
             carried: &[],
         };
-        let (selection, _) = sample(&list, &probe, &seen, AttemptSummary::default());
-        if let Selection::Candidates { immediate, .. } = selection
+        let reach = reach(Pressure::Low, 2, 2_048, &settings);
+        let sample = sample(&list, &probe, &seen, reach, AttemptSummary::default());
+        if let Selection::Candidates { immediate, .. } = sample.selection
             && let Some(best) = immediate.first()
         {
             burst.claim(
                 best.node(),
                 operation(round),
-                creates.request.clone(),
+                Arc::new(creates.request.clone()),
                 None,
                 NOW,
             );
@@ -439,6 +458,7 @@ fn size(nodes: usize, args: &PartsArgs) -> Result<Sized> {
         choice_with_claims_us: choice_with_claims,
         choice_with_faults_us: choice_with_faults,
         choice_full_us: choice_full,
+        choice_tickets_us: tickets,
         nodes_looked_at,
         nodes_looked_at_full,
         census_us: census_open,

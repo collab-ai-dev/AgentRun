@@ -43,8 +43,7 @@ impl<K: std::fmt::Debug, V: std::fmt::Debug> std::fmt::Debug for SharedMap<K, V>
 
 impl<K: PartialEq, V: PartialEq> PartialEq for SharedMap<K, V> {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.chunks, &other.chunks)
-            || (self.len == other.len && self.iter().eq(other.iter()))
+        self.is(other) || (self.len == other.len && self.iter().eq(other.iter()))
     }
 }
 
@@ -54,6 +53,11 @@ impl<K, V> SharedMap<K, V> {
     /// An empty map.
     pub fn new() -> Self {
         SharedMap::default()
+    }
+
+    /// Whether both are one map that neither has changed since: told by one pointer.
+    pub fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.chunks, &other.chunks)
     }
 
     /// How many entries it holds.
@@ -171,7 +175,7 @@ impl<K: Ord + Clone, V: Clone> SharedMap<K, V> {
         V: PartialEq,
     {
         let mut changes = Vec::new();
-        if Arc::ptr_eq(&before.chunks, &after.chunks) {
+        if before.is(after) {
             return changes;
         }
         let (mut old, mut new) = (Cursor::new(&before.chunks), Cursor::new(&after.chunks));

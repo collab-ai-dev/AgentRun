@@ -8,11 +8,12 @@
 use std::cmp::Reverse;
 use std::sync::Arc;
 
-use agentrun_identity::{ArtifactId, Uuid};
+use agentrun_cp_placement::nodes::NodeList;
+use agentrun_identity::{ArtifactId, InstanceId, Uuid};
 use agentrun_internal_api::models as internal;
 use agentrun_scheduling::{
-    DISK, MEMORY, NATIVE_NETWORK_SLOTS, NodeKind, NodeSnapshot, PressureLevel, SANDBOX, VCPU,
-    VirtRequirement,
+    DISK, MEMORY, NATIVE_NETWORK_SLOTS, NodeKey, NodeKind, NodeSnapshot, PressureLevel, SANDBOX,
+    VCPU, VirtRequirement,
 };
 
 use crate::nodes::NodeEntry;
@@ -112,7 +113,7 @@ impl Admits<'_> {
     /// that names no kind is passed over where the tenant asks for one: nothing after this
     /// choice reads the tenant's policy.
     pub fn admits(&self, node: &NodeEntry, fact: Option<&NodeSnapshot>) -> bool {
-        let kind = fact.and_then(|fact| fact.kind).or(node.kind);
+        let kind = fact.and_then(|fact| fact.traits.kind).or(node.kind);
         let virt =
             self.virt == VirtRequirement::Any || kind.is_some_and(|kind| self.virt.admits(kind));
         virt && self.class.is_none_or(|class| class.admits(node, kind))
@@ -120,13 +121,9 @@ impl Admits<'_> {
 }
 
 /// The fact of `node`'s incarnation among `facts`.
-pub fn fact_of<'a>(facts: &'a [Arc<NodeSnapshot>], node: &NodeEntry) -> Option<&'a NodeSnapshot> {
-    facts
-        .iter()
-        .find(|fact| {
-            fact.key.node_id == node.node_id && fact.key.incarnation.uuid() == node.instance
-        })
-        .map(Arc::as_ref)
+pub fn fact_of<'a>(facts: &'a NodeList, node: &NodeEntry) -> Option<&'a NodeSnapshot> {
+    let key = NodeKey::new(node.node_id.clone(), InstanceId::from_uuid(node.instance));
+    facts.get(&key).map(Arc::as_ref)
 }
 
 /// What a start ranks its targets by.
@@ -152,7 +149,7 @@ pub struct RestorePlacement<'a> {
 /// step states nothing of ranks after them all.
 pub fn restore_targets(
     nodes: impl IntoIterator<Item = Arc<NodeEntry>>,
-    facts: &[Arc<NodeSnapshot>],
+    facts: &NodeList,
     placement: &RestorePlacement<'_>,
 ) -> Vec<Arc<NodeEntry>> {
     let mut ranked: Vec<_> = nodes

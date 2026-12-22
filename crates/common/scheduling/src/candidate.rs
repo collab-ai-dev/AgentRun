@@ -72,11 +72,11 @@ pub enum MemoryDistance {
     None,
 }
 
-/// A node's rank for one create, compared field by field; less ranks better. Pressure, traffic
-/// and the fault band rank and never exclude, so a cell whose every node is pressed or failing
-/// still places.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct RankKey {
+/// What a node's rank for one create says before the node's name does: compared field by field in
+/// this order; less is better. Pressure, traffic and the fault band rank and never exclude, so a
+/// cell whose every node is pressed or failing still places.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Score {
     /// The node's network is degraded.
     pub traffic_degraded: bool,
     /// The worst band of the node's own score and each subject the create carries.
@@ -91,34 +91,29 @@ pub struct RankKey {
     pub template: TemplateDistance,
     /// Distance to the memory.
     pub memory: MemoryDistance,
-    /// The fill rank the policy gives the node's use after placement; less is better, and a node
-    /// without room now ranks last.
+    /// The fill rank the policy gives the node's use after placement; a node without room now
+    /// ranks last.
     pub fill: u32,
+}
+
+/// A node's rank for one create: its score, then the names.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RankKey {
+    /// Its score.
+    pub score: Score,
     /// A stable tie-break of the operation and the node ([`stable_tie`]).
     pub tie: u64,
     /// The node, the last tie-break.
     pub node: NodeKey,
 }
 
-impl Ord for RankKey {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.traffic_degraded
-            .cmp(&other.traffic_degraded)
-            .then_with(|| self.fault_band.cmp(&other.fault_band))
-            .then_with(|| self.pressure.cmp(&other.pressure))
-            .then_with(|| self.at_warm_ceiling.cmp(&other.at_warm_ceiling))
-            .then_with(|| self.stock_of_key.cmp(&other.stock_of_key))
-            .then_with(|| self.template.cmp(&other.template))
-            .then_with(|| self.memory.cmp(&other.memory))
-            .then_with(|| self.fill.cmp(&other.fill))
-            .then_with(|| self.tie.cmp(&other.tie))
-            .then_with(|| self.node.cmp(&other.node))
-    }
-}
-
-impl PartialOrd for RankKey {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
+impl RankKey {
+    /// How this rank compares with the one of these parts.
+    pub(crate) fn order(&self, score: &Score, tie: u64, node: &NodeKey) -> Ordering {
+        self.score
+            .cmp(score)
+            .then_with(|| self.tie.cmp(&tie))
+            .then_with(|| self.node.cmp(node))
     }
 }
 

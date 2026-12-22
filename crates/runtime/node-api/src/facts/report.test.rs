@@ -84,7 +84,7 @@ impl Reader {
     fn new(index: &CatalogIndex) -> Self {
         Reader {
             state: Applied::new(),
-            catalog: Catalog::decode(Some(index.wire())).unwrap(),
+            catalog: Catalog::decode(Some(index.wire())).unwrap().0,
             dictionaries: Dictionaries::default(),
         }
     }
@@ -375,7 +375,7 @@ fn holdings_warm_stock_images_mounts_and_offers_travel_and_apply() {
     assert_eq!(full.mounts.as_ref().unwrap().counts, vec![1, 0]);
     reader.apply(&full);
     assert_eq!(reader.state.holdings().unwrap().templates.len(), 2);
-    assert_eq!(reader.state.warm().count(), 2);
+    assert_eq!(reader.state.warm().len(), 2);
     assert_eq!(reader.state.mounts(), Some(&[1, 0][..]));
 
     // A template is forgotten, one key's stock moves, another key appears and one leaves.
@@ -402,7 +402,7 @@ fn holdings_warm_stock_images_mounts_and_offers_travel_and_apply() {
     assert_eq!(change.warm_keys.len(), 1, "only the new key is introduced");
     reader.apply(&change);
     assert_eq!(reader.state.holdings().unwrap().templates.len(), 1);
-    assert_eq!(reader.state.warm().count(), 2);
+    assert_eq!(reader.state.warm().len(), 2);
     assert_eq!(reader.state.mounts(), Some(&[0, 0][..]));
 
     // Nothing changed: no section travels.
@@ -520,7 +520,7 @@ fn a_reader_follows_any_history_of_states_through_the_reports_it_gets() {
                     "seed {seed}, step {step}"
                 );
             }
-            assert_eq!(reader.state.warm().count(), stock.len());
+            assert_eq!(reader.state.warm().len(), stock.len());
             assert_eq!(reader.state.host().unwrap().draining, state.host.draining);
         }
     }

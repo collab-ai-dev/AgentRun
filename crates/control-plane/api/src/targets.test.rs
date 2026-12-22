@@ -1,7 +1,5 @@
-use std::collections::BTreeMap;
-
 use agentrun_identity::{InstanceId, NodeId, NodeTag, TenantId};
-use agentrun_scheduling::{DomainId, NodeKey, ResourceVector};
+use agentrun_scheduling::{NodeTraits, ResourceVector};
 
 use super::*;
 
@@ -30,6 +28,11 @@ fn room(vcpus: u32, mem_mib: u64, disk_mib: u64) -> Room {
     }
 }
 
+/// The list the placement step keeps of these.
+fn list(facts: &[Arc<NodeSnapshot>]) -> NodeList {
+    facts.iter().cloned().collect()
+}
+
 /// The placement step's facts of `node`: `free` of 16 vCPUs, 64 GiB of memory and 1 TiB of
 /// disk, at `pressure`, holding the decoded images `images`.
 fn stated(
@@ -45,35 +48,15 @@ fn stated(
         ResourceVector::of(&entries).unwrap()
     };
     Arc::new(NodeSnapshot {
-        key: NodeKey::new(node.node_id.clone(), InstanceId::from_uuid(node.instance)),
-        domain: DomainId::default_domain(),
-        kind: None,
-        tag: agentrun_identity::NodeTag::from_value(1).unwrap(),
-        live: true,
-        placeable: true,
-        operator_drain: false,
-        capabilities: Vec::new(),
-        cpu_templates: Vec::new(),
-        restore_formats: Vec::new(),
-        origins: Vec::new(),
-        memory_backends: Vec::new(),
-        withdrawn_memory_backends: Vec::new(),
-        root_realizations: Vec::new(),
-        withdrawn_root_realizations: Vec::new(),
-        agent_wire_majors: Vec::new(),
-        mounts: Vec::new(),
-        catalog: Vec::new(),
-        allocatable: vector(room(16, 65_536, 1 << 20), 100),
         free: vector(free, 50),
         pressure,
-        traffic_degraded: false,
-        holdings: None,
-        holdings_revision: 1,
-        images: images.iter().map(|image| (*image, false)).collect(),
-        capacity_revision: 1,
-        host_memory: None,
-        warm_stock: BTreeMap::new(),
-        refusals: std::sync::Arc::default(),
+        images: Arc::new(images.iter().map(|image| (*image, false)).collect()),
+        ..NodeSnapshot::open(
+            NodeKey::new(node.node_id.clone(), InstanceId::from_uuid(node.instance)),
+            agentrun_identity::NodeTag::from_value(1).unwrap(),
+            Arc::default(),
+            vector(room(16, 65_536, 1 << 20), 100),
+        )
     })
 }
 
@@ -115,7 +98,7 @@ fn nodes_with_room_rank_calm_first_then_the_image_then_the_source() {
         artifact: Some(&artifact),
         ..placement(room(2, 2_048, 1_024))
     };
-    let targets = restore_targets(nodes.clone(), &facts, &wanted);
+    let targets = restore_targets(nodes.clone(), &list(&facts), &wanted);
     assert_eq!(names(&targets), ["node-b", "node-a", "node-c"]);
 
     // An incarnation left out is not asked; a node not placeable is passed over.
@@ -128,13 +111,13 @@ fn nodes_with_room_rank_calm_first_then_the_image_then_the_source() {
         excluded: &excluded,
         ..wanted
     };
-    let targets = restore_targets(nodes.clone(), &facts_now, &without_source);
+    let targets = restore_targets(nodes.clone(), &list(&facts_now), &without_source);
     assert_eq!(names(&targets), ["node-c", "node-d"]);
 
     // A node the facts do not name yet comes after every node they do.
     let mut with_unseen = nodes.to_vec();
     with_unseen.push(admitted("node-f"));
-    let targets = restore_targets(with_unseen, &facts[..1], &wanted);
+    let targets = restore_targets(with_unseen, &list(&facts[..1]), &wanted);
     assert_eq!(names(&targets), ["node-a", "node-b", "node-c"]);
 }
 
@@ -148,7 +131,7 @@ fn with_no_facts_the_node_the_sandbox_left_is_first() {
         ..placement(room(64, 1 << 30, 1 << 30))
     };
     assert_eq!(
-        names(&restore_targets(nodes, &[], &wanted)),
+        names(&restore_targets(nodes, &NodeList::default(), &wanted)),
         ["node-b", "node-a"]
     );
 }
@@ -172,7 +155,7 @@ fn a_node_full_in_any_resource_is_passed_over_and_the_emptiest_is_first() {
         // No sandbox slot left.
         Arc::new(slotless),
     ];
-    let targets = restore_targets(nodes, &facts, &placement(room(2, 512, 2_048)));
+    let targets = restore_targets(nodes, &list(&facts), &placement(room(2, 512, 2_048)));
     assert_eq!(names(&targets), ["node-c", "node-b"]);
 }
 
@@ -206,7 +189,7 @@ fn a_memory_restore_passes_over_a_node_of_another_class() {
         },
         ..placement(room(1, 512, 512))
     };
-    let of_class = restore_targets(nodes.clone(), &[], &wanted);
+    let of_class = restore_targets(nodes.clone(), &NodeList::default(), &wanted);
     assert_eq!(names(&of_class), ["node-b", "node-e"]);
     // A format that is not known bounds nothing; the template still does.
     let wanted = RestorePlacement {
@@ -216,7 +199,7 @@ fn a_memory_restore_passes_over_a_node_of_another_class() {
         },
         ..wanted
     };
-    let of_template = restore_targets(nodes, &[], &wanted);
+    let of_template = restore_targets(nodes, &NodeList::default(), &wanted);
     assert_eq!(names(&of_template), ["node-b", "node-c", "node-d"]);
 }
 
@@ -240,7 +223,7 @@ fn a_node_of_another_kind_than_the_tenant_asks_for_is_no_target() {
             admits: Admits { virt, class: None },
             ..placement(room)
         };
-        names(&restore_targets(nodes.clone(), facts, &wanted))
+        names(&restore_targets(nodes.clone(), &list(facts), &wanted))
     };
     assert_eq!(ask(Hardware, &[]), ["node-a"]);
     assert_eq!(ask(Pvm, &[]), ["node-b"]);
@@ -248,7 +231,10 @@ fn a_node_of_another_kind_than_the_tenant_asks_for_is_no_target() {
 
     // What the node's facts state comes before its registration.
     let mut fact = (*stated(&nodes[2], room, PressureLevel::Normal, &[])).clone();
-    fact.kind = Some(NodeKind::Pvm);
+    fact.traits = Arc::new(NodeTraits {
+        kind: Some(NodeKind::Pvm),
+        ..NodeTraits::default()
+    });
     assert_eq!(ask(Pvm, &[Arc::new(fact)]), ["node-c", "node-b"]);
 }
 
@@ -277,7 +263,7 @@ fn a_memory_restore_stays_on_the_kind_it_was_taken_on() {
     };
     // A node that names no kind refuses what it cannot restore.
     assert_eq!(
-        names(&restore_targets(nodes, &[], &wanted)),
+        names(&restore_targets(nodes, &NodeList::default(), &wanted)),
         ["node-b", "node-c"]
     );
 }

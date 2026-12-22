@@ -13,14 +13,17 @@ use std::sync::Arc;
 
 use crate::node::v1 as facts;
 use agentrun_identity::{ArtifactId, TenantId};
-use agentrun_scheduling::{HoldingFlags, HostMemory, PressureLevel, ResourceVector, WarmKeyText};
+use agentrun_scheduling::{
+    Holding, HoldingFlags, HostMemory, PressureLevel, ResourceVector, SharedMap, StockKey,
+    WarmKeyText, WarmStock,
+};
 use snafu::ResultExt;
 
+use crate::alike::TEXTS;
 use crate::dictionary::{TenantDictionary, WarmKeyDictionary};
 use crate::digest::{holding_entry_hash, readiness_byte, tenant_entry_hash, warm_entry_hash};
 use crate::error::{Result, SchedulingSnafu, malformed};
 use crate::inventory::Catalog;
-use crate::shared_map::SharedMap;
 
 /// The totals section: revisions, committed and offered room, tickets and offers.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -77,36 +80,14 @@ pub struct Counts {
     pub inflight: u32,
 }
 
-/// One template a node holds.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Holding {
-    /// Its identity digest text.
-    pub identity_digest: String,
-    /// Its readiness.
-    pub flags: HoldingFlags,
-    hash: u64,
-}
-
 /// The holdings section.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Holdings {
     /// The holdings revision.
     pub revision: u64,
     /// The templates held, by reference.
-    pub templates: SharedMap<String, Holding>,
+    pub templates: SharedMap<Arc<str>, Holding>,
     digest: u64,
-}
-
-/// Warm stock of one tenant and key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WarmStock {
-    /// Idle stock ready to take.
-    pub ready: u64,
-    /// Stock being built.
-    pub creating: u64,
-    /// The age of the oldest ready stock.
-    pub oldest_ready_age_secs: Option<u64>,
-    hash: u64,
 }
 
 /// The disk section.
@@ -140,7 +121,7 @@ pub struct NodeState {
     counts: Option<Counts>,
     holdings: Option<Holdings>,
     images: Option<Arc<BTreeMap<ArtifactId, bool>>>,
-    warm: SharedMap<(TenantId, WarmKeyText), WarmStock>,
+    warm: SharedMap<StockKey, WarmStock>,
     warm_digest: u64,
     disk: Option<Disk>,
     network: Option<facts::NetworkState>,
@@ -267,9 +248,18 @@ fn holding(wire: &facts::TemplateHolding) -> Holding {
     );
     Holding {
         hash: holding_entry_hash(&wire.template, &wire.identity_digest, readiness),
-        identity_digest: wire.identity_digest.clone(),
         flags,
     }
+}
+
+fn warm_hash(key: &StockKey, stock: &WarmStock) -> u64 {
+    warm_entry_hash(
+        key.0.as_str(),
+        key.1.as_str(),
+        stock.ready,
+        stock.creating,
+        stock.oldest_ready_age_secs,
+    )
 }
 
 fn images(wire: &facts::MemoryImages) -> Result<BTreeMap<ArtifactId, bool>> {
@@ -388,8 +378,8 @@ impl NodeState {
     }
 
     /// Warm stock by tenant and key.
-    pub fn warm(&self) -> impl Iterator<Item = (&(TenantId, WarmKeyText), &WarmStock)> {
-        self.warm.iter()
+    pub fn warm(&self) -> &SharedMap<StockKey, WarmStock> {
+        &self.warm
     }
 
     /// The digest of the tenant map.
@@ -429,6 +419,8 @@ impl NodeState {
         }
         for entry in &report.warm_keys {
             let key = WarmKeyText::parse(&entry.key).context(SchedulingSnafu)?;
+            let key =
+                WarmKeyText::parse_shared(TEXTS.share(key.as_str())).context(SchedulingSnafu)?;
             dictionaries.warm_keys.bind(entry.ordinal, key)?;
         }
         if !full {
@@ -670,7 +662,7 @@ trait Stage {
     fn tenants_held(&self) -> &SharedMap<TenantId, TenantEntry>;
     fn tenants_digest(&self) -> u64;
     fn holdings(&self) -> Option<&Holdings>;
-    fn warm(&self) -> &SharedMap<(TenantId, WarmKeyText), WarmStock>;
+    fn warm_held(&self) -> &SharedMap<StockKey, WarmStock>;
     fn warm_digest(&self) -> u64;
 
     #[allow(clippy::type_complexity)]
@@ -718,7 +710,7 @@ trait Stage {
     fn stage_holdings(
         &self,
         section: &facts::HoldingsSection,
-    ) -> GapOr<(Staged<String, Holding>, u64, u64)> {
+    ) -> GapOr<(Staged<Arc<str>, Holding>, u64, u64)> {
         let empty = SharedMap::new();
         let (held, mut digest) = self.holdings().map_or((&empty, 0), |holdings| {
             (&holdings.templates, holdings.digest)
@@ -726,26 +718,26 @@ trait Stage {
         let mut touched = BTreeSet::new();
         let mut removed = Vec::with_capacity(section.removed.len());
         for template in &section.removed {
-            let Some(old) = held.get(template) else {
+            let Some(old) = held.get(template.as_str()) else {
                 return Err(Gap::Entry("a removal of a holding not held"));
             };
-            if !touched.insert(template.clone()) {
+            if !touched.insert(template.as_str()) {
                 return Err(Gap::Entry("a holding named twice"));
             }
             digest = digest.wrapping_sub(old.hash);
-            removed.push(template.clone());
+            removed.push(TEXTS.share(template.as_str()));
         }
         let mut upserts = Vec::with_capacity(section.upserts.len());
         for upsert in &section.upserts {
-            if !touched.insert(upsert.template.clone()) {
+            if !touched.insert(upsert.template.as_str()) {
                 return Err(Gap::Entry("a holding named twice"));
             }
             let new = holding(upsert);
-            if let Some(old) = held.get(&upsert.template) {
+            if let Some(old) = held.get(upsert.template.as_str()) {
                 digest = digest.wrapping_sub(old.hash);
             }
             digest = digest.wrapping_add(new.hash);
-            upserts.push((upsert.template.clone(), new));
+            upserts.push((TEXTS.share(upsert.template.as_str()), new));
         }
         if digest != section.digest {
             return Err(Gap::Digest("the holdings digest differs"));
@@ -758,7 +750,7 @@ trait Stage {
         &self,
         section: &facts::WarmSection,
         dictionaries: &Dictionaries,
-    ) -> Result<GapOr<(Staged<(TenantId, WarmKeyText), WarmStock>, u64)>> {
+    ) -> Result<GapOr<(Staged<StockKey, WarmStock>, u64)>> {
         let mut digest = self.warm_digest();
         let mut touched = BTreeSet::new();
         let mut removed = Vec::with_capacity(section.removed.len());
@@ -770,10 +762,10 @@ trait Stage {
             if !touched.insert(key.clone()) {
                 return malformed("warm section", "an entry named twice");
             }
-            let Some(old) = self.warm().get(&key) else {
+            let Some(old) = self.warm_held().get(&key) else {
                 return Ok(Err(Gap::Entry("a removal of warm stock not held")));
             };
-            digest = digest.wrapping_sub(old.hash);
+            digest = digest.wrapping_sub(warm_hash(&key, old));
             removed.push(key);
         }
         let mut upserts = Vec::with_capacity(section.upserts.len());
@@ -785,26 +777,16 @@ trait Stage {
             if !touched.insert(key.clone()) {
                 return malformed("warm section", "an entry named twice");
             }
-            let hash = warm_entry_hash(
-                key.0.as_str(),
-                key.1.as_str(),
-                upsert.ready,
-                upsert.creating,
-                upsert.oldest_ready_age_secs,
-            );
-            if let Some(old) = self.warm().get(&key) {
-                digest = digest.wrapping_sub(old.hash);
+            let stock = WarmStock {
+                ready: upsert.ready,
+                creating: upsert.creating,
+                oldest_ready_age_secs: upsert.oldest_ready_age_secs,
+            };
+            if let Some(old) = self.warm_held().get(&key) {
+                digest = digest.wrapping_sub(warm_hash(&key, old));
             }
-            digest = digest.wrapping_add(hash);
-            upserts.push((
-                key,
-                WarmStock {
-                    ready: upsert.ready,
-                    creating: upsert.creating,
-                    oldest_ready_age_secs: upsert.oldest_ready_age_secs,
-                    hash,
-                },
-            ));
+            digest = digest.wrapping_add(warm_hash(&key, &stock));
+            upserts.push((key, stock));
         }
         if digest != section.digest {
             return Ok(Err(Gap::Digest("the warm stock digest differs")));
@@ -823,7 +805,7 @@ impl Stage for NodeState {
     fn holdings(&self) -> Option<&Holdings> {
         self.holdings.as_ref()
     }
-    fn warm(&self) -> &SharedMap<(TenantId, WarmKeyText), WarmStock> {
+    fn warm_held(&self) -> &SharedMap<StockKey, WarmStock> {
         &self.warm
     }
     fn warm_digest(&self) -> u64 {

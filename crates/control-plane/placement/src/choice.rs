@@ -15,9 +15,9 @@ use agentrun_identity::{
 use agentrun_placement_wire::convert;
 use agentrun_placement_wire::placement::v1 as wire;
 use agentrun_scheduling::{
-    AdmissionGeneration, AdmissionGrant, AttemptSummary, Candidate, Gate, MEMORY, Mechanism,
-    MechanismInput, NodeKey, PlacementSettings, Pressure, Selection, Standing, UnixMs, Unplaced,
-    VCPU, WaitTicket, WaitTicketParts, mechanism,
+    AdmissionGeneration, AdmissionGrant, AttemptSummary, Candidate, Gate, Mechanism,
+    MechanismInput, NodeKey, PlacementSettings, Pressure, Selection, Selector, Standing, UnixMs,
+    Unplaced, WaitTicket, WaitTicketParts, mechanism, reach,
 };
 use snafu::ResultExt;
 
@@ -28,7 +28,7 @@ use crate::engine::{DispatchResult, Effect, Reason, Unsent};
 use crate::error::{Result, SchedulingSnafu, WireSnafu};
 use crate::metrics::{PLACEMENT_METRICS, Requeue};
 use crate::redeem::Redeem;
-use crate::sample::{Lookup, Probe, sample};
+use crate::sample::{Lookup, Probe, assess_node, sample};
 use crate::view::NodeList;
 
 /// One grant on its way out: everything its choice reads that the round knew.
@@ -71,8 +71,6 @@ impl Order {
 
     /// Chooses at `now`. A direct create claims its room before anyone else can choose.
     pub fn choose(self, board: &FaultBoard, claims: &InFlightClaims, now: UnixMs) -> Choice {
-        // Builds of stock choose one at a time: each counts the ones before it at every node.
-        let _picks = self.create.build_key().map(|_| claims.picks());
         let probe = Probe {
             demand: self.create.demand(self.grant.domain()),
             tried: &self.tried,
@@ -84,7 +82,10 @@ impl Order {
             settings: &self.settings,
             now,
         };
-        let (immediate, feasible) = match sample(&self.nodes, &probe, &lookup, self.summary).0 {
+        let (vcpus, memory_mib) = (self.create.vcpus(), self.create.memory_mib());
+        let reach = reach(self.pressure, vcpus, memory_mib, &self.settings);
+        let sample = sample(&self.nodes, &probe, &lookup, reach, self.summary);
+        let (mut immediate, feasible) = match sample.selection {
             Selection::Candidates {
                 immediate,
                 feasible,
@@ -97,13 +98,18 @@ impl Order {
                 return self.nothing(Unsent::Fail(Reason::Unplaced(why)));
             }
         };
-        let request = &self.create.request;
+        // Builds of stock rank the cell beside each other and choose one at a time: each reads the
+        // picks before it at the few nodes it kept, and its own is made before the next one reads.
+        let picks = self.create.stock_key().map(|_| claims.picks());
+        if picks.is_some() {
+            immediate = self.ranked_again(&immediate, &probe, &lookup);
+        }
         let input = MechanismInput {
             pressure: self.pressure,
             immediate: immediate.len(),
-            vcpus: u32::try_from(request.get(VCPU) / 1_000).unwrap_or(u32::MAX),
-            memory_mib: request.get(MEMORY) >> 20,
-            stock_build: self.create.build_key().is_some(),
+            vcpus,
+            memory_mib,
+            stock_build: picks.is_some(),
             calm: self.calm,
         };
         let sent = match mechanism(&input, &self.settings) {
@@ -134,6 +140,24 @@ impl Order {
             tracing::warn!(operation = %self.operation(), ?error, "a create could not be dispatched");
             self.nothing(Unsent::Fail(Reason::Unplaced(Unplaced::Internal)))
         })
+    }
+
+    /// Those of `kept` that still have room now, ranked by what their nodes are now.
+    fn ranked_again(
+        &self,
+        kept: &[Candidate],
+        probe: &Probe<'_>,
+        lookup: &Lookup<'_>,
+    ) -> Vec<Candidate> {
+        let mut selector = Selector::new();
+        for node in kept.iter().filter_map(|kept| self.nodes.get(kept.node())) {
+            let assessment = assess_node(node, probe, lookup);
+            selector.offer(&probe.demand.operation, &node.key, assessment);
+        }
+        match selector.finish(self.summary) {
+            Selection::Candidates { immediate, .. } => immediate,
+            _ => Vec::new(),
+        }
     }
 
     fn nothing(&self, why: Unsent) -> Choice {
@@ -188,8 +212,8 @@ impl Order {
         claims.claim(
             &node,
             operation,
-            self.create.request.clone(),
-            self.create.build_key().cloned(),
+            Arc::new(self.create.request.clone()),
+            self.create.stock_key().cloned(),
             now,
         );
         Ok(Choice {
@@ -211,15 +235,11 @@ impl Order {
 
     /// The sandbox an attempt at `node` names, from the tag of the node's inventory.
     fn sandbox_at(&self, node: &NodeKey) -> Option<SandboxId> {
-        let index = self
-            .nodes
-            .binary_search_by(|listed| listed.key.cmp(node))
-            .ok()?;
         Some(SandboxId::create_attempt(
             self.create.tenant,
             self.operation(),
             node.incarnation,
-            self.nodes[index].tag,
+            self.nodes.get(node)?.tag,
         ))
     }
 

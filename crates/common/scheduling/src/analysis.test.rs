@@ -30,14 +30,9 @@ fn key(id: &str) -> NodeKey {
 }
 
 fn snapshot(id: &str) -> NodeSnapshot {
-    NodeSnapshot {
-        key: key(id),
+    let traits = NodeTraits {
         domain: DomainId::default_domain(),
         kind: Some(NodeKind::Hardware),
-        tag: agentrun_identity::NodeTag::from_value(1).unwrap(),
-        live: true,
-        placeable: true,
-        operator_drain: false,
         capabilities: vec!["backend.firecracker".to_owned(), "virt.hardware".to_owned()],
         cpu_templates: vec!["t2".to_owned()],
         restore_formats: vec![RestoreFormat {
@@ -50,24 +45,34 @@ fn snapshot(id: &str) -> NodeSnapshot {
         root_realizations: vec!["assembled".to_owned(), "served".to_owned()],
         withdrawn_root_realizations: Vec::new(),
         agent_wire_majors: vec![1],
-        mounts: vec![MountRoom {
-            provider: "fuse".to_owned(),
+        mounts: vec![MountProvider {
+            name: "fuse".to_owned(),
             max_mounts: 4,
-            held: 0,
             withdrawn: false,
         }],
         catalog: catalog(),
-        allocatable: vector(&[("vcpu", 100_000), ("memory", 1_000), ("sandbox", 100)]),
-        free: vector(&[("vcpu", 100_000), ("memory", 1_000), ("sandbox", 100)]),
-        pressure: PressureLevel::Normal,
-        traffic_degraded: false,
-        holdings: None,
-        holdings_revision: 0,
-        images: BTreeMap::new(),
+    };
+    NodeSnapshot {
         capacity_revision: 1,
-        host_memory: None,
-        warm_stock: BTreeMap::new(),
-        refusals: std::sync::Arc::default(),
+        ..NodeSnapshot::open(
+            key(id),
+            agentrun_identity::NodeTag::from_value(1).unwrap(),
+            Arc::new(traits),
+            vector(&[("vcpu", 100_000), ("memory", 1_000), ("sandbox", 100)]),
+        )
+    }
+}
+
+/// The node's own copy of its traits, to change.
+fn traits(node: &mut NodeSnapshot) -> &mut NodeTraits {
+    Arc::make_mut(&mut node.traits)
+}
+
+/// The score `node` has for `demand`.
+fn score(node: &NodeSnapshot, demand: &Demand) -> Score {
+    match assess_with(node, &Context::new(), demand) {
+        Assessment::Feasible(_, score) => score,
+        Assessment::Infeasible(why) => panic!("not feasible: {why:?}"),
     }
 }
 
@@ -160,7 +165,7 @@ fn assess_with(node: &NodeSnapshot, context: &Context, demand: &Demand) -> Asses
 
 fn standing(assessment: &Assessment) -> Option<Standing> {
     match assessment {
-        Assessment::Feasible(candidate) => Some(candidate.standing),
+        Assessment::Feasible(standing, _) => Some(*standing),
         Assessment::Infeasible(_) => None,
     }
 }
@@ -168,7 +173,7 @@ fn standing(assessment: &Assessment) -> Option<Standing> {
 fn why(assessment: &Assessment) -> Option<Infeasibility> {
     match assessment {
         Assessment::Infeasible(why) => Some(*why),
-        Assessment::Feasible(_) => None,
+        Assessment::Feasible(..) => None,
     }
 }
 
@@ -236,15 +241,15 @@ fn each_static_check_takes_a_node_out() {
         ),
         (
             Box::new(|node, demand| {
-                node.withdrawn_memory_backends = vec!["device".to_owned()];
-                node.memory_backends.clear();
+                traits(node).withdrawn_memory_backends = vec!["device".to_owned()];
+                traits(node).memory_backends.clear();
                 demand.constraints.memory_backends = vec!["device".to_owned()];
             }),
             Infeasibility::WithdrawnBackend,
         ),
         (
             Box::new(|node, demand| {
-                node.root_realizations.clear();
+                traits(node).root_realizations.clear();
                 demand.constraints.root_realizations = vec!["served".to_owned()];
             }),
             Infeasibility::Constraint,
@@ -263,7 +268,7 @@ fn each_static_check_takes_a_node_out() {
             Infeasibility::Constraint,
         ),
         (
-            Box::new(|node, _| node.catalog[0].descriptor_digest[0] ^= 1),
+            Box::new(|node, _| traits(node).catalog[0].descriptor_digest[0] ^= 1),
             Infeasibility::Catalog,
         ),
         (
@@ -290,22 +295,22 @@ fn a_named_template_filters_only_a_node_that_published_holdings() {
     demand.template_key = Some("aaaaaaaa/base@1".to_owned());
     let mut node = snapshot("n1");
     assert!(standing(&assess_with(&node, &Context::new(), &demand)).is_some());
-    node.holdings = Some(BTreeMap::new());
+    node.holdings = Some(SharedMap::new());
     assert_eq!(
         why(&assess_with(&node, &Context::new(), &demand)),
         Some(Infeasibility::Constraint)
     );
     node.holdings.as_mut().unwrap().insert(
-        "aaaaaaaa/base@1".to_owned(),
-        HoldingFlags {
-            realized: true,
-            ..HoldingFlags::default()
+        "aaaaaaaa/base@1".into(),
+        Holding {
+            flags: HoldingFlags {
+                realized: true,
+                ..HoldingFlags::default()
+            },
+            hash: 0,
         },
     );
-    let Assessment::Feasible(candidate) = assess_with(&node, &Context::new(), &demand) else {
-        panic!("not feasible");
-    };
-    assert_eq!(candidate.rank.template, TemplateDistance::Realized);
+    assert_eq!(score(&node, &demand).template, TemplateDistance::Realized);
 }
 
 #[test]
@@ -314,7 +319,7 @@ fn a_held_image_relieves_the_memory_backend_filter() {
         .parse()
         .unwrap();
     let mut node = snapshot("n1");
-    node.memory_backends.clear();
+    traits(&mut node).memory_backends.clear();
     let mut demand = Demand::new();
     demand.constraints.memory_backends = vec!["device".to_owned()];
     demand.constraints.memory_image = Some(image);
@@ -322,11 +327,8 @@ fn a_held_image_relieves_the_memory_backend_filter() {
         why(&assess_with(&node, &Context::new(), &demand)),
         Some(Infeasibility::Constraint)
     );
-    node.images.insert(image, true);
-    let Assessment::Feasible(candidate) = assess_with(&node, &Context::new(), &demand) else {
-        panic!("not feasible");
-    };
-    assert_eq!(candidate.rank.memory, MemoryDistance::Mapped);
+    Arc::make_mut(&mut node.images).insert(image, true);
+    assert_eq!(score(&node, &demand).memory, MemoryDistance::Mapped);
 }
 
 #[test]
@@ -376,7 +378,7 @@ fn tried_shut_and_capacity_refused_nodes_stand_apart() {
     );
     // A full mount provider makes the node not immediate.
     let mut node = snapshot("n1");
-    node.mounts[0].held = 4;
+    node.mounts_held = vec![4];
     let mut demand = Demand::new();
     demand.constraints.mounts = vec![MountDemand {
         provider: "fuse".to_owned(),
@@ -438,20 +440,14 @@ fn distances_count_as_furthest_past_bucket_48() {
         .parse()
         .unwrap();
     let mut node = snapshot("n1");
-    node.images.insert(image, false);
+    Arc::make_mut(&mut node.images).insert(image, false);
     node.free = vector(&[("vcpu", 100_000), ("memory", 200), ("sandbox", 100)]);
     let mut demand = Demand::new();
     demand.constraints.memory_image = Some(image);
-    let Assessment::Feasible(candidate) = assess_with(&node, &Context::new(), &demand) else {
-        panic!("not feasible");
-    };
     // 900 of 1,000 memory in use after placement: bucket 57.
-    assert_eq!(candidate.rank.memory, MemoryDistance::None);
+    assert_eq!(score(&node, &demand).memory, MemoryDistance::None);
     node.free = vector(&[("vcpu", 100_000), ("memory", 900), ("sandbox", 100)]);
-    let Assessment::Feasible(candidate) = assess_with(&node, &Context::new(), &demand) else {
-        panic!("not feasible");
-    };
-    assert_eq!(candidate.rank.memory, MemoryDistance::Decoded);
+    assert_eq!(score(&node, &demand).memory, MemoryDistance::Decoded);
 }
 
 #[test]
@@ -502,15 +498,14 @@ fn a_checkpoint_restores_at_its_revision_or_a_newer_one() {
     assert!(!format("cloud-hypervisor", 9).reads(&saved));
 }
 
-fn candidate(id: &str, band: u8, standing: Standing) -> Candidate {
+fn standing_at(band: u8, standing: Standing) -> Assessment {
     let mut context = Context::new();
     context.band = FaultBand::of_level(u32::from(band) << 13);
-    let Assessment::Feasible(mut candidate) = assess_with(&snapshot(id), &context, &Demand::new())
+    let Assessment::Feasible(_, score) = assess_with(&snapshot("n1"), &context, &Demand::new())
     else {
         panic!("not feasible");
     };
-    candidate.standing = standing;
-    candidate
+    Assessment::Feasible(standing, score)
 }
 
 #[test]
@@ -522,11 +517,11 @@ fn the_selector_keeps_the_best_eight_of_each_set() {
         } else {
             Standing::Feasible
         };
-        selector.offer(Assessment::Feasible(candidate(
-            &format!("n{n}"),
-            n % 8,
-            standing,
-        )));
+        selector.offer(
+            &operation(1),
+            &key(&format!("n{n}")),
+            standing_at(n % 8, standing),
+        );
     }
     assert_eq!(selector.immediate_found(), 10);
     let Selection::Candidates {
@@ -545,7 +540,121 @@ fn the_selector_keeps_the_best_eight_of_each_set() {
     );
     assert!(feasible.windows(2).all(|pair| pair[0].rank <= pair[1].rank));
     assert!(immediate.iter().all(|c| c.standing == Standing::Immediate));
-    assert_eq!(feasible[0].rank.fault_band, FaultBand::CLEAR);
+    assert_eq!(feasible[0].rank.score.fault_band, FaultBand::CLEAR);
+}
+
+#[test]
+fn the_selector_keeps_what_sorting_every_candidate_keeps() {
+    // Few scores and many ties: the names decide most places.
+    for seed in 0..20u8 {
+        let mut selector = Selector::new();
+        let mut all = Vec::new();
+        for n in 0..60u8 {
+            let node = key(&format!("n{n:02}"));
+            let assessment = standing_at((n % 7 + seed) % 3, Standing::Immediate);
+            selector.offer(&operation(seed), &node, assessment);
+            let Assessment::Feasible(standing, score) = assessment else {
+                panic!("not feasible");
+            };
+            let tie = stable_tie(&operation(seed), &node.node_id);
+            all.push(Candidate {
+                standing,
+                rank: RankKey { score, tie, node },
+            });
+        }
+        all.sort_by(|left, right| left.rank.cmp(&right.rank));
+        all.truncate(SELECTOR_KEEP);
+        assert_eq!(
+            selector.finish(AttemptSummary::default()),
+            Selection::Candidates {
+                immediate: all.clone(),
+                feasible: all,
+            }
+        );
+    }
+}
+
+#[test]
+fn only_nodes_a_create_may_still_use_count_as_found() {
+    let mut selector = Selector::new();
+    for standing in [
+        Standing::Tried,
+        Standing::Shut,
+        Standing::Feasible,
+        Standing::Immediate,
+    ] {
+        selector.offer(&operation(1), &key("n1"), standing_at(0, standing));
+    }
+    assert_eq!(selector.usable_found(), 2);
+    assert_eq!(selector.immediate_found(), 1);
+}
+
+#[test]
+fn traits_settle_what_neither_a_name_nor_a_holding_decides() {
+    let node = snapshot("n1");
+    let mut demand = Demand::new();
+    assert!(settled_by_traits(&demand.constraints));
+    demand.constraints.cpu_template = Some("t9".to_owned());
+    assert!(settled_by_traits(&demand.constraints));
+    assert_eq!(
+        unmet_trait(&node.traits, &demand.constraints),
+        unmet_constraint(&node, &demand.constraints, None)
+    );
+    assert_eq!(
+        unmet_trait(&node.traits, &demand.constraints),
+        Some(Unmet::CpuTemplate("t9"))
+    );
+    let mut pinned = Demand::new();
+    pinned.constraints.pinned_node = Some(NodeId::parse("n2").unwrap());
+    assert!(!settled_by_traits(&pinned.constraints));
+    let mut held = Demand::new();
+    held.constraints.template = Some("aaaaaaaa/base@1".parse().unwrap());
+    assert!(!settled_by_traits(&held.constraints));
+}
+
+#[test]
+fn a_build_counts_the_stock_of_its_own_tenant_and_key() {
+    let mut node = snapshot("n1");
+    let of = |tenant: &str, key: &str| {
+        (
+            TenantId::parse(tenant).unwrap(),
+            WarmKeyText::parse(key).unwrap(),
+        )
+    };
+    let stock = |ready, creating| WarmStock {
+        ready,
+        creating,
+        oldest_ready_age_secs: None,
+    };
+    node.warm_stock = [
+        (of("aaaaaaaa", "k1"), stock(3, 2)),
+        (of("bbbbbbbb", "k1"), stock(9, 0)),
+        (of("aaaaaaaa", "k2"), stock(7, 0)),
+    ]
+    .into_iter()
+    .collect();
+    let demand = Demand::new();
+    let count = |key: &StockKey, sent, taken| {
+        let context = Context::new();
+        let context = NodeContext {
+            stock_sent: sent,
+            stock_taken: taken,
+            ..context.view()
+        };
+        let demand = CreateDemand {
+            stock_key: Some(key),
+            ..demand.view()
+        };
+        match assess(&node, &context, &demand, &PlacementSettings::default()) {
+            Assessment::Feasible(_, score) => score.stock_of_key,
+            Assessment::Infeasible(why) => panic!("not feasible: {why:?}"),
+        }
+    };
+    assert_eq!(count(&of("aaaaaaaa", "k1"), 0, 0), 5);
+    assert_eq!(count(&of("aaaaaaaa", "k1"), 4, 1), 8);
+    // What was taken leaves the stock that is ready, never what is being built.
+    assert_eq!(count(&of("aaaaaaaa", "k1"), 0, 9), 2);
+    assert_eq!(count(&of("cccccccc", "k1"), 1, 0), 1);
 }
 
 #[test]
@@ -553,7 +662,7 @@ fn a_walk_with_no_candidate_decides_what_the_create_does() {
     let finish = |assessments: Vec<Assessment>, summary| {
         let mut selector = Selector::new();
         for assessment in assessments {
-            selector.offer(assessment);
+            selector.offer(&operation(1), &key("n1"), assessment);
         }
         selector.finish(summary)
     };
@@ -588,8 +697,8 @@ fn a_walk_with_no_candidate_decides_what_the_create_does() {
     assert_eq!(
         finish(
             vec![
-                Assessment::Feasible(candidate("n1", 0, Standing::Tried)),
-                Assessment::Feasible(candidate("n2", 0, Standing::Shut)),
+                standing_at(0, Standing::Tried),
+                standing_at(0, Standing::Shut),
             ],
             AttemptSummary::default()
         ),
@@ -597,7 +706,7 @@ fn a_walk_with_no_candidate_decides_what_the_create_does() {
     );
     assert_eq!(
         finish(
-            vec![Assessment::Feasible(candidate("n1", 0, Standing::Tried))],
+            vec![standing_at(0, Standing::Tried)],
             AttemptSummary {
                 unanswered: true,
                 ..AttemptSummary::default()

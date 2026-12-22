@@ -19,12 +19,13 @@ use std::time::Duration;
 
 use agentrun_api::models as public;
 use agentrun_cp_placement::engine::{CreateKind, PlaceRequest, Reason};
+use agentrun_cp_placement::nodes::NodeList;
 use agentrun_domain::{Budget, ReturnMargin, TemplatePin};
 use agentrun_error::{Condition, PublicCode};
 use agentrun_identity::{ArtifactId, OperationId, SandboxId, TenantId};
 use agentrun_internal_api::models as internal;
 use agentrun_scheduling::{
-    DISK, FailureClass, MEMORY, NATIVE_NETWORK_SLOTS, NodeKey, NodeSnapshot, PlacementConstraints,
+    DISK, FailureClass, MEMORY, NATIVE_NETWORK_SLOTS, NodeKey, PlacementConstraints,
     ResourceMeaning, ResourceVector, RestoreFormat, SANDBOX, TemplateDistance, UnixMs, Unplaced,
     VCPU, standard_catalog,
 };
@@ -1519,7 +1520,7 @@ fn class_of(node: &crate::nodes::NodeEntry) -> Option<(&str, u64, &str)> {
 pub fn pick_build_node<'a>(
     record: &internal::StoreTemplateRecord,
     nodes: &[&'a crate::nodes::NodeEntry],
-    facts: &[Arc<NodeSnapshot>],
+    facts: &NodeList,
     memory_bytes: u64,
 ) -> Result<&'a crate::nodes::NodeEntry> {
     let mut distinct: Vec<(&str, u64, &str)> = record
@@ -1578,7 +1579,7 @@ pub fn pick_build_node<'a>(
 fn nearest_build_node<'a>(
     record: &internal::StoreTemplateRecord,
     classed: Vec<&'a crate::nodes::NodeEntry>,
-    facts: &[Arc<NodeSnapshot>],
+    facts: &NodeList,
     memory_bytes: u64,
 ) -> Result<&'a crate::nodes::NodeEntry> {
     // A node holds a registered template under its artifact ID's text.
@@ -1588,17 +1589,16 @@ fn nearest_build_node<'a>(
     classed
         .into_iter()
         .filter_map(|node| {
-            let fact = facts.iter().find(|fact| {
-                fact.key.node_id == node.node_id && fact.key.incarnation.uuid() == node.instance
-            })?;
+            let fact = crate::targets::fact_of(facts, node)?;
             let free = fact.free.get(MEMORY);
-            let usable =
-                fact.placeable && free >= memory_bytes && fact.origins.contains(&record.origin);
+            let usable = fact.placeable
+                && free >= memory_bytes
+                && fact.traits.origins.contains(&record.origin);
             let distance = fact
                 .holdings
                 .as_ref()
-                .and_then(|holdings| holdings.get(&key))
-                .map_or(TemplateDistance::NotHeld, |flags| flags.distance());
+                .and_then(|holdings| holdings.get(key.as_str()))
+                .map_or(TemplateDistance::NotHeld, |held| held.flags.distance());
             usable.then_some((node, distance, free))
         })
         .min_by_key(|(node, distance, free)| {
