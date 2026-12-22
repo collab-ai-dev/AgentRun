@@ -11,6 +11,7 @@
 #
 # Environment (each optional):
 #   AGENTRUN_CONFIG          a node file; the node's own doctor reads its settings (--config wins)
+#                            and runs only with one: without it, it would judge settings no node has
 #   AGENTRUN_DATA_DIR        the node's data directory [/var/lib/agentrun]
 #   AGENTRUN_ARTIFACT_ROOT   the node's artifact root [<data dir>/artifacts]
 #   AGENTRUN_ACCEPTANCE_BIN  where agentrund is [${CARGO_TARGET_DIR:-<tree>/target}/release]
@@ -143,6 +144,22 @@ if [ -z "${missing}" ]; then
     record PASS tools "every host tool is installed"
 else
     record FAIL tools "missing:${missing}"
+fi
+
+# A template publication builds its writable disk with a mkfs.ext4 that reads a tar stream
+# itself (e2fsprogs from 1.47.1, built with libarchive). An older one makes every other disk and
+# fails only a publication, after its guest was frozen: a warning, with what to install.
+if command -v mkfs.ext4 > /dev/null 2>&1 && command -v tar > /dev/null 2>&1; then
+    probe=$(mktemp -d "${TMPDIR:-/tmp}/doctor-mkfs.XXXXXX")
+    mkdir "${probe}/tree" && : > "${probe}/tree/probe"
+    tar -C "${probe}/tree" -cf "${probe}/tree.tar" .
+    truncate -s 16M "${probe}/disk.img"
+    if mkfs.ext4 -q -F -b 4096 -d "${probe}/tree.tar" "${probe}/disk.img" > /dev/null 2>&1; then
+        record PASS mkfs-tar "$(command -v mkfs.ext4) reads a tar stream"
+    else
+        record WARN mkfs-tar "$(command -v mkfs.ext4) ($(mkfs.ext4 -V 2>&1 | head -n 1)) reads no tar stream: no template is published from a sandbox until e2fsprogs 1.47.1 or newer, built with libarchive, is first on PATH"
+    fi
+    rm -rf "${probe}"
 fi
 
 # A directory the node writes: where it is, its filesystem, its free space, and whether each VMM
@@ -280,17 +297,21 @@ if [ "${os}" = Linux ]; then
     fi
 
     # A forward chain of another table whose policy drops: a packet must pass every base chain of
-    # its hook, so it drops guest traffic the hub's own chains accept.
+    # its hook, so it drops guest traffic the hub's own chains accept, unless a rule of that table
+    # admits the uplink's root end (av...) in both directions.
     if command -v nft > /dev/null 2>&1 && nft list tables > /dev/null 2>&1; then
         dropping=$(nft list ruleset 2>/dev/null | awk '
             /^table / { table = $2 " " $3 }
             /^[[:space:]]*chain / { chain = $2 }
-            /hook forward/ && /policy drop/ { if (table !~ / ar_/) print table "/" chain }
-        ' | paste -sd ' ' - || true)
+            /hook forward/ && /policy drop/ { if (table !~ / ar_/) drops[table] = table "/" chain }
+            /^[[:space:]]*iifname "av[^ ]*" (counter packets [0-9]+ bytes [0-9]+ )?accept/ { from[table] = 1 }
+            /^[[:space:]]*oifname "av[^ ]*" (counter packets [0-9]+ bytes [0-9]+ )?accept/ { to[table] = 1 }
+            END { for (table in drops) if (!(from[table] && to[table])) print drops[table] }
+        ' | sort | paste -sd ' ' - || true)
         if [ -n "${dropping}" ]; then
-            record WARN foreign-forward "a forward chain of another table drops by policy: ${dropping}; guest traffic forwarded by this host stops there unless it accepts it"
+            record WARN foreign-forward "a forward chain of another table drops by policy: ${dropping}; guest traffic forwarded by this host stops there until it admits the uplink's root end in both directions (beside Docker: iptables -I DOCKER-USER -i av+ -j ACCEPT and iptables -I DOCKER-USER -o av+ -j ACCEPT; ip6tables for IPv6)"
         else
-            record PASS foreign-forward "no foreign forward chain drops by policy"
+            record PASS foreign-forward "no foreign forward chain drops the uplink's traffic by policy"
         fi
     fi
 
@@ -414,9 +435,12 @@ elif command -v agentrund > /dev/null 2>&1; then
 fi
 if [ -z "${agentrund}" ]; then
     record WARN agentrund "no agentrund in ${bin} or on PATH: the node's own doctor did not run"
+elif [ -z "${config}" ]; then
+    # Without a node file the node's doctor judges its defaults: no binaries, no VMM account, no
+    # network profile, which every host refuses. A drill runs it with the file it then writes.
+    record WARN agentrund "no node file is named: the node's own doctor did not run"
 else
-    args=(--doctor --json)
-    [ -z "${config}" ] || args+=(--config "${config}")
+    args=(--doctor --json --config "${config}")
     status=0
     "${agentrund}" "${args[@]}" > "${node_report}" 2> "${node_report}.err" || status=$?
     if ! python3 -I -c 'import json, sys; json.load(open(sys.argv[1]))' "${node_report}" 2> /dev/null; then

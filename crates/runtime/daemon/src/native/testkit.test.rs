@@ -10,7 +10,7 @@ use std::sync::Arc;
 use agentrun_error::BoxError;
 use agentrun_identity::NodeId;
 use agentrun_net::nft::model::Transaction;
-use agentrun_net::{IfName, SweepPass};
+use agentrun_net::{IfName, Purge, SweepPass};
 use agentrun_node_config::NodeConfiguration;
 use parking_lot::Mutex;
 
@@ -46,6 +46,10 @@ pub(crate) struct KernelState {
     pub taken_back: usize,
     /// Fail the next lends of a queue.
     pub fail_lends: usize,
+    /// Every purge asked, with the uplink addresses it keeps.
+    pub purges: Vec<(Purge, Vec<std::net::IpAddr>)>,
+    /// Fail the next purges.
+    pub fail_purges: usize,
     /// Fail sweeps.
     pub fail_sweep: bool,
     /// Fail root transactions of this kind, applying nothing.
@@ -304,6 +308,26 @@ impl HubKernel for FakeKernel {
             .collect())
     }
 
+    fn links(&self) -> Result<Vec<IfName>, BoxError> {
+        let state = self.state.lock();
+        let links = ["lo".to_owned(), "eth0".to_owned()];
+        Ok(links
+            .iter()
+            .chain(&state.taps)
+            .map(|name| IfName::new(name.clone()).unwrap())
+            .collect())
+    }
+
+    fn purge(&self, purge: &Purge, uplink: &[std::net::IpAddr]) -> Result<usize, BoxError> {
+        let mut state = self.state.lock();
+        if state.fail_purges > 0 {
+            state.fail_purges -= 1;
+            return Err(refused("the purge"));
+        }
+        state.purges.push((purge.clone(), uplink.to_vec()));
+        Ok(0)
+    }
+
     fn sweep(&self, pass: &SweepPass) -> Result<(), BoxError> {
         let mut state = self.state.lock();
         if state.fail_sweep {
@@ -315,6 +339,14 @@ impl HubKernel for FakeKernel {
 
     fn hub_namespace(&self) -> Result<OwnedFd, BoxError> {
         descriptor()
+    }
+
+    fn tap_counters(&self, name: &IfName) -> Result<agentrun_net::LinkCounters, BoxError> {
+        if self.state.lock().taps.contains(name.as_str()) {
+            Ok(agentrun_net::LinkCounters::default())
+        } else {
+            Err(refused("no such TAP"))
+        }
     }
 }
 

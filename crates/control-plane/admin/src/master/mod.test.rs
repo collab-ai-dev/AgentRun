@@ -33,6 +33,27 @@ async fn a_round_adopts_the_admitted_nodes_and_runs_its_steps() {
 }
 
 #[tokio::test]
+async fn a_tenure_claimed_again_under_its_fence_pushes_a_higher_revision() {
+    let rig = Rig::new();
+    let first = rig.hold().await;
+    rig.store.state.lock().registry = vec![node_record("n1", 1, true)];
+    let round = MasterRound::new(Arc::clone(&rig.ctx), Arc::new(Policies::default()));
+    round.round().await.unwrap();
+    // The replica drops its tenure and claims it again within the lease: the fence stands.
+    round.release().await;
+    let again = rig.hold().await;
+    assert_eq!(again.fence, first.fence);
+    round.round().await.unwrap();
+    let pushes = rig.nodes.state.lock().pushes.clone();
+    assert_eq!(pushes.len(), 2, "the node is told again");
+    assert_eq!(pushes[1].1.fence, pushes[0].1.fence);
+    assert!(
+        pushes[1].1.revision > pushes[0].1.revision,
+        "a node takes a fence it knows only at a higher revision"
+    );
+}
+
+#[tokio::test]
 async fn a_step_that_fails_does_not_stop_the_next() {
     let rig = Rig::new();
     rig.hold().await;

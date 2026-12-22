@@ -189,6 +189,9 @@ pub(crate) fn hold_at_stop<D: Driver + 'static>(
         return Err(seal_failed(core, pausing, checkpointing, error)?);
     }
     let running_deadline_ms = pausing.record.deadline_ms;
+    // The seal pauses the row, and a paused row's network goes back to the node: the held run
+    // keeps its own, which its guest runs on with where the move does not commit.
+    core.network.hold_run(sandbox);
     match seal_pause(core, pausing, run, &captured, Some(backend)) {
         Ok(paused) => {
             core.mobility.hold(
@@ -209,6 +212,7 @@ pub(crate) fn hold_at_stop<D: Driver + 'static>(
             {
                 core.live.outlive(live);
             }
+            core.network.held_ended(sandbox);
             Err(error)
         }
     }
@@ -383,13 +387,8 @@ impl<D: Driver + 'static> Engine<D> {
     /// it kept charged).
     pub(crate) fn end_held(&self, sandbox: &SandboxId, operation: OperationId) {
         let core = &self.core;
-        if let Some(held) = core.mobility.take(sandbox)
-            && let Err((handle, error)) = core.end_vm(operation, held.live)
-        {
-            tracing::warn!(%sandbox, %error, "a held VM did not end; it is ended again when it exits");
-            if let Some(live) = handle {
-                core.live.outlive(live);
-            }
+        if let Some(held) = core.mobility.take(sandbox) {
+            self.end_held_vm(*sandbox, held, operation);
         }
     }
 
@@ -419,12 +418,12 @@ impl<D: Driver + 'static> Engine<D> {
         };
         let now = core.now_ms();
         if held.running_deadline_ms > 0 && held.running_deadline_ms <= now {
-            self.end_held_vm(held, operation);
+            self.end_held_vm(sandbox, held, operation);
             return Ok((Owed::Nothing, paused));
         }
         let current = core.row_any(&sandbox)?;
         let Some(current) = current.filter(|row| row.state == NodeState::Paused) else {
-            self.end_held_vm(held, operation);
+            self.end_held_vm(sandbox, held, operation);
             return Ok((
                 Owed::Nothing,
                 HandoffFailure {
@@ -439,7 +438,7 @@ impl<D: Driver + 'static> Engine<D> {
         {
             let disposition = error.disposition();
             tracing::warn!(%sandbox, %error, "a held VM did not run again");
-            self.end_held_vm(held, operation);
+            self.end_held_vm(sandbox, held, operation);
             if disposition == Disposition::Indeterminate {
                 // The guest may have written the disks its checkpoint shares.
                 let mut draft = current.to_draft();
@@ -458,6 +457,10 @@ impl<D: Driver + 'static> Engine<D> {
         }
         let backend = held.live.backend_id;
         let generation = held.live.generation;
+        if let Err(error) = core.assembly.ran_again(sandbox, generation) {
+            // The guest runs; its next capture finds no open writer and is refused.
+            tracing::warn!(%sandbox, %error, "no memory writer stands for the next capture");
+        }
         let _ = core.network.open_egress(sandbox);
         // The run goes on: another admission forwarding its live mounts' servers, which the
         // guest mounts again with the scratch disks it parked.
@@ -477,20 +480,20 @@ impl<D: Driver + 'static> Engine<D> {
         running.record.backend_id = Some(backend);
         running.record.deadline_ms = held.running_deadline_ms;
         running.record.snapshot = None;
-        // The room the seal kept charged to the held VMM is the run's again: no admission
-        // (the fence of a draining node refuses new runs, not this one).
-        core.with_book(|book| {
-            book.release_exited(backend);
-        });
+        // The room the seal kept charged to the held VMM is the run's again, with no check a
+        // new run would meet (the fence of a draining node refuses those, not this one) and no
+        // moment at which another start could take it.
+        let settles = core.with_book(|book| book.runs_again(sandbox, backend, &running.record));
         let committed = core.commit(
             &operation,
             WriterUse::Step,
             sandbox,
             Some(running),
             &[],
-            None,
+            settles,
         )?;
         core.live.file(sandbox, held.live);
+        core.network.held_runs_on(sandbox);
         // The SDK daemon is watched again: a watch the hold outlasted was forgotten while the row
         // was paused, and a new one stands over any that held on.
         if let Some(committed) = &committed {
@@ -514,14 +517,17 @@ impl<D: Driver + 'static> Engine<D> {
         ))
     }
 
-    fn end_held_vm(&self, held: HeldVm<D::Vm>, operation: OperationId) {
+    /// Ends a held VM and gives back the network its run kept. A VM that did not end is ended
+    /// again when it exits, and what it was lent goes back after it.
+    fn end_held_vm(&self, sandbox: SandboxId, held: HeldVm<D::Vm>, operation: OperationId) {
         let core = &self.core;
         if let Err((handle, error)) = core.end_vm(operation, held.live) {
-            tracing::warn!(%error, "a held VM did not end");
+            tracing::warn!(%sandbox, %error, "a held VM did not end");
             if let Some(live) = handle {
                 core.live.outlive(live);
             }
         }
+        core.network.held_ended(sandbox);
     }
 
     /// The restore a rollback owes where no VM is held: a local resume of the checkpoint.

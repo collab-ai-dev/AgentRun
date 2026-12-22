@@ -138,6 +138,62 @@ fn a_holder_is_named_by_the_peer_endpoint_its_incarnation_registered() {
 }
 
 #[test]
+fn a_handoff_s_target_is_a_holder_once_and_never_its_own_source() {
+    let instance = agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1));
+    let key = |node: &str| internal::NodeInstanceKey {
+        node_id: node.to_owned(),
+        instance_uid: instance,
+    };
+    let mut peers = internal::PeerHeld::new("root".to_owned(), vec![key("nodea")]);
+    super::add_holder(&mut peers, &key("nodeb"));
+    super::add_holder(&mut peers, &key("nodeb"));
+    assert_eq!(peers.holders, [key("nodea"), key("nodeb")]);
+    for n in 0..20 {
+        super::add_holder(&mut peers, &key(&format!("more{n}")));
+    }
+    assert_eq!(peers.holders.len(), super::MOST_HOLDERS);
+
+    let mut admissions = crate::nodes::NodeAdmissions::new();
+    admissions.admit(
+        agentrun_identity::NodeId::parse("nodeb").unwrap(),
+        instance,
+        std::sync::Arc::from("control-token-b-0123456789"),
+    );
+    let table = crate::nodes::NodeTable::new();
+    table.install(
+        &internal::NodeRegistrySnapshot {
+            revision: 1,
+            nodes: vec![crate::testkit::node_record(
+                "nodeb",
+                instance,
+                "node0002",
+                "node-b.test:8443",
+            )],
+        },
+        &admissions,
+    );
+    let view = table.view();
+    let target = view.nodes().next().unwrap();
+    let named = |nodes: &[&str]| -> Vec<internal::PeerHolder> {
+        nodes
+            .iter()
+            .map(|node| super::peer_holder(&view, &key(node)))
+            .collect()
+    };
+    let mut holders = named(&["nodea", "nodeb", "nodec"]);
+    super::leave_out_itself(&mut holders, target);
+    let left: Vec<&str> = holders
+        .iter()
+        .map(|h| h.instance.node_id.as_str())
+        .collect();
+    assert_eq!(left, ["nodea", "nodec"]);
+    // Itself alone stays: a closure names one holder at least.
+    let mut alone = named(&["nodeb"]);
+    super::leave_out_itself(&mut alone, target);
+    assert_eq!(alone.len(), 1);
+}
+
+#[test]
 fn a_checkpoint_only_its_peers_hold_restores_from_a_held_descriptor() {
     let instance = agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1));
     let holder = internal::NodeInstanceKey {
@@ -266,6 +322,38 @@ fn answered(code: internal::InternalErrorCode, retryable: bool) -> crate::error:
         retry_after: None,
         location: snafu::location!(),
     }
+}
+
+#[test]
+fn a_target_that_cannot_hold_the_closure_ends_the_handoff_at_once_or_at_the_window_s_end() {
+    use internal::InternalErrorCode as W;
+    use std::time::Duration;
+    let window = Duration::from_secs(5);
+    let refused = |error: &crate::error::ApiError, secs| {
+        super::hold_refused(error, Duration::from_secs(secs), window)
+    };
+    // Refused for good: never asked again.
+    let unqualified = answered(W::UnsupportedCombination, false);
+    assert!(refused(&unqualified, 0));
+    // No holder gave it, or no answer: asked again until the stop's window is spent.
+    let ungiven = answered(W::ArtifactUnavailable, true);
+    let silent = crate::error::ApiError::Unreachable {
+        peer: crate::error::Peer::Store,
+        reason: "timed out".to_owned(),
+        sent: true,
+        location: snafu::location!(),
+    };
+    for error in [&ungiven, &silent] {
+        assert!(!refused(error, 0), "{error}");
+        assert!(!refused(error, 4), "{error}");
+        assert!(refused(error, 5), "{error}");
+    }
+    // A stop that spent the window already leaves one try.
+    assert!(super::hold_refused(
+        &ungiven,
+        Duration::ZERO,
+        Duration::ZERO
+    ));
 }
 
 #[test]

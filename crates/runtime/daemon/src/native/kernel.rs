@@ -7,11 +7,12 @@
 //! node sends itself: no slot's build, recycle, release or sweep starts a program.
 
 use std::fmt::Debug;
+use std::net::IpAddr;
 use std::os::fd::OwnedFd;
 
 use agentrun_error::BoxError;
 use agentrun_net::nft::model::{DumpedElement, TableRef, Transaction};
-use agentrun_net::{EpochProof, IfName, MarkRange, SweepPass};
+use agentrun_net::{EpochProof, IfName, LinkCounters, MarkRange, Purge, SweepPass};
 
 /// A slot's TAP queue: the descriptor that made the TAP, held for the slot's whole life.
 pub trait SlotQueue: Send + Sync + Debug {
@@ -46,11 +47,19 @@ pub trait HubKernel: Send + Sync + Debug {
     fn hub(&self, transaction: &Transaction, what: &'static str) -> Result<(), BoxError>;
     /// Applies one transaction to the root namespace's tables (the policy and claim tables).
     fn root(&self, transaction: &Transaction, what: &'static str) -> Result<(), BoxError>;
+    /// The names of the hub's links.
+    fn links(&self) -> Result<Vec<IfName>, BoxError>;
+    /// Deletes the conntrack entries `purge` names, the hub's and the root's, those of the
+    /// `uplink` addresses kept. Answers how many went.
+    fn purge(&self, purge: &Purge, uplink: &[IpAddr]) -> Result<usize, BoxError>;
     /// Deletes what a sweep pass's generations left: the hub's sockets and conntrack entries,
     /// then the root's conntrack entries from their transit addresses.
     fn sweep(&self, pass: &SweepPass) -> Result<(), BoxError>;
     /// A copy of the hub's namespace descriptor.
     fn hub_namespace(&self) -> Result<OwnedFd, BoxError>;
+    /// The counters of the TAP `name` of the hub now, as the host counts them: read on the
+    /// calling thread, entering no namespace.
+    fn tap_counters(&self, name: &IfName) -> Result<LinkCounters, BoxError>;
     /// The elements of `set` in the root namespace's `table`, with their comments: what a
     /// live update's evidence is read back from.
     fn root_elements(&self, table: &TableRef, set: &str) -> Result<Vec<DumpedElement>, BoxError>;
@@ -65,13 +74,16 @@ pub use linux::LinuxHub;
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use std::net::IpAddr;
     use std::os::fd::OwnedFd;
     use std::sync::Arc;
 
     use agentrun_error::BoxError;
     use agentrun_net::nft::model::Transaction;
     use agentrun_net::sys::{HubThreads, NetNamespace, NfSocket, TapQueue};
-    use agentrun_net::{HubPlan, HubTables, IfName, JoinedSocket, SweepPass};
+    use agentrun_net::{
+        HubPlan, HubTables, IfName, JoinedSocket, LinkCounters, LinkView, Purge, SweepPass,
+    };
 
     use super::{HubKernel, SlotQueue};
 
@@ -87,6 +99,8 @@ mod linux {
         threads: Arc<HubThreads>,
         hub_tables: JoinedSocket<NfSocket>,
         root_tables: JoinedSocket<NfSocket>,
+        /// The hub's links, taken at the first read of a TAP's counters.
+        links: parking_lot::Mutex<Option<Arc<LinkView>>>,
     }
 
     impl std::fmt::Debug for LinuxHub {
@@ -110,6 +124,7 @@ mod linux {
                     "the hub's tables",
                 ),
                 root_tables: JoinedSocket::new(NfSocket::root(), "the root namespace's tables"),
+                links: parking_lot::Mutex::new(None),
                 hub,
             })
         }
@@ -226,7 +241,30 @@ mod linux {
         }
     }
 
+    impl LinuxHub {
+        /// The view of the hub's links. The hub stays the same namespace while this process
+        /// lives, so one view serves every read.
+        fn link_view(&self) -> Result<Arc<LinkView>, BoxError> {
+            let mut links = self.links.lock();
+            if let Some(view) = links.as_ref() {
+                return Ok(Arc::clone(view));
+            }
+            let view = self
+                .threads
+                .run(LinkView::of_current_namespace)
+                .map_err(boxed)?
+                .map_err(boxed)?;
+            let view = Arc::new(view);
+            *links = Some(Arc::clone(&view));
+            Ok(view)
+        }
+    }
+
     impl HubKernel for LinuxHub {
+        fn tap_counters(&self, name: &IfName) -> Result<LinkCounters, BoxError> {
+            self.link_view()?.counters(name).map_err(boxed)
+        }
+
         fn make_tap(&self, name: &IfName, mtu: u32) -> Result<Box<dyn SlotQueue>, BoxError> {
             let name = name.clone();
             let queue = self
@@ -274,6 +312,21 @@ mod linux {
 
         fn root(&self, transaction: &Transaction, what: &'static str) -> Result<(), BoxError> {
             self.root_tables.apply_as(transaction, what).map_err(boxed)
+        }
+
+        fn links(&self) -> Result<Vec<IfName>, BoxError> {
+            self.link_view()?.names().map_err(boxed)
+        }
+
+        fn purge(&self, purge: &Purge, uplink: &[IpAddr]) -> Result<usize, BoxError> {
+            let owned = purge.clone();
+            let hub = self
+                .threads
+                .run(move || agentrun_net::sys::purge_hub(&owned))
+                .map_err(boxed)?
+                .map_err(boxed)?;
+            let root = agentrun_net::sys::purge_root(purge, uplink).map_err(boxed)?;
+            Ok(hub + root)
         }
 
         fn sweep(&self, pass: &SweepPass) -> Result<(), BoxError> {

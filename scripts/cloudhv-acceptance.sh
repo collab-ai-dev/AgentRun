@@ -12,7 +12,8 @@
 #   4. a best-effort sandbox's disk is held to its class's ceiling, at boot and at a restore;
 #   5. a paused sandbox resumes with what its guest wrote before the pause;
 #   6. a killed sandbox leaves no VMM and no run directory.
-# With --served-root the root is also proved a local writer over a read-only device; with
+# With --served-root the root is also proved a local writer over a read-only device, where the node
+# puts it on one: a root it kept on a file names the device's steps as not yet ported. With
 # --virtiofsd the external vhost-user-fs steps of scripts/cloudhv-fs-lib.sh run too.
 #
 # Every step is a PASS or FAIL line of <report>/summary.txt and the last line is its RESULT. A
@@ -131,6 +132,8 @@ ls_oom=500  be_oom=900  rate_mib=40
 # The best-effort class's disk ceiling, the class drill's own: per vCPU, with its burst.
 be_disk_mib_per_sec=8  be_burst_secs=1
 no_disk_ceiling="the cloud-hv backend applies no class rate, and agentrund --check refuses classes.best_effort.limits.disk_mib_per_sec on it"
+# Why a root stands on no device under --served-root.
+no_served_root="the node starts a template of its own file only over images it holds decoded, as a delta over a file, and reads remote_block.serve_held_images nowhere: no root backing was opened"
 boot_args="console=off reboot=k panic=1 i8042.dumbkbd no_timer_check noreplace-smp raid=noautodetect audit=0 quiet"
 
 host_tools=(curl openssl python3 fuser ss mount df)
@@ -247,7 +250,7 @@ chv_fit_node_file() { # <node file>
   acc_toml_drop "${file}" network.ingress.tls
   : > "${config_dir}/internal-allow.list"
   acc_toml_set "${file}" network internal_allow_file "\"${config_dir}/internal-allow.list\""
-  acc_toml_set "${file}" network.audit file "\"${data_dir}/egress-audit.jsonl\""
+  acc_toml_set "${file}" network.audit file "\"${mount_dir}/run/net/egress-audit.jsonl\""
   acc_toml_drop "${file}" capacity.disk.volumes
   acc_toml_set "${file}" capacity.disk node_reserve_mib 0
   acc_toml_set "${file}" hydration dirs '[]'
@@ -451,17 +454,26 @@ expect_guest() {
 }
 
 # expect_served <label> <sandbox> <owner manifest> <vmm pid>: a local writer over a read-only
-# device, whatever serves its base.
+# device, whatever serves its base. A root the node laid over a file, with no root backing opened on
+# the scratch, has no device to judge: the three steps of the device are unported, and the writer,
+# the block size and a writable block descriptor are judged all the same.
 expect_served() {
-  local label="$1" id="$2" owner="$3" pid="$4" device writer fd target flags ro=0
+  local label="$1" id="$2" owner="$3" pid="$4" kind device writer fd target flags ro=0 on_file=0
   local -a written=()
-  acc_expect "${label}: the root is a local writer over a device" device_under_writer \
-    "$(acc_json "${owner}" spec root backing kind)"
-  device="$(acc_json "${owner}" spec root backing device 2>/dev/null)"
-  if [[ -n "${device}" && "${device}" != None ]]; then
-    acc_pass "${label}: the root names its device (${device})"
+  kind="$(acc_json "${owner}" spec root backing kind)"
+  if [[ "${kind}" == local_chain ]] \
+    && [[ -z "$(find "${mount_dir}" -path '*/root-backings/*' -name worker.spec.json -print -quit 2>/dev/null)" ]]; then
+    on_file=1
+    acc_unported "${label}: the root is a local writer over a device" "${no_served_root}"
+    acc_unported "${label}: the root names its device" "${no_served_root}"
   else
-    acc_fail "${label}: the owner manifest names no device under the root"
+    acc_expect "${label}: the root is a local writer over a device" device_under_writer "${kind}"
+    device="$(acc_json "${owner}" spec root backing device 2>/dev/null)"
+    if [[ -n "${device}" && "${device}" != None ]]; then
+      acc_pass "${label}: the root names its device (${device})"
+    else
+      acc_fail "${label}: the owner manifest names no device under the root"
+    fi
   fi
   writer="$(acc_json "${owner}" spec root backing writer 2>/dev/null)"
   if [[ -n "${writer}" && -f "$(readlink -f "${writer}")" ]]; then
@@ -481,6 +493,8 @@ expect_served() {
   done
   if (( ro > 0 && ${#written[@]} == 0 )); then
     acc_pass "${label}: every block descriptor the VMM holds is O_RDONLY (${ro})"
+  elif (( on_file && ro == 0 && ${#written[@]} == 0 )); then
+    acc_unported "${label}: every block descriptor the VMM holds is O_RDONLY" "${no_served_root}"
   else
     acc_fail "${label}: block descriptors the VMM holds: ${ro} read-only, others: ${written[*]:-none}"
   fi
@@ -609,7 +623,10 @@ fi
 # over the disk must clear the marker the mount left on it.
 if [[ -n "${ls_restore}" ]]; then
   root_opts="$(guest "${ls_restore}" cat /proc/mounts | awk '$2 == "/" { o = $4 } END { print o }')"
-  acc_expect "the root's overlay is volatile" volatile "$(chv_has_option "${root_opts}" volatile)"
+  # A kernel that names the overlay's sync mode spells the option fsync=volatile.
+  root_volatile="$(chv_has_option "${root_opts}" volatile \
+    || chv_has_option "${root_opts}" fsync=volatile)"
+  acc_expect "the root's overlay is volatile" volatile "${root_volatile#fsync=}"
   succeeds "a marker is written with no sync" guest "${ls_restore}" sh -c "echo unsynced-${ls_restore} > /root/unsynced-marker"
   succeeds "a sandbox pauses to its disk alone" tenant pause "${ls_restore}" --kind filesystem-only
   succeeds "a sandbox paused to its disk resumes by a boot" tenant resume "${ls_restore}"

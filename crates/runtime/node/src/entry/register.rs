@@ -1124,6 +1124,7 @@ fn template_spec(
         metadata_service: false,
         free_page_hinting: kit.free_page_hinting,
         disk_atime: kit.disk_atime,
+        dev_shm_mib: None,
         sentry,
     })
 }

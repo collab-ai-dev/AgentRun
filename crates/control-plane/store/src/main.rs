@@ -12,11 +12,11 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use agentrun_cp_store::backend::SystemClock;
-use agentrun_cp_store::config::{self, BackendSettings, DatabaseFlags};
+use agentrun_cp_store::config::{self, BackendSettings, DatabaseFlags, MetricsFlags};
 use agentrun_cp_store::http::{self, AppState, Tokens};
 use agentrun_cp_store::metrics::METRICS;
 use agentrun_cp_store::{CallBounds, Store};
-use agentrun_metrics::Registry;
+use agentrun_metrics::{Exporter, Registry};
 use clap::Parser;
 
 /// The control store.
@@ -50,6 +50,9 @@ struct Flags {
     /// The scraper role's token file.
     #[arg(long)]
     scraper_token_file: PathBuf,
+    /// The files the metrics are written to.
+    #[command(flatten)]
+    metrics: MetricsFlags,
     /// Logs as JSON lines.
     #[arg(long)]
     log_json: bool,
@@ -104,7 +107,10 @@ async fn shutdown() {
 fn main() -> ExitCode {
     let flags = Flags::parse();
     if flags.check {
-        return match settings(&flags).and_then(|_| tokens(&flags)) {
+        let checked = settings(&flags)
+            .and_then(|_| tokens(&flags))
+            .and_then(|_| flags.metrics.export().map_err(|e| e.to_string()));
+        return match checked {
             Ok(_) => {
                 println!("agentrun-store: valid");
                 ExitCode::SUCCESS
@@ -158,6 +164,13 @@ async fn serve(flags: Flags) -> Result<(), String> {
         .map_err(|e| format!("cannot open the database: {e:?}"))?;
     tracing::info!(backend = db.backend(), "the database is open at its layout");
     REGISTRY.register_collection(&METRICS);
+    let exporter = flags
+        .metrics
+        .export()
+        .map_err(|e| e.to_string())?
+        .map(|settings| Exporter::start(&REGISTRY, settings))
+        .transpose()
+        .map_err(|e| format!("the metrics export: {e:?}"))?;
     let state = AppState {
         store: Store::new(db, bounds),
         tokens: Arc::new(tokens),
@@ -167,8 +180,9 @@ async fn serve(flags: Flags) -> Result<(), String> {
         .await
         .map_err(|e| format!("cannot listen on {}: {e}", flags.listen))?;
     tracing::info!(listen = %flags.listen, "serving the store API");
-    axum::serve(listener, http::router(state))
+    let served = axum::serve(listener, http::router(state))
         .with_graceful_shutdown(shutdown())
-        .await
-        .map_err(|e| format!("the server failed: {e}"))
+        .await;
+    agentrun_telemetry::finish_export(exporter);
+    served.map_err(|e| format!("the server failed: {e}"))
 }

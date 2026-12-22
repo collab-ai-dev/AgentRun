@@ -55,6 +55,7 @@ against its binary ([operations/units-and-manifests.md](units-and-manifests.md))
 | `mounts` | Credentials directory, live mount providers | [node/mounts.md](../node/mounts.md#settings) |
 | `artifact_storage.origin`, `template` | The node's durable origin; node-configured templates, each with its `start` in the public start's shape (`sentry`, `sentry_options` included); the startup build's settle, reclaim steps and fill bound (`template.startup_settle`, `template.startup_reclaim.steps`, `step_budget_ms` 5,000, `hinting_bound_ms` 10,000, `template.build_fill_stall_secs` 600) | [artifacts/publication.md](../artifacts/publication.md), [control-plane/templates.md](../control-plane/templates.md) |
 | `migration`, `replica` | Moves and protection rounds | [Migration](#migration) |
+| `metrics` | The files the control process writes its metrics to: `exit_snapshot` (`true`) and `exit_file` (`<node.run_dir>/metrics/exit.prom`), written once at its stop; `periodic.{file, interval_secs}` (none; 60, at least 10). Each path absolute, the two different. The remote and network processes write none: they are scraped | [operations/metrics.md](metrics.md#the-metrics-library) |
 
 ### Keys of the node file
 
@@ -175,7 +176,8 @@ the value at its next restart.
 
 | File | Sections | Page |
 |---|---|---|
-| API server | `api`, `tls`, `classes`, `api_server`, `placement`, `store`, `redis`, `ticket`, service tokens, `e2b`, `tenants`, `nodes` | [control-plane/api-servers.md](../control-plane/api-servers.md#configuration), [control-plane/scheduling.md](../control-plane/scheduling.md#settings) |
+| API server | `api`, `tls`, `classes`, `api_server`, `placement`, `store`, `redis`, `ticket`, service tokens, `metrics` (`exit_snapshot`, `exit_file`, `periodic`), `e2b`, `tenants`, `nodes` | [control-plane/api-servers.md](../control-plane/api-servers.md#configuration), [control-plane/scheduling.md](../control-plane/scheduling.md#settings) |
 | Admin worker | `lease_ttl_secs`, `interval_secs`, `warm_interval_secs`, `call_timeout_secs`, `start_timeout_secs`, fork child concurrency and deadline, tombstone pruning, API server URL and tokens | [control-plane/workers.md](../control-plane/workers.md) |
 | Collector | `store_url`, `mode` (`dry_run`), `interval_secs` (600), `lease_ttl_secs` (60; 3 to 300 and above the call timeout), `min_object_age_secs` (86,400), `max_candidates` (10,000; at most 50,000), `call_timeout_secs` (10), `delete_concurrency` (16), `node_concurrency` (16), `[origin]`, `[metrics]`, `[tls]` (needed for an https store); flags `--config`, `--check`, `--worker-id` (required to run), `--once`, `--metrics-listen` (`127.0.0.1:2673`); tokens from the environment | [artifacts/collection.md](../artifacts/collection.md) |
-| Public ingress | Listener, ticket keys, metadata key, bounds, SDK domain, API server endpoints, node table | [control-plane/ingress.md](../control-plane/ingress.md#settings) |
+| Control store (flags) | The database, `--replicas`, `--call-threads`, `--call-queue`, the four role token files, `--metrics-exit-file` (none), `--metrics-file` (none) every `--metrics-file-interval-secs` (60, at least 10), `--log-json`, `--check` | [control-plane/store.md](../control-plane/store.md) |
+| Public ingress | Listener, ticket keys, metadata key, bounds, SDK domain, API server endpoints, node table, `metrics` (`exit_snapshot`, `exit_file`, `periodic`) | [control-plane/ingress.md](../control-plane/ingress.md#settings) |

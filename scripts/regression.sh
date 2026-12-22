@@ -77,7 +77,7 @@
 # planes, node names and loopback ports, and a drill that finds a plane taken takes the next free
 # one or stops before it touches anything. A tree whose drills claim no slot (an older one, for an
 # A/B) has its drills run one at a time on the first planes, which the runner holds for each
-# drill while it runs. In lanes each node keeps a small stock of jails and devices
+# drill while it runs. In lanes each node keeps a small stock of jails, devices and VMM processes
 # (ACC_POOL_STOCK=64,256) so the host's rtnl lock and ublk devices serve every lane's starts; a
 # drill run alone keeps the shipped stocks, so a number from a lane run is not comparable with
 # one from a solo run. This is a pass/fail gate.
@@ -640,10 +640,14 @@ reg_argv() {
     sentry-cloudhv)
       REG_ARGV+=(--tools "${tools}" --rootfs "${rootfs}" --cloud-hypervisor "${cloud_hv}" --kernel "${cloud_hv_kernel}"
         "${probes[@]}" "${place[@]}") ;;
-    cloudhv) REG_ARGV+=(--cloud-hypervisor "${cloud_hv}" --kernel "${cloud_hv_kernel}" --rootfs "${rootfs}" "${probes[@]}" "${place[@]}") ;;
+    # Both boot the run's one tools drive, as every other drill does: a drive each built for itself
+    # would fetch its sources again, and a fetch that fails would end the drill before its first step.
+    cloudhv)
+      REG_ARGV+=(--tools "${tools}" --cloud-hypervisor "${cloud_hv}" --kernel "${cloud_hv_kernel}" --rootfs "${rootfs}"
+        "${probes[@]}" "${place[@]}") ;;
     cloudhv-served)
-      REG_ARGV+=(--cloud-hypervisor "${cloud_hv}" --kernel "${cloud_hv_kernel}" --rootfs "${rootfs}" "${probes[@]}" "${place[@]}"
-        --served-root) ;;
+      REG_ARGV+=(--tools "${tools}" --cloud-hypervisor "${cloud_hv}" --kernel "${cloud_hv_kernel}" --rootfs "${rootfs}"
+        "${probes[@]}" "${place[@]}" --served-root) ;;
     cloudhv-driver)
       REG_ARGV+=(--cloud-hypervisor "${cloud_hv}" --kernel "${cloud_hv_kernel}" --image "${image}" --mount "${mount}"
         --report-dir "${report}") ;;
@@ -711,7 +715,9 @@ reg_record() {
 # reg_slot_of <log>: the plane a drill claimed, as its log names it.
 reg_slot_of() {
   local slot
-  slot="$(grep -m1 -oE '(ACC_SLOT=|[Ss]lot |[Pp]lanes? )[0-9]+' "$1" 2>/dev/null | grep -oE '[0-9]+$')"
+  # The first: -m1 stops at the first line, which can name several planes.
+  slot="$(grep -m1 -oE '(ACC_SLOT=|[Ss]lot |[Pp]lanes? )[0-9]+' "$1" 2>/dev/null | head -n 1 \
+    | grep -oE '[0-9]+$')"
   echo "${slot:-auto}"
 }
 
@@ -810,7 +816,6 @@ reg_run_item() {
       ;;
   esac
   local -a env_args=(env)
-  [[ "${slot}" != - ]] && env_args+=("ACC_SLOT=${slot}")
   # In lanes each node keeps a small stock, so the host's rtnl lock and ublk devices serve every
   # lane's starts; a drill run alone (linux-kvm always, every drill with one lane) keeps the
   # shipped stocks.
@@ -820,6 +825,8 @@ reg_run_item() {
   else
     env_args+=(-u ACC_POOL_STOCK)
   fi
+  # After the stock: env takes its options (-u) only before the first assignment.
+  [[ "${slot}" != - ]] && env_args+=("ACC_SLOT=${slot}")
   [[ "${item}" == linux-kvm* ]] && env_args+=("AGENTRUN_COMMIT=${commit}")
   [[ "${item}" == linux-kvm* && -n "${exec_samples}" ]] && env_args+=("AGENTRUN_EXEC_SAMPLES=${exec_samples}")
   [[ "${item}" == ci && -n "${ci_tmpdir}" ]] && env_args+=("TMPDIR=${ci_tmpdir}")
@@ -892,11 +899,13 @@ reg_lane() {
   trap 'touch "${run}/terminated"' INT TERM HUP
   local item
   while [[ ! -f "${run}/terminated" ]]; do
+    # The lock opens inside the substitution: an assignment's own redirection comes after it.
     item="$(
+      exec 7> "${run}/queue.lock"
       flock 7
       head -1 "${run}/queue"
       sed -i 1d "${run}/queue"
-    )" 7> "${run}/queue.lock"
+    )"
     [[ -n "${item}" ]] || break
     if (( slots )); then
       reg_run_item "${item}" auto

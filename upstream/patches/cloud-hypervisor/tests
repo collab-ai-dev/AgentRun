@@ -41,3 +41,5 @@ virtio-devices seccomp_filters::input --features kvm
 vmm config::input --features kvm
 vmm vm_config::input --features kvm
 vmm memory_manager::capture::zero_pages --features kvm
+virtio-devices worker_pause --features kvm
+virtio-devices failed_worker --features kvm

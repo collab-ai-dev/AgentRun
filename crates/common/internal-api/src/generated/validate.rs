@@ -12720,6 +12720,10 @@ fn check_node_export_request(v: &Value, at: &At<'_>) -> R {
                 refuse(!(is_integer(x544)), at545, "not integer")?;
                 refuse(below(x544, 1), at545, "below 1")?;
             }
+            "copy" => {
+                refuse(!(x544.is_string()), at545, "not string")?;
+                refuse(!fits(&RE_5, x544), at545, "does not match ^[0-9a-f]{32}$")?;
+            }
             _ => {
                 return at545.fail("unknown field");
             }
@@ -16424,6 +16428,10 @@ fn check_node_toolkit_mount(v: &Value, at: &At<'_>) -> R {
                 refuse(below(x840, 0), at841, "below 0")?;
                 refuse(above(x840, 23), at841, "above 23")?;
             }
+            "copy" => {
+                refuse(!(x840.is_string()), at841, "not string")?;
+                refuse(!fits(&RE_5, x840), at841, "does not match ^[0-9a-f]{32}$")?;
+            }
             _ => {
                 return at841.fail("unknown field");
             }
@@ -17819,6 +17827,10 @@ fn check_pushed_toolkit(v: &Value, at: &At<'_>) -> R {
             "size_bytes" => {
                 refuse(!(is_integer(x969)), at970, "not integer")?;
                 refuse(below(x969, 1), at970, "below 1")?;
+            }
+            "copy" => {
+                refuse(!(x969.is_string()), at970, "not string")?;
+                refuse(!fits(&RE_5, x969), at970, "does not match ^[0-9a-f]{32}$")?;
             }
             _ => {
                 return at970.fail("unknown field");
@@ -20895,6 +20907,10 @@ fn check_store_toolkit(v: &Value, at: &At<'_>) -> R {
             }
             "operation_id" => {
                 check_operation_id(x1238, at1239)?;
+            }
+            "copy" => {
+                refuse(!(x1238.is_string()), at1239, "not string")?;
+                refuse(!fits(&RE_5, x1238), at1239, "does not match ^[0-9a-f]{32}$")?;
             }
             "created_at" => {
                 refuse(!(is_integer(x1238)), at1239, "not integer")?;

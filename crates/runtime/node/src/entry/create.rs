@@ -34,7 +34,7 @@ use crate::engine::{
     RootfsSection, StartGuard, TimingSection, decode, section,
 };
 use crate::entry::admit::{
-    TakenProcess, claim_pooled, close_admission, lend_network, network_section, open_admission,
+    TakenProcess, claim_pooled, end_admission, lend_network, network_section, open_admission,
 };
 use crate::entry::memory_start::MemoryStart;
 use crate::entry::warm::WarmSpec;
@@ -242,7 +242,7 @@ impl<D: Driver + 'static> Engine<D> {
     /// Gives back the live mounts and the admission a start that left no run bound.
     fn release_bound(&self, sandbox: agentrun_identity::SandboxId, operation: &OperationId) {
         let core = &self.core;
-        if let Err(error) = close_admission(core, operation, sandbox) {
+        if let Err(error) = end_admission(core, operation, sandbox) {
             tracing::warn!(%sandbox, %error, "a failed start's admission was not closed");
         }
         if let Err(error) = core.mounts.release(sandbox) {
@@ -324,7 +324,8 @@ impl<D: Driver + 'static> Engine<D> {
     }
 
     /// Steps 15 and 17 beyond the handover: the run's egress admitted under its network (withheld
-    /// for stock that does not run under its own), then the guest's live mounts.
+    /// for stock that does not run under its own, which is bound to its policy all the same),
+    /// then the guest's live mounts.
     #[allow(clippy::result_large_err)]
     fn bind_start(
         &self,
@@ -356,6 +357,22 @@ impl<D: Driver + 'static> Engine<D> {
             if let Err(error) = opened {
                 return Err(self.end_failed(admitted, live, error));
             }
+        } else if let Some(binding) = &options.network
+            && let Err(error) =
+                core.network
+                    .bind(sandbox, live.generation.0, &binding.policy_digest)
+        {
+            // Stock whose egress is withheld: its slot is bound to its create's policy with no
+            // admission, so no gate opens and a take under that policy finds its chains
+            // written. A slot the kernel leaves denied is no stock.
+            let error = EngineError::Recorded {
+                operation: admitted.operation,
+                code: agentrun_error::InternalCode::NetworkUnavailable,
+                message: format!("the stock {sandbox} was not bound to its policy: {error}"),
+                retryable: true,
+                location: snafu::location!(),
+            };
+            return Err(self.end_failed(admitted, live, error));
         }
         // The live mounts straddle the scratch disks: they are timed in two pieces around them
         // and recorded once, so the scratch disks are not counted twice.
@@ -492,7 +509,7 @@ impl<D: Driver + 'static> Engine<D> {
             && admitted.entry.record.start.kind == agentrun_node_store::StartKind::Restore;
         // A boot of a template whose start runs a command launches it once the environment is
         // delivered; the start's own environment is every sandbox's defaults beneath the
-        // create's.
+        // create's, stock's included.
         let start = (admitted.entry.record.start.kind == agentrun_node_store::StartKind::Boot)
             .then(|| {
                 options.start.clone().or_else(|| {
@@ -510,8 +527,33 @@ impl<D: Driver + 'static> Engine<D> {
             .as_ref()
             .map(crate::entry::register::start_environment)
             .unwrap_or_default();
-        environment.extend(options.environment.clone());
-        // Stock carries no tenant's environment or guard: its take delivers them.
+        // Stock carries no tenant's environment or guard: its take delivers them. It runs under
+        // its start's own map, which its application is launched with; the version stays the
+        // guest's, so the row of stock records none and a take's delivery leaves none stale.
+        if warm.is_some() {
+            if !environment.is_empty() {
+                let delivering = timeline.begin(PhaseLabel::CreateEnvironment);
+                let Some(target) = target_of(core, &admitted.entry, &live) else {
+                    return Err(self.end_failed(
+                        admitted,
+                        live,
+                        EngineError::invalid("a started row names no execution"),
+                    ));
+                };
+                if let Err(error) = crate::entry::environment::deliver_start(
+                    core,
+                    &target,
+                    admitted.operation,
+                    &environment,
+                    deadline,
+                ) {
+                    return Err(self.end_failed(admitted, live, error));
+                }
+                timeline.end_nested(delivering);
+            }
+        } else {
+            environment.extend(options.environment.clone());
+        }
         if warm.is_none() && (!environment.is_empty() || options.early_kill.is_some() || replaces) {
             let delivering = timeline.begin(PhaseLabel::CreateEnvironment);
             let Some(target) = target_of(core, &admitted.entry, &live) else {
@@ -576,12 +618,12 @@ impl<D: Driver + 'static> Engine<D> {
             Ok(hooks) => hooks.flatten(),
             Err(error) => return Err(self.end_failed(admitted, live, error)),
         };
-        // The boot record: the guest's whole map where the start knows it (a boot's, or what a
-        // restore replaced its map with), and the application a boot over the disks launches.
-        // Stock's map is its take's.
+        // The boot record: the guest's whole map where the start knows it (a boot's, stock's
+        // included, or what a restore replaced its map with), and the application a boot over
+        // the disks launches. Restored stock's map is its checkpoint's, which no start knows.
         // A cold boot of an archive of the disks alone brought its own.
         let boots = admitted.entry.record.start.kind == agentrun_node_store::StartKind::Boot;
-        let known = warm.is_none() && (boots || !environment.is_empty());
+        let known = boots || (warm.is_none() && !environment.is_empty());
         let mut boot = admitted.boot.lock();
         match boot.as_mut() {
             Some(brought) if !environment.is_empty() => {
@@ -1109,23 +1151,6 @@ impl<D: Driver + 'static> Engine<D> {
             _ => options,
         };
         let directory = std::path::PathBuf::from(&checkpoint.directory);
-        // A restore of a closure the remote process serves is refused at once while its
-        // backings are withdrawn: placement chooses another node rather than wait on it.
-        if crate::entry::remote::is_fetched_closure(&directory)
-            && directory.join(crate::subsystems::SERVED_CLOSURE).exists()
-            && let Some(reason) = core.assembly.remote_withdrawn()
-        {
-            tracing::info!(
-                sandbox = %request.sandbox_id,
-                artifact_id = %artifact_id,
-                %reason,
-                "a restore of a served closure is refused: the remote process's backings are withdrawn"
-            );
-            return Err(EngineError::refused(Refusal::new(
-                RefusalCode::NodeFault,
-                format!("the remote process's backings are withdrawn: {reason}"),
-            )));
-        }
         // A published closure the remote process serves is the chain its record names. A
         // checkpoint captured over such a closure carries the record too, but its memory is its
         // own: its chain is not the closure's.
@@ -1210,6 +1235,37 @@ impl<D: Driver + 'static> Engine<D> {
                 location: snafu::location!(),
             });
         };
+        // A restore of a served closure that would open a backing is refused at once while the
+        // remote process's backings are withdrawn: placement chooses another node rather than
+        // wait on it. One whose plan stands on what the node holds (an image and a filled part,
+        // disks laid out) opens none and runs; a start that allows only a served disk keeps its
+        // dependency on the remote process.
+        if crate::entry::remote::is_fetched_closure(&directory)
+            && directory.join(crate::subsystems::SERVED_CLOSURE).exists()
+            && let Some(reason) = core.assembly.remote_withdrawn()
+        {
+            let mapped = flat.as_ref().map(crate::flat::MappedImage::of);
+            let planned = crate::flat::PlannedMemory {
+                image: mapped.as_ref(),
+                part: template_part.as_ref(),
+            };
+            if !options.roots.assembled
+                || core
+                    .assembly
+                    .restore_opens_backing(&directory, &saved, planned)
+            {
+                tracing::info!(
+                    sandbox = %request.sandbox_id,
+                    artifact_id = %artifact_id,
+                    %reason,
+                    "a restore of a served closure is refused: the remote process's backings are withdrawn"
+                );
+                return Err(EngineError::refused(Refusal::new(
+                    RefusalCode::NodeFault,
+                    format!("the remote process's backings are withdrawn: {reason}"),
+                )));
+            }
+        }
         // The scratch disks are the checkpoint's drives, fresh over their bases: those the start
         // names, or else those its capture dropped.
         let carrying;
@@ -1811,8 +1867,9 @@ impl<D: Driver + 'static> Engine<D> {
         draft.state = NodeState::Running;
         draft.updated_at_ms = now;
         draft.record.backend_id = Some(live.backend_id);
-        draft.record.deadline_ms =
-            running_deadline(core, admitted.entry.record.lifecycle.ttl_secs, now);
+        draft.record.deadline_ms = admitted.options.deadline_ms.unwrap_or_else(|| {
+            running_deadline(core, admitted.entry.record.lifecycle.ttl_secs, now)
+        });
         draft.record.served_from = Some(served_from);
         // Where the guest's memory came from: what a handoff's first round lies over.
         let start = &admitted.entry.record.start;

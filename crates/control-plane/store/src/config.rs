@@ -4,6 +4,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use agentrun_metrics::ExportSettings;
+use agentrun_telemetry::{DEFAULT_PERIODIC_INTERVAL_SECS, ExportSection, PeriodicSection};
 use snafu::ResultExt;
 
 use crate::backend::postgres::{PostgresDatabase, PostgresSettings, Transport};
@@ -90,6 +92,40 @@ impl DatabaseFlags {
                 }))
             }
         }
+    }
+}
+
+/// The flags that name the files the store writes its metrics to.
+#[derive(Clone, Debug, clap::Args)]
+pub struct MetricsFlags {
+    /// A file the metrics are written to at exit.
+    #[arg(long)]
+    pub metrics_exit_file: Option<PathBuf>,
+    /// A file the metrics are written to every interval.
+    #[arg(long)]
+    pub metrics_file: Option<PathBuf>,
+    /// The periodic metrics file's interval.
+    #[arg(long, default_value_t = DEFAULT_PERIODIC_INTERVAL_SECS)]
+    pub metrics_file_interval_secs: u64,
+}
+
+impl MetricsFlags {
+    /// The export the flags ask, checked; none where they name no file.
+    pub fn export(&self) -> Result<Option<ExportSettings>> {
+        let section = ExportSection {
+            exit_file: self.metrics_exit_file.clone(),
+            periodic: self.metrics_file.clone().map(|file| PeriodicSection {
+                file,
+                interval_secs: self.metrics_file_interval_secs,
+            }),
+            ..ExportSection::default()
+        };
+        section.settings().map_err(|error| {
+            ConfigSnafu {
+                reason: format!("the metrics files: {error:?}"),
+            }
+            .build()
+        })
     }
 }
 

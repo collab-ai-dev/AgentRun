@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agentrun_cow::{CowEngine, DirtySet, DirtySlot, EngineOptions};
 use agentrun_identity::{BackendId, BackendKind};
@@ -72,6 +72,9 @@ struct State {
     requested: u64,
     mem_mib: u64,
     stall_plug: bool,
+    /// How long the guest takes to empty what a shrink asks back.
+    unplug_takes: Duration,
+    unplugged_at: Option<Instant>,
     restored_sets: Vec<DirtySet>,
     /// The status reads a hinting run answers in progress before the guest's stop.
     hint_reads: u32,
@@ -107,6 +110,8 @@ impl FakeVmm {
             requested: 0,
             mem_mib: 2048,
             stall_plug: false,
+            unplug_takes: Duration::ZERO,
+            unplugged_at: None,
             restored_sets: Vec::new(),
             hint_reads: 2,
             hint_left: 0,
@@ -170,6 +175,11 @@ impl FakeVmm {
     /// Plugs nothing a resize asks.
     pub fn stall_plug(&self) {
         self.state.lock().stall_plug = true;
+    }
+
+    /// A shrink's memory is counted unplugged only once the guest moved its pages, after `takes`.
+    pub fn unplug_takes(&self, takes: Duration) {
+        self.state.lock().unplug_takes = takes;
     }
 
     /// A hinting run's guest never stops.
@@ -529,7 +539,9 @@ fn handle(
         ("PATCH", "/hotplug/memory") => {
             let mut state = state.lock();
             state.requested = body["requested_size_mib"].as_u64().unwrap_or(0);
-            if !state.stall_plug {
+            if state.requested < state.plugged && !state.unplug_takes.is_zero() {
+                state.unplugged_at = Some(Instant::now() + state.unplug_takes);
+            } else if !state.stall_plug {
                 state.plugged = state.requested;
             }
             drop(state);
@@ -566,7 +578,11 @@ fn handle(
             answer(stream, 204, None);
         }
         ("GET", "/hotplug/memory") => {
-            let state = state.lock();
+            let mut state = state.lock();
+            if state.unplugged_at.is_some_and(|at| Instant::now() >= at) {
+                state.unplugged_at = None;
+                state.plugged = state.requested;
+            }
             answer(
                 stream,
                 200,
@@ -648,6 +664,7 @@ pub struct FakeHost {
     pub survive_kill: Arc<AtomicBool>,
     pub fail_launch: AtomicBool,
     pub fail_memory_max: AtomicBool,
+    pub fail_vcpu_cap: AtomicBool,
     /// Faults each next launched VMM starts with.
     pub armed: Mutex<Vec<(String, Behavior, usize)>>,
     /// The files the driver gave to a VMM's account.
@@ -703,6 +720,7 @@ impl FakeHost {
             survive_kill: Arc::new(AtomicBool::new(false)),
             fail_launch: AtomicBool::new(false),
             fail_memory_max: AtomicBool::new(false),
+            fail_vcpu_cap: AtomicBool::new(false),
             armed: Mutex::new(Vec::new()),
             given: Mutex::new(Vec::new()),
             chain_dirs: Mutex::new(Vec::new()),
@@ -744,6 +762,7 @@ impl FakeHost {
             survive_kill: Arc::clone(&other.survive_kill),
             fail_launch: AtomicBool::new(false),
             fail_memory_max: AtomicBool::new(false),
+            fail_vcpu_cap: AtomicBool::new(false),
             armed: Mutex::new(Vec::new()),
             given: Mutex::new(Vec::new()),
             chain_dirs: Mutex::new(Vec::new()),
@@ -846,6 +865,9 @@ impl VmmHost for FakeHost {
     }
 
     fn set_vcpu_cap(&self, _leaf: &CgroupLeaf, vcpus: u32) -> std::io::Result<()> {
+        if self.fail_vcpu_cap.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("cpu.max refused"));
+        }
         self.calls.lock().push(HostCall::VcpuCap(vcpus));
         Ok(())
     }

@@ -31,6 +31,7 @@ use std::time::Instant;
 
 use agentrun_artifact_format::DiskChainDocument;
 use agentrun_identity::OperationId;
+use agentrun_internal_api::models as internal;
 use agentrun_launch::{Refusal, RefusalCode, RefusalSubject};
 use agentrun_layer_codec::{ChainReader, ReadScratch};
 use agentrun_publication::store::FileSource;
@@ -269,6 +270,7 @@ impl<D: Driver + 'static> Engine<D> {
             return StaleInstanceSnafu.fail();
         }
         if core.assembly.resolve_template(reference).is_ok() {
+            self.hold_pool_of(&pull, request.budget)?;
             return self.create_with(&request, warm, offer, &options);
         }
         if let Some(origin) = &core.settings.durable_origin
@@ -308,6 +310,55 @@ impl<D: Driver + 'static> Engine<D> {
         self.create_with(&request, warm, offer, &options)
     }
 
+    /// Holds the tools files the held template of `pull` pins, within `budget`. The pool lets a
+    /// file go once no push, no pushed template and no sandbox keeps it, while the node still
+    /// holds a template that pins it: a start of that template finds each file with one stat,
+    /// and fetches the one that left before its VMM is given a path that is gone.
+    fn hold_pool_of(&self, pull: &TemplatePull, budget: std::time::Duration) -> Result<()> {
+        self.hold_pins(&pull.origin, &pull.pool, budget)
+    }
+
+    /// Holds the tools files a boot of the held registered template `template` opens, within
+    /// `budget`: a boot that starts no pull calls it first, since the pool lets a file go while
+    /// the node still holds a template that pins it (a retired release's, once its last sandbox
+    /// ended). A file that stands costs one stat.
+    pub fn hold_pinned_files(
+        &self,
+        template: &internal::RegisteredTemplateRef,
+        budget: std::time::Duration,
+    ) -> Result<()> {
+        self.core.check_alive()?;
+        let pins = crate::entry::registered::pinned_files(template)?;
+        self.hold_pins(&template.origin, &pins, budget)
+    }
+
+    /// Holds each file of `pins` in the tools pool, within `budget`: the starts that lack one
+    /// file fetch it once.
+    fn hold_pins(&self, origin: &str, pins: &[PoolPin], budget: std::time::Duration) -> Result<()> {
+        let core = &self.core;
+        let data = &core.settings.data_dir;
+        let deadline = Instant::now() + budget;
+        let deadline_ms = u64::try_from(core.now_ms())
+            .unwrap_or(0)
+            .saturating_add(u64::try_from(budget.as_millis()).unwrap_or(u64::MAX));
+        for pin in pins {
+            let path = pin.path(data);
+            let held = || fs::metadata(&path).is_ok_and(|meta| meta.len() == pin.size);
+            let fetch = || {
+                tracing::info!(digest = %pin.digest, "a held template's tools file was let go: it is fetched again");
+                hold_pool(
+                    core.remote.as_ref(),
+                    data,
+                    origin,
+                    std::slice::from_ref(pin),
+                    deadline_ms,
+                )
+            };
+            crate::entry::pushed_tools::fetch_once(&path, deadline, &held, &fetch)?;
+        }
+        Ok(())
+    }
+
     /// Pulls the registered template a restore of one of its checkpoints lays out over (its
     /// images and the tools image it pins), or joins its pull in flight, within `budget`: a
     /// checkpoint names the template's files where the node that captured it held them, and a
@@ -321,7 +372,7 @@ impl<D: Driver + 'static> Engine<D> {
             .resolve_template(&pull.template.reference)
             .is_ok()
         {
-            return Ok(());
+            return self.hold_pool_of(pull, budget);
         }
         if let Some(origin) = &core.settings.durable_origin
             && *origin != pull.origin
@@ -421,13 +472,13 @@ impl<D: Driver + 'static> Engine<D> {
 
     /// Holds the registered template of `pull` at its head, within `budget`, where a restore of
     /// its checkpoints maps its images from the remote process's devices: the tools files it
-    /// pins, each image's chain told to the node, and its record held apart from the templates
-    /// the node holds whole, naming what the head jobs of its images read (by `source`, the
-    /// template's manifest digest, under the copies its push names). Nothing is decoded: a
-    /// restore maps the images from the devices that serve them and pulls the template in the
-    /// background, and a boot pulls it whole. Answers true where the node holds the template
-    /// whole already; false, holding nothing, where a restore would wait for the pull instead
-    /// ([`Engine::serve_images_for_restore`]).
+    /// pins, the chain of its disk and of each image told to the node, and its record held
+    /// apart from the templates the node holds whole, naming what the head jobs of its root
+    /// read (by `source`, the template's manifest digest, under the copies its push names).
+    /// Nothing is decoded: a restore maps the images from the devices that serve them and pulls
+    /// the template in the background, and a boot pulls it whole. Answers true where the node
+    /// holds the template whole already; false, holding nothing, where a restore would wait for
+    /// the pull instead ([`Engine::serve_images_for_restore`]).
     pub fn hold_template_head(
         &self,
         pull: &TemplatePull,
@@ -453,8 +504,14 @@ impl<D: Driver + 'static> Engine<D> {
             .unwrap_or(0)
             .saturating_add(u64::try_from(budget.as_millis()).unwrap_or(u64::MAX));
         // The chains first: a startup checkpoint's lay-out finds its image records' chains.
-        let mut images = Vec::with_capacity(pull.images.len());
-        for document in &pull.images {
+        // The disk's chain leads them, as it leads the root: untold, the root's own image
+        // would have no head for a job to fill, and the template would never state its head.
+        let disk = match &pull.disk {
+            TemplateDisk::Chain { document } => Some(document),
+            TemplateDisk::Holes | TemplateDisk::Image(_) => None,
+        };
+        let mut images = Vec::with_capacity(pull.images.len() + 1);
+        for document in disk.into_iter().chain(&pull.images) {
             let assembly = chain_documents::record(&core.settings.data_dir, document)?;
             images.push(chain_documents::assembly_text(&assembly));
         }

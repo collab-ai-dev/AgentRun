@@ -1594,6 +1594,8 @@ pub struct Script {
     pub drains: Vec<(SandboxId, Option<u64>)>,
     /// Every application a boot launched: the sandbox and its argv.
     pub launched: Vec<(SandboxId, Vec<String>)>,
+    /// The map each guest held when a boot launched its application.
+    pub launch_environments: Vec<(SandboxId, BTreeMap<String, String>)>,
     /// Applications whose readiness probe never passes, by the first argument of their argv.
     pub never_ready: Vec<String>,
     /// The readiness probes asked.
@@ -2166,6 +2168,12 @@ impl GuestAgent for FakeGuest {
         script
             .launched
             .push((target.sandbox_id, request.command.argv.clone()));
+        let held = script
+            .environments
+            .get(&target.sandbox_id)
+            .map(|(_, _, map)| map.clone())
+            .unwrap_or_default();
+        script.launch_environments.push((target.sandbox_id, held));
         script
             .applications
             .insert(target.sandbox_id, (1, "running".to_owned()));
@@ -2482,6 +2490,18 @@ pub struct FakeNetwork {
     pub exited: Mutex<Vec<(SandboxId, u64, BackendId)>>,
     /// Every set of TAP queues taken back from an adopted VMM: the sandbox, its run and how many.
     pub taken_back: Mutex<Vec<(SandboxId, u64, usize)>>,
+    /// Every binding made with no admission: the sandbox, its run and the policy digest.
+    pub bound: Mutex<Vec<(SandboxId, u64, String)>>,
+    /// Whether the kernel refuses a binding made with no admission.
+    pub refuse_bind: std::sync::atomic::AtomicBool,
+    /// What the worker counts for each served admission; none counts nothing.
+    pub traffic: Mutex<Option<crate::subsystems::NetworkTraffic>>,
+    /// Every word of a held run, in order: `held`, `runs on` or `ended`.
+    pub held_runs: Mutex<Vec<(&'static str, SandboxId)>>,
+    /// Whether each run holds a slot, which its admission's record then names.
+    pub lends_slots: std::sync::atomic::AtomicBool,
+    /// Whether every slot of an earlier process was lost with it.
+    pub lost_slots: std::sync::atomic::AtomicBool,
 }
 
 impl FakeNetwork {
@@ -2496,7 +2516,56 @@ impl FakeNetwork {
     }
 }
 
+/// The slot the fake network's run `generation` holds.
+pub fn fake_slot(generation: u64) -> crate::subsystems::HeldSlot {
+    crate::subsystems::HeldSlot {
+        name: format!("slot-{generation}"),
+        tap: format!("at0aa{generation:010x}"),
+        zone: 7,
+        subnet: 3,
+        plan: "plan".to_owned(),
+    }
+}
+
 impl crate::subsystems::NetworkPlane for FakeNetwork {
+    fn held_slot(
+        &self,
+        _sandbox: SandboxId,
+        generation: u64,
+    ) -> Option<crate::subsystems::HeldSlot> {
+        self.lends_slots
+            .load(Ordering::SeqCst)
+            .then(|| fake_slot(generation))
+    }
+
+    fn lost_slot(&self, _sandbox: SandboxId, _generation: u64) -> bool {
+        self.lost_slots.load(Ordering::SeqCst)
+    }
+
+    fn hold_run(&self, sandbox: SandboxId) {
+        self.held_runs.lock().push(("held", sandbox));
+    }
+
+    fn held_runs_on(&self, sandbox: SandboxId) {
+        self.held_runs.lock().push(("runs on", sandbox));
+    }
+
+    fn held_ended(&self, sandbox: SandboxId) {
+        self.held_runs.lock().push(("ended", sandbox));
+    }
+
+    fn usage(
+        &self,
+        admission: &crate::subsystems::EgressAdmission,
+        _deadline: Instant,
+    ) -> Option<crate::subsystems::NetworkTraffic> {
+        self.open
+            .lock()
+            .contains_key(&(admission.epoch, admission.mark))
+            .then(|| *self.traffic.lock())
+            .flatten()
+    }
+
     fn gateway(&self) -> Option<std::net::IpAddr> {
         Some(std::net::IpAddr::from([169, 254, 0, 1]))
     }
@@ -2568,6 +2637,23 @@ impl crate::subsystems::NetworkPlane for FakeNetwork {
         self.taken_back
             .lock()
             .push((sandbox, generation, queues.len()));
+    }
+
+    fn bind(
+        &self,
+        sandbox: SandboxId,
+        generation: u64,
+        policy_digest: &str,
+    ) -> Result<(), BoxError> {
+        if self.refuse_bind.load(Ordering::SeqCst) {
+            return Err(BoxError::new(crate::error::EngineError::invalid(
+                "the kernel refused the binding",
+            )));
+        }
+        self.bound
+            .lock()
+            .push((sandbox, generation, policy_digest.to_owned()));
+        Ok(())
     }
 
     fn admit(&self, admission: &crate::subsystems::EgressAdmission) -> Result<(), BoxError> {
@@ -2719,6 +2805,8 @@ pub struct FakeAssembly {
     pub dir: PathBuf,
     pub hooks: TemplateHooks,
     pub released: Mutex<Vec<(SandboxId, BackendId)>>,
+    /// Every run told that its held VM runs again.
+    pub ran_again: Mutex<Vec<(SandboxId, ExecutionGeneration)>>,
     /// Every published disk laid out: its closure and its drive.
     pub published: Mutex<Vec<(PathBuf, u32)>>,
     /// The templates pulled, held beside the test template.
@@ -2793,6 +2881,15 @@ impl StartAssembly for FakeAssembly {
         capture: &Capture,
     ) -> Result<Option<serde_json::Value>, BoxError> {
         Ok(Some(serde_json::json!({ "disks": capture.disks.len() })))
+    }
+
+    fn ran_again(
+        &self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+    ) -> Result<(), BoxError> {
+        self.ran_again.lock().push((sandbox, generation));
+        Ok(())
     }
 
     fn release(&self, sandbox: SandboxId, backend_id: BackendId) -> Result<(), BoxError> {
@@ -2873,6 +2970,8 @@ pub struct FakeNode {
     pub archives: Arc<FakeArchives>,
     /// The mount plane, where the node runs one.
     pub mounts: Option<Arc<dyn crate::subsystems::MountPlane>>,
+    /// The network process's session activity, where a test sets one before a restart.
+    pub sessions: Option<Arc<dyn crate::subsystems::SessionActivity>>,
     /// The fake remote process's backings, where the node's assembly serves closures.
     pub backings: Arc<FakeBackings>,
     /// The fake measurement of the node's filesystems: none measured until a test sets one.
@@ -4141,6 +4240,7 @@ impl FakeNode {
             network: Arc::new(FakeNetwork::default()),
             archives: Arc::new(FakeArchives::default()),
             mounts: mounts.clone(),
+            sessions: None,
             identity: StoreIdentity {
                 instance: InstanceId::from_uuid(Uuid::now_v7()),
                 boot_id: "boot-1".to_owned(),
@@ -4153,6 +4253,7 @@ impl FakeNode {
                 dir: dir.path().to_path_buf(),
                 hooks,
                 released: Mutex::new(Vec::new()),
+                ran_again: Mutex::new(Vec::new()),
                 published: Mutex::new(Vec::new()),
                 pulled: Mutex::new(Vec::new()),
             }),
@@ -4210,6 +4311,9 @@ impl FakeNode {
         parts.archives = Arc::clone(&self.archives) as Arc<dyn crate::subsystems::ArchiveAuthority>;
         if let Some(mounts) = &self.mounts {
             parts.mounts = Arc::clone(mounts);
+        }
+        if let Some(sessions) = &self.sessions {
+            parts.sessions = Arc::clone(sessions);
         }
         parts.cpu_catalog = self.cpu_catalog.clone();
         Engine::new(parts).unwrap()
@@ -4291,8 +4395,11 @@ impl FakeNode {
         let record = crate::entry::create::load_checkpoint(&engine.core, &artifact).unwrap();
         let origin = self.dir.path().join("origin").join(artifact.to_string());
         fs::create_dir_all(&origin).unwrap();
+        // Their holes stay holes: a dense copy writes the guest's whole memory and disk.
+        let copy = agentrun_block_sys::ExtentCopy::new();
         for entry in fs::read_dir(&record.directory).unwrap().flatten() {
-            fs::copy(entry.path(), origin.join(entry.file_name())).unwrap();
+            copy.copy_to(&entry.path(), &origin.join(entry.file_name()))
+                .unwrap();
         }
         let files = self.remote.publish_dir(&origin, &artifact.to_string());
         crate::RemoteCheckpoint {
@@ -4777,6 +4884,7 @@ pub fn networked(digest: &str) -> crate::StartOptions {
     crate::StartOptions {
         network: Some(crate::NetworkBinding {
             policy_digest: digest.to_owned(),
+            stated: None,
         }),
         ..crate::StartOptions::default()
     }

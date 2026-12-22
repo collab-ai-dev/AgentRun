@@ -411,7 +411,11 @@ impl ToolkitBuilder for DaemonToolkitBuilder {
             .map_err(|error| format!("stage the source: {error}"))?;
         drop(stream);
         let image = work.join("image.erofs");
-        let report = self.run_child(request, &input, &image, &work.join("tree"))?;
+        // The child makes its spill files in the directory it is given, and makes no directory.
+        let spill = work.join("tree");
+        std::fs::create_dir_all(&spill)
+            .map_err(|error| format!("make the build's spill directory: {error}"))?;
+        let report = self.run_child(request, &input, &image, &spill)?;
         let (digest, size) = sha256_file(&image)?;
         if digest != report.digest || size != report.size_bytes {
             return Err("the image is not what the build's child reported".to_owned());

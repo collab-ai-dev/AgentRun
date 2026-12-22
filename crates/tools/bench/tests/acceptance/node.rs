@@ -443,7 +443,7 @@ impl Host {
 
 /// A node's control process: in this process over the simulated backend, else the daemon's.
 enum Control {
-    Sim(ControlProcess<SimBackend>),
+    Sim(Box<ControlProcess<SimBackend>>),
     Real(Proc),
 }
 
@@ -995,7 +995,7 @@ impl Node {
                 tokio::time::timeout(Duration::from_secs(60), process.recovered()).await
             })
             .map_err(|_| "the control process's recovery did not end within 60 s".to_owned())?;
-        self.control = Some(Control::Sim(process));
+        self.control = Some(Control::Sim(Box::new(process)));
         Ok(())
     }
 

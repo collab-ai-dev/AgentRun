@@ -35,3 +35,5 @@
 0034-vmm-virtio-input-tablets-and-mice-fed-from-host-data.patch
 0035-vmm-a-capture-into-a-new-image-leaves-zero-pages-as-.patch
 0036-vmm-a-local-COW-disk-s-backing-files-draw-no-warning.patch
+0037-virtio-devices-a-pause-right-after-a-resume-or-an-ac.patch
+0038-virtio-devices-a-failed-device-worker-goes-on-answer.patch

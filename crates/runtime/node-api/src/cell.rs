@@ -28,7 +28,15 @@ use snafu::ResultExt;
 use crate::error::{LaunchSnafu, NodeApiError, Result};
 use crate::record::{Owner, disk_mib, node_record};
 use crate::server::NodeApi;
-use crate::start::digest_of;
+use crate::start::{digest_of, inline_content};
+
+/// The expiry a commit states: a running handoff's is the deadline its run had at the stop,
+/// which the target keeps; any other is the row's `row`.
+fn committed_expiry(handoff: Option<&agentrun_node::HandoffRecord>, row: i64) -> i64 {
+    handoff
+        .and_then(|handoff| handoff.running_deadline_ms)
+        .unwrap_or(row)
+}
 
 /// The keys of a node record a restore specification carries.
 const SPEC_KEYS: [&str; 18] = [
@@ -368,19 +376,23 @@ impl<D: Driver + 'static> NodeApi<D> {
         let view = engine.get(attempt.sandbox)?;
         let record = node_record(&view, &shared.owner, disk_mib(engine, &view))?;
         let status = engine.publication_status(attempt.artifact)?;
+        let restore_spec = restore_spec(&record)?;
         Ok(internal::ArchiveCommitRequest {
             sandbox_id: attempt.sandbox.to_string(),
             operation_id: attempt.operation.map(|operation| operation.uuid()),
             tenancy: attempt.tenancy.to_string(),
             archive_attempt_id: attempt_id,
             commit_not_after: attempt.commit_not_after_ms,
-            network_policy_content: None,
+            network_policy_content: inline_content(
+                shared.settings.policies.as_ref(),
+                &restore_spec.effective_network,
+            )?,
             artifact: archive_artifact(engine, &shared.owner, attempt, status.as_ref())?,
             resume_mode: record
                 .resume_mode
                 .unwrap_or(internal::ResumeMode::MemoryRestore),
-            restore_spec: restore_spec(&record)?,
-            expires_at: record.expires_at,
+            restore_spec,
+            expires_at: committed_expiry(attempt.handoff.as_ref(), record.expires_at),
         })
     }
 }
@@ -464,16 +476,20 @@ impl<D: Driver + 'static> NodeApi<D> {
             manifest_digest: round.manifest_digest,
             handoff: None,
         };
+        let restore_spec = restore_spec(&record)?;
         Ok(internal::ReplicaCommitRequest {
             sandbox_id: round.sandbox.to_string(),
             tenancy: round.tenancy.to_string(),
             round: round.round,
-            network_policy_content: None,
+            network_policy_content: inline_content(
+                shared.settings.policies.as_ref(),
+                &restore_spec.effective_network,
+            )?,
             artifact: archive_artifact(engine, &shared.owner, &attempt, status.as_ref())?,
             resume_mode: record
                 .resume_mode
                 .unwrap_or(internal::ResumeMode::MemoryRestore),
-            restore_spec: restore_spec(&record)?,
+            restore_spec,
             expires_at: record.expires_at,
         })
     }

@@ -193,7 +193,8 @@ fn the_units_hold_the_settings_of_their_processes() {
             ("Service", "RestartSec", "100ms"),
             ("Service", "TimeoutStopSec", "60s"),
             ("Service", "WatchdogSec", "20s"),
-            ("Service", "FileDescriptorStoreMax", "2"),
+            ("Service", "FileDescriptorStoreMax", "3"),
+            ("Service", "FileDescriptorStorePreserve", "yes"),
             ("Service", "MemoryLow", "256M"),
             ("Service", "MemoryMax", "4G"),
             (
@@ -206,7 +207,6 @@ fn the_units_hold_the_settings_of_their_processes() {
                 "AmbientCapabilities",
                 "CAP_NET_BIND_SERVICE CAP_DAC_OVERRIDE",
             ),
-            ("Service", "SystemCallFilter", "@system-service"),
             ("Service", "RestrictNamespaces", "yes"),
             ("Service", "LogsDirectory", "agentrun-net"),
         ],
@@ -216,6 +216,29 @@ fn the_units_hold_the_settings_of_their_processes() {
             .get("Service", "CapabilityBoundingSet")
             .is_some()
     );
+}
+
+#[test]
+fn the_network_unit_admits_the_system_calls_of_its_own_landlock_ruleset() {
+    // systemd 255's service set names no Landlock call: a filter of it alone kills the network
+    // process when it probes Landlock, before it could hold a ruleset.
+    let filter = unit("agentrund-net.service")
+        .get("Service", "SystemCallFilter")
+        .unwrap()
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    for call in [
+        "@system-service",
+        "landlock_create_ruleset",
+        "landlock_add_rule",
+        "landlock_restrict_self",
+    ] {
+        assert!(
+            filter.iter().any(|named| named == call),
+            "{call} is not in the filter: {filter:?}"
+        );
+    }
 }
 
 #[test]

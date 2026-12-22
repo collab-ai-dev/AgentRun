@@ -181,6 +181,7 @@ mod linux {
 
     use agentrun_rtnl::{Datagrams, NeighbourRequest, NetlinkSocket};
     use rustix::net::netlink::SocketAddrNetlink;
+    use rustix::net::sockopt::{set_socket_send_buffer_size, set_socket_send_buffer_size_force};
     use rustix::net::{
         AddressFamily, Protocol, RecvFlags, SendFlags, SocketFlags, SocketType, bind, recv, send,
         socket_with,
@@ -194,13 +195,14 @@ mod linux {
     use crate::error::{ChannelSnafu, NetError, Result, RtnlSnafu, SystemSnafu};
     use crate::exchange::{
         NetlinkQuery, NfSocket, Socket, add_addresses, add_routes, apply_alone, ignore_exists,
-        link_named, sweep_hub_conntrack, sweep_hub_sockets, sweep_root_over,
+        link_named, purge_hub_conntrack, purge_root_conntrack, sweep_hub_conntrack,
+        sweep_hub_sockets, sweep_root_over,
     };
     use crate::hub::{GATEWAY_MAC, HubTables, UPLINK_HUB_MAC, UPLINK_ROOT_MAC};
     use crate::links::{DeleteLink, FwmarkRule, LinkSetup, NewDummy, NewVeth, VethPeer, no_device};
     use crate::names::{IfName, LOOPBACK, STEER, UPLINK_HUB};
     use crate::plan::{HubPlan, Sysctl, TPROXY_RULE_PRIORITY};
-    use crate::sweep::SweepPass;
+    use crate::sweep::{Purge, SweepPass};
     use crate::threads::HubThreads;
 
     /// The name of a scratch TAP, alone in its namespace.
@@ -311,8 +313,20 @@ mod linux {
     struct NetlinkFd(OwnedFd);
 
     impl Datagrams for NetlinkFd {
+        /// A message past the socket's send buffer is refused whole, and a batch cannot go in
+        /// parts: the buffer grows to the batch, which goes once more.
         fn send(&mut self, message: &[u8]) -> std::io::Result<usize> {
-            send(&self.0, message, SendFlags::empty()).map_err(std::io::Error::from)
+            match send(&self.0, message, SendFlags::empty()) {
+                Err(rustix::io::Errno::MSGSIZE) => {
+                    // The kernel doubles the size it is given, which covers its own overhead.
+                    if set_socket_send_buffer_size_force(&self.0, message.len()).is_err() {
+                        set_socket_send_buffer_size(&self.0, message.len())?;
+                    }
+                    send(&self.0, message, SendFlags::empty())
+                }
+                sent => sent,
+            }
+            .map_err(std::io::Error::from)
         }
 
         fn receive(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
@@ -443,6 +457,16 @@ mod linux {
     /// The root's part of a sweep pass, over the root namespace's conntrack table.
     pub fn sweep_root(pass: &SweepPass) -> Result<()> {
         sweep_root_over(&mut NetlinkQuery::conntrack()?, conntrack_shape, pass)
+    }
+
+    /// The hub's part of the purge at start, run on a hub thread; answers the entries deleted.
+    pub fn purge_hub(purge: &Purge) -> Result<usize> {
+        purge_hub_conntrack(&mut NetlinkQuery::conntrack()?, purge)
+    }
+
+    /// The root's part of the purge at start; answers the entries deleted.
+    pub fn purge_root(purge: &Purge, uplink: &[std::net::IpAddr]) -> Result<usize> {
+        purge_root_conntrack(&mut NetlinkQuery::conntrack()?, purge, uplink)
     }
 
     /// Writes one sysctl under `/proc/sys` of the calling thread's namespace.

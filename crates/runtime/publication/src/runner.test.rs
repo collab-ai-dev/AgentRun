@@ -33,6 +33,7 @@ fn send_step(checkpoint: &Checkpoint, record: &StepRecord) -> PublicationStep {
         manifest_digest: content.manifest_digest,
         uploads: BTreeMap::new(),
         peers_only: false,
+        granted: Vec::new(),
     })
 }
 

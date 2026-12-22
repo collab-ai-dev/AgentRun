@@ -237,10 +237,11 @@ async fn create<D: Driver + 'static>(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    answer(
-        create_inner(&shared, &headers, &body).await,
-        OperationKind::Create,
-    )
+    let created = create_inner(&shared, &headers, &body).await;
+    if let Err(error) = &created {
+        crate::placement::count_refused(error);
+    }
+    answer(created, OperationKind::Create)
 }
 
 async fn create_inner<D: Driver + 'static>(
@@ -273,6 +274,7 @@ async fn create_inner<D: Driver + 'static>(
     let (mut record, sandbox, dispatch_took, returned) = shared
         .run(LaneKind::Starts, move |engine| {
             let dispatch_took = submitted.elapsed();
+            start.sized(|reference| engine.template_size(reference))?;
             let profile = crate::profiles::cover(engine, &mut start);
             start.default_unbound();
             let taken = match &profile {
@@ -381,6 +383,8 @@ async fn list_inner<D: Driver + 'static>(
                 .live_rows()
                 .into_iter()
                 .filter(|row| row.record.tenant_id == tenant)
+                // Stock no take has handed over is listed to nobody.
+                .filter(|row| !agentrun_node::is_stock(row))
                 .filter(|row| {
                     state.is_none_or(|state| crate::record::public_state(row.state) == state)
                 })
@@ -429,6 +433,10 @@ async fn get_one<D: Driver + 'static>(
         let record = shared
             .run(LaneKind::Reads, move |engine| {
                 let view = engine.get(sandbox)?;
+                // Stock no take has handed over is read by nobody: it answers as absent.
+                if agentrun_node::is_stock(view.entry()) {
+                    return Err(NodeApiError::not_found(format!("sandbox {sandbox}")));
+                }
                 if view.state() == NodeState::Ended {
                     return Err(NodeApiError::gone(format!("sandbox {sandbox}")));
                 }
@@ -1183,11 +1191,15 @@ async fn network_policy_update<D: Driver + 'static>(
                 let replayed =
                     journaled(engine, &sandbox, &mutation.operation_id, &mutation.digest)?;
                 let current = engine.network_binding(sandbox)?.active_digest;
-                let (binding, bound) = crate::start::public_update_binding(
+                let (mut binding, bound) = crate::start::public_update_binding(
                     &request.policy,
                     current.as_deref(),
                     &native,
                 )?;
+                let stated = agentrun_node::row_network(engine.get(sandbox)?.entry())
+                    .and_then(|row| row.stated);
+                binding.stated =
+                    crate::start::restated(stated, &request.policy, &binding.policy_digest)?;
                 if !replayed {
                     crate::start::check_update(&native, current.as_deref(), bound.as_ref())?;
                 }

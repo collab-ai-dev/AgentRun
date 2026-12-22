@@ -7,16 +7,19 @@
 //! - **Usage** is one reading of a running sandbox: the VMM's own counters from the backend
 //!   (zeros where the backend has no reading of a VM the node holds), and the guest's (uptime, memory, processes, its kernel's OOM kills, supervised commands, hooks)
 //!   where its agent answers within the bound. A guest that does not answer leaves its part out.
+//!   What crossed the guest's network interface is there where the run's admission is open and
+//!   its egress worker answers within the bound.
 //! - **Exports** are the row's export path and exports as the row keeps them.
 //! - **Snapshots** are the node's checkpoints of kind `snapshot` whose artifact is the tenant's.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agentrun_domain::Size;
 pub use agentrun_guest_wire::operations::MetricsResponse as GuestMetrics;
 pub use agentrun_guest_wire::operations::SentryDiagnostics as GuestSentry;
 pub use agentrun_guest_wire::operations::SentryLauncher as GuestSentryLauncher;
 use agentrun_identity::{ArtifactId, ExecutionId, OperationId, SandboxId, TenantId};
+use agentrun_net::AdmissionPhase;
 use agentrun_node_store::{NodeState, SandboxEntry};
 use agentrun_vmm_driver::Driver;
 use serde::{Deserialize, Serialize};
@@ -25,7 +28,10 @@ use snafu::ResultExt;
 use crate::engine::{CheckpointRecord, Core, Engine, SNAPSHOT_KIND, decode};
 use crate::entry::live_row;
 use crate::error::{EngineError, Result, StoreSnafu};
+use crate::subsystems::NetworkTraffic;
 
+/// The bound of the network's part of a usage reading.
+const USAGE_NETWORK_BOUND: Duration = Duration::from_secs(1);
 /// The bound of the guest's part of a usage reading.
 const USAGE_GUEST_BOUND: Duration = Duration::from_secs(5);
 /// The bound of a read of the guest's sentry dumps.
@@ -87,6 +93,8 @@ pub struct UsageView {
     pub cpu_usec: u64,
     /// The VMM's resident memory, in bytes.
     pub memory_bytes: u64,
+    /// What crossed the guest's network interface, where the network plane counts it.
+    pub network: Option<NetworkTraffic>,
     /// The guest's counters, where its agent answered.
     pub guest: Option<GuestMetrics>,
     /// Since when the node's periodic check finds the agent not answering, Unix ms; none while
@@ -105,6 +113,10 @@ pub struct ExportEntry {
     pub digest: String,
     /// The image's size in bytes.
     pub size_bytes: u64,
+    /// The copy of the image at the durable origin, where the export named one: a node that
+    /// restores the sandbox without the image fetches it there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<String>,
     /// The export table's index of the entry: the count of entries before it.
     pub index: u32,
 }
@@ -189,6 +201,7 @@ impl<D: Driver + 'static> Engine<D> {
                 cpu_usec: 0,
                 memory_bytes: 0,
             });
+        let network = network_traffic(core, sandbox);
         let guest = guest_metrics(core, &entry);
         let agent_unresponsive_since_ms = core
             .probes
@@ -201,6 +214,7 @@ impl<D: Driver + 'static> Engine<D> {
             sampled_at_ms: core.now_ms(),
             cpu_usec: host.cpu_usec,
             memory_bytes: host.memory_bytes,
+            network,
             guest,
             agent_unresponsive_since_ms,
         })
@@ -275,6 +289,20 @@ impl<D: Driver + 'static> Engine<D> {
             .context(StoreSnafu)?;
         Ok(row.as_ref().and_then(snapshot_view))
     }
+}
+
+/// What crossed the guest's network interface, where the run's admission is open and its egress
+/// worker answers within the bound.
+fn network_traffic<D: Driver + 'static>(
+    core: &Core<D>,
+    sandbox: SandboxId,
+) -> Option<NetworkTraffic> {
+    let (_, admission) = crate::entry::admit::standing(core, &sandbox)
+        .inspect_err(|error| tracing::debug!(%sandbox, %error, "a run's admission was not read"))
+        .ok()?
+        .filter(|(phase, _)| *phase == AdmissionPhase::Open)?;
+    core.network
+        .usage(&admission, Instant::now() + USAGE_NETWORK_BOUND)
 }
 
 /// The guest's counters, where its agent answers within the bound.

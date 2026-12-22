@@ -1111,6 +1111,74 @@ async fn a_condemnation_is_recorded_answered_with_its_claims_and_forgotten() {
     assert_eq!(bad.status, StatusCode::BAD_REQUEST);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hold_of_a_closure_no_named_holder_gives_is_refused_never_answered_as_held() {
+    let node = TestNode::new();
+    let artifact = agentrun_identity::ArtifactId::new_v7(false, tenant());
+    let hold = |holders: Value| {
+        json!({
+            "migration_id": agentrun_identity::Uuid::now_v7(),
+            "sandbox_id": "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6",
+            "tenancy": "1",
+            "deadline_at": 0,
+            "held": {
+                "artifact_id": artifact.to_string(),
+                "kind": "snapshot",
+                "manifest_digest": format!("sha256:{}", "11".repeat(32)),
+                "tenant_id": tenant().to_string(),
+                "compatibility_fingerprint": "f",
+                "cpu_template": "t2",
+                "restore_format": {"family": "firecracker-14", "revision": 1},
+                "agent_wire": "1.0",
+                "boot_fingerprint": format!("sha256:{}", "33".repeat(32)),
+                "vcpus": 1,
+                "mem_mib": 256,
+                "disk_mib": 64,
+                "root": format!("sha256:{}", "22".repeat(32)),
+                "holders": holders,
+            }
+        })
+    };
+    let router = node.router();
+    let path = format!("/internal/v1/artifacts/{artifact}:hold");
+    let instance = json!({
+        "node_id": "node-a",
+        "instance_uid": agentrun_identity::Uuid::now_v7(),
+    });
+    let named = hold(json!([{
+        "instance": instance.clone(),
+        "endpoint_id": "ab".repeat(32),
+        "direct_addresses": ["127.0.0.1:1"],
+    }]));
+    let refused = call(&router, "POST", &path, Some(CONTROL), &[], Some(named)).await;
+    // The import's own failure is answered, not a refusal of the request's shape.
+    assert!(!refused.status.is_success(), "{:?}", refused.body);
+    assert_ne!(
+        refused.body["code"], "invalid_request",
+        "{:?}",
+        refused.body
+    );
+    assert!(
+        refused.body["message"]
+            .as_str()
+            .unwrap()
+            .contains("import a closure from a peer"),
+        "{:?}",
+        refused.body
+    );
+
+    // A holder that states no endpoint is not dialed: the restore reads the origin.
+    let undialed = hold(json!([{
+        "instance": instance,
+        "endpoint_id": "node-a",
+        "direct_addresses": [],
+    }]));
+    let answered = call(&router, "POST", &path, Some(CONTROL), &[], Some(undialed)).await;
+    assert_eq!(answered.status, StatusCode::OK, "{:?}", answered.body);
+    assert_eq!(answered.body["already_held"], json!(false));
+    assert_eq!(answered.body["objects"], json!(0));
+}
+
 /// A resolver that records each checkpoint it is asked for and answers that its origin holds
 /// none of it.
 #[derive(Debug, Default)]

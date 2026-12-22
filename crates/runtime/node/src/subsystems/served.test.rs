@@ -181,6 +181,33 @@ fn a_run_opens_its_backings_and_closes_them_when_its_vmm_exits() {
 }
 
 #[test]
+fn a_run_a_restart_adopted_holds_its_backings_until_its_vmm_exits() {
+    let dir = tempfile::tempdir().unwrap();
+    let backings = Arc::new(FakeBackings {
+        dir: dir.path().to_path_buf(),
+        ..FakeBackings::default()
+    });
+    // A process that started over: an earlier one opened the run's backings.
+    let runs = ServedRuns::new(Arc::clone(&backings) as Arc<dyn ServedBackings>);
+    let generation = ExecutionGeneration(3);
+    assert!(!runs.holds(sandbox(), generation));
+    let backend = BackendId::new(BackendKind::Firecracker, 1, 1).unwrap();
+    runs.launched(sandbox(), generation, backend);
+    assert!(runs.holds(sandbox(), generation));
+    assert!(!runs.holds(sandbox(), ExecutionGeneration(2)));
+    // It is known by its VMM alone: it names no device, no closure and no ended backing.
+    assert!(!runs.ended(sandbox(), generation));
+    assert_eq!(runs.memory_node(sandbox(), generation), None);
+    assert_eq!(runs.memory_run(sandbox()), None);
+    assert_eq!(runs.root_run(sandbox()), None);
+    assert!(runs.running_closures().is_empty());
+    // Its VMM exits: no run holds the backings, and the keeper closes the ones listed.
+    runs.release(backend);
+    assert!(!runs.holds(sandbox(), generation));
+    assert!(backings.closed.lock().is_empty());
+}
+
+#[test]
 fn a_closure_with_no_memory_chain_opens_no_memory_backing() {
     let dir = tempfile::tempdir().unwrap();
     let backings = Arc::new(FakeBackings {

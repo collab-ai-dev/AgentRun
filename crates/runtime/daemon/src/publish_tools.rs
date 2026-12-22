@@ -27,7 +27,22 @@ fn refused(reason: impl Into<String>) -> BoxError {
     BoxError::new(DaemonError::refused(reason))
 }
 
+/// Whether this process proved the host's disk builder: proven once, it is not asked again; a
+/// refusal is asked again at the next publication, after the host may have changed.
+static DISK_BUILDER_PROVEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 impl PublishTools for DaemonPublishTools {
+    fn check_disk_builder(&self, dir: &Path) -> Result<(), BoxError> {
+        use std::sync::atomic::Ordering;
+        if DISK_BUILDER_PROVEN.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        agentrun_image_builder::check_stream_builder(dir).map_err(BoxError::new)?;
+        DISK_BUILDER_PROVEN.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
     fn encode_layer(
         &self,
         plan: &LayerPlan,

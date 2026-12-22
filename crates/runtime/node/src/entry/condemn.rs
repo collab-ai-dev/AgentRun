@@ -9,12 +9,16 @@
 //! image of its decoded store, and a root its publication store keeps. A `dry_run` or `observe`
 //! condemnation is recorded and answered and refuses nothing; an `enforce` one makes every
 //! unclaimed candidate untrusted: a fetch that would read one is refused, retryably, so the
-//! start asks again and is handed the artifact's current copies.
+//! start asks again and is handed the artifact's current copies. Under `observe` and `enforce`
+//! alike each read that names an unclaimed candidate is counted, so a rollout that observes
+//! shows what an enforced one would refuse. A publication touches no condemned copy: the cell
+//! answers it present copies only, and a name without one goes to a new copy.
 //!
 //! The claims are gathered from the node's own directories and rows, holding no sandbox lock
 //! and no gate, so a large node does not stall its restores while it answers.
 
 use std::path::Path;
+use std::sync::atomic::Ordering;
 
 use agentrun_node_store::{BodyCodec, CondemnationRow, WriterUse};
 use agentrun_vmm_driver::Driver;
@@ -24,6 +28,7 @@ use snafu::ResultExt;
 use crate::engine::{Core, Engine};
 use crate::entry::remote::decoded_image;
 use crate::error::{EngineError, Result, StoreSnafu};
+use crate::metrics::METRICS;
 
 /// The table a condemnation's record is encoded for.
 const TABLE: &str = "condemnations";
@@ -140,24 +145,39 @@ impl<D: Driver + 'static> Engine<D> {
             body: BodyCodec::json(TABLE, &record).context(StoreSnafu)?,
         };
         core.check_alive()?;
-        core.store
+        let new = core
+            .store
             .node()
-            .write(WriterUse::Metadata, |txn| txn.put_condemnation(&row))
+            .write(WriterUse::Metadata, |txn| {
+                let new = txn.condemnation(origin, id)?.is_none();
+                txn.put_condemnation(&row)?;
+                Ok(new)
+            })
             .context(StoreSnafu)?;
+        if new {
+            core.condemnations.fetch_add(1, Ordering::AcqRel);
+        }
         Ok(record.claimed)
     }
 
-    /// Forgets the condemnation `id` of `origin`, which the collector purged. Answers whether
-    /// the node held it.
+    /// Forgets the condemnation `id` of `origin`, which the collector purged, and every earlier
+    /// one of the origin: a condemnation is recorded only once the ones before it are purged, and
+    /// the collector tells the latest alone, so one given up in the round that purged a later one,
+    /// or purged while this node was away, is let go here or never. Answers whether the node held
+    /// any.
     pub fn forget_condemnation(&self, origin: &str, id: u64) -> Result<bool> {
         let core = &self.core;
         core.check_alive()?;
-        core.store
+        let held = core
+            .store
             .node()
             .write(WriterUse::Metadata, |txn| {
-                txn.delete_condemnation(origin, id)
+                txn.delete_condemnations_through(origin, id)
             })
-            .context(StoreSnafu)
+            .context(StoreSnafu)?;
+        core.condemnations
+            .fetch_sub(held.try_into().unwrap_or(0), Ordering::AcqRel);
+        Ok(held > 0)
     }
 
     /// The condemnations the node holds.
@@ -183,41 +203,53 @@ impl<D: Driver + 'static> Engine<D> {
     }
 }
 
-/// The object names among `names` that an enforced condemnation the node holds makes untrusted:
-/// a candidate it did not claim. Reads the node database once, and nothing where no
-/// condemnation is held.
+/// The object names among `names`, which a start is about to read, that an enforced condemnation
+/// the node holds makes untrusted: a candidate it did not claim. Counts each read of an
+/// unclaimed candidate, one of an observed condemnation included, and each it refuses. Reads
+/// the node database only while a condemnation is held.
 pub(crate) fn untrusted<'a, D: Driver + 'static>(
     core: &Core<D>,
     names: impl IntoIterator<Item = &'a str>,
 ) -> Result<Vec<String>> {
+    if core.condemnations.load(Ordering::Acquire) == 0 {
+        return Ok(Vec::new());
+    }
     let rows = core
         .store
         .node()
         .read(|view| view.condemnations())
         .context(StoreSnafu)?;
-    if rows.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut condemned = ahash::AHashSet::new();
+    // Each unclaimed candidate, and whether an enforced condemnation names it.
+    let mut condemned: ahash::AHashMap<String, bool> = ahash::AHashMap::new();
     for row in rows {
         let record: Record = row.body.decode(TABLE).context(StoreSnafu)?;
-        if record.mode != CondemnationMode::Enforce {
+        if record.mode == CondemnationMode::DryRun {
             continue;
         }
+        let enforced = record.mode == CondemnationMode::Enforce;
         let claimed: ahash::AHashSet<&str> = record.claimed.iter().map(String::as_str).collect();
         for candidate in &record.candidates {
             if !claimed.contains(candidate.as_str())
                 && let Some(name) = blob_of(candidate)
             {
-                condemned.insert(name.to_owned());
+                *condemned.entry(name.to_owned()).or_default() |= enforced;
             }
         }
     }
-    Ok(names
-        .into_iter()
-        .filter(|name| condemned.contains(*name))
-        .map(str::to_owned)
-        .collect())
+    let (mut touched, mut refused) = (0, Vec::new());
+    for name in names {
+        if let Some(enforced) = condemned.get(name) {
+            touched += 1;
+            if *enforced {
+                refused.push(name.to_owned());
+            }
+        }
+    }
+    METRICS.condemned_object_touches_total.add(touched);
+    METRICS
+        .condemned_reads_refused_total
+        .add(u64::try_from(refused.len()).unwrap_or(u64::MAX));
+    Ok(refused)
 }
 
 /// The object name a fetch's key reads: `objects/<name>.<copy>`, or the name itself.

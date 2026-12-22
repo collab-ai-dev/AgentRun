@@ -75,7 +75,8 @@ build, and a build past its deadline fails with its operation.
 | Move | The target's hold of room fetches the sandbox's images while the rounds run; the stop fetches none |
 
 **Every fetch reads the durable origin and checks the SHA-256 of what it read before it keeps the file**; no peer
-serves an image. Images live under `<artifact_root>/toolkits`, one whole copy per digest. A fetch that fails removes
+serves an image. The origin is read at the physical copy the build stored, `objects/<digest>.<copy>`: the store keeps the
+copy with the toolkit, and the push, each mount of a start and each export carry it to the node. Images live under `<artifact_root>/toolkits`, one whole copy per digest. A fetch that fails removes
 its partial file and fails each start that waited for it, retryable where the origin's failure is. The node keeps an
 image while a local sandbox or checkpoint names it, while a build reports it, and while the push names it; every
 10 minutes it removes any other image older than an hour.

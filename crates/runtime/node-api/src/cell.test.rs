@@ -3,7 +3,8 @@ use agentrun_internal_api::models as internal;
 use agentrun_node::subsystems::{ArchiveAnswer, ArchiveAttempt};
 
 use super::{
-    abandon_answer, archive_abandon, archive_fail, commit_answer, handoff_root, restore_spec,
+    abandon_answer, archive_abandon, archive_fail, commit_answer, committed_expiry, handoff_root,
+    restore_spec,
 };
 
 fn attempt(operation: Option<OperationId>) -> ArchiveAttempt {
@@ -79,12 +80,35 @@ fn a_restore_specification_keeps_the_record_s_start_and_nothing_of_its_run() {
         seq: "9".into(),
         created_at: 5,
         expires_at: 9,
+        diagnostics: Some(internal::SandboxDiagnosticsRequest::new(true)),
         ..internal::NodeSandboxRecord::default()
     };
     let spec = restore_spec(&record).unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(spec.template_ref, "t0a1b2c3/base:1");
     assert_eq!(spec.cpu_template, "t2");
     assert_eq!(spec.created_at, 5);
+    // The resumed run is recorded as its create asked.
+    assert_eq!(
+        spec.diagnostics,
+        Some(internal::SandboxDiagnosticsRequest::new(true))
+    );
+}
+
+#[test]
+fn a_running_handoff_s_commit_states_the_deadline_its_run_had() {
+    let mut handoff = agentrun_node::HandoffRecord {
+        plan: serde_json::Value::Null,
+        migration: Uuid::now_v7(),
+        running: true,
+        stop_timeout_secs: 20,
+        stopped_at_ms: 5,
+        running_deadline_ms: Some(9_000),
+    };
+    // The row is paused by the commit: it states no deadline of its own.
+    assert_eq!(committed_expiry(Some(&handoff), i64::MAX), 9_000);
+    handoff.running_deadline_ms = None;
+    assert_eq!(committed_expiry(Some(&handoff), i64::MAX), i64::MAX);
+    assert_eq!(committed_expiry(None, 7), 7);
 }
 
 #[test]

@@ -10,7 +10,7 @@ use agentrun_node_store::NodeState;
 use super::TemplateDisk;
 use crate::EngineError;
 use crate::subsystems::{RemoteFile, StartAssembly, chain_documents};
-use crate::testing::{FakeNode, sandbox};
+use crate::testing::{FakeNode, mutation, sandbox};
 
 const PULLED: &str = "t0a1b2c3/pulled:1";
 const ORIGIN: &str = "origin-1";
@@ -283,6 +283,154 @@ fn a_held_template_starts_no_pull() {
         .create_pulling(node.boot_request(id), pull)
         .unwrap();
     assert!(node.assembly.pulled.lock().is_empty());
+}
+
+/// A held template's tools file can leave the pool while no push and no sandbox keeps it: the
+/// next start that names it holds it again before it boots, and one that finds it held
+/// fetches nothing.
+#[test]
+fn a_start_of_a_held_template_holds_again_the_tools_file_the_pool_let_go() {
+    let node = FakeNode::local();
+    let image = crate::testing::image_chain(b"image");
+    let (served, pin, _layer) = served_pull(&node, &image, b"tools image");
+    let mut pull = node.template_pull(crate::testing::TEMPLATE, ORIGIN, TemplateDisk::Holes);
+    pull.pool = served.pool;
+    let engine = node.engine();
+    engine
+        .create_pulling(node.boot_request(sandbox()), pull.clone())
+        .unwrap();
+    assert!(pin.path(node.dir.path()).exists());
+    let fetched = node.remote.fetches.load(Ordering::SeqCst);
+    engine
+        .create_pulling(node.boot_request(sandbox()), pull.clone())
+        .unwrap();
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), fetched);
+
+    std::fs::remove_file(pin.path(node.dir.path())).unwrap();
+    engine
+        .create_pulling(node.boot_request(sandbox()), pull.clone())
+        .unwrap();
+    assert!(pin.path(node.dir.path()).exists());
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), fetched + 1);
+
+    // A restore over the template holds it the same way.
+    std::fs::remove_file(pin.path(node.dir.path())).unwrap();
+    engine
+        .pull_for_restore(&pull, Duration::from_secs(5))
+        .unwrap();
+    assert!(pin.path(node.dir.path()).exists());
+}
+
+/// A paused sandbox of a template that pins its kernel may boot its disks again with it: the pool
+/// keeps the kernel while the sandbox lives, and lets it go after.
+#[test]
+fn the_pool_keeps_the_kernel_a_live_sandbox_s_template_pins() {
+    let node = FakeNode::local();
+    let image = crate::testing::image_chain(b"image");
+    let (served, kernel, _layer) = served_pull(&node, &image, b"a retired kernel");
+    let mut pull = node.template_pull(PULLED, ORIGIN, TemplateDisk::Holes);
+    pull.pool = served.pool;
+    let path = kernel.path(node.dir.path());
+    pull.template.kernel = Some(agentrun_vmm_ir::HostPath::from_path(&path).unwrap());
+    let engine = node.engine();
+    let id = sandbox();
+    engine
+        .create_pulling(node.template_request(id, PULLED), pull)
+        .unwrap();
+    assert!(path.exists());
+    engine.evict_tools_pool(&[], Duration::ZERO);
+    assert!(path.exists(), "a live sandbox's template pins it");
+
+    engine.kill(id, mutation()).unwrap();
+    engine.evict_tools_pool(&[], Duration::ZERO);
+    assert!(!path.exists(), "nothing keeps it");
+}
+
+/// A boot that starts no pull names its files by the template's reference alone: the pool holds
+/// again the tools image and the kernel it let go, at the copies the reference names, once among
+/// the boots that ask at once, and files that stand are not fetched.
+#[test]
+fn a_boot_of_a_held_template_holds_the_files_its_reference_pins() {
+    let node = FakeNode::local();
+    let served = |bytes: &[u8], copy: &str| {
+        let path = node.dir.path().join(format!("origin-{copy}"));
+        std::fs::write(&path, bytes).unwrap();
+        let pin = crate::entry::registered::PoolPin {
+            digest: agentrun_identity::ObjectDigest::of_bytes(bytes),
+            size: u64::try_from(bytes.len()).unwrap(),
+            copy: Some(copy.to_owned()),
+        };
+        node.remote.objects.lock().insert(pin.key(), path);
+        pin
+    };
+    let tools = served(b"a retired tools image", &"a".repeat(32));
+    let kernel = served(b"a retired kernel", &"b".repeat(32));
+    let reference = |format: &str| -> agentrun_internal_api::models::RegisteredTemplateRef {
+        serde_json::from_value(serde_json::json!({
+            "runtime": {},
+            "artifact_id": "art1-t0a1b2c3-fedcba9876543210fedcba9876543210",
+            "manifest_digest": format!("sha256:{}", "c".repeat(64)),
+            "origin": ORIGIN,
+            "backend": "simulated",
+            "startups": [],
+            "level": "head",
+            "flat_disk": false,
+            "flat_memory": false,
+            "tools": {
+                "system": "linux",
+                "architecture": "x86_64",
+                "flavor": "plain",
+                "digest": tools.digest.to_string(),
+                "size_bytes": tools.size,
+                "format": format,
+                "agent_wire": "1.0",
+                "copy": tools.copy,
+            },
+            "kernel": {
+                "architecture": "x86_64",
+                "backend": "firecracker",
+                "digest": kernel.digest.to_string(),
+                "size_bytes": kernel.size,
+                "release": "6.1.0",
+                "copy": kernel.copy,
+            },
+        }))
+        .unwrap()
+    };
+    let engine = node.engine();
+    let budget = Duration::from_secs(5);
+    let linux = reference("tools-erofs");
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| engine.hold_pinned_files(&linux, budget).unwrap());
+        }
+    });
+    assert!(tools.path(node.dir.path()).exists());
+    assert!(kernel.path(node.dir.path()).exists());
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 2);
+
+    // Only the file that left is fetched.
+    std::fs::remove_file(tools.path(node.dir.path())).unwrap();
+    engine.hold_pinned_files(&linux, budget).unwrap();
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 3);
+
+    // A firmware guest boots its agent disk: the kernel it never opens is not fetched.
+    std::fs::remove_file(kernel.path(node.dir.path())).unwrap();
+    engine
+        .hold_pinned_files(&reference("agent-disk-fat32"), budget)
+        .unwrap();
+    assert!(!kernel.path(node.dir.path()).exists());
+
+    // A file the origin does not serve fails the boot at that origin, before any VMM starts.
+    node.remote.objects.lock().clear();
+    let error = engine.hold_pinned_files(&linux, budget).unwrap_err();
+    assert_eq!(
+        refusal(&error),
+        (
+            RefusalCode::NodeFault,
+            Some(RefusalSubject::Origin(ORIGIN.to_owned()))
+        )
+    );
 }
 
 #[test]
@@ -584,6 +732,46 @@ fn a_template_pulled_in_the_background_is_held_once_its_pull_lands() {
         .pull_for_restore(&pull, Duration::from_secs(5))
         .unwrap();
     assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 1);
+}
+
+/// The head of a root is the head of its disk's chain and of every image under it: a template
+/// held at its head is told its disk's chain too, first as the root reads it, so its head job
+/// is filled and the node states the template's head.
+#[test]
+fn a_template_held_at_its_head_is_told_its_disk_s_chain_first() {
+    let node = FakeNode::served();
+    let image = crate::testing::image_chain(b"image");
+    let disk = crate::testing::image_chain(b"disk");
+    let (mut pull, _pin, layer) = served_pull(&node, &image, b"tools image");
+    pull.copies
+        .insert(layer, agentrun_identity::CopyId::new_v7().to_string());
+    pull.disk = TemplateDisk::Chain {
+        document: disk.as_bytes().to_vec(),
+    };
+    let engine = node.engine();
+    assert!(
+        engine
+            .hold_template_head(&pull, "sha256:manifest", Duration::from_secs(5))
+            .unwrap()
+    );
+    let assembly_of = |text: &str| {
+        *agentrun_artifact_format::DiskChainDocument::decode(text.as_bytes())
+            .unwrap()
+            .assembly_digest()
+            .as_bytes()
+    };
+    let (disk, image) = (assembly_of(&disk), assembly_of(&image));
+    assert_ne!(disk, image);
+    assert!(chain_documents::told(node.dir.path(), &disk).is_some());
+    assert!(!chain_documents::decoded_image(node.dir.path(), &disk).exists());
+    let heads = node.local.as_ref().unwrap().template_heads();
+    assert_eq!(
+        heads[0].head.images,
+        vec![
+            chain_documents::assembly_text(&disk),
+            chain_documents::assembly_text(&image)
+        ]
+    );
 }
 
 /// A template held at its head holds its record apart from the templates the node holds whole,

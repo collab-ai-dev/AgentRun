@@ -199,6 +199,86 @@ fn an_eviction_skips_an_image_another_name_links_and_takes_the_least_recently_le
 }
 
 #[test]
+fn an_eviction_leaves_an_image_that_allocates_nothing() {
+    let bed = bed();
+    write_image(&bed.root, image_id(1), chain("x", 1), 1);
+    let catalog = bed.catalog();
+    catalog.reconcile();
+    let pages = 4096u64;
+    let name = agentrun_artifact_format::empty_bitmap_name(pages).to_string();
+    let empty = GenerationNames {
+        owned: name.clone(),
+        zero: name,
+        data: None,
+        index: None,
+    };
+    let Installed::Offered(id) = catalog
+        .install_empty(
+            crate::flat::fixture::chain_id("a"),
+            empty,
+            pages * agentrun_artifact_format::PAGE_SIZE,
+        )
+        .unwrap()
+    else {
+        panic!("the empty base was not offered");
+    };
+    // The empty base is holes alone: its removal frees nothing, and the next restore of its
+    // length would make it again.
+    let evicted = catalog.evict(bed.device(), u64::MAX);
+    assert_eq!(evicted.images, vec![image_id(1)]);
+    assert_eq!(offered(&catalog), vec![id]);
+    assert!(bed.root.join(id.to_string()).join(IMAGE_FILE).exists());
+}
+
+#[test]
+fn an_image_whose_file_is_gone_is_a_miss_of_the_offer_and_of_the_lease() {
+    let bed = bed();
+    write_image(&bed.root, image_id(1), chain("x", 1), 1);
+    let two = write_image(&bed.root, image_id(2), chain("x", 2), 1);
+    let three = write_image(&bed.root, image_id(3), chain("y", 1), 1);
+    let catalog = bed.catalog();
+    catalog.reconcile();
+    // Another hand removes the file of the longest prefix: the offer names the next one, and
+    // the image leaves the catalog with its directory.
+    fs::remove_file(two.join(IMAGE_FILE)).unwrap();
+    let offer = catalog.offer(&chain("x", 4)).unwrap();
+    assert_eq!((offer.id, offer.generations), (image_id(1), 1));
+    assert_eq!(offered(&catalog), vec![image_id(1), image_id(3)]);
+    assert!(!two.exists());
+    assert!(!bed.root.join(format!("{}.gone", image_id(2))).exists());
+    // A file that goes between an offer and its lease: the lease fails, and the next offer
+    // misses the image.
+    let offer = catalog.offer(&chain("y", 1)).unwrap();
+    fs::remove_file(three.join(IMAGE_FILE)).unwrap();
+    assert!(catalog.lease(offer.id).is_none());
+    assert!(catalog.offer(&chain("y", 1)).is_none());
+    assert_eq!(offered(&catalog), vec![image_id(1)]);
+    assert!(!three.exists());
+    // The image that stays is leased as before.
+    assert!(catalog.lease(image_id(1)).is_some());
+}
+
+#[test]
+fn a_held_image_whose_file_is_gone_is_offered_to_nobody_and_goes_at_its_last_lease() {
+    let bed = bed();
+    let one = write_image(&bed.root, image_id(1), chain("x", 1), 1);
+    let catalog = bed.catalog();
+    catalog.reconcile();
+    // The VMM that maps the image holds its inode by a name of its own.
+    let lease = catalog.lease(image_id(1)).unwrap();
+    fs::remove_file(one.join(IMAGE_FILE)).unwrap();
+    assert!(catalog.offer(&chain("x", 1)).is_none());
+    assert!(catalog.lease(image_id(1)).is_none());
+    let view = catalog.view();
+    assert_eq!(view.len(), 1);
+    assert!(!view[0].offered && view[0].leases == 1);
+    assert!(one.exists());
+    drop(lease);
+    assert!(!one.exists());
+    assert!(catalog.view().is_empty());
+}
+
+#[test]
 fn nothing_is_evicted_or_leased_before_the_reconcile() {
     let bed = bed();
     write_image(&bed.root, image_id(1), chain("x", 1), 1);

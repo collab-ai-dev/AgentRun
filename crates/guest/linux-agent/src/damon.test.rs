@@ -114,6 +114,7 @@ fn paced(fake: Fake, age: Option<u64>) -> Paced {
     let hold = Arc::new(ReclaimHold {
         held: Arc::new(AtomicBool::new(false)),
         floor: AtomicU64::new(0),
+        module: AtomicBool::new(false),
     });
     let age = Arc::new(Mutex::new(age));
     let pacer = Pacer::new(
@@ -331,4 +332,67 @@ fn a_module_that_is_off_is_not_paced() {
     run.pacer.look();
     assert_eq!(run.fake.get("/module/enabled").unwrap(), "N\n");
     assert!(run.fake.writes.lock().is_empty());
+}
+
+/// A module a capture's stop stopped before the pacer's first look, in a kernel that could run
+/// a context too.
+fn stopped_module() -> Paced {
+    let fake = with_damon();
+    fake.set("/module/enabled", "N\n");
+    fake.set("/module/min_age", "30000000\n");
+    let run = paced(fake, None);
+    run.hold.module.store(true, Ordering::Relaxed);
+    run.hold.floor.store(100 * MIB, Ordering::Relaxed);
+    run.fake.file_pages(100 * MIB);
+    run
+}
+
+#[test]
+fn a_module_a_capture_stopped_is_paced_and_starts_again_above_its_floor() {
+    let run = stopped_module();
+    let fake = &run.fake;
+    fake.file_pages(110 * MIB);
+    run.pacer.look();
+    assert_eq!(fake.get("/module/enabled").unwrap(), "N\n");
+    fake.file_pages(116 * MIB);
+    run.pacer.look();
+    assert_eq!(fake.get("/module/enabled").unwrap(), "Y");
+}
+
+#[test]
+fn a_module_a_capture_stopped_stays_stopped_while_the_stop_holds_it() {
+    let run = stopped_module();
+    run.hold.held.store(true, Ordering::Relaxed);
+    run.fake.file_pages(500 * MIB);
+    run.pacer.look();
+    assert_eq!(run.fake.get("/module/enabled").unwrap(), "N\n");
+}
+
+#[test]
+fn a_seed_s_age_is_written_to_a_stopped_module_and_starts_no_context() {
+    let run = stopped_module();
+    *run.age.lock() = Some(5_000);
+    run.pacer.look();
+    // Microseconds, and no commit: the module reads its parameters when it starts.
+    assert_eq!(run.fake.get("/module/min_age").unwrap(), "5000000");
+    assert!(run.fake.written("/module/commit_inputs").is_empty());
+    assert!(run.fake.written(STATE).is_empty());
+    assert_eq!(run.fake.get("/module/enabled").unwrap(), "N\n");
+    // Written once.
+    run.pacer.look();
+    assert_eq!(run.fake.written("/module/min_age").len(), 1);
+}
+
+#[test]
+fn a_seed_s_age_is_committed_to_a_module_that_runs() {
+    let fake = Fake::default();
+    fake.set("/module/enabled", "Y\n");
+    fake.set("/module/min_age", "30000000\n");
+    fake.set("/module/bytes_reclaimed_regions", "0");
+    let run = paced(fake, None);
+    run.fake.file_pages(100 * MIB);
+    *run.age.lock() = Some(5_000);
+    run.pacer.look();
+    assert_eq!(run.fake.get("/module/min_age").unwrap(), "5000000");
+    assert_eq!(run.fake.written("/module/commit_inputs"), ["Y"]);
 }

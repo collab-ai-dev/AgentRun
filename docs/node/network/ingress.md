@@ -161,9 +161,14 @@ the predecessor stops accepting at the handoff and drains its connections for th
 15 s (a constant) from its start to its readiness; past it the candidate is killed and the old process resumes accepting.
 The unit keeps the listeners across a restart in the service manager's descriptor store (`FileDescriptorStoreMax=3`,
 `FileDescriptorStorePreserve=yes`) and sets `NotifyAccess=all`. Candidate and predecessor talk over an inherited socket pair:
-the candidate sends `P` and waits for the predecessor's `C`; once the candidate serves, it sends `R` and waits for `A`, all
+the candidate sends `P` and waits for the predecessor's `C`, which the routes the predecessor serves follow as one framed `State`;
+once the candidate serves, it sends `R` and waits for `A`, all
 within the 15 s; the candidate then tells the service manager `MAINPID=<its pid>` and `READY=1`. A successful candidate refuses another
-upgrade until its predecessor exits: at most one active process and one draining predecessor. Continuity is best
+upgrade until its predecessor exits: at most one active process and one draining predecessor. **The handoff needs no control
+process**: the control state a candidate receives is its predecessor's, so an upgrade completes while the control process is down
+or restarting, and the control process states the node again on its next dial of the channel, which the candidate now holds. The
+candidate feeds the unit's watchdog from its start, as the main process it becomes: it inherits the watchdog's period without the
+predecessor's `WATCHDOG_PID`, which would name the period another process's. Continuity is best
 effort, not a guarantee for every stream. `SIGHUP` reloads the ticket keys.
 
 ## Logging

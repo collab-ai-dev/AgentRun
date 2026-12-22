@@ -219,6 +219,68 @@ pub fn build_disk_from_stream(
     Ok(superblock)
 }
 
+/// Proves that this host's `mkfs.ext4` populates a filesystem from a tar stream, which
+/// [`build_disk_from_stream`] needs and e2fsprogs does from 1.47.1 when built with libarchive: a
+/// smallest disk built from a stream of one directory, both under `dir` and removed after.
+#[cfg(target_os = "linux")]
+pub fn check_stream_builder(dir: &Path) -> Result<()> {
+    let stream = dir.join("mkfs-probe.tar");
+    let image = dir.join("mkfs-probe.img");
+    let outcome = probe_stream_builder(&stream, &image);
+    let _ = fs::remove_file(&stream);
+    let _ = fs::remove_file(&image);
+    outcome
+}
+
+#[cfg(target_os = "linux")]
+fn probe_stream_builder(stream: &Path, image: &Path) -> Result<()> {
+    let written = IoSnafu {
+        action: "write the disk builder's probe",
+        path: stream,
+    };
+    let mut archive = tar::Builder::new(fs::File::create(stream).context(written)?);
+    let mut header = tar::Header::new_ustar();
+    header.set_entry_type(tar::EntryType::Directory);
+    header.set_mode(0o755);
+    header.set_size(0);
+    archive
+        .append_data(&mut header, "probe", std::io::empty())
+        .context(written)?;
+    archive.finish().context(written)?;
+    drop(archive);
+    let sized = IoSnafu {
+        action: "size the disk builder's probe",
+        path: image,
+    };
+    let disk = fs::File::create(image).context(sized)?;
+    disk.set_len(MIN_DISK_BYTES).context(sized)?;
+    drop(disk);
+    let output = mkfs_ext4_command(stream, image, &[0x11; 16], 1)
+        .output()
+        .context(IoSnafu {
+            action: "run mkfs.ext4 for",
+            path: image,
+        })?;
+    if !output.status.success() {
+        return crate::error::CommandSnafu {
+            program: "mkfs.ext4",
+            status: output.status.to_string(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
+        .fail();
+    }
+    Ok(())
+}
+
+/// Proving the disk builder runs `mkfs.ext4`, which this builder drives only on Linux.
+#[cfg(not(target_os = "linux"))]
+pub fn check_stream_builder(_dir: &Path) -> Result<()> {
+    crate::error::UnsupportedSnafu {
+        what: "building a writable disk with mkfs.ext4",
+    }
+    .fail()
+}
+
 /// Building a writable disk runs `mkfs.ext4`, which this builder drives only on Linux.
 #[cfg(not(target_os = "linux"))]
 pub fn build_disk_from_stream(

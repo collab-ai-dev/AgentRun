@@ -1,0 +1,11 @@
+{
+  "name": "c52bf4a5777009ed2941108ab248f9c2a197b5c55a4961ea7ec8942e90975f47",
+  "artifact_id": "art1-t0a1b2c3-0190f1e2d3c47a5b8c6d7e8f90a1b2c3",
+  "bundle_matches": [
+    true
+  ],
+  "image_reads": {
+    "digest": "a590e43913b252570a9428fd2b7e68e9195e6a6281d860f535d032d3d86651df",
+    "size": 353
+  }
+}

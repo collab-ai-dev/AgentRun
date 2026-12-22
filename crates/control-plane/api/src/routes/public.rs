@@ -551,15 +551,8 @@ async fn diagnostics(
                 extra.push_str(&format!("&{name}={value}"));
             }
         }
-        let diagnostics: public::SandboxDiagnostics = s
-            .service
-            .read_document::<agentrun_internal_api::models::SandboxDiagnostics, _>(
-                &caller,
-                sandbox,
-                "diagnostics",
-                &extra,
-            )
-            .await?;
+        let diagnostics: public::SandboxDiagnostics =
+            s.service.read_diagnostics(&caller, sandbox, &extra).await?;
         Answer::ok(&diagnostics)
     })
     .await

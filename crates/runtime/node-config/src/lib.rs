@@ -17,6 +17,7 @@ mod config;
 mod cpu;
 mod error;
 mod lifecycle;
+mod metrics;
 mod network;
 mod node;
 mod remote;
@@ -41,6 +42,7 @@ pub use lifecycle::{
     LocalCowSettings, PublicationSettings, RECLAIM_MIN_AGE_MAX_MS, ReclaimSettings, SnapshotMode,
     SnapshotSettings, WarmSettings,
 };
+pub use metrics::{METRICS_INTERVAL_MIN_SECS, MetricsSettings, PeriodicMetricsSettings};
 pub use network::{
     AGENT_KEEPALIVE_SECS, AuditSettings, GuestProfile, IngressSettings, IngressTls, MTU_MAX,
     MTU_MIN, NativeSettings, NetworkSettings, PoolSettings, ProbeSettings, ProcessPoolSettings,

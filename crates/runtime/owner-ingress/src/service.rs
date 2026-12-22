@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use agentrun_error::DataPlaneCode;
 use agentrun_identity::SandboxId;
-use agentrun_telemetry::{REQUEST_ID_HEADER, request_id_from_header};
+use agentrun_telemetry::{InboundId, REQUEST_ID_HEADER, request_id_from_header};
 use agentrun_ticket::{ForwardedMetadata, ForwardedScheme, ForwardingKey, KeySet, OfflineVerifier};
 use arc_swap::ArcSwap;
 use bytes::Bytes;
@@ -140,8 +140,13 @@ impl<D: GuestDial> Ingress<D> {
         B: HttpBody<Data = Bytes> + Send + Unpin + 'static,
         B::Error: Into<BodyError>,
     {
-        let (request_id, _) = request_id_from_header(request.headers().get(REQUEST_ID_HEADER));
-        match self.serve(request).await {
+        let started = Instant::now();
+        let (request_id, inbound) =
+            request_id_from_header(request.headers().get(REQUEST_ID_HEADER));
+        if inbound == InboundId::Replaced {
+            crate::metrics::EVENTS.record_invalid_request_id();
+        }
+        let response = match self.serve(request).await {
             Ok(response) => response,
             Err(refusal) => {
                 METRICS
@@ -150,7 +155,10 @@ impl<D: GuestDial> Ingress<D> {
                     .inc();
                 refusal.into_response(request_id)
             }
-        }
+        };
+        // Counted and timed at the answer's head: a session's life is not a request's duration.
+        crate::metrics::REQUESTS.record(response.status().as_u16(), started.elapsed());
+        response
     }
 
     async fn serve<B>(self: &Arc<Self>, mut request: Request<B>) -> Result<Response<Body>, Refusal>

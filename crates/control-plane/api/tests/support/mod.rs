@@ -5,9 +5,9 @@
 
 #![allow(dead_code)]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use agentrun_cp_api::clock::SystemClock;
 use agentrun_cp_api::config::ServerConfig;
@@ -24,7 +24,7 @@ use agentrun_cp_store::{CallBounds, Store};
 use agentrun_identity::{InstanceId, NodeId, NodeTag, SandboxId, TenantId};
 use agentrun_internal_api::models as internal;
 use agentrun_metrics::Registry;
-use agentrun_scheduling::{AdmissionGeneration, NodeKey, TenantTerms};
+use agentrun_scheduling::{AdmissionGeneration, NodeKey, NodeSnapshot, TenantTerms};
 use axum::Router;
 use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::{Path, Query, State};
@@ -43,6 +43,7 @@ pub const OTHER_TOKEN: &str = "globex-token-0123456789";
 pub const DP_TOKEN: &str = "data-plane-token-0123456789";
 pub const SCRAPER_TOKEN: &str = "scraper-token-0123456789";
 pub const OPERATOR_TOKEN: &str = "operator-token-0123456789";
+pub const MIGRATOR_TOKEN: &str = "migrator-token-0123456789";
 pub const E2B_KEY: &str = "e2b_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 pub const SEED: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 /// A toolkit seal key: 32 bytes, unpadded base64url.
@@ -72,6 +73,12 @@ pub struct FakeNode {
     pub toolkit_build_refusal: Mutex<Option<(StatusCode, &'static str, bool)>>,
     /// Every export the node was sent.
     pub exports: Mutex<Vec<internal::NodeExportRequest>>,
+    /// The migrations the node holds room for.
+    pub inbound: Mutex<BTreeSet<agentrun_identity::Uuid>>,
+    /// How many rooms of a move the node was asked to hold.
+    pub inbound_asked: AtomicUsize,
+    /// Whether the node recovers: it refuses every verb of a sandbox, retryably.
+    pub recovering: AtomicBool,
 }
 
 impl FakeNode {
@@ -89,6 +96,9 @@ impl FakeNode {
             toolkit_builds: Mutex::new(Vec::new()),
             toolkit_build_refusal: Mutex::new(None),
             exports: Mutex::new(Vec::new()),
+            inbound: Mutex::new(BTreeSet::new()),
+            inbound_asked: AtomicUsize::new(0),
+            recovering: AtomicBool::new(false),
         })
     }
 
@@ -137,7 +147,11 @@ impl FakeNode {
             "cpu": {"vendor": "v", "family": "f", "model": "m", "current_template": "t2", "qualified_templates": []},
             "restore_format": null,
             "remote_memory": [],
-            "rootfs": []
+            "rootfs": [],
+            "peer": {
+                "endpoint_id": "ab".repeat(32),
+                "direct_addresses": ["192.0.2.1:7443"]
+            }
         })
     }
 
@@ -223,6 +237,10 @@ impl FakeNode {
                 "/internal/v1/sandboxes/{segment}/exports",
                 post(node_export),
             )
+            .route(
+                "/internal/v1/sandboxes/{segment}/diagnostics",
+                get(node_diagnostics),
+            )
             .route("/internal/v1/toolkits:build", post(node_toolkit_build))
             .with_state(Arc::clone(self))
     }
@@ -290,6 +308,25 @@ async fn node_get(
     match node.records.lock().get(&id) {
         Some(record) if q.get("tenant_id") == Some(&record.tenant_id) => {
             axum::Json(record.clone()).into_response()
+        }
+        _ => refusal(StatusCode::NOT_FOUND, "not_found"),
+    }
+}
+
+/// The samples the node stored of a sandbox: it keeps them after the run ended, so a record in
+/// any state answers; a sandbox it never held is not found.
+async fn node_diagnostics(
+    State(node): State<Arc<FakeNode>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if !node.authorized(&headers) {
+        return refusal(StatusCode::UNAUTHORIZED, "unauthenticated");
+    }
+    match node.records.lock().get(&id) {
+        Some(record) if q.get("tenant_id") == Some(&record.tenant_id) => {
+            axum::Json(json!({"sandbox_id": id, "samples": [], "truncated": false})).into_response()
         }
         _ => refusal(StatusCode::NOT_FOUND, "not_found"),
     }
@@ -507,10 +544,38 @@ async fn node_verb(
     if !node.authorized(&headers) {
         return refusal(StatusCode::UNAUTHORIZED, "unauthenticated");
     }
+    if node.recovering.load(Ordering::SeqCst) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(json!({
+                "code": "owner_unavailable",
+                "message": "the node is recovering its sandboxes",
+                "retryable": true,
+                "request_id": agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1)),
+            })),
+        )
+            .into_response();
+    }
     let Some((id, verb)) = segment.rsplit_once(':') else {
         return refusal(StatusCode::NOT_FOUND, "not_found");
     };
     let (mutation, change): (internal::NodeMutationRequest, Change) = match verb {
+        "hold-inbound" => {
+            let request: internal::NodeInboundHoldRequest = serde_json::from_slice(&body).unwrap();
+            node.inbound_asked.fetch_add(1, Ordering::SeqCst);
+            let held_before = !node.inbound.lock().insert(request.migration_id);
+            return axum::Json(internal::NodeInboundHoldResult {
+                migration_id: request.migration_id,
+                held_before,
+            })
+            .into_response();
+        }
+        "release-inbound" => {
+            let request: internal::NodeInboundReleaseRequest =
+                serde_json::from_slice(&body).unwrap();
+            let released = node.inbound.lock().remove(&request.migration_id);
+            return axum::Json(internal::NodeInboundReleaseResult { released }).into_response();
+        }
         "touch" => (
             serde_json::from_slice(&body).unwrap(),
             Box::new(|r| r.expires_at += 1_000),
@@ -607,6 +672,10 @@ pub struct FakePlacer {
     script: Mutex<VecDeque<Script>>,
     pub requests: Mutex<Vec<PlaceRequest>>,
     pub terms: Mutex<Vec<(TenantId, TenantTerms)>>,
+    /// What each node's live stream states of its operator's drain.
+    pub drains: Mutex<BTreeMap<NodeKey, bool>>,
+    /// What the placement step states of each node.
+    pub facts: Mutex<Vec<Arc<NodeSnapshot>>>,
 }
 
 impl std::fmt::Debug for FakePlacer {
@@ -659,6 +728,14 @@ impl Placer for FakePlacer {
     fn set_terms(&self, tenant: TenantId, terms: TenantTerms) -> agentrun_cp_api::Result<()> {
         self.terms.lock().push((tenant, terms));
         Ok(())
+    }
+
+    fn operator_drain(&self, node: &NodeKey) -> Option<bool> {
+        self.drains.lock().get(node).copied()
+    }
+
+    fn node_facts(&self) -> Vec<Arc<NodeSnapshot>> {
+        self.facts.lock().clone()
     }
 }
 
@@ -818,6 +895,7 @@ impl Cell {
             ("/s/dp", DP_TOKEN),
             ("/s/scraper", SCRAPER_TOKEN),
             ("/s/operator", OPERATOR_TOKEN),
+            ("/s/migrator", MIGRATOR_TOKEN),
             ("/s/acme", TENANT_TOKEN),
             ("/s/acme-e2b", E2B_KEY),
             ("/s/globex", OTHER_TOKEN),
@@ -841,6 +919,8 @@ impl Cell {
             script: Mutex::new(VecDeque::new()),
             requests: Mutex::new(Vec::new()),
             terms: Mutex::new(Vec::new()),
+            drains: Mutex::new(BTreeMap::new()),
+            facts: Mutex::new(Vec::new()),
         });
         let config = ServerConfig::parse(&config_text(dir.path(), extra_tenant)).unwrap();
         let server = Self::boot(config, &transport, &secrets, &placer)

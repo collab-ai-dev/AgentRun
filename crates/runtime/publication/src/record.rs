@@ -426,7 +426,8 @@ pub struct CutDisk {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum DiskBase {
-    /// A served immutable base: the chain document whose registered layers are referenced.
+    /// The document of the immutable chain a served disk stood on, whose layers the publication
+    /// store holds whole: the closure carries them.
     Chain(PathBuf),
     /// A raw image file, encoded as the chain's first layer.
     Image(PathBuf),
@@ -564,6 +565,22 @@ pub struct SendOrder {
     /// kept where the range provider reads roots; nothing is stored in the origin.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub peers_only: bool,
+    /// The copies the origin holds of objects the closure references and another publication
+    /// stored (the chains a served closure stands on): a handoff's root names these, so a target
+    /// reads from the origin what no peer serves it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub granted: Vec<GrantedCopy>,
+}
+
+/// A copy of an object the origin holds, as the root that granted it names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrantedCopy {
+    /// The object.
+    #[serde(with = "object_name_text")]
+    pub name: ObjectName,
+    /// The copy.
+    pub copy: CopyId,
 }
 
 /// What a step found.
@@ -618,11 +635,19 @@ pub enum PublicationOutcome {
 }
 
 impl PublicationOutcome {
-    /// The outcome of a failed step.
+    /// The outcome of a failed step. Its reason names every cause: a job that waits for an
+    /// operator is read by its reason alone.
     pub fn failed(error: &PublicationError, open: BTreeMap<String, String>) -> Self {
+        let mut reason = error.to_string();
+        let mut cause = std::error::Error::source(error);
+        while let Some(under) = cause {
+            reason.push_str(": ");
+            reason.push_str(&under.to_string());
+            cause = under.source();
+        }
         PublicationOutcome::Failed {
             class: error.class(),
-            reason: error.to_string(),
+            reason,
             open,
         }
     }

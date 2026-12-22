@@ -117,8 +117,6 @@ async fn serve(flags: Flags, tokens: Tokens) -> Result<(), String> {
     worker.run(shutdown()).await;
     let _ = stop_tx.send(true);
     let _ = metrics.await;
-    if let Some(exporter) = exporter {
-        exporter.finish().map_err(|e| e.to_string())?;
-    }
+    agentrun_telemetry::finish_export(exporter);
     Ok(())
 }

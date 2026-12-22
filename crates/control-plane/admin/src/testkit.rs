@@ -148,6 +148,8 @@ pub struct StoreState {
     pub tenure: Option<(String, u64, i64, i64)>,
     pub skew_ms: i64,
     pub claims_fail: bool,
+    /// How long a claim's answer is under way after the store stamped its lease.
+    pub claim_answer_ms: i64,
     pub registry: Vec<NodeRecord>,
     pub contacts: Vec<NodeContactRecord>,
     pub operations: BTreeMap<agentrun_identity::Uuid, InternalOperationView>,
@@ -246,6 +248,7 @@ impl StoreApi for FakeStore {
             None => (claim.holder.clone(), 1, until, now),
         };
         s.tenure = Some(next.clone());
+        self.clock.advance(s.claim_answer_ms);
         Ok(ReapLease {
             cell_id: name.to_owned(),
             holder: next.0,

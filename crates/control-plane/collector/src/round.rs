@@ -222,6 +222,7 @@ impl<S: ControlStore, N: NodeFleet> Collector<S, N> {
         let name = tenure_name(self.origin.id());
         let ttl = self.settings.lease_ttl();
         let mut report = RoundReport::new();
+        let asked = self.clock.now();
         let answer = self
             .store
             .claim_tenure(
@@ -232,7 +233,7 @@ impl<S: ControlStore, N: NodeFleet> Collector<S, N> {
             .context(StoreSnafu {
                 step: "the tenure claim",
             })?;
-        let held = match judge(&answer, &self.holder, ttl, self.clock.now()) {
+        let held = match judge(&answer, &self.holder, ttl, asked, self.clock.now()) {
             Claimed::Held(held) => held,
             Claimed::Other { holder, fence } => {
                 report.outcome = RoundOutcome::NotHeld { holder, fence };

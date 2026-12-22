@@ -182,6 +182,7 @@ mod linux {
         let reclaim_hold = Arc::new(crate::reclaim::ReclaimHold {
             held: Arc::new(AtomicBool::new(false)),
             floor: AtomicU64::new(0),
+            module: AtomicBool::new(false),
         });
         let reclaim_age = Arc::new(Mutex::new(boot.reclaim_min_age_ms));
         // In a sentry guest every path a request names is the tenant's.

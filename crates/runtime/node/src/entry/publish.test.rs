@@ -781,6 +781,7 @@ fn running_handoff(max_rounds: u32) -> crate::engine::HandoffRecord {
         running: true,
         stop_timeout_secs: 20,
         stopped_at_ms: 0,
+        running_deadline_ms: None,
     }
 }
 
@@ -1189,6 +1190,43 @@ fn memory_layers_over_a_served_chain_are_published_as_one_generation_over_it() {
             .fetches
             .load(std::sync::atomic::Ordering::SeqCst),
         0
+    );
+}
+
+#[test]
+fn a_handoff_over_a_served_closure_names_the_copies_that_closure_grants() {
+    let node = FakeNode::layered();
+    node.archives
+        .peers
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let engine = node.engine();
+    let (artifact, served) = served_layers(&node, None);
+    let record = crate::entry::create::load_checkpoint(&engine.core, &artifact).unwrap();
+    let path = std::path::Path::new(&record.directory).join(crate::subsystems::SERVED_CLOSURE);
+    let mut closure: crate::subsystems::ServedClosure =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let object = agentrun_publication::memory::document_objects(served.document())[0].name;
+    let copy = agentrun_identity::CopyId::new_v7();
+    closure.grants = vec![agentrun_node_channel::records::backing::Grant {
+        blob: object.to_string(),
+        copy,
+    }];
+    std::fs::write(&path, serde_json::to_vec(&closure).unwrap()).unwrap();
+    let mut handoff = order(artifact, OperationId::new_create());
+    handoff.kind = PublicationKind::Archive;
+    handoff.encode.class = StepClass::Handoff;
+    engine.ensure_publication(handoff).unwrap();
+    engine.turn_publication(artifact).unwrap();
+    let steps = node.publisher.state.lock().steps.clone();
+    let send = steps
+        .iter()
+        .find(|step| step["step"] == "send")
+        .expect("a send step");
+    assert_eq!(send["peers_only"], true, "{send}");
+    assert_eq!(
+        send["granted"],
+        serde_json::json!([{ "name": object.to_string(), "copy": copy }]),
+        "a target reads what no peer serves by the copy the origin holds"
     );
 }
 

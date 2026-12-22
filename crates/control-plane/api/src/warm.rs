@@ -21,7 +21,15 @@
 //! answer never came (no answer, not a refusal) is looked for at its node by its operation's
 //! disposition, at 250 ms, 1 s and the later of 3 s and its budget and 1 s, with at most 64
 //! searches at once; a sandbox the node says it took is killed as a stray of the operation.
+//!
+//! A take seeds its own replacement at once, on a task of its own under an operation derived from
+//! the take's, so a burst of creates is not left with what the warm controller builds a round or
+//! two later. What the nodes last reported may not show a take or a refill of the last 5 s, so
+//! this replica counts its own: a refill starts while the reported stock and the refills are
+//! fewer than the profile's count and the takes. A refill that does not start, or fails, is the
+//! controller's to build.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -32,13 +40,17 @@ use agentrun_domain::{WarmKey, WarmScope};
 use agentrun_error::PublicCode;
 use agentrun_identity::{ArtifactId, OperationId, SandboxId, TenantId};
 use agentrun_internal_api::models as internal;
+use ahash::AHashMap;
 use http::Method;
+use parking_lot::Mutex;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::{CreateBoundary, Start, invalid};
 use crate::answer::same_shape;
 use crate::error::{ApiError, Result};
 use crate::nodes::NodeClient;
 use crate::policy::{PolicyHolder, TenantCaller};
+use crate::transport::BoxFuture;
 
 /// How long a take may take at most.
 const TAKE_WAIT_MAX: Duration = Duration::from_secs(3);
@@ -185,17 +197,107 @@ fn stock_held(answer: &internal::NodeTakeResponse) -> bool {
             .is_some_and(|error| error.code == internal::InternalErrorCode::StockHeld)
 }
 
+/// How long a replica counts a take and the refill it started beside what the nodes reported.
+const REFILL_WINDOW: Duration = Duration::from_secs(5);
+/// The refills a replica builds at once, at most: a take past them seeds none.
+const REFILLS_AT_ONCE: usize = 64;
+/// The keys whose takes a replica remembers before it forgets those with none in the window.
+const REFILL_KEYS: usize = 1_024;
+
+/// This replica's takes of stock and the refills they started, by tenant and key.
+#[derive(Debug)]
+pub struct Refills {
+    recent: Mutex<AHashMap<(TenantId, String), Recent>>,
+    building: Arc<Semaphore>,
+}
+
+/// When the takes of one key and their refills began, in monotonic nanoseconds, oldest first.
+#[derive(Debug, Default)]
+struct Recent {
+    takes: VecDeque<u64>,
+    refills: VecDeque<u64>,
+}
+
+impl Recent {
+    /// Forgets what began longer than the window before `now_ns`.
+    fn forget(&mut self, now_ns: u64) {
+        let window = u64::try_from(REFILL_WINDOW.as_nanos()).unwrap_or(u64::MAX);
+        for began in [&mut self.takes, &mut self.refills] {
+            while began
+                .front()
+                .is_some_and(|at| now_ns.saturating_sub(*at) >= window)
+            {
+                began.pop_front();
+            }
+        }
+    }
+}
+
+impl Default for Refills {
+    fn default() -> Self {
+        Refills {
+            recent: Mutex::default(),
+            building: Arc::new(Semaphore::new(REFILLS_AT_ONCE)),
+        }
+    }
+}
+
+impl Refills {
+    /// Counts a take of `key` at `now_ns` and answers the place of its refill, where the
+    /// `reported` stock of the key and this replica's refills are fewer than the `wanted` stock
+    /// and its takes.
+    fn taken(
+        &self,
+        tenant: TenantId,
+        key: &str,
+        reported: u64,
+        wanted: u64,
+        now_ns: u64,
+    ) -> Option<OwnedSemaphorePermit> {
+        let mut recent = self.recent.lock();
+        if recent.len() >= REFILL_KEYS {
+            recent.retain(|_, of| {
+                of.forget(now_ns);
+                !of.takes.is_empty()
+            });
+        }
+        let of = recent.entry((tenant, key.to_owned())).or_default();
+        of.forget(now_ns);
+        of.takes.push_back(now_ns);
+        let stock = reported.saturating_add(of.refills.len() as u64);
+        if stock >= wanted.saturating_add(of.takes.len() as u64) {
+            return None;
+        }
+        let place = Arc::clone(&self.building).try_acquire_owned().ok()?;
+        of.refills.push_back(now_ns);
+        Some(place)
+    }
+}
+
+/// The stock `profile` keeps under its running key, or under its frozen key.
+fn wanted_stock(profile: &internal::StoreWarmProfile, frozen: bool) -> u64 {
+    let count = u64::from(profile.count);
+    let kept_frozen = u64::from(profile.frozen_count.unwrap_or(0)).min(count);
+    if frozen {
+        kept_frozen
+    } else {
+        count - kept_frozen
+    }
+}
+
 /// The suffix of a bare template's frozen stock key.
 const FROZEN_SUFFIX: &str = ":frozen";
 
-/// What a create's warm stock reads: the replica's policy snapshot (the profiles) and the node
-/// client a take, a listing and a kill go through.
+/// What a create's warm stock reads: the replica's policy snapshot (the profiles), the node
+/// client a take, a listing and a kill go through, and the replica's own takes and refills.
 #[derive(Debug, Clone)]
 pub struct WarmParts {
     /// The policy snapshot.
     pub policies: Arc<PolicyHolder>,
     /// The node client.
     pub client: Arc<NodeClient>,
+    /// The takes this replica made and the refills they started.
+    pub refills: Arc<Refills>,
 }
 
 /// How a create runs: an ordinary create, or a build of stock under the warm controller's
@@ -712,7 +814,7 @@ impl CreateBoundary {
     /// form), placed as a create of the profile's source under the warm controller's operation: a
     /// boot's, or a restore of its template's startup checkpoint.
     pub async fn create_stock(
-        &self,
+        self: &Arc<Self>,
         caller: &TenantCaller,
         operation: OperationId,
         source: &internal::WarmSource,
@@ -899,7 +1001,7 @@ impl CreateBoundary {
     /// `after_restore` hook the take runs.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn take_first(
-        &self,
+        self: &Arc<Self>,
         caller: &TenantCaller,
         request: &public::CreateSandboxRequest,
         start: &Start,
@@ -940,12 +1042,19 @@ impl CreateBoundary {
             .ok()
             .flatten()?,
         };
-        let mut held: Vec<_> = self
-            .placer
-            .warm_stock(caller.tenant)
-            .into_iter()
-            .filter(|held| held.ready > 0 && (held.key == keys.running || held.key == keys.frozen))
-            .collect();
+        let mut held = self.placer.warm_stock(caller.tenant);
+        held.retain(|held| held.key == keys.running || held.key == keys.frozen);
+        // The stock of each key before the take, what is being built included.
+        let (mut running, mut frozen) = (0u64, 0u64);
+        for held in &held {
+            let of = if held.key == keys.running {
+                &mut running
+            } else {
+                &mut frozen
+            };
+            *of = of.saturating_add(held.ready).saturating_add(held.creating);
+        }
+        held.retain(|held| held.ready > 0);
         if held.is_empty() {
             tracing::debug!(running = %keys.running, frozen = %keys.frozen,
                 "a take finds no ready stock of its keys");
@@ -1048,6 +1157,13 @@ impl CreateBoundary {
                 continue;
             }
             self.owner.publish(&node, &record);
+            self.placer.stock_taken(caller.tenant, &held);
+            let reported = if held.key == keys.running {
+                running
+            } else {
+                frozen
+            };
+            self.seed_refill(caller, profile, &keys, &held.key, reported, operation);
             let Ok(mut sandbox) = crate::convert::record(&record, Some(&node.data_plane_address))
             else {
                 continue;
@@ -1062,6 +1178,62 @@ impl CreateBoundary {
             return Some(sandbox);
         }
         None
+    }
+
+    /// Builds the replacement of the sandbox `operation` took of `key` on a task of its own,
+    /// where the `reported` stock of the key and this replica's refills leave the profile short.
+    fn seed_refill(
+        self: &Arc<Self>,
+        caller: &TenantCaller,
+        profile: &internal::StoreWarmProfile,
+        keys: &StockKeys,
+        key: &str,
+        reported: u64,
+        operation: OperationId,
+    ) {
+        let Some(warm) = &self.warm else { return };
+        let wanted = wanted_stock(profile, key == keys.frozen);
+        let now_ns = self.clock.monotonic_ns();
+        let Some(place) = warm
+            .refills
+            .taken(caller.tenant, key, reported, wanted, now_ns)
+        else {
+            tracing::debug!(%operation, %key, reported, wanted, "a take seeds no refill");
+            return;
+        };
+        crate::metrics::REPLICA_METRICS.warm_refill_total.inc();
+        let refill = OperationId::warm_refill(operation, self.clock.unix_ms());
+        tokio::spawn(Arc::clone(self).refill(
+            caller.clone(),
+            refill,
+            profile.source.clone(),
+            key.to_owned(),
+            place,
+        ));
+    }
+
+    /// One refill, which keeps its `place` among those building until it ends. Boxed: a create
+    /// that takes stock starts another create.
+    fn refill(
+        self: Arc<Self>,
+        caller: TenantCaller,
+        operation: OperationId,
+        source: internal::WarmSource,
+        key: String,
+        place: OwnedSemaphorePermit,
+    ) -> BoxFuture<'static, ()> {
+        Box::pin(async move {
+            let _place = place;
+            match self.create_stock(&caller, operation, &source, &key).await {
+                Ok(sandbox) => {
+                    tracing::debug!(%operation, %sandbox, "a take's stock is replaced");
+                }
+                Err(error) => {
+                    tracing::info!(%operation, %key, %error,
+                        "a take's stock is not replaced here: the warm controller builds it");
+                }
+            }
+        })
     }
 }
 

@@ -2,9 +2,11 @@
 //! the lease while a round runs, and the reads the fenced delete makes before each batch.
 //!
 //! A claim answers whoever holds the tenure. The collector holds it only when the answer names it,
-//! its lease is still running, and the lease's remaining time is the asked TTL within 2 s: a
-//! larger difference means the two clocks disagree, and every check of a lease against this
-//! process's clock would mean nothing.
+//! its lease is still running, and the lease's remaining time at the claim's send is the asked TTL
+//! within 2 s, beside the time the answer took: a larger difference means the two clocks disagree,
+//! and every check of a lease against this process's clock would mean nothing. A store that
+//! answers late is slow, and its tenure is held. The held lease ends no later than the TTL after
+//! the send, which the store's stamp follows, so it never outlasts the store's.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -18,7 +20,8 @@ use tokio::task::JoinHandle;
 
 use crate::store::ControlStore;
 
-/// How far a lease's remaining time may be from the asked TTL.
+/// How far a lease's remaining time at the claim's send may be from the asked TTL, beside the time
+/// the answer took.
 pub const LEASE_SKEW_MAX: Duration = Duration::from_secs(2);
 
 /// The time this process reads.
@@ -80,23 +83,33 @@ pub enum Claimed {
     Skewed { remaining: Option<Duration> },
 }
 
-/// Judges a claim's answer at `now`.
-pub fn judge(lease: &ReapLease, holder: &str, ttl: Duration, now: SystemTime) -> Claimed {
+/// Judges the answer, come at `now`, of a claim sent at `asked`.
+pub fn judge(
+    lease: &ReapLease,
+    holder: &str,
+    ttl: Duration,
+    asked: SystemTime,
+    now: SystemTime,
+) -> Claimed {
     if lease.holder != holder {
         return Claimed::Other {
             holder: lease.holder.clone(),
             fence: lease.fence,
         };
     }
-    let lease_until = from_unix_ms(lease.lease_until);
-    let Ok(remaining) = lease_until.duration_since(now) else {
+    let stamped = from_unix_ms(lease.lease_until);
+    let Ok(remaining) = stamped.duration_since(asked) else {
         return Claimed::Skewed { remaining: None };
     };
-    let skew = remaining.abs_diff(ttl);
-    if remaining.is_zero() || skew > LEASE_SKEW_MAX {
+    let waited = now.duration_since(asked).unwrap_or_default();
+    if remaining + LEASE_SKEW_MAX < ttl || remaining > ttl + waited + LEASE_SKEW_MAX {
         return Claimed::Skewed {
             remaining: Some(remaining),
         };
+    }
+    let lease_until = stamped.min(asked + ttl);
+    if lease_until <= now {
+        return Claimed::Skewed { remaining: None };
     }
     Claimed::Held(HeldTenure {
         holder: holder.to_owned(),
@@ -234,6 +247,7 @@ async fn renew<S: ControlStore>(
     loop {
         tokio::time::sleep(period).await;
         let claim = ReapLeaseClaim::new(held.holder.clone(), ttl.as_secs());
+        let asked = clock.now();
         let answer = match store.claim_tenure(&name, claim).await {
             Ok(answer) => answer,
             Err(error) => {
@@ -242,7 +256,7 @@ async fn renew<S: ControlStore>(
             }
         };
         let mut guard = kept.lock();
-        match judge(&answer, &held.holder, ttl, clock.now()) {
+        match judge(&answer, &held.holder, ttl, asked, clock.now()) {
             Claimed::Held(renewed) if renewed.fence == held.fence => {
                 guard.lease_until = renewed.lease_until;
             }

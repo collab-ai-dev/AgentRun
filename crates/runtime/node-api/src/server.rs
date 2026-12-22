@@ -10,7 +10,7 @@ use agentrun_identity::{OperationId, SandboxId, SemanticDigest};
 use agentrun_metrics::Registry;
 use agentrun_node::{Engine, LaneKind, Phase};
 use agentrun_placement_wire::placement::v1::node_placement_server::NodePlacementServer;
-use agentrun_telemetry::{REQUEST_ID_HEADER, request_id_from_header, with_request_id};
+use agentrun_telemetry::{InboundId, REQUEST_ID_HEADER, request_id_from_header, with_request_id};
 use agentrun_ticket::TicketIssuer;
 use agentrun_vmm_driver::Driver;
 use axum::Router;
@@ -314,9 +314,13 @@ impl<D: Driver + 'static> NodeApi<D> {
     }
 
     /// The control listener's router: health, the node control routes (with `/metrics` of
-    /// `metrics`), the admin routes, and on a standalone node the public routes. Bodies are
-    /// bounded at 8 MiB; every answer carries its request's ID.
+    /// `metrics`, which then exports the listener's event and request series too), the admin
+    /// routes, and on a standalone node the public routes. Bodies are bounded at 8 MiB; every
+    /// answer carries its request's ID, and every request is counted and timed.
     pub fn control_router(&self, metrics: Option<&'static Registry>) -> Router {
+        if let Some(registry) = metrics {
+            crate::metrics::register(registry);
+        }
         let shared = Arc::clone(&self.shared);
         let mut router = Router::new()
             .merge(OperatorRoutes::health(Arc::clone(&shared)))
@@ -355,10 +359,16 @@ impl<D: Driver + 'static> NodeApi<D> {
     }
 }
 
-/// Keeps a request's valid ID or mints one, runs the request as its work and answers it.
+/// Keeps a request's valid ID or mints one (an ID that is no UUID is replaced and counted), runs
+/// the request as its work, counts and times its answer's head, and answers it.
 async fn request_ids(request: Request, next: Next) -> Response {
-    let (id, _) = request_id_from_header(request.headers().get(REQUEST_ID_HEADER));
+    let started = std::time::Instant::now();
+    let (id, inbound) = request_id_from_header(request.headers().get(REQUEST_ID_HEADER));
+    if inbound == InboundId::Replaced {
+        crate::metrics::EVENTS.record_invalid_request_id();
+    }
     let mut response = with_request_id(id, next.run(request)).await;
+    crate::metrics::REQUESTS.record(response.status().as_u16(), started.elapsed());
     let text = id.uuid().to_string();
     if let Ok(value) = HeaderValue::from_str(&text) {
         response.headers_mut().insert(REQUEST_ID_HEADER, value);

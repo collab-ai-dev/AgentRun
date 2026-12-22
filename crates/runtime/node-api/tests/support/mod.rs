@@ -1199,6 +1199,11 @@ impl TestNode {
         self.api.control_router(None)
     }
 
+    /// The control listener's router, serving `/metrics` of `registry`.
+    pub fn router_with_metrics(&self, registry: &'static agentrun_metrics::Registry) -> Router {
+        self.api.control_router(Some(registry))
+    }
+
     /// The node's incarnation.
     pub fn instance(&self) -> InstanceId {
         self.engine().identity().instance()

@@ -358,7 +358,31 @@ fn public_create(
 }
 
 #[test]
-fn a_public_create_takes_its_size_whole_or_not_at_all() {
+fn a_size_ask_takes_each_dimension_it_leaves_out_from_the_template() {
+    let template = Some(Size::new(1, 512).unwrap());
+    let ask = SizeAsk::new;
+    assert_eq!(ask(None, None).over(template).unwrap(), None);
+    assert_eq!(
+        ask(Some(2), Some(1_024)).over(None).unwrap(),
+        Some(Size::new(2, 1_024).unwrap()),
+        "a size named whole needs no template"
+    );
+    assert_eq!(
+        ask(Some(2), None).over(template).unwrap(),
+        Some(Size::new(2, 512).unwrap())
+    );
+    assert_eq!(
+        ask(None, Some(1_024)).over(template).unwrap(),
+        Some(Size::new(1, 1_024).unwrap())
+    );
+    // One dimension of a template the node does not hold: the start refuses the template.
+    assert_eq!(ask(Some(2), None).over(None).unwrap(), None);
+    assert!(ask(Some(0), None).over(template).is_err());
+    assert!(ask(Some(0), Some(512)).alone().is_err());
+}
+
+#[test]
+fn a_public_create_names_its_size_whole_in_part_or_not_at_all() {
     let request =
         |value: Value| -> public::CreateSandboxRequest { serde_json::from_value(value).unwrap() };
     let sandbox = attempt().sandbox;
@@ -368,10 +392,32 @@ fn a_public_create_takes_its_size_whole_or_not_at_all() {
     let create = public_create(&boot, sandbox, digest, MAX).unwrap();
     assert_eq!(create.size, Some(Size::new(2, 512).unwrap()));
     assert_eq!(create.lifecycle, LifecyclePolicy::default());
-    let half = request(json!({"source": {"kind": "boot", "template": "t", "vcpus": 2}}));
+    // One dimension: the other is the template's, known where the create is dispatched.
+    let template = |reference: &str| (reference == "t").then(|| Size::new(1, 256).unwrap());
+    let vcpus = request(json!({"source": {"kind": "boot", "template": "t", "vcpus": 2}}));
+    let mut start = public_start(&vcpus, sandbox, digest, MAX, false).unwrap();
+    assert_eq!(start.create.size, None, "not before the template is known");
+    start.sized(template).unwrap();
+    assert_eq!(start.create.size, Some(Size::new(2, 256).unwrap()));
+    let memory = request(json!({"source": {"kind": "boot", "template": "t", "mem_mib": 1024}}));
+    let mut start = public_start(&memory, sandbox, digest, MAX, false).unwrap();
+    start.sized(template).unwrap();
+    assert_eq!(start.create.size, Some(Size::new(1, 1_024).unwrap()));
+    let mut whole = public_start(&boot, sandbox, digest, MAX, false).unwrap();
+    whole.sized(|_| None).unwrap();
+    assert_eq!(whole.create.size, Some(Size::new(2, 512).unwrap()));
+    let bare = request(json!({"source": {"kind": "boot", "template": "t"}}));
+    let mut bare = public_start(&bare, sandbox, digest, MAX, false).unwrap();
+    bare.sized(template).unwrap();
+    assert_eq!(
+        bare.create.size, None,
+        "the engine takes the template's whole"
+    );
+    let zero = request(json!({"source": {"kind": "boot", "template": "t", "vcpus": 0}}));
+    let mut zero = public_start(&zero, sandbox, digest, MAX, false).unwrap();
     assert!(matches!(
-        public_create(&half, sandbox, digest, MAX),
-        Err(NodeApiError::Invalid { .. })
+        zero.sized(template),
+        Err(NodeApiError::Domain { .. })
     ));
     let startup = request(
         json!({"source": {"kind": "restore", "template": "t", "from": {"kind": "startup"}}}),
@@ -684,6 +730,72 @@ fn a_native_start_binds_its_network_in_the_catalog_under_its_effective_digest() 
 }
 
 #[test]
+fn a_restore_s_network_keeps_its_policy_under_the_tenant_s_authority_of_now() {
+    let pin = |id: &str| {
+        json!({
+            "reference": {"policy_id": id, "version": "v1"},
+            "content_digest": format!("sha256:{}", "a".repeat(64)),
+        })
+    };
+    let kept: internal::NodeEffectiveNetwork = serde_json::from_value(json!({
+        "egress_mode": "native",
+        "policy_digest": format!("sha256:{}", "b".repeat(64)),
+        "required_capabilities": [],
+        "adapter_profile_version": 1,
+        "inspection": "http_tls_sni",
+        "policy": {
+            "mandatory_epoch": 1,
+            "ceiling": pin("old"),
+            "restrictions": [pin("egress")],
+            "inline_digest": format!("sha256:{}", "c".repeat(64)),
+        },
+        "binding_revision": 7,
+        "dns": {"servers": [{"address": "192.0.2.53"}]},
+    }))
+    .unwrap();
+    let authority: internal::NodeNetworkAuthority =
+        serde_json::from_value(json!({"mandatory_epoch": 3, "ceiling": pin("new")})).unwrap();
+    let network = restored_network(&kept, &authority);
+    assert_eq!(network.inspection, kept.inspection);
+    assert_eq!(network.dns, kept.dns);
+    assert_eq!(network.policy.restrictions, kept.policy.restrictions);
+    assert_eq!(network.policy.inline_digest, kept.policy.inline_digest);
+    assert_eq!(network.policy.mandatory_epoch, 3);
+    assert_eq!(network.policy.ceiling, authority.ceiling);
+    assert!(network.inline.is_none());
+}
+
+#[test]
+fn a_commit_carries_the_inline_policy_its_run_was_bound_to() {
+    let catalog = PolicyCatalog::in_memory();
+    let document: internal::NetworkPolicyDocument = serde_json::from_value(json!({
+        "allow": {"mode": "rules", "rules": [
+            {"transport": "tcp", "cidrs": ["10.0.0.0/8"], "ports": [{"first": 443, "last": 443}]},
+            {"transport": "any", "domains": ["*.example.com"]}
+        ]},
+        "deny": [{"transport": "udp", "cidrs": ["192.0.2.0/24"]}],
+        "audit": "metadata"
+    }))
+    .unwrap();
+    let digest = agentrun_node::policies::canonical(&document)
+        .unwrap()
+        .digest()
+        .to_string();
+    let mut network = internal::NodeEffectiveNetwork::default();
+    assert!(inline_content(Some(&catalog), &network).unwrap().is_none());
+    network.policy.inline_digest = Some(digest.clone());
+    // Not held here: the commit goes on without it.
+    assert!(inline_content(Some(&catalog), &network).unwrap().is_none());
+    assert!(inline_content(None, &network).unwrap().is_none());
+    catalog.insert_document(&digest, &document).unwrap();
+    let carried = inline_content(Some(&catalog), &network).unwrap().unwrap();
+    // Another node checks it against the digest the binding names.
+    PolicyCatalog::in_memory()
+        .insert_document(&digest, &carried)
+        .unwrap();
+}
+
+#[test]
 fn a_replica_period_protects_the_run() {
     let start = workload_start(
         &workload(|w| w["replica_period_secs"] = json!(60)),
@@ -730,6 +842,7 @@ fn a_restore_s_specification_carries_its_toolkit_mounts_and_exports() {
         path: "/opt/tools".to_owned(),
         mode: internal::NodeToolkitMountMode::Ro,
         index: 0,
+        copy: Some("0190d0b1000070008000000000000002".to_owned()),
     }];
     let exports = vec![internal::NodeExport {
         toolkit: "tk-data".to_owned(),
@@ -741,6 +854,11 @@ fn a_restore_s_specification_carries_its_toolkit_mounts_and_exports() {
     let path = "/exports".to_owned();
     let start = restored_toolkits(Some(&mounts), Some(&path), Some(&exports));
     assert_eq!(start.mounts.len(), 1);
+    // The mount keeps the copy the cell named: the image is fetched there where not held.
+    assert_eq!(
+        start.images()[0].copy.as_deref(),
+        Some("0190d0b1000070008000000000000002")
+    );
     assert_eq!(start.export_path.as_deref(), Some("/exports"));
     assert_eq!(start.exports.len(), 1);
     assert_eq!(
@@ -839,4 +957,88 @@ fn a_live_filesystem_s_hold_budget_is_kept_within_its_bound() {
         let error = super::live_mounts(None, Some(&live_fs(Some(refused)))).unwrap_err();
         assert!(error.to_string().contains("hold_budget_ms"), "{error}");
     }
+}
+
+#[test]
+fn a_binding_keeps_the_network_as_its_caller_stated_it() {
+    let catalog = PolicyCatalog::in_memory();
+    let native = Native {
+        enabled: true,
+        catalog: Some(catalog),
+        default: None,
+    };
+    // A placed start: the cell's input without its inline document, under the bound digest.
+    let named = workload(|w| {
+        w["network"]["dns"] = json!({"servers": [
+            {"address": "192.0.2.53", "port": 53},
+            {"address": "2001:db8::53", "port": 53},
+        ]});
+    });
+    let start = workload_start(&named, Some(&resources()), attempt(), MAX, native.clone()).unwrap();
+    let binding = start.options.network.unwrap();
+    let stated = binding.stated.clone().unwrap().0;
+    assert!(stated.get("inline").is_none(), "{stated}");
+    let network: internal::NodeEffectiveNetwork = serde_json::from_value(stated).unwrap();
+    assert_eq!(network.policy_digest, binding.policy_digest);
+    assert_eq!(network.binding_revision, 1);
+    assert_eq!(
+        network.adapter_profile_version,
+        named.network.adapter_profile_version
+    );
+    assert_eq!(network.inspection, named.network.inspection);
+    assert_eq!(network.policy, named.network.policy);
+    assert_eq!(network.dns, named.network.dns);
+    assert_eq!(network.dns.unwrap().servers.len(), 2);
+
+    // A standalone create: no reference, its inline document by its content's digest.
+    let request: public::CreateSandboxRequest = serde_json::from_value(json!({
+        "source": {"kind": "boot", "template": "t"},
+        "network": {
+            "egress_mode": "native",
+            "adapter_profile_version": 1,
+            "inspection": "http_tls_sni",
+            "policy": {"restrictions": [], "inline": {
+                "allow": {"mode": "rules", "rules": [{"transport": "tcp", "cidrs": ["10.0.0.0/8"]}]},
+                "deny": []
+            }},
+            "dns": {"servers": [{"address": "192.0.2.53"}]}
+        }
+    }))
+    .unwrap();
+    let public = public_start(
+        &request,
+        attempt().sandbox,
+        attempt().digest,
+        MAX,
+        native.clone(),
+    )
+    .unwrap();
+    let binding = public.options.network.unwrap();
+    let network: internal::NodeEffectiveNetwork =
+        serde_json::from_value(binding.stated.clone().unwrap().0).unwrap();
+    assert_eq!(network.policy_digest, binding.policy_digest);
+    assert_eq!(
+        network.inspection,
+        internal::NetworkInspectionProfile::HttpTlsSni
+    );
+    assert_eq!(network.dns.as_ref().unwrap().servers.len(), 1);
+    let inline = network.policy.inline_digest.clone().unwrap();
+    assert!(inline.starts_with("sha256:"), "{inline}");
+    assert!(network.policy.restrictions.is_empty());
+
+    // Its live update restates the network with the document it selects, and with none.
+    let none: public::NetworkPolicySelection =
+        serde_json::from_value(json!({"restrictions": []})).unwrap();
+    let digest = format!("sha256:{}", "b".repeat(64));
+    let restated: internal::NodeEffectiveNetwork = serde_json::from_value(
+        super::restated(binding.stated.clone(), &none, &digest)
+            .unwrap()
+            .unwrap()
+            .0,
+    )
+    .unwrap();
+    assert_eq!(restated.policy_digest, digest);
+    assert_eq!(restated.policy.inline_digest, None);
+    assert_eq!(restated.dns, network.dns, "a live update keeps the servers");
+    assert_eq!(super::restated(None, &none, &digest).unwrap(), None);
 }

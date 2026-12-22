@@ -386,3 +386,39 @@ fn a_closed_sdk_route_is_drained_once_the_owner_acknowledges_its_epoch() {
     );
     assert!(!plane.sdk_drained(id, 3, deadline()));
 }
+
+#[test]
+fn a_watched_network_process_that_stops_beating_is_unserved_after_its_grace() {
+    let node = FakeNode::new();
+    let plane = NetPlane::new(node.dir.path(), Arc::new(KeptLink::default()) as _);
+    let later = |secs| Instant::now() + Duration::from_secs(secs);
+    assert!(
+        !plane.unserved_at(later(3_600)),
+        "a node that watches no network process is never unserved"
+    );
+    plane.watch_link();
+    assert!(!plane.unserved(), "the grace starts with the watch");
+    assert!(!plane.up(), "a watch is no beat");
+    assert!(!plane.unserved_at(later(29)));
+    assert!(
+        plane.unserved_at(later(31)),
+        "a network process that never came up is unserved past its grace"
+    );
+    // A beat proves it serves; the grace counts from the last one.
+    let watched = Instant::now();
+    std::thread::sleep(Duration::from_millis(20));
+    plane.beat(&wire::Beat::default());
+    assert!(!plane.unserved());
+    assert!(
+        !plane.unserved_at(watched + super::NET_GRACE + Duration::from_millis(10)),
+        "the beat moved the grace past the watch's start"
+    );
+    assert!(plane.unserved_at(later(31)));
+    // Up is by the last beat alone, within a bound of its own.
+    assert!(plane.up());
+    assert!(plane.up_at(later(1)));
+    assert!(!plane.up_at(later(4)));
+    // A watch started again (a link dialled again) keeps the last proof.
+    plane.watch_link();
+    assert!(!plane.unserved_at(watched + super::NET_GRACE + Duration::from_millis(10)));
+}

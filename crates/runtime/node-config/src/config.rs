@@ -15,6 +15,7 @@ use crate::lifecycle::{
     ClassesSettings, HydrationSettings, LifecycleSettings, LocalCowSettings, PublicationSettings,
     ReclaimSettings, SnapshotMode, SnapshotSettings, WarmSettings,
 };
+use crate::metrics::MetricsSettings;
 use crate::network::{NetworkSettings, PoolSettings};
 use crate::node::{
     AdmissionSettings, ApiSettings, AuthSettings, MAX_NETWORK_SLOTS_LIMIT, NodeSettings, TicketKey,
@@ -103,6 +104,8 @@ pub struct NodeConfiguration {
     pub migration: MigrationSettings,
     /// `[replica]`.
     pub replica: ReplicaSettings,
+    /// `[metrics]`: the files the control process writes its metrics to.
+    pub metrics: MetricsSettings,
 }
 
 impl Default for NodeConfiguration {
@@ -139,6 +142,7 @@ impl Default for NodeConfiguration {
             template: TemplateSettings::default(),
             migration: MigrationSettings::default(),
             replica: ReplicaSettings::default(),
+            metrics: MetricsSettings::default(),
         }
     }
 }
@@ -201,6 +205,7 @@ impl NodeConfiguration {
         self.template.check(&mut check);
         self.migration.check(&mut check);
         self.replica.check(&mut check);
+        self.metrics.check(&self.node.run_dir, &mut check);
         self.check_mode(&mut check);
         self.check_listeners(&mut check);
         self.check_combinations(&mut check);

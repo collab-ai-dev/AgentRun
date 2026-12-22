@@ -198,6 +198,7 @@ fn send_of(
         manifest_digest: content.manifest_digest,
         uploads,
         peers_only: false,
+        granted: Vec::new(),
     })
 }
 

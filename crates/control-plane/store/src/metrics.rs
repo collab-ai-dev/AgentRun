@@ -65,6 +65,33 @@ pub struct StoreMetrics {
 /// The process's control store families.
 pub static METRICS: StoreMetrics = StoreMetrics::new();
 
+/// The store API's closed set of edge events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "event")]
+pub enum StoreEvent {
+    /// A request carried an ID that is not a UUID.
+    InvalidRequestId,
+}
+
+impl agentrun_telemetry::EdgeEvent for StoreEvent {
+    const INVALID_REQUEST_ID: Self = StoreEvent::InvalidRequestId;
+}
+
+/// `agentrun_events_total{event}` of the store.
+pub static EVENTS: agentrun_telemetry::EventSeries<StoreEvent, { StoreEvent::CARDINALITY }> =
+    agentrun_telemetry::EventSeries::new(agentrun_telemetry::EVENTS_TOTAL);
+
+/// The request series of the store API.
+pub static REQUESTS: agentrun_telemetry::RequestSeries = agentrun_telemetry::RequestSeries::new();
+
+/// Registers the store API's edge series in `registry`, with the count of dropped log events
+/// every process exports.
+pub fn register_edge(registry: &agentrun_metrics::Registry) {
+    registry.register(&EVENTS);
+    registry.register_collection(&REQUESTS);
+    registry.register(&agentrun_telemetry::LOG_EVENTS_DROPPED);
+}
+
 impl std::fmt::Debug for StoreMetrics {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StoreMetrics").finish_non_exhaustive()

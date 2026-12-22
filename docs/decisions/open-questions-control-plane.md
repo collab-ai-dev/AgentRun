@@ -46,13 +46,20 @@ started), where the store recorded no result. A fork source's `disposition_url` 
 
 ### An archived resume's targets
 
-[lifecycle/archive.md](../lifecycle/archive.md#archived-resume) ranks targets by host pressure, then a node that holds a decoded memory image,
-then the node the sandbox left, among nodes of the checkpoint's class. **Reading taken**: the API server ranks the node that archived the
-sandbox first (it keeps the checkpoint as a kept copy), then every other admitted node by its ID, passing over a reverted owner, and tries at
-most 3; it runs the attempt within the caller's request (180 s) rather than a detached task; a target that refuses before any effect is
-reverted and the next tried at a higher tenancy; one whose outcome is unknown leaves the anchor pending for the settler and answers
-`503 restoring`. The restored run's execution is the derived execution of the attempt, which the node takes from the request, so a replay of
-the resume on the target answers the run (the same digest) or `idempotency_conflict`.
+[lifecycle/archive.md](../lifecycle/archive.md#archived-resume) and
+[control-plane/scheduling.md](../control-plane/scheduling.md#what-each-replica-keeps) rank the targets of a start that reads a checkpoint: an archived resume, a migration's
+target, a handoff's next candidate and the restore of a replica. **Reading taken**: one function serves the four. It passes over a node the
+placement step states is not placeable, or has no free sandbox slot, network slot, vCPUs, memory or sold disk for the guest, and a node
+that states a class (CPU template, restore format) the checkpoint's memory does not restore on. The rest rank calm pressure first, then a
+decoded image, then the node the sandbox left, then the most guests of the size that still fit, then free memory; a node with no facts yet
+ranks last and its own ledger answers. At most 3 are tried. Not built: the fault board's band as the first key, the debit of this replica's
+own plans before the next report, template locality and the agent wire. A migration takes the first target alone and records it with the
+operation; one its target refuses ends `no_target`, and the evacuation sweep starts it again after 60 s over fresh facts.
+
+An archived resume runs each attempt within the caller's request (180 s) rather than in a detached task; a target that refuses before any
+effect is reverted and the next tried at a higher tenancy; one whose outcome is unknown leaves the anchor pending for the settler and
+answers `503 restoring`. The restored run's execution is the derived execution of the attempt, which the node takes from the request, so a
+replay of the resume on the target answers the run (the same digest) or `idempotency_conflict`.
 
 ### A checkpoint published as it lies
 
@@ -143,6 +150,23 @@ bound unpacked are refused. The tar stream then passes the child's filter as any
 at its endpoint (another scheme is refused), listed with ListObjectsV2 page by page, each request signed with SigV4 where the source carries
 a key; the prefix's own marker and keys ending in `/` are no entries, a key outside the prefix refuses the listing, the listed sizes and the
 count are checked against 64 MiB and 65,536 entries before any object is read, and an object that is not its listed size is refused.
+
+### The copy of a toolkit's image
+
+[node/toolkits-and-exports.md](../node/toolkits-and-exports.md#distribution) has every fetch of an image read the durable origin, and a
+build stores the image as a physical copy whose key it answers as `origin`
+([open-questions-node.md](open-questions-node.md#a-toolkit-builds-fetch-formats-and-stored-copy)), while an origin is read only at a
+physical copy ([artifacts/remote-reads.md](../artifacts/remote-reads.md)) and a push, a mount and an export named the image by digest and
+size alone: only the node that built an image could serve it, and every other node's push owner, warm-up, start and export failed with
+"no known copy on the origin". **Resolved in `specs/`**: `StoreToolkit`, `PushedToolkit`, `NodeToolkitMount` and `NodeExportRequest` carry
+`copy`, the copy of the key the build answered; the store reads it from the toolkit's `origin`, the API server hands it from its catalog
+to each start and export, and a node keeps it in the sandbox's row with the mount or export, so a restore of the row elsewhere fetches
+the image at the same copy. A node fetches `objects/<digest>.<copy>`, checks the digest and keeps the image by digest; an image it
+holds needs no copy. Rejected: a listing of the origin by the digest's prefix at each fetch, which needs no wire field but puts a list
+request and the origin's list permission on a start's path. **Meanwhile**: `NodeExport` and a publication root's `toolkits` name no copy
+of their own (a restore of a published checkpoint with toolkit mounts on a node that does not hold the image reads the copy the captured
+mount carried, not one the root's `copies` binds), and a toolkit settled before this names no copy unless its `origin` is the key of
+a copy of its digest.
 
 ## Found while running the remaining acceptance vectors on the simulated backend
 

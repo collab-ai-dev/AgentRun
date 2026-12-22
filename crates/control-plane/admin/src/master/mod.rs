@@ -137,7 +137,12 @@ impl<P: Ports> MasterRound<P> {
         self.ctx.facts.release();
         self.ctx.deadlines.forget();
         let mut memory = self.memory.lock().await;
-        *memory = Memory::default();
+        // The pushed revision outlives the tenure: the next one may carry the same fence.
+        let targets = memory.targets.ended();
+        *memory = Memory {
+            targets,
+            ..Memory::default()
+        };
     }
 
     /// One round, while the tenure is held.

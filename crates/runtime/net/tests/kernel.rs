@@ -112,6 +112,84 @@ fn the_rulesets_apply_in_a_fresh_namespace() {
     result.unwrap();
 }
 
+/// Needs Linux (network namespaces, nf_tables) and root: a node that stops with its stock full
+/// starts again, so the seal of every slot it can hold goes to the kernel as one batch, however
+/// far past a socket's default send buffer. Skipped where not root.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_seal_of_a_full_stock_is_one_batch() {
+    use std::time::{Duration, Instant};
+
+    use agentrun_identity::NodeId;
+    use agentrun_net::nft::model::TableRef;
+    use agentrun_net::sys::{NetNamespace, NfSocket, apply_alone, set_elements};
+    use agentrun_net::{
+        GuestLink, HostNames, HubLimits, HubSettings, HubTables, IfName, Ipam, IpamSettings,
+        MarkRange, NewDummy, SlotElements, TrustedDirect,
+    };
+    use agentrun_network_policy::Cidr;
+    use agentrun_rtnl::NetlinkSocket;
+
+    // Above the stock's high watermark (2,048) with as many live slots beside it.
+    const SLOTS: u32 = 4_096;
+
+    if !rustix::process::geteuid().is_root() {
+        eprintln!("skipped: the kernel test needs root");
+        return;
+    }
+    let name = format!("artest-seal-{}", std::process::id());
+    let namespace = NetNamespace::create(&name).unwrap();
+    let names = HostNames::new(NodeId::parse("kernel-seal").unwrap());
+    let hub = HubTables::new(HubSettings {
+        names: names.clone(),
+        ipv4: Some(GuestLink::of(Cidr::parse("169.254.0.20/30").unwrap()).unwrap()),
+        ipv6: Some(GuestLink::of(Cidr::parse("fd42:7362:6e62:ffff::/126").unwrap()).unwrap()),
+        marks: MarkRange::DEFAULT,
+        direct: TrustedDirect::default(),
+        limits: HubLimits::default(),
+    });
+    let mut ipam = Ipam::new(&IpamSettings {
+        ipv4_pool: Some(Cidr::parse("10.240.0.0/16").unwrap()),
+        ipv6_pool: Some(Cidr::parse("fd42:7362:6e61::/48").unwrap()),
+        max_network_slots: SLOTS,
+        pooled_jails: 0,
+        reuse_delay: Duration::from_secs(30),
+    })
+    .unwrap();
+    let slots: Vec<SlotElements> = (0..SLOTS)
+        .map(|n| SlotElements {
+            tap: names.stock_tap(&format!("s{n}")),
+            index: 1,
+            generation: ipam.allocate(Instant::now()).unwrap(),
+        })
+        .collect();
+    let result = namespace.run(move || {
+        // The install hooks the steer device.
+        let steer = IfName::new("steer0").unwrap();
+        NetlinkSocket::open()
+            .unwrap()
+            .execute(&NewDummy {
+                name: &steer,
+                mtu: 1_500,
+            })
+            .unwrap();
+        let mut nf = NfSocket::root();
+        apply_alone(&mut nf, &hub.install(), "the hub's install").unwrap();
+        // Twice: a later start finds the elements of the earlier one.
+        for _ in 0..2 {
+            apply_alone(&mut nf, &hub.seal(&slots, &[]), "the hub's seal").unwrap();
+            for map in ["slot_mark", "slot_zone", "snat4", "snat6", "listen_port"] {
+                let held = set_elements(&TableRef::inet("ar_hub"), map).unwrap();
+                assert_eq!(held.len(), SLOTS as usize, "{map}");
+            }
+        }
+    });
+    let path = format!("/run/netns/{name}");
+    let _ = rustix::mount::unmount(path.as_str(), rustix::mount::UnmountFlags::DETACH);
+    let _ = std::fs::remove_file(&path);
+    result.unwrap();
+}
+
 /// Needs Linux (network namespaces, `/dev/net/tun`, veth, nf_tables) and root: in a scratch
 /// namespace standing in for the host's, it makes the hub over its plan, builds a slot (its TAP
 /// with the queue that made it, then its elements in one transaction), binds its generation in

@@ -81,3 +81,88 @@ async fn a_store_that_does_not_answer_is_a_retryable_failure() {
         .unwrap_err();
     assert!(refused.public_answer(OperationKind::Other).retryable);
 }
+
+fn checkpoint(n: u8) -> String {
+    format!("art1-tenant01-0190f000aaaa7bbb8ccc0000000000{n:02x}")
+}
+
+/// A stored version of `tenant01/base`, holding the startup checkpoint `startup`.
+fn stored(version: u8, startup: &str) -> serde_json::Value {
+    use agentrun_internal_api::models as internal;
+    let record = StoreTemplateRecord {
+        owner: "tenant01".to_owned(),
+        name: "base".to_owned(),
+        version: u64::from(version),
+        artifact_id: checkpoint(0xa0 + version),
+        manifest_digest: format!("sha256:{}", "b".repeat(64)),
+        origin: "s3-main".to_owned(),
+        virtual_size: 1 << 30,
+        startups: vec![internal::TemplateStartup {
+            artifact_id: startup.to_owned(),
+            vcpus: 2,
+            mem_mib: 1_024,
+            network: internal::GuestNetworkShape {
+                egress_mode: internal::EgressMode::Native,
+                adapter_profile_version: 1,
+            },
+            class: internal::NodeClass {
+                restore_format: internal::RestoreFormat {
+                    family: "fc".to_owned(),
+                    revision: 1,
+                    virt: None,
+                },
+                cpu_template: "t1".to_owned(),
+            },
+            built_at: 10,
+            producer: internal::TemplateStartupProducer::Start,
+            ..internal::TemplateStartup::default()
+        }],
+        ..StoreTemplateRecord::default()
+    };
+    serde_json::to_value(record).unwrap()
+}
+
+#[tokio::test]
+async fn a_template_this_replica_wrote_is_read_again_at_once() {
+    let (catalog, scripted, _clock) = catalog();
+    let tenant = TenantId::parse("tenant01").unwrap();
+    let latest = "/internal/v1/templates/tenant01/base?reader=tenant01";
+    let other = "/internal/v1/templates/tenant01/other?reader=tenant01";
+    scripted.answer(STORE, "GET", latest, 200, stored(1, &checkpoint(1)));
+    scripted.answer(STORE, "GET", other, 200, stored(1, &checkpoint(9)));
+    let pin = RegisteredPin::parse("tenant01/base").unwrap();
+    let unwritten = RegisteredPin::parse("tenant01/other").unwrap();
+    assert_eq!(catalog.template(tenant, &pin).await.unwrap().version, 1);
+    catalog.template(tenant, &unwritten).await.unwrap();
+    // The replica registers the next version: its next create resolves the name to it.
+    scripted.answer(STORE, "GET", latest, 200, stored(2, &checkpoint(2)));
+    assert_eq!(catalog.template(tenant, &pin).await.unwrap().version, 1);
+    catalog.forget_template(pin.name());
+    assert_eq!(catalog.template(tenant, &pin).await.unwrap().version, 2);
+    assert_eq!(scripted.count(STORE, "GET", latest), 2);
+    // Another name's kept read stands.
+    catalog.template(tenant, &unwritten).await.unwrap();
+    assert_eq!(scripted.count(STORE, "GET", other), 1);
+}
+
+#[tokio::test]
+async fn a_version_whose_startup_checkpoint_this_replica_deleted_is_read_again() {
+    let (catalog, scripted, _clock) = catalog();
+    let tenant = TenantId::parse("tenant01").unwrap();
+    let pinned = "/internal/v1/templates/tenant01/base?reader=tenant01&version=1";
+    scripted.answer(STORE, "GET", pinned, 200, stored(1, &checkpoint(1)));
+    let pin = RegisteredPin::parse("tenant01/base@1").unwrap();
+    // Each read is counted where it was answered; other tests of the process read too.
+    let reads = |source| REPLICA_METRICS.template_reads_total.get(source);
+    let store = reads(TemplateReadSource::Store);
+    catalog.template(tenant, &pin).await.unwrap();
+    assert!(reads(TemplateReadSource::Store) > store);
+    catalog.forget_startup(&checkpoint(7));
+    let kept = reads(TemplateReadSource::Catalog);
+    catalog.template(tenant, &pin).await.unwrap();
+    assert!(reads(TemplateReadSource::Catalog) > kept);
+    assert_eq!(scripted.count(STORE, "GET", pinned), 1, "another's stands");
+    catalog.forget_startup(&checkpoint(1));
+    catalog.template(tenant, &pin).await.unwrap();
+    assert_eq!(scripted.count(STORE, "GET", pinned), 2);
+}

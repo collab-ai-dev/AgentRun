@@ -98,3 +98,33 @@ fn notify_without_a_socket_does_nothing() {
         notify("READY=1").unwrap();
     }
 }
+
+#[test]
+fn a_candidate_takes_the_unit_s_watchdog_for_its_own() {
+    use std::ffi::{OsStr, OsString};
+
+    let command = candidate_command(
+        std::path::Path::new("/nonexistent/agentrund"),
+        &[OsString::from("net")],
+        "data=7,net=8,handoff=9",
+    );
+    let changed: BTreeMap<OsString, Option<OsString>> = command
+        .get_envs()
+        .map(|(name, value)| (name.to_owned(), value.map(OsStr::to_owned)))
+        .collect();
+    let of = |name: &str| changed.get(OsStr::new(name));
+    assert_eq!(
+        of(UPGRADE_ENV),
+        Some(&Some(OsString::from("data=7,net=8,handoff=9")))
+    );
+    // The period the service manager set names the predecessor: a candidate that read it as
+    // another process's would never feed the watchdog of the unit whose main process it
+    // becomes.
+    assert_eq!(of("WATCHDOG_PID"), Some(&None));
+    for kept in ["NOTIFY_SOCKET", "WATCHDOG_USEC"] {
+        assert_eq!(of(kept), None, "{kept} is inherited as it is");
+    }
+    for removed in ["LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES"] {
+        assert_eq!(of(removed), Some(&None), "{removed} was this process's");
+    }
+}

@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use agentrun_identity::{ArtifactId, SandboxId, TenantId, Uuid};
 use agentrun_internal_api::models as internal;
+use agentrun_node::PolicyReadSource;
 use agentrun_node::subsystems::{ArchiveAnswer, ArchiveAttempt, ArchiveAuthority};
 use agentrun_vmm_simulated::SimBackend;
 use axum::Json;
@@ -296,6 +297,13 @@ fn policy_cell(
     (runtime, address, calls, digest)
 }
 
+/// The policy documents read from `source` so far; other tests of the process read some too.
+fn policy_reads(source: PolicyReadSource) -> u64 {
+    agentrun_node::METRICS
+        .network_policy_content_reads_total
+        .get(source)
+}
+
 #[test]
 fn a_hint_synchronizes_its_tenant_and_fetches_the_content_it_lacks() {
     let tenant = TenantId::parse("t0a1b2c3").unwrap();
@@ -315,8 +323,10 @@ fn a_hint_synchronizes_its_tenant_and_fetches_the_content_it_lacks() {
         version: "v1".into(),
     };
     catalog.hint(tenant, vec![reference.clone()]).unwrap();
+    let read = policy_reads(PolicyReadSource::Catalog);
     let report = runtime.block_on(super::policy_pass(&catalog, &client, &registration));
     assert_eq!(report.hinted, 1, "{report:?}");
+    assert!(policy_reads(PolicyReadSource::Catalog) > read);
     assert!(catalog.pinned(&tenant, &reference).is_some());
     assert_eq!(
         catalog.content_of(&digest).unwrap().digest().to_string(),
@@ -339,6 +349,41 @@ fn a_hint_synchronizes_its_tenant_and_fetches_the_content_it_lacks() {
     );
     let (reopened, _) = agentrun_node::policies::PolicyCatalog::open(dir.path()).unwrap();
     assert!(reopened.pinned(&tenant, &reference).is_some());
+}
+
+#[test]
+fn a_restore_s_inline_policy_is_read_from_the_cell_and_checked_against_its_digest() {
+    use agentrun_node_api::PolicySync as _;
+    let tenant = TenantId::parse("t0a1b2c3").unwrap();
+    let (runtime, address, calls, digest) = policy_cell(tenant);
+    let client = CellClient::new(
+        &format!("http://{address}"),
+        "node-token".into(),
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let catalog = agentrun_node::policies::PolicyCatalog::in_memory();
+    let sync = super::CellPolicySync::new(
+        catalog.clone(),
+        client,
+        Arc::new(super::Registration::default()),
+    );
+    runtime.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let read = policy_reads(PolicyReadSource::ControlPlane);
+        sync.content(tenant, &digest, deadline).await.unwrap();
+        assert!(policy_reads(PolicyReadSource::ControlPlane) > read);
+        assert!(catalog.content_of(&digest).is_some());
+        // The cell answers this document whatever is asked: another digest's is refused.
+        let other = agentrun_node::policies::canonical(&policy_document("192.168.0.0/16"))
+            .unwrap()
+            .digest()
+            .to_string();
+        sync.content(tenant, &other, deadline).await.unwrap_err();
+        assert!(catalog.content_of(&other).is_none());
+        assert_eq!(calls.lock().len(), 2);
+    });
 }
 
 #[test]

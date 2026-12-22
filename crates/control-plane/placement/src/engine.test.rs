@@ -1,5 +1,5 @@
 use agentrun_identity::NodeTag;
-use agentrun_scheduling::Share;
+use agentrun_scheduling::{Share, WarmKeyText};
 
 use super::*;
 use crate::error::TimeoutSnafu;
@@ -293,6 +293,144 @@ fn a_refused_create_returns_to_the_queue_and_tries_another_node() {
     let (_, _, second, wire) = try_create(&harness.round(30));
     assert_ne!(first, second);
     assert_eq!(wire.generation, 2);
+}
+
+/// A build of stock under `key`.
+fn stock_build(n: u8, key: &str) -> PlaceRequest {
+    PlaceRequest {
+        warm_key: Some(warm_key(key)),
+        ..request(n, 1)
+    }
+}
+
+fn warm_key(text: &str) -> WarmKeyText {
+    WarmKeyText::parse(text).unwrap()
+}
+
+/// Half full nodes, where a create goes to the fullest: what a pick adds to a node's use draws the
+/// next one there. `direct`: the engine sends creates, not tickets.
+fn half_full(nodes: usize, direct: bool) -> Harness {
+    let mut harness = Harness::with(
+        nodes,
+        PlacementSettings {
+            offers_enabled: !direct,
+            ..PlacementSettings::default()
+        },
+    );
+    harness.view = open_view(nodes, 128, UnixMs(0));
+    harness
+}
+
+/// The node of each create and each ticket among `effects`.
+fn picked(effects: &[Effect]) -> Vec<NodeKey> {
+    effects
+        .iter()
+        .flat_map(|effect| match effect {
+            Effect::TryCreate { node, .. } => vec![node.clone()],
+            Effect::Tickets { tickets, .. } => tickets
+                .iter()
+                .map(|ticket| ticket.parts().node.clone())
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+#[test]
+fn stock_builds_of_one_key_in_one_round_are_spread_over_the_nodes() {
+    for direct in [true, false] {
+        let mut harness = half_full(3, direct);
+        for n in 1..=6 {
+            harness
+                .engine
+                .submit(stock_build(n, "k1"), UnixMs(0))
+                .unwrap();
+        }
+        // No node reports between them: each sees the picks before it.
+        let mut sent = std::collections::BTreeMap::<NodeKey, u64>::new();
+        for node in picked(&harness.round(10)) {
+            *sent.entry(node).or_default() += 1;
+        }
+        assert_eq!(
+            sent.values().copied().collect::<Vec<_>>(),
+            [2, 2, 2],
+            "direct {direct}"
+        );
+        // Another key is spread on its own, and a pick counts for five seconds at most.
+        let node = sent.keys().next().unwrap();
+        let counted =
+            |key: &str, at: u64| harness.claims.stock_sent(node, &warm_key(key), UnixMs(at));
+        assert_eq!(counted("k1", 5_009), 2);
+        assert_eq!(counted("k1", 5_010), 0);
+        assert_eq!(counted("k2", 11), 0);
+    }
+}
+
+#[test]
+fn a_take_s_replacement_goes_to_the_node_the_take_left_short() {
+    for direct in [true, false] {
+        for short in 0..3 {
+            let mut harness = half_full(3, direct);
+            let nodes: Vec<NodeKey> = harness.view.attached().cloned().collect();
+            for node in &nodes {
+                harness
+                    .view
+                    .apply(node, &testkit::stock_report(2, 128, "k1", 1), UnixMs(1))
+                    .unwrap();
+            }
+            // No report shows the take when its replacement is placed: the nodes read alike.
+            harness
+                .claims
+                .take(&nodes[short], warm_key("k1"), 2, UnixMs(5));
+            harness
+                .engine
+                .submit(stock_build(1, "k1"), UnixMs(5))
+                .unwrap();
+            assert_eq!(
+                picked(&harness.round(10)),
+                [nodes[short].clone()],
+                "direct {direct}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_node_at_its_warm_ceiling_comes_last_for_a_stock_build() {
+    let mut harness = half_full(2, true);
+    harness
+        .engine
+        .submit(stock_build(1, "k1"), UnixMs(0))
+        .unwrap();
+    let (op, dispatch, first, _) = try_create(&harness.round(10));
+    harness.result(
+        answered(
+            op,
+            dispatch,
+            first.clone(),
+            rejected(op, RejectionCode::WarmCeiling),
+        ),
+        20,
+    );
+    // The refused build tries the other node anyway; builds of other keys are told by the mark.
+    for n in 2..=8 {
+        harness
+            .engine
+            .submit(stock_build(n, &format!("k{n}")), UnixMs(20))
+            .unwrap();
+    }
+    let sent = picked(&harness.round(30));
+    assert_eq!(sent.len(), 8);
+    assert!(!sent.contains(&first), "{sent:?}");
+    // Past the mark the node takes stock again.
+    harness.beat(5_020);
+    for n in 11..=14 {
+        harness
+            .engine
+            .submit(stock_build(n, "k11"), UnixMs(5_020))
+            .unwrap();
+    }
+    assert!(picked(&harness.round(5_020)).contains(&first));
 }
 
 #[test]

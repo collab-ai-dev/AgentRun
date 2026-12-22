@@ -17,7 +17,8 @@ use agentrun_identity::{OperationId, SchedulerInstanceId};
 use agentrun_placement_wire::placement::v1 as wire;
 use agentrun_scheduling::{
     DomainId, MAX_ANSWERS_PER_TURN, MAX_COMMANDS_PER_TURN, NODE_MAILBOX_CAPACITY, NodeKey,
-    PlacementSettings, Round, TenantTerms, Turn, UnixMs, WaitTicket, Wake, engine_ready,
+    PlacementSettings, Round, TenantTerms, Turn, UnixMs, WaitTicket, Wake, WarmKeyText,
+    engine_ready,
 };
 use ahash::AHashMap;
 use parking_lot::Mutex;
@@ -35,7 +36,7 @@ use crate::engine::{
 };
 use crate::error::{ChannelEndedSnafu, Result};
 use crate::view::{Applied, NodeView};
-use agentrun_fact_wire::{FactEvent, FactPayload};
+use agentrun_fact_wire::{DrainProgress, FactEvent, FactPayload};
 use agentrun_placement_wire::convert::{NodeRejection, Offer};
 
 /// The admitted nodes, as the control store lists them.
@@ -310,6 +311,21 @@ impl<D: NodeDialer> PlacementWorker<D> {
         held
     }
 
+    /// Counts one sandbox this replica took of `held`, stock of `tenant` that
+    /// [`PlacementWorker::warm_stock`] answered, until its node reports it gone.
+    pub fn stock_taken(&self, tenant: agentrun_identity::TenantId, held: &WarmHeld) {
+        let now = self.shared.clock.now();
+        let core = self.shared.core.lock();
+        count_take(&core.view, &self.shared.claims, tenant, held, now);
+    }
+
+    /// Whether the operator's drain of `node` holds, as its live stream last stated; none where
+    /// the worker holds no live stream of it.
+    pub fn operator_drain(&self, node: &NodeKey) -> Option<bool> {
+        let core = self.shared.core.lock();
+        operator_drain(&core.view, node)
+    }
+
     /// The facts of each opened node of the view, as a round reads them: its liveness, free
     /// room, origins and holdings.
     pub fn node_facts(&self) -> Vec<Arc<agentrun_scheduling::NodeSnapshot>> {
@@ -353,6 +369,38 @@ impl<D: NodeDialer> PlacementWorker<D> {
         guard.armed = false;
         outcome.unwrap_or(Err(Unplaceable::before_any_attempt(Reason::Cancelled)))
     }
+}
+
+/// Counts a take of `held` in `claims`, unless `view` holds a report that shows it already: one
+/// may come before the take's own answer.
+fn count_take(
+    view: &NodeView,
+    claims: &InFlightClaims,
+    tenant: agentrun_identity::TenantId,
+    held: &WarmHeld,
+    now: UnixMs,
+) {
+    let (Ok(key), Some(state)) = (WarmKeyText::parse(&held.key), view.state(&held.node)) else {
+        return;
+    };
+    let ready = state
+        .warm()
+        .find(|((owner, of), _)| *owner == tenant && *of == key)
+        .map_or(0, |(_, stock)| stock.ready);
+    if ready >= held.ready {
+        claims.take(&held.node, key, state.state_seq(), now);
+    }
+}
+
+/// Whether the operator's drain of `node` holds in `view`; none where it is not live there or
+/// has stated no host facts.
+fn operator_drain(view: &NodeView, node: &NodeKey) -> Option<bool> {
+    let host = view
+        .is_live(node)
+        .then(|| view.state(node))
+        .flatten()?
+        .host()?;
+    Some(host.drain_progress != DrainProgress::Open)
 }
 
 /// Cancels an operation whose caller stopped waiting.
@@ -656,6 +704,9 @@ fn apply_fact<D: NodeDialer>(
             }
         }
         Applied::Applied(FactEvent::State(changes)) => {
+            if let Some(state) = core.view.state(key) {
+                shared.claims.settle_takes(key, state.state_seq());
+            }
             // A report that fails the scheduler's checks detaches the node.
             let problem = core.view.inventory(key).and_then(|inventory| {
                 core.view

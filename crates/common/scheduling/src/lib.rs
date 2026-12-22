@@ -60,7 +60,8 @@ pub use drr::{DeficitRoundRobin, DrrItem, Served};
 pub use evidence::{Answer, FaultEntry, MAX_SUBJECT_SCORES, TAKE_BUSY_RETRY_AFTER_MS};
 pub use refusal::{
     NodeErrorCode, NodeRevisions, REFUSAL_MEMORY_MS, Refusal, RefusalMemory, RefusalQuery,
-    RejectionCode, RejectionPhase, RememberedCode, ShapeDigest, Subject, WorkloadDigest,
+    RejectionCode, RejectionPhase, RememberedCode, ShapeDigest, Subject, WARM_CEILING_MS,
+    WorkloadDigest,
 };
 
 pub use candidate::{

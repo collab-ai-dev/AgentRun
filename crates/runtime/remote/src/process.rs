@@ -18,8 +18,9 @@
 //! 8. the peer endpoint and the durable origin client;
 //! 9. every backing an earlier process left reopened, then serving.
 //!
-//! On a stop it ends its fetches (at most 2 s), closes the device stock (its devices stay in
-//! the kernel) and leaves every device started for the next process.
+//! On a stop it ends its fetches (at most 2 s for all of them), closes the device stock (its
+//! devices stay in the kernel) and leaves every device started for the next process, closing
+//! the block devices it holds (at most 2 s).
 
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::PermissionsExt;
@@ -59,8 +60,10 @@ pub const DESCRIPTORS_BESIDES: u64 = 4_096;
 pub const PROBE_INTERVAL: Duration = Duration::from_secs(1);
 /// How often discovery records are reloaded with no wake of their directory.
 pub const DISCOVERY_RELOAD: Duration = Duration::from_secs(2);
-/// How long a stop gives fetches.
+/// How long a stop gives fetches: one wait for all of the process's tasks.
 pub const STOP_FETCHES: Duration = Duration::from_secs(2);
+/// How long a stop gives the backings to close the block devices they hold.
+pub const STOP_LEAVE: Duration = Duration::from_secs(2);
 
 /// The unit's paths.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -565,16 +568,30 @@ impl RemoteProcess {
         &self.recovered
     }
 
-    /// Stops: no connection is accepted, fetches get 2 s, the device stock's refills end (its
-    /// devices stay in the kernel), and every backing leaves its devices started for the next
-    /// process.
+    /// Stops: no connection is accepted, fetches get 2 s between them, the device stock's
+    /// refills end (its devices stay in the kernel), and every backing leaves its devices
+    /// started for the next process, closing the block devices it holds within 2 s. Each step
+    /// is bounded, so a stop ends within the unit's stop timeout whatever its tasks do.
     pub async fn stop(self) {
         self.stop.cancel();
-        for task in self.tasks {
-            let _ = tokio::time::timeout(STOP_FETCHES, task).await;
-        }
+        end_within(self.tasks, STOP_FETCHES).await;
         self.service.close_stock().await;
-        self.service.backings().leave_all().await;
+        let left = tokio::time::timeout(STOP_LEAVE, self.service.backings().leave_all()).await;
+        if left.is_err() {
+            // What was not closed in time is closed by the process's end.
+            tracing::warn!("the backings did not leave their block devices in 2 s");
+        }
+    }
+}
+
+/// Waits for every task of `tasks` until one deadline `wait` from now, then ends those still
+/// running: the tasks end side by side, so a stop waits `wait` at most, not `wait` for each.
+async fn end_within(tasks: Vec<JoinHandle<()>>, wait: Duration) {
+    let deadline = tokio::time::Instant::now() + wait;
+    for mut task in tasks {
+        if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
+            task.abort();
+        }
     }
 }
 

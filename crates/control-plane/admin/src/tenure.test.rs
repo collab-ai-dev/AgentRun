@@ -75,6 +75,43 @@ async fn a_lease_off_its_ttl_by_more_than_two_seconds_is_refused() {
 }
 
 #[tokio::test]
+async fn a_slow_answer_is_not_a_clock_that_differs() {
+    let clock = ManualClock::new();
+    let store = FakeStore::new(clock.clone());
+    let t = tenure(&clock, "a");
+    assert_eq!(t.claim(&store).await, Claim::Acquired { fence: 1 });
+    for answer_ms in [2_500, 6_000, 9_500] {
+        clock.advance(5_000);
+        store.state.lock().claim_answer_ms = answer_ms;
+        assert_eq!(t.claim(&store).await, Claim::Renewed, "{answer_ms} ms");
+        // The lease counts from the claim's send, which the store's stamp follows.
+        assert_eq!(
+            t.remaining(),
+            Some(Duration::from_millis((15_000 - answer_ms).unsigned_abs())),
+            "{answer_ms} ms"
+        );
+    }
+    // The clocks are still compared, whatever the answer took.
+    store.state.lock().skew_ms = -2_500;
+    store.state.lock().tenure = None;
+    assert_eq!(t.claim(&store).await, Claim::Refused);
+    store.state.lock().skew_ms = 12_000;
+    store.state.lock().tenure = None;
+    assert_eq!(t.claim(&store).await, Claim::Refused);
+    assert!(!t.holds());
+}
+
+#[tokio::test]
+async fn an_answer_after_its_own_lease_holds_nothing() {
+    let clock = ManualClock::new();
+    let store = FakeStore::new(clock.clone());
+    store.state.lock().claim_answer_ms = 15_000;
+    let t = tenure(&clock, "a");
+    assert_eq!(t.claim(&store).await, Claim::Unanswered);
+    assert!(!t.holds());
+}
+
+#[tokio::test]
 async fn a_wall_clock_jump_does_not_extend_the_lease() {
     let clock = ManualClock::new();
     let store = FakeStore::new(clock.clone());

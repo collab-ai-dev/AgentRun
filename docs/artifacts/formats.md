@@ -193,6 +193,7 @@ document an object is named by its digest as 64 lowercase hexadecimal digits wit
 
 A **layer** is, in this order: `media_type` (string), `digest`, `encoded_size` (u64), `payload` (`{offset, length}`, the extent inside the
 tar), `layer_size` (u64, decoded), `index` (`{offset, length}`), `index_entries` (u64, 1 to 67,108,864, and `index.length` = 16 × entries).
+An image or a delta that maps nothing is no layer: a publication leaves out a delta the guest wrote nothing to, and a base of holes, as a disk laid out whole in its delta stands on.
 A document carries inline bootstrap bytes only when every extent has them, their total is at most 256 KiB, and the root is not `overlay_lower` or
 `overlay_metadata`.
 

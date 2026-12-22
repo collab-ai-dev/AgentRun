@@ -287,6 +287,17 @@ pub trait StartAssembly: Send + Sync {
         capture: &Capture,
     ) -> Result<Option<serde_json::Value>, BoxError>;
 
+    /// The VM of the run of `sandbox` at `generation`, held since a capture that was sealed,
+    /// runs again, and the VMM took back the pages the capture held: what the seal closed in
+    /// the run's directory opens again for the run's next capture.
+    fn ran_again(
+        &self,
+        _sandbox: SandboxId,
+        _generation: ExecutionGeneration,
+    ) -> Result<(), BoxError> {
+        Ok(())
+    }
+
     /// Gives back what a launch of `sandbox` laid out, once its VMM `backend_id` exited.
     fn release(&self, sandbox: SandboxId, backend_id: BackendId) -> Result<(), BoxError>;
 
@@ -349,6 +360,19 @@ pub trait StartAssembly: Send + Sync {
     /// they are not, or where the assembly serves nothing remote.
     fn remote_withdrawn(&self) -> Option<String> {
         None
+    }
+
+    /// Whether a restore of the checkpoint in `checkpoint`, which `saved` describes and whose
+    /// plan maps `memory`, would open a backing of the remote process: a disk or an image its
+    /// served record names, or memory the plan maps from a device. False where its layout
+    /// stands on what the node holds alone.
+    fn restore_opens_backing(
+        &self,
+        _checkpoint: &Path,
+        _saved: &VmDescription,
+        _memory: crate::flat::PlannedMemory<'_>,
+    ) -> bool {
+        false
     }
 
     /// Whether the run of `sandbox` at `generation` holds backings of the remote process that

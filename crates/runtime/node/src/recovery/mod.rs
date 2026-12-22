@@ -512,6 +512,15 @@ impl<D: Driver + 'static> Engine<D> {
             }
             NodeState::Warm => {
                 match vm.filter(|vm| vm.manifest.owner_lease.generation == generation) {
+                    // Stock whose egress is withheld holds no admission, which alone names a
+                    // run's slot once a process was killed: a take would give its guest a slot
+                    // its VMM is not on.
+                    Some(vm)
+                        if crate::entry::admit::binding_of(entry).is_some()
+                            && core.network.lost_slot(sandbox, generation) =>
+                    {
+                        self.end_stock(entry, &vm, report)
+                    }
                     Some(vm) => {
                         if let Some(live) = self.adopt(&vm, generation) {
                             self.hold(sandbox, live, report);
@@ -881,6 +890,41 @@ impl<D: Driver + 'static> Engine<D> {
             .write(WriterUse::Step, |txn| txn.delete_row(&sandbox))
             .context(StoreSnafu)?;
         tracing::info!(%sandbox, "a build sandbox the restart found was ended");
+        report.ended += 1;
+        Ok(())
+    }
+
+    /// Warm stock whose network slot was lost with the earlier process is ended: its VMM is
+    /// killed and its row removed, and the stock's refill builds another.
+    fn end_stock(
+        &self,
+        entry: &Arc<SandboxEntry>,
+        vm: &DiscoveredVm,
+        report: &mut InventoryReport,
+    ) -> Result<()> {
+        let core = &self.core;
+        let sandbox = entry.sandbox_id;
+        let backend = vm.backend_id;
+        let ended = match self.adopt(vm, vm.manifest.owner_lease.generation) {
+            Some(live) => match core.end_vm(OperationId::new_create(), live) {
+                Ok(()) => true,
+                Err((handle, _)) => {
+                    if let Some(live) = handle {
+                        core.live.file(sandbox, live);
+                    }
+                    false
+                }
+            },
+            None => false,
+        };
+        if !ended {
+            return self.quarantine(entry, Some(backend), None, report);
+        }
+        tracing::info!(%sandbox, "warm stock whose network slot an earlier process lost is ended");
+        core.store
+            .shard_for(&sandbox)
+            .write(WriterUse::Step, |txn| txn.delete_row(&sandbox))
+            .context(StoreSnafu)?;
         report.ended += 1;
         Ok(())
     }

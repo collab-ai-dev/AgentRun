@@ -34,9 +34,12 @@ answer; no periodic pass holds places.
 - The supervisor checks the installed executable in the background, retains each executable once by
 digest, and snapshots the worker's settings and address-denial files; a **version** is the executable,
 settings and denial contents together. The active version changes only after a candidate prepared
-capacity; old groups keep their executions, accept no new ones, and stop after their last ends. A failed
+capacity, which the control process logs; old groups keep their executions, accept no new ones, and
+stop after their last ends, across a restart of the control process too. A failed
 candidate is stopped and retried only after the installed executable changes or the control process
-starts again.
+starts again. A group whose start is refused has its unit stopped before its record is removed: the
+service manager may have made the unit and be restarting it by its policy, and the record is the only
+thing that names it.
 
 ## Interception
 
@@ -119,8 +122,11 @@ as `unsupported_combination`. **Every query asks the permitted servers in order*
 attempt, `SERVFAIL`, `NOTIMP` or `REFUSED` moves it to the next; each attempt has the shorter of 700 ms and its
 share of `network.native.dns_timeout_ms` (5,000), and the last server has the rest (its answer, of any code, is the
 query's); a network with no servers forwards once with no attempt bound. **700 ms keeps the next server's answer inside
-the guest's own resolver timeout**: the agent writes `options attempts:2 timeout:1` into the guest's `resolv.conf`. A first server that does not
-answer delays each query by one attempt. The servers are bounded by the deny set only, not by the tenant's
+the guest's own resolver timeout**, also after two servers that do not answer (1.4 s): the agent writes
+`options attempts:2 timeout:2` into the guest's `resolv.conf`. glibc waits 2 s for each of two tries; musl takes
+`timeout` for the whole lookup and sends again after `timeout / attempts`, so it waits 2 s in all. `timeout:1` left
+a musl guest 300 ms after one silent server, which a loaded host exceeded, and none after two. A first server that
+does not answer delays each query by one attempt. The servers are bounded by the deny set only, not by the tenant's
 ceiling, and nothing probes them.
 
 **The resolver cache.** Guest DNS forwarding does not fill it. HTTP requests and new TLS connections validate
@@ -208,8 +214,13 @@ leaves authorized traffic running. An unhealthy group receives no new executions
 worker under the same group and retained executable; the management feed replays its admissions, each with
 the TAP's counters read again, which the restarted worker takes as a new baseline with a later start time, so
 usage counted before the crash is not reported again; connections lost in a crash are not restored. A
-restart of the control process keeps each worker's baselines: an admission sent again counts on. A local progress probe feeds the worker's watchdog independently of the
-control connection.
+restart of the control process keeps each worker's baselines: an admission sent again counts on. It
+keeps each execution in the group whose worker serves it, whatever version is active, and the flows and
+listeners the worker has: an admission stated again as it is served binds nothing, the first state a
+worker is sent names what its inventory held, and what a worker serves beyond the admissions recovery
+restated is retired once inventory ends. A worker that answers no inventory, or answers as another
+group or version, gives nothing back, and its admissions are placed as they come. A local progress
+probe feeds the worker's watchdog independently of the control connection.
 
 ## Resource limits
 
@@ -302,7 +313,7 @@ the extension `metrics` (`management.metrics`).
 |---|---|
 | When the inspect deadline starts | An address-authorized flow may stay idle with no deadline; its deadline starts at the first client byte. Any other flow's starts at accept |
 | ClientHello read | 2,048-byte reads until 18,437 bytes, all within `inspect_timeout` |
-| Pre-recognition connect | Started at once for an address-authorized flow and always finished, even after recognition ("dropping it could send a second SYN") |
+| Pre-recognition connect | Started at once for an address-authorized flow, which goes on with it after recognition ("dropping it could send a second SYN"). It ends with its flow and within `connect_timeout`: a guest that is gone, or a client refused, leaves no connect behind |
 | Accept failure | Logged; the loop sleeps 50 ms and goes on |
 | Denial log | Per admission, a token bucket of 20 with 10 a second refill; a held-back denial is counted, and the next written line carries the count. Every denial is still counted in the metrics |
 | HTTP/1 server and client | Default hyper http1 settings. There is no header-read, keep-alive-idle or response-header timeout of the worker's own; a request is bounded only by `connect_timeout`, the admission's cut and the peers. `work.check()` fences are taken after connect, before the request is sent and after the response head |

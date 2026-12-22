@@ -185,7 +185,7 @@ nf_fit_node_file() { # <node file>
   acc_toml_drop "${file}" network.ingress.tls
   : > "${config_dir}/internal-allow.list"
   acc_toml_set "${file}" network internal_allow_file "\"${config_dir}/internal-allow.list\""
-  acc_toml_set "${file}" network.audit file "\"${data_dir}/egress-audit.jsonl\""
+  acc_toml_set "${file}" network.audit file "\"${mount_dir}/run/net/egress-audit.jsonl\""
   acc_toml_drop "${file}" capacity.disk.volumes
   acc_toml_set "${file}" capacity.disk node_reserve_mib 0
   acc_toml_set "${file}" hydration dirs '[]'
@@ -322,23 +322,31 @@ await_leaf() { # <leaf> <file> <value>
   printf '%s\n' "${read_value:-absent}"
 }
 
-# The guest's reclaim age in microseconds; a guest whose reclaim is not on says so, so the
-# failure names why instead of comparing an empty string.
+# The guest's reclaim age in microseconds: the age the kernel's reclaim module holds, running or
+# not. A restored guest's reclaim is stopped until its file pages grow, and keeps the age it
+# starts with. A guest without the module says so, so the failure names why instead of
+# comparing an empty string.
 guest_age() { # <sandbox-id>
   tenant exec "$1" -- sh -c '
-    enabled=$(cat /sys/module/damon_reclaim/parameters/enabled 2>/dev/null)
-    if [ "${enabled}" = Y ]; then
+    if [ -r /sys/module/damon_reclaim/parameters/min_age ]; then
       cat /sys/module/damon_reclaim/parameters/min_age
     else
-      echo "reclaim-not-enabled:${enabled:-absent}"
+      echo reclaim-module-absent
     fi' 2>> "${report_dir}/cli.log"
 }
 
-# The agent takes a restored guest's class from the restore's hello, after the create answers:
-# reads the age until it is the class's, for up to 20 s, and prints the last reading.
+# Whether the guest's reclaim runs: Y or N, or absent.
+guest_reclaims() { # <sandbox-id>
+  tenant exec "$1" -- sh -c 'cat /sys/module/damon_reclaim/parameters/enabled 2>/dev/null || echo absent' \
+    2>> "${report_dir}/cli.log" | tr -d '\r'
+}
+
+# The agent takes a restored guest's class from the restore's hello, after the create answers,
+# and its reclaim pacer writes the age at its next look, 30 s apart: reads the age until it is
+# the class's, for up to 45 s, and prints the last reading.
 await_guest_age() { # <sandbox-id> <microseconds>
   local age="" i
-  for (( i = 0; i < 20; i++ )); do
+  for (( i = 0; i < 45; i++ )); do
     age="$(guest_age "$1")"
     [[ "${age}" == "$2" ]] && break
     sleep 1
@@ -427,6 +435,8 @@ create "a best-effort boot" --template acceptance --vcpus 1 --mem-mib 512 --clas
 boot_be="${created}"
 expect_class "booted latency_sensitive" "${boot_ls}" latency_sensitive
 expect_class "booted best_effort" "${boot_be}" best_effort
+acc_expect "booted latency_sensitive: the guest's reclaim runs" Y "$(guest_reclaims "${boot_ls}")"
+acc_expect "booted best_effort: the guest's reclaim runs" Y "$(guest_reclaims "${boot_be}")"
 expect_disk_limit "booted latency_sensitive" "${boot_ls}" latency_sensitive
 expect_disk_limit "booted best_effort" "${boot_be}" best_effort
 

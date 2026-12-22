@@ -21,6 +21,7 @@ fn record(running: bool) -> HandoffRecord {
         running,
         stop_timeout_secs: 20,
         stopped_at_ms: 0,
+        running_deadline_ms: None,
     }
 }
 
@@ -44,13 +45,16 @@ fn state(node: &FakeNode, id: SandboxId) -> NodeState {
 fn a_running_handoff_holds_its_vm_and_ends_it_at_the_commit() {
     let node = FakeNode::new();
     let id = node.create();
+    let deadline = node.engine().get(id).unwrap().deadline_ms();
     let paused = node
         .engine()
         .handoff_pause(id, mutation(), record(true))
         .unwrap();
     assert_eq!(paused.state(), NodeState::Paused);
+    assert_eq!(paused.deadline_ms(), i64::MAX, "a paused row runs none");
     assert!(node.engine().holds_vm(&id), "the VM is held at the stop");
     assert_eq!(node.host.live_of(id).len(), 1, "the held VMM still runs");
+    assert_eq!(*node.network.held_runs.lock(), [("held", id)]);
     assert!(node.engine().handoff_of(&id).unwrap().is_some());
     // A resume is refused while the handoff is undecided.
     assert!(node.engine().resume(id, mutation()).is_err());
@@ -60,12 +64,22 @@ fn a_running_handoff_holds_its_vm_and_ends_it_at_the_commit() {
     assert_eq!(row.end_reason(), Some("archived"));
     assert!(!node.engine().holds_vm(&id));
     assert!(node.host.live_of(id).is_empty(), "the held VM ended");
+    assert_eq!(
+        *node.network.held_runs.lock(),
+        [("held", id), ("ended", id)],
+        "its network goes back with it"
+    );
     let commits = node.archives.commits.lock().clone();
     assert_eq!(commits.len(), 1);
     assert!(commits[0].handoff.is_some(), "the commit is a handoff's");
     assert!(
         commits[0].handoff.as_ref().unwrap().stopped_at_ms > 0,
         "the commit names its stop"
+    );
+    assert_eq!(
+        commits[0].handoff.as_ref().unwrap().running_deadline_ms,
+        Some(deadline),
+        "the commit carries the deadline the run had"
     );
     node.engine().run_chores();
     assert!(node.engine().ledger_view().committed.is_zero());
@@ -104,6 +118,11 @@ fn a_refused_commit_is_never_a_rollback_alone() {
         "the held VM runs again"
     );
     assert_eq!(node.host.live_of(id).len(), 1);
+    assert_eq!(
+        *node.network.held_runs.lock(),
+        [("held", id), ("runs on", id)],
+        "with the network it had"
+    );
     assert!(engine.handoff_of(&id).unwrap().is_none());
     let told = node.archives.handoff_failures.lock().clone();
     assert_eq!(told.len(), 1);
@@ -161,8 +180,16 @@ fn a_handoff_rolled_back_to_its_source_watches_its_sdk_daemon_again() {
     }
     settle(&node);
     assert_eq!(state(&node, id), NodeState::Running);
-    // The held VM's daemon, whose watch the hold may have ended, is watched again.
     let generation = engine.core.row(&id).unwrap().record.execution_generation;
+    // The room the held VM kept is the run's again, by an admission the book was told of.
+    let (unannounced, view) = engine
+        .core
+        .with_book(|book| (book.unannounced(), book.view()));
+    assert_eq!(unannounced, 0);
+    assert!(view.exiting.is_zero() && view.admitting.is_zero());
+    // What the seal closed in the run's directory opens again, for its next capture.
+    assert_eq!(*node.assembly.ran_again.lock(), [(id, generation)]);
+    // The held VM's daemon, whose watch the hold may have ended, is watched again.
     let due = engine.core.envd.due_of(&id).unwrap();
     assert_eq!(
         (due.kind, due.generation),
@@ -275,6 +302,10 @@ fn a_kill_ends_a_held_vm() {
     ));
     assert!(!node.engine().holds_vm(&id));
     assert!(node.host.live_of(id).is_empty());
+    assert_eq!(
+        *node.network.held_runs.lock(),
+        [("held", id), ("ended", id)]
+    );
     settle(&node);
     assert!(node.archives.commits.lock().is_empty(), "nothing commits");
 }
@@ -896,4 +927,83 @@ fn a_guest_restored_from_a_checkpoint_the_node_published_lays_its_first_round_ov
         "over the published chain"
     );
     assert!(encodes[0].4, "another checkpoint's chain, as the lineage");
+}
+
+/// Writes into the checkpoint `artifact` a served record the node cannot hold: the closure of a
+/// chain whose document it cannot read.
+fn serve_unheld(node: &FakeNode, artifact: agentrun_identity::ArtifactId) {
+    let record = crate::entry::create::load_checkpoint(&node.engine().core, &artifact).unwrap();
+    let closure = crate::subsystems::ServedClosure {
+        source: "sha256:0123".to_owned(),
+        artifact: None,
+        grants: Vec::new(),
+        memory: Some(crate::subsystems::ServedChain {
+            document: agentrun_identity::ObjectDigest::of_bytes(b"a chain"),
+            manifest: "{}".to_owned(),
+        }),
+        disks: Vec::new(),
+        images: Vec::new(),
+        image_reads: None,
+    };
+    std::fs::write(
+        std::path::Path::new(&record.directory).join(crate::subsystems::SERVED_CLOSURE),
+        serde_json::to_vec(&closure).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_guest_over_a_closure_the_node_cannot_send_refuses_the_move_before_the_stop() {
+    let node = rounds_node(&[50_000, 20]);
+    let id = node.create();
+    let checkpoint = paused_and_resumed(&node, id);
+    serve_unheld(&node, checkpoint);
+    let refused = node
+        .engine()
+        .handoff_pause(id, mutation(), rounds_record(8, "force_complete"));
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(
+        state(&node, id),
+        NodeState::Running,
+        "the guest never stopped"
+    );
+    assert_eq!(calls(&node, "take_round"), 0);
+    assert!(!node.engine().holds_vm(&id), "no stop holds a VM");
+    let told = node.archives.handoff_failures.lock().clone();
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].1.reason, "source_failed");
+    assert_eq!(told[0].1.outcome, HandoffOutcome::RunningOnSource);
+}
+
+#[test]
+fn a_handoff_whose_publication_cannot_start_rolls_back_at_once() {
+    let node = FakeNode::new();
+    let id = node.create();
+    let engine = node.engine();
+    engine
+        .pause(
+            id,
+            crate::PauseRequest {
+                mutation: mutation(),
+                filesystem_only: false,
+                drop_page_cache: false,
+                hook_timeout_ms: None,
+                archived: false,
+            },
+        )
+        .unwrap();
+    let row = engine.core.row(&id).unwrap();
+    serve_unheld(&node, row.record.snapshot.as_ref().unwrap().artifact_id);
+    engine.handoff_pause(id, mutation(), record(false)).unwrap();
+    settle(&node);
+    let told = node.archives.handoff_failures.lock().clone();
+    assert_eq!(told.len(), 1, "the migration hears of it");
+    assert_eq!(told[0].1.reason, "source_failed");
+    assert_eq!(told[0].1.outcome, HandoffOutcome::PausedOnSource);
+    assert!(
+        engine.handoff_of(&id).unwrap().is_none(),
+        "the handoff ended"
+    );
+    assert_eq!(state(&node, id), NodeState::Paused);
+    assert!(node.archives.commits.lock().is_empty());
 }

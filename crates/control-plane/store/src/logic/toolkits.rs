@@ -15,6 +15,17 @@ use crate::schema::Table;
 /// Toolkit images the cell pushes to every node at most.
 pub const PUSHED_MAX: usize = 64;
 
+/// The copy the key `origin` names of the image `digest`, where the key is that of a physical
+/// copy of it (`objects/<digest>.<copy>`, the copy 32 hex digits).
+fn copy_of(origin: Option<&str>, digest: Option<&str>) -> Option<String> {
+    let copy = origin?
+        .strip_prefix("objects/")?
+        .strip_prefix(digest?)?
+        .strip_prefix('.')?;
+    (copy.len() == 32 && copy.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .then(|| copy.to_owned())
+}
+
 fn toolkit_of(a: &artifacts::Artifact) -> Result<StoreToolkit> {
     let Some(body) = &a.record.toolkit else {
         return crate::error::invariant("toolkit", "a toolkit artifact names no toolkit");
@@ -28,6 +39,7 @@ fn toolkit_of(a: &artifacts::Artifact) -> Result<StoreToolkit> {
         pushed: body.pushed,
         digest: body.digest.clone(),
         size_bytes: body.size_bytes,
+        copy: copy_of(body.origin.as_deref(), body.digest.as_deref()),
         error: body.error.clone(),
         operation_id: a.record.operation_id,
         created_at: a.record.created_at,
@@ -84,17 +96,25 @@ pub fn put_hosts(tx: &mut dyn Tx, request: &ToolkitHosts) -> Result<ToolkitHosts
     Ok(ToolkitHosts { hosts })
 }
 
-/// The images every node of the cell holds.
+/// The images every node of the cell holds, each once, with the copy its build stored: a node
+/// that did not build an image reads the origin at that copy.
 pub fn pushed(tx: &mut dyn Tx) -> Result<PushedToolkits> {
-    let mut out = Vec::new();
+    let mut out: Vec<PushedToolkit> = Vec::new();
     for a in all_toolkits(tx)? {
         let t = toolkit_of(&a)?;
         if t.state == StoreToolkitState::Ready
             && t.pushed
             && let (Some(digest), Some(size_bytes)) = (t.digest, t.size_bytes)
-            && !out.iter().any(|p: &PushedToolkit| p.digest == digest)
         {
-            out.push(PushedToolkit { digest, size_bytes });
+            match out.iter_mut().find(|p| p.digest == digest) {
+                Some(named) if named.copy.is_none() => named.copy = t.copy,
+                Some(_) => {}
+                None => out.push(PushedToolkit {
+                    digest,
+                    size_bytes,
+                    copy: t.copy,
+                }),
+            }
         }
     }
     Ok(PushedToolkits { toolkits: out })

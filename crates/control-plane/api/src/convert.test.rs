@@ -55,6 +55,18 @@ fn record_of(node: &internal::NodeSandboxRecord) -> public::Sandbox {
 }
 
 #[test]
+fn a_record_whose_node_counts_no_deadline_states_no_expiry() {
+    let mut node = record(
+        ID,
+        "node-a",
+        agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1)),
+    );
+    // What a node states of a row with no running deadline.
+    node.expires_at = i64::MAX;
+    assert_eq!(record_of(&node).expires_at_ms, None);
+}
+
+#[test]
 fn a_paused_record_has_no_expiry_and_warm_stock_is_absent() {
     let mut node = record(
         ID,

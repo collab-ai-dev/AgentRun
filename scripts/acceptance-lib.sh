@@ -42,6 +42,7 @@ ACC_SLOT_FDS=()
 ACC_CLAIM_FD=""
 ACC_BOUNDS=()
 ACC_SCRATCH_BINDS=()
+ACC_EXITING=()
 declare -gA ACC_REMOTE_BIN=()
 
 # The host's native planes and the shape of each.
@@ -1065,7 +1066,8 @@ _acc_signal_wait() {
     (( ${#left[@]} == 0 || $(acc_now_ms) >= deadline )) && break
     sleep 0.2
   done
-  printf '%s\n' ${left[@]+"${left[@]}"}
+  # Nothing at all when none is left: printf with no argument still prints its newline.
+  if (( ${#left[@]} > 0 )); then printf '%s\n' "${left[@]}"; fi
 }
 
 # acc_kill_on_scratch <binary>...: guests outlive their node by design, and so does the remote
@@ -1434,16 +1436,12 @@ _acc_plane_account() {
   printf 'agentrun-net-p%s\n' "$1"
 }
 
-# acc_net_unit_prepare [config] [index]: names the network process's account before any process
-# starts (a running node's configuration check compares a process's start with its file's last
-# change). With ACC_NET_UNIT=1 the plane's account (uid 64980 + plane, made through
-# systemd-sysusers where the host lacks it; it stays on the host) becomes network.native.net_uid.
-acc_net_unit_prepare() {
-  local config="${1:-${ACC_LAST_PLANE_CONFIG:-}}" index="${2:-${ACC_LAST_PLANE_INDEX:-0}}" plane account uid entries
-  [[ "${ACC_NET_UNIT:-0}" == 1 ]] || return 0
-  [[ -n "${config}" ]] || acc_die "acc_net_unit_prepare: no node file (run acc_native_plane first)"
-  [[ "${ACC_SLOT:-}" =~ ^[0-9]+$ ]] || acc_die "acc_net_unit_prepare runs after acc_slot_claim"
-  plane=$(( ACC_SLOT + index ))
+# _acc_plane_account_uid <plane>: the uid of the plane's network account, made through
+# systemd-sysusers (uid 64980 + plane) where the host lacks it; it stays on the host. Every node
+# runs its egress workers as its network account through systemd, which starts a unit only as an
+# account the host has.
+_acc_plane_account_uid() {
+  local plane="$1" account uid entries
   account="$(_acc_plane_account "${plane}")"
   if ! uid="$(id -u "${account}" 2>/dev/null)"; then
     command -v systemd-sysusers >/dev/null 2>&1 || acc_die "the host has no systemd-sysusers to make ${account}"
@@ -1455,6 +1453,20 @@ acc_net_unit_prepare() {
     rm -f -- "${entries:?}"
     uid="$(id -u "${account}" 2>/dev/null)" || acc_die "systemd-sysusers made no account ${account}"
   fi
+  printf '%s\n' "${uid}"
+}
+
+# acc_net_unit_prepare [config] [index]: names the network process's account before any process
+# starts (a running node's configuration check compares a process's start with its file's last
+# change). With ACC_NET_UNIT=1 the plane's account (uid 64980 + plane, made through
+# systemd-sysusers where the host lacks it; it stays on the host) becomes network.native.net_uid.
+acc_net_unit_prepare() {
+  local config="${1:-${ACC_LAST_PLANE_CONFIG:-}}" index="${2:-${ACC_LAST_PLANE_INDEX:-0}}" plane uid
+  [[ "${ACC_NET_UNIT:-0}" == 1 ]] || return 0
+  [[ -n "${config}" ]] || acc_die "acc_net_unit_prepare: no node file (run acc_native_plane first)"
+  [[ "${ACC_SLOT:-}" =~ ^[0-9]+$ ]] || acc_die "acc_net_unit_prepare runs after acc_slot_claim"
+  plane=$(( ACC_SLOT + index ))
+  uid="$(_acc_plane_account_uid "${plane}")" || exit 1
   acc_toml_set "${config}" network.native net_uid "${uid}"
 }
 
@@ -1471,7 +1483,7 @@ _acc_net_unit_text() {
         printf 'ReadWritePaths=%s\n' "${run_dir}/net"
         printf 'Environment=RUST_LOG=%s\n' "${ACC_NET_LOG:-agentrun=info,warn}"
         printf 'StandardOutput=append:%s\nStandardError=append:%s\n' "${log}" "${log}"
-        printf 'TemporaryFileSystem=%s:ro\nBindReadOnlyPaths=-%s/vms\n' "${system_dir}" "${system_dir}"
+        printf 'TemporaryFileSystem=%s:ro\nBindReadOnlyPaths=%s/vms\n' "${system_dir}" "${system_dir}"
         while IFS= read -r data; do
           [[ -n "${data}" && "${data}" != "${system_dir}" ]] && printf 'TemporaryFileSystem=%s:ro\n' "${data}"
         done < <(acc_toml_get "${config}" node data_dirs "[]" \
@@ -1511,6 +1523,11 @@ acc_start_net_unit() {
   mkdir -p "${run_dir}/net" "$(dirname "${log}")"
   chown "${uid}:$(id -g "${account}")" "${run_dir}/net"
   chmod 0700 "${run_dir}/net"
+  # The VMs' directory, as the shipped tmpfiles entry makes it before any unit starts: the unit
+  # binds it over the empty file system it mounts on the system directory, and a unit started
+  # before the control process ever ran would otherwise see no guest's vsock socket.
+  [[ -d "${system_dir}/vms" ]] || install -d -m 0711 "${system_dir}/vms" \
+    || acc_die "cannot make ${system_dir}/vms for the unit ${unit}"
   _acc_net_unit_text "${config}" "${log}" "${dir}/agentrund" "${account}" "${run_dir}" "${system_dir}" \
     > "/run/systemd/system/${unit}"
   systemctl daemon-reload || acc_die "systemctl daemon-reload failed"
@@ -1540,6 +1557,9 @@ acc_stop_net_unit() {
   systemctl stop "${unit}" 2>/dev/null || true
   result="$(systemctl show -p Result --value "${unit}" 2>/dev/null)"
   [[ "${result}" == timeout ]] && status=2
+  # The unit keeps its listeners across a stop: a node stopped for good gives them up here, or
+  # the service manager would hold their ports for a unit no file names.
+  systemctl clean --what=fdstore "${unit}" 2>/dev/null || true
   rm -f -- "/run/systemd/system/${unit:?}"
   systemctl daemon-reload 2>/dev/null || true
   systemctl reset-failed "${unit}" 2>/dev/null || true
@@ -1605,6 +1625,16 @@ acc_stop() {
   wait "${pid}" 2>/dev/null
   _acc_forget "${name}" pid
   return 0
+}
+
+# acc_crash <name>: ends a process with SIGKILL, as a crash or the kernel's memory killer does: it
+# runs none of its shutdown.
+acc_crash() {
+  local name="$1" pid
+  pid="$(_acc_pid_of "${name}")" || return 0
+  mapfile -t _ < <(_acc_signal_wait KILL 10 "${pid}")
+  wait "${pid}" 2>/dev/null
+  _acc_forget "${name}" pid
 }
 
 # acc_stop_checked <name> [secs]: acc_stop, failing the run when the process had to be killed (a
@@ -1879,7 +1909,10 @@ acc_native_net_destroy() {
     done
     while read -r link; do
       if [[ ${#link} -eq 15 && ( "${link}" == "av${tag}"* || "${link}" == "at${tag}"* ) ]]; then
-        ip link delete "${link}" 2>/dev/null || { acc_fail "cannot delete the link ${link}"; failed=1; }
+        # A root end leaves by itself once its namespace's end is gone, which the kernel does
+        # after the namespace's delete returns: only a link still there failed to go.
+        ip link delete "${link}" 2>/dev/null || ! ip link show "${link}" > /dev/null 2>&1 \
+          || { acc_fail "cannot delete the link ${link}"; failed=1; }
       fi
     done < <(ip -o link show 2>/dev/null | awk -F': ' '{ sub(/@.*/, "", $2); print $2 }')
   fi
@@ -1993,6 +2026,42 @@ acc_metrics_url() {
   [[ -n "${listen}" ]] || { echo "${config} names no metrics listener of the ${process} process" >&2; return 1; }
   listen="${listen/0.0.0.0/127.0.0.1}"
   printf 'http://%s\n' "${listen}"
+}
+
+# acc_exit_mark <process...>: notes which of the run's processes run as the teardown begins, and
+# when: each of them owes the exit snapshot of its metrics, written after this mark.
+acc_exit_mark() {
+  local name
+  ACC_EXITING=()
+  [[ -d "${ACC_RUN_DIR:-/nonexistent}" ]] || return 0
+  for name in "$@"; do
+    if acc_alive "${name}"; then ACC_EXITING+=("${name}"); fi
+  done
+  : > "${ACC_RUN_DIR}/exit-mark"
+}
+
+# acc_check_exit_snapshot <process> <what> <file> <report-dir> <family...>: the process wrote the
+# exit snapshot of its metrics to file at the stop the teardown asked, it is a valid exposition,
+# and it declares every family named. A process that did not run as the teardown began owes none.
+acc_check_exit_snapshot() {
+  local name="$1" what="$2" file="$3" dir="$4"
+  shift 4
+  if [[ " ${ACC_EXITING[*]-} " != *" ${name} "* ]]; then
+    acc_note "SKIP ${what}'s exit metrics snapshot: it did not run as the teardown began"
+    return 0
+  fi
+  if [[ ! -s "${file}" || ! "${file}" -nt "${ACC_RUN_DIR}/exit-mark" ]]; then
+    acc_fail "${what} wrote no exit metrics snapshot at ${file}"
+    return 1
+  fi
+  mkdir -p "${dir}/metrics"
+  cp -- "${file}" "${dir}/metrics/${name}-exit.prom"
+  if python3 -I "${ACC_LIB_DIR}/validate-exposition.py" "${file}" "$@" > "${dir}/metrics/${name}-exit.log" 2>&1; then
+    acc_pass "${what} wrote a valid exit metrics snapshot ($(tail -n 1 "${dir}/metrics/${name}-exit.log"))"
+  else
+    acc_fail "${what}'s exit metrics snapshot is not valid: $(tail -n 2 "${dir}/metrics/${name}-exit.log" | tr '\n' ' ')"
+    return 1
+  fi
 }
 
 # acc_ublk_devices [since-epoch]: the host's ublk block devices as "<device>\t<made, epoch>",
@@ -2613,23 +2682,21 @@ acc_slot_node() {
 
 # acc_native_plane <config> [index]: gives a node its plane, the claim's first plane plus index:
 # its policy directory and guest profile, its network account, its marks, its transit pools (a
-# plane above 0) and its metrics ports (19300 + 10 x plane for the remote process, the next for
-# the network process). Dies unless acc_slot_claim ran first: a node takes a native plane only
-# through a claim. Also applies what the environment asks of every node: ACC_POOL_STOCK
-# ("<slots>,<devices>", a lane's small stocks), ACC_NODE_LANDLOCK, ACC_CAPTURE_WRITES and
-# ACC_VMM_LANDLOCK (a step this tree cannot take).
+# plane above 0), its metrics ports (19300 + 10 x plane for the remote process, the next for
+# the network process) and, where the file still names a deployment's address, its peer endpoint
+# on loopback (the port after those). Dies unless acc_slot_claim ran first: a node takes a native
+# plane only through a claim. Also applies what the environment asks of every node: ACC_POOL_STOCK
+# ("<slots>,<devices>", a lane's small stocks, with as many VMM processes as slots),
+# ACC_NODE_LANDLOCK, ACC_CAPTURE_WRITES and ACC_VMM_LANDLOCK (a step this tree cannot take).
 acc_native_plane() {
-  local config="$1" index="${2:-0}" plane prefix uid profile
+  local config="$1" index="${2:-0}" plane prefix uid profile peer
   [[ "${ACC_SLOT_HELD:-0}" == 1 && "${ACC_SLOT:-}" =~ ^[0-9]+$ ]] \
     || acc_die "acc_native_plane before acc_slot_claim: a node takes a native plane only through a claim"
   [[ "${index}" =~ ^[0-9]+$ ]] && (( index < ${ACC_SLOT_COUNT:-1} )) \
     || acc_die "plane index ${index} is outside this run's claim of ${ACC_SLOT_COUNT:-1}"
   plane=$(( ACC_SLOT + index ))
   prefix="$(_acc_plane_prefix "${plane}")"
-  uid=$(( ACC_PLANE_UID_BASE + plane ))
-  if [[ "${ACC_NET_UNIT:-0}" == 1 ]] && id -u "$(_acc_plane_account "${plane}")" >/dev/null 2>&1; then
-    uid="$(id -u "$(_acc_plane_account "${plane}")")"
-  fi
+  uid="$(_acc_plane_account_uid "${plane}")" || exit 1
   profile="$(acc_native_profile)" || exit 1
   mkdir -p "$(dirname "$(realpath -m "${config}")")/egress-policies"
   acc_toml_set "${config}" network.native policy_directory "\"$(dirname "$(realpath -m "${config}")")/egress-policies\""
@@ -2646,6 +2713,11 @@ acc_native_plane() {
   fi
   acc_toml_set "${config}" remote metrics_listen "\"127.0.0.1:$(( 19300 + 10 * plane ))\""
   acc_toml_set "${config}" network metrics_listen "\"127.0.0.1:$(( 19301 + 10 * plane ))\""
+  peer="$(_acc_toml get "${config}" remote_block.range_provider bind_addr "")"
+  if [[ -n "${peer}" && "${peer}" != 127.0.0.1:* ]]; then
+    acc_toml_set "${config}" remote_block.range_provider bind_addr \
+      "\"127.0.0.1:$(( 19302 + 10 * plane ))\""
+  fi
   if [[ -n "${ACC_POOL_STOCK:-}" ]]; then
     local slots="${ACC_POOL_STOCK%%,*}" devices="${ACC_POOL_STOCK##*,}"
     [[ "${slots}" =~ ^[0-9]+$ && "${devices}" =~ ^[0-9]+$ ]] || acc_die "ACC_POOL_STOCK is <slots>,<devices>, not ${ACC_POOL_STOCK}"
@@ -2655,6 +2727,15 @@ acc_native_plane() {
     acc_toml_set "${config}" pool.ublk.disk low_watermark "$(( devices / 2 ))"
     acc_toml_set "${config}" pool.ublk.disk started_high_watermark "$(( devices / 2 ))"
     acc_toml_set "${config}" pool.ublk.memory low_watermark "$(( devices / 2 ))"
+    # And at most as many VMM processes made ahead as slots, with their leaves: the node's own
+    # depth, made for a node alone on its host, is thousands of processes for each node of a
+    # lane. A smaller depth the drill chose (none, to count its VMMs) stays.
+    local key depth
+    for key in low_watermark high_watermark ready_leaves; do
+      depth="$(acc_toml_get "${config}" pool.process "${key}" "${slots}")"
+      [[ "${depth}" =~ ^[0-9]+$ ]] && (( depth <= slots )) && continue
+      acc_toml_set "${config}" pool.process "${key}" "${slots}"
+    done
   fi
   [[ -n "${ACC_NODE_LANDLOCK:-}" ]] && acc_toml_set "${config}" node landlock "\"${ACC_NODE_LANDLOCK}\""
   [[ -n "${ACC_CAPTURE_WRITES:-}" ]] && acc_toml_set "${config}" vmm capture_writes "\"${ACC_CAPTURE_WRITES}\""

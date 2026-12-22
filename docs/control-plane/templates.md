@@ -76,7 +76,9 @@ placeholders.
 | `DELETE .../{name}?version=N` | The owner deletes a superseded version's artifact; the latest version and the version a startup restore resolves to are `409`; the row stays, so `N` is never reused |
 
 The name holds its latest version's artifact and each startup checkpoint a restore of the name resolves to; the store's reference rule
-refuses an owner's delete of a held artifact. Nothing deletes a version on its own.
+refuses an owner's delete of a held artifact. Nothing deletes a version on its own. A version whose artifact is being deleted is gone to
+its readers at once: it reads `404` and no list names it, while its row keeps the number. A name holds the startup checkpoints of the one
+version a restore of the name resolves to, so a superseded version's checkpoint can be deleted once a later version has its own.
 
 ## Startup checkpoints
 
@@ -283,8 +285,8 @@ replica last heard the nodes) and `last_failure`.
 | Warm controller in the admin worker | Each round, for a shortfall, a renewal or a retirement | Derived from the tenure epoch and a counter |
 
 A stock create acquires quota as any create does, is placed best effort (one direct attempt, never queued, only while the domain's pressure is
-low), ranked so that a node at its warm ceiling comes last and the least stock of the key first (counting this replica's own picks in the same
-beat), and a node past its ceiling refuses `warm_ceiling`. Under pressure a stock create answers `capacity_unavailable` (stock waits for a calm
+low), ranked so that a node at its warm ceiling comes last and the least stock of the key first (counting this replica's own picks and takes that no
+report shows yet), and a node past its ceiling refuses `warm_ceiling`. Under pressure a stock create answers `capacity_unavailable` (stock waits for a calm
 cell). The controller retires surplus by ID only, from a fresh listing (at most 1,024 a listing, 64 IDs a kill), and a node ends a sandbox only
 while it is unclaimed idle stock ([node/warm-stock.md](../node/warm-stock.md#warm-kill)).
 

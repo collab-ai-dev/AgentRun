@@ -221,6 +221,17 @@ pub fn decide(
     }
 }
 
+/// The sandboxes a complete, fresh look at the node shows left to leave it; none with no such
+/// look.
+fn left(view: Option<&NodeView>, now_ms: i64) -> Option<u64> {
+    let roster = view?.fresh_roster(now_ms)?;
+    let left = roster
+        .iter()
+        .filter(|s| rule(s.state) != Rule::Stays)
+        .count();
+    Some(left as u64)
+}
+
 /// The migrations this process started for each evacuating incarnation.
 #[derive(Debug, Default)]
 pub struct EvacuationMemory {
@@ -327,10 +338,11 @@ pub async fn run<P: Ports>(
                 row.observed_at,
                 row.admission_open_since,
             ),
+            // The row ends with what the look that ended it saw left.
             Decision::End(state) => (
                 state,
                 Vec::new(),
-                row.remaining,
+                left(view, now).or(row.remaining),
                 Some(now),
                 row.admission_open_since,
             ),

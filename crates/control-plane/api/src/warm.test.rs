@@ -413,7 +413,7 @@ mod restore {
     use parking_lot::Mutex;
     use serde_json::json;
 
-    use super::super::{StockCounts, WarmParts, frozen_of};
+    use super::super::{Refills, StockCounts, WarmParts, frozen_of, wanted_stock};
     use crate::catalog::Catalog;
     use crate::clock::ManualClock;
     use crate::config::ClassLimits;
@@ -457,6 +457,8 @@ mod restore {
     struct Recorder {
         held: Mutex<Vec<WarmHeld>>,
         placed: Mutex<Vec<PlaceRequest>>,
+        /// The takes counted, each with how many placements came before it.
+        taken: Mutex<Vec<(WarmHeld, usize)>>,
     }
 
     impl Placer for Recorder {
@@ -490,10 +492,15 @@ mod restore {
         fn warm_stock(&self, _tenant: TenantId) -> Vec<WarmHeld> {
             self.held.lock().clone()
         }
+
+        fn stock_taken(&self, _tenant: TenantId, held: &WarmHeld) {
+            let placed = self.placed.lock().len();
+            self.taken.lock().push((held.clone(), placed));
+        }
     }
 
     struct Fixture {
-        boundary: CreateBoundary,
+        boundary: Arc<CreateBoundary>,
         transport: Arc<Scripted>,
         placer: Arc<Recorder>,
         caller: TenantCaller,
@@ -592,9 +599,13 @@ mod restore {
             Arc::new(clock),
         )
         .unwrap()
-        .with_warm(WarmParts { policies, client });
+        .with_warm(WarmParts {
+            policies,
+            client,
+            refills: Arc::default(),
+        });
         Fixture {
-            boundary,
+            boundary: Arc::new(boundary),
             transport,
             placer,
             caller: TenantCaller {
@@ -734,6 +745,58 @@ mod restore {
 
     fn startup_restore() -> serde_json::Value {
         json!({"source": {"kind": "restore", "from": {"kind": "startup"}, "template": TEMPLATE}})
+    }
+
+    #[test]
+    fn a_take_seeds_one_refill_while_the_stock_is_short() {
+        const SECOND: u64 = 1_000_000_000;
+        let tenant = TenantId::parse(TENANT).unwrap();
+        let refills = Refills::default();
+        // Three takes of a whole stock of three, before any report shows one: three refills.
+        let places: Vec<_> = (0..3)
+            .map(|n| refills.taken(tenant, "k", 3, 3, n).expect("a refill"))
+            .collect();
+        // A report that shows two of the refills already leaves the fourth take one short.
+        assert!(refills.taken(tenant, "k", 2, 3, SECOND).is_some());
+        // Stock above the count by a duplicate is not replaced; another key counts alone.
+        assert!(refills.taken(tenant, "k", 9, 3, SECOND).is_none());
+        assert!(refills.taken(tenant, "other", 1, 1, SECOND).is_some());
+        // Past the window the reports alone say what the stock is.
+        assert!(refills.taken(tenant, "k", 4, 3, 7 * SECOND).is_none());
+        assert!(refills.taken(tenant, "k", 3, 3, 13 * SECOND).is_some());
+        drop(places);
+    }
+
+    #[test]
+    fn a_replica_builds_a_bounded_number_of_refills_at_once() {
+        let tenant = TenantId::parse(TENANT).unwrap();
+        let refills = Refills::default();
+        let places: Vec<_> = (0..80)
+            .filter_map(|_| refills.taken(tenant, "k", 0, 100, 0))
+            .collect();
+        assert_eq!(places.len(), super::super::REFILLS_AT_ONCE);
+        drop(places);
+        assert!(refills.taken(tenant, "k", 0, 100, 0).is_some());
+    }
+
+    #[test]
+    fn a_profile_wants_its_frozen_count_under_the_frozen_key() {
+        let mut profile = restore_profile(None);
+        profile.count = 3;
+        assert_eq!(
+            (wanted_stock(&profile, false), wanted_stock(&profile, true)),
+            (3, 0)
+        );
+        profile.frozen_count = Some(1);
+        assert_eq!(
+            (wanted_stock(&profile, false), wanted_stock(&profile, true)),
+            (2, 1)
+        );
+        profile.frozen_count = Some(9);
+        assert_eq!(
+            (wanted_stock(&profile, false), wanted_stock(&profile, true)),
+            (0, 3)
+        );
     }
 
     #[tokio::test]
@@ -1098,7 +1161,70 @@ mod restore {
         assert!(take["live_fs"].is_object());
         assert!(
             fixture.placer.placed.lock().is_empty(),
-            "a take places nothing"
+            "a take places nothing before it answers"
         );
+        // The profile keeps two and held one: the take's replacement is built at once, under the
+        // operation that follows the take's.
+        for _ in 0..200 {
+            if !fixture.placer.placed.lock().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let placed = fixture.placer.placed.lock().clone();
+        assert_eq!(placed.len(), 1, "one replacement");
+        assert_eq!(
+            *fixture.placer.taken.lock(),
+            [(fixture.placer.held.lock()[0].clone(), 0)],
+            "the take is counted before its replacement is placed"
+        );
+        let operation =
+            OperationId::from_uuid(Uuid::parse(take["operation_id"].as_str().unwrap()).unwrap());
+        assert_eq!(placed[0].operation, OperationId::warm_refill(operation, 0));
+        assert_eq!(
+            placed[0].warm_key.as_ref().map(|key| key.as_str()),
+            Some(running.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_take_of_a_profile_whose_stock_is_whole_without_it_builds_nothing() {
+        let mut source = restore_profile(None);
+        source.count = 1;
+        let fixture = fixture(vec![source]);
+        fixture.transport.answer(
+            STORE,
+            "GET",
+            LATEST,
+            200,
+            version(&[(1, 1, class("t2"), true)]),
+        );
+        fixture.placer.held.lock().push(WarmHeld {
+            node: node_key(),
+            key: restore_key(&checkpoint(1), 1, None),
+            ready: 1,
+            creating: 1,
+        });
+        let taken = SandboxId::create_attempt(
+            fixture.caller.tenant,
+            OperationId::new_create(),
+            InstanceId::from_uuid(instance()),
+            NodeTag::parse("node0001").unwrap(),
+        );
+        fixture.transport.answer(
+            NODE,
+            "POST",
+            TAKE,
+            200,
+            json!({"outcome": "taken",
+                "sandbox": record(&taken.to_string(), "nodea", instance()), "error": null}),
+        );
+        fixture
+            .boundary
+            .create(&fixture.caller, create(startup_restore()))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(fixture.placer.placed.lock().is_empty());
     }
 }

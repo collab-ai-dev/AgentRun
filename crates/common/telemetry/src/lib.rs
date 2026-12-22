@@ -20,6 +20,8 @@
 //!   failed operation reports too; with `perf=debug` it logs one line of its timed parts.
 //! - **The `/metrics` listener** ([`MetricsListener`], [`metrics_router`]): a process's registry
 //!   served on its own address, TCP or a private Unix socket. Encoding is `agentrun-metrics`'s.
+//! - **The export to files** ([`ExportSection`], [`finish_export`]): what a configuration states
+//!   of it, and its end at a stop, which it never fails.
 //!
 //! A process declares its own families; this crate gives them their types.
 
@@ -27,6 +29,7 @@
 
 mod error;
 mod events;
+mod export;
 mod failure;
 mod listener;
 mod log;
@@ -37,6 +40,7 @@ mod request;
 pub use agentrun_identity::RequestId;
 pub use error::Error;
 pub use events::{EVENTS_TOTAL, EdgeEvent, EventSeries};
+pub use export::{DEFAULT_PERIODIC_INTERVAL_SECS, ExportSection, PeriodicSection, finish_export};
 pub use failure::{FailureNote, FailureTracker, LogRate, Recovery};
 pub use listener::{MetricsAddress, MetricsListener, metrics_router, render_metrics};
 pub use log::{LogFormat, LogGuard, LogStyle, LogWriter, init};

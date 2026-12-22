@@ -36,7 +36,7 @@ fn unix_milliseconds_round_trip() {
 fn a_lease_of_ours_with_its_ttl_is_held() {
     let now = SystemTime::now();
     let ttl = Duration::from_secs(60);
-    let verdict = judge(&lease("c1", 7, now + ttl), "c1", ttl, now);
+    let verdict = judge(&lease("c1", 7, now + ttl), "c1", ttl, now, now);
     assert_eq!(
         verdict,
         Claimed::Held(HeldTenure {
@@ -50,6 +50,7 @@ fn a_lease_of_ours_with_its_ttl_is_held() {
         "c1",
         ttl,
         now,
+        now,
     );
     assert!(matches!(within, Claimed::Held(_)));
 }
@@ -59,7 +60,7 @@ fn another_holders_lease_is_not_held() {
     let now = SystemTime::now();
     let ttl = Duration::from_secs(60);
     assert_eq!(
-        judge(&lease("c2", 8, now + ttl), "c1", ttl, now),
+        judge(&lease("c2", 8, now + ttl), "c1", ttl, now, now),
         Claimed::Other {
             holder: "c2".to_owned(),
             fence: 8
@@ -72,11 +73,11 @@ fn a_lease_whose_time_disagrees_with_this_clock_is_refused() {
     let now = SystemTime::now();
     let ttl = Duration::from_secs(60);
     assert!(matches!(
-        judge(&lease("c1", 1, now + ttl * 2), "c1", ttl, now),
+        judge(&lease("c1", 1, now + ttl * 2), "c1", ttl, now, now),
         Claimed::Skewed { remaining: Some(_) }
     ));
     assert!(matches!(
-        judge(&lease("c1", 1, now + ttl / 2), "c1", ttl, now),
+        judge(&lease("c1", 1, now + ttl / 2), "c1", ttl, now, now),
         Claimed::Skewed { .. }
     ));
     assert_eq!(
@@ -84,8 +85,42 @@ fn a_lease_whose_time_disagrees_with_this_clock_is_refused() {
             &lease("c1", 1, now - Duration::from_secs(1)),
             "c1",
             ttl,
+            now,
             now
         ),
+        Claimed::Skewed { remaining: None }
+    );
+}
+
+#[test]
+fn a_slow_answer_is_not_a_clock_that_differs() {
+    let asked = SystemTime::now();
+    let ttl = Duration::from_secs(60);
+    let secs = Duration::from_secs;
+    // The store stamped the lease at once, or just before its answer came 20 s later: either way
+    // the lease is held until the TTL after the send.
+    for stamped_after in [Duration::ZERO, secs(20)] {
+        let answer = lease("c1", 7, asked + stamped_after + ttl);
+        let verdict = judge(&answer, "c1", ttl, asked, asked + secs(20));
+        let Claimed::Held(held) = verdict else {
+            panic!("refused a slow answer: {verdict:?}");
+        };
+        assert!(
+            held.lease_until <= asked + ttl,
+            "it never outlasts the store's"
+        );
+        assert!(held.lease_until > asked + ttl - Duration::from_millis(2));
+    }
+    // The clocks are still compared, whatever the answer took.
+    for until in [asked + ttl + secs(23), asked + ttl - secs(3)] {
+        assert!(matches!(
+            judge(&lease("c1", 7, until), "c1", ttl, asked, asked + secs(20)),
+            Claimed::Skewed { .. }
+        ));
+    }
+    // An answer that took the whole lease holds nothing.
+    assert_eq!(
+        judge(&lease("c1", 7, asked + ttl), "c1", ttl, asked, asked + ttl),
         Claimed::Skewed { remaining: None }
     );
 }

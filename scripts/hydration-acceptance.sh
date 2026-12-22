@@ -302,6 +302,21 @@ log_count() { # <log> <extended regular expression>
   acc_log_plain "$1" | grep -cE -- "$2" || true
 }
 keeper_ends() { log_count "${node_log}" "a keeper ended a run|a backing was lost; its run ends"; }
+# The node links the memory image of a checkpoint it made as a flat image of its chain, and a
+# chain it holds as a flat image makes no memory fill: its objects are redundant there. It finds
+# an image file gone at its next offer of it, which is then a miss.
+lose_flat_images() { # <step>: deletes the image file of every flat memory image; the entries stay
+  local entry dir name lost=0
+  for entry in "${data}"/flat-memory/*/entry.json; do
+    [[ -f ${entry} ]] || continue
+    dir=$(dirname "${entry}")
+    name=$(jq -r '.image // empty' "${entry}" 2>/dev/null)
+    [[ -n ${name} && -f ${dir}/${name} ]] || continue
+    rm -f "${dir:?}/${name:?}"
+    lost=$((lost + 1))
+  done
+  acc_note "$1: ${lost} flat memory image(s) the node linked from its own checkpoint are deleted"
+}
 await_value() { # <description> <expected> <seconds> <command...>: polls each second until it prints the value
   local description="$1" expected="$2" seconds="$3" got="" deadline
   shift 3
@@ -458,6 +473,11 @@ publish() { # <label>: the label's checkpoint, published to the store
           return 1
           ;;
       esac
+      # A blocked step waits for an operator: nothing this drill does will move it.
+      if [[ $(jq -r '.failure.class // empty' "${ops}/${label}.publication.part" 2>/dev/null) == blocked ]]; then
+        acc_fail "${label}: the publication is blocked while ${phase}: $(jq -r '.failure.reason' "${ops}/${label}.publication.part")"
+        return 1
+      fi
     fi
     sleep 1
   done
@@ -540,7 +560,9 @@ start_node() {
 # beside a live one would contend for the same backings.
 start_remote() {
   local running i
-  running=$(cat "${run_dir}/node-remote.pid" 2>/dev/null)
+  # The record holds the pid and its start time: the library reads it, and a pid another
+  # process took since reads as none.
+  running=$(_acc_pid_of node-remote 2>/dev/null)
   for ((i = 0; i < 40; i++)); do
     [[ -n ${running} ]] && kill -0 "${running}" 2>/dev/null || break
     sleep 0.25
@@ -557,7 +579,7 @@ start_remote() {
 }
 remote_pid() { # the running remote process
   local pid
-  pid=$(cat "${run_dir}/node-remote.pid" 2>/dev/null)
+  pid=$(_acc_pid_of node-remote 2>/dev/null)
   [[ -n ${pid} ]] || pid=$(pager_pid "${restored}")
   echo "${pid}"
 }
@@ -702,6 +724,7 @@ write_node_file() {
   acc_toml_set "${f}" network.ingress transport '"loopback-cleartext"'
   acc_toml_drop "${f}" network.ingress.tls
   acc_toml_set "${f}" network internal_allow_file "\"${config_dir}/internal-allow.list\""
+  acc_toml_set "${f}" network.audit file "\"${run_dir}/net/egress-audit.jsonl\""
   acc_toml_set "${f}" remote_block sparse_cache_dir "\"${data}/sparse-chunks\""
   acc_toml_set "${f}" remote_block.range_provider enabled false
   acc_toml_drop "${f}" capacity.disk.volumes
@@ -793,6 +816,7 @@ step_1() {
   # What follows reads only what a node that never saw this checkpoint could.
   find "${artifacts}/published/objects" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null
   acc_note "step 1: every object this node wrote under the published objects is deleted"
+  lose_flat_images "step 1"
   # Whichever the template is, the disk leaves the node as a chain.
   digest=$(jq -r '.rootfs_chain.document_digest // empty' "${ops}/first.published.json")
   if [[ ${digest} == sha256:* ]]; then
@@ -928,7 +952,11 @@ step_4() {
 step_5() {
   acc_note "step 5: its origin goes away"
   local fresh pager worker
-  if docker pause "${store_name}" >> "${cli_log}" 2>&1; then
+  # A loaded host can miss the runtime's 10 s bound on freezing the store's cgroup: asked again,
+  # the freeze that was under way has landed or lands.
+  if docker pause "${store_name}" >> "${cli_log}" 2>&1 \
+    || { sleep 2; docker pause "${store_name}" >> "${cli_log}" 2>&1; } \
+    || [[ "$(docker inspect -f '{{.State.Paused}}' "${store_name}" 2>> "${cli_log}")" == true ]]; then
     store_paused=1
     acc_pass "step 5: the store is paused"
   else

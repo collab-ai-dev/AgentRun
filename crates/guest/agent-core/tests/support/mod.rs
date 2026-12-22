@@ -32,8 +32,10 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
 use tokio::sync::{Notify, mpsc, oneshot};
 
-/// How long a test waits for any one frame.
-pub const WAIT: Duration = Duration::from_secs(10);
+/// How long a test waits for any one frame. A frame can stand behind the agent's disk sync (an
+/// atomic upload commits with one), which a loaded host's disk holds for tens of seconds: the
+/// bound is spent only by a test that fails, so it is generous.
+pub const WAIT: Duration = Duration::from_secs(90);
 
 /// An answer as the wire spells it: its name and its payload, for a test to read.
 #[derive(Clone, Debug, PartialEq)]

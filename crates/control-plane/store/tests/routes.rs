@@ -2129,6 +2129,26 @@ async fn templates_are_registered_read_distributed_and_deleted_by_version() {
         )
         .await;
     assert_eq!(v1.expect(200)["state"], "deleting");
+    // A deleted version keeps its number and nothing else: it is not read and not listed.
+    h.get(
+        &format!("/internal/v1/templates/{t}/base?reader={t}&version=1"),
+        API,
+    )
+    .await
+    .refused(404, "not_found");
+    let left = h
+        .get(
+            &format!("/internal/v1/templates/{t}/base/versions?reader={t}&limit=10"),
+            API,
+        )
+        .await;
+    let left: Vec<u64> = left.expect(200)["templates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["version"].as_u64().unwrap())
+        .collect();
+    assert_eq!(left, vec![2]);
     h.delete(&format!("/internal/v1/templates/{t}/base"), API)
         .await
         .refused(400, "invalid_request");
@@ -2336,6 +2356,115 @@ async fn a_startup_checkpoint_is_recorded_on_its_version_per_class() {
     .refused(409, "lifecycle_conflict");
 }
 
+/// A ready startup checkpoint of `owner`, staged under operation `n`.
+async fn ready_startup(h: &Harness, owner: &str, n: u128) -> String {
+    let a = node("node-a", 1);
+    let startup = format!(
+        "art1-{owner}-{}",
+        agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(
+            0x0190_0000_0000_7000_8000_0000_0000_0f00 + n
+        ))
+    );
+    let mut staged = stage(&startup, op(n), "snapshot");
+    staged["tenant_id"] = json!(owner);
+    h.post("/internal/v1/artifacts", ADMIN, staged)
+        .await
+        .expect(201);
+    h.post(
+        &format!("/internal/v1/artifacts/{startup}:seal"),
+        ADMIN,
+        seal(op(n), &a),
+    )
+    .await
+    .expect(200);
+    h.post(
+        &format!("/internal/v1/artifacts/{startup}:ready"),
+        ADMIN,
+        ready(&startup, op(n), &format!("startup-{n}")),
+    )
+    .await
+    .expect(200);
+    startup
+}
+
+fn startup_record(owner: &str, template: &str, startup: &str) -> Value {
+    json!({
+        "owner": owner,
+        "template": template,
+        "startup": {
+            "artifact_id": startup,
+            "vcpus": 1,
+            "mem_mib": 512,
+            "network": {"egress_mode": "native", "adapter_profile_version": 1},
+            "class": {"restore_format": {"family": "firecracker", "revision": 1}, "cpu_template": "t1"},
+            "built_at": START_MS,
+            "producer": "start"
+        }
+    })
+}
+
+#[tokio::test]
+async fn the_name_holds_only_the_startup_checkpoints_its_restore_resolves_to() {
+    let h = Harness::new();
+    let t = tenant(&h, "acme").await;
+    let (v1, v2) = (template_artifact(&t, 1), template_artifact(&t, 2));
+    for (artifact, origin) in [(&v1, "o1"), (&v2, "o2")] {
+        h.post(
+            "/internal/v1/templates",
+            API,
+            registration(&t, "base", artifact, origin),
+        )
+        .await
+        .expect(201);
+    }
+    let first = ready_startup(&h, &t, 21).await;
+    h.post(
+        "/internal/v1/templates:startup",
+        ADMIN,
+        startup_record(&t, &v1, &first),
+    )
+    .await
+    .expect(200);
+    // The latest version has no checkpoint: a restore of the name takes version 1's.
+    h.delete(
+        &format!("/internal/v1/artifacts/{first}?tenant_id={t}"),
+        API,
+    )
+    .await
+    .refused(409, "lifecycle_conflict");
+    let second = ready_startup(&h, &t, 22).await;
+    h.post(
+        "/internal/v1/templates:startup",
+        ADMIN,
+        startup_record(&t, &v2, &second),
+    )
+    .await
+    .expect(200);
+    // Version 2 is prepared: the name restores it, and version 1's checkpoint is its owner's
+    // to delete.
+    h.delete(
+        &format!("/internal/v1/artifacts/{second}?tenant_id={t}"),
+        API,
+    )
+    .await
+    .refused(409, "lifecycle_conflict");
+    h.delete(
+        &format!("/internal/v1/artifacts/{first}?tenant_id={t}"),
+        API,
+    )
+    .await
+    .expect(200);
+    let gone = h
+        .get(&format!("/internal/v1/artifacts/{first}"), ADMIN)
+        .await;
+    assert_eq!(gone.expect(200)["state"], "deleting");
+    let catalog = h.get("/internal/v1/template-catalog", API).await;
+    assert_eq!(
+        catalog.expect(200)["entries"][0]["ready_snapshot"]["record"]["version"],
+        2
+    );
+}
+
 // ---- toolkits and tools releases
 
 fn image(arch: &str, d: &str) -> Value {
@@ -2412,6 +2541,52 @@ async fn tools_releases_are_staged_activated_and_retired() {
     )
     .await
     .refused(403, "forbidden");
+}
+
+#[tokio::test]
+async fn a_pushed_toolkit_names_the_copy_its_build_stored() {
+    let h = Harness::new();
+    let id = artifact_id(33);
+    let mut body = stage(&id, op(33), "toolkit");
+    body["toolkit"] = json!({"owner": {"uid": 0, "gid": 0}, "pushed": true});
+    h.post("/internal/v1/artifacts", API, body)
+        .await
+        .expect(201);
+    // A build stores its image as a physical copy and answers the copy's key.
+    let copy = "0190d0b1000070008000000000000033";
+    let key = format!("objects/{}.{copy}", digest("kit"));
+    let settled = h
+        .post(
+            &format!("/internal/v1/toolkits/{id}:ready"),
+            ADMIN,
+            json!({"operation_id": op(33).to_string(), "digest": digest("kit"), "size_bytes": 8192, "origin": key}),
+        )
+        .await;
+    assert_eq!(settled.expect(200)["copy"], copy);
+    // The origin is read only at a copy: what a node is pushed, and what a start is handed
+    // from the catalog, name it.
+    let images = h.get("/internal/v1/toolkits/pushed", ADMIN).await;
+    assert_eq!(
+        images.expect(200)["toolkits"],
+        json!([{"digest": digest("kit"), "size_bytes": 8192, "copy": copy}])
+    );
+    let catalog = h.get("/internal/v1/toolkits", API).await;
+    assert_eq!(catalog.expect(200)["toolkits"][0]["copy"], copy);
+    // A key that is no copy of the image names none.
+    let other = artifact_id(34);
+    let mut body = stage(&other, op(34), "toolkit");
+    body["toolkit"] = json!({"owner": {"uid": 0, "gid": 0}, "pushed": false});
+    h.post("/internal/v1/artifacts", API, body)
+        .await
+        .expect(201);
+    let settled = h
+        .post(
+            &format!("/internal/v1/toolkits/{other}:ready"),
+            ADMIN,
+            json!({"operation_id": op(34).to_string(), "digest": digest("other"), "size_bytes": 1, "origin": key}),
+        )
+        .await;
+    assert!(settled.expect(200).get("copy").is_none());
 }
 
 #[tokio::test]

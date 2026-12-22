@@ -39,17 +39,23 @@ start where it cannot. An agent whose kernel has no pidfd refuses to start.
 
 5. Where the command line names `agentrun_reclaim_min_age_ms`, start one DAMON context through
 `/sys/kernel/mm/damon/admin`: page out file pages untouched for that age, anonymous pages left alone, over every
-`System RAM` range of `/proc/iomem` (ranges at most 1 GiB apart taken as one), with the node's quotas and watermarks
+`System RAM` range of `/proc/iomem`, at any depth of the map (ranges at most 1 GiB apart taken as one), with the node's quotas and watermarks
 and the reclaim module's own intervals (sample 5 ms, aggregate 100 ms, update 1 s; 50 ms / 1 s and 200 ms / 4 s stored
 4 to 6 % fewer pages and were judged no help). A kernel without DAMON sysfs runs no reclaim, and the agent starts. Then
 start the **reclaim pacer**. It takes whichever reclaim runs: this context where one runs, otherwise the kernel's
-reclaim module where it is enabled. It looks every 30 s on the blocking pool, off every request's path. A running
+reclaim module where it is enabled or where a `stop_reclaim` of this agent stopped it (a capture may stop the module
+before the pacer's first look, and the restored guest's pacer has then never seen it run: the stop's mark travels in
+the snapshot beside the floor). A module the agent never saw run and never stopped is left as the kernel's command
+line set it. It looks every 30 s on the blocking pool, off every request's path. A running
 reclaim stops once it has run for at least its minimum age plus two looks, and two looks in a row each gave back
 less than 8 MiB (the context's reclaimed bytes, or the scheme's applied bytes after a stats update). A stopped
 reclaim keeps its **floor**, the lowest `Active(file) + Inactive(file)` of `/proc/meminfo` seen since the stop, and
 starts again when file pages reach 16 MiB above the floor, unless a `stop_reclaim` holds it. A stop or start that
 fails changes nothing, and the next look tries again; the agent logs the first failure once. A stopped reclaim keeps
-its configuration: an age or a range given to it meanwhile is written and takes effect at its start. The pacer's
+its configuration: an age or a range given to it meanwhile is written and takes effect at its start. A restore
+seed's age goes to the reclaim the pacer takes: the context's scheme, committed while it runs, or the module's
+`min_age`, committed with `commit_inputs` while it runs; a seed's age starts a context only where no reclaim was
+taken. The pacer's
 state lives in guest memory, so a snapshot carries it to every restored guest. Measured (M-55): the third idle pause's memory layer 41.0 to 31.0 MiB and 21.7 to
 11.7 MiB; a stop costs 0.6 to 1.1 ms, a start 51 to 63 us.
 
@@ -377,7 +383,7 @@ what an earlier boot left; a restore runs the same agent on.
 | Request | What the agent does |
 |---|---|
 | `SetOnlineVcpus` | Brings online CPUs to `count` (1 to 32): onlines the lowest offline or offlines the highest online, one at a time, never CPU 0, reading the online mask again after each write, at most 10 s a write on a thread of its own |
-| `SetOnlineMemory` | Waits (every 5 ms, at most 10 s) until `plugged_mib` of plugged memory is online (`System RAM (virtio_mem)` ranges); then commits every range to the DAMON context it runs, raises `/dev/shm` to a quarter of the memory now (never lowers it; a size the command line named stays), and writes `memory.max` of `user` again, and in a sentry guest its `memory.high`. `/run` keeps its 64 MiB and `/tmp` is a directory of the disk |
+| `SetOnlineMemory` | Waits (every 5 ms, at most 10 s) until `plugged_mib` of plugged memory is online: `System RAM (virtio_mem)` ranges of `/proc/iomem`, which lie one level down, inside the range of the device that plugs them, each in memory blocks whose `state` under `/sys/devices/system/memory` reads `online` (the kernel names a range when it adds its block, before the block's pages count to `MemTotal`; a guest whose block size does not read is asked its map alone). It then commits every `System RAM` range, the plugged ones included, to the DAMON context it runs (a context the pacer stopped has its regions written and starts again over them), raises `/dev/shm` to a quarter of the memory now (never lowers it; a size the command line named stays), and writes `memory.max` of `user` again, and in a sentry guest its `memory.high`. `/run` keeps its 64 MiB and `/tmp` is a directory of the disk |
 
 The host's cap on a resizable VM's vCPU threads bounds its CPU, so root in the guest gains nothing by onlining CPUs itself; a guest can
 use only the memory its VMM plugged ([lifecycle/resize.md](../lifecycle/resize.md)).

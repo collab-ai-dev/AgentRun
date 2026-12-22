@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use agentrun_node_channel::remote::v1;
 use serde_json::json;
+use snafu::IntoError as _;
 
 use super::*;
 use crate::testkit::{Checkpoint, artifact, operation};
@@ -86,6 +87,7 @@ fn a_send_order_and_a_publish_request_decode() {
         manifest_digest: digest,
         uploads: BTreeMap::from([("objects/x".to_owned(), "up-1".to_owned())]),
         peers_only: false,
+        granted: Vec::new(),
     });
     let request = v1::Publish {
         fence: 7,
@@ -134,4 +136,24 @@ fn outcomes_are_tagged_and_kept_with_their_fence() {
     let text = serde_json::to_string(&failed).unwrap();
     assert!(text.contains("\"class\":\"retryable\""), "{text}");
     assert!(text.contains("\"open\":{\"k\":\"u\"}"), "{text}");
+}
+
+#[test]
+fn a_failed_step_s_reason_names_what_caused_it() {
+    let refused = agentrun_artifact_format::DiskChainDocument::decode(b"{}").unwrap_err();
+    let cause = refused.to_string();
+    let error = crate::error::FormatSnafu {
+        what: "a disk chain document",
+    }
+    .into_error(refused);
+    let PublicationOutcome::Failed { class, reason, .. } =
+        PublicationOutcome::failed(&error, BTreeMap::new())
+    else {
+        panic!("a failed step answers its failure");
+    };
+    assert_eq!(class, FailureClass::Blocked);
+    assert_eq!(
+        reason,
+        format!("a disk chain document breaks its portable format: {cause}")
+    );
 }

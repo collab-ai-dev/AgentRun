@@ -10,6 +10,8 @@
 //!   lease finds the image offered and present, or fails; an eviction takes only an image no
 //!   lease holds and no other name links (evicting it would free nothing).
 //! - An image that is not offered goes with its last lease.
+//! - An image whose file another hand removed is a miss: the offer or the lease that finds it
+//!   gone stops offering it, so a start plans its next source instead of failing on a name.
 //! - An image goes by a rename under the lock to a name no entry has, then by its removal after
 //!   the lock: a crash between the two leaves a name the next reconcile removes.
 
@@ -139,6 +141,30 @@ impl State {
             .map(|image| u64::from(image.leases))
             .sum();
         held + self.adopted.values().map(|n| u64::from(*n)).sum::<u64>()
+    }
+
+    /// Whether the offered image `id` lost its file since the catalog indexed it. A file that
+    /// cannot be read for any other reason stays offered.
+    fn gone(&self, id: ImageId) -> bool {
+        let Some(image) = self.images.get(&id).filter(|image| image.offered) else {
+            return false;
+        };
+        let Some(entry) = &image.entry else {
+            return false;
+        };
+        fs::symlink_metadata(entry.image_path(&image.dir))
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    }
+
+    /// Stops offering image `id`, whose file is gone. One no lease holds leaves the catalog, and
+    /// the answer is what to remove after the lock; a held one goes with its last lease.
+    fn forget(&mut self, id: ImageId) -> Option<PathBuf> {
+        let image = self.images.get_mut(&id)?;
+        image.offered = false;
+        if image.leases > 0 {
+            return None;
+        }
+        self.images.remove(&id).map(|image| bury(&image.dir, id))
     }
 }
 
@@ -344,43 +370,69 @@ impl FlatCatalog {
     }
 
     fn offer_among(&self, generations: &[GenerationNames], root: Option<&Path>) -> Option<Offer> {
-        let state = self.state.lock();
-        state.reconciled?;
-        state
-            .images
-            .iter()
-            .filter(|(_, image)| image.offered)
-            .filter(|(_, image)| root.is_none_or(|root| image.dir.starts_with(root)))
-            .filter_map(|(id, image)| {
-                let entry = image.entry.as_ref()?;
-                generations
-                    .starts_with(&entry.generations)
-                    .then_some((id, image, entry))
-            })
-            // The longest prefix, and of equal ones the lowest ID.
-            .max_by(|(a_id, _, a), (b_id, _, b)| {
-                a.generations
-                    .len()
-                    .cmp(&b.generations.len())
-                    .then_with(|| b_id.cmp(a_id))
-            })
-            .map(|(id, image, entry)| Offer {
-                id: *id,
-                image: entry.image_path(&image.dir),
-                length: entry.length,
-                generations: entry.generations.len(),
-                read_first: entry.read_first.clone(),
-                part: None,
-                remote: None,
-                under_hold: false,
-            })
+        let mut graves = Vec::new();
+        let offer = {
+            let mut state = self.state.lock();
+            state.reconciled?;
+            loop {
+                let chosen = state
+                    .images
+                    .iter()
+                    .filter(|(_, image)| image.offered)
+                    .filter(|(_, image)| root.is_none_or(|root| image.dir.starts_with(root)))
+                    .filter_map(|(id, image)| {
+                        let entry = image.entry.as_ref()?;
+                        generations
+                            .starts_with(&entry.generations)
+                            .then_some((id, image, entry))
+                    })
+                    // The longest prefix, and of equal ones the lowest ID.
+                    .max_by(|(a_id, _, a), (b_id, _, b)| {
+                        a.generations
+                            .len()
+                            .cmp(&b.generations.len())
+                            .then_with(|| b_id.cmp(a_id))
+                    })
+                    .map(|(id, image, entry)| Offer {
+                        id: *id,
+                        image: entry.image_path(&image.dir),
+                        length: entry.length,
+                        generations: entry.generations.len(),
+                        read_first: entry.read_first.clone(),
+                        part: None,
+                        remote: None,
+                        under_hold: false,
+                    });
+                // One stat of the image chosen: a file that went is a miss, and the next
+                // longest prefix is offered in its place.
+                match chosen {
+                    Some(offer) if state.gone(offer.id) => {
+                        graves.extend(state.forget(offer.id));
+                    }
+                    chosen => break chosen,
+                }
+            }
+        };
+        for grave in &graves {
+            remove(grave);
+        }
+        offer
     }
 
     /// Leases image `id` for an execution that maps it; none where the image is no longer
-    /// offered (evicted, or a duplicate) or the reconcile has not run.
+    /// offered (evicted, a duplicate, or its file gone) or the reconcile has not run.
     pub fn lease(self: &Arc<Self>, id: ImageId) -> Option<FlatLease> {
         let mut state = self.state.lock();
         state.reconciled?;
+        // A file that went since the offer leases nothing: the next plan misses the image.
+        if state.gone(id) {
+            let grave = state.forget(id);
+            drop(state);
+            if let Some(grave) = grave {
+                remove(&grave);
+            }
+            return None;
+        }
         state.leased += 1;
         let used = state.leased;
         let image = state.images.get_mut(&id).filter(|image| image.offered)?;
@@ -432,7 +484,9 @@ impl FlatCatalog {
 
     /// Evicts idle images of the roots on the filesystem `device` until they freed `need`
     /// bytes, least recently leased first. An image a lease holds, or that another name links,
-    /// stays. Nothing goes before the reconcile.
+    /// stays; so does one that allocates nothing (an empty base), whose removal would free
+    /// nothing and cost the next restore of its length a new one. Nothing goes before the
+    /// reconcile.
     pub fn evict(&self, device: u64, need: u64) -> Evicted {
         let mut evicted = Evicted::default();
         let mut graves = Vec::new();
@@ -448,7 +502,7 @@ impl FlatCatalog {
                 .filter_map(|(id, image)| {
                     let entry = image.entry.as_ref()?;
                     let meta = fs::symlink_metadata(entry.image_path(&image.dir)).ok()?;
-                    (meta.dev() == device && meta.nlink() == 1).then_some((
+                    (meta.dev() == device && meta.nlink() == 1 && meta.blocks() > 0).then_some((
                         (state.asked.contains(&entry.chain), image.used),
                         *id,
                         meta.blocks().saturating_mul(512),

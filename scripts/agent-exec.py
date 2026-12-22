@@ -172,8 +172,27 @@ def connect_ingress(args):
     head, _, leftover = head.partition(b"\r\n\r\n")
     status = head.split(b"\r\n", 1)[0].decode(errors="replace")
     if " 101" not in status:
-        raise Refused(f"the ingress answered {status!r}, not 101")
+        raise Refused(f"the ingress answered {status!r}, not 101: {refusal_body(sock, head, leftover)}")
     return sock, leftover
+
+
+def refusal_body(sock, head, body):
+    """The body of a refusal, at most 2 KiB of it: the code and message say which refusal."""
+    length = 0
+    for line in head.split(b"\r\n")[1:]:
+        name, _, value = line.partition(b":")
+        if name.strip().lower() == b"content-length" and value.strip().isdigit():
+            length = min(int(value.strip()), 2048)
+    sock.settimeout(5)
+    try:
+        while len(body) < length:
+            chunk = sock.recv(length - len(body))
+            if not chunk:
+                break
+            body += chunk
+    except OSError:
+        pass
+    return body[:2048].decode(errors="replace").strip() or "no body"
 
 
 def connect_vsock(args):

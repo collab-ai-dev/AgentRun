@@ -481,6 +481,11 @@ impl WarmStock {
         counts
     }
 
+    /// The takes in flight now.
+    pub fn takes_in_flight(&self) -> usize {
+        self.inner.lock().takes.len()
+    }
+
     /// The takes since the start, and the most in flight at once.
     pub fn takes(&self) -> (u64, usize) {
         let inner = self.inner.lock();

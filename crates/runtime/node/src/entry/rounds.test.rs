@@ -30,6 +30,7 @@ fn handoff(plan: serde_json::Value, running: bool) -> HandoffRecord {
         running,
         stop_timeout_secs: 120,
         stopped_at_ms: 0,
+        running_deadline_ms: None,
     }
 }
 

@@ -226,6 +226,8 @@ stopped while the state says running, and the guest is frozen for good.
 |---|---|
 | Behavior | If any step after the vCPUs stopped fails, resume the devices, then the vCPUs, log their failures, and answer the original error; the state stays running; the guest sees a stall |
 | vCPU wait | A pause or a resume waits for each vCPU's paused word on a condition the vCPU's thread signals after each write of the word; each wait is bounded by 1 ms, after which the VMM reads the word again. Passing through the condition's mutex orders a signal after a waiter that read the old value, so no wake is lost. Measured (M-317): a resume's mean fell from 1.35 to 0.30 ms in a burst of 10 |
+| Device workers | A device's pause waits on a barrier for every worker. It first waits until each worker left the device's last pause, and a worker that starts while its device is paused asks whether a pause awaits it. Without both, a pause asked right after a resume or an activation never returned where the host had not yet run a worker |
+| A failed worker | A worker whose loop ended on an error (a TAP gone under the VMM, a corrupted queue) marks its device as needing a reset, serves no queue, and stays until the device is reset or dropped, answering each pause. A worker that returned left the barrier one short, so the next pause, and with it the thread that serves the VMM's API, never returned |
 
 ## Merged receive buffers
 

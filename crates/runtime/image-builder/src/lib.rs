@@ -70,6 +70,7 @@ pub use tree::{
     S_IFSOCK, StagingTree, join_path, split_path,
 };
 pub use upper::{
-    UPPER_TREE_DIRS, UpperDisk, build_disk_from_stream, mkfs_ext4_command, read_ext4_superblock,
+    UPPER_TREE_DIRS, UpperDisk, build_disk_from_stream, check_stream_builder, mkfs_ext4_command,
+    read_ext4_superblock,
 };
 pub use version::{MAX_LAYERS, NextImages, NextLayer, NextVersion};

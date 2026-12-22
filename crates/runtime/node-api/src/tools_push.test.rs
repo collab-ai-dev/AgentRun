@@ -12,6 +12,8 @@ use super::{
 };
 
 const COPY: &str = "0190d0b1-0000-7000-8000-000000000001";
+/// The copy a toolkit's build stored its image under.
+const TOOLKIT_COPY: &str = "0190d0b1000070008000000000000002";
 
 fn digest(n: u8) -> String {
     format!("sha256:{}", format!("{n:02x}").repeat(32))
@@ -56,6 +58,7 @@ fn toolkit(n: u8) -> PushedFile {
     PushedFile::Toolkit(agentrun_node::ToolkitImageRef {
         digest: digest(n),
         size_bytes: u64::from(n),
+        copy: Some(TOOLKIT_COPY.to_owned()),
     })
 }
 
@@ -91,10 +94,20 @@ fn a_node_holds_the_tools_its_guests_boot_and_keeps_every_pushed_one() {
             kernel(4, Kernel::X8664, Backend::CloudHv),
             kernel(6, Kernel::Aarch64, Backend::Firecracker),
         ]),
-        Some(vec![internal::PushedToolkit {
-            digest: digest(7),
-            size_bytes: 7,
-        }]),
+        // The image is named with the copy its build stored: the node fetches it there. A
+        // second toolkit of the same image is one file.
+        Some(vec![
+            internal::PushedToolkit {
+                digest: digest(7),
+                size_bytes: 7,
+                copy: Some(TOOLKIT_COPY.to_owned()),
+            },
+            internal::PushedToolkit {
+                digest: digest(7),
+                size_bytes: 7,
+                copy: None,
+            },
+        ]),
     ));
     let mut pinned = internal::RegisteredTemplateRef {
         artifact_id: "template-1".to_owned(),

@@ -9,8 +9,9 @@
 //! An eviction removes each file of a store whose name is a digest, that nothing keeps and that
 //! is older than its bound. The caller names what its push and its template targets keep; every
 //! sandbox row of the node that has not ended keeps the tools image and the toolkit images it
-//! names, so a restore of it here finds them; the tools pool also keeps the node's configured
-//! drive, by digest and by inode. A guest that has a removed file open keeps reading it. A name
+//! names, so a restore of it here finds them, and the kernel its template pins, which a cold boot
+//! of its disks opens; the tools pool also keeps the node's configured drive, by digest and by
+//! inode. A guest that has a removed file open keeps reading it. A name
 //! that is not a digest (a staging directory, a drive placed under another name) is never
 //! removed.
 //!
@@ -364,8 +365,24 @@ impl<D: Driver + 'static> Engine<D> {
         (tools, toolkits)
     }
 
+    /// The kernels of the held templates that the node's sandbox rows that have not ended run.
+    fn kernels_of_rows(&self) -> Vec<HostPath> {
+        let running: AHashSet<String> = self
+            .core
+            .store
+            .live_rows()
+            .iter()
+            .filter_map(|entry| entry.record.start.template_version.clone())
+            .collect();
+        running
+            .iter()
+            .filter_map(|template| self.core.assembly.resolve_template(template).ok()?.kernel)
+            .collect()
+    }
+
     /// Removes from the tools pool every file older than `older_than` that `keep` does not
-    /// name, no sandbox row of the node names and that is not the node's configured drive.
+    /// name, no sandbox row of the node names or cold boots with, and that is not the node's
+    /// configured drive.
     pub fn evict_tools_pool(&self, keep: &[ObjectDigest], older_than: Duration) -> Evicted {
         let core = &self.core;
         let (mut kept, _) = self.named_by_rows();
@@ -373,7 +390,8 @@ impl<D: Driver + 'static> Engine<D> {
             keep.iter()
                 .map(|digest| hex_of(&digest.to_string()).to_owned()),
         );
-        let mut configured = Vec::new();
+        let kernels = self.kernels_of_rows();
+        let mut configured: Vec<&Path> = kernels.iter().map(|kernel| kernel.as_path()).collect();
         if let Some(kit) = &core.settings.guest {
             kept.insert(hex_of(&kit.tools.image.digest.to_string()).to_owned());
             configured.push(kit.tools.image.path.as_path());

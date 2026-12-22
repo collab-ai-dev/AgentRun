@@ -359,6 +359,7 @@ impl NodeClient {
             .control_token(&node.node_id, &node.instance)
             .ok_or_else(|| ApiError::Unreachable {
                 peer: node.peer(),
+                sent: false,
                 reason: "the incarnation is not admitted".to_owned(),
                 location: snafu::location!(),
             })?;
@@ -371,7 +372,8 @@ impl NodeClient {
             .await
             .map_err(|no| ApiError::Unreachable {
                 peer: node.peer(),
-                reason: no.0,
+                sent: no.sent(),
+                reason: no.to_string(),
                 location: snafu::location!(),
             })
     }

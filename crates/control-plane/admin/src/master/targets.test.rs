@@ -39,6 +39,22 @@ fn the_revision_rises_only_when_the_set_changes() {
     assert_eq!(m.revision(), 2);
 }
 
+#[test]
+fn a_tenure_that_ends_keeps_the_revision_and_forgets_the_rest() {
+    let mut m = TargetsMemory::default();
+    assert!(m.adopt(TargetSet::default()));
+    let mut next = TargetSet::default();
+    next.toolkits.push(PushedToolkit::default());
+    assert!(m.adopt(next.clone()));
+    assert_eq!(m.revision(), 2);
+    // The same replica claims again under the fence it had: its next set is above every
+    // revision a node accepted under that fence.
+    let mut again = m.ended();
+    assert_eq!(again.revision(), 2);
+    assert!(again.adopt(next), "the set is pushed again, as a new one");
+    assert_eq!(again.revision(), 3);
+}
+
 #[tokio::test]
 async fn each_node_is_pushed_until_it_holds_the_current_set() {
     let rig = Rig::new();

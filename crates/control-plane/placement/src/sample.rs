@@ -62,8 +62,13 @@ pub fn assess_node(node: &NodeSnapshot, probe: &Probe<'_>, lookup: &Lookup<'_>) 
             .band(&node.key, probe.carried, node.holdings_revision, lookup.now),
         gate: lookup.board.gate(&node.key, lookup.now),
         tried: probe.tried.contains(&node.key),
-        at_warm_ceiling: false,
-        stock_sent: 0,
+        at_warm_ceiling: probe.demand.stock_key.is_some() && refusals.at_warm_ceiling(lookup.now),
+        stock_sent: probe.demand.stock_key.map_or(0, |key| {
+            lookup.claims.stock_sent(&node.key, key, lookup.now)
+        }),
+        stock_taken: probe.demand.stock_key.map_or(0, |key| {
+            lookup.claims.stock_taken(&node.key, key, lookup.now)
+        }),
     };
     assess(node, &context, &probe.demand, lookup.settings)
 }

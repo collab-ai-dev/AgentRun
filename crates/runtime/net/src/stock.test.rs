@@ -183,3 +183,20 @@ fn a_take_for_the_pool_moves_no_target_and_an_unused_slot_comes_back_ready() {
     assert!(stock.returned_unused(1));
     assert_eq!(stock.ready(), 1);
 }
+
+#[test]
+fn what_no_slot_accounts_for_goes_at_the_doomed_slots_pace_and_after_them() {
+    let mut stock: SlotStock<u32> = SlotStock::new(settings(0, 0, 1)).unwrap();
+    let now = Instant::now();
+    assert!(stock.may_destroy(now));
+    assert!(!stock.may_destroy(now), "one a pace");
+    let later = now + DESTROY_PACE;
+    stock.start_began(later);
+    assert!(!stock.may_destroy(later), "yields to a start");
+    stock.start_ended(later);
+    stock.doom(1);
+    let quiet = later + START_QUIET;
+    assert!(!stock.may_destroy(quiet), "a slot's destruction is first");
+    assert_eq!(stock.next_work(quiet), Work::Destroy(1));
+    assert!(stock.may_destroy(quiet + DESTROY_PACE));
+}

@@ -70,10 +70,12 @@ pub use entry::{
     PauseRequest, PolicyUpdate, ProbeReport, PublicationKind, PublicationOrder, PublicationStatus,
     RegisterOutcome, ReliefReport, RemoteCheckpoint, RemoteDisk, ReplicaReport, ReplicaStage,
     ResizeOutcome, ResizeRequest, RestoreStatus, RollbackRequest, RootSet, RoundPrefetch,
-    RoundPrefetched, SandboxView, SnapshotOutcome, SnapshotRequest, StartOptions, StartSource,
-    StockBuild, SweepReport, TakeRequest, TemplateDisk, TemplateIdentity, TemplatePull,
-    TemplateRegistration, WarmBuildRequest, WarmFailure, WarmKillOutcome, WarmProbeReport,
-    WarmProfile, accepts, check_template_name, configured_registrations, hold_registered_files,
+    RoundPrefetched, RowNetwork, SandboxView, SnapshotOutcome, SnapshotRequest, StandingBinding,
+    StandingSlot, StartOptions, StartSource, StatedNetwork, StockBuild, SweepReport, TakeRequest,
+    TemplateDisk, TemplateIdentity, TemplatePull, TemplateRegistration, WarmBuildRequest,
+    WarmFailure, WarmKillOutcome, WarmProbeReport, WarmProfile, accepts, check_template_name,
+    configured_registrations, hold_registered_files, is_stock, row_diagnostics, row_network,
+    standing_bindings, standing_slots,
 };
 pub use entry::{
     ApplicationRestartRequest, ApplicationView, BindingPhase, BindingView, BuildImages,
@@ -95,8 +97,9 @@ pub use entry::{RootHolding, RootImage, RootShape, StartupHolding};
 pub use error::{EngineError, RECOVERING_RETRY_AFTER, Result, refusal_code};
 pub use kp::{Crash, Point};
 pub use metrics::{
-    EngineMetrics, METRICS, NodePhases, OperationLabel, PHASES, PhaseLabel, ReplicaOutcome,
-    StartupFillState, TemplateTargetState, Timeline, timeline,
+    CreateRefusal, EngineMetrics, METRICS, NodePhases, OperationLabel, PHASES, PhaseLabel,
+    PolicyReadSource, ReplicaOutcome, RowState, StartupFillState, TemplateTargetState, Timeline,
+    timeline,
 };
 pub use placement::{
     ActorEvent, ActorSettings, OfferClaim, OfferView, PlacementActor, Redeemed, TicketEnd,

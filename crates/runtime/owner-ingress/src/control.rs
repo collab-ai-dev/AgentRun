@@ -8,6 +8,8 @@ use agentrun_node_channel::net::v1 as wire;
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
+use crate::metrics::METRICS;
+
 /// The bound of a connection's outbound queue.
 pub const OUTBOUND_QUEUE: usize = 4_096;
 
@@ -25,7 +27,9 @@ impl ControlLink {
 
     /// Makes `sender` the current connection's queue, replacing the older one.
     pub(crate) fn attach(&self, connection: u64, sender: mpsc::Sender<wire::FromNet>) {
-        *self.current.lock() = Some((connection, sender));
+        let mut current = self.current.lock();
+        *current = Some((connection, sender));
+        METRICS.control_connected.set(1);
     }
 
     /// Forgets the queue of `connection`, if it is still the current one. Answers whether it
@@ -34,6 +38,7 @@ impl ControlLink {
         let mut current = self.current.lock();
         if current.as_ref().is_some_and(|(id, _)| *id == connection) {
             *current = None;
+            METRICS.control_connected.set(0);
             return true;
         }
         false

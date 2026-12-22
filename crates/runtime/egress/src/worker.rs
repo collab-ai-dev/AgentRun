@@ -259,6 +259,29 @@ impl<B: Binder> Worker<B> {
             Err(refusal) => return refused(refusal.as_str().to_owned()),
         };
         let admission_key = admission.key();
+        // An admission stated again as it is served (a new connection's replay, a control
+        // process that started again) goes on as it is: its flows, its listeners and its
+        // baseline stay, and nothing is bound.
+        if let Some(served) = self.served.get(&admission_key)
+            && served.admission.identity == admission.identity
+            && served.admission.listeners == admission.listeners
+            && served.admission.forwards == admission.forwards
+            && served.admission.export_guests == admission.export_guests
+            && served.admission.exports.is_some() == admit.exports.is_some()
+        {
+            if let Some(exports) = &admit.exports
+                && let Err(reason) = self
+                    .exports
+                    .write()
+                    .set_table(&admission_key, &exports.entries)
+            {
+                return refused(reason);
+            }
+            return wire::from_net::Message::Admitted(wire::Admitted {
+                key,
+                exports: admit.exports.is_some(),
+            });
+        }
         // A served admission keeps the baseline it has.
         if let Some(served) = self.served.get(&admission_key) {
             admission.baseline = served.admission.baseline;

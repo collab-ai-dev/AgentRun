@@ -1413,15 +1413,21 @@ impl<D: Driver + 'static> Engine<D> {
                     lost.record.fence = job.record.fence.saturating_add(1);
                     return swap(core, job.phase, &lost);
                 };
+                // A handoff moves no byte through the origin where its target imports the closure
+                // from this node.
+                let peers_only = job.record.kind == PublicationKind::Archive
+                    && job.record.encode.class == StepClass::Handoff
+                    && core.archives.handoffs_to_peers();
                 PublicationStep::Send(SendOrder {
                     artifact_id: artifact,
                     manifest_digest: content.manifest_digest,
                     uploads: job.record.uploads.clone(),
-                    // A handoff moves no byte through the origin where its target imports the
-                    // closure from this node.
-                    peers_only: job.record.kind == PublicationKind::Archive
-                        && job.record.encode.class == StepClass::Handoff
-                        && core.archives.handoffs_to_peers(),
+                    peers_only,
+                    granted: if peers_only {
+                        crate::entry::served_hold::granted_copies::<D>(&job.record.directory)?
+                    } else {
+                        Vec::new()
+                    },
                 })
             }
         };

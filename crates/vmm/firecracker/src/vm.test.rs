@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+use agentrun_vmm_ir::MemoryState;
+
 use super::HeldCapture;
 
 fn held(dir: &str) -> HeldCapture {
@@ -10,6 +12,8 @@ fn held(dir: &str) -> HeldCapture {
         sealed: Vec::new(),
         memory: Path::new(dir).join("memory"),
         memory_offset: 4096,
+        stood_on: MemoryState::Paged {},
+        captured_before: true,
     }
 }
 

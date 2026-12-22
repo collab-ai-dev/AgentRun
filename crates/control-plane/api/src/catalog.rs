@@ -1,7 +1,8 @@
 //! What a create reads of the store, kept for a short time: a registered template version a
 //! reader may read, and a network policy version's metadata. A kept answer lives 5 s (a release or
 //! a revoked grant reaches a create at most that late); at most 2,048 answers are kept in two
-//! generations, so the hot ones survive a turn.
+//! generations, so the hot ones survive a turn. A template write this replica makes forgets the
+//! kept reads it changed, so its next create sees its own write.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,6 +18,7 @@ use parking_lot::Mutex;
 
 use crate::clock::Clock;
 use crate::error::{ApiError, Result};
+use crate::metrics::{REPLICA_METRICS, TemplateReadSource};
 use crate::store::StoreClient;
 
 /// How long a kept read answers.
@@ -98,9 +100,12 @@ impl Catalog {
         let name = pin.name();
         let key = format!("{reader}|{}|{:?}", name, pin.version());
         let now = self.clock.monotonic_ns();
+        let reads = &REPLICA_METRICS.template_reads_total;
         if let Some(kept) = self.templates.lock().get(&key, now) {
+            reads.with(TemplateReadSource::Catalog).inc();
             return Ok(kept);
         }
+        reads.with(TemplateReadSource::Store).inc();
         let mut path = format!(
             "/internal/v1/templates/{}/{}?reader={reader}",
             name.tenant(),
@@ -118,6 +123,29 @@ impl Catalog {
         let record = Arc::new(record);
         self.templates.lock().put(key, now, Arc::clone(&record));
         Ok(record)
+    }
+
+    /// Forgets every kept read of the template `name`, of every reader and pin: this replica
+    /// wrote the name, and its next create reads the write.
+    pub fn forget_template(&self, name: &agentrun_identity::TemplateName) {
+        let marker = format!("|{name}|");
+        let mut kept = self.templates.lock();
+        kept.young.retain(|key, _| !key.contains(&marker));
+        kept.old.retain(|key, _| !key.contains(&marker));
+    }
+
+    /// Forgets every kept read of a version that holds the startup checkpoint `artifact`: this
+    /// replica deleted the checkpoint, and its next restore finds it gone.
+    pub fn forget_startup(&self, artifact: &str) {
+        let holds = |record: &StoreTemplateRecord| {
+            record
+                .startups
+                .iter()
+                .any(|startup| startup.artifact_id == artifact)
+        };
+        let mut kept = self.templates.lock();
+        kept.young.retain(|_, (_, record)| !holds(record.as_ref()));
+        kept.old.retain(|_, (_, record)| !holds(record.as_ref()));
     }
 
     /// A network policy version's metadata: its content digest and its state.

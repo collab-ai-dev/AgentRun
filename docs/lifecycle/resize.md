@@ -46,9 +46,13 @@ offlines vCPUs to match ([guest/linux-agent.md](../guest/linux-agent.md#resize))
 3. For a memory change: ask the VMM to set the plugged size to the size less the boot memory, then
 read the plugged size every 5 ms until the VMM counts it plugged or the deadline passes.
 
-4. A shrink waits until the guest has unplugged the memory, has unplugged nothing for
-`unplug_stall_ms` (2000), or the deadline passes. It then asks for what the guest kept rounded up
-to 128 MiB, and lowers `memory.max` to that size's, never below `memory.current`.
+4. A shrink waits until the guest has unplugged the memory, has unplugged nothing for 10 s, or the
+deadline passes. It then asks for what the guest kept rounded up to 128 MiB, and lowers
+`memory.max` to that size's, never below `memory.current`. The 10 s cover one full block: the guest
+gives memory back 128 MiB at a time, and none of a block is counted until each of its 32,768 pages
+has moved. Moving one can cost a host page fault or a fetch from the origin, so a full block takes
+seconds on a nested host or in a guest restored over a device. The bound is twice what the
+start-up proof ([below](#host-proofs)) allows an empty block.
 
 5. Apply the rate limiters where the request names limits.
 
@@ -59,6 +63,21 @@ to 128 MiB, and lowers `memory.max` to that size's, never below `memory.current`
 | A fixed VM; a vCPU change of a VM that is not resizable; a smaller memory of a VM that is not `mem_movable`; a size that does not fit the boot; a cgroup raise or cap that fails | `not_applied`: nothing changed |
 | A failure after both the cgroup and the VMM moved | `indeterminate`: a grow keeps the larger charge it committed first; the operation is reconciled by running it again |
 | A shrink that the guest cannot complete | Not a failure: the answer states the size reached, which is larger than asked |
+
+### What a refused resize answers
+
+The node checks a resize before it writes anything, and a refusal records no operation. Each dimension is the named value or the
+current one.
+
+| Request | Answer | Why |
+|---|---|---|
+| The size the sandbox runs at | `200`, nothing changes | The shrink path of a size the row already has |
+| A smaller memory of a boot declared `mode: grow`, whatever the size | `409 lifecycle_conflict` | The boot gives memory back another way: a pause of kind `filesystem_only` and a resume that names the size. Checked first, so a size below the boot memory answers the same |
+| A size the boot shape does not hold: another vCPU count or memory of a fixed boot, a memory change of a boot that declared no `mem_resize`, vCPUs or memory above the declared maximum, memory below the boot memory, memory between two 128 MiB steps | `400 unsupported_combination` | No sandbox of this boot shape runs at it, now or later |
+| A grow of one dimension and a shrink of the other | `400 invalid_request` | Sent as two requests |
+
+A resume that names a size answers `409` where a resize answers `400` for a size outside the boot shape
+([below](#a-resume-that-names-a-size)): the paused sandbox is what the size conflicts with, and its checkpoint keeps the shape.
 
 ### The node's order, by direction
 

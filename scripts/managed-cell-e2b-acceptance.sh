@@ -113,7 +113,10 @@ operation_wait() { # <operation id> <secs>: polls until the operation ends; prin
   echo "${state:-unread}"
 }
 
-template_reads_lack="the API server counts no template reads by where they were answered (catalog, store)"
+template_reads() { # <catalog|store>: the template versions the API server's creates read there; "?" where it does not say
+  acc_metric "${api}/internal/v1/metrics" "${CELL_METRICS_TOKEN_FILE}" \
+    "agentrun_template_reads_total{source=\"$1\"}" 2>> "${dir}/curl.log" || echo '?'
+}
 generation_lack="the API server announces no template generation through Redis and subscribes to none"
 
 generation() { # the store's template generation
@@ -397,6 +400,8 @@ done
 
 directory_before="$(directory_count)" || directory_before=""
 errors_before="$(server_errors)"
+kept_before="$(template_reads catalog)"
+asked_before="$(template_reads store)"
 
 acc_note "the conformance suite (run ${suite_run}; reach v4 ${reach_v4:-none}, v6 ${reach_v6:-none})"
 waited "${dir}/conformance" sdk "${suite_run}" "${conformance}/run.py" -v --results "${dir}/conformance.tsv"
@@ -416,7 +421,13 @@ if [[ -s "${dir}/conformance.tsv" ]]; then
 fi
 summary="$(grep -E '^e2b conformance: [0-9]+ of [0-9]+ cases passed' "${dir}/conformance.out" | tail -1)"
 [[ -n "${summary}" ]] && acc_note "${summary}"
-acc_unported "the API server resolved the suite's template reads from its catalog" "${template_reads_lack}"
+kept="$(template_reads catalog)"
+asked="$(template_reads store)"
+if [[ "${kept_before}${asked_before}${kept}${asked}" =~ ^[0-9]+$ ]] && (( kept > kept_before )); then
+  acc_pass "the API server resolved the suite's template reads from its catalog ($(( kept - kept_before )) there, $(( asked - asked_before )) at the store)"
+else
+  acc_fail "the API server resolved the suite's template reads from its catalog: ${kept_before} -> ${kept} there, ${asked_before} -> ${asked} at the store"
+fi
 if (( rows == 0 )); then
   acc_fail "the conformance suite recorded no case (exit ${suite_status}): $(cat "${dir}/conformance.out" "${dir}/conformance.err" | tail -3 | tr '\n' ' ')"
 elif (( suite_status != 0 && failed_rows == 0 )); then

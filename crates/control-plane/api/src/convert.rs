@@ -178,7 +178,8 @@ pub fn record(
         data_plane: data_plane_address.map(data_plane),
         created_at_ms: millis(node.created_at),
         updated_at_ms: millis(node.updated_at),
-        expires_at_ms: (!paused).then(|| millis(node.expires_at)),
+        // The largest value is a node's spelling of no running deadline.
+        expires_at_ms: (!paused && node.expires_at != i64::MAX).then(|| millis(node.expires_at)),
     })
 }
 

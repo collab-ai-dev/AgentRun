@@ -27,7 +27,7 @@
 | `survives_node_failure` | Whether a replica or an archive protects it |
 | `served_from` | On a create's answer: `warm`, `snapshot` or `template` |
 | `connect_ticket`, `ticket_expires_at` | On a create's and a take's answer: the first connect ticket and its end ([Tickets](#tickets)) |
-| `application_start` | The outcome of the application's start on a create, a resume or a take |
+| `application_start` | The outcome of the application's start on a create, a resume or a take: `started` for a boot of a template that declares an application and for a restore or take that asked for a restart, `restored` for a restore or a take of warm stock, `none` for a boot of a template that declares none; a replayed create answers what its source says (`restored` for a restore, whatever its restart) |
 | `data_plane` | `{mode: redirect, endpoint, protocol: sandbox-vsock-http-upgrade-v1}`: the owner node's data-plane address. A create, take, resume, restore and rollback answer name it, and so does a single-sandbox `GET`; a list and an archived record omit it |
 | `created_at_ms`, `updated_at_ms`, `expires_at_ms` | Times; `expires_at_ms` is `null` while paused (the TTL bounds running time only) |
 
@@ -146,7 +146,8 @@ every reader of a snapshot (a create from it, a rollback to it) reads a `ready` 
 ## Resize and touch
 
 `POST /v1/sandboxes/{id}:resize {vcpus?, mem_mib?}` answers `200` with the record; mixed grow and shrink is `400`; a shrink of memory under
-`mode: grow` is `409`; a grow past a maximum declared at create is `400` ([lifecycle/resize.md](../../lifecycle/resize.md)).
+`mode: grow` is `409`; a grow past a maximum declared at create is `400`; a size its boot shape does not hold is `400`; a size it already
+runs at is `200` and changes nothing ([lifecycle/resize.md](../../lifecycle/resize.md#what-a-refused-resize-answers)).
 
 `POST /v1/sandboxes/{id}:touch` sets the deadline to now plus the TTL and restarts the idle timer; `running` only.
 

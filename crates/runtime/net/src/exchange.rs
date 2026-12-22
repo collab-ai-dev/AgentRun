@@ -24,7 +24,7 @@ use crate::nft::netlink::{
     batch_delimiter, error_code, set_sequence, split,
 };
 use crate::plan::{PlannedAddress, PlannedRoute, RouteTarget};
-use crate::sweep::SweepPass;
+use crate::sweep::{Purge, SweepPass};
 
 /// `ENOBUFS`: the socket's queue overflowed and acknowledgements were dropped.
 pub const ENOBUFS: i32 = 105;
@@ -429,6 +429,39 @@ pub fn sweep_root_over(
         conntrack.conntrack_delete(&owned)?;
     }
     Ok(())
+}
+
+/// The hub's part of the purge at start: the conntrack entries of every zone no held generation
+/// accounts for.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn purge_hub_conntrack(conntrack: &mut NetlinkQuery, purge: &Purge) -> Result<usize> {
+    let mut purged = 0;
+    for family in [Family::V4, Family::V6] {
+        let mut entries = conntrack.conntrack_dump(family, None)?;
+        entries.retain(|entry| purge.purges_hub_entry(entry));
+        purged += conntrack.conntrack_delete(&entries)?;
+    }
+    Ok(purged)
+}
+
+/// The root's part of the purge at start: the conntrack entries from every pool address no held
+/// generation accounts for, `uplink`'s kept. A family with no pool is not read.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn purge_root_conntrack(
+    conntrack: &mut NetlinkQuery,
+    purge: &Purge,
+    uplink: &[std::net::IpAddr],
+) -> Result<usize> {
+    let mut purged = 0;
+    for family in [Family::V4, Family::V6] {
+        if !purge.has_pool(family) {
+            continue;
+        }
+        let mut entries = conntrack.conntrack_dump(family, None)?;
+        entries.retain(|entry| purge.purges_root_entry(entry, uplink));
+        purged += conntrack.conntrack_delete(&entries)?;
+    }
+    Ok(purged)
 }
 
 /// An rtnetlink step whose object is there already counts as done.

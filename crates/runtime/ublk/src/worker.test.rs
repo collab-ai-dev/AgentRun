@@ -432,6 +432,32 @@ fn queues_of_several_devices_share_a_thread_and_go_to_the_least_loaded() {
 }
 
 #[test]
+fn a_thread_that_still_serves_a_queue_is_not_waited_for() {
+    let fake = Fake::default();
+    let thread = ring_thread(&fake);
+    let (_file, device) = char_device();
+    let backend = Arc::new(BackendSlot::bound(Box::new(Memory::new())));
+    let handle = thread.serve(spec(&device, 0, &backend)).unwrap();
+    assert_eq!(thread.queues(), 1);
+    // The device stays started, so its queue does not end: a drop that waited for the thread
+    // would never return.
+    let (dropped, done) = mpsc::channel();
+    let dropping = std::thread::spawn(move || {
+        drop(thread);
+        let _ = dropped.send(());
+    });
+    assert!(
+        done.recv_timeout(WAIT).is_ok(),
+        "the drop waits for a thread that serves a queue"
+    );
+    dropping.join().unwrap();
+    // The thread serves on, and ends with its queue.
+    assert_eq!(handle.join(Duration::from_millis(20)), None);
+    fake.abort_all(SHAPE.queue_depth, &[0]);
+    assert_eq!(handle.join(WAIT), Some(QueueEnd::Stopped));
+}
+
+#[test]
 fn a_failed_fetch_fails_the_queue_and_raises_the_devices_failure() {
     let fake = Fake::default();
     let thread = ring_thread(&fake);

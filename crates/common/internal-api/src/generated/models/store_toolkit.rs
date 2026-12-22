@@ -26,6 +26,9 @@ pub struct StoreToolkit {
     pub error: Option<String>,
     #[serde(rename = "operation_id", skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<agentrun_identity::Uuid>,
+    /// The physical copy the toolkit's build stored at the cell's durable origin, as its `origin` key names it (`objects/<digest>.<copy>`).
+    #[serde(rename = "copy", skip_serializing_if = "Option::is_none")]
+    pub copy: Option<String>,
     #[serde(rename = "created_at")]
     pub created_at: i64,
 }
@@ -50,6 +53,7 @@ impl StoreToolkit {
             size_bytes: None,
             error: None,
             operation_id: None,
+            copy: None,
             created_at,
         }
     }

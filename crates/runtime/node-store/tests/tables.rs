@@ -559,7 +559,9 @@ fn every_node_table_round_trips() {
             assert!(txn.delete_mount_attachment(&sandbox, "data")?);
             assert!(txn.delete_mount_session("s-1")?);
             assert!(txn.delete_replica(&sandbox)?);
-            assert!(txn.delete_condemnation("origin-1", 3)?);
+            assert_eq!(txn.delete_condemnations_through("origin-1", 2)?, 0);
+            assert_eq!(txn.delete_condemnations_through("origin-2", 3)?, 0);
+            assert_eq!(txn.delete_condemnations_through("origin-1", 3)?, 1);
             txn.set_operator_drain(None)
         })
         .unwrap();

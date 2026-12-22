@@ -36,6 +36,7 @@ fn toolkit_start(node: &FakeNode) -> ToolkitStart {
                 toolkit: "tk-tools".to_owned(),
                 digest: first,
                 size_bytes: first_size,
+                copy: None,
                 path: "/opt/tools".to_owned(),
                 mode: ToolkitMode::Ro,
                 index: 0,
@@ -44,6 +45,7 @@ fn toolkit_start(node: &FakeNode) -> ToolkitStart {
                 toolkit: "tk-sdk".to_owned(),
                 digest: second,
                 size_bytes: second_size,
+                copy: None,
                 path: "/opt/sdk".to_owned(),
                 mode: ToolkitMode::Rw,
                 index: 1,
@@ -71,6 +73,7 @@ fn export(node: &FakeNode, toolkit: &str, name: &str) -> ExportRequest {
         name: name.to_owned(),
         digest,
         size_bytes,
+        copy: None,
         budget: Duration::from_secs(5),
     }
 }
@@ -391,6 +394,7 @@ fn a_restore_serves_the_toolkit_mounts_and_exports_its_specification_names() {
         name: "data".to_owned(),
         digest: digest.clone(),
         size_bytes,
+        copy: None,
         index: 2,
     }];
     let id = SandboxId::parse("ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v9-n9x8y7w6").unwrap();
@@ -437,6 +441,7 @@ fn a_start_s_exports_are_checked_against_their_indexes_and_path() {
         name: "data".to_owned(),
         digest: DIGEST.to_owned(),
         size_bytes: 1,
+        copy: None,
         index: 2,
     };
     start.exports = vec![export.clone()];

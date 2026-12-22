@@ -23,8 +23,8 @@ use agentrun_publication::ready::{Readiness, ReadyAnswer, ReadyRequest, commit_r
 use agentrun_publication::runner::Publisher;
 use agentrun_publication::target::OriginTarget;
 use agentrun_publication::{
-    Compression, CutDisk, DiskPlan, PublicationOutcome, PublicationStep, SendOrder, SentCopy,
-    StepRecord,
+    Compression, CutDisk, DiskBase, DiskPlan, LocalDisk, PublicationOutcome, PublicationStep,
+    SendOrder, SentCopy, StepRecord,
 };
 use parking_lot::Mutex;
 use testkit::{Checkpoint, Registry, read_disk, read_memory};
@@ -104,6 +104,7 @@ async fn publish(bed: &Bed, step: PublicationStep) -> (StepRecord, StepRecord) {
         manifest_digest: content.manifest_digest,
         uploads: BTreeMap::new(),
         peers_only: false,
+        granted: Vec::new(),
     });
     let sent = bed.publisher.publish(2, send).await.unwrap();
     (encoded, sent)
@@ -326,4 +327,42 @@ async fn a_cut_over_a_registered_chain_references_its_layers() {
         template.document.identity().as_bytes()
     );
     assert_eq!(read_disk(&document, &get), checkpoint.disk_bytes());
+}
+
+#[tokio::test]
+async fn a_checkpoint_over_a_chain_only_the_node_holds_is_whole_at_the_origin() {
+    let bed = bed();
+    let checkpoint = Checkpoint::new(&bed.root.path().join("node"));
+    // The chain a served disk stood on: a peer's export, which no origin was ever sent.
+    let stop = agentrun_publication::Stop::new();
+    let served = agentrun_publication::disk::DiskEncoder {
+        store: bed.publisher.store(),
+        compression: Compression::Lz4,
+        tenant: checkpoint.artifact.tenant(),
+        producer: "agentrun-test 1",
+        stop: &stop,
+    }
+    .flat(&checkpoint.base, None)
+    .unwrap();
+    let document = bed.root.path().join("served-chain.json");
+    fs::write(&document, served.document.bytes()).unwrap();
+    let mut order = checkpoint.encode_order(Compression::Lz4);
+    order.disk = Some(DiskPlan::Local(LocalDisk {
+        file: "drive-0.img".to_owned(),
+        base: DiskBase::Chain(document),
+        deltas: checkpoint.deltas.clone(),
+        compression: Compression::Lz4,
+        content_names: true,
+        recorded: None,
+    }));
+    let (_, sent) = publish(&bed, PublicationStep::Encode(Box::new(order))).await;
+    let PublicationOutcome::Sent {
+        location, objects, ..
+    } = &sent.outcome
+    else {
+        panic!("{sent:?}");
+    };
+    let below = served.document.lowers[0].name;
+    assert!(objects.iter().any(|copy| copy.name == below && copy.new));
+    read_back(&bed.origin, location, &checkpoint).await;
 }

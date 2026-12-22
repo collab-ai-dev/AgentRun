@@ -12,6 +12,7 @@
 //! transport error is sent again after 2 s, doubling to 300 s. A local resume settles the
 //! archive first, on the node.
 
+use agentrun_error::ErrorExt as _;
 use agentrun_identity::{ArtifactId, OperationId, SandboxId};
 use agentrun_node_store::{ArchiveRow, BodyCodec, KeptCopyRow, NodeState, SandboxEntry, WriterUse};
 use agentrun_publication::{EncodeOrder, StepClass};
@@ -83,7 +84,8 @@ struct ArchiveRecord {
     /// The publication's operation of this attempt.
     #[serde(default)]
     publication: Option<OperationId>,
-    /// The wait of the next call a transport error failed.
+    /// The wait before the last step that failed is taken again: it doubles until a step of
+    /// the archive succeeds.
     #[serde(default)]
     backoff_ms: u64,
     /// The handoff the archive commits, where it commits one.
@@ -228,6 +230,7 @@ impl Archive {
         if self.stage == ArchiveStage::Due
             && self.attempt == 1
             && self.record.handoff.is_none()
+            && self.record.commit_not_after_ms == 0
             && self.next_at_ms > now_ms
         {
             ArchiveStanding::Delayed
@@ -464,24 +467,31 @@ impl<D: Driver + 'static> Engine<D> {
         }
         match archive.stage {
             ArchiveStage::Due => {
+                if archive.record.commit_not_after_ms == 0 {
+                    archive.record.commit_not_after_ms = now.saturating_add(
+                        i64::try_from(core.settings.publication_deadline.as_millis())
+                            .unwrap_or(i64::MAX),
+                    );
+                }
                 let operation = OperationId::new_create();
+                // A fresh attempt publishes anew, above every fence of the last.
+                if let Err(error) = self.start_publication(&archive, operation) {
+                    core.check_alive()?;
+                    let lasts = now < archive.record.commit_not_after_ms;
+                    tracing::warn!(sandbox = %archive.sandbox, artifact = %archive.artifact, %error, "an archive's publication did not start");
+                    if !(error.is_retryable() && lasts) {
+                        self.attempt_failed(&entry, archive, "publication_failed", report)?;
+                        return Ok(None);
+                    }
+                    // The attempt keeps its deadline: what stops the start may pass before it.
+                    backoff(core, &mut archive, core.now_ms());
+                    write_archive(core, &archive)?;
+                    report.retried += 1;
+                    return Ok(None);
+                }
                 archive.record.publication = Some(operation);
-                archive.record.commit_not_after_ms = now.saturating_add(
-                    i64::try_from(core.settings.publication_deadline.as_millis())
-                        .unwrap_or(i64::MAX),
-                );
                 archive.stage = ArchiveStage::Publishing;
                 archive.next_at_ms = now;
-                match self.publication_status(archive.artifact)? {
-                    // A fresh attempt publishes anew, above every fence of the last.
-                    Some(status) if status.phase.is_ended() => {
-                        self.restart_publication(archive.artifact, operation)?;
-                    }
-                    Some(_) => {}
-                    None => {
-                        self.ensure_publication(order(&archive, operation))?;
-                    }
-                }
                 write_archive(core, &archive)?;
                 report.started += 1;
             }
@@ -551,6 +561,7 @@ impl<D: Driver + 'static> Engine<D> {
     ) -> Result<()> {
         let core = &self.core;
         let operation = archive.record.operation_id;
+        archive.record.backoff_ms = 0;
         match answer {
             ArchiveAnswer::Committed => {
                 self.commit_archived(entry, &archive)?;
@@ -624,14 +635,11 @@ impl<D: Driver + 'static> Engine<D> {
                 archive.record.commit_not_after_ms = stopped.saturating_add(bound);
                 archive.stage = ArchiveStage::Publishing;
                 archive.next_at_ms = now;
-                match self.publication_status(archive.artifact)? {
-                    Some(status) if status.phase.is_ended() => {
-                        self.restart_publication(archive.artifact, operation)?;
-                    }
-                    Some(_) => {}
-                    None => {
-                        self.ensure_publication(order(&archive, operation))?;
-                    }
+                if let Err(error) = self.start_publication(&archive, operation) {
+                    // The guest is stopped for every wait: a closure the node cannot lay out for
+                    // the target now moves nowhere, and the guest runs on here at once.
+                    tracing::warn!(sandbox = %archive.sandbox, artifact = %archive.artifact, %error, "a handoff's publication did not start: it rolls back");
+                    return self.handoff_failed(entry, &archive, "source_failed", report);
                 }
                 write_archive(core, &archive)?;
                 report.started += 1;
@@ -728,6 +736,21 @@ impl<D: Driver + 'static> Engine<D> {
         }
     }
 
+    /// Starts the publication of a handoff's closure as `operation`: a fresh attempt where the
+    /// last one ended, and nothing where one stands.
+    fn start_publication(&self, archive: &Archive, operation: OperationId) -> Result<()> {
+        match self.publication_status(archive.artifact)? {
+            Some(status) if status.phase.is_ended() => {
+                self.restart_publication(archive.artifact, operation)?;
+            }
+            Some(_) => {}
+            None => {
+                self.ensure_publication(order(archive, operation))?;
+            }
+        }
+        Ok(())
+    }
+
     /// The handoff committed on the source: the held VM ends, and the row ends with its
     /// checkpoint kept as a copy until its release.
     fn commit_handoff(&self, entry: &SandboxEntry, archive: &Archive) -> Result<()> {
@@ -822,7 +845,7 @@ impl<D: Driver + 'static> Engine<D> {
                 archive.stage = ArchiveStage::Due;
                 archive.attempt = archive.attempt.saturating_add(1);
                 archive.record.commit_not_after_ms = 0;
-                archive.record.backoff_ms = 0;
+                // The wait doubles over attempts that fail in a row: each encodes the closure.
                 backoff(core, &mut archive, core.now_ms());
                 write_archive(core, &archive)?;
             }

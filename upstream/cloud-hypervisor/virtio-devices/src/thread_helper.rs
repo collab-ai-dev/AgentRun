@@ -14,6 +14,7 @@ use seccompiler::{SeccompAction, apply_filter};
 use vmm_sys_util::eventfd::EventFd;
 
 use crate::epoll_helper::EpollHelperError;
+use crate::failed_worker::FailedWorker;
 use crate::seccomp_filters::{Thread, get_seccomp_filter};
 use crate::threads_ahead;
 use crate::{ActivateError, VirtioInterrupt, mark_device_needs_reset};
@@ -27,6 +28,7 @@ pub(crate) fn spawn_virtio_thread<F>(
     exit_evt: &EventFd,
     device_status: Arc<AtomicU8>,
     interrupt_cb: Arc<dyn VirtioInterrupt>,
+    failed: Option<FailedWorker>,
     f: F,
 ) -> Result<(), ActivateError>
 where
@@ -61,6 +63,9 @@ where
                         interrupt_cb.as_ref(),
                         format_args!("{thread_name}: worker exited with error: {e:?}"),
                     );
+                    if let Some(failed) = failed {
+                        failed.stay();
+                    }
                 }
                 Ok(Ok(())) => {}
             }

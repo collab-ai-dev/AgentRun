@@ -593,6 +593,47 @@ async fn health_answers_on_the_public_listener_but_not_on_the_sdk_origin() {
 }
 
 #[tokio::test]
+async fn the_ingress_counts_its_requests_and_exports_its_events_from_the_start() {
+    static REGISTRY: agentrun_metrics::Registry = agentrun_metrics::Registry::new();
+    agentrun_dp_ingress::register_metrics(&REGISTRY);
+    let text = agentrun_metrics::TextEncoder::encode_to_string(&REGISTRY);
+    for line in [
+        "agentrun_events_total{event=\"invalid_request_id\"} ",
+        "agentrun_http_requests_total{status_class=\"5xx\"} ",
+        "agentrun_http_request_duration_seconds_count ",
+        "agentrun_log_events_dropped_total ",
+        "agentrun_ingress_refusals_total{code=\"not_found\"} ",
+    ] {
+        assert!(text.contains(line), "{line:?} is missing of:\n{text}");
+    }
+    let (h, _owner) = one_owner(Options::default()).await;
+    let events = &agentrun_dp_ingress::EVENTS;
+    let replaced = agentrun_dp_ingress::IngressEvent::InvalidRequestId;
+    let requests = &agentrun_dp_ingress::REQUESTS;
+    let (invalid, answered, refused, timed) = (
+        events.count(replaced),
+        requests.answered(agentrun_telemetry::StatusClass::Success),
+        requests.answered(agentrun_telemetry::StatusClass::ClientError),
+        requests.timed(),
+    );
+    assert_eq!(get(h.address, HOST, "/livez", &[]).await.status, 200);
+    // No ticket: the ingress answers the request itself.
+    let raw = get(
+        h.address,
+        &sdk_host(8080),
+        "/",
+        &["X-AgentRun-Request-Id: not-a-uuid"],
+    )
+    .await;
+    assert!((400..500).contains(&raw.status), "{raw:?}");
+    // Other tests of this binary answer requests too: the series only grow.
+    assert!(events.count(replaced) > invalid);
+    assert!(requests.answered(agentrun_telemetry::StatusClass::Success) > answered);
+    assert!(requests.answered(agentrun_telemetry::StatusClass::ClientError) > refused);
+    assert!(requests.timed() >= timed + 2);
+}
+
+#[tokio::test]
 async fn a_draining_replica_lets_relays_finish_and_refuses_new_requests() {
     let (h, owner) = one_owner(Options::default()).await;
     let release = Arc::new(Notify::new());

@@ -927,15 +927,19 @@ pub struct EncodedDisk {
     pub document: Frozen<DiskChainDocument>,
     /// The document as an object, named by the chain's identity.
     pub document_object: StoredObject,
-    /// The layers the chain carries, base first; a referenced registered layer is left out.
+    /// The layers the closure carries, base first: a held base's too; a referenced registered
+    /// layer is left out.
     pub layers: Vec<StoredObject>,
 }
 
 /// The base of a local chain.
 #[derive(Clone, Copy, Debug)]
 pub enum LocalBase<'a> {
-    /// A served immutable base: its document's layers are referenced.
+    /// A registered immutable base: its document's layers are referenced.
     Chain(&'a Frozen<DiskChainDocument>),
+    /// A base the store holds whole, which no registration names: its document's layers are the
+    /// closure's to carry. They may have come from a peer and never have reached an origin.
+    Held(&'a Frozen<DiskChainDocument>),
     /// A raw image, encoded as the chain's first layer.
     Image(&'a Path),
 }
@@ -1091,12 +1095,18 @@ impl DiskEncoder<'_> {
         };
         let size = check_chain(deltas, &base)?;
         let mut layers = Vec::with_capacity(deltas.len() + 1);
+        let mut derived = None;
         if let LocalBase::Image(image) = base {
             let layer = image_layer(self.store, image, self.compression, self.stop)?;
             if layer.virtual_size != size {
                 return refused("a base image of another size than its deltas");
             }
-            layers.push(layer);
+            derived = Some(content_of(&layer)?);
+            // A base of holes, as a disk laid out whole in its delta stands on, is no layer: the
+            // chain still derives from it.
+            if layer.index_entries > 0 {
+                layers.push(layer);
+            }
         }
         for delta in deltas.iter().rev() {
             self.stop.check()?;
@@ -1107,11 +1117,11 @@ impl DiskEncoder<'_> {
             }
         }
         match base {
-            LocalBase::Chain(document) => self.over(document, layers, recorded),
+            LocalBase::Chain(document) => self.over(document, layers, recorded, false),
+            LocalBase::Held(document) => self.over(document, layers, recorded, true),
             LocalBase::Image(image) => {
-                let subject = match layers.first() {
-                    Some(layer) => content_of(layer)?,
-                    None => return refused("a chain with no layer"),
+                let Some(subject) = derived else {
+                    return refused("a chain with no layer");
                 };
                 let profile = chain_ext4_profile(image, deltas)?;
                 self.standalone(layers, profile, RootRole::Disk, subject, recorded)
@@ -1157,7 +1167,7 @@ impl DiskEncoder<'_> {
             },
             None => document,
         };
-        self.finish(document, &layers)
+        self.finish(document, Vec::new(), &layers)
     }
 
     fn over(
@@ -1165,6 +1175,7 @@ impl DiskEncoder<'_> {
         base: &Frozen<DiskChainDocument>,
         layers: Vec<EncodedLayer>,
         recorded: Option<&[Extent]>,
+        carried: bool,
     ) -> Result<EncodedDisk> {
         if layers.iter().any(|l| l.virtual_size != base.virtual_size) {
             return refused("a delta of another size than its base's disk");
@@ -1172,6 +1183,11 @@ impl DiskEncoder<'_> {
         let ceiling = depth_ceiling(base.max_layer_depth);
         let (kept, layers) = self.fold_tail(base, layers, ceiling)?;
         let mut lowers = base.lowers[..kept].to_vec();
+        let below = if carried {
+            self.held_layers(&lowers)?
+        } else {
+            Vec::new()
+        };
         lowers.extend(layers.iter().map(EncodedLayer::disk_layer));
         let inherited: Vec<BootstrapExtent> = base
             .bootstrap
@@ -1202,7 +1218,29 @@ impl DiskEncoder<'_> {
             },
             None => document,
         };
-        self.finish(document, &layers)
+        self.finish(document, below, &layers)
+    }
+
+    /// `lowers` as the objects the store holds whole; one it does not hold is refused, for the
+    /// closure would name a layer nothing sends.
+    fn held_layers(&self, lowers: &[DiskLayer]) -> Result<Vec<StoredObject>> {
+        let missing = lowers
+            .iter()
+            .find(|layer| !self.store.holds(&layer.name, layer.encoded_size));
+        if let Some(layer) = missing {
+            return refused(format!(
+                "layer {} of a held base is not whole in the publication store",
+                layer.name
+            ));
+        }
+        Ok(lowers
+            .iter()
+            .map(|layer| StoredObject {
+                name: layer.name,
+                size: layer.encoded_size,
+                media_type: layer.media_type.clone(),
+            })
+            .collect())
     }
 
     /// Folds the tail of a chain that would pass `ceiling`: the layers from position
@@ -1297,7 +1335,7 @@ impl DiskEncoder<'_> {
             bootstrap,
             prefetch: document.prefetch.clone(),
         };
-        self.finish(compacted, &layers)
+        self.finish(compacted, Vec::new(), &layers)
     }
 
     /// The base's bootstrap extents and each new layer's; carried inline for all of them or for
@@ -1358,7 +1396,14 @@ impl DiskEncoder<'_> {
         Ok(out)
     }
 
-    fn finish(&self, document: DiskChainDocument, layers: &[EncodedLayer]) -> Result<EncodedDisk> {
+    /// The document stored under its name, with what the closure carries of it: `below`, the
+    /// base's layers, then `layers`.
+    fn finish(
+        &self,
+        document: DiskChainDocument,
+        below: Vec<StoredObject>,
+        layers: &[EncodedLayer],
+    ) -> Result<EncodedDisk> {
         let document = document.freeze().context(FormatSnafu {
             what: "a disk chain document",
         })?;
@@ -1372,7 +1417,10 @@ impl DiskEncoder<'_> {
         Ok(EncodedDisk {
             document,
             document_object,
-            layers: layers.iter().map(EncodedLayer::object).collect(),
+            layers: below
+                .into_iter()
+                .chain(layers.iter().map(EncodedLayer::object))
+                .collect(),
         })
     }
 }

@@ -43,6 +43,8 @@ pub struct ExportRequest {
     pub digest: String,
     /// Its size in bytes.
     pub size_bytes: u64,
+    /// The copy of the image at the durable origin, where the cell names one.
+    pub copy: Option<String>,
     /// The call's budget for the image's fetch.
     pub budget: Duration,
 }
@@ -125,6 +127,7 @@ impl<D: Driver + 'static> Engine<D> {
                     &ToolkitImageRef {
                         digest: request.digest.clone(),
                         size_bytes: request.size_bytes,
+                        copy: request.copy.clone(),
                     },
                     deadline_ms,
                 )?;
@@ -133,6 +136,7 @@ impl<D: Driver + 'static> Engine<D> {
                     name: request.name.clone(),
                     digest: request.digest.clone(),
                     size_bytes: request.size_bytes,
+                    copy: request.copy.clone(),
                     index: u32::try_from(index).unwrap_or(u32::MAX),
                 };
                 view.exports.push(added.clone());

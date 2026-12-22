@@ -517,6 +517,7 @@ fn a_version_s_start_shapes_its_vm() {
         "env": {},
         "readiness": {"probe": {"kind": "tcp", "port": 80}, "period_ms": 100, "timeout_secs": 5},
         "disk_atime": "relatime",
+        "dev_shm_mib": 200,
         "hooks": {
             "after_restore": {
                 "action": {"kind": "exec", "argv": ["srv", "--warm"]},
@@ -531,6 +532,7 @@ fn a_version_s_start_shapes_its_vm() {
     assert!(pull.template.hooks.after_restore);
     assert!(!pull.template.hooks.before_checkpoint);
     assert_eq!(pull.template.spec.disk_atime, DiskAtime::Relatime);
+    assert_eq!(pull.template.spec.dev_shm_mib, Some(200));
     assert!(!pull.template.spec.sentry);
     assert_eq!(pull.template.boot_args, "console=off");
 

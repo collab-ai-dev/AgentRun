@@ -252,7 +252,11 @@ fn the_development_profile_starts_is_ready_serves_health_and_stops() {
         assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
         assert!(dir.path().join("system").exists());
         assert!(dir.path().join("run").join("incarnation").exists());
+        let exit = dir.path().join("run").join("metrics").join("exit.prom");
+        assert!(!exit.exists(), "the exit snapshot is written at the stop");
         process.stop().await;
+        let text = std::fs::read_to_string(&exit).unwrap();
+        assert!(text.contains("# TYPE agentrun_lane_limit gauge"), "{text}");
     });
     let seen = messages(&socket);
     let ready = seen

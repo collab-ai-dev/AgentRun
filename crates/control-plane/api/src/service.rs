@@ -32,6 +32,7 @@ use crate::nodes::{self, NodeAnswer, NodeClient, NodeEntry, NodeTable};
 use crate::owner::{OwnerResolution, Resolved};
 use crate::policy::TenantCaller;
 use crate::store::{StoreClient, encode};
+use crate::targets::{MemoryClass, RestorePlacement, Room, restore_targets};
 use crate::tickets::TicketIssue;
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -93,9 +94,6 @@ pub struct ForkPlan {
     /// The guest drops its clean page cache first.
     pub drop_page_cache: Option<bool>,
 }
-
-/// The targets an archived resume tries at most.
-pub const ARCHIVED_RESUME_TARGETS: usize = 3;
 
 /// An archived restore's lease, in milliseconds.
 const RESTORE_LEASE_MS: i64 = 900_000;
@@ -344,69 +342,6 @@ pub fn archived_room(
             (target.0.max(paused.vcpus), target.1.max(paused.mem_mib))
         }
     }
-}
-
-/// What an archived resume ranks its targets by.
-#[derive(Clone, Copy, Debug)]
-pub struct ArchivedPlacement<'a> {
-    /// The node the sandbox left.
-    pub source: &'a str,
-    /// The incarnation a revert named, which is not tried again.
-    pub reverted: Option<agentrun_identity::Uuid>,
-    /// The archived checkpoint, whose decoded memory image a node may hold.
-    pub artifact: Option<&'a agentrun_identity::ArtifactId>,
-    /// The room the start needs, in vCPUs and MiB.
-    pub room: (u32, u64),
-}
-
-/// The nodes an archived resume tries, best first, at most [`ARCHIVED_RESUME_TARGETS`]. Where
-/// the placement step states facts, a node that is not placeable or whose free room is short of
-/// `room` in a dimension it sells is passed over, and the rest rank calm host pressure first,
-/// then a node that holds a decoded memory image of the checkpoint, then the node the sandbox
-/// left; a node the facts do not name yet ranks after them, and the node refuses what it has no
-/// room for. With no facts, the node the sandbox left ranks first.
-pub fn archived_targets(
-    nodes: impl IntoIterator<Item = Arc<NodeEntry>>,
-    facts: &[Arc<agentrun_scheduling::NodeSnapshot>],
-    placement: &ArchivedPlacement<'_>,
-) -> Vec<Arc<NodeEntry>> {
-    use agentrun_scheduling::{MEMORY, PressureLevel, VCPU};
-    let (vcpus, mem_mib) = placement.room;
-    let need = [
-        (VCPU, u64::from(vcpus).saturating_mul(1_000)),
-        (MEMORY, mem_mib.saturating_mul(1 << 20)),
-    ];
-    let mut ranked: Vec<_> = nodes
-        .into_iter()
-        .filter(|node| placement.reverted != Some(node.instance))
-        .filter_map(|node| {
-            let fact = facts.iter().find(|fact| {
-                fact.key.node_id == node.node_id && fact.key.incarnation.uuid() == node.instance
-            });
-            if let Some(fact) = fact {
-                let room = need.iter().all(|(dimension, wanted)| {
-                    fact.allocatable.get(dimension) == 0 || fact.free.get(dimension) >= *wanted
-                });
-                if !fact.placeable || !room {
-                    return None;
-                }
-            }
-            let rank = (
-                fact.is_none(),
-                fact.map_or(PressureLevel::Normal, |fact| fact.pressure),
-                !fact.is_some_and(|fact| fact.holds_image(placement.artifact)),
-                node.node_id.as_str() != placement.source,
-                node.node_id.to_string(),
-            );
-            Some((rank, node))
-        })
-        .collect();
-    ranked.sort_by(|a, b| a.0.cmp(&b.0));
-    ranked
-        .into_iter()
-        .take(ARCHIVED_RESUME_TARGETS)
-        .map(|(_, node)| node)
-        .collect()
 }
 
 fn explicit_resume() -> ApiError {
@@ -1319,8 +1254,8 @@ impl ApiService {
 
     /// An archived resume: the anchor's resume is written before any node restores. The targets
     /// are the admitted nodes with room for the start, a memory restore's for the larger of its
-    /// paused size and the size it is resized to, ranked by [`archived_targets`]; at most
-    /// [`ARCHIVED_RESUME_TARGETS`] are tried. Each attempt
+    /// paused size and the size it is resized to, ranked by [`restore_targets`]; at most
+    /// [`crate::targets::RESTORE_TARGETS`] are tried. Each attempt
     /// writes `Resume` on the anchor at the archived tenancy plus one, under an attempt operation
     /// derived from the request's and the tenancy, then sends the restore. On ready the anchor is
     /// confirmed (best effort; the admin worker settles a pending one); a target that refuses
@@ -1391,22 +1326,39 @@ impl ApiService {
         })?;
         let view = self.nodes.view();
         let artifact_id = agentrun_identity::ArtifactId::parse(&anchor.artifact_id).ok();
-        let targets = archived_targets(
+        let reverted: Vec<agentrun_identity::Uuid> = anchor
+            .reverted_owner
+            .iter()
+            .map(|reverted| reverted.instance_uid)
+            .collect();
+        let (vcpus, mem_mib) = archived_room(
+            &anchor.restore_spec.resources,
+            anchor.resume_mode,
+            request.vcpus,
+            request.mem_mib,
+        );
+        // A start from the disk alone takes a node of any class.
+        let class =
+            (anchor.resume_mode == internal::ResumeMode::MemoryRestore).then(|| MemoryClass {
+                cpu_template: &anchor.restore_spec.cpu_template,
+                restore_format: artifact
+                    .restore_format
+                    .as_ref()
+                    .map(|format| (format.family.as_str(), format.revision)),
+            });
+        let targets = restore_targets(
             view.nodes().cloned(),
             &self.create.placer().node_facts(),
-            &ArchivedPlacement {
-                source: &anchor.source.node_id,
-                reverted: anchor
-                    .reverted_owner
-                    .as_ref()
-                    .map(|reverted| reverted.instance_uid),
+            &RestorePlacement {
+                source: Some(&anchor.source.node_id),
+                excluded: &reverted,
                 artifact: artifact_id.as_ref(),
-                room: archived_room(
-                    &anchor.restore_spec.resources,
-                    anchor.resume_mode,
-                    request.vcpus,
-                    request.mem_mib,
-                ),
+                room: Room {
+                    vcpus,
+                    mem_mib,
+                    disk_mib: anchor.restore_spec.resources.disk_mib,
+                },
+                class,
             },
         );
         if targets.is_empty() {
@@ -1678,6 +1630,62 @@ impl ApiService {
             )
             .await?;
         same_shape("document", &answer.body)
+    }
+
+    /// Reads the samples a sandbox's node stored of it, which outlive the run on that node. The
+    /// node asked is the one that runs it; for a sandbox that ended or is archived, the one its
+    /// anchor last named, else the one its ID was minted for (a kill of a sandbox that never
+    /// moved writes no anchor). A node that holds nothing of it answers `404`.
+    pub async fn read_diagnostics<P: DeserializeOwned>(
+        &self,
+        caller: &TenantCaller,
+        sandbox: SandboxId,
+        query: &str,
+    ) -> Result<P> {
+        let owned = self
+            .read_document::<internal::SandboxDiagnostics, P>(caller, sandbox, "diagnostics", query)
+            .await;
+        let ended = match owned {
+            // The resolver proved the sandbox this tenant's before it answered either.
+            Err(error)
+                if matches!(
+                    error.public_code(agentrun_error::OperationKind::Other),
+                    PublicCode::Gone | PublicCode::ExplicitResumeRequired
+                ) =>
+            {
+                error
+            }
+            answered => return answered,
+        };
+        let Some(node) = self.last_node(sandbox).await? else {
+            return Err(ended);
+        };
+        let path = format!(
+            "/internal/v1/sandboxes/{sandbox}/diagnostics?tenant_id={}{query}",
+            caller.tenant
+        );
+        let answer = self
+            .client
+            .verb::<internal::SandboxDiagnostics>(&node, Method::GET, &path, None, nodes::FAST)
+            .await?;
+        same_shape("document", &answer.body)
+    }
+
+    /// The node that last held a sandbox no node runs: the one its anchor names, whatever its
+    /// incarnation now (what a node keeps of an ended run outlives its restarts), else the one
+    /// its ID was minted for.
+    async fn last_node(&self, sandbox: SandboxId) -> Result<Option<Arc<NodeEntry>>> {
+        let named = match self.store.anchor(&sandbox).await? {
+            Some(internal::SandboxAnchor::ActiveAnchor(anchor)) => Some(anchor.owner),
+            Some(internal::SandboxAnchor::ArchivedAnchor(anchor)) => Some(anchor.source),
+            Some(internal::SandboxAnchor::DeletedAnchor(anchor)) => anchor.source,
+            None => None,
+        };
+        let view = self.nodes.view();
+        let named = named
+            .and_then(|key| agentrun_identity::NodeId::parse(&key.node_id).ok())
+            .and_then(|node| view.get(&node).cloned());
+        Ok(named.or_else(|| view.by_tag(&sandbox.tag()).cloned()))
     }
 
     /// Replaces or merges a running sandbox's environment.
@@ -2695,7 +2703,7 @@ impl ApiService {
         let _ = key;
         digest_of(DigestRoute::SandboxesExports, &request)?;
         let catalog = crate::resources::toolkit_catalog(&self.store).await?;
-        let (_, digest, size_bytes) =
+        let (stored, digest, size_bytes) =
             crate::resources::usable_toolkit(&catalog, caller.tenant, &request.toolkit)?;
         let body = encode(
             "export",
@@ -2705,6 +2713,7 @@ impl ApiService {
                 name: request.r#as.clone(),
                 digest: digest.to_owned(),
                 size_bytes,
+                copy: stored.copy.clone(),
             },
         )?;
         let path = format!(

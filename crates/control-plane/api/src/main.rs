@@ -10,11 +10,12 @@ use agentrun_allocator as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use agentrun_cp_api::clock::SystemClock;
 use agentrun_cp_api::config::ServerConfig;
 use agentrun_cp_api::derived::AnyBackend;
-use agentrun_cp_api::metrics::{API_EVENTS, API_METRICS, API_REQUESTS};
+use agentrun_cp_api::metrics::{API_EVENTS, API_METRICS, API_REQUESTS, REPLICA_METRICS};
 use agentrun_cp_api::placement::{
     AdmittedTokens, NoPlacement, Placer, TableMembership, WorkerPlacer,
 };
@@ -26,7 +27,7 @@ use agentrun_cp_placement::worker::{
     PlacementWorker, SystemClock as WorkerClock, WorkerConfig, WorkerParts,
 };
 use agentrun_identity::SchedulerInstanceId;
-use agentrun_metrics::Registry;
+use agentrun_metrics::{Exporter, Registry};
 use agentrun_scheduling::{DomainId, PlacementSettings};
 use agentrun_tls::{
     ConnectorSettings, HopIdentity, HopListener, IdentityFiles, ListenerSettings, PeerCertificates,
@@ -47,6 +48,12 @@ struct Flags {
 }
 
 static REGISTRY: Registry = Registry::new();
+
+/// How long a stopping replica lets the requests in flight end before it cuts them.
+const STOP_DRAIN: Duration = Duration::from_secs(10);
+
+/// How long the exit waits for blocking calls that still run.
+const STOP_BLOCKING: Duration = Duration::from_secs(1);
 
 fn main() -> ExitCode {
     let flags = Flags::parse();
@@ -90,7 +97,9 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(run(flags.config, config)) {
+    let served = runtime.block_on(run(flags.config, config));
+    runtime.shutdown_timeout(STOP_BLOCKING);
+    match served {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             tracing::error!("{message}");
@@ -99,11 +108,35 @@ fn main() -> ExitCode {
     }
 }
 
+async fn stop_signal() {
+    let interrupt = tokio::signal::ctrl_c();
+    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(mut term) => {
+            tokio::select! {
+                _ = interrupt => {}
+                _ = term.recv() => {}
+            }
+        }
+        Err(_) => {
+            let _ = interrupt.await;
+        }
+    }
+}
+
 async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
     REGISTRY.register_collection(&API_METRICS);
+    REGISTRY.register_collection(&REPLICA_METRICS);
     REGISTRY.register(&API_EVENTS);
     REGISTRY.register_collection(&API_REQUESTS);
     REGISTRY.register_collection(&agentrun_cp_placement::metrics::PLACEMENT_METRICS);
+    REGISTRY.register(&agentrun_telemetry::LOG_EVENTS_DROPPED);
+    let exporter = config
+        .metrics
+        .settings()
+        .map_err(|e| format!("[metrics]: {e:?}"))?
+        .map(|settings| Exporter::start(&REGISTRY, settings))
+        .transpose()
+        .map_err(|e| format!("the metrics export: {e:?}"))?;
     let identity = match &config.tls {
         Some(tls) => Some(
             HopIdentity::load(&IdentityFiles {
@@ -229,10 +262,24 @@ async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
     .await
     .map_err(|e| format!("cannot listen on {listen}: {e}"))?;
     tracing::info!(%listen, "serving");
-    axum::serve(listener, server.router())
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await
-        .map_err(|e| format!("the listener failed: {e}"))
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let stopped = Arc::clone(&stop);
+    let serving = axum::serve(listener, server.router())
+        .with_graceful_shutdown(async move { stopped.notified().await });
+    let mut serving = std::pin::pin!(serving.into_future());
+    let served = tokio::select! {
+        ended = &mut serving => ended,
+        () = stop_signal() => {
+            tracing::info!(drain_secs = STOP_DRAIN.as_secs(), "stopping: no connection is accepted");
+            stop.notify_one();
+            tokio::time::timeout(STOP_DRAIN, serving)
+                .await
+                .unwrap_or_else(|_| {
+                    tracing::warn!("requests still ran at the end of the drain");
+                    Ok(())
+                })
+        }
+    };
+    agentrun_telemetry::finish_export(exporter);
+    served.map_err(|e| format!("the listener failed: {e}"))
 }

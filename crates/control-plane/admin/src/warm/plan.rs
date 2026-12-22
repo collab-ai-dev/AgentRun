@@ -53,6 +53,17 @@ pub fn stock(views: &[NodeView], now_ms: i64, tenant: &str, key: &str) -> KeySto
     out
 }
 
+/// The tenants with stock on the live nodes.
+pub fn stocked_tenants(views: &[NodeView], now_ms: i64) -> BTreeSet<String> {
+    views
+        .iter()
+        .filter(|v| v.live(now_ms))
+        .flat_map(|v| v.warm.iter())
+        .filter(|h| h.ready + h.creating > 0)
+        .map(|h| h.tenant_id.clone())
+        .collect()
+}
+
 /// The keys of a tenant's stock on the live nodes.
 pub fn stocked_keys(views: &[NodeView], now_ms: i64, tenant: &str) -> BTreeSet<String> {
     views

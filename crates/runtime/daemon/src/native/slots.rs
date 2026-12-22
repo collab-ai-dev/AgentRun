@@ -18,18 +18,24 @@
 //!   each slot's generation again, finds each held slot's TAP by name with nothing attached and
 //!   attaches to each stocked slot's TAP. A held slot then takes back a copy of the queue each
 //!   adopted VMM holds; one with no copy taken back is attached at its first need. A slot whose
-//!   plan digest is another is queued for destruction.
+//!   plan digest is another is queued for destruction. A process that was killed recorded
+//!   nothing: the slots of its running guests are taken over as the store names them with
+//!   each run's admission ([`SlotBook::held_slot`]), and its stock is reclaimed.
 
+use std::collections::VecDeque;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use agentrun_error::BoxError;
 use agentrun_identity::{BackendId, SandboxId, Uuid};
 use agentrun_net::{
-    HostNames, HubTables, IfName, Ipam, ReleaseTicket, SlotElements, SlotGeneration, SlotStock,
-    StockSettings, Work, Zone, pass_due,
+    HostNames, HubTables, IfName, Ipam, Purge, ReleaseTicket, SlotElements, SlotGeneration,
+    SlotStock, StockSettings, Work, Zone, pass_due,
 };
-use ahash::AHashMap;
+use agentrun_node::StandingSlot;
+use agentrun_node::subsystems::HeldSlot;
+use ahash::{AHashMap, AHashSet};
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 
@@ -89,6 +95,8 @@ struct Held {
     /// The VMMs that hold a copy of the slot's queue: each reported launched for the run (or
     /// adopted at a start) and not reported exited yet. A run has one or two.
     vmms: Vec<BackendId>,
+    /// The run's VM is held stopped for a handoff: a row that pauses releases nothing.
+    kept: bool,
 }
 
 /// A slot released while a VMM lent its queue for the run still ran: the stock hears of the
@@ -118,6 +126,9 @@ struct Book {
     /// the stock, until a run takes one or its process gives it back unused.
     pooled: AHashMap<u64, Slot>,
     next_token: u64,
+    /// TAPs of the node in the hub that no slot of the takeover accounts for, waiting for their
+    /// paced destruction: what a killed process stocked.
+    strays: VecDeque<IfName>,
 }
 
 /// What the book is built from.
@@ -165,6 +176,8 @@ pub struct TakenOver {
     pub doomed: usize,
     /// Records refused (a generation held twice, a TAP that is gone).
     pub refused: usize,
+    /// TAPs no slot accounts for, queued for destruction.
+    pub strays: usize,
     /// The elements of every slot kept, which the hub's seal builds.
     pub elements: Vec<SlotElements>,
 }
@@ -219,6 +232,7 @@ impl SlotBook {
                 pool_spent: false,
                 pooled: AHashMap::new(),
                 next_token: 1,
+                strays: VecDeque::new(),
             }),
             stocked: Condvar::new(),
         })
@@ -263,9 +277,35 @@ impl SlotBook {
         })
     }
 
+    /// The slot run `run` of `sandbox` holds, as the store keeps it with the run's admission.
+    pub fn held_slot(&self, sandbox: &SandboxId, run: u64) -> Option<HeldSlot> {
+        let book = self.book.lock();
+        let slot = &book.held.get(sandbox).filter(|held| held.run == run)?.slot;
+        Some(HeldSlot {
+            name: slot.name.clone(),
+            tap: slot.tap.as_str().to_owned(),
+            zone: slot.generation.zone.get(),
+            subnet: slot.generation.subnet,
+            plan: self.settings.plan.clone(),
+        })
+    }
+
     /// The sandboxes whose runs hold a slot.
     pub fn holders(&self) -> Vec<SandboxId> {
         self.book.lock().held.keys().copied().collect()
+    }
+
+    /// Keeps the slot of `sandbox`'s run with its held VM, or (`kept` false) no longer.
+    pub fn keep(&self, sandbox: &SandboxId, kept: bool) {
+        if let Some(held) = self.book.lock().held.get_mut(sandbox) {
+            held.kept = kept;
+        }
+    }
+
+    /// Whether the slot of `sandbox`'s run is kept with its held VM.
+    pub fn keeps(&self, sandbox: &SandboxId) -> bool {
+        let book = self.book.lock();
+        book.held.get(sandbox).is_some_and(|held| held.kept)
     }
 
     /// Holds `queue`, a copy of its slot's queue taken back from an adopted VMM of run `run` of
@@ -451,7 +491,31 @@ impl SlotBook {
                 self.destroy(slot);
                 Duration::ZERO
             }
-            Work::Wait(wait) => wait,
+            Work::Wait(wait) => match self.next_stray() {
+                Some(tap) => {
+                    self.destroy_stray(&tap);
+                    Duration::ZERO
+                }
+                None => wait,
+            },
+        }
+    }
+
+    /// The next TAP no slot accounts for, where one may go now.
+    fn next_stray(&self) -> Option<IfName> {
+        let mut book = self.book.lock();
+        if book.strays.is_empty() || !book.stock.may_destroy(Instant::now()) {
+            return None;
+        }
+        book.strays.pop_front()
+    }
+
+    /// Destroys a TAP no slot accounts for: the hub's seal kept no element of it, and its
+    /// generation is no longer known, so what it left in the conntrack tables went with the
+    /// purge at start.
+    fn destroy_stray(&self, tap: &IfName) {
+        if let Err(error) = self.kernel.find_tap(tap).and_then(|found| found.destroy()) {
+            tracing::warn!(%tap, %error, "a TAP no slot accounts for was not removed");
         }
     }
 
@@ -491,6 +555,7 @@ impl SlotBook {
                 run,
                 admission: None,
                 vmms: Vec::new(),
+                kept: false,
             },
         );
         Ok(claimed)
@@ -591,6 +656,7 @@ impl SlotBook {
                 run,
                 admission: None,
                 vmms: Vec::new(),
+                kept: false,
             },
         );
         Some(claimed)
@@ -770,34 +836,32 @@ impl SlotBook {
         Ok(count)
     }
 
-    /// The start's takeover of the slots an earlier process recorded: the record is read once
-    /// and removed; each slot's generation is held again before its TAP is attached (a stocked
-    /// slot's) or found by its name (a held slot's, which takes back the queue its adopted VMM
-    /// holds, or is attached at its first need where it takes none back); a slot of this
-    /// plan is stocked again (up to the high watermark) or held again by its run, and every
-    /// other, a held slot no run takes again among them, is queued for destruction.
-    pub fn take_over(&self) -> TakenOver {
-        let path = &self.settings.record;
-        let Ok(bytes) = std::fs::read(path) else {
-            return TakenOver::default();
-        };
-        if let Err(error) = std::fs::remove_file(path) {
-            tracing::warn!(%error, "the slot record was not removed");
-        }
-        let record = match serde_json::from_slice::<StockRecord>(&bytes) {
-            Ok(record) if record.schema == RECORD_SCHEMA => record,
-            Ok(_) | Err(_) => {
-                tracing::warn!("the slot record is of another shape: no slot is taken over");
-                return TakenOver::default();
-            }
-        };
-        let same_plan = record.plan == self.settings.plan;
+    /// The start's takeover of the slots an earlier process left: those it recorded as it
+    /// stopped, or, where it was killed and recorded none, those the `standing` runs hold by the
+    /// store; that process's stock is then reclaimed with every TAP nothing accounts for. The
+    /// record is read once and removed; each slot's generation is held again before its TAP is
+    /// attached (a stocked slot's) or found by its name (a held slot's, which takes back the
+    /// queue its adopted VMM holds, or is attached at its first need where it takes none back);
+    /// a slot of this plan is stocked again (up to the high watermark) or held again by its run,
+    /// and every other, a held slot no run takes again among them, is queued for destruction.
+    pub fn take_over(&self, standing: &[StandingSlot]) -> TakenOver {
+        let record = self
+            .recorded()
+            .unwrap_or_else(|| self.standing_record(standing));
         let mut taken = TakenOver::default();
-        for entry in record.slots {
+        let mut accounted = AHashSet::new();
+        for (entry, same_plan) in record {
             let Some((tap, generation)) = self.hold_again(&entry) else {
                 taken.refused += 1;
                 continue;
             };
+            // One TAP serves one slot: a second record of it is not another.
+            if accounted.contains(&tap) {
+                tracing::warn!(%tap, "a slot is recorded twice");
+                self.retire(generation);
+                taken.refused += 1;
+                continue;
+            }
             // A held slot's TAP is found by its name with nothing attached: a VMM that outlived
             // the stop may still hold its one queue. A stocked slot's queue closed with the
             // stopping process, so it is attached to again.
@@ -822,6 +886,7 @@ impl SlotBook {
                 generation,
                 queue,
             };
+            accounted.insert(slot.tap.clone());
             let mut book = self.book.lock();
             if !same_plan {
                 book.stock.doom(slot);
@@ -842,6 +907,7 @@ impl SlotBook {
                             run,
                             admission: None,
                             vmms: Vec::new(),
+                            kept: false,
                         },
                     );
                     taken.held += 1;
@@ -863,7 +929,89 @@ impl SlotBook {
                 }
             }
         }
+        taken.strays = self.find_strays(&accounted);
         taken
+    }
+
+    /// Queues for destruction every TAP of the node in the hub that no slot in `accounted` has,
+    /// and answers how many. A hub that lists no links leaves them for the next start.
+    fn find_strays(&self, accounted: &AHashSet<IfName>) -> usize {
+        let links = match self.kernel.links() {
+            Ok(links) => links,
+            Err(error) => {
+                tracing::warn!(%error, "the hub's TAPs are not listed: one no slot accounts for stays");
+                return 0;
+            }
+        };
+        let strays: VecDeque<IfName> = links
+            .into_iter()
+            .filter(|link| self.names.is_tap(link.as_str()) && !accounted.contains(link))
+            .collect();
+        let count = strays.len();
+        self.book.lock().strays = strays;
+        count
+    }
+
+    /// The purge at start, over what the takeover holds, with the uplink's addresses, which no
+    /// generation holds and the purge keeps. It is asked before any generation is given out: one
+    /// given out later would be purged with the stale ones.
+    pub fn purge(&self) -> (Purge, Vec<IpAddr>) {
+        let book = self.book.lock();
+        let uplink = book.ipam.uplink();
+        let v4 = uplink.v4.into_iter().flat_map(|(root, hub)| [root, hub]);
+        let v6 = uplink.v6.into_iter().flat_map(|(root, hub)| [root, hub]);
+        let purge = Purge::new(
+            book.ipam.held_zones().map(|zone| zone.get()),
+            book.ipam.held_addresses(),
+            book.ipam.pools().collect(),
+        );
+        (
+            purge,
+            v4.map(IpAddr::V4).chain(v6.map(IpAddr::V6)).collect(),
+        )
+    }
+
+    /// The slots the stopped process recorded, each with whether this process builds by the
+    /// same plan; none where no record is there. The record is removed.
+    fn recorded(&self) -> Option<Vec<(SlotRecord, bool)>> {
+        let path = &self.settings.record;
+        let bytes = std::fs::read(path).ok()?;
+        if let Err(error) = std::fs::remove_file(path) {
+            tracing::warn!(%error, "the slot record was not removed");
+        }
+        match serde_json::from_slice::<StockRecord>(&bytes) {
+            Ok(record) if record.schema == RECORD_SCHEMA => {
+                let same_plan = record.plan == self.settings.plan;
+                Some(
+                    record
+                        .slots
+                        .into_iter()
+                        .map(|slot| (slot, same_plan))
+                        .collect(),
+                )
+            }
+            Ok(_) | Err(_) => {
+                tracing::warn!("the slot record is of another shape: its stock is not taken over");
+                None
+            }
+        }
+    }
+
+    /// The slots of the `standing` runs, as a stop would have recorded them.
+    fn standing_record(&self, standing: &[StandingSlot]) -> Vec<(SlotRecord, bool)> {
+        standing
+            .iter()
+            .map(|run| {
+                let slot = SlotRecord {
+                    name: run.slot.name.clone(),
+                    tap: run.slot.tap.clone(),
+                    zone: run.slot.zone,
+                    subnet: run.slot.subnet,
+                    held_by: Some((run.sandbox.to_string(), run.generation)),
+                };
+                (slot, run.slot.plan == self.settings.plan)
+            })
+            .collect()
     }
 
     fn hold_again(&self, entry: &SlotRecord) -> Option<(IfName, SlotGeneration)> {

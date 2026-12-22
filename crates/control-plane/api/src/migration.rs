@@ -6,7 +6,8 @@
 //!   the answer is `202` and a task asks the target to hold the guest's room, then sends the
 //!   source the pause that carries the handoff plan. A refusal or no answer of the hold fails the
 //!   migration `no_target` and no pause is sent; a refused pause gives the hold back and fails it
-//!   with the pause's reason. The source commits the handoff itself.
+//!   with the pause's reason, and a source that restarts is sent its pause again for 30 s. The
+//!   source commits the handoff itself.
 //! - **The commit** (`archives:handoff`, the source's): before the store is asked, the target
 //!   holds the closure; a target that refuses for good, or still fails once the stop has lasted
 //!   5 s, answers the commit `refused` without asking the store. A commit the store applied is
@@ -41,15 +42,23 @@ use crate::owner::Resolved;
 use crate::policy::TenantCaller;
 use crate::service::ApiService;
 use crate::store::encode;
-
-/// Candidates one advance tries at most.
-pub const TOP_N: usize = 3;
+use crate::targets::{MemoryClass, RESTORE_TARGETS, RestorePlacement, Room, restore_targets};
 
 /// How long a target may fail to hold a closure before the commit is refused.
 pub const HOLD_RETRY_WINDOW: Duration = Duration::from_secs(5);
 
+/// The wait before a target that did not hold a handoff's closure is asked again.
+const HOLD_RETRY_EVERY: Duration = Duration::from_millis(250);
+
 /// The bound of one call to a node of a migration.
 const NODE_CALL: Duration = Duration::from_secs(20);
+
+/// How long a source that began nothing of its handoff may take to come back: a restart of its
+/// control process takes seconds.
+const SOURCE_RETURNS: Duration = Duration::from_secs(30);
+
+/// The wait before a source that began nothing is sent its handoff again.
+const SOURCE_RETRY_EVERY: Duration = Duration::from_millis(500);
 
 /// The longest a round's fetch on the target runs.
 pub const ROUND_FETCH: Duration = Duration::from_secs(20);
@@ -229,18 +238,7 @@ impl ApiService {
                 )));
             }
         };
-        let view = self.nodes().view();
-        let target = view
-            .nodes()
-            .filter(|node| node.node_id != source.node_id)
-            .filter(|node| {
-                request
-                    .target_node_id
-                    .as_ref()
-                    .is_none_or(|asked| *asked == node.node_id.as_str())
-            })
-            .min_by_key(|node| node.node_id.to_string())
-            .cloned();
+        let target = self.migration_target(&source, &record, request.target_node_id.as_deref());
         let now = now_ms(self);
         let deadline = now.saturating_add(
             i64::try_from(settings.deadline_secs.saturating_mul(1_000)).unwrap_or(i64::MAX),
@@ -282,7 +280,7 @@ impl ApiService {
                     operation,
                     internal::MigrationReason::NoTarget,
                     Some(outcome),
-                    "no node other than the source can take the sandbox",
+                    "no other node that a peer can read from has room for the sandbox",
                 )
                 .await?;
             return Ok(view_of(&failed));
@@ -307,8 +305,48 @@ impl ApiService {
         Ok(view_of(&created))
     }
 
+    /// The node a sandbox of `record` moves to from `source`: the one the migrator `asked` for,
+    /// or the best of the nodes that can take it. Its closure moves between the two nodes'
+    /// peer endpoints, so neither may lack one.
+    fn migration_target(
+        &self,
+        source: &NodeEntry,
+        record: &internal::NodeSandboxRecord,
+        asked: Option<&str>,
+    ) -> Option<Arc<NodeEntry>> {
+        source.peer.as_ref()?;
+        let view = self.nodes().view();
+        let mut others = view
+            .nodes()
+            .filter(|node| node.node_id != source.node_id && node.peer.is_some())
+            .cloned();
+        // A node the migrator names is asked whatever its facts say: its own ledger decides.
+        if let Some(asked) = asked {
+            return others.find(|node| node.node_id.as_str() == asked);
+        }
+        restore_targets(
+            others,
+            &self.creator().placer().node_facts(),
+            &RestorePlacement {
+                source: None,
+                excluded: &[],
+                artifact: None,
+                room: Room::of(&record.resources),
+                class: Some(MemoryClass {
+                    cpu_template: &record.cpu_template,
+                    restore_format: source
+                        .restore_format
+                        .as_ref()
+                        .map(|(family, revision)| (family.as_str(), *revision)),
+                }),
+            },
+        )
+        .into_iter()
+        .next()
+    }
+
     /// The migration's task: the target holds room, then the source is sent its handoff.
-    async fn run_migration(&self, p: &Planned) -> Result<()> {
+    async fn run_migration(self: &Arc<Self>, p: &Planned) -> Result<()> {
         let s = &p.settings;
         let outcome_here = if p.running {
             internal::HandoffOutcome::RunningOnSource
@@ -337,6 +375,7 @@ impl ApiService {
             .await;
         tracing::debug!(sandbox = %p.sandbox, target = %p.target.node_id, held = held.is_ok(), "a migration's target was asked to hold room");
         if let Err(error) = held {
+            tracing::info!(sandbox = %p.sandbox, target = %p.target.node_id, %error, "a migration's target holds no room");
             self.fail_migration(
                 p.operation,
                 internal::MigrationReason::NoTarget,
@@ -407,52 +446,80 @@ impl ApiService {
             hook_timeout_ms: None,
             drop_page_cache: None,
         };
-        let paused = self
-            .client()
-            .send(
-                &p.source,
-                Method::POST,
-                &format!("/internal/v1/sandboxes/{}:pause", p.sandbox),
-                Some(encode("handoff pause", &request)?),
-                nodes::pause_deadline(None).max(NODE_CALL),
-            )
-            .await;
-        tracing::debug!(
-            sandbox = %p.sandbox,
-            source = %p.source.node_id,
-            answered = ?paused.as_ref().map(|reply| reply.status),
-            "a migration's source was sent its handoff"
-        );
-        let refused = match paused {
-            Ok(reply) if reply.status.is_success() => return Ok(()),
-            Ok(reply) => {
-                let error = crate::store::refusal_of(p.source.peer(), &reply);
-                let reason = match error.peer_code() {
-                    Some(internal::InternalErrorCode::LifecycleConflict) => {
-                        internal::MigrationReason::OperationInFlight
-                    }
-                    Some(internal::InternalErrorCode::NotFound) => {
-                        internal::MigrationReason::SandboxEnded
-                    }
-                    Some(internal::InternalErrorCode::UnsupportedCombination) => {
-                        internal::MigrationReason::Unmovable
-                    }
-                    _ => internal::MigrationReason::SourceFailed,
-                };
-                Some((reason, error.to_string()))
+        let handoff = encode("handoff pause", &request)?;
+        let Err(refused) = self.send_handoff(p, handoff).await else {
+            return Ok(());
+        };
+        let reason = match refused.peer_code() {
+            Some(internal::InternalErrorCode::LifecycleConflict) => {
+                internal::MigrationReason::OperationInFlight
+            }
+            Some(internal::InternalErrorCode::NotFound) => internal::MigrationReason::SandboxEnded,
+            Some(internal::InternalErrorCode::UnsupportedCombination) => {
+                internal::MigrationReason::Unmovable
             }
             // No answer: the pause may run. Failing the migration makes the source's commit
             // answer `superseded`, which rolls it back.
-            Err(error) => Some((internal::MigrationReason::SourceFailed, error.to_string())),
+            _ => internal::MigrationReason::SourceFailed,
         };
-        if let Some((reason, message)) = refused {
-            tracing::warn!(sandbox = %p.sandbox, source = %p.source.node_id, ?reason, %message, "a migration's source refused its handoff");
-            self.release_inbound(&p.target, p.sandbox, p.operation)
-                .await;
-            self.fail_migration(p.operation, reason, Some(outcome_here), &message)
-                .await?;
-        }
+        let message = refused.to_string();
+        tracing::warn!(sandbox = %p.sandbox, source = %p.source.node_id, ?reason, %message, "a migration's source refused its handoff");
+        self.fail_migration(p.operation, reason, Some(outcome_here), &message)
+            .await?;
         Ok(())
+    }
+
+    /// Sends the source its handoff. A source that was not reached, or that recovers, began
+    /// nothing: its control process restarts, as a drained node's may, while its guests run on.
+    /// It is asked again under the same operation until it answers, for at most
+    /// [`SOURCE_RETURNS`], and no more once the migration ended.
+    async fn send_handoff(&self, p: &Planned, request: Vec<u8>) -> Result<()> {
+        let began = tokio::time::Instant::now();
+        loop {
+            // The incarnation may listen elsewhere since it came back.
+            let source = self
+                .nodes()
+                .view()
+                .nodes()
+                .find(|node| node.node_id == p.source.node_id && node.instance == p.source.instance)
+                .cloned()
+                .unwrap_or_else(|| Arc::clone(&p.source));
+            let answer = self
+                .client()
+                .send(
+                    &source,
+                    Method::POST,
+                    &format!("/internal/v1/sandboxes/{}:pause", p.sandbox),
+                    Some(request.clone()),
+                    nodes::pause_deadline(None).max(NODE_CALL),
+                )
+                .await;
+            tracing::debug!(
+                sandbox = %p.sandbox,
+                source = %p.source.node_id,
+                answered = ?answer.as_ref().map(|reply| reply.status),
+                "a migration's source was sent its handoff"
+            );
+            let error = match answer {
+                Ok(reply) if reply.status.is_success() => return Ok(()),
+                Ok(reply) => crate::store::refusal_of(source.peer(), &reply),
+                Err(error) => error,
+            };
+            if !error.never_began() || began.elapsed() + SOURCE_RETRY_EVERY > SOURCE_RETURNS {
+                return Err(error);
+            }
+            tokio::time::sleep(SOURCE_RETRY_EVERY).await;
+            // A store that does not answer now says nothing of the migration.
+            if let Ok(Some(migration)) = self.store().operation(p.operation.uuid()).await
+                && matches!(
+                    migration.status,
+                    internal::OperationStatus::Completed | internal::OperationStatus::Failed
+                )
+            {
+                tracing::debug!(sandbox = %p.sandbox, "a migration ended before its source came back");
+                return Ok(());
+            }
+        }
     }
 
     async fn release_inbound(
@@ -482,9 +549,10 @@ impl ApiService {
         }
     }
 
-    /// Ends a migration that did not move its sandbox; an ended one stays as it ended.
+    /// Ends a migration that did not move its sandbox, and gives back the room its target
+    /// holds; an ended one stays as it ended.
     pub async fn fail_migration(
-        &self,
+        self: &Arc<Self>,
         operation: OperationId,
         reason: internal::MigrationReason,
         outcome: Option<internal::HandoffOutcome>,
@@ -506,7 +574,48 @@ impl ApiService {
                 Some(encode("migration failure", &body)?),
             )
             .await?;
+        self.release_failed(&view);
         Ok(view)
+    }
+
+    /// Gives back the room the target of a failed migration holds, beside the caller: whoever
+    /// ended it (its task, its source, the migrator), the room is of no use, and a target that
+    /// keeps it until its ceiling refuses the moves that come next.
+    fn release_failed(self: &Arc<Self>, migration: &internal::InternalOperationView) {
+        if migration.status != internal::OperationStatus::Failed {
+            return;
+        }
+        let Some(target) = migration
+            .coordinator_plan
+            .as_ref()
+            .and_then(|plan| plan.target_node.as_ref())
+        else {
+            return;
+        };
+        let Some(sandbox) = migration
+            .sandbox_id
+            .as_deref()
+            .and_then(|id| SandboxId::parse(id).ok())
+        else {
+            return;
+        };
+        let target = self
+            .nodes()
+            .view()
+            .nodes()
+            .find(|node| {
+                node.node_id.as_str() == target.node_id && node.instance == target.instance_uid
+            })
+            .cloned();
+        // Another incarnation of the node holds nothing of the migration.
+        let Some(target) = target else {
+            return;
+        };
+        let operation = OperationId::from_uuid(migration.operation_id);
+        let service = Arc::clone(self);
+        tokio::spawn(async move {
+            service.release_inbound(&target, sandbox, operation).await;
+        });
     }
 
     /// One migration.
@@ -523,7 +632,7 @@ impl ApiService {
     /// Ends a migration that has not committed; the source's commit then answers
     /// `superseded` and the guest runs again where it was.
     pub async fn abort_migration(
-        &self,
+        self: &Arc<Self>,
         id: agentrun_identity::Uuid,
     ) -> Result<internal::MigrationView> {
         self.migration(id).await?;
@@ -543,7 +652,7 @@ impl ApiService {
     pub async fn handoff_commit(
         self: &Arc<Self>,
         caller: internal::NodeInstanceKey,
-        request: internal::HandoffCommitRequest,
+        mut request: internal::HandoffCommitRequest,
     ) -> Result<internal::ArchiveCommitAnswer> {
         let plan = &request.handoff;
         let view = self.nodes().view();
@@ -612,6 +721,7 @@ impl ApiService {
         let window = HOLD_RETRY_WINDOW.saturating_sub(stopped);
         let started = tokio::time::Instant::now();
         let mut held = committed_before;
+        let mut target_holds = true;
         while !held {
             match self
                 .client()
@@ -625,21 +735,31 @@ impl ApiService {
                 .await
             {
                 Ok(_) => held = true,
-                Err(error) if error.peer_code().is_some() => {
-                    tracing::info!(target = %target.node_id, error = %error, "the target refused to hold a handoff's closure");
+                // No holder gave a checkpoint its origin holds too: it restores from there.
+                Err(
+                    error @ ApiError::Answered {
+                        retryable: true, ..
+                    },
+                ) if !artifact.durable_locations.is_empty() => {
+                    tracing::info!(target = %target.node_id, error = %error, "the target holds nothing of a handoff's closure; it restores from the origin");
+                    held = true;
+                    target_holds = false;
+                }
+                Err(error) if hold_refused(&error, started.elapsed(), window) => {
+                    tracing::info!(target = %target.node_id, error = %error, "the target does not hold a handoff's closure: the handoff is refused");
                     return Ok(refused());
                 }
                 Err(error) => {
-                    if started.elapsed() >= window {
-                        tracing::info!(target = %target.node_id, error = %error, "the target did not hold a handoff's closure within the window");
-                        return Ok(refused());
-                    }
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    tracing::debug!(target = %target.node_id, error = %error, "the target does not hold a handoff's closure yet; it is asked again");
+                    tokio::time::sleep(HOLD_RETRY_EVERY).await;
                 }
             }
         }
         let migration = plan.migration_id;
         tracing::debug!(%migration, target = %target.node_id, "a handoff's target holds its closure");
+        if target_holds {
+            add_holder(&mut request.peers, &request.handoff.target);
+        }
         let wrapped = internal::StoreHandoffCommit { caller, request };
         let (_, answer) = self
             .store()
@@ -709,7 +829,7 @@ impl ApiService {
         &self,
         id: agentrun_identity::Uuid,
     ) -> Result<internal::MigrationView> {
-        for _ in 0..TOP_N {
+        for _ in 0..RESTORE_TARGETS {
             let view = self
                 .store()
                 .operation(id)
@@ -743,6 +863,39 @@ impl ApiService {
             }
         }
         self.migration(id).await
+    }
+
+    /// The node a handoff's next attempt goes to: the best of those not tried yet but its
+    /// source, which the last attempt is left to.
+    fn next_candidate(
+        &self,
+        recovery: &internal::HandoffRecovery,
+        spec: &internal::SandboxRestoreSpec,
+    ) -> Option<Arc<NodeEntry>> {
+        let mut excluded: Vec<agentrun_identity::Uuid> = recovery
+            .attempts
+            .iter()
+            .map(|attempt| attempt.owner.instance_uid)
+            .collect();
+        excluded.push(recovery.source.instance_uid);
+        let artifact = agentrun_identity::ArtifactId::parse(&recovery.artifact_id).ok();
+        let view = self.nodes().view();
+        restore_targets(
+            view.nodes().cloned(),
+            &self.creator().placer().node_facts(),
+            &RestorePlacement {
+                source: None,
+                excluded: &excluded,
+                artifact: artifact.as_ref(),
+                room: Room::of(&spec.resources),
+                class: Some(MemoryClass {
+                    cpu_template: &spec.cpu_template,
+                    restore_format: None,
+                }),
+            },
+        )
+        .into_iter()
+        .next()
     }
 
     async fn advance_once(&self, recovery: &internal::HandoffRecovery) -> Result<Step> {
@@ -847,24 +1000,13 @@ impl ApiService {
                 let spent = recovery.attempts.len() as u64
                     >= u64::try_from(recovery.retry_attempts).unwrap_or(0)
                     || now >= recovery.retry_until_ms;
-                let tried: Vec<&internal::NodeInstanceKey> =
-                    recovery.attempts.iter().map(|a| &a.owner).collect();
                 // The last attempt is the source's own, which kept the checkpoint.
                 let last = recovery.attempts.len() + 1
                     >= usize::try_from(recovery.retry_attempts).unwrap_or(0);
                 let next = if last {
                     entry_of(&recovery.source)
                 } else {
-                    view.nodes()
-                        .filter(|node| {
-                            !tried.iter().any(|t| {
-                                t.node_id == node.node_id.as_str()
-                                    && t.instance_uid == node.instance
-                            }) && !(node.node_id.as_str() == recovery.source.node_id
-                                && node.instance == recovery.source.instance_uid)
-                        })
-                        .min_by_key(|node| node.node_id.to_string())
-                        .cloned()
+                    self.next_candidate(recovery, &anchor.restore_spec)
                         .or_else(|| entry_of(&recovery.source))
                 };
                 let Some(next) = next.filter(|_| !spent) else {
@@ -964,9 +1106,12 @@ impl ApiService {
             OperationId::from_uuid(recovery.migration_id),
         )
         .await;
-        let source = self
+        let mut source = self
             .ready_source(&recovery.artifact_id, sandbox, Some(&recovery.peers))
             .await?;
+        if let Some(held) = &mut source.held {
+            leave_out_itself(&mut held.holders, target);
+        }
         // A checkpoint only its peers hold restores from the closure the target holds: the
         // plan's target holds it since the commit (its hold answers at once), and a later
         // candidate imports it now from a holder.
@@ -1255,21 +1400,29 @@ impl ApiService {
             .network_authority(caller.tenant, policy)
             .await?;
         let view = self.nodes().view();
-        let mut targets: Vec<Arc<NodeEntry>> = view
+        let artifact = agentrun_identity::ArtifactId::parse(&replica.artifact_id).ok();
+        let placement = RestorePlacement {
+            source: None,
+            excluded: &[active.owner.instance_uid],
+            artifact: artifact.as_ref(),
+            room: Room::of(&active.restore_spec.resources),
+            class: (replica.resume_mode == internal::ResumeMode::MemoryRestore).then_some(
+                MemoryClass {
+                    cpu_template: &active.restore_spec.cpu_template,
+                    restore_format: None,
+                },
+            ),
+        };
+        let facts = self.creator().placer().node_facts();
+        let elsewhere = view
             .nodes()
-            .filter(|node| {
-                !(node.node_id.as_str() == active.owner.node_id
-                    && node.instance == active.owner.instance_uid)
-            })
-            .cloned()
-            .collect();
-        targets.sort_by_key(|node| {
-            (
-                node.node_id.as_str() == active.owner.node_id,
-                node.node_id.to_string(),
-            )
-        });
-        targets.truncate(TOP_N);
+            .filter(|node| node.node_id.as_str() != active.owner.node_id)
+            .cloned();
+        let mut targets = restore_targets(elsewhere, &facts, &placement);
+        if targets.is_empty() {
+            // The lost node itself, back under another incarnation, takes it where no other can.
+            targets = restore_targets(view.nodes().cloned(), &facts, &placement);
+        }
         if targets.is_empty() {
             return Err(ApiError::refused(
                 PublicCode::CapacityUnavailable,
@@ -1432,6 +1585,19 @@ pub fn terminal(status: internal::OperationStatus) -> bool {
     )
 }
 
+/// Whether `error` of a target asked for `elapsed` to hold a handoff's closure ends the handoff
+/// as refused: a refusal no retry mends does at once; an answer a retry may mend, or none, does
+/// once `window` is spent.
+fn hold_refused(error: &ApiError, elapsed: Duration, window: Duration) -> bool {
+    matches!(
+        error,
+        ApiError::Answered {
+            retryable: false,
+            ..
+        }
+    ) || elapsed >= window
+}
+
 /// A refusal a node decoded and that no retry mends: the attempt is reverted.
 fn refused_for_good(error: &ApiError) -> bool {
     error.peer_code().is_some_and(|code| {
@@ -1567,6 +1733,29 @@ fn round_prefetch(
         rootfs_chain: request.rootfs_chain.clone(),
         rootfs_base: request.rootfs_base.clone(),
     })
+}
+
+/// The most holders a closure's peers name.
+const MOST_HOLDERS: usize = 16;
+
+/// Names `holder` among the `peers` that hold a closure, once: a handoff's target holds it from
+/// before the commit, so a later candidate imports it though the source is gone.
+fn add_holder(peers: &mut internal::PeerHeld, holder: &internal::NodeInstanceKey) {
+    if !peers.holders.contains(holder) && peers.holders.len() < MOST_HOLDERS {
+        peers.holders.push(holder.clone());
+    }
+}
+
+/// Leaves out of `holders` the `node` they are named to, which reads nothing from itself; a
+/// list of itself alone stays as it is.
+fn leave_out_itself(holders: &mut Vec<internal::PeerHolder>, node: &NodeEntry) {
+    let itself = |holder: &internal::PeerHolder| {
+        holder.instance.node_id == node.node_id.as_str()
+            && holder.instance.instance_uid == node.instance
+    };
+    if !holders.iter().all(itself) {
+        holders.retain(|holder| !itself(holder));
+    }
 }
 
 fn peer_holder(view: &nodes::NodeView, holder: &internal::NodeInstanceKey) -> internal::PeerHolder {

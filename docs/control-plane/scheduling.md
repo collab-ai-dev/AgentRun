@@ -214,7 +214,7 @@ into an owner table.
 | 2 | Fault band | Lower: the worst of the node's own and each subject the create carries, in eighths |
 | 3 | Host pressure | `normal`, `elevated`, `high`, `critical` |
 | 4 | At warm ceiling (stock builds) | false |
-| 5 | Stock of the key held or sent (stock builds) | Less |
+| 5 | Stock of the key held or sent, less what was taken (stock builds) | Less |
 | 6 | Template distance (from `registered_template` or `template`) | Realized, complete, registered, not held |
 | 7 | Memory distance (from `memory_image` and `memory_base`) | A mapped image, a decoded image, none, of the checkpoint or its memory's base, whichever is nearer |
 | 8 | Fill level | Below `fill_low_percent` (20) lower use; up to `fill_high_percent` (90) higher use; above it lower use again; a node without room now last |
@@ -223,7 +223,11 @@ into an owner table.
 **Pressure, traffic and the fault band rank and never exclude**, so a cell whose every node is pressed or failing still places. Utilization is the larger of dominant sold-
 resource use after placement (with this replica's in-flight claims) and measured physical memory use. Between the fill levels the fullest node takes a create, so other nodes keep
 the room a large create needs. Past bucket 48 of 64, both distances count as the furthest, so the nodes nearest a template do not take every create until full. A stock build
-re-reads the loads of its key and claims its pick under one lock, so creates of one key dispatched in one round each see the picks before them.
+re-reads the loads of its key and claims its pick under one lock, so creates of one key dispatched in one round each see the picks before them. The pick
+is part of the replica's in-flight account whichever way the build goes (a direct create's claim, or a ticket's, which claims no room); it counts until
+the claim ends, for at most 5 s. A take counts the other way: the replica subtracts each sandbox it took from the node's stock until the node's next state
+report, for at most 5 s, because the take's replacement is placed at once and the last report still shows the stock whole. A report that
+came before the take's answer shows it already, and nothing is subtracted.
 
 ### Fault scores and refusal memory
 
@@ -356,7 +360,7 @@ admits from a token bucket in the replica ([control-plane/store.md](store.md#deg
 | State | Lost with the replica |
 |---|---|
 | Operation table, grants, local charges | Yes; the callers' requests end with it, and a create that reached a node ends there by its own budget |
-| In-flight claims (10 s), warm spread picks (5 s) | Yes |
+| In-flight claims (10 s), warm spread picks and takes (5 s) | Yes |
 | Pressure, refusal memory | Yes; a restart starts at `suspect` |
 | Fault board | Yes; a restart starts every node clear |
 | Node usage and capacity | Rebuilt from the next reports |

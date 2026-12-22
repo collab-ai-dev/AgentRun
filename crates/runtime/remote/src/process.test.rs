@@ -4,8 +4,8 @@ use std::sync::Arc;
 use agentrun_remote_reads::{Engine, EngineSettings};
 
 use super::{
-    DiscoveryRecords, ProcessLock, RemoteUnit, apply_hints, bind_socket, descriptor_need,
-    raise_descriptor_limit, refuse_other_major, size_descriptor_table,
+    DiscoveryRecords, ProcessLock, RemoteUnit, STOP_FETCHES, apply_hints, bind_socket,
+    descriptor_need, end_within, raise_descriptor_limit, refuse_other_major, size_descriptor_table,
 };
 use crate::testkit::content;
 
@@ -133,4 +133,25 @@ fn the_descriptor_table_is_sized_once_for_what_the_process_needs() {
     drop((before, after));
     // A need of nothing sizes nothing.
     size_descriptor_table(0).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_gives_its_tasks_one_wait_between_them_and_ends_the_rest() {
+    // Tasks that never end on their own, as one held by a fetch that does not answer.
+    let stuck: Vec<_> = (0..4)
+        .map(|_| tokio::spawn(std::future::pending::<()>()))
+        .collect();
+    let aborts: Vec<_> = stuck.iter().map(|task| task.abort_handle()).collect();
+    let ended = tokio::spawn(async {});
+    let began = tokio::time::Instant::now();
+    end_within(stuck.into_iter().chain([ended]).collect(), STOP_FETCHES).await;
+    // One wait for all of them, not one for each.
+    let waited = began.elapsed();
+    assert!(
+        waited >= STOP_FETCHES && waited < STOP_FETCHES * 2,
+        "{waited:?}"
+    );
+    // The scheduler ends the aborted tasks once this one waits.
+    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    assert!(aborts.iter().all(|task| task.is_finished()));
 }

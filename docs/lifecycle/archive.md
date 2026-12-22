@@ -67,7 +67,11 @@ unarchive a checkpoint the store committed. An attempt carries a fixed `commit_n
 | An operation | An archived pause the API answered `202`, observed through its operation | Ends the archive: the sandbox stays a local pause, and the node tells the operation why with a best-effort `POST /internal/v1/archives:fail` naming `publication_failed`, `expired`, `resumed`, `not_converging` or `target_failed`. An operation nobody tells ends at its own deadline |
 | The node | The node's own archive after the tenant's archive delay; nobody observes it | Arms a fresh attempt, so the checkpoint never stays on the node for good |
 
-An expired attempt that is still publishing has its publication cancelled.
+An expired attempt that is still publishing has its publication cancelled. A publication that does not
+start for a reason that may pass (a layer the node must fetch first, a store that is busy) is started again
+within the same attempt, after 2 s doubling to 300 s; a refusal that cannot pass, or the attempt's
+`commit_not_after`, fails the attempt. The wait goes on doubling over the attempts of the node's own archive
+that fail in a row, each of which encodes the closure anew, and starts over once a publication succeeds.
 
 ### Authorization of a commit
 

@@ -164,7 +164,11 @@ the compiler and the container. The test strategy's "VMM source digest" is this 
 | Template roots | From OCI images by `agentrun-oci-template` ([artifacts/template-images.md](../artifacts/template-images.md)), from milestone M5 |
 
 Until M5 builds template roots, the acceptance harness takes any plain filesystem image (`--base-rootfs <file>`) as the
-template's root, so M1 to M4 boot guests without the image builder.
+template's root, so M1 to M4 boot guests without the image builder. The base root build (`scripts/guest/build-base-rootfs.sh`)
+makes that image from a pinned Alpine minirootfs; the drills that run a program in their guests (a web server as a template's
+application, the egress and trim probes) need `python3` in it, which the build adds with `--packages python3`: the release's
+own package manager installs the packages in a container made of the pinned tree, and the build records each installed
+version beside the images, since such an image is the pinned tree plus what the release's repository held that day.
 
 ## Control-plane images
 

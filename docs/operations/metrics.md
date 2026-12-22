@@ -42,7 +42,7 @@ Families are named `agentrun_<area>_<name>` and owned by the page of their area;
 | `agentrun_startup_fill_checkpoints{state}` | Pushed startup checkpoints by state: `wanted`, `laying`, `held`, `ready`, `declined` ([node/remote-process.md](../node/remote-process.md#pushed-startup-checkpoints)) |
 | `agentrun_flat_memory_leases`, `agentrun_flat_memory_decoding`, `agentrun_flat_memory_installed_total`, `agentrun_flat_memory_installed_bytes_total`, `agentrun_flat_memory_evicted_total`, `agentrun_flat_memory_evicted_bytes_total`, `agentrun_flat_memory_misses_total` | Flat memory images: leases held, decodes running, images installed and evicted, restores that found none ([node/memory/layers.md](../node/memory/layers.md#flat-memory-images)) |
 | `agentrun_pager_*` | A pager's counters, where one serves: faults, pages served, zero pages, removed ranges, deferred installs, coalesced faults, pages playback installed ([node/memory/layers.md](../node/memory/layers.md#the-fault-loop)) |
-| `agentrun_network_*`, `agentrun_net_up`, `agentrun_net_traffic_degraded` | The network as the control process sees it |
+| `agentrun_network_*`, `agentrun_net_up`, `agentrun_net_traffic_degraded` | The network as the control process sees it: `net_up` is 1 while the network process beats, 0 on a node that runs none; `net_traffic_degraded` is 1 while the mark epoch retires or the network process has not served for its grace |
 | `agentrun_mount_*` | Mounts ([node/mounts.md](../node/mounts.md)) |
 | `agentrun_disk_pressure` (0 normal, 1 elevated, 2 high, 3 critical), `agentrun_disk_used_ppm` (the fullest filesystem), `agentrun_disk_evicted_bytes_total`, `agentrun_disk_archived_early_total`, `agentrun_disk_paused_deleted_total`, `agentrun_disk_paused_deleted_bytes_total` | Disk pressure and eviction ([node/disks/roots.md](../node/disks/roots.md)) |
 | `agentrun_node_data_dir_used_bytes{dir}`, `agentrun_node_data_dir_templates{dir}`, `agentrun_node_base_copies_total` | Each data directory's use and homed templates, and bases copied across disks ([node/disks/roots.md](../node/disks/roots.md#data-directories)); `dir` is the data directory's index |
@@ -56,7 +56,7 @@ Further control process families, gauges (g), counters (c) and histograms (h):
 | Launch release | c `launch_release_slow_exit_total` (30 s), `launch_release_settle_timeout_total` (5 s); g `launch_release_waiting`, `launch_release_oldest_wait_seconds` |
 | Warm | g `warm_takes_in_flight_peak`, `warm_ready`, `warm_creating`, `warm_keys`; c `warm_takes_total`, `warm_take_failures_total`, `warm_stock_built_total`, `warm_probes_total`, `warm_probe_destroyed_total`, `warm_vmm_exits_total`, `warm_no_warm_total{reason}` (`no_stock`, `shape`, `source`, `held`, `network`, `ended`, `mounts`, `capacity`) |
 | Jail stock | g `jail_stock{state}`, `jail_stock_target`; c `jail_stock_takes_total{taker,outcome}`, `jail_stock_create_wait_seconds_total`, `jail_stock_returns_total{outcome}`, `jail_stock_refill_failures_total` |
-| Native network | g `native_admissions`, `native_admissions_retiring`, `native_marks_remaining`, `native_network_journal{phase}`, `native_network_journal_read_error`, `native_network_owned_active`, `native_network_ipam_slots{family,state}`; c `native_admission_answers_total{outcome}`; the probe's `network_probe_healthy{capability}`, `network_probe_generation`, `network_probe_observed_timestamp_seconds`, `network_probe_valid_until_timestamp_seconds`, `network_probe_runs_total`, `network_probe_success_total`; `network_epoch_retiring`, `network_policy_content_reads_total`, `network_release_failures_total`, `network_releases_pending` |
+| Native network | g `native_admissions`, `native_admissions_retiring`, `native_marks_remaining`, `native_network_journal{phase}`, `native_network_journal_read_error`, `native_network_owned_active`, `native_network_ipam_slots{family,state}`; c `native_admission_answers_total{outcome}`; the probe's `network_probe_healthy{capability}`, `network_probe_generation`, `network_probe_observed_timestamp_seconds`, `network_probe_valid_until_timestamp_seconds`, `network_probe_runs_total`, `network_probe_success_total`; `network_epoch_retiring`, `network_policy_content_reads_total{source}` (`control_plane`: a document a restore needed; `catalog`: one a catalog synchronization fetched), `network_release_failures_total`, `network_releases_pending` |
 | Mounts | `mount_sessions{phase}`, `mount_reconciled_sessions_total{class}`, `mount_reconciliation_failures_total`, `mount_ledger_reconciled` |
 | Pauses, archives, replicas | c `own_pause_failures_total`, `archive_rearms_total`, `replica_rounds_total{outcome}` (`captured`, `idle`, `failed`, `committed`, `refused`); g `own_pause_waiting`; h `replica_age_seconds` (15 s, 30 s, 1, 2, 5, 10, 30 min, 1, 6, 24 h) |
 | Guest health | c `vmm_deaths_total{reason}` (`oom_killed`, `vmm_exited`), `agent_checks_total{outcome}` (`answered`, `missed`), `hook_runs_total{point,outcome}` (`ran`, `ignored`, `aborted`, `unanswered`); g `agents_unresponsive` |
@@ -72,8 +72,12 @@ Further control process families, gauges (g), counters (c) and histograms (h):
 
 | Family | Meaning |
 |---|---|
-| `agentrun_net_session_refusals_total{reason}` (`held`, `state`) | New sessions refused by the route ([node/network/ingress.md](../node/network/ingress.md#the-route-table)) |
+| `agentrun_net_routes`, `agentrun_net_control_connected` | Routes the process holds, and 1 while the control process's channel is attached |
+| `agentrun_net_session_refusals_total{reason}` (`held`, `state`; and `limit`, `request`, `route`, `guest` for the refusals of the other checks) | New sessions refused by the route ([node/network/ingress.md](../node/network/ingress.md#the-route-table)) |
 | `agentrun_net_session_route_waits_total{outcome}` (`moved`, `timed_out`) | New sessions that met a route on its way to running and waited ([node/network/ingress.md](../node/network/ingress.md#routes-on-their-way-to-running)) |
+| `agentrun_net_sessions_open`, `agentrun_net_relay_bytes_total{direction}` (`up`, `down`) | Sessions open now, and the bytes relayed between clients and guests |
+| `agentrun_net_wakes_total{outcome}` (`resumed`, `refused`, `unanswered`), `agentrun_net_sdk_closes_total`, `agentrun_net_channel_refusals_total` | Wakes of paused sandboxes asked of the control process, drained closes of SDK routes acknowledged, and network channel connections refused or ended for a broken rule |
+| Process | `events_total{event}` (`invalid_request_id`), `http_requests_total{status_class}` and `http_request_duration_seconds` of the data listener, counted and timed at the answer's head (a session's life is not a request's duration); `log_events_dropped_total` |
 
 ## Remote process
 
@@ -106,8 +110,8 @@ caches (`cache_*{cache}`, `sparse` or `hydration`) and the replica rounds.
 | Family | Meaning |
 |---|---|
 | `agentrun_list_nodes_unreached_total`, `agentrun_list_anchors_unread_total` | Nodes a list did not reach and anchors it did not read: the only sign that a list (an E2B one included) was partial |
-| `agentrun_policy_snapshot_age_seconds` | Age of the tenant policy snapshot a replica serves from |
-| `agentrun_template_reads_total`, `agentrun_warm_refill_total` | Template catalog reads; refills a take started |
+| `agentrun_policy_snapshot_age_seconds` | Age of the tenant policy snapshot a replica serves from: how long ago the store last answered it or said that nothing is newer; a replica that booted from its boot snapshot starts at the file's age |
+| `agentrun_template_reads_total{source}` (`catalog`, `store`), `agentrun_warm_refill_total` | Template versions read for creates, by where the read was answered; refills a take started |
 | `agentrun_api_rate_limit_requests_total{group,mode,decision}` | Rate limiter checks (`allowed`, `limited`) ([contracts/api/README.md](../contracts/api/README.md#rate-limits)) |
 | `agentrun_placement_node_evidence_total{kind}` (`fault`, `busy`, `success`), `agentrun_placement_degraded_nodes`, `agentrun_placement_tripped_nodes`, `agentrun_placement_fault_subjects` | The fault board; its census walks the shards only while the board is not empty ([control-plane/scheduling.md](../control-plane/scheduling.md#fault-scores-and-refusal-memory)) |
 | `agentrun_placement_fact_slot_oldest_milliseconds`, `agentrun_placement_state_resyncs_total{reason}` (`gap`, `digest`, `unknown_entry`) | The oldest node fact the engine has not applied; state resyncs |
@@ -157,7 +161,10 @@ format; a name conflict is counted, not written. Evidence (sandbox-lab): one HTT
 1,690 ns at 16 before; a third-party histogram was rejected at 2,254 against 14 ns at 16 threads (M-355).
 
 **Every service process** exports `events_total{event}` (a closed set of events, each exported at zero from the start so a rate is
-never absent), `http_requests_total{status_class}`, `http_request_duration_seconds` and `log_events_dropped_total`. **Operation
+never absent), `http_requests_total{status_class}`, `http_request_duration_seconds` and `log_events_dropped_total`; the request
+series are those of the process's serving listener (the control listener of a node, the public listener of the ingress, the data
+listener of the network process), and a process that relays counts and times a request at its answer's head, an owner's or a
+guest's relayed answer included. **Operation
 timing**: phases are closed sets; a timeline emits `phase_duration_seconds{phase}`, `operation_duration_seconds{operation}`
 (`vmm_create`, `vmm_restore`, `vmm_kill`, `vmm_checkpoint`, `volume_refill`, `native_network_attach`, `native_network_release`,
 `rootfs_cut`, `checkpoint_resolve`, `closure_settle`, `sandbox_restore`, `publication_encode`) and

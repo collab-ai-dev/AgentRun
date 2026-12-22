@@ -11,6 +11,8 @@
 #   guest;
 # - the same holds after a pause and resume (which give the guest a new interface) and after the
 #   control process restarts and recovers a guest that outlived it;
+# - it holds too after the control process is killed and records nothing of the slots it held: each
+#   guest keeps its TAP, and the TAPs of the stock that died with the process leave the hub;
 # - a second guest is bound beside the first; killing either leaves the other's binding and
 #   reach, and a killed guest leaves no binding;
 # - a guest of warm stock is isolated and bound to its create's policy, admitted to nothing and
@@ -19,8 +21,10 @@
 # - every flow is audited: the lookup of the allowed name, the request there and each refused
 #   connection are records of its sandbox in the network process's audit file, which only that
 #   process's account reads;
-# - a start under a changed deny file moves a running guest to what the new file makes of its
-#   policy, in the network epoch it had, and a later start under the old file moves it back.
+# - a start under a changed deny file moves no running guest: it keeps its binding revision and
+#   the reach its egress worker gives it, the kernel's rules hold the new file for it at once,
+#   and a guest created once a worker of the new file takes executions is refused what the file
+#   names; a later start under the old file gives the running guest its whole reach back.
 #
 # A failed step is recorded and the run goes on (there is deliberately no `set -e`); only a
 # missing precondition stops it. The last line of summary.txt is the verdict; the exit status is
@@ -198,7 +202,6 @@ isolated_ns=""
 link_prefix=""
 retired_worker_id=""
 retired_worker_unit=""
-deny_reason="agentrund's start restates each running guest's admission under the digest it was bound with: nothing moves it to what a changed deny file makes of its policy, and no line says so"
 
 # --- requirements --------------------------------------------------------------------------------
 
@@ -299,6 +302,13 @@ chmod 0700 "${secrets}"
 env -u AGENTRUN_CONFIG AGENTRUN_DATA_DIR="${mount_dir}/node" AGENTRUN_ARTIFACT_ROOT="${mount_dir}/artifacts" \
   scripts/doctor.sh > "${report_dir}/doctor.log" 2>&1 \
   || acc_die "scripts/doctor.sh failed: $(grep FAIL "${report_dir}/doctor.log" | tr '\n' ' ')"
+# What this host forwards for a guest is its ICMP (the workers carry its TCP and UDP from sockets
+# of their own), and a forwarded packet passes every forward chain of the host, another table's
+# among them. One that drops by policy stops it, so an echo step of that chain's family times out
+# on such a host whatever the node does: said in the summary, where the step is read.
+foreign_forward="$(sed -n 's/^WARN foreign-forward: //p' "${report_dir}/doctor.log" | head -1)"
+[[ -n "${foreign_forward}" ]] \
+  && acc_note "WARN this host does not carry a guest's forwarded packets of the family named: ${foreign_forward}"
 
 cp --reflink=auto "${rootfs}" "${mount_dir}/rootfs.ext4" && chmod 0444 "${mount_dir}/rootfs.ext4" \
   || acc_die "the template image could not be copied onto the scratch filesystem"
@@ -336,6 +346,12 @@ acc_toml_set "${node_config}" artifact_storage root "\"${mount_dir}/artifacts\""
 acc_toml_drop "${node_config}" template.artifacts
 acc_toml_set "${node_config}" network deny_always_file "\"${config}/deny.always\""
 acc_toml_set "${node_config}" network internal_allow_file "\"${config}/internal-allow\""
+# The example names a production host's disk volumes: this node measures its scratch alone.
+acc_toml_drop "${node_config}" capacity.disk.volumes
+acc_toml_set "${node_config}" capacity.disk node_reserve_mib 0
+# Nor the production host's hydration and chunk directories: none on the scratch.
+acc_toml_set "${node_config}" hydration dirs '[]'
+acc_toml_set "${node_config}" remote_block sparse_cache_dir "\"${mount_dir}/node/sparse-chunks\""
 acc_toml_set "${node_config}" network.ingress listen "\"127.0.0.1:${ingress_port}\""
 acc_toml_set "${node_config}" network.ingress advertise "\"127.0.0.1:${ingress_port}\""
 acc_toml_set "${node_config}" network.ingress transport '"loopback-cleartext"'
@@ -442,7 +458,7 @@ last_lines() { # <log> [count]
 # Its refusal goes to standard error, because the caller captures standard output as the id.
 create_guest() {
   local answer id
-  answer="$(tenant --attempts 1 sandbox create --template acceptance --mem-mib 512 2>&1)"
+  answer="$(tenant --attempts 1 sandbox create --template acceptance --vcpus 1 --mem-mib 512 2>&1)"
   printf '%s\n' "${answer}" >> "${report_dir}/cli.log"
   id="$(sandbox_id <<< "${answer}")"
   if [[ -z "${id}" ]]; then
@@ -547,6 +563,12 @@ same_namespace() { # <pid> <ns>
 }
 carrier_changes() { # <TAP>
   ip netns exec "${hub}" cat "/sys/class/net/$1/carrier_changes" 2>/dev/null || echo "?"
+}
+slot_taps() { # the TAPs of the hub's slots, sorted
+  ip netns exec "${hub}" ls /sys/class/net 2>/dev/null | grep '^at' | sort
+}
+tap_stands() { # <TAP>
+  ip netns exec "${hub}" test -e "/sys/class/net/$1" 2>/dev/null
 }
 
 IFS= read -r -d '' vmm_pid_program <<'PY' || true
@@ -713,20 +735,28 @@ try:
 except OSError as error:
     print(f"FAIL the guest resolves {name}: {error}", flush=True)
 
-if resolved is None:
-    print(f"FAIL the guest reaches {name}: no address", flush=True)
+# The host's own way out may lose packets: a time-out is tried again, any other end is the answer.
+def reaches(tries):
+    for left in range(tries - 1, -1, -1):
+        try:
+            with socket.create_connection((resolved, 80), timeout=8) as stream:
+                stream.settimeout(8)
+                stream.sendall(f"HEAD / HTTP/1.0\r\nHost: {name}\r\n\r\n".encode())
+                answer = stream.recv(64)
+        except socket.timeout as error:
+            if left:
+                continue
+            return f"{error} {tries} times"
+        except OSError as error:
+            return str(error)
+        return None if answer.startswith(b"HTTP/") else f"answered {answer!r}"
+
+
+reason = "no address" if resolved is None else reaches(5)
+if reason is None:
+    print(f"PASS the guest reaches {name}", flush=True)
 else:
-    try:
-        with socket.create_connection((resolved, 80), timeout=8) as stream:
-            stream.settimeout(8)
-            stream.sendall(f"HEAD / HTTP/1.0\r\nHost: {name}\r\n\r\n".encode())
-            answer = stream.recv(64)
-        if answer.startswith(b"HTTP/"):
-            print(f"PASS the guest reaches {name}", flush=True)
-        else:
-            print(f"FAIL the guest reaches {name}: answered {answer!r}", flush=True)
-    except OSError as error:
-        print(f"FAIL the guest reaches {name}: {error}", flush=True)
+    print(f"FAIL the guest reaches {name}: {reason}", flush=True)
 
 
 def refused(target):
@@ -907,8 +937,10 @@ for family, address, label in ((socket.AF_INET, v4, "IPv4"), (socket.AF_INET6, v
 PY
 
 # Records each PASS and FAIL line of a probe's answer and counts them in probe_lines. With
-# invert, the IPv4 lines of the witness probe are judged the other way round: under a deny file
-# that names the witness's IPv4 address, a reach is the failure.
+# invert 1, the IPv4 lines of the witness probe are judged the other way round: under a deny
+# file that names the witness's IPv4 address, a reach is the failure. With invert 2 only the
+# IPv4 echo is: the kernel carries it, under the file the control process read at its start,
+# while a worker that started under the earlier file still carries the guest's TCP and UDP.
 probe_lines=0
 record_probe_lines() { # <label> <answer> <invert>
   local label="$1" answer="$2" invert="$3" line
@@ -916,16 +948,20 @@ record_probe_lines() { # <label> <answer> <invert>
     case "${line}" in
       PASS*)
         probe_lines=$(( probe_lines + 1 ))
-        if (( invert )) && [[ "${line}" == *IPv4* ]]; then
+        if (( invert == 1 )) && [[ "${line}" == *IPv4* ]]; then
           acc_fail "${label}: the new deny file does not hold: ${line#PASS }"
+        elif (( invert == 2 )) && [[ "${line}" == *"ICMP echo over IPv4"* ]]; then
+          acc_fail "${label}: the kernel's rules do not hold the new deny file: ${line#PASS }"
         else
           acc_pass "${label}: ${line#PASS }"
         fi
         ;;
       FAIL*)
         probe_lines=$(( probe_lines + 1 ))
-        if (( invert )) && [[ "${line}" == *IPv4* ]]; then
+        if (( invert == 1 )) && [[ "${line}" == *IPv4* ]]; then
           acc_pass "${label}: the new deny file holds: ${line#FAIL }"
+        elif (( invert == 2 )) && [[ "${line}" == *"ICMP echo over IPv4"* ]]; then
+          acc_pass "${label}: the kernel's rules hold the new deny file: ${line#FAIL }"
         else
           acc_fail "${label}: ${line#FAIL }"
         fi
@@ -954,8 +990,27 @@ egress() { # <label> <sandbox>
   after="$(udp_received)"
   acc_expect "$1: the host received no datagram from the guest" "${before}" "${after}"
 }
-witness_denied_v4() { # <label>: the live policy guest under a deny file naming the witness
-  run_probes "$1" "${policy_guest}" 1
+witness_denied_v4() { # <label> <sandbox>: a guest whose worker and kernel rules hold a deny file naming the witness
+  run_probes "$1" "$2" 1
+}
+witness_kept_v4() { # <label> <sandbox>: a guest that ran before a start under such a file
+  run_probes "$1" "$2" 2
+}
+# The worker versions the node has made active: each is the line it logs when a group of a
+# changed executable, settings or deny file is prepared, from which that version takes the
+# executions placed.
+worker_versions() {
+  local count
+  count="$(grep -c "an egress worker version takes the executions placed from now on" "${report_dir}/node.log" 2>/dev/null)"
+  echo "${count:-0}"
+}
+await_worker_version() { # <count> <what changed>
+  local count="$1" attempt
+  for attempt in $(seq 120); do
+    (( $(worker_versions) >= count )) && break
+    sleep 0.25
+  done
+  acc_expect "a worker version of $2 takes the executions placed from now on" "${count}" "$(worker_versions)"
 }
 
 IFS= read -r -d '' gateway_probe <<'PY' || true
@@ -1564,38 +1619,86 @@ expect_bound "the first guest is still bound after the node restarted, and the s
 egress "after the node restarted" "${first}"
 egress "the second guest" "${second}"
 
+# The control process is killed: it records no slot, and its guests run on.
+taps_before="$(slot_taps)"
+guests_before="$(vmm_pid "${first}") $(vmm_pid "${second}")"
+acc_crash node
+start_node || acc_die "the node did not listen after it was killed: $(last_lines "${report_dir}/node.log")"
+expect_bound "both guests are still bound after the node was killed" 2
+acc_expect "both guests run on in their VMMs" "${guests_before}" "$(vmm_pid "${first}") $(vmm_pid "${second}")"
+acc_expect "the first guest keeps its TAP" yes "$(tap_stands "${first_jail}" && echo yes || echo no)"
+egress "after the node was killed" "${first}"
+egress "the second guest after the node was killed" "${second}"
+stale_taps() { # the TAPs that stood before the kill and serve no slot of the hub now
+  comm -12 <(echo "${taps_before}") <(comm -23 <(slot_taps) <(hub_elements slot_mark | cut -d' ' -f1 | sort))
+}
+for _ in $(seq 240); do
+  [[ -z "$(stale_taps)" ]] && break
+  sleep 1
+done
+acc_expect "no TAP of the killed process's stock is left in the hub ($(grep -c . <<< "${taps_before}") TAPs stood)" \
+  "" "$(stale_taps | tr '\n' ' ')"
+
 # Killing one leaves the other.
 expect_vmm_holds_its_queue "after the node restarted" "${first}" "${first_jail}"
 succeeds "kill ${first}" tenant sandbox delete "${first}"
 expect_bound "the killed guest's binding is gone and the other's stays" 1
 [[ -n "${first_vmm}" ]] && await_exit "${first_vmm}"
-# The slot's own copy of the TAP queue keeps the queue attached.
-acc_expect "the exit of ${first}'s VMM, which outlived the restart, left its TAP's carrier as it was" \
-  "${first_carrier}" "$(carrier_changes "${first_jail}")"
+# The slot's own copy of the TAP queue keeps the queue attached, so the VMM's exit moves the
+# TAP's carrier nowhere. Only a TAP that stands can say so: a released slot goes back to a stock
+# below its high watermark and is destroyed, its TAP with it, where the stock is full, as an idle
+# stock whose low watermark is its high one (a lane's small stock) always is.
+carrier_after="$(carrier_changes "${first_jail}")"
+slot_low="$(acc_toml_get "${node_config}" pool.slot low_watermark 1024)"
+slot_high="$(acc_toml_get "${node_config}" pool.slot high_watermark 2048)"
+if [[ "${carrier_after}" == "?" && "${slot_low}" =~ ^[0-9]+$ && "${slot_high}" =~ ^[0-9]+$ ]] \
+  && (( slot_low >= slot_high )) && ! tap_stands "${first_jail}"; then
+  acc_note "not judged: the exit of ${first}'s VMM left its TAP's carrier as it was: the node's slot stock stands at its high watermark (${slot_high}), so the released slot was destroyed and no TAP ${first_jail} is left to read"
+else
+  acc_expect "the exit of ${first}'s VMM, which outlived the restart, left its TAP's carrier as it was" \
+    "${first_carrier}" "${carrier_after}"
+fi
 egress "the second guest after the first was killed" "${second}"
 
 # Ingress hot upgrade: the unit's main process hands its listeners to a successor.
 net_main_pid() {
   systemctl show -p MainPID --value "$(cat "${ACC_RUN_DIR}/node-net.unit")" 2>/dev/null
 }
-if (( ACC_NET_UNIT == 1 )); then
-  net_unit="$(cat "${ACC_RUN_DIR}/node-net.unit")"
-  old_pid="$(net_main_pid)"
-  new_pid=""
-  kill -USR2 "${old_pid}" 2>/dev/null
+# The unit's main process once it is no longer <pid>, within 20 s; nothing where it stays.
+net_successor() { # <pid>
+  local pid
   for _ in $(seq 100); do
     pid="$(net_main_pid)"
-    if [[ -n "${pid}" && "${pid}" != 0 && "${pid}" != "${old_pid}" ]]; then
-      new_pid="${pid}"
-      break
+    if [[ -n "${pid}" && "${pid}" != 0 && "${pid}" != "$1" ]]; then
+      echo "${pid}"
+      return 0
     fi
     sleep 0.2
   done
-  if [[ -n "${new_pid}" ]]; then
+  return 1
+}
+# The pid file names the process that serves, with its start time, as every pid record does.
+record_net_pid() { # <pid>
+  local stat
+  stat="$(cat "/proc/$1/stat" 2>/dev/null)"
+  printf '%s %s\n' "$1" "$(awk '{ print $20 }' <<< "${stat##*) }")" > "${ACC_RUN_DIR}/node-net.pid"
+}
+net_restarts() {
+  systemctl show -p NRestarts --value "$(cat "${ACC_RUN_DIR}/node-net.unit")" 2>/dev/null
+}
+# The unit's watchdog period in whole seconds; 20, the shipped unit's, where it cannot be read.
+net_watchdog_secs() {
+  local period
+  period="$(systemctl show -p WatchdogUSec --value "$(cat "${ACC_RUN_DIR}/node-net.unit")" 2>/dev/null)"
+  if [[ "${period}" =~ ^([0-9]+)s$ ]]; then echo "${BASH_REMATCH[1]}"; else echo 20; fi
+}
+if (( ACC_NET_UNIT == 1 )); then
+  net_unit="$(cat "${ACC_RUN_DIR}/node-net.unit")"
+  old_pid="$(net_main_pid)"
+  kill -USR2 "${old_pid}" 2>/dev/null
+  if new_pid="$(net_successor "${old_pid}")"; then
     acc_pass "ingress hot upgrade changes the unit's main process"
-    # The pid file names the process that serves, with its start time, as every pid record does.
-    new_stat="$(cat "/proc/${new_pid}/stat" 2>/dev/null)"
-    printf '%s %s\n' "${new_pid}" "$(awk '{ print $20 }' <<< "${new_stat##*) }")" > "${ACC_RUN_DIR}/node-net.pid"
+    record_net_pid "${new_pid}"
   else
     acc_fail "ingress hot upgrade did not publish a successor"
   fi
@@ -1641,14 +1744,30 @@ fi
 continuity_started="$(date +%s)"
 acc_stop_checked node
 if (( ACC_NET_UNIT == 1 )); then
-  # Without control the candidate cannot obtain state; the old process must take its
-  # management listener back after the bounded preparation deadline (15 s).
+  # A candidate takes the routes from its predecessor, over the pair the two share, so the
+  # handoff needs no control process: the candidate becomes the unit's main process, and the
+  # control process states the node to it again at its next dial. The successor then feeds the
+  # unit's watchdog itself: one that left it to its predecessor is aborted a period after the
+  # predecessor's last feed, and the unit starts again.
   handoff_pid="$(net_main_pid)"
+  restarts_before="$(net_restarts)"
+  handoff_at="$(date +%s)"
   kill -USR2 "${handoff_pid}" 2>/dev/null
-  sleep 17
-  acc_expect "ingress handoff without control state retains the serving process" "${handoff_pid}" "$(net_main_pid)"
+  if successor="$(net_successor "${handoff_pid}")"; then
+    acc_pass "ingress hands off with no control process: the unit's main process changed"
+    record_net_pid "${successor}"
+  else
+    acc_fail "ingress did not hand off with no control process"
+    successor="${handoff_pid}"
+  fi
+  outlive=$(( handoff_at + $(net_watchdog_secs) + 3 - $(date +%s) ))
+  (( outlive > 0 )) && sleep "${outlive}"
+  acc_expect "the successor is still the unit's main process a watchdog period after the handoff" \
+    "${successor}" "$(net_main_pid)"
+  acc_expect "the service manager did not start the unit again meanwhile" "${restarts_before}" "$(net_restarts)"
+else
+  sleep 5
 fi
-sleep 5
 acc_stop_checked node-net
 # The old socket path can outlive its listener.
 rm -f "${mount_dir}/run/net/net.sock"
@@ -1743,27 +1862,35 @@ live_refused "the updated policy survives a control restart"
 live_update unrestricted
 egress "after restoring access with a new revision" "${policy_guest}"
 
-# A start under a changed deny file. A policy's digest covers the node's deny content, which the
-# node reads at its start, so the start should move the running guest to the digest the new
-# file gives its policy, one binding revision up; this node's range of marks is wide, so the
-# guest keeps its network epoch.
+# A start under a changed deny file. A process reads the file once, at its start, and an egress
+# worker is a process of a version that names the file's contents: the running guest's
+# execution stays in the group that serves it, so the guest keeps its binding revision and the
+# reach its worker gives it, while the kernel's rules, which the control process writes again
+# at its start, hold the new file for it at once. A guest created once a group of the new
+# contents takes executions is refused the address the file names. A later start under the old
+# file gives the running guest its whole reach back.
 revision_before="$(binding_revision)"
 [[ "${revision_before}" =~ ^[0-9]+$ ]] || acc_die "the live policy guest's binding revision could not be read"
+versions_before="$(worker_versions)"
 cp "${config}/deny.always" "${config}/deny.always.before"
 echo "${witness_v4}/32" >> "${config}/deny.always"
 acc_stop_checked node
 start_node || acc_die "the node did not listen under a changed deny file: $(last_lines "${report_dir}/node.log")"
-acc_unported "the start under a tightened deny file moved the live policy guest" "${deny_reason}"
-acc_expect "the move raised the guest's binding revision by one" "$(( revision_before + 1 ))" "$(binding_revision)"
-witness_denied_v4 "under the tightened deny file"
+acc_expect "a start under a tightened deny file leaves the running guest's binding revision" \
+  "${revision_before}" "$(binding_revision)"
+witness_kept_v4 "the running guest under the tightened deny file" "${policy_guest}"
+await_worker_version "$(( versions_before + 1 ))" "the tightened deny file"
+tight_guest="$(create_guest)" || acc_die "a create under the tightened deny file was refused"
+witness_denied_v4 "a guest created under the tightened deny file" "${tight_guest}"
 live_update none
-live_refused "an update at the moved revision takes effect"
+live_refused "an update of the running guest under the tightened deny file takes effect"
 live_update unrestricted
-witness_denied_v4 "under the tightened deny file, after two more updates"
+witness_kept_v4 "the running guest under the tightened deny file, after two updates" "${policy_guest}"
+succeeds "kill ${tight_guest}" tenant sandbox delete "${tight_guest}"
 cp "${config}/deny.always.before" "${config}/deny.always"
 acc_stop_checked node
 start_node || acc_die "the node did not listen once the deny file was restored: $(last_lines "${report_dir}/node.log")"
-acc_unported "the start under the restored deny file moved the guest back" "${deny_reason}"
+await_worker_version "$(( versions_before + 2 ))" "the restored deny file"
 egress "once the deny file was restored" "${policy_guest}"
 succeeds "kill the live policy guest" tenant sandbox delete "${policy_guest}"
 expect_bound "no live update binding remains" 0

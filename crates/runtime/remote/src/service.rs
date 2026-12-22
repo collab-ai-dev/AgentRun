@@ -406,7 +406,13 @@ impl RemoteService {
             // process's own.
             match publications.publish(fence, step).await {
                 Ok(step) => answer::Answer::Published(record(&step.outcome)),
-                Err(error) => refused(&error),
+                Err(error) => {
+                    // The answer carries the failure's outermost message, which is all the
+                    // job's record keeps; the cause beneath it (the origin's status, the file
+                    // that would not open) is told here or nowhere.
+                    tracing::warn!(error = ?error, fence, "a publication step failed");
+                    refused(&error)
+                }
             }
         }))
     }

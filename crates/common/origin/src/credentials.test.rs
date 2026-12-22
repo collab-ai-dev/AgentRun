@@ -202,3 +202,34 @@ fn a_failing_command_is_pending() {
     assert!(provider.last_error().unwrap().contains("exit"));
     assert!(provider.current().is_err());
 }
+
+#[tokio::test]
+async fn a_tool_waits_for_its_first_credential() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.json");
+    std::fs::write(&out, document("ONCE", None)).unwrap();
+    // A command that takes its time: nothing is usable when the provider is made.
+    let provider = CredentialsProvider::new(CredentialSource::Process {
+        command: vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            format!("sleep 0.2; cat {}", out.display()),
+        ],
+    })
+    .unwrap();
+    assert!(provider.current().is_err());
+    provider.warmed().await.unwrap();
+    assert_eq!(provider.current().unwrap().access_key_id(), "ONCE");
+}
+
+#[tokio::test]
+async fn a_tool_whose_credential_source_fails_says_why_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("absent.json");
+    let provider = CredentialsProvider::new(CredentialSource::File { path: path.clone() }).unwrap();
+    let error = provider.warmed().await.unwrap_err();
+    assert!(
+        error.to_string().contains("absent.json"),
+        "the source's own error: {error}"
+    );
+}

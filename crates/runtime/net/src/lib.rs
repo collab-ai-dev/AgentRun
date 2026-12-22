@@ -21,6 +21,7 @@ mod names;
 pub mod nft;
 mod plan;
 mod policy;
+mod statistics;
 mod stock;
 mod sweep;
 pub mod sys;
@@ -78,6 +79,7 @@ pub use policy::{
     IDLE_DIGESTS, PURGE_BATCH, PolicyTable, PolicyTableSettings, compile_rule, component_chain,
     deny_chain, filter_chain, hold_chain, read_evidence,
 };
+pub use statistics::LinkView;
 pub use stock::{
     DESTROY_PACE, DESTROY_URGENT, RELEASE_READY, ReleaseTicket, SLOW_BUILD, START_QUIET, SlotStock,
     StockSettings, TARGET_RELAX, Work,

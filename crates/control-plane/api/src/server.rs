@@ -402,6 +402,16 @@ impl BootSnapshot {
         std::fs::rename(&temporary, path).map_err(file_error)
     }
 
+    /// How long ago the snapshot at `path` was written; zero where the file system does not say,
+    /// or says it is yet to come.
+    fn age(path: &Path) -> Duration {
+        std::fs::metadata(path)
+            .and_then(|file| file.modified())
+            .ok()
+            .and_then(|written| written.elapsed().ok())
+            .unwrap_or_default()
+    }
+
     /// Reads the snapshot at `path`; `None` when there is no file.
     pub fn read(path: &Path) -> Result<Option<Self>> {
         let bytes = match std::fs::read(path) {
@@ -480,6 +490,8 @@ impl ApiServer {
             Self::ask_store(&config, &store, parts.clock.as_ref()),
         )
         .await;
+        // How old the boot snapshot file is, where the replica boots from it.
+        let mut file_age = None;
         let snapshot = match answers {
             Ok(Ok(snapshot)) => {
                 if let Err(error) = snapshot.write(&config.api_server.boot_snapshot_file) {
@@ -498,6 +510,7 @@ impl ApiServer {
                         "the store did not answer and there is no boot snapshot",
                     ));
                 };
+                file_age = Some(BootSnapshot::age(&config.api_server.boot_snapshot_file));
                 API_EVENTS.record(ApiEvent::BootFromSnapshot);
                 tracing::warn!("the replica boots from its boot snapshot");
                 snapshot
@@ -516,6 +529,9 @@ impl ApiServer {
         let (tables, admissions) = tables(&config, &secrets, &ids)?;
         let policies = Arc::new(PolicyHolder::new());
         policies.install(snapshot.policies.clone());
+        if let Some(ago) = file_age {
+            policies.vouched_ago(ago);
+        }
         let rate = Arc::new(TenantRate::new(Arc::clone(&parts.clock)));
         rate.install(config.placement.replicas, rate_limits(&config, &ids));
         let auth = Arc::new(Auth::new(tables, Arc::clone(&policies), Arc::clone(&rate)));
@@ -585,6 +601,7 @@ impl ApiServer {
             .with_warm(crate::create::warm::WarmParts {
                 policies: Arc::clone(&policies),
                 client: Arc::clone(&client),
+                refills: Arc::default(),
             }),
         );
         let service = Arc::new(
@@ -608,7 +625,10 @@ impl ApiServer {
             .with_toolkit_seal(secrets.toolkit_seal.clone()),
         );
         let state = Arc::new(Shared {
-            resources: Arc::new(Resources::new(Arc::clone(&store), Arc::clone(&policies))),
+            resources: Arc::new(
+                Resources::new(Arc::clone(&store), Arc::clone(&policies))
+                    .with_catalog(Arc::clone(&catalog)),
+            ),
             service,
             auth: Arc::clone(&auth),
             nodes,
@@ -719,7 +739,10 @@ impl ApiServer {
         let held = self.auth.policies().revision();
         match self.state.store.policy_snapshot(held).await? {
             Some(snapshot) => Ok(self.auth.policies().install(snapshot)),
-            None => Ok(false),
+            None => {
+                self.auth.policies().vouched_ago(Duration::ZERO);
+                Ok(false)
+            }
         }
     }
 
@@ -792,6 +815,7 @@ impl ApiServer {
             .map(|_| ())
             .map_err(|why| ApiError::Unreachable {
                 peer: crate::Peer::Store,
+                sent: true,
                 reason: why,
                 location: snafu::location!(),
             })
@@ -911,6 +935,8 @@ impl ApiServer {
                 if let Err(error) = this.refresh_policies().await {
                     tracing::info!(error = %error, "the policy snapshot was not refreshed");
                 }
+                // A scrape states the age itself; a file of the metrics reads this one.
+                this.auth.policies().note_age();
             }
         }));
         let this = Arc::clone(self);

@@ -12,7 +12,7 @@ use agentrun_vmm_driver::Vm;
 use agentrun_vmm_driver::jail::account::VmmAccount;
 use agentrun_vmm_driver::jail::cgroup::CgroupLeaf;
 use agentrun_vmm_driver::jail::run_dir::RunDir;
-use agentrun_vmm_ir::{OwnerManifest, VmDescription};
+use agentrun_vmm_ir::{MemoryState, OwnerManifest, VmDescription};
 use parking_lot::Mutex;
 
 use crate::api::{ApiClient, ApiConnection};
@@ -51,6 +51,11 @@ pub struct HeldCapture {
     /// The memory file the capture wrote and where its image starts in it.
     pub memory: PathBuf,
     pub memory_offset: u64,
+    /// Where the guest's memory stood before the capture, and whether an earlier capture ran:
+    /// a VM run again stands there once more, for it took its pages back and the capture's
+    /// files are gone.
+    pub stood_on: MemoryState,
+    pub captured_before: bool,
 }
 
 impl HeldCapture {
@@ -75,6 +80,8 @@ impl HeldCapture {
             sealed: self.sealed.clone(),
             memory,
             memory_offset: self.memory_offset,
+            stood_on: self.stood_on.clone(),
+            captured_before: self.captured_before,
         })
     }
 }

@@ -246,6 +246,11 @@ shared base ([node/disks/roots.md](disks/roots.md#scratch-disks)), so a teardown
 | A pause to the disk alone | Dropped: its resume is a boot | Unmounts each before the freeze |
 | A fork source | Dropped | Unmounts each before the stop, and mounts each again after |
 
+A checkpoint that keeps a disk seals its writer into the checkpoint's hold like the root's
+([node/disks/chains.md](disks/chains.md#seal-of-a-paused-disk)). A checkpoint that drops a disk seals nothing of it: its hold links no delta of
+that drive, its directory names the drive's shared base alone (`drive-<i>.img`, a link that costs no bytes), and every restore
+lays a fresh writer over that base. The guest that runs on after a fork source keeps its own writer, unsealed.
+
 The unmount is strict: a filesystem a process holds refuses it, naming up to eight of the processes; the guest
 then flushes the device and mounts an empty read-only `tmpfs` over the path, so a write in the gap fails with
 `EROFS`. A refused unmount mounts again what it unmounted, and the capture fails with the guest running. The node

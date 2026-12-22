@@ -104,6 +104,13 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("the metrics export is refused"))]
+    ExportSettings {
+        source: agentrun_metrics::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("the metrics listener stopped"))]
     Serve {
         #[snafu(source)]
@@ -128,6 +135,7 @@ impl ErrorExt for Error {
             | Error::RemoveStaleSocket { .. }
             | Error::SocketPermissions { .. }
             | Error::Serve { .. } => StatusCode::Public(PublicCode::Internal.answer()),
+            Error::ExportSettings { source, .. } => source.status_code(),
         }
     }
 

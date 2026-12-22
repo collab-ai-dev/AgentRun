@@ -224,7 +224,7 @@ local_node_edits() { # <toml>
   acc_toml_set "${toml}" network.ingress transport '"loopback-cleartext"'
   acc_toml_drop "${toml}" network.ingress.tls
   acc_toml_set "${toml}" network internal_allow_file "\"${config}/internal-allow.list\""
-  acc_toml_set "${toml}" network.audit file "\"${mount_dir}/node/egress-audit.jsonl\""
+  acc_toml_set "${toml}" network.audit file "\"${mount_dir}/run/net/egress-audit.jsonl\""
   acc_toml_drop "${toml}" capacity.disk.volumes
   acc_toml_set "${toml}" capacity.disk node_reserve_mib 0
   acc_toml_set "${toml}" hydration dirs "[\"${data}/hydrated\"]"
@@ -259,7 +259,14 @@ for i in "${!oci_names[@]}"; do
   produced=$(acc_now_ms)
   report="${report_dir}/${name}.produce.json"
   acc_pass "${name}: produced in $((produced - started)) ms ($(acc_json "${report}" image_layers) image layers, $(acc_json "${report}" entries) entries)"
-  acc_expect "${name}: the producer wrote the loopback names in /etc/hosts" written "$(acc_json "${report}" hosts)"
+  # The producer writes the loopback names where the image's /etc/hosts names no localhost, and
+  # keeps an image's own that does (alpine's): either way the template's file names it.
+  hosts="$(acc_json "${report}" hosts)"
+  case "${hosts}" in
+    written | image) acc_pass "${name}: the template's /etc/hosts names localhost (${hosts})" ;;
+    *) acc_fail "${name}: the template's /etc/hosts: expected written or image," \
+        "got ${hosts:-nothing}" ;;
+  esac
   upper="${out}/$(acc_json "${report}" upper file)"
   if e2fsck -fn "${upper}" > "${report_dir}/${name}.e2fsck.log" 2>&1; then
     acc_pass "${name}: e2fsck -fn upper.ext4 is clean"

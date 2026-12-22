@@ -342,6 +342,7 @@ pub async fn publish_tools(request: &PublishTools) -> Result<ToolsReleaseStage> 
 
     let client = OriginClient::new(ClientSettings::default()).context(OriginSnafu)?;
     let origin = Origin::open(&request.origin, &client).context(OriginSnafu)?;
+    origin.warmed().await.context(OriginSnafu)?;
     // Each file once, under a new copy the stage names, so a node fetches it there by digest.
     let mut sent: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     for (path, digest, size) in uploads {

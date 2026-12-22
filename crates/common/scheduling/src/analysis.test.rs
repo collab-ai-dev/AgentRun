@@ -140,6 +140,7 @@ impl Context {
             tried: self.tried,
             at_warm_ceiling: false,
             stock_sent: 0,
+            stock_taken: 0,
         }
     }
 }

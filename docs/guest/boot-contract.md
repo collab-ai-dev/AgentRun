@@ -132,8 +132,9 @@ drive's sentry revision. Windows, macOS and Android versions pin no kernel. The 
 durable origin by digest, in one flight per digest, within a fetch budget. The push owner holds the images of every
 staged and active release and those its template targets pin; once a push is taken it evicts any other image older than
 an hour, except its configured drives. A guest that has the image open keeps reading it, and a restore or a cold-boot
-resume whose recorded drive was evicted fetches it again by digest. A node that reads no origin boots only the pins its
-pool holds.
+resume whose recorded drive was evicted fetches it again by digest. So does a boot of a version the node already holds
+whole: holding the version does not keep its pins in the pool, so every start checks them (one `stat` each) before its
+VMM is given their paths. A node that reads no origin boots only the pins its pool holds.
 
 A node's configuration names two drives that serve only templates of that configuration (which pin nothing): the plain
 drive (`vmm.tools_drive`, required where a Firecracker or Cloud Hypervisor driver is linked) and the SDK drive

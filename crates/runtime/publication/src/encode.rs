@@ -318,7 +318,7 @@ pub fn encode(
                 DiskBase::Chain(path) => {
                     let base = read_document(path)?;
                     encoder.local_recorded(
-                        LocalBase::Chain(&base),
+                        LocalBase::Held(&base),
                         &local.deltas,
                         local.content_names,
                         recorded.as_deref(),

@@ -98,3 +98,36 @@ fn the_node_seals_a_writer_no_engine_holds_and_unseals_one_no_chain_links() {
     assert!(!unseal(&path).unwrap().sealed);
     assert!(!is_sealed(&path).unwrap());
 }
+
+#[test]
+fn a_writer_stands_again_over_the_parent_of_the_one_that_was_sealed() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = WriterOptions {
+        payload_cache: PayloadCache::PageCache,
+        allocate_ahead: 0,
+        ..WriterOptions::default()
+    };
+    let first = Writer::create(
+        dir.path(),
+        "memory.cow",
+        ParentKind::RawFile,
+        "memory.base",
+        1 << 20,
+        options,
+    )
+    .unwrap();
+    // An open writer holds the guest's writes: it stays.
+    assert!(!stand_again(dir.path(), "memory.cow").unwrap());
+    seal(&first.path).unwrap();
+    let kept = dir.path().join("h.d0.cow");
+    std::fs::hard_link(&first.path, &kept).unwrap();
+    assert!(stand_again(dir.path(), "memory.cow").unwrap());
+    // The checkpoint's link keeps the sealed file; the new writer is empty over the old parent.
+    assert!(is_sealed(&kept).unwrap());
+    assert_eq!(header_of(&first.path).unwrap(), first.header);
+    assert_ne!(
+        std::fs::metadata(&first.path).unwrap().ino(),
+        std::fs::metadata(&kept).unwrap().ino()
+    );
+    assert!(stand_again(dir.path(), "absent.cow").is_err());
+}

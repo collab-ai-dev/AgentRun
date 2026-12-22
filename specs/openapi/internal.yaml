@@ -5208,6 +5208,7 @@ components:
         name: {type: string, pattern: "^[A-Za-z0-9._-]{1,64}$"}
         digest: {$ref: "#/components/schemas/NodeImageDigest"}
         size_bytes: {type: integer, format: int64, minimum: 1}
+        copy: {type: string, pattern: "^[0-9a-f]{32}$", description: "The physical copy of the toolkit's image at the cell's durable origin (`objects/<digest>.<copy>`): an owner that does not hold the image fetches it there before it adds the entry."}
     NodeForkSourceRequest:
       type: object
       additionalProperties: false
@@ -6259,6 +6260,7 @@ components:
         path: {type: string, minLength: 2, maxLength: 4096}
         mode: {$ref: "#/components/schemas/NodeToolkitMountMode"}
         index: {type: integer, format: int32, minimum: 0, maximum: 23}
+        copy: {type: string, pattern: "^[0-9a-f]{32}$", description: "The physical copy of the toolkit's image at the cell's durable origin (`objects/<digest>.<copy>`): a node that does not hold the image fetches it there before the start's admission."}
     NodeToolkitMountMode: {type: string, enum: [ro, rw]}
     NodeToolkitOwner:
       type: object
@@ -6606,6 +6608,7 @@ components:
       properties:
         digest: {$ref: "#/components/schemas/NodeImageDigest"}
         size_bytes: {type: integer, format: int64, minimum: 1}
+        copy: {type: string, pattern: "^[0-9a-f]{32}$", description: "The physical copy the toolkit's build stored at the cell's durable origin (`objects/<digest>.<copy>`): a node that does not hold the image fetches it there. Absent, a node serves the image only from its own copy."}
     PushedToolkits:
       type: object
       additionalProperties: false
@@ -7493,6 +7496,7 @@ components:
         size_bytes: {type: integer, format: int64, minimum: 1}
         error: {type: string, maxLength: 4096}
         operation_id: {$ref: "#/components/schemas/OperationId"}
+        copy: {type: string, pattern: "^[0-9a-f]{32}$", description: "The physical copy the toolkit's build stored at the cell's durable origin, as its `origin` key names it (`objects/<digest>.<copy>`)."}
         created_at: {type: integer, format: int64}
     StoreToolkitBody:
       type: object

@@ -19,6 +19,9 @@ use crate::value::UnixMs;
 /// How long a refusal is remembered.
 pub const REFUSAL_MEMORY_MS: u64 = 60_000;
 
+/// How long a node that refused a stock build at its warm ceiling comes last in the stock spread.
+pub const WARM_CEILING_MS: u64 = 5_000;
+
 /// The phase a rejection was made in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RejectionPhase {
@@ -400,6 +403,9 @@ pub struct RefusalMemory {
     shapes: BTreeMap<ShapeDigest, Record>,
     subjects: BTreeMap<Subject, Record>,
     workloads: BTreeMap<WorkloadDigest, Record>,
+    /// When the node last refused a stock build at its warm ceiling: a mark that ranks and never
+    /// excludes.
+    warm_ceiling: Option<UnixMs>,
 }
 
 impl RefusalMemory {
@@ -413,6 +419,14 @@ impl RefusalMemory {
         self.shapes.clear();
         self.subjects.clear();
         self.workloads.clear();
+        self.warm_ceiling = None;
+    }
+
+    /// Whether the node refused a stock build at its warm ceiling within the last
+    /// [`WARM_CEILING_MS`], and has sent no inventory since.
+    pub fn at_warm_ceiling(&self, now: UnixMs) -> bool {
+        self.warm_ceiling
+            .is_some_and(|made| now.since(made) < WARM_CEILING_MS)
     }
 
     /// How many entries the memory holds.
@@ -436,6 +450,10 @@ impl RefusalMemory {
         revisions: NodeRevisions,
         now: UnixMs,
     ) -> bool {
+        if refusal.code == RejectionCode::WarmCeiling {
+            self.warm_ceiling = Some(now);
+            return true;
+        }
         let Some(code) = refusal.code.remembered() else {
             return false;
         };

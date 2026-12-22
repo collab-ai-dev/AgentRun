@@ -1,5 +1,5 @@
 //! The network process as a whole: its listeners (inherited or bound), the network channel, the
-//! data plane, `SIGHUP` (the ticket keys) and `SIGUSR2` (the hot upgrade).
+//! data plane, its metrics, `SIGHUP` (the ticket keys) and `SIGUSR2` (the hot upgrade).
 
 use std::ffi::OsString;
 use std::os::fd::OwnedFd;
@@ -27,6 +27,9 @@ pub const DATA_LISTENER: &str = "data";
 /// The name of the network channel listener's descriptor.
 pub const CHANNEL_LISTENER: &str = "net";
 
+/// The name of the metrics listener's descriptor.
+pub const METRICS_LISTENER: &str = "metrics";
+
 /// The listeners of the process, as descriptors it keeps for a candidate.
 #[derive(Debug)]
 pub struct Listeners {
@@ -34,10 +37,13 @@ pub struct Listeners {
     pub data: std::net::TcpListener,
     /// The network channel listener, `<run_dir>/net/net.sock`.
     pub channel: std::os::unix::net::UnixListener,
+    /// The metrics listener, where one was inherited or bound ([`Listeners::bind_metrics`]).
+    pub metrics: Option<std::net::TcpListener>,
 }
 
 impl Listeners {
-    /// The inherited listeners where both are, else listeners bound now.
+    /// The inherited listeners where both are, else listeners bound now. The metrics listener
+    /// is the inherited one, where there is one.
     pub fn take_or_bind(
         inherited: &mut Inherited,
         data: std::net::SocketAddr,
@@ -50,6 +56,9 @@ impl Listeners {
             return Ok(Listeners {
                 data: std::net::TcpListener::from(data_fd),
                 channel: std::os::unix::net::UnixListener::from(channel_fd),
+                metrics: inherited
+                    .take(METRICS_LISTENER)
+                    .map(std::net::TcpListener::from),
             });
         }
         let bound = std::net::TcpListener::bind(data).context(BindSnafu {
@@ -65,18 +74,49 @@ impl Listeners {
         Ok(Listeners {
             data: bound,
             channel: socket,
+            metrics: None,
         })
     }
 
-    fn duplicate(&self) -> Result<(OwnedFd, OwnedFd)> {
+    /// Binds the metrics listener at `listen` where none was inherited; whether it bound one
+    /// now (which the unit's descriptor store does not hold yet). A listener that cannot bind
+    /// leaves the process without metrics and with its data plane.
+    pub fn bind_metrics(&mut self, listen: std::net::SocketAddr) -> std::io::Result<bool> {
+        if self.metrics.is_some() {
+            return Ok(false);
+        }
+        self.metrics = Some(std::net::TcpListener::bind(listen)?);
+        Ok(true)
+    }
+
+    fn duplicate(&self) -> Result<Kept> {
         let data = self.data.try_clone().context(UpgradeSnafu {
             step: "keep the data listener",
         })?;
         let channel = self.channel.try_clone().context(UpgradeSnafu {
             step: "keep the channel listener",
         })?;
-        Ok((OwnedFd::from(data), OwnedFd::from(channel)))
+        let metrics = self
+            .metrics
+            .as_ref()
+            .map(std::net::TcpListener::try_clone)
+            .transpose()
+            .context(UpgradeSnafu {
+                step: "keep the metrics listener",
+            })?;
+        Ok(Kept {
+            data: OwnedFd::from(data),
+            channel: OwnedFd::from(channel),
+            metrics: metrics.map(OwnedFd::from),
+        })
     }
+}
+
+/// The listeners' descriptors the process keeps for a candidate.
+struct Kept {
+    data: OwnedFd,
+    channel: OwnedFd,
+    metrics: Option<OwnedFd>,
 }
 
 fn set_owner_only(path: &std::path::Path) -> Result<()> {
@@ -95,6 +135,7 @@ pub struct NetworkProcess<D> {
     guard: Arc<UpgradeGuard>,
     executable: PathBuf,
     arguments: Vec<OsString>,
+    registry: Option<&'static agentrun_metrics::Registry>,
 }
 
 impl<D> std::fmt::Debug for NetworkProcess<D> {
@@ -122,7 +163,14 @@ impl<D: GuestDial> NetworkProcess<D> {
             guard: Arc::new(UpgradeGuard::new()),
             executable,
             arguments,
+            registry: None,
         }
+    }
+
+    /// The same process serving `GET /metrics` of `registry` on its metrics listener.
+    pub fn with_metrics(mut self, registry: &'static agentrun_metrics::Registry) -> Self {
+        self.registry = Some(registry);
+        self
     }
 
     /// The process's ingress.
@@ -141,7 +189,7 @@ impl<D: GuestDial> NetworkProcess<D> {
         stop: CancellationToken,
     ) -> Result<()> {
         let accepting = CancellationToken::new();
-        let (data_fd, channel_fd) = listeners.duplicate()?;
+        let kept = listeners.duplicate()?;
         listeners.data.set_nonblocking(true).context(UpgradeSnafu {
             step: "serve the data listener",
         })?;
@@ -182,6 +230,11 @@ impl<D: GuestDial> NetworkProcess<D> {
             self.channel_state(state);
         }
 
+        // Served before the data plane: a process that takes sessions answers its scrapes.
+        let scrapes = CancellationToken::new();
+        if let (Some(listener), Some(registry)) = (listeners.metrics, self.registry) {
+            serve_metrics(listener, registry, scrapes.clone());
+        }
         let channel_stop = CancellationToken::new();
         tokio::spawn(Arc::clone(&self.channel).serve(channel, channel_stop.clone()));
         let serving = tokio::spawn(serve(
@@ -222,9 +275,12 @@ impl<D: GuestDial> NetworkProcess<D> {
                         stop.cancelled().await;
                         break;
                     }
-                    match self.upgrade(&data_fd, &channel_fd).await {
+                    match self.upgrade(&kept).await {
                         Ok(handoff) => {
                             accepting.cancel();
+                            // The candidate holds the metrics listener too: from here every
+                            // scrape reads the process that takes the sessions.
+                            scrapes.cancel();
                             successor = Some(handoff);
                             break;
                         }
@@ -238,6 +294,8 @@ impl<D: GuestDial> NetworkProcess<D> {
         // Agent streams end at the handoff, so their clients reconnect to the candidate.
         self.ingress.stops.agents.cancel();
         let _ = serving.await;
+        // A stop's drain is still scraped; the listener's backlog is the next process's.
+        scrapes.cancel();
         drop(successor);
         Ok(())
     }
@@ -255,38 +313,34 @@ impl<D: GuestDial> NetworkProcess<D> {
 
     /// Starts a candidate and hands off to it; on any failure the candidate is killed and this
     /// process goes on accepting.
-    async fn upgrade(&self, data: &OwnedFd, channel: &OwnedFd) -> Result<tokio::net::UnixStream> {
+    async fn upgrade(&self, kept: &Kept) -> Result<tokio::net::UnixStream> {
         if !self.guard.try_begin() {
             return UpgradeRefusedSnafu {
                 reason: "an upgrade runs, or a predecessor still drains",
             }
             .fail();
         }
-        let result = self.hand_off_to_candidate(data, channel).await;
+        let result = self.hand_off_to_candidate(kept).await;
         if result.is_err() {
             self.guard.release();
         }
         result
     }
 
-    async fn hand_off_to_candidate(
-        &self,
-        data: &OwnedFd,
-        channel: &OwnedFd,
-    ) -> Result<tokio::net::UnixStream> {
+    async fn hand_off_to_candidate(&self, kept: &Kept) -> Result<tokio::net::UnixStream> {
         let (ours, theirs) = std::os::unix::net::UnixStream::pair().context(UpgradeSnafu {
             step: "make the handoff pair",
         })?;
         let theirs = OwnedFd::from(theirs);
-        let mut child = spawn_candidate(
-            &self.executable,
-            &self.arguments,
-            &[
-                (DATA_LISTENER, data),
-                (CHANNEL_LISTENER, channel),
-                (HANDOFF_NAME, &theirs),
-            ],
-        )?;
+        let mut descriptors = vec![
+            (DATA_LISTENER, &kept.data),
+            (CHANNEL_LISTENER, &kept.channel),
+            (HANDOFF_NAME, &theirs),
+        ];
+        if let Some(metrics) = &kept.metrics {
+            descriptors.push((METRICS_LISTENER, metrics));
+        }
+        let mut child = spawn_candidate(&self.executable, &self.arguments, &descriptors)?;
         drop(theirs);
         ours.set_nonblocking(true).context(UpgradeSnafu {
             step: "use the handoff pair",
@@ -325,6 +379,26 @@ impl<D: GuestDial> NetworkProcess<D> {
                 .fail()
             }
         }
+    }
+}
+
+/// Serves `GET /metrics` of `registry` on `listener` until `stop`, on a task of its own. A
+/// listener that cannot be served is logged: sessions never wait on metrics.
+fn serve_metrics(
+    listener: std::net::TcpListener,
+    registry: &'static agentrun_metrics::Registry,
+    stop: CancellationToken,
+) {
+    match agentrun_telemetry::MetricsListener::from_tcp(listener, registry) {
+        Ok(listener) => {
+            tracing::info!(address = %listener.local_address(), "the network process serves its metrics");
+            tokio::spawn(async move {
+                if let Err(error) = listener.serve(stop.cancelled_owned()).await {
+                    tracing::warn!(%error, "the metrics listener ended");
+                }
+            });
+        }
+        Err(error) => tracing::warn!(%error, "the process serves no metrics"),
     }
 }
 

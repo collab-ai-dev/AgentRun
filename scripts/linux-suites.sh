@@ -21,8 +21,8 @@
 #
 # The runtime profile's variables are given to the tests under the names they read:
 # AGENTRUN_FIRECRACKER and AGENTRUN_KERNEL become AGENTRUN_FIRECRACKER_BINARY and _KERNEL,
-# AGENTRUN_CLOUD_HYPERVISOR becomes AGENTRUN_CLOUD_HYPERVISOR_BINARY, and a static busybox
-# (AGENTRUN_BUSYBOX, or the host's) becomes AGENTRUN_TEST_STATIC_BINARY.
+# AGENTRUN_CLOUD_HYPERVISOR becomes AGENTRUN_CLOUD_HYPERVISOR_BINARY, and a static busybox with a
+# `sleep` (AGENTRUN_BUSYBOX where it has one, else the host's) becomes AGENTRUN_TEST_STATIC_BINARY.
 #
 # Report: suites.tsv (suite, ok/FAIL, detail), privileged.log, host-before/ and host-after/, and
 # summary.txt whose last line is the RESULT. Exit 0 when every suite passed and nothing was left
@@ -131,10 +131,15 @@ fi
 [ -z "${AGENTRUN_CLOUD_HYPERVISOR:-}" ] || export AGENTRUN_CLOUD_HYPERVISOR_BINARY="${AGENTRUN_CLOUD_HYPERVISOR_BINARY:-${AGENTRUN_CLOUD_HYPERVISOR}}"
 [ -z "${AGENTRUN_CLOUD_HYPERVISOR_KERNEL:-}" ] || export AGENTRUN_CLOUD_HYPERVISOR_KERNEL
 if [ -z "${AGENTRUN_TEST_STATIC_BINARY:-}" ]; then
-    busybox=${AGENTRUN_BUSYBOX:-$(command -v busybox 2> /dev/null || true)}
-    if [ -n "${busybox}" ] && file -L "${busybox}" 2> /dev/null | grep -q 'statically linked'; then
-        export AGENTRUN_TEST_STATIC_BINARY="${busybox}"
-    fi
+    # The spawn tests run it as `sleep` in a VMM's place. The profile's busybox is the tools drive's,
+    # which may hold the applets the guest's init runs and no other.
+    for busybox in "${AGENTRUN_BUSYBOX:-}" "$(command -v busybox 2> /dev/null || true)"; do
+        if [ -n "${busybox}" ] && file -L "${busybox}" 2> /dev/null | grep -q 'statically linked' \
+            && (exec -a sleep "${busybox}" 0) > /dev/null 2>&1; then
+            export AGENTRUN_TEST_STATIC_BINARY="${busybox}"
+            break
+        fi
+    done
 fi
 for name in AGENTRUN_FIRECRACKER_BINARY AGENTRUN_FIRECRACKER_KERNEL AGENTRUN_CLOUD_HYPERVISOR_BINARY \
     AGENTRUN_CLOUD_HYPERVISOR_KERNEL AGENTRUN_TEST_STATIC_BINARY; do

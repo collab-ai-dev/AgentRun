@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 
 use super::{now_ms, rejected, rejection, reply_of_error, served, shape};
 use crate::error::NodeApiError;
-use crate::record::{disk_mib, node_record, served_from_of};
+use crate::record::{created_record, disk_mib, served_from_of};
 use crate::server::Shared;
 
 /// The actor's tick.
@@ -324,7 +324,7 @@ pub(crate) async fn run_take<D: Driver + 'static>(
         .run(LaneKind::Mutations, move |engine| {
             let outcome = engine.take(take)?;
             let view = &outcome.sandbox;
-            let record = node_record(view, &owner, disk_mib(engine, view))?;
+            let record = created_record(view, &owner, disk_mib(engine, view), false)?;
             Ok(wire::CreateReply {
                 operation_id: op.clone(),
                 outcome: Some(wire::create_reply::Outcome::Ready(wire::CreateAccepted {

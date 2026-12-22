@@ -26,6 +26,8 @@ pub const FIRST_BACKOFF: Duration = Duration::from_secs(1);
 pub const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// How long a credential command may run.
 pub const PROCESS_TIMEOUT: Duration = Duration::from_secs(60);
+/// How often a process that waits for its first credential looks for it.
+const WARM_POLL: Duration = Duration::from_millis(5);
 /// The longest output a credential command or file may have.
 const MAX_DOCUMENT_BYTES: u64 = 64 << 10;
 
@@ -329,6 +331,27 @@ impl CredentialsProvider {
                 Ok(Arc::clone(credentials))
             }
             _ => CredentialsPendingSnafu.fail(),
+        }
+    }
+
+    /// Waits until a credential is usable, for a process that sends one round of requests and
+    /// ends. Answers the source's own error at its first failed fetch, and `credentials pending`
+    /// where nothing was fetched within [`PROCESS_TIMEOUT`]. A serving process does not wait: it
+    /// answers the pending request as retryable.
+    pub async fn warmed(&self) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + PROCESS_TIMEOUT;
+        loop {
+            let pending = match self.current() {
+                Ok(_) => return Ok(()),
+                Err(pending) => pending,
+            };
+            if let Some(reason) = self.last_error() {
+                return CredentialSourceSnafu { reason }.fail();
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(pending);
+            }
+            tokio::time::sleep(WARM_POLL).await;
         }
     }
 

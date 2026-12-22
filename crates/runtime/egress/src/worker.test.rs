@@ -146,6 +146,39 @@ fn a_served_admission_admitted_again_keeps_its_baseline() {
 }
 
 #[test]
+fn a_served_admission_admitted_again_as_it_is_keeps_its_flows_and_binds_nothing() {
+    let mut worker = worker(50);
+    worker.apply(wire::to_net::Message::Admit(admit(7)), None, 1_000);
+    let served = Arc::clone(worker.admission(&AdmissionKey::of(&key(7))).unwrap());
+    // A new connection's replay, or a restarted control process, states it as it is served.
+    assert!(admitted(&worker.apply(
+        wire::to_net::Message::Admit(admit(7)),
+        None,
+        2_000
+    )));
+    assert!(
+        !served.cut.is_cancelled(),
+        "an admission sent again as it is served cuts no flow"
+    );
+    assert_eq!(worker.binder.binds.load(Ordering::SeqCst), 1);
+    assert!(Arc::ptr_eq(
+        &served,
+        worker.admission(&AdmissionKey::of(&key(7))).unwrap()
+    ));
+    // One that names other forwards is another admission of the key: bound anew.
+    let mut changed = admit(7);
+    changed.forwards.clear();
+    assert!(admitted(&worker.apply(
+        wire::to_net::Message::Admit(changed),
+        None,
+        3_000
+    )));
+    assert!(served.cut.is_cancelled());
+    assert_eq!(worker.binder.binds.load(Ordering::SeqCst), 2);
+    assert_eq!(worker.served(), 1);
+}
+
+#[test]
 fn a_state_retires_unlisted_admissions_and_answers_the_retiring() {
     let mut worker = worker(50);
     worker.apply(wire::to_net::Message::Admit(admit(1)), None, 0);

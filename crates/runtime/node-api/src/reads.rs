@@ -81,7 +81,13 @@ pub(crate) fn usage_status(view: &UsageView) -> internal::SandboxUsage {
             io_read_bytes: None,
             io_write_bytes: None,
         },
-        network: None,
+        network: view.network.map(|traffic| internal::SandboxNetworkUsage {
+            to_guest_bytes: traffic.to_guest_bytes,
+            to_guest_packets: traffic.to_guest_packets,
+            from_guest_bytes: traffic.from_guest_bytes,
+            from_guest_packets: traffic.from_guest_packets,
+            since_ms: u64::try_from(traffic.since_ms).unwrap_or(0),
+        }),
         guest: view.guest.as_ref().and_then(guest_usage),
         envd: None,
         agent_unresponsive_since_ms: view

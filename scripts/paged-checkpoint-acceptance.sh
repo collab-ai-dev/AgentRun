@@ -5,7 +5,7 @@
 # restored through a device of the remote process; that process then dies, and then hangs, under
 # the restored guest; online snapshots are taken while the guest gives memory back; the guest
 # checkpoints over a longer chain, which is published and restored again. With --layered the
-# template's flat memory image takes over: its leases, its filled parts, a lost image, parallel
+# flat memory image's steps follow: its leases, its filled parts, a lost image, parallel
 # restores, a restore with the remote process down and the origin gone, and disk pressure. After
 # every one of these the guest must read back, byte for byte, what it wrote.
 #
@@ -333,6 +333,16 @@ held_images() { # the image file of every flat memory image the node holds
   done
 }
 held_count() { held_images | wc -l; }
+# The node finds an image file gone at its next offer or lease of it, which is then a miss.
+lose_images() { # <step>: deletes the image file of every flat memory image; the entries stay
+  local image
+  while read -r image; do
+    [[ -n ${image} ]] || continue
+    rm -f "${image:?}"
+    acc_note "$1: deleted the image file ${image#"${data}"/flat-memory/}; its entry stays"
+  done < <(held_images)
+  return 0
+}
 await_value() { # <description> <expected> <seconds> <command...>: polls each second until it prints the value
   local description="$1" expected="$2" seconds="$3" got="" deadline
   shift 3
@@ -594,6 +604,11 @@ publish() { # <label>: the label's checkpoint, published to the node's origin
           return 1
           ;;
       esac
+      # A blocked step waits for an operator: nothing this drill does will move it.
+      if [[ $(jq -r '.failure.class // empty' "${ops}/${label}.publication.part" 2>/dev/null) == blocked ]]; then
+        acc_fail "${label}: the publication is blocked while ${phase}: $(jq -r '.failure.reason' "${ops}/${label}.publication.part")"
+        return 1
+      fi
     fi
     sleep 1
   done
@@ -681,7 +696,8 @@ layered_form() { # <checkpoint dir>: its manifest says layered and its hold has 
     && [[ -e ${data}/deltas/holds/${name}/${name}.m.cow ]]
 }
 # The memory is a layer and not an image: no own diff, a base file, the layered form, and a base
-# that is either a link of the template's image or a hole over a chain's device or an empty base.
+# that is a link of the image its guest mapped (the empty base of its length, which allocates
+# nothing) and never a hole over a device. The manifest leaves `remote_base` out when it is false.
 layer_over_base() { # <label>
   local dir base
   if ! dir=$(checkpoint_dir "$1"); then
@@ -694,11 +710,11 @@ layer_over_base() { # <label>
     return 1
   fi
   if (( layered )); then
-    if [[ $(jq -r '.remote_base' "${dir}/${manifest_file}") == false ]] \
+    if [[ $(jq -r '.remote_base // false' "${dir}/${manifest_file}") == false ]] \
       && (( $(stat -c %h "${base}") >= 2 )); then
-      acc_pass "$1: a layer over the template's image (its base has $(stat -c %h "${base}") links)"
+      acc_pass "$1: a layer over the image its guest mapped (its base has $(stat -c %h "${base}") links)"
     else
-      acc_fail "$1: the layer's base is not a link of the template's image (remote_base $(jq -r '.remote_base' "${dir}/${manifest_file}"), $(stat -c %h "${base}") links)"
+      acc_fail "$1: the layer's base is not a link of the image its guest mapped (remote_base $(jq -r '.remote_base // false' "${dir}/${manifest_file}"), $(stat -c %h "${base}") links)"
       return 1
     fi
   elif [[ $(stat -c %b "${base}") == 0 ]]; then
@@ -745,7 +761,9 @@ restart_node() { # [command to run while the node is down...]
 # beside a live one would contend for the same backings.
 start_remote() {
   local running i
-  running=$(cat "${run_dir}/node-remote.pid" 2>/dev/null)
+  # The record holds the pid and its start time: the library reads it, and a pid another
+  # process took since reads as none.
+  running=$(_acc_pid_of node-remote 2>/dev/null)
   for ((i = 0; i < 40; i++)); do
     [[ -n ${running} ]] && kill -0 "${running}" 2>/dev/null || break
     sleep 0.25
@@ -773,8 +791,9 @@ await_replacement() { # <sandbox> <old pid>: a different live remote process ser
   acc_fail "no other live remote process serves the memory of ${sandbox} (it names ${pid:-none})"
   return 1
 }
-# A VMM maps the device through a node of its own in its run directory, so its mappings name that
-# node, with the same device number as the pager's.
+# A VMM maps a whole chain's device through a node of its own in its run directory, and a part's
+# device through a descriptor the control process opened on the device's own node: its mappings
+# name either, with the same device number as the pager's.
 device_mapped() { # <block device>: whether some VMM maps a node with the device's number
   local rdev pid path node
   rdev=$(stat -L -c '%t:%T' "$1" 2>/dev/null) || return 1
@@ -786,8 +805,7 @@ device_mapped() { # <block device>: whether some VMM maps a node with the device
           return 0
         fi
       done
-    done < <(grep -oE '/[^ ]*/(restore\.memory-device|memory\.device|memory\.part\.[0-9]+\.dev|memory-ranges)$' \
-      "/proc/${pid}/maps" 2>/dev/null | sort -u)
+    done < <(awk '$6 ~ /^\// { print $6 }' "/proc/${pid}/maps" 2>/dev/null | sort -u)
   done
   return 1
 }
@@ -906,6 +924,7 @@ write_node_file() {
   acc_toml_set "${f}" network.ingress transport '"loopback-cleartext"'
   acc_toml_drop "${f}" network.ingress.tls
   acc_toml_set "${f}" network internal_allow_file "\"${config_dir}/internal-allow.list\""
+  acc_toml_set "${f}" network.audit file "\"${run_dir}/net/egress-audit.jsonl\""
   acc_toml_set "${f}" artifact_storage.origin root "\"${origin}\""
   acc_toml_set "${f}" hydration dirs "[\"${data}/hydrated\"]"
   acc_toml_set "${f}" remote_block sparse_cache_dir "\"${data}/sparse-chunks\""
@@ -984,8 +1003,8 @@ step_1() {
     fi
     echo >> "${cli_log}"
     acc_pass "step 1: the template's startup checkpoint is built"
-    # The node keeps the template's image as its chain's base once its build ends.
-    await_value "step 1: the node holds one flat memory image, the template's" 1 60 held_count
+    # A template of the node's configuration is never published, so it has no chain and no flat
+    # memory image: the first image the node holds is the empty base a restore of a chain makes.
     first=$(create acceptance)
   else
     first=$(create acceptance --boot --mem-mib "${template_mib}")
@@ -1009,7 +1028,11 @@ step_1() {
       acc_fail "step 1: no line says the checkpoint's memory layers were encoded as one generation"
     fi
   fi
-  release first
+  release first || return 1
+  # The publication of a checkpoint that holds its own image links that image as a flat memory
+  # image, which outlives the release and which every restore would map with no device. Lost, it
+  # is a miss: the restores below page the checkpoint's data through a device.
+  (( layered )) || lose_images "step 1"
 }
 
 step_2() {
@@ -1293,25 +1316,24 @@ drop_parts_filled_since_third() {
 }
 
 step_11() {
-  acc_note "step 11: the node is restarted and keeps the template's image as its chain's base"
+  acc_note "step 11: the node is restarted and keeps the empty base as its chains' base"
   local image links
   restart_node drop_parts_filled_since_third
   await_value "step 11: exactly one held image" 1 180 held_count || return 1
-  if (( $(log_count "${node_log}" "a checkpoint's image is linked as a flat memory image") >= 1 )); then
-    acc_pass "step 11: a checkpoint's image is a link of the template's own, not a decode"
-  else
-    acc_fail "step 11: no line says a checkpoint's image was linked as a flat memory image"
-  fi
   acc_expect "step 11: no checkpoint's chain was decoded whole" 0 \
     "$(log_count "${node_log}" "a flat memory image is built")"
   image=$(held_images | head -n 1)
+  # Every chain here is the empty generation and the layers encoded as one over it: the image
+  # they share is the empty base, which no build decodes.
+  acc_expect "step 11: the image is the empty base: it allocates nothing" 0 \
+    "$(stat -c %b "${image}" 2>/dev/null)"
   acc_expect "step 11: the image holds the guest's whole memory" "$((template_mib * 1024 * 1024))" \
     "$(stat -c %s "${image}" 2>/dev/null)"
   links=$(stat -c %h "${image}" 2>/dev/null)
   if (( ${links:-0} >= 2 )); then
-    acc_pass "step 11: the image is one inode with the template's (${links} links)"
+    acc_pass "step 11: the image is one inode with the bases of the checkpoints over it (${links} links)"
   else
-    acc_fail "step 11: the image has ${links:-no} links; one inode with the template's was expected"
+    acc_fail "step 11: the image has ${links:-no} links; one inode with the bases of the checkpoints over it was expected"
   fi
 }
 
@@ -1382,7 +1404,7 @@ step_14() {
   copy=$(restore fourth) || return 1
   await_value "step 14: the restore holds one lease on the image" 1 20 leases
   acc_expect "step 14: a device of the generations serves it over the image" 1 "$(sandbox_backings "${copy}")"
-  expect_restore_map "step 14: it maps the template's image and a part device" "${copy}" image+part-device
+  expect_restore_map "step 14: it maps the image and a part device" "${copy}" image+part-device
   expect_all "step 14: it reads back everything" "${fourth_sums}" "${copy}"
   await_count_above "step 14: the part is filled behind it" "${node_log}" \
     "a filled memory part is built" "${parts}" 120
@@ -1404,7 +1426,10 @@ step_14() {
   expect_all "step 14: it reads back what it wrote over the part" "${fifth_sums}" "${resumed}"
   await_value "step 14: the filled copy maps in the part's place: no device serves it" 0 30 \
     sandbox_backings "${resumed}"
-  expect_restore_map "step 14: it maps the part's filled copy, with no device" "${resumed}" image+part
+  # A resume stands on its own checkpoint: its layer and the part's filled copy over the base the
+  # checkpoint links, under no lease of the catalog's.
+  expect_restore_map "step 14: it maps its own layers over the part's filled copy, with no device" \
+    "${resumed}" layers
   # One more restore, after deleting the whole-chain image the node decoded meanwhile.
   chain=$(jq -r '.memory_chain.document_digest // empty' "${ops}/fourth.published.json")
   hex="${chain#sha256:}"
@@ -1426,26 +1451,31 @@ step_14() {
 
 step_15() {
   acc_note "step 15: an image that is gone is a miss, and the restore pages"
-  local entry dir name copy
+  local part parts copy
   kill_sandbox "${extra_guests[0]:-}"
   kill_sandbox "${extra_guests[1]:-}"
   await_value "step 15: the killed guests' leases end" 0 20 leases
-  for entry in "${data}"/flat-memory/*/entry.json; do
-    [[ -f ${entry} ]] || continue
-    dir=$(dirname "${entry}")
-    name=$(jq -r '.image // empty' "${entry}")
-    if [[ -n ${name} ]]; then
-      rm -f "${dir:?}/${name:?}"
-      acc_note "step 15: deleted the image file ${dir##*/}/${name}; its entry stays"
-    fi
+  lose_images "step 15"
+  # The filled copies go too: with them the restore would lay the checkpoint's data over the
+  # empty base it makes again, and nothing would page.
+  for part in "${data}"/memory-parts/*.m.cow; do
+    [[ -e ${part} ]] || continue
+    rm -f "${part:?}"
+    acc_note "step 15: deleted the filled part ${part##*/}"
   done
+  parts=$(log_count "${node_log}" "a filled memory part is built")
   copy=$(restore fourth) || return 1
-  acc_expect "step 15: the restore holds no lease" 0 "$(leases)"
-  acc_expect "step 15: one memory backing pages it through the chain" 1 "$(memory_backings)"
-  expect_all "step 15: it reads back everything through the chain" "${fourth_sums}" "${copy}"
-  # A checkpoint this node no longer holds as an artifact is worth an image only while something
-  # runs from it.
-  await_value "step 15: with the guest still running, the node keeps the template's image again" 1 120 held_count
+  # The lost image was the empty base, which the restore makes again as it plans: holes cost
+  # nothing to make, and only the checkpoint's data is paged.
+  await_value "step 15: the restore holds one lease, on the empty base made again" 1 20 leases
+  # The killed guests' root backings may still be going: the count is what they leave.
+  await_value "step 15: one memory backing pages its data" 1 20 memory_backings
+  expect_restore_map "step 15: it maps the image made again and a part device" "${copy}" image+part-device
+  expect_all "step 15: it reads back everything through the device" "${fourth_sums}" "${copy}"
+  await_value "step 15: the node holds one image again" 1 120 held_count
+  # The restores of step 16 map the filled copy, with no device.
+  await_count_above "step 15: the part is filled again behind it" "${node_log}" \
+    "a filled memory part is built" "${parts}" 120
   extra_guests=("${copy}")
 }
 
@@ -1455,10 +1485,13 @@ step_16() {
   kill_sandbox "${extra_guests[0]:-}"
   await_value "step 16: no memory backing is left" 0 30 memory_backings
   await_value "step 16: no lease is left" 0 20 leases
+  # Each restore by its own pid: a bare wait would also wait for the node's processes.
+  local -a restores=()
   for i in 1 2 3 4; do
     (restore_raw fourth '["served", "assembled"]' > "${ops}/parallel-${i}.id") &
+    restores+=("$!")
   done
-  wait
+  wait "${restores[@]}"
   for i in 1 2 3 4; do
     id=$(head -n 1 "${ops}/parallel-${i}.id" 2>/dev/null)
     [[ -n ${id} ]] && ids+=("${id}")
@@ -1542,11 +1575,11 @@ step_18() {
   await_value "step 18: the guest's lease ends" 0 20 leases
   fill_to 0.88
   sleep 25
-  # It is one inode with the template's own: evicting it would free none of its bytes.
+  # It allocates nothing: evicting it would free no byte and cost the next restore a new one.
   if [[ -f ${image} ]] && held_images | grep -qxF "${image}"; then
-    acc_pass "step 18: with the guest gone, the idle template image stays"
+    acc_pass "step 18: with the guest gone, the idle image stays"
   else
-    acc_fail "step 18: with the guest gone, the template image was evicted"
+    acc_fail "step 18: with the guest gone, the image was evicted"
   fi
   fill_to 0.88
   installed=$(node_metric agentrun_flat_memory_installed_total)

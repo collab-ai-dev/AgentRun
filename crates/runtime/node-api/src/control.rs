@@ -47,7 +47,8 @@ use crate::error::{
     UnknownActionSnafu,
 };
 use crate::record::{
-    Owner, disk_mib, node_record, node_state, parse_uuid, resume_ready, served_from_of, spelled,
+    Owner, created_record, disk_mib, node_record, node_state, parse_uuid, resume_ready,
+    served_from_of, spelled,
 };
 use crate::resolve::ArtifactResolver;
 use crate::server::{Shared, journaled};
@@ -148,13 +149,33 @@ impl ControlVerbs {
         if let Some(registry) = metrics {
             router = router.route(
                 "/metrics",
-                get(move || agentrun_telemetry::render_metrics(registry)),
+                get(move |State(shared): State<Arc<Shared<D>>>| async move {
+                    metrics_read(&shared, registry).await
+                }),
             );
         }
         router
             .route_layer(from_fn_with_state(shared.clone(), gate::<D>))
             .with_state(shared)
     }
+}
+
+/// The process's metrics: the engine states its gauges in the reads lane first. A lane that
+/// closed for the stop leaves them as the last tick stated them.
+async fn metrics_read<D: Driver + 'static>(
+    shared: &Shared<D>,
+    registry: &'static Registry,
+) -> Response {
+    let noted = shared
+        .run(LaneKind::Reads, |engine| {
+            engine.note_state();
+            Ok(())
+        })
+        .await;
+    if let Err(error) = noted {
+        tracing::debug!(%error, "a scrape reads the gauges as they were last stated");
+    }
+    agentrun_telemetry::render_metrics(registry).await
 }
 
 /// The control token and the inventory gate.
@@ -306,7 +327,11 @@ async fn create<D: Driver + 'static>(
     State(shared): State<Arc<Shared<D>>>,
     body: Bytes,
 ) -> Response {
-    answer(create_inner(&shared, &body).await, OperationKind::Create)
+    let created = create_inner(&shared, &body).await;
+    if let Err(error) = &created {
+        crate::placement::count_refused(error);
+    }
+    answer(created, OperationKind::Create)
 }
 
 async fn create_inner<D: Driver + 'static>(shared: &Shared<D>, body: &[u8]) -> Result<Response> {
@@ -349,10 +374,12 @@ async fn create_inner<D: Driver + 'static>(shared: &Shared<D>, body: &[u8]) -> R
     )?;
     let resolver = shared.settings.resolver.clone();
     let owner = shared.owner.clone();
+    let restarted = start.options.restart_application;
     let (response, replayed) = shared
         .run(LaneKind::Starts, move |engine| {
             let outcome = start_workload(engine, resolver.as_deref(), start, None)?;
-            let record = record_of(engine, &outcome.sandbox, &owner)?;
+            let view = &outcome.sandbox;
+            let record = created_record(view, &owner, disk_mib(engine, view), restarted)?;
             Ok((
                 internal::NodeCreateResponse {
                     outcome: internal::NodeCreateOutcome::Ready,
@@ -406,6 +433,38 @@ pub(crate) fn registered_pull<D: Driver + 'static>(
     pulled.map(Some)
 }
 
+/// The pull of `create`'s boot of the registered template `template`, or none where the node
+/// holds it: the boot then opens the tools files the version pins, which are held first, within
+/// the create's budget. The tools pool lets go of a file no push names while the node still
+/// holds a template that pins it.
+fn boot_pull<D: Driver + 'static>(
+    engine: &Engine<D>,
+    resolver: Option<&dyn ArtifactResolver>,
+    template: &internal::RegisteredTemplateRef,
+    create: &mut CreateRequest,
+    start: Option<&serde_json::Value>,
+) -> Result<Option<agentrun_node::TemplatePull>> {
+    let StartSource::Template { reference } = &create.source else {
+        return Err(NodeApiError::invalid("a boot names its template"));
+    };
+    let pull = registered_pull(engine, resolver, template, reference, create.budget, start)?;
+    if pull.is_none() {
+        let started = std::time::Instant::now();
+        engine.hold_pinned_files(template, create.budget)?;
+        create.budget = create.budget.saturating_sub(started.elapsed());
+        if create.budget.is_zero() {
+            return Err(NodeApiError::from(
+                agentrun_node::EngineError::BudgetExhausted {
+                    what: "the fetch of the template's tools files spent the attempt's budget"
+                        .to_owned(),
+                    location: snafu::location!(),
+                },
+            ));
+        }
+    }
+    Ok(pull)
+}
+
 /// The Unix milliseconds at which a start of `budget` from now gives up.
 fn deadline_of(budget: std::time::Duration) -> u64 {
     let now = std::time::SystemTime::now()
@@ -426,7 +485,7 @@ pub(crate) fn start_workload<D: Driver + 'static>(
     offer: Option<OperationId>,
 ) -> Result<CreateOutcome> {
     let WorkloadStart {
-        create,
+        mut create,
         options,
         registered,
         warm,
@@ -435,19 +494,13 @@ pub(crate) fn start_workload<D: Driver + 'static>(
         // Stock is placed best effort: it redeems no offer.
         let pull = match registered {
             None => None,
-            Some(Registered::Template(template)) => {
-                let StartSource::Template { reference } = &create.source else {
-                    return Err(NodeApiError::invalid("a boot names its template"));
-                };
-                registered_pull(
-                    engine,
-                    resolver,
-                    &template,
-                    reference,
-                    create.budget,
-                    options.start.as_ref(),
-                )?
-            }
+            Some(Registered::Template(template)) => boot_pull(
+                engine,
+                resolver,
+                &template,
+                &mut create,
+                options.start.as_ref(),
+            )?,
             // Stock restored from a registered template's startup checkpoint: the node that
             // holds it restores it as it lies, any other fetches it as a restore does.
             Some(Registered::Snapshot(source, template)) => {
@@ -457,7 +510,6 @@ pub(crate) fn start_workload<D: Driver + 'static>(
                 if engine.holds_artifact(artifact_id) {
                     return Ok(engine.build_stock(create, build, None, options)?);
                 }
-                let mut create = create;
                 let (remote, disks) = published_restore(
                     engine,
                     resolver,
@@ -476,15 +528,11 @@ pub(crate) fn start_workload<D: Driver + 'static>(
     match registered {
         None => Ok(engine.create_placed(create, offer, options)?),
         Some(Registered::Template(template)) => {
-            let StartSource::Template { reference } = &create.source else {
-                return Err(NodeApiError::invalid("a boot names its template"));
-            };
-            let pulled = registered_pull(
+            let pulled = boot_pull(
                 engine,
                 resolver,
                 &template,
-                reference,
-                create.budget,
+                &mut create,
                 options.start.as_ref(),
             )?;
             match pulled {
@@ -498,7 +546,6 @@ pub(crate) fn start_workload<D: Driver + 'static>(
             {
                 return Ok(engine.create_placed(create, offer, options)?);
             }
-            let mut create = create;
             let (remote, disks) = published_restore(
                 engine,
                 resolver,
@@ -1181,6 +1228,18 @@ fn restore_create<D: Driver + 'static>(
     })
 }
 
+/// The running deadline an inherited restore keeps: the one its request states, at least 1 s
+/// ahead of `now_ms`. The run's TTL stays what its lifecycle says, for the next run that starts
+/// it. None where the restore starts the TTL again, and for a deadline past the longest TTL,
+/// which no run counts down.
+fn kept_deadline(request: &internal::NodeRestoreRequest, now_ms: i64) -> Option<i64> {
+    let longest = i64::try_from(MAX_TTL_SECS).unwrap_or(i64::MAX) * 1_000;
+    (request.expiry == Some(internal::RestoreExpiry::Inherited)
+        && request.expires_at > 0
+        && request.expires_at.saturating_sub(now_ms) <= longest)
+        .then(|| request.expires_at.max(now_ms.saturating_add(1_000)))
+}
+
 async fn restore<D: Driver + 'static>(
     shared: &Shared<D>,
     sandbox: SandboxId,
@@ -1220,8 +1279,22 @@ async fn restore<D: Driver + 'static>(
         execution: Some(ExecutionId::from_uuid(request.execution_id)),
     };
     let spec = &request.restore_spec;
+    // The restored guest's egress is admitted as its start's was: with no binding it has none.
+    let tenant = sandbox.tenant();
+    let network =
+        crate::start::restored_network(&spec.effective_network, &request.network_authority);
+    let native = shared.settings.native();
+    crate::start::ensure_policies(
+        &native,
+        shared.settings.policy_sync.as_ref(),
+        &tenant,
+        &network,
+        shared.engine.settings().max_create_budget,
+    )
+    .await?;
     let options = StartOptions {
         mounts: live_mounts(spec.mounts.as_ref(), spec.live_fs.as_ref())?,
+        network: network_binding(&network, &tenant, &native)?,
         // The restored guest holds its toolkit mounts and exports: the run serves them again.
         toolkits: crate::start::restored_toolkits(
             spec.toolkit_mounts.as_ref(),
@@ -1232,6 +1305,7 @@ async fn restore<D: Driver + 'static>(
         archive_after_secs: request.archive_after_secs.filter(|secs| *secs > 0),
         replica_period_secs: request.replica_period_secs,
         activation_pause,
+        deadline_ms: kept_deadline(&request, shared.engine.now_ms()),
         restart_application,
         diagnostics,
         roots: crate::start::root_set(&request.rootfs),
@@ -1241,20 +1315,7 @@ async fn restore<D: Driver + 'static>(
     let owner = shared.owner.clone();
     let (ready, replayed) = shared
         .run(LaneKind::Starts, move |engine| {
-            let mut create = restore_create(engine, sandbox, &request)?;
-            if request.expiry == Some(internal::RestoreExpiry::Inherited) && request.expires_at > 0
-            {
-                // The deadline is kept, not restarted.
-                let left_ms = request
-                    .expires_at
-                    .saturating_sub(engine.now_ms())
-                    .max(1_000);
-                // A deadline past the longest TTL is no deadline the run counts down.
-                let left_secs = u64::try_from(left_ms).unwrap_or(u64::MAX).div_ceil(1_000);
-                if left_secs <= MAX_TTL_SECS {
-                    create.lifecycle.ttl_secs = Some(left_secs);
-                }
-            }
+            let create = restore_create(engine, sandbox, &request)?;
             let artifact = descriptor_artifact(&request.source)?;
             // The kept copy restores as it lies; a checkpoint the node does not hold is
             // fetched from its publication.
@@ -1487,12 +1548,18 @@ async fn warm_take_inner<D: Driver + 'static>(shared: &Shared<D>, body: &[u8]) -
         ..StartOptions::default()
     };
     let owner = shared.owner.clone();
+    let restarted = options.restart_application;
     let answer = shared
         .run(LaneKind::Starts, move |engine| {
             match engine.take_with(take, options) {
                 Ok(outcome) => Ok(internal::NodeTakeResponse {
                     outcome: internal::NodeTakeOutcome::Taken,
-                    sandbox: Some(record_of(engine, &outcome.sandbox, &owner)?),
+                    sandbox: Some(created_record(
+                        &outcome.sandbox,
+                        &owner,
+                        disk_mib(engine, &outcome.sandbox),
+                        restarted,
+                    )?),
                     error: None,
                 }),
                 // Stock held by a probe is named, so the caller asks this node again at once; a
@@ -1666,6 +1733,7 @@ async fn disposition_inner<D: Driver + 'static>(
         return Ok(json(StatusCode::OK, &answer));
     }
     let owner = shared.owner.clone();
+    let policies = shared.settings.policies.clone();
     let request_id = crate::answer::request_id();
     let answer = shared
         .run(LaneKind::Reads, move |engine| {
@@ -1716,8 +1784,14 @@ async fn disposition_inner<D: Driver + 'static>(
                     .as_ref()
                     .map(|view| record_of(engine, view, &owner))
                     .transpose()?;
-                let (pause_sealed, fork_source_sealed) =
-                    sealed_of(engine, &owner, &entry, view.as_ref(), record.as_ref());
+                let (pause_sealed, fork_source_sealed) = sealed_of(
+                    engine,
+                    &owner,
+                    policies.as_ref(),
+                    &entry,
+                    view.as_ref(),
+                    record.as_ref(),
+                );
                 return Ok(internal::NodeOperationDisposition {
                     operation_id: operation.uuid(),
                     disposition,
@@ -1827,6 +1901,7 @@ async fn disposition_inner<D: Driver + 'static>(
 fn sealed_of<D: Driver + 'static>(
     engine: &Engine<D>,
     owner: &Owner,
+    policies: Option<&agentrun_node::policies::PolicyCatalog>,
     entry: &agentrun_node_store::OperationEntry,
     view: Option<&SandboxView>,
     record: Option<&internal::NodeSandboxRecord>,
@@ -1878,8 +1953,16 @@ fn sealed_of<D: Driver + 'static>(
             let Some(execution) = view.execution_id() else {
                 return (None, None);
             };
+            // A child on another node binds the parent's inline policy from this document.
+            let content = record.map_or(Ok(None), |record| {
+                crate::start::inline_content(policies, &record.effective_network)
+            });
+            let network_policy_content = content.unwrap_or_else(|error| {
+                tracing::warn!(%error, "a fork source's inline policy does not read");
+                None
+            });
             let sealed = internal::NodeForkSourceSealed {
-                network_policy_content: None,
+                network_policy_content,
                 sandbox_id: view.sandbox_id().to_string(),
                 execution_id: execution.uuid(),
                 continuation: internal::ParentContinuation::Continued,
@@ -2434,6 +2517,7 @@ async fn export<D: Driver + 'static>(
             name: request.name,
             digest: request.digest,
             size_bytes: request.size_bytes,
+            copy: request.copy,
             budget: EXPORT_BUDGET,
         };
         let view = shared

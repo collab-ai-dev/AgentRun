@@ -218,6 +218,23 @@ async fn a_template_registered_from_its_manifest_boots() {
     assert_eq!(created.body["state"], "running");
     assert_eq!(created.body["served_from"], "template");
     assert_eq!(created.body["vcpus"], 1, "the kit's default size");
+    // A boot that names one dimension takes the other from its template.
+    let wider = create(
+        &node,
+        json!({"source": {"kind": "boot", "template": "py", "vcpus": 2}}),
+    )
+    .await;
+    assert_eq!(wider.status, StatusCode::CREATED, "{:#}", wider.body);
+    assert_eq!(wider.body["vcpus"], 2);
+    assert_eq!(wider.body["mem_mib"], 512, "the template's memory");
+    let larger = create(
+        &node,
+        json!({"source": {"kind": "boot", "template": "py", "mem_mib": 1024}}),
+    )
+    .await;
+    assert_eq!(larger.status, StatusCode::CREATED, "{:#}", larger.body);
+    assert_eq!(larger.body["vcpus"], 1, "the template's vCPUs");
+    assert_eq!(larger.body["mem_mib"], 1024);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -391,6 +408,79 @@ async fn a_profile_is_checked_and_kept_across_a_restart_of_the_interfaces() {
     let built = node.engine().refill_warm();
     assert_eq!(built.len(), 1);
     assert!(built[0].is_ok(), "{built:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_stock_is_neither_listed_nor_read_by_its_tenant_until_a_take() {
+    let node = node();
+    assert_eq!(
+        register(&node, "py", 0x41).await.status,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        put_profile(
+            &node,
+            "p",
+            json!({"source": {"kind": "boot", "template": "py"}, "count": 1})
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    let built = node.engine().refill_warm();
+    let stock = built[0].as_ref().unwrap().to_owned();
+    assert_eq!(node.engine().get(stock).unwrap().state(), NodeState::Warm);
+    let router = node.router();
+    let list = call(
+        &router,
+        "GET",
+        "/v1/sandboxes",
+        Some(TENANT_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(list.status, StatusCode::OK, "{:#}", list.body);
+    assert_eq!(list.body["sandboxes"], json!([]), "stock is not listed");
+    let read = call(
+        &router,
+        "GET",
+        &format!("/v1/sandboxes/{stock}"),
+        Some(TENANT_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(read.status, StatusCode::NOT_FOUND, "{:#}", read.body);
+
+    // The take hands it to the tenant: it is listed and read from then on.
+    let taken = create(
+        &node,
+        json!({"source": {"kind": "boot", "template": "py"}, "delivery": {"warm": "prefer"}}),
+    )
+    .await;
+    assert_eq!(taken.status, StatusCode::CREATED, "{:#}", taken.body);
+    assert_eq!(taken.body["sandbox_id"], stock.to_string());
+    let list = call(
+        &router,
+        "GET",
+        "/v1/sandboxes",
+        Some(TENANT_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(list.body["sandboxes"][0]["sandbox_id"], stock.to_string());
+    let read = call(
+        &router,
+        "GET",
+        &format!("/v1/sandboxes/{stock}"),
+        Some(TENANT_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(read.status, StatusCode::OK, "{:#}", read.body);
 }
 
 #[tokio::test(flavor = "multi_thread")]

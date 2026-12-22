@@ -64,6 +64,8 @@ pub enum ApiError {
     Unreachable {
         peer: Peer,
         reason: String,
+        /// Whether the peer may have received the call.
+        sent: bool,
         #[snafu(implicit)]
         location: Location,
     },
@@ -239,6 +241,18 @@ impl ApiError {
     /// Whether a peer gave no answer.
     pub fn is_unreachable(&self) -> bool {
         matches!(self, ApiError::Unreachable { .. })
+    }
+
+    /// Whether the peer did nothing of what it was asked: the call never reached it, or it
+    /// recovers and refused the call before it looked at it.
+    pub fn never_began(&self) -> bool {
+        match self {
+            ApiError::Unreachable { sent, .. } => !sent,
+            ApiError::Answered {
+                code, retryable, ..
+            } => *code == InternalErrorCode::OwnerUnavailable && *retryable,
+            _ => false,
+        }
     }
 
     /// The text a public body carries: the refusal's own message, and for a failure the server

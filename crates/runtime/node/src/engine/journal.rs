@@ -60,6 +60,10 @@ pub struct HandoffRecord {
     /// milliseconds on this node's clock; 0 before.
     #[serde(default)]
     pub stopped_at_ms: i64,
+    /// The deadline the run had when it stopped, Unix milliseconds, which the target keeps;
+    /// none for a paused sandbox, and before the stop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_deadline_ms: Option<i64>,
 }
 
 /// The archive a pause owes.

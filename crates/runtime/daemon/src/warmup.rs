@@ -13,7 +13,8 @@
 //! or of an origin the node does not read is refused. The run reads where the set stands every
 //! 2 s until it is complete, the deadline passes or a stop arrives, prints the last report as
 //! JSON and exits zero only when the set is complete. An item is complete when it is held or
-//! refused.
+//! refused. The run logs an item once it is held or refused, and why one is still pending each
+//! time that reason changes, so a run that ends incomplete says what it waited for.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -90,6 +91,7 @@ pub fn toolkits_of(answer: &internal::PushedToolkits) -> Vec<ToolkitImageRef> {
         .map(|toolkit| ToolkitImageRef {
             digest: toolkit.digest.clone(),
             size_bytes: toolkit.size_bytes,
+            copy: toolkit.copy.clone(),
         })
         .collect()
 }
@@ -249,6 +251,35 @@ fn refuses(error: &agentrun_error::BoxError) -> bool {
         })
 }
 
+/// Moves `item` to `state` for `reason`; answers whether either changed.
+fn settle(item: &mut WarmUpItem, state: ItemState, reason: Option<String>) -> bool {
+    if item.state == state && item.reason == reason {
+        return false;
+    }
+    item.state = state;
+    item.reason = reason;
+    true
+}
+
+/// Logs where `item` stands now.
+fn log_item(item: &WarmUpItem) {
+    let reason = item.reason.as_deref().unwrap_or("");
+    match item.state {
+        ItemState::Held => {
+            tracing::info!(kind = item.kind, id = %item.id, "the warm-up holds an item");
+        }
+        ItemState::Refused => {
+            tracing::warn!(kind = item.kind, id = %item.id, reason, "the warm-up refuses an item");
+        }
+        ItemState::Pending => tracing::warn!(
+            kind = item.kind,
+            id = %item.id,
+            reason,
+            "a warm-up item is not held yet; it is tried again"
+        ),
+    }
+}
+
 /// Holds the set until it is complete, `deadline` passes or `stopped` says so; answers the
 /// last report.
 pub fn hold_set(
@@ -256,6 +287,33 @@ pub fn hold_set(
     place: &WarmUpPlace<'_>,
     deadline: Duration,
     stopped: &dyn Fn() -> bool,
+) -> WarmUpReport {
+    let report = hold_set_noting(set, place, deadline, POLL, stopped, &mut log_item);
+    if !report.complete {
+        let pending = report
+            .items
+            .iter()
+            .filter(|item| item.state == ItemState::Pending)
+            .count();
+        tracing::warn!(
+            pending,
+            items = report.items.len(),
+            "the warm-up ended with items not held"
+        );
+    }
+    report
+}
+
+/// [`hold_set`] over a deadline and the time between two reads of where the set stands;
+/// `note` takes an item each time its state or the reason of it changes, and never one that
+/// stands as it stood at the read before.
+fn hold_set_noting(
+    set: &WarmUpSet,
+    place: &WarmUpPlace<'_>,
+    deadline: Duration,
+    poll: Duration,
+    stopped: &dyn Fn() -> bool,
+    note: &mut dyn FnMut(&WarmUpItem),
 ) -> WarmUpReport {
     let started = Instant::now();
     let mut items: Vec<WarmUpItem> = set
@@ -281,6 +339,9 @@ pub fn hold_set(
             reason: None,
         }))
         .collect();
+    for item in items.iter().filter(|item| item.state == ItemState::Refused) {
+        note(item);
+    }
     loop {
         let left = deadline.saturating_sub(started.elapsed());
         let deadline_unix_ms =
@@ -293,16 +354,13 @@ pub fn hold_set(
             if item.state != ItemState::Pending {
                 continue;
             }
-            match hold_template(template, place, deadline_unix_ms) {
-                Ok(()) => {
-                    item.state = ItemState::Held;
-                    item.reason = None;
-                }
-                Err(error) if refuses(&error) => {
-                    item.state = ItemState::Refused;
-                    item.reason = Some(error.to_string());
-                }
-                Err(error) => item.reason = Some(error.to_string()),
+            let (state, reason) = match hold_template(template, place, deadline_unix_ms) {
+                Ok(()) => (ItemState::Held, None),
+                Err(error) if refuses(&error) => (ItemState::Refused, Some(error.to_string())),
+                Err(error) => (ItemState::Pending, Some(error.to_string())),
+            };
+            if settle(item, state, reason) {
+                note(item);
             }
         }
         for (item, toolkit) in items
@@ -313,28 +371,27 @@ pub fn hold_set(
             if item.state != ItemState::Pending {
                 continue;
             }
-            match agentrun_node::toolkits::hold_image(
+            let (state, reason) = match agentrun_node::toolkits::hold_image(
                 place.remote,
                 place.toolkits_dir,
                 toolkit,
                 deadline_unix_ms,
             ) {
-                Ok(_) => {
-                    item.state = ItemState::Held;
-                    item.reason = None;
-                }
+                Ok(_) => (ItemState::Held, None),
                 Err(agentrun_node::EngineError::InvalidRequest { what, .. }) => {
-                    item.state = ItemState::Refused;
-                    item.reason = Some(what);
+                    (ItemState::Refused, Some(what))
                 }
-                Err(error) => item.reason = Some(error.to_string()),
+                Err(error) => (ItemState::Pending, Some(error.to_string())),
+            };
+            if settle(item, state, reason) {
+                note(item);
             }
         }
         let complete = items.iter().all(|item| item.state != ItemState::Pending);
         if complete || started.elapsed() >= deadline || stopped() {
             return WarmUpReport { complete, items };
         }
-        std::thread::sleep(POLL.min(deadline.saturating_sub(started.elapsed())));
+        std::thread::sleep(poll.min(deadline.saturating_sub(started.elapsed())));
     }
 }
 

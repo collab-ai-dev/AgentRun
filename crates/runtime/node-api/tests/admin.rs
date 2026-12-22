@@ -66,6 +66,39 @@ async fn the_admin_token_guards_the_admin_routes_only() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_control_listener_counts_its_requests_and_exports_its_events_from_the_start() {
+    static REGISTRY: agentrun_metrics::Registry = agentrun_metrics::Registry::new();
+    let node = TestNode::new();
+    let router = node.router_with_metrics(&REGISTRY);
+    let first = call(&router, "GET", "/metrics", Some(CONTROL), &[], None).await;
+    assert_eq!(first.status, StatusCode::OK);
+    let text = first.body.as_str().unwrap().to_owned();
+    for line in [
+        "agentrun_events_total{event=\"invalid_request_id\"} ",
+        "agentrun_http_requests_total{status_class=\"5xx\"} ",
+        "agentrun_http_request_duration_seconds_count ",
+        "agentrun_log_events_dropped_total ",
+    ] {
+        assert!(text.contains(line), "{line:?} is missing of:\n{text}");
+    }
+    let events = &agentrun_node_api::metrics::EVENTS;
+    let replaced = agentrun_node_api::metrics::NodeEvent::InvalidRequestId;
+    let requests = &agentrun_node_api::metrics::REQUESTS;
+    let (invalid, refused, timed) = (
+        events.count(replaced),
+        requests.answered(agentrun_telemetry::StatusClass::ClientError),
+        requests.timed(),
+    );
+    let not_a_uuid = [("x-agentrun-request-id", "not-a-uuid")];
+    let answer = call(&router, "GET", "/v1/info", None, &not_a_uuid, None).await;
+    assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+    // Other tests of this binary answer requests too: the series only grow.
+    assert!(events.count(replaced) > invalid);
+    assert!(requests.answered(agentrun_telemetry::StatusClass::ClientError) > refused);
+    assert!(requests.timed() > timed);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn readyz_carries_the_fence_reasons_without_changing_its_status() {
     let node = TestNode::new();
     let router = node.router();

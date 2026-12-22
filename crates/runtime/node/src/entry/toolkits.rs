@@ -45,6 +45,10 @@ pub struct ToolkitMount {
     pub digest: String,
     /// Its image's size in bytes.
     pub size_bytes: u64,
+    /// The copy of its image at the durable origin, where the start names one: a node that
+    /// does not hold the image fetches it there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<String>,
     /// The guest path.
     pub path: String,
     /// How it is mounted.
@@ -141,18 +145,22 @@ impl ToolkitStart {
         let held = self
             .mounts
             .iter()
-            .map(|mount| (&mount.digest, mount.size_bytes))
+            .map(|mount| (&mount.digest, mount.size_bytes, &mount.copy))
             .chain(
                 self.exports
                     .iter()
-                    .map(|export| (&export.digest, export.size_bytes)),
+                    .map(|export| (&export.digest, export.size_bytes, &export.copy)),
             );
-        for (digest, size_bytes) in held {
-            if !images.iter().any(|image| image.digest == *digest) {
-                images.push(ToolkitImageRef {
+        for (digest, size_bytes, copy) in held {
+            match images.iter_mut().find(|image| image.digest == *digest) {
+                // One fetch per digest, at whichever copy an entry names.
+                Some(image) if image.copy.is_none() => image.copy.clone_from(copy),
+                Some(_) => {}
+                None => images.push(ToolkitImageRef {
                     digest: digest.clone(),
                     size_bytes,
-                });
+                    copy: copy.clone(),
+                }),
             }
         }
         images
@@ -279,13 +287,35 @@ pub(crate) fn sections_of(
     Ok((toolkits, exports))
 }
 
-/// A pushed toolkit image: its digest (`sha256:<hex>`) and size.
+/// A toolkit image: its digest (`sha256:<hex>`), its size, and the copy of it at the durable
+/// origin where one is known.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolkitImageRef {
     /// The image's digest.
     pub digest: String,
     /// Its size in bytes.
     pub size_bytes: u64,
+    /// The copy the image's build stored at the durable origin, 32 hex digits: the origin is
+    /// read only at a copy, so an image that names none is served only where it is held.
+    pub copy: Option<String>,
+}
+
+impl ToolkitImageRef {
+    /// What the image is fetched by: the key of its copy at the origin
+    /// (`objects/<digest>.<copy>`), else its digest alone.
+    pub fn fetch_name(&self) -> Result<String> {
+        digest_hex(&self.digest)?;
+        match &self.copy {
+            Some(copy)
+                if copy.len() == 32
+                    && copy.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) =>
+            {
+                Ok(format!("objects/{}.{copy}", self.digest))
+            }
+            Some(copy) => Err(invalid(format!("a toolkit image copy `{copy}`"))),
+            None => Ok(self.digest.clone()),
+        }
+    }
 }
 
 /// The one fetch of each image path in flight.
@@ -342,7 +372,8 @@ pub fn toolkit_path(dir: &Path, digest: &str) -> Result<PathBuf> {
 }
 
 /// Holds the image in `dir`: an image already held (whole, of its size) is answered; another
-/// is fetched through `remote` before `deadline_unix_ms`, checked against its digest and kept.
+/// is fetched through `remote` at its copy before `deadline_unix_ms`, checked against its
+/// digest and kept.
 pub fn hold_image(
     remote: &dyn RemoteStore,
     dir: &Path,
@@ -355,6 +386,7 @@ pub fn hold_image(
     if std::fs::metadata(&path).is_ok_and(|meta| meta.len() == image.size_bytes) {
         return Ok(path);
     }
+    let name = image.fetch_name()?;
     std::fs::create_dir_all(dir).map_err(io("create the toolkits directory", dir))?;
     let staging = dir.join(format!(".fetch-{}", digest_hex(&image.digest)?));
     let _ = std::fs::remove_dir_all(&staging);
@@ -363,7 +395,7 @@ pub fn hold_image(
         remote
             .fetch(
                 &[RemoteFile {
-                    digest: image.digest.clone(),
+                    digest: name,
                     size: image.size_bytes,
                     name: "image".to_owned(),
                 }],
@@ -392,7 +424,7 @@ pub fn hold_image(
     outcome
 }
 
-/// The images `dir` holds whole, by digest.
+/// The images `dir` holds whole, by digest; a held image names no copy.
 pub fn held_images(dir: &Path) -> Vec<ToolkitImageRef> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -404,7 +436,11 @@ pub fn held_images(dir: &Path) -> Vec<ToolkitImageRef> {
             let digest = format!("sha256:{name}");
             digest_hex(&digest).ok()?;
             let size_bytes = entry.metadata().ok()?.len();
-            Some(ToolkitImageRef { digest, size_bytes })
+            Some(ToolkitImageRef {
+                digest,
+                size_bytes,
+                copy: None,
+            })
         })
         .collect();
     held.sort_by(|a, b| a.digest.cmp(&b.digest));

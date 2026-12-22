@@ -138,6 +138,16 @@ mod linux {
         made
     }
 
+    /// A copy of `binary` in `dir`, under its own name, which a VMM's account can reach and
+    /// execute: the named binary may sit under a home the account cannot search, where a node
+    /// installs it in a system directory.
+    fn reachable_copy(binary: &Path, dir: &Path) -> PathBuf {
+        let copy = dir.join(binary.file_name().unwrap());
+        fs::copy(binary, &copy).unwrap();
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o755)).unwrap();
+        copy
+    }
+
     fn account() -> AccountConfig {
         let kvm_gid = fs::metadata("/dev/kvm").map_or(0, |m| m.gid());
         AccountConfig {
@@ -255,8 +265,8 @@ mod linux {
             return;
         }
         let block = SpawnBlock::reserve(1).unwrap();
-        let binary = static_binary().unwrap();
         let mut made = node("ok");
+        let binary = reachable_copy(&static_binary().unwrap(), made.system.path());
 
         // A spawn given one descriptor (in a TAP queue's place): a pipe's read end.
         let (reader, _writer) = rustix::pipe::pipe().unwrap();
@@ -377,12 +387,7 @@ mod linux {
             );
             return;
         };
-        // A copy the VMM's account can reach: the named binary may sit under a home the account
-        // cannot search, where a node installs it in a system directory.
-        let copy = made.system.path().join("firecracker");
-        fs::copy(&vmm, &copy).unwrap();
-        fs::set_permissions(&copy, fs::Permissions::from_mode(0o755)).unwrap();
-        let vmm = copy;
+        let vmm = reachable_copy(&vmm, made.system.path());
         let Planned { plan, run_dir } = planned_vmm(
             &mut made,
             &vmm,

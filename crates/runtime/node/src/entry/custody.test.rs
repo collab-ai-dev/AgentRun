@@ -168,6 +168,34 @@ fn an_import_is_held_in_custody_and_released_deleted_when_no_checkpoint_adopts_i
 }
 
 #[test]
+fn a_closure_an_import_holds_needs_no_second_import_while_it_is_kept() {
+    let node = importing_node();
+    let engine = node.engine();
+    let import = import_of(&node, ArtifactId::new_v7(false, sandbox().tenant()));
+    let holds = |artifact, manifest, root| engine.holds_import(&artifact, &manifest, &root);
+    assert!(!holds(import.artifact, import.manifest, import.root).unwrap());
+    engine.import_from_peer(&import).unwrap();
+
+    assert!(holds(import.artifact, import.manifest, import.root).unwrap());
+    // Another closure, another root and another artifact are not what it holds.
+    let other = ArtifactId::new_v7(false, sandbox().tenant());
+    assert!(!holds(other, import.manifest, import.root).unwrap());
+    let manifest = ContentDigest::from_bytes([8; 32]);
+    assert!(!holds(import.artifact, manifest, import.root).unwrap());
+    assert!(!holds(import.artifact, import.manifest, object(6)).unwrap());
+
+    // Near its bound the sweep may take it under the restore: it is imported again.
+    node.clock.advance(301_000);
+    assert!(!holds(import.artifact, import.manifest, import.root).unwrap());
+
+    // An import that failed holds nothing.
+    *node.remote.import_objects.lock() = None;
+    let failed = import_of(&node, other);
+    engine.import_from_peer(&failed).unwrap_err();
+    assert!(!holds(other, failed.manifest, failed.root).unwrap());
+}
+
+#[test]
 fn a_held_import_whose_checkpoint_has_a_row_is_adopted_and_keeps_its_files() {
     let node = importing_node();
     let engine = node.engine();

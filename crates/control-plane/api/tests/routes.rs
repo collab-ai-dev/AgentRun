@@ -602,6 +602,58 @@ async fn lifecycle_verbs_reach_the_owner() {
 }
 
 #[tokio::test]
+async fn the_samples_of_a_sandbox_read_while_it_runs_and_after_it_ended() {
+    let cell = Cell::new().await;
+    let id = cell.create().await;
+    let path = format!("/v1/sandboxes/{id}/diagnostics");
+    let running = cell
+        .call(Method::GET, &path, Some(TENANT_TOKEN), None)
+        .await;
+    assert_eq!(running.status, StatusCode::OK, "{}", running.body);
+    let killed = cell
+        .call_with(
+            Method::DELETE,
+            &format!("/v1/sandboxes/{id}"),
+            Some(TENANT_TOKEN),
+            None,
+            &key("k-1"),
+        )
+        .await;
+    assert_eq!(killed.status, StatusCode::OK, "{}", killed.body);
+    let gone = cell
+        .call(
+            Method::GET,
+            &format!("/v1/sandboxes/{id}"),
+            Some(TENANT_TOKEN),
+            None,
+        )
+        .await;
+    assert_eq!(gone.status, StatusCode::GONE);
+    // The node that ran it kept what its guest recorded: the read outlives the run.
+    let ended = cell
+        .call(Method::GET, &path, Some(TENANT_TOKEN), None)
+        .await;
+    assert_eq!(ended.status, StatusCode::OK, "{}", ended.body);
+    assert_eq!(ended.body["sandbox_id"], id.to_string());
+    assert_eq!(ended.body["truncated"], false);
+    // An ID no node ever held names nothing, ended or not.
+    let text = id.to_string();
+    let mut parts: Vec<String> = text.split('-').map(str::to_owned).collect();
+    let last = parts[2].pop().unwrap();
+    parts[2].push(if last == 'a' { 'b' } else { 'a' });
+    let other = parts.join("-");
+    let nothing = cell
+        .call(
+            Method::GET,
+            &format!("/v1/sandboxes/{other}/diagnostics"),
+            Some(TENANT_TOKEN),
+            None,
+        )
+        .await;
+    assert_eq!(nothing.status, StatusCode::NOT_FOUND, "{}", nothing.body);
+}
+
+#[tokio::test]
 async fn a_fork_is_an_operation_after_its_checks() {
     let cell = Cell::new().await;
     let id = cell.create().await;
@@ -784,6 +836,68 @@ async fn data_plane_metrics_and_roles() {
         StatusCode::FORBIDDEN,
         "the operator is not the migrator"
     );
+}
+
+/// The migration settings of a cell that offers it.
+const MIGRATION: &str = r#"
+[migration]
+token_file = "/s/migrator"
+deadline_secs = 600
+stop_timeout_secs = 120
+restore_lease_secs = 120
+retry_attempts = 3
+retry_window_secs = 600
+rounds = 8
+round_residual_mib = 32
+round_residual_ms = 200
+rounds_secs = 30
+hold_margin_secs = 180
+"#;
+
+#[tokio::test]
+async fn an_evacuation_is_accepted_only_at_a_node_its_operator_drained() {
+    let cell = Cell::with(store_router(), MIGRATION).await;
+    let node = cell.nodes[0].key();
+    let start = || {
+        cell.call(
+            Method::POST,
+            "/internal/v1/evacuations",
+            Some(MIGRATOR_TOKEN),
+            Some(json!({"node_id": "nodea", "deadline_secs": 600})),
+        )
+    };
+    let read = || {
+        cell.call(
+            Method::GET,
+            "/internal/v1/evacuations/nodea",
+            Some(MIGRATOR_TOKEN),
+            None,
+        )
+    };
+    // No live stream states the node's drain here: asked again.
+    let unknown = start().await;
+    assert_eq!(
+        unknown.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        unknown.body
+    );
+    assert_eq!(unknown.body["retryable"], json!(true));
+    // It still admits creates: refused, and no row is written.
+    cell.placer.drains.lock().insert(node.clone(), false);
+    let open = start().await;
+    assert_eq!(open.status, StatusCode::CONFLICT, "{}", open.body);
+    assert_eq!(open.body["code"], "lifecycle_conflict");
+    assert_eq!(read().await.status, StatusCode::NOT_FOUND);
+    // Drained: accepted, and the sweep carries it out.
+    cell.placer.drains.lock().insert(node, true);
+    let accepted = start().await;
+    assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.body);
+    assert_eq!(accepted.body["state"], "running");
+    assert_eq!(accepted.body["node_id"], "nodea");
+    let held = read().await;
+    assert_eq!(held.status, StatusCode::OK, "{}", held.body);
+    assert_eq!(held.body["state"], "running");
 }
 
 #[tokio::test]

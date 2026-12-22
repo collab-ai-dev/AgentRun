@@ -13,10 +13,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_dp_ingress::{
-    ApiClient, Drain, IngressConfig, IngressSettings, LookupSettings, METRICS, NodeTableFile,
-    OwnerClients, OwnerLookup, PublicIngress, TrustedProxies, serve,
+    ApiClient, Drain, IngressConfig, IngressSettings, LookupSettings, NodeTableFile, OwnerClients,
+    OwnerLookup, PublicIngress, TrustedProxies, register_metrics, serve,
 };
-use agentrun_metrics::Registry;
+use agentrun_metrics::{Exporter, Registry};
 use agentrun_telemetry::{LogStyle, LogWriter, MetricsAddress, MetricsListener};
 use agentrun_ticket::{ForwardingKey, OfflineVerifier};
 use agentrun_tls::{HopIdentity, read_secret_file};
@@ -161,7 +161,14 @@ async fn run(flags: Flags, config: IngressConfig) -> Result<(), String> {
         Arc::clone(&drain),
     ));
 
-    REGISTRY.register_collection(&METRICS);
+    register_metrics(&REGISTRY);
+    let exporter = config
+        .metrics
+        .settings()
+        .map_err(|e| format!("[metrics]: {e:?}"))?
+        .map(|settings| Exporter::start(&REGISTRY, settings))
+        .transpose()
+        .map_err(|e| format!("the metrics export: {e:?}"))?;
     let (stop_tx, stop_rx) = watch::channel(false);
     let metrics = MetricsListener::bind(MetricsAddress::Tcp(flags.metrics_listen), &REGISTRY)
         .await
@@ -193,5 +200,6 @@ async fn run(flags: Flags, config: IngressConfig) -> Result<(), String> {
     let _ = serving.await;
     let _ = refresh.await;
     let _ = metrics_task.await;
+    agentrun_telemetry::finish_export(exporter);
     Ok(())
 }

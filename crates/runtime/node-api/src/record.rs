@@ -11,7 +11,9 @@ use agentrun_identity::{SemanticDigest, canon};
 use agentrun_internal_api::models as internal;
 use agentrun_launch::Resource;
 use agentrun_node::{Engine, SandboxView};
-use agentrun_node_store::{ChargeClass, ExpiryAction, LifecycleRecord, NodeState, ServedFrom};
+use agentrun_node_store::{
+    ChargeClass, ExpiryAction, LifecycleRecord, NodeState, ServedFrom, StartKind,
+};
 use agentrun_vmm_driver::Driver;
 use snafu::ResultExt;
 
@@ -179,6 +181,39 @@ pub(crate) fn no_network() -> Result<internal::NodeEffectiveNetwork> {
     })
 }
 
+/// The network a row's record states: the digest and the revision in force, and the rest as
+/// the binding's caller stated it. A run with no native network states the empty binding; so
+/// does a binding that keeps no statement, under its own digest.
+fn effective_network(
+    entry: &agentrun_node_store::SandboxEntry,
+) -> Result<internal::NodeEffectiveNetwork> {
+    let Some(row) = agentrun_node::row_network(entry) else {
+        return no_network();
+    };
+    let stated = row
+        .stated
+        .and_then(|stated| serde_json::from_value::<internal::NodeEffectiveNetwork>(stated.0).ok());
+    let mut network = match stated {
+        Some(network) => network,
+        None => no_network()?,
+    };
+    network.policy_digest = row.policy_digest;
+    network.binding_revision = row.revision;
+    Ok(network)
+}
+
+/// The recording a row's create asked for, as the archive of the sandbox carries it to the node
+/// that resumes it.
+fn diagnostics(ask: agentrun_node::DiagnosticsAsk) -> internal::SandboxDiagnosticsRequest {
+    internal::SandboxDiagnosticsRequest {
+        enabled: true,
+        period_secs: ask.period_secs,
+        top_n: ask.top_n,
+        watermark_percent: ask.watermark_percent,
+        include_cmdline: Some(ask.include_cmdline),
+    }
+}
+
 fn served_from(served: ServedFrom) -> internal::ServedFrom {
     match served {
         ServedFrom::Warm => internal::ServedFrom::Warm,
@@ -275,11 +310,11 @@ pub(crate) fn node_record(
             agentrun_domain::SandboxClass::BestEffort => internal::SandboxClass::BestEffort,
         },
         limits: same_shape("limits", &record.limits())?,
-        diagnostics: None,
+        diagnostics: agentrun_node::row_diagnostics(entry).map(diagnostics),
         memory_guard: None,
         labels: record.labels.clone().into_iter().collect::<HashMap<_, _>>(),
         effective_lifecycle: lifecycle(&record.lifecycle),
-        effective_network: no_network()?,
+        effective_network: effective_network(entry)?,
         pause_kind: paused.then_some(pause_shape(view).0),
         resume_mode: paused.then_some(pause_shape(view).1),
         checkpoint_artifact_id: view.checkpoint().map(|id| id.to_string()),
@@ -304,6 +339,45 @@ pub(crate) fn node_record(
 /// The running deadline a record states; the largest value while none runs.
 fn expires_at(view: &SandboxView) -> i64 {
     view.deadline_ms()
+}
+
+/// The outcome of the application's start on a create served `served` by a start of `kind`:
+/// started where the caller had it replaced, or where a boot launched the one its template
+/// declares; restored where the guest runs on as its checkpoint or its stock held it; none
+/// where a boot had none to launch.
+fn start_outcome(
+    served: Option<ServedFrom>,
+    kind: StartKind,
+    application: bool,
+    restarted: bool,
+) -> internal::ApplicationStart {
+    match (served, kind) {
+        _ if restarted => internal::ApplicationStart::Started,
+        (Some(ServedFrom::Warm), _) | (_, StartKind::Restore) => {
+            internal::ApplicationStart::Restored
+        }
+        (_, StartKind::Boot) if application => internal::ApplicationStart::Started,
+        (_, StartKind::Boot) => internal::ApplicationStart::None,
+    }
+}
+
+/// The node record a create or a take answers: the row, with the outcome of its application's
+/// start. `restarted` where the caller asked for the application replaced.
+pub(crate) fn created_record(
+    view: &SandboxView,
+    owner: &Owner,
+    disk_mib: u64,
+    restarted: bool,
+) -> Result<internal::NodeSandboxRecord> {
+    let mut record = node_record(view, owner, disk_mib)?;
+    let row = &view.entry().record;
+    record.application_start = Some(start_outcome(
+        row.served_from,
+        row.start.kind,
+        view.boots_application(),
+        restarted,
+    ));
+    Ok(record)
 }
 
 /// The ready answer of a resume or a rollback.
@@ -384,7 +458,12 @@ pub(crate) fn public_sandbox(
                 grants: None,
                 inline: None,
             },
-            dns: None,
+            dns: node
+                .effective_network
+                .dns
+                .as_ref()
+                .map(|dns| same_shape("a network's DNS servers", dns))
+                .transpose()?,
             binding_revision: node.effective_network.binding_revision,
         },
         pause_kind: node
@@ -416,3 +495,7 @@ pub(crate) fn public_sandbox(
             .then(|| u64::try_from(deadline).unwrap_or(0)),
     })
 }
+
+#[cfg(test)]
+#[path = "record.test.rs"]
+mod tests;

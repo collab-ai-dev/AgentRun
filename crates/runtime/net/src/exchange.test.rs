@@ -603,6 +603,64 @@ fn the_root_sweep_dumps_whole_or_per_source_as_the_table_shape_says() {
     assert!(quiet.sent().is_empty());
 }
 
+#[test]
+fn the_purge_deletes_the_stale_zones_of_the_hub_and_the_stale_pool_addresses_of_the_root() {
+    let gens = generations(2);
+    let pools = |families: &[&str]| -> Vec<Cidr> {
+        families
+            .iter()
+            .map(|pool| Cidr::parse(pool).unwrap())
+            .collect()
+    };
+    let purge = Purge::new(
+        [gens[0].zone.get()],
+        gens[0].transit(),
+        pools(&["10.240.0.0/16"]),
+    );
+    let peer: IpAddr = "169.254.0.21".parse().unwrap();
+    let mut tables = BTreeMap::new();
+    tables.insert(
+        (CT_GET, 2),
+        vec![
+            ct_payload(peer, gens[0].zone.get()),
+            ct_payload(peer, gens[1].zone.get()),
+            ct_payload(peer, 0),
+        ],
+    );
+    tables.insert((CT_GET, 10), Vec::new());
+    let hub = table_kernel(tables);
+    let purged = purge_hub_conntrack(&mut NetlinkQuery::over(hub.socket()), &purge).unwrap();
+    assert_eq!(purged, 1);
+    let kinds: Vec<u16> = hub.sent().iter().map(|m| messages(m)[0].0).collect();
+    assert_eq!(kinds, [CT_GET, CT_DELETE, CT_GET]);
+
+    let uplink: IpAddr = "10.240.0.1".parse().unwrap();
+    let stranger: IpAddr = "192.168.1.9".parse().unwrap();
+    let mut tables = BTreeMap::new();
+    tables.insert(
+        (CT_GET, 2),
+        vec![
+            ct_payload(IpAddr::V4(gens[0].transit_v4.unwrap()), 0),
+            ct_payload(IpAddr::V4(gens[1].transit_v4.unwrap()), 0),
+            ct_payload(uplink, 0),
+            ct_payload(stranger, 0),
+        ],
+    );
+    let root = table_kernel(tables);
+    let purged =
+        purge_root_conntrack(&mut NetlinkQuery::over(root.socket()), &purge, &[uplink]).unwrap();
+    assert_eq!(
+        purged, 1,
+        "neither the uplink's, a held one nor the host's own"
+    );
+    let kinds: Vec<u16> = root.sent().iter().map(|m| messages(m)[0].0).collect();
+    assert_eq!(
+        kinds,
+        [CT_GET, CT_DELETE],
+        "a family with no pool is not read"
+    );
+}
+
 /// An rtnetlink kernel with the links of `links`: a link query answers the index or `ENODEV`;
 /// every other request is acknowledged, or refused with the errno `refuse` gives its kind.
 fn rtnl_kernel(

@@ -26,4 +26,11 @@ fn the_ingress_s_deploy_example_is_refused_for_its_placeholder_key_alone() {
     assert!(config.scheme().is_ok());
     assert_eq!(config.control_plane.endpoints.len(), 2);
     assert!(config.tls.is_some());
+    assert!(
+        config
+            .metrics
+            .settings()
+            .unwrap()
+            .is_some_and(|export| export.exit_snapshot)
+    );
 }

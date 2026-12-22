@@ -196,10 +196,13 @@ published_kernel() {
         [ -n "$image_root" ] && [ -n "$image_tag" ] || fail "tools/devtool names no development container"
         image=$image_root:$image_tag
         docker image inspect "$image" >/dev/null 2>&1 || docker pull "$image" >&2 || fail "cannot pull $image"
-        # The clone is the caller's and the container runs as its root.
+        # The clone is the caller's and the container runs as its root; what the build wrote under
+        # the kernel and work directories is given back to the caller, built or not, so the caller
+        # can remove its build tree and publish the next recipe beside it.
         docker run --rm --network host \
             --env http_proxy= --env https_proxy= --env no_proxy= \
             --env HTTP_PROXY= --env HTTPS_PROXY= --env NO_PROXY= \
+            --env OWNER="$(id -u):$(id -g)" --env KERNEL_DIR="$kernel_dir" --env WORK="$work" \
             --volume "$tree_root:$tree_root:ro" \
             --volume "$kernel_dir:$kernel_dir:rw" \
             --volume "$work:$work:rw" \
@@ -209,7 +212,10 @@ published_kernel() {
                 apt-get update -q >&2
                 apt-get install -y -q bc flex bison gcc make libelf-dev libssl-dev dwarves >&2
                 git config --global --add safe.directory "*"
-                exec "$@"' kernel-build "$here/guest/build-kernel.sh" "${build_args[@]}" >&2 \
+                status=0
+                "$@" || status=$?
+                chown -R "$OWNER" "$KERNEL_DIR" "$WORK"
+                exit "$status"' kernel-build "$here/guest/build-kernel.sh" "${build_args[@]}" >&2 \
             || fail "the $recipe kernel build in $image failed"
     fi
     rm -rf "$work/build-$recipe"

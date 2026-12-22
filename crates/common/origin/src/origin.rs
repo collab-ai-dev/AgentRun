@@ -356,6 +356,17 @@ impl Origin {
         }
     }
 
+    /// Waits until the origin can sign a request: what a tool that uploads once and ends does
+    /// before its first upload ([`CredentialsProvider::warmed`]). A directory signs nothing.
+    ///
+    /// [`CredentialsProvider::warmed`]: crate::credentials::CredentialsProvider::warmed
+    pub async fn warmed(&self) -> Result<()> {
+        match self {
+            Origin::S3(s3) => s3.credentials().warmed().await,
+            Origin::Directory(_) => Ok(()),
+        }
+    }
+
     /// The origin's ID.
     pub fn id(&self) -> &str {
         dispatch!(self, o => o.id())

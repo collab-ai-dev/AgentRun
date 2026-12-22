@@ -7,7 +7,7 @@ use agentrun_origin::{DirectoryOrigin, Origin};
 use super::*;
 use crate::FailureClass;
 use crate::encode::encode;
-use crate::record::Compression;
+use crate::record::{Compression, DiskPlan, GrantedCopy};
 use crate::target::OriginTarget;
 use crate::testkit::{Checkpoint, Registry};
 
@@ -23,6 +23,15 @@ struct Bed {
 }
 
 fn bed(adjust: impl FnOnce(&mut Checkpoint)) -> Bed {
+    bed_named(adjust, false)
+}
+
+/// A handoff's closure: its layers are named by their content, as a peer serves them.
+fn handoff_bed() -> Bed {
+    bed_named(|_| {}, true)
+}
+
+fn bed_named(adjust: impl FnOnce(&mut Checkpoint), content_names: bool) -> Bed {
     let root = tempfile::tempdir().unwrap();
     let mut checkpoint = Checkpoint::new(root.path());
     adjust(&mut checkpoint);
@@ -32,13 +41,11 @@ fn bed(adjust: impl FnOnce(&mut Checkpoint)) -> Bed {
     let origin = Arc::new(OriginTarget::new(Origin::Directory(
         DirectoryOrigin::new("o1", &origin_dir).unwrap(),
     )));
-    let encoded = encode(
-        &store,
-        &checkpoint.encode_order(Compression::Lz4),
-        "agentrun-test 1",
-        &Stop::new(),
-    )
-    .unwrap();
+    let mut order = checkpoint.encode_order(Compression::Lz4);
+    if let Some(DiskPlan::Local(local)) = &mut order.disk {
+        local.content_names = content_names;
+    }
+    let encoded = encode(&store, &order, "agentrun-test 1", &Stop::new()).unwrap();
     Bed {
         _root: root,
         checkpoint,
@@ -58,6 +65,7 @@ impl Bed {
             manifest_digest: self.encoded.manifest_digest,
             uploads: BTreeMap::new(),
             peers_only: false,
+            granted: Vec::new(),
         }
     }
 
@@ -328,7 +336,7 @@ fn a_root_body_above_four_mib_ends_the_publication() {
 
 #[test]
 fn a_handoff_keeps_its_root_for_the_peers_and_stores_nothing_in_the_origin() {
-    let bed = bed(|_| {});
+    let bed = handoff_bed();
     let order = SendOrder {
         peers_only: true,
         ..bed.order()
@@ -371,4 +379,66 @@ fn a_handoff_keeps_its_root_for_the_peers_and_stores_nothing_in_the_origin() {
         hold_for_peers(&bed.store, &bed.journal, &order).unwrap(),
         (root, copies)
     );
+}
+
+#[test]
+fn a_handoff_of_a_layer_no_peer_serves_is_refused_unless_the_origin_holds_it() {
+    // Its layers are named by assignment, and a peer serves an object only by its digest.
+    let bed = bed(|_| {});
+    let assigned: Vec<_> = bed
+        .encoded
+        .objects()
+        .iter()
+        .filter(|object| object.name.content().is_none())
+        .map(|object| object.name)
+        .collect();
+    assert!(!assigned.is_empty());
+    let order = SendOrder {
+        peers_only: true,
+        ..bed.order()
+    };
+    let error = hold_for_peers(&bed.store, &bed.journal, &order).unwrap_err();
+    assert!(error.to_string().contains("no peer serves"), "{error}");
+    let granted = assigned
+        .iter()
+        .map(|name| GrantedCopy {
+            name: *name,
+            copy: CopyId::new_v7(),
+        })
+        .collect();
+    hold_for_peers(&bed.store, &bed.journal, &SendOrder { granted, ..order }).unwrap();
+}
+
+#[test]
+fn a_handoffs_root_names_the_origins_copy_of_an_object_another_publication_stored() {
+    let bed = handoff_bed();
+    let objects = bed.encoded.objects();
+    let stored = GrantedCopy {
+        name: objects[0].name,
+        copy: CopyId::new_v7(),
+    };
+    // A grant of an object the closure does not reference changes nothing.
+    let other = GrantedCopy {
+        name: ObjectName::Content(agentrun_identity::ObjectDigest::of_bytes(
+            b"another closure's",
+        )),
+        copy: CopyId::new_v7(),
+    };
+    let order = SendOrder {
+        peers_only: true,
+        granted: vec![stored, other],
+        ..bed.order()
+    };
+    let (root, copies) = hold_for_peers(&bed.store, &bed.journal, &order).unwrap();
+    assert_eq!(copies.len(), objects.len());
+    let kept = fs::read(bed.store.roots().join(root.to_string())).unwrap();
+    let decoded = PublicationRoot::decode(&kept).unwrap();
+    assert_eq!(
+        decoded.root().copy_of(&stored.name),
+        Some(stored.copy),
+        "a target reads the object from the origin by the copy that is there"
+    );
+    for copy in &copies {
+        assert_eq!(copy.new, copy.name != stored.name, "{}", copy.name);
+    }
 }

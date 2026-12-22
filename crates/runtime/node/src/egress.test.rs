@@ -162,6 +162,26 @@ fn a_failed_candidate_is_not_tried_again_and_the_active_version_serves_on() {
     assert!(supervisor.assign(execution(1)).is_ok());
 }
 
+/// A refused start may leave its unit behind (a service manager that made the unit and saw its
+/// first start fail restarts it by its policy), and the group's record is the only thing that
+/// names it: the unit is stopped before the record goes.
+#[test]
+fn a_refused_start_stops_the_unit_it_may_have_left() {
+    let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let launches = Arc::new(Launches::default());
+    let supervisor = supervisor(dir.path(), &launches, 1);
+    *launches.refuse.lock() = true;
+    supervisor.offer_version(version(1));
+    assert_eq!(supervisor.prepare_all(), 0);
+    let stopped = launches.stopped.lock().clone();
+    assert_eq!(stopped.len(), 1, "the refused group's unit is stopped");
+    assert!(stopped[0].starts_with("agentrun-egress-"));
+    let records = std::fs::read_dir(dir.path().join("groups"))
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(records, 0, "no record outlives the refused start");
+}
+
 #[test]
 fn a_restart_takes_every_recorded_group_back_under_its_version() {
     let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
@@ -179,6 +199,94 @@ fn a_restart_takes_every_recorded_group_back_under_its_version() {
     again.offer_version(version(1));
     assert_eq!(again.prepare_all(), 0, "the spares are there already");
     assert!(again.assign(execution(1)).is_ok());
+}
+
+#[test]
+fn a_restart_takes_an_execution_back_in_the_group_that_serves_it_whatever_its_version() {
+    let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let launches = Arc::new(Launches::default());
+    let (old, new) = {
+        let first = supervisor(dir.path(), &launches, 1);
+        first.offer_version(version(1));
+        first.prepare_all();
+        let old = first
+            .assign(execution(1))
+            .unwrap_or_else(|_| unreachable!());
+        first.offer_version(version(2));
+        first.prepare_all();
+        let new = first
+            .assign(execution(2))
+            .unwrap_or_else(|_| unreachable!());
+        (old, new)
+    };
+    let again = supervisor(dir.path(), &launches, 1);
+    assert_eq!(again.recover(), 2);
+    assert_eq!(again.active(), Some(version(2)));
+    assert!(
+        !again.adopt(execution(1), Uuid::now_v7()),
+        "no place in a group nothing records"
+    );
+    assert!(again.adopt(execution(1), old));
+    assert!(again.adopt(execution(1), old), "one place an execution");
+    assert!(
+        !again.adopt(execution(1), new),
+        "an execution does not move to another group"
+    );
+    assert_eq!(again.group_of(&execution(1)), Some(old));
+    assert_eq!(
+        again.assign(execution(1)),
+        Ok(old),
+        "an admission of the execution finds the place it has"
+    );
+    assert_eq!(
+        again.assign(execution(3)),
+        Ok(new),
+        "a new execution goes to the active version"
+    );
+    let stopped = launches.stopped.lock().len();
+    assert_eq!(
+        again.stop_idle(),
+        0,
+        "an older group that serves an execution is not idle, and no group of the active version is"
+    );
+    assert_eq!(launches.stopped.lock().len(), stopped);
+    again.release(&execution(1));
+    assert_eq!(
+        launches.stopped.lock().len(),
+        stopped + 1,
+        "the older group taken back stops after its last execution"
+    );
+    assert!(again.groups().iter().all(|(id, ..)| *id != old));
+}
+
+#[test]
+fn a_restart_stops_the_older_groups_that_serve_nothing() {
+    let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let launches = Arc::new(Launches::default());
+    let (old, new) = {
+        let first = supervisor(dir.path(), &launches, 1);
+        first.offer_version(version(1));
+        first.prepare_all();
+        let old = first
+            .assign(execution(1))
+            .unwrap_or_else(|_| unreachable!());
+        first.offer_version(version(2));
+        first.prepare_all();
+        let new = first
+            .assign(execution(2))
+            .unwrap_or_else(|_| unreachable!());
+        (old, new)
+    };
+    let again = supervisor(dir.path(), &launches, 1);
+    assert_eq!(again.recover(), 2);
+    // Nothing was taken back in the older group: its worker serves no execution.
+    let stopped = launches.stopped.lock().len();
+    assert_eq!(again.stop_idle(), 1);
+    assert_eq!(launches.stopped.lock().len(), stopped + 1);
+    let left: Vec<Uuid> = again.groups().iter().map(|(id, ..)| *id).collect();
+    assert_eq!(left, vec![new]);
+    assert!(!left.contains(&old));
+    assert_eq!(again.stop_idle(), 0);
 }
 
 #[test]

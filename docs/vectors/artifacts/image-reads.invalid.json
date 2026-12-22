@@ -1,0 +1,427 @@
+[
+  {
+    "name": "another major",
+    "document": {
+      "major": 2,
+      "images": [
+        {
+          "image": "2f795246934d952647733366777b712c7f8a0fa61d4639a407f0091687709d1f",
+          "reads": [
+            {
+              "offset": 0,
+              "length": 8192
+            },
+            {
+              "offset": 1048576,
+              "length": 4096
+            }
+          ]
+        },
+        {
+          "image": "fd94c0739fc48fd9ccf1abbddaf101246f7d3d1965ffb17aca87b4a75cfd5dab",
+          "reads": [
+            {
+              "offset": 65536,
+              "length": 16384
+            },
+            {
+              "offset": 0,
+              "length": 4096
+            },
+            {
+              "offset": 536870912,
+              "length": 1048576
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "no image",
+    "document": {
+      "major": 1,
+      "images": []
+    }
+  },
+  {
+    "name": "an image named twice",
+    "document": {
+      "major": 1,
+      "images": [
+        {
+          "image": "2f795246934d952647733366777b712c7f8a0fa61d4639a407f0091687709d1f",
+          "reads": [
+            {
+              "offset": 0,
+              "length": 8192
+            },
+            {
+              "offset": 1048576,
+              "length": 4096
+            }
+          ]
+        },
+        {
+          "image": "2f795246934d952647733366777b712c7f8a0fa61d4639a407f0091687709d1f",
+          "reads": [
+            {
+              "offset": 65536,
+              "length": 16384
+            },
+            {
+              "offset": 0,
+              "length": 4096
+            },
+            {
+              "offset": 536870912,
+              "length": 1048576
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "an image with no read",
+    "document": {
+      "major": 1,
+      "images": [
+        {
+          "image": "2f795246934d952647733366777b712c7f8a0fa61d4639a407f0091687709d1f",
+          "reads": []
+        },
+        {
+          "image": "fd94c0739fc48fd9ccf1abbddaf101246f7d3d1965ffb17aca87b4a75cfd5dab",
+          "reads": [
+            {
+              "offset": 65536,
+              "length": 16384
+            },
+            {
+              "offset": 0,
+              "length": 4096
+            },
+            {
+              "offset": 536870912,
+              "length": 1048576
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "an empty run",
+    "document": {
+      "major": 1,
+      "images": [
+        {
+          "image": "2f795246934d952647733366777b712c7f8a0fa61d4639a407f0091687709d1f",
+          "reads": [
+            {
+              "offset": 0,
+              "length": 8192
+            },
+            {
+              "offset": 1048576,
+              "length": 4096
+            },
+            {
+              "offset": 1073741824,
+              "length": 0
+            }
+          ]
+        },
+        {
+          "image": "fd94c0739fc48fd9ccf1abbddaf101246f7d3d1965ffb17aca87b4a75cfd5dab",
+          "reads": [
+            {
+              "offset": 65536,
+              "length": 16384
+            },
+            {
+              "offset": 0,
+              "length": 4096
+            },
+            {
+              "offset": 536870912,
+              "length": 1048576
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "a run not of whole 4 KiB blocks",
+    "document": {
+      "major": 1,
+      "images": [
+        {
+          "image": "2f795246934d952647733366777b712c7f8a0fa61d4639a407f0091687709d1f",
+          "reads": [
+            {
+              "offset": 0,
+              "length": 8192
+            },
+            {
+              "offset": 1048576,
+              "length": 4096
+            },
+            {
+              "offset": 1073741824,
+              "length": 512
+            }
+          ]
+        },
+        {
+          "image": "fd94c0739fc48fd9ccf1abbddaf101246f7d3d1965ffb17aca87b4a75cfd5dab",
+          "reads": [
+            {
+              "offset": 65536,
+              "length": 16384
+            },
+            {
+              "offset": 0,
+              "length": 4096
+            },
+            {
+              "offset": 536870912,
+              "length": 1048576
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "a run at no block boundary",
+    "document": {
+      "major": 1,
+      "images": [
+        {
+          "image": "2f795246934d952647733366777b712c7f8a0fa61d4639a407f0091687709d1f",
+          "reads": [
+            {
+              "offset": 0,
+              "length": 8192
+            },
+            {
+              "offset": 1048576,
+              "length": 4096
+            },
+            {
+              "offset": 1073742336,
+              "length": 4096
+            }
+          ]
+        },
+        {
+          "image": "fd94c0739fc48fd9ccf1abbddaf101246f7d3d1965ffb17aca87b4a75cfd5dab",
+          "reads": [
+            {
+              "offset": 65536,
+              "length": 16384
+            },
+            {
+              "offset": 0,
+              "length": 4096
+            },
+            {
+              "offset": 536870912,
+              "length": 1048576
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "two runs overlap",
+    "document": {
+      "major": 1,
+      "images": [
+        {
+          "image": "2f795246934d952647733366777b712c7f8a0fa61d4639a407f0091687709d1f",
+          "reads": [
+            {
+              "offset": 0,
+              "length": 8192
+            },
+            {
+              "offset": 1048576,
+              "length": 4096
+            }
+          ]
+        },
+        {
+          "image": "fd94c0739fc48fd9ccf1abbddaf101246f7d3d1965ffb17aca87b4a75cfd5dab",
+          "reads": [
+            {
+              "offset": 65536,
+              "length": 16384
+            },
+            {
+              "offset": 0,
+              "length": 4096
+            },
+            {
+              "offset": 536870912,
+              "length": 1048576
+            },
+            {
+              "offset": 69632,
+              "length": 4096
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "an image that is no digest",
+    "document": {
+      "major": 1,
+      "images": [
+        {
+          "image": "sha256:2f795246934d952647733366777b712c7f8a0fa61d4639a407f0091687709d1f",
+          "reads": [
+            {
+              "offset": 0,
+              "length": 8192
+            },
+            {
+              "offset": 1048576,
+              "length": 4096
+            }
+          ]
+        },
+        {
+          "image": "fd94c0739fc48fd9ccf1abbddaf101246f7d3d1965ffb17aca87b4a75cfd5dab",
+          "reads": [
+            {
+              "offset": 65536,
+              "length": 16384
+            },
+            {
+              "offset": 0,
+              "length": 4096
+            },
+            {
+              "offset": 536870912,
+              "length": 1048576
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "an unknown key",
+    "document": {
+      "major": 1,
+      "images": [
+        {
+          "image": "2f795246934d952647733366777b712c7f8a0fa61d4639a407f0091687709d1f",
+          "reads": [
+            {
+              "offset": 0,
+              "length": 8192
+            },
+            {
+              "offset": 1048576,
+              "length": 4096
+            }
+          ]
+        },
+        {
+          "image": "fd94c0739fc48fd9ccf1abbddaf101246f7d3d1965ffb17aca87b4a75cfd5dab",
+          "reads": [
+            {
+              "offset": 65536,
+              "length": 16384
+            },
+            {
+              "offset": 0,
+              "length": 4096
+            },
+            {
+              "offset": 536870912,
+              "length": 1048576
+            }
+          ]
+        }
+      ],
+      "producer": "agentrun"
+    }
+  },
+  {
+    "name": "a missing key",
+    "document": {
+      "major": 1
+    }
+  },
+  {
+    "name": "six images",
+    "document": {
+      "major": 1,
+      "images": [
+        {
+          "image": "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+          "reads": [
+            {
+              "offset": 0,
+              "length": 4096
+            }
+          ]
+        },
+        {
+          "image": "4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a",
+          "reads": [
+            {
+              "offset": 0,
+              "length": 4096
+            }
+          ]
+        },
+        {
+          "image": "dbc1b4c900ffe48d575b5da5c638040125f65db0fe3e24494b76ea986457d986",
+          "reads": [
+            {
+              "offset": 0,
+              "length": 4096
+            }
+          ]
+        },
+        {
+          "image": "084fed08b978af4d7d196a7446a86b58009e636b611db16211b65a9aadff29c5",
+          "reads": [
+            {
+              "offset": 0,
+              "length": 4096
+            }
+          ]
+        },
+        {
+          "image": "e52d9c508c502347344d8c07ad91cbd6068afc75ff6292f062a09ca381c89e71",
+          "reads": [
+            {
+              "offset": 0,
+              "length": 4096
+            }
+          ]
+        },
+        {
+          "image": "e77b9a9ae9e30b0dbdb6f510a264ef9de781501d7b6b92ae89eb059c5ab743db",
+          "reads": [
+            {
+              "offset": 0,
+              "length": 4096
+            }
+          ]
+        }
+      ]
+    }
+  }
+]

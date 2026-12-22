@@ -23,10 +23,22 @@ use snafu::ResultExt;
 use crate::engine::Core;
 use crate::error::{EngineError, Result, StoreSnafu};
 use crate::kp;
-use crate::subsystems::{EgressAdmission, ExportTableEntry};
+use crate::subsystems::{EgressAdmission, ExportTableEntry, HeldSlot};
 
 /// The shard table an admission's record is encoded for.
 const TABLE: &str = "native_admissions";
+
+/// The network as a binding's caller stated it, in the caller's own shape: what the row's record
+/// answers back. The engine keeps it beside the digest and reads none of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct StatedNetwork(pub serde_json::Value);
+
+impl std::hash::Hash for StatedNetwork {
+    // The digest beside a statement tells bindings apart; equal statements hash alike with
+    // nothing of theirs hashed.
+    fn hash<H: std::hash::Hasher>(&self, _state: &mut H) {}
+}
 
 /// The network an egress is admitted under: the effective policy digest, fixed for the
 /// admission's life.
@@ -34,6 +46,40 @@ const TABLE: &str = "native_admissions";
 pub struct NetworkBinding {
     /// The effective policy digest.
     pub policy_digest: String,
+    /// The network as the caller stated it; none where the caller keeps no statement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stated: Option<StatedNetwork>,
+}
+
+impl NetworkBinding {
+    /// The binding of an effective digest alone.
+    pub fn of(policy_digest: impl Into<String>) -> Self {
+        NetworkBinding {
+            policy_digest: policy_digest.into(),
+            stated: None,
+        }
+    }
+}
+
+/// A row's network as its record states it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowNetwork {
+    /// The effective digest in force.
+    pub policy_digest: String,
+    /// The binding revision.
+    pub revision: u64,
+    /// The network as the binding's caller stated it.
+    pub stated: Option<StatedNetwork>,
+}
+
+/// The network a row's record states, where its run holds one.
+pub fn row_network(entry: &agentrun_node_store::SandboxEntry) -> Option<RowNetwork> {
+    let section = section_of(entry)?;
+    Some(RowNetwork {
+        revision: section.revision(),
+        policy_digest: section.policy_digest,
+        stated: section.stated,
+    })
 }
 
 /// The row's `network` section: the binding its run's egress is admitted under, its revision
@@ -45,6 +91,9 @@ pub(crate) struct NetworkSection {
     /// The binding revision; none is 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) revision: Option<u64>,
+    /// The network of `policy_digest` as its caller stated it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) stated: Option<StatedNetwork>,
     /// The live update in flight or last settled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) update: Option<crate::entry::policy_update::UpdateRecord>,
@@ -54,6 +103,21 @@ impl NetworkSection {
     /// The binding revision.
     pub(crate) fn revision(&self) -> u64 {
         self.revision.unwrap_or(1).max(1)
+    }
+
+    /// The statement kept of the network `digest` names: the update's, in flight or last
+    /// settled, where it binds that digest; else the one in force.
+    pub(crate) fn stated_of(&self, digest: &str) -> Option<StatedNetwork> {
+        let updated = self
+            .update
+            .as_ref()
+            .filter(|update| update.digest == digest)
+            .and_then(|update| update.stated.clone());
+        updated.or_else(|| {
+            (self.policy_digest == digest)
+                .then(|| self.stated.clone())
+                .flatten()
+        })
     }
 }
 
@@ -67,6 +131,7 @@ pub(crate) fn binding_of(entry: &agentrun_node_store::SandboxEntry) -> Option<Ne
     let decoded = section_of(entry)?;
     Some(NetworkBinding {
         policy_digest: decoded.policy_digest,
+        stated: decoded.stated,
     })
 }
 
@@ -78,6 +143,7 @@ pub(crate) fn network_section(
         Some(binding) => crate::engine::section(&NetworkSection {
             policy_digest: binding.policy_digest.clone(),
             revision: None,
+            stated: binding.stated.clone(),
             update: None,
         }),
         None => Ok(None),
@@ -97,6 +163,9 @@ pub(crate) struct AdmissionRecord {
     /// nor an export path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) exports: Option<Vec<ExportTableEntry>>,
+    /// The slot the run held as the admission opened, which is the run's until it ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) slot: Option<HeldSlot>,
 }
 
 /// The mark ledger, resumed from the store at its first use.
@@ -352,6 +421,9 @@ pub(crate) fn record_admission<D: Driver + 'static>(
             policy_digest: admission.policy_digest.clone(),
             forwards: admission.forwards.clone(),
             exports: admission.exports.clone(),
+            slot: core
+                .network
+                .held_slot(admission.sandbox, admission.generation),
         },
     )
 }
@@ -402,6 +474,7 @@ pub(crate) fn open_admission<D: Driver + 'static>(
         policy_digest: binding.policy_digest.clone(),
         forwards: forwards.to_vec(),
         exports: exports.map(<[ExportTableEntry]>::to_vec),
+        slot: core.network.held_slot(sandbox, generation),
     };
     // A place in an egress worker group before anything records the admission open: with
     // none prepared the start is refused, retryably, and the mark taken is never used.
@@ -542,11 +615,35 @@ pub(crate) fn reopen_admission_with<D: Driver + 'static>(
 }
 
 /// Closes the sandbox's admission where one may be open: recorded `closing`, retired by the
-/// network plane, recorded `retired`.
+/// network plane, recorded `retired`. The retired record stays for the run's next admission,
+/// which replaces it; the run's end removes it.
 pub(crate) fn close_admission<D: Driver + 'static>(
     core: &Core<D>,
     operation: &OperationId,
     sandbox: SandboxId,
+) -> Result<bool> {
+    close(core, operation, sandbox, false)
+}
+
+/// Closes the admission of a sandbox no run of which goes on (its row ended, or its start left
+/// none) and removes its record: no admission opens over it again, so nothing is kept of it. A
+/// cut the kernel refuses leaves the record `closing`, which a restart's reconciliation
+/// finishes. Answers whether the admission is closed.
+pub(crate) fn end_admission<D: Driver + 'static>(
+    core: &Core<D>,
+    operation: &OperationId,
+    sandbox: SandboxId,
+) -> Result<bool> {
+    close(core, operation, sandbox, true)
+}
+
+/// Closes the sandbox's admission; where it is the sandbox's `last`, its record is removed in
+/// place of the write that records it `retired`.
+fn close<D: Driver + 'static>(
+    core: &Core<D>,
+    operation: &OperationId,
+    sandbox: SandboxId,
+    last: bool,
 ) -> Result<bool> {
     let stored = core
         .store
@@ -557,44 +654,165 @@ pub(crate) fn close_admission<D: Driver + 'static>(
         return Ok(true);
     };
     let phase = AdmissionPhase::read(&row.phase);
-    if phase == AdmissionPhase::Retired {
-        return Ok(true);
+    if phase != AdmissionPhase::Retired {
+        let Some(record) = record_of(&row) else {
+            return Err(EngineError::invalid(format!(
+                "the admission record of {sandbox} does not decode"
+            )));
+        };
+        let mark =
+            u32::try_from(row.mark).map_err(|_| EngineError::invalid("an admission mark"))?;
+        write_admission(
+            core,
+            operation,
+            sandbox,
+            row.generation,
+            mark,
+            AdmissionPhase::Closing,
+            &record,
+        )?;
+        // A refused cut leaves the admission closing, its mark still in the open sets: the
+        // next close, or a restart's reconciliation, finishes it.
+        if let Err(error) = core.network.retire(sandbox, record.epoch, mark) {
+            tracing::warn!(%sandbox, mark, %error, "an admission's cut was refused: it stays closing");
+            return Ok(false);
+        }
+        if !last {
+            write_admission(
+                core,
+                operation,
+                sandbox,
+                row.generation,
+                mark,
+                AdmissionPhase::Retired,
+                &record,
+            )?;
+        }
     }
-    let Some(record) = record_of(&row) else {
-        return Err(EngineError::invalid(format!(
-            "the admission record of {sandbox} does not decode"
-        )));
-    };
-    let mark = u32::try_from(row.mark).map_err(|_| EngineError::invalid("an admission mark"))?;
-    write_admission(
-        core,
-        operation,
-        sandbox,
-        row.generation,
-        mark,
-        AdmissionPhase::Closing,
-        &record,
-    )?;
-    // A refused cut leaves the admission closing, its mark still in the open sets: the next
-    // close, or a restart's reconciliation, finishes it.
-    if let Err(error) = core.network.retire(sandbox, record.epoch, mark) {
-        tracing::warn!(%sandbox, mark, %error, "an admission's cut was refused: it stays closing");
-        return Ok(false);
+    if last {
+        core.check_alive()?;
+        kp::before_commit(operation);
+        core.store
+            .shard_for(&sandbox)
+            .write(WriterUse::Network, |txn| txn.delete_admission(&sandbox))
+            .context(StoreSnafu)?;
+        kp::after_commit(operation);
     }
-    write_admission(
-        core,
-        operation,
-        sandbox,
-        row.generation,
-        mark,
-        AdmissionPhase::Retired,
-        &record,
-    )?;
     Ok(true)
 }
 
+/// In the transaction that commits a row `ended`: the record of the admission its run's close
+/// retired goes with it. A record still `closing` (the kernel refused its cut) stays for a
+/// restart's reconciliation.
+pub(crate) fn drop_retired(
+    txn: &mut agentrun_node_store::ShardTxn<'_>,
+    sandbox: &SandboxId,
+) -> agentrun_node_store::Result<()> {
+    let retired = txn
+        .view()
+        .admission(sandbox)?
+        .is_some_and(|row| AdmissionPhase::read(&row.phase) == AdmissionPhase::Retired);
+    if retired {
+        txn.delete_admission(sandbox)?;
+    }
+    Ok(())
+}
+
+/// A binding that stands in a store across a restart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StandingBinding {
+    /// The sandbox.
+    pub sandbox: SandboxId,
+    /// The run whose admission it is.
+    pub generation: u64,
+    /// The effective policy digest it is admitted under.
+    pub policy_digest: String,
+}
+
+/// The bindings the runs of an earlier process left standing in `store`: each open admission of
+/// a run that is recorded running, under the digest its row names. A run whose policy was being
+/// updated is left out: which digest its kernel holds is decided when the update is settled, and
+/// until then it stays denied.
+pub fn standing_bindings(store: &agentrun_node_store::NodeStore) -> Vec<StandingBinding> {
+    let mut standing = Vec::new();
+    for shard in store.shards() {
+        match shard.read(|view| view.admissions()) {
+            Ok(rows) => standing.extend(rows.iter().filter_map(|row| standing_binding(store, row))),
+            Err(error) => tracing::warn!(%error, "the admissions do not read"),
+        }
+    }
+    standing
+}
+
+fn standing_binding(
+    store: &agentrun_node_store::NodeStore,
+    row: &NativeAdmission,
+) -> Option<StandingBinding> {
+    if AdmissionPhase::read(&row.phase) != AdmissionPhase::Open {
+        return None;
+    }
+    let entry = store.row(&row.sandbox_id)?;
+    let runs = matches!(entry.state, NodeState::Running | NodeState::Warm)
+        && entry.record.execution_generation.0 == row.generation;
+    let policy_digest = record_of(row)?.policy_digest;
+    let settled = section_of(&entry).is_some_and(|section| {
+        section.policy_digest == policy_digest
+            && section.update.is_none_or(|update| !update.in_flight())
+    });
+    (runs && settled).then_some(StandingBinding {
+        sandbox: row.sandbox_id,
+        generation: row.generation,
+        policy_digest,
+    })
+}
+
+/// A slot a run of an earlier process holds, as the store names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StandingSlot {
+    /// The sandbox.
+    pub sandbox: SandboxId,
+    /// The run that holds it.
+    pub generation: u64,
+    /// The slot.
+    pub slot: HeldSlot,
+}
+
+/// The slots the runs of an earlier process hold by `store`: of each run whose row is neither
+/// paused, being killed nor ended, the one its last admission names. A process that stopped
+/// recorded every slot it held; one that was killed left this alone.
+pub fn standing_slots(store: &agentrun_node_store::NodeStore) -> Vec<StandingSlot> {
+    let mut standing = Vec::new();
+    for shard in store.shards() {
+        match shard.read(|view| view.admissions()) {
+            Ok(rows) => standing.extend(rows.iter().filter_map(|row| standing_slot(store, row))),
+            Err(error) => tracing::warn!(%error, "the admissions do not read"),
+        }
+    }
+    standing
+}
+
+fn standing_slot(
+    store: &agentrun_node_store::NodeStore,
+    row: &NativeAdmission,
+) -> Option<StandingSlot> {
+    let entry = store.row(&row.sandbox_id)?;
+    // A row that paused or ended gave its slot back, which another run may hold since; a kill
+    // may have, and what is left of its run needs no network.
+    let holds = !matches!(
+        entry.state,
+        NodeState::Paused | NodeState::Archiving | NodeState::Killing | NodeState::Ended
+    ) && entry.record.execution_generation.0 == row.generation;
+    let slot = record_of(row)?.slot?;
+    holds.then_some(StandingSlot {
+        sandbox: row.sandbox_id,
+        generation: row.generation,
+        slot,
+    })
+}
+
 /// After a restart: an admission recorded open of a run the node holds is told to the network
-/// plane again; every other admission that may be open is closed. Answers the admissions told.
+/// plane again; every other admission that may be open is closed, and the record of a sandbox
+/// with no live row is removed. Answers the admissions told.
 pub(crate) fn reconcile_admissions<D: Driver + 'static>(core: &Core<D>) -> usize {
     let mut told = 0;
     for shard in core.store.shards() {
@@ -608,10 +826,11 @@ pub(crate) fn reconcile_admissions<D: Driver + 'static>(core: &Core<D>) -> usize
         for row in admissions {
             let sandbox = row.sandbox_id;
             let phase = AdmissionPhase::read(&row.phase);
-            if phase == AdmissionPhase::Retired {
+            let held = core.row(&sandbox);
+            if phase == AdmissionPhase::Retired && held.is_some() {
                 continue;
             }
-            let runs = core.row(&sandbox).is_some_and(|entry| {
+            let runs = held.as_ref().is_some_and(|entry| {
                 matches!(entry.state, NodeState::Running | NodeState::Warm)
                     && entry.record.execution_generation.0 == row.generation
             }) && core.live.filed(&sandbox).is_some();
@@ -630,6 +849,12 @@ pub(crate) fn reconcile_admissions<D: Driver + 'static>(core: &Core<D>) -> usize
                         tracing::warn!(%sandbox, %error, "an admission was not restated");
                     }
                     told += 1;
+                }
+                // A row that ended, or went, while the record stood: the close is its last.
+                _ if held.is_none() => {
+                    if let Err(error) = end_admission(core, &OperationId::new_create(), sandbox) {
+                        tracing::warn!(%sandbox, %error, "an ended run's admission was not removed");
+                    }
                 }
                 _ => {
                     if let Err(error) = close_admission(core, &OperationId::new_create(), sandbox) {

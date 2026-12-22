@@ -433,15 +433,21 @@ answered ([lifecycle/create.md](../lifecycle/create.md) step 11 against the engi
 claims its run's slot, tells the network plane its facts and binds its policy before the VMM starts, and is lent a copy of the queue and
 the hub; its admission is placed in an egress worker group (a refusal is a retryable `network_unavailable`), recorded `open`, queued and
 its gates opened after the guest answered. Until then the guest's packets meet the closed gates. A VM with no NIC gets its run's slot at
-its admission. No `prepared` journal is written: a crash leaves no record of a held slot (see the next entry).
+its admission. No `prepared` journal is written: a crash before the admission is recorded leaves no record of the slot, whose TAP the
+next start reclaims (see the next entry).
 
 ### Slots a crashed control process held
 
-The topology journal ("read the routes the native network journal holds") is not composed: the only record of the slots a process held
-is `slot-stock.json`, written at its stop. **Meanwhile**: the record names the stocked slots and the slots runs held (with the sandbox
-and run), and the next start takes both over. After a crash no record exists; the start seals the hub to no slot and the policy table to
-no binding, so the guests that outlived it lose their network (fail closed) until their run restarts. The TAP reclamation and the
-conntrack purge at start are not composed either.
+The topology journal ("read the routes the native network journal holds") is not composed: a stopped process records its
+slots in `slot-stock.json`, and one that was killed records nothing. Its guests ran on with no network until their run
+restarted, its TAPs stayed in the hub, and the zones and addresses given out after it could meet its conntrack entries.
+**Reading taken**: the record of a run's admission names the run's slot, and a start with no `slot-stock.json` takes the
+slots of the runs that go on over from there ([node/network/topology.md](../node/network/topology.md#restart)). A journal
+beside the admission would cost every start and every recycle a write; the admission is written anyway, before the gates
+open, and a run with no open admission has no traffic to keep. What it leaves out: the stock, which is rebuilt; warm stock
+whose egress is withheld, which is ended and rebuilt; and a guest admitted by a version that recorded no slot, which is
+denied after a crash until its next run. A slot is not taken over while its sandbox's row is paused, being killed or ended.
+The TAP reclamation and the conntrack purge run at every start.
 
 ### The policy an admission's digest names
 

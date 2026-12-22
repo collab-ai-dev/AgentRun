@@ -2496,6 +2496,35 @@ fn a_restarted_node_discovers_and_adopts_its_vm() {
 }
 
 #[test]
+fn an_adopted_resizable_vm_is_capped_at_the_size_its_manifest_records() {
+    let node = node_with(|config| config.proofs = agentrun_vmm_ir::HostProofs::ALL);
+    node.make_writer();
+    let description = node.description(resizable_spec(&node.chain_dir()).unwrap());
+    let vm = node.create(&description).unwrap();
+    let leaf = node.host.process(vm.pid()).leaf;
+    let caps = |leaf: &support::FakeLeaf| {
+        leaf.writes
+            .lock()
+            .iter()
+            .filter(|write| write.as_str() == "vcpus.cpu.max=2")
+            .count()
+    };
+    assert_eq!(caps(&leaf), 1);
+    let mut restarted_config = config(node.dir.path(), &node.key);
+    restarted_config.proofs = agentrun_vmm_ir::HostProofs::ALL;
+    let restarted =
+        CloudHypervisorDriver::new(restarted_config, std::sync::Arc::new(node.host.clone()))
+            .unwrap();
+    let found = restarted.discover().unwrap();
+    restarted
+        .adopt(&found.owned[0], &adoption_expectation())
+        .unwrap();
+    // A control process that ended between a cap's write and the record of its size left a cap
+    // of another size: the adoption writes the manifest's.
+    assert_eq!(caps(&leaf), 2);
+}
+
+#[test]
 fn an_adopted_vm_stands_where_its_vmm_says() {
     let node = node();
     let vm = node.create(&node.linux()).unwrap();

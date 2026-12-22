@@ -1032,6 +1032,53 @@ fn a_held_checkpoint_stays_paused_and_runs_again() {
     assert!(!dir.join(STATE_FILE).exists());
 }
 
+/// A booted guest's first capture is an image of every page it wrote, and the guest run again
+/// after it has them all as written pages once more: its next capture is an image again, not a
+/// refusal that leaves the sandbox unable to be captured for the rest of its run.
+#[test]
+fn a_booted_guest_run_again_after_a_held_image_is_captured_as_an_image_again() {
+    let node = node();
+    let vm = node.create(&node.description()).unwrap();
+    let vmm = node.vmm(&vm);
+    let memory_state = || {
+        let bytes = fs::read(vm.run_dir().join("owner.json")).unwrap();
+        OwnerManifest::decode(&bytes).unwrap().memory
+    };
+    let booted = memory_state();
+    for name in ["first", "second", "third"] {
+        let dir = node.checkpoint_dir(name);
+        let held = node
+            .driver
+            .checkpoint_held(op(), &vm, capture(&dir, MemoryForm::Image))
+            .unwrap();
+        assert_eq!(held.memory, MemoryForm::Image, "{name}");
+        assert_ne!(memory_state(), booted, "{name}: it stands on the image");
+        node.driver.resume_held(op(), &vm, &held).unwrap();
+        assert_eq!(vm.phase(), Phase::Running, "{name}");
+        // The image is gone, and the record names no file that is.
+        assert!(!dir.join(MEMORY_FILE).exists(), "{name}");
+        assert_eq!(memory_state(), booted, "{name}");
+    }
+    assert_eq!(vmm.restored_sets().len(), 3);
+    // A guest whose first capture stood stands on its image: a full dump is refused as before.
+    node.driver
+        .snapshot(
+            op(),
+            &vm,
+            capture(&node.checkpoint_dir("stands"), MemoryForm::Image),
+        )
+        .unwrap();
+    let error = node
+        .driver
+        .checkpoint_held(
+            op(),
+            &vm,
+            capture(&node.checkpoint_dir("refused"), MemoryForm::Image),
+        )
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+}
+
 #[test]
 fn a_held_vm_that_cannot_take_its_pages_back_does_not_run() {
     let node = node();
@@ -1707,6 +1754,131 @@ fn a_vm_that_tracks_nothing_takes_no_round() {
 // ---- resize, balloon
 
 #[test]
+fn a_resizable_vm_is_capped_at_its_size_when_it_is_claimed() {
+    let node = node();
+    let description = node.spec(resizable_spec(node.images().to_str().unwrap()).unwrap());
+    let vm = node.create(&description).unwrap();
+    // Built with four vCPUs and running two: the cap follows the leaf's limit, before the VM is
+    // configured and its vCPU threads move into the child.
+    let calls = node.host.calls();
+    let limit = calls
+        .iter()
+        .position(|call| matches!(call, HostCall::MemoryMax(_)))
+        .unwrap();
+    assert_eq!(calls[limit + 1], HostCall::VcpuCap(2), "{calls:?}");
+    // A restore takes its cap the same way.
+    let run_dir = vm.run_dir().to_path_buf();
+    let dir = node.checkpoint_dir("resizable");
+    let done = node
+        .driver
+        .checkpoint(op(), vm, capture(&dir, MemoryForm::Image))
+        .unwrap();
+    done.exit.wait(Duration::from_secs(2)).unwrap();
+    for _ in 0..200 {
+        if !run_dir.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let before = node.host.calls().len();
+    let claim = node.claim();
+    let memory = dir.join(MEMORY_FILE);
+    node.driver
+        .restore(
+            op(),
+            RestoreRequest {
+                start: start(&description, &claim),
+                checkpoint: &dir,
+                memory: MemorySource::LocalImage {
+                    path: &memory,
+                    lineage: &[],
+                },
+                mode: RestoreMode::Mmap,
+            },
+        )
+        .unwrap();
+    let calls = node.host.calls()[before..].to_vec();
+    let limit = calls
+        .iter()
+        .position(|call| matches!(call, HostCall::MemoryMax(_)))
+        .unwrap();
+    assert_eq!(calls[limit + 1], HostCall::VcpuCap(2), "{calls:?}");
+    // A fixed VM's leaf has no child to cap.
+    let fixed = self::node();
+    fixed.create(&fixed.description()).unwrap();
+    assert!(
+        fixed
+            .host
+            .calls()
+            .iter()
+            .all(|call| !matches!(call, HostCall::VcpuCap(_)))
+    );
+}
+
+#[test]
+fn a_resizable_vm_whose_cap_is_refused_does_not_start() {
+    let node = node();
+    let description = node.spec(resizable_spec(node.images().to_str().unwrap()).unwrap());
+    node.host.fail_vcpu_cap.store(true, Ordering::Relaxed);
+    let error = node.create(&description).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied, "{error:?}");
+    assert_eq!(
+        fs::read_dir(node.dir.path().join("vms")).unwrap().count(),
+        0
+    );
+    assert!(node.host.calls().contains(&HostCall::Retire));
+}
+
+#[test]
+fn an_adopted_resizable_vm_is_capped_at_the_size_its_manifest_records() {
+    let node = node();
+    let description = node.spec(resizable_spec(node.images().to_str().unwrap()).unwrap());
+    let vm = node.create(&description).unwrap();
+    node.driver
+        .resize(
+            op(),
+            &vm,
+            ResizeRequest {
+                target: Size::new(3, 2048).unwrap(),
+                deadline: Instant::now() + Duration::from_secs(5),
+                limits: None,
+            },
+        )
+        .unwrap();
+    let host = FakeHost::restarted(&node.host);
+    let driver = FirecrackerDriver::new(
+        config(node.dir.path(), &host, &node.key, &node.rt, features()),
+        host.clone(),
+    )
+    .unwrap();
+    let found = driver.discover().unwrap();
+    let expect = AdoptionExpectation {
+        sandbox_id: sandbox(),
+        tenant: Some(sandbox().tenant()),
+        generation: GENERATION,
+        io_engine: Some(IoEngine::Sync),
+        track_dirty_pages: Some(true),
+        vmm_uid: None,
+    };
+    driver.adopt(&found.owned[0], &expect).unwrap();
+    assert!(
+        host.calls().contains(&HostCall::VcpuCap(3)),
+        "{:?}",
+        host.calls()
+    );
+    // A cap the host refuses is logged; the VM is adopted all the same.
+    let host = FakeHost::restarted(&node.host);
+    host.fail_vcpu_cap.store(true, Ordering::Relaxed);
+    let driver = FirecrackerDriver::new(
+        config(node.dir.path(), &host, &node.key, &node.rt, features()),
+        host.clone(),
+    )
+    .unwrap();
+    let found = driver.discover().unwrap();
+    driver.adopt(&found.owned[0], &expect).unwrap();
+}
+
+#[test]
 fn a_memory_grow_raises_the_limit_then_plugs_and_records_the_size() {
     let node = node();
     let description = node.spec(resizable_spec(node.images().to_str().unwrap()).unwrap());
@@ -1763,6 +1935,29 @@ fn a_grow_the_guest_does_not_plug_is_indeterminate() {
         )
         .unwrap_err();
     assert_eq!(error.disposition(), Disposition::Indeterminate);
+}
+
+#[test]
+fn a_shrink_waits_for_a_guest_that_is_still_moving_pages() {
+    let node = node();
+    let description = node.spec(resizable_spec(node.images().to_str().unwrap()).unwrap());
+    let vm = node.create(&description).unwrap();
+    let resize = |mem_mib| {
+        node.driver.resize(
+            op(),
+            &vm,
+            ResizeRequest {
+                target: Size::new(2, mem_mib).unwrap(),
+                deadline: Instant::now() + Duration::from_secs(60),
+                limits: None,
+            },
+        )
+    };
+    resize(3072).unwrap();
+    // One full block of a slow host: nothing is counted unplugged until all of it moved.
+    node.vmm(&vm).unplug_takes(Duration::from_millis(2500));
+    assert_eq!(resize(2048).unwrap().reached, Size::new(2, 2048).unwrap());
+    assert_eq!(vm.manifest().spec.spec().size, Size::new(2, 2048).unwrap());
 }
 
 #[test]

@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use agentrun_identity::{BackendId, BackendKind, SandboxId};
 use agentrun_net::{HubTables, Ipam};
+use agentrun_node::StandingSlot;
 
 use super::SlotBook;
 use crate::native::testkit::{FakeKernel, settings};
@@ -246,7 +247,7 @@ fn the_stop_records_every_slot_and_the_next_start_takes_them_over() {
         settings.slots.clone(),
     )
     .unwrap();
-    let taken = next.take_over();
+    let taken = next.take_over(&[]);
     assert_eq!(
         (taken.stocked, taken.held, taken.doomed, taken.refused),
         (1, 1, 0, 0)
@@ -265,7 +266,7 @@ fn the_stop_records_every_slot_and_the_next_start_takes_them_over() {
     assert_eq!(attached.len(), 1);
     assert_ne!(attached[0], held.tap.as_str());
     // A second takeover finds nothing.
-    assert_eq!(next.take_over().stocked, 0);
+    assert_eq!(next.take_over(&[]).stocked, 0);
 }
 
 #[test]
@@ -289,7 +290,7 @@ fn a_held_slot_no_run_takes_again_is_destroyed_not_stocked() {
         settings.slots.clone(),
     )
     .unwrap();
-    let taken = next.take_over();
+    let taken = next.take_over(&[]);
     assert_eq!((taken.stocked, taken.held, taken.doomed), (0, 0, 1));
     assert_eq!(next.ready(), 0);
     assert_eq!(kernel.state.lock().found, [held.tap.as_str().to_owned()]);
@@ -311,7 +312,7 @@ fn slots_of_another_plan_are_queued_for_destruction() {
         settings.slots.clone(),
     )
     .unwrap();
-    let taken = next.take_over();
+    let taken = next.take_over(&[]);
     assert_eq!((taken.stocked, taken.doomed), (0, 1));
     // The refill destroys it once nothing starts, and builds the low watermark.
     std::thread::sleep(Duration::from_millis(120));
@@ -381,7 +382,7 @@ fn the_stop_records_a_pooled_processs_slot_as_stocked() {
         settings.slots.clone(),
     )
     .unwrap();
-    let taken = next.take_over();
+    let taken = next.take_over(&[]);
     assert_eq!((taken.stocked, taken.held), (1, 0));
 }
 
@@ -416,7 +417,7 @@ fn a_restarted_process_states_the_slots_its_runs_hold_again_so_restated_admits_n
         settings.slots.clone(),
     )
     .unwrap();
-    assert_eq!(next.take_over().held, 1);
+    assert_eq!(next.take_over(&[]).held, 1);
     let hub = dir.path().join("arhub");
     std::fs::write(&hub, b"").unwrap();
     let link = Arc::new(Recorded::default());
@@ -568,7 +569,7 @@ fn a_held_slot_whose_vmm_runs_on_is_taken_over_unattached_and_its_queue_taken_ba
         .busy
         .insert(held.tap.as_str().to_owned());
     let next = next_book(dir.path(), &kernel);
-    let taken = next.take_over();
+    let taken = next.take_over(&[]);
     assert_eq!((taken.held, taken.refused), (1, 0));
     {
         let state = kernel.state.lock();
@@ -613,7 +614,7 @@ fn a_held_slot_with_no_queue_taken_back_attaches_once_no_vmm_holds_its_queue() {
         .busy
         .insert(held.tap.as_str().to_owned());
     let next = next_book(dir.path(), &kernel);
-    assert_eq!(next.take_over().held, 1);
+    assert_eq!(next.take_over(&[]).held, 1);
     next.vmm_launched(&sandbox(0), 3, vmm(1));
     assert!(
         next.lend(&sandbox(0)).unwrap().is_err(),
@@ -644,4 +645,91 @@ fn a_slot_whose_queue_is_not_lent_to_the_pool_is_destroyed() {
     assert_eq!(book.returning().1, 1, "queued for destruction");
     refill(&book);
     assert!(!kernel.state.lock().taps.contains(&tap), "its TAP is gone");
+}
+
+/// What the store says of the slot run `run` of sandbox `n` holds in `book`.
+fn stands(book: &SlotBook, n: u8, run: u64) -> StandingSlot {
+    StandingSlot {
+        sandbox: sandbox(n),
+        generation: run,
+        slot: book.held_slot(&sandbox(n), run).unwrap(),
+    }
+}
+
+#[test]
+fn a_killed_process_s_held_slots_are_taken_over_by_the_store_and_its_stock_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (book, kernel) = book(dir.path(), 2, 4, 1);
+    refill(&book);
+    let held = book.claim(sandbox(0), 3, Instant::now()).unwrap();
+    refill(&book);
+    let standing = [stands(&book, 0, 3)];
+    assert!(book.held_slot(&sandbox(0), 2).is_none(), "another run's");
+    // Killed: nothing is recorded, and the adopted VMM still holds the TAP's one queue.
+    drop(book);
+    kernel
+        .state
+        .lock()
+        .busy
+        .insert(held.tap.as_str().to_owned());
+
+    let next = next_book(dir.path(), &kernel);
+    let taken = next.take_over(&standing);
+    assert_eq!(
+        (taken.stocked, taken.held, taken.refused, taken.strays),
+        (0, 1, 0, 2)
+    );
+    assert_eq!(
+        taken.elements.len(),
+        1,
+        "the hub is sealed to the held slot"
+    );
+    assert_eq!(next.claimed(&sandbox(0)).unwrap(), (3, held.clone()));
+    next.vmm_launched(&sandbox(0), 3, vmm(1));
+    assert!(next.take_back(&sandbox(0), 3, copy()).unwrap());
+    // The stock is built anew, and the TAPs no slot accounts for go one a pace.
+    let until = Instant::now() + Duration::from_secs(10);
+    while kernel.state.lock().taps.len() > 2 && Instant::now() < until {
+        std::thread::sleep(next.work_once());
+    }
+    let taps = kernel.state.lock().taps.clone();
+    assert_eq!(taps.len(), 2, "the held slot's and the stocked one's");
+    assert!(taps.contains(held.tap.as_str()));
+    assert_eq!(next.ready(), 1);
+}
+
+#[test]
+fn the_record_of_a_stop_is_believed_before_the_store_and_one_tap_serves_one_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let (book, kernel) = book(dir.path(), 0, 4, 1);
+    let held = book.claim(sandbox(0), 3, Instant::now()).unwrap();
+    let mut standing = [stands(&book, 0, 3), stands(&book, 0, 3)];
+    // Another run whose record names the same TAP under a generation of its own.
+    standing[1].sandbox = sandbox(1);
+    standing[1].slot.zone += 1;
+    standing[1].slot.subnet += 1;
+    book.record().unwrap();
+    let next = next_book(dir.path(), &kernel);
+    let taken = next.take_over(&standing);
+    assert_eq!((taken.held, taken.refused, taken.strays), (1, 0, 0));
+
+    // With no record the store alone speaks.
+    let last = next_book(dir.path(), &kernel);
+    let taken = last.take_over(&standing);
+    assert_eq!((taken.held, taken.refused, taken.strays), (1, 1, 0));
+    assert_eq!(last.claimed(&sandbox(0)).unwrap(), (3, held));
+    assert!(last.claimed(&sandbox(1)).is_none());
+}
+
+#[test]
+fn a_standing_slot_of_another_plan_is_destroyed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (book, kernel) = book(dir.path(), 0, 4, 1);
+    book.claim(sandbox(0), 3, Instant::now()).unwrap();
+    let mut standing = [stands(&book, 0, 3)];
+    standing[0].slot.plan = "another".to_owned();
+    drop(book);
+    let next = next_book(dir.path(), &kernel);
+    let taken = next.take_over(&standing);
+    assert_eq!((taken.held, taken.doomed, taken.strays), (0, 1, 0));
 }

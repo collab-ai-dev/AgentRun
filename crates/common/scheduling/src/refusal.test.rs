@@ -240,6 +240,30 @@ fn prune_and_clear_forget() {
     assert!(memory.is_empty());
 }
 
+/// The mark ranks the node last for a stock build; it is no entry, and excludes no create.
+#[test]
+fn a_warm_ceiling_marks_the_node_for_five_seconds_or_until_its_next_inventory() {
+    let mut memory = RefusalMemory::new();
+    assert!(!memory.at_warm_ceiling(UnixMs(0)));
+    let refuse = |memory: &mut RefusalMemory, at: u64| {
+        memory.remember(
+            &refusal(RejectionCode::WarmCeiling, None),
+            SHAPE,
+            WORKLOAD,
+            revisions(1, 1),
+            UnixMs(at),
+        )
+    };
+    assert!(refuse(&mut memory, 1_000));
+    assert!(memory.is_empty());
+    assert!(!memory.excludes(&query(&[]), &revisions(1, 1), UnixMs(1_001)));
+    assert!(memory.at_warm_ceiling(UnixMs(5_999)));
+    assert!(!memory.at_warm_ceiling(UnixMs(6_000)));
+    refuse(&mut memory, 7_000);
+    memory.clear();
+    assert!(!memory.at_warm_ceiling(UnixMs(7_001)));
+}
+
 #[test]
 fn subjects_with_scores_of_their_own() {
     assert!(Subject::Origin(String::new()).keeps_fault_score());

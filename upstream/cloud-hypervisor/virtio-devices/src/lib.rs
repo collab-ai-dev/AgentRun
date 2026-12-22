@@ -23,6 +23,7 @@ pub mod balloon;
 pub mod block;
 mod console;
 pub mod epoll_helper;
+mod failed_worker;
 pub mod input;
 mod iommu;
 pub mod mem;
@@ -38,6 +39,7 @@ pub mod vdpa;
 pub mod vhost_user;
 pub mod vsock;
 pub mod watchdog;
+mod worker_pause;
 
 use vm_allocator::{GuestMemory, GuestRegion};
 use vm_memory::bitmap::AtomicBitmap;

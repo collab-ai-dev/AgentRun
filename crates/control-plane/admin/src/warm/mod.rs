@@ -36,7 +36,10 @@ use crate::store::{PolicyRead, StoreApi};
 
 pub mod plan;
 
-use plan::{Backoff, KeyStock, ProfileInputs, clip, plan_profile, rank_kills, stock, stocked_keys};
+use plan::{
+    Backoff, KeyStock, ProfileInputs, clip, plan_profile, rank_kills, stock, stocked_keys,
+    stocked_tenants,
+};
 
 /// IDs one kill names at most.
 pub const KILL_BATCH: usize = 64;
@@ -466,7 +469,9 @@ impl<P: Ports> WarmController<P> {
                 planned.push((Profile { record: p, key: k }, plan_profile(inputs)));
             }
         }
-        let tenants: BTreeSet<String> = profiles.iter().map(|p| p.tenant_id.clone()).collect();
+        // Every tenant with stock, not those with a profile alone: the stock of the last profile a
+        // tenant removed is named by none, and nothing else ends it.
+        let tenants = stocked_tenants(&views, now_ms);
         let mut retire: Vec<KeyOf> = Vec::new();
         let mut seen_orphans = BTreeSet::new();
         for tenant in &tenants {

@@ -338,10 +338,24 @@ impl<T> SlotStock<T> {
         Work::Wait(self.idle_wait(now))
     }
 
+    /// Whether something of the stock's kind that no slot accounts for may be destroyed now, at
+    /// the pace of the slots queued for destruction and after them; a yes counts as one.
+    pub fn may_destroy(&mut self, now: Instant) -> bool {
+        let due = self.doomed.is_empty() && self.pace_wait(now).is_none();
+        if due {
+            self.last_destroy = Some(now);
+        }
+        due
+    }
+
     fn destroy_wait(&self, now: Instant) -> Option<Duration> {
         if self.doomed.is_empty() || self.doomed.len() > DESTROY_URGENT {
             return None;
         }
+        self.pace_wait(now)
+    }
+
+    fn pace_wait(&self, now: Instant) -> Option<Duration> {
         if self.starts > 0 {
             return Some(START_QUIET);
         }

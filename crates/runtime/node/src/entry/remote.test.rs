@@ -1694,3 +1694,61 @@ fn a_held_served_closure_is_refused_at_once_while_its_backings_are_withdrawn() {
         .unwrap();
     assert_eq!(created.sandbox.state(), NodeState::Running);
 }
+
+#[test]
+fn a_held_served_closure_that_opens_no_backing_restores_while_backings_are_withdrawn() {
+    let node = FakeNode::served();
+    node.remote.serves_flattens.store(true, Ordering::SeqCst);
+    let chain = crate::testing::memory_chain(&node, true, &[7]);
+    let engine = node.engine();
+    engine
+        .core
+        .flat_builds
+        .note(chain, crate::testing::tenant());
+    assert_eq!(engine.build_flat(&|| false).built, 1);
+    let (mut remote, disk, _) = published_served(&node);
+    let manifest = engine.core.chain_document(chain).unwrap().0;
+    if let Some(served) = remote.served.as_mut() {
+        served.memory = Some(ServedChain {
+            document: agentrun_identity::ObjectDigest::from_bytes(*chain.as_bytes()),
+            manifest,
+        });
+    }
+    let roots = |served, assembled| crate::StartOptions {
+        roots: crate::RootSet { served, assembled },
+        ..crate::StartOptions::default()
+    };
+    let start = |options: crate::StartOptions| {
+        let id = sandbox();
+        engine.create_from_published_with(
+            remote_request(&node, id, &remote),
+            remote.clone(),
+            vec![disk.clone()],
+            None,
+            options,
+        )
+    };
+    // The first start lays the disk out and maps the image of the chain: the closure is held
+    // with nothing of it left for a device to serve.
+    let first = start(roots(false, true)).unwrap();
+    assert_eq!(first.sandbox.state(), NodeState::Running);
+    assert!(node.backings.memory.lock().is_empty());
+    assert!(node.backings.roots.lock().is_empty());
+
+    *node.backings.withdrawn.lock() = Some("its watch ended and no dial reaches it".to_owned());
+    // Its record still names the memory chain, but the plan maps the image: no backing would
+    // open, and the restore runs with the remote process down.
+    let second = start(roots(false, true)).unwrap();
+    assert_eq!(second.sandbox.state(), NodeState::Running);
+    assert!(node.backings.memory.lock().is_empty());
+    assert!(node.backings.roots.lock().is_empty());
+    let view = engine.core.flat.view();
+    assert_eq!((view[0].chain, view[0].leases), (Some(chain), 2));
+    // A start that allows only a served disk keeps its dependency on the remote process.
+    let error = start(roots(true, false)).unwrap_err();
+    let EngineError::Refused { refusal, .. } = &error else {
+        panic!("{error}");
+    };
+    assert_eq!(refusal.code(), agentrun_launch::RefusalCode::NodeFault);
+    assert!(error.to_string().contains("withdrawn"), "{error}");
+}

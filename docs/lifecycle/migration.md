@@ -52,7 +52,10 @@ does not own the sandbox fails the call `409` and writes nothing.
 `no_target`. Placement takes only a target that states one.
 
 3. The API server resolves the owner, places the target (never the source), writes a `migrate`
-operation that records both nodes, answers `202` and starts a task.
+operation that records both nodes, answers `202` and starts a task. The artifact planner places it
+([control-plane/scheduling.md](../control-plane/scheduling.md#what-each-replica-keeps)): a node with no
+room for the guest is passed over, so an evacuation goes to the nodes that have some. A target the
+migrator names is asked whatever its facts say, because its own ledger decides.
 
 ### 2. The target holds room before the first stop
 
@@ -62,7 +65,10 @@ template and a network slot to its ledger as a placement offer under the migrati
 as unavailable, when it is draining, its disk is full or the guest does not fit. A refusal or no
 answer fails the migration `no_target` with `running_on_source`, and no pause is sent. The hold
 lives in memory on the target's monotonic clock and is never renewed; the sweep ends it at its
-ceiling, a drain gives back every hold, and `:release-inbound` gives back one. The later restore is
+ceiling, a drain gives back every hold, and `:release-inbound` gives back one. The API server that
+records a migration's failure sends that release, whoever ended the migration (its own task, the
+source's report of a rollback, the migrator's abort): a room kept until its ceiling would refuse the
+moves that come next. The later restore is
 admitted with that room freed first under the same hold of the ledger, so no other start takes it.
 
 ### 3. The handoff plan
@@ -71,6 +77,12 @@ The task sends the source a pause that carries the **handoff plan**: the target,
 the attempt bounds, the stop timeout, the rounds' budget and `on_timeout`, and the restore plan
 (tenant, backend sets, network authority). The plan is fixed here and never rebuilt; the source
 carries it unchanged into its commit.
+
+A source that was not reached, or that answers that it recovers, began nothing of the pause: its control process
+restarts and its guests run on. The task sends the same pause, under the same operation, every 500 ms for at most 30 s,
+and no more once the migration ended; an evacuation then goes on across a restart of the drained node, and does not wait
+60 s for its next try. A pause that was sent and got no answer is not sent again: the source may run it, so the
+migration fails and the source's commit answers `superseded`.
 
 ### 4. Rounds while the guest runs
 
@@ -225,7 +237,10 @@ paused handoff that fails, which stopped nothing. Running a held VM again goes i
 2. The row is read again: a row `quarantined` (a disk lost writes the guest was told were done) or `ended` (no worker serves its
 disk) ends the VM, which never runs.
 
-3. Resume the held VM; a failure ends it, and quarantines the row only where the outcome is indeterminate.
+3. Resume the held VM; a failure ends it, and quarantines the row only where the outcome is indeterminate. The VMM takes the
+capture's pages back into the guest's written set, so the memory writer the stop sealed is replaced by an empty one over the same
+parent: the guest's next capture (a snapshot, a pause or another move) is one layer over the memory it maps. Where no writer can be
+made the guest runs on and its captures are refused.
 
 4. Reattach the filesystems, reopen egress, remount scratch.
 

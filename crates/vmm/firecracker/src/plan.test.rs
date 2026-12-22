@@ -124,6 +124,22 @@ fn the_command_line_adds_what_the_layout_fixes_then_the_nodes_words() {
 }
 
 #[test]
+fn the_command_line_names_the_shared_memory_size_a_vm_asks_for() {
+    let mut spec = linux_spec("/d").unwrap();
+    let line = |spec: &agentrun_vmm_ir::VmSpec| {
+        let description = VmDescription::new(spec.clone()).unwrap();
+        kernel_command_line(&description, "console=off", &BootLine::default()).unwrap()
+    };
+    assert!(!line(&spec).contains("agentrun_dev_shm"), "the guest's own");
+    spec.dev_shm_mib = Some(200);
+    let asked = line(&spec);
+    assert!(
+        asked.contains(" agentrun_disk_atime=noatime agentrun_dev_shm=200 agentrun_lower="),
+        "{asked}"
+    );
+}
+
+#[test]
 fn the_nodes_words_leave_out_what_the_base_names() {
     let description = VmDescription::new(linux_spec("/d").unwrap()).unwrap();
     let base = "console=off damon_reclaim.min_age=60000000 page_reporting.page_reporting_order=8 \

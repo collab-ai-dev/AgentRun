@@ -398,8 +398,8 @@ impl NodeTxn<'_> {
         delete_replica(sandbox: &SandboxId) -> bool = node_sql::delete_replica;
         /// Writes a condemnation.
         put_condemnation(row: &CondemnationRow) -> () = node_sql::put_condemnation;
-        /// Removes a condemnation.
-        delete_condemnation(origin: &str, id: u64) -> bool = node_sql::delete_condemnation;
+        /// Removes the condemnations of `origin` up to `id`, and answers how many it held.
+        delete_condemnations_through(origin: &str, id: u64) -> usize = node_sql::delete_condemnations_through;
         /// Writes a custody row.
         put_custody(row: &CustodyRow) -> () = node_sql::put_custody;
         /// Removes a custody row, and its checkpoints with it.

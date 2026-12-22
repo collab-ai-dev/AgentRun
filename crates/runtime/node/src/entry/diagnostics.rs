@@ -97,6 +97,19 @@ impl DiagnosticsSection {
     }
 }
 
+/// The recording the row's create asked for; none where it asked for none. An archive carries
+/// it, so the run its resume starts is recorded as the one it resumes was.
+pub fn row_diagnostics(entry: &agentrun_node_store::SandboxEntry) -> Option<DiagnosticsAsk> {
+    let section = entry.record.diagnostics.as_ref()?;
+    let section = section.decode::<DiagnosticsSection>().ok()?;
+    Some(DiagnosticsAsk {
+        period_secs: section.period_secs,
+        top_n: section.top_n,
+        watermark_percent: section.watermark_percent,
+        include_cmdline: section.include_cmdline,
+    })
+}
+
 /// The diagnostics store, where it opened, and the offers its writer confirmed by sandbox.
 pub(crate) struct Recorder {
     store: Option<Arc<DiagnosticsStore>>,

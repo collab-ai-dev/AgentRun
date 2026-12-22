@@ -213,15 +213,12 @@ fn hot_asks_the_head_and_every_checkpoint_warmed_at_a_level_that_warms() {
             HEAD | HOT
         );
     }
-    // Not at a level that warms nothing, nor with no checkpoint, nor with one not laid out here.
+    // Not at a level that warms nothing, nor where the push does not name it, nor with a
+    // checkpoint not laid out here.
     for level in [DistributionLevel::Head, DistributionLevel::Disk] {
         assert_eq!(readiness_of(&source, pushed(level, both.clone(), 0)), HEAD);
     }
     assert_eq!(readiness_of(&source, nothing_pushed()), HEAD);
-    assert_eq!(
-        readiness_of(&source, pushed(DistributionLevel::Hot, Vec::new(), 0)),
-        HEAD
-    );
     assert_eq!(
         readiness_of(&source, pushed(DistributionLevel::Hot, both.clone(), 1)),
         HEAD
@@ -237,6 +234,59 @@ fn hot_asks_the_head_and_every_checkpoint_warmed_at_a_level_that_warms() {
     assert_eq!(
         readiness_of(&source, pushed(DistributionLevel::Hot, both, 0)),
         0
+    );
+}
+
+#[test]
+fn a_template_with_no_checkpoint_of_the_node_s_class_is_hot_only_whole_at_full() {
+    let none = |level| pushed(level, Vec::new(), 0);
+    let mut source = Source {
+        shape: Some(shape(true)),
+        root: RootHolding {
+            head: true,
+            encoded: false,
+            realized: false,
+        },
+        ..Source::default()
+    };
+    // Its head alone holds no hot data at any level: a node holding only the head does not
+    // rank with one that holds what a start reads first.
+    for level in [
+        DistributionLevel::Head,
+        DistributionLevel::Hot,
+        DistributionLevel::Disk,
+        DistributionLevel::Full,
+    ] {
+        assert_eq!(readiness_of(&source, none(level)), HEAD);
+    }
+    // At `full` nothing is left to fill once its root is whole, decoded or encoded.
+    source.root.realized = true;
+    assert_eq!(
+        readiness_of(&source, none(DistributionLevel::Full)),
+        HEAD | REALIZED | HOT
+    );
+    source.root = RootHolding {
+        head: true,
+        encoded: true,
+        realized: false,
+    };
+    assert_eq!(
+        readiness_of(&source, none(DistributionLevel::Full)),
+        HEAD | ENCODED | HOT
+    );
+    // A whole root is not hot at another level, nor where the push does not name the template,
+    // nor while a checkpoint of the class is not laid out here.
+    for level in [
+        DistributionLevel::Head,
+        DistributionLevel::Hot,
+        DistributionLevel::Disk,
+    ] {
+        assert_eq!(readiness_of(&source, none(level)), HEAD | ENCODED);
+    }
+    assert_eq!(readiness_of(&source, nothing_pushed()), HEAD | ENCODED);
+    assert_eq!(
+        readiness_of(&source, pushed(DistributionLevel::Full, Vec::new(), 1)),
+        HEAD | ENCODED
     );
 }
 

@@ -47,9 +47,10 @@ use agentrun_net::{
 use agentrun_network_policy::{CanonicalPolicy, Cidr, PolicyDigest};
 use agentrun_node::egress::{EgressSupervisor, ExecutionKey};
 use agentrun_node::subsystems::{
-    EgressAdmission, LentNetwork, NativeGuest, NetPlane, NetworkPlane, PolicyEvidence, PolicyStep,
-    PolicyTransfer,
+    EgressAdmission, HeldSlot, LentNetwork, NativeGuest, NetPlane, NetworkPlane, PolicyEvidence,
+    PolicyStep, PolicyTransfer,
 };
+use agentrun_node::{StandingBinding, StandingSlot};
 use agentrun_node_channel::net::v1 as wire;
 use agentrun_node_config::NodeConfiguration;
 use agentrun_node_store::{NodeState, RowChange, RowObserver};
@@ -70,6 +71,9 @@ pub const LEND_BOUND: Duration = Duration::from_secs(10);
 
 /// The delay after the sweep before a generation's addresses are given out again.
 pub const REUSE_DELAY: Duration = Duration::from_secs(30);
+
+/// How often the purge at start is tried before the start is refused.
+const PURGE_TRIES: u32 = 3;
 
 /// The period of the maintenance pass.
 pub const MAINTAIN_EVERY: Duration = Duration::from_secs(1);
@@ -578,6 +582,71 @@ struct Bound {
     digest: String,
 }
 
+/// A run bound again at the start: what the seals write for it.
+struct LiveRun {
+    sandbox: SandboxId,
+    bound: Bound,
+    binding: Binding,
+    inspected: bool,
+}
+
+/// The runs of `standing` whose slot is held again and whose policy resolves now.
+fn live_bindings(
+    slots: &SlotBook,
+    policies: &dyn PolicySource,
+    standing: &[StandingBinding],
+) -> Vec<LiveRun> {
+    let live = standing.iter().filter_map(|run| {
+        let (sandbox, digest) = (run.sandbox, &run.policy_digest);
+        let (_, claimed) = slots
+            .claimed(&sandbox)
+            .filter(|(held_by, _)| *held_by == run.generation)?;
+        let Some(policy) = policies.resolve(digest) else {
+            tracing::warn!(%sandbox, %digest, "a live run's policy resolves to nothing at the start: it stays denied until its admission is told again");
+            return None;
+        };
+        Some(LiveRun {
+            sandbox,
+            bound: Bound {
+                generation: claimed.generation,
+                digest: digest.clone(),
+            },
+            binding: policy.binding(claimed.generation),
+            inspected: policy.inspected,
+        })
+    });
+    live.collect()
+}
+
+/// The purge at start: the conntrack entries no slot taken over accounts for go before a
+/// generation is given out, whose zone or addresses they would meet. Tried again a few times;
+/// then the start is refused, as where a table is not sealed.
+fn purge_stale(slots: &SlotBook, kernel: &dyn HubKernel) -> Result<()> {
+    let (purge, uplink) = slots.purge();
+    let mut tries = 1;
+    loop {
+        match kernel.purge(&purge, &uplink) {
+            Ok(purged) => {
+                tracing::info!(
+                    purged,
+                    "the conntrack entries no slot accounts for are purged"
+                );
+                return Ok(());
+            }
+            Err(error) if tries < PURGE_TRIES => {
+                tracing::warn!(%error, tries, "the purge at start failed: it is tried again");
+                tries += 1;
+            }
+            Err(error) => {
+                return Err(DaemonError::component(
+                    "purge the stale conntrack entries",
+                    error,
+                ));
+            }
+        }
+    }
+}
+
 /// The native network of the control process.
 pub struct NativeNetwork {
     names: HostNames,
@@ -591,7 +660,7 @@ pub struct NativeNetwork {
     slots: Arc<SlotBook>,
     feeds: Arc<EgressFeeds>,
     bound: Mutex<AHashMap<SandboxId, Bound>>,
-    /// Slots whose run's row ended, went or paused: released off the commit path.
+    /// Slots whose run's row ended, went or paused with no VM held: released off the commit path.
     releases: Mutex<Option<mpsc::Sender<SandboxId>>>,
     released: Mutex<Option<mpsc::Receiver<SandboxId>>>,
     stopping: Arc<AtomicBool>,
@@ -642,14 +711,20 @@ fn component(what: &str) -> impl FnOnce(BoxError) -> BoxError + '_ {
 }
 
 impl NativeNetwork {
-    /// Composes the native network over `host`: the recorded slots taken over, the hub sealed
-    /// to them, the policy table sealed to no binding, and `net`'s admissions routed to the
-    /// egress workers' feeds under `run_dir`. Nothing runs until [`NativeNetwork::start`].
+    /// Composes the native network over `host`: the recorded slots taken over (those of
+    /// `standing_slots` where the earlier process was killed and recorded none), the hub and the
+    /// policy table each sealed to them and to the bindings of `standing`, and `net`'s admissions
+    /// routed to the egress workers' feeds under `run_dir`. A guest that outlived the earlier
+    /// process keeps its network across the seals; one whose slot no run holds again, or whose
+    /// policy resolves to nothing yet, stays denied until its admission is told again. Nothing
+    /// runs until [`NativeNetwork::start`].
     pub fn compose(
         host: NativeHost,
         net: Arc<NetPlane>,
         topology: Arc<SlotTopology>,
         policies: Arc<dyn PolicySource>,
+        standing: &[StandingBinding],
+        standing_slots: &[StandingSlot],
         run_dir: &Path,
     ) -> Result<Arc<NativeNetwork>> {
         let NativeHost { settings, kernel } = host;
@@ -669,21 +744,37 @@ impl NativeNetwork {
             )
             .map_err(|error| DaemonError::component("build the slot stock", error))?,
         );
-        let taken = slots.take_over();
+        let taken = slots.take_over(standing_slots);
         tracing::info!(
             stocked = taken.stocked,
             held = taken.held,
             doomed = taken.doomed,
             refused = taken.refused,
+            strays = taken.strays,
             "the slots an earlier process left are taken over"
         );
+        let live = live_bindings(&slots, &*policies, standing);
+        let marks: Vec<_> = live
+            .iter()
+            .map(|run| (run.bound.generation.mark(), run.inspected))
+            .collect();
         kernel
-            .hub(&tables.seal(&taken.elements, &[]), "the hub's seal")
+            .hub(&tables.seal(&taken.elements, &marks), "the hub's seal")
             .map_err(|error| DaemonError::component("seal the hub", error))?;
         let mut policy = PolicyTable::new(settings.policy.clone());
+        let bindings: Vec<Binding> = live.iter().map(|run| run.binding.clone()).collect();
         kernel
-            .root(&policy.seal(&[]), "the policy table's seal")
+            .root(&policy.seal(&bindings), "the policy table's seal")
             .map_err(|error| DaemonError::component("seal the policy table", error))?;
+        purge_stale(&slots, &*kernel)?;
+        if !standing.is_empty() {
+            tracing::info!(
+                bound = live.len(),
+                standing = standing.len(),
+                "the seals hold the bindings of the runs an earlier process left"
+            );
+        }
+        let bound = live.into_iter().map(|run| (run.sandbox, run.bound));
         let confirmed = Arc::downgrade(&slots);
         let hub_kernel = Arc::clone(&kernel);
         let feeds = EgressFeeds::new(
@@ -697,6 +788,15 @@ impl NativeNetwork {
                 }
             }),
         );
+        let counting = Arc::clone(&kernel);
+        feeds.count_with(Arc::new(move |tap: &str| {
+            let name = agentrun_net::IfName::new(tap).ok()?;
+            counting
+                .tap_counters(&name)
+                .inspect_err(|error| tracing::debug!(tap, %error, "a TAP's counters were not read"))
+                .ok()
+                .map(Into::into)
+        }));
         net.route_admissions(Arc::clone(&feeds) as _);
         let stated = state_held_slots(&slots, &topology);
         if stated > 0 {
@@ -717,7 +817,7 @@ impl NativeNetwork {
             policies,
             slots,
             feeds,
-            bound: Mutex::new(AHashMap::new()),
+            bound: Mutex::new(bound.collect()),
             releases: Mutex::new(Some(releases)),
             released: Mutex::new(Some(released)),
             stopping: Arc::new(AtomicBool::new(false)),
@@ -995,14 +1095,25 @@ impl NativeNetwork {
         }
     }
 
+    /// Whether a row now in `state` (none: removed) gives its run's slot back. A run whose VM is
+    /// held keeps its slot while its row is paused, until the hold ends.
+    fn gives_back(&self, sandbox: &SandboxId, state: Option<NodeState>) -> bool {
+        match state {
+            None | Some(NodeState::Ended) => true,
+            Some(NodeState::Paused | NodeState::Archiving) => !self.slots.keeps(sandbox),
+            Some(_) => false,
+        }
+    }
+
     /// Releases the slots of runs whose sandbox the plane no longer routes (a row that ended
-    /// or went while nothing watched, a slot taken over for a run that did not come back).
+    /// or went while nothing watched, a slot taken over for a run that did not come back). A
+    /// held VM's row is paused, so not routed: its run keeps its slot.
     pub fn release_orphans(&self) -> usize {
         let orphans: Vec<SandboxId> = self
             .slots
             .holders()
             .into_iter()
-            .filter(|sandbox| self.net.route(sandbox).is_none())
+            .filter(|sandbox| self.net.route(sandbox).is_none() && !self.slots.keeps(sandbox))
             .collect();
         for sandbox in &orphans {
             self.release_slot(*sandbox);
@@ -1316,6 +1427,23 @@ impl NetworkPlane for NativeNetwork {
         Some(self.topology.gateway())
     }
 
+    fn usage(
+        &self,
+        admission: &EgressAdmission,
+        deadline: Instant,
+    ) -> Option<agentrun_node::subsystems::NetworkTraffic> {
+        let traffic = self
+            .feeds
+            .usage((admission.epoch, admission.mark), deadline)?;
+        Some(agentrun_node::subsystems::NetworkTraffic {
+            to_guest_bytes: traffic.to_guest_bytes,
+            to_guest_packets: traffic.to_guest_packets,
+            from_guest_bytes: traffic.from_guest_bytes,
+            from_guest_packets: traffic.from_guest_packets,
+            since_ms: traffic.since_ms,
+        })
+    }
+
     fn add_exports(
         &self,
         admission: &EgressAdmission,
@@ -1391,12 +1519,34 @@ impl NetworkPlane for NativeNetwork {
         Ok(())
     }
 
+    fn hold_run(&self, sandbox: SandboxId) {
+        self.slots.keep(&sandbox, true);
+    }
+
+    fn held_runs_on(&self, sandbox: SandboxId) {
+        self.slots.keep(&sandbox, false);
+    }
+
+    fn held_ended(&self, sandbox: SandboxId) {
+        if self.slots.keeps(&sandbox) {
+            self.release_slot(sandbox);
+        }
+    }
+
     fn vmm_launched(&self, sandbox: SandboxId, generation: u64, backend: BackendId) {
         self.slots.vmm_launched(&sandbox, generation, backend);
     }
 
     fn vmm_exited(&self, sandbox: SandboxId, generation: u64, backend: BackendId) {
         self.slots.vmm_exited(&sandbox, generation, backend);
+    }
+
+    fn held_slot(&self, sandbox: SandboxId, generation: u64) -> Option<HeldSlot> {
+        self.slots.held_slot(&sandbox, generation)
+    }
+
+    fn lost_slot(&self, sandbox: SandboxId, generation: u64) -> bool {
+        self.slots.held_slot(&sandbox, generation).is_none()
     }
 
     fn take_back_queues(
@@ -1471,6 +1621,22 @@ impl NetworkPlane for NativeNetwork {
         }))
     }
 
+    fn bind(
+        &self,
+        sandbox: SandboxId,
+        generation: u64,
+        policy_digest: &str,
+    ) -> std::result::Result<(), BoxError> {
+        self.claim_and_bind(
+            sandbox,
+            generation,
+            Some(policy_digest),
+            Instant::now() + LEND_BOUND,
+        )
+        .map(|_| ())
+        .map_err(component("bind a run with no admission"))
+    }
+
     fn admit(&self, admission: &EgressAdmission) -> std::result::Result<(), BoxError> {
         let sandbox = admission.sandbox;
         let claimed = self
@@ -1508,13 +1674,10 @@ impl NetworkPlane for NativeNetwork {
 
 impl RowObserver for NativeNetwork {
     fn committed(&self, change: &RowChange) {
-        let gone = change.after.as_ref().is_none_or(|after| {
-            matches!(
-                after.state,
-                NodeState::Ended | NodeState::Paused | NodeState::Archiving
-            )
-        });
-        if gone && let Some(releases) = self.releases.lock().as_ref() {
+        let state = change.after.as_ref().map(|after| after.state);
+        if self.gives_back(&change.sandbox_id, state)
+            && let Some(releases) = self.releases.lock().as_ref()
+        {
             let _ = releases.send(change.sandbox_id);
         }
     }
@@ -1578,6 +1741,9 @@ pub fn spawn_link(
     std::thread::Builder::new()
         .name("net-link".to_owned())
         .spawn(move || {
+            // From here a network process that does not beat within its grace degrades the
+            // node's traffic.
+            plane.watch_link();
             let mut backoff = Duration::from_millis(100);
             while !stop.is_cancelled() {
                 let answer = Arc::clone(&resume);

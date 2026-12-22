@@ -425,6 +425,9 @@ pub struct VmSpec {
     pub metadata_service: bool,
     pub free_page_hinting: bool,
     pub disk_atime: DiskAtime,
+    /// The size of the guest's `/dev/shm` in MiB; none leaves the guest's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dev_shm_mib: Option<u32>,
     /// Whether the guest runs its workload under the sentry.
     pub sentry: bool,
 }

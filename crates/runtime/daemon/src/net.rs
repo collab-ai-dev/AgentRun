@@ -2,8 +2,8 @@
 //! `agentrun-owner-ingress` under the `agentrun-net` account. It reads no secret and no store:
 //! only the network section, the ticket keys and the forwarded metadata key.
 //!
-//! Its two listeners (the data plane and the network channel) are kept in the unit's descriptor
-//! store, so a restart cuts connections but never refuses a dial. `SIGHUP` reloads the ticket
+//! Its listeners (the data plane, the network channel and its metrics) are kept in the unit's
+//! descriptor store, so a restart cuts connections but never refuses a dial. `SIGHUP` reloads the ticket
 //! keys, `SIGUSR2` starts a hot upgrade (the candidate takes the listeners and the routes and
 //! becomes the unit's main process), and `SIGTERM` stops accepting and drains the connections
 //! for `node.stop_drain_secs`.
@@ -16,7 +16,9 @@ use std::sync::Arc;
 use agentrun_capability::{CapabilityFamily, HostCapabilities, HostProber, Process};
 use agentrun_node_config::{Listen, NetSection, NodeConfiguration};
 use agentrun_owner_ingress::guest::VsockDial;
-use agentrun_owner_ingress::process::{CHANNEL_LISTENER, DATA_LISTENER, Listeners, NetworkProcess};
+use agentrun_owner_ingress::process::{
+    CHANNEL_LISTENER, DATA_LISTENER, Listeners, METRICS_LISTENER, NetworkProcess,
+};
 use agentrun_owner_ingress::server::ListenerTransport;
 use agentrun_owner_ingress::{
     ControlLink, Ingress, IngressConfig, RouteTable, load_forwarding_key, load_ticket_keys,
@@ -69,6 +71,8 @@ pub struct NetSettings {
     pub data: std::net::SocketAddr,
     /// The network channel's socket.
     pub channel: PathBuf,
+    /// Where the process serves `GET /metrics` (`network.metrics_listen`).
+    pub metrics: std::net::SocketAddr,
     /// The data plane's transport and the process's own identity files.
     pub transport: agentrun_node_config::Transport,
     /// The identity, where the transport serves TLS.
@@ -94,6 +98,7 @@ impl NetSettings {
             ingress: IngressConfig::from_section(&section),
             data,
             channel: channel_socket(section.run_dir),
+            metrics: network.metrics_listen,
             transport: network.ingress.transport,
             identity: network.ingress.tls.as_ref().map(|tls| IdentityFiles {
                 certificate: tls.cert_file.clone(),
@@ -132,6 +137,16 @@ fn ingress(section: &NetSection<'_>, settings: &NetSettings) -> Result<Ingress<V
             timeout: settings.ingress.handshake_timeout,
         },
     ))
+}
+
+/// The network process's registry: every family it serves.
+static REGISTRY: agentrun_metrics::Registry = agentrun_metrics::Registry::new();
+
+/// The network process's registry, with its families: owner ingress's, its listener's event
+/// and request series, and the count of dropped log events every process exports.
+pub fn net_metrics() -> &'static agentrun_metrics::Registry {
+    agentrun_owner_ingress::register_metrics(&REGISTRY);
+    &REGISTRY
 }
 
 /// Runs the network process until `stop`, a stop signal or a hot upgrade's handoff; a `SIGHUP`
@@ -188,14 +203,29 @@ pub fn run(
         if let Some(dir) = settings.channel.parent() {
             make_private_dir(dir)?;
         }
-        let listeners = Listeners::take_or_bind(&mut inherited, settings.data, &settings.channel)
-            .map_err(boxed("bind the listeners"))?;
+        let mut listeners =
+            Listeners::take_or_bind(&mut inherited, settings.data, &settings.channel)
+                .map_err(boxed("bind the listeners"))?;
+        // A listener that cannot bind is logged and the process serves on without it: a
+        // session never waits on metrics.
+        let metrics_bound = match listeners.bind_metrics(settings.metrics) {
+            Ok(bound) => bound,
+            Err(error) => {
+                tracing::warn!(address = %settings.metrics, %error, "the process serves no metrics");
+                false
+            }
+        };
         let data = listeners.data.local_addr().map_err(|error| {
             DaemonError::io("read the data listener of", &settings.channel, error)
         })?;
         if fresh {
             manager.store(DATA_LISTENER, listeners.data.as_fd());
             manager.store(CHANNEL_LISTENER, listeners.channel.as_fd());
+        }
+        // A candidate is not the unit's main process yet: what it binds, the next start
+        // binds and keeps.
+        if let (true, false, Some(metrics)) = (metrics_bound, candidate, &listeners.metrics) {
+            manager.store(METRICS_LISTENER, metrics.as_fd());
         }
         let (executable, arguments) = upgrade_command();
         let process = NetworkProcess::new(
@@ -204,7 +234,8 @@ pub fn run(
             transport,
             executable,
             arguments,
-        );
+        )
+        .with_metrics(net_metrics());
         let (upgrades, asked) = tokio::sync::mpsc::channel(1);
         let serving = CancellationToken::new();
         tokio::spawn(follow(

@@ -254,7 +254,7 @@ answers from the record. Survives: a process restart.
 | `restore_refusals` | Restores of a sandbox the node refuses at or below a tenancy | `sandbox_id`, `keep_until` | Until `keep_until`: the latest lease the node admitted |
 | `create_cancellations` | Create attempts the node refuses, with the operation and the end (`ended`) of a create a restart ended | `sandbox_id`; indexes on `keep_until` and, where set, `placement_operation_id` | `create_operation_lifetime_secs + max_create_budget_secs` |
 | `network_resources` | The native network journal: each slot's state (`prepared`, `active`, `releasing`) and generation | `sandbox_id` | Until the slot is released |
-| `native_admissions` | Each run's network admission, generation, mark and phase | `sandbox_id` | Until the admission closes |
+| `native_admissions` | Each run's network admission, generation, mark and phase, and the slot the run holds | `sandbox_id` | Until the admission closes for the last time: a `retired` record stays while its sandbox's row lives, for the next admission to replace, and goes in the write that ends the row ([node/network/enforcement.md](network/enforcement.md#open-and-close)) |
 | `native_marks` (shard 0) | The node's mark epoch, the boot it belongs to, its high-water mark and the marks retiring | singleton (`id` = 1) | The incarnation |
 | `metadata` | `sequence_floor`, layout and shard count, the write probe | `key` | Forever |
 
