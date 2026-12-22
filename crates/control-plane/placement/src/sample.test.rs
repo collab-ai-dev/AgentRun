@@ -6,6 +6,7 @@ use agentrun_scheduling::{
 
 use super::*;
 use crate::testkit::open_view;
+use crate::view::NodeView;
 
 fn operation(n: u8) -> OperationId {
     OperationId::from_uuid(Uuid::from_bytes([n; 16]))
@@ -60,7 +61,6 @@ impl Fixture {
             carried: &[],
         };
         let lookup = Lookup {
-            view: &self.view,
             board: &self.board,
             claims: &self.claims,
             settings: &self.settings,
@@ -91,7 +91,6 @@ impl Fixture {
             carried: &[],
         };
         let lookup = Lookup {
-            view: &self.view,
             board: &self.board,
             claims: &self.claims,
             settings: &self.settings,

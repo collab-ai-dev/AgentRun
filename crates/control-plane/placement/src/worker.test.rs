@@ -19,33 +19,6 @@ fn a_worker_config_starts_at_the_defaults() {
 }
 
 #[test]
-fn an_operator_s_drain_is_read_only_from_a_node_s_live_stream() {
-    let mut view = testkit::open_view(1, 0, UnixMs(0));
-    let node = testkit::key("node-0", 1);
-    assert_eq!(operator_drain(&view, &node), Some(false));
-
-    let mut report = testkit::full_report(2, 1, &[], &[]);
-    report.host = Some(testkit::host(true));
-    view.apply(&node, &FactPayload::state(report), UnixMs(1))
-        .unwrap();
-    assert_eq!(operator_drain(&view, &node), Some(true));
-
-    // A fence of the node's own closes its admission, and is no operator's drain.
-    let mut fenced = testkit::full_report(3, 1, &[], &[]);
-    let mut host = testkit::host(false);
-    host.draining = true;
-    fenced.host = Some(host);
-    view.apply(&node, &FactPayload::state(fenced), UnixMs(2))
-        .unwrap();
-    assert_eq!(operator_drain(&view, &node), Some(false));
-
-    // Another incarnation, and a node whose stream ended, state nothing.
-    assert_eq!(operator_drain(&view, &testkit::key("node-0", 2)), None);
-    view.detach(&node);
-    assert_eq!(operator_drain(&view, &node), None);
-}
-
-#[test]
 fn a_take_sees_the_stock_of_its_own_tenant_on_nodes_that_can_serve_it() {
     let node = testkit::key("node-0", 1);
     let mut view = testkit::open_view(2, 0, UnixMs(0));
@@ -109,28 +82,6 @@ fn a_take_is_counted_once_whichever_of_its_answer_and_its_report_comes_first() {
         .unwrap();
     count_take(&view, &claims, testkit::tenant(0), &held, UnixMs(4));
     assert_eq!(claims.stock_taken(&node, &key, UnixMs(4)), 0);
-}
-
-#[test]
-fn a_caller_that_stops_waiting_cancels_its_operation() {
-    let (commands, mut received) = mpsc::unbounded_channel();
-    let operation = OperationId::parse("0190f1e2d3c47a5b8c6d7e8f90a1b2c3").unwrap();
-    drop(CancelOnDrop {
-        operation,
-        commands: commands.clone(),
-        armed: true,
-    });
-    assert!(matches!(
-        received.try_recv(),
-        Ok(EngineCommand::Cancel(cancelled)) if cancelled == operation
-    ));
-    // A caller that got its answer cancels nothing.
-    drop(CancelOnDrop {
-        operation,
-        commands,
-        armed: false,
-    });
-    assert!(received.try_recv().is_err());
 }
 
 #[tokio::test]
@@ -205,4 +156,162 @@ fn a_wait_is_closed_by_its_own_dispatch_and_found_by_its_nodes() {
     assert!(routes.send(operation, TicketEvent::Abort).is_some());
     routes.close(operation, Some(2));
     assert!(routes.waits.is_empty() && routes.at_node.is_empty());
+}
+
+/// A dialer that reaches no node.
+struct Nowhere;
+
+impl NodeDialer for Nowhere {
+    type Service = agentrun_tls::GrpcChannel<tonic::body::Body>;
+
+    async fn dial(
+        &self,
+        target: &NodeTarget,
+    ) -> std::result::Result<Self::Service, agentrun_error::BoxError> {
+        let error = ChannelEndedSnafu {
+            node: target.key.to_string(),
+        };
+        Err(agentrun_error::BoxError::new(error.build()))
+    }
+}
+
+struct Nobody;
+
+impl Membership for Nobody {
+    fn admitted(&self) -> Vec<NodeTarget> {
+        Vec::new()
+    }
+}
+
+impl Keyring for Nobody {
+    fn control_token(&self, _: &NodeKey) -> Option<String> {
+        None
+    }
+}
+
+fn parts() -> (WorkerConfig, WorkerParts<Nowhere>) {
+    let scheduler = SchedulerInstanceId::parse("0190f000aaaa7bbb8ccc0dddeeeefff0").unwrap();
+    let parts = WorkerParts {
+        dialer: Nowhere,
+        keyring: Arc::new(Nobody),
+        membership: Arc::new(Nobody),
+        clock: Arc::new(SystemClock),
+        strays: None,
+    };
+    (
+        WorkerConfig::new(scheduler, DomainId::default_domain()),
+        parts,
+    )
+}
+
+fn create(now: UnixMs) -> PlaceRequest {
+    PlaceRequest {
+        operation: OperationId::new_create(),
+        tenant: testkit::tenant(0),
+        arrival: now,
+        not_after: now.plus(60_000),
+        request: agentrun_scheduling::ResourceVector::of(&[("sandbox", 1), ("memory", 1)]).unwrap(),
+        meanings: Vec::new(),
+        constraints: agentrun_scheduling::PlacementConstraints::default(),
+        workload: Vec::new(),
+        kind: crate::engine::CreateKind::Create { stock: None },
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn callers_and_handlers_wait_for_nobody_who_holds_the_view() {
+    let (config, parts) = parts();
+    let worker = Arc::new(PlacementWorker::start(config, parts).unwrap());
+    let held = worker.shared.view.lock();
+    let (done, finished) = std::sync::mpsc::channel();
+    let handler = {
+        let worker = Arc::clone(&worker);
+        std::thread::spawn(move || {
+            let node = testkit::key("node-0", 1);
+            worker
+                .set_terms(testkit::tenant(0), TenantTerms::default())
+                .unwrap();
+            assert!(worker.submit(create(SystemClock.now())).is_ok());
+            assert!(worker.node_facts().is_empty());
+            assert!(worker.range_inventories().is_empty());
+            assert!(worker.operator_drain(&node).is_none());
+            assert!(!worker.is_ready());
+            done.send(()).unwrap();
+        })
+    };
+    let answered = finished.recv_timeout(Duration::from_secs(10));
+    drop(held);
+    handler.join().unwrap();
+    answered.expect("a call waited for the view");
+}
+
+#[tokio::test]
+async fn a_worker_whose_engine_ended_is_not_ready_and_takes_no_create() {
+    let (config, parts) = parts();
+    let mut worker = PlacementWorker::start(config, parts).unwrap();
+    let (waiter, _guard) = worker.submit(create(SystemClock.now())).unwrap();
+    worker.shared.published.live.store(1, Ordering::Release);
+    assert!(worker.is_ready());
+    let engine = worker.tasks.remove(0);
+    engine.abort();
+    assert!(engine.await.unwrap_err().is_cancelled());
+    assert!(!worker.is_ready());
+    assert!(waiter.await.is_err(), "whoever waited is told");
+    let refused = worker.place(create(SystemClock.now())).await.unwrap_err();
+    assert_eq!(
+        refused.reason,
+        Reason::Unplaced(agentrun_scheduling::Unplaced::NoCapacity)
+    );
+}
+
+#[tokio::test]
+async fn a_dispatch_that_sends_nothing_holds_no_room() {
+    // Its caller left while the node was chosen, or its node has no channel any more.
+    for left in [true, false] {
+        let (config, parts) = parts();
+        let mut engine =
+            PlacementEngine::new(config.settings, config.scheduler, config.domain.clone()).unwrap();
+        let (shared, mut heard) = Shared::new(config, parts);
+        let now = UnixMs(10);
+        *shared.view.lock() = testkit::open_view(1, 0, now);
+        let request = create(now);
+        let operation = request.operation;
+        let _waits = shared
+            .door
+            .submit(Create::new(request, now).unwrap())
+            .unwrap();
+        for created in shared.door.take().creates {
+            engine.enter(created, now);
+        }
+        shared.view.with(|view| {
+            let mut ctx = Context {
+                view,
+                board: &shared.board,
+                claims: &shared.claims,
+            };
+            engine.round(&mut ctx, now).unwrap();
+        });
+        let Some(Effect::Dispatch(order)) = engine.take_effects().pop() else {
+            panic!("no dispatch");
+        };
+        if left {
+            shared.door.leave(operation, Left::Cancelled);
+        }
+        dispatch(Arc::clone(&shared), *order).await;
+        let Ok(Turned::Result(result)) = heard.try_recv() else {
+            panic!("nothing told");
+        };
+        assert!(
+            matches!(
+                *result,
+                DispatchResult::Unsent {
+                    why: Unsent::Requeue(Requeue::ChannelEnded),
+                    ..
+                }
+            ),
+            "{result:?}"
+        );
+        assert!(heard.try_recv().is_err(), "told once");
+        assert_eq!(shared.claims.count(&testkit::key("node-0", 1), now), 0);
+    }
 }

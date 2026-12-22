@@ -300,7 +300,6 @@ fn size(nodes: usize, args: &PartsArgs) -> Result<Sized> {
         black_box(census(list, &probe, lookup, list.len(), 0));
     };
     let lookup = |board, claims| Lookup {
-        view: &view,
         board,
         claims,
         settings: &settings,
@@ -314,7 +313,7 @@ fn size(nodes: usize, args: &PartsArgs) -> Result<Sized> {
             carried: &[],
         };
         let mut selector = Selector::new();
-        for node in &list {
+        for node in list.iter() {
             selector.offer(assess_node(node, &probe, &clear));
         }
         black_box(selector.finish(AttemptSummary::default()));
@@ -335,10 +334,7 @@ fn size(nodes: usize, args: &PartsArgs) -> Result<Sized> {
 
     let (mut full_view, _) = cell(nodes, 1, true)?;
     let full = full_view.nodes();
-    let shut = Lookup {
-        view: &full_view,
-        ..clear
-    };
+    let shut = Lookup { ..clear };
     let mut walked = 0;
     let slow = rounds.div_ceil(10);
     let choice_full = timed(slow, |round| walked += choose(&full, &shut, round));

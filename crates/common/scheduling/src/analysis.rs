@@ -11,8 +11,9 @@
 //! provider has room for the start's mounts.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use agentrun_identity::{ArtifactId, ContentDigest, OperationId};
+use agentrun_identity::{ArtifactId, ContentDigest, NodeTag, OperationId};
 
 use crate::candidate::{
     AttemptSummary, Candidate, FNV_OFFSET, MemoryDistance, RANK_WHOLE_LIST_AT_MOST, RankKey,
@@ -111,8 +112,14 @@ pub struct NodeSnapshot {
     pub domain: DomainId,
     /// Its kind, where its capabilities name exactly one.
     pub kind: Option<NodeKind>,
+    /// Its tag, which the sandboxes it makes carry.
+    pub tag: NodeTag,
+    /// Heard within its silent beats, on an open stream.
+    pub live: bool,
     /// Live, opened, fresh, not draining: a target for new creates.
     pub placeable: bool,
+    /// Its operator drains it.
+    pub operator_drain: bool,
     /// Its capabilities.
     pub capabilities: Vec<String>,
     /// The CPU templates it runs: its current one and those it qualified.
@@ -155,6 +162,8 @@ pub struct NodeSnapshot {
     pub host_memory: Option<HostMemory>,
     /// Warm stock of each key, idle and creating.
     pub warm_stock: BTreeMap<WarmKeyText, u64>,
+    /// What this replica remembers of its refusals.
+    pub refusals: Arc<RefusalMemory>,
 }
 
 impl NodeSnapshot {

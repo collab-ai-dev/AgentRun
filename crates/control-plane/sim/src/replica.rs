@@ -385,8 +385,8 @@ impl Replica {
             report.rounded = true;
         }
         self.last_turn = now;
+        report.effects = self.engine.take_chosen(&mut ctx, now);
         self.arrival |= self.engine.take_wake();
-        report.effects = self.engine.take_effects();
         Ok(report)
     }
 }

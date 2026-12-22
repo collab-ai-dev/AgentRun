@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use agentrun_identity::OperationId;
 use agentrun_scheduling::{NodeKey, ResourceVector, UnixMs, WarmKeyText};
 use crossbeam_utils::CachePadded;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 
 use crate::board::{SHARDS, shard_of};
 
@@ -50,6 +50,8 @@ type Shard = CachePadded<Mutex<BTreeMap<NodeKey, BTreeMap<OperationId, Claim>>>>
 pub struct InFlightClaims {
     shards: Vec<Shard>,
     taken: Mutex<BTreeMap<NodeKey, Vec<Taken>>>,
+    /// Held while a build of stock chooses its node and claims it.
+    picks: Mutex<()>,
 }
 
 impl Default for InFlightClaims {
@@ -66,7 +68,14 @@ impl InFlightClaims {
                 .map(|_| CachePadded::new(Mutex::new(BTreeMap::new())))
                 .collect(),
             taken: Mutex::new(BTreeMap::new()),
+            picks: Mutex::new(()),
         }
+    }
+
+    /// Has this build of stock choose alone: two that chose at once would each count the stock of
+    /// a node without the other.
+    pub fn picks(&self) -> MutexGuard<'_, ()> {
+        self.picks.lock()
     }
 
     fn shard(&self, node: &NodeKey) -> &Shard {

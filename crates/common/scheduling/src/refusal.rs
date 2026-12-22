@@ -341,6 +341,10 @@ struct Record {
 }
 
 impl Record {
+    fn is_live(&self, now: UnixMs) -> bool {
+        now.since(self.made) < REFUSAL_MEMORY_MS
+    }
+
     fn applies(
         &self,
         subject: Option<&Subject>,
@@ -381,6 +385,13 @@ pub struct Refusal {
     pub subject: Option<Subject>,
     /// The holdings revision it names; 0 when it names none.
     pub holdings_revision: u64,
+}
+
+impl Refusal {
+    /// Whether [`RefusalMemory::remember`] keeps anything of it.
+    pub const fn is_remembered(&self) -> bool {
+        matches!(self.code, RejectionCode::WarmCeiling) || self.code.remembered().is_some()
+    }
 }
 
 /// What a create carries that refusals may name.
@@ -480,12 +491,20 @@ impl RefusalMemory {
         true
     }
 
+    /// Whether anything it holds has expired at `now`.
+    pub fn has_expired(&self, now: UnixMs) -> bool {
+        self.shapes
+            .values()
+            .chain(self.subjects.values())
+            .chain(self.workloads.values())
+            .any(|record| !record.is_live(now))
+    }
+
     /// Drops what has expired at `now`.
     pub fn prune(&mut self, now: UnixMs) {
-        let live = |record: &Record| now.since(record.made) < REFUSAL_MEMORY_MS;
-        self.shapes.retain(|_, record| live(record));
-        self.subjects.retain(|_, record| live(record));
-        self.workloads.retain(|_, record| live(record));
+        self.shapes.retain(|_, record| record.is_live(now));
+        self.subjects.retain(|_, record| record.is_live(now));
+        self.workloads.retain(|_, record| record.is_live(now));
     }
 
     /// Whether a live refusal takes the node out for the create: a `static_infeasible` or

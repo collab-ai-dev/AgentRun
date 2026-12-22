@@ -1,4 +1,4 @@
-use agentrun_identity::NodeTag;
+use agentrun_identity::{NodeTag, Uuid};
 use agentrun_scheduling::{Pressure, Share, WarmKeyText};
 
 use std::collections::VecDeque;
@@ -59,7 +59,7 @@ impl Harness {
             claims: &self.claims,
         };
         self.engine.round(&mut ctx, UnixMs(now)).unwrap();
-        self.engine.take_effects()
+        self.engine.take_chosen(&mut ctx, UnixMs(now))
     }
 
     fn result(&mut self, result: DispatchResult, now: u64) -> Vec<Effect> {
@@ -69,7 +69,7 @@ impl Harness {
             claims: &self.claims,
         };
         self.engine.apply_result(result, &mut ctx, UnixMs(now));
-        self.engine.take_effects()
+        self.engine.take_chosen(&mut ctx, UnixMs(now))
     }
 
     fn event(&mut self, event: NodeEvent, now: u64) -> Vec<Effect> {
@@ -79,7 +79,16 @@ impl Harness {
             claims: &self.claims,
         };
         self.engine.apply_event(event, &mut ctx, UnixMs(now));
-        self.engine.take_effects()
+        self.engine.take_chosen(&mut ctx, UnixMs(now))
+    }
+
+    /// How many refusals of `node` the next round's list carries.
+    fn remembered(&mut self, node: &NodeKey) -> usize {
+        self.view
+            .nodes()
+            .iter()
+            .find(|listed| listed.key == *node)
+            .map_or(0, |listed| listed.refusals.len())
     }
 
     /// Refreshes every node with a beat at `now`.
@@ -290,7 +299,7 @@ fn a_refused_create_returns_to_the_queue_and_tries_another_node() {
     );
     assert!(settled(&effects).is_none());
     assert_eq!(harness.engine.state(op), Some(OperationState::Queued));
-    assert_eq!(harness.view.refusals(&first).unwrap().len(), 1);
+    assert_eq!(harness.remembered(&first), 1);
     assert!(harness.claims.sum(&first, UnixMs(20)).is_empty());
     let (_, _, second, wire) = try_create(&harness.round(30));
     assert_ne!(first, second);
@@ -1913,7 +1922,7 @@ fn what_the_nodes_refused_decides_how_an_unplaced_create_ends() {
                 now + 1,
             );
             assert!(settled(&effects).is_none(), "{codes:?}: {effects:?}");
-            let remembered = harness.view.refusals(&node).map_or(0, |held| held.len());
+            let remembered = harness.remembered(&node);
             assert_eq!(remembered > 0, code == Capacity, "{code:?}");
             now += 10;
         }

@@ -27,7 +27,30 @@ use agentrun_scheduling::{
 use snafu::ResultExt;
 
 use crate::error::{FactsSnafu, Result};
-use agentrun_fact_wire::{Changes, FactConsumer, FactEvent, FactPayload, Inventory, NodeState};
+use agentrun_fact_wire::{
+    Changes, DrainProgress, FactConsumer, FactEvent, FactPayload, Inventory, NodeState,
+};
+
+/// The nodes a round places on, in the order of their keys: shared handles, so a dispatch keeps
+/// the list it was granted under while the view goes on.
+pub type NodeList = Arc<[Arc<NodeSnapshot>]>;
+
+/// What admission reads of the view: taken once a round, and complete without it.
+#[derive(Clone, Debug)]
+pub struct Cell {
+    /// The node list.
+    pub nodes: NodeList,
+    /// How many nodes the membership names.
+    pub membership: usize,
+    /// The allocatable of live nodes.
+    pub capacity: ResourceVector,
+    /// The free room of live nodes that are not draining.
+    pub headroom: ResourceVector,
+    /// What each tenant holds whose holdings moved since the last cell was taken.
+    pub moved: Vec<(TenantId, ResourceVector)>,
+    /// The most of each resource one live node holds.
+    pub bound: Option<ResourceVector>,
+}
 
 /// The totals fairness divides by, over live nodes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -40,17 +63,9 @@ pub struct LiveTotals {
     pub usage: BTreeMap<TenantId, ResourceVector>,
 }
 
-impl LiveTotals {
-    /// What each tenant holds and how many sandboxes it runs, as the fairness observes them.
-    pub fn observed(&self) -> BTreeMap<TenantId, (ResourceVector, u32)> {
-        self.usage
-            .iter()
-            .map(|(tenant, usage)| {
-                let running = u32::try_from(usage.get(SANDBOX)).unwrap_or(u32::MAX);
-                (*tenant, (usage.clone(), running))
-            })
-            .collect()
-    }
+/// How many sandboxes a tenant runs that holds `usage`.
+pub fn running_of(usage: &ResourceVector) -> u32 {
+    u32::try_from(usage.get(SANDBOX)).unwrap_or(u32::MAX)
 }
 
 /// The beat of a node that has not stated its own.
@@ -151,8 +166,10 @@ struct NodeEntry {
     fell_at: Option<UnixMs>,
     live: bool,
     gap_since: Option<UnixMs>,
-    refusals: RefusalMemory,
+    refusals: Arc<RefusalMemory>,
     snapshot: Option<Arc<NodeSnapshot>>,
+    /// Its provider inventory as last stated.
+    range: Option<Arc<RangeInventory>>,
 }
 
 impl NodeEntry {
@@ -206,6 +223,14 @@ pub struct NodeView {
     /// The nodes whose capacity revision fell, until the next round takes them.
     fell: BTreeSet<NodeKey>,
     totals: LiveTotals,
+    /// The tenants whose holdings moved since a cell was last taken.
+    moved: BTreeSet<TenantId>,
+    /// How many nodes are live.
+    live: usize,
+    /// The node list as last built; none once a node of it changed.
+    list: Option<NodeList>,
+    /// The provider inventories as last collected; none once one of them changed.
+    ranges: Option<Arc<[Arc<RangeInventory>]>>,
     /// The most of each resource one live node holds; none until it is worked out again.
     bound: Option<ResourceVector>,
     refreshed: Option<UnixMs>,
@@ -224,6 +249,10 @@ impl NodeView {
             reported: BTreeSet::new(),
             fell: BTreeSet::new(),
             totals: LiveTotals::default(),
+            moved: BTreeSet::new(),
+            live: 0,
+            list: None,
+            ranges: None,
             bound: None,
             refreshed: None,
         }
@@ -290,8 +319,9 @@ impl NodeView {
                 pulse: pulse.clone(),
                 live: false,
                 gap_since: None,
-                refusals: RefusalMemory::new(),
+                refusals: Arc::default(),
                 snapshot: None,
+                range: None,
             },
         );
         pulse
@@ -309,6 +339,8 @@ impl NodeView {
         let Some(entry) = self.nodes.remove(key) else {
             return false;
         };
+        self.list = None;
+        self.ranges = None;
         if self.membership.contains(key) {
             self.departed.insert(
                 key.clone(),
@@ -384,6 +416,7 @@ impl NodeView {
         let revision_before = revision(&entry.facts);
         let event = entry.facts.apply(payload).context(FactsSnafu)?;
         entry.snapshot = None;
+        self.list = None;
         let reported = revision(&entry.facts);
         if reported != revision_before {
             self.reported.insert(key.clone());
@@ -397,10 +430,18 @@ impl NodeView {
             FactEvent::Inventory { .. } => {
                 self.bound = None;
                 // Every inventory the view applies clears the node's refusal memory.
-                entry.refusals.clear();
+                entry.refusals = Arc::default();
                 entry.gap_since = None;
             }
-            FactEvent::State(_) => entry.gap_since = None,
+            FactEvent::State(changes) => {
+                entry.gap_since = None;
+                if changes.full
+                    || matches!(payload, FactPayload::State(report) if report.range_provider.is_some())
+                {
+                    entry.range = range_of(key, entry.facts.state()).map(Arc::new);
+                    self.ranges = None;
+                }
+            }
             FactEvent::Gap(_) => {
                 entry.gap_since.get_or_insert(now);
             }
@@ -421,10 +462,10 @@ impl NodeView {
                     (FactEvent::State(changes), _) => self.move_tenants(key, changes),
                     (_, Some(before_tenants)) => {
                         for (tenant, held) in &before_tenants {
-                            sub_usage(&mut self.totals.usage, *tenant, held);
+                            self.sub_usage(*tenant, held);
                         }
                         for (tenant, held) in self.tenant_map(key) {
-                            add_usage(&mut self.totals.usage, tenant, &held);
+                            self.add_usage(tenant, &held);
                         }
                     }
                     _ => {}
@@ -441,7 +482,7 @@ impl NodeView {
                     _ => self.tenant_map(key),
                 };
                 for (tenant, held) in &held_before {
-                    sub_usage(&mut self.totals.usage, *tenant, held);
+                    self.sub_usage(*tenant, held);
                 }
                 self.set_live(key, false);
             }
@@ -456,10 +497,28 @@ impl NodeView {
 
     fn set_live(&mut self, key: &NodeKey, live: bool) {
         if let Some(entry) = self.nodes.get_mut(key) {
+            if entry.live != live {
+                self.live = if live {
+                    self.live.saturating_add(1)
+                } else {
+                    self.live.saturating_sub(1)
+                };
+            }
             entry.live = live;
             entry.snapshot = None;
+            self.list = None;
             self.bound = None;
         }
+    }
+
+    fn add_usage(&mut self, tenant: TenantId, held: &ResourceVector) {
+        self.moved.insert(tenant);
+        add_usage(&mut self.totals.usage, tenant, held);
+    }
+
+    fn sub_usage(&mut self, tenant: TenantId, held: &ResourceVector) {
+        self.moved.insert(tenant);
+        sub_usage(&mut self.totals.usage, tenant, held);
     }
 
     fn move_tenants(&mut self, key: &NodeKey, changes: &Changes) {
@@ -479,10 +538,10 @@ impl NodeView {
             ));
         }
         for (tenant, held) in &changes.tenants {
-            sub_usage(&mut self.totals.usage, *tenant, held);
+            self.sub_usage(*tenant, held);
         }
         for (tenant, held) in &after {
-            add_usage(&mut self.totals.usage, *tenant, held);
+            self.add_usage(*tenant, held);
         }
     }
 
@@ -521,7 +580,7 @@ impl NodeView {
         add(&mut self.totals.capacity, &scalars.capacity);
         add(&mut self.totals.headroom, &scalars.headroom);
         for (tenant, held) in self.tenant_map(key) {
-            add_usage(&mut self.totals.usage, tenant, &held);
+            self.add_usage(tenant, &held);
         }
     }
 
@@ -532,7 +591,7 @@ impl NodeView {
         sub(&mut self.totals.capacity, &scalars.capacity);
         sub(&mut self.totals.headroom, &scalars.headroom);
         for (tenant, held) in self.tenant_map(key) {
-            sub_usage(&mut self.totals.usage, tenant, &held);
+            self.sub_usage(tenant, &held);
         }
         self.set_live(key, false);
     }
@@ -647,7 +706,7 @@ impl NodeView {
 
     /// How many nodes are live.
     pub fn live_nodes(&self) -> usize {
-        self.nodes.values().filter(|entry| entry.live).count()
+        self.live
     }
 
     /// Whether a node is live.
@@ -682,65 +741,70 @@ impl NodeView {
         self.nodes.get(key).map(|entry| entry.facts.state())
     }
 
-    /// A node's refusal memory.
-    pub fn refusals(&self, key: &NodeKey) -> Option<&RefusalMemory> {
-        self.nodes.get(key).map(|entry| &entry.refusals)
-    }
-
-    /// A node's refusal memory, to remember a refusal.
-    pub fn refusals_mut(&mut self, key: &NodeKey) -> Option<&mut RefusalMemory> {
-        self.nodes.get_mut(key).map(|entry| &mut entry.refusals)
+    /// Changes what is remembered of a node's refusals: the next node list carries it, and a
+    /// list handed out before keeps what it had.
+    pub fn remember(&mut self, key: &NodeKey, change: impl FnOnce(&mut RefusalMemory)) {
+        if let Some(entry) = self.nodes.get_mut(key) {
+            change(Arc::make_mut(&mut entry.refusals));
+            entry.snapshot = None;
+            self.list = None;
+        }
     }
 
     /// The provider inventory each opened node's facts last stated: the replica's index of who
     /// holds what for peer discovery, of at most [`MAX_RANGE_PROVIDERS`] providers.
-    pub fn range_inventories(&self) -> Vec<RangeInventory> {
-        self.nodes
-            .iter()
-            .filter(|(_, entry)| entry.facts.is_open())
-            .filter_map(|(key, entry)| {
-                let inventory = entry.facts.state().range_provider()?.inventory.as_ref()?;
-                let digests = |list: &[Vec<u8>]| -> std::collections::BTreeSet<[u8; 32]> {
-                    list.iter()
-                        .filter_map(|digest| <[u8; 32]>::try_from(digest.as_slice()).ok())
-                        .collect()
-                };
-                Some(RangeInventory {
-                    key: key.clone(),
-                    manifests: digests(&inventory.manifest_digests),
-                    roots: digests(&inventory.root_manifests),
-                    documents: digests(&inventory.document_digests),
-                    bindings: inventory
-                        .artifact_bindings
-                        .iter()
-                        .filter_map(|(artifact, manifest)| {
-                            Some((artifact.clone(), hex32(manifest)?))
-                        })
-                        .collect(),
-                    read_permits: inventory.available_read_permits,
-                    buffer_bytes: inventory.available_buffer_bytes,
-                    draining: inventory.draining,
-                    generation: inventory.generation,
-                    sequence: inventory.sequence,
-                    valid_until_ms: inventory
-                        .sampled_at_ms
-                        .saturating_add(i64::from(inventory.valid_for_secs.min(120)) * 1000),
-                })
-            })
-            .take(MAX_RANGE_PROVIDERS)
-            .collect()
+    pub fn range_inventories(&mut self) -> Arc<[Arc<RangeInventory>]> {
+        let nodes = &self.nodes;
+        Arc::clone(self.ranges.get_or_insert_with(|| {
+            nodes
+                .values()
+                .filter(|entry| entry.facts.is_open())
+                .filter_map(|entry| entry.range.clone())
+                .take(MAX_RANGE_PROVIDERS)
+                .collect()
+        }))
     }
 
-    /// Prunes every node's expired refusals; one that expired is never read.
+    /// Prunes every node's expired refusals; one that expired is never read, so no list is
+    /// built again for it.
     pub fn prune_refusals(&mut self, now: UnixMs) {
         for entry in self.nodes.values_mut() {
-            entry.refusals.prune(now);
+            if entry.refusals.has_expired(now) {
+                Arc::make_mut(&mut entry.refusals).prune(now);
+            }
         }
+    }
+
+    /// What admission reads; none while no node takes creates.
+    pub fn cell(&mut self) -> Option<Cell> {
+        let nodes = self.nodes();
+        if !nodes.iter().any(|node| node.placeable) {
+            return None;
+        }
+        let bound = self.bound().cloned();
+        let moved = std::mem::take(&mut self.moved)
+            .into_iter()
+            .map(|tenant| {
+                let held = self.totals.usage.get(&tenant).cloned().unwrap_or_default();
+                (tenant, held)
+            })
+            .collect();
+        Some(Cell {
+            nodes,
+            membership: self.membership.len(),
+            capacity: self.totals.capacity.clone(),
+            headroom: self.totals.headroom.clone(),
+            moved,
+            bound,
+        })
     }
 
     /// The node list of a round: every node whose stream has opened, as shared handles; only
     /// the nodes that changed are rebuilt.
-    pub fn nodes(&mut self) -> Vec<Arc<NodeSnapshot>> {
+    pub fn nodes(&mut self) -> NodeList {
+        if let Some(list) = &self.list {
+            return Arc::clone(list);
+        }
         let mut list = Vec::with_capacity(self.nodes.len());
         for entry in self.nodes.values_mut() {
             if !entry.facts.is_open() {
@@ -759,6 +823,8 @@ impl NodeView {
             };
             list.push(snapshot);
         }
+        let list: NodeList = list.into();
+        self.list = Some(Arc::clone(&list));
         list
     }
 
@@ -833,6 +899,34 @@ pub struct RangeInventory {
     pub valid_until_ms: i64,
 }
 
+fn range_of(key: &NodeKey, state: &NodeState) -> Option<RangeInventory> {
+    let inventory = state.range_provider()?.inventory.as_ref()?;
+    let digests = |list: &[Vec<u8>]| -> BTreeSet<[u8; 32]> {
+        list.iter()
+            .filter_map(|digest| <[u8; 32]>::try_from(digest.as_slice()).ok())
+            .collect()
+    };
+    Some(RangeInventory {
+        key: key.clone(),
+        manifests: digests(&inventory.manifest_digests),
+        roots: digests(&inventory.root_manifests),
+        documents: digests(&inventory.document_digests),
+        bindings: inventory
+            .artifact_bindings
+            .iter()
+            .filter_map(|(artifact, manifest)| Some((artifact.clone(), hex32(manifest)?)))
+            .collect(),
+        read_permits: inventory.available_read_permits,
+        buffer_bytes: inventory.available_buffer_bytes,
+        draining: inventory.draining,
+        generation: inventory.generation,
+        sequence: inventory.sequence,
+        valid_until_ms: inventory
+            .sampled_at_ms
+            .saturating_add(i64::from(inventory.valid_for_secs.min(120)) * 1000),
+    })
+}
+
 /// The 32 bytes of a 64-digit hex digest.
 fn hex32(text: &str) -> Option<[u8; 32]> {
     if text.len() != 64 {
@@ -881,7 +975,11 @@ fn build_snapshot(entry: &NodeEntry) -> Option<NodeSnapshot> {
         }
     }
     Some(NodeSnapshot {
+        live: entry.live,
         placeable: entry.live && !host.draining,
+        operator_drain: state
+            .host()
+            .is_some_and(|host| host.drain_progress != DrainProgress::Open),
         free: free_of(inventory, state),
         pressure: host.pressure,
         traffic_degraded: host.traffic_degraded,
@@ -897,6 +995,7 @@ fn build_snapshot(entry: &NodeEntry) -> Option<NodeSnapshot> {
         capacity_revision: state.totals().map_or(0, |totals| totals.capacity_revision),
         host_memory: host.host_memory,
         warm_stock,
+        refusals: Arc::clone(&entry.refusals),
         ..snapshot
     })
 }

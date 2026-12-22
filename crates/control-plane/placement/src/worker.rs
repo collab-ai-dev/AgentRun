@@ -2,44 +2,52 @@
 //! each admitted node, the fact applier, the engine's turns, the dispatch tasks, and the step of
 //! the create boundary that turns a create into a placed sandbox.
 //!
-//! The engine and the fact applier share the node view under one lock. The engine runs one
-//! turn at a time: it applies answers and dispatch results (bounded), handles commands
-//! (bounded), then, where a tick or an arrival woke it, runs one round. A dispatch task calls
-//! its node and waits for its answer up to the call timeout, so a node that does not answer
-//! holds one task and one grant, and no other create waits for it.
+//! One task owns the engine, and no lock is around it. It runs one turn at a time: it applies
+//! answers and dispatch results (bounded), takes what came in at the door, then, where a tick or
+//! an arrival woke it, runs one round. The view is shared with whoever applies the nodes'
+//! reports: the engine locks it for one result at a time and for the first half of a round, and
+//! grants without it. Each grant is a task of its own, which chooses the node, tells the engine,
+//! calls the node and waits for its answer up to the call timeout, so a node that does not
+//! answer holds one task and one grant, and no other create waits for it.
+//!
+//! Handlers read what the last round published.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agentrun_identity::{OperationId, SchedulerInstanceId};
 use agentrun_placement_wire::placement::v1 as wire;
 use agentrun_scheduling::{
-    DomainId, MAX_ANSWERS_PER_TURN, MAX_COMMANDS_PER_TURN, NODE_MAILBOX_CAPACITY, NodeKey,
-    PlacementSettings, Round, TenantTerms, Turn, UnixMs, WaitTicket, Wake, WarmKeyText,
-    engine_ready,
+    DomainId, MAX_ANSWERS_PER_TURN, NODE_MAILBOX_CAPACITY, NodeKey, PlacementSettings, Round,
+    TenantTerms, Turn, UnixMs, WaitTicket, Wake, WarmKeyText, engine_ready,
 };
 use ahash::{AHashMap, AHashSet};
-use parking_lot::Mutex;
-use tokio::sync::{Notify, mpsc, oneshot};
+use arc_swap::ArcSwap;
+use parking_lot::{Mutex, MutexGuard};
+use snafu::ResultExt;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::board::FaultBoard;
 use crate::channel::{ChannelSession, Inbound};
+use crate::choice::{Choice, Order};
 use crate::claims::InFlightClaims;
 use crate::client::{CallOutcome, Keyring, NodeClient, NodeDialer, NodeTarget, dial_error};
+use crate::create::Create;
+use crate::door::{Door, Left};
 use crate::engine::{
     Context, DispatchResult, Effect, NodeEvent, Outcome, PlaceRequest, PlacementEngine, Reason,
-    TicketsOutcome, Unplaceable,
+    TicketsOutcome, Unplaceable, Unsent,
 };
-use crate::error::{ChannelEndedSnafu, Result};
-use crate::metrics::{PLACEMENT_METRICS, Resync, TurnPart};
+use crate::error::{ChannelEndedSnafu, Result, SchedulingSnafu};
+use crate::metrics::{PLACEMENT_METRICS, Requeue, Resync, TurnPart};
 use crate::redeem::{Redeem, Redemption};
-use crate::view::{Applied, NodeView, Pulse};
+use crate::view::{Applied, NodeList, NodeView, Pulse, RangeInventory};
 use crate::wait::{OfferWait, WaitEvent, WaitStep};
-use agentrun_fact_wire::{DrainProgress, FactEvent, FactPayload};
+use agentrun_fact_wire::{FactEvent, FactPayload};
 use agentrun_placement_wire::convert::Offer;
 
 /// How long a caller whose time ended waits for the engine to say what its create left.
@@ -200,14 +208,6 @@ enum Turned {
     Event(Box<NodeEvent>),
 }
 
-#[derive(Debug)]
-enum EngineCommand {
-    /// The caller left.
-    Cancel(OperationId),
-    /// The caller's time ended, and it waits to hear what the create left.
-    Expire(OperationId),
-}
-
 struct Connection<S> {
     /// Where the node was dialled: another address is dialled anew.
     address: String,
@@ -217,16 +217,61 @@ struct Connection<S> {
     task: JoinHandle<()>,
 }
 
-struct Core {
-    view: NodeView,
-    engine: PlacementEngine,
-    last_turn: UnixMs,
-    last_round: UnixMs,
+/// The view behind its lock. Only the engine's task, whoever applies reports and the supervisor
+/// take it, each for one node or for the first half of a round.
+struct SharedView(Mutex<NodeView>);
+
+impl SharedView {
+    fn lock(&self) -> MutexGuard<'_, NodeView> {
+        self.0.lock()
+    }
+
+    /// Runs `with` under the lock and hands it on: an applier takes it so often that whoever
+    /// waits beside it would wait long.
+    fn with<R>(&self, with: impl FnOnce(&mut NodeView) -> R) -> R {
+        let mut view = self.0.lock();
+        let result = with(&mut view);
+        MutexGuard::unlock_fair(view);
+        result
+    }
+}
+
+/// What handlers read: the state of the last round, and whether the engine turns.
+struct Published {
+    nodes: ArcSwap<NodeList>,
+    ranges: ArcSwap<Arc<[Arc<RangeInventory>]>>,
+    live: AtomicUsize,
+    last_turn: AtomicU64,
+}
+
+impl Published {
+    fn node(&self, key: &NodeKey) -> Option<Arc<agentrun_scheduling::NodeSnapshot>> {
+        let nodes = self.nodes.load();
+        let index = nodes.binary_search_by(|node| node.key.cmp(key)).ok()?;
+        Some(Arc::clone(&nodes[index]))
+    }
+}
+
+/// Closes the door when its task ends, however it ends: the engine's charges end with it, so it
+/// is not started again in place, and the replica stops being ready.
+struct Closes<D: NodeDialer>(Arc<Shared<D>>);
+
+impl<D: NodeDialer> Drop for Closes<D> {
+    fn drop(&mut self) {
+        self.0.door.close();
+        self.0.published.last_turn.store(0, Ordering::Release);
+        self.0.published.live.store(0, Ordering::Release);
+        if std::thread::panicking() {
+            tracing::error!("the placement engine ended by a panic; the replica must be replaced");
+        }
+    }
 }
 
 struct Shared<D: NodeDialer> {
     config: WorkerConfig,
-    core: Mutex<Core>,
+    view: SharedView,
+    door: Door,
+    published: Published,
     board: FaultBoard,
     claims: InFlightClaims,
     dialer: D,
@@ -236,13 +281,44 @@ struct Shared<D: NodeDialer> {
     strays: Option<Arc<dyn Strays>>,
     connections: Mutex<BTreeMap<NodeKey, Connection<D::Service>>>,
     dialing: Mutex<BTreeSet<NodeKey>>,
-    waiters: Mutex<AHashMap<OperationId, oneshot::Sender<Outcome>>>,
     routes: Mutex<Routes>,
     results: mpsc::UnboundedSender<Turned>,
-    commands: mpsc::UnboundedSender<EngineCommand>,
-    arrival: Notify,
     epoch: AtomicU64,
-    applier_running: AtomicBool,
+}
+
+impl<D: NodeDialer> Shared<D> {
+    fn new(
+        config: WorkerConfig,
+        parts: WorkerParts<D>,
+    ) -> (Arc<Self>, mpsc::UnboundedReceiver<Turned>) {
+        let view = NodeView::new(config.domain.clone(), config.settings.node_silent_beats);
+        let (results, heard) = mpsc::unbounded_channel();
+        let now = parts.clock.now();
+        let shared = Arc::new(Shared {
+            view: SharedView(Mutex::new(view)),
+            door: Door::new(),
+            published: Published {
+                nodes: ArcSwap::from_pointee(Arc::from([])),
+                ranges: ArcSwap::from_pointee(Arc::from([])),
+                live: AtomicUsize::new(0),
+                last_turn: AtomicU64::new(now.0),
+            },
+            board: FaultBoard::new(),
+            claims: InFlightClaims::new(),
+            dialer: parts.dialer,
+            keyring: parts.keyring,
+            membership: parts.membership,
+            clock: parts.clock,
+            strays: parts.strays,
+            connections: Mutex::new(BTreeMap::new()),
+            dialing: Mutex::new(BTreeSet::new()),
+            routes: Mutex::new(Routes::default()),
+            results,
+            epoch: AtomicU64::new(0),
+            config,
+        });
+        (shared, heard)
+    }
 }
 
 /// The placement worker.
@@ -308,36 +384,11 @@ impl<D: NodeDialer> PlacementWorker<D> {
     pub fn start(config: WorkerConfig, parts: WorkerParts<D>) -> Result<Self> {
         let engine =
             PlacementEngine::new(config.settings, config.scheduler, config.domain.clone())?;
-        let view = NodeView::new(config.domain.clone(), config.settings.node_silent_beats);
-        let (results, results_rx) = mpsc::unbounded_channel();
-        let (commands, commands_rx) = mpsc::unbounded_channel();
-        let now = parts.clock.now();
-        let shared = Arc::new(Shared {
-            core: Mutex::new(Core {
-                view,
-                engine,
-                last_turn: now,
-                last_round: now,
-            }),
-            board: FaultBoard::new(),
-            claims: InFlightClaims::new(),
-            dialer: parts.dialer,
-            keyring: parts.keyring,
-            membership: parts.membership,
-            clock: parts.clock,
-            strays: parts.strays,
-            connections: Mutex::new(BTreeMap::new()),
-            dialing: Mutex::new(BTreeSet::new()),
-            waiters: Mutex::new(AHashMap::new()),
-            routes: Mutex::new(Routes::default()),
-            results,
-            commands,
-            arrival: Notify::new(),
-            epoch: AtomicU64::new(0),
-            applier_running: AtomicBool::new(true),
-            config,
-        });
-        let engine_task = tokio::spawn(engine_loop(Arc::clone(&shared), results_rx, commands_rx));
+        let (shared, results) = Shared::new(config, parts);
+        // The guard goes in with the task: one that ends before its first turn closes the door
+        // too.
+        let closes = Closes(Arc::clone(&shared));
+        let engine_task = tokio::spawn(engine_loop(closes, engine, results));
         let supervisor = tokio::spawn(supervise(Arc::clone(&shared)));
         Ok(PlacementWorker {
             shared,
@@ -345,59 +396,60 @@ impl<D: NodeDialer> PlacementWorker<D> {
         })
     }
 
-    /// Installs a tenant's terms.
+    /// Installs a tenant's terms, for the next create on.
     pub fn set_terms(&self, tenant: agentrun_identity::TenantId, terms: TenantTerms) -> Result<()> {
-        self.shared.core.lock().engine.set_terms(tenant, terms)
+        let terms = terms.validate().context(SchedulingSnafu)?;
+        self.shared.door.set_terms(tenant, terms);
+        Ok(())
     }
 
-    /// Whether the worker is ready: its engine turned lately, its applier runs, and one admitted
-    /// node is live.
+    /// Whether the worker is ready: its engine turned lately, and one admitted node was live in
+    /// its last round.
     pub fn is_ready(&self) -> bool {
-        let now = self.shared.clock.now();
-        let core = self.shared.core.lock();
-        let live = core
-            .view
-            .membership()
-            .iter()
-            .any(|node| core.view.is_live(node));
-        live && engine_ready(
-            core.last_turn,
-            now,
-            self.shared.config.settings.round_interval_ms,
-            self.shared.applier_running.load(Ordering::Acquire),
-        )
+        let published = &self.shared.published;
+        published.live.load(Ordering::Acquire) > 0
+            && engine_ready(
+                UnixMs(published.last_turn.load(Ordering::Acquire)),
+                self.shared.clock.now(),
+                self.shared.config.settings.round_interval_ms,
+                true,
+            )
     }
 
     /// The warm stock of `tenant` each live, undrained node last reported, by key.
     pub fn warm_stock(&self, tenant: agentrun_identity::TenantId) -> Vec<WarmHeld> {
         let now = self.shared.clock.now();
-        warm_held(&self.shared.core.lock().view, tenant, now)
+        self.shared.view.with(|view| warm_held(view, tenant, now))
     }
 
     /// Counts one sandbox this replica took of `held`, stock of `tenant` that
     /// [`PlacementWorker::warm_stock`] answered, until its node reports it gone.
     pub fn stock_taken(&self, tenant: agentrun_identity::TenantId, held: &WarmHeld) {
         let now = self.shared.clock.now();
-        let core = self.shared.core.lock();
-        count_take(&core.view, &self.shared.claims, tenant, held, now);
+        self.shared
+            .view
+            .with(|view| count_take(view, &self.shared.claims, tenant, held, now));
     }
 
-    /// Whether the operator's drain of `node` holds, as its live stream last stated; none where
-    /// the worker holds no live stream of it.
+    /// Whether the operator's drain of `node` held in the last round, as its live stream stated
+    /// it; none where the worker holds no live stream of it.
     pub fn operator_drain(&self, node: &NodeKey) -> Option<bool> {
-        let core = self.shared.core.lock();
-        operator_drain(&core.view, node)
+        self.shared
+            .published
+            .node(node)
+            .filter(|node| node.live)
+            .map(|node| node.operator_drain)
     }
 
-    /// The facts of each opened node of the view, as a round reads them: its liveness, free
-    /// room, origins and holdings.
-    pub fn node_facts(&self) -> Vec<Arc<agentrun_scheduling::NodeSnapshot>> {
-        self.shared.core.lock().view.nodes()
+    /// The facts of each opened node of the view in the last round: its liveness, free room,
+    /// origins and holdings. In the order of the nodes' keys.
+    pub fn node_facts(&self) -> NodeList {
+        Arc::clone(&self.shared.published.nodes.load())
     }
 
-    /// The provider inventory each opened node of the view last stated.
-    pub fn range_inventories(&self) -> Vec<crate::view::RangeInventory> {
-        self.shared.core.lock().view.range_inventories()
+    /// The provider inventory each opened node of the view had stated by the last round.
+    pub fn range_inventories(&self) -> Arc<[Arc<RangeInventory>]> {
+        Arc::clone(&self.shared.published.ranges.load())
     }
 
     /// The nodes the worker holds a channel to.
@@ -413,8 +465,10 @@ impl<D: NodeDialer> PlacementWorker<D> {
     /// The create boundary's placement step: queues the create, and answers the placed sandbox
     /// or why it was not placed. A caller that stops waiting cancels the operation.
     pub async fn place(&self, request: PlaceRequest) -> Outcome {
-        let (waiter, _guard) = self.submit(request)?;
-        waiter.await.unwrap_or_else(|_| stopped())
+        let (waiter, guard) = self.submit(request)?;
+        let outcome = waiter.await;
+        guard.answered();
+        outcome.unwrap_or_else(|_| stopped())
     }
 
     /// [`PlacementWorker::place`] for at most `wait`. Past it the answer says what the create may
@@ -423,6 +477,7 @@ impl<D: NodeDialer> PlacementWorker<D> {
         let deadline = tokio::time::Instant::now() + wait;
         let (mut waiter, guard) = self.submit(request)?;
         if let Ok(outcome) = tokio::time::timeout_at(deadline, &mut waiter).await {
+            guard.answered();
             return outcome.unwrap_or_else(|_| stopped());
         }
         guard.expire();
@@ -436,25 +491,17 @@ impl<D: NodeDialer> PlacementWorker<D> {
     fn submit(
         &self,
         request: PlaceRequest,
-    ) -> std::result::Result<(oneshot::Receiver<Outcome>, CancelOnDrop), Unplaceable> {
+    ) -> std::result::Result<(oneshot::Receiver<Outcome>, Leaves<D>), Unplaceable> {
         let operation = request.operation;
-        let (tx, rx) = oneshot::channel();
-        let now = self.shared.clock.now();
-        {
-            // The waiter enters with its operation: a second submission of the operation is
-            // refused before it can touch the first one's.
-            let mut core = self.shared.core.lock();
-            core.engine
-                .submit(request, now)
-                .map_err(Unplaceable::before_any_attempt)?;
-            self.shared.waiters.lock().insert(operation, tx);
-        }
-        self.shared.arrival.notify_one();
+        // Checked and digested here, on the caller's task, before any lock.
+        let waiter = Create::new(request, self.shared.clock.now())
+            .and_then(|create| self.shared.door.submit(create))
+            .map_err(Unplaceable::before_any_attempt)?;
         Ok((
-            rx,
-            CancelOnDrop {
+            waiter,
+            Leaves {
                 operation,
-                commands: self.shared.commands.clone(),
+                shared: Arc::clone(&self.shared),
                 armed: true,
             },
         ))
@@ -517,36 +564,30 @@ fn warm_held(view: &NodeView, tenant: agentrun_identity::TenantId, now: UnixMs) 
     held
 }
 
-/// Whether the operator's drain of `node` holds in `view`; none where it is not live there or
-/// has stated no host facts.
-fn operator_drain(view: &NodeView, node: &NodeKey) -> Option<bool> {
-    let host = view
-        .is_live(node)
-        .then(|| view.state(node))
-        .flatten()?
-        .host()?;
-    Some(host.drain_progress != DrainProgress::Open)
-}
-
-/// Cancels an operation whose caller stopped waiting.
-struct CancelOnDrop {
+/// Tells the door when a caller stops waiting, however it stops.
+struct Leaves<D: NodeDialer> {
     operation: OperationId,
-    commands: mpsc::UnboundedSender<EngineCommand>,
+    shared: Arc<Shared<D>>,
     armed: bool,
 }
 
-impl CancelOnDrop {
+impl<D: NodeDialer> Leaves<D> {
     /// The caller's time ended: the engine ends the operation and answers what it left.
     fn expire(mut self) {
         self.armed = false;
-        let _ = self.commands.send(EngineCommand::Expire(self.operation));
+        self.shared.door.leave(self.operation, Left::Expired);
+    }
+
+    /// The caller has its answer.
+    fn answered(mut self) {
+        self.armed = false;
     }
 }
 
-impl Drop for CancelOnDrop {
+impl<D: NodeDialer> Drop for Leaves<D> {
     fn drop(&mut self) {
         if self.armed {
-            let _ = self.commands.send(EngineCommand::Cancel(self.operation));
+            self.shared.door.leave(self.operation, Left::Cancelled);
         }
     }
 }
@@ -566,7 +607,7 @@ async fn supervise<D: NodeDialer>(shared: Arc<Shared<D>>) {
 async fn supervise_once<D: NodeDialer>(shared: &Arc<Shared<D>>) {
     let targets = shared.membership.admitted();
     let keys: BTreeSet<NodeKey> = targets.iter().map(|target| target.key.clone()).collect();
-    let gone = shared.core.lock().view.set_membership(keys.clone());
+    let gone = shared.view.with(|view| view.set_membership(keys));
     // Detach a node that left, changed its incarnation, or is reached elsewhere now.
     let mut stale: BTreeSet<NodeKey> = gone.into_iter().collect();
     {
@@ -607,7 +648,7 @@ fn close<D: NodeDialer>(shared: &Shared<D>, key: &NodeKey) {
 }
 
 fn detached<D: NodeDialer>(shared: &Shared<D>, key: &NodeKey) {
-    shared.core.lock().view.detach(key);
+    shared.view.with(|view| view.detach(key));
     shared.board.forget(&key.node_id);
     shared.claims.forget(key);
     shared.routes.lock().channel_ended(key);
@@ -648,10 +689,8 @@ async fn connect<D: NodeDialer>(shared: &Arc<Shared<D>>, target: NodeTarget) -> 
     };
     let (mailbox, mailbox_rx) = mpsc::channel(NODE_MAILBOX_CAPACITY);
     let pulse = shared
-        .core
-        .lock()
         .view
-        .attach(target.key.clone(), shared.clock.now());
+        .with(|view| view.attach(target.key.clone(), shared.clock.now()));
     // The loop starts once its connection is registered, so its end always finds it.
     let (registered, registered_rx) = oneshot::channel();
     let task = tokio::spawn(channel_loop(
@@ -838,14 +877,13 @@ fn apply_fact<D: NodeDialer>(
     outbound: &mpsc::Sender<wire::SchedulerFrame>,
     now: UnixMs,
 ) -> Result<()> {
-    let mut core = shared.core.lock();
-    let applied = core.view.apply(key, payload, now)?;
+    let mut view = shared.view.lock();
+    let applied = view.apply(key, payload, now)?;
     match applied {
         Applied::Applied(FactEvent::Gap(_)) => {
             let silent = u64::from(shared.config.settings.node_silent_beats)
-                .saturating_mul(core.view.beat_ms(key).unwrap_or(5_000));
-            if core
-                .view
+                .saturating_mul(view.beat_ms(key).unwrap_or(5_000));
+            if view
                 .gap_since(key)
                 .is_some_and(|since| now.since(since) >= silent)
             {
@@ -854,8 +892,8 @@ fn apply_fact<D: NodeDialer>(
                 }
                 .fail();
             }
-            let first = core.view.gap_since(key) == Some(now);
-            drop(core);
+            let first = view.gap_since(key) == Some(now);
+            drop(view);
             if first {
                 PLACEMENT_METRICS
                     .state_resyncs_total
@@ -865,13 +903,12 @@ fn apply_fact<D: NodeDialer>(
             }
         }
         Applied::Applied(FactEvent::State(changes)) => {
-            if let Some(state) = core.view.state(key) {
+            if let Some(state) = view.state(key) {
                 shared.claims.settle_takes(key, state.state_seq());
             }
             // A report that fails the scheduler's checks detaches the node.
-            let problem = core.view.inventory(key).and_then(|inventory| {
-                core.view
-                    .state(key)
+            let problem = view.inventory(key).and_then(|inventory| {
+                view.state(key)
                     .and_then(|state| state.check(&inventory.allocatable))
             });
             if let Some(problem) = problem {
@@ -882,7 +919,7 @@ fn apply_fact<D: NodeDialer>(
                 .fail();
             }
             if changes.full {
-                drop(core);
+                drop(view);
                 let _ = shared
                     .results
                     .send(Turned::Event(Box::new(NodeEvent::Attached {
@@ -898,112 +935,154 @@ fn apply_fact<D: NodeDialer>(
 // ---- The engine's turns.
 
 async fn engine_loop<D: NodeDialer>(
-    shared: Arc<Shared<D>>,
+    closes: Closes<D>,
+    mut engine: PlacementEngine,
     mut results: mpsc::UnboundedReceiver<Turned>,
-    mut commands: mpsc::UnboundedReceiver<EngineCommand>,
 ) {
+    let shared = &closes.0;
     let interval = Duration::from_millis(shared.config.settings.round_interval_ms);
     let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut pending_results: Vec<Turned> = Vec::new();
-    let mut pending_commands: Vec<EngineCommand> = Vec::new();
+    let mut last_round = shared.clock.now();
+    let mut pending: VecDeque<Turned> = VecDeque::new();
     loop {
         let mut wake = Wake::default();
         tokio::select! {
-            _ = tick.tick() => wake.tick = true,
-            () = shared.arrival.notified() => wake.arrival = true,
+            // A caller that left, then what came of the dispatches: both free room for the
+            // creates that wait.
+            biased;
+            () = shared.door.leaving.notified() => {}
             turned = results.recv() => match turned {
-                Some(turned) => pending_results.push(turned),
+                Some(turned) => pending.push_back(turned),
                 None => break,
             },
-            command = commands.recv() => match command {
-                Some(command) => pending_commands.push(command),
-                None => break,
-            },
+            () = shared.door.arrival.notified() => wake.arrival = true,
+            _ = tick.tick() => wake.tick = true,
         }
-        while pending_results.len() < MAX_ANSWERS_PER_TURN * 2 {
+        while pending.len() < MAX_ANSWERS_PER_TURN * 2 {
             match results.try_recv() {
-                Ok(turned) => pending_results.push(turned),
+                Ok(turned) => pending.push_back(turned),
                 Err(_) => break,
             }
         }
-        while let Ok(command) = commands.try_recv() {
-            pending_commands.push(command);
-        }
         PLACEMENT_METRICS
             .result_backlog_largest
-            .record(i64::try_from(pending_results.len() + results.len()).unwrap_or(i64::MAX));
-        let now = shared.clock.now();
-        let mut part = Instant::now();
-        let mut observe = |of: TurnPart| {
-            let ended = Instant::now();
-            PLACEMENT_METRICS
-                .turn_seconds
-                .with(of)
-                .observe_duration(ended.duration_since(part));
-            part = ended;
-        };
-        let effects = {
-            let mut core = shared.core.lock();
-            let due = Round::is_due(
-                core.last_round,
-                now,
-                shared.config.settings.round_interval_ms,
-                wake.arrival,
-            );
-            let plan = Turn::plan(
-                pending_results.len(),
-                pending_commands.len(),
-                Wake {
-                    tick: wake.tick || due,
-                    arrival: wake.arrival,
-                },
-            );
-            let core = &mut *core;
+            .record(i64::try_from(pending.len() + results.len()).unwrap_or(i64::MAX));
+        turn(shared, &mut engine, &mut pending, &mut last_round, wake);
+    }
+}
+
+/// One turn of the engine.
+fn turn<D: NodeDialer>(
+    shared: &Arc<Shared<D>>,
+    engine: &mut PlacementEngine,
+    pending: &mut VecDeque<Turned>,
+    last_round: &mut UnixMs,
+    wake: Wake,
+) {
+    let now = shared.clock.now();
+    let mut part = Instant::now();
+    let mut observe = |of: TurnPart| {
+        let ended = Instant::now();
+        PLACEMENT_METRICS
+            .turn_seconds
+            .with(of)
+            .observe_duration(ended.duration_since(part));
+        part = ended;
+    };
+    let due = Round::is_due(
+        *last_round,
+        now,
+        shared.config.settings.round_interval_ms,
+        wake.arrival,
+    );
+    let plan = Turn::plan(
+        pending.len(),
+        0,
+        Wake {
+            tick: wake.tick || due,
+            arrival: wake.arrival,
+        },
+    );
+    for turned in pending.drain(..plan.answers) {
+        // One lock for each: a full turn of results holds up no report for longer than one of
+        // them takes.
+        shared.view.with(|view| {
             let mut ctx = Context {
-                view: &mut core.view,
+                view,
                 board: &shared.board,
                 claims: &shared.claims,
             };
-            for turned in pending_results.drain(..plan.answers) {
-                match turned {
-                    Turned::Result(result) => core.engine.apply_result(*result, &mut ctx, now),
-                    Turned::Event(event) => core.engine.apply_event(*event, &mut ctx, now),
-                }
+            match turned {
+                Turned::Result(result) => engine.apply_result(*result, &mut ctx, now),
+                Turned::Event(event) => engine.apply_event(*event, &mut ctx, now),
             }
-            observe(TurnPart::Results);
-            for command in pending_commands.drain(..plan.commands.min(MAX_COMMANDS_PER_TURN)) {
-                match command {
-                    EngineCommand::Cancel(operation) => core.engine.cancel(operation, now),
-                    EngineCommand::Expire(operation) => core.engine.expire(operation, now),
-                }
-            }
-            observe(TurnPart::Commands);
-            if plan.round && due {
-                if let Err(error) = core.engine.round(&mut ctx, now) {
-                    tracing::error!(%error, "a placement round failed");
-                }
-                core.last_round = now;
-                PLACEMENT_METRICS
-                    .live_nodes_lowest
-                    .record(i64::try_from(core.view.live_nodes()).unwrap_or(i64::MAX));
-            }
-            core.last_turn = now;
-            observe(TurnPart::Admission);
-            if core.engine.take_wake()
-                || !pending_results.is_empty()
-                || !pending_commands.is_empty()
-            {
-                shared.arrival.notify_one();
-            }
-            core.engine.take_effects()
-        };
-        for effect in effects {
-            carry_out(&shared, effect);
-        }
-        observe(TurnPart::Other);
+        });
     }
-    shared.applier_running.store(false, Ordering::Release);
+    observe(TurnPart::Results);
+
+    let came_in = shared.door.take();
+    for (tenant, terms) in came_in.terms {
+        if let Err(error) = engine.set_terms(tenant, terms) {
+            tracing::error!(%tenant, %error, "a tenant's terms were not installed");
+        }
+    }
+    for create in came_in.creates {
+        engine.enter(create, now);
+    }
+    for (operation, how) in came_in.left {
+        match how {
+            Left::Cancelled => engine.cancel(operation, now),
+            Left::Expired => engine.expire(operation, now),
+        }
+    }
+    observe(TurnPart::Commands);
+
+    if plan.round && due {
+        let cell = shared.view.with(|view| {
+            let mut ctx = Context {
+                view,
+                board: &shared.board,
+                claims: &shared.claims,
+            };
+            let cell = engine.look(&mut ctx, now);
+            publish(&shared.published, view);
+            cell
+        });
+        if let Err(error) = engine.admit(cell, &shared.board, &shared.claims, now) {
+            tracing::error!(%error, "a placement round failed");
+        }
+        *last_round = now;
+        PLACEMENT_METRICS.live_nodes_lowest.record(
+            i64::try_from(shared.published.live.load(Ordering::Acquire)).unwrap_or(i64::MAX),
+        );
+    }
+    shared.published.last_turn.store(now.0, Ordering::Release);
+    observe(TurnPart::Admission);
+
+    // The door hears first: a caller answered below may be back at once.
+    shared.door.tell_loads(engine.take_loads());
+    shared.door.forget(&engine.take_forgotten());
+    if engine.take_wake() || !pending.is_empty() {
+        shared.door.arrival.notify_one();
+    }
+    for effect in engine.take_effects() {
+        carry_out(shared, effect);
+    }
+    observe(TurnPart::Other);
+}
+
+/// Publishes what a round looked at, where it is not what was published before.
+fn publish(published: &Published, view: &mut NodeView) {
+    let nodes = view.nodes();
+    if !Arc::ptr_eq(&nodes, &published.nodes.load()) {
+        published.nodes.store(Arc::new(nodes));
+    }
+    let ranges = view.range_inventories();
+    if !Arc::ptr_eq(&ranges, &published.ranges.load()) {
+        published.ranges.store(Arc::new(ranges));
+    }
+    published.live.store(view.live_nodes(), Ordering::Release);
 }
 
 fn client_of<D: NodeDialer>(shared: &Shared<D>, node: &NodeKey) -> Option<NodeClient<D::Service>> {
@@ -1022,21 +1101,43 @@ fn mailbox_of<D: NodeDialer>(shared: &Shared<D>, node: &NodeKey) -> Option<mpsc:
         .map(|connection| connection.mailbox.clone())
 }
 
-fn carry_out<D: NodeDialer>(shared: &Arc<Shared<D>>, effect: Effect) {
-    match effect {
-        Effect::Settle { operation, outcome } => {
-            if let Some(waiter) = shared.waiters.lock().remove(&operation) {
-                let _ = waiter.send(outcome);
-            }
-        }
-        Effect::TryCreate {
+/// Carries out one grant: chooses, tells the engine, sends.
+async fn dispatch<D: NodeDialer>(shared: Arc<Shared<D>>, order: Order) {
+    let (operation, dispatch) = (order.operation(), order.dispatch);
+    let mut end = Ending::new(
+        &shared,
+        Turned::Result(Box::new(DispatchResult::Unsent {
+            operation,
+            dispatch,
+            why: Unsent::Requeue(Requeue::ChannelEnded),
+            trials: Vec::new(),
+        })),
+    );
+    // The order goes with the choice: the node list is not held while a node is asked.
+    let choice = order.choose(&shared.board, &shared.claims, shared.clock.now());
+    if choice.then.is_some() && shared.door.has_left(operation) {
+        let unsent = choice.withdraw(Requeue::ChannelEnded, &shared.claims);
+        end.with(Turned::Result(Box::new(unsent)));
+        return;
+    }
+    let Choice { told, then } = choice;
+    match then {
+        None => end.with(Turned::Result(Box::new(told))),
+        Some(Effect::TryCreate {
             operation,
             dispatch,
             node,
             request,
-        } => {
-            let mut end = Ending::new(
-                shared,
+        }) => {
+            // The way to the node before the attempt: without one nothing was sent.
+            let Some(client) = client_of(&shared, &node) else {
+                let unsent =
+                    Choice { told, then: None }.withdraw(Requeue::ChannelEnded, &shared.claims);
+                end.with(Turned::Result(Box::new(unsent)));
+                return;
+            };
+            end.first(
+                Turned::Result(Box::new(told)),
                 Turned::Result(Box::new(DispatchResult::Direct {
                     operation,
                     dispatch,
@@ -1044,31 +1145,27 @@ fn carry_out<D: NodeDialer>(shared: &Arc<Shared<D>>, effect: Effect) {
                     outcome: no_answer(&node),
                 })),
             );
-            let shared = Arc::clone(shared);
-            tokio::spawn(async move {
-                let mut request = *request;
-                let not_after = UnixMs(request.not_after_unix_ms);
-                request.budget_ms = not_after.since(shared.clock.now());
-                let outcome = match client_of(&shared, &node) {
-                    Some(client) => client.try_create(request).await,
-                    None => CallOutcome::NotSent,
-                };
-                end.with(Turned::Result(Box::new(DispatchResult::Direct {
-                    operation,
-                    dispatch,
-                    node,
-                    outcome,
-                })));
-            });
+            let mut request = *request;
+            let not_after = UnixMs(request.not_after_unix_ms);
+            request.budget_ms = not_after.since(shared.clock.now());
+            let outcome = client.try_create(request).await;
+            end.with(Turned::Result(Box::new(DispatchResult::Direct {
+                operation,
+                dispatch,
+                node,
+                outcome,
+            })));
         }
-        Effect::Tickets {
+        Some(Effect::Tickets {
             operation,
             dispatch,
             tickets,
             redeem,
             reprobe_ms,
-        } => {
+        }) => {
             let (sender, receiver) = mpsc::channel(WAIT_MAILBOX);
+            // The wait is open before the engine knows of it, so the engine's word to end it
+            // finds it.
             shared.routes.lock().open(
                 operation,
                 Route {
@@ -1080,23 +1177,43 @@ fn carry_out<D: NodeDialer>(shared: &Arc<Shared<D>>, effect: Effect) {
                     sender,
                 },
             );
-            let wait = TicketDispatch {
-                end: Ending::new(
-                    shared,
-                    Turned::Result(Box::new(DispatchResult::Tickets {
-                        operation,
-                        dispatch,
-                        outcome: TicketsOutcome::Aborted,
-                    })),
-                ),
-                shared: Arc::clone(shared),
+            end.first(
+                Turned::Result(Box::new(told)),
+                Turned::Result(Box::new(DispatchResult::Tickets {
+                    operation,
+                    dispatch,
+                    outcome: TicketsOutcome::Aborted,
+                })),
+            );
+            TicketDispatch {
+                end,
+                shared,
                 operation,
                 dispatch,
                 tickets,
                 redeem,
                 reprobe_ms,
-            };
-            tokio::spawn(wait.run(receiver));
+            }
+            .run(receiver)
+            .await;
+        }
+        Some(effect) => {
+            tracing::error!(
+                ?effect,
+                "a choice sends a create or tickets, and nothing else"
+            );
+        }
+    }
+}
+
+fn carry_out<D: NodeDialer>(shared: &Arc<Shared<D>>, effect: Effect) {
+    match effect {
+        Effect::Settle { operation, outcome } => shared.door.settle(operation, outcome),
+        Effect::Dispatch(order) => {
+            tokio::spawn(dispatch(Arc::clone(shared), *order));
+        }
+        Effect::TryCreate { .. } | Effect::Tickets { .. } => {
+            tracing::error!(?effect, "only a dispatch sends");
         }
         Effect::Query { node, operation } => {
             let mut end = Ending::new(
@@ -1192,6 +1309,12 @@ impl Ending {
     fn with(&mut self, turned: Turned) {
         self.turned = None;
         let _ = self.results.send(turned);
+    }
+
+    /// What the engine hears now, and what it hears if the task then ends without another word.
+    fn first(&mut self, now: Turned, unless_told: Turned) {
+        let _ = self.results.send(now);
+        self.turned = Some(unless_told);
     }
 
     /// What the engine hears if the task ends without another word.

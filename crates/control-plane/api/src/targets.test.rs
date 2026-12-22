@@ -48,7 +48,10 @@ fn stated(
         key: NodeKey::new(node.node_id.clone(), InstanceId::from_uuid(node.instance)),
         domain: DomainId::default_domain(),
         kind: None,
+        tag: agentrun_identity::NodeTag::from_value(1).unwrap(),
+        live: true,
         placeable: true,
+        operator_drain: false,
         capabilities: Vec::new(),
         cpu_templates: Vec::new(),
         restore_formats: Vec::new(),
@@ -70,6 +73,7 @@ fn stated(
         capacity_revision: 1,
         host_memory: None,
         warm_stock: BTreeMap::new(),
+        refusals: std::sync::Arc::default(),
     })
 }
 

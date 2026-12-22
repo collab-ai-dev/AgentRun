@@ -34,7 +34,10 @@ fn snapshot(id: &str) -> NodeSnapshot {
         key: key(id),
         domain: DomainId::default_domain(),
         kind: Some(NodeKind::Hardware),
+        tag: agentrun_identity::NodeTag::from_value(1).unwrap(),
+        live: true,
         placeable: true,
+        operator_drain: false,
         capabilities: vec!["backend.firecracker".to_owned(), "virt.hardware".to_owned()],
         cpu_templates: vec!["t2".to_owned()],
         restore_formats: vec![RestoreFormat {
@@ -64,6 +67,7 @@ fn snapshot(id: &str) -> NodeSnapshot {
         capacity_revision: 1,
         host_memory: None,
         warm_stock: BTreeMap::new(),
+        refusals: std::sync::Arc::default(),
     }
 }
 

@@ -7,6 +7,7 @@ use std::fmt;
 use agentrun_identity::TenantId;
 
 use crate::error::{Result, invalid};
+use crate::fair::EnqueueRefusal;
 use crate::resource::ResourceVector;
 use crate::value::UnixMs;
 
@@ -305,6 +306,17 @@ impl TenantTerms {
             TenantStanding::AtAdmittedLimit
         } else {
             TenantStanding::Open
+        }
+    }
+
+    /// Whether one more create of a tenant with `load` may be queued.
+    pub const fn admits(&self, load: TenantLoad) -> std::result::Result<(), EnqueueRefusal> {
+        if !self.accepts_queued(load.queued) {
+            Err(EnqueueRefusal::QueueFull)
+        } else if matches!(self.standing(load), TenantStanding::AtRunningLimit) {
+            Err(EnqueueRefusal::RunningLimit)
+        } else {
+            Ok(())
         }
     }
 

@@ -58,7 +58,7 @@ fn a_node_counts_once_its_stream_opened() {
     assert_eq!(totals.capacity.get("memory"), 256);
     assert_eq!(totals.headroom.get("memory"), 160);
     assert_eq!(totals.usage[&tenant(0)].get("sandbox"), 2);
-    assert_eq!(totals.observed()[&tenant(0)].1, 2);
+    assert_eq!(running_of(&totals.usage[&tenant(0)]), 2);
     let nodes = view.nodes();
     assert_eq!(nodes.len(), 1);
     assert!(nodes[0].placeable);
@@ -141,25 +141,28 @@ fn an_inventory_clears_refusal_memory_and_snapshots_are_shared() {
     let first = view.nodes();
     let second = view.nodes();
     assert!(Arc::ptr_eq(&first[0], &second[0]));
-    view.refusals_mut(&a).unwrap().remember(
-        &agentrun_scheduling::Refusal {
-            code: agentrun_scheduling::RejectionCode::StaticInfeasible,
-            subject: None,
-            holdings_revision: 0,
-        },
-        agentrun_scheduling::ShapeDigest([0; 16]),
-        agentrun_scheduling::WorkloadDigest([0; 16]),
-        first[0].revisions(),
-        UnixMs(0),
-    );
-    assert_eq!(view.refusals(&a).unwrap().len(), 1);
+    view.remember(&a, |memory| {
+        memory.remember(
+            &agentrun_scheduling::Refusal {
+                code: agentrun_scheduling::RejectionCode::StaticInfeasible,
+                subject: None,
+                holdings_revision: 0,
+            },
+            agentrun_scheduling::ShapeDigest([0; 16]),
+            agentrun_scheduling::WorkloadDigest([0; 16]),
+            first[0].revisions(),
+            UnixMs(0),
+        );
+    });
+    // The next list carries it; the one a dispatch holds stays as it was.
+    assert_eq!(view.nodes()[0].refusals.len(), 1);
+    assert!(first[0].refusals.is_empty());
     view.apply(
         &a,
         &FactPayload::inventory(testkit::inventory("node-a", 1)),
         UnixMs(1),
     )
     .unwrap();
-    assert!(view.refusals(&a).unwrap().is_empty());
     let third = view.nodes();
     assert!(!Arc::ptr_eq(&first[0], &third[0]));
     assert_eq!(*first[0], *third[0]);
@@ -542,4 +545,67 @@ fn a_node_s_stated_provider_inventory_is_indexed_until_it_withdraws_it() {
     view.apply(&a, &FactPayload::state(withdrawn), UnixMs(20))
         .unwrap();
     assert!(view.range_inventories().is_empty());
+}
+
+#[test]
+fn an_operator_s_drain_is_listed_only_as_its_operator_s() {
+    let mut view = testkit::open_view(1, 0, UnixMs(0));
+    let node = testkit::key("node-0", 1);
+    assert!(view.nodes()[0].live && !view.nodes()[0].operator_drain);
+
+    let mut report = testkit::full_report(2, 1, &[], &[]);
+    report.host = Some(testkit::host(true));
+    view.apply(&node, &FactPayload::state(report), UnixMs(1))
+        .unwrap();
+    assert!(view.nodes()[0].operator_drain && !view.nodes()[0].placeable);
+
+    // A fence of the node's own closes its admission, and is no operator's drain.
+    let mut fenced = testkit::full_report(3, 1, &[], &[]);
+    let mut host = testkit::host(false);
+    host.draining = true;
+    fenced.host = Some(host);
+    view.apply(&node, &FactPayload::state(fenced), UnixMs(2))
+        .unwrap();
+    assert!(!view.nodes()[0].operator_drain && !view.nodes()[0].placeable);
+}
+
+#[test]
+fn a_cell_names_each_tenant_whose_holdings_moved_once() {
+    let mut view = view();
+    let (a, b) = (key("node-a", 1), key("node-b", 1));
+    view.set_membership(members(&[a.clone(), b.clone()]));
+    assert!(view.cell().is_none(), "no node takes creates");
+    let one: &[(u32, u64)] = &[(testkit::SANDBOX, 1)];
+    let two: &[(u32, u64)] = &[(testkit::SANDBOX, 2)];
+    open(
+        &mut view,
+        &a,
+        full_report(1, 1, &[(1, tenant(0), one), (2, tenant(1), one)], &[]),
+        UnixMs(0),
+    );
+    open(
+        &mut view,
+        &b,
+        full_report(1, 1, &[(1, tenant(1), two)], &[]),
+        UnixMs(0),
+    );
+    let moved = |view: &mut NodeView| -> BTreeMap<TenantId, u32> {
+        view.cell()
+            .unwrap()
+            .moved
+            .iter()
+            .map(|(tenant, held)| (*tenant, running_of(held)))
+            .collect()
+    };
+    assert_eq!(
+        moved(&mut view),
+        BTreeMap::from([(tenant(0), 1), (tenant(1), 3)])
+    );
+    assert!(moved(&mut view).is_empty());
+    // A node that leaves takes what its tenants held with it, to nothing for one of them.
+    view.detach(&a);
+    assert_eq!(
+        moved(&mut view),
+        BTreeMap::from([(tenant(0), 0), (tenant(1), 2)])
+    );
 }

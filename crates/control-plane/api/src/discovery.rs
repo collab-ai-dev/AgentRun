@@ -8,6 +8,8 @@
 //! interest, rotated across the providers that qualify so equal providers share the readers; each
 //! hint expires with its statement, at most 125 s ahead.
 
+use std::sync::Arc;
+
 use agentrun_cp_placement::view::RangeInventory;
 use agentrun_internal_api::models as internal;
 use agentrun_scheduling::NodeKey;
@@ -34,7 +36,7 @@ pub fn key_of(entry: &NodeEntry) -> NodeKey {
 /// nodes `nodes`, at `now_ms`; `turn` rotates equal providers.
 pub fn hints(
     interests: &[internal::RangeDiscoveryInterest],
-    inventories: &[RangeInventory],
+    inventories: &[Arc<RangeInventory>],
     nodes: &[NodeEntry],
     caller: &NodeKey,
     now_ms: i64,
@@ -50,6 +52,7 @@ pub fn hints(
                 && inventory.valid_until_ms > now_ms
         })
         .filter_map(|inventory| {
+            let inventory = inventory.as_ref();
             let entry = nodes
                 .iter()
                 .find(|entry| entry.peer.is_some() && key_of(entry) == inventory.key)?;

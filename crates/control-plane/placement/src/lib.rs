@@ -6,6 +6,8 @@
 //!   generated tonic client and a transport trait ([`client::TlsDialer`] in production).
 //! - [`board`], [`claims`], [`acquisition`], [`sample`]: the fault board, the in-flight account,
 //!   shape pressure, and the sample and census of a create.
+//! - [`create`] and [`choice`]: a create with what is worked out from it once, and the choice of
+//!   where one dispatch of it goes; no I/O.
 //! - [`engine`]: the operation table, turns and rounds, and what each answer does; no I/O.
 //! - [`wait`] and [`redeem`]: the wait of one dispatch on its tickets, and what redeems the offer
 //!   it takes; no I/O.
@@ -16,8 +18,11 @@
 pub mod acquisition;
 pub mod board;
 pub mod channel;
+pub mod choice;
 pub mod claims;
 pub mod client;
+pub mod create;
+mod door;
 pub mod engine;
 mod error;
 pub mod metrics;

@@ -10,10 +10,11 @@ use std::time::Duration;
 
 use agentrun_cp_placement::client::{Keyring, NodeDialer, NodeTarget};
 use agentrun_cp_placement::engine::{Outcome, PlaceRequest, Reason, Unplaceable};
+use agentrun_cp_placement::view::{NodeList, RangeInventory};
 pub use agentrun_cp_placement::worker::WarmHeld;
 use agentrun_cp_placement::worker::{Membership, PlacementWorker, Strays};
 use agentrun_identity::{InstanceId, OperationId, SandboxId, TenantId};
-use agentrun_scheduling::{NodeKey, NodeSnapshot, TenantTerms};
+use agentrun_scheduling::{NodeKey, TenantTerms};
 
 use crate::error::{ApiError, Result};
 use crate::nodes::{NodeClient, NodeTable};
@@ -54,14 +55,14 @@ pub trait Placer: Send + Sync + std::fmt::Debug + 'static {
 
     /// The facts of each node the step's view holds (liveness, free room, origins, holdings);
     /// none where the step reads no facts.
-    fn node_facts(&self) -> Vec<Arc<NodeSnapshot>> {
-        Vec::new()
+    fn node_facts(&self) -> NodeList {
+        Arc::from([])
     }
 
     /// The provider inventory each node the step's view holds last stated; none where the step
     /// reads no facts.
-    fn range_inventories(&self) -> Vec<agentrun_cp_placement::view::RangeInventory> {
-        Vec::new()
+    fn range_inventories(&self) -> Arc<[Arc<RangeInventory>]> {
+        Arc::from([])
     }
 }
 
@@ -107,11 +108,11 @@ impl<D: NodeDialer> Placer for WorkerPlacer<D> {
         self.worker.operator_drain(node)
     }
 
-    fn node_facts(&self) -> Vec<Arc<NodeSnapshot>> {
+    fn node_facts(&self) -> NodeList {
         self.worker.node_facts()
     }
 
-    fn range_inventories(&self) -> Vec<agentrun_cp_placement::view::RangeInventory> {
+    fn range_inventories(&self) -> Arc<[Arc<RangeInventory>]> {
         self.worker.range_inventories()
     }
 

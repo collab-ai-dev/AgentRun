@@ -19,36 +19,34 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_error::{InternalCode, OperationKind, PublicAnswer, PublicCode};
-use agentrun_identity::{
-    ContentDigest, OperationId, SandboxId, SchedulerInstanceId, TenantId, Uuid, WaitTicketId,
-};
+use agentrun_identity::{OperationId, SandboxId, SchedulerInstanceId, TenantId};
 use agentrun_placement_wire::placement::v1 as wire;
 use agentrun_scheduling::{
-    AdmissionGeneration, AdmissionGrant, Answer, AttemptKnowledge, AttemptSummary, Candidate,
-    ChargeEvent, ChargePhase, CreateDemand, DomainId, EnqueueRefusal, FORGET_TERMINAL_AFTER_MS,
-    FailureClass, FairScheduler, Gate, MEMORY, Mechanism, MechanismInput, NodeErrorCode, NodeKey,
-    OperationState, PlacementConstraints, PlacementSettings, QUEUE_LOAD_LIMIT, QueuedCreate,
-    RECONCILE_PER_ROUND, Refusal, RefusalQuery, RejectionCode, RejectionPhase, ResourceMeaning,
-    ResourceVector, RetryDecision, Round, Selection, ShapeDigest, Standing, Subject, TenantTerms,
-    UnixMs, Unplaced, VCPU, WaitTicket, WaitTicketParts, WarmKeyText, WorkloadDigest, mechanism,
-    shape_digest, workload_digest,
+    AdmissionGeneration, AdmissionGrant, Answer, AttemptKnowledge, AttemptSummary, ChargeEvent,
+    ChargePhase, DomainId, EnqueueRefusal, FORGET_TERMINAL_AFTER_MS, FailureClass, FairScheduler,
+    NodeErrorCode, NodeKey, OperationState, PlacementConstraints, PlacementSettings, Pressure,
+    QUEUE_LOAD_LIMIT, QueuedCreate, RECONCILE_PER_ROUND, Refusal, RejectionCode, RejectionPhase,
+    ResourceMeaning, ResourceVector, RetryDecision, Round, ShapeDigest, TenantLoad, TenantTerms,
+    UnixMs, Unplaced, WaitTicket, WarmKeyText,
 };
 use ahash::AHashMap;
 use snafu::ResultExt;
 
 use crate::acquisition::Acquisition;
 use crate::board::FaultBoard;
+use crate::choice::Order;
 use crate::claims::InFlightClaims;
 use crate::client::{CallOutcome, CancelAnswer};
-use crate::error::{Result, SchedulingSnafu, WireSnafu};
+use crate::create::Create;
+use crate::error::{Result, SchedulingSnafu};
 use crate::metrics::{
     AttemptResult, Mechanism as SentBy, OperationsIn, PLACEMENT_METRICS, PassedOver, Requeue, Step,
     StrayReason,
 };
 use crate::redeem::Redeem;
-use crate::sample::{Lookup, Probe, census, sample};
+use crate::sample::{Lookup, Probe, census};
 use crate::track::{Filed, Track};
-use crate::view::NodeView;
+use crate::view::{Cell, NodeList, NodeView, running_of};
 use agentrun_placement_wire::convert::{self, NodeRejection, NodeReply, Offer};
 
 /// The longest backoff between two cancels of one attempt.
@@ -227,6 +225,16 @@ impl Unplaceable {
     }
 }
 
+impl From<EnqueueRefusal> for Reason {
+    fn from(refusal: EnqueueRefusal) -> Self {
+        match refusal {
+            EnqueueRefusal::QueueFull => Reason::QueueFull,
+            EnqueueRefusal::RunningLimit => Reason::QuotaExceeded,
+            EnqueueRefusal::LargerThanEveryNode => Reason::Unsupported,
+        }
+    }
+}
+
 impl From<Reason> for Unplaceable {
     fn from(reason: Reason) -> Self {
         Unplaceable::before_any_attempt(reason)
@@ -302,6 +310,9 @@ pub type Outcome = std::result::Result<Placed, Unplaceable>;
 /// What the worker does for the engine.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
+    /// Choose where a granted create goes, with [`Order::choose`], tell the engine, and send it;
+    /// the sends below come of the choice.
+    Dispatch(Box<Order>),
     /// Send a direct create; answer [`DispatchResult::Direct`].
     TryCreate {
         /// The operation.
@@ -402,9 +413,54 @@ pub enum TicketsOutcome {
     Aborted,
 }
 
+/// Why a dispatch sent nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unsent {
+    /// The create goes back to the queue.
+    Requeue(Requeue),
+    /// The create ends.
+    Fail(Reason),
+    /// A build of stock with no node to be sure of.
+    Declined,
+}
+
 /// What a dispatch found.
 #[derive(Debug)]
 pub enum DispatchResult {
+    /// The dispatch ended with nothing sent.
+    Unsent {
+        /// The operation.
+        operation: OperationId,
+        /// The dispatch.
+        dispatch: u64,
+        /// Why.
+        why: Unsent,
+        /// The trials it took and has no use for.
+        trials: Vec<NodeKey>,
+    },
+    /// A direct create is about to leave: told before the call, so the attempt is known while
+    /// its answer is out. [`DispatchResult::Direct`] follows.
+    Sending {
+        /// The operation.
+        operation: OperationId,
+        /// The dispatch.
+        dispatch: u64,
+        /// The node.
+        node: NodeKey,
+        /// The sandbox the attempt names there.
+        sandbox: Option<SandboxId>,
+        /// The create is the trial of a tripped node.
+        trial: bool,
+    },
+    /// Wait tickets are about to leave. [`DispatchResult::Tickets`] follows.
+    Waiting {
+        /// The operation.
+        operation: OperationId,
+        /// The dispatch.
+        dispatch: u64,
+        /// The nodes whose trial a ticket is.
+        trials: Vec<NodeKey>,
+    },
     /// A direct create's answer.
     Direct {
         /// The operation.
@@ -618,7 +674,7 @@ impl Attempt {
 }
 
 /// The sandbox an attempt of `request` at `node` names, from the tag of the node's inventory.
-fn attempt_sandbox(view: &NodeView, request: &PlaceRequest, node: &NodeKey) -> Option<SandboxId> {
+fn attempt_sandbox(view: &NodeView, request: &Create, node: &NodeKey) -> Option<SandboxId> {
     view.inventory(node).map(|inventory| {
         SandboxId::create_attempt(
             request.tenant,
@@ -648,11 +704,7 @@ fn withdrawn(membership: &BTreeSet<NodeKey>, node: &NodeKey) -> bool {
 
 #[derive(Clone, Debug)]
 struct Operation {
-    request: Arc<PlaceRequest>,
-    shape: ShapeDigest,
-    workload: WorkloadDigest,
-    subjects: Vec<Subject>,
-    template_key: Option<String>,
+    request: Arc<Create>,
     state: OperationState,
     grant: Option<AdmissionGrant>,
     attempts: Vec<Attempt>,
@@ -781,73 +833,6 @@ impl Operation {
     }
 }
 
-/// The subjects a create carries, for refusal memory and fault scores.
-fn subjects_of(constraints: &PlacementConstraints) -> Vec<Subject> {
-    let mut subjects = Vec::new();
-    if let Some(template) = &constraints.template {
-        subjects.push(Subject::Template(template.to_string()));
-    }
-    if let Some(template) = &constraints.registered_template {
-        subjects.push(Subject::Artifact(template.to_string()));
-    }
-    if let Some(image) = &constraints.memory_image {
-        subjects.push(Subject::Artifact(image.to_string()));
-    }
-    if let Some(origin) = &constraints.origin {
-        subjects.push(Subject::Origin(origin.clone()));
-    }
-    if let Some(cpu) = &constraints.cpu_template {
-        subjects.push(Subject::CpuTemplate(cpu.clone()));
-    }
-    if let Some(format) = &constraints.restore_format {
-        subjects.push(Subject::RestoreFormat(format.family.clone()));
-    }
-    subjects.extend(
-        constraints
-            .memory_backends
-            .iter()
-            .cloned()
-            .map(Subject::MemoryBackend),
-    );
-    subjects.extend(
-        constraints
-            .root_realizations
-            .iter()
-            .cloned()
-            .map(Subject::RootRealization),
-    );
-    subjects.extend(
-        constraints
-            .mounts
-            .iter()
-            .map(|mount| Subject::MountProvider(mount.provider.clone())),
-    );
-    subjects.extend(
-        constraints
-            .required_capabilities
-            .iter()
-            .cloned()
-            .map(Subject::Constraint),
-    );
-    subjects
-}
-
-fn ticket_id(
-    operation: OperationId,
-    generation: AdmissionGeneration,
-    node: &NodeKey,
-) -> WaitTicketId {
-    let mut seed = Vec::with_capacity(64);
-    seed.extend_from_slice(operation.as_bytes());
-    seed.extend_from_slice(&generation.get().to_le_bytes());
-    seed.extend_from_slice(node.node_id.as_str().as_bytes());
-    seed.extend_from_slice(node.incarnation.as_bytes());
-    let digest = ContentDigest::of_bytes(&seed);
-    let mut bytes = [0u8; 16];
-    bytes.copy_from_slice(&digest.as_bytes()[..16]);
-    WaitTicketId::from_uuid(Uuid::from_bytes(bytes))
-}
-
 fn millis(ms: u64) -> Duration {
     Duration::from_millis(ms)
 }
@@ -874,6 +859,11 @@ pub struct PlacementEngine {
     /// An attempt was filed at a node outside the membership.
     departed: bool,
     parked: AHashMap<ResourceVector, u64>,
+    /// What each tenant holds whose holdings moved and the fairness has not observed.
+    unobserved: BTreeMap<TenantId, ResourceVector>,
+    /// The tenants whose creates waiting to be loaded moved since their loads were last taken.
+    moved: BTreeSet<TenantId>,
+    forgotten: Vec<OperationId>,
     effects: Vec<Effect>,
     round_seq: u64,
     dispatch_seq: u64,
@@ -902,6 +892,9 @@ impl PlacementEngine {
             membership_epoch: None,
             departed: false,
             parked: AHashMap::new(),
+            unobserved: BTreeMap::new(),
+            moved: BTreeSet::new(),
+            forgotten: Vec::new(),
             effects: Vec::new(),
             round_seq: 0,
             dispatch_seq: 0,
@@ -948,7 +941,8 @@ impl PlacementEngine {
     }
 
     /// Stores a create `queued`, or refuses it: past the tenant's queue limit, or at its running
-    /// limit.
+    /// limit. A driver with one thread submits here; the worker's callers submit at its door,
+    /// which checks the same and hands the engine what it let in.
     pub fn submit(
         &mut self,
         request: PlaceRequest,
@@ -957,59 +951,53 @@ impl PlacementEngine {
         if self.operations.contains_key(&request.operation) {
             return Err(Reason::Duplicate);
         }
-        if request.request.is_zero() {
-            return Err(Reason::rejected("the create asks for no resource"));
-        }
-        if now > request.not_after {
-            return Err(Reason::rejected(
-                "the create's deadline passed before it was queued",
-            ));
-        }
-        let tenant = request.tenant;
-        let terms = self.fair.terms(tenant);
+        let create = Create::new(request, now)?;
+        self.fair
+            .terms(create.tenant)
+            .admits(self.load(create.tenant))
+            .map_err(Reason::from)?;
+        self.enter(Arc::new(create), now);
+        Ok(())
+    }
+
+    /// A tenant's load: what the fairness holds, and what waits to be loaded into it.
+    pub fn load(&self, tenant: TenantId) -> TenantLoad {
         let mut load = self.fair.load(tenant);
         load.queued = load
             .queued
             .saturating_add(self.pending_by_tenant.get(&tenant).copied().unwrap_or(0));
-        if !terms.accepts_queued(load.queued) {
-            return Err(Reason::QueueFull);
+        load
+    }
+
+    /// The load of each tenant whose load moved since the last call.
+    pub fn take_loads(&mut self) -> Vec<(TenantId, TenantLoad)> {
+        let mut moved = self.fair.take_moved();
+        moved.append(&mut self.moved);
+        moved
+            .into_iter()
+            .map(|tenant| (tenant, self.load(tenant)))
+            .collect()
+    }
+
+    /// Takes the operations forgotten since the last call: their IDs name nothing any more.
+    pub fn take_forgotten(&mut self) -> Vec<OperationId> {
+        std::mem::take(&mut self.forgotten)
+    }
+
+    /// Stores a create that was let in `queued`; one the engine holds already changes nothing.
+    pub fn enter(&mut self, create: Arc<Create>, now: UnixMs) {
+        let (operation, tenant) = (create.operation, create.tenant);
+        if self.operations.contains_key(&operation) {
+            return;
         }
-        if terms.standing(load) == agentrun_scheduling::TenantStanding::AtRunningLimit {
-            return Err(Reason::QuotaExceeded);
+        self.track.expire_at(operation, self.ends_at(&create));
+        if create.build_key().is_some() {
+            self.builds.push(operation);
         }
-        let constraints = match request.constraints.clone().normalize() {
-            Ok(constraints) => constraints,
-            Err(error) => {
-                return Err(Reason::rejected(format!(
-                    "the placement constraints: {error}"
-                )));
-            }
-        };
-        let shape = shape_digest(&request.request, &request.meanings, &constraints);
-        let workload = workload_digest(&request.workload);
-        let template_key = constraints
-            .template
-            .as_ref()
-            .map(ToString::to_string)
-            .or_else(|| {
-                constraints
-                    .registered_template
-                    .as_ref()
-                    .map(ToString::to_string)
-            });
-        let operation = request.operation;
-        let mut request = request;
-        request.constraints = constraints;
-        let ends_at = self.ends_at(&request);
-        self.track.expire_at(operation, ends_at);
         self.operations.insert(
             operation,
             Operation {
-                subjects: subjects_of(&request.constraints),
-                request: Arc::new(request),
-                shape,
-                workload,
-                template_key,
+                request: create,
                 state: OperationState::Queued,
                 grant: None,
                 attempts: Vec::new(),
@@ -1030,16 +1018,9 @@ impl PlacementEngine {
                 placed: None,
             },
         );
-        if self
-            .operations
-            .get(&operation)
-            .is_some_and(|op| op.request.build_key().is_some())
-        {
-            self.builds.push(operation);
-        }
         self.pending.push_back(operation);
         *self.pending_by_tenant.entry(tenant).or_insert(0) += 1;
-        Ok(())
+        self.moved.insert(tenant);
     }
 
     fn unpend(&mut self, operation: OperationId) {
@@ -1051,6 +1032,7 @@ impl PlacementEngine {
         }
         op.pending_load = false;
         let tenant = op.request.tenant;
+        self.moved.insert(tenant);
         if let Some(count) = self.pending_by_tenant.get_mut(&tenant) {
             *count = count.saturating_sub(1);
             if *count == 0 {
@@ -1060,7 +1042,7 @@ impl PlacementEngine {
     }
 
     /// When the engine stops waiting for a create: no node takes it any more, by any clock.
-    fn ends_at(&self, request: &PlaceRequest) -> UnixMs {
+    fn ends_at(&self, request: &Create) -> UnixMs {
         request
             .not_after
             .plus(self.settings.clock_skew_allowance_ms)
@@ -1154,6 +1136,7 @@ impl PlacementEngine {
         }
         self.track.uncommit(operation);
         self.operations.remove(&operation);
+        self.forgotten.push(operation);
     }
 
     fn move_to(&mut self, operation: OperationId, to: OperationState) -> bool {
@@ -1394,9 +1377,7 @@ impl PlacementEngine {
             return;
         };
         op.refused.count(refusal.code);
-        let shape = op.shape;
-        let workload = op.workload;
-        let subjects = op.subjects.clone();
+        let create = Arc::clone(&op.request);
         let holdings_revision = ctx
             .view
             .state(node)
@@ -1410,19 +1391,23 @@ impl PlacementEngine {
                 subject: refusal.subject.as_ref(),
                 retry_after_ms: refusal.retry_after_ms,
             },
-            &subjects,
+            create.subjects(),
             refusal.holdings_revision.max(holdings_revision),
             now,
         );
-        if let Some(memory) = ctx.view.refusals_mut(node) {
+        let kept = Refusal {
+            code: refusal.code,
+            subject: refusal.subject.clone(),
+            holdings_revision: refusal.holdings_revision,
+        };
+        if !kept.is_remembered() {
+            return;
+        }
+        ctx.view.remember(node, |memory| {
             memory.remember(
-                &Refusal {
-                    code: refusal.code,
-                    subject: refusal.subject.clone(),
-                    holdings_revision: refusal.holdings_revision,
-                },
-                shape,
-                workload,
+                &kept,
+                create.shape(),
+                create.workload(),
                 agentrun_scheduling::NodeRevisions {
                     incarnation: node.incarnation,
                     capacity_revision,
@@ -1430,7 +1415,7 @@ impl PlacementEngine {
                 },
                 now,
             );
-        }
+        });
     }
 
     /// Tells the pressure of the operation's shape how a dispatch went, once for each dispatch
@@ -1445,7 +1430,10 @@ impl PlacementEngine {
     /// Applies a dispatch's result.
     pub fn apply_result(&mut self, result: DispatchResult, ctx: &mut Context<'_>, now: UnixMs) {
         let operation = match &result {
-            DispatchResult::Direct { operation, .. }
+            DispatchResult::Unsent { operation, .. }
+            | DispatchResult::Sending { operation, .. }
+            | DispatchResult::Waiting { operation, .. }
+            | DispatchResult::Direct { operation, .. }
             | DispatchResult::Redeeming { operation, .. }
             | DispatchResult::Tickets { operation, .. } => *operation,
         };
@@ -1455,6 +1443,51 @@ impl PlacementEngine {
 
     fn apply_dispatch(&mut self, result: DispatchResult, ctx: &mut Context<'_>, now: UnixMs) {
         match result {
+            DispatchResult::Unsent {
+                operation,
+                dispatch,
+                why,
+                trials,
+            } => {
+                for node in trials {
+                    self.wake |= ctx.board.end_trial(&node, now);
+                }
+                if self.take_dispatch(operation, dispatch) {
+                    self.unsent(operation, why, now);
+                }
+            }
+            DispatchResult::Sending {
+                operation,
+                dispatch,
+                node,
+                sandbox,
+                trial,
+            } => {
+                if let Some(op) = self.dispatched(operation, dispatch) {
+                    op.trials.extend(trial.then(|| node.clone()));
+                    self.attempting(operation, &node, sandbox, RejectionPhase::DirectCreate, now);
+                    self.cancel_if_left(operation, &node, now);
+                }
+            }
+            DispatchResult::Waiting {
+                operation,
+                dispatch,
+                trials,
+            } => {
+                let Some(op) = self.dispatched(operation, dispatch) else {
+                    return;
+                };
+                op.trials.extend(trials);
+                if op.state.is_settled() {
+                    // The caller left before there was a wait to end.
+                    self.effects.push(Effect::Abort { operation });
+                    return;
+                }
+                op.parked = true;
+                let shape = op.request.request.clone();
+                *self.parked.entry(shape).or_insert(0) += 1;
+                self.move_to(operation, OperationState::WaitingNode);
+            }
             DispatchResult::Direct {
                 operation,
                 dispatch,
@@ -1480,11 +1513,7 @@ impl PlacementEngine {
                 node,
                 warm_sandbox,
             } => {
-                if self
-                    .operations
-                    .get(&operation)
-                    .is_none_or(|op| op.dispatch != Some(dispatch))
-                {
+                if self.dispatched(operation, dispatch).is_none() {
                     return;
                 }
                 self.unpark(operation);
@@ -1496,9 +1525,7 @@ impl PlacementEngine {
                     ctx.view,
                     now,
                 );
-                if self.state(operation) == Some(OperationState::Cancelled) {
-                    self.cancel_attempt(operation, &node, now);
-                }
+                self.cancel_if_left(operation, &node, now);
             }
             DispatchResult::Tickets {
                 operation,
@@ -1590,6 +1617,38 @@ impl PlacementEngine {
         }
     }
 
+    /// The operation, where `dispatch` is the one it has under way.
+    fn dispatched(&mut self, operation: OperationId, dispatch: u64) -> Option<&mut Operation> {
+        self.operations
+            .get_mut(&operation)
+            .filter(|op| op.dispatch == Some(dispatch))
+    }
+
+    /// The caller left before the attempt was known: it is ended at its node.
+    fn cancel_if_left(&mut self, operation: OperationId, node: &NodeKey, now: UnixMs) {
+        if self.state(operation) == Some(OperationState::Cancelled) {
+            self.cancel_attempt(operation, node, now);
+        }
+    }
+
+    /// A dispatch ended with nothing sent: whatever an earlier attempt left, this grant's charge
+    /// goes.
+    fn unsent(&mut self, operation: OperationId, why: Unsent, now: UnixMs) {
+        if self
+            .operations
+            .get(&operation)
+            .is_none_or(|op| op.state.is_settled())
+        {
+            self.drop_charge(operation, false);
+            return;
+        }
+        match why {
+            Unsent::Requeue(why) => self.requeue(operation, why, now),
+            Unsent::Fail(why) => self.fail(operation, why, true, now),
+            Unsent::Declined => self.decline_build(operation, now),
+        }
+    }
+
     fn take_dispatch(&mut self, operation: OperationId, dispatch: u64) -> bool {
         match self.operations.get_mut(&operation) {
             Some(op) if op.dispatch == Some(dispatch) => {
@@ -1638,6 +1697,30 @@ impl PlacementEngine {
             return;
         }
         self.move_to(operation, OperationState::Offered);
+        let sandbox = warm_sandbox.or_else(|| {
+            let op = self.operations.get(&operation)?;
+            attempt_sandbox(view, &op.request, node)
+        });
+        self.attempting(operation, node, sandbox, phase, now);
+        if warm_sandbox.is_some()
+            && let Some(attempt) = self
+                .operations
+                .get_mut(&operation)
+                .and_then(|op| op.attempt_mut(node))
+        {
+            attempt.takes_stock = true;
+        }
+    }
+
+    /// The operation commits toward `node`: an attempt of its current grant is about to leave.
+    fn attempting(
+        &mut self,
+        operation: OperationId,
+        node: &NodeKey,
+        sandbox: Option<SandboxId>,
+        phase: RejectionPhase,
+        now: UnixMs,
+    ) {
         self.move_to(operation, OperationState::Committing);
         if let Some(op) = self.operations.get_mut(&operation) {
             op.tried.insert(node.clone());
@@ -1645,11 +1728,8 @@ impl PlacementEngine {
                 .grant
                 .as_ref()
                 .map_or(AdmissionGeneration::FIRST, AdmissionGrant::generation);
-            let sandbox = warm_sandbox.or_else(|| attempt_sandbox(view, &op.request, node));
-            op.attempts.push(Attempt {
-                takes_stock: warm_sandbox.is_some(),
-                ..Attempt::new(node.clone(), generation, sandbox, phase, now)
-            });
+            op.attempts
+                .push(Attempt::new(node.clone(), generation, sandbox, phase, now));
             PLACEMENT_METRICS
                 .step_seconds
                 .with(Step::Sent)
@@ -1759,7 +1839,7 @@ impl PlacementEngine {
             return;
         };
         let owns_charge = op.owns_charge(node);
-        let subjects = op.subjects.clone();
+        let create = Arc::clone(&op.request);
         let moved = self.change(operation, node, |attempt| {
             if attempt.ended || attempt.passed_over || attempt.knowledge.is_final() {
                 return false;
@@ -1773,7 +1853,8 @@ impl PlacementEngine {
         }
         // Whether the node is lost is judged in the next round.
         self.departed |= !ctx.view.membership().contains(node);
-        ctx.board.weigh(node, Answer::NoAnswer, &subjects, 0, now);
+        ctx.board
+            .weigh(node, Answer::NoAnswer, create.subjects(), 0, now);
         if owns_charge && self.fair.charge_phase(operation) == Some(ChargePhase::Admitted) {
             let _ = self.fair.charge(operation, ChargeEvent::OutcomeUnknown);
         }
@@ -1865,7 +1946,8 @@ impl PlacementEngine {
             }
             return;
         };
-        let subjects = op.subjects.clone();
+        let create = Arc::clone(&op.request);
+        let subjects = create.subjects();
         let owns_charge = op.owns_charge(node);
         let placed_here = op.placed.as_ref() == Some(node);
         let takes_stock = op.attempt(node).is_some_and(|attempt| attempt.takes_stock);
@@ -1895,7 +1977,7 @@ impl PlacementEngine {
                 } else {
                     Answer::Accepted
                 };
-                ctx.board.weigh(node, answer, &subjects, 0, now);
+                ctx.board.weigh(node, answer, subjects, 0, now);
                 let first = !self.was_admitted(operation, node);
                 self.set_knowledge(operation, node, AttemptKnowledge::Admitted);
                 self.note_end(operation, node, Some(accepted.sandbox));
@@ -1940,7 +2022,7 @@ impl PlacementEngine {
                 );
             }
             NodeReply::Creating(accepted) => {
-                ctx.board.weigh(node, Answer::Accepted, &subjects, 0, now);
+                ctx.board.weigh(node, Answer::Accepted, subjects, 0, now);
                 self.set_knowledge(operation, node, AttemptKnowledge::Admitted);
                 self.note_creating(operation, node, accepted.sandbox, now);
                 self.accepted_charge(
@@ -1991,13 +2073,13 @@ impl PlacementEngine {
                 class: FailureClass::GuestFault,
                 ..
             } if takes_stock => {
-                ctx.board.weigh(node, Answer::TakeFault, &subjects, 0, now);
+                ctx.board.weigh(node, Answer::TakeFault, subjects, 0, now);
                 self.took_none(operation, node, went_on, owns_charge, now);
             }
             NodeReply::Failed { class, code, .. } => {
                 ctx.claims.release(node, operation);
                 ctx.board
-                    .weigh(node, Answer::Failed { class }, &subjects, 0, now);
+                    .weigh(node, Answer::Failed { class }, subjects, 0, now);
                 self.set_knowledge(
                     operation,
                     node,
@@ -2080,7 +2162,7 @@ impl PlacementEngine {
         };
         let owns_charge = op.owns_charge(node);
         ctx.board
-            .weigh(node, Answer::Accepted, &op.subjects, 0, now);
+            .weigh(node, Answer::Accepted, op.request.subjects(), 0, now);
         self.set_knowledge(operation, node, AttemptKnowledge::Admitted);
         self.accepted_charge(
             operation,
@@ -2473,8 +2555,15 @@ impl PlacementEngine {
         }
     }
 
-    /// One admission round at `now`.
+    /// One admission round at `now`: both its halves, with the view held for the whole of it.
     pub fn round(&mut self, ctx: &mut Context<'_>, now: UnixMs) -> Result<()> {
+        let cell = self.look(ctx, now);
+        self.admit(cell, ctx.board, ctx.claims, now)
+    }
+
+    /// The half of a round that reads and keeps the view: ends what is over, and takes what
+    /// admission reads. None while no node takes creates.
+    pub fn look(&mut self, ctx: &mut Context<'_>, now: UnixMs) -> Option<Cell> {
         self.round_seq += 1;
         PLACEMENT_METRICS.rounds_total.inc();
         ctx.view.keep(now);
@@ -2506,10 +2595,26 @@ impl PlacementEngine {
         // 4. Send due cancels of attempts the operation let go.
         self.send_cancels(ctx, now);
 
-        // 5. Load newly queued operations into the fairness, at most the queue load limit.
-        self.load_pending(now);
+        // 5. Take the node list, the live room and the tenants' holdings that moved.
+        ctx.view.cell()
+    }
 
-        let admitted = self.admit(ctx, now);
+    /// The half of a round that grants: it reads what [`PlacementEngine::look`] took and not the
+    /// view, so reports go on being applied beside it.
+    pub fn admit(
+        &mut self,
+        cell: Option<Cell>,
+        board: &FaultBoard,
+        claims: &InFlightClaims,
+        now: UnixMs,
+    ) -> Result<()> {
+        // 6. Load newly queued operations into the fairness, at most the queue load limit.
+        self.load_pending(now);
+        let admitted = match cell {
+            Some(cell) => self.grant(cell, board, claims, now),
+            // No live node: everything waits.
+            None => Ok(()),
+        };
         // Stock never waits: a build this round had no use for ends.
         for operation in std::mem::take(&mut self.builds) {
             if self.state(operation) == Some(OperationState::Queued) {
@@ -2594,29 +2699,31 @@ impl PlacementEngine {
         }
     }
 
-    /// The admission half of a round.
-    fn admit(&mut self, ctx: &mut Context<'_>, now: UnixMs) -> Result<()> {
-        // 6. Take the node list from the view; with no live node, stop.
-        let nodes = ctx.view.nodes();
-        if !nodes.iter().any(|node| node.placeable) {
-            return Ok(());
-        }
-
+    fn grant(
+        &mut self,
+        cell: Cell,
+        board: &FaultBoard,
+        claims: &InFlightClaims,
+        now: UnixMs,
+    ) -> Result<()> {
         // 7. Read the live headroom and usage.
-        let totals = ctx.view.totals().clone();
+        self.unobserved.extend(cell.moved);
         self.fair
-            .set_capacity(totals.capacity.clone())
+            .set_capacity(cell.capacity)
             .context(SchedulingSnafu)?;
-        self.fair
-            .observe_all(&totals.observed())
-            .context(SchedulingSnafu)?;
-        for operation in self.fair.set_bound(ctx.view.bound().cloned()) {
+        while let Some((tenant, usage)) = self.unobserved.pop_first() {
+            let running = running_of(&usage);
+            self.fair
+                .observe(tenant, usage, running)
+                .context(SchedulingSnafu)?;
+        }
+        for operation in self.fair.set_bound(cell.bound) {
             self.fail(operation, Reason::Unsupported, false, now);
         }
 
         // 8. Ask the fairness for grants; 9. end what no node holds.
         let unreported = self.fair.unreported_charges();
-        let mut round = Round::new(self.round_seq, now, &totals.headroom, unreported);
+        let mut round = Round::new(self.round_seq, now, &cell.headroom, unreported);
         let grants = self.fair.round(&mut round).context(SchedulingSnafu)?;
         for operation in grants.quota_exceeded {
             self.fail(operation, Reason::QuotaExceeded, false, now);
@@ -2625,21 +2732,67 @@ impl PlacementEngine {
             self.fail(operation, Reason::Unsupported, false, now);
         }
 
-        // 10. Observe pressure for each grant's shape and start one dispatch per grant.
-        let mut censuses: BTreeMap<ShapeDigest, agentrun_scheduling::Census> = BTreeMap::new();
+        // 10. Observe the pressure of each shape granted, once, and order one dispatch for each
+        // grant.
         PLACEMENT_METRICS
             .grants_total
             .add(grants.grants.len() as u64);
+        let mut pressures: BTreeMap<ShapeDigest, (Pressure, bool)> = BTreeMap::new();
         for grant in grants.grants {
-            let operation = grant.operation();
-            if let Err(error) = self.dispatch(grant, &nodes, &mut censuses, ctx, now) {
-                // It ends this create and no other of the round.
-                PLACEMENT_METRICS.dispatch_errors_total.inc();
-                tracing::warn!(%operation, ?error, "a create could not be dispatched");
-                self.fail(operation, Reason::Unplaced(Unplaced::Internal), true, now);
-            }
+            let Some(op) = self.operations.get(&grant.operation()) else {
+                continue;
+            };
+            let create = Arc::clone(&op.request);
+            let of_shape = match pressures.get(&create.shape()) {
+                Some(known) => *known,
+                None => {
+                    let observed = self.observe_shape(
+                        &create,
+                        &cell.nodes,
+                        cell.membership,
+                        board,
+                        claims,
+                        now,
+                    );
+                    pressures.insert(create.shape(), observed);
+                    observed
+                }
+            };
+            self.dispatch(grant, create, &cell.nodes, of_shape, now);
         }
         Ok(())
+    }
+
+    /// The pressure of `create`'s shape, and whether it is calm, after a census of the cell.
+    fn observe_shape(
+        &mut self,
+        create: &Create,
+        nodes: &NodeList,
+        membership: usize,
+        board: &FaultBoard,
+        claims: &InFlightClaims,
+        now: UnixMs,
+    ) -> (Pressure, bool) {
+        let probe = Probe {
+            demand: create.demand(&self.domain),
+            tried: &BTreeSet::new(),
+            carried: create.carried(),
+        };
+        let lookup = Lookup {
+            board,
+            claims,
+            settings: &self.settings,
+            now,
+        };
+        let shape = &create.request;
+        let counted = census(nodes, &probe, &lookup, membership, self.parked(shape));
+        // A shape no node can hold is refused by name: it says nothing of the room there is.
+        let pressure = if counted.feasible == 0 {
+            self.acquisition.pressure(shape)
+        } else {
+            self.acquisition.observe(shape, &counted, now)
+        };
+        (pressure, self.acquisition.is_calm(shape))
     }
 
     fn load_pending(&mut self, now: UnixMs) {
@@ -2673,17 +2826,8 @@ impl PlacementEngine {
                     continue;
                 }
             };
-            match refusal {
-                None => {}
-                Some(EnqueueRefusal::QueueFull) => {
-                    self.fail(operation, Reason::QueueFull, false, now);
-                }
-                Some(EnqueueRefusal::RunningLimit) => {
-                    self.fail(operation, Reason::QuotaExceeded, false, now);
-                }
-                Some(EnqueueRefusal::LargerThanEveryNode) => {
-                    self.fail(operation, Reason::Unsupported, false, now);
-                }
+            if let Some(refusal) = refusal {
+                self.fail(operation, refusal.into(), false, now);
             }
         }
     }
@@ -2840,133 +2984,59 @@ impl PlacementEngine {
         }
     }
 
+    /// Orders the dispatch of one grant: the choice of its node is made by who carries it out.
     fn dispatch(
         &mut self,
         grant: AdmissionGrant,
-        nodes: &[Arc<agentrun_scheduling::NodeSnapshot>],
-        censuses: &mut BTreeMap<ShapeDigest, agentrun_scheduling::Census>,
-        ctx: &mut Context<'_>,
+        create: Arc<Create>,
+        nodes: &NodeList,
+        (pressure, calm): (Pressure, bool),
         now: UnixMs,
-    ) -> Result<()> {
+    ) {
         let operation = grant.operation();
+        self.move_to(operation, OperationState::Admitted);
+        self.move_to(operation, OperationState::Dispatching);
+        self.dispatch_seq += 1;
+        let dispatch = self.dispatch_seq;
         let Some(op) = self.operations.get_mut(&operation) else {
-            return Ok(());
+            return;
         };
         op.grant = Some(grant.clone());
         op.admitted_at = now;
+        op.dispatch = Some(dispatch);
         PLACEMENT_METRICS
             .step_seconds
             .with(Step::Queued)
             .observe_duration(millis(now.since(op.queued_at)));
-        self.move_to(operation, OperationState::Admitted);
-        self.move_to(operation, OperationState::Dispatching);
-        let Some(op) = self.operations.get(&operation) else {
-            return Ok(());
-        };
-        let request = Arc::clone(&op.request);
-        let tried = op.tried.clone();
-        let subjects = op.subjects.clone();
-        let template_key = op.template_key.clone();
-        let summary = op.summary();
-        let shape = op.shape;
-        let workload = op.workload;
-        let domain = self.domain.clone();
-        let demand = CreateDemand {
-            operation,
-            domain: &domain,
-            request: &request.request,
-            meanings: &request.meanings,
-            constraints: &request.constraints,
-            template_key: template_key.as_deref(),
-            refusal: RefusalQuery {
-                shape,
-                workload,
-                subjects: &subjects,
-                holds_image: false,
-            },
-            stock_key: request.build_key(),
-        };
-        let carried: Vec<Subject> = subjects
-            .iter()
-            .filter(|subject| subject.keeps_fault_score())
-            .cloned()
-            .collect();
-        let probe = Probe {
-            demand,
-            tried: &tried,
-            carried: &carried,
-        };
-        let parked = self.parked(&request.request);
-        let membership = ctx.view.membership().len();
-        let lookup = Lookup {
-            view: ctx.view,
-            board: ctx.board,
-            claims: ctx.claims,
-            settings: &self.settings,
-            now,
-        };
-        let (selection, _) = sample(nodes, &probe, &lookup, summary);
-        match selection {
-            Selection::Candidates {
-                immediate,
-                feasible,
-            } => {
-                let observed = *censuses
-                    .entry(shape)
-                    .or_insert_with(|| census(nodes, &probe, &lookup, membership, parked));
-                let pressure = self.acquisition.observe(&request.request, &observed, now);
-                let mib = request.request.get(MEMORY) >> 20;
-                let input = MechanismInput {
-                    pressure,
-                    immediate: immediate.len(),
-                    vcpus: u32::try_from(request.request.get(VCPU) / 1_000).unwrap_or(u32::MAX),
-                    memory_mib: mib,
-                    stock_build: request.build_key().is_some(),
-                    calm: self.acquisition.is_calm(&request.request),
-                };
-                match mechanism(&input, &self.settings) {
-                    Mechanism::Direct => {
-                        let pool = if immediate.is_empty() {
-                            &feasible
-                        } else {
-                            &immediate
-                        };
-                        match self.pick_direct(pool, ctx, now) {
-                            Some((node, trial)) => {
-                                self.start_direct(operation, &grant, node, trial, ctx, now)?;
-                            }
-                            None if input.stock_build => self.decline_build(operation, now),
-                            None if self.settings.offers_enabled => {
-                                let chosen =
-                                    self.pick_tickets(&feasible, &immediate, 1, false, ctx, now);
-                                self.start_tickets(operation, &grant, chosen, ctx, now)?;
-                            }
-                            None => self.requeue(operation, Requeue::Trial, now),
-                        }
-                    }
-                    Mechanism::Tickets { fanout, room_first } => {
-                        let chosen = self.pick_tickets(
-                            &feasible,
-                            &immediate,
-                            fanout as usize,
-                            room_first,
-                            ctx,
-                            now,
-                        );
-                        self.start_tickets(operation, &grant, chosen, ctx, now)?;
-                    }
-                    Mechanism::Declined => self.decline_build(operation, now),
-                }
-            }
-            Selection::Unsupported => self.fail(operation, Reason::Unsupported, true, now),
-            Selection::Requeue => self.requeue(operation, Requeue::NoRoom, now),
-            Selection::AwaitingTrial => self.requeue(operation, Requeue::Trial, now),
-            // This grant sent nothing, whatever an earlier attempt left: its charge goes.
-            Selection::Unplaced(reason) => {
-                self.fail(operation, Reason::Unplaced(reason), true, now);
-            }
+        self.effects.push(Effect::Dispatch(Box::new(Order {
+            dispatch,
+            grant,
+            create,
+            tried: op.tried.clone(),
+            summary: op.summary(),
+            nodes: Arc::clone(nodes),
+            pressure,
+            calm,
+            settings: self.settings,
+            scheduler: self.scheduler,
+        })));
+    }
+
+    /// Takes the effects with every dispatch among them chosen, each told to the engine before
+    /// the next one chooses: what a driver with one thread carries out.
+    pub fn take_chosen(&mut self, ctx: &mut Context<'_>, now: UnixMs) -> Vec<Effect> {
+        let mut chosen = Vec::new();
+        for effect in self.take_effects() {
+            let Effect::Dispatch(order) = effect else {
+                chosen.push(effect);
+                continue;
+            };
+            let choice = order.choose(ctx.board, ctx.claims, now);
+            self.apply_result(choice.told, ctx, now);
+            chosen.append(&mut self.effects);
+            chosen.extend(choice.then);
         }
-        Ok(())
+        chosen
     }
 
     /// Ends a build of stock that is not sent, or whose one attempt left nothing: it is built from
@@ -2980,253 +3050,6 @@ impl PlacementEngine {
         }
         let why = Unplaced::of(op.summary());
         self.fail(operation, Reason::Unplaced(why), true, now);
-    }
-
-    /// The first immediate candidate, best first, that is not tripped, or the trial of one that
-    /// is (a node whose trial another create holds is skipped).
-    fn pick_direct(
-        &mut self,
-        candidates: &[Candidate],
-        ctx: &Context<'_>,
-        now: UnixMs,
-    ) -> Option<(NodeKey, bool)> {
-        for candidate in candidates {
-            let node = candidate.node();
-            match ctx.board.gate(node, now) {
-                Gate::Open => return Some((node.clone(), false)),
-                Gate::Trial if ctx.board.take_trial(node, now) => {
-                    return Some((node.clone(), true));
-                }
-                Gate::Trial | Gate::Shut => {}
-            }
-        }
-        None
-    }
-
-    fn pick_tickets(
-        &mut self,
-        feasible: &[Candidate],
-        immediate: &[Candidate],
-        fanout: usize,
-        room_first: bool,
-        ctx: &Context<'_>,
-        now: UnixMs,
-    ) -> Vec<(NodeKey, bool)> {
-        let mut order: Vec<&Candidate> = Vec::with_capacity(feasible.len());
-        if room_first {
-            order.extend(immediate.iter());
-            order.extend(
-                feasible
-                    .iter()
-                    .filter(|candidate| candidate.standing != Standing::Immediate),
-            );
-        } else {
-            order.extend(feasible.iter());
-        }
-        let mut chosen = Vec::with_capacity(fanout);
-        for candidate in order {
-            if chosen.len() >= fanout {
-                break;
-            }
-            let node = candidate.node();
-            if chosen.iter().any(|(picked, _)| picked == node) {
-                continue;
-            }
-            match ctx.board.gate(node, now) {
-                Gate::Open => chosen.push((node.clone(), false)),
-                Gate::Trial if ctx.board.take_trial(node, now) => chosen.push((node.clone(), true)),
-                Gate::Trial | Gate::Shut => {}
-            }
-        }
-        chosen
-    }
-
-    fn start_direct(
-        &mut self,
-        operation: OperationId,
-        grant: &AdmissionGrant,
-        node: NodeKey,
-        trial: bool,
-        ctx: &Context<'_>,
-        now: UnixMs,
-    ) -> Result<()> {
-        let chosen = [(node, trial)];
-        let Some(op) = self
-            .operations
-            .get(&operation)
-            .filter(|op| op.state.can_move_to(OperationState::Committing))
-        else {
-            self.give_back(&chosen, ctx, now);
-            return Ok(());
-        };
-        let request = Arc::clone(&op.request);
-        let constraints = match convert::wire_constraints(&request.constraints) {
-            Ok(constraints) => constraints,
-            Err(error) => {
-                self.give_back(&chosen, ctx, now);
-                return Err(error).context(WireSnafu);
-            }
-        };
-        let [(node, trial)] = chosen;
-        let wire_request = wire::TryCreateRequest {
-            version: None,
-            operation_id: operation.to_string(),
-            node_id: node.node_id.to_string(),
-            instance_uid: node.incarnation.to_string(),
-            generation: grant.generation().get(),
-            not_after_unix_ms: grant.not_after().0,
-            domain_id: grant.domain().to_string(),
-            resource_request: Some(agentrun_fact_wire::convert::wire_resource_vector(
-                &request.request,
-            )),
-            workload: request.workload.clone(),
-            meanings: request.meanings.iter().map(convert::wire_meaning).collect(),
-            constraints: Some(constraints),
-            scheduler_instance_id: self.scheduler.to_string(),
-            budget_ms: grant.budget_ms(now),
-        };
-
-        self.dispatch_seq += 1;
-        let dispatch = self.dispatch_seq;
-        let Some(op) = self.operations.get_mut(&operation) else {
-            return Ok(());
-        };
-        if trial {
-            op.trials.push(node.clone());
-        }
-        op.state = OperationState::Committing;
-        op.dispatch = Some(dispatch);
-        op.tried.insert(node.clone());
-        let sandbox = attempt_sandbox(ctx.view, &request, &node);
-        op.attempts.push(Attempt::new(
-            node.clone(),
-            grant.generation(),
-            sandbox,
-            RejectionPhase::DirectCreate,
-            now,
-        ));
-        PLACEMENT_METRICS
-            .step_seconds
-            .with(Step::Sent)
-            .observe_duration(millis(now.since(op.admitted_at)));
-        op.sent_at = now;
-        ctx.claims.claim(
-            &node,
-            operation,
-            request.request.clone(),
-            request.build_key().cloned(),
-            now,
-        );
-        self.effects.push(Effect::TryCreate {
-            operation,
-            dispatch,
-            node,
-            request: Box::new(wire_request),
-        });
-        Ok(())
-    }
-
-    fn start_tickets(
-        &mut self,
-        operation: OperationId,
-        grant: &AdmissionGrant,
-        chosen: Vec<(NodeKey, bool)>,
-        ctx: &Context<'_>,
-        now: UnixMs,
-    ) -> Result<()> {
-        if chosen.is_empty() {
-            self.requeue(operation, Requeue::Trial, now);
-            return Ok(());
-        }
-        let Some(op) = self.operations.get(&operation) else {
-            return Ok(());
-        };
-        if !op.state.can_move_to(OperationState::WaitingNode) {
-            return Ok(());
-        }
-        // Everything that can fail is built before anything changes: a create that cannot be
-        // sent holds no trial, no pick and no place among its shape's waits.
-        let request = Arc::clone(&op.request);
-        let tickets = chosen
-            .iter()
-            .map(|(node, _)| {
-                WaitTicket::new(WaitTicketParts {
-                    ticket_id: ticket_id(operation, grant.generation(), node),
-                    operation,
-                    node: node.clone(),
-                    scheduler: self.scheduler,
-                    tenant: request.tenant,
-                    domain: grant.domain().clone(),
-                    generation: grant.generation(),
-                    not_after: grant.not_after(),
-                    arrival: request.arrival,
-                    request: request.request.clone(),
-                    meanings: request.meanings.clone(),
-                    constraints: request.constraints.clone(),
-                    warm_key: request.stock().map(|stock| stock.key.clone()),
-                })
-                .context(SchedulingSnafu)
-            })
-            .collect::<Result<Vec<_>>>();
-        let constraints = convert::wire_constraints(&request.constraints).context(WireSnafu);
-        let (tickets, constraints) = match (tickets, constraints) {
-            (Ok(tickets), Ok(constraints)) => (tickets, constraints),
-            (Err(error), _) | (_, Err(error)) => {
-                self.give_back(&chosen, ctx, now);
-                return Err(error);
-            }
-        };
-        let create = wire::CreateWithOfferRequest {
-            version: None,
-            offer: None,
-            resource_request: Some(agentrun_fact_wire::convert::wire_resource_vector(
-                &request.request,
-            )),
-            workload: request.workload.clone(),
-            meanings: request.meanings.iter().map(convert::wire_meaning).collect(),
-            constraints: Some(constraints),
-            budget_ms: grant.budget_ms(now),
-            not_after_unix_ms: grant.not_after().0,
-            scheduler_instance_id: self.scheduler.to_string(),
-        };
-        let redeem = Arc::new(Redeem {
-            operation,
-            create,
-            take: request.stock().map(|stock| stock.take.clone()),
-        });
-
-        self.dispatch_seq += 1;
-        let dispatch = self.dispatch_seq;
-        let Some(op) = self.operations.get_mut(&operation) else {
-            return Ok(());
-        };
-        op.state = OperationState::WaitingNode;
-        op.dispatch = Some(dispatch);
-        op.parked = true;
-        *self.parked.entry(request.request.clone()).or_insert(0) += 1;
-        // A ticket claims no room: its offer holds that at the node.
-        op.trials.extend(
-            chosen
-                .into_iter()
-                .filter_map(|(node, trial)| trial.then_some(node)),
-        );
-        self.effects.push(Effect::Tickets {
-            operation,
-            dispatch,
-            tickets,
-            redeem,
-            reprobe_ms: self.settings.ticket_reprobe_ms,
-        });
-        Ok(())
-    }
-
-    /// Ends the trials taken for a dispatch that did not start.
-    fn give_back(&mut self, chosen: &[(NodeKey, bool)], ctx: &Context<'_>, now: UnixMs) {
-        for (node, trial) in chosen {
-            if *trial {
-                self.wake |= ctx.board.end_trial(node, now);
-            }
-        }
     }
 }
 

@@ -177,6 +177,8 @@ pub struct FairScheduler {
     phases: [usize; 3],
     /// The sum of the `admitted` and `creating` charges of every tenant.
     unreported: ResourceVector,
+    /// Tenants whose terms, load or usage moved since they were last taken.
+    moved: BTreeSet<TenantId>,
 }
 
 /// Whether a charge in `phase` is part of what this replica admitted that no report shows.
@@ -401,13 +403,8 @@ impl FairScheduler {
         if create.request.is_zero() {
             return invalid("queued create", "the request asks for nothing");
         }
-        let terms = self.terms(create.tenant);
-        let load = self.load(create.tenant);
-        if !terms.accepts_queued(load.queued) {
-            return Ok(Some(EnqueueRefusal::QueueFull));
-        }
-        if terms.standing(load) == TenantStanding::AtRunningLimit {
-            return Ok(Some(EnqueueRefusal::RunningLimit));
+        if let Err(refusal) = self.terms(create.tenant).admits(self.load(create.tenant)) {
+            return Ok(Some(refusal));
         }
         if let Some(bound) = &self.bound
             && !create.request.fits_in(bound)
@@ -728,7 +725,14 @@ impl FairScheduler {
         Ok(out)
     }
 
+    /// Takes the tenants whose terms, load or usage moved since the last call: whoever keeps
+    /// their standing elsewhere reads these again and no other.
+    pub fn take_moved(&mut self) -> BTreeSet<TenantId> {
+        std::mem::take(&mut self.moved)
+    }
+
     fn refile(&mut self, tenant: TenantId) -> Result<()> {
+        self.moved.insert(tenant);
         let Some(book) = self.tenants.get_mut(&tenant) else {
             return Ok(());
         };

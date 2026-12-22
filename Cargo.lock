@@ -457,6 +457,7 @@ dependencies = [
  "agentrun-scheduling",
  "agentrun-tls",
  "ahash",
+ "arc-swap",
  "crossbeam-utils",
  "flate2",
  "hex",

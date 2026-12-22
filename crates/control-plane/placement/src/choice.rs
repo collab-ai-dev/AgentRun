@@ -1,0 +1,408 @@
+//! The choice of one dispatch: which nodes a granted create goes to, and how.
+//!
+//! An [`Order`] is complete: the create, its grant, the node list of its round and the pressure
+//! of its shape. The choice reads it beside the in-flight account and the fault board, changes
+//! only those two, and waits for nothing. The worker runs it in the dispatch's own task, so a
+//! round costs the same whatever a choice costs; a driver with one thread runs it at the round's
+//! own instant.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use agentrun_identity::{
+    ContentDigest, OperationId, SandboxId, SchedulerInstanceId, Uuid, WaitTicketId,
+};
+use agentrun_placement_wire::convert;
+use agentrun_placement_wire::placement::v1 as wire;
+use agentrun_scheduling::{
+    AdmissionGeneration, AdmissionGrant, AttemptSummary, Candidate, Gate, MEMORY, Mechanism,
+    MechanismInput, NodeKey, PlacementSettings, Pressure, Selection, Standing, UnixMs, Unplaced,
+    VCPU, WaitTicket, WaitTicketParts, mechanism,
+};
+use snafu::ResultExt;
+
+use crate::board::FaultBoard;
+use crate::claims::InFlightClaims;
+use crate::create::Create;
+use crate::engine::{DispatchResult, Effect, Reason, Unsent};
+use crate::error::{Result, SchedulingSnafu, WireSnafu};
+use crate::metrics::{PLACEMENT_METRICS, Requeue};
+use crate::redeem::Redeem;
+use crate::sample::{Lookup, Probe, sample};
+use crate::view::NodeList;
+
+/// One grant on its way out: everything its choice reads that the round knew.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Order {
+    /// The dispatch the answers belong to.
+    pub(crate) dispatch: u64,
+    pub(crate) grant: AdmissionGrant,
+    pub(crate) create: Arc<Create>,
+    /// The nodes the operation tried.
+    pub(crate) tried: BTreeSet<NodeKey>,
+    /// What its attempts showed so far.
+    pub(crate) summary: AttemptSummary,
+    pub(crate) nodes: NodeList,
+    /// The pressure of its shape in its round.
+    pub(crate) pressure: Pressure,
+    /// Nothing says that room for its shape is scarce.
+    pub(crate) calm: bool,
+    pub(crate) settings: PlacementSettings,
+    pub(crate) scheduler: SchedulerInstanceId,
+}
+
+/// What was chosen.
+#[derive(Debug)]
+pub struct Choice {
+    /// What the engine is told, before anything leaves.
+    pub told: DispatchResult,
+    /// What is sent then; none where nothing is.
+    pub then: Option<Effect>,
+}
+
+/// A node picked for a dispatch, and whether as the trial of a tripped one.
+type Picked = (NodeKey, bool);
+
+impl Order {
+    /// The operation.
+    pub fn operation(&self) -> OperationId {
+        self.grant.operation()
+    }
+
+    /// Chooses at `now`. A direct create claims its room before anyone else can choose.
+    pub fn choose(self, board: &FaultBoard, claims: &InFlightClaims, now: UnixMs) -> Choice {
+        // Builds of stock choose one at a time: each counts the ones before it at every node.
+        let _picks = self.create.build_key().map(|_| claims.picks());
+        let probe = Probe {
+            demand: self.create.demand(self.grant.domain()),
+            tried: &self.tried,
+            carried: self.create.carried(),
+        };
+        let lookup = Lookup {
+            board,
+            claims,
+            settings: &self.settings,
+            now,
+        };
+        let (immediate, feasible) = match sample(&self.nodes, &probe, &lookup, self.summary).0 {
+            Selection::Candidates {
+                immediate,
+                feasible,
+            } => (immediate, feasible),
+            Selection::Unsupported => return self.nothing(Unsent::Fail(Reason::Unsupported)),
+            Selection::Requeue => return self.nothing(Unsent::Requeue(Requeue::NoRoom)),
+            Selection::AwaitingTrial => return self.nothing(Unsent::Requeue(Requeue::Trial)),
+            // This grant sent nothing, whatever an earlier attempt left.
+            Selection::Unplaced(why) => {
+                return self.nothing(Unsent::Fail(Reason::Unplaced(why)));
+            }
+        };
+        let request = &self.create.request;
+        let input = MechanismInput {
+            pressure: self.pressure,
+            immediate: immediate.len(),
+            vcpus: u32::try_from(request.get(VCPU) / 1_000).unwrap_or(u32::MAX),
+            memory_mib: request.get(MEMORY) >> 20,
+            stock_build: self.create.build_key().is_some(),
+            calm: self.calm,
+        };
+        let sent = match mechanism(&input, &self.settings) {
+            Mechanism::Declined => return self.nothing(Unsent::Declined),
+            Mechanism::Tickets { fanout, room_first } => {
+                let order = ticket_order(&feasible, &immediate, room_first);
+                self.tickets(pick(order, fanout as usize, board, now), board, now)
+            }
+            Mechanism::Direct => {
+                let pool = if immediate.is_empty() {
+                    &feasible
+                } else {
+                    &immediate
+                };
+                match pick(pool.iter(), 1, board, now).pop() {
+                    Some(picked) => self.direct(picked, board, claims, now),
+                    None if input.stock_build => return self.nothing(Unsent::Declined),
+                    None if self.settings.offers_enabled => {
+                        self.tickets(pick(feasible.iter(), 1, board, now), board, now)
+                    }
+                    None => return self.nothing(Unsent::Requeue(Requeue::Trial)),
+                }
+            }
+        };
+        sent.unwrap_or_else(|error| {
+            // It ends this create and no other of the round.
+            PLACEMENT_METRICS.dispatch_errors_total.inc();
+            tracing::warn!(operation = %self.operation(), ?error, "a create could not be dispatched");
+            self.nothing(Unsent::Fail(Reason::Unplaced(Unplaced::Internal)))
+        })
+    }
+
+    fn nothing(&self, why: Unsent) -> Choice {
+        Choice {
+            told: DispatchResult::Unsent {
+                operation: self.operation(),
+                dispatch: self.dispatch,
+                why,
+                trials: Vec::new(),
+            },
+            then: None,
+        }
+    }
+
+    fn direct(
+        &self,
+        (node, trial): Picked,
+        board: &FaultBoard,
+        claims: &InFlightClaims,
+        now: UnixMs,
+    ) -> Result<Choice> {
+        let (operation, dispatch) = (self.operation(), self.dispatch);
+        let constraints = match convert::wire_constraints(&self.create.constraints) {
+            Ok(constraints) => constraints,
+            Err(error) => {
+                give_back(&[(node, trial)], board, now);
+                return Err(error).context(WireSnafu);
+            }
+        };
+        let request = wire::TryCreateRequest {
+            version: None,
+            operation_id: operation.to_string(),
+            node_id: node.node_id.to_string(),
+            instance_uid: node.incarnation.to_string(),
+            generation: self.grant.generation().get(),
+            not_after_unix_ms: self.grant.not_after().0,
+            domain_id: self.grant.domain().to_string(),
+            resource_request: Some(agentrun_fact_wire::convert::wire_resource_vector(
+                &self.create.request,
+            )),
+            workload: self.create.workload.clone(),
+            meanings: self
+                .create
+                .meanings
+                .iter()
+                .map(convert::wire_meaning)
+                .collect(),
+            constraints: Some(constraints),
+            scheduler_instance_id: self.scheduler.to_string(),
+            budget_ms: self.grant.budget_ms(now),
+        };
+        claims.claim(
+            &node,
+            operation,
+            self.create.request.clone(),
+            self.create.build_key().cloned(),
+            now,
+        );
+        Ok(Choice {
+            told: DispatchResult::Sending {
+                operation,
+                dispatch,
+                node: node.clone(),
+                sandbox: self.sandbox_at(&node),
+                trial,
+            },
+            then: Some(Effect::TryCreate {
+                operation,
+                dispatch,
+                node,
+                request: Box::new(request),
+            }),
+        })
+    }
+
+    /// The sandbox an attempt at `node` names, from the tag of the node's inventory.
+    fn sandbox_at(&self, node: &NodeKey) -> Option<SandboxId> {
+        let index = self
+            .nodes
+            .binary_search_by(|listed| listed.key.cmp(node))
+            .ok()?;
+        Some(SandboxId::create_attempt(
+            self.create.tenant,
+            self.operation(),
+            node.incarnation,
+            self.nodes[index].tag,
+        ))
+    }
+
+    fn tickets(&self, picked: Vec<Picked>, board: &FaultBoard, now: UnixMs) -> Result<Choice> {
+        if picked.is_empty() {
+            return Ok(self.nothing(Unsent::Requeue(Requeue::Trial)));
+        }
+        // Everything that can fail is built before anything is told: a create that cannot be
+        // sent holds no trial and no place among its shape's waits.
+        match self.ticket_parts(&picked, now) {
+            Ok((tickets, redeem)) => {
+                let (operation, dispatch) = (self.operation(), self.dispatch);
+                Ok(Choice {
+                    told: DispatchResult::Waiting {
+                        operation,
+                        dispatch,
+                        trials: picked
+                            .into_iter()
+                            .filter_map(|(node, trial)| trial.then_some(node))
+                            .collect(),
+                    },
+                    then: Some(Effect::Tickets {
+                        operation,
+                        dispatch,
+                        tickets,
+                        redeem: Arc::new(redeem),
+                        reprobe_ms: self.settings.ticket_reprobe_ms,
+                    }),
+                })
+            }
+            Err(error) => {
+                give_back(&picked, board, now);
+                Err(error)
+            }
+        }
+    }
+
+    fn ticket_parts(&self, picked: &[Picked], now: UnixMs) -> Result<(Vec<WaitTicket>, Redeem)> {
+        let (operation, create, grant) = (self.operation(), &self.create, &self.grant);
+        let tickets = picked
+            .iter()
+            .map(|(node, _)| {
+                WaitTicket::new(WaitTicketParts {
+                    ticket_id: ticket_id(operation, grant.generation(), node),
+                    operation,
+                    node: node.clone(),
+                    scheduler: self.scheduler,
+                    tenant: create.tenant,
+                    domain: grant.domain().clone(),
+                    generation: grant.generation(),
+                    not_after: grant.not_after(),
+                    arrival: create.arrival,
+                    request: create.request.clone(),
+                    meanings: create.meanings.clone(),
+                    constraints: create.constraints.clone(),
+                    warm_key: create.stock().map(|stock| stock.key.clone()),
+                })
+                .context(SchedulingSnafu)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let create_request = wire::CreateWithOfferRequest {
+            version: None,
+            offer: None,
+            resource_request: Some(agentrun_fact_wire::convert::wire_resource_vector(
+                &create.request,
+            )),
+            workload: create.workload.clone(),
+            meanings: create.meanings.iter().map(convert::wire_meaning).collect(),
+            constraints: Some(convert::wire_constraints(&create.constraints).context(WireSnafu)?),
+            budget_ms: grant.budget_ms(now),
+            not_after_unix_ms: grant.not_after().0,
+            scheduler_instance_id: self.scheduler.to_string(),
+        };
+        let redeem = Redeem {
+            operation,
+            create: create_request,
+            take: create.stock().map(|stock| stock.take.clone()),
+        };
+        Ok((tickets, redeem))
+    }
+}
+
+impl Choice {
+    /// Takes the choice back where nothing of it was told or sent: its claim ends and its trials
+    /// are free again. Answers what the engine is told instead.
+    pub fn withdraw(self, why: Requeue, claims: &InFlightClaims) -> DispatchResult {
+        let unsent = |operation, dispatch, trials| DispatchResult::Unsent {
+            operation,
+            dispatch,
+            why: Unsent::Requeue(why),
+            trials,
+        };
+        match self.told {
+            DispatchResult::Sending {
+                operation,
+                dispatch,
+                node,
+                trial,
+                ..
+            } => {
+                claims.release(&node, operation);
+                unsent(
+                    operation,
+                    dispatch,
+                    trial.then_some(node).into_iter().collect(),
+                )
+            }
+            DispatchResult::Waiting {
+                operation,
+                dispatch,
+                trials,
+            } => unsent(operation, dispatch, trials),
+            told => told,
+        }
+    }
+}
+
+/// The candidates of wait tickets in the order they are asked.
+fn ticket_order<'a>(
+    feasible: &'a [Candidate],
+    immediate: &'a [Candidate],
+    room_first: bool,
+) -> Box<dyn Iterator<Item = &'a Candidate> + 'a> {
+    if room_first {
+        Box::new(
+            immediate.iter().chain(
+                feasible
+                    .iter()
+                    .filter(|candidate| candidate.standing != Standing::Immediate),
+            ),
+        )
+    } else {
+        Box::new(feasible.iter())
+    }
+}
+
+/// The first `most` of `candidates` that are not tripped, or the trial of one that is: a node
+/// whose trial another create holds is skipped.
+fn pick<'a>(
+    candidates: impl Iterator<Item = &'a Candidate>,
+    most: usize,
+    board: &FaultBoard,
+    now: UnixMs,
+) -> Vec<Picked> {
+    let mut picked: Vec<Picked> = Vec::with_capacity(most.min(8));
+    for candidate in candidates {
+        if picked.len() >= most {
+            break;
+        }
+        let node = candidate.node();
+        if picked.iter().any(|(taken, _)| taken == node) {
+            continue;
+        }
+        match board.gate(node, now) {
+            Gate::Open => picked.push((node.clone(), false)),
+            Gate::Trial if board.take_trial(node, now) => picked.push((node.clone(), true)),
+            Gate::Trial | Gate::Shut => {}
+        }
+    }
+    picked
+}
+
+/// Ends the trials taken for a dispatch that cannot start.
+fn give_back(picked: &[Picked], board: &FaultBoard, now: UnixMs) {
+    for (node, trial) in picked {
+        if *trial {
+            board.end_trial(node, now);
+        }
+    }
+}
+
+fn ticket_id(
+    operation: OperationId,
+    generation: AdmissionGeneration,
+    node: &NodeKey,
+) -> WaitTicketId {
+    let mut seed = Vec::with_capacity(64);
+    seed.extend_from_slice(operation.as_bytes());
+    seed.extend_from_slice(&generation.get().to_le_bytes());
+    seed.extend_from_slice(node.node_id.as_str().as_bytes());
+    seed.extend_from_slice(node.incarnation.as_bytes());
+    let digest = ContentDigest::of_bytes(&seed);
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest.as_bytes()[..16]);
+    WaitTicketId::from_uuid(Uuid::from_bytes(bytes))
+}

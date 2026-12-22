@@ -12,19 +12,16 @@ use std::sync::Arc;
 use agentrun_scheduling::{
     Assessment, AttemptSummary, CENSUS_NODES, CENSUS_WHOLE_BELOW_FEASIBLE,
     CENSUS_WHOLE_BELOW_IMMEDIATE, Census, CreateDemand, NodeContext, NodeKey, NodeSnapshot,
-    PlacementSettings, RefusalMemory, SAMPLE_IMMEDIATE, SampleWalk, Selection, Selector, Standing,
-    Subject, UnixMs, assess, ranks_whole_list,
+    PlacementSettings, SAMPLE_IMMEDIATE, SampleWalk, Selection, Selector, Standing, Subject,
+    UnixMs, assess, ranks_whole_list,
 };
 
 use crate::board::FaultBoard;
 use crate::claims::InFlightClaims;
-use crate::view::NodeView;
 
 /// What a sample reads besides the node list.
 #[derive(Clone, Copy, Debug)]
 pub struct Lookup<'a> {
-    /// The node view: refusal memory per node.
-    pub view: &'a NodeView,
     /// The fault board.
     pub board: &'a FaultBoard,
     /// The in-flight account.
@@ -46,13 +43,10 @@ pub struct Probe<'a> {
     pub carried: &'a [Subject],
 }
 
-static NO_REFUSALS: std::sync::LazyLock<RefusalMemory> =
-    std::sync::LazyLock::new(RefusalMemory::new);
-
 /// Assesses one node for one create.
 pub fn assess_node(node: &NodeSnapshot, probe: &Probe<'_>, lookup: &Lookup<'_>) -> Assessment {
     let claims = lookup.claims.sum(&node.key, lookup.now);
-    let refusals = lookup.view.refusals(&node.key).unwrap_or(&NO_REFUSALS);
+    let refusals = &*node.refusals;
     let context = NodeContext {
         now: lookup.now,
         claims: &claims,

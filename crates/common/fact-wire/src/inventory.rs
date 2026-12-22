@@ -2,6 +2,7 @@
 //! catalog decoded once so every occupancy vector after it decodes by ordinal with no sort.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use crate::FACT_PLANE;
 use crate::node::v1 as facts;
@@ -245,7 +246,10 @@ impl Inventory {
             key: self.key.clone(),
             domain: self.domain.clone(),
             kind: self.kind,
+            tag: self.tag,
+            live: true,
             placeable: true,
+            operator_drain: false,
             capabilities: self.capabilities.clone(),
             cpu_templates: self.cpu_templates.clone(),
             restore_formats: self.restore_formats.clone(),
@@ -267,6 +271,7 @@ impl Inventory {
             capacity_revision: 0,
             host_memory: None,
             warm_stock: BTreeMap::new(),
+            refusals: Arc::default(),
         }
     }
 

@@ -111,6 +111,10 @@ impl Simulation {
         let generation = self.replicas[r].generation;
         match effect {
             Effect::Settle { operation, outcome } => self.settled(operation, outcome),
+            Effect::Dispatch(order) => self.violate(
+                ViolationKind::Engine,
+                format!("replica {r}: nobody chose for {}", order.operation()),
+            ),
             Effect::TryCreate {
                 operation,
                 dispatch,
