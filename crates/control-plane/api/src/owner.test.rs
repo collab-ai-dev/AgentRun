@@ -408,6 +408,88 @@ async fn an_unknown_tag_reads_the_registry_before_it_answers_absent() {
     );
 }
 
+/// A fixture whose store is being asked for a registry that holds no `nodeb` yet: the read in
+/// flight, and the store's registry holding `nodeb` since.
+async fn a_registration_behind_a_read() -> (Arc<Fixture>, tokio::task::JoinHandle<()>) {
+    const SNAPSHOT: &str = "/internal/v1/nodes/snapshot";
+    let f = Arc::new(fixture(false));
+    let answer = |registry: &NodeRegistrySnapshot| {
+        let body = serde_json::to_value(registry).unwrap();
+        f.scripted.answer(STORE, "GET", SNAPSHOT, 200, body);
+    };
+    let mut before = registry();
+    before.nodes.retain(|node| node.instance.node_id == "nodea");
+    answer(&before);
+    f.scripted.delay(Duration::from_millis(50));
+    let reader = Arc::clone(&f);
+    let earlier = tokio::spawn(async move {
+        reader.owner.refresh_nodes().await.unwrap();
+    });
+    while f.scripted.count(STORE, "GET", SNAPSHOT) == 0 {
+        tokio::task::yield_now().await;
+    }
+    answer(&registry());
+    (f, earlier)
+}
+
+#[tokio::test]
+async fn a_refresh_sees_what_registered_after_the_read_in_flight_began() {
+    let (f, earlier) = a_registration_behind_a_read().await;
+    let mut callers = Vec::new();
+    for _ in 0..8 {
+        let f = Arc::clone(&f);
+        callers.push(tokio::spawn(async move {
+            f.owner.refresh_nodes().await.unwrap();
+            f.owner.nodes().view().len()
+        }));
+    }
+    for caller in callers {
+        assert_eq!(caller.await.unwrap(), 2);
+    }
+    earlier.await.unwrap();
+    // The callers share the one read that follows.
+    assert_eq!(
+        f.scripted
+            .count(STORE, "GET", "/internal/v1/nodes/snapshot"),
+        2
+    );
+}
+
+#[tokio::test]
+async fn a_sandbox_of_a_node_that_registered_behind_a_read_is_not_answered_absent() {
+    let (f, _earlier) = a_registration_behind_a_read().await;
+    // The table is loaded, without the node: the tag is unknown to it.
+    let mut before = registry();
+    before.nodes.retain(|node| node.instance.node_id == "nodea");
+    f.owner
+        .nodes()
+        .install(&before, &f.owner.client.admissions());
+    let id = SandboxId::parse("ar1-tenant01-0000000000000000000000001-node0002").unwrap();
+    f.scripted.answer(
+        STORE,
+        "GET",
+        &format!("/internal/v1/anchors/{id}"),
+        404,
+        error_body("not_found"),
+    );
+    let held = record(
+        &id.to_string(),
+        "nodeb",
+        agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(2)),
+    );
+    f.scripted.answer(
+        B,
+        "GET",
+        &format!("/internal/v1/sandboxes/{id}?tenant_id=tenant01"),
+        200,
+        serde_json::to_value(held).unwrap(),
+    );
+    match f.owner.resolve(tenant(), id).await.unwrap() {
+        Resolved::Node { node, .. } => assert_eq!(node.node_id.as_str(), "nodeb"),
+        other => panic!("{other:?}"),
+    }
+}
+
 #[test]
 fn a_directory_entry_names_its_owner_and_version() {
     let node = NodeEntry::of_record(&node_record(

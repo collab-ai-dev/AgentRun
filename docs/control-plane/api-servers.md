@@ -29,7 +29,7 @@ The API server has no roles: one binary serves every route on one listener, and 
 
 | Task | What it does |
 |---|---|
-| Node registry watch | Reads the admitted node identities from the store; registrations and fencing only |
+| Node registry watch | Reads the admitted node identities from the store every second; registrations and fencing only. A registration this replica accepts is in its table before the node is answered, unless that read fails |
 | Fact plane | Dials every admitted node's fact stream ([control-plane/facts.md](facts.md)) |
 | Placement supervisor | Dials every admitted node's placement channel once a second and sets readiness |
 | Policy refresh | Polls the tenant policy snapshot every 5 s with the held revision as `If-None-Match` |
