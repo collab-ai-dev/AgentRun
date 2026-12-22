@@ -12,6 +12,7 @@ use crate::event::Event;
 use crate::invariants::Violation;
 use crate::node::Life;
 use crate::sim::{Phase, Simulation, millis};
+use crate::workload::Reports;
 
 /// Counts of what a run did.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -20,6 +21,12 @@ pub struct Stats {
     pub events: u64,
     /// Creates that arrived.
     pub arrivals: u64,
+    /// The fewest live nodes a running replica saw at a turn, none where none turned.
+    pub live_nodes_lowest: Option<u64>,
+    /// The most answers, events and queued creates one replica's engine found at a turn.
+    pub backlog_largest: u64,
+    /// The most node states that waited for one replica's engine.
+    pub facts_waiting_largest: u64,
     /// Creates no API server took (none ran).
     pub unserved: u64,
     /// Answers by outcome.
@@ -102,6 +109,11 @@ pub struct Stats {
     pub silences: u64,
     /// Crashes.
     pub crashes: u64,
+    /// Second sandboxes of a create left running because the replica that knew of them crashed
+    /// before their node could be told: each lives until its expiry.
+    pub orphans_of_dead_replicas: u64,
+    /// Nodes that left for good.
+    pub leaves: u64,
 }
 
 impl Stats {
@@ -246,6 +258,8 @@ pub struct Report {
     pub steps: u64,
     /// Nodes up, silent and down at the end.
     pub nodes_up_silent_down: (usize, usize, usize),
+    /// When its nodes reported.
+    pub reports: Reports,
     /// What the run did.
     pub stats: Stats,
     /// The fairness samples.
@@ -290,6 +304,7 @@ impl Report {
             digest: format!("{:016x}", sim.q.digest()),
             steps: sim.stats.events,
             nodes_up_silent_down: sim.node_lives(),
+            reports: sim.config.reports,
             stats: sim.stats.clone(),
             fairness: sim.fairness.clone(),
             store_calls: (log.calls, log.refused, log.lost),
@@ -351,19 +366,34 @@ impl fmt::Display for Report {
             self.stats.queries,
             self.stats.cancels
         )?;
+        writeln!(
+            f,
+            "live nodes lowest {}; backlog largest {}; states waiting largest {}; reports {}",
+            self.stats
+                .live_nodes_lowest
+                .map_or_else(|| "none".to_owned(), |n| n.to_string()),
+            self.stats.backlog_largest,
+            self.stats.facts_waiting_largest,
+            match self.reports {
+                Reports::OnChange => "on change",
+                Reports::AtBeat => "at the beat",
+            }
+        )?;
         writeln!(f, "outcomes:")?;
         for (outcome, n) in &self.stats.outcomes {
             writeln!(f, "  {outcome:<40} {n}")?;
         }
         writeln!(
             f,
-            "faults {} (silences {} crashes {}); lost requests {} replies {}; call timeouts {}",
+            "faults {} (silences {} crashes {} leaves {}); lost requests {} replies {}; call timeouts {}; orphans of dead replicas {}",
             self.stats.faults,
             self.stats.silences,
             self.stats.crashes,
+            self.stats.leaves,
             self.stats.lost_requests,
             self.stats.lost_replies,
-            self.stats.call_timeouts
+            self.stats.call_timeouts,
+            self.stats.orphans_of_dead_replicas
         )?;
         writeln!(
             f,

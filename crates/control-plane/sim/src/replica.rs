@@ -65,6 +65,8 @@ pub struct TurnReport {
     pub rounded: bool,
     /// The room the round admitted from, where it ran one.
     pub room: Option<ResourceVector>,
+    /// The answers and events it applied.
+    pub answers: u64,
 }
 
 /// One scheduler replica.
@@ -83,12 +85,17 @@ pub struct Replica {
     board: FaultBoard,
     claims: InFlightClaims,
     settings: PlacementSettings,
+    started: UnixMs,
     last_round: UnixMs,
     /// When the engine last turned.
     pub last_turn: UnixMs,
     pending: VecDeque<Turned>,
     commands: VecDeque<Leave>,
     arrival: bool,
+    /// Until when its engine holds its state, in microseconds of simulated time.
+    busy_until_us: u64,
+    /// What nodes stated while the engine held its state, in order.
+    pub facts: VecDeque<(NodeKey, u64, Box<FactPayload>)>,
     /// Whether a turn is scheduled.
     pub turn_scheduled: bool,
     /// The nodes it holds a channel to, with each channel's epoch.
@@ -132,11 +139,14 @@ impl Replica {
             board: FaultBoard::new(),
             claims: InFlightClaims::new(),
             settings,
+            started: now,
             last_round: now,
             last_turn: now,
             pending: VecDeque::new(),
             commands: VecDeque::new(),
             arrival: false,
+            busy_until_us: 0,
+            facts: VecDeque::new(),
             turn_scheduled: false,
             channels: BTreeMap::new(),
             dialing: BTreeSet::new(),
@@ -191,6 +201,34 @@ impl Replica {
     /// Something for the engine arrived.
     pub fn deliver(&mut self, turned: Turned) {
         self.pending.push_back(turned);
+    }
+
+    /// The first instant from `now` on at which its engine holds nothing.
+    pub fn free_at(&self, now: UnixMs) -> UnixMs {
+        now.max(UnixMs(self.busy_until_us.div_ceil(1_000)))
+    }
+
+    /// Its engine holds its state for `us` more microseconds.
+    pub fn spend(&mut self, us: u64, now: UnixMs) {
+        self.busy_until_us = self
+            .busy_until_us
+            .max(now.0.saturating_mul(1_000))
+            .saturating_add(us);
+    }
+
+    /// How long its process has run.
+    pub fn running_since(&self, now: UnixMs) -> u64 {
+        now.since(self.started)
+    }
+
+    /// Whether a round interval passed since the last round.
+    pub fn round_overdue(&self, now: UnixMs) -> bool {
+        now.since(self.last_round) >= self.settings.round_interval_ms
+    }
+
+    /// What waits for its engine: answers, events, and creates no round admitted.
+    pub fn backlog(&self) -> usize {
+        self.pending.len() + self.engine.fairness().queued()
     }
 
     /// Whether a turn has work.
@@ -321,6 +359,7 @@ impl Replica {
             let Some(turned) = self.pending.pop_front() else {
                 break;
             };
+            report.answers += 1;
             match turned {
                 Turned::Result(result) => self.engine.apply_result(result, &mut ctx, now),
                 Turned::Event(event) => self.engine.apply_event(event, &mut ctx, now),

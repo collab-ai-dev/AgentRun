@@ -234,7 +234,7 @@ impl Default for NodeApiSettings {
             agent_wires: vec!["1.0".to_owned()],
             cpu_template: String::new(),
             host: HostFacts::default(),
-            beat_interval: Duration::from_secs(5),
+            beat_interval: agentrun_domain::NODE_BEAT,
             fact_streams: 64,
             placement: PlacementBounds::default(),
             opening_wait: Duration::from_secs(10),

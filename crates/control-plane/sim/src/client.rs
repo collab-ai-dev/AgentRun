@@ -196,8 +196,7 @@ impl Simulation {
             return;
         }
         let now = self.clock.now();
-        let gap = self.arrival_gap();
-        self.q.at(now.plus(gap), Event::Arrive);
+        self.next_arrival();
         let t = self.draw_tenant();
         let Some(r) = self.pick_replica() else {
             self.stats.unserved += 1;
@@ -220,6 +219,7 @@ impl Simulation {
             .rng()
             .between(1_000, self.config.dwell_max_ms.max(1_000));
         self.stats.arrivals += 1;
+        self.answer_due(operation, self.config.create_timeout_ms);
         self.creates.insert(
             operation,
             CreateRecord {
@@ -812,6 +812,7 @@ impl Simulation {
             Event::ClientTimeout(operation),
         );
         self.stats.stock_builds += 1;
+        self.answer_due(operation, STOCK_BUILD_TIMEOUT_MS);
         self.creates.insert(
             operation,
             CreateRecord {

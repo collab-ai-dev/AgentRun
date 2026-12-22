@@ -12,6 +12,9 @@ use crate::net::CallKind;
 use crate::replica::Turned;
 use crate::sim::Simulation;
 
+/// How long after a replica's start its channels all had time to open.
+const LIVE_FROM_MS: u64 = 2_000;
+
 impl Simulation {
     pub(crate) fn replica_tick(&mut self, r: usize, generation: u64) -> Result<()> {
         if !self.replicas[r].up || self.replicas[r].generation != generation {
@@ -25,6 +28,11 @@ impl Simulation {
                 generation,
             },
         );
+        if self.replicas[r].free_at(now) > now {
+            // The round waits for what the engine does; the turn it is woken for runs it.
+            self.wake(r);
+            return Ok(());
+        }
         self.run_turn(r, true)
     }
 
@@ -33,14 +41,23 @@ impl Simulation {
             return Ok(());
         }
         self.replicas[r].turn_scheduled = false;
-        if !self.replicas[r].has_work() {
+        let now = self.clock.now();
+        if self.replicas[r].free_at(now) > now {
+            // States took their turn meanwhile.
+            self.wake(r);
             return Ok(());
         }
-        self.run_turn(r, false)
+        let due = self.replicas[r].round_overdue(now);
+        if !self.replicas[r].has_work() && !due {
+            return Ok(());
+        }
+        self.run_turn(r, due)
     }
 
     fn run_turn(&mut self, r: usize, tick: bool) -> Result<()> {
         let now = self.clock.now();
+        let backlog = self.replicas[r].backlog() as u64;
+        self.stats.backlog_largest = self.stats.backlog_largest.max(backlog);
         let report = match self.replicas[r].turn(now, tick) {
             Ok(report) => report,
             Err(error) => {
@@ -53,6 +70,22 @@ impl Simulation {
         };
         if report.rounded {
             self.stats.rounds += 1;
+        }
+        let creates = report
+            .effects
+            .iter()
+            .filter(|effect| matches!(effect, Effect::TryCreate { .. } | Effect::Tickets { .. }))
+            .count() as u64;
+        let of = self.config.service;
+        let spent = of.turn_us + of.answer_us * report.answers + of.create_us * creates;
+        let replica = &mut self.replicas[r];
+        replica.spend(spent, now);
+        let live = replica.view().live_nodes() as u64;
+        if now.since(self.start) >= LIVE_FROM_MS
+            && self.replicas[r].running_since(now) >= LIVE_FROM_MS
+        {
+            let lowest = &mut self.stats.live_nodes_lowest;
+            *lowest = Some(lowest.map_or(live, |least| least.min(live)));
         }
         let mut granted = Vec::new();
         for effect in report.effects {

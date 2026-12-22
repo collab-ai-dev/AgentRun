@@ -373,7 +373,7 @@ fn an_expired_or_declined_offer_frees_its_room_for_the_next_ticket() {
     let declined = n.decline_offer(op(1), OfferId::parse(&offer.offer_id).unwrap(), NOW.plus(5));
     let next = offer_of(&declined).expect("the declined room goes to the next ticket");
     assert_eq!(next.operation_id, op(2).to_string());
-    let expiry = NOW.plus(OFFER_TTL_MS + OFFER_TTL_JITTER_MS + 1);
+    let expiry = NOW.plus(millis(BOUNDS.offer_ttl + BOUNDS.offer_jitter) + 1);
     n.timer(
         NodeTimer::OfferExpire(OfferId::parse(&next.offer_id).unwrap()),
         expiry,

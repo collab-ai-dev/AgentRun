@@ -90,16 +90,17 @@ impl SimRng {
         out
     }
 
-    /// An exponentially distributed wait of mean `mean_ms`, at least 1 ms, at most 20 means.
-    pub fn exponential_ms(&mut self, mean_ms: u64) -> u64 {
-        if mean_ms == 0 {
+    /// An exponentially distributed wait of mean `mean`, at least 1, at most 20 means, in the
+    /// mean's own unit.
+    pub fn exponential(&mut self, mean: u64) -> u64 {
+        if mean == 0 {
             return 0;
         }
         // The inverse of the distribution over a uniform value in (0, 1], in parts per 2^32.
         let u = (self.next_u64() >> 32).max(1);
         let ln = ln_ratio(u);
-        let wait = (mean_ms as f64 * ln).round();
-        (wait as u64).clamp(1, mean_ms.saturating_mul(20))
+        let wait = (mean as f64 * ln).round();
+        (wait as u64).clamp(1, mean.saturating_mul(20))
     }
 }
 

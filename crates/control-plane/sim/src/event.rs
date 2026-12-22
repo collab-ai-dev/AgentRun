@@ -89,6 +89,8 @@ pub enum Fault {
     Crash,
     /// A node drains.
     Drain,
+    /// A node leaves for good.
+    Leave,
     /// A replica crashes.
     ReplicaCrash,
     /// An admin worker crashes.
@@ -119,6 +121,13 @@ pub enum Event {
     },
     /// A replica turns for what arrived.
     ReplicaTurn {
+        /// The replica.
+        replica: usize,
+        /// Its process's start.
+        generation: u64,
+    },
+    /// A replica's engine let its state go, and what nodes stated meanwhile applies.
+    FactsDue {
         /// The replica.
         replica: usize,
         /// Its process's start.
@@ -329,6 +338,7 @@ impl Event {
             Event::ChannelOpened { .. } => "channel-opened",
             Event::ChannelEnded { .. } => "channel-ended",
             Event::Fact { .. } => "fact",
+            Event::FactsDue { .. } => "facts-due",
             Event::Resync { .. } => "resync",
             Event::Report { .. } => "report",
             Event::Beat { .. } => "beat",

@@ -6,8 +6,12 @@ use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
 
+use agentrun_scheduling::UnixMs;
+use serde::Serialize;
+
 use crate::error::{Result, config};
 pub use crate::event::Fault;
+use crate::rng::SimRng;
 
 /// A workload of the simulator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -18,6 +22,9 @@ pub enum Workload {
     /// Node churn: nodes go silent, crash and boot again with a new incarnation, and drain;
     /// replies are lost.
     Node,
+    /// Nodes that never come back as they were: they leave the registry for good, restart, and go
+    /// silent for longer than any create waits. Nothing a scheduler holds for one outlives it.
+    Churn,
     /// The approximate quota: tenants press their limits while the derived state fails,
     /// replicas crash holding charges, and the reap master reconciles.
     Quota,
@@ -32,9 +39,10 @@ pub enum Workload {
 
 impl Workload {
     /// Every workload.
-    pub const ALL: [Workload; 6] = [
+    pub const ALL: [Workload; 7] = [
         Workload::Deadline,
         Workload::Node,
+        Workload::Churn,
         Workload::Quota,
         Workload::Store,
         Workload::Scheduling,
@@ -46,6 +54,7 @@ impl Workload {
         match self {
             Workload::Deadline => "deadline-workload",
             Workload::Node => "node-workload",
+            Workload::Churn => "churn-workload",
             Workload::Quota => "quota-dst",
             Workload::Store => "store-workload",
             Workload::Scheduling => "scheduling",
@@ -77,6 +86,63 @@ impl FromStr for Workload {
                 Ok,
             )
     }
+}
+
+/// When creates arrive: an open loop at a rate, whatever the cell answers. The instants are kept
+/// in nanoseconds, so that a rate is the one asked for and several creates arrive in one
+/// millisecond.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Arrivals {
+    rng: SimRng,
+    start: UnixMs,
+    mean_ns: u64,
+    at_ns: u64,
+}
+
+impl Arrivals {
+    /// Arrivals from `start` on, `rate_per_sec` a second on average, drawn from `rng` alone: what
+    /// the cell does never moves one.
+    pub fn new(rate_per_sec: u64, start: UnixMs, rng: SimRng) -> Self {
+        Arrivals {
+            rng,
+            start,
+            mean_ns: 1_000_000_000 / rate_per_sec.max(1),
+            at_ns: 0,
+        }
+    }
+
+    /// The next arrival, at the last one's instant or later.
+    pub fn next_at(&mut self) -> UnixMs {
+        self.at_ns = self
+            .at_ns
+            .saturating_add(self.rng.exponential(self.mean_ns));
+        self.start.plus(self.at_ns / 1_000_000)
+    }
+}
+
+/// When a node states its state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reports {
+    /// At every change, folding what changes within a few milliseconds, and at every beat.
+    #[default]
+    OnChange,
+    /// At every beat only: what schedulers know of a node is up to a beat old.
+    AtBeat,
+}
+
+/// How long a replica's engine holds its state, in microseconds. What arrives meanwhile waits:
+/// with none of it a replica is infinitely fast, and no queue ever grows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ServiceTime {
+    /// A turn.
+    pub turn_us: u64,
+    /// Each answer or event a turn applies.
+    pub answer_us: u64,
+    /// Each create a turn sends.
+    pub create_us: u64,
+    /// Each state of a node.
+    pub report_us: u64,
 }
 
 /// How often a fault starts and how long it lasts.
@@ -122,6 +188,9 @@ pub struct Faults {
     pub crash: Episodes,
     /// Nodes draining for a while.
     pub drain: Episodes,
+    /// Nodes leaving: the host is gone and an operator retires its incarnation; another host
+    /// takes the name when the episode ends, or none does where the load ends first.
+    pub leave: Episodes,
     /// Scheduler replicas crashing and starting again.
     pub replica_crash: Episodes,
     /// Admin workers crashing and starting again.
@@ -152,6 +221,7 @@ impl Faults {
         silent: Episodes::NONE,
         crash: Episodes::NONE,
         drain: Episodes::NONE,
+        leave: Episodes::NONE,
         replica_crash: Episodes::NONE,
         admin_crash: Episodes::NONE,
         store_outage: Episodes::NONE,
@@ -183,7 +253,9 @@ impl Scripted {
     /// The actor the fault hits; `None` for the store and the derived state, which are one.
     pub fn actor(&self) -> Option<crate::SimActor> {
         match self.fault {
-            Fault::Silent | Fault::Crash | Fault::Drain => Some(crate::SimActor::Node(self.target)),
+            Fault::Silent | Fault::Crash | Fault::Drain | Fault::Leave => {
+                Some(crate::SimActor::Node(self.target))
+            }
             Fault::ReplicaCrash => Some(crate::SimActor::Replica(self.target)),
             Fault::AdminCrash => Some(crate::SimActor::Admin(self.target)),
             Fault::StoreOutage | Fault::DerivedOutage => None,
@@ -270,6 +342,10 @@ pub struct SimConfig {
     pub scripted: Vec<Scripted>,
     /// Whether the invariants are checked after every step (otherwise every simulated second).
     pub check_every_step: bool,
+    /// When nodes report.
+    pub reports: Reports,
+    /// How long a replica's engine takes.
+    pub service: ServiceTime,
 }
 
 impl SimConfig {
@@ -294,6 +370,8 @@ impl SimConfig {
             faults: Faults::NONE,
             scripted: Vec::new(),
             check_every_step: true,
+            reports: Reports::OnChange,
+            service: ServiceTime::default(),
         };
         match workload {
             Workload::Deadline => SimConfig {
@@ -336,6 +414,36 @@ impl SimConfig {
                     host_fault_ppm: 20_000,
                     guest_fault_ppm: 5_000,
                     busy_ppm: 10_000,
+                    caller_leaves_ppm: 10_000,
+                    ..Faults::NONE
+                },
+                ..base
+            },
+            Workload::Churn => SimConfig {
+                rate_per_sec: 8,
+                faults: Faults {
+                    lost_request_ppm: 5_000,
+                    lost_reply_ppm: 10_000,
+                    leave: Episodes::new(
+                        Duration::from_secs(60),
+                        Duration::from_secs(20),
+                        Duration::from_secs(300),
+                    ),
+                    crash: Episodes::new(
+                        Duration::from_secs(60),
+                        Duration::from_secs(3),
+                        Duration::from_secs(60),
+                    ),
+                    silent: Episodes::new(
+                        Duration::from_secs(60),
+                        Duration::from_secs(5),
+                        Duration::from_secs(200),
+                    ),
+                    replica_crash: Episodes::new(
+                        Duration::from_secs(300),
+                        Duration::from_secs(1),
+                        Duration::from_secs(10),
+                    ),
                     caller_leaves_ppm: 10_000,
                     ..Faults::NONE
                 },

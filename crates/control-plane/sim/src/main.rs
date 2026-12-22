@@ -19,6 +19,7 @@ use std::time::Duration;
 use agentrun_allocator as _;
 use agentrun_cp_sim::cell::{CELL_ROUNDS, CELL_SCENARIOS, CELL_WORKLOAD};
 use agentrun_cp_sim::mobility::{MOBILITY_SANDBOXES, MOBILITY_WORKLOAD};
+use agentrun_cp_sim::workload::{Reports, ServiceTime};
 use agentrun_cp_sim::{Report, SimConfig, Simulation, Workload};
 use anyhow::{Context, Result, bail};
 use clap::Parser;
@@ -31,8 +32,8 @@ use clap::Parser;
     about = "Deterministic fault and scale workloads over the control plane's state machines"
 )]
 struct Flags {
-    /// The workload: deadline-workload, node-workload, quota-dst, store-workload, scheduling,
-    /// warm-workload, mobility-workload, cell-workload (every cell scenario), one cell scenario
+    /// The workload: deadline-workload, node-workload, churn-workload, quota-dst, store-workload,
+    /// scheduling, warm-workload, mobility-workload, cell-workload (every cell scenario), one cell scenario
     /// (archived-resume, fork-across-nodes, snapshot-rollback, template-distribution,
     /// warm-frozen, copies-present, create-miss-sync, policy-update, template-publication), or
     /// all.
@@ -65,6 +66,13 @@ struct Flags {
     /// Creates a second, across the cell.
     #[arg(long)]
     rate: Option<u64>,
+    /// Nodes state their state at their beat only, not at every change.
+    #[arg(long)]
+    reports_at_beat: bool,
+    /// How long a replica's engine takes, in microseconds: a turn, each answer, each create sent
+    /// and each node state, as `turn,answer,create,report` (nothing where none is named).
+    #[arg(long)]
+    service_us: Option<String>,
     /// Checks the invariants every simulated second instead of after every step.
     #[arg(long)]
     sparse_checks: bool,
@@ -156,7 +164,7 @@ fn run_cell(flags: &Flags, scenario: &str, seed: u64) -> Result<bool> {
     Ok(report.passed())
 }
 
-fn config(flags: &Flags, workload: Workload, seed: u64) -> SimConfig {
+fn config(flags: &Flags, workload: Workload, seed: u64) -> Result<SimConfig> {
     let mut config = SimConfig::of(workload, seed);
     if let Some(secs) = flags.load_secs {
         config.load = Duration::from_secs(secs);
@@ -173,8 +181,31 @@ fn config(flags: &Flags, workload: Workload, seed: u64) -> SimConfig {
     if let Some(rate) = flags.rate {
         config.rate_per_sec = rate;
     }
+    if flags.reports_at_beat {
+        config.reports = Reports::AtBeat;
+    }
+    if let Some(text) = &flags.service_us {
+        config.service = service(text)?;
+    }
     config.check_every_step = !flags.sparse_checks;
-    config
+    Ok(config)
+}
+
+fn service(text: &str) -> Result<ServiceTime> {
+    let parts = text
+        .split(',')
+        .map(|part| part.trim().parse::<u64>())
+        .collect::<std::result::Result<Vec<u64>, _>>()
+        .context("--service-us")?;
+    let [turn_us, answer_us, create_us, report_us] = parts[..] else {
+        bail!("--service-us is turn,answer,create,report");
+    };
+    Ok(ServiceTime {
+        turn_us,
+        answer_us,
+        create_us,
+        report_us,
+    })
 }
 
 fn print(flags: &Flags, report: &Report) -> Result<()> {
@@ -210,7 +241,7 @@ fn main() -> ExitCode {
                 }
             };
             for seed in seeds(&flags)? {
-                let mut sim = Simulation::new(config(&flags, workload, seed))
+                let mut sim = Simulation::new(config(&flags, workload, seed)?)
                     .with_context(|| format!("set up {workload} with seed {seed}"))?;
                 if flags.trace {
                     sim = sim.traced(|at, line| eprintln!("{at:>9} {line}"));

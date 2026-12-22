@@ -22,6 +22,7 @@ use crate::invariants::ViolationKind;
 use crate::node::{EndReason, Life, NodeOut, NodeTimer};
 use crate::replica::{Collection, FactOutcome, Turned};
 use crate::sim::{REPORT_DEBOUNCE_MS, SandboxLife, Simulation, Stream};
+use crate::workload::Reports;
 
 /// How long a take waits for its node.
 pub const TAKE_TIMEOUT_MS: u64 = 1_000;
@@ -392,9 +393,9 @@ impl Simulation {
         }
         replica.turn_scheduled = true;
         let generation = replica.generation;
-        let now = self.clock.now();
+        let at = replica.free_at(self.clock.now());
         self.q.at(
-            now,
+            at,
             Event::ReplicaTurn {
                 replica: r,
                 generation,
@@ -764,6 +765,16 @@ impl Simulation {
         }
     }
 
+    /// The host is gone for good, and its operator retires its incarnation.
+    pub(crate) fn node_leave(&mut self, n: usize) {
+        let key = self.nodes[n].key();
+        self.node_crash(n);
+        self.stats.leaves += 1;
+        if self.store.retire_node(&key).is_err() {
+            self.stats.registrations_refused += 1;
+        }
+    }
+
     pub(crate) fn node_boot(&mut self, n: usize) {
         let now = self.clock.now();
         let incarnation = self.mint_incarnation();
@@ -797,7 +808,7 @@ impl Simulation {
 
     /// Schedules a change report of node `n`, folding the changes until it goes.
     pub(crate) fn report_soon(&mut self, n: usize) {
-        if !self.report_due.insert(n) {
+        if self.config.reports == Reports::AtBeat || !self.report_due.insert(n) {
             return;
         }
         let incarnation = self.nodes[n].incarnation;
@@ -902,16 +913,55 @@ impl Simulation {
         &mut self,
         r: usize,
         generation: u64,
-        key: &NodeKey,
+        key: NodeKey,
         epoch: u64,
-        payload: &FactPayload,
+        payload: Box<FactPayload>,
     ) {
-        let replica = &self.replicas[r];
-        if !replica.up || replica.generation != generation || !replica.channel_is(key, epoch) {
+        let replica = &mut self.replicas[r];
+        if !replica.up || replica.generation != generation || !replica.channel_is(&key, epoch) {
             return;
         }
         let now = self.clock.now();
+        // The frame keeps its node live as it arrives, however long its state waits.
+        replica.heard(&key, now);
+        let first = replica.facts.is_empty();
+        replica.facts.push_back((key, epoch, payload));
+        if first {
+            let at = replica.free_at(now);
+            if at > now {
+                self.q.at(
+                    at,
+                    Event::FactsDue {
+                        replica: r,
+                        generation,
+                    },
+                );
+            } else {
+                self.facts_due(r, generation);
+            }
+        }
+    }
+
+    /// The replica's engine let its state go: what nodes stated meanwhile applies.
+    pub(crate) fn facts_due(&mut self, r: usize, generation: u64) {
+        if !self.replicas[r].up || self.replicas[r].generation != generation {
+            return;
+        }
+        let waiting = self.replicas[r].facts.len();
+        self.stats.facts_waiting_largest = self.stats.facts_waiting_largest.max(waiting as u64);
+        while let Some((key, epoch, payload)) = self.replicas[r].facts.pop_front() {
+            if self.replicas[r].channel_is(&key, epoch) {
+                self.apply_fact(r, &key, &payload);
+            }
+        }
+        self.wake(r);
+    }
+
+    fn apply_fact(&mut self, r: usize, key: &NodeKey, payload: &FactPayload) {
+        let now = self.clock.now();
+        let epoch = self.replicas[r].channels.get(key).copied().unwrap_or(0);
         let outcome = self.replicas[r].apply_fact(key, payload, now);
+        self.replicas[r].spend(self.config.service.report_us, now);
         match outcome {
             FactOutcome::Applied => {}
             FactOutcome::Resync => {
@@ -940,7 +990,6 @@ impl Simulation {
                 }
             }
         }
-        self.wake(r);
     }
 
     // ---- channels

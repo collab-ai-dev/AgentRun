@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use agentrun_domain::TicketBounds;
 use agentrun_identity::{
     InstanceId, NodeId, NodeTag, OfferId, OperationId, SandboxId, SchedulerInstanceId, TenantId,
     Uuid, WaitTicketId,
@@ -23,17 +24,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::facts::{NodeReport, NodeTraits, WarmCount};
 use crate::rng::SimRng;
+use crate::sim::millis;
 
-/// How long a ready offer lives, before its jitter.
-pub const OFFER_TTL_MS: u64 = 2_000;
-/// The jitter of an offer's life, either way.
-pub const OFFER_TTL_JITTER_MS: u64 = 200;
-/// Tickets a node queues at most.
-pub const MAX_TICKETS: usize = 256;
-/// Tickets a node queues for one scheduler at most.
-pub const MAX_TICKETS_PER_SCHEDULER: usize = 128;
-/// Tickets a node queues for one tenant at most.
-pub const MAX_TICKETS_PER_TENANT: usize = 64;
+/// The queue bounds of every simulated node: those of a real one.
+pub const BOUNDS: TicketBounds = TicketBounds::DEFAULT;
 /// A start shorter than this is answered `ready` on the create's own call; a longer one is
 /// answered `creating` and settled by a push.
 pub const READY_INLINE_MS: u64 = 50;
@@ -799,9 +793,9 @@ impl SimNode {
             .iter()
             .filter(|t| t.ticket.parts().tenant == parts.tenant)
             .count();
-        if self.tickets.len() >= MAX_TICKETS
-            || of_scheduler >= MAX_TICKETS_PER_SCHEDULER
-            || of_tenant >= MAX_TICKETS_PER_TENANT
+        if self.tickets.len() >= BOUNDS.tickets as usize
+            || of_scheduler >= BOUNDS.tickets_per_scheduler as usize
+            || of_tenant >= BOUNDS.tickets_per_tenant as usize
         {
             out.push(refuse(RejectionCode::NodeBusy, BUSY_RETRY_AFTER_MS));
             return out;
@@ -844,8 +838,8 @@ impl SimNode {
                 continue;
             }
             let offer_id = OfferId::from_uuid(Uuid::from_bytes(self.rng.bytes16()));
-            let ttl =
-                OFFER_TTL_MS - OFFER_TTL_JITTER_MS + self.rng.below(2 * OFFER_TTL_JITTER_MS + 1);
+            let (life, jitter) = (millis(BOUNDS.offer_ttl), millis(BOUNDS.offer_jitter));
+            let ttl = life - jitter + self.rng.below(2 * jitter + 1);
             let wire = wire::ReadyOffer {
                 offer_id: offer_id.to_string(),
                 offer_fence: self.capacity_revision,
@@ -930,6 +924,11 @@ impl SimNode {
         // The room of its offer goes to the next ticket.
         self.serve_tickets(now, &mut out);
         out
+    }
+
+    /// How many offers still hold room after their end.
+    pub fn offers_past(&self, now: UnixMs) -> usize {
+        self.offers.values().filter(|o| o.expires < now).count()
     }
 
     /// Releases an offer its scheduler declined.

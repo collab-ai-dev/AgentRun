@@ -37,10 +37,10 @@ use crate::replica::Replica;
 use crate::report::{FairnessSampler, Report, Stats};
 use crate::store::{SimStore, StoreFaults};
 use crate::time::SimClock;
-use crate::workload::{Episodes, SimConfig, TenantPlan, Workload};
+use crate::workload::{Arrivals, Episodes, SimConfig, TenantPlan, Workload};
 
-/// The beat every simulated node states, in seconds.
-pub const BEAT_SECS: u64 = 1;
+/// The beat every simulated node states, in seconds: that of a real one.
+pub const BEAT_SECS: u64 = agentrun_domain::NODE_BEAT.as_secs();
 /// The delay of one message between two processes, at least.
 pub const LATENCY_MIN_MS: u64 = 1;
 /// The delay of one message between two processes, at most.
@@ -197,6 +197,7 @@ pub struct Simulation {
     pub(crate) violation_count: u64,
     pub(crate) fairness: FairnessSampler,
     pub(crate) next_replica: usize,
+    arrivals: Arrivals,
     pub(crate) quota_log: crate::quota::QuotaLog,
     pub(crate) checks: crate::invariants::Checks,
     pub(crate) streams: BTreeMap<(u8, usize, usize), UnixMs>,
@@ -315,6 +316,7 @@ impl Simulation {
         let start = now;
         let load_end = now.plus(millis(config.load));
         let end = load_end.plus(millis(config.settle));
+        let arrivals = Arrivals::new(config.rate_per_sec, start, q.rng().fork(2));
         let mut sim = Simulation {
             fairness: FairnessSampler::default(),
             config,
@@ -356,6 +358,7 @@ impl Simulation {
             violations: Vec::new(),
             violation_count: 0,
             next_replica: 0,
+            arrivals,
             quota_log: crate::quota::QuotaLog::default(),
             checks: crate::invariants::Checks::default(),
             streams: BTreeMap::new(),
@@ -600,20 +603,20 @@ impl Simulation {
                 );
             }
         }
-        let first = self.arrival_gap();
-        self.q.at(now.plus(first), Event::Arrive);
+        self.next_arrival();
         let f = self.config.faults;
         for (fault, episodes) in [
             (Fault::Silent, f.silent),
             (Fault::Crash, f.crash),
             (Fault::Drain, f.drain),
+            (Fault::Leave, f.leave),
             (Fault::ReplicaCrash, f.replica_crash),
             (Fault::AdminCrash, f.admin_crash),
             (Fault::StoreOutage, f.store_outage),
             (Fault::DerivedOutage, f.derived_outage),
         ] {
             if episodes.enabled() {
-                let wait = self.q.rng().exponential_ms(millis(episodes.every));
+                let wait = self.q.rng().exponential(millis(episodes.every));
                 self.q.at(now.plus(wait), Event::FaultStart(fault));
             }
         }
@@ -635,10 +638,10 @@ impl Simulation {
         }
     }
 
-    /// The gap before the next arrival.
-    pub(crate) fn arrival_gap(&mut self) -> u64 {
-        let rate = self.config.rate_per_sec.max(1);
-        self.q.rng().exponential_ms(1_000 / rate).max(1)
+    /// Schedules the next arrival.
+    pub(crate) fn next_arrival(&mut self) {
+        let at = self.arrivals.next_at();
+        self.q.at(at, Event::Arrive);
     }
 
     /// A tenant drawn by its share of the arrivals.
@@ -741,6 +744,10 @@ impl Simulation {
                 replica,
                 generation,
             } => self.replica_tick(replica, generation)?,
+            Event::FactsDue {
+                replica,
+                generation,
+            } => self.facts_due(replica, generation),
             Event::ReplicaTurn {
                 replica,
                 generation,
@@ -768,7 +775,7 @@ impl Simulation {
                 key,
                 epoch,
                 payload,
-            } => self.fact(replica, generation, &key, epoch, &payload),
+            } => self.fact(replica, generation, key, epoch, payload),
             Event::Resync {
                 node,
                 incarnation,
@@ -854,7 +861,12 @@ impl Simulation {
             .iter()
             .map(|((kind, target), (fault, _))| (*kind, *target, *fault))
             .collect();
-        for (_, target, fault) in active {
+        for (kind, target, fault) in active {
+            if fault == Fault::Leave {
+                // Gone for good: no host takes its name.
+                self.faulted.remove(&(kind, target));
+                continue;
+            }
             self.fault_end(fault, target)?;
         }
         self.store.set_faults(StoreFaults::default());
@@ -870,7 +882,7 @@ impl Simulation {
 
     fn fault_kind(fault: Fault) -> usize {
         match fault {
-            Fault::Silent | Fault::Crash | Fault::Drain => 0,
+            Fault::Silent | Fault::Crash | Fault::Drain | Fault::Leave => 0,
             Fault::ReplicaCrash => 1,
             Fault::AdminCrash => 2,
             Fault::StoreOutage => 3,
@@ -884,6 +896,7 @@ impl Simulation {
             Fault::Silent => f.silent,
             Fault::Crash => f.crash,
             Fault::Drain => f.drain,
+            Fault::Leave => f.leave,
             Fault::ReplicaCrash => f.replica_crash,
             Fault::AdminCrash => f.admin_crash,
             Fault::StoreOutage => f.store_outage,
@@ -896,7 +909,7 @@ impl Simulation {
             return Ok(());
         }
         let episodes = self.episodes_of(fault);
-        let next = self.q.rng().exponential_ms(millis(episodes.every));
+        let next = self.q.rng().exponential(millis(episodes.every));
         let now = self.clock.now();
         self.q.at(now.plus(next), Event::FaultStart(fault));
         let kind = Self::fault_kind(fault);
@@ -950,6 +963,7 @@ impl Simulation {
             Fault::Silent => self.node_silent(target, true),
             Fault::Crash => self.node_crash(target),
             Fault::Drain => self.node_drain(target, true),
+            Fault::Leave => self.node_leave(target),
             Fault::ReplicaCrash => self.replica_crash(target),
             Fault::AdminCrash => self.admin_crash(target),
             Fault::StoreOutage => {
@@ -968,7 +982,7 @@ impl Simulation {
         }
         match fault {
             Fault::Silent => self.node_silent(target, false),
-            Fault::Crash => self.node_boot(target),
+            Fault::Crash | Fault::Leave => self.node_boot(target),
             Fault::Drain => self.node_drain(target, false),
             Fault::ReplicaCrash => self.replica_start(target)?,
             Fault::AdminCrash => self.admin_start(target)?,
@@ -986,6 +1000,7 @@ impl Simulation {
         let now = self.clock.now();
         let generation = self.replicas[r].generation;
         self.replicas[r].up = false;
+        self.checks.replica_ends.insert((r, generation), now);
         self.reporters.retain(|(_, replica), _| *replica != r);
         self.lose_creates(r, generation, now);
     }

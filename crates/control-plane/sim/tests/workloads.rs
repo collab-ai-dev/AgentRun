@@ -46,9 +46,15 @@ fn the_deadline_workload_holds_every_invariant() {
 
 #[test]
 fn the_node_workload_holds_every_invariant() {
-    let report = holds(Workload::Node, 3);
+    let report = holds(Workload::Node, 1);
     assert!(report.stats.crashes + report.stats.silences > 0, "{report}");
     assert!(report.stats.lost_replies > 0, "{report}");
+}
+
+#[test]
+fn the_churn_workload_holds_every_invariant() {
+    let report = holds(Workload::Churn, 5);
+    assert!(report.stats.leaves > 0, "{report}");
 }
 
 #[test]
@@ -252,4 +258,50 @@ fn a_creating_charge_on_a_crashed_node_is_released() {
 fn a_create_cancelled_during_its_redeem_leaves_no_sandbox() {
     let report = run(SimConfig::of(Workload::Node, 1));
     assert!(report.passed(), "{report}");
+}
+
+/// A create moved on from a silent node and was answered elsewhere; its replica crashed before the
+/// node spoke again. Nobody is left who knows of the first sandbox: it lives until its expiry, and
+/// the run counts it. The same run without the crash leaves none, because the replica tells the
+/// node as soon as it speaks.
+#[test]
+fn a_second_sandbox_outlives_only_a_replica_that_died_before_its_node_spoke() {
+    let run = |crash: bool| {
+        // Half the cell goes silent under many starts: some are under way on it at that moment.
+        let mut scripted: Vec<Scripted> = (0..4)
+            .map(|target| Scripted {
+                at: Duration::from_secs(5),
+                fault: Fault::Silent,
+                target,
+                length: Duration::from_secs(40),
+            })
+            .collect();
+        if crash {
+            scripted.push(Scripted {
+                at: Duration::from_secs(35),
+                fault: Fault::ReplicaCrash,
+                target: 0,
+                length: Duration::from_secs(2),
+            });
+        }
+        run(SimConfig {
+            load: Duration::from_secs(48),
+            settle: Duration::from_secs(25),
+            faults: Faults::NONE,
+            scripted,
+            replicas: 1,
+            rate_per_sec: 60,
+            node_vcpus: 1_000,
+            node_memory_mib: 2_000_000,
+            node_slots: 1_000,
+            check_every_step: false,
+            ..SimConfig::of(Workload::Churn, 2)
+        })
+    };
+    let (told, untold) = (run(false), run(true));
+    assert!(told.passed(), "{told}");
+    assert!(told.stats.cancels > 0, "{told}");
+    assert_eq!(told.stats.orphans_of_dead_replicas, 0, "{told}");
+    assert!(untold.passed(), "{untold}");
+    assert!(untold.stats.orphans_of_dead_replicas > 0, "{untold}");
 }

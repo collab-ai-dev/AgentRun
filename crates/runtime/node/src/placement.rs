@@ -59,16 +59,17 @@ pub struct ActorSettings {
 
 impl Default for ActorSettings {
     fn default() -> Self {
+        let of = agentrun_domain::TicketBounds::DEFAULT;
         ActorSettings {
-            tickets: 256,
-            tickets_per_scheduler: 128,
-            tickets_per_tenant: 64,
-            live_offers: 256,
-            scheduling_classes: 256,
-            offers_per_turn: 16,
-            offer_ttl: Duration::from_secs(2),
-            offer_jitter: Duration::from_millis(200),
-            ticket_ttl: Duration::from_secs(30),
+            tickets: of.tickets as usize,
+            tickets_per_scheduler: of.tickets_per_scheduler as usize,
+            tickets_per_tenant: of.tickets_per_tenant as usize,
+            live_offers: of.live_offers as usize,
+            scheduling_classes: of.scheduling_classes as usize,
+            offers_per_turn: of.offers_per_turn as usize,
+            offer_ttl: of.offer_ttl,
+            offer_jitter: of.offer_jitter,
+            ticket_ttl: of.ticket_ttl,
         }
     }
 }
