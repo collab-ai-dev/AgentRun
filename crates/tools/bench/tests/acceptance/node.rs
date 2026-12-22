@@ -578,8 +578,23 @@ root = "{origin}"
 "#,
         name = setup.name,
     ))
+    .and_then(|base| {
+        if crate::real::is_real() {
+            Ok(base)
+        } else {
+            merge_node_file(&base, SIM_COMPONENTS)
+        }
+    })
     .and_then(|base| merge_node_file(&base, &setup.extra))
 }
+
+/// The requests of a simulated node's own processes: the default memory and no CPU, since the
+/// default keeps four CPUs from what the node sells and a host of four would sell none.
+const SIM_COMPONENTS: &str = "[capacity.components]
+control = { memory_mib = 256, cpu_millicores = 0 }
+remote = { memory_mib = 4096, cpu_millicores = 0 }
+network = { memory_mib = 256, cpu_millicores = 0 }
+";
 
 /// The node file `base` with the lines `extra` merged over it: a table of `extra` is merged into
 /// `base`'s table of the same name, key by key and recursively; any other value, arrays
@@ -598,8 +613,8 @@ pub fn merge_node_file(base: &str, extra: &str) -> Result<String, String> {
 /// Node-file lines with which a node over the simulated backend admits the sandboxes a scenario
 /// starts on it whatever the host: the most CPU and disk factors, and no CPU kept for the host.
 /// The simulated backend's guests take no CPU and their disks are sparse placeholders, so these
-/// bound only how many sandboxes the ledger admits; a host of few CPUs (the node keeps one, and
-/// its own processes' requests, from what it sells) or whose `/tmp`, where the nodes' directories
+/// bound only how many sandboxes the ledger admits; a host of few CPUs (the node keeps one
+/// from what it sells) or whose `/tmp`, where the nodes' directories
 /// are, is a small tmpfs would otherwise refuse them for capacity the scenario does not test.
 /// Over a real backend the node's own factors stand: its guests take what the node sells.
 pub fn sim_room() -> String {

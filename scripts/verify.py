@@ -901,6 +901,13 @@ GUEST_AGENTS = ("agentrun-linux-agent",)
 # C and the host has no musl compiler for that architecture: its version and archive digest.
 MUSL_RELEASE = "1.2.5"
 MUSL_SHA256 = "a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4"
+# Where its archive is fetched from, in order: upstream's one host is often out of reach of a CI
+# runner. The pinned digest says that a mirror's file is upstream's.
+MUSL_SOURCES = (
+    f"https://musl.libc.org/releases/musl-{MUSL_RELEASE}.tar.gz",
+    f"https://sources.buildroot.net/musl/musl-{MUSL_RELEASE}.tar.gz",
+    f"https://deb.debian.org/debian/pool/main/m/musl/musl_{MUSL_RELEASE}.orig.tar.gz",
+)
 
 
 def host_arch():
@@ -930,14 +937,37 @@ def sha256_of(path):
     return digest.hexdigest()
 
 
+def fetch_pinned(urls, sha256, path):
+    """Fetches the file with the digest `sha256` to `path` from the first of `urls` that serves it;
+    each is asked twice before the gate fails."""
+    import http.client
+    import shutil
+    import urllib.request
+
+    partial = path + ".partial"
+    failures = []
+    for url in urls * 2:
+        print(f"  fetching {url}", flush=True)
+        try:
+            with urllib.request.urlopen(url, timeout=20) as response, open(partial, "wb") as out:
+                shutil.copyfileobj(response, out)
+        except (OSError, http.client.HTTPException) as error:
+            failures.append(f"{url}: {error}")
+            continue
+        if sha256_of(partial) == sha256:
+            os.replace(partial, path)
+            return
+        os.remove(partial)
+        failures.append(f"{url}: not the file with the pinned digest")
+    raise GateFailure(f"{os.path.basename(path)} was not fetched:\n    " + "\n    ".join(failures))
+
+
 def cached_musl(arch, cross):
     """musl for `arch` built with the GNU cross compiler `cross`gcc, installed once under the cache
     (`$XDG_CACHE_HOME/agentrun/musl`); answers its prefix, whose `bin/musl-gcc` wraps the cross
     compiler with musl's headers, start files and library."""
-    import shutil
     import tarfile
     import tempfile
-    import urllib.request
 
     cache = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "agentrun", "musl")
     prefix = os.path.join(cache, f"{MUSL_RELEASE}-{arch}")
@@ -946,15 +976,7 @@ def cached_musl(arch, cross):
     os.makedirs(cache, exist_ok=True)
     archive = os.path.join(cache, f"musl-{MUSL_RELEASE}.tar.gz")
     if not os.path.exists(archive) or sha256_of(archive) != MUSL_SHA256:
-        url = f"https://musl.libc.org/releases/musl-{MUSL_RELEASE}.tar.gz"
-        print(f"  fetching {url}", flush=True)
-        partial = archive + ".partial"
-        with urllib.request.urlopen(url, timeout=120) as response, open(partial, "wb") as out:
-            shutil.copyfileobj(response, out)
-        if sha256_of(partial) != MUSL_SHA256:
-            os.remove(partial)
-            raise GateFailure(f"musl {MUSL_RELEASE}'s archive does not have its pinned digest")
-        os.replace(partial, archive)
+        fetch_pinned(MUSL_SOURCES, MUSL_SHA256, archive)
     with tempfile.TemporaryDirectory(dir=cache) as work:
         with tarfile.open(archive) as tar:
             if hasattr(tarfile, "data_filter"):
