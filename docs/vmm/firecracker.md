@@ -204,6 +204,8 @@ pagemap can find. Measured (M-57): a restore's wait for its agent 3.83 to 3.08 m
 true for a layered memory).
 
 2. `PUT /vcpu-cgroup` for a resizable VM ([vCPU threads in a prepared cgroup](#vcpu-threads-in-a-prepared-cgroup)).
+The `vcpus` child already holds its `cpu.max` for the VM's size, written at the claim, on a boot and on a restore
+([jail.md](jail.md#cgroups)).
 
 3. `PUT /cpu-config` with the pinned CPU template, the catalog file's body as it was written, where a catalog is
 qualified ([vmm/jail.md](jail.md#cpu-templates)).

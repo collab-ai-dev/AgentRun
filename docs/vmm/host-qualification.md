@@ -29,7 +29,7 @@ runs every probe and prints a JSON report.
 | Architecture | x86_64. aarch64 builds and runs the node, without the address space switcher; Firecracker only. On aarch64 only the Linux profile resolves; Android, Windows and macOS guests run on x86_64 only, and a guest runtime of any other pair is refused as unimplemented. |
 | Host kernel | Linux 6.7 or later: Landlock ABI 4 is required ([D-18](../decisions/register.md#deviations-from-sandbox-lab)); native networking alone would need 6.3, and `PAGEMAP_SCAN` 6.7. The functionally qualified host kernel is 6.8 on x86_64; any other kernel is qualified by the acceptance suites before it carries tenants. |
 | Filesystem | ext4 for each data directory (its delta root among it) and the artifact root. XFS works; reflink is never used. |
-| Systemd | With `Type=notify`, the descriptor store and `WatchdogSec` |
+| Systemd | 254 or later: `Type=notify`, `WatchdogSec` and a descriptor store kept across a stop (`FileDescriptorStorePreserve`, which the remote and network units set). The functionally qualified version is 255. A unit's system-call filter names every call its process makes that the version's sets may lack ([operations/units-and-manifests.md](../operations/units-and-manifests.md#node-units)) |
 | Cgroup | v2 unified hierarchy, with `cpu` and `memory` delegated |
 
 Which guest profiles each host runs, by architecture, virtualization and backend. A pair the table does not list is refused as

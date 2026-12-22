@@ -22,7 +22,8 @@ on a VM start (a fork child's materialize) has `start_timeout_secs` (120). A cal
 ## Cell tenure
 
 The tenure is a lease in the control store (the `tenures` row `cell`). Each replica claims it every third of its lifetime; the store answers the holder, a monotonic
-**fence**, `lease_until` and `observer_resumed_at`. A replica refuses a lease whose remaining time differs from the asked TTL by more than 2 s; a failed claim
+**fence**, `lease_until` and `observer_resumed_at`. A replica refuses a lease whose remaining time at the claim's send differs from the asked TTL by more than 2 s, beside the time the
+answer took: a store that answers late is slow, not skewed. The held lease counts from the send, so it ends before the store's; a failed claim
 keeps the held tenure only until its lease runs out; the master round acts only while `lease_until` is in the future; a takeover with a higher fence rebuilds
 the fact plane. **The fence travels on every write the tenure makes**: the store checks it in the tombstone transaction, Redis in the quota script and the
 deadline mirror, so an old holder that wakes from a pause is refused by comparison.
@@ -151,7 +152,7 @@ stays.
 
 ## Warm controller
 
-While this process holds the tenure, each round plans every tenant with a warm profile and creates, retires or renews stock through the API server's warm-stock routes,
+While this process holds the tenure, each round plans every tenant with a warm profile or with stock on a live node and creates, retires or renews stock through the API server's warm-stock routes,
 at most `warm_max_in_flight` (8) calls cell-wide, shared by deficit round robin ([control-plane/templates.md](templates.md#building-and-retiring-stock)).
 
 It is the slow path: a take refills its own stock at once in the API server that served it, and this loop catches what that
@@ -163,7 +164,8 @@ source means), plans every tenant from memory, and acts on the difference:
 
 - **A surplus** is trimmed at once: it only ever means a duplicate.
 
-- **Stock under a key no resolution names** (a removed profile, a moved source) is retired after two consecutive rounds.
+- **Stock under a key no resolution names** (a removed profile, the tenant's last included, or a moved source) is retired after
+two consecutive rounds.
 
 - **A key at its full count whose oldest idle sandbox passed `warm_max_idle_age_secs`** is renewed make-before-break: a
 replacement first, then the surplus rule trims the oldest once it is ready. At a quota limit the renewal is skipped; stock is

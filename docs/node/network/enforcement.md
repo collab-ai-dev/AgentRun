@@ -44,6 +44,9 @@ close waits for the removal's grace period. Its receive buffer is 4 MiB (`SO_RCV
 queues every acknowledgement of a batch before the process reads one, counts each at buffer size and refuses the batch
 with `ENOBUFS` past the buffer, which a batch of 320 element messages met at the host's default (observed, not measured).
 A gate batch holds 1 to 16 elements; a purge holds 16 generations, at most 160 messages a transaction.
+The kernel also refuses, with `EMSGSIZE`, a batch past the socket's send buffer (212,992 bytes at the host's
+default), and a batch cannot go in parts: the buffer grows to that batch (`SO_SNDBUFFORCE`, else `SO_SNDBUF`),
+which goes once more.
 
 **Joined transactions.** The control process keeps one netfilter socket each for the policy table, the
 root's gates, the hub's gates and the ruleset of each namespace it changes. The transactions that wait
@@ -381,7 +384,8 @@ listener ports differ.
 
    - flush the maps `slot_mark`, `slot_zone`, `snat4`, `snat6`, `listen_port`, the sets `intercept_dns`, `intercept_inspected`, and the steer table's `steer`;
 
-   - add `build` of every live and stocked slot, and `bind` of every bound one;
+   - add `build` of every live and stocked slot, and `bind` of every bound one, one set's elements joined, 256
+     a message (4,096 slots are some 100 messages, not 25,000, and as many acknowledgements);
 
    - `guest_open` and `open` are left alone.
 
@@ -591,6 +595,23 @@ Each process reads both files once, at its start. **The public ranges of the nod
 the operator's to deny**: a guest can ask a proxy for a public host on the node's network unless the deny
 file names it.
 
+**A changed file and the guests that run.** A start under a changed file moves no binding: a running
+guest keeps its digest, its binding revision, its admission and its egress worker group, and the start
+cuts none of its flows.
+
+- The kernel's rules hold the new set for every guest from that start: the seal writes the chains of
+each live digest again from the set the control process read, under the name the digest has.
+
+- An egress worker judges under the contents its version snapshotted
+([egress-workers.md](egress-workers.md#groups-and-versions)), so the TCP and UDP flows of an execution
+are judged under the contents of the group that serves it until the execution ends. The new contents
+judge the executions placed once a group of the new version is prepared, which the control process
+logs; an execution placed in the first moments of the start, before that, a new epoch's readmission
+among them, is placed in a group of the earlier version.
+
+- A guest that must leave a range at once is killed, or its policy is updated to deny the range
+([live policy updates](#live-policy-updates)).
+
 **Canonical form of a destination.** Before a worker judges a destination against the deny set or a policy, it reduces an IPv4-mapped IPv6 address
 (`::ffff:a.b.c.d`) to the IPv4 address, for every flow, DNS answer and policy or deny CIDR (a mapped network becomes IPv4; a mapped prefix shorter than
 /96 is refused). Under a configured NAT64 prefix (`network.nat64`: a list of `{prefix, resolver}`, each prefix of length 32, 40, 48, 56, 64 or 96, none
@@ -747,6 +768,8 @@ Exhaustion refuses a create as `unavailable`; nothing wraps.
 stands, pooled or stocked, writes this record in the same transaction as its network's `prepared`
 journal, before it arms the slot ([topology.md](topology.md#build-adopt-and-release)); a start that
 builds its slot writes it alone once the slot is armed. A record replaces only a retired admission.
+The record names the run's slot, its TAP, generation and plan digest, which a control process that was
+killed leaves nowhere else ([topology.md](topology.md#restart)); it costs a start no write of its own.
 "Recorded `open`" means the gates may be open. A failure before step 3 releases the network, which
 closes this admission; a close whose elements are absent cuts nothing and still queues the `Retire`.
 
@@ -761,13 +784,20 @@ counters as the control process reads them while it writes the message
 5. A close records `closing`, removes the hub's elements, then the root's, records `retired`, and queues a
 `Retire`.
 
+6. A `retired` record is kept only while another admission may replace it. The write that commits its
+sandbox's row `ended` removes it in the same transaction; the close of a start that left no run removes
+it in place of recording `retired`. A record still `closing` (the kernel refused its cut) stays. At
+start, recovery closes what a crash left and removes every record whose sandbox has no live row, so the
+table holds no record of a sandbox that ended.
+
 Each gate change is one nf_tables batch the kernel acknowledges; after it no further packet passes. Work in
 the hub runs on kept threads that enter it for one job and return to the process's namespace (up to 32
 kept; past 2, a thread ends after 10 s idle). A pause, a checkpoint and a stop close the admission before
 the VMM side effect; a failed side effect reopens with another admission.
 
-**Warm stock** holds a topology, and an admission only where its profile opens the network and it is not
-frozen. A take under the stock's own digest that forwards no live mount and serves no toolkit keeps that
+**Warm stock** holds a topology bound to its create's policy (the binding's elements and its interception
+element, which permit nothing while no gate is open), and an admission only where its profile opens the
+network and it is not frozen. A take under the stock's own digest that forwards no live mount and serves no toolkit keeps that
 admission; any other take closes it (ending every flow of the stock), binds the take's policy and opens an
 admission. A revoked version or a newer mandatory epoch closes an open stock's admission.
 

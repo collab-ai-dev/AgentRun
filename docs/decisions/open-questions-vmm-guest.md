@@ -147,14 +147,7 @@ before anything else).
 [lifecycle/resize.md](../lifecycle/resize.md) defines the vCPU cgroup proof but no page says what the VM boots. **Reading taken**: at
 control-process start, before the node serves, a VM of 2 vCPUs and 128 MiB in a resizable process whose `vcpus` child is capped at
 one, booted on `vmm.firecracker.kernel` with no drive and `console=off panic=0` (its kernel stops at its missing root and its vCPU
-threads stay); the proof passes when both `fc_vcpu` threads, and no other thread named for the VMM, are in the child. The memory
-hotplug proofs stay unrun: a sandbox whose memory grows or shrinks is refused.
-
-### `SetOnlineMemory` in the Linux agent
-
-**Meanwhile**: the agent waits until the plugged memory is online (`System RAM (virtio_mem)` ranges of `/proc/iomem`) and answers;
-it does not yet commit the ranges to its reclaim, raise `/dev/shm` or write `memory.max` of `user` again. `SetOnlineVcpus` is as
-written.
+threads stay); the proof passes when both `fc_vcpu` threads, and no other thread named for the VMM, are in the child.
 
 ## Found while running migrations and the VMM process pool on Firecracker
 

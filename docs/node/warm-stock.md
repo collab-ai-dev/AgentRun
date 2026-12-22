@@ -28,8 +28,12 @@ The labels, the lifecycle and the policy of a take are not in the key: a take bi
 ## Building stock
 
 1. The steps of a boot or a restore run with egress withheld, or open under the profile's network where its
-warm specification says `network_open`. A restored guest takes its restore's seed with its readiness; every
-guest is probed once after its application is up.
+warm specification says `network_open`. Withheld egress withholds the admission alone: the slot is bound to the
+create's policy in the policy table and the hub's interception set, no mark is taken and no gate opens, so a take
+under that policy finds its chains written and binds nothing. A binding the kernel refuses fails the build. A restored guest takes its restore's seed with its readiness; every
+guest is probed once after its application is up. Booted stock is delivered its template start's own environment before
+its application launches, as a boot is, and no tenant's: the stock's row records no environment version, so the take's
+delivery finds nothing stale.
 
 2. Commit `warm` with no business deadline, and record `ready_at`.
 
@@ -73,7 +77,8 @@ from the take.
 6. Run the owed `after_restore` hook on every take of stock restored from a checkpoint, with or without a restart
 ([lifecycle/create.md](../lifecycle/create.md#take)); an abort destroys the taken sandbox. With
 `restart_application`, record the configuration intent in the live row (no sync), apply the caller's environment to the
-guest and the SDK daemon, and restart the fixed application with readiness. Recovery discards stock with an unfinished
+guest and the SDK daemon over the start's own that booted stock was launched under (what a boot of the template gives
+the same create), and restart the fixed application with readiness. Recovery discards stock with an unfinished
 intent.
 
 7. Commit `running` and the take's operation in one write. A repeated delivery must carry the same restart flag and
@@ -141,13 +146,14 @@ ID only, from a fresh listing (at most 1,024 sandboxes a listing, 64 IDs a kill 
 A restarted control process keeps the open admission of stock that runs under its own network, under the stock's own
 digest and with no mount forward, where the kernel still binds that network and the tenant's authority stands: the stock's
 flows go on. It closes any other admission a crash left on stock (which may be a take's that died before its commit), and
-the next take opens the rest. On a running node, a revoked version or a newer mandatory epoch closes an open stock's
+the next take opens the rest. Stock whose egress is withheld holds no admission to restate, so the start binds it to its
+policy again; a binding the kernel refuses is logged, and the slot stays denied until a take binds it. On a running node, a revoked version or a newer mandatory epoch closes an open stock's
 admission.
 
 ## What a node reports
 
 Each state frame reports idle and creating stock per tenant and key, running and frozen apart, and the takes since the
-last report; the scheduler counts its own picks in the same beat so the replacement of a take goes where the take emptied
+last report; the scheduler counts its own picks and takes that no report shows yet, so the replacement of a take goes where the take emptied
 ([control-plane/facts.md](../control-plane/facts.md#state-reports)). The node counts takes in flight and their peak.
 
 ## Settings

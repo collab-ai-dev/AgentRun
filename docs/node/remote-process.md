@@ -209,7 +209,9 @@ runs, and the keeper waits out no such lock, so a later pass judges that run onc
 
 Each pass also tells the remote process the closes it missed, and closes backings that no execution of
 the node holds. A run holds each of its backings from the moment the node asks for its open, so a pass
-never closes a backing whose open runs.
+never closes a backing whose open runs. It holds them until its VMM exits, whatever its row says: a
+handoff's held VM keeps its backings while its row is `paused`, because a rollback runs it again. A run whose VMM a
+restart adopted holds them in the same way, though an earlier control process opened them.
 
 ## Fills and hydration
 

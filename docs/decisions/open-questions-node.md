@@ -123,6 +123,23 @@ the node does not hold answers `dropped: false`.
 artifact that cannot be read now to `artifact_unavailable`, while the node answered both as capacity. **Meanwhile**: a create answers
 `artifact_unavailable` as it is; a remote process or a backing that failed stays a create's host fault (`capacity_unavailable`).
 
+### A boot over a served root
+
+[node/disks/roots.md](../node/disks/roots.md) serves a boot whose template's disk the node does not hold from a device under the
+guest's local writer, keeps every boot there where `remote_block.serve_held_images` is on, and
+[node/disks/README.md](../node/disks/README.md) names the setting. **Meanwhile**: a restore over a published closure is served so, and
+no boot is. Both settings, `serve_held_images` and `serve_overlay_startup_builds`, are read from the node file and used by nothing; a
+boot always lays its delta over a file the node holds, so a template whose disk is not held is pulled before its first boot. **What it
+takes**, in order: the remote process reads the objects of a template the node file configures (a `complete-local` origin, since
+today it reads the hydration and publication stores, peers and the durable origin); the template's record keeps its disk's chain
+document and where its objects are; the launch planner is told the realizations it may take and reserves their devices; the boot's
+layout opens the backing, stands the writer over the device and records the served closure; and startup builds, the settle of a
+served disk, publication and adoption take a boot's served root as they take a restore's.
+
+A cold boot over a served disk is the same gap from the other side: a checkpoint of the disks alone, taken of a guest whose disk is
+still served, names layers a cold boot opens no device of. **Meanwhile**: that resume is refused, and the checkpoint resumes once
+its disk is laid out.
+
 ### A sentry start of a node-configured template
 
 [sentry/integration.md](../sentry/integration.md#the-node) checks the backend, the guest and the tools pairing at create. **Meanwhile**: a
@@ -620,8 +637,9 @@ most 4 builds at once (a fifth is refused `capacity_unavailable`, retryable), an
   19,000 pages; on nested aarch64 KVM it read 42 ranges, metadata of an upper whose two layers held 16,896 bytes. Serving the
   drive cost every recorded build an encode of the drive and one more device for a record empty by construction. A reclaim step
   that drops the guest's caches before the capture would make the drive record something, but every restore would then read it
-  back. A build that booted over a served root (the node held no realization of the template's disk, or
-  `remote_block.serve_overlay_startup_builds` is on) keeps its served drive with its hold above it, and its capture carries the
+  back. A build that boots over a served root (the node holds no realization of the template's disk, or
+  `remote_block.serve_overlay_startup_builds` is on; no boot is served yet,
+  [above](#a-boot-over-a-served-root)) keeps its served drive with its hold above it, and its capture carries the
   boot's record as any cut does (below). Nothing records the images' first reads
   ([open-questions.md](open-questions.md#first-reads-of-overlay-images)). **Reading taken** on a cut: the seal of a capture of a
   run over exactly one served drive flushes the root's record and keeps it in the checkpoint's hold beside the deltas
@@ -1306,7 +1324,11 @@ it holds, and reads them so:
 
   A template pushed at `head` or `disk`, or with no checkpoint of the node's class, is not hot. Every wanted entry is held
   of an empty set, so the vacuous reading would make every template whose head is held hot. That would rank a node holding
-  only the head with one holding the hot data.
+  only the head with one holding the hot data. One case is excepted: a template pushed at `full` with no checkpoint of the
+  node's class is hot once its root is whole (encoded or realized). `full` asks the disk and the memory whole, and such a
+  node lacks nothing of either, so without the exception no node would ever hold `full` of a template that has no startup
+  checkpoint ([control-plane/templates.md](../control-plane/templates.md#distribution)); a root that is whole never ranks a
+  head-only holder with it. The push names every template to the holdings, those with no checkpoint of the class too.
 - **`flat_disk` and `flat_memory`.** Every startup checkpoint of the node's class that the push names for the template is
   laid out here with that form settled: no disk chain left to lay out, or no memory chain or a memory chain decoded here.
   The flag is false where the push names no such checkpoint, or one of them is wanted, laying or declined.

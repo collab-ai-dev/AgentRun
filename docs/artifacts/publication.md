@@ -125,7 +125,9 @@ header overwrites anyway (an S3 gateway that ignores all three) leaves it unset.
 A refresh is due at `fetched + max(lifetime / 4, min(lifetime / 2, lifetime − 15 min))`, where `lifetime` is the expiry minus
 the fetch time. A failing source is tried again after 1 s, doubling to 60 s, with jitter, and never more than once a second.
 A request that finds no usable credential is refused at once as retryable (`credentials pending`); a `401` or `403` asks for a
-refresh, as [Uploads](#uploads) states.
+refresh, as [Uploads](#uploads) states. A tool that uploads once and ends (a template's or a tools release's publication) has no
+later attempt to be answered: it waits for its first credential before its first upload, at most 60 s, and ends with the source's
+own error at the first failed fetch.
 
 **Stores that differ from S3.** An S3 gateway that reports every listed part with size 0 makes a resumed upload send every
 part again; one that answers `501` to the listing of open uploads needs a bucket rule that ends incomplete uploads. Neither

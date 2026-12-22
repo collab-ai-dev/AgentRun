@@ -50,17 +50,22 @@ to start when its first DNS probe fails. The node reports, at registration and w
 `egress_connect_v4`, `egress_connect_v6`, `nat64`, `dns`, the guest families, the MTU and the probe's
 generation and validity. A create whose required capabilities the probes do not currently confirm is
 refused as capacity. The node reports `traffic_degraded` once the network process has not served for
-30 s; placement ranks such a node last and never filters by it.
+30 s; placement ranks such a node last and never filters by it. The control process judges it by the
+network channel's beats: the 30 s count from the last beat, or from the control process's first dial of
+the channel where it has heard none, so a network process that never came up degrades the node too and a
+restart or hot upgrade of either process, which a beat follows within seconds, does not. The next beat
+ends it. Readiness and the state report's host section carry the same value, which is also set while a
+mark epoch retires ([enforcement.md](enforcement.md)).
 
 ## Restart
 
 | Event | Interrupts | Continues |
 |---|---|---|
-| Ingress hot upgrade (`SIGUSR2`) | Agent streams reconnect at the handoff; other sessions end after a bounded grace | The candidate inherits the listeners, receives control state, and becomes the unit's main process; egress workers keep their flows |
-| Ingress restart | Owner ingress sessions | systemd keeps the data, management and metrics listeners; requests answer a retryable 503 until the control state is replayed; egress workers and kernel ICMP continue |
+| Ingress hot upgrade (`SIGUSR2`) | Agent streams reconnect at the handoff; other sessions end after a bounded grace | The candidate inherits the listeners (the metrics listener with them: the predecessor answers no scrape after the handoff, and its counters end with it), receives control state, and becomes the unit's main process; egress workers keep their flows |
+| Ingress restart | Owner ingress sessions | systemd keeps the data, management and metrics listeners; requests answer a retryable 503 until the control state is replayed; egress workers and kernel ICMP continue. A metrics listener that cannot be bound is logged and the process serves without one: a scrape never holds the data plane down |
 | Ingress hang | Owner ingress until the watchdog restarts it | Egress workers |
 | Egress worker crash | The TCP and UDP flows of its execution group | systemd restarts the retained version; the control process replays admissions, each with the TAP's counters read again, and the worker counts its usage from them; other groups continue |
-| Control process restart | Transparent resumes; unconfirmed slot reuse | Ingress keeps routes and workers keep admissions and their usage baselines; recovery adopts worker ownership before replay and recovers the TAP queues |
+| Control process restart | Transparent resumes; unconfirmed slot reuse | Ingress keeps routes and workers keep admissions and their usage baselines; recovery adopts worker ownership before replay and recovers the TAP queues, after a kill as after a stop ([topology.md](topology.md#restart)) |
 | Remote process restart | Nothing on the network path | Everything |
 | Host reboot | All kernel state and every guest | The next start begins a fresh mark epoch |
 

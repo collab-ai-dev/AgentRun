@@ -193,7 +193,9 @@ zero page, no second deadline.
 
 5. A flat memory image is a serving form, never lineage; its removal invalidates nothing.
 
-6. A lease and an eviction of one flat memory image never both succeed.
+6. A lease and an eviction of one flat memory image never both succeed. An image whose file is gone is a miss: the offer and the lease
+forget it, and the restore plans as if the node never held it. An eviction passes over an image that allocates no block (the empty base
+every layered checkpoint links): removing it frees nothing and costs the next restore its base.
 
 7. One operation encodes all its memory under one compression.
 

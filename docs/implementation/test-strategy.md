@@ -26,6 +26,12 @@ A drill allocates its own names (a sandbox ID tag, template and tenant names und
 records as it makes them), its own network planes (a hub and transit pool of its own) and its own cleanup records, and removes only what its records
 name: it never stops, deletes or reconfigures a process, table, route, mount, device or lock another run made.
 
+The regression runner runs the drills in lanes, each drill in a slot of planes it claims. In lanes every node keeps a small stock (64 jails,
+256 devices, and at most 64 VMM processes made ahead with their leaves) instead of the depths a node keeps alone on its host
+([vmm/README.md](../vmm/README.md#process-pool): 2,254 idle processes for each node), so the host's rtnl lock, its ublk devices and its
+process table serve every lane's starts; a depth a drill sets lower stays. A drill run alone keeps the shipped depths, so a figure from a lane
+is never compared with one from a run alone.
+
 ## Rules
 
 1. **A test may not assert a defect**: a test that pins wrong behavior is a bug, and a fix starts with a failing test of the right behavior.

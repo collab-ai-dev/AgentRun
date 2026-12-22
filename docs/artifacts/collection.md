@@ -65,7 +65,12 @@ condemnation names every candidate it may still read for any of its own referrer
 One round, while the collector holds the origin's tenure:
 
 1. **Tenure.** Claim or renew the origin's tenure (`collector:<origin>`); the store answers the holder,
-a monotonic fence and `lease_until`.
+a monotonic fence and `lease_until`. A holder is one process: its name is the worker's ID and the
+process's start, so a restarted collector, a `--once` run included, is another holder and waits for the
+lease of the one before. No collector gives its tenure back. As the admin worker does
+([control-plane/workers.md](../control-plane/workers.md#cell-tenure)), a collector refuses a lease whose
+remaining time at the claim's send differs from the asked TTL by more than 2 s, beside the time the
+answer took: that round collects nothing. The held lease ends no later than the TTL after the send.
 
 2. **Condemn.** Finish the origin's unfinished condemnation, or record a new one: list the origin's
 copies, keep those older than `min_object_age_secs` (measured from each copy's upload to the time the round lists the origin), drop what a store record reaches, take at most
@@ -85,7 +90,8 @@ to `present`.
 condemnation purged.
 
 6. **Tell.** At the end of every round, tell every admitted node the latest purged condemnation, so it
-forgets its record.
+forgets its record of that one and of every earlier one of the origin: the store records a condemnation
+only once the ones before it are purged, so a node that missed a telling is caught up by the next.
 
 A node that does not answer delays its origin's collection and nothing else. **No elapsed time
 authorizes a delete**; the minimum age is a backstop. A switch to a lower mode gives up an unfinished

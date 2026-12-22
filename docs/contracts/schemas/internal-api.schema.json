@@ -7836,6 +7836,11 @@
     "digest": {
      "$ref": "#/$defs/NodeImageDigest"
     },
+    "copy": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{32}$",
+     "description": "The physical copy of the toolkit's image at the cell's durable origin (`objects/<digest>.<copy>`): an owner that does not hold the image fetches it there before it adds the entry."
+    },
     "size_bytes": {
      "type": "integer",
      "format": "int64",
@@ -10731,6 +10736,11 @@
     "digest": {
      "$ref": "#/$defs/NodeImageDigest"
     },
+    "copy": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{32}$",
+     "description": "The physical copy of the toolkit's image at the cell's durable origin (`objects/<digest>.<copy>`): a node that does not hold the image fetches it there before the start's admission."
+    },
     "size_bytes": {
      "type": "integer",
      "format": "int64",
@@ -11734,6 +11744,11 @@
    "properties": {
     "digest": {
      "$ref": "#/$defs/NodeImageDigest"
+    },
+    "copy": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{32}$",
+     "description": "The physical copy the toolkit's build stored at the cell's durable origin (`objects/<digest>.<copy>`): a node that does not hold the image fetches it there. Absent, a node serves the image only from its own copy."
     },
     "size_bytes": {
      "type": "integer",
@@ -14121,6 +14136,11 @@
     },
     "digest": {
      "$ref": "#/$defs/NodeImageDigest"
+    },
+    "copy": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{32}$",
+     "description": "The physical copy the toolkit's build stored at the cell's durable origin, as its `origin` key names it (`objects/<digest>.<copy>`)."
     },
     "size_bytes": {
      "type": "integer",

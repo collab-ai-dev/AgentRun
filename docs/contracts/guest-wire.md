@@ -70,7 +70,7 @@ the NIC (the jail takes IPv6 from the guest only from the guest's own addresses)
 the route is the node's; with duplicate detection the address would still be tentative after readiness); add the
 address; hold the gateway as a permanent neighbour under the gateway MAC; add the default route via it.
 
-6. Write `/etc/resolv.conf` as `nameserver <dns>\noptions attempts:2 timeout:1\n`.
+6. Write `/etc/resolv.conf` as `nameserver <dns>\noptions attempts:2 timeout:2\n`.
 
 ## Transport
 

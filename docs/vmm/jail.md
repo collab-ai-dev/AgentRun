@@ -169,6 +169,13 @@ more; a shrink lowers it once the guest gave the memory back, never below `memor
 
 6. A resizable slot's leaf gets its `vcpus` child when the leaf is made; the node opens the child's
 `cgroup.threads` for writing and the VMM inherits it ([vmm/firecracker.md](firecracker.md#vcpu-threads-in-a-prepared-cgroup)).
+The driver writes the child's `cpu.max` for the VM's size at the claim, after the leaf's `memory.max` and
+before the VM is configured, on a boot and on a restore alike: the vCPU threads enter the child as the VM
+boots or loads, so no guest instruction runs uncapped, and a VM whose cap cannot be written does not start
+(`not_applied`). A resize writes it again ([lifecycle/resize.md](../lifecycle/resize.md#what-a-resize-does)).
+Adoption writes it for the size the owner manifest records, as it writes the owed share: a control process
+that ended between a cap's write and the record of its size left a cap of another size. A cap an adoption
+cannot write is logged, and the VM is adopted.
 
 ### Per-vCPU cgroups
 

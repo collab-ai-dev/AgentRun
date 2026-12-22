@@ -39,9 +39,12 @@ and its execution is that attempt's resume execution, so any replica's `advance`
 ### When an evacuation's node counts as drained by its operator
 
 [lifecycle/migration.md](../lifecycle/migration.md#evacuation) refuses an evacuation unless the API server "sees it drained by its
-operator", but an API server holds no fact stream. **Reading taken**: the API server refuses an evacuation only for a cell that states no
-migration settings or a node it does not admit; the admin worker's sweep starts no migration while the node's held stream shows its
-admission open (and records since when), which is where the drain is seen.
+operator", and a node's `draining` fact is set by any fence, so it does not say who drained it. **Reading taken**: the API server reads
+the operator's drain from the node's live placement stream (`drain_progress` other than open). It refuses an evacuation of a node whose
+stream shows no such drain with `409 lifecycle_conflict`, and answers `503 owner_unavailable` where it holds no live stream of the node,
+since it cannot tell. A drain reaches the stream a moment after its call answers, so a caller that evacuates at once may meet the 409 and
+asks again. The admin worker's sweep still starts no migration while the node's held stream shows its admission open. An evacuation that
+ends records what the last fresh look saw left on the node.
 
 ### The migration settings of a cell
 
@@ -227,13 +230,25 @@ the device, and memory lays its held layers over it.
 
 Such a checkpoint is published as extensions of the closure's chains. **Reading taken**: before it sends or rounds anything
 over a closure, the node holds the closure's chains whole in its publication store. It writes each chain's document from the
-served record and fetches each object the store lacks from the durable origin, by the copy the closure's grants name. The seal
+served record and links each object the store lacks from the node's other stores where one holds it whole: a closure imported
+from a peer lies beside the imports root and in the hydration store, and the copies its root names never reached the origin. Only
+what no store of the node holds is fetched from the durable origin, by the copy the closure's grants name. An object the
+publication stores only at the origin (a pushed template's) is named in the handoff's root by that same granted copy, so the target can
+fetch it. A node that cannot hold those chains refuses the move before it stops the guest; a publication that still cannot start after the
+stop rolls the handoff back at once as `source_failed`, never retried with the guest stopped. The seal
 stands a hole of the chain's size for `memory.base` and for the image of each drive whose held chain lies over a served disk,
 so the artifact's layout names the file each chain stands for. The memory's held layers are encoded as one generation over the
 chain the device served, published as a sealed chain; a drive's sealed deltas become content-named layers over the served
 disk's chain. Memory over a served chain that no plan extends refuses the publication: it is never sent as its hole. A target
 drops a served record the closure carries, which names the source's devices, and writes its own from the root it imported. A
 guest running over the devices takes its rounds over the served chain.
+
+The closure carries every layer of the served disk's chain besides its new ones, as the memory chain's objects are carried:
+nothing says which of them an origin was ever sent, and a layer an earlier handoff exported was sent to none. Left out, such a
+layer was lost to a target that had reclaimed its own copy, and to every reader of an archive once the nodes let theirs go. A
+target links the layers it holds, and an archive's `copies:present` finds those the origin holds, so a layer moves only where
+it is missing. A layer named by assignment, which no peer serves, needs the origin's copy the closure's grants name: a handoff
+without one is refused.
 
 ## Found while running the simulated migrations on a filesystem that shows no holes
 
@@ -250,3 +265,39 @@ its diff in the round's format (`round.owned` in the capture's directory), else 
 simulated backend writes a held capture taken after rounds as a diff whatever form was asked, as Firecracker does, and names
 the runs it wrote (its first page, where the placeholder lies). Firecracker names none: its diff is sparse, and the
 filesystems a node runs on show holes.
+
+## Found while running the managed cell's migrations
+
+### Where a restore finds an inline network policy
+
+[artifacts/README.md](../artifacts/README.md) has a pause of a sandbox with an inline network policy add the compiled document to its
+closure as `network-policy`, "which a restore reads instead of asking the control plane". That closure member is not built. **Reading
+taken**: the commit of an archive, a replica or a fork source carries the inline document its run was bound to, so the control store
+holds the content by its digest. A node that is sent a restore under an inline policy it does not hold reads it from its cell, checks it
+against its digest and binds it before it starts the guest. A restore whose policy nobody holds is refused as `network_unavailable`, and
+its guest never runs with no network or with another policy. A restore therefore still asks the control plane once per inline policy new
+to the node; the closure member would remove that request.
+
+### What a usage answer says of a run whose traffic nobody counts
+
+[node/network/egress-workers.md](../node/network/egress-workers.md#usage) answers no traffic where counters cannot be read. **Reading
+taken**: the usage view leaves its network part out for such a run, as it does for the guest's part of a guest that does not answer, and
+never answers zeros. The node waits at most 1 s for the worker.
+
+### Which deadline a moved run keeps
+
+[lifecycle/migration.md](../lifecycle/migration.md#7-advance-and-confirm) keeps a moved run's deadline, "not restarted", but the source's
+row is paused at the commit and a paused row has no deadline. **Reading taken**: the source records the deadline its run had at the stop
+beside the handoff, so a commit sent again after a restart still states it, and the target runs under that deadline (at least 1 s
+ahead). The sandbox's `ttl_secs` stays what its lifecycle says, so a later resume starts the whole TTL again.
+
+### A handoff to a source whose control process restarts
+
+[lifecycle/migration.md](../lifecycle/migration.md#rollback-on-the-source) states what a refused pause does and what a source's
+restart does to a handoff that began, but not what a pause that never reached the source does. Each such pause failed its migration as
+`source_failed`: draining a node while its control process restarted, as an update does, left a failure in the evacuation's row for each
+move it was starting and tried it again 60 s later. **Reading taken**, for availability: a call that never had a connection, or that the
+source refused because it recovers, began nothing, so the task sends the same pause again under the same operation, every 500 ms for at
+most 30 s ([lifecycle/migration.md](../lifecycle/migration.md#3-the-handoff-plan)). The target's room waits under its hold, whose ceiling is
+minutes away. A pause that was sent and got no answer still fails its migration at once, because the source may be running it. The
+resends live in the task alone: an API server that dies among them leaves the migration to its deadline, as before.

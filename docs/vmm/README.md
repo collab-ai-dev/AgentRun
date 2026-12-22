@@ -77,7 +77,9 @@ that answers a fact answers "not done" (none, an empty list, false). `restore_fo
 
 `resume_held` runs a held VM again: with the guest still stopped it gives back the rounds and the
 capture's pages, then unpauses, renames the memory file back, unseals each writer the capture sealed
-where no other chain links it, and removes the checkpoint and its holds. A VM that cannot take its
+where no other chain links it, and removes the checkpoint and its holds. The guest's memory stands
+again on what it stood on before the capture, in the driver's record too: a booted guest whose first
+capture was held and given back is captured as an image again. A VM that cannot take its
 pages back answers `not_applied` and does not run; the node ends it and restores its checkpoint.
 
 ### Borrowed endpoints

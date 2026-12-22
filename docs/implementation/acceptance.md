@@ -402,7 +402,13 @@ Each is a release scenario, run where its milestone ships the behavior; its expe
 
 4. **Capture trims.**
 
-   - A pause after a delete gives back about the workload's bytes, in three shapes; a fork source does the same.
+   - A pause after a delete trims about the workload's bytes, in three shapes. What the trim gives back on the host follows
+     the chain ([node/disks/format.md](../node/disks/format.md#a-zero-over-older-data), [node/disks/chains.md](../node/disks/chains.md#fold)):
+     a workload written and deleted between two captures is in no sealed delta, so a fork source after one seals a delta near a
+     quiet capture's; a workload an earlier capture sealed stays in that delta, which never changes, and the checkpoint's hold
+     gives its bytes back when it folds the delta, within `local_cow.fold_fanin` captures of the delete. The measure is the
+     allocated bytes of the root disk's sealed deltas in the checkpoint's hold (`<hold>.d<i>.cow`, the template's disk being the
+     drive after the tools drive).
 
    - The `capture_trim` phase time is recorded, first and later.
 
@@ -442,9 +448,10 @@ Each is a release scenario, run where its milestone ships the behavior; its expe
 
    - The base is built at template put; mount path, ext4, size, owner and mode; noatime.
 
-   - A local pause keeps the disk.
+   - A local pause keeps the disk: its hold links a sealed delta of the scratch drive.
 
-   - A movable capture drops it: the fork child gets a fresh disk, and a disk-only pause remounts a fresh one.
+   - A movable capture drops it: its hold links no delta of the scratch drive, the fork child gets a fresh disk, and a
+     disk-only pause remounts a fresh one. The checkpoint directory names the drive's base (`drive-<i>.img`) either way.
 
    - A holding process refuses the capture by name.
 

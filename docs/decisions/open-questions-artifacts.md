@@ -189,6 +189,12 @@ looks for the artifact among the versions the caller may read of the name the pu
 artifact's owner (at most 1,024); a sandbox of a node's own template booted no registered version and is refused
 `unsupported_combination`.
 
+The node's own check is by content, since a template name on a node is an alias of one identity: a sandbox booted the version
+whose artifact its row names, or whose root manifest digest is the root of the template identity the row froze at its create. A
+standalone node whose file names a template by an uploaded manifest therefore publishes from its sandboxes through the node's
+route, the source record naming that manifest and the tools image the version pins; a sandbox restored from a checkpoint froze no
+identity and publishes only the version its row names.
+
 ### The writable disk of a published version
 
 Step 6 builds the writable disk "from the child's second stream". **Reading taken**: `mkfs.ext4 -d` reads the tar stream itself

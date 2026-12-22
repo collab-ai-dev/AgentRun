@@ -69,7 +69,9 @@ Live updates carry `expected_revision` (and `expected_epoch` where the resource 
 | Capability ticket | `Authorization: Bearer atk1...` (data plane only) | One sandbox's data plane ([contracts/tickets.md](../tickets.md)) |
 | Operator and service tokens | `Authorization: Bearer <token>` | Their own routes only ([admin.md](admin.md)) |
 
-A credential that does not verify answers `401 unauthenticated`; a revoked tenant or a rotated epoch `403 forbidden`.
+A credential that does not verify answers `401 unauthenticated`; a revoked tenant or a rotated epoch `403 forbidden`. A
+credential that verifies and does not reach the route (another role's token, or a node's identity on a route of a service token
+such as the metrics) answers `403 forbidden` too, as the store answers a token of another role.
 
 ## Headers
 

@@ -57,7 +57,7 @@ entries, the image configuration, which `/etc/hosts` the template holds (`hosts`
 | Option | Meaning |
 |---|---|
 | `--layout`, `--reference`, `--platform` | The OCI layout, the image in it, and the platform of a multi-platform image |
-| `--size` | The writable disk's size, a whole number of 4,096-byte blocks |
+| `--size` | The writable disk's size, a whole number of 4,096-byte blocks and at least 16 MiB (the smallest ext4 the build makes, with its journal and the disk's top directories) |
 | `--direct PATH[:UID:GID:MODE]` | A direct subtree |
 | `--base` | An image in the layout whose layers start this image's layers ([An explicit base](#an-explicit-base)) |
 | `--output` | A new directory for `lower.erofs`, `upper.ext4` and, over a base, `layer-2.erofs` and `metadata.erofs` |
@@ -168,6 +168,8 @@ the start, stop the vCPUs; no freeze, because the build sandbox ends at its chec
 9. 
 
    Reports the version and the sealed checkpoint; the control plane readies the checkpoint and records it with the version in one registration.
+   The report states each image's object compression where this publication wrote its objects (the metadata image, the new layer, the writable
+   disk) and none for a layer it kept, whose objects are the source's, written as their own publication asked.
 
 With `memory: source`, the source is captured with its disk in one pause, and that capture is the version's one startup checkpoint
 ([control-plane/templates.md](../control-plane/templates.md#startup-checkpoints)).

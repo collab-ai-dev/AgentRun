@@ -108,6 +108,12 @@ template start's shape: the node fills it from its configuration's template; a r
 `application_start?`, `warm_key?`, `end_reason?`, `ended_here?`, `archive_in_flight?`, `mounts?`, `live_fs?`, `toolkit_mounts?`, `export_path?`,
 `exports?`, `created_at`, `updated_at`, `expires_at`.
 
+`effective_network` is the network as the request that bound it stated it (the create, the take, the restore or the last live policy update that
+applied: its egress mode, required capabilities, adapter profile, inspection, pinned selection and DNS servers), with the effective digest the
+node bound it to and the row's binding revision. The node keeps the statement in the row beside the digest, without the inline document (the
+selection names its digest); a live update that does not apply leaves the statement that stood. A run with no native network states the empty
+binding.
+
 | Call | Request | Answer |
 |---|---|---|
 | `:restore` | `request_id`, `operation_id`, `operation_digest`, `tenant_id`, `tenancy`, `instance_uid`, `execution_id`, `resume_mode`, `source` (an authorized artifact descriptor), `restore_spec`, `remote_memory`, `rootfs`, `lease_expires_at`, `expires_at`, `network_authority`, `archive_target`; optional `restart_application`, `archive_after_secs`, `replica_period_secs`, `diagnostics`, `expiry` (`inherited` or a new one), `activation` (`run` or `pause`) | `sandbox_id`, `execution_id`, `tenancy`, `seq`, `resume_mode`, `effective_lifecycle`, `effective_network`, `data_plane`, `expires_at`, `application_start`, `resources?` |

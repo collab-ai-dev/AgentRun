@@ -114,7 +114,10 @@ and each one's exit, by the VMM and its run, so an exit counts only against its 
 launched no VMM holds nothing back
 ([decisions/open-questions-node.md](../../decisions/open-questions-node.md#taking-a-held-slot-over-at-a-restart)).
 A refill worker destroys a slot that is not ready within 5 s, and the oldest released slot while more
-than the larger of the high watermark and 64 wait.
+than the larger of the high watermark and 64 wait. A row that pauses releases its run's slot, except where
+the run's VM is held stopped for a handoff
+([lifecycle/migration.md](../../lifecycle/migration.md#5-the-stop-and-hold-before-commit)): its VMM does not exit, so the slot
+would be destroyed under a guest that may run on. That run keeps its slot until its VM runs again or ends.
 
 7. A refill worker **recycles** a ready slot into a stock below its high watermark, and destroys it
 otherwise.
@@ -217,10 +220,25 @@ pidfd ([vmm/README.md](../../vmm/README.md#discovery-and-adoption)); the run's s
 reports attached to its own TAP. The adopted VMM counts among the VMMs the slot's release waits for, its exit
 detaches nothing, and the slot's recycle attaches nothing.
 
-The reclamation at start removes every TAP of the node's prefix that no record and no stock accounts for; the
-seal at start makes the hub's elements exactly those of the live and stocked slots; the purge deletes the
-hub's conntrack entries of every zone, and the root namespace's entries from every pool address, that no held
-generation accounts for.
+A control process that is killed records nothing. The next one takes the slot of each guest that runs on from the
+admission record of its run ([enforcement.md](enforcement.md#open-and-close)), which names the slot, its TAP, its
+generation and its plan digest, by the same steps; a run whose row is paused, being killed or ended holds none. The
+killed process's stock is reclaimed, not taken over, and the refill builds another. Warm stock whose egress is
+withheld has no admission, so its slot goes with the stock: recovery ends such a stock, whose guest no later slot
+would reach, and its refill builds another.
+
+The seals at start, the hub's and the policy table's, already hold the binding of every guest that outlived
+the stop, so its traffic is not cut while recovery takes inventory. A binding is live there where the store
+records the run running with its admission open, the run's own slot was taken over, and the node holds the
+policy's content. A run whose policy was being updated is left out: which digest its kernel holds is decided
+when recovery settles the update, and it stays denied until then.
+
+The reclamation at start removes every TAP of the node's prefix that no record and no stock accounts for, at the
+pace and after the slots queued for destruction; the seal at start makes the hub's elements exactly those of the live
+and stocked slots, so such a TAP carries nothing meanwhile. The purge deletes the hub's conntrack entries of every
+zone, and the root namespace's entries from every pool address but the uplink's, that no held generation accounts for.
+It ends before any generation is given out, whose zone or addresses a stale entry would meet; after three failures the
+start is refused.
 
 ## Host requirements
 
