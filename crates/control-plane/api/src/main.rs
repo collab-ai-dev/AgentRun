@@ -188,6 +188,7 @@ async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
     .validate()
     .map_err(|e| format!("placement: {e}"))?;
     let grpc_identity = identity.clone();
+    let node_connections = config.placement.connector();
     let placer: agentrun_cp_api::server::PlacerFactory = Box::new(move |nodes, client| {
         let Some(identity) = grpc_identity else {
             tracing::warn!(
@@ -195,8 +196,7 @@ async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
             );
             return Ok(Arc::new(NoPlacement) as Arc<dyn Placer>);
         };
-        let pool =
-            PooledConnector::<tonic::body::Body>::new(identity, ConnectorSettings::default());
+        let pool = PooledConnector::<tonic::body::Body>::new(identity, node_connections);
         let worker = PlacementWorker::start(
             WorkerConfig {
                 settings: placement_settings,

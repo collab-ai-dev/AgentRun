@@ -1218,7 +1218,8 @@ impl Simulation {
         let Some(c) = self.replicas[r].collections.get_mut(&operation) else {
             return;
         };
-        if !sent {
+        let left = UnixMs(c.create.not_after_unix_ms).since(now);
+        if !sent || left == 0 {
             let outcome = c.wait.redeemed(offer, CallOutcome::NotSent);
             self.finish_collection(r, operation, outcome);
             return;
@@ -1226,7 +1227,7 @@ impl Simulation {
         let dispatch = c.dispatch;
         let mut request = (*c.create).clone();
         request.offer = Some(offer.wire.clone());
-        request.budget_ms = UnixMs(request.not_after_unix_ms).since(now);
+        request.budget_ms = left;
         let timeout = self.call_budget_ms(request.budget_ms);
         let node = offer.node.clone();
         // The engine knows of the attempt before the call leaves.

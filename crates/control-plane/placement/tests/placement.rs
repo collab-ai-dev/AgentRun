@@ -8,6 +8,7 @@ mod support;
 use std::sync::Arc;
 use std::time::Duration;
 
+use agentrun_cp_placement::client::{CallOutcome, NodeClient};
 use agentrun_cp_placement::engine::{PlaceRequest, Reason};
 use agentrun_cp_placement::worker::{PlacementWorker, WorkerConfig, WorkerParts};
 use agentrun_identity::{OperationId, SchedulerInstanceId, Uuid};
@@ -530,4 +531,62 @@ async fn a_wait_whose_channels_ended_does_not_wait_for_its_re_probe() {
     };
     let (placed, ()) = tokio::join!(tokio::time::timeout(Duration::from_secs(8), place), ends);
     assert!(placed.unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn every_unary_call_tells_the_node_its_bound_and_a_create_with_none_left_is_not_sent() {
+    let cell = cell(&[("node-a", 0)], settings()).await;
+    let node = &cell.nodes[0];
+    let service =
+        agentrun_placement_wire::placement::v1::node_placement_server::NodePlacementServer::new(
+            node.clone(),
+        );
+    let client = NodeClient::new(node.key(), service, None, Duration::from_secs(5)).unwrap();
+    let create = |budget_ms| wire::TryCreateRequest {
+        operation_id: operation(7).to_string(),
+        budget_ms,
+        ..wire::TryCreateRequest::default()
+    };
+    let none = client.try_create(create(0)).await;
+    assert!(matches!(none, CallOutcome::NotSent), "{none:?}");
+    let redeemed = client
+        .create_with_offer(wire::CreateWithOfferRequest::default())
+        .await;
+    assert!(matches!(redeemed, CallOutcome::NotSent), "{redeemed:?}");
+    assert!(node.seen(|seen| seen.bounds.is_empty()));
+
+    let _ = client.try_create(create(1_000)).await;
+    let _ = client.try_create(create(60_000)).await;
+    let _ = client.take_warm(wire::TakeWarmRequest::default()).await;
+    let _ = client.query_operation(operation(7)).await;
+    let _ = client
+        .cancel_create(operation(7), request(7, 64).tenant)
+        .await;
+    let told = node.seen(|seen| seen.bounds.clone());
+    let ms = |text: &Option<String>| -> u64 {
+        let text = text.as_deref().unwrap();
+        let (count, unit) = text.split_at(text.len() - 1);
+        let count: u64 = count.parse().unwrap();
+        match unit {
+            "n" => count / 1_000_000,
+            "u" => count / 1_000,
+            "m" => count,
+            "S" => count * 1_000,
+            other => panic!("the unit {other}"),
+        }
+    };
+    let told: Vec<_> = told
+        .iter()
+        .map(|(call, bound)| (*call, ms(bound)))
+        .collect();
+    assert_eq!(
+        told,
+        [
+            ("try_create", 1_000),
+            ("try_create", 5_000),
+            ("take_warm", 5_000),
+            ("query_operation", 5_000),
+            ("cancel_create", 5_000),
+        ]
+    );
 }

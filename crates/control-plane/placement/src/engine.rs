@@ -445,6 +445,7 @@ struct Attempt {
     /// The admission it was sent under: only the attempt of the operation's current grant moves
     /// the operation's local charge.
     generation: AdmissionGeneration,
+    sent_at: UnixMs,
     knowledge: AttemptKnowledge,
     /// The sandbox it names: the node's answer, else the ID the attempt derives at its node.
     sandbox: Option<SandboxId>,
@@ -482,10 +483,12 @@ impl Attempt {
         generation: AdmissionGeneration,
         sandbox: Option<SandboxId>,
         phase: RejectionPhase,
+        now: UnixMs,
     ) -> Self {
         Attempt {
             node,
             generation,
+            sent_at: now,
             phase,
             knowledge: AttemptKnowledge::Sent,
             sandbox,
@@ -1568,7 +1571,7 @@ impl PlacementEngine {
                 .map_or(AdmissionGeneration::FIRST, AdmissionGrant::generation);
             let sandbox = warm_sandbox.or_else(|| attempt_sandbox(view, &op.request, node));
             op.attempts
-                .push(Attempt::new(node.clone(), generation, sandbox, phase));
+                .push(Attempt::new(node.clone(), generation, sandbox, phase, now));
             PLACEMENT_METRICS
                 .step_seconds
                 .with(Step::Sent)
@@ -2022,6 +2025,15 @@ impl PlacementEngine {
         owns_charge: bool,
         ctx: &Context<'_>,
     ) {
+        let sent = self
+            .operations
+            .get(&operation)
+            .and_then(|op| op.attempt(node))
+            .map(|attempt| attempt.sent_at);
+        // The report may be faster than the reply; no report comes of a node whose channel
+        // ended, and none reaches a revision of a count that began again since.
+        let waits = ctx.view.capacity_revision(node) < revision
+            && !sent.is_some_and(|sent| ctx.view.fell_since(node, sent));
         if owns_charge {
             if matches!(
                 self.fair.charge_phase(operation),
@@ -2030,9 +2042,7 @@ impl PlacementEngine {
                 let _ = self.fair.charge(operation, ChargeEvent::Accepted);
             }
             if self.fair.charge_phase(operation) == Some(ChargePhase::Creating) {
-                // The report may be faster than the reply, and no report comes of a node whose
-                // channel ended: the charge has nothing to wait for then.
-                if ctx.view.is_attached(node) && ctx.view.capacity_revision(node) < revision {
+                if waits && ctx.view.is_attached(node) {
                     self.track.commit(operation, node, revision);
                 } else {
                     self.track.uncommit(operation);
@@ -2040,7 +2050,7 @@ impl PlacementEngine {
                 }
             }
         }
-        if ctx.view.capacity_revision(node) < revision {
+        if waits {
             ctx.claims.until_revision(node, operation, revision);
         } else {
             ctx.claims.release(node, operation);
@@ -2365,6 +2375,12 @@ impl PlacementEngine {
         // 1. End what nodes that left the membership held, then settle the local charges and
         // claims whose node reported the commit's capacity revision.
         self.end_departed(ctx, now);
+        for node in ctx.view.take_fallen() {
+            for operation in self.track.take_commits(&node) {
+                self.end_commit(operation);
+            }
+            ctx.claims.settle(&node, u64::MAX, now);
+        }
         for node in ctx.view.take_reported() {
             let revision = ctx.view.capacity_revision(&node);
             for operation in self.track.take_reached(&node, revision) {
@@ -2957,6 +2973,7 @@ impl PlacementEngine {
             grant.generation(),
             sandbox,
             RejectionPhase::DirectCreate,
+            now,
         ));
         PLACEMENT_METRICS
             .step_seconds

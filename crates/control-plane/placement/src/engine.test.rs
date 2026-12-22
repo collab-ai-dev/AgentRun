@@ -2434,3 +2434,65 @@ proptest::proptest! {
         proptest::prop_assert!(answers.values().all(|count| *count == 1));
     }
 }
+
+#[test]
+fn a_node_whose_count_began_again_leaves_no_charge_waiting() {
+    let mut harness = Harness::direct(1);
+    let node = testkit::key("node-0", 1);
+    harness.reports(&node, 90, 0, 5, false);
+    let (first, dispatch, _) = harness.sends(1, 10);
+    harness.result(
+        answered(first, dispatch, node.clone(), accepted(first, true, 100)),
+        20,
+    );
+    // Another create is on its way when the node goes; its answer names the count before.
+    let (late, dispatch, _) = harness.sends(2, 30);
+    assert_eq!(harness.charges(), 2);
+    harness.detaches(&node, 40);
+    harness.reports(&node, 1, 64, 50, true);
+    harness.event(NodeEvent::Attached { node: node.clone() }, 50);
+    harness.round(60);
+    assert_eq!(harness.engine.fairness().charge_phase(first), None);
+    harness.result(
+        answered(late, dispatch, node.clone(), accepted(late, true, 101)),
+        70,
+    );
+    assert_eq!(harness.charges(), 0);
+    assert!(harness.claims.sum(&node, UnixMs(70)).is_empty());
+
+    // A create sent after the fall waits for its own report again.
+    let (next, dispatch, _) = harness.sends(3, 80);
+    harness.result(
+        answered(next, dispatch, node.clone(), accepted(next, true, 3)),
+        90,
+    );
+    harness.reports(&node, 2, 128, 95, false);
+    harness.round(100);
+    assert_eq!(harness.charges(), 1);
+    harness.reports(&node, 3, 192, 105, false);
+    harness.round(110);
+    assert_eq!(harness.charges(), 0);
+    harness.check_files();
+}
+
+#[test]
+fn a_charge_and_its_claim_stay_until_a_report_reaches_the_create() {
+    let mut harness = Harness::direct(1);
+    let (op, dispatch, node) = harness.sends(1, 10);
+    harness.result(
+        answered(op, dispatch, node.clone(), accepted(op, true, 2)),
+        20,
+    );
+    for round in 1..=20 {
+        let now = 20 + round * 100;
+        harness.beat(now);
+        harness.round(now);
+        assert_eq!(harness.charges(), 1, "round {round}");
+        let claimed = harness.claims.sum(&node, UnixMs(now));
+        assert_eq!(claimed.get("memory"), 64, "round {round}");
+    }
+    harness.reports(&node, 2, 64, 2_100, false);
+    harness.round(2_110);
+    assert_eq!(harness.charges(), 0);
+    assert!(harness.claims.sum(&node, UnixMs(2_110)).is_empty());
+}

@@ -78,6 +78,8 @@ pub struct Seen {
     pub declines: Vec<wire::OfferDisposition>,
     pub queries: Vec<String>,
     pub cancels: Vec<wire::CancelCreateRequest>,
+    /// The bound each unary call told the node, by the call.
+    pub bounds: Vec<(&'static str, Option<String>)>,
 }
 
 struct State {
@@ -166,6 +168,14 @@ impl FakeNode {
             };
             let _ = sender.send(Ok(frame)).await;
         }
+    }
+
+    fn bound<T>(&self, call: &'static str, request: &Request<T>) {
+        let bound = request.metadata().get("grpc-timeout");
+        let bound = bound
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        self.state.seen.lock().bounds.push((call, bound));
     }
 
     fn token<T>(&self, request: &Request<T>) -> Option<String> {
@@ -460,6 +470,7 @@ impl NodePlacement for FakeNode {
         &self,
         request: Request<wire::TryCreateRequest>,
     ) -> Result<Response<wire::CreateReply>, Status> {
+        self.bound("try_create", &request);
         let token = self.token(&request);
         let request = request.into_inner();
         {
@@ -535,6 +546,7 @@ impl NodePlacement for FakeNode {
         &self,
         request: Request<wire::CreateWithOfferRequest>,
     ) -> Result<Response<wire::CreateReply>, Status> {
+        self.bound("create_with_offer", &request);
         let request = request.into_inner();
         self.state.seen.lock().redeems.push(request.clone());
         let Some(offer) = request.offer else {
@@ -561,6 +573,7 @@ impl NodePlacement for FakeNode {
         &self,
         request: Request<wire::TakeWarmRequest>,
     ) -> Result<Response<wire::CreateReply>, Status> {
+        self.bound("take_warm", &request);
         let request = request.into_inner();
         Ok(Response::new(wire::CreateReply {
             operation_id: request.operation_id,
@@ -574,6 +587,7 @@ impl NodePlacement for FakeNode {
         &self,
         request: Request<wire::QueryOperationRequest>,
     ) -> Result<Response<wire::QueryOperationReply>, Status> {
+        self.bound("query_operation", &request);
         let request = request.into_inner();
         self.state
             .seen
@@ -596,6 +610,7 @@ impl NodePlacement for FakeNode {
         &self,
         request: Request<wire::CancelCreateRequest>,
     ) -> Result<Response<wire::CancelCreateReply>, Status> {
+        self.bound("cancel_create", &request);
         let request = request.into_inner();
         self.state.seen.lock().cancels.push(request.clone());
         let ready = self

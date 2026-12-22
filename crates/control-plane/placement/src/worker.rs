@@ -1039,8 +1039,11 @@ fn carry_out<D: NodeDialer>(shared: &Arc<Shared<D>>, effect: Effect) {
             );
             let shared = Arc::clone(shared);
             tokio::spawn(async move {
+                let mut request = *request;
+                let not_after = UnixMs(request.not_after_unix_ms);
+                request.budget_ms = not_after.since(shared.clock.now());
                 let outcome = match client_of(&shared, &node) {
-                    Some(client) => client.try_create(*request).await,
+                    Some(client) => client.try_create(request).await,
                     None => CallOutcome::NotSent,
                 };
                 end.with(Turned::Result(Box::new(DispatchResult::Direct {

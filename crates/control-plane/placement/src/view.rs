@@ -21,8 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use agentrun_identity::TenantId;
 use agentrun_scheduling::{
-    DomainId, MountRoom, NodeKey, NodeSnapshot, RefusalMemory, ResourceVector, SANDBOX, UnixMs,
-    WarmKeyText,
+    DomainId, NodeKey, NodeSnapshot, RefusalMemory, ResourceVector, SANDBOX, UnixMs, WarmKeyText,
 };
 
 use snafu::ResultExt;
@@ -90,6 +89,14 @@ pub struct Heard {
     pub beat_ms: u64,
 }
 
+/// What the view keeps of a member whose channel ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Departed {
+    heard: Heard,
+    counted_to: u64,
+    fell_at: Option<UnixMs>,
+}
+
 fn add(sum: &mut ResourceVector, more: &ResourceVector) {
     // A node whose totals overflow the sum adds nothing.
     let _ = sum.checked_add_assign(more);
@@ -137,6 +144,11 @@ struct NodeEntry {
     pulse: Pulse,
     /// The beat it stated on its last channel, until this one states it.
     last_beat_ms: Option<u64>,
+    /// The highest capacity revision it reported, on this channel or an earlier one.
+    counted_to: u64,
+    /// When it last reported a lower one: its count began again, and no revision it named before
+    /// is ever reached.
+    fell_at: Option<UnixMs>,
     live: bool,
     gap_since: Option<UnixMs>,
     refusals: RefusalMemory,
@@ -188,9 +200,11 @@ pub struct NodeView {
     membership_epoch: u64,
     nodes: BTreeMap<NodeKey, NodeEntry>,
     /// When each member whose channel ended was last heard.
-    departed: BTreeMap<NodeKey, Heard>,
+    departed: BTreeMap<NodeKey, Departed>,
     /// The nodes whose capacity revision rose since the engine last asked.
     reported: BTreeSet<NodeKey>,
+    /// The nodes whose capacity revision fell, until the next round takes them.
+    fell: BTreeSet<NodeKey>,
     totals: LiveTotals,
     /// The most of each resource one live node holds; none until it is worked out again.
     bound: Option<ResourceVector>,
@@ -208,6 +222,7 @@ impl NodeView {
             nodes: BTreeMap::new(),
             departed: BTreeMap::new(),
             reported: BTreeSet::new(),
+            fell: BTreeSet::new(),
             totals: LiveTotals::default(),
             bound: None,
             refreshed: None,
@@ -264,10 +279,13 @@ impl NodeView {
     pub fn attach(&mut self, key: NodeKey, now: UnixMs) -> Pulse {
         self.detach(&key);
         let pulse = Pulse::new(now);
+        let departed = self.departed.remove(&key);
         self.nodes.insert(
             key.clone(),
             NodeEntry {
-                last_beat_ms: self.departed.remove(&key).map(|heard| heard.beat_ms),
+                last_beat_ms: departed.map(|before| before.heard.beat_ms),
+                counted_to: departed.map_or(0, |before| before.counted_to),
+                fell_at: departed.and_then(|before| before.fell_at),
                 facts: FactConsumer::new(key, false),
                 pulse: pulse.clone(),
                 live: false,
@@ -294,9 +312,13 @@ impl NodeView {
         if self.membership.contains(key) {
             self.departed.insert(
                 key.clone(),
-                Heard {
-                    at: entry.pulse.at(),
-                    beat_ms: entry.beat_ms().unwrap_or(DEFAULT_BEAT_MS),
+                Departed {
+                    heard: Heard {
+                        at: entry.pulse.at(),
+                        beat_ms: entry.beat_ms().unwrap_or(DEFAULT_BEAT_MS),
+                    },
+                    counted_to: entry.counted_to,
+                    fell_at: entry.fell_at,
                 },
             );
         }
@@ -316,7 +338,7 @@ impl NodeView {
                 at: entry.pulse.at(),
                 beat_ms: entry.beat_ms().unwrap_or(DEFAULT_BEAT_MS),
             }),
-            None => self.departed.get(key).copied(),
+            None => self.departed.get(key).map(|departed| departed.heard),
         }
     }
 
@@ -362,8 +384,14 @@ impl NodeView {
         let revision_before = revision(&entry.facts);
         let event = entry.facts.apply(payload).context(FactsSnafu)?;
         entry.snapshot = None;
-        if revision(&entry.facts) != revision_before {
+        let reported = revision(&entry.facts);
+        if reported != revision_before {
             self.reported.insert(key.clone());
+            if reported > 0 && reported < entry.counted_to {
+                entry.fell_at = Some(now);
+                self.fell.insert(key.clone());
+            }
+            entry.counted_to = reported;
         }
         match &event {
             FactEvent::Inventory { .. } => {
@@ -571,6 +599,21 @@ impl NodeView {
         }
         self.refresh(now);
         self.prune_refusals(now);
+    }
+
+    /// Takes the nodes whose capacity revision fell since the last call: what waits for one they
+    /// named before waits for nothing.
+    pub fn take_fallen(&mut self) -> BTreeSet<NodeKey> {
+        std::mem::take(&mut self.fell)
+    }
+
+    /// Whether `key`'s count began again after `sent`: a revision it names to a call sent then
+    /// may be of the count before.
+    pub fn fell_since(&self, key: &NodeKey, sent: UnixMs) -> bool {
+        self.nodes
+            .get(key)
+            .and_then(|entry| entry.fell_at)
+            .is_some_and(|fell| fell >= sent)
     }
 
     /// Takes the nodes whose capacity revision rose since the last call.
@@ -812,41 +855,28 @@ fn build_snapshot(entry: &NodeEntry) -> Option<NodeSnapshot> {
     let inventory = entry.facts.inventory()?;
     let state = entry.facts.state();
     let host = state.host().copied().unwrap_or_default();
-    let mounts_held = state.mounts().unwrap_or(&[]);
-    let mut mounts: Vec<MountRoom> = inventory
-        .mount_providers
-        .iter()
-        .enumerate()
-        .map(|(index, provider)| MountRoom {
-            provider: provider.name.clone(),
-            max_mounts: provider.max_mounts,
-            held: mounts_held.get(index).copied().unwrap_or(0),
-            withdrawn: provider.withdrawn,
-        })
-        .collect();
-    mounts.sort_by(|left, right| left.provider.cmp(&right.provider));
     let mut warm_stock: BTreeMap<WarmKeyText, u64> = BTreeMap::new();
     for ((_, key), stock) in state.warm() {
         let sum = warm_stock.entry(key.clone()).or_insert(0);
         *sum = sum.saturating_add(stock.ready.saturating_add(stock.creating));
     }
+    let mut snapshot = inventory.snapshot();
+    // The report counts the mounts in the inventory's order.
+    for (provider, held) in inventory
+        .mount_providers
+        .iter()
+        .zip(state.mounts().unwrap_or(&[]))
+    {
+        if let Some(room) = snapshot
+            .mounts
+            .iter_mut()
+            .find(|room| room.provider == provider.name)
+        {
+            room.held = *held;
+        }
+    }
     Some(NodeSnapshot {
-        key: inventory.key.clone(),
-        domain: inventory.domain.clone(),
-        kind: inventory.kind,
         placeable: entry.live && !host.draining,
-        capabilities: inventory.capabilities.clone(),
-        cpu_templates: inventory.cpu_templates.clone(),
-        restore_formats: inventory.restore_formats.clone(),
-        origins: inventory.origins.clone(),
-        memory_backends: inventory.memory_backends.clone(),
-        withdrawn_memory_backends: inventory.withdrawn_memory_backends.clone(),
-        root_realizations: inventory.root_realizations.clone(),
-        withdrawn_root_realizations: inventory.withdrawn_root_realizations.clone(),
-        agent_wire_majors: inventory.agent_wire_majors.clone(),
-        mounts,
-        catalog: inventory.catalog.meanings().to_vec(),
-        allocatable: inventory.allocatable.clone(),
         free: free_of(inventory, state),
         pressure: host.pressure,
         traffic_degraded: host.traffic_degraded,
@@ -862,6 +892,7 @@ fn build_snapshot(entry: &NodeEntry) -> Option<NodeSnapshot> {
         capacity_revision: state.totals().map_or(0, |totals| totals.capacity_revision),
         host_memory: host.host_memory,
         warm_stock,
+        ..snapshot
     })
 }
 

@@ -125,7 +125,8 @@ pub enum CallOutcome {
     /// No answer: a transport status, a timeout, or a reply that could not be read. The
     /// create may have happened.
     Unknown(PlacementError),
-    /// The call never left: this replica had no connection to the node.
+    /// The call never left: this replica had no connection to the node, or the create had no
+    /// time left.
     NotSent,
 }
 
@@ -180,10 +181,18 @@ impl<S: PlacementService> NodeClient<S> {
         request
     }
 
-    /// A create call's bound: the request timeout, or what is left of the caller's budget where
-    /// that is less. The node reads it too, and stops as well.
-    fn call_budget(&self, budget_ms: u64) -> Duration {
-        self.timeout.min(Duration::from_millis(budget_ms.max(1)))
+    /// A unary request that tells the node its bound, so the node stops as well.
+    fn timed<T>(&self, message: T, bound: Duration) -> tonic::Request<T> {
+        let mut request = self.request(message);
+        request.set_timeout(bound);
+        request
+    }
+
+    /// A create call's bound: the request timeout, or what is left of the create's budget where
+    /// that is less. A create with nothing left is not sent: to a node, no budget is the
+    /// workload's own.
+    fn call_budget(&self, budget_ms: u64) -> Option<Duration> {
+        (budget_ms > 0).then(|| self.timeout.min(Duration::from_millis(budget_ms)))
     }
 
     async fn bounded<T>(
@@ -227,10 +236,11 @@ impl<S: PlacementService> NodeClient<S> {
     /// A direct create.
     pub async fn try_create(&self, mut request: wire::TryCreateRequest) -> CallOutcome {
         request.version = Some(PLACEMENT);
-        let budget = self.call_budget(request.budget_ms);
+        let Some(budget) = self.call_budget(request.budget_ms) else {
+            return CallOutcome::NotSent;
+        };
         let mut client = self.inner.clone();
-        let mut request = self.request(request);
-        request.set_timeout(budget);
+        let request = self.timed(request, budget);
         Self::outcome(Self::within(budget, "try create", client.try_create(request)).await)
     }
 
@@ -240,10 +250,11 @@ impl<S: PlacementService> NodeClient<S> {
         mut request: wire::CreateWithOfferRequest,
     ) -> CallOutcome {
         request.version = Some(PLACEMENT);
-        let budget = self.call_budget(request.budget_ms);
+        let Some(budget) = self.call_budget(request.budget_ms) else {
+            return CallOutcome::NotSent;
+        };
         let mut client = self.inner.clone();
-        let mut request = self.request(request);
-        request.set_timeout(budget);
+        let request = self.timed(request, budget);
         Self::outcome(
             Self::within(
                 budget,
@@ -258,7 +269,7 @@ impl<S: PlacementService> NodeClient<S> {
     pub async fn take_warm(&self, mut request: wire::TakeWarmRequest) -> CallOutcome {
         request.version = Some(PLACEMENT);
         let mut client = self.inner.clone();
-        let request = self.request(request);
+        let request = self.timed(request, self.timeout);
         Self::outcome(self.bounded("take warm", client.take_warm(request)).await)
     }
 
@@ -268,10 +279,13 @@ impl<S: PlacementService> NodeClient<S> {
         operation: OperationId,
     ) -> Result<Option<wire::CreateReply>> {
         let mut client = self.inner.clone();
-        let request = self.request(wire::QueryOperationRequest {
-            version: Some(PLACEMENT),
-            operation_id: operation.to_string(),
-        });
+        let request = self.timed(
+            wire::QueryOperationRequest {
+                version: Some(PLACEMENT),
+                operation_id: operation.to_string(),
+            },
+            self.timeout,
+        );
         let reply = self
             .bounded("query operation", client.query_operation(request))
             .await?;
@@ -285,13 +299,16 @@ impl<S: PlacementService> NodeClient<S> {
         tenant: TenantId,
     ) -> Result<CancelAnswer> {
         let mut client = self.inner.clone();
-        let request = self.request(wire::CancelCreateRequest {
-            version: Some(PLACEMENT),
-            operation_id: operation.to_string(),
-            node_id: self.node.node_id.to_string(),
-            instance_uid: self.node.incarnation.to_string(),
-            tenant_id: tenant.to_string(),
-        });
+        let request = self.timed(
+            wire::CancelCreateRequest {
+                version: Some(PLACEMENT),
+                operation_id: operation.to_string(),
+                node_id: self.node.node_id.to_string(),
+                instance_uid: self.node.incarnation.to_string(),
+                tenant_id: tenant.to_string(),
+            },
+            self.timeout,
+        );
         let reply = self
             .bounded("cancel create", client.cancel_create(request))
             .await?;

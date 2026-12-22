@@ -862,11 +862,10 @@ impl Cell {
             .validate()
             .map_err(|e| format!("placement settings: {e}"))?;
             let worker_identity = identity.clone();
+            let node_connections = config.placement.connector();
             let placer: agentrun_cp_api::server::PlacerFactory = Box::new(move |nodes, client| {
-                let pool = PooledConnector::<tonic::body::Body>::new(
-                    worker_identity,
-                    ConnectorSettings::default(),
-                );
+                let pool =
+                    PooledConnector::<tonic::body::Body>::new(worker_identity, node_connections);
                 let worker = PlacementWorker::start(
                     WorkerConfig {
                         settings: placement_settings,
@@ -1085,7 +1084,6 @@ impl Cell {
         Ok(())
     }
 
-    /// Starts a migration of `sandbox` to `target` through replica 0, as the migrator does.
     /// Waits until each node's remote process is told every other node of the cell as a range
     /// member (the control process asks the cell every 2 s and writes what it answers): a peer
     /// read between two nodes is then answered rather than refused as busy. A scenario that cuts
@@ -1134,6 +1132,7 @@ impl Cell {
         Ok(())
     }
 
+    /// Starts a migration of `sandbox` to `target` through replica 0, as the migrator does.
     pub fn migrate(
         &self,
         sandbox: &str,

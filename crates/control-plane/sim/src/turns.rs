@@ -84,7 +84,7 @@ impl Simulation {
                 node,
                 request,
             } => {
-                if !self.replicas[r].channels.contains_key(&node) {
+                if request.budget_ms == 0 || !self.replicas[r].channels.contains_key(&node) {
                     self.engine_hears(
                         (r, generation),
                         Turned::Result(DispatchResult::Direct {
@@ -151,7 +151,7 @@ impl Simulation {
     /// A create call's bound: the request timeout, or what is left of the caller's budget where
     /// that is less.
     pub(crate) fn call_budget_ms(&self, budget_ms: u64) -> u64 {
-        self.placement.node_request_timeout_ms.min(budget_ms.max(1))
+        self.placement.node_request_timeout_ms.min(budget_ms)
     }
 
     /// A ready sandbox the operation went on without: killed at the node that holds it.

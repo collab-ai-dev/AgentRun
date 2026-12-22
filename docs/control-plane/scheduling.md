@@ -445,6 +445,7 @@ attempt its node has no record of is passed over at once, with a cancel: a node 
 | `placement.node_silent_beats` | 3 (at least 2) |
 | `placement.round_interval_ms` | 100 |
 | `placement.node_connect_timeout_ms`, `node_request_timeout_ms` | 5,000, 5,000 |
+| `placement.node_keep_alive_interval_ms`, `node_keep_alive_timeout_ms` | 10,000, 5,000 |
 | `placement.create_wait_timeout_secs` | 60 |
 | Per tenant: `scheduling_weight`, `max_queued_operations`, `max_admitted_operations`, `max_running_sandboxes` | 1, 1,000, 1,024, 10,000 (M-67: at 128 admitted operations the first tenant lost up to 32,207 creates at its queue limit; at 1,024 none, p99 163-222 ms) |
 | `api_server.max_starting_per_node` | 16: the artifact planner passes over a node whose reported starts in flight plus this replica's unreported ones reach it; a fork with `relax` ranks such a node last. From the knee of starts at once on one 240-core host: 335 a second at 16 (10.69 ms), 574 at 32 (18.18 ms), 181 at 8 (8.83 ms); re-measure on other hardware |

@@ -4,13 +4,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use agentrun_internal_api::models::{
     ArchiveTarget, ArtifactSharing, NetworkPolicyReference, QuotaMode, RedisDegradeMode,
     RemoteMemoryBackend, RootfsRealization, SandboxClass, TenantVirt,
 };
 use agentrun_telemetry::ExportSection;
-use agentrun_tls::ListenerMode;
+use agentrun_tls::{ConnectorSettings, ListenerMode};
 use serde::Deserialize;
 
 use crate::error::{ApiError, Result};
@@ -266,6 +267,12 @@ pub struct PlacementSection {
     /// How long a node request may take.
     #[serde(default = "d_node_timeout_ms")]
     pub node_request_timeout_ms: u64,
+    /// How often a node connection is pinged, an idle one too.
+    #[serde(default = "d_node_keep_alive_interval_ms")]
+    pub node_keep_alive_interval_ms: u64,
+    /// How long a ping may go unanswered before its connection is closed.
+    #[serde(default = "d_node_keep_alive_timeout_ms")]
+    pub node_keep_alive_timeout_ms: u64,
     /// How many times a host fault is retried.
     #[serde(default = "d_create_retries")]
     pub create_retries: u32,
@@ -292,11 +299,29 @@ fn d_round_interval_ms() -> u64 {
 fn d_node_timeout_ms() -> u64 {
     5_000
 }
+fn d_node_keep_alive_interval_ms() -> u64 {
+    10_000
+}
+fn d_node_keep_alive_timeout_ms() -> u64 {
+    5_000
+}
 fn d_create_retries() -> u32 {
     1
 }
 fn d_clock_skew_allowance_ms() -> u64 {
     1_000
+}
+
+impl PlacementSection {
+    /// The bounds of the connections to the nodes' placement service: a node whose network was
+    /// cut is noticed sooner than a peer of an ordinary call is.
+    pub fn connector(&self) -> ConnectorSettings {
+        ConnectorSettings {
+            ping_interval: Duration::from_millis(self.node_keep_alive_interval_ms),
+            ping_timeout: Duration::from_millis(self.node_keep_alive_timeout_ms),
+            ..ConnectorSettings::default()
+        }
+    }
 }
 
 /// `[store]`.
@@ -883,7 +908,11 @@ impl ServerConfig {
             1,
             u64::from(REPLICAS_MAX),
         )?;
-        if p.create_wait_timeout_secs == 0 || p.round_interval_ms == 0 {
+        if p.create_wait_timeout_secs == 0
+            || p.round_interval_ms == 0
+            || p.node_keep_alive_interval_ms == 0
+            || p.node_keep_alive_timeout_ms == 0
+        {
             return refuse("a placement interval or timeout is zero".into());
         }
         if p.create_return_margin_ms >= p.create_return_margin_from_ms {
