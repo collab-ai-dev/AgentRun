@@ -14,8 +14,8 @@ use agentrun_identity::{
 };
 use agentrun_scheduling::{
     AdmissionGeneration, FailureClass, MountDemand, NodeErrorCode, NodeKey, PlacementConstraints,
-    RejectionCode, RejectionPhase, ResourceMeaning, ResourceName, Subject, TicketTerminalReason,
-    VirtRequirement, WaitTicket,
+    RejectionCode, RejectionPhase, ResourceMeaning, ResourceName, RestoreFormat, Subject,
+    TicketTerminalReason, VirtRequirement, WaitTicket,
 };
 use snafu::ResultExt;
 
@@ -103,10 +103,12 @@ pub fn constraints(wire: Option<&wire::PlacementConstraints>) -> Result<Placemen
         required_capabilities: wire.required_capabilities.clone(),
         pinned_node,
         cpu_template: optional(&wire.cpu_template),
-        restore_format: wire
-            .restore_format
-            .as_ref()
-            .and_then(|format| optional(&format.family)),
+        restore_format: wire.restore_format.as_ref().and_then(|format| {
+            optional(&format.family).map(|family| RestoreFormat {
+                family,
+                revision: format.revision,
+            })
+        }),
         template,
         origin: optional(&wire.origin),
         memory_backends: wire
@@ -138,8 +140,8 @@ pub fn constraints(wire: Option<&wire::PlacementConstraints>) -> Result<Placemen
     constraints.normalize().context(SchedulingSnafu)
 }
 
-/// Placement constraints for the wire. A restore format names its family; any revision of it
-/// is read.
+/// Placement constraints for the wire. A restore format names its family and the revision a
+/// node must read at least.
 pub fn wire_constraints(constraints: &PlacementConstraints) -> Result<wire::PlacementConstraints> {
     Ok(wire::PlacementConstraints {
         required_capabilities: constraints.required_capabilities.clone(),
@@ -152,9 +154,9 @@ pub fn wire_constraints(constraints: &PlacementConstraints) -> Result<wire::Plac
         restore_format: constraints
             .restore_format
             .as_ref()
-            .map(|family| facts::RestoreFormat {
-                family: family.clone(),
-                revision: 0,
+            .map(|format| facts::RestoreFormat {
+                family: format.family.clone(),
+                revision: format.revision,
             }),
         template: constraints
             .template

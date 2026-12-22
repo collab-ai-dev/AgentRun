@@ -138,22 +138,30 @@ impl Candidate {
     }
 }
 
-/// The stable tie-break of an operation and a node: FNV-1a over the operation's bytes and the
-/// node ID's bytes, then a 64-bit mixer. Every rank of the same pair gives the same value.
-pub fn stable_tie(operation: &OperationId, node: &NodeId) -> u64 {
-    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut hash = OFFSET;
-    for byte in operation.as_bytes().iter().chain(node.as_str().as_bytes()) {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(PRIME);
-    }
-    // The mixer: the finalizer of SplitMix64.
+/// Where an FNV-1a hash starts.
+pub(crate) const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// FNV-1a over `bytes`, going on from `hash`.
+pub(crate) fn fnv1a(hash: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(hash, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// The finalizer of SplitMix64: each bit of the input moves every bit of the output.
+pub(crate) const fn mix64(mut hash: u64) -> u64 {
     hash ^= hash >> 30;
     hash = hash.wrapping_mul(0xbf58_476d_1ce4_e5b9);
     hash ^= hash >> 27;
     hash = hash.wrapping_mul(0x94d0_49bb_1331_11eb);
     hash ^ (hash >> 31)
+}
+
+/// The stable tie-break of an operation and a node: FNV-1a over the operation's bytes and the
+/// node ID's bytes, then a 64-bit mixer. Every rank of the same pair gives the same value.
+pub fn stable_tie(operation: &OperationId, node: &NodeId) -> u64 {
+    let started = fnv1a(FNV_OFFSET, operation.as_bytes());
+    mix64(fnv1a(started, node.as_str().as_bytes()))
 }
 
 /// Why a create whose every feasible node was tried ends unplaced, in the order the reasons are

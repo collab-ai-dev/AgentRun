@@ -162,8 +162,9 @@ products; ties by arrival, then tenant ID; no history).
 3. Each tenant's queue is in arrival order (a create requeued after a refusal returns to its place). When the head does not fit the headroom, the first entry within
 `fit_scan_limit` (16) after it that fits is admitted instead: **a head that no room holds stops no request behind it**, and nothing holds room back for it.
 
-4. A candidate stays within the tenant's `max_admitted_operations`, `max_running_sandboxes` and maximum share per resource; a tenant at its running limit has its queued
-creates ended at once (`quota_exceeded`), so none waits for a sandbox to end.
+4. A candidate stays within the tenant's `max_admitted_operations`, `max_running_sandboxes` and maximum share per resource. The running limit counts what the live reports show plus the
+creates this replica has under way (`admitted` and `creating` charges; an unknown outcome does not count), so a burst admitted in one round stays within it; each replica counts its own.
+A tenant at its running limit has its queued creates ended at once (`quota_exceeded`), at the end of the round in which it reached the limit, so none waits for a sandbox to end.
 
 A request larger than every live node is offered to no queue and ended `unsupported_combination` at once (the bound is the most of each resource one node of the
 round's list holds; a bound that shrank withdraws what no longer fits). In production, each tenant has its configured weight and limits, no guaranteed share and a 100 %
@@ -191,7 +192,7 @@ unanswered, `host_faults` when an admitted attempt failed or every refusal was a
 
 ### The sample
 
-A create looks at a sample, not every node: a pseudo-random walk of the node list picked by the operation ID (no node twice, no allocation) applies the filters and stops at
+A create looks at a sample, not every node: a keyed permutation of the node list picked by the operation ID (no node twice, no allocation, no fixed distance between its steps, since names follow racks) applies the filters and stops at
 the **fourth** node that can host the create now, or at the end of the list; the create ranks what it found. A create ranks the whole list when the list holds 16 nodes or
 fewer, names a memory image, or builds stock. A create that names a template walks the template's **holders** first (an index of nodes whose objects of it are local) until it
 has found the sample size of them, then walks the list and ranks both. A take samples the same way over the nodes holding idle stock of its key (eight of more than 32). Evidence (sandbox-lab): historical measurement M-25: at 5,000 nodes a rank over every node took 1,518 µs, the best of a sample
@@ -220,8 +221,9 @@ into an owner table.
 | 8 | Fill level | Below `fill_low_percent` (20) lower use; up to `fill_high_percent` (90) higher use; above it lower use again; a node without room now last |
 | 9 | Stable tie | FNV-1a of operation and node ID with a 64-bit mixer, then the node key |
 
-**Pressure, traffic and the fault band rank and never exclude**, so a cell whose every node is pressed or failing still places. Utilization is the larger of dominant sold-
-resource use after placement (with this replica's in-flight claims) and measured physical memory use. Between the fill levels the fullest node takes a create, so other nodes keep
+**Pressure, traffic and the fault band rank and never exclude**, so a cell whose every node is pressed or failing still places. Utilization is the larger of the use after
+placement (with this replica's in-flight claims) of the busiest resource the create names, and measured physical memory use: a node with no network slot left is not full for a create that
+needs none. It is read to 1/64 of the node, so nodes about as full as each other tie and the stable tie spreads a burst among them. Every node fills to the low level first; between the levels the fullest node takes a create, so other nodes keep
 the room a large create needs. Past bucket 48 of 64, both distances count as the furthest, so the nodes nearest a template do not take every create until full. A stock build
 re-reads the loads of its key and claims its pick under one lock, so creates of one key dispatched in one round each see the picks before them. The pick
 is part of the replica's in-flight account whichever way the build goes (a direct create's claim, or a ticket's, which claims no room); it counts until
@@ -298,10 +300,11 @@ holds the request, and every mount provider it needs has room.
 
 ## Acquisition
 
-**Pressure** is kept per request shape (at most 4,096, forgotten after 600 s idle; an untracked shape is `suspect`). Each grant observes its shape from a census of 256 nodes
+**Pressure** is kept per request shape (at most 4,096, forgotten after 600 s idle; an untracked shape is `suspect`, and a new one is not tracked while the table is full). Each grant observes its shape from a census of 256 nodes
 (every node where fewer than 16 could host it, or fewer than 8 now): it goes `high` at once when any danger signal holds (no slot with waiters, demand per slot at least 2,
-capacity refusals at least 30 %, immediate candidates at most 20 % of feasible, coverage at most 50 %); `high` → `suspect` after 5 s and `suspect` → `low` after 1 s with every
-recovery condition (two observations, a fit slot, demand per slot at most 0.5, refusals at most 5 %, immediate at least 60 %, coverage at least 90 %). The
+capacity refusals at least 30 %, immediate candidates at most 20 % of feasible, coverage at most 50 %). It falls from `high` to `suspect` after 5 s, and from `suspect` to `low` after 1 s more,
+in which every observation met every recovery condition (two observations of the shape, a fit slot, demand per slot at most 0.5, refusals at most 5 %, immediate at least 60 %, coverage at
+least 90 %). An observation between danger and recovery starts the present window again and takes `low` back to `suspect` at once: a cell with room for half its nodes builds no stock. The
 signals, computed in parts per million so every replica computes the same value: **fit slots**, the sum over immediate nodes
 of whole copies of the request that fit in the node's free room (the scarcest resource decides; a resource the request
 does not use is skipped); **demand**, the operations of this shape parked on tickets plus 1, so demand per slot is demand ÷

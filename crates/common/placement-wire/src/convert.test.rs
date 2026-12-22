@@ -25,7 +25,10 @@ fn constraints_round_trip() {
         required_capabilities: vec!["virt.hardware".to_owned(), "net.v6".to_owned()],
         pinned_node: Some(NodeId::parse("node-a").unwrap()),
         cpu_template: Some("t2".to_owned()),
-        restore_format: Some("firecracker".to_owned()),
+        restore_format: Some(RestoreFormat {
+            family: "firecracker".to_owned(),
+            revision: 3,
+        }),
         template: Some("aaaaaaaa/base@3".parse().unwrap()),
         origin: Some("s3-main".to_owned()),
         memory_backends: vec!["device".to_owned()],

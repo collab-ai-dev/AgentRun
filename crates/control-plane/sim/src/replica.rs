@@ -325,12 +325,8 @@ impl Replica {
         }
         if plan.round && due {
             let headroom = ctx.view.totals().headroom.clone();
-            let unreported = self
-                .engine
-                .fairness()
-                .unreported_charges()
-                .unwrap_or_default();
-            report.room = Some(headroom.saturating_sub(&unreported));
+            let unreported = self.engine.fairness().unreported_charges();
+            report.room = Some(headroom.saturating_sub(unreported));
             self.engine
                 .round(&mut ctx, now)
                 .context(PlacementSnafu { what: "a round" })?;

@@ -154,11 +154,7 @@ impl Simulation {
         // must have left with the reports, or the fairness counts sandboxes no node holds.
         let mut leaks = Vec::new();
         for replica in self.replicas.iter().filter(|r| r.up) {
-            let held = replica
-                .engine()
-                .fairness()
-                .unreported_charges()
-                .unwrap_or_default();
+            let held = replica.engine().fairness().unreported_charges();
             if !held.is_zero() {
                 let fairness = replica.engine().fairness();
                 // A charge of a create answered long ago, every fault healed since: nothing
@@ -488,9 +484,9 @@ impl Simulation {
         let fairness = self.replicas[r].engine().fairness();
         let capacity = fairness.capacity().clone();
         let headroom = self.replicas[r].view().totals().headroom.clone();
-        let unreported = fairness.unreported_charges().unwrap_or_default();
+        let unreported = fairness.unreported_charges();
         let rooms = [
-            headroom.saturating_sub(&unreported),
+            headroom.saturating_sub(unreported),
             capacity.clone(),
             ResourceVector::new(),
         ];

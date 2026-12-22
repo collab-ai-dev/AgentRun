@@ -9,6 +9,7 @@ use agentrun_identity::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::analysis::RestoreFormat;
 use crate::error::{Result, invalid};
 use crate::grant::AdmissionGeneration;
 use crate::node::VirtRequirement;
@@ -34,8 +35,8 @@ pub struct PlacementConstraints {
     pub pinned_node: Option<NodeId>,
     /// The CPU template the node must run.
     pub cpu_template: Option<String>,
-    /// The restore format the node must read.
-    pub restore_format: Option<String>,
+    /// The restore format the node must read: the same family, at the same or a newer revision.
+    pub restore_format: Option<RestoreFormat>,
     /// A template a node that has published its holdings must hold; never beside
     /// `registered_template`.
     pub template: Option<TemplateVersion>,

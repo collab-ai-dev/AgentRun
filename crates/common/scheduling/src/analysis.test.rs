@@ -209,7 +209,20 @@ fn each_static_check_takes_a_node_out() {
         ),
         (
             Box::new(|_, demand| {
-                demand.constraints.restore_format = Some("cloud-hypervisor".to_owned())
+                demand.constraints.restore_format = Some(RestoreFormat {
+                    family: "cloud-hypervisor".to_owned(),
+                    revision: 1,
+                })
+            }),
+            Infeasibility::Constraint,
+        ),
+        (
+            // The node reads revision 1: a newer checkpoint is not its to restore.
+            Box::new(|_, demand| {
+                demand.constraints.restore_format = Some(RestoreFormat {
+                    family: "firecracker".to_owned(),
+                    revision: 2,
+                })
             }),
             Infeasibility::Constraint,
         ),
@@ -395,16 +408,24 @@ fn a_refused_subject_takes_the_node_out() {
 }
 
 #[test]
-fn the_fill_rank_prefers_the_fullest_between_the_levels() {
+fn the_fill_rank_fills_every_node_to_the_low_level_first() {
     let settings = PlacementSettings::default();
     let rank = |percent: u64| fill_rank(percent * 10_000, true, &settings);
-    assert!(rank(80) < rank(50));
-    assert!(rank(50) < rank(20));
-    assert!(rank(20) < rank(10));
-    assert!(rank(5) < rank(10));
-    assert!(rank(10) < rank(95));
+    let order = [5, 10, 80, 30, 95].map(rank);
+    assert!(order.is_sorted(), "{order:?}");
+    assert!(rank(19) < rank(90));
+    assert!(rank(90) < rank(20));
     assert!(rank(91) < rank(99));
-    assert!(rank(99) < fill_rank(0, false, &settings));
+    assert!(rank(100) < fill_rank(0, false, &settings));
+}
+
+#[test]
+fn nodes_within_one_bucket_of_use_tie() {
+    let settings = PlacementSettings::default();
+    let rank = |ppm: u64| fill_rank(ppm, true, &settings);
+    assert_eq!(rank(410_000), rank(410_001));
+    assert_eq!(rank(406_250), rank(421_874));
+    assert_ne!(rank(421_874), rank(421_875));
 }
 
 #[test]
@@ -449,6 +470,32 @@ fn use_counts_claims_and_host_memory() {
         node.use_after_ppm(&ResourceVector::new(), &request),
         750_000
     );
+}
+
+#[test]
+fn a_resource_the_create_does_not_name_is_no_use_of_the_node() {
+    let mut node = snapshot("n1");
+    node.allocatable = vector(&[("memory", 1_000), ("native_network_slots", 4)]);
+    node.free = vector(&[("memory", 500)]);
+    let none = ResourceVector::new();
+    let plain = vector(&[("memory", 100)]);
+    assert_eq!(node.use_after_ppm(&none, &plain), 600_000);
+    let networked = vector(&[("memory", 100), ("native_network_slots", 1)]);
+    assert_eq!(node.use_after_ppm(&none, &networked), 1_000_000);
+    // A resource the node has none of counts as full.
+    assert_eq!(node.use_after_ppm(&none, &vector(&[("gpu", 1)])), 1_000_000);
+}
+
+#[test]
+fn a_checkpoint_restores_at_its_revision_or_a_newer_one() {
+    let format = |family: &str, revision| RestoreFormat {
+        family: family.to_owned(),
+        revision,
+    };
+    let saved = format("firecracker", 5);
+    let reads = [4, 5, 6].map(|revision| format("firecracker", revision).reads(&saved));
+    assert_eq!(reads, [false, true, true]);
+    assert!(!format("cloud-hypervisor", 9).reads(&saved));
 }
 
 fn candidate(id: &str, band: u8, standing: Standing) -> Candidate {
@@ -588,6 +635,68 @@ fn the_whole_list_is_ranked_when_small_or_special() {
     assert!(!ranks_whole_list(17, false, false));
     assert!(ranks_whole_list(1_000, true, false));
     assert!(ranks_whole_list(1_000, false, true));
+}
+
+#[test]
+fn a_walk_is_a_permutation_of_lists_of_every_size() {
+    for len in (0..70).chain([97, 127, 128, 129, 210, 1_000, 4_095, 4_096, 4_097, 5_000]) {
+        for seed in 0..8 {
+            let mut visited: Vec<usize> = SampleWalk::new(&operation(seed), 0, len).collect();
+            visited.sort_unstable();
+            assert!(visited.into_iter().eq(0..len), "{len} nodes, seed {seed}");
+        }
+    }
+}
+
+#[test]
+fn a_walk_keeps_no_distance_between_its_steps() {
+    // The list in runs of 16, as nodes named by their rack: the first nodes looked at stand at
+    // many places of a run.
+    for seed in 0..16 {
+        let places: BTreeSet<usize> = SampleWalk::new(&operation(seed), 0, 4_096)
+            .take(64)
+            .map(|index| index % 16)
+            .collect();
+        assert!(places.len() >= 12, "seed {seed}: {places:?}");
+        let steps: BTreeSet<isize> = SampleWalk::new(&operation(seed), 0, 4_096)
+            .take(64)
+            .map(|index| index as isize)
+            .collect::<Vec<_>>()
+            .windows(2)
+            .map(|pair| pair[1] - pair[0])
+            .collect();
+        assert!(steps.len() >= 60, "seed {seed}");
+    }
+    let samples: BTreeSet<Vec<usize>> = (0..200)
+        .map(|seed| {
+            let mut first: Vec<usize> = SampleWalk::new(&operation(seed), 0, 5_000)
+                .take(8)
+                .collect();
+            first.sort_unstable();
+            first
+        })
+        .collect();
+    assert!(samples.len() > 190);
+}
+
+#[test]
+fn equal_nodes_share_a_burst_of_creates() {
+    // Many operations over equal nodes: the tie alone chooses, and spreads them.
+    let nodes: Vec<_> = (0..16)
+        .map(|n| NodeId::parse(&format!("node-{n:02}")).unwrap())
+        .collect();
+    let mut taken = [0usize; 16];
+    for n in 0..1_000u64 {
+        let mut bytes = [0u8; 16];
+        bytes[8..].copy_from_slice(&n.to_be_bytes());
+        let operation = OperationId::from_uuid(Uuid::from_bytes(bytes));
+        let best = (0..16)
+            .min_by_key(|index| stable_tie(&operation, &nodes[*index]))
+            .unwrap();
+        taken[best] += 1;
+    }
+    // At most 1.5 times the mean.
+    assert!(taken.iter().all(|count| *count <= 93), "{taken:?}");
 }
 
 proptest! {

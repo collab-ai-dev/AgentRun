@@ -40,7 +40,13 @@ fn idle_shapes_are_forgotten_and_the_table_is_bounded() {
         acquisition.feed(&shape(n + 1), false, UnixMs(n));
     }
     assert_eq!(acquisition.len(), MAX_TRACKED_SHAPES);
-    // The shape seen least recently made room.
-    assert!(!acquisition.shapes.contains_key(&shape(1)));
-    assert!(acquisition.shapes.contains_key(&shape(2)));
+    // The shape that came last is not tracked, whatever is seen of it, and none made room.
+    let last = shape(MAX_TRACKED_SHAPES as u64 + 1);
+    assert!(!acquisition.shapes.contains_key(&last));
+    assert!(acquisition.shapes.contains_key(&shape(1)));
+    let starved = Census::default();
+    assert_eq!(
+        acquisition.observe(&last, &starved, UnixMs(5_000)),
+        Pressure::Suspect
+    );
 }

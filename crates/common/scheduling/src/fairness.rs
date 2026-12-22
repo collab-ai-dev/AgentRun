@@ -223,7 +223,8 @@ pub struct TenantTerms {
     pub max_queued_operations: u32,
     /// The most operations it may have admitted and not settled.
     pub max_admitted_operations: u32,
-    /// The most sandboxes it may run; at it, queued creates end `quota_exceeded`.
+    /// The most sandboxes it may run, counting the creates this replica has under way; at it,
+    /// queued creates end `quota_exceeded`.
     pub max_running_sandboxes: u32,
     /// A share below which it goes first, largest deficit first; it orders, never filters.
     pub guaranteed_share: Option<Share>,
@@ -262,8 +263,11 @@ pub struct TenantLoad {
     pub queued: u32,
     /// Operations admitted and not settled.
     pub admitted: u32,
-    /// Sandboxes running.
+    /// Sandboxes the live reports show.
     pub running: u32,
+    /// Creates this replica admitted or a node accepted that no report shows yet, less those
+    /// whose outcome is unknown. Each may become a running sandbox.
+    pub under_way: u32,
 }
 
 impl TenantTerms {
@@ -292,9 +296,10 @@ impl TenantTerms {
         queued < self.max_queued_operations
     }
 
-    /// Where `load` stands against the terms.
+    /// Where `load` stands against the terms. The creates under way count as running, so a burst
+    /// admitted in one round stays within the running limit.
     pub const fn standing(&self, load: TenantLoad) -> TenantStanding {
-        if load.running >= self.max_running_sandboxes {
+        if load.running.saturating_add(load.under_way) >= self.max_running_sandboxes {
             TenantStanding::AtRunningLimit
         } else if load.admitted >= self.max_admitted_operations {
             TenantStanding::AtAdmittedLimit

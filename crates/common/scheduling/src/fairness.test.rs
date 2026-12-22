@@ -120,6 +120,7 @@ fn standing_follows_the_limits() {
         ..TenantTerms::default()
     };
     let load = |admitted, running| TenantLoad {
+        under_way: 0,
         queued: 0,
         admitted,
         running,

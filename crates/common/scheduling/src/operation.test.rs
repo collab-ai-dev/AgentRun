@@ -103,9 +103,10 @@ fn a_charge_enters_and_leaves_by_its_phase() {
     assert_eq!(P::Indeterminate.on(E::Refused).unwrap(), None);
     assert_eq!(P::Indeterminate.on(E::NodeLost).unwrap(), None);
     assert_eq!(P::Creating.on(E::ReportReached).unwrap(), None);
-    // A creating charge leaves only when a report shows the create.
+    // A creating charge leaves when a report shows the create, or when its node is lost and no
+    // report will.
+    assert_eq!(P::Creating.on(E::NodeLost).unwrap(), None);
     assert!(P::Creating.on(E::Refused).is_err());
-    assert!(P::Creating.on(E::NodeLost).is_err());
     assert!(P::Admitted.on(E::ReportReached).is_err());
     assert!(P::Indeterminate.on(E::CancelledBeforeDispatch).is_err());
 }

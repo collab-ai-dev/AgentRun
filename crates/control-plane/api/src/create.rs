@@ -25,8 +25,8 @@ use agentrun_identity::{ArtifactId, OperationId, SandboxId, TenantId};
 use agentrun_internal_api::models as internal;
 use agentrun_scheduling::{
     DISK, FailureClass, MEMORY, NATIVE_NETWORK_SLOTS, NodeKey, NodeSnapshot, PlacementConstraints,
-    ResourceMeaning, ResourceVector, SANDBOX, TemplateDistance, UnixMs, Unplaced, VCPU,
-    VirtRequirement, standard_catalog,
+    ResourceMeaning, ResourceVector, RestoreFormat, SANDBOX, TemplateDistance, UnixMs, Unplaced,
+    VCPU, VirtRequirement, standard_catalog,
 };
 
 use crate::answer::same_shape;
@@ -822,7 +822,10 @@ impl CreateBoundary {
             registered_template: Some(artifact),
             origin: Some(record.origin.clone()),
             cpu_template: Some(startup.class.cpu_template.clone()),
-            restore_format: Some(startup.class.restore_format.family.clone()),
+            restore_format: Some(RestoreFormat {
+                family: startup.class.restore_format.family.clone(),
+                revision: startup.class.restore_format.revision,
+            }),
             ..PlacementConstraints::default()
         };
         Ok(Start {

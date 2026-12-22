@@ -588,7 +588,7 @@ fn subjects_of(constraints: &PlacementConstraints) -> Vec<Subject> {
         subjects.push(Subject::CpuTemplate(cpu.clone()));
     }
     if let Some(format) = &constraints.restore_format {
-        subjects.push(Subject::RestoreFormat(format.clone()));
+        subjects.push(Subject::RestoreFormat(format.family.clone()));
     }
     subjects.extend(
         constraints
@@ -2022,8 +2022,8 @@ impl PlacementEngine {
         }
 
         // 8. Ask the fairness for grants; 9. end what no node holds.
-        let unreported = self.fair.unreported_charges().context(SchedulingSnafu)?;
-        let mut round = Round::new(self.round_seq, now, &totals.headroom, &unreported);
+        let unreported = self.fair.unreported_charges();
+        let mut round = Round::new(self.round_seq, now, &totals.headroom, unreported);
         let grants = self.fair.round(&mut round).context(SchedulingSnafu)?;
         for operation in grants.quota_exceeded {
             self.fail(operation, Reason::QuotaExceeded, false, now);

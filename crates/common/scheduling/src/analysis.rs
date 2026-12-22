@@ -15,8 +15,8 @@ use std::collections::BTreeMap;
 use agentrun_identity::{ArtifactId, ContentDigest, OperationId};
 
 use crate::candidate::{
-    AttemptSummary, Candidate, MemoryDistance, RANK_WHOLE_LIST_AT_MOST, RankKey, SELECTOR_KEEP,
-    Standing, TemplateDistance, Unplaced, stable_tie,
+    AttemptSummary, Candidate, FNV_OFFSET, MemoryDistance, RANK_WHOLE_LIST_AT_MOST, RankKey,
+    SELECTOR_KEEP, Standing, TemplateDistance, Unplaced, fnv1a, mix64, stable_tie,
 };
 use crate::catalog::catalog_agrees;
 use crate::fairness::PPM;
@@ -82,6 +82,14 @@ pub struct RestoreFormat {
     pub family: String,
     /// The format revision.
     pub revision: u64,
+}
+
+impl RestoreFormat {
+    /// Whether a node that reads this format restores a checkpoint `saved` in: the same family,
+    /// at the same or an older revision.
+    pub fn reads(&self, saved: &RestoreFormat) -> bool {
+        self.family == saved.family && self.revision >= saved.revision
+    }
 }
 
 /// A node's measured host memory.
@@ -164,20 +172,21 @@ impl NodeSnapshot {
         image.is_some_and(|image| self.images.contains_key(image))
     }
 
-    /// The use of the node after placing `request` beside `claims`, in parts per million: the
-    /// larger of the dominant sold-resource use and the measured host memory use.
+    /// The use of the node after placing `request` beside `claims`, in parts per million and at
+    /// most a million: the larger of the busiest resource `request` names and the measured host
+    /// memory use. A resource the request does not name is left out: a node with no network slot
+    /// left is not full for a create that needs none.
     pub fn use_after_ppm(&self, claims: &ResourceVector, request: &ResourceVector) -> u64 {
-        let sold = self
-            .allocatable
+        let sold = request
             .iter()
-            .filter(|(_, total)| *total > 0)
-            .map(|(name, total)| {
+            .map(|(name, asked)| {
                 let name = name.as_str();
-                let used = u128::from(total.saturating_sub(self.free.get(name)))
-                    + u128::from(claims.get(name))
-                    + u128::from(request.get(name));
-                let ppm = used * u128::from(PPM) / u128::from(total);
-                u64::try_from(ppm).unwrap_or(u64::MAX)
+                let total = self.allocatable.get(name);
+                let room = self.free.get(name).saturating_sub(claims.get(name));
+                share_ppm(
+                    u128::from(total.saturating_sub(room)) + u128::from(asked),
+                    total,
+                )
             })
             .max()
             .unwrap_or(0);
@@ -185,12 +194,19 @@ impl NodeSnapshot {
             .host_memory
             .filter(|memory| memory.total_mib > 0)
             .map_or(0, |memory| {
-                let ppm =
-                    u128::from(memory.used_mib) * u128::from(PPM) / u128::from(memory.total_mib);
-                u64::try_from(ppm).unwrap_or(u64::MAX)
+                share_ppm(u128::from(memory.used_mib), memory.total_mib)
             });
         sold.max(host)
     }
+}
+
+/// `used` of `total` in parts per million, at most a million; of nothing, all of it is used.
+fn share_ppm(used: u128, total: u64) -> u64 {
+    if total == 0 {
+        return u64::from(PPM);
+    }
+    let ppm = used * u128::from(PPM) / u128::from(total);
+    u64::try_from(ppm).map_or(u64::from(PPM), |ppm| ppm.min(u64::from(PPM)))
 }
 
 /// One create as the analysis reads it.
@@ -307,12 +323,11 @@ fn constraints_hold(node: &NodeSnapshot, demand: &CreateDemand<'_>) -> Result<()
     {
         return Err(Infeasibility::Constraint);
     }
-    if constraints.restore_format.as_ref().is_some_and(|family| {
-        !node
-            .restore_formats
-            .iter()
-            .any(|format| format.family == *family)
-    }) {
+    if constraints
+        .restore_format
+        .as_ref()
+        .is_some_and(|saved| !node.restore_formats.iter().any(|read| read.reads(saved)))
+    {
         return Err(Infeasibility::Constraint);
     }
     if constraints.template.is_some()
@@ -389,24 +404,39 @@ fn mounts_have_room(node: &NodeSnapshot, constraints: &PlacementConstraints) -> 
     })
 }
 
-/// The fill rank of a node whose use after placement is `use_ppm`; less ranks better. Between
-/// the fill levels the fullest node ranks best, so other nodes keep the room a large create
-/// needs; below the low level the emptiest ranks next; above the high level the emptiest after
-/// that; a node without room now ranks last.
+/// Buckets of use: a node's use after a placement is read to 1/64 of the node, so nodes about
+/// as full as each other tie and the stable tie of the operation and the node spreads a burst
+/// among them.
+const FILL_BUCKETS: u64 = 64;
+
+/// The fill rank of a node without room now: past every node with some.
+const FILL_NO_ROOM: u32 = 3 * (FILL_BUCKETS as u32 + 1);
+
+/// The fill rank of a node whose use after placement is `use_ppm`; less ranks better. Below the
+/// low level the emptiest node ranks first, so every node reaches that level before one is
+/// filled past it; between the levels the fullest, so other nodes keep the room a large create
+/// needs; above the high level the emptiest again; a node without room now ranks last.
 pub fn fill_rank(use_ppm: u64, room_now: bool, settings: &PlacementSettings) -> u32 {
-    let use_ppm = u32::try_from(use_ppm.min(u64::from(PPM))).unwrap_or(PPM);
-    let low = u32::from(settings.fill_low_percent) * (PPM / 100);
-    let high = u32::from(settings.fill_high_percent) * (PPM / 100);
-    const TIER: u32 = 1 << 21;
     if !room_now {
-        3 * TIER + use_ppm
-    } else if use_ppm < low {
-        TIER + use_ppm
-    } else if use_ppm <= high {
-        PPM - use_ppm
-    } else {
-        2 * TIER + use_ppm
+        return FILL_NO_ROOM;
     }
+    let use_ppm = use_ppm.min(u64::from(PPM));
+    let level = |percent: u8| u64::from(percent) * (u64::from(PPM) / 100);
+    let tier = FILL_BUCKETS as u32 + 1;
+    let bucket = bucket_of(use_ppm);
+    if use_ppm < level(settings.fill_low_percent) {
+        bucket
+    } else if use_ppm <= level(settings.fill_high_percent) {
+        tier + (FILL_BUCKETS as u32 - bucket)
+    } else {
+        2 * tier + bucket
+    }
+}
+
+/// The bucket of a use, rounded down.
+fn bucket_of(use_ppm: u64) -> u32 {
+    let bucket = use_ppm.saturating_mul(FILL_BUCKETS) / u64::from(PPM);
+    u32::try_from(bucket.min(FILL_BUCKETS)).unwrap_or(FILL_BUCKETS as u32)
 }
 
 fn memory_distance(node: &NodeSnapshot, constraints: &PlacementConstraints) -> MemoryDistance {
@@ -642,21 +672,26 @@ impl Selector {
     }
 }
 
+/// How many rounds the network of a [`SampleWalk`] has.
+const WALK_ROUNDS: usize = 4;
+
+/// The step between two keys of a walk, and between the seeds of two walks of one operation.
+const GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15;
+
 /// A pseudo-random walk of a node list picked by the operation: every index once, in an order
 /// the operation fixes, with no allocation.
+///
+/// The order is a keyed permutation (a Feistel network over the next power of four, whose
+/// indexes past the list are walked over), so neighbours in the walk have no relation. The node
+/// list is sorted by name and names follow racks and host types: a walk with one fixed distance
+/// between its steps could look at one place of every rack only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SampleWalk {
-    start: u64,
-    stride: u64,
     len: u64,
     step: u64,
-}
-
-fn gcd(mut a: u64, mut b: u64) -> u64 {
-    while b != 0 {
-        (a, b) = (b, a % b);
-    }
-    a
+    /// Bits of each half of an index.
+    half: u32,
+    keys: [u64; WALK_ROUNDS],
 }
 
 impl SampleWalk {
@@ -664,35 +699,29 @@ impl SampleWalk {
     /// operation apart.
     pub fn new(operation: &OperationId, salt: u64, len: usize) -> Self {
         let len = len as u64;
-        let mut seed = [0u8; 24];
-        seed[..16].copy_from_slice(operation.as_bytes());
-        seed[16..].copy_from_slice(&salt.to_le_bytes());
-        let digest = ContentDigest::of_bytes(&seed);
-        let bytes = digest.as_bytes();
-        let word = |offset: usize| {
-            let mut out = [0u8; 8];
-            out.copy_from_slice(&bytes[offset..offset + 8]);
-            u64::from_le_bytes(out)
-        };
-        if len == 0 {
-            return SampleWalk {
-                start: 0,
-                stride: 1,
-                len,
-                step: 0,
-            };
-        }
-        let start = word(0) % len;
-        let mut stride = if len > 1 { 1 + word(8) % (len - 1) } else { 1 };
-        while gcd(stride, len) != 1 {
-            stride = stride % len + 1;
-        }
+        let bits = u64::BITS - len.saturating_sub(1).leading_zeros();
+        let mut seed =
+            fnv1a(FNV_OFFSET, operation.as_bytes()).wrapping_add(salt.wrapping_mul(mix64(GOLDEN)));
+        let keys = std::array::from_fn(|_| {
+            seed = seed.wrapping_add(GOLDEN);
+            mix64(seed)
+        });
         SampleWalk {
-            start,
-            stride,
             len,
             step: 0,
+            half: bits.div_ceil(2).max(1),
+            keys,
         }
+    }
+
+    /// One pass of the network: a bijection of the indexes of two halves.
+    fn permute(&self, index: u64) -> u64 {
+        let mask = (1u64 << self.half) - 1;
+        let (mut left, mut right) = (index >> self.half, index & mask);
+        for key in self.keys {
+            (left, right) = (right, left ^ (mix64(right.wrapping_add(key)) & mask));
+        }
+        left << self.half | right
     }
 }
 
@@ -703,8 +732,12 @@ impl Iterator for SampleWalk {
         if self.step >= self.len {
             return None;
         }
-        let index = (u128::from(self.start) + u128::from(self.step) * u128::from(self.stride))
-            % u128::from(self.len);
+        // The cycle through an index inside the list comes back inside it, at that index at the
+        // latest, and two starts end at two indexes.
+        let mut index = self.permute(self.step);
+        while index >= self.len {
+            index = self.permute(index);
+        }
         self.step += 1;
         usize::try_from(index).ok()
     }
@@ -771,7 +804,12 @@ pub fn shape_digest(
     put_list(&mut out, &c.required_capabilities);
     put_option(&mut out, c.pinned_node.as_ref().map(ToString::to_string));
     put_option(&mut out, c.cpu_template.clone());
-    put_option(&mut out, c.restore_format.clone());
+    put_option(
+        &mut out,
+        c.restore_format
+            .as_ref()
+            .map(|format| format!("{}@{}", format.family, format.revision)),
+    );
     put_option(&mut out, c.template.as_ref().map(ToString::to_string));
     put_option(&mut out, c.origin.clone());
     put_list(&mut out, &c.memory_backends);

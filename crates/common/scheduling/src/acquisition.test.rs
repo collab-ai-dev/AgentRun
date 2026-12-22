@@ -67,40 +67,110 @@ fn each_danger_signal_alone_raises_high() {
     assert_eq!(shape.observe(&healthy(), UnixMs(0)), Pressure::High);
 }
 
-#[test]
-fn high_falls_to_suspect_after_five_seconds_then_low_after_recovery() {
-    let mut shape = ShapePressure::new(UnixMs(0));
-    let danger = Census {
+fn danger() -> Census {
+    Census {
         immediate: 0,
         ..healthy()
-    };
-    assert_eq!(shape.observe(&danger, UnixMs(0)), Pressure::High);
-    assert_eq!(shape.observe(&healthy(), UnixMs(4_999)), Pressure::High);
-    assert_eq!(shape.observe(&healthy(), UnixMs(5_000)), Pressure::Suspect);
-    // Recovery has held since 4,999 over two observations, but not for a second yet.
-    assert_eq!(shape.observe(&healthy(), UnixMs(5_500)), Pressure::Suspect);
-    assert_eq!(shape.observe(&healthy(), UnixMs(5_999)), Pressure::Low);
-    // Low stays low without danger, even when not recovered.
-    let middling = Census {
+    }
+}
+
+/// Neither danger nor recovered: half of the feasible nodes have room.
+fn between() -> Census {
+    Census {
         immediate: 5,
         ..healthy()
-    };
-    assert_eq!(shape.observe(&middling, UnixMs(7_000)), Pressure::Low);
+    }
+}
+
+/// The pressure after each observation, in order.
+fn observed(shape: &mut ShapePressure, seen: &[(Census, u64)]) -> Vec<Pressure> {
+    seen.iter()
+        .map(|(census, at)| shape.observe(census, UnixMs(*at)))
+        .collect()
 }
 
 #[test]
-fn a_break_in_recovery_starts_it_again() {
+fn high_falls_to_suspect_and_then_low_each_after_its_own_window() {
+    use Pressure::{High, Low, Suspect};
     let mut shape = ShapePressure::new(UnixMs(0));
-    assert_eq!(shape.pressure(), Pressure::Suspect);
+    assert_eq!(shape.observe(&danger(), UnixMs(0)), High);
+    let seen = [0, 2_000, 4_900, 5_000, 5_900, 6_000].map(|at| (healthy(), at));
+    assert_eq!(
+        observed(&mut shape, &seen),
+        [High, High, High, Suspect, Suspect, Low]
+    );
+    // Danger raises a low shape at once and starts both windows again.
+    assert_eq!(shape.observe(&danger(), UnixMs(6_500)), High);
+    let seen = [6_500, 11_499, 11_500].map(|at| (healthy(), at));
+    assert_eq!(observed(&mut shape, &seen), [High, High, Suspect]);
+}
+
+#[test]
+fn one_observation_after_a_silence_does_not_end_high() {
+    let mut shape = ShapePressure::new(UnixMs(0));
+    shape.observe(&danger(), UnixMs(0));
+    // Nothing was seen to recover meanwhile: the window starts at this observation.
+    assert_eq!(shape.observe(&healthy(), UnixMs(100_000)), Pressure::High);
+}
+
+#[test]
+fn an_observation_between_takes_low_back_to_suspect() {
+    let mut shape = ShapePressure::new(UnixMs(0));
+    let seen = [0, 100, 1_100].map(|at| (healthy(), at));
+    assert_eq!(
+        observed(&mut shape, &seen).last().copied(),
+        Some(Pressure::Low)
+    );
+    assert_eq!(shape.observe(&between(), UnixMs(1_200)), Pressure::Suspect);
+}
+
+#[test]
+fn a_break_in_recovery_starts_its_window_again() {
+    use Pressure::{High, Low, Suspect};
+    let mut shape = ShapePressure::new(UnixMs(0));
+    shape.observe(&danger(), UnixMs(0));
+    let seen = [
+        (healthy(), 0),
+        (healthy(), 4_000),
+        (between(), 4_100),
+        (healthy(), 4_200),
+        (healthy(), 9_100),
+        (healthy(), 9_200),
+    ];
+    assert_eq!(
+        observed(&mut shape, &seen),
+        [High, High, High, High, High, Suspect]
+    );
+    let seen = [
+        (between(), 9_700),
+        (healthy(), 10_200),
+        (healthy(), 11_199),
+        (healthy(), 11_200),
+    ];
+    assert_eq!(
+        observed(&mut shape, &seen),
+        [Suspect, Suspect, Suspect, Low]
+    );
+}
+
+#[test]
+fn figures_between_never_end_high() {
+    let mut shape = ShapePressure::new(UnixMs(0));
+    shape.observe(&danger(), UnixMs(0));
+    for second in 1..600 {
+        assert_eq!(
+            shape.observe(&between(), UnixMs(second * 1_000)),
+            Pressure::High
+        );
+    }
+}
+
+#[test]
+fn a_shape_needs_two_observations_to_recover() {
+    let mut shape = ShapePressure::new(UnixMs(0));
     shape.observe(&healthy(), UnixMs(0));
-    let middling = Census {
-        immediate: 5,
-        ..healthy()
-    };
-    shape.observe(&middling, UnixMs(500));
-    assert_eq!(shape.observe(&healthy(), UnixMs(1_000)), Pressure::Suspect);
-    assert_eq!(shape.observe(&healthy(), UnixMs(1_999)), Pressure::Suspect);
-    assert_eq!(shape.observe(&healthy(), UnixMs(2_000)), Pressure::Low);
+    assert_eq!(shape.observe(&healthy(), UnixMs(5_000)), Pressure::Suspect);
+    assert_eq!(shape.observe(&healthy(), UnixMs(6_000)), Pressure::Low);
 }
 
 #[test]

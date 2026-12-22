@@ -87,6 +87,58 @@ fn vectors_add_and_subtract() {
     assert_eq!(
         vector(&[("vcpu", 5), ("memory", 1)])
             .saturating_sub(&vector(&[("vcpu", 2), ("memory", 9)])),
-        vector(&[("vcpu", 3), ("memory", 0)])
+        vector(&[("vcpu", 3)])
     );
+}
+
+#[test]
+fn a_quantity_of_zero_leaves_no_entry() {
+    assert_eq!(vector(&[("vcpu", 0), ("disk", 1)]), vector(&[("disk", 1)]));
+    assert!(vector(&[("vcpu", 0)]).is_empty());
+    // An entry of 0 out of order is still malformed.
+    assert!(ResourceVector::from_sorted(vec![(name("vcpu"), 0), (name("disk"), 1)]).is_err());
+    let mut sum = vector(&[("vcpu", 2), ("memory", 1)]);
+    sum.checked_sub_assign(&vector(&[("vcpu", 2)])).unwrap();
+    assert_eq!(sum, vector(&[("memory", 1)]));
+}
+
+#[test]
+fn a_sum_that_cannot_be_moved_is_left_as_it_was() {
+    let before = vector(&[("disk", 1), ("vcpu", u64::MAX)]);
+    let mut sum = before.clone();
+    assert!(
+        sum.checked_add_assign(&vector(&[("disk", 4), ("vcpu", 1)]))
+            .is_err()
+    );
+    assert_eq!(sum, before);
+    assert!(
+        sum.checked_sub_assign(&vector(&[("disk", 1), ("memory", 1)]))
+            .is_err()
+    );
+    assert_eq!(sum, before);
+}
+
+#[test]
+fn room_less_what_is_held_reads_as_the_difference() {
+    let room = vector(&[("vcpu", 5), ("memory", 4)]);
+    let held = vector(&[("vcpu", 3), ("memory", 9)]);
+    for request in [
+        vector(&[("vcpu", 2)]),
+        vector(&[("vcpu", 3)]),
+        vector(&[("memory", 1)]),
+        ResourceVector::new(),
+    ] {
+        assert_eq!(
+            request.fits_in_less(&room, &held),
+            request.fits_in(&room.saturating_sub(&held)),
+            "{request:?}"
+        );
+    }
+}
+
+#[test]
+fn a_bound_rises_to_the_most_of_each_resource() {
+    let mut bound = vector(&[("vcpu", 5), ("memory", 1)]);
+    bound.raise_to(&vector(&[("memory", 3), ("disk", 7), ("vcpu", 2)]));
+    assert_eq!(bound, vector(&[("vcpu", 5), ("memory", 3), ("disk", 7)]));
 }

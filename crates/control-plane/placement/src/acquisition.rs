@@ -1,6 +1,7 @@
 //! Acquisition: the pressure of each request shape this replica places, at most
 //! [`MAX_TRACKED_SHAPES`] of them, each forgotten after [`SHAPE_IDLE_MS`] idle. An untracked
-//! shape is `suspect`, so a restart starts at `suspect`.
+//! shape is `suspect`, so a restart starts at `suspect`, and so does a new shape while the table
+//! is full.
 
 use agentrun_scheduling::{
     Census, MAX_TRACKED_SHAPES, Pressure, ResourceVector, SHAPE_IDLE_MS, ShapePressure, UnixMs,
@@ -36,32 +37,30 @@ impl Acquisition {
             .map_or(Pressure::Suspect, ShapePressure::pressure)
     }
 
-    fn entry(&mut self, shape: &ResourceVector, now: UnixMs) -> &mut ShapePressure {
-        if !self.shapes.contains_key(shape) && self.shapes.len() >= MAX_TRACKED_SHAPES {
-            // The shape seen least recently makes room.
-            if let Some(oldest) = self
-                .shapes
-                .iter()
-                .min_by_key(|(_, pressure)| pressure.last_seen())
-                .map(|(shape, _)| shape.clone())
-            {
-                self.shapes.remove(&oldest);
+    /// The state of `shape`; none for a new shape while the table is full. No tracked shape makes
+    /// room for it: the one that would go may be the one under pressure.
+    fn entry(&mut self, shape: &ResourceVector, now: UnixMs) -> Option<&mut ShapePressure> {
+        if !self.shapes.contains_key(shape) {
+            if self.shapes.len() >= MAX_TRACKED_SHAPES {
+                return None;
             }
+            self.shapes.insert(shape.clone(), ShapePressure::new(now));
         }
-        self.shapes
-            .entry(shape.clone())
-            .or_insert_with(|| ShapePressure::new(now))
+        self.shapes.get_mut(shape)
     }
 
     /// Observes a grant's census of `shape`; answers the pressure after it.
     pub fn observe(&mut self, shape: &ResourceVector, census: &Census, now: UnixMs) -> Pressure {
-        self.entry(shape, now).observe(census, now)
+        self.entry(shape, now)
+            .map_or(Pressure::Suspect, |state| state.observe(census, now))
     }
 
     /// Feeds the shape's capacity refusal average: 1 at a `capacity_unavailable`, 0 at a
     /// successful placement.
     pub fn feed(&mut self, shape: &ResourceVector, capacity_refused: bool, now: UnixMs) {
-        self.entry(shape, now).feed(capacity_refused, now);
+        if let Some(state) = self.entry(shape, now) {
+            state.feed(capacity_refused, now);
+        }
     }
 
     /// Forgets shapes idle for [`SHAPE_IDLE_MS`].
