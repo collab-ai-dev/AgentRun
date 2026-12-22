@@ -4,6 +4,13 @@
 # minirootfs pinned by SHA-256, as three images of one tree.
 #
 #   scripts/guest/build-base-rootfs.sh --arch <aarch64|x86_64> --out-dir <dir> [--disk-mib <n>]
+#       [--packages "<name> ..."]
+#
+# --packages adds packages of the release to the tree (python3, which several drills run in their
+# guests): the release's own package manager installs them in a container made of the pinned
+# tree, checking each against the release's keys, so it needs docker, the host's architecture and
+# the release's repository. The tree is then the pinned one plus what the repository held that
+# day, which SOURCE lists by version.
 #
 # Output in <out-dir>:
 #   base-rootfs.ext4    the tree as a plain ext4 filesystem (--base-rootfs)
@@ -32,12 +39,14 @@ arch=
 out=
 disk_mib=1024
 mkfs=mkfs.erofs
+packages=
 while [ $# -gt 0 ]; do
     case "$1" in
         --arch) arch=$2; shift 2 ;;
         --out-dir) out=$2; shift 2 ;;
         --disk-mib) disk_mib=$2; shift 2 ;;
         --mkfs-erofs) mkfs=$2; shift 2 ;;
+        --packages) packages=$2; shift 2 ;;
         *) die "unknown argument $1" ;;
     esac
 done
@@ -59,6 +68,34 @@ fetch_pinned "https://dl-cdn.alpinelinux.org/alpine/v$minor/releases/$arch/alpin
 
 # The tree, as a tarball with an empty resolver file added (the network init writes it).
 gzip -dc "$tarball" >"$work/root.tar"
+installed=
+if [ -n "$packages" ]; then
+    [ "$arch" = "$(uname -m)" ] || die "--packages runs the release's package manager: only for $(uname -m) here"
+    command -v docker >/dev/null 2>&1 || die "--packages needs docker"
+    for name in $packages; do
+        case "$name" in
+            *[!a-z0-9._+-]* | -*) die "--packages: $name is not a package name" ;;
+        esac
+    done
+    image=agentrun-base-rootfs-$$
+    docker import "$work/root.tar" "$image" >/dev/null || die "docker cannot import the pinned tree"
+    # The tree is unpacked and packed again inside the container, as root: its owners and modes
+    # stay the tarball's. The package manager's own output goes to standard error.
+    # shellcheck disable=SC2086
+    docker run --rm --network host --env http_proxy --env https_proxy --env no_proxy \
+        --volume "$work/root.tar:/root.tar:ro" "$image" /bin/sh -c '
+            set -e
+            mkdir /tree
+            tar -xf /root.tar -C /tree
+            apk --root /tree --no-cache add "$@" >&2
+            tar -cf - -C /tree .' apk-add $packages >"$work/root-packages.tar" \
+        || { docker image rm "$image" >/dev/null 2>&1; die "the packages were not added: $packages"; }
+    docker image rm "$image" >/dev/null 2>&1 || true
+    mv -f "$work/root-packages.tar" "$work/root.tar"
+    installed=$(tar -xOf "$work/root.tar" ./lib/apk/db/installed \
+        | awk '/^P:/ { name = substr($0, 3) } /^V:/ { print name "-" substr($0, 3) }' | sort | tr '\n' ' ')
+    [ -n "$installed" ] || die "the tree names no installed package"
+fi
 extra=$work/extra
 rm -rf "$extra"
 mkdir -p "$extra/etc"
@@ -101,6 +138,10 @@ chmod 0444 "$out/base-rootfs.ext4" "$out/base-rootfs.erofs"
     echo "alpine_minirootfs=$ALPINE_VERSION"
     echo "alpine_minirootfs_sha256=$want"
     echo "arch=$arch"
+    if [ -n "$packages" ]; then
+        echo "packages=$packages"
+        echo "installed=${installed% }"
+    fi
 } >"$out/SOURCE"
 rm -rf "$work"
 cat "$out/SHA256SUMS"

@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Scratch disks across pauses, forks and boots.
 #
-# A scratch disk is a drive the guest mounts at a path its create declares, cloned from a
-# formatted base the node builds once for each size and filesystem, which no capture that may
-# move carries: a local pause keeps the disk, a fork does not, and a boot over the root disk
-# gets a fresh one.
+# A scratch disk is a drive the guest mounts at a path its create declares, a delta of its own
+# over a formatted base the node builds once for each size and filesystem, which no capture that
+# may move carries: a local pause keeps the disk, a fork does not, and a boot over the root disk
+# gets a fresh one. What a checkpoint keeps of a disk is the sealed delta its hold links: the
+# checkpoint directory names every disk's base, kept or dropped.
 #
 # Every step is a PASS or FAIL line of <report>/summary.txt and the last line is its RESULT. A
 # failed step never stops the run; only a missing precondition does. Three steps about a template
@@ -305,12 +306,47 @@ in_guest() { # <sandbox-id> <shell script>
   tenant exec "$1" -- sh -c "$2" 2>> "${report_dir}/cli.log"
 }
 
-# The newest snapshot directory of the data directory, with its trailing slash.
+# The newest checkpoint directory of the data directory, with its trailing slash.
 newest_snapshot() {
   ls -1td "${data_dir}"/snapshots/*/ 2>/dev/null | head -n 1
 }
-holds() { # <snapshot directory> <file>: yes or no
-  if [[ -n "$1" && -e "$1$2" ]]; then echo yes; else echo no; fi
+# Whether a checkpoint keeps what its guest wrote to a drive: its hold, named for its directory,
+# links a sealed delta of that drive (<a hold>.d<drive>.cow, or .d<drive>.<attempt>.cow). The
+# base a dropped disk stands on is named by the checkpoint all the same, so no file of the
+# checkpoint directory tells the two apart.
+keeps() { # <checkpoint directory> <drive index>: yes, no, or unknown without a directory or an index
+  local hold
+  [[ -n "$1" && "$2" =~ ^[0-9]+$ ]] || { echo unknown; return; }
+  hold="${data_dir}/deltas/holds/$(basename "$1")"
+  if compgen -G "${hold}/*.d$2.cow" > /dev/null || compgen -G "${hold}/*.d$2.*.cow" > /dev/null; then
+    echo yes
+  else
+    echo no
+  fi
+}
+# Whether a checkpoint directory holds a VM's state or memory.
+holds_memory() { # <checkpoint directory>: yes or no
+  local file
+  for file in snapshot.vmstate vmstate.bin memory.bin memory.diff; do
+    [[ -n "$1" && -e "$1${file}" ]] && { echo yes; return; }
+  done
+  echo no
+}
+# The index of the drive a guest's mount stands on, from its device's name: vda is drive 0, the
+# order the VMM attached them in. `unknown` where the mount is not of a virtio disk.
+mount_drive() { # <sandbox-id> <mount point>
+  local device letters index=0 code i
+  device="$(in_guest "$1" "awk -v m=\"$2\" '\$2 == m {d = \$1} END {print d}' /proc/mounts")"
+  if [[ ! "${device}" =~ ^/dev/vd([a-z]+)$ ]]; then
+    echo unknown
+    return
+  fi
+  letters="${BASH_REMATCH[1]}"
+  for (( i = 0; i < ${#letters}; i++ )); do
+    printf -v code '%d' "'${letters:i:1}"
+    index=$(( index * 26 + code - 96 ))
+  done
+  echo $(( index - 1 ))
 }
 
 # The type of /scratch's mount, waiting up to 15 s for it to be mounted; none when it is not.
@@ -384,13 +420,18 @@ fi
 if [[ -e "${base_image}" ]]; then
   acc_note "the base the create built: $(stat -c 'mode %a, %s bytes, %b blocks of %B' "${base_image}")"
 fi
+# The tools drive is drive 0 and the root's writable disk the drive after it; the scratch disk
+# comes after the root's images, which are drives only where the node attaches them as such.
+root_drive=1
+scratch_drive="$(mount_drive "${id}" /scratch)"
+acc_note "the root's writable disk is drive ${root_drive}, the scratch disk drive ${scratch_drive}"
 # The drill later tells a kept root from a fresh one by this 777.
 succeeds "the guest writes kept to /scratch/marker and opens its root to everyone" \
   tenant exec "${id}" -- sh -c 'echo kept > /scratch/marker && chmod 0777 /scratch && sync'
 
 acc_note "a local pause keeps the disk"
 timed pause-local succeeds "a local pause" tenant pause "${id}"
-acc_expect "the local pause's snapshot holds drive-1.img" yes "$(holds "$(newest_snapshot)" drive-1.img)"
+acc_expect "the local pause's checkpoint keeps the scratch disk" yes "$(keeps "$(newest_snapshot)" "${scratch_drive}")"
 timed resume-local succeeds "resume from the local pause" tenant resume "${id}"
 expect_kept_disk "after a local pause" "${id}"
 # A disk kept keeps what the guest made of its root.
@@ -406,7 +447,7 @@ if timed fork-256mib fork_once "${id}"; then
 else
   acc_fail "a fork after a 256 MiB write: $(tail -n 1 <<< "${fork_answer}")"
 fi
-acc_expect "the fork source's snapshot holds drive-1.img" no "$(holds "$(newest_snapshot)" drive-1.img)"
+acc_expect "the fork source's checkpoint keeps the scratch disk" no "$(keeps "$(newest_snapshot)" "${scratch_drive}")"
 # The disk mounted again keeps what the guest made of its root.
 expect_kept_disk "the fork's parent" "${id}"
 acc_expect "the fork's parent's scratch root" nobody:777 "$(in_guest "${id}" "stat -c '%U:%a' /scratch")"
@@ -433,9 +474,9 @@ acc_expect "the root overlay's options carry volatile" volatile "$(in_guest "${i
   'awk '\''$2 == "/" && $3 == "overlay" {o = $4} END {print o}'\'' /proc/mounts | tr , "\n" | grep -qxE "(fsync=)?volatile" && echo volatile || echo absent')"
 timed pause-disk-only succeeds "a pause to the disk alone" tenant pause --kind filesystem-only "${id}"
 snapshot="$(newest_snapshot)"
-acc_expect "the disk-only snapshot holds drive-0.img" yes "$(holds "${snapshot}" drive-0.img)"
-acc_expect "the disk-only snapshot holds drive-1.img" no "$(holds "${snapshot}" drive-1.img)"
-acc_expect "the disk-only snapshot holds snapshot.vmstate" no "$(holds "${snapshot}" snapshot.vmstate)"
+acc_expect "the disk-only checkpoint keeps the root's disk" yes "$(keeps "${snapshot}" "${root_drive}")"
+acc_expect "the disk-only checkpoint keeps the scratch disk" no "$(keeps "${snapshot}" "${scratch_drive}")"
+acc_expect "the disk-only checkpoint holds a VM's state or memory" no "$(holds_memory "${snapshot}")"
 timed resume-boot succeeds "resume: a boot over the disk" tenant resume "${id}"
 # The pause's freeze wrote back what no sync did.
 acc_expect "both root markers after the boot" "synced unsynced" \

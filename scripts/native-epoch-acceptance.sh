@@ -16,8 +16,9 @@
 # - a socket of the epoch that a process holds open fails the retirement's proof: the node
 #   serves with the epoch retiring, tries again after a back-off, and finishes once the socket is
 #   closed;
-# - a start under a changed deny file moves every running guest to what the new file makes of
-#   its policy.
+# - a start under a changed deny file, which here retires the epoch too, leaves every running
+#   guest served, and a guest created once an egress worker of the new file takes executions is
+#   refused what the file names.
 #
 # A failed step is recorded and the run goes on (there is deliberately no `set -e`); only a
 # missing precondition stops it. The last line of summary.txt is the verdict; the exit status is
@@ -143,7 +144,6 @@ marks_prefix=$(( 0x80000000 | (ACC_SLOT << 26) ))
 hub=""
 marks_table=""
 holder=""
-deny_reason="agentrund's start restates each running guest's admission under the digest it was bound with: nothing moves it to what a changed deny file makes of its policy, and no line says so"
 
 # --- requirements --------------------------------------------------------------------------------
 
@@ -409,8 +409,9 @@ await_retired() { # <count> <seconds>
   acc_expect "the node has retired ${count} epochs" "${count}" "$(log_count "mark epoch was retired")"
 }
 
-# The guest probe: `<name to resolve> <address to reach> [name the request carries]`. The lookup
-# runs on a daemon thread that is joined for 6 s and then left behind, because the resolver gives
+# The guest probe: `<tries> <name to resolve> <address to reach> [name the request carries]`. The
+# host's own way out may lose packets: a connection that times out is tried again up to <tries>
+# times, and any other end is the answer. The lookup runs on a daemon thread that is joined for 6 s and then left behind, because the resolver gives
 # an unanswered lookup many seconds of retries; os._exit keeps it from holding the process.
 IFS= read -r -d '' guest_probe <<'PY' || true
 import os
@@ -418,8 +419,8 @@ import socket
 import sys
 import threading
 
-name, address = sys.argv[1], sys.argv[2]
-host = sys.argv[3] if len(sys.argv) > 3 else name
+tries, name, address = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+host = sys.argv[4] if len(sys.argv) > 4 else name
 result = {}
 
 
@@ -438,17 +439,21 @@ if result.get("address"):
     print(f"PASS resolves {name}", flush=True)
 else:
     print(f"FAIL resolves {name}: {result.get('error') or 'no answer'}", flush=True)
-try:
-    with socket.create_connection((address, 80), timeout=4) as stream:
-        stream.settimeout(4)
-        stream.sendall(f"HEAD / HTTP/1.0\r\nHost: {host}\r\n\r\n".encode())
-        answer = stream.recv(64)
-    if answer.startswith(b"HTTP/"):
-        print(f"PASS reaches {address}", flush=True)
-    else:
-        print(f"FAIL reaches {address}: answered {answer!r}", flush=True)
-except OSError as error:
-    print(f"FAIL reaches {address}: {str(error) or repr(error)}", flush=True)
+for left in range(tries - 1, -1, -1):
+    try:
+        with socket.create_connection((address, 80), timeout=4) as stream:
+            stream.settimeout(4)
+            stream.sendall(f"HEAD / HTTP/1.0\r\nHost: {host}\r\n\r\n".encode())
+            answer = stream.recv(64)
+        if answer.startswith(b"HTTP/"):
+            print(f"PASS reaches {address}", flush=True)
+        else:
+            print(f"FAIL reaches {address}: answered {answer!r}", flush=True)
+    except OSError as error:
+        if left and isinstance(error, socket.timeout):
+            continue
+        print(f"FAIL reaches {address}: {str(error) or repr(error)}", flush=True)
+    break
 sys.stdout.flush()
 os._exit(0)
 PY
@@ -461,8 +466,10 @@ probe() { # <label> <sandbox> <probe arguments...>: the probe's answer, logged u
   printf '%s\n' "${answer}"
 }
 guest_network() { # <label> <sandbox> <pass|fail>
-  local label="$1" id="$2" want="$3" answer
-  answer="$(probe "${label}" "${id}" "${allowed_name}" "${allowed_address}")"
+  local label="$1" id="$2" want="$3" answer tries=8
+  # A guest with no network times out by right.
+  [[ "${want}" == pass ]] || tries=1
+  answer="$(probe "${label}" "${id}" "${tries}" "${allowed_name}" "${allowed_address}")"
   if [[ "${want}" == pass ]]; then
     if (( $(grep -c '^PASS' <<< "${answer}") == 2 )); then
       acc_pass "${label}: the guest has its network"
@@ -483,7 +490,7 @@ guest_network() { # <label> <sandbox> <pass|fail>
 # nothing of the deny file.
 guest_denied() { # <label> <sandbox>
   local label="$1" id="$2" answer
-  answer="$(probe "${label}" "${id}" "${resolved_name}" "${allowed_address}" "${allowed_name}")"
+  answer="$(probe "${label}" "${id}" 8 "${resolved_name}" "${allowed_address}" "${allowed_name}")"
   if grep -q '^PASS resolves' <<< "${answer}" \
     && grep -qF "FAIL reaches ${allowed_address}" <<< "${answer}" \
     && ! grep -qF "FAIL reaches ${allowed_address}: timed out" <<< "${answer}"; then
@@ -491,6 +498,32 @@ guest_denied() { # <label> <sandbox>
   else
     acc_fail "${label}: the guest is not under the new deny file: $(tr '\n' ' ' <<< "${answer:-no answer}")"
   fi
+}
+
+# A guest that is served resolves a name whatever deny file judges it: the name's addresses
+# are in neither file.
+guest_resolves() { # <label> <sandbox>
+  local label="$1" id="$2" answer
+  answer="$(probe "${label}" "${id}" 1 "${resolved_name}" "${allowed_address}" "${allowed_name}")"
+  if grep -q '^PASS resolves' <<< "${answer}"; then
+    acc_pass "${label}: the guest resolves ${resolved_name}"
+  else
+    acc_fail "${label}: the guest is not served: $(tr '\n' ' ' <<< "${answer:-no answer}")"
+  fi
+}
+# The worker versions the node has made active: each is the line it logs when a group of a
+# changed executable, settings or deny file is prepared, from which that version takes the
+# executions placed.
+worker_versions() {
+  log_count "an egress worker version takes the executions placed from now on"
+}
+await_worker_version() { # <count> <what changed>
+  local count="$1" attempt
+  for attempt in $(seq 120); do
+    (( $(worker_versions) >= count )) && break
+    sleep 0.25
+  done
+  acc_expect "a worker version of $2 takes the executions placed from now on" "${count}" "$(worker_versions)"
 }
 
 # Spends every mark the epoch has left. Each is a cold create: this node holds no warm stock.
@@ -657,25 +690,36 @@ acc_expect "the node's epoch is no longer retiring" 0 "$(epoch_retiring)"
 guest_network "the first guest after the held socket was closed" "${first}" pass
 guest_network "the second guest after the held socket was closed" "${second}" pass
 
-# 5. A start under a changed deny file. The running guests were bound under the file as it was;
-# the start should move each to the digest the new file gives its policy, and its admission to a
-# worker of the new content. A start burns the rest of a block of marks larger than this node's
-# whole range, so each move here also needs the next epoch.
+# 5. A start under a changed deny file. A process reads the file once, at its start, and an
+# egress worker is a process of a version that names the file's contents: a guest created once
+# a group of the new contents takes executions is refused the address the file names. A start
+# burns the rest of a block of marks larger than this node's whole range, so each start here
+# retires the epoch too and admits the running guests again in its first moments, in a group
+# of whichever version takes executions then: they must be served, and which file judges what
+# they reach is not judged here (the drill of a guest's reach holds a running guest's side of a
+# changed file, on a node whose start retires no epoch).
+versions_before="$(worker_versions)"
 cp "${config}/deny.always" "${config}/deny.always.before"
 echo "${allowed_address}/32" >> "${config}/deny.always"
 acc_stop_checked node
 start_node || acc_die "the node did not serve under a changed deny file: $(last_lines "${report_dir}/node.log")"
-acc_unported "the start moved the three running guests" "${deny_reason}"
-guest_denied "the first guest under the tightened deny file" "${first}"
-guest_denied "the second guest under the tightened deny file" "${second}"
-guest_denied "the fourth guest under the tightened deny file" "${fourth}"
+await_worker_version "$(( versions_before + 1 ))" "the tightened deny file"
+fifth="$(create_guest)" || acc_die "a create under the tightened deny file was refused"
+guest_denied "a guest created under the tightened deny file" "${fifth}"
+guest_resolves "the first guest after the start under the tightened deny file" "${first}"
+guest_resolves "the second guest after the start under the tightened deny file" "${second}"
+guest_resolves "the fourth guest after the start under the tightened deny file" "${fourth}"
+succeeds "kill ${fifth}" tenant sandbox delete "${fifth}"
 cp "${config}/deny.always.before" "${config}/deny.always"
 acc_stop_checked node
 start_node || acc_die "the node did not serve once the deny file was restored: $(last_lines "${report_dir}/node.log")"
-acc_unported "the start moved the three running guests back" "${deny_reason}"
-guest_network "the first guest once the deny file was restored" "${first}" pass
-guest_network "the second guest once the deny file was restored" "${second}" pass
-guest_network "the fourth guest once the deny file was restored" "${fourth}" pass
+await_worker_version "$(( versions_before + 2 ))" "the restored deny file"
+sixth="$(create_guest)" || acc_die "a create once the deny file was restored was refused"
+guest_network "a guest created once the deny file was restored" "${sixth}" pass
+guest_resolves "the first guest once the deny file was restored" "${first}"
+guest_resolves "the second guest once the deny file was restored" "${second}"
+guest_resolves "the fourth guest once the deny file was restored" "${fourth}"
+succeeds "kill ${sixth}" tenant sandbox delete "${sixth}"
 
 # Nothing is left.
 for id in "${first}" "${second}" "${fourth}"; do

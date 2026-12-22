@@ -56,7 +56,7 @@ acc_args_checked
 : "${CELL_NODE_NAMES:?}" "${CELL_NODE_CONTROL_TOKEN_FILE:?}" "${CELL_NODE_CONTROL_TOKEN_FILES:?}"
 : "${CELL_UNHOSTABLE_MEM_MIB:?}" "${CELL_AGENTRUND_BIN:?}" "${CELL_AGENTRUN_BIN:?}" "${CELL_POLICY_DIR:?}"
 : "${CELL_DENY_ALWAYS:?}" "${CELL_REDIS_PORT:?}" "${CELL_REDIS_KEY_PREFIX:?}" "${CELL_ADMIN_METRICS:?}"
-: "${CELL_API_CONFIG:?}" "${CELL_BENCH_VCPUS:?}" "${CELL_BENCH_MEM_MIB:?}"
+: "${CELL_METRICS_TOKEN_FILE:?}" "${CELL_API_CONFIG:?}" "${CELL_BENCH_VCPUS:?}" "${CELL_BENCH_MEM_MIB:?}"
 : "${AGENTRUN_FIRECRACKER:?}" "${AGENTRUN_KERNEL:?}"
 
 poll_secs="${CELL_POLICY_POLL_SECS:-5}"
@@ -277,7 +277,90 @@ room_for() { # <creates> <section>: status 1 (recorded) when the tenant's quota 
   return 1
 }
 
-stock_lack="the node exports no count of its warm stock (idle, takes, builds) in /metrics"
+# The nodes' own counts of their stock, which each control process states at the scrape: a hold of
+# a sandbox by its probe takes it out of the idle ones for the probe's moment.
+scrape_nodes() { # <label>: each node's metrics into ${dir}/<label>-<index>.prom
+  local k
+  local -a args
+  for (( k = 0; k < nodes; k++ )); do
+    args=(-sS --fail --max-time 30 -H "Authorization: Bearer $(cat "${control_tokens[k]}")")
+    [[ -n "${CELL_CA_FILE:-}" ]] && args+=(--cacert "${CELL_CA_FILE}")
+    curl "${args[@]}" -o "${dir}/$1-${k}.prom" "${endpoints[k]}/metrics" 2>> "${dir}/curl.log" \
+      || : > "${dir}/$1-${k}.prom"
+  done
+}
+
+node_counts() { # <label> <series>: its value at that scrape on each node, in their order; "?" where a node has none
+  local k value values=()
+  for (( k = 0; k < nodes; k++ )); do
+    value="$(awk -v name="$2" '$1 == name { print $2 }' "${dir}/$1-${k}.prom")"
+    numeric "${value}" || value='?'
+    values+=("${value}")
+  done
+  printf '%s\n' "${values[*]}"
+}
+
+total_of() { # <count>...: their sum; "?" where one is not read
+  local value total=0
+  for value in "$@"; do
+    numeric "${value}" || { echo '?'; return; }
+    total=$(( total + value ))
+  done
+  printf '%s\n' "${total}"
+}
+
+rise_of() { # <before> <after>: what a total rose by; "?" where either is not read
+  if numeric "$1" && numeric "$2"; then printf '%s\n' "$(( $2 - $1 ))"; else echo '?'; fi
+}
+
+refills_started() { # the refills the API server's takes started; "?" where it does not say
+  local value
+  local -a args=(-sS --fail --max-time 30 -H "Authorization: Bearer $(cat "${CELL_METRICS_TOKEN_FILE}")")
+  [[ -n "${CELL_CA_FILE:-}" ]] && args+=(--cacert "${CELL_CA_FILE}")
+  value="$(curl "${args[@]}" "${CELL_API_ENDPOINT}/internal/v1/metrics" 2>> "${dir}/curl.log" \
+    | awk '$1 == "agentrun_warm_refill_total" { print $2 }')"
+  if numeric "${value}"; then echo "${value}"; else echo '?'; fi
+}
+
+stock_at() { # <label>: the idle stock the nodes held at that scrape, and what they were building where they built any
+  local idle creating
+  # shellcheck disable=SC2046
+  idle="$(total_of $(node_counts "$1" agentrun_warm_ready))"
+  # shellcheck disable=SC2046
+  creating="$(total_of $(node_counts "$1" agentrun_warm_creating))"
+  if [[ "${creating}" == 0 ]]; then echo "${idle}"; else echo "${idle} and ${creating} being built"; fi
+}
+
+stock_now=""
+wait_stock() { # <count> <secs>: status 0 once the nodes hold so much and build none; the last read in ${stock_now}, its scrape "stock"
+  local deadline=$(( $(acc_now_ms) + $2 * 1000 ))
+  while :; do
+    scrape_nodes stock
+    stock_now="$(stock_at stock)"
+    [[ "${stock_now}" == "$1" ]] && return 0
+    (( $(acc_now_ms) < deadline )) || return 1
+    sleep 1
+  done
+}
+
+# A key's stock is spread where no node holds two of it: then a node holds no more idle sandboxes
+# than it holds keys.
+stock_is_spread() { # <what>: over the scrape "stock"
+  local k ready keys
+  if (( nodes < 2 )); then
+    acc_note "SKIP $1: the cell has one node"
+    return
+  fi
+  read -r -a ready <<< "$(node_counts stock agentrun_warm_ready)"
+  read -r -a keys <<< "$(node_counts stock agentrun_warm_keys)"
+  for (( k = 0; k < nodes; k++ )); do
+    if ! numeric "${ready[k]}" || ! numeric "${keys[k]}" || (( ready[k] > keys[k] )); then
+      acc_fail "$1: the nodes hold ${ready[*]} idle under ${keys[*]} keys"
+      return
+    fi
+  done
+  acc_pass "$1 (idle ${ready[*]} under ${keys[*]} keys)"
+}
 
 warm_rounds() { acc_metric "${admin_metrics}" - 'agentrun_admin_rounds_total{loop="warm"}' 2>> "${dir}/curl.log"; }
 
@@ -294,7 +377,7 @@ after_round() { # [secs]: waits for the warm loop to end a round (60 s at most);
 
 # A take is decided from the records of the last policy snapshot the API server polled, and is read
 # against the quota between two warm rounds with nothing being created: the counter then moves only
-# with the take and, at the next round, its replacement.
+# with the take's replacement, which the API server that served the take builds at once.
 ready_for_take() { # <profile> <count>: status 1 (recorded) when its stock never filled
   if ! wait_profile "$1" "d['ready'] >= $2 and d['creating'] == 0" 180; then
     acc_fail "the profile $1 did not hold $2 ready and none being created within 180 s: $(profile_reads)"
@@ -454,6 +537,9 @@ numeric "${base_quota}" || acc_die "the tenant's quota counter ${quota_key} does
   || acc_fail "the tenant's quota is ${quota_mode}, not approx: the quota steps read a counter nothing charges"
 (( base_quota > 0 )) \
   && acc_note "the tenant's quota counter holds ${base_quota} before the drill: every quota step is read against it"
+scrape_nodes base
+base_stock="$(stock_at base)"
+numeric "${base_stock}" || { acc_fail "the nodes' /metrics count no warm stock: ${base_stock}"; base_stock=0; }
 
 stock_total=0      # the stock the profiles held once built: what the tenant is charged for
 snap_ready=0
@@ -589,20 +675,24 @@ section_stock() {
   numeric "${snap_ready}" || snap_ready=0
   if (( snap_ready >= 2 )); then
     acc_pass "the snapshot profile reaches 2"
-    acc_unported "the snapshot profile's stock is spread over the nodes that hold the least of it" "${stock_lack}"
   else
     acc_fail "the snapshot profile holds ${snap_ready} of 2: $(profile_reads)"
   fi
   if wait_profile warm-boot "d['ready'] >= 1" 180; then
     acc_pass "the boot profile reaches 1"
-    acc_unported "the template profile's stock sits on one node" "${stock_lack}"
   else
     acc_fail "the boot profile holds none within 180 s: $(profile_reads)"
   fi
   boot_ready="$(field 'd.get("ready")')"
   numeric "${boot_ready}" || boot_ready=0
   stock_total=$(( snap_ready + boot_ready ))
-  acc_unported "the nodes hold the stock (${stock_total})" "${stock_lack}"
+  wait_stock $(( base_stock + stock_total )) 30
+  acc_expect "the nodes hold the stock" "$(( base_stock + stock_total ))" "${stock_now}"
+  (( snap_ready >= 2 )) \
+    && stock_is_spread "the snapshot profile's stock is spread over the nodes that hold the least of it"
+  (( boot_ready == 1 )) \
+    && acc_expect "the template profile's stock sits on one node: one sandbox beyond the snapshot profile's" \
+      1 "$(rise_of "$(( base_stock + snap_ready ))" "${stock_now}")"
   wait_quota $(( base_quota + stock_total )) 30
   acc_expect "the tenant is charged for its stock: quota used is ${base_quota} and the ${stock_total} held" \
     "$(( base_quota + stock_total ))" "${quota_now}"
@@ -625,19 +715,43 @@ section_stock() {
 
 section_take() {
   acc_note "a take"
-  local taken q0 q1 q2 samples expected listed
+  local taken q0 q1 q2 samples expected listed deadline k taker built refills
+  local -a takes0 takes1 ready0 ready1 built0 built1 takers
   [[ -n "${take_profile}" ]] || { acc_fail "a take: no profile holds stock to take"; return; }
   room_for 2 "a take" || return
   ready_for_take "${take_profile}" "${take_count}" || return
+  scrape_nodes take-before
+  refills="$(refills_started)"
   q0="$(quota_used)"
   create "$(merge "{\"source\":${take_source}}" "${recorded}")"
+  scrape_nodes take-after
+  refills="$(rise_of "${refills}" "$(refills_started)")"
   taken="${sid}"
   acc_expect "a take is served from warm stock" warm "${served:-${status} $(field 'd.get("code")')}"
   [[ -n "${taken}" ]] || return
   acc_note "LATENCY warm take: ${took_ms} ms"
-  acc_unported "the nodes counted the take" "${stock_lack}"
-  acc_unported "the take is served by one node, which held stock of the key" "${stock_lack}"
-  acc_unported "and the idle stock of that node falls by the sandbox it handed over" "${stock_lack}"
+  read -r -a takes0 <<< "$(node_counts take-before agentrun_warm_takes_total)"
+  read -r -a takes1 <<< "$(node_counts take-after agentrun_warm_takes_total)"
+  read -r -a ready0 <<< "$(node_counts take-before agentrun_warm_ready)"
+  read -r -a ready1 <<< "$(node_counts take-after agentrun_warm_ready)"
+  read -r -a built0 <<< "$(node_counts take-before agentrun_warm_stock_built_total)"
+  read -r -a built1 <<< "$(node_counts take-after agentrun_warm_stock_built_total)"
+  acc_expect "the nodes counted the take" 1 \
+    "$(rise_of "$(total_of "${takes0[@]}")" "$(total_of "${takes1[@]}")")"
+  takers=()
+  for (( k = 0; k < nodes; k++ )); do
+    [[ "$(rise_of "${takes0[k]}" "${takes1[k]}")" == 0 ]] || takers+=("$k")
+  done
+  if (( ${#takers[@]} == 1 )) && numeric "${ready0[takers[0]]}" && (( ready0[takers[0]] > 0 )); then
+    taker="${takers[0]}"
+    acc_pass "the take is served by one node, which held idle stock (${names[taker]}, ${ready0[taker]})"
+    # The replacement may stand on the same node by the second scrape: it is counted as built.
+    acc_expect "and the idle stock of that node falls by the sandbox it handed over" \
+      "$(rise_of 1 "$(total_of "${ready0[taker]}" "$(rise_of "${built0[taker]}" "${built1[taker]}")")")" "${ready1[taker]}"
+  else
+    acc_fail "the take is served by one node, which held idle stock: takes ${takes0[*]} -> ${takes1[*]}, idle before ${ready0[*]}"
+  fi
+  acc_expect "the take started one refill at the API server" 1 "${refills}"
   default_digest="$(jread "${dir}/created.json" 'd["effective_network"]["policy_digest"]')"
   q1="$(quota_used)"
   if numeric "${q0}" && numeric "${q1}" && (( q1 == q0 || q1 == q0 + 1 )); then
@@ -648,9 +762,16 @@ section_take() {
   api GET '/v1/sandboxes?limit=1000' > /dev/null
   listed="$(field "next((s['state'] for s in d['sandboxes'] if s['sandbox_id'] == '${taken}'), 'absent')")"
   acc_expect "the taken sandbox is a running sandbox the tenant lists" running "${listed}"
-  sleep 4
-  api GET "/v1/sandboxes/${taken}/diagnostics" > /dev/null
-  samples="$(field 'len(d["samples"])')"
+  # A sample is two drains away: the node's first ask starts the guest's recording and a later
+  # one brings what it recorded. The first is waited for, where a sleep would race the drains.
+  deadline=$(( $(acc_now_ms) + 30000 ))
+  while :; do
+    api GET "/v1/sandboxes/${taken}/diagnostics" > /dev/null
+    samples="$(field 'len(d["samples"])')"
+    numeric "${samples}" && (( samples > 0 )) && break
+    (( $(acc_now_ms) < deadline )) || break
+    sleep 1
+  done
   if numeric "${samples}" && (( samples > 0 )); then
     acc_pass "its recording reaches the guest (${samples} samples)"
   else
@@ -664,18 +785,28 @@ section_take() {
   else
     acc_fail "the refill did not restore ${take_count} within 180 s: $(profile_reads)"
   fi
-  acc_unported "a replacement was built by the nodes" "${stock_lack}"
-  acc_unported "the replacement is built on a node that holds less of the key, so the stock is spread as before" "${stock_lack}"
+  # The profile reads what the nodes last reported, which may still count the sandbox taken.
+  wait_stock $(( base_stock + stock_total )) 120
+  # shellcheck disable=SC2046
+  built="$(rise_of "$(total_of $(node_counts take-before agentrun_warm_stock_built_total))" \
+    "$(total_of $(node_counts stock agentrun_warm_stock_built_total))")"
+  acc_expect "a replacement was built by the nodes" 1 "${built}"
+  (( take_count >= 2 )) \
+    && stock_is_spread "the replacement is built on a node that holds less of the key, so the stock is spread as before"
   # Stock plus the one taken, not one above, is what says the take itself was free.
   expected=$(( base_quota + stock_total + 1 ))
   wait_quota "${expected}" 30
   acc_expect "quota settles at the stock and the one taken" "${expected}" "${quota_now}"
 
   q2="$(quota_used)"
+  scrape_nodes never-before
   create "$(merge "{\"source\":${take_source}}" "${never}")"
+  scrape_nodes never-after
   acc_expect "delivery.warm = never is served ${never_served}" "${never_served}" "${served:-${status} $(field 'd.get("code")')}"
-  acc_unported "and takes nothing" "${stock_lack}"
-  acc_unported "and leaves the stock where it was" "${stock_lack}"
+  acc_expect "and takes nothing (each node's takes)" "$(node_counts never-before agentrun_warm_takes_total)" \
+    "$(node_counts never-after agentrun_warm_takes_total)"
+  acc_expect "and leaves the stock where it was (each node's idle stock)" \
+    "$(node_counts never-before agentrun_warm_ready)" "$(node_counts never-after agentrun_warm_ready)"
   if [[ -n "${sid}" ]]; then
     acc_note "LATENCY create refusing warm delivery (${never_served}): ${took_ms} ms"
     if numeric "${q2}"; then
@@ -819,16 +950,33 @@ section_toolkit() {
 
 section_retirement() {
   acc_note "retirement"
-  local id held q0 status expected reported=0
+  local id other held short left q0 status expected reported=0
   end_all
+  # A profile reads what its nodes last reported: for a beat after the last section's take it
+  # still counts the sandbox taken, and would pass for whole.
+  sleep $(( poll_secs + 2 ))
   for id in warm-snap warm-boot; do
+    [[ "$(api GET "/v1/warm-profiles/${id}")" == 200 ]] || continue
+    left="${base_stock}"
+    # A take's replacement is charged as it is built, at once by the API server that served the
+    # take or rounds later by the warm loop: the other profile is whole and builds nothing before
+    # the counter is read, so the counter moves with this delete and not with that one's refill.
+    for other in warm-snap warm-boot; do
+      [[ "${other}" != "${id}" && "$(api GET "/v1/warm-profiles/${other}")" == 200 ]] || continue
+      wait_profile "${other}" "d['ready'] >= d['count'] and d['creating'] == 0" 90 \
+        || acc_note "the profile ${other} is not whole before ${id} is deleted: $(profile_reads)"
+      left="$(total_of "${left}" "$(field 'd.get("ready", 0) + d.get("creating", 0)')")"
+    done
     [[ "$(api GET "/v1/warm-profiles/${id}")" == 200 ]] || continue
     held="$(field 'd.get("ready", 0) + d.get("creating", 0)')"
     numeric "${held}" || held=0
+    short="$(field 'max(d.get("count", 0) - d.get("ready", 0) - d.get("creating", 0), 0)')"
+    numeric "${short}" || short=0
     q0="$(quota_used)"
     status="$(delete_profile "${id}")"
     acc_expect "the profile ${id} is deleted" 200 "${status}"
-    acc_unported "and the last of the stock goes with it (0 left)" "${stock_lack}"
+    wait_stock "${left}" 90
+    acc_expect "and the last of its stock goes with it: what the nodes hold is the other profiles'" "${left}" "${stock_now}"
     numeric "${q0}" || continue
     expected=$(( q0 - held ))
     if wait_quota "${expected}" 60; then
@@ -841,6 +989,10 @@ section_retirement() {
           "a retired sandbox's charge is given back only by agentrun-admin's quota reconcile, which a warm cell holds off for an hour (${id}: quota stays ${q0})"
       fi
       reported=1
+    elif numeric "${quota_now}" && (( short > 0 && quota_now > q0 && quota_now <= q0 + short )); then
+      # The profile was short of its count: a replacement the warm loop had decided on before
+      # the delete was charged as the profile went, and is retired as stock no profile names.
+      acc_note "deleting ${id} (${held} held, ${short} short of its count) met its own refill: quota ${q0} -> ${quota_now}"
     else
       acc_fail "deleting ${id} (${held} held) moved the quota from ${q0} to ${quota_now}, not ${expected}"
     fi
@@ -1276,9 +1428,11 @@ section_mount_slots() {
 
 section_unhostable() {
   acc_note "a profile that cannot grow"
-  local q0
+  local q0 held
   room_for 1 "a profile that cannot grow" || return
   q0="$(quota_used)"
+  scrape_nodes huge-before
+  held="$(stock_at huge-before)"
   acc_expect "a profile at ${CELL_UNHOSTABLE_MEM_MIB} MiB, a shape no node can host, is set" 200 \
     "$(set_profile warm-huge "{\"source\":{\"kind\":\"boot\",\"template\":\"${boot_ref}\",\"vcpus\":${vcpus},\"mem_mib\":${CELL_UNHOSTABLE_MEM_MIB}},\"count\":1}")"
   if wait_profile warm-huge '(d.get("last_failure") or {}).get("reason") == "create_failed" and len((d.get("last_failure") or {}).get("message") or "") > 0' 180; then
@@ -1287,7 +1441,8 @@ section_unhostable() {
     acc_fail "within 180 s it does not read create_failed with a message: $(profile_reads)"
   fi
   acc_expect "it holds no stock (ready, creating)" "0 0" "$(field 'd.get("ready")') $(field 'd.get("creating")')"
-  acc_unported "and the nodes hold none for it" "${stock_lack}"
+  wait_stock "${held}" 10
+  acc_expect "and the nodes hold none for it: their stock is what it was" "${held}" "${stock_now}"
   acc_expect "the profile that cannot grow is deleted" 200 "$(delete_profile warm-huge)"
   if numeric "${q0}"; then
     wait_quota "${q0}" 150

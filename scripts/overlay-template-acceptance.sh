@@ -276,7 +276,7 @@ def derive(layout):
     print(base)
 
 
-def record(artifact_id, digest, origin, durable, copies, lowers):
+def record(artifact_id, digest, origin, durable, copies, lowers, tools):
     return {
         "artifact_id": artifact_id,
         "manifest_digest": digest,
@@ -290,23 +290,32 @@ def record(artifact_id, digest, origin, durable, copies, lowers):
         "flat_disk": False,
         "flat_memory": False,
         "runtime": {},
+        "tools": tools,
     }
 
 
-def source_of_upload(registration, out):
+def pinned_tools(upload):
+    """The tools image every version of the drill pins: the one image of the tools upload."""
+    images = load(upload)["images"]
+    if len(images) != 1:
+        sys.exit(f"the tools upload names {len(images)} images, not one")
+    return images[0]
+
+
+def source_of_upload(registration, tools, out):
     """The source record of the drive-booted version, from the upload's report."""
     reg = load(registration)
     origin = reg["origin"]
     durable = reg.get("durable_location") or f"origin://{origin}/objects/{reg['root']['name']}.{reg['root']['copy']}"
     dump(record(reg["manifest"]["artifact_id"], reg["manifest_digest"], origin, durable,
-                reg["copies"], reg.get("lower_manifests") or []), out)
+                reg["copies"], reg.get("lower_manifests") or [], pinned_tools(tools)), out)
 
 
-def source_of_publication(published, origin, out):
+def source_of_publication(published, origin, tools, out):
     """The source record of a published version, from its publication's report."""
     pub = load(published)
     dump(record(pub["manifest"]["artifact_id"], pub["manifest_digest"], origin, pub["durable_location"],
-                pub["copies"], pub.get("lower_manifests") or []), out)
+                pub["copies"], pub.get("lower_manifests") or [], pinned_tools(tools)), out)
 
 
 def request(sandbox, source, request_id, operation_id, snapshot_hex, version_hex, origin, out):
@@ -734,7 +743,8 @@ publish() { # <new version> <sandbox> <source version>
     "${versions}/${source}.layers" "${snapshot}" "${mount_dir}/versions/${version}/blobs")
   acc_unported "${version}: the disk its cut was taken from" \
     "the node's one line of a publication is 'a sandbox's change encoded', which names no disk"
-  drill source-of-publication "${versions}/${version}.published.json" "${origin_id}" "${versions}/${version}.source.json"
+  drill source-of-publication "${versions}/${version}.published.json" "${origin_id}" "${versions}/tools.json" \
+    "${versions}/${version}.source.json"
 }
 
 register_version() { # <version>: its table in the node file, then a restart
@@ -747,7 +757,12 @@ register_version() { # <version>: its table in the node file, then a restart
   --manifest "${source_digest}" --backend firecracker > "${versions}/overlay.registration.json" \
   2> "${report_dir}/upload.log" \
   || acc_die "the source was not uploaded to the origin: $(tail -n 2 "${report_dir}/upload.log" | tr '\n' ' ')"
-drill source-of-upload "${versions}/overlay.registration.json" "${versions}/overlay.source.json"
+# A publication boots its version as a registered one, which pins its tools image and fetches it
+# by digest: the node's own drive, stored at the origin, is the image every version here pins.
+"${bin}/agentrun-remote-image" publish-tools --origin "${config}/origin.toml" --image "${ACC_TOOLS}" \
+  > "${versions}/tools.json" 2> "${report_dir}/tools-upload.log" \
+  || acc_die "the tools drive was not uploaded to the origin: $(tail -n 2 "${report_dir}/tools-upload.log" | tr '\n' ' ')"
+drill source-of-upload "${versions}/overlay.registration.json" "${versions}/tools.json" "${versions}/overlay.source.json"
 : > "${versions}/overlay.markers"
 : > "${versions}/overlay.tokens"
 acc_pass "the source uploaded to ${origin_id}"

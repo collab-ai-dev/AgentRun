@@ -31,19 +31,35 @@ usage: scripts/cloudhv-driver-acceptance.sh --image FILE --mount DIR [options]
                               from this tree ($AGENTRUN_CLOUD_HYPERVISOR)
   --kernel KERNEL             the cloud-hypervisor recipe's published kernel
                               ($AGENTRUN_CLOUD_HYPERVISOR_KERNEL)
-  --busybox FILE              a static binary the spawn test runs in a VMM's place
-                              ($AGENTRUN_BUSYBOX, else the host's busybox)
+  --busybox FILE              a static busybox whose `sleep` the spawn test runs in a VMM's place
+                              ($AGENTRUN_BUSYBOX where it has one, else the host's busybox)
   --size SIZE                 scratch filesystem size (4G)
   --report-dir DIR            summary and logs (mktemp -d /tmp/cloudhv-driver-acceptance.XXXXXX)
 EOF
   exit 2
 }
 
+# can_sleep <binary>: whether it is a `sleep` when run by that name, as the spawn test runs it.
+can_sleep() { (exec -a sleep "$1" 0) > /dev/null 2>&1; }
+
+# sleeping_busybox: the profile's busybox, or else the host's, whichever has a `sleep`. The
+# profile's is the tools drive's, which may hold the applets the guest's init runs and no other.
+sleeping_busybox() {
+  local candidate
+  for candidate in "${AGENTRUN_BUSYBOX:-}" "$(command -v busybox 2>/dev/null)"; do
+    if [[ -n "${candidate}" ]] && can_sleep "${candidate}"; then
+      printf '%s\n' "${candidate}"
+      return 0
+    fi
+  done
+  return 1
+}
+
 image=""
 mount_dir=""
 cloud_hv="${AGENTRUN_CLOUD_HYPERVISOR:-}"
 kernel="${AGENTRUN_CLOUD_HYPERVISOR_KERNEL:-}"
-busybox="${AGENTRUN_BUSYBOX:-$(command -v busybox 2>/dev/null)}"
+busybox="$(sleeping_busybox)"
 size="4G"
 report_dir=""
 
@@ -73,6 +89,7 @@ acc_require_cloud_hypervisor "${cloud_hv}" "${kernel}" || acc_die "the Cloud Hyp
 cloud_hv="${ACC_CLOUD_HYPERVISOR:-$(readlink -f "${cloud_hv}")}"
 kernel="${ACC_CLOUD_HYPERVISOR_KERNEL:-$(readlink -f "${kernel}")}"
 acc_require_file "--busybox" "${busybox}"
+can_sleep "${busybox}" || acc_die "--busybox ${busybox} has no sleep, which the spawn test runs in a VMM's place"
 
 loop=""
 teardown() {

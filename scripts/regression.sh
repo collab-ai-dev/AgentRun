@@ -640,10 +640,14 @@ reg_argv() {
     sentry-cloudhv)
       REG_ARGV+=(--tools "${tools}" --rootfs "${rootfs}" --cloud-hypervisor "${cloud_hv}" --kernel "${cloud_hv_kernel}"
         "${probes[@]}" "${place[@]}") ;;
-    cloudhv) REG_ARGV+=(--cloud-hypervisor "${cloud_hv}" --kernel "${cloud_hv_kernel}" --rootfs "${rootfs}" "${probes[@]}" "${place[@]}") ;;
+    # Both boot the run's one tools drive, as every other drill does: a drive each built for itself
+    # would fetch its sources again, and a fetch that fails would end the drill before its first step.
+    cloudhv)
+      REG_ARGV+=(--tools "${tools}" --cloud-hypervisor "${cloud_hv}" --kernel "${cloud_hv_kernel}" --rootfs "${rootfs}"
+        "${probes[@]}" "${place[@]}") ;;
     cloudhv-served)
-      REG_ARGV+=(--cloud-hypervisor "${cloud_hv}" --kernel "${cloud_hv_kernel}" --rootfs "${rootfs}" "${probes[@]}" "${place[@]}"
-        --served-root) ;;
+      REG_ARGV+=(--tools "${tools}" --cloud-hypervisor "${cloud_hv}" --kernel "${cloud_hv_kernel}" --rootfs "${rootfs}"
+        "${probes[@]}" "${place[@]}" --served-root) ;;
     cloudhv-driver)
       REG_ARGV+=(--cloud-hypervisor "${cloud_hv}" --kernel "${cloud_hv_kernel}" --image "${image}" --mount "${mount}"
         --report-dir "${report}") ;;

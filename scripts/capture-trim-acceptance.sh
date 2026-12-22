@@ -2,16 +2,19 @@
 # The trim before every capture, counted.
 #
 # Every capture that writes a disk into a checkpoint has its guest trim first: the blocks of the
-# files the guest deleted are discarded, and a checkpoint of a disk that is a file holds holes
-# where they were. The drill counts the effect in bytes, times the trim, and measures the stall it
-# causes the guest's other I/O. With --served the template is a remote image the node serves, and
-# the drill counts instead what a workload that comes and goes between captures costs the served
-# disk; the local steps do not run then.
+# files the guest deleted are discarded. A block the guest's own writer holds is given back at
+# once, so a delta sealed after a workload came and went holds none of it; a block a sealed delta
+# of an earlier capture holds stays in that delta, which never changes, until the checkpoint's
+# hold folds its deltas, and the fold copies no discarded block. The drill counts both effects in
+# bytes, times the trim, and measures the stall it causes the guest's other I/O. With --served
+# the template is a remote image the node serves, and the drill counts instead what a workload
+# that comes and goes between captures costs the served disk; the local steps do not run then.
 #
 # Byte counts are counts; every time is a bound on a host other nodes may share (host.txt says
 # what else ran). Every step is a PASS or FAIL line of <report>/summary.txt and the last line is
 # its RESULT; counts.tsv (or served.tsv) holds a row per capture. A failed step never stops the
-# run; only a missing precondition does.
+# run; only a missing precondition does. With --served, a node that boots the template on no
+# served root fails that one step as `not yet ported` and counts nothing.
 set -uo pipefail
 export LC_ALL=C
 cd "$(dirname "$0")/.." || exit 1
@@ -152,6 +155,9 @@ teardown() {
   acc_scratch_destroy "${firecracker}"
   acc_cgroup_tree_destroy "${report_dir}/node.log"
   acc_native_net_destroy "${report_dir}/node.log"
+  local unported
+  unported="$(acc_unported_list)"
+  [[ -n "${unported}" ]] && acc_note "RESULT not yet ported: ${unported}"
   if (( ${ACC_FAILURES:-0} > 0 )); then
     acc_note "RESULT ${ACC_FAILURES} step(s) failed; report in ${report_dir}"
     exit 1
@@ -368,19 +374,36 @@ save_dmesg() { # <sandbox-id>
 }
 
 # ---------------------------------------------------------------------------------------------
-# What the node shows of a capture: a sealed delta's allocated bytes, and the trims it counted.
+# What the node shows of a capture: the allocated bytes of the root disk's sealed deltas, and the
+# trims it counted.
 
-# The allocated bytes of the disk the newest snapshot sealed: blocks, not the file's length,
-# since a hole costs nothing.
-snapshot_disk_bytes() {
-  local name cow
+# The tools drive is drive 0 and the root's writable disk the drive after it.
+root_drive=1
+# The most captures a hold takes before it folds its newest deltas into one.
+fold_fanin="$(acc_toml_get "${node_toml}" local_cow fold_fanin 4)"
+[[ "${fold_fanin}" =~ ^[0-9]+$ ]] && (( fold_fanin >= 2 )) || fold_fanin=4
+
+# What the newest checkpoint holds of the root disk, as three words: the allocated bytes of the
+# delta its capture sealed (`absent` where its hold links none), those of every sealed delta of
+# the disk its hold links, which is the chain a restore lays out, and how many they are. A hold
+# is named for its checkpoint directory and a sealed delta <a hold>.d<drive>.cow, or
+# .d<drive>.<attempt>.cow where a seal was tried again. Blocks, not the files' lengths, since a
+# hole costs nothing.
+snapshot_disk() {
+  local name hold file own="" chain=0 count=0
   name="$(ls -1td "${data_dir}"/snapshots/*/ 2>/dev/null | head -n 1)"
   name="$(basename "${name:-none}")"
-  cow="${data_dir}/deltas/holds/${name}/${name}.d0.cow"
-  if [[ -e "${cow}" ]]; then
-    printf '%s\n' "$(( $(stat -c %b "${cow}") * 512 ))"
+  hold="${data_dir}/deltas/holds/${name}"
+  for file in "${hold}"/*.d"${root_drive}".cow "${hold}"/*.d"${root_drive}".*.cow; do
+    [[ -e "${file}" ]] || continue
+    chain=$(( chain + $(stat -c %b "${file}") * 512 ))
+    count=$(( count + 1 ))
+  done
+  own="$(ls -1t "${hold}/${name}.d${root_drive}.cow" "${hold}/${name}.d${root_drive}".*.cow 2>/dev/null | head -n 1)"
+  if [[ -n "${own}" ]]; then
+    printf '%s %s %s\n' "$(( $(stat -c %b "${own}") * 512 ))" "${chain}" "${count}"
   else
-    printf 'absent\n'
+    printf 'absent %s %s\n' "${chain}" "${count}"
   fi
 }
 
@@ -409,30 +432,43 @@ trims_logged() {
   printf '%s\n' "$(( ${timed%.*} - ${failed%.*} ))"
 }
 
-# A pause and a resume of ${sandbox}: the sealed delta's bytes and the trim it ran, a row of
-# counts.tsv, and a failed step where the pause logged no trim. The delta's bytes in ${recorded}.
+# A pause and a resume of ${sandbox}: what its checkpoint holds of the root disk and the trim it
+# ran, a row of counts.tsv, and a failed step where the pause logged no trim. The bytes of the
+# delta the pause sealed in ${recorded}, those its trim discarded in ${trimmed}, the bytes and
+# the count of the deltas its hold links in ${held} and ${held_deltas}, and in ${folded} whether
+# the hold folded: it links no more deltas than the hold of the pause before.
 sandbox=""
 recorded=0
+trimmed=0
+held=0
+held_deltas=0
+folded=0
 record() { # <step> <workload bytes>
-  local step="$1" workload="$2" before after disk trim_bytes trim_us
+  local step="$1" workload="$2" before after disk chain count trim_bytes trim_us previous="${held_deltas}"
   recorded=0
+  trimmed=0
+  folded=0
   before="$(trims_logged)"
   if ! tenant pause "${sandbox}" >> "${report_dir}/cli.log" 2>&1; then
     acc_fail "${step}: the pause failed"
     return 1
   fi
-  disk="$(snapshot_disk_bytes)"
+  read -r disk chain count <<< "$(snapshot_disk)"
   read -r trim_bytes trim_us <<< "$(last_trim)"
   after="$(trims_logged)"
   if (( after > before )); then
-    acc_pass "${step}: the pause trimmed ${trim_bytes} bytes in ${trim_us} us; its disk allocates ${disk} bytes"
+    acc_pass "${step}: the pause trimmed ${trim_bytes} bytes in ${trim_us} us; it sealed a delta of ${disk} bytes, and its hold links ${count} delta(s) of ${chain} bytes"
   else
     acc_fail "${step}: the pause logged no trim"
   fi
   succeeds "${step}: resume" tenant resume "${sandbox}"
-  printf '%s\t%s\t%s\t%s\t%s\n' "${step}" "${workload}" "${disk}" "${trim_bytes}" "${trim_us}" \
-    >> "${report_dir}/counts.tsv"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "${step}" "${workload}" "${disk}" "${trim_bytes}" "${trim_us}" \
+    "${chain}" "${count}" >> "${report_dir}/counts.tsv"
   [[ "${disk}" =~ ^[0-9]+$ ]] && recorded="${disk}"
+  [[ "${trim_bytes}" =~ ^[0-9]+$ ]] && trimmed="${trim_bytes}"
+  held="${chain}"
+  held_deltas="${count}"
+  (( count > 0 && count <= previous )) && folded=1
   return 0
 }
 
@@ -483,8 +519,8 @@ writer_bytes() {
 served_devices() {
   find "${mount_dir}" -path '*/root-backings/*' -name worker.spec.json 2>/dev/null | wc -l
 }
-newest_hold() { # the newest sealed delta: mtime, blocks and path
-  find "${mount_dir}" -path '*/deltas/holds/*' -name '*.d0.cow' -printf '%T@ %b %p\n' 2>/dev/null \
+newest_hold() { # the newest sealed delta of the root disk: mtime, blocks and path
+  find "${mount_dir}" -path '*/deltas/holds/*' -name "*.d${root_drive}.cow" -printf '%T@ %b %p\n' 2>/dev/null \
     | sort -rn | head -n 1
 }
 delta_bytes() {
@@ -563,7 +599,14 @@ if (( served )); then
     > "${report_dir}/served.tsv"
   last_trim > /dev/null
   devices="$(served_devices)"
-  (( devices > 0 )) || acc_die "no root backing serves the template: it was not served"
+  if (( devices == 0 )); then
+    # A count taken over a local root would be read as a served disk's.
+    acc_unported "a boot of the template on a served root" \
+      "the node boots a template only over images it holds decoded, as a delta over a file, and reads remote_block.serve_held_images nowhere: no root backing was opened for the boot"
+    succeeds "delete ${sandbox}" tenant delete "${sandbox}"
+    host_state end
+    exit 0
+  fi
   acc_note "the template is served through ${devices} device(s)"
   served_record boot-first 0
   served_record boot-again 0
@@ -584,14 +627,15 @@ if (( served )); then
   exit 0
 fi
 
-printf 'step\tworkload_bytes\tdisk_allocated_bytes\ttrim_bytes\ttrim_us\n' > "${report_dir}/counts.tsv"
+printf 'step\tworkload_bytes\tdelta_allocated_bytes\ttrim_bytes\ttrim_us\thold_allocated_bytes\thold_deltas\n' \
+  > "${report_dir}/counts.tsv"
 last_trim > /dev/null
 
 acc_note "1. the first trim after a boot, and one with nothing new to give back"
 record boot-first 0
 record boot-again 0
 baseline="${recorded}"
-acc_note "the baseline: a quiet disk allocates ${baseline} bytes"
+acc_note "the baseline: a quiet capture seals a delta of ${baseline} bytes"
 
 acc_note "2. three workloads, each written and captured, then deleted and captured"
 for workload in download package-tree build-tree; do
@@ -602,15 +646,26 @@ for workload in download package-tree build-tree; do
   bytes="$(workload_bytes "${sandbox}")"
   acc_note "${workload}: the guest counts ${bytes} bytes"
   record "${workload}-written" "${bytes}"
-  written="${recorded}"
+  written="${held}"
   succeeds "${workload}: deleted and synced" tenant exec "${sandbox}" -- sh -c 'rm -rf /root/w && sync'
   record "${workload}-deleted" "${bytes}"
-  deleted="${recorded}"
-  # A pause with no trim holds them all.
-  if (( bytes > 0 && (written - deleted) * 10 >= bytes * 9 )); then
-    acc_pass "${workload}: the checkpoint after the delete holds $(( written - deleted )) bytes less, at least nine tenths of ${bytes}"
+  if (( bytes > 0 && trimmed * 10 >= bytes * 9 )); then
+    acc_pass "${workload}: the pause after the delete trimmed ${trimmed} bytes, at least nine tenths of ${bytes}"
   else
-    acc_fail "${workload}: the checkpoint after the delete holds $(( written - deleted )) bytes less, under nine tenths of ${bytes}"
+    acc_fail "${workload}: the pause after the delete trimmed ${trimmed} bytes, under nine tenths of ${bytes}"
+  fi
+  # The workload's blocks are in the delta the capture before sealed, which never changes: the
+  # hold gives them back when it folds that delta, within a fan-in of captures. A fold of a hold
+  # whose guest did not trim copies them all.
+  for (( quiet = 1; ! folded && quiet < fold_fanin; quiet++ )); do
+    record "${workload}-quiet-${quiet}" 0 || break
+  done
+  if (( ! folded )); then
+    acc_fail "${workload}: the hold did not fold within ${fold_fanin} captures of the delete; it links ${held_deltas} delta(s) of ${held} bytes"
+  elif (( bytes > 0 && (written - held) * 10 >= bytes * 9 )); then
+    acc_pass "${workload}: once its hold folded, the checkpoint holds $(( written - held )) bytes less than with the workload, at least nine tenths of ${bytes}"
+  else
+    acc_fail "${workload}: once its hold folded, the checkpoint holds $(( written - held )) bytes less than with the workload, under nine tenths of ${bytes}"
   fi
 done
 
@@ -633,14 +688,16 @@ if (( after > before )); then
 else
   acc_fail "the fork logged no trim"
 fi
-source_disk="$(snapshot_disk_bytes)"
+read -r source_disk source_chain source_count <<< "$(snapshot_disk)"
 read -r trim_bytes trim_us <<< "$(last_trim)"
-printf '%s\t%s\t%s\t%s\t%s\n' fork-source "$(( 256 * mib ))" "${source_disk}" "${trim_bytes}" "${trim_us}" \
-  >> "${report_dir}/counts.tsv"
+printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' fork-source "$(( 256 * mib ))" "${source_disk}" "${trim_bytes}" "${trim_us}" \
+  "${source_chain}" "${source_count}" >> "${report_dir}/counts.tsv"
+# What the guest wrote and deleted since the capture before was its own writer's: the trim gave
+# it back before the cut sealed the writer.
 if [[ "${source_disk}" =~ ^[0-9]+$ ]] && (( source_disk < baseline + 128 * mib )); then
-  acc_pass "the fork source's disk allocates ${source_disk} bytes, under the baseline and 128 MiB"
+  acc_pass "the fork source sealed a delta of ${source_disk} bytes, under the baseline and 128 MiB"
 else
-  acc_fail "the fork source's disk allocates '${source_disk}' bytes, not under ${baseline} + 128 MiB"
+  acc_fail "the fork source sealed a delta of '${source_disk}' bytes, not under ${baseline} + 128 MiB"
 fi
 if [[ -n "${child}" ]]; then
   save_dmesg "${child}"
@@ -674,9 +731,10 @@ PY
 succeeds "the probe is copied into the guest" \
   tenant exec -i "${sandbox}" -- sh -c 'cat > /root/probe.py' < "${report_dir}/probe.py"
 # On an overlay root, / is the overlay and the disk is mounted at /run/agentrun-storage/root:
-# probe the overlay and you measure nothing.
+# probe the overlay and you measure nothing. The mount table names the device; a template image
+# need not carry findmnt.
 probe_device="$(in_guest "${sandbox}" \
-  'if [ -d /run/agentrun-storage/root ]; then m=/run/agentrun-storage/root; else m=/; fi; findmnt -no SOURCE "$m"')"
+  'if [ -d /run/agentrun-storage/root ]; then m=/run/agentrun-storage/root; else m=/; fi; awk -v m="$m" '\''$2 == m {d = $1} END {print d}'\'' /proc/mounts')"
 acc_note "the probe reads ${probe_device:-nothing}"
 [[ "${probe_device}" == /dev/* ]] || acc_fail "the root disk's device resolves to '${probe_device}'"
 # A capture's trim, by hand: 256 MiB windows, one fstrim call each, then a final open-ended one.

@@ -7,7 +7,7 @@
 # 64 sandboxes running. Only node-a starts at first.
 #
 # In order: registration (versions, content idempotency, deletes, another tenant's view), the hot
-# level a name gets from its first registration, the full level (node-b joins and fills from the
+# level a name gets from its first registration, the full level (node-b joins and pulls it from the
 # origin), a drain, a withdrawal that evicts nothing, a start with its startup snapshot across two
 # versions, a template with no start prepared, publication through the control plane (with a node
 # that never answers), room, an overlay root of the --oci image published as a layer, a
@@ -144,7 +144,20 @@ acc_note "managed template: slot ${ACC_SLOT}, port base ${port_base}, report ${r
 # ---------------------------------------------------------------------------------------------
 # What the host must have, and the inputs proved.
 
-acc_require_host curl openssl python3 fuser ss mount ip nft nsenter getent systemctl mkfs.ext4 dumpe2fs truncate
+acc_require_host curl openssl python3 fuser ss mount ip nft nsenter getent systemctl mkfs.ext4 dumpe2fs truncate tar
+# A publication's writable disk is built by a mkfs.ext4 that reads a tar stream itself, which
+# e2fsprogs does from 1.47.1 when built with libarchive; an older one fails every publication
+# after the guest was frozen. The nodes run the mkfs.ext4 this shell finds.
+mkfs_probe="$(mktemp -d "${TMPDIR:-/tmp}/mt-mkfs.XXXXXX")"
+mkdir "${mkfs_probe}/tree" && : > "${mkfs_probe}/tree/probe"
+tar -C "${mkfs_probe}/tree" -cf "${mkfs_probe}/tree.tar" .
+truncate -s 16M "${mkfs_probe}/disk.img"
+if ! mkfs.ext4 -q -F -b 4096 -d "${mkfs_probe}/tree.tar" "${mkfs_probe}/disk.img" > "${mkfs_probe}/out" 2>&1; then
+  mkfs_said="$(head -c 300 "${mkfs_probe}/out")"
+  rm -rf "${mkfs_probe}"
+  acc_die "$(command -v mkfs.ext4) ($(mkfs.ext4 -V 2>&1 | head -n 1)) reads no tar stream, so no publication can build its disk: put e2fsprogs 1.47.1 or newer, built with libarchive, first on PATH (${mkfs_said})"
+fi
+rm -rf "${mkfs_probe}"
 acc_require_agentrun_runtime "${firecracker}" "${kernel}"
 firecracker="${ACC_FIRECRACKER}"
 kernel="${ACC_KERNEL}"
@@ -270,10 +283,11 @@ state_in() { # <description> <states, separated by |> <actual>: a state among th
   fi
 }
 
-metric_value() { # <exposition file> <family>: the sum of the family's samples; empty when absent
+metric_value() { # <exposition file> <family> [label=value]: the sum of the family's samples, of those with the label; empty when absent
   python3 -I -c '
 import re, sys
 total, seen = 0.0, False
+want = sys.argv[3].partition("=") if len(sys.argv) > 3 and sys.argv[3] else None
 try:
     lines = open(sys.argv[1]).read().splitlines()
 except OSError:
@@ -282,19 +296,21 @@ for line in lines:
     m = re.match(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{[^}]*\})?\s+(\S+)", line)
     if line.startswith("#") or not m or m.group(1) != sys.argv[2]:
         continue
+    if want and (want[0], want[2]) not in re.findall(r"(\w+)=\"([^\"]*)\"", m.group(2) or ""):
+        continue
     try:
         total += float(m.group(3))
         seen = True
     except ValueError:
         pass
 print((int(total) if total == int(total) else total) if seen else "")
-' "$1" "$2"
+' "$1" "$2" "${3:-}"
 }
 
-remote_metric() { # <index> <family>: the family on the node's remote process
+remote_metric() { # <index> <family> [label=value]: the family on the node's remote process
   local out="${work}/remote-metrics-$1.$BASHPID.prom"
   curl -sS --max-time 10 "$(acc_metrics_url "$(node_toml "$1")" remote)/metrics" > "${out}" 2>/dev/null
-  metric_value "${out}" "$2"
+  metric_value "${out}" "$2" "${3:-}"
   rm -f "${out}"
 }
 
@@ -337,8 +353,22 @@ register() { # <name> <body file> [token]: PUT the registration; ${st}, ${last}
 
 sid=""
 create() { # <body> [token]: one create; ${st}, ${last}, the sandbox in ${sid}; every answer kept
-  call "${2:-${tenant_token}}" POST /v1/sandboxes "$1"
-  cp "${last}" "${creates_dir}/$(acc_uuid_v7).json"
+  # A retryable 503 `internal` is a dependency's passing fault (the store of a loaded host that
+  # did not answer in time), never a refusal a step asks for: the same create is asked again
+  # under its key, as a client would, and every such ask is noted.
+  local key try wait
+  key="mt-$(acc_uuid_v7)"
+  for (( try = 1; try <= 6; try++ )); do
+    call "${2:-${tenant_token}}" POST /v1/sandboxes "$1" "${key}"
+    cp "${last}" "${creates_dir}/$(acc_uuid_v7).json"
+    [[ "${st}" == 503 && "$(jv "${last}" code)" == internal && "$(jv "${last}" retryable)" == true ]] || break
+    (( try < 6 )) || break
+    wait="$(jv "${last}" retry_after_ms)"
+    [[ "${wait}" =~ ^[0-9]+$ ]] || wait=3000
+    (( wait > 15000 )) && wait=15000
+    acc_note "a create answered a retryable 503 internal ($(jv "${last}" message | head -c 160)); asked again (ask ${try})"
+    sleep "$(( (wait + 999) / 1000 ))"
+  done
   sid="$(jv "${last}" sandbox_id)"
 }
 
@@ -696,6 +726,7 @@ write_api_config() {
   acc_toml_set "${f}" data_plane token_file "$(toml_str "${secrets}/data-plane-service-token")"
   acc_toml_set "${f}" warm_controller token_file "$(toml_str "${secrets}/warm-controller-token")"
   acc_toml_set "${f}" metrics_scraper token_file "$(toml_str "${secrets}/metrics-scraper-token")"
+  acc_toml_set "${f}" metrics exit_file "$(toml_str "${mount_dir}/metrics/agentrun-api-server.prom")"
   acc_toml_drop "${f}" operator
   acc_toml_set "${f}" migration token_file "$(toml_str "${secrets}/migrator-token")"
   acc_toml_drop "${f}" e2b
@@ -724,6 +755,7 @@ start_store() {
     --admin-worker-token-file "${secrets}/store-admin-token"
     --collector-token-file "${secrets}/store-collector-token"
     --scraper-token-file "${secrets}/store-scraper-token"
+    --metrics-exit-file "${mount_dir}/metrics/agentrun-store.prom"
     --backend sqlite --sqlite-path "${mount_dir}/store/store.sqlite")
   "${bin}/agentrun-store" "${args[@]}" --check > "${report_dir}/check-store.log" 2>&1 \
     || acc_die "agentrun-store refuses its flags: $(tail -n 2 "${report_dir}/check-store.log" | tr '\n' ' ')"
@@ -745,7 +777,6 @@ api_ready() {
     || acc_die "the API server is not ready: $(tail -n 3 "${report_dir}/api-server.log" | tr '\n' ' ')"
 }
 
-admin_started=0
 start_admin() {
   local -a args=(--worker-id admin-1 --cell-id cell-1 --store-url "${store_url}" --interval-secs 5
     --metrics-exit-file "${mount_dir}/metrics/agentrun-admin.prom" --api-server-url "${api_url}"
@@ -759,7 +790,6 @@ start_admin() {
   acc_start admin "${report_dir}/admin.log" env RUST_LOG=agentrun=info,warn "${envs[@]}" "${bin}/agentrun-admin" "${args[@]}"
   acc_wait_port "${admin_metrics_port}" admin 60 \
     || acc_die "agentrun-admin did not listen: $(tail -n 3 "${report_dir}/admin.log" | tr '\n' ' ')"
-  admin_started=1
 }
 
 start_node() { # <index>: remote, network, control: a node is three processes
@@ -786,17 +816,17 @@ stop_net() { # <index>
   if [[ "${ACC_NET_UNIT:-0}" == 1 ]]; then acc_stop_net_unit "${stem}-net"; else acc_stop_checked "${stem}-net"; fi
 }
 
-check_exit_snapshot() {
-  local snapshot="${mount_dir}/metrics/agentrun-admin.prom"
-  if [[ -s "${snapshot}" ]]; then
-    if python3 -I scripts/validate-exposition.py "${snapshot}" > "${report_dir}/admin-exit-metrics.log" 2>&1; then
-      acc_pass "agentrun-admin wrote a valid exit metrics snapshot"
-    else
-      acc_fail "agentrun-admin's exit metrics snapshot is not a valid exposition: $(tail -n 2 "${report_dir}/admin-exit-metrics.log" | tr '\n' ' ')"
-    fi
-  elif (( admin_started )); then
-    acc_fail "agentrun-admin wrote no exit metrics snapshot at ${snapshot}"
-  fi
+check_exit_snapshots() {
+  local dir="${mount_dir}/metrics" k
+  acc_check_exit_snapshot admin agentrun-admin "${dir}/agentrun-admin.prom" "${report_dir}" agentrun_admin_rounds_total
+  acc_check_exit_snapshot api-server agentrun-api-server "${dir}/agentrun-api-server.prom" "${report_dir}" \
+    agentrun_api_owner_resolutions_total
+  acc_check_exit_snapshot store agentrun-store "${dir}/agentrun-store.prom" "${report_dir}" \
+    agentrun_control_store_calls_total
+  for k in 0 1; do
+    acc_check_exit_snapshot "$(node_stem "$k")" "${node_ids[k]:-$(node_stem "$k")}'s control process" \
+      "$(node_run "$k")/metrics/exit.prom" "${report_dir}" agentrun_lane_limit
+  done
 }
 
 # The teardown: the order is the cell's.
@@ -809,6 +839,7 @@ teardown() {
   for pid in ${stopped_pids[@]+"${stopped_pids[@]}"}; do
     kill -CONT "${pid}" 2>/dev/null
   done
+  acc_exit_mark admin api-server store "$(node_stem 0)" "$(node_stem 1)"
   for k in 0 1; do
     acc_stop_checked "$(node_stem "$k")"
     stop_net "$k"
@@ -816,7 +847,7 @@ teardown() {
   acc_stop_checked admin
   acc_stop_checked api-server
   acc_stop_checked store
-  check_exit_snapshot
+  check_exit_snapshots
   acc_kill_on_scratch "${firecracker}"
   for k in 0 1; do
     acc_close_backings "$(node_run "$k")"
@@ -968,9 +999,11 @@ section_hot() {
   fi
 }
 
-fills_of() { # <index>: the objects the node's remote process filled whole
+fetched_of() { # <index>: the bytes the node's remote process fetched for fills and file fetches
+  # A template distributed at disk or full is pulled whole: its layers come as a file fetch and
+  # are decoded, so it makes no fill job and no filled object is counted.
   local value
-  value="$(remote_metric "$1" agentrun_remote_fill_objects_total)"
+  value="$(remote_metric "$1" agentrun_remote_fetched_bytes_total kind=fill)"
   echo "${value:-0}"
 }
 
@@ -987,13 +1020,13 @@ section_full() {
     "AgentRun's node logs no line naming a registered template it pulled"
   check "within 600 s both nodes hold every block of drill-base" \
     mc_until 600 holds drill-base full "${node_ids[0]}" "${node_ids[1]}"
-  local k fills served=0 value
+  local k fetched served=0 value
   for k in 0 1; do
-    fills="$(fills_of "$k")"
-    if [[ "${fills}" =~ ^[0-9]+$ ]] && (( fills > 0 )); then
-      acc_pass "${node_ids[k]} filled drill-base itself (${fills} objects)"
+    fetched="$(fetched_of "$k")"
+    if [[ "${fetched}" =~ ^[0-9]+$ ]] && (( fetched > 0 )); then
+      acc_pass "${node_ids[k]} fetched drill-base itself (${fetched} bytes)"
     else
-      acc_fail "${node_ids[k]} filled no object itself (${fills})"
+      acc_fail "${node_ids[k]} fetched no byte itself (${fetched})"
     fi
     value="$(remote_metric "$k" agentrun_remote_peer_serve_bytes)"
     served=$(( served + ${value:-0} ))

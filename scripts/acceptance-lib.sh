@@ -42,6 +42,7 @@ ACC_SLOT_FDS=()
 ACC_CLAIM_FD=""
 ACC_BOUNDS=()
 ACC_SCRATCH_BINDS=()
+ACC_EXITING=()
 declare -gA ACC_REMOTE_BIN=()
 
 # The host's native planes and the shape of each.
@@ -1482,7 +1483,7 @@ _acc_net_unit_text() {
         printf 'ReadWritePaths=%s\n' "${run_dir}/net"
         printf 'Environment=RUST_LOG=%s\n' "${ACC_NET_LOG:-agentrun=info,warn}"
         printf 'StandardOutput=append:%s\nStandardError=append:%s\n' "${log}" "${log}"
-        printf 'TemporaryFileSystem=%s:ro\nBindReadOnlyPaths=-%s/vms\n' "${system_dir}" "${system_dir}"
+        printf 'TemporaryFileSystem=%s:ro\nBindReadOnlyPaths=%s/vms\n' "${system_dir}" "${system_dir}"
         while IFS= read -r data; do
           [[ -n "${data}" && "${data}" != "${system_dir}" ]] && printf 'TemporaryFileSystem=%s:ro\n' "${data}"
         done < <(acc_toml_get "${config}" node data_dirs "[]" \
@@ -1522,6 +1523,11 @@ acc_start_net_unit() {
   mkdir -p "${run_dir}/net" "$(dirname "${log}")"
   chown "${uid}:$(id -g "${account}")" "${run_dir}/net"
   chmod 0700 "${run_dir}/net"
+  # The VMs' directory, as the shipped tmpfiles entry makes it before any unit starts: the unit
+  # binds it over the empty file system it mounts on the system directory, and a unit started
+  # before the control process ever ran would otherwise see no guest's vsock socket.
+  [[ -d "${system_dir}/vms" ]] || install -d -m 0711 "${system_dir}/vms" \
+    || acc_die "cannot make ${system_dir}/vms for the unit ${unit}"
   _acc_net_unit_text "${config}" "${log}" "${dir}/agentrund" "${account}" "${run_dir}" "${system_dir}" \
     > "/run/systemd/system/${unit}"
   systemctl daemon-reload || acc_die "systemctl daemon-reload failed"
@@ -1551,6 +1557,9 @@ acc_stop_net_unit() {
   systemctl stop "${unit}" 2>/dev/null || true
   result="$(systemctl show -p Result --value "${unit}" 2>/dev/null)"
   [[ "${result}" == timeout ]] && status=2
+  # The unit keeps its listeners across a stop: a node stopped for good gives them up here, or
+  # the service manager would hold their ports for a unit no file names.
+  systemctl clean --what=fdstore "${unit}" 2>/dev/null || true
   rm -f -- "/run/systemd/system/${unit:?}"
   systemctl daemon-reload 2>/dev/null || true
   systemctl reset-failed "${unit}" 2>/dev/null || true
@@ -1616,6 +1625,16 @@ acc_stop() {
   wait "${pid}" 2>/dev/null
   _acc_forget "${name}" pid
   return 0
+}
+
+# acc_crash <name>: ends a process with SIGKILL, as a crash or the kernel's memory killer does: it
+# runs none of its shutdown.
+acc_crash() {
+  local name="$1" pid
+  pid="$(_acc_pid_of "${name}")" || return 0
+  mapfile -t _ < <(_acc_signal_wait KILL 10 "${pid}")
+  wait "${pid}" 2>/dev/null
+  _acc_forget "${name}" pid
 }
 
 # acc_stop_checked <name> [secs]: acc_stop, failing the run when the process had to be killed (a
@@ -2007,6 +2026,42 @@ acc_metrics_url() {
   [[ -n "${listen}" ]] || { echo "${config} names no metrics listener of the ${process} process" >&2; return 1; }
   listen="${listen/0.0.0.0/127.0.0.1}"
   printf 'http://%s\n' "${listen}"
+}
+
+# acc_exit_mark <process...>: notes which of the run's processes run as the teardown begins, and
+# when: each of them owes the exit snapshot of its metrics, written after this mark.
+acc_exit_mark() {
+  local name
+  ACC_EXITING=()
+  [[ -d "${ACC_RUN_DIR:-/nonexistent}" ]] || return 0
+  for name in "$@"; do
+    if acc_alive "${name}"; then ACC_EXITING+=("${name}"); fi
+  done
+  : > "${ACC_RUN_DIR}/exit-mark"
+}
+
+# acc_check_exit_snapshot <process> <what> <file> <report-dir> <family...>: the process wrote the
+# exit snapshot of its metrics to file at the stop the teardown asked, it is a valid exposition,
+# and it declares every family named. A process that did not run as the teardown began owes none.
+acc_check_exit_snapshot() {
+  local name="$1" what="$2" file="$3" dir="$4"
+  shift 4
+  if [[ " ${ACC_EXITING[*]-} " != *" ${name} "* ]]; then
+    acc_note "SKIP ${what}'s exit metrics snapshot: it did not run as the teardown began"
+    return 0
+  fi
+  if [[ ! -s "${file}" || ! "${file}" -nt "${ACC_RUN_DIR}/exit-mark" ]]; then
+    acc_fail "${what} wrote no exit metrics snapshot at ${file}"
+    return 1
+  fi
+  mkdir -p "${dir}/metrics"
+  cp -- "${file}" "${dir}/metrics/${name}-exit.prom"
+  if python3 -I "${ACC_LIB_DIR}/validate-exposition.py" "${file}" "$@" > "${dir}/metrics/${name}-exit.log" 2>&1; then
+    acc_pass "${what} wrote a valid exit metrics snapshot ($(tail -n 1 "${dir}/metrics/${name}-exit.log"))"
+  else
+    acc_fail "${what}'s exit metrics snapshot is not valid: $(tail -n 2 "${dir}/metrics/${name}-exit.log" | tr '\n' ' ')"
+    return 1
+  fi
 }
 
 # acc_ublk_devices [since-epoch]: the host's ublk block devices as "<device>\t<made, epoch>",
