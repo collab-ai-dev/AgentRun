@@ -63,7 +63,7 @@ impl States {
     }
 }
 
-const ALL: [facts::StateSection; 8] = [
+const ALL: [facts::StateSection; 9] = [
     facts::StateSection::Totals,
     facts::StateSection::Tenants,
     facts::StateSection::Host,
@@ -71,6 +71,7 @@ const ALL: [facts::StateSection; 8] = [
     facts::StateSection::Holdings,
     facts::StateSection::Warm,
     facts::StateSection::Images,
+    facts::StateSection::Disk,
     facts::StateSection::Mounts,
 ];
 
@@ -380,20 +381,31 @@ fn holdings_warm_stock_images_mounts_and_offers_travel_and_apply() {
     assert_eq!(reader.state.warm().len(), 2);
     assert_eq!(reader.state.mounts(), Some(&[1, 0][..]));
 
-    // A template is forgotten, one key's stock moves, another key appears and one leaves.
+    assert!(full.disk.is_none() && reader.state.disk().is_none());
+
+    // A template is forgotten, one key's stock moves, another key appears and one leaves; the
+    // node's disks are measured.
     let mut second = first.clone();
-    second.vitals = Arc::new(Vitals::of(
-        holdings(1, &[("t0a1b2c3/py@2", 3)]),
-        images,
-        vec![0, 0],
-        None,
-    ));
+    let disk = facts::DiskState {
+        free_sandbox_bytes: 9 << 30,
+        free_artifact_bytes: 3 << 30,
+    };
+    second.vitals = Arc::new(Vitals {
+        disk: Some(disk),
+        ..Vitals::of(
+            holdings(1, &[("t0a1b2c3/py@2", 3)]),
+            images,
+            vec![0, 0],
+            None,
+        )
+    });
     second.warm = warm(&[(tenant(0), "base", 1, 0), (tenant(2), "go", 1, 0)]);
     let change = encoder
         .report(&publisher.publish(second.clone()), false, &mut ordinals)
         .unwrap();
     assert_ne!(change.base_seq, 0);
     assert!(change.totals.is_none() && change.images.is_none());
+    assert_eq!(change.disk, Some(disk));
     let held = change.holdings.as_ref().unwrap();
     assert_eq!(
         (held.upserts.len(), held.removed.len(), held.revision),

@@ -9,6 +9,7 @@ use std::time::Instant;
 use agentrun_cp_placement::board::FaultBoard;
 use agentrun_cp_placement::claims::InFlightClaims;
 use agentrun_cp_placement::nodes::NodeList;
+use agentrun_cp_placement::planner::{Children, Planner, PlannerSettings, Start};
 use agentrun_cp_placement::sample::{Lookup, Probe, assess_node, census, sample};
 use agentrun_cp_placement::slot::{FactReader, Read};
 use agentrun_cp_placement::view::{NodeView, Pulse};
@@ -20,7 +21,7 @@ use agentrun_launch::{AdmitConditions, CapacityLedger, Charge};
 use agentrun_node::{HostStanding, RoomStanding, RowTally};
 use agentrun_node_api::{FeedStream, StateFeed};
 use agentrun_scheduling::{
-    Answer, AttemptSummary, CreateDemand, DomainId, NodeKey, PlacementConstraints,
+    Answer, AttemptSummary, CreateDemand, DomainId, NodeKey, NodeSnapshot, PlacementConstraints,
     PlacementSettings, Pressure, RefusalQuery, ResourceMeaning, ResourceVector, Selection,
     Selector, UnixMs, WorkloadDigest, reach, shape_digest, standard_catalog,
 };
@@ -60,6 +61,10 @@ pub(crate) struct Sized {
     nodes_looked_at_full: f64,
     census_us: Quantiles,
     census_full_us: Quantiles,
+    /// The targets of a restore, which ranks every node.
+    plan_us: Quantiles,
+    /// The layout of a fork of 100 children.
+    plan_children_us: Quantiles,
     /// A report that moves one tenant, at a node that holds `tenants` of them: read by its
     /// channel's task, and taken by the view under its lock.
     read_us: Quantiles,
@@ -382,9 +387,47 @@ fn size(nodes: usize, args: &PartsArgs) -> Result<Sized> {
     });
     let census_open = timed(rounds, |round| count(&list, round));
 
+    // The bench's nodes state no disk, and a restore goes to none that does not.
+    let with_disks: NodeList = list
+        .iter()
+        .map(|node| {
+            Arc::new(NodeSnapshot {
+                free_disk_mib: Some(1 << 20),
+                ..(**node).clone()
+            })
+        })
+        .collect();
+    let planner = Planner {
+        nodes: &with_disks,
+        board: &board,
+        claims: &claims,
+        settings: &PlannerSettings::default(),
+        domain: &DomainId::default_domain(),
+        now: NOW,
+    };
+    let start = |round| {
+        let constraints = PlacementConstraints::default();
+        Start::new(operation(round), creates.request.clone(), constraints)
+            .map_err(failed("naming a restore"))
+    };
+    let slow = rounds.div_ceil(10);
+    let starts = (0..slow + slow.div_ceil(10))
+        .map(start)
+        .collect::<Result<Vec<_>>>()?;
+    let plan = timed(slow, |round| {
+        black_box(planner.targets(&starts[round], &|_| true));
+    });
+    let children = Children {
+        count: 100,
+        max_per_node: None,
+        relax: false,
+    };
+    let plan_children = timed(slow, |round| {
+        black_box(planner.children(&starts[round], children, &|_| true));
+    });
+
     let (mut full_view, _) = cell(nodes, 1, true)?;
     let full = full_view.nodes();
-    let slow = rounds.div_ceil(10);
     let tickets = timed(rounds, |round| {
         choose(&full, &clear, Pressure::High, round);
     });
@@ -479,6 +522,8 @@ fn size(nodes: usize, args: &PartsArgs) -> Result<Sized> {
         nodes_looked_at_full,
         census_us: census_open,
         census_full_us: census_full,
+        plan_us: plan,
+        plan_children_us: plan_children,
         read_us: Quantiles::of(reads, 1e3).unwrap_or_default(),
         put_us: Quantiles::of(puts, 1e3).unwrap_or_default(),
         tenants: args.tenants,
@@ -499,12 +544,12 @@ impl PartsReport {
     pub(crate) fn text(&self) -> String {
         let mut text = String::from(
             "nodes  choice p50/p99 us  full p50/p99 us (looked at)  census p50 us (full)  \
-             read p50, put p50/p99 us  list p50 us  burst (nodes, most)",
+             plan p50 us (100 children)  read p50, put p50/p99 us  list p50 us  burst (nodes, most)",
         );
         for of in &self.sizes {
             text.push_str(&format!(
                 "\n{:5}  {:7.1} / {:7.1}  {:7.1} / {:7.1} ({:.0} / {:.0})  {:7.1} ({:.1})  \
-                 {:5.1}, {:5.1} / {:5.1}  {:7.1}  {} / {}",
+                 {:7.1} ({:.1})  {:5.1}, {:5.1} / {:5.1}  {:7.1}  {} / {}",
                 of.nodes,
                 of.choice_us.p50,
                 of.choice_us.p99,
@@ -514,6 +559,8 @@ impl PartsReport {
                 of.nodes_looked_at_full,
                 of.census_us.p50,
                 of.census_full_us.p50,
+                of.plan_us.p50,
+                of.plan_children_us.p50,
                 of.read_us.p50,
                 of.put_us.p50,
                 of.put_us.p99,

@@ -1,25 +1,26 @@
-//! Where a start that reads a sandbox's checkpoint goes: an archived resume, a migration's
-//! target, a handoff's next candidate and the restore of a replica.
+//! What a start that reads a sandbox's checkpoint asks of its node, and the nodes it is tried on:
+//! an archived resume, a migration's target, a handoff's next candidate, the restore of a replica
+//! and the children of a fork.
 //!
-//! The choice only ranks: the node's own ledger decides. What the placement step states of a
-//! node passes it over where the start cannot run there, so a full node is not asked again and
-//! again while another has room; a node the placement step states nothing of is asked last.
+//! The placement step's planner chooses: every filter and every rank is its own. Here the
+//! checkpoint, the sandbox's plan and the tenant's policy become what it filters by.
 
-use std::cmp::Reverse;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use agentrun_cp_placement::nodes::NodeList;
-use agentrun_identity::{ArtifactId, InstanceId, Uuid};
+use agentrun_cp_placement::planner::{Start, StartAnswer};
+use agentrun_error::PublicCode;
+use agentrun_identity::{ArtifactId, InstanceId, OperationId};
 use agentrun_internal_api::models as internal;
 use agentrun_scheduling::{
-    DISK, MEMORY, NATIVE_NETWORK_SLOTS, NodeKey, NodeKind, NodeSnapshot, PressureLevel, SANDBOX,
-    VCPU, VirtRequirement,
+    DISK, MEMORY, MountDemand, NATIVE_NETWORK_SLOTS, NodeKey, NodeKind, NodeSnapshot,
+    PlacementConstraints, ResourceVector, RestoreFormat, SANDBOX, VCPU, VirtRequirement,
 };
 
-use crate::nodes::NodeEntry;
-
-/// The targets one start tries at most.
-pub const RESTORE_TARGETS: usize = 3;
+use crate::error::{ApiError, Result};
+use crate::nodes::{NodeEntry, NodeView, kind_of};
+use crate::placement::Placer;
 
 const MIB: u64 = 1 << 20;
 
@@ -44,144 +45,242 @@ impl Room {
         }
     }
 
-    /// What it takes of each resource a node sells.
-    fn needs(self) -> [(&'static str, u64); 5] {
-        [
+    fn request(self) -> agentrun_scheduling::Result<ResourceVector> {
+        ResourceVector::of(&[
             (SANDBOX, 1),
             (NATIVE_NETWORK_SLOTS, 1),
             (VCPU, u64::from(self.vcpus).saturating_mul(1_000)),
             (MEMORY, self.mem_mib.saturating_mul(MIB)),
             (DISK, self.disk_mib.saturating_mul(MIB)),
-        ]
-    }
-
-    /// How many such starts the free room of `fact` holds; a resource the node does not sell
-    /// bounds nothing.
-    fn fits(self, fact: &NodeSnapshot) -> u64 {
-        self.needs()
-            .into_iter()
-            .filter(|(name, need)| *need > 0 && fact.allocatable.get(name) > 0)
-            .map(|(name, need)| fact.free.get(name) / need)
-            .min()
-            .unwrap_or(u64::MAX)
+        ])
     }
 }
 
-/// The class of node that restores a checkpoint's memory.
-#[derive(Clone, Copy, Debug)]
-pub struct MemoryClass<'a> {
-    /// The CPU template the guest saw.
-    pub cpu_template: &'a str,
-    /// The checkpoint's restore format, where it is known: its family and revision.
-    pub restore_format: Option<(&'a str, u64)>,
-    /// The kind of node it was taken on, where it is known: only that kind reads its memory.
+/// The memory of a checkpoint, and what a node needs to restore it.
+#[derive(Clone, Debug, Default)]
+pub struct Memory {
+    /// The CPU template the guest saw; empty where it saw the host's own.
+    pub cpu_template: String,
+    /// The format it is saved in, where it is known.
+    pub restore_format: Option<RestoreFormat>,
+    /// The kind of node it was taken on, where it is known: only that kind reads it.
     pub kind: Option<NodeKind>,
+    /// The major of the wire its agent speaks, where it is known.
+    pub agent_wire_major: Option<u32>,
+    /// The checkpoint, whose decoded memory a node may hold.
+    pub image: Option<ArtifactId>,
+    /// The checkpoint its memory is based on.
+    pub base: Option<ArtifactId>,
 }
 
-impl MemoryClass<'_> {
-    /// Whether `node` may restore the class. A node that states no class is not passed over:
-    /// it refuses what it cannot restore.
-    fn admits(&self, node: &NodeEntry, kind: Option<NodeKind>) -> bool {
-        let template = self.cpu_template.is_empty()
-            || node.cpu_templates.is_empty()
-            || node.cpu_templates.iter().any(|t| t == self.cpu_template);
-        let format = match (self.restore_format, &node.restore_format) {
-            (Some((family, revision)), Some((reads, newest))) => {
-                reads == family && *newest >= revision
-            }
-            _ => true,
-        };
-        let same_kind = match (self.kind, kind) {
-            (Some(taken_on), Some(kind)) => taken_on == kind,
-            _ => true,
-        };
-        template && format && same_kind
+impl Memory {
+    /// The memory of the sandbox that runs on `node` under `cpu_template`: a checkpoint of it is
+    /// saved as that node saves.
+    pub fn of_guest(cpu_template: &str, node: Option<&NodeEntry>) -> Self {
+        Memory {
+            cpu_template: cpu_template.to_owned(),
+            restore_format: node
+                .and_then(|node| node.restore_format.clone())
+                .map(|(family, revision)| RestoreFormat { family, revision }),
+            kind: node.and_then(|node| node.kind),
+            ..Memory::default()
+        }
+    }
+
+    /// The memory of the checkpoint `record`, of a guest under `cpu_template`.
+    pub fn of_checkpoint(cpu_template: &str, record: &internal::InternalArtifactRecord) -> Self {
+        let format = record.restore_format.as_ref();
+        Memory {
+            cpu_template: cpu_template.to_owned(),
+            restore_format: format.map(|format| RestoreFormat {
+                family: format.family.clone(),
+                revision: format.revision,
+            }),
+            kind: format.and_then(|format| kind_of(format.virt)),
+            agent_wire_major: record.agent_wire.as_deref().and_then(wire_major),
+            image: ArtifactId::parse(&record.artifact_id).ok(),
+            base: record
+                .memory_base
+                .as_deref()
+                .and_then(|base| ArtifactId::parse(base).ok()),
+        }
     }
 }
 
-/// What a node must be to run a start, whatever room it has.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Admits<'a> {
+/// The major of an agent wire's version, `major.minor`.
+fn wire_major(text: &str) -> Option<u32> {
+    text.split('.').next()?.parse().ok()
+}
+
+/// A start that reads a checkpoint.
+#[derive(Clone, Debug)]
+pub struct Restore<'a> {
+    /// The operation its room is held under.
+    pub operation: OperationId,
+    /// The room it needs.
+    pub room: Room,
     /// The kind of node the tenant's policy asks for.
     pub virt: VirtRequirement,
-    /// The class its memory needs; none for a start that reads the disk alone.
-    pub class: Option<MemoryClass<'a>>,
+    /// The template of the sandbox.
+    pub template_ref: &'a str,
+    /// The sandbox's mounts.
+    pub mounts: &'a [internal::NodeMountDeclaration],
+    /// The realizations its root may take; any where it names none.
+    pub rootfs: &'a [internal::RootfsRealization],
+    /// The remote memory backends it may take; a start that names none is held to none.
+    pub remote_memory: &'a [internal::RemoteMemoryBackend],
+    /// Its memory; none for a start that reads the disk alone.
+    pub memory: Option<Memory>,
 }
 
-impl Admits<'_> {
-    /// Whether `node`, of which the placement step states `fact`, may run the start. A node
-    /// that names no kind is passed over where the tenant asks for one: nothing after this
-    /// choice reads the tenant's policy.
-    pub fn admits(&self, node: &NodeEntry, fact: Option<&NodeSnapshot>) -> bool {
-        let kind = fact.and_then(|fact| fact.traits.kind).or(node.kind);
-        let virt =
-            self.virt == VirtRequirement::Any || kind.is_some_and(|kind| self.virt.admits(kind));
-        virt && self.class.is_none_or(|class| class.admits(node, kind))
+impl Restore<'_> {
+    /// What the placement step plans by. A checkpoint whose memory only the other kind of node
+    /// reads than the tenant asks for is refused with both named.
+    pub fn start(self) -> Result<Start> {
+        let mut constraints = PlacementConstraints {
+            virt: self.virt,
+            // A registered template is held under its artifact's ID; a configured one is on every
+            // node that names it, and no node states it.
+            registered_template: ArtifactId::parse(self.template_ref).ok(),
+            root_realizations: named(self.rootfs),
+            mounts: mount_demands(self.mounts),
+            ..PlacementConstraints::default()
+        };
+        if let Some(memory) = self.memory {
+            if let Some(kind) = memory.kind {
+                if !self.virt.admits(kind) {
+                    return Err(other_kind(self.virt, kind));
+                }
+                constraints.virt = match kind {
+                    NodeKind::Hardware => VirtRequirement::Hardware,
+                    NodeKind::Pvm => VirtRequirement::Pvm,
+                };
+            }
+            constraints.cpu_template =
+                Some(memory.cpu_template).filter(|template| !template.is_empty());
+            constraints.restore_format = memory.restore_format;
+            constraints.agent_wire_major = memory.agent_wire_major;
+            constraints.memory_backends = named(self.remote_memory);
+            constraints.memory_image = memory.image;
+            constraints.memory_base = memory.base;
+        }
+        self.room
+            .request()
+            .and_then(|request| Start::new(self.operation, request, constraints))
+            .map_err(|error| {
+                ApiError::refused(PublicCode::InvalidRequest, format!("the restore: {error}"))
+            })
     }
+}
+
+fn other_kind(virt: VirtRequirement, kind: NodeKind) -> ApiError {
+    ApiError::refused(
+        PublicCode::UnsupportedCombination,
+        format!(
+            "the sandbox's memory is of a {} node and the tenant's sandboxes run on {} nodes",
+            kind.as_str(),
+            virt.as_str(),
+        ),
+    )
+}
+
+/// The names nodes state these by, sorted, each once.
+fn named<T: ToString>(of: &[T]) -> Vec<String> {
+    let mut names: Vec<String> = of.iter().map(ToString::to_string).collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+/// What `mounts` ask of each live-mount provider.
+fn mount_demands(mounts: &[internal::NodeMountDeclaration]) -> Vec<MountDemand> {
+    let mut demand: BTreeMap<&str, u32> = BTreeMap::new();
+    for provider in mounts
+        .iter()
+        .filter_map(|mount| mount.source.provider.as_deref())
+    {
+        *demand.entry(provider).or_default() += 1;
+    }
+    demand
+        .into_iter()
+        .map(|(provider, count)| MountDemand {
+            provider: provider.to_owned(),
+            count,
+        })
+        .collect()
+}
+
+/// The incarnation of `node`.
+pub fn key_of(node: &NodeEntry) -> NodeKey {
+    NodeKey::new(node.node_id.clone(), InstanceId::from_uuid(node.instance))
 }
 
 /// The fact of `node`'s incarnation among `facts`.
 pub fn fact_of<'a>(facts: &'a NodeList, node: &NodeEntry) -> Option<&'a NodeSnapshot> {
-    let key = NodeKey::new(node.node_id.clone(), InstanceId::from_uuid(node.instance));
-    facts.get(&key).map(Arc::as_ref)
+    facts.get(&key_of(node)).map(Arc::as_ref)
 }
 
-/// What a start ranks its targets by.
-#[derive(Clone, Copy, Debug)]
-pub struct RestorePlacement<'a> {
-    /// The node the sandbox left, where it may be asked: it may keep a copy of the checkpoint.
-    pub source: Option<&'a str>,
-    /// The incarnations that are not asked.
-    pub excluded: &'a [Uuid],
-    /// The checkpoint, whose decoded memory image a node may hold.
-    pub artifact: Option<&'a ArtifactId>,
-    /// The room the start needs.
-    pub room: Room,
-    /// What a node must be to run it.
-    pub admits: Admits<'a>,
+/// Whether `node` is of the kind `virt` asks for. One that names no kind is of none.
+pub fn is_of_kind(node: &NodeEntry, facts: &NodeList, virt: VirtRequirement) -> bool {
+    let stated = fact_of(facts, node).and_then(|fact| fact.traits.kind);
+    virt == VirtRequirement::Any || stated.or(node.kind).is_some_and(|kind| virt.admits(kind))
 }
 
-/// The nodes a start tries, best first, at most [`RESTORE_TARGETS`]. A node of another kind than
-/// the tenant's policy asks for, or whose class cannot restore the checkpoint, is passed over; so
-/// is one the placement step states is not placeable or has no room in a resource it sells. The rest rank calm host pressure first, then a node
-/// that holds a decoded memory image of the checkpoint, then the node the sandbox left, then
-/// the most starts of this size its free room holds, then its free memory. A node the placement
-/// step states nothing of ranks after them all.
-pub fn restore_targets(
-    nodes: impl IntoIterator<Item = Arc<NodeEntry>>,
-    facts: &NodeList,
-    placement: &RestorePlacement<'_>,
+/// The entry of an incarnation in the node table.
+pub fn entry_of<'a>(view: &'a NodeView, key: &NodeKey) -> Option<&'a Arc<NodeEntry>> {
+    view.incarnation(key.node_id.as_str(), &key.incarnation.uuid())
+}
+
+/// The nodes `start` is tried on, best first, of those of the node table that `admits` admits.
+/// Its room at the first is held until [`Placer::start_answered`] says what became of it.
+pub fn targets(
+    placer: &dyn Placer,
+    view: &NodeView,
+    start: &Start,
+    admits: impl Fn(&NodeEntry) -> bool,
 ) -> Vec<Arc<NodeEntry>> {
-    let mut ranked: Vec<_> = nodes
-        .into_iter()
-        .filter(|node| !placement.excluded.contains(&node.instance))
-        .filter_map(|node| {
-            let fact = fact_of(facts, &node);
-            if !placement.admits.admits(&node, fact) {
-                return None;
-            }
-            let fits = fact.map_or(0, |fact| placement.room.fits(fact));
-            if fact.is_some_and(|fact| !fact.placeable) || (fact.is_some() && fits == 0) {
-                return None;
-            }
-            let rank = (
-                fact.is_none(),
-                fact.map_or(PressureLevel::Normal, |fact| fact.pressure),
-                !fact.is_some_and(|fact| fact.holds_image(placement.artifact)),
-                Some(node.node_id.as_str()) != placement.source,
-                Reverse(fits),
-                Reverse(fact.map_or(0, |fact| fact.free.get(MEMORY) / MIB)),
-                node.node_id.to_string(),
-            );
-            Some((rank, node))
-        })
-        .collect();
-    ranked.sort_by(|a, b| a.0.cmp(&b.0));
-    ranked
-        .into_iter()
-        .take(RESTORE_TARGETS)
-        .map(|(_, node)| node)
+    let among = |key: &NodeKey| entry_of(view, key).is_some_and(|node| admits(node));
+    placer
+        .plan_start(start, &among)
+        .iter()
+        .filter_map(|key| entry_of(view, key).cloned())
         .collect()
+}
+
+/// Why no node takes a restore: a cell with no node of the tenant's kind never will.
+pub fn no_target(facts: &NodeList, virt: VirtRequirement) -> ApiError {
+    let kind = |node: &Arc<NodeSnapshot>| node.traits.kind;
+    if virt != VirtRequirement::Any
+        && !facts.is_empty()
+        && !facts.iter().filter_map(kind).any(|kind| virt.admits(kind))
+    {
+        return ApiError::refused(
+            PublicCode::UnsupportedCombination,
+            format!("the cell has no {} node", virt.as_str()),
+        );
+    }
+    ApiError::refused(
+        PublicCode::CapacityUnavailable,
+        "no node with room can restore the sandbox",
+    )
+}
+
+/// What a node's answer to a start says of the start and of the node.
+pub fn said<T>(answer: &Result<T>) -> StartAnswer {
+    match answer {
+        Ok(_) => StartAnswer::Started,
+        Err(error) if error.never_began() => StartAnswer::NotSent,
+        Err(error) => match error.peer_code() {
+            None => StartAnswer::Unanswered,
+            Some(internal::InternalErrorCode::CapacityUnavailable) => StartAnswer::Busy,
+            Some(
+                internal::InternalErrorCode::Internal
+                | internal::InternalErrorCode::OperationOutcomeAmbiguous
+                | internal::InternalErrorCode::CreateOutcomeAmbiguous,
+            ) => StartAnswer::Fault,
+            Some(_) => StartAnswer::Refused,
+        },
+    }
 }
 
 #[cfg(test)]

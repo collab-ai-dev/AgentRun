@@ -22,13 +22,15 @@ use agentrun_placement_wire::convert::{self, NodeRejection, Offer};
 
 /// The state sections a scheduler reads: those a round weighs, and the provider inventory the
 /// replica's peer discovery indexes.
-pub const SCHEDULER_SECTIONS: [facts::StateSection; 8] = [
+pub const SCHEDULER_SECTIONS: [facts::StateSection; 10] = [
     facts::StateSection::Totals,
     facts::StateSection::Tenants,
     facts::StateSection::Host,
+    facts::StateSection::Counts,
     facts::StateSection::Holdings,
     facts::StateSection::Images,
     facts::StateSection::Warm,
+    facts::StateSection::Disk,
     facts::StateSection::Mounts,
     facts::StateSection::RangeProvider,
 ];

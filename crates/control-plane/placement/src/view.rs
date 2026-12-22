@@ -969,6 +969,10 @@ fn snapshot_of(entry: &NodeEntry) -> Option<NodeSnapshot> {
         free: free_of(inventory, state),
         pressure: host.pressure,
         traffic_degraded: host.traffic_degraded,
+        starting: state.counts().map_or(0, |counts| counts.inflight),
+        free_disk_mib: state
+            .disk()
+            .map(|disk| disk.free_sandbox_bytes.min(disk.free_artifact_bytes) >> 20),
         mounts_held: inventory.mounts_held(state.mounts().unwrap_or(&[])),
         holdings: templates(&entry.facts).cloned(),
         holdings_revision: state.holdings().map_or(0, |holdings| holdings.revision),

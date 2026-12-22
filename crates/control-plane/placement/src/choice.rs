@@ -435,3 +435,7 @@ fn ticket_id(
     bytes.copy_from_slice(&digest.as_bytes()[..16]);
     WaitTicketId::from_uuid(Uuid::from_bytes(bytes))
 }
+
+#[cfg(test)]
+#[path = "choice.test.rs"]
+mod tests;

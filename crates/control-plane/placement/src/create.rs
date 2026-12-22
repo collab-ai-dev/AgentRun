@@ -48,13 +48,6 @@ impl Create {
             .map_err(|error| Reason::rejected(format!("the placement constraints: {error}")))?;
         let constraints = &request.constraints;
         let subjects = subjects_of(constraints);
-        let template = constraints.template.as_ref().map(ToString::to_string);
-        let registered = || {
-            constraints
-                .registered_template
-                .as_ref()
-                .map(ToString::to_string)
-        };
         Ok(Create {
             shape: shape_digest(&request.request, &request.meanings, constraints),
             workload: workload_digest(&request.workload),
@@ -64,7 +57,7 @@ impl Create {
                 .cloned()
                 .collect(),
             subjects,
-            template_key: template.or_else(registered),
+            template_key: template_key_of(constraints),
             stock_key: request.build_key().map(|key| (request.tenant, key.clone())),
             request,
         })
@@ -125,8 +118,19 @@ impl Create {
     }
 }
 
+/// What a node that holds the template `constraints` name states it under.
+pub(crate) fn template_key_of(constraints: &PlacementConstraints) -> Option<String> {
+    let template = constraints.template.as_ref().map(ToString::to_string);
+    template.or_else(|| {
+        constraints
+            .registered_template
+            .as_ref()
+            .map(ToString::to_string)
+    })
+}
+
 /// The subjects a create carries, for refusal memory and fault scores.
-fn subjects_of(constraints: &PlacementConstraints) -> Vec<Subject> {
+pub(crate) fn subjects_of(constraints: &PlacementConstraints) -> Vec<Subject> {
     let mut subjects = Vec::new();
     if let Some(template) = &constraints.template {
         subjects.push(Subject::Template(template.to_string()));

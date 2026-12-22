@@ -5,14 +5,11 @@
 
 mod support;
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use agentrun_cp_placement::planner::StartAnswer;
 use agentrun_identity::SandboxId;
-use agentrun_scheduling::{
-    DISK, MEMORY, NATIVE_NETWORK_SLOTS, NodeSnapshot, ResourceVector, SANDBOX, VCPU,
-};
 use axum::http::{Method, StatusCode};
 use serde_json::{Value, json};
 use support::*;
@@ -71,29 +68,6 @@ async fn holds(node: &FakeNode, count: usize) {
         node.node_id,
         node.inbound.lock().len()
     );
-}
-
-/// What the placement step states of `node`, with `disk_mib` of its disk free.
-fn stated(node: &FakeNode, disk_mib: u64) -> Arc<NodeSnapshot> {
-    let vector = |disk_mib: u64| {
-        ResourceVector::of(&[
-            (SANDBOX, 100),
-            (NATIVE_NETWORK_SLOTS, 100),
-            (VCPU, 16_000),
-            (MEMORY, 64 << 30),
-            (DISK, disk_mib << 20),
-        ])
-        .unwrap()
-    };
-    Arc::new(NodeSnapshot {
-        free: vector(disk_mib),
-        ..NodeSnapshot::open(
-            node.key(),
-            agentrun_identity::NodeTag::from_value(1).unwrap(),
-            Arc::default(),
-            vector(1 << 20),
-        )
-    })
 }
 
 #[tokio::test]
@@ -166,6 +140,9 @@ async fn a_full_node_is_asked_only_where_the_migrator_names_it() {
     let placed = migrate(&cell, &sandbox, "one", None).await;
     assert_eq!(placed["target_node_id"], "nodeb");
     holds(target, 1).await;
+    // The placement step was told of the room it asked and of the answer.
+    let asked = cell.placer.starts.lock().clone();
+    assert_eq!(asked, [(target.key(), Some(StartAnswer::Started))]);
 }
 
 /// Whether the source was sent the handoff's pause: the node ran it.

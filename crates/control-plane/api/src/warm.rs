@@ -79,6 +79,13 @@ fn budget(left: Duration) -> Duration {
         .max(Duration::from_millis(1))
 }
 
+/// How long the take of a create that waits `wait` may take: a quarter of it, at most
+/// [`TAKE_WAIT_MAX`], and what a synchronous hook the take runs may add, never more than the
+/// caller waits.
+fn take_wait(wait: Duration, hook: Duration) -> Duration {
+    (wait / 4).min(TAKE_WAIT_MAX).saturating_add(hook).min(wait)
+}
+
 /// A take's budget in milliseconds, as the node reads it.
 fn budget_ms(left: Duration) -> u64 {
     u64::try_from(budget(left).as_millis())
@@ -151,6 +158,8 @@ enum Handed {
     Answer(Box<crate::nodes::NodeAnswer<internal::NodeTakeResponse>>),
     /// It refused, or the take never reached it: it took nothing.
     Refused,
+    /// The take's time was over before it was sent: it took nothing.
+    Late,
     /// It forbids the caller what the take asks.
     Forbidden(ApiError),
     /// No answer to a take that may have reached it.
@@ -1204,11 +1213,7 @@ impl CreateBoundary {
         let client = self.warm.as_ref()?.client.clone();
         let keys = &plan.keys;
         let operation = OperationId::from_uuid(plan.take.operation_id);
-        let deadline = tokio::time::Instant::now()
-            + (wait / 4)
-                .min(TAKE_WAIT_MAX)
-                .saturating_add(plan.hook)
-                .min(wait);
+        let deadline = tokio::time::Instant::now() + take_wait(wait, plan.hook);
         // Running stock first, then frozen stock.
         let mut tiers: Vec<Tier<'_>> = [&keys.running, &keys.frozen]
             .into_iter()
@@ -1246,10 +1251,6 @@ impl CreateBoundary {
                 self.placer.take_answered(reserved, TakeAnswer::NotSent);
                 continue;
             };
-            if deadline <= tokio::time::Instant::now() {
-                self.placer.take_answered(reserved, TakeAnswer::NotSent);
-                return None;
-            }
             asks += 1;
             let ask = Ask {
                 nodes: Arc::clone(&self.nodes),
@@ -1274,6 +1275,7 @@ impl CreateBoundary {
                     tracing::debug!(node = %node.node_id, "a take's node refused it");
                     continue;
                 }
+                Handed::Late => return None,
                 Handed::Forbidden(error) => return Some(TakeEnd::Forbidden(error)),
                 // Asked of another node, or of this one's other stock, the take could end with
                 // two sandboxes of one operation.
@@ -1464,6 +1466,11 @@ async fn handed_over(ask: Ask) -> Handed {
         let (taken, budget) = loop {
             asks += 1;
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                placer.take_answered(reserved, TakeAnswer::NotSent);
+                let _ = answer.send(Handed::Late);
+                return;
+            }
             take.budget_ms = Some(budget_ms(left));
             take.request_id = agentrun_identity::Uuid::now_v7();
             let body = match crate::store::encode("warm take", &take) {

@@ -6,12 +6,12 @@
 //! offered, the host's standing, the tickets and offers, the warm stock) is read from memory,
 //! the room under one hold of the ledger, so its totals never disagree. What the node holds
 //! ([`Vitals`]: the templates, the decoded checkpoints, the live mounts, the range provider's
-//! inventory) is read from files and the node database, at each beat. A part that did not change
+//! inventory, the free disk) is read from files and the node database, at each beat. A part that did not change
 //! is the same shared value in the next snapshot, so a stream finds a change by comparing
 //! pointers first, and the digests are computed once for every stream.
 //!
-//! Disk and network are not measured and are never sent; the range provider's inventory is the
-//! remote process's, so the section is stated absent (the node hints nothing) in a full report.
+//! The network is not measured and is never sent; the range provider's inventory is the remote
+//! process's, so the section is stated absent (the node hints nothing) in a full report.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -226,6 +226,10 @@ impl Warm {
     }
 }
 
+/// Free disk is stated rounded down to this many bytes: a node that writes a little at each beat
+/// says nothing new.
+const DISK_STEP: u64 = 64 << 20;
+
 /// What the node holds, read at each beat.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Vitals {
@@ -240,6 +244,9 @@ pub(crate) struct Vitals {
     pub(crate) mounts: Vec<u32>,
     /// The remote process's provider inventory, while it is valid.
     pub(crate) range_provider: Option<facts::RangeProviderInventory>,
+    /// The disk the node may still write, in steps of [`DISK_STEP`]; none where its disks are not
+    /// measured.
+    pub(crate) disk: Option<facts::DiskState>,
 }
 
 impl Vitals {
@@ -267,6 +274,7 @@ impl Vitals {
             images,
             mounts,
             range_provider,
+            disk: None,
         }
     }
 
@@ -301,12 +309,14 @@ impl Vitals {
                     now_ms(),
                 )
             });
-        Ok(Vitals::of(
-            holdings,
-            held_images(engine)?,
-            mounts,
-            range_provider,
-        ))
+        let stated = |bytes: u64| bytes - bytes % DISK_STEP;
+        Ok(Vitals {
+            disk: engine.free_disk().map(|free| facts::DiskState {
+                free_sandbox_bytes: stated(free.sandbox_bytes),
+                free_artifact_bytes: stated(free.artifact_bytes),
+            }),
+            ..Vitals::of(holdings, held_images(engine)?, mounts, range_provider)
+        })
     }
 }
 
@@ -708,6 +718,11 @@ impl StateEncoder {
                 report.range_provider = Some(facts::RangeProviderSection {
                     inventory: now.range_provider.clone(),
                 });
+            }
+            if self.reads(facts::StateSection::Disk)
+                && held.is_none_or(|held| held.disk != now.disk)
+            {
+                report.disk = now.disk;
             }
             if self.reads(facts::StateSection::Mounts)
                 && held.is_none_or(|held| held.mounts != now.mounts)

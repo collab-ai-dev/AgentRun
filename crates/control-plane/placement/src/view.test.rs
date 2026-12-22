@@ -30,6 +30,42 @@ fn open(view: &mut FedView, node: &NodeKey, report: facts::StateReport, now: Uni
 }
 
 #[test]
+fn the_list_states_the_starts_under_way_and_the_smaller_of_the_two_disks() {
+    let mut view = view();
+    let nodes = [key("node-a", 1), key("node-b", 1)];
+    view.set_membership(members(&nodes));
+    let silent = full_report(1, 1, &[], &[]);
+    let mut stated = silent.clone();
+    let counts = facts::SandboxCounts {
+        inflight: 7,
+        ..facts::SandboxCounts::default()
+    };
+    stated.counts = Some(counts);
+    stated.disk = Some(facts::DiskState {
+        free_sandbox_bytes: 9_000 << 20,
+        free_artifact_bytes: (300 << 20) + 5,
+    });
+    open(&mut view, &nodes[0], stated, UnixMs(0));
+    open(
+        &mut view,
+        &nodes[1],
+        facts::StateReport {
+            disk: None,
+            ..silent
+        },
+        UnixMs(0),
+    );
+    let list = view.nodes();
+    let of = |node: &NodeKey| {
+        let node = list.get(node).unwrap();
+        (node.starting, node.free_disk_mib)
+    };
+    assert_eq!(of(&nodes[0]), (7, Some(300)));
+    // A disk that is not stated is not taken for a free one.
+    assert_eq!(of(&nodes[1]), (0, None));
+}
+
+#[test]
 fn a_node_counts_once_its_stream_opened() {
     let mut view = view();
     let a = key("node-a", 1);

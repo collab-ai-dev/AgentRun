@@ -31,6 +31,10 @@ pub const CLAIM_TTL_MS: u64 = 10_000;
 /// ends, for at most this long.
 pub const STOCK_PICK_MS: u64 = 5_000;
 
+/// How long after a start was sent a report is sure to show it: a node charges a start as it
+/// admits it and reports a charge within milliseconds.
+pub const START_SHOWN_MS: u64 = 1_000;
+
 /// The most claims the account holds: creates past them go out uncounted, so a flood costs each
 /// create no more than any other time.
 pub const MAX_CLAIMS: usize = 65_536;
@@ -42,6 +46,8 @@ struct Claim {
     /// The capacity revision the reply named; the claim ends when a report reaches it.
     until_revision: Option<u64>,
     expires: UnixMs,
+    /// A start the node's reports do not name: a report from then on shows it.
+    shown_from: Option<UnixMs>,
     /// The key of a stock build, and until when it counts in the stock spread.
     stock: Option<(StockKey, UnixMs)>,
 }
@@ -141,16 +147,46 @@ impl InFlightClaims {
         stock: Option<StockKey>,
         now: UnixMs,
     ) {
+        self.add(
+            node,
+            Claim {
+                operation,
+                request,
+                until_revision: None,
+                expires: now.plus(CLAIM_TTL_MS),
+                shown_from: None,
+                stock: stock.map(|key| (key, now.plus(STOCK_PICK_MS))),
+            },
+        );
+    }
+
+    /// Claims `request` at `node` for a start whose answer names no capacity revision: until a
+    /// report that comes [`START_SHOWN_MS`] or more after this, which shows what the node charged.
+    pub fn claim_start(
+        &self,
+        node: &NodeKey,
+        operation: OperationId,
+        request: Arc<ResourceVector>,
+        now: UnixMs,
+    ) {
+        self.add(
+            node,
+            Claim {
+                operation,
+                request,
+                until_revision: None,
+                expires: now.plus(CLAIM_TTL_MS),
+                shown_from: Some(now.plus(START_SHOWN_MS)),
+                stock: None,
+            },
+        );
+    }
+
+    fn add(&self, node: &NodeKey, claim: Claim) {
         if self.claims.load(Ordering::Acquire) >= MAX_CLAIMS {
             return;
         }
-        let claim = Claim {
-            operation,
-            request,
-            until_revision: None,
-            expires: now.plus(CLAIM_TTL_MS),
-            stock: stock.map(|key| (key, now.plus(STOCK_PICK_MS))),
-        };
+        let operation = claim.operation;
         let mut shard = self.shard(node).lock();
         let at = shard.entry(node.clone()).or_default();
         let replaced = at.retain(|held| held.operation != operation);
@@ -198,6 +234,7 @@ impl InFlightClaims {
     pub fn settle(&self, node: &NodeKey, capacity_revision: u64, now: UnixMs) {
         self.retain(node, |claim| {
             now < claim.expires
+                && claim.shown_from.is_none_or(|from| now < from)
                 && claim
                     .until_revision
                     .is_none_or(|revision| capacity_revision < revision)

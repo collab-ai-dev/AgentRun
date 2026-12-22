@@ -392,22 +392,25 @@ admits from a token bucket in the replica ([control-plane/store.md](store.md#deg
 | State | Lost with the replica |
 |---|---|
 | Operation table, grants, local charges | Yes; the callers' requests end with it, and a create that reached a node ends there by its own budget |
-| In-flight claims (10 s), warm spread picks and takes (5 s) | Yes |
+| In-flight claims (10 s), stock builds sent (5 s), stock a take reserved or emptied (until its node's next report) | Yes |
 | Pressure, refusal memory | Yes; a restart starts at `suspect` |
 | Fault board | Yes; a restart starts every node clear |
 | Node usage and capacity | Rebuilt from the next reports |
 
-Nothing here is written to a store or shared with another replica. Archived resumes and fork children are placed by the API server's **artifact planner**: what a start reads of its
-checkpoint decides what a node must present (a restore of memory: the CPU template, the restore format and the agent wire; a resume of a pause to the disk alone: a realization of the
+Nothing here is written to a store or shared with another replica. Archived resumes, the targets of migrations and handoffs, restores of replicas and fork children are placed by the
+API server's **artifact planner**, which reads the scheduler's node list, fault board and in-flight claims: what a start reads of its checkpoint decides what a node must present (a restore of memory: the CPU template, the restore format and the agent wire; a resume of a pause to the disk alone: a realization of the
 disk only). It weighs each restore answer in the fault board.
 
 **Filters.** A node is a target only when: its fact stream has delivered its opening frames (capacity never reported is not
 known to be free); its vitals are at most `placement_max_staleness_secs` (15) old; it is placeable; its live-mount providers
-have room; its reported starts in flight plus this replica's unreported ones are below `max_starting_per_node` (16); free
+have room; its reported starts in flight plus this replica's unreported ones are below `max_starting_per_node` (16; for a fork's
+children such a node ranks last instead of being left out, because one fork may hold more children than that); free
 vCPU, memory, sold disk and a sandbox slot remain after this replica's own plan reservations are debited; its disk section is
 present and both its free sandbox tree and its free artifact tree hold at least `max(min_free_disk_mib, 1)` MiB; for a memory
 restore it matches the CPU template, the restore format and the agent wire; a registered template is asked only of a node
-that published holdings; it offers a remote memory backend the checkpoint allows (unless it holds the decoded image) and a
+that published holdings; it offers a remote memory backend the checkpoint allows (unless it holds the decoded image; a node
+that states the backend withdrawn, because its remote process serves no device now, lays the memory out itself and is a target only
+where no other node is) and a
 root realization the disk allows; it has the network capabilities; and its `virt` fits.
 
 **Score**, compared field by field, greater first: `(served traffic, fault band inverted, pressure inverted, template locality, memory locality, request fit, headroom MiB, jitter)`, then the lowest node instance. `request fit` is the smallest of
@@ -418,11 +421,21 @@ stable hash of the operation and the node, modulo 10,000. Pressure is a rank and
 
 | Caller | Preference, then score |
 |---|---|
-| Archived resume, migration target | `(fault band, pressure, memory locality, node == the origin node)` |
-| Fork children | `(served traffic, placed on the node < max_per_node, fault band, pressure, placed > 0, node == the origin node)`; reservations are spent as each child is assigned, so a node that fills drops back; under `relax` a node at the bound ranks last instead of being left out |
+| Archived resume, migration target, restore of a replica | `(served traffic, fault band, pressure, memory locality, node == the origin node)` |
+| Fork children | `(served traffic, placed on the node < max_per_node, starts in flight < max_starting_per_node, fault band, pressure, placed > 0, node == the origin node)`; reservations are spent as each child is assigned, so a node that fills drops back; under `relax` a node at the bound ranks last instead of being left out |
 
 The planner keeps the best `top_n` (3) in a bounded heap rather than sorting every node; the head of a child's list is
-where it is tried, the rest its fallbacks.
+where it is tried, the rest its fallbacks. The origin of a fork's children holds the checkpoint, so it needs no remote
+memory backend for them; without `publish` it is the only target. A child no node has room for is `rejected` in the plan
+with `capacity_unavailable`, and a fork whose every child is so is refused before its capture.
+
+**What a plan holds.** The first target of a start, and each node's share of a fork, are reservations among the replica's
+in-flight claims from the plan on, so two plans of one beat do not spend the same room. A target that is tried next is
+reserved when it is asked. A reservation ends with the node's answer; where the start may have run (no answer, or a failure
+of the node), it ends with the node's first report a second or more after it was sent, and with none after 10 s.
+
+**A checkpoint of the other kind.** Memory runs only on the kind of node it was saved on. A resume of it under a tenant policy
+that asks for the other kind is refused `unsupported_combination`, naming both; a migration fails `unmovable`.
 
 ## Invariants
 
@@ -455,7 +468,8 @@ attempt its node has no record of is passed over at once, with a cancel: a node 
 | `placement.node_keep_alive_interval_ms`, `node_keep_alive_timeout_ms` | 10,000, 5,000 |
 | `placement.create_wait_timeout_secs` | 60 |
 | Per tenant: `scheduling_weight`, `max_queued_operations`, `max_admitted_operations`, `max_running_sandboxes` | 1, 1,000, 1,024, 10,000 (M-67: at 128 admitted operations the first tenant lost up to 32,207 creates at its queue limit; at 1,024 none, p99 163-222 ms) |
-| `api_server.max_starting_per_node` | 16: the artifact planner passes over a node whose reported starts in flight plus this replica's unreported ones reach it; a fork with `relax` ranks such a node last. From the knee of starts at once on one 240-core host: 335 a second at 16 (10.69 ms), 574 at 32 (18.18 ms), 181 at 8 (8.83 ms); re-measure on other hardware |
+| `api_server.min_free_disk_mib` | 1: the least free disk in each of a node's two trees for the artifact planner to give it a start |
+| `api_server.max_starting_per_node` | 16: the artifact planner passes over a node whose reported starts in flight plus this replica's unreported ones reach it; a fork ranks such a node last. From the knee of starts at once on one 240-core host: 335 a second at 16 (10.69 ms), 574 at 32 (18.18 ms), 181 at 8 (8.83 ms); re-measure on other hardware |
 
 ## Open work
 

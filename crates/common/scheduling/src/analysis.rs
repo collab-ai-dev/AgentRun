@@ -181,6 +181,11 @@ pub struct NodeSnapshot {
     pub pressure: PressureLevel,
     /// Its network is degraded.
     pub traffic_degraded: bool,
+    /// The creates and starts it has under way, as it last reported.
+    pub starting: u32,
+    /// The free disk of the fuller of its two trees, its sandboxes' and its artifacts', in MiB;
+    /// none until it states it.
+    pub free_disk_mib: Option<u64>,
     /// The mounts each provider of its traits holds now, in their order; one left out holds none.
     pub mounts_held: Vec<u32>,
     /// The templates it holds, by reference; `None` until it publishes its holdings.
@@ -218,6 +223,8 @@ impl NodeSnapshot {
             allocatable,
             pressure: PressureLevel::Normal,
             traffic_degraded: false,
+            starting: 0,
+            free_disk_mib: None,
             mounts_held: Vec::new(),
             holdings: None,
             holdings_revision: 0,
@@ -236,6 +243,41 @@ impl NodeSnapshot {
             capacity_revision: self.capacity_revision,
             holdings_revision: self.holdings_revision,
         }
+    }
+
+    /// Whether each mount provider that `constraints` name has room now.
+    pub fn mounts_have_room(&self, constraints: &PlacementConstraints) -> bool {
+        constraints.mounts.iter().all(|mount| {
+            self.traits
+                .provider(&mount.provider)
+                .is_some_and(|(index, room)| {
+                    let held = self.mounts_held.get(index).copied().unwrap_or(0);
+                    held.saturating_add(mount.count) <= room.max_mounts
+                })
+        })
+    }
+
+    /// How near the node is to the template it holds under `key`.
+    pub fn template_distance(&self, key: Option<&str>) -> TemplateDistance {
+        key.zip(self.holdings.as_ref())
+            .and_then(|(key, holdings)| holdings.get(key))
+            .map_or(TemplateDistance::NotHeld, |holding| {
+                holding.flags.distance()
+            })
+    }
+
+    /// How near the node is to the memory `constraints` name: the image itself, or its base.
+    pub fn memory_distance(&self, constraints: &PlacementConstraints) -> MemoryDistance {
+        [&constraints.memory_image, &constraints.memory_base]
+            .into_iter()
+            .flatten()
+            .map(|image| match self.images.get(image) {
+                Some(true) => MemoryDistance::Mapped,
+                Some(false) => MemoryDistance::Decoded,
+                None => MemoryDistance::None,
+            })
+            .min()
+            .unwrap_or(MemoryDistance::None)
     }
 
     /// Whether the node holds `image` decoded.
@@ -362,6 +404,13 @@ pub enum Assessment {
 fn contains(list: &[String], item: &str) -> bool {
     list.binary_search_by(|entry| entry.as_str().cmp(item))
         .is_ok()
+}
+
+impl NodeTraits {
+    /// Whether the node offered one of `backends` until its remote process stopped serving it.
+    pub fn withdrew_memory(&self, backends: &[String]) -> bool {
+        any_offered(backends, &self.withdrawn_memory_backends)
+    }
 }
 
 fn any_offered(wanted: &[String], offered: &[String]) -> bool {
@@ -491,7 +540,7 @@ fn unmet<'a>(
         && !node.is_some_and(|node| node.holds_image(constraints.memory_image.as_ref()))
         && !any_offered(backends, &traits.memory_backends)
     {
-        let withdrawn = any_offered(backends, &traits.withdrawn_memory_backends);
+        let withdrawn = traits.withdrew_memory(backends);
         return Some(Unmet::MemoryBackends(backends, withdrawn));
     }
     let roots = &constraints.root_realizations;
@@ -532,18 +581,6 @@ impl NodeTraits {
     }
 }
 
-/// Whether each mount provider the create needs has room now.
-fn mounts_have_room(node: &NodeSnapshot, constraints: &PlacementConstraints) -> bool {
-    constraints.mounts.iter().all(|mount| {
-        node.traits
-            .provider(&mount.provider)
-            .is_some_and(|(index, room)| {
-                let held = node.mounts_held.get(index).copied().unwrap_or(0);
-                held.saturating_add(mount.count) <= room.max_mounts
-            })
-    })
-}
-
 /// Buckets of use: a node's use after a placement is read to 1/64 of the node, so nodes about
 /// as full as each other tie and the stable tie of the operation and the node spreads a burst
 /// among them.
@@ -577,19 +614,6 @@ pub fn fill_rank(use_ppm: u64, room_now: bool, settings: &PlacementSettings) -> 
 fn bucket_of(use_ppm: u64) -> u32 {
     let bucket = use_ppm.saturating_mul(FILL_BUCKETS) / u64::from(PPM);
     u32::try_from(bucket.min(FILL_BUCKETS)).unwrap_or(FILL_BUCKETS as u32)
-}
-
-fn memory_distance(node: &NodeSnapshot, constraints: &PlacementConstraints) -> MemoryDistance {
-    [&constraints.memory_image, &constraints.memory_base]
-        .into_iter()
-        .flatten()
-        .map(|image| match node.images.get(image) {
-            Some(true) => MemoryDistance::Mapped,
-            Some(false) => MemoryDistance::Decoded,
-            None => MemoryDistance::None,
-        })
-        .min()
-        .unwrap_or(MemoryDistance::None)
 }
 
 /// Assesses one node for one create.
@@ -629,7 +653,7 @@ pub fn assess(
         && !context
             .refusals
             .capacity_refused(demand.refusal.shape, &revisions, context.now)
-        && mounts_have_room(node, demand.constraints)
+        && node.mounts_have_room(demand.constraints)
     {
         Standing::Immediate
     } else {
@@ -637,19 +661,15 @@ pub fn assess(
     };
     let use_ppm = node.use_after_ppm(context.claims, demand.request);
     let far = use_ppm.saturating_mul(64) / u64::from(PPM) > LOCALITY_BUCKET_LIMIT;
-    let template = match (demand.template_key, &node.holdings) {
-        _ if far => TemplateDistance::NotHeld,
-        (Some(key), Some(holdings)) => holdings
-            .get(key)
-            .map_or(TemplateDistance::NotHeld, |holding| {
-                holding.flags.distance()
-            }),
-        _ => TemplateDistance::NotHeld,
+    let template = if far {
+        TemplateDistance::NotHeld
+    } else {
+        node.template_distance(demand.template_key)
     };
     let memory = if far {
         MemoryDistance::None
     } else {
-        memory_distance(node, demand.constraints)
+        node.memory_distance(demand.constraints)
     };
     let (at_warm_ceiling, stock_of_key) = match demand.stock_key {
         Some(key) => {

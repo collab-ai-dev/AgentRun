@@ -197,6 +197,29 @@ fn a_take_s_node_answers_before_its_caller_stops_listening() {
     }
 }
 
+#[test]
+fn a_take_waits_no_longer_than_its_create() {
+    use std::time::Duration;
+
+    use super::take_wait;
+    let ms = Duration::from_millis;
+    for (wait, hook, take) in [
+        (120_000, 0, 3_000),
+        (8_000, 0, 2_000),
+        (0, 0, 0),
+        (120_000, 2_000, 5_000),
+        (8_000, 2_000, 4_000),
+        (2_000, 5_000, 2_000),
+        (0, 5_000, 0),
+    ] {
+        assert_eq!(
+            take_wait(ms(wait), ms(hook)),
+            ms(take),
+            "{wait} ms and a hook of {hook} ms"
+        );
+    }
+}
+
 mod lost {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -376,6 +399,35 @@ mod lost {
             1,
             "settled at the first look"
         );
+    }
+
+    #[tokio::test]
+    async fn a_take_whose_time_is_over_before_it_is_sent_is_not_sent() {
+        const TAKE: &str = "/internal/v1/warm:take";
+        let transport = Arc::new(Scripted::default());
+        let (table, client, entry) = node(&transport);
+        transport.refuse(ORIGIN, "POST", TAKE, 409, "no_warm", false);
+        let ask = |deadline| {
+            let operation = OperationId::new_create();
+            handed_over(Ask {
+                nodes: Arc::clone(&table),
+                client: Arc::clone(&client),
+                placer: Arc::new(crate::placement::NoPlacement),
+                node: Arc::clone(&entry),
+                operation,
+                reserved: reserved(operation),
+                take: internal::NodeTakeRequest::default(),
+                deadline,
+            })
+        };
+        let now = tokio::time::Instant::now();
+        assert!(matches!(ask(now).await, Handed::Late));
+        assert_eq!(transport.count(ORIGIN, "POST", TAKE), 0);
+        assert!(matches!(
+            ask(now + Duration::from_secs(5)).await,
+            Handed::Refused
+        ));
+        assert_eq!(transport.count(ORIGIN, "POST", TAKE), 1);
     }
 
     #[tokio::test]

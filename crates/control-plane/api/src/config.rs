@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use agentrun_cp_placement::planner::PlannerSettings;
 use agentrun_internal_api::models::{
     ArchiveTarget, ArtifactSharing, NetworkPolicyReference, QuotaMode, RedisDegradeMode,
     RemoteMemoryBackend, RootfsRealization, SandboxClass, TenantVirt,
@@ -189,6 +190,13 @@ pub struct ApiServerSection {
     /// The largest resizable vCPU count a create may declare.
     #[serde(default = "d_resizable_vcpus_max")]
     pub resizable_vcpus_max: u32,
+    /// The starts under way at which a node is given no restore of a checkpoint: those it
+    /// reports and those the replica sent it since.
+    #[serde(default = "d_max_starting_per_node")]
+    pub max_starting_per_node: u32,
+    /// The least disk each of a node's two trees has free to be given a restore.
+    #[serde(default = "d_min_free_disk_mib")]
+    pub min_free_disk_mib: u64,
 }
 
 fn d_default_vcpus() -> u32 {
@@ -238,6 +246,12 @@ fn d_directory_pending_max() -> usize {
 }
 fn d_resizable_vcpus_max() -> u32 {
     32
+}
+fn d_max_starting_per_node() -> u32 {
+    PlannerSettings::default().max_starting_per_node
+}
+fn d_min_free_disk_mib() -> u64 {
+    PlannerSettings::default().min_free_disk_mib
 }
 
 /// `[placement]`.
@@ -882,6 +896,18 @@ impl ServerConfig {
             u64::from(s.resizable_vcpus_max),
             1,
             32,
+        )?;
+        bounded(
+            "api_server.max_starting_per_node",
+            u64::from(s.max_starting_per_node),
+            1,
+            65_536,
+        )?;
+        bounded(
+            "api_server.min_free_disk_mib",
+            s.min_free_disk_mib,
+            1,
+            1 << 30,
         )?;
         bounded(
             "api_server.default_ttl_secs",

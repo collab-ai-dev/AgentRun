@@ -643,6 +643,27 @@ fn a_ticket_names_the_stock_that_may_serve_its_create_and_an_offer_of_it_is_take
 }
 
 #[test]
+fn a_ticket_of_a_create_that_takes_no_stock_names_none() {
+    let mut harness = lone_ticketing();
+    let op = operation(1);
+    let create = PlaceRequest {
+        kind: CreateKind::Create { stock: None },
+        ..takes_stock(1, "k1")
+    };
+    harness.engine.submit(create, UnixMs(0)).unwrap();
+    let (_, tickets, redeem) = tickets_of(&harness.round(10));
+    assert!(!tickets.is_empty());
+    assert!(
+        tickets
+            .iter()
+            .all(|ticket| ticket.parts().warm_key.is_none())
+    );
+    // An offer that names a sandbox all the same redeems nothing.
+    let node = tickets[0].parts().node.clone();
+    assert_eq!(redeem.of(&offer_of_stock(op, &node), 900), None);
+}
+
+#[test]
 fn a_take_that_finds_no_sandbox_spends_nothing_and_its_node_may_be_asked_again() {
     let op = operation(1);
     let ends: [fn(OperationId) -> CallOutcome; 3] = [

@@ -46,6 +46,7 @@ use crate::engine::{
 use crate::error::{ChannelEndedSnafu, Result, SchedulingSnafu, TimeoutSnafu};
 use crate::metrics::{PLACEMENT_METRICS, Requeue, Resync, TurnPart};
 use crate::nodes::{LastList, NodeList};
+use crate::planner::{Children, Planner, PlannerSettings, Start, StartAnswer};
 use crate::redeem::{Redeem, Redemption};
 use crate::slot::{FactReader, Inbox, Read, Slot, Update};
 use crate::takes::{Reservation, StockCount, TakeAnswer, TakeBoard};
@@ -102,6 +103,8 @@ pub struct WorkerConfig {
     pub domain: DomainId,
     /// How often the supervisor reads the membership.
     pub supervise_every: Duration,
+    /// What keeps a node from being given starts that read a checkpoint.
+    pub planner: PlannerSettings,
 }
 
 impl WorkerConfig {
@@ -112,6 +115,7 @@ impl WorkerConfig {
             scheduler,
             domain,
             supervise_every: Duration::from_secs(1),
+            planner: PlannerSettings::default(),
         }
     }
 }
@@ -257,6 +261,9 @@ struct Shared<D: NodeDialer> {
     published: Published,
     board: FaultBoard,
     claims: InFlightClaims,
+    /// Held while a start chooses its nodes and takes its room: two that chose at once would
+    /// each count the room without the other.
+    plans: Mutex<()>,
     takes: TakeBoard,
     dialer: D,
     keyring: Arc<dyn Keyring>,
@@ -295,6 +302,7 @@ impl<D: NodeDialer> Shared<D> {
             },
             board: FaultBoard::new(),
             claims: InFlightClaims::new(),
+            plans: Mutex::new(()),
             takes: TakeBoard::new(),
             dialer: parts.dialer,
             keyring: parts.keyring,
@@ -427,6 +435,66 @@ impl<D: NodeDialer> PlacementWorker<D> {
     /// The live, undrained nodes that report any stock of `key`.
     pub fn stock_nodes(&self, key: &StockKey) -> Vec<NodeKey> {
         self.shared.takes.nodes(key, self.shared.clock.now())
+    }
+
+    /// Runs `plan` with what a start is planned by.
+    fn planner<T>(&self, plan: impl FnOnce(&Planner<'_>) -> T) -> T {
+        let shared = &self.shared;
+        let nodes = self.node_facts();
+        plan(&Planner {
+            nodes: &nodes,
+            board: &shared.board,
+            claims: &shared.claims,
+            settings: &shared.config.planner,
+            domain: &shared.config.domain,
+            now: shared.clock.now(),
+        })
+    }
+
+    /// The nodes `start` is tried on, best first, of those `among` admits. Its room at the first
+    /// is taken until the node's report shows it or [`PlacementWorker::start_answered`] says what
+    /// became of it.
+    pub fn plan_start(&self, start: &Start, among: &dyn Fn(&NodeKey) -> bool) -> Vec<NodeKey> {
+        let _planning = self.shared.plans.lock();
+        self.planner(|planner| {
+            let targets = planner.targets(start, among);
+            if let Some(first) = targets.first() {
+                planner.claim(start, first, 1);
+            }
+            targets
+        })
+    }
+
+    /// The nodes each child of a fork is tried on, best first, of those `among` admits; none for
+    /// a child that fits nowhere. The children take their room as a planned start does.
+    pub fn plan_children(
+        &self,
+        start: &Start,
+        children: Children,
+        among: &dyn Fn(&NodeKey) -> bool,
+    ) -> Vec<Vec<NodeKey>> {
+        let _planning = self.shared.plans.lock();
+        self.planner(|planner| {
+            let laid = planner.children(start, children, among);
+            let mut at: BTreeMap<&NodeKey, u32> = BTreeMap::new();
+            for first in laid.iter().filter_map(|nodes| nodes.first()) {
+                *at.entry(first).or_default() += 1;
+            }
+            for (node, copies) in at {
+                planner.claim(start, node, copies);
+            }
+            laid
+        })
+    }
+
+    /// `start` is sent to `node`: its room there is taken.
+    pub fn start_sent(&self, start: &Start, node: &NodeKey) {
+        self.planner(|planner| planner.claim(start, node, 1));
+    }
+
+    /// What became of `start` at `node`.
+    pub fn start_answered(&self, start: &Start, node: &NodeKey, answer: StartAnswer) {
+        self.planner(|planner| planner.answered(start, node, answer));
     }
 
     /// Whether the operator's drain of `node` held in the last round, as its live stream stated

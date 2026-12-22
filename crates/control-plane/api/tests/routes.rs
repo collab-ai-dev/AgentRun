@@ -8,7 +8,7 @@ mod support;
 use agentrun_cp_placement::engine::Reason;
 use agentrun_scheduling::Unplaced;
 use axum::http::{Method, StatusCode};
-use serde_json::json;
+use serde_json::{Value, json};
 use support::*;
 
 const NO_KEY: &[(&str, &str)] = &[];
@@ -714,6 +714,77 @@ async fn a_fork_is_an_operation_after_its_checks() {
         )
         .await;
     assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+}
+
+/// The children of the operation `id` in the store: each one's nodes and its state.
+async fn planned(cell: &Cell, id: &Value) -> Vec<(Vec<String>, String)> {
+    let path = format!("/internal/v1/operations/{}", id.as_str().unwrap());
+    let view = store_admin(&cell.store, Method::GET, &path, Value::Null).await;
+    let children = view["children"].as_array().unwrap();
+    let nodes = |child: &Value| {
+        let nodes = child["nodes"].as_array().unwrap().iter();
+        nodes
+            .map(|node| node["node_id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    children
+        .iter()
+        .map(|child| (nodes(child), child["state"].as_str().unwrap().to_owned()))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_fork_s_children_go_where_there_is_room_for_them() {
+    let cell = Cell::new().await;
+    let id = cell.create().await;
+    let fork = async |body: Value, name: &str| {
+        cell.call_with(
+            Method::POST,
+            &format!("/v1/sandboxes/{id}:fork"),
+            Some(TENANT_TOKEN),
+            Some(body),
+            &key(name),
+        )
+        .await
+    };
+    let names = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>()
+    };
+    let pending = |nodes: &[&str]| (names(nodes), "pending".to_owned());
+
+    // Room for one more on the parent's node: a child each takes its own.
+    cell.placer
+        .restate(&cell.nodes[0], |node| node.free = room_of(2, 2_048));
+    let published = fork(json!({"count": 2, "publish": true}), "f-1").await;
+    assert_eq!(published.status, StatusCode::ACCEPTED, "{}", published.body);
+    assert_eq!(
+        planned(&cell, &published.body["operation_id"]).await,
+        [pending(&["nodea", "nodeb"]), pending(&["nodeb"])]
+    );
+    // Unpublished only the parent's node reads it: the second is told at once.
+    let local = fork(json!({"count": 2}), "f-2").await;
+    assert_eq!(local.status, StatusCode::ACCEPTED, "{}", local.body);
+    assert_eq!(
+        planned(&cell, &local.body["operation_id"]).await,
+        [pending(&["nodea"]), (Vec::new(), "rejected".to_owned())]
+    );
+    // Room for none: nothing is captured, and a fork that was accepted is still answered.
+    cell.placer
+        .restate(&cell.nodes[0], |node| node.free = room_of(1, 2_048));
+    let full = fork(json!({"count": 2}), "f-3").await;
+    assert_eq!(
+        full.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        full.body
+    );
+    assert_eq!(full.body["code"], "capacity_unavailable");
+    let again = fork(json!({"count": 2}), "f-2").await;
+    assert_eq!(again.status, StatusCode::ACCEPTED, "{}", again.body);
+    assert_eq!(again.body["operation_id"], local.body["operation_id"]);
 }
 
 #[tokio::test]

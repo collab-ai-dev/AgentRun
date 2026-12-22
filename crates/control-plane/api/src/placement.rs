@@ -11,6 +11,7 @@ use std::time::Duration;
 use agentrun_cp_placement::client::{Keyring, NodeDialer, NodeTarget};
 use agentrun_cp_placement::engine::{Outcome, PlaceRequest, Reason, Unplaceable};
 use agentrun_cp_placement::nodes::NodeList;
+use agentrun_cp_placement::planner::{Children, Start, StartAnswer};
 use agentrun_cp_placement::takes::{Reservation, StockCount, TakeAnswer};
 use agentrun_cp_placement::view::RangeInventory;
 use agentrun_cp_placement::worker::{Membership, PlacementWorker, Strays};
@@ -62,6 +63,36 @@ pub trait Placer: Send + Sync + std::fmt::Debug + 'static {
     fn stock_nodes(&self, key: &StockKey) -> Vec<NodeKey> {
         let _ = key;
         Vec::new()
+    }
+
+    /// The nodes `start` is tried on, best first, of those `among` admits; none where the step
+    /// reads no facts. Its room at the first is held until [`Placer::start_answered`] says what
+    /// became of it, or the node's report shows it.
+    fn plan_start(&self, start: &Start, among: &dyn Fn(&NodeKey) -> bool) -> Vec<NodeKey> {
+        let _ = (start, among);
+        Vec::new()
+    }
+
+    /// The nodes each child of a fork is tried on, best first, of those `among` admits; none for
+    /// a child that fits nowhere.
+    fn plan_children(
+        &self,
+        start: &Start,
+        children: Children,
+        among: &dyn Fn(&NodeKey) -> bool,
+    ) -> Vec<Vec<NodeKey>> {
+        let _ = (start, among);
+        (0..children.count).map(|_| Vec::new()).collect()
+    }
+
+    /// `start` is sent to `node`: its room there is held as the plan's first is.
+    fn start_sent(&self, start: &Start, node: &NodeKey) {
+        let _ = (start, node);
+    }
+
+    /// What became of `start` at `node`.
+    fn start_answered(&self, start: &Start, node: &NodeKey, answer: StartAnswer) {
+        let _ = (start, node, answer);
     }
 
     /// Whether the operator's drain of `node` holds, as its live fact stream last stated; none
@@ -133,6 +164,27 @@ impl<D: NodeDialer> Placer for WorkerPlacer<D> {
 
     fn stock_nodes(&self, key: &StockKey) -> Vec<NodeKey> {
         self.worker.stock_nodes(key)
+    }
+
+    fn plan_start(&self, start: &Start, among: &dyn Fn(&NodeKey) -> bool) -> Vec<NodeKey> {
+        self.worker.plan_start(start, among)
+    }
+
+    fn plan_children(
+        &self,
+        start: &Start,
+        children: Children,
+        among: &dyn Fn(&NodeKey) -> bool,
+    ) -> Vec<Vec<NodeKey>> {
+        self.worker.plan_children(start, children, among)
+    }
+
+    fn start_sent(&self, start: &Start, node: &NodeKey) {
+        self.worker.start_sent(start, node);
+    }
+
+    fn start_answered(&self, start: &Start, node: &NodeKey, answer: StartAnswer) {
+        self.worker.start_answered(start, node, answer);
     }
 
     fn operator_drain(&self, node: &NodeKey) -> Option<bool> {

@@ -193,6 +193,7 @@ fn a_build_is_stock_of_its_tenant_and_key_for_five_seconds() {
 #[derive(Clone, Copy, Debug)]
 enum Step {
     Claim(u8, u8, u64),
+    Start(u8, u8, u64),
     Until(u8, u8, u64),
     Release(u8, u8),
     Settle(u8, u64),
@@ -204,6 +205,7 @@ fn step() -> impl Strategy<Value = Step> {
     let (node, op, revision) = (0..7u8, 0..20u8, 1..6u64);
     prop_oneof![
         6 => (node.clone(), op.clone(), 1..9u64).prop_map(|(n, o, q)| Step::Claim(n, o, q)),
+        3 => (node.clone(), op.clone(), 1..9u64).prop_map(|(n, o, q)| Step::Start(n, o, q)),
         3 => (node.clone(), op.clone(), revision.clone()).prop_map(|(n, o, r)| Step::Until(n, o, r)),
         2 => (node.clone(), op).prop_map(|(n, o)| Step::Release(n, o)),
         2 => (node.clone(), revision).prop_map(|(n, r)| Step::Settle(n, r)),
@@ -225,6 +227,9 @@ proptest! {
             now += 400;
             match step {
                 Step::Claim(n, op, quantity) => claims.plain(node(n), op, quantity, now),
+                Step::Start(n, op, quantity) => {
+                    claims.claim_start(node(n), operation(op), memory(quantity), UnixMs(now));
+                }
                 Step::Until(n, op, revision) => {
                     claims.until_revision(node(n), operation(op), revision);
                 }
