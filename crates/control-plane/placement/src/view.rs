@@ -165,6 +165,8 @@ struct NodeEntry {
     /// is ever reached.
     fell_at: Option<UnixMs>,
     live: bool,
+    /// Until when it is live if nothing more is heard of it, as filed; none while it is not live.
+    due: Option<UnixMs>,
     refusals: Arc<RefusalMemory>,
     /// Its number in the index of template holders.
     ordinal: u32,
@@ -231,6 +233,12 @@ pub struct NodeView {
     /// The most of each resource one live node holds; none until it is worked out again.
     bound: Option<ResourceVector>,
     refreshed: Option<UnixMs>,
+    /// The live nodes by the instant they go silent at the earliest.
+    due: BTreeSet<(UnixMs, NodeKey)>,
+    /// The attached nodes that are not live.
+    waiting: BTreeSet<NodeKey>,
+    /// The nodes whose refusals are remembered.
+    refusing: BTreeSet<NodeKey>,
 }
 
 impl NodeView {
@@ -255,6 +263,9 @@ impl NodeView {
             ranges: None,
             bound: None,
             refreshed: None,
+            due: BTreeSet::new(),
+            waiting: BTreeSet::new(),
+            refusing: BTreeSet::new(),
         }
     }
 
@@ -310,6 +321,7 @@ impl NodeView {
         let pulse = Pulse::new(now);
         let departed = self.departed.remove(&key);
         let ordinal = self.holders.join();
+        self.waiting.insert(key.clone());
         self.nodes.insert(
             key,
             NodeEntry {
@@ -319,6 +331,7 @@ impl NodeView {
                 facts: Facts::default(),
                 pulse: pulse.clone(),
                 live: false,
+                due: None,
                 refusals: Arc::default(),
                 ordinal,
                 place: None,
@@ -341,6 +354,8 @@ impl NodeView {
         let Some(entry) = self.nodes.remove(key) else {
             return false;
         };
+        self.waiting.remove(key);
+        self.refusing.remove(key);
         self.relist |= entry.place.is_some();
         self.holders.leave(entry.ordinal, templates(&entry.facts));
         self.ranges = None;
@@ -414,6 +429,7 @@ impl NodeView {
         if update.inventory {
             self.bound = None;
             entry.refusals = Arc::default();
+            self.refusing.remove(key);
         }
         let same_range = match (
             before.state.range_provider(),
@@ -471,6 +487,10 @@ impl NodeView {
             }
             (false, false) => {}
         }
+        if update.inventory {
+            // It may state another beat.
+            self.file_due(key);
+        }
         true
     }
 
@@ -496,6 +516,32 @@ impl NodeView {
             entry.live = live;
             self.dirty.extend(entry.place);
             self.bound = None;
+            if live {
+                self.waiting.remove(key);
+            } else {
+                self.waiting.insert(key.clone());
+            }
+        }
+        self.file_due(key);
+    }
+
+    /// Files when the node is looked at next: when it goes silent if nothing more is heard of it.
+    fn file_due(&mut self, key: &NodeKey) {
+        let Some(entry) = self.nodes.get_mut(key) else {
+            return;
+        };
+        let due = entry.live.then(|| {
+            let beat_ms = entry.beat_ms().unwrap_or(DEFAULT_BEAT_MS);
+            entry
+                .pulse
+                .at()
+                .plus(self.silent_beats.saturating_mul(beat_ms))
+        });
+        if due != entry.due {
+            if let Some(was) = std::mem::replace(&mut entry.due, due) {
+                self.due.remove(&(was, key.clone()));
+            }
+            self.due.extend(due.map(|due| (due, key.clone())));
         }
     }
 
@@ -555,40 +601,39 @@ impl NodeView {
     }
 
     /// Moves every node's liveness to `now`: a node silent past its beats leaves the totals, and
-    /// one heard again joins them.
+    /// one heard again joins them. A live node is looked at once in its silent beats and not
+    /// before: what is heard of it meanwhile only puts the instant off.
     pub fn refresh(&mut self, now: UnixMs) {
         self.refreshed = Some(now);
-        let moved: Vec<NodeKey> = self
-            .nodes
-            .iter()
-            .filter(|(key, entry)| {
-                // An attached node is a member: one that leaves the membership is detached.
-                entry.live
-                    != entry.compute_live(
-                        self.membership.contains(*key),
-                        &self.domain,
-                        self.silent_beats,
-                        now,
-                    )
-            })
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in moved {
+        let mut looked: Vec<NodeKey> = self.waiting.iter().cloned().collect();
+        while self.due.first().is_some_and(|(due, _)| *due <= now) {
+            let Some((_, key)) = self.due.pop_first() else {
+                break;
+            };
+            if let Some(entry) = self.nodes.get_mut(&key) {
+                entry.due = None;
+            }
+            looked.push(key);
+        }
+        for key in looked {
             self.refresh_node(&key, now);
+            self.file_due(&key);
         }
     }
 
     /// [`NodeView::refresh`] and the end of expired refusals, at most every
-    /// [`REFRESH_EVERY_MS`]: arrivals start rounds faster than any node goes silent.
-    pub fn keep(&mut self, now: UnixMs) {
+    /// [`REFRESH_EVERY_MS`]: arrivals start rounds faster than any node goes silent. Answers
+    /// whether it was time.
+    pub fn keep(&mut self, now: UnixMs) -> bool {
         if self
             .refreshed
             .is_some_and(|last| now >= last && now.since(last) < REFRESH_EVERY_MS)
         {
-            return;
+            return false;
         }
         self.refresh(now);
         self.prune_refusals(now);
+        true
     }
 
     /// Takes the nodes whose capacity revision fell since the last call: what waits for one they
@@ -673,6 +718,7 @@ impl NodeView {
         if let Some(entry) = self.nodes.get_mut(key) {
             change(Arc::make_mut(&mut entry.refusals));
             self.dirty.extend(entry.place);
+            self.refusing.insert(key.clone());
         }
     }
 
@@ -690,14 +736,19 @@ impl NodeView {
         }))
     }
 
-    /// Prunes every node's expired refusals; one that expired is never read, so no list is
-    /// built again for it.
+    /// Prunes the nodes' expired refusals; one that expired is never read, so no list is built
+    /// again for it.
     pub fn prune_refusals(&mut self, now: UnixMs) {
-        for entry in self.nodes.values_mut() {
+        let nodes = &mut self.nodes;
+        self.refusing.retain(|key| {
+            let Some(entry) = nodes.get_mut(key) else {
+                return false;
+            };
             if entry.refusals.has_expired(now) {
                 Arc::make_mut(&mut entry.refusals).prune(now);
             }
-        }
+            !entry.refusals.is_empty()
+        });
     }
 
     /// What admission reads; none while no node takes creates.

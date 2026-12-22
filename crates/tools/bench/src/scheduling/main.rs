@@ -13,6 +13,7 @@ mod cell;
 mod cli;
 mod clock;
 mod draw;
+mod ended;
 mod error;
 mod link;
 mod load;

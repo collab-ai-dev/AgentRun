@@ -919,6 +919,25 @@ impl Iterator for SampleWalk {
     }
 }
 
+/// `count` places of a list of `len` nodes for `operation`, in order: one in each of `count`
+/// equal parts of the list, picked at random. Counting what stands there tells of the whole list
+/// what a random sample of the size does, and names that follow racks and host types make no
+/// kind of node rarer in it than in the list. A list of `count` nodes or fewer is walked whole.
+pub fn spread_places(
+    operation: &OperationId,
+    len: usize,
+    count: usize,
+) -> impl Iterator<Item = usize> {
+    let seed = fnv1a(FNV_OFFSET, operation.as_bytes());
+    let count = count.min(len);
+    let start = move |part: usize| (part as u128 * len as u128 / count as u128) as usize;
+    (0..count).map(move |part| {
+        let (first, past) = (start(part), start(part + 1));
+        let drawn = mix64(seed.wrapping_add((part as u64).wrapping_mul(GOLDEN)));
+        first + ((u128::from(drawn) * (past - first) as u128) >> 64) as usize
+    })
+}
+
 /// Whether a create ranks the whole node list rather than a sample: a list of at most 16
 /// nodes, a create that names a memory image, or a stock build.
 pub fn ranks_whole_list(len: usize, names_memory_image: bool, stock_build: bool) -> bool {

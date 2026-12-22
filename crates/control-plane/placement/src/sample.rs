@@ -17,7 +17,7 @@ use agentrun_scheduling::{
     CENSUS_WHOLE_BELOW_IMMEDIATE, Census, CreateDemand, HOLDERS_WITHIN, Need, NodeContext, NodeKey,
     NodeSnapshot, NodeTraits, PlacementSettings, Reach, ResourceVector, SampleWalk, Selection,
     Selector, Subject, UnixMs, assess, catalog_agrees, ranks_whole_list, settled_by_traits,
-    unmet_constraint, unmet_trait,
+    spread_places, unmet_constraint, unmet_trait,
 };
 
 use crate::board::FaultBoard;
@@ -326,8 +326,8 @@ pub fn census(
     let total = nodes.len();
     let sampled = (total > CENSUS_NODES && demand.constraints.pinned_node.is_none())
         .then(|| {
-            let walk = SampleWalk::new(&demand.operation, 2, total).take(CENSUS_NODES);
-            Count::of(walk, nodes, &ask, &mut verdicts)
+            let places = spread_places(&demand.operation, total, CENSUS_NODES);
+            Count::of(places, nodes, &ask, &mut verdicts)
         })
         .filter(|count| {
             count.feasible as usize >= CENSUS_WHOLE_BELOW_FEASIBLE

@@ -11,7 +11,8 @@
 //! - [`OperationState`]: the placed operation's state machine.
 //! - [`FairScheduler`]: weighted DRF with guarantees and bounded backfill, with its reference
 //!   decision; [`DeficitRoundRobin`]: places shared evenly among keys with work.
-//! - [`assess`], [`Selector`], [`SampleWalk`]: candidate analysis, ranking and the sample.
+//! - [`assess`], [`Selector`], [`SampleWalk`], [`spread_places`]: candidate analysis, ranking,
+//!   and the nodes a create and a census look at.
 //! - [`RefusalMemory`] and [`FaultEntry`]: what a replica remembers of each node's refusals and
 //!   faults; [`RejectionCode`] and [`NodeErrorCode`]: a node's typed answers.
 //! - [`ShapePressure`] and [`mechanism`]: acquisition pressure and the path a grant takes.
@@ -54,8 +55,8 @@ pub use analysis::{
     Assessment, BestOf, CreateDemand, Holding, HoldingFlags, HostMemory, Infeasibility,
     LOCALITY_BUCKET_LIMIT, MountProvider, NodeContext, NodeSnapshot, NodeTraits, RestoreFormat,
     SampleWalk, Selection, Selector, StockKey, Unmet, WarmStock, assess, fill_rank,
-    ranks_whole_list, settled_by_traits, shape_digest, unmet_constraint, unmet_trait,
-    workload_digest,
+    ranks_whole_list, settled_by_traits, shape_digest, spread_places, unmet_constraint,
+    unmet_trait, workload_digest,
 };
 pub use catalog::{
     AccountingPolicy, AllocationModel, CATALOG_PROFILE_REVISION, MIB, ResourceDescriptor,

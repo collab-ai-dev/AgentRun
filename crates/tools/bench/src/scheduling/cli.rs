@@ -295,6 +295,9 @@ pub(crate) struct PartsArgs {
     /// The tenants each node holds something of.
     #[arg(long, default_value_t = 200)]
     pub(crate) tenants: usize,
+    /// The ended operations an engine remembers beside the one a round admits.
+    #[arg(long, default_value_t = 500_000)]
+    pub(crate) ended: usize,
 }
 
 /// The engine's rounds at several sizes of the cell.

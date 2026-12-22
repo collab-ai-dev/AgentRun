@@ -509,8 +509,8 @@ fn run(view: &mut FedView, model: &mut Model, now: &mut u64, step: &Step) {
                 }),
                 ..facts::StateReport::default()
             };
-            let fed = view.apply(&key, &FactPayload::state(report), at);
-            assert!(matches!(fed, Ok(Fed::Taken)), "{fed:?}");
+            // A channel that waits for a full report takes no other.
+            let _ = view.apply(&key, &FactPayload::state(report), at);
         }
         Step::BadBase(node) => {
             let report = facts::StateReport {
@@ -545,6 +545,12 @@ proptest! {
         for (step, takes) in &steps {
             run(&mut view, &mut model, &mut now, step);
             prop_assert_eq!(view.totals(), &view.rebuild_totals(), "after {:?}", step);
+            if matches!(step, Step::Advance(_)) {
+                for node in (0..3).map(node_key) {
+                    let live = view.is_live_at(&node, UnixMs(now));
+                    prop_assert_eq!(view.is_live(&node), live, "{} at {}", node, now);
+                }
+            }
             if !takes {
                 continue;
             }

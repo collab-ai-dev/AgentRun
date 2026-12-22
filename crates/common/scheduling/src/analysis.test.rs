@@ -762,6 +762,45 @@ fn a_walk_is_a_permutation_of_lists_of_every_size() {
 }
 
 #[test]
+fn spread_places_are_in_order_and_one_in_each_part_of_the_list() {
+    for (len, count) in [
+        (0, 256),
+        (1, 256),
+        (255, 256),
+        (256, 256),
+        (257, 256),
+        (5_000, 256),
+    ] {
+        for seed in 0..8 {
+            let places: Vec<usize> = spread_places(&operation(seed), len, count).collect();
+            assert_eq!(places.len(), count.min(len), "{len} nodes");
+            assert!(places.is_sorted_by(|before, after| before < after));
+            assert!(places.iter().all(|place| *place < len));
+            let parts = places.iter().enumerate();
+            assert!(
+                parts
+                    .clone()
+                    .all(|(part, place)| *place * count.min(len) / len >= part.saturating_sub(1))
+            );
+        }
+    }
+    // The list in runs of 16, as nodes named by their rack: each place of a run is drawn about
+    // as often as the others, and two operations draw otherwise.
+    let mut drawn = [0usize; 16];
+    for seed in 0..64 {
+        for place in spread_places(&operation(seed), 4_096, 256) {
+            drawn[place % 16] += 1;
+        }
+    }
+    assert!(
+        drawn.iter().all(|times| (900..1_150).contains(times)),
+        "{drawn:?}"
+    );
+    let first: Vec<usize> = spread_places(&operation(1), 5_000, 256).collect();
+    assert!(!spread_places(&operation(2), 5_000, 256).eq(first));
+}
+
+#[test]
 fn a_walk_keeps_no_distance_between_its_steps() {
     // The list in runs of 16, as nodes named by their rack: the first nodes looked at stand at
     // many places of a run.

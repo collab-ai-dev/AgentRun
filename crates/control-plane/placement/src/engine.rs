@@ -2571,7 +2571,7 @@ impl PlacementEngine {
     pub fn look(&mut self, ctx: &mut Context<'_>, now: UnixMs) -> Option<Cell> {
         self.round_seq += 1;
         PLACEMENT_METRICS.rounds_total.inc();
-        ctx.view.keep(now);
+        let judges = ctx.view.keep(now);
         self.keep(ctx, now);
 
         // 1. End what nodes that left the membership held, then settle the local charges and
@@ -2595,7 +2595,10 @@ impl PlacementEngine {
         self.forget_old(now);
 
         // 3. Reconcile the attempts whose end the engine waits for.
-        self.reconcile(ctx, now);
+        if judges {
+            self.pass_over_lost(ctx.view, now);
+        }
+        self.reconcile(now);
 
         // 4. Send due cancels of attempts the operation let go.
         self.send_cancels(ctx, now);
@@ -2813,21 +2816,23 @@ impl PlacementEngine {
         }
     }
 
-    /// Follows the attempts whose end the engine waits for. A node is lost for an attempt when it
-    /// said nothing for its silent beats and the direct way to it failed too: its channel ended
-    /// and no dial brought it back, or a question sent since its last frame got no answer.
-    /// Silence alone may be a late beat of a healthy node.
-    fn reconcile(&mut self, ctx: &mut Context<'_>, now: UnixMs) {
-        // Loss is a property of the node: judged once for each node with an open attempt.
+    /// Ends the attempts at lost nodes. A node is lost for an attempt when it said nothing for its
+    /// silent beats and the direct way to it failed too: its channel ended and no dial brought it
+    /// back, or a question sent since its last frame got no answer. Silence alone may be a late
+    /// beat of a healthy node.
+    ///
+    /// It asks every node with an open attempt, so it runs as often as the view judges its nodes,
+    /// and not once for each arrival.
+    fn pass_over_lost(&mut self, view: &NodeView, now: UnixMs) {
         let silent: Vec<NodeKey> = self
             .track
             .open_nodes()
-            .filter(|node| ctx.view.is_silent(node, now))
+            .filter(|node| view.is_silent(node, now))
             .cloned()
             .collect();
         for node in silent {
-            let attached = ctx.view.is_attached(&node);
-            let Some(heard) = ctx.view.last_heard(&node) else {
+            let attached = view.is_attached(&node);
+            let Some(heard) = view.last_heard(&node) else {
                 continue;
             };
             for operation in self.track.open_at(&node) {
@@ -2842,7 +2847,11 @@ impl PlacementEngine {
                 }
             }
         }
+    }
 
+    /// Follows the attempts whose end the engine waits for: ends those past their deadline and
+    /// asks the nodes of the others.
+    fn reconcile(&mut self, now: UnixMs) {
         // Past the deadline the attempt ends ambiguous, with a cancel at its node, whose answer
         // is its end.
         while let Some((operation, node)) = self.track.end_due(now) {

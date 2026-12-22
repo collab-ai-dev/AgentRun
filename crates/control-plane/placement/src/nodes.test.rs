@@ -79,7 +79,10 @@ fn a_list_handed_out_stays_as_it_was() {
     assert_eq!((copies(&before), copies(&list)), (Some(32), Some(1)));
     // Only the chunk of the node that changed is another.
     let shared = |chunk: usize| Arc::ptr_eq(&before.0.chunks[chunk], &list.0.chunks[chunk]);
-    assert_eq!([0, 1, 2, 3].map(shared), [true, false, true, true]);
+    let changed: Vec<usize> = (0..before.0.chunks.len())
+        .filter(|at| !shared(*at))
+        .collect();
+    assert_eq!(changed, [70 / CHUNK]);
 }
 
 #[test]

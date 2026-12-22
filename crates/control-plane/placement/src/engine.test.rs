@@ -2117,14 +2117,15 @@ fn a_detached_node_is_lost_only_once_its_silent_beats_passed() {
             Some(OperationState::Indeterminate)
         );
     }
+    // The nodes are looked at ten times a second.
     harness.view.heard(&other, UnixMs(15_000));
-    let mut effects = harness.round(15_000);
-    effects.extend(harness.round(15_001));
+    let mut effects = harness.round(15_099);
+    effects.extend(harness.round(15_100));
     let (_, dispatch, second, _) = try_create(&effects);
     assert_eq!(second, other);
     let effects = harness.result(
         answered(op, dispatch, second, accepted(op, true, 1)),
-        15_010,
+        15_110,
     );
     assert!(matches!(settled(&effects), Some(Ok(_))));
     harness.check_files();

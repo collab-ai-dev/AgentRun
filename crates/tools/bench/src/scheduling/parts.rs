@@ -28,10 +28,11 @@ use serde::Serialize;
 
 use crate::cli::PartsArgs;
 use crate::draw::{mix, uuid};
+use crate::ended::{self, Remembered};
 use crate::error::{PartSnafu, Result};
 use crate::report::Quantiles;
 
-const NOW: UnixMs = UnixMs(1_800_000_000_000);
+pub(crate) const NOW: UnixMs = UnixMs(1_800_000_000_000);
 
 /// What a node of the bench has: 1,000 sandboxes, 128 vCPUs, 512 GiB, 1,000 network slots.
 const NODE: Charge = Charge::new(1_000, 128_000, 512 * 1_024, 4_000 * 1_024, 1_000);
@@ -73,7 +74,7 @@ pub(crate) struct Sized {
 }
 
 /// A node of the bench: its room, and its reports as production encodes them.
-struct Source {
+pub(crate) struct Source {
     key: NodeKey,
     ledger: CapacityLedger,
     feed: StateFeed,
@@ -85,7 +86,7 @@ struct Source {
     pulse: Option<Pulse>,
 }
 
-fn failed<E>(what: &'static str) -> impl FnOnce(E) -> crate::error::Error
+pub(crate) fn failed<E>(what: &'static str) -> impl FnOnce(E) -> crate::error::Error
 where
     E: agentrun_error::ErrorExt + Send + Sync + 'static,
 {
@@ -202,7 +203,7 @@ impl Source {
 }
 
 /// A view of `nodes` nodes, and what reports to it.
-fn cell(nodes: usize, tenants: usize, full: bool) -> Result<(NodeView, Vec<Source>)> {
+pub(crate) fn cell(nodes: usize, tenants: usize, full: bool) -> Result<(NodeView, Vec<Source>)> {
     let mut sources = (0..nodes)
         .map(|index| Source::new(index, tenants, full))
         .collect::<Result<Vec<_>>>()?;
@@ -219,16 +220,16 @@ fn cell(nodes: usize, tenants: usize, full: bool) -> Result<(NodeView, Vec<Sourc
 }
 
 /// The creates of the bench: one shape, an operation each.
-struct Creates {
+pub(crate) struct Creates {
     domain: DomainId,
-    request: ResourceVector,
-    meanings: Vec<ResourceMeaning>,
-    constraints: PlacementConstraints,
+    pub(crate) request: ResourceVector,
+    pub(crate) meanings: Vec<ResourceMeaning>,
+    pub(crate) constraints: PlacementConstraints,
     shape: agentrun_scheduling::ShapeDigest,
 }
 
 impl Creates {
-    fn new() -> Result<Self> {
+    pub(crate) fn new() -> Result<Self> {
         let request = CREATE
             .to_resource_vector()
             .map_err(failed("naming what a create asks"))?;
@@ -264,7 +265,7 @@ impl Creates {
     }
 }
 
-fn operation(index: usize) -> OperationId {
+pub(crate) fn operation(index: usize) -> OperationId {
     OperationId::from_uuid(uuid(7, index as u64))
 }
 
@@ -476,6 +477,7 @@ fn size(nodes: usize, args: &PartsArgs) -> Result<Sized> {
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct PartsReport {
     pub(crate) sizes: Vec<Sized>,
+    pub(crate) remembered: Vec<Remembered>,
 }
 
 impl PartsReport {
@@ -505,6 +507,18 @@ impl PartsReport {
                 of.burst_most,
             ));
         }
+        for of in &self.remembered {
+            text.push_str(&format!(
+                "\n{} nodes: a round of one create {:.1} / {:.1} us, beside {} ended operations \
+                 {:.1} / {:.1} us",
+                of.nodes,
+                of.fresh_us.p50,
+                of.fresh_us.p99,
+                of.ended,
+                of.remembering_us.p50,
+                of.remembering_us.p99,
+            ));
+        }
         text
     }
 }
@@ -515,7 +529,12 @@ pub(crate) fn run(args: &PartsArgs) -> Result<PartsReport> {
         .iter()
         .map(|nodes| size(*nodes as usize, args))
         .collect::<Result<_>>()?;
-    Ok(PartsReport { sizes })
+    let remembered = args
+        .nodes
+        .iter()
+        .map(|nodes| ended::rounds(*nodes as usize, args))
+        .collect::<Result<_>>()?;
+    Ok(PartsReport { sizes, remembered })
 }
 
 #[cfg(test)]

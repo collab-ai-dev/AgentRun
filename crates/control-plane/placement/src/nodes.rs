@@ -20,7 +20,7 @@ use agentrun_scheduling::{
 use arc_swap::ArcSwap;
 
 /// How many nodes one chunk holds.
-const CHUNK: usize = 64;
+const CHUNK: usize = 32;
 
 /// How many sold resources have a column of their own. A node that sells another one is read
 /// whole.
