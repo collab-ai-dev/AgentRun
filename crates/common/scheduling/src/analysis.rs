@@ -233,6 +233,8 @@ pub struct NodeContext<'a> {
     pub at_warm_ceiling: bool,
     /// A stock build: stock of the key this replica sent and no report shows yet.
     pub stock_sent: u64,
+    /// A stock build: idle stock of the key this replica took and no report shows gone yet.
+    pub stock_taken: u64,
 }
 
 /// Why a node cannot take a create.
@@ -481,7 +483,9 @@ pub fn assess(
     let (at_warm_ceiling, stock_of_key) = match demand.stock_key {
         Some(key) => {
             let held = node.warm_stock.get(key).copied().unwrap_or(0);
-            let stock = held.saturating_add(context.stock_sent);
+            let stock = held
+                .saturating_sub(context.stock_taken)
+                .saturating_add(context.stock_sent);
             (
                 context.at_warm_ceiling,
                 u32::try_from(stock).unwrap_or(u32::MAX),

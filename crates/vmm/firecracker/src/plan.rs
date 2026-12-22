@@ -215,6 +215,9 @@ pub fn kernel_command_line(
     };
     words.push(format!("agentrun_root={root}"));
     words.push(format!("agentrun_disk_atime={}", spec.disk_atime.as_str()));
+    if let Some(mib) = spec.dev_shm_mib {
+        words.push(format!("agentrun_dev_shm={mib}"));
+    }
     if spec.boot.resizable() {
         words.push(format!("maxcpus={}", spec.size.vcpus()));
     }

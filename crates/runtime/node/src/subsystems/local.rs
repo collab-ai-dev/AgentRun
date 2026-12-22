@@ -50,7 +50,7 @@ use agentrun_chains::index::{Owners, build_owners, write_index};
 use agentrun_chains::names::{
     image_name, memory_fold_name, sealed_name, writer_generation_name, writer_name,
 };
-use agentrun_chains::writer::{is_sealed, seal, unseal};
+use agentrun_chains::writer::{is_sealed, seal, stand_again, unseal};
 use agentrun_chains::{
     ChainError, DataDirectory, DeltaRoot, DiskChain, Fold, FoldPolicy, FoldWindow, Hold, Rebase,
     Shards, Tie, Unplaced, VmDir, WriterOptions, ensure_parent_index, fold::fold_window,
@@ -3486,6 +3486,23 @@ impl StartAssembly for LocalAssembly {
         })
     }
 
+    fn ran_again(
+        &self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+    ) -> Result<(), BoxError> {
+        // The guest's written pages are its next capture's again, so that capture's layer lies
+        // where the sealed one lay: over the memory the guest maps, never over the capture that
+        // was given back.
+        let dir = self.run_dir(sandbox, generation);
+        if fs::symlink_metadata(dir.join(MEMORY_WRITER)).is_err() {
+            return Ok(());
+        }
+        stand_again(&dir, MEMORY_WRITER)
+            .map_err(chain_error("stand a memory writer again"))
+            .map(|_| ())
+    }
+
     fn release(&self, sandbox: SandboxId, backend_id: BackendId) -> Result<(), BoxError> {
         if let Some(served) = &self.served {
             served.release(backend_id);
@@ -3585,6 +3602,58 @@ impl StartAssembly for LocalAssembly {
 
     fn remote_withdrawn(&self) -> Option<String> {
         self.served.as_ref()?.withdrawn()
+    }
+
+    fn restore_opens_backing(
+        &self,
+        checkpoint: &Path,
+        saved: &VmDescription,
+        planned: crate::flat::PlannedMemory<'_>,
+    ) -> bool {
+        // A record that does not read is the layout's to refuse.
+        let Ok(Some(closure)) = ServedClosure::read(checkpoint) else {
+            return false;
+        };
+        // A disk the record still names is one no settle laid out: a root backing serves it.
+        if !closure.disks.is_empty() {
+            return true;
+        }
+        let images = super::served::images_to_serve(
+            &closure,
+            saved.spec().overlay.as_ref(),
+            self.data.path(),
+            self.settings.served_pmem_images,
+        );
+        if matches!(images, Ok(Some(_))) {
+            return true;
+        }
+        if closure.memory.is_none() {
+            return false;
+        }
+        let Ok(name) = hold_name(checkpoint) else {
+            return false;
+        };
+        let hold = self.open_hold(&name).ok();
+        let held = hold
+            .as_ref()
+            .and_then(|hold| held_part(hold, &memory_head(&name)));
+        let (memory, under) = match planned.image {
+            Some(mapped) if mapped.under_hold => (None, held.as_ref().map(|_| mapped)),
+            memory => (memory, None),
+        };
+        // Decided as the layout decides it. The directory only names the paths an open would
+        // carry, and none is opened here.
+        self.memory_open(
+            &VmDir::at(checkpoint),
+            &closure,
+            memory,
+            planned.part,
+            hold.as_ref(),
+            &name,
+            &held,
+            under,
+        )
+        .is_some()
     }
 
     fn held_part_over_device(&self, checkpoint: &Path) -> Option<crate::flat::RemotePart> {

@@ -63,7 +63,7 @@ pub(crate) use journal::{
 use crate::clock::{Clock, SystemClock};
 use crate::error::{EngineError, HaltedSnafu, IoSnafu, Result, StoreSnafu, SubsystemSnafu};
 use crate::kp;
-use crate::metrics::METRICS;
+use crate::metrics::{METRICS, RowState};
 use crate::settings::EngineSettings;
 use crate::subsystems::{
     ArchiveAuthority, GuestAgent, GuestTarget, MountPlane, NetworkPlane, NoArchives, NoMounts,
@@ -284,6 +284,8 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) ledger: crate::ledger::MaintenanceLedger,
     /// The shards the templates being decoded are homed in.
     pub(crate) homes: crate::entry::home::TemplateHomes,
+    /// The condemnations the node database holds.
+    pub(crate) condemnations: std::sync::atomic::AtomicU64,
 }
 
 /// The control process's engine. Cloning it shares it.
@@ -390,9 +392,9 @@ impl<D: Driver + 'static> Engine<D> {
         METRICS
             .restores_limit
             .set(i64::try_from(settings.max_concurrent_restores).unwrap_or(i64::MAX));
-        let drain = store
+        let (drain, condemnations) = store
             .node()
-            .read(|view| view.operator_drain())
+            .read(|view| Ok((view.operator_drain()?, view.condemnations()?.len())))
             .context(StoreSnafu)?;
         let fence = AdmissionFence::new();
         fence.close(FenceReason::Recovering);
@@ -481,6 +483,9 @@ impl<D: Driver + 'static> Engine<D> {
             locks: SandboxLocks::new(),
             attempts: Arc::new(Attempts::new()),
             live: Live::default(),
+            condemnations: std::sync::atomic::AtomicU64::new(
+                u64::try_from(condemnations).unwrap_or(u64::MAX),
+            ),
         };
         Ok(Engine {
             core: Arc::new(core),
@@ -652,9 +657,34 @@ impl<D: Driver + 'static> Engine<D> {
     }
 
     /// Whether the node's traffic is degraded: its mark epoch is retiring, so no admission
-    /// opens until the next begins, or the next has not yet admitted every running guest again.
+    /// opens until the next begins, or the next has not yet admitted every running guest again;
+    /// or its network process has not served for its grace.
     pub fn traffic_degraded(&self) -> bool {
-        self.core.marks.degraded()
+        self.core.marks.degraded() || self.core.sessions.unserved()
+    }
+
+    /// States in the engine's gauges what the node holds now: its rows by state, its warm
+    /// stock, the restores that wait, its network process and its condemnations. It reads what
+    /// the engine keeps in memory and no database. A scrape calls it before it renders, the
+    /// warm tick each second for the metrics file, and the stop before the exit snapshot.
+    pub fn note_state(&self) {
+        let gauge = |value: usize| i64::try_from(value).unwrap_or(i64::MAX);
+        let counts = self.core.store.state_counts();
+        for state in NodeState::ALL {
+            if let Some(label) = RowState::of(*state) {
+                let count = counts.get(state).copied().unwrap_or_default();
+                METRICS.sandboxes.with(label).set(gauge(count));
+            }
+        }
+        METRICS.restores_waiting.set(gauge(self.restores_waiting()));
+        METRICS.net_up.set(i64::from(self.core.sessions.up()));
+        METRICS
+            .net_traffic_degraded
+            .set(i64::from(self.traffic_degraded()));
+        METRICS.condemnations_held.set(
+            i64::try_from(self.core.condemnations.load(Ordering::Relaxed)).unwrap_or(i64::MAX),
+        );
+        self.note_warm_stock();
     }
 
     /// The ledger's totals.
@@ -995,12 +1025,20 @@ impl<D: Driver + 'static> Core<D> {
             .map(PreparedOperation::new)
             .collect::<std::result::Result<Vec<_>, _>>()
             .context(StoreSnafu)?;
+        let ended = row
+            .as_ref()
+            .is_some_and(|row| row.draft().state == NodeState::Ended);
         kp::before_commit(operation);
         let written = self.store.shard_for(&sandbox).write(use_, |txn| {
             if let Some(intent) = intent {
                 Core::<D>::book_in(txn, |book| book.expect(sandbox, intent));
             }
             let entry = row.map(|row| txn.put_row(row)).transpose()?;
+            if ended {
+                // No admission opens over an ended run's again: its retired record goes in the
+                // write that ends it.
+                crate::entry::admit::drop_retired(txn, &sandbox)?;
+            }
             for operation in operations {
                 txn.put_operation(operation)?;
             }

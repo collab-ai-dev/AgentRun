@@ -261,12 +261,12 @@ impl crate::transport::PeerTransport for Scripted {
             if let Some(wait) = delay {
                 if wait >= request.deadline {
                     tokio::time::sleep(request.deadline).await;
-                    return Err(crate::transport::NoAnswer("timed out".to_owned()));
+                    return Err(crate::transport::NoAnswer::Lost("timed out".to_owned()));
                 }
                 tokio::time::sleep(wait).await;
             }
             let Some((status, body, headers)) = self.answers.lock().get(&key).cloned() else {
-                return Err(crate::transport::NoAnswer(format!(
+                return Err(crate::transport::NoAnswer::NeverSent(format!(
                     "nothing answers {key:?}"
                 )));
             };

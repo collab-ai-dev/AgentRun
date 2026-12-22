@@ -12,8 +12,10 @@
 //!   template the node assembled from a local root has no remote root, so every flag is false.
 //! - `hot` where the root's head is held and the push names the template at `hot` or `full` with
 //!   startup checkpoints of the node's class, each laid out here and warmed: at `hot` its wanted
-//!   hot entries in the ledger, at `full` its chains whole. A template pushed at `head` or `disk`,
-//!   or with no checkpoint of the node's class, is not hot.
+//!   hot entries in the ledger, at `full` its chains whole. A template with no checkpoint of the
+//!   node's class has no hot data, so its head alone is not hot; at `full` it is hot once its
+//!   root is whole (encoded or realized), since the level then asks nothing the node lacks. A
+//!   template pushed at `head` or `disk` is not hot.
 //! - `flat_disk` and `flat_memory` where the push names the template with startup checkpoints of
 //!   the node's class, each laid out here with that form settled.
 //!
@@ -174,11 +176,13 @@ impl TemplateHoldings {
             cached.read_at = Some(Instant::now());
         }
         let pushed = pushed();
-        let startups: ahash::AHashMap<ArtifactId, StartupHolding> = if pushed.is_empty() {
-            ahash::AHashMap::new()
-        } else {
-            source.startup_holdings().into_iter().collect()
-        };
+        // Read only where a pushed template has a checkpoint laid out here.
+        let startups: ahash::AHashMap<ArtifactId, StartupHolding> =
+            if pushed.values().all(|template| template.held.is_empty()) {
+                ahash::AHashMap::new()
+            } else {
+                source.startup_holdings().into_iter().collect()
+            };
         let mut templates = BTreeMap::new();
         for (reference, known) in &mut cached.known {
             let readiness = readiness(source, known, pushed.get(reference), &startups);
@@ -243,18 +247,21 @@ fn flags(
                     .all(|artifact| startups.get(artifact).is_some_and(held))
         })
     };
-    let warms = pushed.is_some_and(|pushed| {
-        matches!(
-            pushed.level,
-            DistributionLevel::Hot | DistributionLevel::Full
-        )
+    // What the level fills of the checkpoints ahead of a start is held. A class with none has
+    // no hot entry to hold; at `full` it has no chain left to fill once the root is whole.
+    let warmed = pushed.is_some_and(|pushed| match pushed.level {
+        DistributionLevel::Head | DistributionLevel::Disk => false,
+        DistributionLevel::Full if pushed.held.is_empty() && pushed.unheld == 0 => {
+            root.encoded || root.realized
+        }
+        DistributionLevel::Hot | DistributionLevel::Full => all(|held| held.warmed),
     });
     let mut readiness = 0;
     for (on, bit) in [
         (root.head, HEAD),
         (root.encoded, ENCODED),
         (root.realized, REALIZED),
-        (root.head && warms && all(|held| held.warmed), HOT),
+        (root.head && warmed, HOT),
         (all(|held| held.flat_disk), FLAT_DISK),
         (all(|held| held.flat_memory), FLAT_MEMORY),
     ] {

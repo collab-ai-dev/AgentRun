@@ -644,6 +644,11 @@ pub(crate) fn seal_pause<D: Driver + 'static>(
                 run.handoff.as_deref().map(|handoff| {
                     let mut handoff = handoff.clone();
                     handoff.stopped_at_ms = core.now_ms();
+                    // The paused row runs no deadline: the commit carries this one.
+                    handoff.running_deadline_ms = handoff
+                        .running
+                        .then_some(pausing.record.deadline_ms)
+                        .filter(|deadline| *deadline != NO_DEADLINE);
                     handoff
                 }),
                 core.now_ms(),
@@ -768,13 +773,13 @@ pub(crate) fn capture_failed<D: Driver + 'static>(
     match fate(disposition) {
         CaptureFate::RunsOn => match handle {
             Some(live) => runs_on(core, capturing, operation, live, error),
-            None => quarantine(core, capturing, operation, None, disposition),
+            None => quarantine(core, capturing, operation, None, disposition, &error),
         },
         CaptureFate::Gone => {
             if let Some(live) = handle {
                 core.live.file(sandbox, live);
             }
-            quarantine(core, capturing, operation, None, Disposition::Gone)
+            quarantine(core, capturing, operation, None, Disposition::Gone, &error)
         }
         CaptureFate::InDoubt => {
             let backend = handle
@@ -785,7 +790,7 @@ pub(crate) fn capture_failed<D: Driver + 'static>(
                 core.live.file(sandbox, live);
             }
             let _ = now;
-            quarantine(core, capturing, operation, backend, disposition)
+            quarantine(core, capturing, operation, backend, disposition, &error)
         }
     }
 }
@@ -796,9 +801,12 @@ fn quarantine<D: Driver + 'static>(
     operation: &OperationDraft,
     backend: Option<agentrun_identity::BackendId>,
     disposition: Disposition,
+    error: &EngineError,
 ) -> Result<EngineError> {
     let sandbox = capturing.sandbox_id;
-    tracing::error!(%sandbox, %disposition, "a capture's VM is gone or in doubt: quarantined");
+    // The row and the answer say only that the outcome is unknown: what the VMM did is told here
+    // or nowhere.
+    tracing::error!(%sandbox, %disposition, ?error, "a capture's VM is gone or in doubt: quarantined");
     let mut draft = capturing.to_draft();
     draft.state = NodeState::Quarantined;
     draft.updated_at_ms = core.now_ms();

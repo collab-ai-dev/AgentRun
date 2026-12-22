@@ -79,3 +79,34 @@ fn parts_of_no_attempt_record_nothing() {
     assert!(PHASES.phase_nanos(PhaseLabel::AgentHandshake) < connect + 5_000_000);
     assert_eq!(timeline.attributed(), Duration::ZERO);
 }
+
+#[test]
+fn every_row_state_but_the_ended_one_is_counted_under_its_short_name() {
+    let mut counted = Vec::new();
+    for state in NodeState::ALL {
+        match RowState::of(*state) {
+            Some(label) => {
+                counted.push(label);
+                assert_eq!(RowState::value(label.index(), 0), state.short_name());
+            }
+            None => assert_eq!(*state, NodeState::Ended),
+        }
+    }
+    assert_eq!(counted.len(), RowState::CARDINALITY);
+}
+
+#[test]
+fn a_refusal_is_counted_under_its_code_or_as_other() {
+    for (code, counted) in [
+        (
+            RefusalCode::CapacityUnavailable,
+            CreateRefusal::CapacityUnavailable,
+        ),
+        (RefusalCode::NodeBusy, CreateRefusal::NodeBusy),
+        (RefusalCode::WarmCeiling, CreateRefusal::WarmCeiling),
+        (RefusalCode::StaticInfeasible, CreateRefusal::Other),
+        (RefusalCode::OfferInvalidOrExpired, CreateRefusal::Other),
+    ] {
+        assert_eq!(CreateRefusal::from(code), counted);
+    }
+}

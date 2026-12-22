@@ -476,6 +476,58 @@ fn a_resize_outside_the_boot_shape_or_mixed_is_refused() {
 }
 
 #[test]
+fn a_smaller_memory_of_a_boot_that_only_grows_is_a_conflict() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let resize = |mem_mib| ResizeRequest {
+        mutation: mutation(),
+        vcpus: None,
+        mem_mib: Some(mem_mib),
+        limits: None,
+        budget: None,
+    };
+    let sandbox = sandbox();
+    let mut request = node.resizable_request(sandbox);
+    request.mem_resize =
+        Some(agentrun_domain::MemResize::new(agentrun_domain::MemResizeMode::Grow, 4_096).unwrap());
+    engine.create(request).unwrap();
+    engine.resize(sandbox, resize(2_048 + 256)).unwrap();
+    // Back to a size its shape holds, and below its boot memory: both are the same conflict,
+    // since the way down is a pause of the filesystem alone and a resume at the size.
+    for smaller in [2_048 + 128, 2_048, 1_024] {
+        assert!(
+            matches!(
+                engine.resize(sandbox, resize(smaller)),
+                Err(EngineError::Conflict { .. })
+            ),
+            "{smaller} MiB"
+        );
+    }
+    assert_eq!(engine.get(sandbox).unwrap().size().mem_mib(), 2_048 + 256);
+    // A boot that grows and shrinks takes the same sizes down to its boot memory.
+    let movable = node.create_resizable();
+    engine.resize(movable, resize(2_048 + 256)).unwrap();
+    assert_eq!(
+        engine
+            .resize(movable, resize(2_048))
+            .unwrap()
+            .reached
+            .mem_mib(),
+        2_048
+    );
+    assert!(matches!(
+        engine.resize(movable, resize(1_024)),
+        Err(EngineError::Unsupported { .. })
+    ));
+    // A fixed boot has no smaller memory to conflict over: its shape holds one size.
+    let fixed = node.create();
+    assert!(matches!(
+        engine.resize(fixed, resize(256)),
+        Err(EngineError::Unsupported { .. })
+    ));
+}
+
+#[test]
 fn a_rollback_names_only_the_sandbox_s_own_checkpoints() {
     let node = FakeNode::new();
     let engine = node.engine();

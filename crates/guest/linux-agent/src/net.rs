@@ -95,9 +95,10 @@ pub fn write_back(network: &NetworkArguments) -> Vec<NetStep> {
     ]
 }
 
-/// The resolver file's text.
+/// The resolver file's text. glibc waits `timeout` for each of `attempts` tries; musl waits it for
+/// the whole lookup, so it holds the 1.4 s a network's first two DNS servers may take to be given up.
 pub fn resolver(dns: IpAddr) -> String {
-    format!("nameserver {dns}\noptions attempts:2 timeout:1\n")
+    format!("nameserver {dns}\noptions attempts:2 timeout:2\n")
 }
 
 /// The netlink request of a link change.

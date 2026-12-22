@@ -546,6 +546,41 @@ impl<D: Driver + 'static> Core<D> {
 }
 
 impl<D: Driver + 'static> Engine<D> {
+    /// Whether an import of this incarnation holds the closure `manifest` of `artifact` whose
+    /// root is `root`, and keeps it for at least half of [`UNADOPTED`] more: a hold of it needs
+    /// no import. An older one is imported again, which links what the node holds.
+    pub fn holds_import(
+        &self,
+        artifact: &ArtifactId,
+        manifest: &ContentDigest,
+        root: &ObjectDigest,
+    ) -> Result<bool> {
+        let core = &self.core;
+        let holder = core.import_holder();
+        let now = core.now_ms();
+        let young = i64::try_from((UNADOPTED / 2).as_millis()).unwrap_or(i64::MAX);
+        for row in core.custody_rows()? {
+            if CustodyPhase::parse(&row.phase) != Some(CustodyPhase::Held)
+                || now.saturating_sub(row.updated_at_ms) > young
+            {
+                continue;
+            }
+            let record: CustodyRecord = row.body.decode(TABLE).context(StoreSnafu)?;
+            if record.artifact == *artifact
+                && record.manifest == *manifest
+                && record.root == *root
+                && record.holder == holder
+            {
+                return Ok(core
+                    .installed_dir()
+                    .join(ROOTS_DIR)
+                    .join(root.to_string())
+                    .is_file());
+            }
+        }
+        Ok(false)
+    }
+
     /// One reconciliation of the custody rows this incarnation holds, as the lifecycle sweep
     /// runs it.
     pub fn reconcile_custody(&self) -> CustodyReport {

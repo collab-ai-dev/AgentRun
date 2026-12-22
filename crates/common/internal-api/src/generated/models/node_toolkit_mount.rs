@@ -18,6 +18,9 @@ pub struct NodeToolkitMount {
     pub mode: models::NodeToolkitMountMode,
     #[serde(rename = "index")]
     pub index: u32,
+    /// The physical copy of the toolkit's image at the cell's durable origin (`objects/<digest>.<copy>`): a node that does not hold the image fetches it there before the start's admission.
+    #[serde(rename = "copy", skip_serializing_if = "Option::is_none")]
+    pub copy: Option<String>,
 }
 
 impl NodeToolkitMount {
@@ -36,6 +39,7 @@ impl NodeToolkitMount {
             path,
             mode,
             index,
+            copy: None,
         }
     }
 }

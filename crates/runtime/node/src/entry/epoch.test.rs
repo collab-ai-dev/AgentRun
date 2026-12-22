@@ -157,3 +157,36 @@ fn a_socket_that_closes_within_the_proof_s_settle_leaves_no_epoch_retiring() {
         assert_eq!(epoch_of(&node, *id), vec![2], "{id}");
     }
 }
+
+/// A network process whose serving a test sets.
+#[derive(Debug, Default)]
+struct WatchedNet {
+    unserved: std::sync::atomic::AtomicBool,
+}
+
+impl crate::subsystems::SessionActivity for WatchedNet {
+    fn has_open_session(&self, _sandbox: SandboxId) -> bool {
+        false
+    }
+
+    fn last_session_close_ms(&self, _sandbox: SandboxId) -> Option<i64> {
+        None
+    }
+
+    fn unserved(&self) -> bool {
+        self.unserved.load(Ordering::SeqCst)
+    }
+}
+
+#[test]
+fn a_network_process_unserved_past_its_grace_degrades_the_traffic_until_it_serves() {
+    let mut node = FakeNode::new();
+    let net = std::sync::Arc::new(WatchedNet::default());
+    node.sessions = Some(std::sync::Arc::clone(&net) as _);
+    node.restart();
+    assert!(!node.engine().traffic_degraded());
+    net.unserved.store(true, Ordering::SeqCst);
+    assert!(node.engine().traffic_degraded());
+    net.unserved.store(false, Ordering::SeqCst);
+    assert!(!node.engine().traffic_degraded());
+}

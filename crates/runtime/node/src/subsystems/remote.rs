@@ -39,7 +39,8 @@ pub const STEP_BOUND: Duration = Duration::from_secs(30 * 60);
 /// checkpoint directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteFile {
-    /// The object's content digest, as the origin names it.
+    /// The object's content digest, as the origin names it, or the key of its physical copy
+    /// there (`objects/<name>.<copy>`): the origin is read only at a copy.
     pub digest: String,
     /// The object's size in bytes.
     pub size: u64,

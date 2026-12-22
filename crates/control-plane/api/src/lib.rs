@@ -44,6 +44,7 @@ pub mod routes;
 pub mod server;
 pub mod service;
 pub mod store;
+pub mod targets;
 pub mod tickets;
 pub mod tools;
 pub mod transport;

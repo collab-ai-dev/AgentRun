@@ -6,14 +6,16 @@
 //! - `:hold-inbound` charges the guest's room as an offer under the migration for its ceiling;
 //!   `:release-inbound` gives it back.
 //! - `artifacts/{id}:hold` is the target's hold of the closure before the commit: it refuses a
-//!   CPU template the node has not qualified and an agent wire it does not restore. The closure's
-//!   bytes are read at the restore from the publication the handoff stored.
+//!   CPU template the node has not qualified and an agent wire it does not restore. The closure is
+//!   imported from the holders it names, and the hold is refused where none of them gives it. A
+//!   closure an import holds already is not imported again.
 //! - `artifacts/{id}:prefetch` is the target's fetch of a running handoff's round from the
 //!   source as its peer, at most 2 at once.
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use agentrun_error::ErrorExt as _;
 use agentrun_identity::{ArtifactId, OperationId, SandboxId, SemanticDigest};
 use agentrun_internal_api::models as internal;
 use agentrun_launch::SandboxDemand;
@@ -47,6 +49,7 @@ pub(crate) fn handoff_record(plan: &internal::HandoffPlan) -> Result<HandoffReco
         running,
         stop_timeout_secs,
         stopped_at_ms: 0,
+        running_deadline_ms: None,
     })
 }
 
@@ -203,16 +206,24 @@ pub(crate) async fn artifact_hold<D: Driver + 'static>(
         .context(IdentitySnafu { what: "artifact" })?;
     let flight = shared.holds.of(artifact);
     let _turn = flight.lock().await;
+    let imports = imports_of(&request, artifact, now);
+    let closure = imports.first().map(|import| (import.manifest, import.root));
     let already_held = shared
         .run(LaneKind::Reads, move |engine| {
-            Ok(engine.holds_artifact(&artifact))
+            if engine.holds_artifact(&artifact) {
+                return Ok(true);
+            }
+            match closure {
+                Some((manifest, root)) => Ok(engine.holds_import(&artifact, &manifest, &root)?),
+                None => Ok(false),
+            }
         })
         .await?;
-    // The closure comes from its holders over the peer transport, each tried in turn; where
-    // none answers (or none states a peer endpoint), the restore reads it from the origin.
+    // The closure comes from its holders over the peer transport, each tried in turn. Where none
+    // of them gives it, the hold is refused: the guest would leave for a node that cannot run
+    // it. Where none states a peer endpoint, the restore reads it from the origin.
     let (mut objects, mut bytes) = (0, 0);
-    if !already_held {
-        let imports = imports_of(&request, artifact, now);
+    if !already_held && !imports.is_empty() {
         let imported = shared
             .run(LaneKind::Mutations, move |engine| {
                 let holder = format!(
@@ -220,19 +231,18 @@ pub(crate) async fn artifact_hold<D: Driver + 'static>(
                     engine.identity().node_id(),
                     engine.identity().instance().uuid()
                 );
-                for mut import in imports {
+                first_holder(imports.into_iter().map(|mut import| {
                     import.holder.clone_from(&holder);
-                    match engine.import_from_peer(&import) {
-                        Ok(imported) => return Ok(Some(imported)),
-                        Err(error) => tracing::warn!(
+                    engine.import_from_peer(&import).map_err(|error| {
+                        tracing::warn!(
                             artifact = %import.artifact,
                             peer = %import.source.instance,
                             %error,
                             "the closure was not imported from a holder"
-                        ),
-                    }
-                }
-                Ok(None)
+                        );
+                        NodeApiError::from(error)
+                    })
+                }))
             })
             .await?;
         if let Some(imported) = imported {
@@ -249,6 +259,27 @@ pub(crate) async fn artifact_hold<D: Driver + 'static>(
             bytes,
         },
     ))
+}
+
+/// The first of `tries` that gave the closure; each is made only once the one before it failed.
+/// Where none did, the refusal is the first a retry may mend, so a holder out of reach does not
+/// turn another's busy answer into a final one. No try at all answers nothing.
+fn first_holder<T>(tries: impl IntoIterator<Item = Result<T>>) -> Result<Option<T>> {
+    let mut refusal: Option<NodeApiError> = None;
+    for tried in tries {
+        match tried {
+            Ok(given) => return Ok(Some(given)),
+            Err(error) => {
+                if refusal
+                    .as_ref()
+                    .is_none_or(|first| !first.is_retryable() && error.is_retryable())
+                {
+                    refusal = Some(error);
+                }
+            }
+        }
+    }
+    refusal.map_or(Ok(None), Err)
 }
 
 /// The most rounds a node fetches at once.

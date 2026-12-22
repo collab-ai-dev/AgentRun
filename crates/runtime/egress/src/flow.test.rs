@@ -403,6 +403,105 @@ async fn an_audited_policy_records_decisions_and_ends_without_payloads() {
     assert!(!text.contains("SSH-2.0"), "no record holds a payload");
 }
 
+/// The audit records of what `contexts` ran, each with the bytes its guest sent.
+async fn audited(
+    name: &str,
+    contexts: Vec<(FlowContext<FakeUpstream, FakeDns>, Vec<u8>)>,
+) -> Vec<serde_json::Value> {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("audit");
+    let log = Arc::new(crate::audit::AuditLog::open(&file, name, 1 << 20, 64).unwrap());
+    for (mut context, send) in contexts {
+        context.audit = Some(Arc::clone(&log));
+        let _ = run(context, &send).await;
+    }
+    // The writer ends once the last reference to the log is gone, which a task of a flow may
+    // still hold for a moment.
+    drop(log);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    std::fs::read_to_string(crate::audit::audit_path(&file, name))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn an_audited_decision_names_the_host_its_flow_claimed() {
+    const AUDITED: &str = r#"{"allow": {"mode": "rules", "rules": [
+        {"transport": "tcp", "domains": ["allowed.test"]},
+        {"transport": "tcp", "cidrs": ["192.0.2.100/32"]}
+    ]}, "deny": [], "audit": "metadata"}"#;
+    let http = |host: &str| {
+        format!("HEAD / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").into_bytes()
+    };
+    let records = audited(
+        "names",
+        vec![
+            (
+                flow_context(policy(AUDITED), Behavior::Http, "192.0.2.10:80", 8),
+                http("Allowed.Test"),
+            ),
+            (
+                flow_context(policy(AUDITED), Behavior::Http, "192.0.2.10:80", 8),
+                http("other.test"),
+            ),
+            (
+                flow_context(policy(AUDITED), Behavior::Http, "192.0.2.100:80", 8),
+                http("192.0.2.100"),
+            ),
+            (
+                flow_context(policy(AUDITED), Behavior::Echo, "192.0.2.10:443", 8),
+                client_hello(Some("allowed.test"), false),
+            ),
+            (
+                flow_context(policy(AUDITED), Behavior::Echo, "192.0.2.10:443", 8),
+                client_hello(Some("cover.test"), false),
+            ),
+        ],
+    )
+    .await;
+    let decisions = |protocol: &str, decision: &str| -> Vec<&serde_json::Value> {
+        records
+            .iter()
+            .filter(|r| {
+                r["event"] == "decision" && r["protocol"] == protocol && r["decision"] == decision
+            })
+            .collect()
+    };
+    let allowed = decisions("http", "allow");
+    assert_eq!(allowed.len(), 2, "{records:?}");
+    assert_eq!(
+        allowed[0]["name"], "allowed.test",
+        "an allowed request names its normalized host"
+    );
+    assert_eq!(allowed[0]["method"], "HEAD");
+    assert_eq!(allowed[0]["ip"], "192.0.2.10");
+    assert!(
+        allowed[1].get("name").is_none(),
+        "a request to an address literal claims no name: {:?}",
+        allowed[1]
+    );
+    let refused = decisions("http", "deny");
+    assert_eq!(refused.len(), 1, "{records:?}");
+    assert_eq!(
+        refused[0]["name"], "other.test",
+        "a refused request names the host it claimed"
+    );
+    let tls = decisions("tls", "allow");
+    assert_eq!(tls.len(), 1, "{records:?}");
+    assert_eq!(tls[0]["name"], "allowed.test");
+    assert_eq!(tls[0]["sni"], "allowed.test");
+    let cover = decisions("tls", "deny");
+    assert_eq!(cover.len(), 1, "{records:?}");
+    assert_eq!(cover[0]["sni"], "cover.test");
+    assert!(
+        cover[0].get("name").is_none(),
+        "a name the flow did not prove is its SNI alone: {:?}",
+        cover[0]
+    );
+}
+
 #[tokio::test]
 async fn the_export_port_is_served_by_the_worker_past_every_policy() {
     let mut context = flow_context(policy(POLICY), Behavior::Echo, "169.254.0.21:2048", 8);

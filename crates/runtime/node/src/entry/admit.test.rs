@@ -26,7 +26,7 @@ fn phase(node: &FakeNode, id: agentrun_identity::SandboxId) -> Option<AdmissionP
 }
 
 #[test]
-fn a_create_under_a_network_opens_an_admission_and_its_kill_retires_it() {
+fn a_create_under_a_network_opens_an_admission_and_its_kill_retires_it_and_removes_its_record() {
     let node = FakeNode::new();
     let id = sandbox();
     node.engine()
@@ -46,10 +46,93 @@ fn a_create_under_a_network_opens_an_admission_and_its_kill_retires_it() {
     assert_eq!(phase(&node, id), Some(AdmissionPhase::Open));
     node.engine().kill(id, mutation()).unwrap();
     assert!(node.network.open_of(id).is_empty());
-    assert_eq!(phase(&node, id), Some(AdmissionPhase::Retired));
     assert_eq!(
         *node.network.retired.lock(),
         vec![(admission.epoch, admission.mark)]
+    );
+    assert_eq!(
+        phase(&node, id),
+        None,
+        "no admission opens over an ended run's: its record goes with the run"
+    );
+}
+
+#[test]
+fn a_kill_of_a_paused_run_removes_the_record_its_pause_retired() {
+    let node = FakeNode::new();
+    let id = sandbox();
+    node.engine()
+        .create_with_options(node.boot_request(id), networked(DIGEST))
+        .unwrap();
+    node.engine().pause(id, pause()).unwrap();
+    assert_eq!(
+        phase(&node, id),
+        Some(AdmissionPhase::Retired),
+        "a resume's admission replaces the record"
+    );
+    node.engine().kill(id, mutation()).unwrap();
+    assert_eq!(phase(&node, id), None);
+    assert_eq!(node.network.retired.lock().len(), 1, "nothing is cut twice");
+}
+
+#[test]
+fn a_kill_whose_cut_is_refused_keeps_the_record_closing_and_a_restart_finishes_it() {
+    let node = FakeNode::new();
+    let id = sandbox();
+    node.engine()
+        .create_with_options(node.boot_request(id), networked(DIGEST))
+        .unwrap();
+    node.network
+        .refuse_cut
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    node.engine().kill(id, mutation()).unwrap();
+    assert_eq!(phase(&node, id), Some(AdmissionPhase::Closing));
+    node.network
+        .refuse_cut
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    super::reconcile_admissions(&node.engine().core);
+    assert_eq!(
+        phase(&node, id),
+        None,
+        "cut, and removed with its run ended"
+    );
+    assert_eq!(node.network.retired.lock().len(), 1);
+}
+
+#[test]
+fn a_restart_removes_the_retired_record_of_a_run_that_ended() {
+    let node = FakeNode::new();
+    let ended = sandbox();
+    let paused = sandbox();
+    for id in [ended, paused] {
+        node.engine()
+            .create_with_options(node.boot_request(id), networked(DIGEST))
+            .unwrap();
+    }
+    node.engine().pause(paused, pause()).unwrap();
+    // A record an earlier process left retired beside a row that ended.
+    let core = &node.engine().core;
+    let operation = agentrun_identity::OperationId::new_create();
+    assert!(super::close_admission(core, &operation, ended).unwrap());
+    node.engine().kill(ended, mutation()).unwrap();
+    let (_, left) = super::standing(core, &paused).unwrap().unwrap();
+    super::record_admission(
+        core,
+        &operation,
+        &crate::subsystems::EgressAdmission {
+            sandbox: ended,
+            ..left
+        },
+        AdmissionPhase::Retired,
+    )
+    .unwrap();
+    assert_eq!(phase(&node, ended), Some(AdmissionPhase::Retired));
+    super::reconcile_admissions(core);
+    assert_eq!(phase(&node, ended), None);
+    assert_eq!(
+        phase(&node, paused),
+        Some(AdmissionPhase::Retired),
+        "a paused run keeps the record its resume replaces"
     );
 }
 
@@ -205,6 +288,13 @@ fn stock_withholds_egress_and_its_take_opens_an_admission() {
         )
         .unwrap();
     assert!(node.network.open_of(id).is_empty(), "egress is withheld");
+    assert_eq!(phase(&node, id), None, "and no admission is recorded");
+    let generation = node.engine().get(id).unwrap().generation().0;
+    assert_eq!(
+        *node.network.bound.lock(),
+        vec![(id, generation, DIGEST.to_owned())],
+        "the stock is bound to its create's policy all the same"
+    );
     node.engine()
         .take_with(
             take(agentrun_identity::OperationId::new_create(), "k-withheld"),
@@ -212,6 +302,74 @@ fn stock_withholds_egress_and_its_take_opens_an_admission() {
         )
         .unwrap();
     assert_eq!(node.network.open_of(id).len(), 1);
+}
+
+#[test]
+fn a_restart_binds_stock_whose_egress_is_withheld_again() {
+    let mut node = FakeNode::new();
+    let id = sandbox();
+    node.engine()
+        .build_warm_with(
+            crate::WarmBuildRequest {
+                create: node.boot_request(id),
+                key: "k-restart".to_owned(),
+                network_open: false,
+            },
+            networked(DIGEST),
+        )
+        .unwrap();
+    let generation = node.engine().get(id).unwrap().generation().0;
+    node.restart();
+    assert_eq!(
+        *node.network.bound.lock(),
+        vec![
+            (id, generation, DIGEST.to_owned()),
+            (id, generation, DIGEST.to_owned())
+        ],
+        "the policy table is sealed to no binding at a start: the stock's is made again"
+    );
+    assert!(
+        node.network.open_of(id).is_empty(),
+        "and admitted to nothing"
+    );
+}
+
+#[test]
+fn stock_whose_binding_the_kernel_refuses_is_not_built() {
+    let node = FakeNode::new();
+    node.network
+        .refuse_bind
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let id = sandbox();
+    let refused = node.engine().build_warm_with(
+        crate::WarmBuildRequest {
+            create: node.boot_request(id),
+            key: "k-refused".to_owned(),
+            network_open: false,
+        },
+        networked(DIGEST),
+    );
+    assert!(refused.is_err());
+    assert!(node.engine().warm_index().list().is_empty());
+    assert_eq!(phase(&node, id), None);
+}
+
+#[test]
+fn stock_under_its_own_network_is_bound_by_its_admission_alone() {
+    let node = FakeNode::new();
+    let id = sandbox();
+    node.engine()
+        .build_warm_with(
+            crate::WarmBuildRequest {
+                create: node.boot_request(id),
+                key: "k-own".to_owned(),
+                network_open: true,
+            },
+            networked(DIGEST),
+        )
+        .unwrap();
+    assert_eq!(node.network.open_of(id).len(), 1);
+    assert!(node.network.bound.lock().is_empty());
 }
 
 #[test]
@@ -280,7 +438,11 @@ fn a_refused_open_fails_the_create_and_closes_its_admission() {
         agentrun_error::StatusCode::Internal(agentrun_error::InternalCode::NetworkUnavailable)
     );
     assert!(node.network.open_of(id).is_empty());
-    assert_eq!(phase(&node, id), Some(AdmissionPhase::Retired));
+    assert_eq!(
+        phase(&node, id),
+        None,
+        "closed, and removed with the start that left no run"
+    );
     // The kernel admits again: so does the node.
     node.network
         .refuse_admit
@@ -309,6 +471,7 @@ fn a_refused_cut_stays_closing_until_the_next_close_finishes_it() {
     let operation = agentrun_identity::OperationId::new_create();
     let binding = crate::NetworkBinding {
         policy_digest: DIGEST.to_owned(),
+        stated: None,
     };
     assert!(super::open_admission(core, &operation, id, 1, &binding, &[], None).is_err());
     assert_eq!(phase(&node, id), Some(AdmissionPhase::Closing));
@@ -360,4 +523,102 @@ fn a_start_with_a_nic_claims_a_pooled_process_and_its_slot_before_it_lends() {
     assert_eq!(node.host.returned_slots(), [12]);
     // An empty stock claims nothing.
     assert!(super::claim_pooled(core, &operation, id, 4, &spec).is_none());
+}
+
+#[test]
+fn a_row_keeps_the_network_as_its_binding_s_caller_stated_it() {
+    let node = FakeNode::new();
+    let id = sandbox();
+    let stated = crate::StatedNetwork(serde_json::json!({ "adapter_profile_version": 2 }));
+    let mut options = networked(DIGEST);
+    options.network = Some(crate::NetworkBinding {
+        policy_digest: DIGEST.to_owned(),
+        stated: Some(stated.clone()),
+    });
+    node.engine()
+        .create_with_options(node.boot_request(id), options)
+        .unwrap();
+    let row = crate::row_network(node.engine().get(id).unwrap().entry()).unwrap();
+    assert_eq!(row.policy_digest, DIGEST);
+    assert_eq!(row.revision, 1);
+    assert_eq!(row.stated, Some(stated));
+    // A binding of a digest alone states nothing, and a run with no network has no row network.
+    let bare = sandbox();
+    node.engine()
+        .create_with_options(node.boot_request(bare), networked(OTHER))
+        .unwrap();
+    let row = crate::row_network(node.engine().get(bare).unwrap().entry()).unwrap();
+    assert_eq!((row.policy_digest.as_str(), row.stated), (OTHER, None));
+    let plain = sandbox();
+    node.engine()
+        .create_with_options(node.boot_request(plain), crate::StartOptions::default())
+        .unwrap();
+    assert_eq!(
+        crate::row_network(node.engine().get(plain).unwrap().entry()),
+        None
+    );
+}
+
+#[test]
+fn an_open_admission_names_its_runs_slot_which_stands_while_the_run_holds_it() {
+    let mut node = FakeNode::new();
+    node.network
+        .lends_slots
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (runs, paused, ended) = (sandbox(), sandbox(), sandbox());
+    for id in [runs, paused, ended] {
+        node.engine()
+            .create_with_options(node.boot_request(id), networked(DIGEST))
+            .unwrap();
+    }
+    let generation = node.engine().get(runs).unwrap().generation().0;
+    let standing = |node: &FakeNode| crate::standing_slots(&node.engine().core.store);
+    assert_eq!(standing(&node).len(), 3);
+    node.engine().pause(paused, pause()).unwrap();
+    node.engine().kill(ended, mutation()).unwrap();
+    let expected = [crate::StandingSlot {
+        sandbox: runs,
+        generation,
+        slot: crate::testing::fake_slot(generation),
+    }];
+    assert_eq!(standing(&node), expected);
+    node.restart();
+    assert_eq!(standing(&node), expected);
+    // Resumed, the sandbox's new run holds a slot of its own.
+    node.engine().resume(paused, mutation()).unwrap();
+    let resumed = node.engine().get(paused).unwrap().generation().0;
+    let of_resumed = standing(&node)
+        .into_iter()
+        .find(|slot| slot.sandbox == paused)
+        .unwrap();
+    assert_eq!(of_resumed.generation, resumed);
+    assert_eq!(of_resumed.slot, crate::testing::fake_slot(resumed));
+}
+
+#[test]
+fn a_restart_ends_stock_whose_slot_was_lost_with_the_killed_process() {
+    for lost in [false, true] {
+        let mut node = FakeNode::new();
+        let id = sandbox();
+        node.engine()
+            .build_warm_with(
+                crate::WarmBuildRequest {
+                    create: node.boot_request(id),
+                    key: "k-lost".to_owned(),
+                    network_open: false,
+                },
+                networked(DIGEST),
+            )
+            .unwrap();
+        node.network
+            .lost_slots
+            .store(lost, std::sync::atomic::Ordering::SeqCst);
+        node.restart();
+        assert_eq!(node.engine().get(id).is_err(), lost, "lost: {lost}");
+        let taken = node.engine().take_with(
+            take(agentrun_identity::OperationId::new_create(), "k-lost"),
+            networked(DIGEST),
+        );
+        assert_eq!(taken.is_ok(), !lost, "lost: {lost}");
+    }
 }

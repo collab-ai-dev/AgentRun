@@ -37,6 +37,19 @@ pub trait Placer: Send + Sync + std::fmt::Debug + 'static {
         Vec::new()
     }
 
+    /// Counts one sandbox taken of `held`, stock of `tenant` the step answered, until its node
+    /// reports it gone: the replacement of a take goes where the take left the stock short.
+    fn stock_taken(&self, tenant: TenantId, held: &WarmHeld) {
+        let _ = (tenant, held);
+    }
+
+    /// Whether the operator's drain of `node` holds, as its live fact stream last stated; none
+    /// where the step holds no live stream of the node.
+    fn operator_drain(&self, node: &NodeKey) -> Option<bool> {
+        let _ = node;
+        None
+    }
+
     /// The facts of each node the step's view holds (liveness, free room, origins, holdings);
     /// none where the step reads no facts.
     fn node_facts(&self) -> Vec<Arc<NodeSnapshot>> {
@@ -82,6 +95,14 @@ impl<D: NodeDialer> Placer for WorkerPlacer<D> {
 
     fn warm_stock(&self, tenant: TenantId) -> Vec<WarmHeld> {
         self.worker.warm_stock(tenant)
+    }
+
+    fn stock_taken(&self, tenant: TenantId, held: &WarmHeld) {
+        self.worker.stock_taken(tenant, held);
+    }
+
+    fn operator_drain(&self, node: &NodeKey) -> Option<bool> {
+        self.worker.operator_drain(node)
     }
 
     fn node_facts(&self) -> Vec<Arc<NodeSnapshot>> {

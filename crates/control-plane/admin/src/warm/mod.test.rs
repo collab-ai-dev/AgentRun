@@ -140,6 +140,45 @@ async fn stock_under_a_key_no_resolution_names_is_retired_after_two_rounds() {
 }
 
 #[tokio::test]
+async fn the_stock_of_the_last_profile_a_tenant_removed_is_retired() {
+    let (rig, c) = rig_with(vec![profile("p1", "tpl", 1)]).await;
+    stock_on_node(&rig, "k1", 1);
+    rig.api.state.lock().listed.insert(
+        "k1".to_owned(),
+        vec![WarmStockListed {
+            sandbox_id: "o1".to_owned(),
+            node: "n1".to_owned(),
+            ready_age_secs: 5,
+            held_for_offer: false,
+        }],
+    );
+    c.round().await.unwrap();
+    c.round().await.unwrap();
+    assert!(
+        rig.api.state.lock().kills.is_empty(),
+        "its profile names it"
+    );
+    // The tenant removes its only profile.
+    let policies = Policies::default();
+    rig.store.state.lock().policy.warm_profiles = Vec::new();
+    let c = WarmController::new(
+        Arc::clone(&rig.ctx),
+        Arc::new(policies),
+        ProcessEpoch::new_v7(),
+    );
+    c.round().await.unwrap();
+    assert!(
+        rig.api.state.lock().kills.is_empty(),
+        "one round is no proof"
+    );
+    c.round().await.unwrap();
+    let kills = rig.api.state.lock().kills.clone();
+    assert_eq!(kills.len(), 1);
+    assert_eq!(kills[0].tenant_id, "tenant01");
+    assert_eq!(kills[0].sandbox_ids, vec!["o1".to_owned()]);
+}
+
+#[tokio::test]
 async fn a_failing_create_is_recorded_and_backed_off() {
     let (rig, c) = rig_with(vec![profile("p1", "tpl", 1)]).await;
     stock_on_node(&rig, "k1", 0);

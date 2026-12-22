@@ -238,6 +238,9 @@ pub fn kernel_cmdline(description: &VmDescription, base: &str, line: &BootLine) 
         args.push(format!("agentrun_root={root}"));
     }
     args.push(format!("agentrun_disk_atime={}", spec.disk_atime.as_str()));
+    if let Some(mib) = spec.dev_shm_mib {
+        args.push(format!("agentrun_dev_shm={mib}"));
+    }
     args.extend(layout.lower_args());
     if spec.runtime.os == GuestOs::Android {
         args.push("agentrun_android=1".to_string());

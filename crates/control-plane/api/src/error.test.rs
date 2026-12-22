@@ -90,6 +90,7 @@ fn a_peer_that_did_not_answer_is_unavailable() {
     let node = UnreachableSnafu {
         peer: Peer::Node("node-a".to_owned()),
         reason: "connection refused".to_owned(),
+        sent: false,
     }
     .build();
     assert_eq!(
@@ -105,6 +106,7 @@ fn a_peer_that_did_not_answer_is_unavailable() {
     let store = UnreachableSnafu {
         peer: Peer::Store,
         reason: "timeout".to_owned(),
+        sent: true,
     }
     .build();
     let answer = store.public_answer(OperationKind::Other);
@@ -134,4 +136,29 @@ fn configuration_failures_are_internal() {
     let e = ApiError::config("bad");
     assert_eq!(e.public_code(OperationKind::Other), PublicCode::Internal);
     assert!(e.to_string().contains("bad"));
+}
+
+#[test]
+fn a_call_that_never_left_or_met_a_recovery_began_nothing() {
+    let unreachable = |sent| {
+        UnreachableSnafu {
+            peer: Peer::Node("node-a".to_owned()),
+            reason: "gone".to_owned(),
+            sent,
+        }
+        .build()
+    };
+    assert!(unreachable(false).never_began());
+    assert!(!unreachable(true).never_began());
+    let answered = |code, retryable| ApiError::Answered {
+        peer: Peer::Node("node-a".to_owned()),
+        code,
+        message: String::new(),
+        retryable,
+        retry_after: None,
+        location: snafu::location!(),
+    };
+    assert!(answered(InternalErrorCode::OwnerUnavailable, true).never_began());
+    assert!(!answered(InternalErrorCode::OwnerUnavailable, false).never_began());
+    assert!(!answered(InternalErrorCode::LifecycleConflict, true).never_began());
 }

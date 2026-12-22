@@ -120,6 +120,22 @@ fn the_command_line_is_bounded_and_ordered() {
 }
 
 #[test]
+fn the_command_line_names_the_shared_memory_size_a_vm_asks_for() {
+    let mut spec = linux_spec("/c").unwrap();
+    let line = |spec: &agentrun_vmm_ir::VmSpec| {
+        let description = VmDescription::new(spec.clone()).unwrap();
+        kernel_cmdline(&description, "console=off", &BootLine::default()).unwrap()
+    };
+    assert!(!line(&spec).contains("agentrun_dev_shm"), "the guest's own");
+    spec.dev_shm_mib = Some(200);
+    let asked = line(&spec);
+    assert!(
+        asked.contains(" agentrun_disk_atime=noatime agentrun_dev_shm=200 agentrun_lower="),
+        "{asked}"
+    );
+}
+
+#[test]
 fn the_driver_renders_the_root_and_drops_any_the_base_names() {
     let description = VmDescription::new(linux_spec("/c").unwrap()).unwrap();
     // The default base names no root: the tools drive, the first, is the read-only root.

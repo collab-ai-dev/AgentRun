@@ -36,10 +36,17 @@ pub struct AppState {
     pub registry: &'static Registry,
 }
 
-/// The store API's router.
+/// The store API's router. Every request passes the edge: it runs under its ID (kept or
+/// minted, and echoed in the answer) and is counted and timed in the request series, which the
+/// state's registry exports with the event series.
 pub fn router(state: AppState) -> Router {
+    crate::metrics::register_edge(state.registry);
     routes::router()
         .layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT))
+        .layer(agentrun_telemetry::RequestLayer::new(
+            &crate::metrics::REQUESTS,
+            &crate::metrics::EVENTS,
+        ))
         .with_state(state)
 }
 
@@ -102,7 +109,7 @@ pub(crate) fn error(e: &StoreError) -> Response {
         code: e.wire_code(),
         message: e.to_string(),
         retryable: e.retryable(),
-        request_id: agentrun_identity::Uuid::now_v7(),
+        request_id: agentrun_telemetry::request_id_or_new().uuid(),
     };
     let mut response = json(status, &body);
     if e.retryable() {

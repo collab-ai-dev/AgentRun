@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 
 use crate::error::{DomainSnafu, EncodeSnafu, IdentitySnafu, NodeApiError, Result, StoreSnafu};
-use crate::start::{CREATE_WAIT, Native, PublicStart, public_network_binding};
+use crate::start::{CREATE_WAIT, Native, PublicStart, SizeAsk, public_network_binding};
 
 /// The node database's metadata key the profiles are kept under.
 const PROFILES_KEY: &str = "standalone_warm_profiles";
@@ -54,11 +54,12 @@ pub(crate) struct StoredProfile {
     pub(crate) updated_at_ms: u64,
 }
 
-/// What a profile's boot source names: its bare template and its size, where it names one.
+/// What a profile's boot source names: its bare template and its size, each dimension it
+/// leaves out being the template's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ProfileSource {
     template: String,
-    size: Option<Size>,
+    size: SizeAsk,
 }
 
 /// Checks a profile ID: 1 to 128 visible ASCII bytes, no `/`.
@@ -93,15 +94,8 @@ fn source_of(request: &public::WarmProfileRequest) -> Result<ProfileSource> {
     if boot.vcpus_resize.is_some() || boot.mem_resize.is_some() {
         return Err(NodeApiError::invalid("stock is never resizable"));
     }
-    let size = match (boot.vcpus, boot.mem_mib) {
-        (None, None) => None,
-        (Some(vcpus), Some(mem_mib)) => Some(Size::new(vcpus, mem_mib).context(DomainSnafu)?),
-        _ => {
-            return Err(NodeApiError::invalid(
-                "a boot names vcpus and mem_mib together or neither",
-            ));
-        }
-    };
+    let size = SizeAsk::new(boot.vcpus, boot.mem_mib);
+    size.alone()?;
     Ok(ProfileSource {
         template: boot.template.clone(),
         size,
@@ -178,12 +172,10 @@ fn engine_profile<D: Driver + 'static>(
 ) -> Result<WarmProfile> {
     let tenant = TenantId::parse(&stored.tenant_id).context(IdentitySnafu { what: "tenant" })?;
     let source = source_of(&stored.request)?;
-    let size = source
-        .size
-        .or_else(|| engine.template_size(&source.template))
-        .ok_or_else(|| {
-            NodeApiError::not_found(format!("template {} on this node", source.template))
-        })?;
+    let template = engine.template_size(&source.template);
+    let size = source.size.over(template)?.or(template).ok_or_else(|| {
+        NodeApiError::not_found(format!("template {} on this node", source.template))
+    })?;
     // A profile that names no network builds its stock under the node's default, and keys it
     // there: its take opens an admission.
     let named = stored
@@ -371,7 +363,8 @@ pub(crate) fn put<D: Driver + 'static>(
         )));
     }
     let source = source_of(&request)?;
-    if source.size.is_none() && engine.template_size(&source.template).is_none() {
+    // A size named in part is read over the template's, so only a size named whole needs none.
+    if source.size.alone()?.is_none() && engine.template_size(&source.template).is_none() {
         return Err(NodeApiError::not_found(format!(
             "template {} on this node",
             source.template

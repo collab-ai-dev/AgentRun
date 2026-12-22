@@ -448,8 +448,9 @@ impl FirecrackerDriver {
         }
     }
 
-    /// Claims a launched process for a VM: the leaf's limit, the OOM score, the drive links and
-    /// the owner manifest, in that order, before the VM is configured.
+    /// Claims a launched process for a VM: the leaf's limit, a resizable VM's vCPU cap, the OOM
+    /// score, the drive links and the owner manifest, in that order, before the VM is
+    /// configured.
     fn claim(
         &self,
         launched: Launched,
@@ -478,6 +479,17 @@ impl FirecrackerDriver {
             return Err(Box::new((
                 parts,
                 FirecrackerError::host("write the leaf's memory.max", error),
+            )));
+        }
+        // A resizable VM is built with more vCPUs than its size: its vCPU threads move into the
+        // leaf's child when the VM boots or loads, and the child holds them to the size from
+        // their first instruction. A VM whose cap is not written does not start.
+        if spec.boot.resizable()
+            && let Err(error) = self.host.set_vcpu_cap(&launched.leaf, spec.size.vcpus())
+        {
+            return Err(Box::new((
+                parts,
+                FirecrackerError::host("write the vCPU cap", error),
             )));
         }
         let priority = Priority::of(spec.priority, spec.size.vcpus());
@@ -2044,6 +2056,7 @@ impl Driver for FirecrackerDriver {
             .overhead
             .memory_max_bytes(spec.size.mem_mib(), spec.size.vcpus());
         let share = owed_share(spec.priority, spec.size.vcpus());
+        let cap = spec.boot.resizable().then(|| spec.size.vcpus());
         let api = ApiClient::new(run_dir.api_socket());
         let journal = read_journal(run_dir.path())
             .map_err(|error| DriverError::io("adopt", Disposition::NotApplied, error))?;
@@ -2095,6 +2108,14 @@ impl Driver for FirecrackerDriver {
             state.phase = phase;
             // A whole set a dead control process left is kept.
             self.settle_rounds(&inner, &mut state, "adopt")?;
+        }
+        // The cap is put back to the size the manifest records: a control process that ended
+        // between a cap's write and the record of its size left a cap of another size. A cap
+        // that cannot be written is logged and the VM is adopted.
+        if let Some(vcpus) = cap
+            && let Err(error) = self.host.set_vcpu_cap(&inner.leaf, vcpus)
+        {
+            tracing::warn!(backend_id = %inner.backend_id, %error, vcpus, "an adopted VM's vCPU cap was not written");
         }
         self.background
             .shares

@@ -168,7 +168,8 @@ fn read_proportional_set() -> Option<u64> {
 }
 
 /// Sets the proportional set size gauge where its last reading is older than its period at
-/// `now_ms`; a status answer calls it.
+/// `now_ms`. A status answer calls it on a serving worker, and the kernel walks the process's page
+/// tables for the reading, so a blocking thread takes it.
 pub fn refresh_proportional_set(now_ms: u64) {
     let last = PROPORTIONAL_SET_READ_AT.load(Ordering::Relaxed);
     if now_ms.saturating_sub(last) < PROPORTIONAL_SET_PERIOD_MS
@@ -178,10 +179,16 @@ pub fn refresh_proportional_set(now_ms: u64) {
     {
         return;
     }
-    if let Some(bytes) = read_proportional_set() {
-        METRICS
-            .proportional_set_bytes
-            .set(i64::try_from(bytes).unwrap_or(i64::MAX));
+    let read = || {
+        if let Some(bytes) = read_proportional_set() {
+            METRICS
+                .proportional_set_bytes
+                .set(i64::try_from(bytes).unwrap_or(i64::MAX));
+        }
+    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(serving) => drop(serving.spawn_blocking(read)),
+        Err(_) => read(),
     }
 }
 

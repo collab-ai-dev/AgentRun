@@ -80,6 +80,7 @@ fn the_deploy_example_s_sizes_are_the_node_s_defaults() {
     assert_eq!(c.machine, d.machine);
     assert_eq!(c.diagnostics, d.diagnostics);
     assert_eq!(c.warm, d.warm);
+    assert_eq!(c.metrics, d.metrics);
     assert_eq!(
         c.vmm.firecracker.runtime.platform,
         d.vmm.firecracker.runtime.platform

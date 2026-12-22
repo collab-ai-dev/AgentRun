@@ -1,12 +1,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::fs;
+use std::sync::atomic::Ordering;
 
 use agentrun_artifact_format::ObjectName;
 use agentrun_identity::ObjectDigest;
 use agentrun_node_store::NodeState;
 
 use super::{CondemnationMode, object_name_of, untrusted};
+use crate::metrics::METRICS;
 use crate::testing::{FakeNode, sandbox};
 
 fn name(bytes: &[u8]) -> String {
@@ -83,7 +85,93 @@ fn an_observed_condemnation_refuses_no_read() {
             vec![format!("blobs/{gone}")],
         )
         .unwrap();
+    // The read is counted as a touch, and as no refusal. Other tests touch and refuse too: the
+    // touches are read as a floor.
+    let touches = METRICS.condemned_object_touches_total.value();
     assert!(untrusted(&engine.core, [gone.as_str()]).unwrap().is_empty());
+    assert!(METRICS.condemned_object_touches_total.value() > touches);
+}
+
+#[test]
+fn the_condemnations_held_are_counted_once_each_and_across_a_restart() {
+    let mut node = FakeNode::new();
+    let held = |node: &FakeNode| node.engine().core.condemnations.load(Ordering::Acquire);
+    let hold = |node: &FakeNode, id: u64, mode: CondemnationMode| {
+        node.engine()
+            .hold_condemnation("drill", id, mode, vec![format!("blobs/{}", name(b"gone"))])
+            .unwrap();
+    };
+    assert_eq!(held(&node), 0);
+    hold(&node, 1, CondemnationMode::DryRun);
+    hold(&node, 2, CondemnationMode::Enforce);
+    hold(&node, 2, CondemnationMode::Enforce);
+    assert_eq!(held(&node), 2);
+    // A dry run touches nothing, an enforced one refuses: both reads name one object.
+    let (touches, refused) = (
+        METRICS.condemned_object_touches_total.value(),
+        METRICS.condemned_reads_refused_total.value(),
+    );
+    let gone = name(b"gone");
+    assert_eq!(
+        untrusted(&node.engine().core, [gone.as_str(), "sha256:other"]).unwrap(),
+        vec![gone.clone()]
+    );
+    assert!(METRICS.condemned_object_touches_total.value() > touches);
+    assert!(METRICS.condemned_reads_refused_total.value() > refused);
+    // The node database keeps them: a restarted node still refuses.
+    node.restart();
+    assert_eq!(held(&node), 2);
+    assert_eq!(
+        untrusted(&node.engine().core, [gone.as_str()]).unwrap(),
+        vec![gone.clone()]
+    );
+    assert!(node.engine().forget_condemnation("drill", 2).unwrap());
+    assert!(!node.engine().forget_condemnation("drill", 2).unwrap());
+    assert_eq!(held(&node), 0);
+    assert!(
+        untrusted(&node.engine().core, [gone.as_str()])
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// The collector tells the nodes the latest purged condemnation alone: one it gave up in the same
+/// round, and one purged while the node was away, go with it. A later one, and another origin's,
+/// stay.
+#[test]
+fn a_purged_condemnation_lets_every_earlier_one_of_its_origin_go() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let held = || {
+        engine
+            .condemnations()
+            .unwrap()
+            .into_iter()
+            .map(|c| (c.origin, c.id))
+            .collect::<Vec<_>>()
+    };
+    for (origin, id) in [
+        ("drill", 1),
+        ("drill", 2),
+        ("drill", 3),
+        ("drill", 4),
+        ("other", 1),
+    ] {
+        engine
+            .hold_condemnation(
+                origin,
+                id,
+                CondemnationMode::Observe,
+                vec![format!("blobs/{}", name(b"gone"))],
+            )
+            .unwrap();
+    }
+    assert!(engine.forget_condemnation("drill", 3).unwrap());
+    assert_eq!(
+        held(),
+        vec![("drill".to_owned(), 4), ("other".to_owned(), 1)]
+    );
+    assert_eq!(engine.core.condemnations.load(Ordering::Acquire), 2);
 }
 
 #[test]

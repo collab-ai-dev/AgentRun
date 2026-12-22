@@ -420,6 +420,8 @@ fn catalog(states: &[(&str, &str, internal::StoreToolkitState)]) -> internal::St
                 state: *state,
                 digest: Some(format!("sha256:{}", "c".repeat(64))),
                 size_bytes: Some(8192),
+                // The build of `kb` stored its image as a copy the catalog names.
+                copy: (*id == "kb").then(|| "0190d0b1000070008000000000000002".to_owned()),
                 ..internal::StoreToolkit::default()
             })
             .collect(),
@@ -456,6 +458,11 @@ fn a_create_s_toolkit_mounts_are_the_caller_s_ready_toolkits_in_order() {
         ]
     );
     assert_eq!(mounts[0].size_bytes, 8192);
+    // A mount carries the copy its toolkit's build stored: the origin is read only at a copy.
+    assert_eq!(
+        mounts.iter().map(|m| m.copy.as_deref()).collect::<Vec<_>>(),
+        [None, Some("0190d0b1000070008000000000000002")]
+    );
     let answer = |id: &str| {
         toolkit_mounts(tenant, &[mount(id, "/opt/x")], Some(&toolkits))
             .unwrap_err()

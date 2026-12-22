@@ -26,7 +26,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agentrun_identity::RequestId;
-use agentrun_telemetry::{REQUEST_ID_HEADER, request_id_from_header};
+use agentrun_telemetry::{InboundId, REQUEST_ID_HEADER, request_id_from_header};
 use agentrun_ticket::{
     Access, FORWARDED_AT_HEADER, FORWARDED_FOR_HEADER, FORWARDED_PROTO_HEADER,
     FORWARDED_SIGNATURE_HEADER, ForwardedMetadata, ForwardedScheme, ForwardingKey, OfflineVerifier,
@@ -47,7 +47,7 @@ use crate::checks::{self, connection_tokens};
 use crate::client::TrustedProxies;
 use crate::drain::{Drain, wait_phase};
 use crate::error::{ConnectionLimitSnafu, RequestError, SdkPortSnafu, TicketSnafu};
-use crate::metrics::{AnswerCode, ForwardOutcome, METRICS};
+use crate::metrics::{AnswerCode, EVENTS, ForwardOutcome, METRICS, REQUESTS};
 use crate::owner_client::{OwnerClients, Sent};
 use crate::owners::{Attempts, Candidate, ControlPlane, MAX_CANDIDATES, OwnerLookup};
 use crate::route::{
@@ -279,8 +279,13 @@ impl<C: ControlPlane> PublicIngress<C> {
         request: Request<Incoming>,
         peer: SocketAddr,
     ) -> Response<ProxyBody> {
-        let (request_id, _) = request_id_from_header(request.headers().get(REQUEST_ID_HEADER));
-        match self.serve(request, peer, request_id).await {
+        let started = std::time::Instant::now();
+        let (request_id, inbound) =
+            request_id_from_header(request.headers().get(REQUEST_ID_HEADER));
+        if inbound == InboundId::Replaced {
+            EVENTS.record_invalid_request_id();
+        }
+        let response = match self.serve(request, peer, request_id).await {
             Ok(response) => response,
             Err(error) => {
                 let code = error.data_plane_code();
@@ -288,7 +293,11 @@ impl<C: ControlPlane> PublicIngress<C> {
                 tracing::debug!(code = %code, error = %error, "answered a request");
                 error.answer(request_id).map(boxed)
             }
-        }
+        };
+        // Counted and timed at the answer's head: a relay's or a tunnel's life is not a
+        // request's duration.
+        REQUESTS.record(response.status().as_u16(), started.elapsed());
+        response
     }
 
     fn health(&self, parts: &http::request::Parts, host: &str) -> Option<Response<ProxyBody>> {

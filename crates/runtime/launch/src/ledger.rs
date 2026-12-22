@@ -606,6 +606,33 @@ impl CapacityLedger {
         Some(charge)
     }
 
+    /// A VMM kept charged to its exit runs its row's guest again: what it kept becomes the room
+    /// in flight of the row's step to `target`, with no check of the ceiling, so nothing takes
+    /// the room in between. `None`, with nothing changed, when the VMM keeps less than the step
+    /// adds.
+    pub fn readmit_exiting(
+        &mut self,
+        vmm: &BackendId,
+        sandbox: SandboxId,
+        target: Charge,
+    ) -> Option<AdmissionId> {
+        let kept = self.exiting_vmms.get(vmm).copied()?;
+        let current = self.rows.get(&sandbox).copied()?;
+        let added = target.saturating_sub(&current);
+        if added.is_zero() || !added.fits_within(&kept) {
+            return None;
+        }
+        let admission = self
+            .add_in_flight(InFlight {
+                sandbox,
+                room: added,
+                kind: InFlightKind::Step { target },
+            })
+            .ok()?;
+        self.release_exited(vmm);
+        Some(admission)
+    }
+
     fn add_exiting(&mut self, vmm: BackendId, charge: &Charge) -> Result<()> {
         if charge.is_zero() {
             return Ok(());

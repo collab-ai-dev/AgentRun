@@ -8,6 +8,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use agentrun_telemetry::ExportSection;
 use agentrun_ticket::{ForwardedScheme, IssuerKey, KeySet};
 use agentrun_tls::IdentityFiles;
 use ipnet::IpNet;
@@ -55,6 +56,9 @@ pub struct IngressConfig {
     /// The transport identity for `https` API servers and TLS owners.
     #[serde(default)]
     pub tls: Option<TlsConfig>,
+    /// The files the metrics are written to: once at exit, and every interval.
+    #[serde(default)]
+    pub metrics: ExportSection,
 }
 
 /// One ticket key.
@@ -246,6 +250,9 @@ impl IngressConfig {
         }
         if cp.lookup_timeout_ms == 0 {
             return refuse("control_plane.lookup_timeout_ms is above 0".to_owned());
+        }
+        if let Err(error) = self.metrics.settings() {
+            return refuse(format!("[metrics]: {error:?}"));
         }
         Ok(())
     }

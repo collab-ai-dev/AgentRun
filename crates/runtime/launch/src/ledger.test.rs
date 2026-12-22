@@ -615,3 +615,36 @@ fn a_plane_that_is_off_is_not_a_reached_ceiling() {
         "{refusal}"
     );
 }
+
+#[test]
+fn a_vmm_that_runs_its_guest_again_gives_its_row_the_room_it_kept() {
+    let mut ledger = CapacityLedger::new(ceiling_of(1));
+    let a = sandbox(1, 1);
+    let id = ledger
+        .admit_start(a, guest(), AdmitConditions::OPEN)
+        .unwrap();
+    ledger.commit(id).unwrap();
+    let paused = Charge::new(0, 0, 0, 4_096, 0);
+    ledger.set_row_charge(a, paused, Some(vmm(1))).unwrap();
+    assert!(ledger.readmit_exiting(&vmm(2), a, guest()).is_none());
+    assert!(ledger.readmit_exiting(&vmm(1), a, paused).is_none());
+    let more = guest().checked_add(&guest()).unwrap();
+    assert!(ledger.readmit_exiting(&vmm(1), a, more).is_none());
+    assert_eq!(
+        ledger.view().exiting,
+        guest().saturating_sub(&paused),
+        "a refusal changes nothing"
+    );
+    let admission = ledger.readmit_exiting(&vmm(1), a, guest()).unwrap();
+    // The room is held throughout: no start fits beside it.
+    let one = Charge::new(1, 1, 1, 0, 1);
+    assert!(
+        ledger
+            .admit_start(sandbox(1, 2), one, AdmitConditions::OPEN)
+            .is_err()
+    );
+    ledger.commit(admission).unwrap();
+    let view = ledger.view();
+    assert_eq!(view.committed, guest());
+    assert_eq!((view.exiting, view.admitting), (Charge::ZERO, Charge::ZERO));
+}

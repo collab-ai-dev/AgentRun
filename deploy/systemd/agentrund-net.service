@@ -1,8 +1,8 @@
 # The node's network process: owner ingress, the relay to guest agents, desktop routes and
 # ticket verification. It reads no secret and no store. A restart cuts connections and stalls no
-# guest, so it always restarts; its data-plane listener and channel socket outlive it in the
-# descriptor store. SIGHUP reloads the ticket keys; SIGUSR2 starts a hot upgrade, whose
-# candidate becomes the unit's main process (hence NotifyAccess=all).
+# guest, so it always restarts; its data-plane listener, channel socket and metrics listener
+# outlive it in the descriptor store. SIGHUP reloads the ticket keys; SIGUSR2 starts a hot
+# upgrade, whose candidate becomes the unit's main process (hence NotifyAccess=all).
 [Unit]
 Description=AgentRun node: the network process
 After=network-online.target systemd-sysusers.service systemd-tmpfiles-setup.service
@@ -20,8 +20,10 @@ Restart=always
 RestartSec=100ms
 TimeoutStopSec=60s
 WatchdogSec=20s
-# The data-plane listener and the channel socket.
-FileDescriptorStoreMax=2
+# The data-plane listener, the channel socket and the metrics listener; kept across a stop
+# too, so a restart an operator asks for leaves connections in the backlog.
+FileDescriptorStoreMax=3
+FileDescriptorStorePreserve=yes
 # Equal to capacity.components.network.memory_mib, which admission takes out of what the node
 # sells. MemoryMax holds network.ingress.max_node_connections sessions' buffers; lower that
 # limit rather than this one on a smaller host.

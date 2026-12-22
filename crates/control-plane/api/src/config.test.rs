@@ -112,6 +112,11 @@ fn the_rules_of_a_start_refuse() {
         (with("[e2b]\npath_prefix = \"/v1\"\n"), "prefix"),
         (with("[redis]\nurl = \"redis://x\"\nkey_prefix = \"bad prefix\"\n"), "key_prefix"),
         (with("[classes.gold]\n"), "class"),
+        (with("[metrics]\nexit_file = \"exit.prom\"\n"), "absolute"),
+        (
+            with("[metrics.periodic]\nfile = \"/run/now.prom\"\ninterval_secs = 9\n"),
+            "interval",
+        ),
     ];
     for (text, why) in cases {
         assert!(ServerConfig::parse(&text).is_err(), "not refused: {why}");
@@ -136,6 +141,20 @@ fn rate_limits_and_the_facade_parse() {
 }
 
 #[test]
+fn the_metrics_section_names_the_files_of_the_export() {
+    let none = ServerConfig::parse(MINIMAL).unwrap();
+    assert_eq!(none.metrics.settings().unwrap(), None);
+    let config = ServerConfig::parse(&with(
+        "[metrics]\nexit_file = \"/run/exit.prom\"\nperiodic = { file = \"/run/now.prom\" }\n",
+    ))
+    .unwrap();
+    let settings = config.metrics.settings().unwrap().unwrap();
+    assert!(settings.exit_snapshot);
+    assert_eq!(settings.exit_file, std::path::Path::new("/run/exit.prom"));
+    assert_eq!(settings.periodic.unwrap().interval_secs, 60);
+}
+
+#[test]
 fn a_reload_changes_tenants_nodes_and_secrets_only() {
     let running = ServerConfig::parse(MINIMAL).unwrap();
     let added = ServerConfig::parse(&with(
@@ -151,6 +170,9 @@ fn a_reload_changes_tenants_nodes_and_secrets_only() {
     rotated.reloadable_from(&running).unwrap();
     let scraper = ServerConfig::parse(&with("[metrics_scraper]\ntoken_file = \"/s\"\n")).unwrap();
     assert!(scraper.reloadable_from(&running).is_err());
+    let exported =
+        ServerConfig::parse(&with("[metrics]\nexit_file = \"/run/exit.prom\"\n")).unwrap();
+    assert!(exported.reloadable_from(&running).is_err());
     let sealing =
         ServerConfig::parse(&with("[toolkits]\nseal_key_file = \"/secrets/seal\"\n")).unwrap();
     assert!(

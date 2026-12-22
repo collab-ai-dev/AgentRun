@@ -96,6 +96,12 @@ pub(crate) fn stock_key(entry: &SandboxEntry) -> Option<String> {
         .filter(|key| !key.is_empty())
 }
 
+/// Whether a row is stock no take has handed to a caller yet: building, idle or frozen. It is
+/// its tenant's sandbox, and no listing or read of the tenant's shows it.
+pub fn is_stock(entry: &SandboxEntry) -> bool {
+    stock_key(entry).is_some()
+}
+
 /// The `warm` section of a row, where it names one.
 fn warm_section(entry: &SandboxEntry) -> Option<WarmSection> {
     let section = entry.record.warm.as_ref()?;
@@ -712,9 +718,16 @@ impl<D: Driver + 'static> Engine<D> {
             )
             .map_err(destroy)?
             .ok_or_else(|| destroy(EngineError::invalid("a take's intent wrote no row")))?;
+        // The caller's environment over the map the stock was booted under (its start's own,
+        // which its boot record holds): what a boot of the template delivers such a create.
+        let mut environment = crate::entry::disk_pause::BootRecord::of(&entry.record)
+            .map_err(destroy)?
+            .and_then(|boot| boot.environment)
+            .unwrap_or_default();
+        environment.extend(options.environment.clone());
         let key = format!("{operation}:application");
         core.guest
-            .restart_application(&target, &key, &options.environment, deadline)
+            .restart_application(&target, &key, &environment, deadline)
             .map_err(|error| {
                 destroy(EngineError::WarmNotReady {
                     sandbox,
@@ -734,7 +747,7 @@ impl<D: Driver + 'static> Engine<D> {
             &format!("{operation}:envd:defaults"),
             deadline,
         )
-        .unwrap_or_else(|| options.environment.clone());
+        .unwrap_or(environment);
         let taken = crate::envd::deliver_defaults(
             core.guest.as_ref(),
             &target,
@@ -1134,7 +1147,7 @@ impl<D: Driver + 'static> Engine<D> {
     }
 
     /// States the node's warm stock in its gauges: idle stock no offer holds, stock being
-    /// built, and the tenants' keys any of it is of. The warm tick calls it.
+    /// built, the tenants' keys any of it is of, and the takes in flight.
     pub fn note_warm_stock(&self) {
         let counts = self.core.stock.counts();
         let (ready, creating) = counts
@@ -1146,6 +1159,9 @@ impl<D: Driver + 'static> Engine<D> {
         METRICS.warm_ready.set(gauge(ready));
         METRICS.warm_creating.set(gauge(creating));
         METRICS.warm_keys.set(gauge(counts.len()));
+        METRICS
+            .warm_takes_in_flight
+            .set(gauge(self.core.stock.takes_in_flight()));
     }
 
     /// The profiles of stock the node keeps by itself (a standalone node's own warm pools). A
@@ -1327,6 +1343,19 @@ impl<D: Driver + 'static> Engine<D> {
                 && let Err(error) = core.network.close_egress(entry.sandbox_id)
             {
                 tracing::warn!(sandbox = %entry.sandbox_id, %error, "stock's egress did not close");
+            }
+            // Stock whose egress is withheld holds no admission to restate: its binding is
+            // made again here. One the kernel refuses leaves the slot denied until a take
+            // binds it.
+            if !warm.network_open
+                && let Some(binding) = crate::entry::admit::binding_of(&entry)
+                && let Err(error) = core.network.bind(
+                    entry.sandbox_id,
+                    entry.record.execution_generation.0,
+                    &binding.policy_digest,
+                )
+            {
+                tracing::warn!(sandbox = %entry.sandbox_id, %error, "stock was not bound to its policy again");
             }
             let charge = core.with_book(|book| book.charge_of(&entry));
             core.stock.insert(

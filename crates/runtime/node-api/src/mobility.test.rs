@@ -1,9 +1,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use agentrun_error::ErrorExt as _;
 use agentrun_internal_api::models as internal;
 use serde_json::json;
 
-use super::{HoldFlights, handoff_plan, handoff_record};
+use super::{HoldFlights, first_holder, handoff_plan, handoff_record};
+use crate::error::NodeApiError;
 
 fn plan(mode: serde_json::Value) -> internal::HandoffPlan {
     serde_json::from_value(json!({
@@ -97,6 +99,36 @@ fn a_hold_imports_from_each_holder_that_states_a_peer_endpoint() {
         super::imports_of(&open, artifact, 1_000_000)[0].deadline_unix_millis,
         1_000_000 + super::IMPORT_MOST_MS
     );
+}
+
+#[test]
+fn a_closure_no_holder_gives_is_refused_as_the_first_answer_a_retry_may_mend() {
+    let busy = || {
+        NodeApiError::refused(
+            agentrun_error::InternalCode::ArtifactUnavailable,
+            "the holder is busy",
+        )
+    };
+    let undialed = || NodeApiError::unsupported("this node dials no peer");
+    assert_eq!(first_holder([Ok(1)]).unwrap(), Some(1));
+    assert_eq!(first_holder([Err(undialed()), Ok(2)]).unwrap(), Some(2));
+    // A holder past the one that gave it is never asked.
+    let asked = std::cell::Cell::new(0);
+    let tries = [Some(3), Some(4)].into_iter().map(|given| {
+        asked.set(asked.get() + 1);
+        given.ok_or_else(busy)
+    });
+    assert_eq!(first_holder(tries).unwrap(), Some(3));
+    assert_eq!(asked.get(), 1);
+
+    let refused = first_holder::<u8>([Err(undialed()), Err(busy())]).unwrap_err();
+    assert!(refused.is_retryable(), "{refused}");
+    let refused = first_holder::<u8>([Err(busy()), Err(undialed())]).unwrap_err();
+    assert!(refused.is_retryable(), "{refused}");
+    let refused = first_holder::<u8>([Err(undialed())]).unwrap_err();
+    assert!(!refused.is_retryable(), "{refused}");
+    // No holder to dial is no refusal: the restore reads the origin.
+    assert_eq!(first_holder::<u8>([]).unwrap(), None);
 }
 
 #[test]

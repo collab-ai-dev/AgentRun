@@ -187,12 +187,14 @@ pub fn toolkit_mounts(
         let catalog = catalog.ok_or_else(|| {
             ApiError::refused(PublicCode::Internal, "no toolkit catalog was read")
         })?;
-        let (_, digest, size_bytes) =
+        let (stored, digest, size_bytes) =
             crate::resources::usable_toolkit(catalog, tenant, &mount.toolkit)?;
         mounts.push(internal::NodeToolkitMount {
             toolkit: mount.toolkit.clone(),
             digest: digest.to_owned(),
             size_bytes,
+            // The copy the build stored: a node that did not build the image fetches it there.
+            copy: stored.copy.clone(),
             path: mount.path.clone(),
             mode: match mount.mode {
                 Some(mode) => same_shape("toolkit mount mode", &mode)?,
@@ -392,7 +394,7 @@ impl CreateBoundary {
 
     /// Creates a sandbox for `caller` and answers its record once the guest is ready.
     pub async fn create(
-        &self,
+        self: &Arc<Self>,
         caller: &TenantCaller,
         request: public::CreateSandboxRequest,
     ) -> Result<public::Sandbox> {
@@ -411,7 +413,7 @@ impl CreateBoundary {
     /// [`Self::create`] as `mode` says: an ordinary create (which takes stock first where it can),
     /// or a build of warm stock under its operation and key.
     async fn create_as(
-        &self,
+        self: &Arc<Self>,
         caller: &TenantCaller,
         mut request: public::CreateSandboxRequest,
         mode: warm::CreateMode,
@@ -1437,6 +1439,7 @@ impl CreateBoundary {
             agentrun_internal_api::boundary::from_slice(&placed.record).map_err(|error| {
                 ApiError::Unreachable {
                     peer: crate::error::Peer::Node(placed.node.node_id.to_string()),
+                    sent: true,
                     reason: format!("the ready record does not decode: {error}"),
                     location: snafu::location!(),
                 }

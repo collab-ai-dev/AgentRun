@@ -24,6 +24,26 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, path: &str) 
 }
 
 #[tokio::test]
+async fn a_listener_bound_before_the_process_serves_the_registry() {
+    REGISTRY.register(&SCRAPES);
+    let kept = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = kept.local_addr().unwrap();
+    // A connection made before the process serves waits in the kept listener's backlog.
+    let early = tokio::net::TcpStream::connect(address).await.unwrap();
+    let listener = MetricsListener::from_tcp(kept, &REGISTRY).unwrap();
+    assert_eq!(listener.local_address(), &MetricsAddress::Tcp(address));
+    let (stop, stopped) = oneshot::channel::<()>();
+    let server = tokio::spawn(listener.serve(async {
+        let _ = stopped.await;
+    }));
+    let answer = exchange(early, "/metrics").await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(answer.contains("agentrun_test_scrapes_total "), "{answer}");
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn a_tcp_listener_serves_the_registry() {
     REGISTRY.register(&SCRAPES);
     SCRAPES.add(3);

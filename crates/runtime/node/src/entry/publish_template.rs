@@ -138,6 +138,13 @@ pub struct LayerReport {
 /// What a publication's disk work asks of its host: the confined child, the writable disk's
 /// builder and the durable origin.
 pub trait PublishTools: Send + Sync {
+    /// Whether these tools can build a version's writable disk on this host, proven with files
+    /// under `dir`. Asked before the guest is frozen: a host that cannot is the publication's
+    /// refusal, and costs the guest nothing. Tools that need no proof answer yes.
+    fn check_disk_builder(&self, _dir: &Path) -> std::result::Result<(), BoxError> {
+        Ok(())
+    }
+
     /// Encodes the cut `plan` names: the layer's tar stream at `out` and the direct subtrees'
     /// stream at `direct_out`, both new files.
     fn encode_layer(
@@ -286,6 +293,23 @@ fn decode_document(bytes: &[u8]) -> Result<DiskChainDocument> {
         .map_err(|error| unavailable(format!("a source chain document does not decode: {error}")))
 }
 
+/// Whether the sandbox of `record` booted the version `source` names: its row names the
+/// version's artifact, or the template identity it froze at its create has the version's root.
+/// A node-configured template is named by its own name on its node, so a sandbox of one names
+/// no artifact: the root it booted is what says which version it is.
+fn booted(record: &agentrun_node_store::SandboxRecord, source: &RegisteredRoot) -> bool {
+    if record.start.template_version.as_deref() == Some(source.template.artifact.as_str()) {
+        return true;
+    }
+    let root = source.template.manifest.to_string();
+    record
+        .template_identity
+        .as_ref()
+        .and_then(|identity| identity.value().get("root"))
+        .and_then(serde_json::Value::as_str)
+        == Some(root.as_str())
+}
+
 /// The source's root as its documents name it, and where the node holds each layer decoded.
 fn source_root(data_dir: &Path, source: &RegisteredRoot) -> Result<SourceRoot> {
     let root = decode_document(&source.root)?;
@@ -347,9 +371,7 @@ impl<D: Driver + 'static> Engine<D> {
         let entry = live_row(core, sandbox)?;
         check_accepts(&entry, Command::Snapshot)?;
         check_run(&entry, order.mutation.run)?;
-        if entry.record.start.template_version.as_deref()
-            != Some(order.source.template.artifact.as_str())
-        {
+        if !booted(&entry.record, &order.source) {
             return Err(EngineError::invalid(format!(
                 "sandbox {sandbox} did not boot version {}",
                 order.source.template.artifact
@@ -391,6 +413,11 @@ impl<D: Driver + 'static> Engine<D> {
         let _ = std::fs::remove_dir_all(&work);
         std::fs::create_dir_all(&work).map_err(io("create a publication's directory", &work))?;
         let _work = WorkDir(work.clone());
+        tools.check_disk_builder(&work).map_err(|error| {
+            unsupported(format!(
+                "a template publication on this node, which cannot build the version's writable disk: {error}"
+            ))
+        })?;
         let cut = self.frozen_cut(sandbox, operation, &source)?;
         kp::kp_tp4(&operation);
         let layer = work.join("layer.tar");
@@ -459,11 +486,13 @@ impl<D: Driver + 'static> Engine<D> {
                     let manifest = manifest_by_digest(&order.source, &digest)?;
                     uploads.keep(&manifest)?;
                     lower_manifests.push(manifest.clone());
+                    // A kept layer's objects are its source's, written under whatever its own
+                    // publication asked: this one states no compression for it.
                     published_images.push(published_image(
                         internal::PublishedImageRole::Lower,
                         &digest.to_string(),
                         internal::TemplateFilesystem::Erofs,
-                        Some(order.compression),
+                        None,
                     ));
                     layer_digests.push(digest);
                 }

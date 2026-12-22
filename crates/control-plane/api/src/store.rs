@@ -42,6 +42,7 @@ pub fn refusal_of(peer: Peer, reply: &PeerReply) -> ApiError {
         },
         Err(_) => ApiError::Unreachable {
             peer,
+            sent: true,
             reason: format!("a {} answer whose body is not an error body", reply.status),
             location: snafu::location!(),
         },
@@ -53,6 +54,7 @@ pub fn decode_reply<T: Validated + DeserializeOwned>(peer: Peer, reply: &PeerRep
     agentrun_internal_api::boundary::from_slice(&reply.body).map_err(|error| {
         ApiError::Unreachable {
             peer,
+            sent: true,
             reason: format!("the answer does not decode: {error}"),
             location: snafu::location!(),
         }
@@ -128,7 +130,8 @@ impl StoreClient {
             .await
             .map_err(|no| ApiError::Unreachable {
                 peer: Peer::Store,
-                reason: no.0,
+                sent: no.sent(),
+                reason: no.to_string(),
                 location: snafu::location!(),
             })
     }

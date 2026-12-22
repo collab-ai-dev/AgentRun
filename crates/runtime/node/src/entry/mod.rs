@@ -74,12 +74,15 @@ use agentrun_identity::{
 use agentrun_node_store::{ExpiryAction, NodeState, SandboxEntry, ServedFrom};
 use agentrun_vmm_driver::Driver;
 
-pub use admit::NetworkBinding;
+pub use admit::{
+    NetworkBinding, RowNetwork, StandingBinding, StandingSlot, StatedNetwork, row_network,
+    standing_bindings, standing_slots,
+};
 pub use archive::{ArchiveOwner, ArchivePlan, ArchiveReport, ArchiveStage};
 pub use cancel::CancelOutcome;
 pub use condemn::{CondemnationMode, HeldCondemnation};
 pub use custody::{CUSTODY_PAGE, CustodyPhase, CustodyReport, STALE_IMPORT, Settlement, UNADOPTED};
-pub use diagnostics::{DiagnosticsAsk, DrainReport};
+pub use diagnostics::{DiagnosticsAsk, DrainReport, row_diagnostics};
 pub use disk_settle::DiskSettleReport;
 pub use environment::{
     ApplicationRestartRequest, ApplicationView, EnvironmentChange, EnvironmentUpdate,
@@ -127,7 +130,7 @@ pub use toolkits::{ToolkitImageRef, ToolkitMode, ToolkitMount, ToolkitStart};
 pub use unarchive::{DiscardOutcome, FenceOutcome, RestoreStatus};
 pub use warm::{
     StockBuild, TakeRequest, WarmBuildRequest, WarmFailure, WarmKillOutcome, WarmProbeReport,
-    WarmProfile,
+    WarmProfile, is_stock,
 };
 
 pub(crate) use kill::end_run;
@@ -351,6 +354,8 @@ pub struct StartOptions {
     /// An archived restore installs the checkpoint and keeps the sandbox paused (a paused
     /// handoff's target).
     pub activation_pause: bool,
+    /// The running deadline a moved run keeps, Unix milliseconds; none starts the run's TTL now.
+    pub deadline_ms: Option<i64>,
     /// The recording of the guest's diagnostics the create asks for; none records nothing.
     pub diagnostics: Option<DiagnosticsAsk>,
     /// The start's toolkit mounts and export path, served over the native network.
@@ -552,6 +557,14 @@ impl SandboxView {
         self.entry.state
     }
 
+    /// Whether a boot of the row launches an application: its template declares one.
+    pub fn boots_application(&self) -> bool {
+        crate::entry::disk_pause::BootRecord::of(&self.entry.record)
+            .ok()
+            .flatten()
+            .is_some_and(|boot| boot.application.is_some())
+    }
+
     /// The stock key of stock not yet taken; none for any other sandbox.
     pub fn warm_key(&self) -> Option<String> {
         crate::entry::warm::stock_key(&self.entry)
@@ -700,9 +713,9 @@ impl<D: Driver + 'static> Engine<D> {
     }
 
     /// Whether an execution of this node holds the remote process's backings of the run of
-    /// `sandbox` at `execution`: the run opened them and has not given them back (a start or a
-    /// restore holds them before its row runs), or its row runs at that generation (a run a
-    /// restart adopted).
+    /// `sandbox` at `execution`: the run opened them, or a restart adopted its VMM, and has not
+    /// given them back (a start or a restore holds them before its row runs, a handoff's held
+    /// VM while its row is paused), or its row runs at that generation.
     pub fn holds_backings(&self, sandbox: SandboxId, execution: u64) -> bool {
         if self
             .core

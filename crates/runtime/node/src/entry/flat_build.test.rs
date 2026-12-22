@@ -441,7 +441,7 @@ fn a_checkpoint_whose_chain_its_publication_encoded_from_its_image_is_linked_at_
         1
     );
     // The disk guard never evicts an image another name links.
-    // (An idle empty base of the length may go; the linked image stays.)
+    // (The empty base of the length allocates nothing and stays too.)
     let evicted = engine.core.flat.evict(linked.dev(), u64::MAX);
     assert!(!evicted.images.contains(&offer.id));
     assert!(

@@ -206,3 +206,83 @@ fn a_closure_whose_objects_cannot_be_fetched_or_whose_record_lies_is_not_held() 
     let error = hold_served(core, &closure, tenant(), u64::MAX).unwrap_err();
     assert!(matches!(error, EngineError::Subsystem { .. }), "{error:?}");
 }
+
+/// Every object the chains of `closure` name, each with its size.
+fn named(closure: &ServedClosure) -> Vec<(ObjectName, u64)> {
+    let memory = closure.memory.as_ref().unwrap();
+    let memory = MemoryChainDocument::decode(memory.manifest.as_bytes()).unwrap();
+    let disk = DiskChainDocument::decode(closure.disks[0].chain.manifest.as_bytes()).unwrap();
+    let mut objects: Vec<(ObjectName, u64)> =
+        agentrun_publication::memory::document_objects(memory.document())
+            .into_iter()
+            .map(|object| (object.name, object.size))
+            .chain(
+                disk.document()
+                    .lowers
+                    .iter()
+                    .map(|layer| (layer.name, layer.encoded_size)),
+            )
+            .collect();
+    objects.sort();
+    objects.dedup();
+    objects
+}
+
+/// Puts the object `name` of `closure` from where the fake origin holds it into `dir`, and takes
+/// it from the origin.
+fn hold_only_in(node: &FakeNode, closure: &ServedClosure, name: ObjectName, dir: &Path) {
+    let key = crate::entry::remote::granted_key(&closure.grants, name);
+    let from = node.remote.objects.lock().remove(&key).unwrap();
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::copy(from, dir.join(name.to_string())).unwrap();
+}
+
+#[test]
+fn a_closure_imported_from_a_peer_is_held_from_the_node_s_own_stores_and_asks_no_origin() {
+    let hydrated = tempfile::tempdir().unwrap();
+    let hydration = hydrated.path().to_path_buf();
+    let node = FakeNode::with(Default::default(), |settings| {
+        settings.hydration_dirs = vec![hydration.clone()];
+    });
+    let origin = tempfile::tempdir().unwrap();
+    let (closure, store) = served(&node, origin.path());
+    let core = &node.engine().core;
+    // A handoff stored nothing in the origin: the grants name copies it never had. What the
+    // import installed and a round filled is all there is.
+    let installed = core.installed_dir().join("objects");
+    let objects = named(&closure);
+    for (n, (name, _)) in objects.iter().enumerate() {
+        let dir = if n == 0 { &hydration } else { &installed };
+        hold_only_in(&node, &closure, *name, dir);
+    }
+    assert!(node.remote.objects.lock().is_empty());
+    let held = hold_served(core, &closure, tenant(), u64::MAX).unwrap();
+    assert!(agentrun_publication::memory::holds_whole(&store, held.memory.unwrap(), 0).unwrap());
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 0);
+    // What the store holds stands without the store it was linked from.
+    std::fs::remove_dir_all(&installed).unwrap();
+    for (name, size) in &objects {
+        assert!(store.holds(name, *size), "{name}");
+    }
+}
+
+#[test]
+fn only_what_no_store_of_the_node_holds_whole_is_fetched_from_the_origin() {
+    let node = FakeNode::new();
+    let origin = tempfile::tempdir().unwrap();
+    let (closure, store) = served(&node, origin.path());
+    let core = &node.engine().core;
+    let installed = core.installed_dir().join("objects");
+    let objects = named(&closure);
+    let (torn, _) = objects[0];
+    for (name, _) in &objects[1..] {
+        hold_only_in(&node, &closure, *name, &installed);
+    }
+    // A file of another length is not the object: the origin gives it.
+    std::fs::write(installed.join(torn.to_string()), b"torn").unwrap();
+    hold_served(core, &closure, tenant(), u64::MAX).unwrap();
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 1);
+    for (name, size) in &objects {
+        assert!(store.holds(name, *size), "{name}");
+    }
+}

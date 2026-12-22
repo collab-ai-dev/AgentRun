@@ -9,7 +9,9 @@ mod support;
 use agentrun_identity::{OperationId, SandboxId, SemanticDigest, Uuid};
 use agentrun_internal_api::models as internal;
 use agentrun_internal_api::validate::Validated;
+use agentrun_launch::Charge;
 use agentrun_node::SnapshotRequest;
+use agentrun_node::subsystems::StartAssembly as _;
 use http::StatusCode;
 use serde_json::{Value, json};
 use support::{CONTROL, TEMPLATE, TestNode, call, tenant};
@@ -128,6 +130,39 @@ fn now_ms() -> i64 {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_moved_run_keeps_its_deadline_and_the_ttl_its_next_run_starts_with() {
+    let node = TestNode::new();
+    let router = node.router();
+    let artifact = snapshot(&node);
+    let sandbox = SandboxId::standalone_create(tenant(), node.tag());
+    let now = now_ms();
+    let mut body = restore_body(&node, &artifact, 1, now + 300_000);
+    // A third of its 600 s are left of the run the move stopped.
+    let deadline = now + 200_000;
+    body["expiry"] = json!("inherited");
+    body["expires_at"] = json!(deadline);
+    valid::<internal::NodeRestoreRequest>(&body);
+    let restored = call(
+        &router,
+        "POST",
+        &verb(&sandbox, "restore"),
+        Some(CONTROL),
+        &[],
+        Some(body),
+    )
+    .await;
+    assert_eq!(restored.status, StatusCode::OK, "{:#}", restored.body);
+    assert_eq!(
+        restored.body["effective_lifecycle"]["ttl_secs"], 600,
+        "a move changes no lifecycle"
+    );
+    assert_eq!(
+        restored.body["expires_at"], deadline,
+        "the deadline is kept"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_archived_resume_restores_at_its_tenancy_and_its_status_and_fence_answer() {
     let node = TestNode::new();
     let router = node.router();
@@ -212,6 +247,120 @@ async fn an_archived_resume_restores_at_its_tenancy_and_its_status_and_fence_ans
     )
     .await;
     assert_ne!(refused.status, StatusCode::OK, "{:#}", refused.body);
+}
+
+/// The cell's side of a start's policy reads: it keeps one content, and records what was asked.
+#[derive(Debug)]
+struct Contents {
+    catalog: agentrun_node::policies::PolicyCatalog,
+    kept: internal::NetworkPolicyDocument,
+    asked: parking_lot::Mutex<Vec<String>>,
+}
+
+type Synced<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>;
+
+impl agentrun_node_api::PolicySync for Contents {
+    fn sync<'a>(
+        &'a self,
+        _place: &'a agentrun_node::policies::SyncPlace,
+        _tenant: agentrun_identity::TenantId,
+        _required: Vec<internal::NetworkPolicyReference>,
+        _deadline: tokio::time::Instant,
+    ) -> Synced<'a> {
+        Box::pin(async { Err("no version is asked here".to_owned()) })
+    }
+
+    fn content<'a>(
+        &'a self,
+        _tenant: agentrun_identity::TenantId,
+        digest: &'a str,
+        _deadline: tokio::time::Instant,
+    ) -> Synced<'a> {
+        Box::pin(async move {
+            self.asked.lock().push(digest.to_owned());
+            self.catalog
+                .insert_document(digest, &self.kept)
+                .map(drop)
+                .map_err(|error| error.to_string())
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_binds_the_network_its_checkpoint_s_run_was_bound_to() {
+    let catalog = agentrun_node::policies::PolicyCatalog::in_memory();
+    let kept: internal::NetworkPolicyDocument = serde_json::from_value(json!({
+        "allow": {"mode": "rules", "rules": [{"transport": "tcp", "cidrs": ["10.0.0.0/8"]}]},
+        "deny": []
+    }))
+    .unwrap();
+    let inline = agentrun_node::policies::canonical(&kept)
+        .unwrap()
+        .digest()
+        .to_string();
+    let cell = std::sync::Arc::new(Contents {
+        catalog: catalog.clone(),
+        kept,
+        asked: parking_lot::Mutex::default(),
+    });
+    let (held, sync) = (catalog.clone(), std::sync::Arc::clone(&cell));
+    let node = TestNode::build(
+        move |engine, api| {
+            engine.max_network_slots = 64;
+            engine.ceiling = Charge::new(64, 1_000_000, 10_000_000, 100_000_000, 64);
+            api.native_network = true;
+            api.policies = Some(held);
+            api.policy_sync = Some(sync);
+        },
+        true,
+    );
+    let router = node.router();
+    let artifact = snapshot(&node);
+    let restore = |inline_digest: &str| {
+        let sandbox = SandboxId::standalone_create(tenant(), node.tag());
+        let mut body = restore_body(&node, &artifact, 2, now_ms() + 300_000);
+        body["restore_spec"]["effective_network"]["policy"]["inline_digest"] = json!(inline_digest);
+        let router = &router;
+        async move {
+            call(
+                router,
+                "POST",
+                &verb(&sandbox, "restore"),
+                Some(CONTROL),
+                &[],
+                Some(body),
+            )
+            .await
+        }
+    };
+
+    // Another node captured the checkpoint: its inline policy is read from the cell, and the
+    // run is bound under it.
+    let restored = restore(&inline).await;
+    assert_eq!(restored.status, StatusCode::OK, "{:#}", restored.body);
+    valid::<internal::NodeResumeReady>(&restored.body);
+    let network = &restored.body["effective_network"];
+    assert_eq!(network["policy"]["inline_digest"], json!(inline));
+    let bound = catalog
+        .binding(network["policy_digest"].as_str().unwrap())
+        .expect("the run is bound in the node's catalog");
+    assert_eq!(bound.restrictions.len(), 1);
+    assert_eq!(*cell.asked.lock(), vec![inline.clone()]);
+
+    // Held here now, it is not read again.
+    let again = restore(&inline).await;
+    assert_eq!(again.status, StatusCode::OK, "{:#}", again.body);
+    assert_eq!(cell.asked.lock().len(), 1);
+
+    // A policy nobody holds refuses the restore: a guest never runs without its policy.
+    let lost = restore(&format!("sha256:{}", "ab".repeat(32))).await;
+    assert_eq!(
+        lost.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{:#}",
+        lost.body
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -443,6 +592,152 @@ async fn a_create_binds_its_mounts_and_a_registered_start_needs_a_resolver() {
         "unsupported_combination",
         "{:#}",
         answer.body
+    );
+}
+
+/// The node holds a template whose release is retired, and its pool let the pinned tools image
+/// go: a boot holds the file before any VMM starts, and one that cannot hold it starts none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boot_of_a_held_template_starts_only_over_the_tools_file_it_pins() {
+    let node = TestNode::new();
+    let router = node.router();
+    let artifact = agentrun_identity::ArtifactId::new_v7(false, tenant()).to_string();
+    let mut template = node.assembly.resolve_template(TEMPLATE).unwrap();
+    template.reference = artifact.clone();
+    node.assembly.install_pulled(&template, None).unwrap();
+    let tools = b"a retired release's tools image";
+    let digest = agentrun_identity::ObjectDigest::of_bytes(tools).to_string();
+    let start = |warm: Option<Value>| {
+        let mut start = json!({
+            "kind": "boot_registered",
+            "registered": {
+                "runtime": {},
+                "artifact_id": artifact,
+                "manifest_digest": SemanticDigest::of_bytes(b"manifest").to_string(),
+                "origin": "drill",
+                "backend": "simulated",
+                "startups": [],
+                "level": "full",
+                "flat_disk": true,
+                "flat_memory": true,
+                "tools": {
+                    "system": "linux",
+                    "architecture": "x86_64",
+                    "flavor": "plain",
+                    "digest": digest,
+                    "size_bytes": tools.len(),
+                    "format": "tools-erofs",
+                    "agent_wire": "1.0",
+                },
+            },
+        });
+        if let Some(warm) = warm {
+            start["warm"] = warm;
+        }
+        create(&node, start)
+    };
+    let stock = json!({"key": "boot:registered", "network_open": true});
+    for body in [start(None), start(Some(stock.clone()))] {
+        let answer = call(
+            &router,
+            "POST",
+            "/internal/v1/sandboxes",
+            Some(CONTROL),
+            &[],
+            Some(body),
+        )
+        .await;
+        assert_ne!(answer.status, StatusCode::CREATED, "{:#}", answer.body);
+        assert!(node.host.live().is_empty(), "no VMM started");
+    }
+
+    let pool = node.dir.path().join("tools");
+    std::fs::create_dir_all(&pool).unwrap();
+    let hex = digest.strip_prefix("sha256:").unwrap();
+    std::fs::write(pool.join(format!("{hex}.img")), tools).unwrap();
+    for body in [start(None), start(Some(stock))] {
+        let answer = call(
+            &router,
+            "POST",
+            "/internal/v1/sandboxes",
+            Some(CONTROL),
+            &[],
+            Some(body),
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::CREATED, "{:#}", answer.body);
+    }
+}
+
+/// The node's record of a sandbox states the recording its create asked for: an archive carries
+/// that record to the node its resume picks, whose run is recorded as the one before was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recording_a_create_asked_for_outlives_an_archived_resume() {
+    let node = TestNode::new();
+    let router = node.router();
+    let mut body = create(
+        &node,
+        json!({"kind": "boot_configured", "template_ref": TEMPLATE}),
+    );
+    let quiet = call(
+        &router,
+        "POST",
+        "/internal/v1/sandboxes",
+        Some(CONTROL),
+        &[],
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(quiet.status, StatusCode::CREATED, "{:#}", quiet.body);
+    assert!(quiet.body["sandbox"].get("diagnostics").is_none());
+
+    let asked = json!({"enabled": true, "period_secs": 1, "watermark_percent": 0});
+    body["request_id"] = json!(Uuid::now_v7());
+    body["workload"]["diagnostics"] = asked;
+    let created = call(
+        &router,
+        "POST",
+        "/internal/v1/sandboxes",
+        Some(CONTROL),
+        &[],
+        Some(body),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:#}", created.body);
+    valid::<internal::NodeCreateResponse>(&created.body);
+    let kept = json!({
+        "enabled": true,
+        "period_secs": 1,
+        "watermark_percent": 0,
+        "include_cmdline": false,
+    });
+    assert_eq!(created.body["sandbox"]["diagnostics"], kept);
+
+    let artifact = snapshot(&node);
+    let sandbox = SandboxId::standalone_create(tenant(), node.tag());
+    let mut restore = restore_body(&node, &artifact, 2, now_ms() + 300_000);
+    restore["restore_spec"]["diagnostics"] = created.body["sandbox"]["diagnostics"].clone();
+    valid::<internal::NodeRestoreRequest>(&restore);
+    let restored = call(
+        &router,
+        "POST",
+        &verb(&sandbox, "restore"),
+        Some(CONTROL),
+        &[],
+        Some(restore),
+    )
+    .await;
+    assert_eq!(restored.status, StatusCode::OK, "{:#}", restored.body);
+    // The restored run is one the node records, and its own archive carries the recording on.
+    let row = node.engine().get(sandbox).unwrap();
+    assert_eq!(
+        agentrun_node::row_diagnostics(row.entry()),
+        Some(agentrun_node::DiagnosticsAsk {
+            period_secs: Some(1),
+            top_n: None,
+            watermark_percent: Some(0),
+            include_cmdline: false,
+        })
     );
 }
 

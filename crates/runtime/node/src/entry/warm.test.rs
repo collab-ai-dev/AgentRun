@@ -655,6 +655,126 @@ fn a_take_that_restarts_the_application_delivers_the_environment() {
     assert_eq!(node.guest.script.lock().restarts.len(), 1);
 }
 
+/// A start that runs a command under its own environment, one value of several lines.
+fn start_with_environment() -> serde_json::Value {
+    serde_json::json!({
+        "argv": ["/bin/sh", "-c", "exec interpreter -c \"$PROGRAM\""],
+        "env": {"PROGRAM": "first line\nsecond line", "PORT": "8080"},
+        "readiness": {
+            "probe": {"kind": "exec", "argv": ["/bin/true"]},
+            "period_ms": 100,
+            "timeout_secs": 5,
+        },
+    })
+}
+
+fn build_with_start(node: &FakeNode) -> agentrun_identity::SandboxId {
+    let id = sandbox();
+    let options = crate::StartOptions {
+        start: Some(start_with_environment()),
+        ..crate::StartOptions::default()
+    };
+    let built = node
+        .engine()
+        .build_warm_with(warm_request(node.boot_request(id), KEY), options)
+        .unwrap();
+    assert_eq!(built.sandbox.state(), NodeState::Warm);
+    id
+}
+
+#[test]
+fn booted_stock_launches_its_application_under_the_start_s_environment() {
+    let node = FakeNode::new();
+    let id = build_with_start(&node);
+    let start: BTreeMap<String, String> = BTreeMap::from([
+        ("PORT".to_owned(), "8080".to_owned()),
+        ("PROGRAM".to_owned(), "first line\nsecond line".to_owned()),
+    ]);
+    {
+        let script = node.guest.script.lock();
+        assert_eq!(
+            script.launch_environments,
+            vec![(id, start.clone())],
+            "the application is launched once, under the map its start names"
+        );
+        assert_eq!(
+            script.environments.get(&id).map(|held| (held.1, &held.2)),
+            Some((1, &start)),
+            "the start's map is the run's first revision"
+        );
+    }
+    // The version is the guest's own: the row of stock records none, so the taken sandbox
+    // answers what its guest holds, whatever its take delivers.
+    let row = node.engine().get(id).unwrap();
+    assert!(row.entry().record.environment.is_none());
+
+    // A take that restarts nothing leaves the map as the stock runs under it.
+    let taken = node.engine().take(take(KEY)).unwrap();
+    assert_eq!(taken.sandbox.sandbox_id(), id);
+    let script = node.guest.script.lock();
+    assert_eq!(
+        script.environments.get(&id).map(|held| &held.2),
+        Some(&start)
+    );
+    assert_eq!(script.launch_environments.len(), 1);
+    assert!(script.restarts.is_empty());
+}
+
+#[test]
+fn stock_takes_no_environment_but_its_start_s() {
+    let node = FakeNode::new();
+    let id = sandbox();
+    let mut options = crate::StartOptions {
+        start: Some(start_with_environment()),
+        ..crate::StartOptions::default()
+    };
+    options
+        .environment
+        .insert("TENANT".to_owned(), "caller".to_owned());
+    node.engine()
+        .build_warm_with(warm_request(node.boot_request(id), KEY), options)
+        .unwrap();
+    let script = node.guest.script.lock();
+    let held = &script.environments.get(&id).unwrap().2;
+    assert_eq!(
+        held.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["PORT", "PROGRAM"]
+    );
+
+    // Stock of a start that names no environment is delivered none.
+    drop(script);
+    let plain = build(&node);
+    assert!(!node.guest.script.lock().environments.contains_key(&plain));
+}
+
+#[test]
+fn a_take_that_restarts_the_application_of_booted_stock_keeps_the_start_s_environment() {
+    let node = FakeNode::new();
+    let id = build_with_start(&node);
+    let mut request = take(KEY);
+    request.restart_application = true;
+    let mut options = crate::StartOptions::default();
+    options
+        .environment
+        .insert("MODE".to_owned(), "taken".to_owned());
+    options
+        .environment
+        .insert("PORT".to_owned(), "9090".to_owned());
+    let taken = node.engine().take_with(request, options).unwrap();
+    assert_eq!(taken.sandbox.sandbox_id(), id);
+    let script = node.guest.script.lock();
+    assert_eq!(script.restarts.len(), 1);
+    // The start's map beneath the caller's, as a boot of the template delivers them.
+    let delivered = &script.restarts[0].2;
+    assert_eq!(
+        delivered.get("PROGRAM").map(String::as_str),
+        Some("first line\nsecond line")
+    );
+    assert_eq!(delivered.get("PORT").map(String::as_str), Some("9090"));
+    assert_eq!(delivered.get("MODE").map(String::as_str), Some("taken"));
+    assert_eq!(delivered.len(), 3);
+}
+
 #[test]
 fn a_take_that_restarts_the_application_reads_the_guest_s_map_only_for_a_ready_sdk_daemon() {
     let node = FakeNode::new();
@@ -846,6 +966,7 @@ fn takes_builds_and_shortfalls_are_counted() {
     node.engine().take(take(KEY)).unwrap();
     assert!(METRICS.warm_takes_total.value() > taken);
     assert!(METRICS.warm_takes_in_flight_peak.value() >= 1);
+    assert_eq!(node.engine().warm_index().takes_in_flight(), 0);
     assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Running);
     assert!(matches!(
         node.engine().take(take(KEY)),

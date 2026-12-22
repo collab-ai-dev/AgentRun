@@ -627,18 +627,20 @@ impl ServedRuns {
             .and_then(|run| run.memory.as_ref().map(|(_, node, _)| node.clone()))
     }
 
-    /// The VMM `backend_id` runs the run of `sandbox` at `generation`.
+    /// The VMM `backend_id` runs the run of `sandbox` at `generation`. A run this process
+    /// opened no backing for is held too: a restart adopts VMMs whose backings an earlier
+    /// process opened, and such a guest needs them as long as its VMM lives, also while its
+    /// row is paused (a handoff holds the VM and may run it again).
     pub(crate) fn launched(
         &self,
         sandbox: SandboxId,
         generation: ExecutionGeneration,
         backend_id: BackendId,
     ) {
-        if self.runs.lock().contains_key(&(sandbox, generation.0)) {
-            self.by_backend
-                .lock()
-                .insert(backend_id, (sandbox, generation.0));
-        }
+        self.hold_from_open(sandbox, generation);
+        self.by_backend
+            .lock()
+            .insert(backend_id, (sandbox, generation.0));
     }
 
     /// Closes every backing of the run of `sandbox` at `execution`. The run's holds go first:
@@ -687,8 +689,9 @@ impl ServedRuns {
         self.runs.lock().entry((sandbox, generation.0)).or_default();
     }
 
-    /// Whether the run of `sandbox` at `generation` holds backings it opened: from its layout
-    /// until its VMM exits or its start unwinds, whatever its row's state.
+    /// Whether the run of `sandbox` at `generation` holds its backings: from its layout, or
+    /// from the adoption of its VMM at a restart, until its VMM exits or its start unwinds,
+    /// whatever its row's state.
     pub(crate) fn holds(&self, sandbox: SandboxId, generation: ExecutionGeneration) -> bool {
         self.runs.lock().contains_key(&(sandbox, generation.0))
     }

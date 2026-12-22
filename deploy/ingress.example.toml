@@ -28,6 +28,16 @@ unknown_tag_refresh_ms = 1000
 route_cache_entries = 65536
 lookup_timeout_ms = 1000
 
+# Where the ingress writes its metrics beside serving them on `--metrics-listen`: once when it
+# stops, to `exit_file`, whose last text is kept with `.last` added to its name; and, where
+# `[metrics.periodic]` names a file of its own, every `interval_secs` (at least 10, 60 by default).
+# Every path is absolute. Without `exit_file`, or with `exit_snapshot = false`, a stop writes none.
+[metrics]
+exit_file = "/run/agentrun-ingress/metrics/exit.prom"
+# [metrics.periodic]
+# file = "/run/agentrun-ingress/metrics/now.prom"
+# interval_secs = 60
+
 [tls]
 certificate = "/etc/agentrun-ingress/tls/ingress.crt"
 key = "/etc/agentrun-ingress/tls/ingress.key"

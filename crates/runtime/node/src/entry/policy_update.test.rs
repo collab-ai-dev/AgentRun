@@ -5,11 +5,11 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use agentrun_error::{ErrorExt, InternalCode, StatusCode};
-use agentrun_identity::SandboxId;
+use agentrun_identity::{OperationId, SandboxId};
 use agentrun_net::AdmissionPhase;
 
-use super::PolicyUpdate;
-use crate::entry::admit::standing;
+use super::{PolicyUpdate, UpdateRecord, commit_section};
+use crate::entry::admit::{section_of, standing};
 use crate::entry::reads::BindingPhase;
 use crate::error::EngineError;
 use crate::kp::{Crash, Point, hook};
@@ -37,6 +37,7 @@ fn update(expected_revision: u64, digest: &str, mutation: Mutation) -> PolicyUpd
         expected_revision,
         binding: NetworkBinding {
             policy_digest: digest.to_owned(),
+            stated: None,
         },
         budget: Duration::from_secs(5),
     }
@@ -389,4 +390,123 @@ fn a_crash_at_every_point_of_an_update_settles_by_the_kernel_evidence() {
         assert_eq!(view.active_digest.as_deref(), Some(THIRD), "{label}");
         assert_eq!(only_open(&node, id).policy_digest, THIRD, "{label}");
     }
+}
+
+fn stated(name: &str) -> Option<crate::StatedNetwork> {
+    Some(crate::StatedNetwork(serde_json::json!({ "network": name })))
+}
+
+fn stating(expected_revision: u64, digest: &str, name: &str) -> PolicyUpdate {
+    let mut update = update(expected_revision, digest, mutation());
+    update.binding.stated = stated(name);
+    update
+}
+
+fn row(node: &FakeNode, id: SandboxId) -> crate::RowNetwork {
+    crate::row_network(node.engine().get(id).unwrap().entry()).unwrap()
+}
+
+#[test]
+fn an_update_s_statement_is_the_row_s_once_it_applies() {
+    let (node, id) = node();
+    assert_eq!(row(&node, id).stated, None, "the create stated nothing");
+    // A transfer to another digest.
+    node.engine()
+        .update_network_policy(id, stating(1, OTHER, "other"))
+        .unwrap();
+    let after = row(&node, id);
+    assert_eq!(after.policy_digest, OTHER);
+    assert_eq!(after.revision, 2);
+    assert_eq!(after.stated, stated("other"));
+    // The digest that stands under another statement: the revision and the statement move.
+    node.engine()
+        .update_network_policy(id, stating(2, OTHER, "restated"))
+        .unwrap();
+    let after = row(&node, id);
+    assert_eq!(after.revision, 3);
+    assert_eq!(after.stated, stated("restated"));
+}
+
+#[test]
+fn an_update_that_does_not_apply_leaves_the_statement_that_stood() {
+    let (node, id) = node();
+    node.engine()
+        .update_network_policy(id, stating(1, OTHER, "other"))
+        .unwrap();
+    node.network.fail_steps.lock().push(PolicyStep::Prepare);
+    node.engine()
+        .update_network_policy(id, stating(2, THIRD, "third"))
+        .unwrap_err();
+    let after = row(&node, id);
+    assert_eq!(after.policy_digest, OTHER);
+    assert_eq!(after.revision, 2);
+    assert_eq!(after.stated, stated("other"));
+}
+
+#[test]
+fn the_bindings_that_stand_across_a_restart_are_the_running_ones_with_no_update_under_way() {
+    let node = FakeNode::new();
+    let (runs, paused, updating) = (sandbox(), sandbox(), sandbox());
+    for id in [runs, paused, updating] {
+        node.engine()
+            .create_with_options(node.boot_request(id), networked(DIGEST))
+            .unwrap();
+    }
+    node.create();
+    let pause = crate::PauseRequest {
+        mutation: mutation(),
+        filesystem_only: false,
+        drop_page_cache: false,
+        hook_timeout_ms: None,
+        archived: false,
+    };
+    node.engine().pause(paused, pause).unwrap();
+    let core = &node.engine().core;
+    let update = |phase| {
+        let entry = core.row(&updating).unwrap();
+        let mut section = section_of(&entry).unwrap();
+        let operation_id = OperationId::new_create();
+        section.update = Some(UpdateRecord {
+            operation_id,
+            desired_revision: 2,
+            digest: "sha256:cc".to_owned(),
+            phase,
+            failure: None,
+            stated: None,
+        });
+        commit_section(core, &operation_id, &entry, &section, &[]).unwrap();
+    };
+    let standing = || {
+        let mut found: Vec<_> = crate::standing_bindings(&core.store)
+            .into_iter()
+            .map(|binding| (binding.sandbox, binding.generation, binding.policy_digest))
+            .collect();
+        found.sort_by_key(|(sandbox, ..)| sandbox.to_string());
+        found
+    };
+    let of = |id| {
+        let generation = core.row(&id).unwrap().record.execution_generation.0;
+        (id, generation, DIGEST.to_owned())
+    };
+    update(BindingPhase::Transferring);
+    assert_eq!(standing(), [of(runs)]);
+    update(BindingPhase::Applied);
+    let mut both = [of(runs), of(updating)];
+    both.sort_by_key(|(sandbox, ..)| sandbox.to_string());
+    assert_eq!(standing(), both);
+}
+
+#[test]
+fn an_update_keeps_the_runs_slot_in_the_admission_that_replaces_the_one_that_stood() {
+    let (node, id) = node();
+    node.network
+        .lends_slots
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    node.engine()
+        .update_network_policy(id, update(1, OTHER, mutation()))
+        .unwrap();
+    let standing = crate::standing_slots(&node.engine().core.store);
+    let generation = node.engine().get(id).unwrap().generation().0;
+    assert_eq!(standing.len(), 1);
+    assert_eq!(standing[0].slot, crate::testing::fake_slot(generation));
 }

@@ -10,7 +10,7 @@ use agentrun_node::ToolkitImageRef;
 use agentrun_node::subsystems::{PublicationReads, RemoteFile, RemoteStore, RootRead};
 use sha2::{Digest, Sha256};
 
-use super::{ItemState, WarmUpPlace, WarmUpSet, hold_set};
+use super::{ItemState, WarmUpItem, WarmUpPlace, WarmUpSet, hold_set, hold_set_noting};
 
 /// An origin that serves `bytes` for every object, or refuses every fetch.
 struct Origin(Option<Vec<u8>>);
@@ -80,7 +80,158 @@ fn image(bytes: &[u8]) -> ToolkitImageRef {
     ToolkitImageRef {
         digest: format!("sha256:{:x}", Sha256::digest(bytes)),
         size_bytes: bytes.len() as u64,
+        copy: None,
     }
+}
+
+/// An origin that names what each fetch asked for, refuses the first `refusals` fetches for a
+/// reason that names the count where `varying`, and serves `bytes` after.
+struct Flaky {
+    bytes: Vec<u8>,
+    refusals: u32,
+    varying: bool,
+    asked: parking_lot::Mutex<Vec<String>>,
+}
+
+impl RemoteStore for Flaky {
+    fn fetch(
+        &self,
+        files: &[RemoteFile],
+        into: &Path,
+        _deadline_unix_ms: u64,
+        _reader: Option<TenantId>,
+    ) -> Result<u64, BoxError> {
+        let mut asked = self.asked.lock();
+        asked.push(files[0].digest.clone());
+        let fetch = u32::try_from(asked.len()).unwrap();
+        if fetch <= self.refusals {
+            let reason = if self.varying {
+                format!("the origin is away ({fetch})")
+            } else {
+                "the origin is away".to_owned()
+            };
+            return Err(BoxError::new(crate::error::DaemonError::refused(reason)));
+        }
+        std::fs::write(into.join(&files[0].name), &self.bytes).unwrap();
+        Ok(self.bytes.len() as u64)
+    }
+}
+
+fn noted(origin: &Flaky, set: &WarmUpSet) -> (super::WarmUpReport, Vec<WarmUpItem>) {
+    let dir = tempfile::tempdir().unwrap();
+    let place = WarmUpPlace {
+        remote: origin,
+        reads: &NoDocuments,
+        toolkits_dir: dir.path(),
+        data_dir: dir.path(),
+        backends: &BACKENDS,
+        origins: &[],
+    };
+    let mut notes = Vec::new();
+    let report = hold_set_noting(
+        set,
+        &place,
+        Duration::from_secs(30),
+        Duration::from_millis(1),
+        &|| false,
+        &mut |item| notes.push(item.clone()),
+    );
+    (report, notes)
+}
+
+#[test]
+fn a_pending_item_is_noted_when_its_reason_changes_and_not_at_every_read() {
+    let set = WarmUpSet {
+        templates: Vec::new(),
+        toolkits: vec![image(b"toolkit")],
+    };
+    // Four reads fail for one reason: one note of it, then one of the hold.
+    let origin = Flaky {
+        bytes: b"toolkit".to_vec(),
+        refusals: 4,
+        varying: false,
+        asked: parking_lot::Mutex::new(Vec::new()),
+    };
+    let (report, notes) = noted(&origin, &set);
+    assert!(report.complete);
+    assert_eq!(origin.asked.lock().len(), 5);
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert_eq!(notes[0].state, ItemState::Pending);
+    assert!(
+        notes[0]
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("the origin is away")
+    );
+    assert_eq!(
+        (notes[1].state.clone(), notes[1].reason.clone()),
+        (ItemState::Held, None)
+    );
+    assert_eq!(notes[1].id, set.toolkits[0].digest);
+
+    // A reason that changes is noted each time it does.
+    let origin = Flaky {
+        bytes: b"toolkit".to_vec(),
+        refusals: 3,
+        varying: true,
+        asked: parking_lot::Mutex::new(Vec::new()),
+    };
+    let (report, notes) = noted(&origin, &set);
+    assert!(report.complete);
+    assert_eq!(notes.len(), 4, "{notes:?}");
+    assert!(notes[2].reason.as_deref().unwrap().contains("(3)"));
+}
+
+#[test]
+fn a_pushed_image_is_fetched_at_the_copy_the_cell_names() {
+    let answer: internal::PushedToolkits = serde_json::from_value(serde_json::json!({
+        "toolkits": [{
+            "digest": image(b"toolkit").digest,
+            "size_bytes": 7,
+            "copy": "0190d0b1000070008000000000000002",
+        }],
+    }))
+    .unwrap();
+    let set = WarmUpSet {
+        templates: Vec::new(),
+        toolkits: super::toolkits_of(&answer),
+    };
+    let origin = Flaky {
+        bytes: b"toolkit".to_vec(),
+        refusals: 0,
+        varying: false,
+        asked: parking_lot::Mutex::new(Vec::new()),
+    };
+    let (report, notes) = noted(&origin, &set);
+    assert!(report.complete);
+    assert_eq!(notes.len(), 1);
+    assert_eq!(
+        *origin.asked.lock(),
+        vec![format!(
+            "objects/{}.0190d0b1000070008000000000000002",
+            set.toolkits[0].digest
+        )]
+    );
+}
+
+#[test]
+fn a_refusal_is_noted_once() {
+    let set = WarmUpSet {
+        templates: vec![template(internal::NodeBackend::CloudHv, "origin-1")],
+        toolkits: Vec::new(),
+    };
+    let origin = Flaky {
+        bytes: Vec::new(),
+        refusals: 0,
+        varying: false,
+        asked: parking_lot::Mutex::new(Vec::new()),
+    };
+    let (report, notes) = noted(&origin, &set);
+    assert!(report.complete);
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].state, ItemState::Refused);
+    assert_eq!(notes[0].kind, "template");
 }
 
 #[test]

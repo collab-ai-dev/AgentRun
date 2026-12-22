@@ -173,6 +173,33 @@ fn deltas_over_a_registered_chain_reference_its_layers() {
 }
 
 #[test]
+fn deltas_over_a_held_chain_carry_its_layers() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let stop = Stop::new();
+    let base = encoder(&store, Compression::Lz4, &stop)
+        .flat(&checkpoint.base, None)
+        .unwrap();
+    let over = || {
+        encoder(&store, Compression::Lz4, &stop)
+            .local(LocalBase::Held(&base.document), &checkpoint.deltas)
+    };
+    let disk = over().unwrap();
+    // Every layer the document names is the closure's, base first.
+    let named: Vec<_> = disk.document.lowers.iter().map(|l| l.name).collect();
+    assert_eq!(
+        disk.layers.iter().map(|l| l.name).collect::<Vec<_>>(),
+        named
+    );
+    assert_eq!(named.len(), 3);
+    // A base layer the store lost is refused: nothing would send it.
+    std::fs::remove_file(store.object_path(&named[0])).unwrap();
+    let error = over().unwrap_err();
+    assert!(error.to_string().contains("not whole"), "{error}");
+}
+
+#[test]
 fn a_chain_past_its_bases_depth_folds_its_tail() {
     let root = tempfile::tempdir().unwrap();
     let checkpoint = Checkpoint::new(root.path());
@@ -375,26 +402,17 @@ fn a_delta_the_guest_wrote_nothing_to_is_no_layer() {
     );
 }
 
-#[test]
-fn a_local_disk_s_filesystem_is_read_through_its_chain() {
+/// A disk of a base of holes: the sealed delta over it holds an ext4 superblock in its first
+/// block. Answers the base and the delta.
+fn a_filesystem_over_holes(root: &Path) -> (PathBuf, PathBuf) {
     use agentrun_cow::PositionalIo;
     use agentrun_cow::delta::{DeltaHeader, FlushPolicy, ParentKind, PartKind, PayloadCache};
     use std::os::unix::fs::FileExt;
 
-    // Over an ext4 base the chain states the base's filesystem.
-    let root = tempfile::tempdir().unwrap();
-    let checkpoint = Checkpoint::new(root.path());
-    assert_eq!(
-        chain_ext4_profile(&checkpoint.base, &checkpoint.deltas).unwrap(),
-        ext4_profile(&checkpoint.base).unwrap()
-    );
-
-    // Over a base of holes, the filesystem the guest made in a delta is the disk's.
-    let hold = root.path().join("holes");
+    let hold = root.join("holes");
     fs::create_dir_all(&hold).unwrap();
     let base = hold.join("holes.img");
     fs::File::create(&base).unwrap().set_len(DISK).unwrap();
-    assert!(chain_ext4_profile(&base, &[]).is_err());
     let header = DeltaHeader {
         size: DISK,
         sealed: false,
@@ -418,6 +436,40 @@ fn a_local_disk_s_filesystem_is_read_through_its_chain() {
     file.write_all_at(&[1], layout.map_offset()).unwrap();
     let io = PositionalIo::new(file.try_clone().unwrap());
     agentrun_cow::file::seal_file(&file, &io).unwrap();
+    (base, delta)
+}
+
+#[test]
+fn a_base_of_holes_is_no_layer() {
+    let root = tempfile::tempdir().unwrap();
+    let (base, delta) = a_filesystem_over_holes(root.path());
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let stop = Stop::new();
+    let disk = encoder(&store, Compression::Lz4, &stop)
+        .local(LocalBase::Image(&base), std::slice::from_ref(&delta))
+        .unwrap();
+    let document = disk.document.document();
+    assert_eq!(document.lowers.len(), 1, "the base's holes add no layer");
+    assert_eq!(document.virtual_size, DISK);
+    let mut bytes = vec![0u8; DISK as usize];
+    bytes[1024 + 0x18] = 2;
+    bytes[1024 + 0x38..1024 + 0x3a].copy_from_slice(&0xEF53u16.to_le_bytes());
+    assert!(read_disk(document, &from_store(&store)) == bytes);
+}
+
+#[test]
+fn a_local_disk_s_filesystem_is_read_through_its_chain() {
+    // Over an ext4 base the chain states the base's filesystem.
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    assert_eq!(
+        chain_ext4_profile(&checkpoint.base, &checkpoint.deltas).unwrap(),
+        ext4_profile(&checkpoint.base).unwrap()
+    );
+
+    // Over a base of holes, the filesystem the guest made in a delta is the disk's.
+    let (base, delta) = a_filesystem_over_holes(root.path());
+    assert!(chain_ext4_profile(&base, &[]).is_err());
     assert!(ext4_profile(&base).is_err());
     assert!(matches!(
         chain_ext4_profile(&base, std::slice::from_ref(&delta)).unwrap(),

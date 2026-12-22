@@ -210,6 +210,44 @@ fn gates_bindings_and_the_seal() {
 }
 
 #[test]
+fn a_seal_joins_the_slots_of_a_map_into_few_messages() {
+    let tables = HubTables::new(settings(true));
+    let (slots, bound) = (3_000_u32, 2);
+    let mut ipam = Ipam::new(&IpamSettings {
+        ipv4_pool: Some(Cidr::parse("10.240.0.0/16").unwrap()),
+        ipv6_pool: Some(Cidr::parse("fd42:7362:6e61::/48").unwrap()),
+        max_network_slots: slots,
+        pooled_jails: 0,
+        reuse_delay: Duration::from_secs(30),
+    })
+    .unwrap();
+    let elements: Vec<SlotElements> = (0..slots)
+        .map(|index| SlotElements {
+            tap: names().stock_tap(&format!("s{index}")),
+            index,
+            generation: ipam.allocate(Instant::now()).unwrap(),
+        })
+        .collect();
+    let live: Vec<_> = elements
+        .iter()
+        .take(bound)
+        .map(|slot| (slot.generation.mark(), true))
+        .collect();
+    let seal = tables.seal(&elements, &live);
+    // Every map's flush, then six maps' elements, 256 a message, and one of the bound slots: the
+    // kernel acknowledges each message, and all of them wait in the socket's buffer.
+    assert_eq!(
+        seal.encode().len(),
+        8 + 6 * slots.div_ceil(256) as usize + 1
+    );
+    let text = seal.render();
+    // Its TAP names a slot in `slot_mark`, `slot_zone` and `steer`.
+    for slot in elements.iter().step_by(101) {
+        assert_eq!(text.matches(slot.tap.as_str()).count(), 3, "{}", slot.tap);
+    }
+}
+
+#[test]
 fn the_claim_table_installs_its_gates() {
     let claim = Claim {
         node: NodeId::parse("node-a").unwrap(),

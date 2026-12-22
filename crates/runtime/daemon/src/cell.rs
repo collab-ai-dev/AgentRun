@@ -22,6 +22,7 @@ use std::time::Duration;
 use agentrun_error::BoxError;
 use agentrun_identity::{ArchiveAttemptId, TenantId, Uuid};
 use agentrun_internal_api::models as internal;
+use agentrun_node::PolicyReadSource;
 use agentrun_node::policies::{self, PolicyCatalog};
 use agentrun_node::subsystems::{
     ArchiveAnswer, ArchiveAttempt, ArchiveAuthority, ReplicaAnswer, ReplicaRound,
@@ -1316,6 +1317,66 @@ impl agentrun_node_api::PolicySync for CellPolicySync {
             .map_err(|_| format!("the sync of {tenant} took longer than the start's deadline"))?
         })
     }
+
+    fn content<'a>(
+        &'a self,
+        tenant: TenantId,
+        digest: &'a str,
+        deadline: tokio::time::Instant,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = std::result::Result<(), String>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let read = read_content(&self.client, &self.registration, &tenant, digest);
+            let document = tokio::time::timeout_at(deadline, read)
+                .await
+                .map_err(|_| "its read took longer than the start's deadline".to_owned())??
+                .ok_or_else(|| "the cell keeps no such content".to_owned())?;
+            count_policy_read(PolicyReadSource::ControlPlane);
+            self.catalog
+                .insert_document(digest, &document)
+                .map(drop)
+                .map_err(|error| error.to_string())
+        })
+    }
+}
+
+/// Counts a policy document read from `source`.
+fn count_policy_read(source: PolicyReadSource) {
+    agentrun_node::METRICS
+        .network_policy_content_reads_total
+        .with(source)
+        .inc();
+}
+
+/// The document the cell keeps for `tenant` under `digest`, none where it keeps none; not yet
+/// checked against the digest.
+async fn read_content(
+    client: &CellClient,
+    registration: &Registration,
+    tenant: &TenantId,
+    digest: &str,
+) -> std::result::Result<Option<internal::NetworkPolicyDocument>, String> {
+    let request = internal::NetworkPolicyContentRequest {
+        tenant_id: tenant.to_string(),
+        digest: digest.to_owned(),
+    };
+    let (status, body) = client
+        .post(POLICY_CONTENT, &request)
+        .await
+        .map_err(|error| error.to_string())?;
+    if status == StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if registration_required(status, &body) {
+        registration.require();
+    }
+    if !status.is_success() {
+        return Err(format!("the content {digest} answered {status}"));
+    }
+    serde_json::from_slice(&body)
+        .map(Some)
+        .map_err(|error| format!("an undecodable content {digest}: {error}"))
 }
 
 /// One visit of a tenant whose place in the sync gate the caller holds: its catalog from where
@@ -1355,25 +1416,10 @@ async fn sync_held(
             }
         }
         for digest in catalog.missing_contents(&tenant, policies::CONTENTS_PER_VISIT) {
-            let request = internal::NetworkPolicyContentRequest {
-                tenant_id: tenant.to_string(),
-                digest: digest.clone(),
-            };
-            let (status, body) = client
-                .post(POLICY_CONTENT, &request)
-                .await
-                .map_err(|error| error.to_string())?;
-            if status == StatusCode::NOT_FOUND {
+            let Some(document) = read_content(client, registration, &tenant, &digest).await? else {
                 continue;
-            }
-            if registration_required(status, &body) {
-                registration.require();
-            }
-            if !status.is_success() {
-                return Err(format!("the content {digest} answered {status}"));
-            }
-            let document: internal::NetworkPolicyDocument = serde_json::from_slice(&body)
-                .map_err(|error| format!("an undecodable content {digest}: {error}"))?;
+            };
+            count_policy_read(PolicyReadSource::Catalog);
             if let Err(error) = catalog.insert_document(&digest, &document) {
                 tracing::warn!(%tenant, %digest, %error, "a policy content refused");
             }

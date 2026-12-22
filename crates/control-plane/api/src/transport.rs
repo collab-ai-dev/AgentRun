@@ -121,11 +121,34 @@ pub struct PeerReply {
 
 /// Why a call has no answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NoAnswer(pub String);
+pub enum NoAnswer {
+    /// No connection stood for the call: the peer received nothing of it.
+    NeverSent(String),
+    /// The call may have reached the peer, which may have done what it asks.
+    Lost(String),
+}
+
+impl NoAnswer {
+    /// Whether the peer may have received the call.
+    pub fn sent(&self) -> bool {
+        matches!(self, NoAnswer::Lost(_))
+    }
+
+    /// Why the client's call failed: a connect that failed carried nothing.
+    fn of(error: &hyper_util::client::legacy::Error) -> Self {
+        let reason = format!("the call failed: {error}");
+        if error.is_connect() {
+            NoAnswer::NeverSent(reason)
+        } else {
+            NoAnswer::Lost(reason)
+        }
+    }
+}
 
 impl std::fmt::Display for NoAnswer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        let (NoAnswer::NeverSent(reason) | NoAnswer::Lost(reason)) = self;
+        f.write_str(reason)
     }
 }
 
@@ -148,7 +171,7 @@ where
     let body = Limited::new(body, max)
         .collect()
         .await
-        .map_err(|error| NoAnswer(format!("the answer does not read: {error}")))?
+        .map_err(|error| NoAnswer::Lost(format!("the answer does not read: {error}")))?
         .to_bytes();
     Ok(PeerReply {
         status: parts.status,
@@ -187,24 +210,27 @@ impl HttpTransport {
 
     async fn call(&self, origin: &str, request: PeerRequest) -> Result<PeerReply, NoAnswer> {
         let max = request.answer_max;
-        let request = request.into_http(origin).map_err(NoAnswer)?.map(Full::new);
+        let request = request
+            .into_http(origin)
+            .map_err(NoAnswer::NeverSent)?
+            .map(Full::new);
         if origin.starts_with("https://") {
             let Some(tls) = &self.tls else {
-                return Err(NoAnswer(format!(
+                return Err(NoAnswer::NeverSent(format!(
                     "{origin} needs TLS and the replica has no identity"
                 )));
             };
             let response = tls
                 .request(request)
                 .await
-                .map_err(|error| NoAnswer(format!("the call failed: {error}")))?;
+                .map_err(|error| NoAnswer::of(&error))?;
             read_answer(response, max).await
         } else {
             let response = self
                 .cleartext
                 .request(request)
                 .await
-                .map_err(|error| NoAnswer(format!("the call failed: {error}")))?;
+                .map_err(|error| NoAnswer::of(&error))?;
             read_answer(response, max).await
         }
     }
@@ -220,7 +246,7 @@ impl PeerTransport for HttpTransport {
             let deadline = request.deadline;
             match tokio::time::timeout(deadline, self.call(origin, request)).await {
                 Ok(answer) => answer,
-                Err(_) => Err(NoAnswer(format!(
+                Err(_) => Err(NoAnswer::Lost(format!(
                     "no answer from {origin} within {} ms",
                     deadline.as_millis()
                 ))),
@@ -272,25 +298,28 @@ impl PeerTransport for RouterTransport {
                 .get(origin)
                 .cloned()
             else {
-                return Err(NoAnswer(format!("nothing serves {origin}")));
+                return Err(NoAnswer::NeverSent(format!("nothing serves {origin}")));
             };
             let max = request.answer_max;
             let deadline = request.deadline;
             let path = request.path.clone();
-            let mut http = request.into_http("").map_err(NoAnswer)?.map(Body::from);
+            let mut http = request
+                .into_http("")
+                .map_err(NoAnswer::NeverSent)?
+                .map(Body::from);
             *http.uri_mut() = path
                 .parse()
-                .map_err(|_| NoAnswer(format!("{path} is not a path")))?;
+                .map_err(|_| NoAnswer::NeverSent(format!("{path} is not a path")))?;
             let call = async {
                 let response = router
                     .call(http)
                     .await
-                    .map_err(|error| NoAnswer(format!("the router failed: {error}")))?;
+                    .map_err(|error| NoAnswer::Lost(format!("the router failed: {error}")))?;
                 read_answer(response, max).await
             };
             match tokio::time::timeout(deadline, call).await {
                 Ok(answer) => answer,
-                Err(_) => Err(NoAnswer(format!("no answer from {origin}"))),
+                Err(_) => Err(NoAnswer::Lost(format!("no answer from {origin}"))),
             }
         })
     }

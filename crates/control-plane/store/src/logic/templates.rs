@@ -648,6 +648,7 @@ pub fn register(tx: &mut dyn Tx, request: &StoreTemplateRegistration) -> Result<
     }
     if let Some(startup) = &request.startup {
         put_startup(tx, owner, name, version, startup)?;
+        hold_startups(tx, owner, name)?;
     }
     mark(tx, owner, name)?;
     let v = Version { version, body };
@@ -747,6 +748,29 @@ fn put_startup(
     Ok(())
 }
 
+/// Holds the startup checkpoints a restore of the name resolves to, those of its highest version
+/// with a ready one, and lets go of every other version's. A checkpoint let go stays ready: a
+/// restore that pins its version still takes it, and it is its owner's to delete.
+fn hold_startups(tx: &mut dyn Tx, owner: &str, name: &str) -> Result<()> {
+    let resolved = resolve(tx, None, owner, name)?.1.map(|v| v.version);
+    let rows = tx.select(
+        &Select::from(Table::TemplateStartups)
+            .when(Cond::Eq("owner", Value::text(owner)))
+            .when(Cond::Eq("name", Value::text(name))),
+    )?;
+    for row in &rows {
+        let version = row.int("version")?;
+        let artifact = row.text("artifact_id")?;
+        let holder = startup_holder(owner, name, version, row.text("node_class")?);
+        if resolved != Some(version) {
+            artifacts::drop_ref(tx, artifact, &holder)?;
+        } else if artifact_ready(tx, artifact)? {
+            artifacts::add_ref(tx, artifact, &holder, artifacts::refs::TEMPLATE_STARTUP)?;
+        }
+    }
+    Ok(())
+}
+
 /// Records a template version's startup checkpoint for one node class; a later checkpoint of the
 /// class replaces it.
 pub fn record_startup(
@@ -779,6 +803,7 @@ pub fn record_startup(
         Lock::Update,
     )?;
     put_startup(tx, &owner, &name, version, &request.startup)?;
+    hold_startups(tx, &owner, &name)?;
     mark(tx, &owner, &name)?;
     let body: VersionBody = from_json("template", row.text("body")?)?;
     complete(tx, &Version { version, body })
@@ -800,6 +825,10 @@ pub fn read(
                 .find(|v| v.version == n);
             let Some(v) = found else { return missing() };
             if reader.is_some_and(|r| !readable(&v.body, r)) {
+                return missing();
+            }
+            // A deleted version keeps its row for its number alone.
+            if !artifact_ready(tx, &v.body.record.artifact_id)? {
                 return missing();
             }
             complete(tx, &v)
@@ -827,6 +856,10 @@ pub fn versions(
             continue;
         }
         if reader.is_some_and(|r| !readable(&v.body, r)) {
+            continue;
+        }
+        // A deleted version keeps its row for its number alone.
+        if !artifact_ready(tx, &v.body.record.artifact_id)? {
             continue;
         }
         if out.len() as i64 >= limit {

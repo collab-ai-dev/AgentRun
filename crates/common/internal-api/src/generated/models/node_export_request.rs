@@ -15,6 +15,9 @@ pub struct NodeExportRequest {
     pub digest: String,
     #[serde(rename = "size_bytes")]
     pub size_bytes: u64,
+    /// The physical copy of the toolkit's image at the cell's durable origin (`objects/<digest>.<copy>`): an owner that does not hold the image fetches it there before it adds the entry.
+    #[serde(rename = "copy", skip_serializing_if = "Option::is_none")]
+    pub copy: Option<String>,
 }
 
 impl NodeExportRequest {
@@ -31,6 +34,7 @@ impl NodeExportRequest {
             name,
             digest,
             size_bytes,
+            copy: None,
         }
     }
 }

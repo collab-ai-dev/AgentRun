@@ -4,11 +4,14 @@
 //! A claim is made before a `TryCreate` is sent. It ends when the node's report reaches the
 //! reply's capacity revision, on a refusal, on detach, or after [`CLAIM_TTL_MS`]. 64 shards on
 //! cache lines of their own, so a rank reads a node with one lookup under one shard lock.
+//!
+//! The account also holds the warm stock this replica took and no report shows gone, which only a
+//! stock build reads.
 
 use std::collections::BTreeMap;
 
 use agentrun_identity::OperationId;
-use agentrun_scheduling::{NodeKey, ResourceVector, UnixMs};
+use agentrun_scheduling::{NodeKey, ResourceVector, UnixMs, WarmKeyText};
 use crossbeam_utils::CachePadded;
 use parking_lot::Mutex;
 
@@ -17,11 +20,26 @@ use crate::board::{SHARDS, shard_of};
 /// How long a claim lasts at most.
 pub const CLAIM_TTL_MS: u64 = 10_000;
 
+/// How long a stock build counts as stock of its key at the node it was sent to: until the claim
+/// ends, for at most this long.
+pub const STOCK_PICK_MS: u64 = 5_000;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Claim {
     request: ResourceVector,
     /// The capacity revision the reply named; the claim ends when a report reaches it.
     until_revision: Option<u64>,
+    expires: UnixMs,
+    /// The key of a stock build, and until when it counts in the stock spread.
+    stock: Option<(WarmKeyText, UnixMs)>,
+}
+
+/// One sandbox this replica took of a node's idle stock, which no report of the node shows yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Taken {
+    key: WarmKeyText,
+    /// The node's state the view held when the take was answered: a later one shows the take.
+    state_seq: u64,
     expires: UnixMs,
 }
 
@@ -31,6 +49,7 @@ type Shard = CachePadded<Mutex<BTreeMap<NodeKey, BTreeMap<OperationId, Claim>>>>
 #[derive(Debug)]
 pub struct InFlightClaims {
     shards: Vec<Shard>,
+    taken: Mutex<BTreeMap<NodeKey, Vec<Taken>>>,
 }
 
 impl Default for InFlightClaims {
@@ -46,6 +65,7 @@ impl InFlightClaims {
             shards: (0..SHARDS)
                 .map(|_| CachePadded::new(Mutex::new(BTreeMap::new())))
                 .collect(),
+            taken: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -53,12 +73,13 @@ impl InFlightClaims {
         &self.shards[shard_of(&node.node_id)]
     }
 
-    /// Claims `request` at `node` for `operation`.
+    /// Claims `request` at `node` for `operation`: a build of `stock`'s key where it names one.
     pub fn claim(
         &self,
         node: &NodeKey,
         operation: OperationId,
         request: ResourceVector,
+        stock: Option<WarmKeyText>,
         now: UnixMs,
     ) {
         self.shard(node)
@@ -71,6 +92,7 @@ impl InFlightClaims {
                     request,
                     until_revision: None,
                     expires: now.plus(CLAIM_TTL_MS),
+                    stock: stock.map(|key| (key, now.plus(STOCK_PICK_MS))),
                 },
             );
     }
@@ -118,6 +140,41 @@ impl InFlightClaims {
     /// Ends every claim at a node that detached.
     pub fn forget(&self, node: &NodeKey) {
         self.shard(node).lock().remove(node);
+        self.taken.lock().remove(node);
+    }
+
+    /// Counts a sandbox this replica took of `node`'s idle stock of `key`, where the view holds
+    /// the node's state `state_seq`: until a later state arrives, for at most [`STOCK_PICK_MS`].
+    pub fn take(&self, node: &NodeKey, key: WarmKeyText, state_seq: u64, now: UnixMs) {
+        let mut taken = self.taken.lock();
+        let of = taken.entry(node.clone()).or_default();
+        of.retain(|take| now < take.expires);
+        of.push(Taken {
+            key,
+            state_seq,
+            expires: now.plus(STOCK_PICK_MS),
+        });
+    }
+
+    /// Ends the takes of `node`'s stock that its state `state_seq` shows.
+    pub fn settle_takes(&self, node: &NodeKey, state_seq: u64) {
+        let mut taken = self.taken.lock();
+        if let Some(of) = taken.get_mut(node) {
+            of.retain(|take| state_seq <= take.state_seq);
+            if of.is_empty() {
+                taken.remove(node);
+            }
+        }
+    }
+
+    /// The idle stock of `key` this replica took of `node` that no report of the node shows yet: a
+    /// take's replacement, placed at once, finds the node the take left short.
+    pub fn stock_taken(&self, node: &NodeKey, key: &WarmKeyText, now: UnixMs) -> u64 {
+        self.taken.lock().get(node).map_or(0, |of| {
+            of.iter()
+                .filter(|take| take.key == *key && now < take.expires)
+                .count() as u64
+        })
     }
 
     /// The sum of the live claims at `node`.
@@ -132,6 +189,22 @@ impl InFlightClaims {
             .fold(ResourceVector::new(), |sum, claim| {
                 sum.checked_add(&claim.request).unwrap_or(sum)
             })
+    }
+
+    /// The builds of stock under `key` this replica sent `node` that no report of the node shows
+    /// yet: creates of one key dispatched in one round each see the picks before them.
+    pub fn stock_sent(&self, node: &NodeKey, key: &WarmKeyText, now: UnixMs) -> u64 {
+        self.shard(node).lock().get(node).map_or(0, |claims| {
+            claims
+                .values()
+                .filter(|claim| {
+                    claim
+                        .stock
+                        .as_ref()
+                        .is_some_and(|(held, until)| held == key && now < *until)
+                })
+                .count() as u64
+        })
     }
 
     /// How many live claims `node` has.

@@ -13,7 +13,9 @@
 //! - **Versions**: a new version is a candidate until one of its groups is prepared; then it is
 //!   active, the older groups take no new execution and each stops after its last one ends. A
 //!   candidate whose start failed is not tried again until the version changes.
-//! - **Recovery** reads every group record back; an invalid one is skipped and logged.
+//! - **Recovery** reads every group record back; an invalid one is skipped and logged. An
+//!   execution a group's worker still serves is taken back in that group
+//!   ([`EgressSupervisor::adopt`]), so a restart moves no execution.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -172,8 +174,9 @@ impl EgressSupervisor {
         self.dir.join(GROUPS_DIR)
     }
 
-    /// Reads every group record back: each is held as prepared under its version, the newest
-    /// version recorded active. Answers the groups taken back.
+    /// Reads every group record back: each is held under its version, the newest version
+    /// recorded active and its groups prepared, the older ones closed. Answers the groups
+    /// taken back.
     pub fn recover(&self) -> usize {
         let Ok(entries) = std::fs::read_dir(self.groups_dir()) else {
             return 0;
@@ -215,7 +218,33 @@ impl EgressSupervisor {
         if state.active.is_none() {
             state.active = newest;
         }
+        // A group of an older version keeps the executions its worker serves, takes no new
+        // one, and stops after its last ends.
+        let active = state.active.as_ref().map(|active| active.version.clone());
+        for group in state.groups.values_mut() {
+            if Some(&group.record.version) != active.as_ref() {
+                group.state = GroupState::Closed;
+            }
+        }
         taken
+    }
+
+    /// Takes back the place `execution` holds in `group`, whose worker served it when this
+    /// process took the group back: memory alone, whatever the group's version and however
+    /// full it is, because an execution stays in the group that serves it. Answers whether the
+    /// execution's place is in `group`: false where nothing records the group, or the
+    /// execution has a place in another.
+    pub fn adopt(&self, execution: ExecutionKey, group: Uuid) -> bool {
+        let mut state = self.state.lock();
+        if let Some(held) = state.assigned.get(&execution) {
+            return *held == group;
+        }
+        let Some(entry) = state.groups.get_mut(&group) else {
+            return false;
+        };
+        entry.executions.push(execution);
+        state.assigned.insert(execution, group);
+        true
     }
 
     /// The installed executable and settings form `version`: a candidate until one of its
@@ -296,6 +325,30 @@ impl EgressSupervisor {
         if let Some(group) = stop {
             self.retire(&group.record);
         }
+    }
+
+    /// Stops every closed group that holds no execution: after a restart, once each execution
+    /// was taken back in its group, an older version's group that serves none is owed nothing.
+    /// Answers the groups stopped.
+    pub fn stop_idle(&self) -> usize {
+        let idle: Vec<Group> = {
+            let mut state = self.state.lock();
+            let ids: Vec<Uuid> = state
+                .groups
+                .iter()
+                .filter(|(_, group)| {
+                    group.state == GroupState::Closed && group.executions.is_empty()
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| state.groups.remove(&id))
+                .collect()
+        };
+        for group in &idle {
+            self.retire(&group.record);
+        }
+        idle.len()
     }
 
     /// The group that holds `execution`'s place, where one does.
@@ -443,6 +496,15 @@ impl EgressSupervisor {
                 Vec::new()
             }
         };
+        if candidate {
+            // The line an operator reads to know from when a changed executable, settings or
+            // denial file judges: executions placed from now on, and none placed before.
+            tracing::info!(
+                version = %version.version,
+                stopped = retired.len(),
+                "an egress worker version takes the executions placed from now on"
+            );
+        }
         for group in retired {
             self.retire(&group.record);
         }

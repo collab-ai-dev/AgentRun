@@ -42,8 +42,8 @@ use crate::engine::{
     Access, Core, Engine, ErrorRecord, OperationRequest, applied, begin, failed, replay, section,
 };
 use crate::entry::admit::{
-    NetworkBinding, NetworkSection, open_admission, record_admission, section_of, standing,
-    take_mark,
+    NetworkBinding, NetworkSection, StatedNetwork, open_admission, record_admission, section_of,
+    standing, take_mark,
 };
 use crate::entry::reads::{BindingPhase, BindingView};
 use crate::entry::{Mutation, check_run, live_row};
@@ -106,6 +106,21 @@ pub(crate) struct UpdateRecord {
     /// Why it failed, where it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) failure: Option<String>,
+    /// The network of `digest` as the update's caller stated it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) stated: Option<StatedNetwork>,
+}
+
+impl UpdateRecord {
+    /// Whether the update is still under way: its outcome is not in the row.
+    pub(crate) fn in_flight(&self) -> bool {
+        !matches!(self.phase, BindingPhase::Applied | BindingPhase::Closed)
+    }
+}
+
+/// The statement the row keeps of the network `digest` names.
+fn stated_of(entry: &SandboxEntry, digest: &str) -> Option<StatedNetwork> {
+    section_of(entry)?.stated_of(digest)
 }
 
 /// The run's fence an update's evidence carries: the SHA-256 of the sandbox and its run.
@@ -254,9 +269,11 @@ fn commit_section<D: Driver + 'static>(
     .ok_or_else(|| EngineError::invalid("a network policy update wrote no row"))
 }
 
-/// The section of a binding settled at `revision` under `digest`.
+/// The section of a binding settled at `revision` under `digest`, whose network its caller
+/// stated as `stated`.
 fn settled(
     digest: String,
+    stated: Option<StatedNetwork>,
     revision: u64,
     operation: OperationId,
     phase: BindingPhase,
@@ -265,12 +282,14 @@ fn settled(
     NetworkSection {
         policy_digest: digest.clone(),
         revision: Some(revision),
+        stated: stated.clone(),
         update: Some(UpdateRecord {
             operation_id: operation,
             desired_revision: revision,
             digest,
             phase,
             failure,
+            stated,
         }),
     }
 }
@@ -352,8 +371,9 @@ impl<D: Driver + 'static> Engine<D> {
         match standing {
             Some((AdmissionPhase::Open, previous)) if !closed => {
                 if previous.policy_digest == next_digest {
-                    // The digest that stands: the revision moves alone.
-                    return self.settle_without_transfer(&entry, mutation, desired, next_digest);
+                    // The digest that stands: the revision moves alone, under the network
+                    // as this update states it.
+                    return self.settle_without_transfer(&entry, mutation, desired, update.binding);
                 }
                 self.transfer(
                     &entry,
@@ -380,10 +400,14 @@ impl<D: Driver + 'static> Engine<D> {
         entry: &SandboxEntry,
         mutation: Mutation,
         desired: u64,
-        digest: String,
+        binding: NetworkBinding,
     ) -> Result<BindingView> {
         let core = &self.core;
         let operation = mutation.operation_id;
+        let NetworkBinding {
+            policy_digest: digest,
+            stated,
+        } = binding;
         let request = OperationRequest::NetworkPolicy {
             revision: desired,
             previous_revision: desired - 1,
@@ -393,7 +417,14 @@ impl<D: Driver + 'static> Engine<D> {
             next_digest: digest.clone(),
         };
         let draft = begin(operation, entry.sandbox_id, &request, Some(mutation.digest))?;
-        let network = settled(digest, desired, operation, BindingPhase::Applied, None);
+        let network = settled(
+            digest,
+            stated,
+            desired,
+            operation,
+            BindingPhase::Applied,
+            None,
+        );
         let mut view_entry = entry.clone();
         view_entry.record.network = section(&network)?;
         let view = view_of(core, &view_entry)?;
@@ -443,6 +474,7 @@ impl<D: Driver + 'static> Engine<D> {
         )?;
         let network = settled(
             binding.policy_digest.clone(),
+            binding.stated.clone(),
             desired,
             operation,
             BindingPhase::Applied,
@@ -518,6 +550,7 @@ impl<D: Driver + 'static> Engine<D> {
             digest: binding.policy_digest.clone(),
             phase: BindingPhase::Preparing,
             failure: None,
+            stated: binding.stated.clone(),
         });
         let entry = commit_section(
             core,
@@ -596,6 +629,7 @@ impl<D: Driver + 'static> Engine<D> {
         let core = &self.core;
         let network = settled(
             transfer.next.policy_digest.clone(),
+            stated_of(entry, &transfer.next.policy_digest),
             transfer.revision,
             draft.operation_id,
             BindingPhase::Applied,
@@ -633,6 +667,7 @@ impl<D: Driver + 'static> Engine<D> {
         );
         let network = settled(
             transfer.previous.policy_digest.clone(),
+            stated_of(entry, &transfer.previous.policy_digest),
             transfer.previous_revision,
             operation,
             BindingPhase::Applied,
@@ -686,6 +721,7 @@ impl<D: Driver + 'static> Engine<D> {
         );
         let mut network = settled(
             transfer.previous.policy_digest.clone(),
+            stated_of(entry, &transfer.previous.policy_digest),
             transfer.previous_revision,
             operation,
             phase,
@@ -694,6 +730,7 @@ impl<D: Driver + 'static> Engine<D> {
         if let Some(update) = network.update.as_mut() {
             update.desired_revision = transfer.revision;
             update.digest = transfer.next.policy_digest.clone();
+            update.stated = stated_of(entry, &transfer.next.policy_digest);
         }
         if let Err(error) =
             record_failed(core, entry, draft, &network, Disposition::Applied, &message)
@@ -758,6 +795,7 @@ impl<D: Driver + 'static> Engine<D> {
             let network = section_of(entry).unwrap_or(NetworkSection {
                 policy_digest: String::new(),
                 revision: None,
+                stated: None,
                 update: None,
             });
             let message = "a restart interrupted the update before its admission".to_owned();
@@ -795,6 +833,7 @@ impl<D: Driver + 'static> Engine<D> {
             let message = "a restart interrupted the update after its close".to_owned();
             let mut network = settled(
                 transfer.previous.policy_digest.clone(),
+                stated_of(entry, &transfer.previous.policy_digest),
                 transfer.previous_revision,
                 operation,
                 BindingPhase::Closed,
@@ -824,6 +863,7 @@ impl<D: Driver + 'static> Engine<D> {
         let message = "a restart interrupted the update before the kernel committed it".to_owned();
         let network = settled(
             transfer.previous.policy_digest.clone(),
+            stated_of(entry, &transfer.previous.policy_digest),
             transfer.previous_revision,
             operation,
             BindingPhase::Applied,

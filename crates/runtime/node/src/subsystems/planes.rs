@@ -129,6 +129,38 @@ pub struct NativeGuest {
     pub network: agentrun_vmm_driver::GuestNetwork,
 }
 
+/// The slot a run holds, as its admission's record names it: a control process that is killed
+/// records no stock, and the next one takes the slots of the guests that run on by this.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeldSlot {
+    /// The slot's name.
+    pub name: String,
+    /// Its TAP.
+    pub tap: String,
+    /// Its generation's conntrack zone.
+    pub zone: u16,
+    /// Its generation's subnet.
+    pub subnet: u32,
+    /// The digest of the plan it was built by.
+    pub plan: String,
+}
+
+/// What crossed a guest's network interface, from the guest's side, since `since_ms`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetworkTraffic {
+    /// Bytes the guest received.
+    pub to_guest_bytes: u64,
+    /// Packets the guest received.
+    pub to_guest_packets: u64,
+    /// Bytes the guest sent.
+    pub from_guest_bytes: u64,
+    /// Packets the guest sent.
+    pub from_guest_packets: u64,
+    /// Since when they are counted, Unix milliseconds.
+    pub since_ms: i64,
+}
+
 /// The native network as the lifecycle drives it: a slot's egress closes before a capture or a
 /// kill and opens again where the guest runs on; the network is handed to a started VM and
 /// released once its run ended, and what it lent a VMM goes back only after that VMM exited.
@@ -143,9 +175,35 @@ pub trait NetworkPlane: Send + Sync {
     /// still be exiting: what it was lent goes back only after [`NetworkPlane::vmm_exited`].
     fn release(&self, sandbox: SandboxId) -> Result<(), BoxError>;
 
+    /// The VM of `sandbox`'s run is about to be held stopped for a handoff: the run keeps its
+    /// network though its row pauses, until [`NetworkPlane::held_runs_on`] or
+    /// [`NetworkPlane::held_ended`]. Told before the row pauses.
+    fn hold_run(&self, _sandbox: SandboxId) {}
+
+    /// The handoff did not commit and the held VM runs again, its row running: the run's row says
+    /// again what becomes of its network.
+    fn held_runs_on(&self, _sandbox: SandboxId) {}
+
+    /// The held VM ended: what [`NetworkPlane::hold_run`] kept is released, and nothing a later
+    /// run of the sandbox was lent.
+    fn held_ended(&self, _sandbox: SandboxId) {}
+
     /// The VMM `backend` of run `generation` of `sandbox` was launched (or adopted at a
     /// restart): it holds what the run was lent until its exit is told.
     fn vmm_launched(&self, _sandbox: SandboxId, _generation: u64, _backend: BackendId) {}
+
+    /// The slot run `generation` of `sandbox` holds; none where it holds none, or where the
+    /// plane lends no slot.
+    fn held_slot(&self, _sandbox: SandboxId, _generation: u64) -> Option<HeldSlot> {
+        None
+    }
+
+    /// Whether a VMM of run `generation` of `sandbox` that a restart adopted runs on a network
+    /// the plane does not hold: its slot was lost with the earlier process, so what its guest
+    /// sends reaches nothing.
+    fn lost_slot(&self, _sandbox: SandboxId, _generation: u64) -> bool {
+        false
+    }
 
     /// The VMM `backend` of run `generation` of `sandbox` exited.
     fn vmm_exited(&self, _sandbox: SandboxId, _generation: u64, _backend: BackendId) {}
@@ -159,6 +217,19 @@ pub trait NetworkPlane: Send + Sync {
         _generation: u64,
         _queues: Vec<std::os::fd::OwnedFd>,
     ) {
+    }
+
+    /// Binds run `generation` of `sandbox` to the policy `policy_digest` names, with no
+    /// admission: stock whose egress is withheld. The binding permits nothing, since no gate
+    /// opens for it; an admission of the run under the same digest finds it bound. An error is
+    /// the kernel's refusal, or a digest nothing resolves: the slot stays denied.
+    fn bind(
+        &self,
+        _sandbox: SandboxId,
+        _generation: u64,
+        _policy_digest: &str,
+    ) -> Result<(), BoxError> {
+        Ok(())
     }
 
     /// Queues an admission the node recorded open; nothing waits for it to be served. Its
@@ -244,6 +315,16 @@ pub trait NetworkPlane: Send + Sync {
         _deadline: std::time::Instant,
     ) -> Result<(), String> {
         Err("no egress worker serves an export table on this node".to_owned())
+    }
+
+    /// What crossed the network interface of the guest of `admission` since the plane counts it;
+    /// none where no egress worker counts it or none answers by `deadline`.
+    fn usage(
+        &self,
+        _admission: &EgressAdmission,
+        _deadline: std::time::Instant,
+    ) -> Option<NetworkTraffic> {
+        None
     }
 
     /// Run `generation` of `sandbox` takes, as its slot, the slot `token` a pooled VMM process
@@ -569,7 +650,26 @@ pub trait SessionActivity: Send + Sync {
     fn sdk_drained(&self, _sandbox: SandboxId, _epoch: u64, _deadline: std::time::Instant) -> bool {
         true
     }
+
+    /// Whether the network process serves now, by its beats. Never on a node that runs none.
+    fn up(&self) -> bool {
+        false
+    }
+
+    /// Whether the network process has not served for [`NET_GRACE`]: the node then reports its
+    /// traffic as degraded. Never on a node that runs no network process.
+    fn unserved(&self) -> bool {
+        false
+    }
 }
+
+/// How long the network process may not serve before the node's traffic is degraded: a restart
+/// or a hot upgrade never outlasts it.
+pub const NET_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long after its last beat the network process still counts as up: a beat comes each
+/// second, so a late or lost one, or a hot upgrade's new connection, does not take it down.
+pub const NET_BEAT_BOUND: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// A node with no data plane: no session is ever open.
 #[derive(Clone, Copy, Debug, Default)]

@@ -14,7 +14,9 @@
 //!
 //! A handoff's send ([`hold_for_peers`]) stores nothing in the origin: the closure stays laid
 //! out in the publication store, and the root, its copies minted and kept in the plan, is kept
-//! for the peers alone.
+//! for the peers alone. An object another publication stored in the origin keeps the copy the
+//! order grants it: a peer serves only objects named by their content, so a target reads the
+//! others from the origin, by the copy its root names.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -167,9 +169,9 @@ pub async fn send<O: PublicationOrigin, R: CopyRegistry>(
 }
 
 /// The `send` step of a handoff: no byte goes to the origin. The closure the encode laid out
-/// stays in the publication store, and the canonical root (each object's copy minted once and
-/// kept in the plan, so a step sent again answers the same root) is kept where the node's range
-/// provider reads roots. Answers the root's name and every copy it binds: what the export
+/// stays in the publication store, and the canonical root (each object's copy as the order grants
+/// it, else minted once and kept in the plan, so a step sent again answers the same root) is kept
+/// where the node's range provider reads roots. Answers the root's name and every copy it binds: what the export
 /// holds in the store.
 pub fn hold_for_peers(
     store: &PublicationStore,
@@ -199,6 +201,19 @@ pub fn hold_for_peers(
         }
         .fail();
     }
+    // A peer serves an object only by its digest: one named otherwise reaches a target from the
+    // origin alone, so a root that names no copy there would commit a guest nobody can read.
+    if let Some(unread) = objects.iter().find(|object| {
+        object.name.content().is_none() && !order.granted.iter().any(|g| g.name == object.name)
+    }) {
+        return RefusedSnafu {
+            reason: format!(
+                "no peer serves {} by its content and no copy of it is known at the origin",
+                unread.name
+            ),
+        }
+        .fail();
+    }
     let names: BTreeSet<ObjectName> = objects.iter().map(|o| o.name).collect();
     let plan = match journal.read_plan(&artifact)? {
         Some(kept)
@@ -208,13 +223,21 @@ pub fn hold_for_peers(
             kept
         }
         _ => {
+            let granted: BTreeMap<ObjectName, CopyId> = order
+                .granted
+                .iter()
+                .map(|granted| (granted.name, granted.copy))
+                .collect();
             let mut copies: Vec<SentCopy> = objects
                 .iter()
-                .map(|object| SentCopy {
-                    name: object.name,
-                    copy: CopyId::new_v7(),
-                    size: object.size,
-                    new: true,
+                .map(|object| {
+                    let granted = granted.get(&object.name).copied();
+                    SentCopy {
+                        name: object.name,
+                        copy: granted.unwrap_or_else(CopyId::new_v7),
+                        size: object.size,
+                        new: granted.is_none(),
+                    }
                 })
                 .collect();
             copies.sort_by_key(|a| a.name);

@@ -308,6 +308,9 @@ fn a_stop_of_the_module_writes_n() {
         fake.writes.lock().last().cloned(),
         Some((PathBuf::from("/module/enabled"), "N".to_string()))
     );
+    // The pacer of a guest restored from this stop starts the module again.
+    assert!(reclaim.hold().module.load(Ordering::Relaxed));
+    assert!(reclaim.hold().held.load(Ordering::Relaxed));
 }
 
 #[test]

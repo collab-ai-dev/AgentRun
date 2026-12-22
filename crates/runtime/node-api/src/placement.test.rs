@@ -107,6 +107,30 @@ fn engine_refusals_travel_as_typed_rejections() {
 }
 
 #[test]
+fn a_start_from_a_startup_checkpoint_not_built_yet_is_rejected_as_such() {
+    // Not a failure of the host after admission: the scheduler answers `snapshot_not_ready`
+    // only from a rejection of that code.
+    for phase in [RefusalPhase::DirectCreate, RefusalPhase::CreateWithOffer] {
+        let unbuilt = engine(EngineError::SnapshotNotReady {
+            template: "acme/py".to_owned(),
+            location: snafu::location!(),
+        });
+        let reply = reply_of_error("op", &unbuilt, phase);
+        assert_eq!(code(&reply), wire::RejectionCode::SnapshotNotReady);
+        let wire::create_reply::Outcome::Rejected(rejection) = outcome(&reply) else {
+            unreachable!()
+        };
+        assert_eq!(
+            rejection.subject.clone().unwrap().kind,
+            Some(wire::rejection_subject::Kind::Template(
+                "acme/py".to_owned()
+            ))
+        );
+        assert!(rejection.detail.contains("acme/py"), "{}", rejection.detail);
+    }
+}
+
+#[test]
 fn failures_after_admission_carry_their_class() {
     let phase = RefusalPhase::DirectCreate;
     let failure = |error: NodeApiError| match reply_of_error("op", &error, phase).outcome.unwrap() {
@@ -202,6 +226,45 @@ fn a_code_illegal_in_its_phase_is_read_as_invalid_request() {
         named.subject.unwrap().kind,
         Some(wire::rejection_subject::Kind::Template("t".to_owned()))
     );
+}
+
+/// The creates refused as `code` so far.
+fn refused_creates(code: CreateRefusal) -> u64 {
+    METRICS.create_refusals_total.get(code)
+}
+
+#[test]
+fn a_refused_create_is_counted_by_its_code_and_a_failed_one_is_not() {
+    // Other tests refuse creates too: each count is read as a floor.
+    let phase = RefusalPhase::DirectCreate;
+    let refused = |refusal: Refusal| {
+        engine(EngineError::Refused {
+            refusal,
+            location: snafu::location!(),
+        })
+    };
+    let before = refused_creates(CreateRefusal::WarmCeiling);
+    let ceiling = refused(Refusal::new(RefusalCode::WarmCeiling, "x"));
+    reply_of_error("op", &ceiling, phase);
+    count_refused(&ceiling);
+    assert!(refused_creates(CreateRefusal::WarmCeiling) >= before + 2);
+    // A create refused after its admission for want of room answers failed, and is counted.
+    let before = refused_creates(CreateRefusal::CapacityUnavailable);
+    reply_of_error(
+        "op",
+        &NodeApiError::refused(InternalCode::DiskFull, "the disk is full"),
+        phase,
+    );
+    assert!(refused_creates(CreateRefusal::CapacityUnavailable) > before);
+    // What the host or the guest failed is no refusal, nor is an unknown end.
+    for code in [
+        InternalCode::VmmFailed,
+        InternalCode::GuestNotReady,
+        InternalCode::Ambiguous,
+    ] {
+        let (class, code) = failure_of(code);
+        assert_eq!(refused_as(class, code), None, "{code:?}");
+    }
 }
 
 #[test]

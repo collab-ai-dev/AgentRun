@@ -123,6 +123,11 @@ impl Purge {
         }
     }
 
+    /// Whether the node has a transit pool of `family`.
+    pub fn has_pool(&self, family: Family) -> bool {
+        self.pools.iter().any(|pool| pool.family() == family)
+    }
+
     /// Whether a hub entry of a zone no held generation accounts for goes.
     pub fn purges_hub_entry(&self, entry: &CtEntry) -> bool {
         entry.zone != 0 && !self.held_zones.contains(&entry.zone)

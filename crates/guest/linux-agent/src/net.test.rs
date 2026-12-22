@@ -58,7 +58,7 @@ fn the_steps_follow_their_fixed_order() {
             NetStep::Address(v6, 64, true),
             NetStep::Neighbour(v6_gateway, [2, 0, 0, 0, 0, 1]),
             NetStep::DefaultRoute(v6_gateway),
-            NetStep::Resolver("nameserver 10.0.0.1\noptions attempts:2 timeout:1\n".to_string()),
+            NetStep::Resolver("nameserver 10.0.0.1\noptions attempts:2 timeout:2\n".to_string()),
         ]
     );
 }
@@ -88,7 +88,7 @@ fn link_changes_become_their_requests() {
     );
     assert_eq!(
         resolver("fd00::53".parse().unwrap()),
-        "nameserver fd00::53\noptions attempts:2 timeout:1\n"
+        "nameserver fd00::53\noptions attempts:2 timeout:2\n"
     );
 }
 

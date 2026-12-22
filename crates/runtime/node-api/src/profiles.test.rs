@@ -81,10 +81,16 @@ fn a_profile_names_a_bare_template_it_may_boot() {
     ))
     .unwrap();
     assert_eq!(boot.template, "py");
-    assert_eq!(boot.size, Some(Size::new(2, 1_024).unwrap()));
+    assert_eq!(boot.size, SizeAsk::new(Some(2), Some(1_024)));
+    // One dimension is kept as asked: the stock is sized over the template's.
+    let half = source_of(&request(
+        json!({"source": {"kind": "boot", "template": "py", "vcpus": 2}, "count": 1}),
+    ))
+    .unwrap();
+    assert_eq!(half.size, SizeAsk::new(Some(2), None));
     for refused in [
         json!({"source": {"kind": "boot", "template": "acme/py"}, "count": 1}),
-        json!({"source": {"kind": "boot", "template": "py", "vcpus": 2}, "count": 1}),
+        json!({"source": {"kind": "boot", "template": "py", "vcpus": 0, "mem_mib": 512}, "count": 1}),
         json!({"source": {"kind": "boot", "template": "py", "vcpus_resize": {"max_vcpus": 4}}, "count": 1}),
         json!({"source": {"kind": "restore", "template": "py"}, "count": 1}),
     ] {

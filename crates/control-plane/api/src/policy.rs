@@ -6,15 +6,18 @@
 //! a credential whose policy has not arrived each answer `403 forbidden`.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use agentrun_error::{Condition, PublicCode};
 use agentrun_identity::TenantId;
 use agentrun_internal_api::models::{TenantPolicy, TenantPolicySnapshot};
 use ahash::{AHashMap, AHashSet};
 use arc_swap::ArcSwapOption;
+use parking_lot::Mutex;
 
 use crate::error::{ApiError, Result};
 use crate::keyring::Credential;
+use crate::metrics::REPLICA_METRICS;
 
 /// One installed snapshot, indexed by tenant.
 #[derive(Debug)]
@@ -60,6 +63,9 @@ impl PolicyView {
 #[derive(Debug, Default)]
 pub struct PolicyHolder {
     view: ArcSwapOption<PolicyView>,
+    /// When the store last vouched for the held snapshot: an instant, and how old its word was
+    /// then. No request reads it.
+    vouched: Mutex<Option<(Instant, Duration)>>,
 }
 
 impl PolicyHolder {
@@ -69,16 +75,43 @@ impl PolicyHolder {
     }
 
     /// Installs `snapshot` when nothing is held or its revision is strictly higher than the held
-    /// one's; whether it was installed.
+    /// one's; whether it was installed. The held revision answered again is vouched for; an older
+    /// one says nothing of what is held.
     pub fn install(&self, snapshot: TenantPolicySnapshot) -> bool {
         let held = self.view.load();
         if let Some(held) = held.as_ref()
             && snapshot.revision <= held.revision()
         {
+            if snapshot.revision == held.revision() {
+                self.vouched_ago(Duration::ZERO);
+            }
             return false;
         }
         self.view.store(Some(Arc::new(PolicyView::of(snapshot))));
+        self.vouched_ago(Duration::ZERO);
         true
+    }
+
+    /// Notes that the store vouched for the held snapshot `ago`: its answer that nothing is newer,
+    /// or the age of the file a boot took the snapshot from.
+    pub fn vouched_ago(&self, ago: Duration) {
+        *self.vouched.lock() = Some((Instant::now(), ago));
+    }
+
+    /// How long ago, at `now`, the store last vouched for the held snapshot; none before the
+    /// first.
+    pub fn age_at(&self, now: Instant) -> Option<Duration> {
+        let (at, ago) = (*self.vouched.lock())?;
+        Some(now.saturating_duration_since(at).saturating_add(ago))
+    }
+
+    /// States the snapshot's age in the process's metrics.
+    pub fn note_age(&self) {
+        if let Some(age) = self.age_at(Instant::now()) {
+            REPLICA_METRICS
+                .policy_snapshot_age_seconds
+                .set_duration(age);
+        }
     }
 
     /// The held view.

@@ -30,6 +30,9 @@ ticket_seed_file = "{root}/ticket.seed"
 ticket_kid = "k1"
 ticket_keys = [{{ kid = "k1", public_key_file = "{root}/ticket-k1.pub" }}]
 
+[network]
+metrics_listen = "127.0.0.1:0"
+
 [network.ingress]
 listen = "127.0.0.1:0"
 forwarded_metadata_key_file = "{root}/forwarding.key"

@@ -36,6 +36,7 @@ mod control;
 mod distribution;
 mod error;
 mod facts;
+pub mod metrics;
 pub mod mobility;
 mod placement;
 mod prepare;

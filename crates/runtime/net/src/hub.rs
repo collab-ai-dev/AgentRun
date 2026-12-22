@@ -1462,8 +1462,8 @@ impl HubTables {
     }
 
     /// The seal at start, one batch: the slot maps and interception sets flushed, then the
-    /// build of every live and stocked slot and the binding of every bound one. `guest_open`
-    /// and `open` are left alone.
+    /// build of every live and stocked slot and the binding of every bound one, the elements of
+    /// one set in one command. `guest_open` and `open` are left alone.
     pub fn seal(&self, slots: &[SlotElements], bound: &[(GenerationMark, bool)]) -> Transaction {
         let mut tx = Transaction::new();
         for (name, map) in SLOT_MAPS {
@@ -1478,16 +1478,40 @@ impl HubTables {
                 map,
             });
         }
-        for slot in slots {
-            for command in self.build_slot(slot) {
-                tx.push(command);
-            }
-        }
-        for (generation, inspected) in bound {
-            tx.append(self.bind(*generation, *inspected));
+        let builds = slots.iter().flat_map(|slot| self.build_slot(slot));
+        let binds = bound.iter().flat_map(|(generation, inspected)| {
+            self.bind(*generation, *inspected).commands().to_vec()
+        });
+        for command in join_elements(builds.chain(binds)) {
+            tx.push(command);
         }
         tx
     }
+}
+
+/// `commands` with the elements added to one set joined into the first command that adds to it:
+/// a command's elements share messages, and the kernel acknowledges each message.
+fn join_elements(commands: impl IntoIterator<Item = Command>) -> Vec<Command> {
+    let mut joined: Vec<Command> = Vec::new();
+    for command in commands {
+        let Command::AddElements { table, set, items } = command else {
+            joined.push(command);
+            continue;
+        };
+        let first = joined.iter_mut().find_map(|earlier| match earlier {
+            Command::AddElements {
+                table: its_table,
+                set: its_set,
+                items,
+            } if *its_table == table && *its_set == set => Some(items),
+            _ => None,
+        });
+        match first {
+            Some(earlier) => earlier.extend(items),
+            None => joined.push(Command::AddElements { table, set, items }),
+        }
+    }
+    joined
 }
 
 /// The claim table's install, one transaction: the table with its claim as comment, the `open`

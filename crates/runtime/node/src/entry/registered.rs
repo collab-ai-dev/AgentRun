@@ -144,6 +144,22 @@ fn pool_pin(digest: &str, size: u64, copy: Option<&String>) -> Result<PoolPin> {
     })
 }
 
+/// The files of the tools pool a boot of the registered template `reference` names opens: the
+/// tools image its version pins, and the kernel it pins beside a tools drive (a firmware guest
+/// boots its agent disk with none).
+pub(crate) fn pinned_files(reference: &internal::RegisteredTemplateRef) -> Result<Vec<PoolPin>> {
+    let tools = reference.tools.as_ref();
+    let firmware =
+        tools.is_some_and(|image| image.format == internal::tools_image::Format::AgentDiskFat32);
+    let tools = tools.map(|image| pool_pin(&image.digest, image.size_bytes, image.copy.as_ref()));
+    let kernel = reference
+        .kernel
+        .as_ref()
+        .filter(|_| !firmware)
+        .map(|kernel| pool_pin(&kernel.digest, kernel.size_bytes, kernel.copy.as_ref()));
+    tools.into_iter().chain(kernel).collect()
+}
+
 impl RegisteredTemplate {
     /// The template a reference names. A reference without a durable location names nothing
     /// a node can read.
@@ -422,11 +438,28 @@ fn decode(bytes: &[u8]) -> Result<DiskChainDocument> {
 }
 
 /// What a version's start makes of its VM: the sentry's boot line, the hooks a capture and a
-/// restore run, and the access-time mode of its writable disks.
+/// restore run, the access-time mode of its writable disks, and the size of its `/dev/shm`.
 struct StartShape {
     boot_args: Option<String>,
     hooks: TemplateHooks,
     disk_atime: agentrun_vmm_ir::DiskAtime,
+    dev_shm_mib: Option<u32>,
+}
+
+/// The largest `/dev/shm` a start asks for, in MiB.
+const DEV_SHM_MAX_MIB: u64 = 1 << 20;
+
+/// The size a start asks of `/dev/shm`, in MiB; none where it names none.
+fn dev_shm_of(start: &serde_json::Value) -> Result<Option<u32>> {
+    match start.get("dev_shm_mib") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(size) => size
+            .as_u64()
+            .filter(|mib| (1..=DEV_SHM_MAX_MIB).contains(mib))
+            .and_then(|mib| u32::try_from(mib).ok())
+            .map(Some)
+            .ok_or_else(|| invalid(format!("a start's dev_shm_mib {size}"))),
+    }
 }
 
 impl StartShape {
@@ -441,6 +474,7 @@ impl StartShape {
                 boot_args: None,
                 hooks: TemplateHooks::default(),
                 disk_atime: base.disk_atime,
+                dev_shm_mib: None,
             });
         };
         crate::entry::register::application_of(start)?;
@@ -450,6 +484,7 @@ impl StartShape {
             Some("relatime") => agentrun_vmm_ir::DiskAtime::Relatime,
             Some(other) => return Err(invalid(format!("a start's disk_atime {other}"))),
         };
+        let dev_shm_mib = dev_shm_of(start)?;
         let boot_args = match crate::entry::register::sentry_of(Some(start))? {
             None => None,
             Some(sentry) => {
@@ -469,6 +504,7 @@ impl StartShape {
             boot_args,
             hooks,
             disk_atime,
+            dev_shm_mib,
         })
     }
 }
@@ -614,6 +650,7 @@ impl<D: Driver + 'static> Engine<D> {
             metadata_service: false,
             free_page_hinting: base.free_page_hinting,
             disk_atime: shape.disk_atime,
+            dev_shm_mib: shape.dev_shm_mib,
             sentry: shape.boot_args.is_some(),
         };
         let description = VmDescription::new(spec.clone())

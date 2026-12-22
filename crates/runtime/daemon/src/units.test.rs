@@ -193,7 +193,8 @@ fn the_units_hold_the_settings_of_their_processes() {
             ("Service", "RestartSec", "100ms"),
             ("Service", "TimeoutStopSec", "60s"),
             ("Service", "WatchdogSec", "20s"),
-            ("Service", "FileDescriptorStoreMax", "2"),
+            ("Service", "FileDescriptorStoreMax", "3"),
+            ("Service", "FileDescriptorStorePreserve", "yes"),
             ("Service", "MemoryLow", "256M"),
             ("Service", "MemoryMax", "4G"),
             (

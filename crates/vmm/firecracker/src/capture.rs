@@ -22,7 +22,7 @@ use agentrun_error::{BoxError, Disposition};
 use agentrun_identity::OperationId;
 use agentrun_vmm_driver::jail::capture_dir::{self, CAPTURE_DIR};
 use agentrun_vmm_driver::jail::cgroup::owed_weight;
-use agentrun_vmm_driver::timeouts::RESIZE_POLL;
+use agentrun_vmm_driver::timeouts::{RESIZE_POLL, UNPLUG_STALL};
 use agentrun_vmm_driver::{
     Capture, CaptureForm, CaptureRequest, CapturedDisk, CapturedFile, DriverError, MemoryForm,
     ResizeRequest, Resized, Result, RootCut, Round, RoundRequest,
@@ -53,8 +53,6 @@ use agentrun_vmm_driver::jail::account::VmmAccount;
 
 /// The name of the writer of a layered guest's next layer, beside its base.
 pub const MEMORY_WRITER: &str = "memory.cow";
-/// How long a shrink waits once the guest unplugged nothing.
-pub const UNPLUG_STALL: Duration = Duration::from_millis(2000);
 /// The step a memory resize plugs or unplugs.
 pub const MEMORY_STEP_MIB: u64 = 128;
 
@@ -731,7 +729,8 @@ impl FirecrackerDriver {
         manifest
             .write(request.dir)
             .map_err(|error| backend(operation, Disposition::Applied, error))?;
-        state.captured = true;
+        let captured_before = std::mem::replace(&mut state.captured, true);
+        let stood_on = state.manifest.memory.clone();
         if form != CaptureForm::Held {
             state.rounds = rounds::Rounds {
                 slots: state.rounds.slots.take(),
@@ -753,6 +752,8 @@ impl FirecrackerDriver {
                     sealed,
                     memory: target.file.clone(),
                     memory_offset: target.offset.unwrap_or(0),
+                    stood_on,
+                    captured_before,
                 });
             }
         }
@@ -1019,38 +1020,51 @@ impl FirecrackerDriver {
         self.give_back_journal(inner, &mut state, operation)?;
         let description = state.manifest.spec.clone();
         let image = image_bytes(&description);
-        if let Some(layout) = MemoryLayout::of(&description) {
-            let (page_size, slots) = state
-                .rounds
-                .slots
-                .clone()
-                .unwrap_or_else(|| (4096, layout_slots(&layout)));
-            let extents =
-                file_extents(&held.memory, held.memory_offset, image).map_err(|error| {
-                    host_error(
-                        operation,
-                        Disposition::NotApplied,
-                        "read the capture's extents",
-                        error,
-                    )
-                })?;
-            let set = set_of_extents(page_size, &slots, &layout, &extents)
-                .map_err(|error| backend(operation, Disposition::NotApplied, error))?;
-            let bytes = set.encode().map_err(|error| {
-                backend(
-                    operation,
-                    Disposition::NotApplied,
-                    FirecrackerError::refused(error.to_string()),
-                )
-            })?;
-            self.give_back_set(
-                inner,
-                &bytes,
-                self.config.timeouts.snapshot(image),
+        // Without a layout the capture's pages cannot be named to the VMM, and a guest run
+        // again without them would have its next capture miss them.
+        let Some(layout) = MemoryLayout::of(&description) else {
+            return Err(DriverError::unsupported(
                 operation,
-            )?;
-        }
+                "the guest's memory has no layout to give the capture's pages back by",
+            ));
+        };
+        let (page_size, slots) = state
+            .rounds
+            .slots
+            .clone()
+            .unwrap_or_else(|| (4096, layout_slots(&layout)));
+        let extents = file_extents(&held.memory, held.memory_offset, image).map_err(|error| {
+            host_error(
+                operation,
+                Disposition::NotApplied,
+                "read the capture's extents",
+                error,
+            )
+        })?;
+        let set = set_of_extents(page_size, &slots, &layout, &extents)
+            .map_err(|error| backend(operation, Disposition::NotApplied, error))?;
+        let bytes = set.encode().map_err(|error| {
+            backend(
+                operation,
+                Disposition::NotApplied,
+                FirecrackerError::refused(error.to_string()),
+            )
+        })?;
+        self.give_back_set(
+            inner,
+            &bytes,
+            self.config.timeouts.snapshot(image),
+            operation,
+        )?;
         self.move_drives_on(inner, &held.sealed, operation)?;
+        // Every page the capture took is the guest's written page again and the capture's files
+        // go below: the memory stands where it stood, so a booted guest's next capture is its
+        // first once more. Recorded before the guest runs.
+        if state.manifest.memory != held.stood_on {
+            let stood_on = held.stood_on.clone();
+            self.update_manifest(inner, &mut state, |m| m.memory = stood_on)?;
+        }
+        state.captured = held.captured_before;
         self.resume(inner, operation)?;
         state.phase = Phase::Running;
         state.held = None;
@@ -1392,7 +1406,7 @@ impl FirecrackerDriver {
     }
 
     /// Polls the plugged size every 5 ms until it reaches `requested`, the deadline passes, or a
-    /// shrink unplugged nothing for 2 s; answers the plugged size.
+    /// shrink unplugged nothing for [`UNPLUG_STALL`]; answers the plugged size.
     fn wait_plugged(
         &self,
         inner: &VmInner,

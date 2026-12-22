@@ -399,10 +399,16 @@ impl QueueThread {
 }
 
 impl Drop for QueueThread {
+    /// Tells the thread to end, and waits for one that holds no queue. A thread that still
+    /// holds a queue serves it until the queue ends or the process does, and is not waited
+    /// for: a device left started for the next process keeps its queues, and a wait for them
+    /// would hold the process's exit for as long as the device stands.
     fn drop(&mut self) {
         self.commands = None;
         notify(&self.wake);
-        if let Some(thread) = self.thread.take() {
+        if let Some(thread) = self.thread.take()
+            && self.queues() == 0
+        {
             let _ = thread.join();
         }
     }

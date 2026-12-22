@@ -2,7 +2,7 @@
 //! `agentrun-remote`, `READY=1` once the channel socket is bound, the socket kept in the unit's
 //! descriptor store so a dial waits in the backlog across a restart, a watchdog fed while the
 //! shared state answers its probe, and a stop that ends fetches and leaves every device started
-//! for the next process.
+//! for the next process: the rings serve them until the process ends, which tears nothing down.
 //!
 //! The process is composed by [`agentrun_remote::compose`]: the durable origin client and the
 //! publication steps over it, the peer endpoint, and the backings' driver over the ublk device
@@ -429,11 +429,11 @@ pub fn run(
     let device_reads = runtimes.device_reads.handle().clone();
     let background = runtimes.background.handle().clone();
     let shared = &manager;
-    runtimes.serving.block_on(async move {
+    let served: Result<()> = runtimes.serving.block_on(async move {
         let manager = shared;
         // Bound before the channel socket, so a process that can be dialled answers its
         // scrapes. A listener that cannot bind is logged and the process serves on without it.
-        progress.enter("bind the metrics listener");
+        // No step of the start order: the order is the one a restart is read against.
         let metrics = serve_metrics(settings.metrics_listen).await;
         progress.enter("bind the channel socket or take the kept one; send READY=1");
         let listener = match kept {
@@ -482,13 +482,22 @@ pub fn run(
         manager.stopping("ending fetches; devices stay for the next process");
         watchdog.cancel();
         let _ = fed.await;
-        if let Some((stop_metrics, served)) = metrics {
+        // The listener takes no new scrape; one a scraper still reads is not waited for, so
+        // it cannot hold the stop.
+        if let Some((stop_metrics, _)) = metrics {
             stop_metrics.cancel();
-            let _ = served.await;
         }
         process.stop().await;
         Ok(())
-    })
+    });
+    if mode.qualify_host {
+        // The devices stay started and their rings serve them until the process ends. The
+        // runtimes are left as they are: taking them down would wait for every blocking read,
+        // and would drop the reads handed to them, which the rings would answer as failed
+        // where the kernel hands an unanswered read to the next process.
+        std::mem::forget(runtimes);
+    }
+    served
 }
 
 async fn start(

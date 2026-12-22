@@ -60,6 +60,7 @@ pub fn linux_spec(dir: &str) -> Result<VmSpec> {
         metadata_service: false,
         free_page_hinting: true,
         disk_atime: DiskAtime::Noatime,
+        dev_shm_mib: None,
         sentry: false,
     })
 }

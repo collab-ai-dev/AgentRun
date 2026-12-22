@@ -1,9 +1,12 @@
-//! The network process's own families. The process registers [`METRICS`] in its registry.
+//! The network process's own families. The process registers them in its registry with
+//! [`register`].
 
-use agentrun_metrics::{Collection, Counter, Gauge, LabelSet};
+use agentrun_metrics::{Collection, Counter, Gauge, LabelSet, Registry};
+use agentrun_telemetry::{EVENTS_TOTAL, EdgeEvent, EventSeries, LOG_EVENTS_DROPPED, RequestSeries};
 
 /// Why a session was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "reason")]
 pub enum RefusalLabel {
     /// The route's lifecycle state takes no session.
     State,
@@ -21,6 +24,7 @@ pub enum RefusalLabel {
 
 /// How a wait for a route on its way to running ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "outcome")]
 pub enum WaitOutcome {
     /// The route moved on within the bound.
     Moved,
@@ -30,6 +34,7 @@ pub enum WaitOutcome {
 
 /// How a wake of a paused sandbox ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "outcome")]
 pub enum WakeLabel {
     /// The control process resumed it.
     Resumed,
@@ -58,6 +63,10 @@ pub struct IngressMetrics {
     pub session_route_waits_total: Counter<WaitOutcome, { WaitOutcome::CARDINALITY }>,
     /// Sessions open.
     pub sessions_open: Gauge,
+    /// Routes the process holds: the sandboxes the control process stated and has not removed.
+    pub routes: Gauge,
+    /// 1 while the control process manages the process over the network channel; 0 otherwise.
+    pub control_connected: Gauge,
     /// Wakes of paused sandboxes asked of the control process, by outcome.
     pub wakes_total: Counter<WakeLabel, { WakeLabel::CARDINALITY }>,
     /// Bytes relayed between clients and guests, by direction.
@@ -78,3 +87,32 @@ impl std::fmt::Debug for IngressMetrics {
 
 /// The network process's metrics.
 pub static METRICS: IngressMetrics = IngressMetrics::new();
+
+/// The data-plane listener's closed set of edge events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "event")]
+pub enum NetEvent {
+    /// A request carried an ID that is not a UUID.
+    InvalidRequestId,
+}
+
+impl EdgeEvent for NetEvent {
+    const INVALID_REQUEST_ID: Self = NetEvent::InvalidRequestId;
+}
+
+/// `agentrun_events_total{event}` of the network process.
+pub static EVENTS: EventSeries<NetEvent, { NetEvent::CARDINALITY }> =
+    EventSeries::new(EVENTS_TOTAL);
+
+/// The request series of the data-plane listener: every request it answers, by the status of
+/// the answer (a guest's relayed one included), timed to the answer's head.
+pub static REQUESTS: RequestSeries = RequestSeries::new();
+
+/// Registers every family of the process in `registry`: owner ingress's own, the event and
+/// request series of its listener, and the count of dropped log events every process exports.
+pub fn register(registry: &Registry) {
+    registry.register_collection(&METRICS);
+    registry.register(&EVENTS);
+    registry.register_collection(&REQUESTS);
+    registry.register(&LOG_EVENTS_DROPPED);
+}

@@ -80,6 +80,28 @@ impl MetricsListener {
         }
     }
 
+    /// Serves on a TCP listener that is already bound: one the service manager kept for the
+    /// process across a restart, or one a predecessor handed to it. Called on the runtime that
+    /// serves it.
+    pub fn from_tcp(
+        listener: std::net::TcpListener,
+        registry: &'static Registry,
+    ) -> Result<Self, Error> {
+        let adopt = |listener: std::net::TcpListener| -> std::io::Result<_> {
+            let bound = listener.local_addr()?;
+            listener.set_nonblocking(true)?;
+            Ok((TcpListener::from_std(listener)?, bound))
+        };
+        let (listener, bound) = adopt(listener).context(BindSnafu {
+            address: "a kept listener",
+        })?;
+        Ok(Self {
+            socket: Socket::Tcp(listener),
+            address: MetricsAddress::Tcp(bound),
+            registry,
+        })
+    }
+
     /// The address bound, with the port the system chose where port 0 was asked for.
     pub fn local_address(&self) -> &MetricsAddress {
         &self.address

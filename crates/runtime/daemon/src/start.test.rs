@@ -66,6 +66,53 @@ fn every_process_s_order_names_each_step_once_and_ends_with_its_stop() {
     check(crate::egress::START_ORDER, "send READY=1");
 }
 
+/// The steps a process's source enters, in the order it names them.
+fn entered(source: &'static str) -> Vec<&'static str> {
+    source
+        .split("progress.enter(\"")
+        .skip(1)
+        .filter_map(|rest| rest.split_once("\")").map(|(does, _)| does))
+        .collect()
+}
+
+#[test]
+fn every_step_a_process_enters_is_a_step_of_its_order() {
+    // A step outside the order is entered as a warning at every start, and its status never
+    // reaches the service manager.
+    for (process, source, order) in [
+        (
+            "control",
+            include_str!("control.rs"),
+            crate::control::START_ORDER,
+        ),
+        (
+            "remote",
+            include_str!("remote.rs"),
+            crate::remote::START_ORDER,
+        ),
+        ("net", include_str!("net.rs"), crate::net::START_ORDER),
+        (
+            "egress",
+            include_str!("egress.rs"),
+            crate::egress::START_ORDER,
+        ),
+    ] {
+        let entered = entered(source);
+        assert!(!entered.is_empty(), "{process} enters no step");
+        let mut at = 0;
+        for does in entered {
+            let Some(index) = order.iter().position(|step| step.does == does) else {
+                panic!("{process} enters \"{does}\", which its order does not name");
+            };
+            assert!(
+                index >= at,
+                "{process} enters \"{does}\" behind a later step of its order"
+            );
+            at = index;
+        }
+    }
+}
+
 #[test]
 fn the_control_process_takes_inventory_after_it_serves_and_probes_before_its_driver() {
     let order = crate::control::START_ORDER;

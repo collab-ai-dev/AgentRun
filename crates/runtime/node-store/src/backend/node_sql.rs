@@ -961,12 +961,13 @@ pub(crate) fn condemnations(conn: &Connection) -> SqlResult<Vec<CondemnationRow>
     )
 }
 
-pub(crate) fn delete_condemnation(conn: &Connection, origin: &str, id: u64) -> SqlResult<bool> {
-    changed(
-        conn,
-        "DELETE FROM condemnations WHERE origin_id = ?1 AND condemnation_id = ?2",
-        params![origin, u64_param(id)?],
-    )
+pub(crate) fn delete_condemnations_through(
+    conn: &Connection,
+    origin: &str,
+    id: u64,
+) -> SqlResult<usize> {
+    conn.prepare_cached("DELETE FROM condemnations WHERE origin_id = ?1 AND condemnation_id <= ?2")?
+        .execute(params![origin, u64_param(id)?])
 }
 
 // ---------------------------------------------------------------- custody

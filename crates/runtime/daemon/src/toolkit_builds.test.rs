@@ -125,7 +125,9 @@ fn request(url: &str) -> internal::NodeToolkitBuildRequest {
     .unwrap()
 }
 
-/// A child that copies its standard input to `--out` and reports it as the image.
+/// A child that copies its standard input to `--out` and reports it as the image. As the real
+/// child does, it spills into `--work` and makes no directory: a work directory that does not
+/// exist fails it.
 fn fake_child(dir: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt as _;
     let script = dir.join("agentrund");
@@ -133,10 +135,17 @@ fn fake_child(dir: &Path) -> PathBuf {
         &script,
         r#"#!/bin/sh
 out=""
+work=""
 while [ $# -gt 0 ]; do
   if [ "$1" = "--out" ]; then out="$2"; fi
+  if [ "$1" = "--work" ]; then work="$2"; fi
   shift
 done
+if [ ! -d "$work" ]; then
+  echo "cannot create the filtered stream $work/toolkit.tar" >&2
+  exit 1
+fi
+cp /dev/null "$work/toolkit.tar"
 cat > "$out"
 size=$(wc -c < "$out" | tr -d ' ')
 digest=$(shasum -a 256 "$out" 2>/dev/null || sha256sum "$out")
@@ -186,6 +195,29 @@ fn a_build_runs_the_child_over_the_stream_and_keeps_the_image() {
     small.max_image_bytes = 16;
     let past = builder.build(&small, deadline).unwrap_err();
     assert!(past.contains("past its bound"), "{past}");
+}
+
+#[test]
+fn a_build_makes_the_spill_directory_its_child_writes_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let toolkits = dir.path().join("toolkits");
+    std::fs::create_dir_all(&toolkits).unwrap();
+    let builder = DaemonToolkitBuilder {
+        fetch: Arc::new(Fixed(one_tar("bin/tool", b"#!/bin/sh\n"))),
+        child: ChildCommand {
+            program: fake_child(dir.path()),
+            confinement: Vec::new(),
+        },
+        toolkits,
+        remote: None,
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    // The child ran to its end: the build stops only where this node has no remote process.
+    let failed = builder
+        .build(&request("https://tools.example/kit.tar"), deadline)
+        .unwrap_err();
+    assert!(!failed.contains("the build's child failed"), "{failed}");
+    assert!(failed.contains("no remote process"), "{failed}");
 }
 
 #[test]

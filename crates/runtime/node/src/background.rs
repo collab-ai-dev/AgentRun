@@ -153,7 +153,7 @@ impl<D: Driver + 'static> Engine<D> {
                         tracing::debug!(%error, "a refill of stock stopped");
                     }
                 }
-                engine.note_warm_stock();
+                engine.note_state();
             }
         })?);
 

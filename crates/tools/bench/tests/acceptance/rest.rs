@@ -457,8 +457,12 @@ fn cell(nodes: usize, replicas: usize) -> Result<Cell, String> {
     })
 }
 
+/// How long the drain of a node takes to reach a replica's view of it.
+const DRAIN_SEEN: Duration = Duration::from_secs(10);
+
 /// Starts an evacuation of `node` through replica 0's operator route, after the operator's
-/// drain closed the node's admission.
+/// drain closed the node's admission. The replica refuses it until the node's fact stream has
+/// told it the drain: asked again meanwhile.
 pub(crate) fn evacuate(
     cell: &Cell,
     node: &str,
@@ -488,14 +492,21 @@ pub(crate) fn evacuate(
         &request,
         "evacuation",
     )?;
-    crate::raw::call(
-        cell.replicas[0].address,
-        "POST",
-        "/internal/v1/evacuations",
-        OPERATOR_TOKEN,
-        &[],
-        Some(&request),
-    )
+    let asked = std::time::Instant::now();
+    loop {
+        let answer = crate::raw::call(
+            cell.replicas[0].address,
+            "POST",
+            "/internal/v1/evacuations",
+            OPERATOR_TOKEN,
+            &[],
+            Some(&request),
+        )?;
+        if !matches!(answer.status, 409 | 503) || asked.elapsed() >= DRAIN_SEEN {
+            return Ok(answer);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// The node of the cell that runs a VMM, by index.
@@ -3319,6 +3330,7 @@ fn v12() -> Outcome {
         manifest_digest: agentrun_identity::ContentDigest::of_bytes(b"another manifest"),
         uploads: Default::default(),
         peers_only: false,
+        granted: Vec::new(),
     });
     let answered = order_step(&cell, encoded.0, 1_000_000, &other)?;
     ensure!(

@@ -80,6 +80,13 @@ fn usage_carries_the_guests_counters_without_its_memory_scope() {
         sampled_at_ms: 9,
         cpu_usec: 100,
         memory_bytes: 200,
+        network: Some(agentrun_node::subsystems::NetworkTraffic {
+            to_guest_bytes: 5_000,
+            to_guest_packets: 4,
+            from_guest_bytes: 300,
+            from_guest_packets: 3,
+            since_ms: 1_700_000_000_000,
+        }),
         guest: Some(guest),
         agent_unresponsive_since_ms: Some(1_700_000_000_000),
     };
@@ -99,6 +106,16 @@ fn usage_carries_the_guests_counters_without_its_memory_scope() {
     );
     let answer: public::SandboxUsage = public_of("usage", &usage).unwrap();
     assert_eq!(answer.host.cpu_usec, 100);
+    let network = answer.network.as_ref().unwrap();
+    assert_eq!(
+        (network.to_guest_bytes, network.from_guest_bytes),
+        (5_000, 300)
+    );
+    assert_eq!(
+        (network.to_guest_packets, network.from_guest_packets),
+        (4, 3)
+    );
+    assert_eq!(network.since_ms, 1_700_000_000_000);
     let guest = answer.guest.unwrap();
     assert_eq!(guest.uptime_us, 7);
     assert_eq!(guest.supervised[0].name, "web");
@@ -106,9 +123,14 @@ fn usage_carries_the_guests_counters_without_its_memory_scope() {
     // A silent guest leaves its part out.
     let bare = usage_status(&UsageView {
         guest: None,
+        network: None,
         ..view
     });
     assert!(bare.guest.is_none());
+    assert!(
+        bare.network.is_none(),
+        "a guest nothing counts has no zeros"
+    );
     // An agent that answers is reported answering.
     let answering = usage_status(&UsageView {
         agent_unresponsive_since_ms: None,
@@ -124,6 +146,7 @@ fn bare_view() -> UsageView {
         sampled_at_ms: 9,
         cpu_usec: 100,
         memory_bytes: 200,
+        network: None,
         guest: None,
         agent_unresponsive_since_ms: Some(5),
     }
@@ -138,6 +161,7 @@ fn exports_answer_each_entry_with_its_index() {
             name: "tools".into(),
             digest: format!("sha256:{}", "a".repeat(64)),
             size_bytes: 4096,
+            copy: None,
             index: 2,
         }],
     };

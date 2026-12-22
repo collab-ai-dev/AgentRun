@@ -136,6 +136,91 @@ fn a_transport_error_is_sent_again_after_a_doubling_wait() {
     assert_eq!(node.archives.commits.lock().len(), 3);
 }
 
+/// The row of `id`'s archive.
+fn row_of(node: &FakeNode, id: agentrun_identity::SandboxId) -> agentrun_node_store::ArchiveRow {
+    let row = node.engine().store().node().read(|view| view.archive(&id));
+    row.unwrap().unwrap()
+}
+
+/// Takes the checkpoint `artifact` off the node's records, so its publication cannot start.
+fn take_away(
+    node: &FakeNode,
+    artifact: agentrun_identity::ArtifactId,
+) -> agentrun_node_store::ArtifactRow {
+    let nodes = node.engine().store().node();
+    let row = nodes.read(|view| view.artifact(&artifact));
+    nodes
+        .write(agentrun_node_store::WriterUse::StepRecords, |txn| {
+            txn.delete_artifact(&artifact)
+        })
+        .unwrap();
+    row.unwrap().unwrap()
+}
+
+#[test]
+fn an_archive_whose_publication_does_not_start_is_tried_again_after_a_doubling_wait() {
+    let node = FakeNode::new();
+    let id = node.create();
+    node.engine().pause(id, archived()).unwrap();
+    let checkpoint = take_away(&node, row_of(&node, id).artifact_id);
+    for wait in [2_000, 4_000, 8_000] {
+        let report = node.engine().run_archives();
+        assert_eq!((report.started, report.retried), (0, 1));
+        assert_eq!(row_of(&node, id).next_at_ms - node.clock.now_ms(), wait);
+        // It waits out a failure: the disk's relief does not take it for a delay to cut short.
+        assert!(!super::bring_forward(&node.engine().core, &id, node.clock.now_ms()).unwrap());
+        assert_eq!(node.engine().run_archives().retried, 0, "not due yet");
+        node.clock.advance(wait);
+    }
+    // What stopped it passes within the attempt: the archive goes on.
+    let store = node.engine().store().node();
+    store
+        .write(agentrun_node_store::WriterUse::StepRecords, |txn| {
+            txn.put_artifact(&checkpoint)
+        })
+        .unwrap();
+    settle(&node);
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Ended);
+    assert_eq!(node.archives.commits.lock().len(), 1);
+}
+
+#[test]
+fn an_archive_whose_publication_never_starts_ends_or_starts_afresh_at_the_attempts_deadline() {
+    for (owner, ends) in [(ArchiveOwner::Operation, true), (ArchiveOwner::Node, false)] {
+        let node = FakeNode::new();
+        let id = node.create();
+        let request = PauseRequest {
+            archived: ends,
+            ..archived()
+        };
+        let plan = ArchivePlan {
+            owner,
+            delay_secs: 0,
+        };
+        let paused = node.engine().pause_archived(id, request, Some(plan));
+        paused.unwrap();
+        take_away(&node, row_of(&node, id).artifact_id);
+        assert_eq!(node.engine().run_archives().retried, 1);
+        let deadline = node.engine().core.settings.publication_deadline;
+        node.clock
+            .advance(i64::try_from(deadline.as_millis()).unwrap());
+        node.engine().run_archives();
+        assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Paused);
+        assert_eq!(node.archives.failures.lock().len(), usize::from(ends));
+        if ends {
+            assert_eq!(stage(&node, id), None, "the operation's archive ended");
+        } else {
+            let row = row_of(&node, id);
+            assert_eq!(
+                (stage(&node, id), row.attempt),
+                (Some(ArchiveStage::Due), 2)
+            );
+            // The second failure in a row waits twice the first's.
+            assert_eq!(row.next_at_ms - node.clock.now_ms(), 4_000);
+        }
+    }
+}
+
 #[test]
 fn a_commit_that_runs_to_its_timeout_waits_from_its_failure() {
     let node = FakeNode::new();

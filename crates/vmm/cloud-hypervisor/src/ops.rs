@@ -719,7 +719,11 @@ impl Inner {
             && error.disposition() != Disposition::Gone
             && let Err(given) = self.give_back_rounds(vm)
         {
-            tracing::warn!(%error, %given, "a failed capture after rounds did not give them back; the next capture does");
+            tracing::warn!(
+                ?error,
+                ?given,
+                "a failed capture after rounds did not give them back; the next capture does"
+            );
         }
         captured
     }

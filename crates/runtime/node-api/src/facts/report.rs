@@ -154,6 +154,8 @@ pub struct StateSnapshot {
     pub draining: bool,
     /// The drain's progress.
     pub drain_progress: i32,
+    /// The node's traffic is degraded: placement ranks the node last.
+    pub traffic_degraded: bool,
     /// Running sandboxes.
     pub running: u64,
     /// Paused sandboxes.
@@ -371,6 +373,7 @@ impl StateSnapshot {
             pressure: pressure(engine.pressure()) as i32,
             draining: fence.has(FenceReason::Drain),
             drain_progress: progress as i32,
+            traffic_degraded: engine.traffic_degraded(),
             running,
             paused,
             inflight,
@@ -610,12 +613,13 @@ impl StateEncoder {
                 old.pressure == snapshot.pressure
                     && old.draining == snapshot.draining
                     && old.drain_progress == snapshot.drain_progress
+                    && old.traffic_degraded == snapshot.traffic_degraded
             })
         {
             report.host = Some(facts::HostState {
                 pressure: snapshot.pressure,
                 host_memory: None,
-                traffic_degraded: false,
+                traffic_degraded: snapshot.traffic_degraded,
                 draining: snapshot.draining,
                 drain_progress: snapshot.drain_progress,
             });

@@ -31,7 +31,7 @@ use agentrun_fact_wire::{FactPayload, compress};
 use agentrun_identity::{InstanceId, OperationId, SandboxId, SemanticDigest, TenantId};
 use agentrun_internal_api::models as internal;
 use agentrun_launch::{Refusal, RefusalCode, RefusalPhase, RefusalSubject};
-use agentrun_node::{EngineError, FenceReason, LaneKind};
+use agentrun_node::{CreateRefusal, EngineError, FenceReason, LaneKind, METRICS};
 use agentrun_node_store::NodeState;
 use agentrun_placement_wire::PLACEMENT;
 use agentrun_placement_wire::placement::v1 as wire;
@@ -46,7 +46,7 @@ use tonic::{Request, Response, Status, Streaming};
 
 use crate::error::{NodeApiError, StoreSnafu};
 use crate::facts::{StateEncoder, TenantOrdinals, admit, sections, status_of};
-use crate::record::{disk_mib, node_record, served_from_of};
+use crate::record::{created_record, disk_mib, served_from_of};
 use crate::server::Shared;
 use crate::settings::PlacementBounds;
 use crate::start::{Attempt, WorkloadStart, workload_start};
@@ -267,9 +267,6 @@ fn subject(subject: &RefusalSubject) -> wire::RejectionSubject {
     wire::RejectionSubject { kind: Some(kind) }
 }
 
-/// The wire rejection of a refusal in `phase`; a code illegal in its phase is read as
-/// `invalid_request`. A create with an offer refused for room answers `node_fault`: the offer
-/// promised that room, so the refusal is the node's fault, not the request's.
 /// Logs a refusal the node answers: a busy node at debug, every other at info, with its code,
 /// detail and subject, so no refused create leaves no record.
 fn log_refusal(operation: &str, refusal: &Refusal) {
@@ -285,6 +282,9 @@ fn log_refusal(operation: &str, refusal: &Refusal) {
     }
 }
 
+/// The wire rejection of a refusal in `phase`, counted and logged; a code illegal in its phase
+/// is read as `invalid_request`. A create with an offer refused for room answers `node_fault`:
+/// the offer promised that room, so the refusal is the node's fault, not the request's.
 pub(crate) fn rejection(
     operation: &str,
     refusal: &Refusal,
@@ -302,7 +302,15 @@ pub(crate) fn rejection(
         refusal.clone()
     }
     .in_phase(phase);
+    METRICS
+        .create_refusals_total
+        .with(refusal.code().into())
+        .inc();
     log_refusal(operation, &refusal);
+    wire_rejection(operation, &refusal, phase)
+}
+
+fn wire_rejection(operation: &str, refusal: &Refusal, phase: RefusalPhase) -> wire::Rejection {
     wire::Rejection {
         operation_id: operation.to_owned(),
         code: rejection_code(refusal.code()) as i32,
@@ -369,7 +377,8 @@ fn ended_outcome(
             wire::NodeErrorCode::Ambiguous,
             "a restart ended the create after a VM of it was recorded",
         ),
-        (Some("cancelled"), None) => wire::create_reply::Outcome::Rejected(rejection(
+        // The cancel answered the create itself: a query's answer of it is no refusal more.
+        (Some("cancelled"), None) => wire::create_reply::Outcome::Rejected(wire_rejection(
             operation,
             &Refusal::new(RefusalCode::CreateCancelled, "cancelled"),
             RefusalPhase::DirectCreate,
@@ -431,91 +440,123 @@ fn failure_of(code: InternalCode) -> (wire::FailureClass, wire::NodeErrorCode) {
     }
 }
 
+/// The refusal `error` answers a create with, where it is one: nothing was started, and the
+/// scheduler may place the create elsewhere or answer it.
+fn refusal_of(error: &NodeApiError) -> Option<Refusal> {
+    if let Some(engine) = error.engine() {
+        return match engine {
+            EngineError::Refused { refusal, .. } => Some(refusal.clone()),
+            EngineError::StaleInstance { .. } => Some(Refusal::new(
+                RefusalCode::NodeIncarnationMismatch,
+                "another incarnation of this node",
+            )),
+            EngineError::Cancelled { .. } => Some(Refusal::new(
+                RefusalCode::CreateCancelled,
+                engine.to_string(),
+            )),
+            EngineError::Recovering { .. } | EngineError::Halted { .. } => {
+                Some(Refusal::busy(engine.to_string(), BUSY_RETRY_AFTER_MS))
+            }
+            EngineError::IdempotencyConflict { .. } => Some(Refusal::new(
+                RefusalCode::DuplicateConflict,
+                engine.to_string(),
+            )),
+            // A start from a startup checkpoint the node has not built yet is the scheduler's
+            // to answer as such, never a fault of this host: nothing was started.
+            EngineError::SnapshotNotReady { template, .. } => Some(
+                Refusal::new(RefusalCode::SnapshotNotReady, engine.to_string())
+                    .with_subject(RefusalSubject::Template(template.clone())),
+            ),
+            _ => None,
+        };
+    }
+    match error {
+        NodeApiError::Invalid { .. }
+        | NodeApiError::Body { .. }
+        | NodeApiError::Domain { .. }
+        | NodeApiError::Identity { .. } => {
+            Some(Refusal::new(RefusalCode::InvalidRequest, error.to_string()))
+        }
+        NodeApiError::StaleInstance { .. } => Some(Refusal::new(
+            RefusalCode::NodeIncarnationMismatch,
+            error.to_string(),
+        )),
+        _ => None,
+    }
+}
+
+/// The internal code a create that failed with `error` is classed by.
+fn code_of(error: &NodeApiError) -> InternalCode {
+    match error.status_code() {
+        Closed::Internal(code) => code,
+        Closed::Public(_) => InternalCode::VmmFailed,
+    }
+}
+
+/// What a create that failed with `class` and `code` is counted as among the refused; none
+/// where the host or the guest failed it, or its end is unknown.
+fn refused_as(class: wire::FailureClass, code: wire::NodeErrorCode) -> Option<CreateRefusal> {
+    use wire::NodeErrorCode as N;
+    match (class, code) {
+        (wire::FailureClass::Refused, N::NodeInfeasible) => Some(CreateRefusal::NodeInfeasible),
+        (wire::FailureClass::Refused, N::Cancelled) => Some(CreateRefusal::CreateCancelled),
+        (wire::FailureClass::Refused, _) => Some(CreateRefusal::CapacityUnavailable),
+        (wire::FailureClass::Invalid, N::InvalidRequest) => Some(CreateRefusal::InvalidRequest),
+        (wire::FailureClass::Invalid, _) => Some(CreateRefusal::Other),
+        _ => None,
+    }
+}
+
+/// Counts a create a route answers `error`, where the node refused it. A placed create's
+/// refusals are counted as their replies are built.
+pub(crate) fn count_refused(error: &NodeApiError) {
+    let refused = match refusal_of(error) {
+        Some(refusal) => Some(CreateRefusal::from(refusal.code())),
+        None => {
+            let (class, code) = failure_of(code_of(error));
+            refused_as(class, code)
+        }
+    };
+    if let Some(refused) = refused {
+        METRICS.create_refusals_total.with(refused).inc();
+    }
+}
+
 /// The reply of a create that did not end ready.
 pub(crate) fn reply_of_error(
     operation: &str,
     error: &NodeApiError,
     phase: RefusalPhase,
 ) -> wire::CreateReply {
-    if let Some(engine) = error.engine() {
-        match engine {
-            EngineError::Refused { refusal, .. } => {
-                return rejected(operation, refusal.clone(), phase);
-            }
-            EngineError::StaleInstance { .. } => {
-                return rejected(
-                    operation,
-                    Refusal::new(
-                        RefusalCode::NodeIncarnationMismatch,
-                        "another incarnation of this node",
-                    ),
-                    phase,
-                );
-            }
-            EngineError::Cancelled { .. } => {
-                return rejected(
-                    operation,
-                    Refusal::new(RefusalCode::CreateCancelled, engine.to_string()),
-                    phase,
-                );
-            }
-            EngineError::Recovering { .. } | EngineError::Halted { .. } => {
-                return rejected(
-                    operation,
-                    Refusal::busy(engine.to_string(), BUSY_RETRY_AFTER_MS),
-                    phase,
-                );
-            }
-            EngineError::IdempotencyConflict { .. } => {
-                return rejected(
-                    operation,
-                    Refusal::new(RefusalCode::DuplicateConflict, engine.to_string()),
-                    phase,
-                );
-            }
-            EngineError::Ambiguous { .. } => return indeterminate(operation),
-            _ => {
-                let disposition = engine.disposition();
-                if !matches!(disposition, Disposition::NotApplied | Disposition::Gone) {
-                    return indeterminate(operation);
-                }
-            }
-        }
+    if let Some(refusal) = refusal_of(error) {
+        return rejected(operation, refusal, phase);
     }
-    match error {
-        NodeApiError::Invalid { .. }
-        | NodeApiError::Body { .. }
-        | NodeApiError::Domain { .. }
-        | NodeApiError::Identity { .. } => rejected(
-            operation,
-            Refusal::new(RefusalCode::InvalidRequest, error.to_string()),
-            phase,
-        ),
-        NodeApiError::StaleInstance { .. } => rejected(
-            operation,
-            Refusal::new(RefusalCode::NodeIncarnationMismatch, error.to_string()),
-            phase,
-        ),
-        NodeApiError::Lane { .. } => indeterminate(operation),
-        _ => {
-            let code = match error.status_code() {
-                Closed::Internal(code) => code,
-                Closed::Public(_) => InternalCode::VmmFailed,
-            };
-            let (class, code) = failure_of(code);
-            if class == wire::FailureClass::Ambiguous {
-                return indeterminate(operation);
-            }
-            tracing::warn!(
-                %operation,
-                class = class.as_str_name(),
-                code = code.as_str_name(),
-                %error,
-                "a placed create failed after its admission"
-            );
-            failed(operation, class, code, error.to_string())
-        }
+    if let Some(engine) = error.engine()
+        && !matches!(
+            engine.disposition(),
+            Disposition::NotApplied | Disposition::Gone
+        )
+    {
+        return indeterminate(operation);
     }
+    if matches!(error, NodeApiError::Lane { .. }) {
+        return indeterminate(operation);
+    }
+    let (class, code) = failure_of(code_of(error));
+    if class == wire::FailureClass::Ambiguous {
+        return indeterminate(operation);
+    }
+    if let Some(refused) = refused_as(class, code) {
+        METRICS.create_refusals_total.with(refused).inc();
+    }
+    tracing::warn!(
+        %operation,
+        class = class.as_str_name(),
+        code = code.as_str_name(),
+        %error,
+        "a placed create failed after its admission"
+    );
+    failed(operation, class, code, error.to_string())
 }
 
 fn served(served: Option<internal::ServedFrom>) -> wire::ServedFrom {
@@ -719,7 +760,9 @@ impl<D: Driver + 'static> PlacementServer<D> {
                         continue;
                     };
                     let view = engine.get(row.sandbox_id)?;
-                    let record = node_record(&view, &owner, disk_mib(engine, &view))?;
+                    // The row keeps no word of a replaced application: a replay answers it
+                    // restored.
+                    let record = created_record(&view, &owner, disk_mib(engine, &view), false)?;
                     let accepted = wire::CreateAccepted {
                         node_operation_id: text.clone(),
                         capacity_revision,
@@ -779,6 +822,7 @@ impl<D: Driver + 'static> PlacementServer<D> {
             let owner = shared.owner.clone();
             let capacity_revision = shared.publisher.capacity_revision();
             let op = text.clone();
+            let restarted = start.options.restart_application;
             let result = match place {
                 Ok(_place) => {
                     shared
@@ -790,7 +834,8 @@ impl<D: Driver + 'static> PlacementServer<D> {
                                 offer,
                             )?;
                             let view = &outcome.sandbox;
-                            let record = node_record(view, &owner, disk_mib(engine, view))?;
+                            let record =
+                                created_record(view, &owner, disk_mib(engine, view), restarted)?;
                             Ok(wire::CreateReply {
                                 operation_id: op.clone(),
                                 outcome: Some(wire::create_reply::Outcome::Ready(

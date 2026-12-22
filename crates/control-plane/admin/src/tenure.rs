@@ -8,7 +8,12 @@
 //! | Another holder | Not held |
 //! | This holder, remaining time within 2 s of the asked TTL | Held until the claim's send time plus the smaller of the two |
 //! | This holder, remaining time off by more than 2 s | Refused: the clocks disagree, not held |
-//! | No answer | The held tenure stays until its lease runs out |
+//! | No answer, or one that took the whole lease | The held tenure stays until its lease runs out |
+//!
+//! The remaining time is taken at the claim's send. The store stamps the lease between the send
+//! and the answer, so clocks that agree leave it between the TTL and the TTL plus the time the
+//! answer took: a store that answers late is slow, and its tenure is kept. The held lease counts
+//! from the send by the monotonic clock, so it always ends before the store's.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,7 +24,8 @@ use parking_lot::Mutex;
 use crate::clock::Clock;
 use crate::store::StoreApi;
 
-/// The most a lease's remaining time may differ from the asked TTL.
+/// The most a lease's remaining time at the claim's send may differ from the asked TTL, beside
+/// the time the answer took.
 pub const TTL_SKEW_MS: i64 = 2_000;
 
 /// A tenure this process holds.
@@ -49,7 +55,8 @@ pub enum Claim {
     Elsewhere,
     /// The answer's lease disagrees with the asked TTL by more than 2 s.
     Refused,
-    /// No answer: the held tenure (if any) stays until its lease runs out.
+    /// No answer within the lease it asked: the held tenure (if any) stays until its lease runs
+    /// out.
     Unanswered,
 }
 
@@ -114,11 +121,18 @@ impl Tenure {
             *held = None;
             return Claim::Elsewhere;
         }
-        let remaining = lease.lease_until.saturating_sub(self.clock.now_ms());
-        if (remaining - ttl_ms).abs() > TTL_SKEW_MS {
+        let answered = self.clock.monotonic();
+        let waited = i64::try_from(answered.saturating_sub(sent).as_millis()).unwrap_or(i64::MAX);
+        let remaining = lease
+            .lease_until
+            .saturating_sub(self.clock.now_ms())
+            .saturating_add(waited);
+        let over = remaining.saturating_sub(ttl_ms);
+        if over < -TTL_SKEW_MS || over > waited.saturating_add(TTL_SKEW_MS) {
             tracing::warn!(
                 remaining_ms = remaining,
                 ttl_ms,
+                waited_ms = waited,
                 "the tenure's lease disagrees with its TTL: the clocks differ; not held"
             );
             *held = None;
@@ -131,6 +145,9 @@ impl Tenure {
             observer_resumed_at_ms: lease.observer_resumed_at,
             until: sent + Duration::from_millis(kept),
         };
+        if next.until <= answered {
+            return Claim::Unanswered;
+        }
         let before = held.replace(next);
         match before {
             Some(b) if b.fence == next.fence => Claim::Renewed,

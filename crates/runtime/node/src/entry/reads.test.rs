@@ -3,7 +3,7 @@
 use agentrun_identity::TenantId;
 
 use super::BindingPhase;
-use crate::testing::{FakeNode, mutation};
+use crate::testing::{FakeNode, mutation, networked, sandbox};
 use crate::{EngineError, PauseRequest};
 
 #[test]
@@ -30,6 +30,30 @@ fn a_running_sandbox_reads_its_binding_usage_and_exports() {
     assert_eq!(usage.guest.unwrap().process_count, 1);
     let exports = engine.exports(id).unwrap();
     assert!(exports.export_path.is_none() && exports.exports.is_empty());
+}
+
+#[test]
+fn a_networked_run_s_usage_names_what_crossed_its_interface() {
+    let node = FakeNode::new();
+    let id = sandbox();
+    let digest = format!("sha256:{}", "a".repeat(64));
+    node.engine()
+        .create_with_options(node.boot_request(id), networked(&digest))
+        .unwrap();
+    // A worker that counts nothing for it yet: the part is left out, never answered as zeros.
+    assert_eq!(node.engine().usage(id).unwrap().network, None);
+    let traffic = crate::subsystems::NetworkTraffic {
+        to_guest_bytes: 5_000,
+        to_guest_packets: 4,
+        from_guest_bytes: 300,
+        from_guest_packets: 3,
+        since_ms: 7,
+    };
+    *node.network.traffic.lock() = Some(traffic);
+    assert_eq!(node.engine().usage(id).unwrap().network, Some(traffic));
+    // A run with no network has no admission to count.
+    let plain = node.create();
+    assert_eq!(node.engine().usage(plain).unwrap().network, None);
 }
 
 #[test]

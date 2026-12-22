@@ -123,3 +123,86 @@ fn a_resize_commits_the_ranges_to_the_running_damon_context() {
     );
     assert!(!dir.path().join("user/memory.high").exists());
 }
+
+/// A guest's map as its kernel writes it: the plugged ranges lie inside the range of the
+/// device that plugs them, one level down.
+const NESTED: &str = "00001000-0009ffff : System RAM\n00100000-1fffffff : System RAM\n  01000000-01ffffff : Kernel code\n  02000000-027fffff : Kernel data\n8000000000-805fffffff : virtio0\n  8000000000-800fffffff : System RAM (virtio_mem)\n";
+
+#[test]
+fn the_reclaim_ranges_take_the_plugged_ranges_inside_their_device_s_range() {
+    assert_eq!(plugged_online(NESTED), 256 << 20);
+    // The boot memory's two ranges are one; the plugged range, 512 GiB up, is its own.
+    assert_eq!(
+        reclaim_ranges(NESTED),
+        vec![(0x1000, 0x2000_0000), (0x80_0000_0000, 0x80_1000_0000)]
+    );
+}
+
+#[test]
+fn a_resize_writes_the_ranges_of_a_stopped_context_and_commits_nothing() {
+    let (dir, resize) = resize_dirs(false, true);
+    let state = dir.path().join("damon/kdamonds/0/state");
+    std::fs::write(&state, "off\n").unwrap();
+    let applied = resize.apply(&GuardShared::default()).unwrap();
+    // The context starts again over its regions as they are written: the stop leaves them.
+    assert_eq!(applied.reclaim_ranges, 2);
+    let regions = dir
+        .path()
+        .join("damon/kdamonds/0/contexts/0/targets/0/regions");
+    assert_eq!(
+        std::fs::read_to_string(regions.join("nr_regions")).unwrap(),
+        "2"
+    );
+    assert_eq!(
+        std::fs::read_to_string(regions.join("1/end")).unwrap(),
+        0x1_1000_0000u64.to_string()
+    );
+    assert_eq!(std::fs::read_to_string(&state).unwrap(), "off\n");
+}
+
+#[test]
+fn a_plugged_range_is_online_once_its_memory_blocks_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let iomem = dir.path().join("iomem");
+    std::fs::write(&iomem, NESTED).unwrap();
+    // Blocks of 128 MiB: the plugged range is blocks 4096 and 4097. The map names the second
+    // from when the kernel adds it; its pages are the guest's once its state reads online.
+    let blocks = dir.path().join("memory");
+    for block in [4096, 4097] {
+        std::fs::create_dir_all(blocks.join(format!("memory{block}"))).unwrap();
+    }
+    std::fs::write(blocks.join("block_size_bytes"), "8000000\n").unwrap();
+    std::fs::write(blocks.join("memory4096/state"), "online\n").unwrap();
+    std::fs::write(blocks.join("memory4097/state"), "offline\n").unwrap();
+    let memory = OnlineMemory::new(&iomem, Duration::from_millis(1), Duration::from_millis(50))
+        .with_blocks(&blocks);
+    let error = memory
+        .wait(&SetOnlineMemoryRequest { plugged_mib: 256 })
+        .unwrap_err();
+    assert!(
+        error.message.starts_with("128 MiB of plugged memory"),
+        "{error:?}"
+    );
+    // A block the kernel has not made yet is not online either.
+    std::fs::remove_file(blocks.join("memory4097/state")).unwrap();
+    assert!(
+        memory
+            .wait(&SetOnlineMemoryRequest { plugged_mib: 256 })
+            .is_err()
+    );
+    std::fs::write(blocks.join("memory4097/state"), "online\n").unwrap();
+    let answer = memory
+        .wait(&SetOnlineMemoryRequest { plugged_mib: 256 })
+        .unwrap();
+    assert_eq!(answer.plugged_mib, 256);
+    // A guest whose blocks do not read is asked its map alone.
+    let unread = OnlineMemory::new(&iomem, Duration::from_millis(1), Duration::from_millis(50))
+        .with_blocks(dir.path().join("absent"));
+    assert_eq!(
+        unread
+            .wait(&SetOnlineMemoryRequest { plugged_mib: 256 })
+            .unwrap()
+            .plugged_mib,
+        256
+    );
+}

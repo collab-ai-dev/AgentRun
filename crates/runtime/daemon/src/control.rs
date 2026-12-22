@@ -19,7 +19,7 @@ use agentrun_identity::{InstanceId, NodeId, Uuid};
 use agentrun_launch::{
     Charge, ComponentRequests, GuestVolume, Overcommit, PPM, Sellable, SellableSettings,
 };
-use agentrun_metrics::Registry;
+use agentrun_metrics::{ExportSettings, Exporter, PeriodicExport, Registry};
 use agentrun_node::egress::EgressSupervisor;
 use agentrun_node::subsystems::{
     ArchiveAuthority, GuestAgent, LinkedGuest, LocalAssembly, LocalSettings, NetPlane, NoLink,
@@ -53,7 +53,7 @@ use crate::topology::SlotTopology;
 pub const START_ORDER: &[Step] = &[
     step("load the configuration"),
     step("validate the configuration"),
-    step("raise the open-descriptor limit"),
+    step("raise the open-descriptor limit and size the table"),
     step("take the listeners systemd kept"),
     step("start the progress marks and the watchdog feed"),
     step("derive what the node sells and check the units' memory protection"),
@@ -732,6 +732,19 @@ fn api_host_facts(real: bool) -> agentrun_node_api::HostFacts {
 /// control listener.
 static REGISTRY: Registry = Registry::new();
 
+/// The export of the control process's metrics to files, as `[metrics]` states it.
+pub fn metrics_export(configuration: &NodeConfiguration) -> ExportSettings {
+    let metrics = &configuration.metrics;
+    ExportSettings {
+        exit_snapshot: metrics.exit_snapshot,
+        exit_file: metrics.exit_file(&configuration.node.run_dir),
+        periodic: metrics.periodic.as_ref().map(|periodic| PeriodicExport {
+            interval_secs: periodic.interval_secs,
+            file: periodic.file.clone(),
+        }),
+    }
+}
+
 /// Sets the node API's default network from `network.default_policy`: a table that is no
 /// network policy document refuses the start.
 pub fn set_default_network(
@@ -959,6 +972,7 @@ pub struct ControlProcess<B: Backend> {
     native: Option<Arc<crate::native::NativeNetwork>>,
     manager: Arc<Manager>,
     watchdog: CancellationToken,
+    exporter: Option<Exporter>,
 }
 
 impl<B: Backend> std::fmt::Debug for ControlProcess<B> {
@@ -1352,6 +1366,8 @@ impl<B: Backend> ControlProcess<B> {
                     Arc::clone(&net),
                     Arc::clone(&topology),
                     policies,
+                    &agentrun_node::standing_bindings(&store),
+                    &agentrun_node::standing_slots(&store),
                     &node.run_dir,
                 )
             })
@@ -1538,6 +1554,8 @@ impl<B: Backend> ControlProcess<B> {
             &draining,
             "control",
         )];
+        let exporter = Exporter::start(&REGISTRY, metrics_export(&configuration))
+            .map_err(boxed("start the metrics export"))?;
         let mut facts = None;
         if let Some(fact_listen) = node.fact_listen {
             let fact_listener = bind(fact_listen, node.fact_transport, hop_identity).await?;
@@ -1557,8 +1575,14 @@ impl<B: Backend> ControlProcess<B> {
         let templates = configuration.template.clone();
         // Inventory, then the mount sessions' reconciliation, then the settling phase; then
         // the node file's templates are registered (a held one answers at once).
+        let settling = native.clone();
         let recovery = tokio::task::spawn_blocking(move || match mounts.start(&recovering) {
             Ok((inventory, settled)) => {
+                // Every admission the node holds is restated: what an egress worker serves
+                // beyond them goes now, not before.
+                if let Some(native) = &settling {
+                    native.feeds().settle();
+                }
                 tracing::info!(?inventory, ?settled, "the node serves");
                 let held = recovering.register_configured(&templates);
                 if !templates.artifacts.is_empty() {
@@ -1631,6 +1655,7 @@ impl<B: Backend> ControlProcess<B> {
             native,
             manager,
             watchdog: feeding.disarm(),
+            exporter: Some(exporter),
         })
     }
 
@@ -1677,8 +1702,8 @@ impl<B: Backend> ControlProcess<B> {
     }
 
     /// Stops: `STOPPING=1`; the listeners stop accepting and the exchanges in flight get
-    /// `node.stop_drain_secs`; the background loops stop; the engine halts. The VMMs run on and
-    /// the next start adopts them.
+    /// `node.stop_drain_secs`; the background loops stop; the engine halts; the metrics are
+    /// written to the exit snapshot. The VMMs run on and the next start adopts them.
     pub async fn stop(mut self) {
         self.manager.stopping("draining");
         self.draining.cancel();
@@ -1721,6 +1746,13 @@ impl<B: Backend> ControlProcess<B> {
                 self.engine.halt();
             }
         }
+        let exporter = self.exporter.take();
+        let engine = self.engine.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            engine.note_state();
+            agentrun_telemetry::finish_export(exporter);
+        })
+        .await;
     }
 }
 

@@ -173,6 +173,16 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Prefixed<S> {
 impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
     /// Counts, logs (within the admission's bound) and audits a refusal.
     pub(crate) fn refused(&self, kind: FlowKind, denial: Denial) -> FlowEnd {
+        self.refused_of(kind, denial, |_| {})
+    }
+
+    /// A refusal whose record also carries what the flow claimed, which `fill` writes.
+    fn refused_of(
+        &self,
+        kind: FlowKind,
+        denial: Denial,
+        fill: impl FnOnce(&mut AuditRecord),
+    ) -> FlowEnd {
         let decision = if denial == Denial::Capacity {
             FlowDecision::Capacity
         } else {
@@ -202,6 +212,7 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         self.record(AuditEvent::Decision, protocol_of(kind), |record| {
             record.decision = Some(audit_decision);
             record.reason = Some(reason.to_owned());
+            fill(record);
         });
         FlowEnd::Refused(denial)
     }
@@ -540,7 +551,10 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
             Ok(verified) => {
                 let sni = hello.server_name.clone();
                 let ech = hello.ech;
+                // The name is the one the flow proved; the SNI is what its ClientHello said.
+                let proven = verified.as_ref().map(|name| name.as_str().to_owned());
                 self.allowed(FlowKind::Tls, |record| {
+                    record.name = proven;
                     record.sni = sni;
                     record.ech = ech.then_some(true);
                 });
@@ -567,7 +581,14 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
                     None => self.relay_to(client, self.original, prefix, proof).await,
                 }
             }
-            Err(denial) => self.refused(FlowKind::Tls, denial),
+            Err(denial) => {
+                let sni = hello.server_name.clone();
+                let ech = hello.ech;
+                self.refused_of(FlowKind::Tls, denial, |record| {
+                    record.sni = sni;
+                    record.ech = ech.then_some(true);
+                })
+            }
         }
     }
 
@@ -642,12 +663,22 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
             RequestHost::Name(name) => self.resolve(name.as_str()).await,
             RequestHost::Address(_) => Vec::new(),
         };
+        // The name a request's record carries is its normalized host; an address literal is
+        // the record's address and no name.
+        let host = match &claim.host {
+            RequestHost::Name(name) => Some(name.as_str().to_owned()),
+            RequestHost::Address(_) => None,
+        };
+        let (method, path) = (head.method.to_string(), head.uri.path().to_owned());
         if let Err(denial) = self.judge().http(&claim, self.original, &resolved) {
-            self.refused(FlowKind::Http, denial);
+            self.refused_of(FlowKind::Http, denial, |record| {
+                record.name = host;
+                record.method = Some(method);
+                record.path = Some(path);
+            });
             return answer(http::StatusCode::FORBIDDEN, denial.as_str());
         }
         let full = self.judge().policy.audit() == Audit::Full;
-        let (method, path) = (head.method.to_string(), head.uri.path().to_owned());
         let names: Option<Vec<String>> = full.then(|| {
             head.headers
                 .keys()
@@ -655,6 +686,7 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
                 .collect()
         });
         self.allowed(FlowKind::Http, |record| {
+            record.name = host;
             record.method = Some(method);
             record.path = Some(path);
             record.headers = names;

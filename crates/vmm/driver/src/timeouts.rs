@@ -24,6 +24,15 @@ pub const CHECKPOINT_SURVIVOR_LOG_EVERY: Duration = Duration::from_secs(30);
 /// How long the driver waits for a guest to plug a grow's memory, polling every 5 ms.
 pub const RESIZE_POLL: Duration = Duration::from_millis(5);
 
+/// How long a shrink waits for the guest to give back more before it answers what the guest kept.
+///
+/// A guest gives memory back a whole 128 MiB block at a time, and the VMM counts none of the block
+/// until the guest has moved every page out of it: a block full of file cache is 32,768 pages, each
+/// copied to a page the host may first have to provide, or read from a device that has not fetched
+/// it. Twice what the start-up proof allows an empty block, so a slow host is waited out and a
+/// guest that can free nothing more is still answered well within the resize's own deadline.
+pub const UNPLUG_STALL: Duration = Duration::from_secs(10);
+
 /// A backend's request bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timeouts {

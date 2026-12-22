@@ -239,3 +239,47 @@ fn a_restart_keeps_an_exiting_vmm_charged() {
     book.release_exited(vmm);
     assert!(book.view().exiting.is_zero());
 }
+
+#[test]
+fn a_held_vmm_that_runs_again_charges_its_row_as_announced() {
+    let mut book = book();
+    let id = sandbox();
+    let vmm = BackendId::new(BackendKind::Firecracker, 1, 4).unwrap();
+    book.rebuild(&[entry(id, NodeState::Running)]);
+    let hold = |book: &mut EngineBook| {
+        let intent = Intent {
+            admission: None,
+            exiting: Some(vmm),
+        };
+        book.expect(id, intent);
+        book.committed(&change(
+            id,
+            Some(NodeState::Running),
+            Some(NodeState::Paused),
+        ));
+        assert!(book.exiting(&vmm).is_some());
+    };
+    let full = book.view().committed;
+    // Held and run again twice: the second hold keeps the room as the first did.
+    for _ in 0..2 {
+        hold(&mut book);
+        let intent = book.runs_again(id, vmm, &record()).unwrap();
+        book.expect(id, intent);
+        book.committed(&change(
+            id,
+            Some(NodeState::Paused),
+            Some(NodeState::Running),
+        ));
+        let view = book.view();
+        assert_eq!(view.committed, full);
+        assert!(view.exiting.is_zero() && view.admitting.is_zero());
+    }
+    assert_eq!(book.unannounced(), 0);
+    // A step whose commit failed gives the room back.
+    hold(&mut book);
+    let intent = book.runs_again(id, vmm, &record()).unwrap();
+    book.expect(id, intent);
+    book.forget(&id);
+    let view = book.view();
+    assert!(view.exiting.is_zero() && view.admitting.is_zero());
+}

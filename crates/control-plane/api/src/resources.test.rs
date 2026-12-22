@@ -14,6 +14,7 @@ fn a_deleted_toolkit_is_not_one() {
         pushed: true,
         digest: None,
         size_bytes: Some(10),
+        copy: None,
         error: None,
         operation_id: None,
         created_at: 5,

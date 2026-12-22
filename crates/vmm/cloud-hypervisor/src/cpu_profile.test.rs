@@ -328,12 +328,22 @@ fn a_host_without_kvm_on_x86_64_refuses_to_be_read() {
     );
 }
 
-/// Reads this host's KVM: needs x86_64 Linux with `/dev/kvm`, which it skips without.
+/// Reads this host's KVM: needs x86_64 Linux with a `/dev/kvm` this account may open, which it
+/// skips without (a build account outside the `kvm` group has the device and no access to it).
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn this_hosts_kvm_answers_a_profile_of_every_register() {
     if !Path::new("/dev/kvm").exists() {
         eprintln!("skipped: this host has no /dev/kvm");
+        return;
+    }
+    if let Err(error) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+        && error.kind() == std::io::ErrorKind::PermissionDenied
+    {
+        eprintln!("skipped: this account may not open /dev/kvm");
         return;
     }
     let host = HostCpu::read().unwrap();

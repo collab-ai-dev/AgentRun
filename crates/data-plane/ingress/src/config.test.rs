@@ -58,6 +58,7 @@ handshake_timeout_ms = 2000
 owner_connect_timeout_ms = 500
 drain_secs = 3
 clock_skew_secs = 5
+metrics = { exit_file = "/run/agentrun-ingress/exit.prom" }
 sdk_domain = "sdk.example.com""#,
         r#"node_table_file = "/var/lib/agentrun-ingress/nodes.json"
 node_table_refresh_secs = 30
@@ -71,6 +72,8 @@ lookup_timeout_ms = 700"#,
     assert_eq!(config.sdk_domain.as_deref(), Some("sdk.example.com"));
     assert_eq!(config.control_plane.route_cache_entries, 128);
     assert!(config.control_plane.node_table_file.is_some());
+    let export = config.metrics.settings().unwrap().unwrap();
+    assert!(export.exit_snapshot && export.periodic.is_none());
 }
 
 #[test]
@@ -87,6 +90,8 @@ fn unknown_keys_and_bad_values_are_refused() {
         "sdk_domain = \"SDK.Example.com\"",
         "sdk_domain = \"bad..domain\"",
         "sdk_domain = \"\"",
+        "metrics = { exit_file = \"exit.prom\" }",
+        "metrics = { periodic = { file = \"/run/now.prom\", interval_secs = 9 } }",
     ];
     for line in bad_top {
         assert!(parse(&text(line, "")).is_err(), "{line} is refused");

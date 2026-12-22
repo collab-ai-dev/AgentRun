@@ -25,7 +25,8 @@ use agentrun_mounts::{Declaration, LiveFsCapture};
 use agentrun_node::policies::{BoundPolicy, PolicyCatalog, PolicyError};
 use agentrun_node::subsystems::LiveMounts;
 use agentrun_node::{
-    CreateRequest, LifecyclePolicy, NetworkBinding, StartOptions, StartSource, StockBuild,
+    CreateRequest, LifecyclePolicy, NetworkBinding, StartOptions, StartSource, StatedNetwork,
+    StockBuild,
 };
 use agentrun_node_store::ExpiryAction;
 use snafu::ResultExt;
@@ -165,6 +166,7 @@ pub(crate) fn toolkit_start(
                         toolkit: mount.toolkit.clone(),
                         digest: mount.digest.clone(),
                         size_bytes: mount.size_bytes,
+                        copy: mount.copy.clone(),
                         path: mount.path.clone(),
                         mode: match mount.mode {
                             internal::NodeToolkitMountMode::Rw => agentrun_node::ToolkitMode::Rw,
@@ -197,6 +199,7 @@ pub(crate) fn restored_toolkits(
                     name: export.name.clone(),
                     digest: export.digest.clone(),
                     size_bytes: export.size_bytes,
+                    copy: None,
                     index: export.index,
                 })
                 .collect()
@@ -433,13 +436,41 @@ pub trait PolicySync: Send + Sync + std::fmt::Debug {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = std::result::Result<(), String>> + Send + 'a>,
     >;
+
+    /// Reads the content `digest` the cell keeps for `tenant` into the catalog, before
+    /// `deadline`; fails where the cell keeps none.
+    fn content<'a>(
+        &'a self,
+        tenant: TenantId,
+        digest: &'a str,
+        deadline: tokio::time::Instant,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = std::result::Result<(), String>> + Send + 'a>,
+    >;
+}
+
+/// The digest of the inline policy `network` names without its document and `catalog` does not
+/// hold: a restore's, whose checkpoint another node captured.
+fn missing_inline<'a>(
+    catalog: &PolicyCatalog,
+    network: &'a internal::NodeNetworkInput,
+) -> Option<&'a str> {
+    if network.inline.is_some() {
+        return None;
+    }
+    network
+        .policy
+        .inline_digest
+        .as_deref()
+        .filter(|digest| catalog.content_of(digest).is_none())
 }
 
 /// A create miss: a native start whose binding names a version the tenant's scope does not hold
 /// synchronizes the tenant within the start's own `budget`, waiting in the sync gate's queue
 /// while the tenant synchronizes already (whose answer may fill the miss). A start that misses
 /// nothing calls nothing; one whose sync fails or runs out its budget is refused
-/// `network_unavailable`, and the binding then names what is still missing.
+/// `network_unavailable`, and the binding then names what is still missing. A restore's inline
+/// policy the node does not hold is read from the cell first, under the same budget.
 pub(crate) async fn ensure_policies(
     native: &Native,
     sync: Option<&Arc<dyn PolicySync>>,
@@ -450,10 +481,20 @@ pub(crate) async fn ensure_policies(
     let (true, Some(catalog), Some(sync)) = (native.enabled, &native.catalog, sync) else {
         return Ok(());
     };
+    let deadline = tokio::time::Instant::now() + budget;
+    if let Some(digest) = missing_inline(catalog, network) {
+        sync.content(*tenant, digest, deadline)
+            .await
+            .map_err(|why| {
+                NodeApiError::refused(
+                    InternalCode::NetworkUnavailable,
+                    format!("the inline policy {digest} of tenant {tenant} was not read: {why}"),
+                )
+            })?;
+    }
     if catalog.missing_pins(tenant, &network.policy).is_empty() {
         return Ok(());
     }
-    let deadline = tokio::time::Instant::now() + budget;
     let place = catalog
         .wait_sync(*tenant, deadline)
         .await
@@ -488,6 +529,48 @@ fn policy_refusal(error: PolicyError) -> NodeApiError {
     }
 }
 
+/// The network a restore's egress is admitted under: what its checkpoint's run was bound to,
+/// under the authority the cell holds for the tenant now. An inline policy is named by its
+/// digest alone.
+pub(crate) fn restored_network(
+    kept: &internal::NodeEffectiveNetwork,
+    authority: &internal::NodeNetworkAuthority,
+) -> internal::NodeNetworkInput {
+    internal::NodeNetworkInput {
+        egress_mode: kept.egress_mode,
+        required_capabilities: kept.required_capabilities.clone(),
+        adapter_profile_version: kept.adapter_profile_version,
+        inspection: kept.inspection,
+        policy: internal::NetworkPolicyBinding {
+            mandatory_epoch: authority.mandatory_epoch,
+            ceiling: authority.ceiling.clone(),
+            ..kept.policy.clone()
+        },
+        inline: None,
+        dns: kept.dns.clone(),
+    }
+}
+
+/// The document of the inline policy `network` names, as `catalog` holds it: what a commit
+/// carries so another node can bind the checkpoint's network. A policy the node does not hold is
+/// named in the log: a restore elsewhere then finds it only where the cell already keeps it.
+pub(crate) fn inline_content(
+    catalog: Option<&PolicyCatalog>,
+    network: &internal::NodeEffectiveNetwork,
+) -> Result<Option<internal::NetworkPolicyDocument>> {
+    let Some(digest) = network.policy.inline_digest.as_deref() else {
+        return Ok(None);
+    };
+    let Some(policy) = catalog.and_then(|catalog| catalog.content_of(digest)) else {
+        tracing::warn!(
+            digest,
+            "the inline policy of a checkpoint's run is not held here"
+        );
+        return Ok(None);
+    };
+    same_shape("an inline network policy", policy.document()).map(Some)
+}
+
 /// The network a start's egress is admitted under: on a node with native networking, the
 /// network's composition bound in the node's catalog and named by its effective digest (by its
 /// selection's canonical digest on a node that keeps no catalog); elsewhere none, and a start
@@ -506,9 +589,8 @@ pub(crate) fn network_binding(
         return Ok(None);
     }
     let Some(catalog) = &native.catalog else {
-        return Ok(Some(NetworkBinding {
-            policy_digest: digest_of("a network policy", &network.policy)?.to_string(),
-        }));
+        let digest = digest_of("a network policy", &network.policy)?.to_string();
+        return Ok(Some(stated_binding(network, digest)?));
     };
     let bound = catalog
         .bind(
@@ -519,9 +601,95 @@ pub(crate) fn network_binding(
             network.dns.as_ref(),
         )
         .map_err(policy_refusal)?;
-    Ok(Some(NetworkBinding {
-        policy_digest: bound.effective.to_string(),
-    }))
+    Ok(Some(stated_binding(network, bound.effective.to_string())?))
+}
+
+/// The binding of `digest` with the network as the cell stated it: the input without its inline
+/// document, in the shape the node's record answers. The digest and the revision of a record
+/// are its row's.
+fn stated_binding(network: &internal::NodeNetworkInput, digest: String) -> Result<NetworkBinding> {
+    let mut stated = serde_json::to_value(network).context(EncodeSnafu {
+        what: "a network's statement",
+    })?;
+    if let Some(members) = stated.as_object_mut() {
+        members.remove("inline");
+        members.insert("policy_digest".to_owned(), digest.as_str().into());
+        members.insert("binding_revision".to_owned(), 1.into());
+    }
+    Ok(NetworkBinding {
+        policy_digest: digest,
+        stated: Some(StatedNetwork(stated)),
+    })
+}
+
+/// The binding of `digest` with the network a standalone node's caller stated: no reference,
+/// the inline document by its content's digest.
+fn public_stated_binding(
+    egress_mode: &public::EgressMode,
+    adapter_profile_version: u32,
+    inspection: internal::NetworkInspectionProfile,
+    inline: Option<&internal::NetworkPolicyDocument>,
+    dns: Option<internal::NetworkDns>,
+    digest: String,
+) -> Result<NetworkBinding> {
+    let inline_digest = inline
+        .map(agentrun_node::policies::canonical)
+        .transpose()
+        .map_err(policy_refusal)?
+        .map(|content| content.digest().to_string());
+    let network = internal::NodeEffectiveNetwork {
+        egress_mode: same_shape("an egress mode", egress_mode)?,
+        policy_digest: digest.clone(),
+        required_capabilities: Vec::new(),
+        adapter_profile_version,
+        inspection,
+        policy: internal::NetworkPolicyBinding {
+            mandatory_epoch: 0,
+            ceiling: None,
+            restrictions: Vec::new(),
+            grants: None,
+            inline_digest,
+        },
+        binding_revision: 1,
+        dns,
+    };
+    let stated = serde_json::to_value(&network).context(EncodeSnafu {
+        what: "a network's statement",
+    })?;
+    Ok(NetworkBinding {
+        policy_digest: digest,
+        stated: Some(StatedNetwork(stated)),
+    })
+}
+
+/// The statement of a standalone node's live update: the one in force with the inline document
+/// the update selects. None where the row keeps no statement.
+pub(crate) fn restated(
+    current: Option<StatedNetwork>,
+    selection: &public::NetworkPolicySelection,
+    digest: &str,
+) -> Result<Option<StatedNetwork>> {
+    let Some(mut network) = current
+        .and_then(|stated| serde_json::from_value::<internal::NodeEffectiveNetwork>(stated.0).ok())
+    else {
+        return Ok(None);
+    };
+    let inline: Option<internal::NetworkPolicyDocument> = selection
+        .inline
+        .as_ref()
+        .map(|document| same_shape("an inline network policy", document))
+        .transpose()?;
+    network.policy.inline_digest = inline
+        .as_ref()
+        .map(agentrun_node::policies::canonical)
+        .transpose()
+        .map_err(policy_refusal)?
+        .map(|content| content.digest().to_string());
+    network.policy_digest = digest.to_owned();
+    let stated = serde_json::to_value(&network).context(EncodeSnafu {
+        what: "a network's statement",
+    })?;
+    Ok(Some(StatedNetwork(stated)))
 }
 
 /// The binding a live update moves a run to, named as a start's is, and the composition the
@@ -538,12 +706,8 @@ pub(crate) fn update_binding(
         ));
     }
     let Some(catalog) = &native.catalog else {
-        return Ok((
-            NetworkBinding {
-                policy_digest: digest_of("a network policy", &network.policy)?.to_string(),
-            },
-            None,
-        ));
+        let digest = digest_of("a network policy", &network.policy)?.to_string();
+        return Ok((stated_binding(network, digest)?, None));
     };
     let bound = catalog
         .bind(
@@ -555,9 +719,7 @@ pub(crate) fn update_binding(
         )
         .map_err(policy_refusal)?;
     Ok((
-        NetworkBinding {
-            policy_digest: bound.effective.to_string(),
-        },
+        stated_binding(network, bound.effective.to_string())?,
         Some(bound),
     ))
 }
@@ -584,9 +746,7 @@ pub(crate) fn public_update_binding(
     }
     let Some(catalog) = &native.catalog else {
         return Ok((
-            NetworkBinding {
-                policy_digest: digest_of("a network policy", selection)?.to_string(),
-            },
+            NetworkBinding::of(digest_of("a network policy", selection)?.to_string()),
             None,
         ));
     };
@@ -621,12 +781,8 @@ pub(crate) fn public_update_binding(
     let bound = catalog
         .bind_inline(inline.as_ref(), profile, dns.as_ref())
         .map_err(policy_refusal)?;
-    Ok((
-        NetworkBinding {
-            policy_digest: bound.effective.to_string(),
-        },
-        Some(bound),
-    ))
+    // The statement is the one in force with this selection: its caller restates it.
+    Ok((NetworkBinding::of(bound.effective.to_string()), Some(bound)))
 }
 
 /// Refuses a live update from the binding `current` to `next` that changes its DNS servers.
@@ -882,11 +1038,59 @@ fn start_of(start: Option<&internal::TemplateStart>) -> Result<Option<serde_json
         .transpose()
 }
 
+/// The size a public boot names: each dimension it leaves out is the template's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SizeAsk {
+    pub(crate) vcpus: Option<u32>,
+    pub(crate) mem_mib: Option<u64>,
+}
+
+impl SizeAsk {
+    pub(crate) fn new(vcpus: Option<u32>, mem_mib: Option<u64>) -> SizeAsk {
+        SizeAsk { vcpus, mem_mib }
+    }
+
+    /// The size it names by itself: both dimensions, or neither (none, the template's whole).
+    /// An ask of one dimension is answered by [`SizeAsk::over`] once the template is known.
+    pub(crate) fn alone(self) -> Result<Option<Size>> {
+        match (self.vcpus, self.mem_mib) {
+            (Some(vcpus), Some(mem_mib)) => {
+                Size::new(vcpus, mem_mib).context(DomainSnafu).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Whether it names one dimension and leaves the other to the template.
+    fn half(self) -> bool {
+        self.vcpus.is_some() != self.mem_mib.is_some()
+    }
+
+    /// The size over the template's: each dimension as named, else the template's. None where
+    /// it names neither, and where it names one of a template the node does not hold (the
+    /// start then refuses the template by name).
+    pub(crate) fn over(self, template: Option<Size>) -> Result<Option<Size>> {
+        match (self.alone()?, template) {
+            (Some(size), _) => Ok(Some(size)),
+            (None, Some(template)) if self.half() => Size::new(
+                self.vcpus.unwrap_or(template.vcpus()),
+                self.mem_mib.unwrap_or(template.mem_mib()),
+            )
+            .context(DomainSnafu)
+            .map(Some),
+            (None, _) => Ok(None),
+        }
+    }
+}
+
 /// What a standalone public create starts: the engine's create, what it binds beside it, the
 /// network it names, and whether a take of warm stock goes first.
 #[derive(Clone, Debug)]
 pub(crate) struct PublicStart {
     pub(crate) create: CreateRequest,
+    /// The size the boot names, until [`PublicStart::sized`] puts it over the template's: the
+    /// create holds a size it names whole and none otherwise.
+    pub(crate) size: SizeAsk,
     pub(crate) options: StartOptions,
     /// The network the create names; none takes the covering warm profile's.
     pub(crate) network: Option<public::NetworkInput>,
@@ -898,6 +1102,17 @@ pub(crate) struct PublicStart {
 }
 
 impl PublicStart {
+    /// Sizes the create over its template's size (none where the node holds no such template):
+    /// a boot that names one dimension takes the other from its template.
+    pub(crate) fn sized(&mut self, template: impl FnOnce(&str) -> Option<Size>) -> Result<()> {
+        if let StartSource::Template { reference } = &self.create.source
+            && self.size.half()
+        {
+            self.create.size = self.size.over(template(reference))?;
+        }
+        Ok(())
+    }
+
     /// Binds the node's default network where the create is still bound to none: after the
     /// covering profile, never before.
     pub(crate) fn default_unbound(&mut self) {
@@ -950,11 +1165,6 @@ pub(crate) fn public_network_binding(
             "a network policy reference: a standalone node holds no network policy",
         ));
     }
-    let Some(catalog) = &native.catalog else {
-        return Ok(NetworkBinding {
-            policy_digest: digest_of("a network policy", policy)?.to_string(),
-        });
-    };
     let inline: Option<internal::NetworkPolicyDocument> = policy
         .inline
         .as_ref()
@@ -967,12 +1177,22 @@ pub(crate) fn public_network_binding(
         .as_ref()
         .map(|dns| same_shape("a network's DNS servers", dns))
         .transpose()?;
-    let bound = catalog
-        .bind_inline(inline.as_ref(), profile, dns.as_ref())
-        .map_err(policy_refusal)?;
-    Ok(NetworkBinding {
-        policy_digest: bound.effective.to_string(),
-    })
+    let digest = match &native.catalog {
+        Some(catalog) => catalog
+            .bind_inline(inline.as_ref(), profile, dns.as_ref())
+            .map_err(policy_refusal)?
+            .effective
+            .to_string(),
+        None => digest_of("a network policy", policy)?.to_string(),
+    };
+    public_stated_binding(
+        &network.egress_mode,
+        network.adapter_profile_version,
+        profile,
+        inline.as_ref(),
+        dns,
+        digest,
+    )
 }
 
 /// The live mounts of a public create: a create with a provider's mount names `live_fs`, one
@@ -1051,19 +1271,11 @@ pub(crate) fn public_start(
         Some(_) => None,
         None => native.default_binding()?,
     };
+    let mut asked = SizeAsk::default();
     let (source, size, vcpus_resize, mem_resize) = match &request.source {
         public::CreateSource::BootSource(boot) => {
-            let size = match (boot.vcpus, boot.mem_mib) {
-                (None, None) => None,
-                (Some(vcpus), Some(mem_mib)) => {
-                    Some(Size::new(vcpus, mem_mib).context(DomainSnafu)?)
-                }
-                _ => {
-                    return Err(NodeApiError::invalid(
-                        "a boot names vcpus and mem_mib together or neither",
-                    ));
-                }
-            };
+            asked = SizeAsk::new(boot.vcpus, boot.mem_mib);
+            let size = asked.alone()?;
             (
                 StartSource::Template {
                     reference: boot.template.clone(),
@@ -1144,6 +1356,7 @@ pub(crate) fn public_start(
         // Warm stock takes a tenant's environment only with a restart of its application.
         take_first: take_first && (environment.is_empty() || restart_application),
         create,
+        size: asked,
         options: StartOptions {
             mounts,
             network,

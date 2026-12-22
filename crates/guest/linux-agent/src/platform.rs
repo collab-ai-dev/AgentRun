@@ -423,6 +423,7 @@ impl GuestPlatform for LinuxGuest {
                 crate::memory::POLL,
                 crate::memory::WAIT_BOUND,
             )
+            .with_blocks(crate::memory::MEMORY_BLOCKS)
             .wait(&request)
             .and_then(|mut answer| {
                 let applied = self.resize.apply(&self.guard)?;

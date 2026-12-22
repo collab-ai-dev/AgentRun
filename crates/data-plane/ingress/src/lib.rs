@@ -39,7 +39,10 @@ pub use client::{TrustedProxies, X_FORWARDED_FOR};
 pub use config::{ControlPlaneConfig, IngressConfig, TicketKeyConfig, TlsConfig};
 pub use drain::{Drain, DrainGuard, END_WAIT, Phase, Stopped, wait_phase};
 pub use error::{ApiError, IngressError, RequestError};
-pub use metrics::{AnswerCode, ForwardOutcome, IngressMetrics, LookupSource, METRICS};
+pub use metrics::{
+    AnswerCode, EVENTS, ForwardOutcome, IngressEvent, IngressMetrics, LookupSource, METRICS,
+    REQUESTS, register_metrics,
+};
 pub use node_table::{NodeTable, NodeTableFile, normalize_origin};
 pub use owner_client::{IDLE_PER_OWNER, IDLE_TIMEOUT, OwnerClients, POOLS, Sent};
 pub use owners::{

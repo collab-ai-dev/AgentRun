@@ -34,6 +34,7 @@ fn the_network_process_reads_its_view_of_the_node_file() {
     let mut configuration = configuration(root);
     let settings = NetSettings::of(&configuration, Some(0)).unwrap();
     assert_eq!(settings.data, "127.0.0.1:0".parse().unwrap());
+    assert_eq!(settings.metrics, configuration.network.metrics_listen);
     assert_eq!(settings.channel, root.join("run/net/net.sock"));
     assert_eq!(settings.channel, channel_socket(&root.join("run")));
     assert_eq!(settings.control_uid, Some(0));
@@ -77,7 +78,7 @@ fn the_network_process_keeps_its_listeners_is_ready_serves_and_drains() {
         move || run(&configuration, None, manager, stop, RunMode::EMBEDDED)
     });
     let seen = wait_for(&socket, "READY=1");
-    for name in ["data", "net"] {
+    for name in ["data", "net", "metrics"] {
         assert!(
             seen.iter()
                 .any(|message| *message == format!("FDSTORE=1\nFDNAME={name}")),

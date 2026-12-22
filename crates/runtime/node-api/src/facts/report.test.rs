@@ -195,6 +195,39 @@ fn full_and_change_reports_apply_with_matching_digests() {
 }
 
 #[test]
+fn the_host_section_reports_degraded_traffic_and_its_return() {
+    let catalog = catalog();
+    let publisher = StatePublisher::default();
+    let mut encoder = StateEncoder::new([facts::StateSection::Host as i32], Arc::clone(&catalog));
+    let mut ordinals = TenantOrdinals::default();
+    let first = encoder
+        .report(
+            &publisher.publish(snapshot(&catalog, &[])),
+            true,
+            &mut ordinals,
+        )
+        .unwrap();
+    assert!(first.host.is_some_and(|host| !host.traffic_degraded));
+    let mut degraded = snapshot(&catalog, &[]);
+    degraded.traffic_degraded = true;
+    let change = encoder
+        .report(&publisher.publish(degraded), false, &mut ordinals)
+        .unwrap();
+    assert!(
+        change.host.is_some_and(|host| host.traffic_degraded),
+        "a change of the traffic alone is reported"
+    );
+    let back = encoder
+        .report(
+            &publisher.publish(snapshot(&catalog, &[])),
+            false,
+            &mut ordinals,
+        )
+        .unwrap();
+    assert!(back.host.is_some_and(|host| !host.traffic_degraded));
+}
+
+#[test]
 fn a_reader_reads_only_its_sections() {
     let catalog = catalog();
     let publisher = StatePublisher::default();

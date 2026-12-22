@@ -397,12 +397,24 @@ impl Held {
 pub struct Resources {
     store: Arc<StoreClient>,
     policies: Arc<PolicyHolder>,
+    /// The reads a create keeps of templates, which a template write here forgets.
+    catalog: Option<Arc<crate::catalog::Catalog>>,
 }
 
 impl Resources {
     /// The resources over the store and the policy snapshot.
     pub fn new(store: Arc<StoreClient>, policies: Arc<PolicyHolder>) -> Self {
-        Resources { store, policies }
+        Resources {
+            store,
+            policies,
+            catalog: None,
+        }
+    }
+
+    /// The resources, whose template writes forget what `catalog` kept of the names written.
+    pub fn with_catalog(mut self, catalog: Arc<crate::catalog::Catalog>) -> Self {
+        self.catalog = Some(catalog);
+        self
     }
 
     // ---- snapshots
@@ -447,6 +459,9 @@ impl Resources {
         }
         let record: internal::InternalArtifactRecord =
             crate::store::decode_reply(crate::Peer::Store, &reply)?;
+        if let Some(catalog) = &self.catalog {
+            catalog.forget_startup(artifact);
+        }
         Answer::ok(&snapshot(&record)?)
     }
 
@@ -950,10 +965,18 @@ impl Resources {
             Ok(Some(snapshot)) => {
                 self.policies.install(snapshot);
             }
-            Ok(None) => {}
+            Ok(None) => self.policies.vouched_ago(std::time::Duration::ZERO),
             Err(error) => {
                 tracing::debug!(error = %error, "the policy snapshot was not read back after a write");
             }
+        }
+    }
+
+    /// Forgets what this replica's creates kept of the template `written`, which a write here
+    /// changed: the kept reads would answer the name as it was for their whole life.
+    fn forget_template(&self, written: &TemplateName) {
+        if let Some(catalog) = &self.catalog {
+            catalog.forget_template(written);
         }
     }
 
@@ -1057,6 +1080,7 @@ impl Resources {
                 Some(encode("template registration", &body)?),
             )
             .await?;
+        self.forget_template(&template);
         self.read_back().await;
         let status = if record.created {
             StatusCode::CREATED
@@ -1098,6 +1122,7 @@ impl Resources {
                 None,
             )
             .await?;
+        self.forget_template(&template);
         self.read_back().await;
         Answer::ok(&template_version(&record)?)
     }
@@ -1155,6 +1180,7 @@ impl Resources {
                 Some(encode("distribution", &body)?),
             )
             .await?;
+        self.forget_template(&template);
         self.read_back().await;
         Answer::ok(&distribution(&record, nodes)?)
     }

@@ -692,3 +692,27 @@ async fn reloading_other_keys_refuses_tickets_of_the_removed_key() {
         (StatusCode::UNAUTHORIZED, Some("invalid_capability"))
     );
 }
+
+#[tokio::test]
+async fn the_listener_counts_and_times_each_answer_and_an_id_that_is_no_uuid() {
+    use agentrun_telemetry::StatusClass;
+
+    use crate::metrics::{EVENTS, NetEvent, REQUESTS};
+
+    let h = harness();
+    let token = connect_ticket(&h.issuer, sandbox(1));
+    let replaced = EVENTS.count(NetEvent::InvalidRequestId);
+    let unavailable = REQUESTS.answered(StatusClass::ServerError);
+    let timed = REQUESTS.timed();
+    let mut request = agent_request(&token);
+    request.headers_mut().insert(
+        agentrun_telemetry::REQUEST_ID_HEADER,
+        http::HeaderValue::from_static("not-a-uuid"),
+    );
+    let (status, _, _) = code_of(Arc::clone(&h.ingress).handle(request).await).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    // Other tests of the process answer through the same series: each count only grows.
+    assert!(EVENTS.count(NetEvent::InvalidRequestId) > replaced);
+    assert!(REQUESTS.answered(StatusClass::ServerError) > unavailable);
+    assert!(REQUESTS.timed() > timed);
+}

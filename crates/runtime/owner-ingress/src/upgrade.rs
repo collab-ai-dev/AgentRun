@@ -8,7 +8,9 @@
 //! start; it then tells the service manager `MAINPID=<its pid>` and `READY=1`. The predecessor
 //! stops accepting at the handoff and drains. A candidate past its 15 s is killed, and the
 //! predecessor keeps accepting. A successful candidate refuses another upgrade until its
-//! predecessor exits, which it sees as the end of the socket pair.
+//! predecessor exits, which it sees as the end of the socket pair. The state is the
+//! predecessor's own, so a handoff needs no control process, and the candidate feeds the
+//! unit's watchdog from its start.
 //!
 //! The listeners are named descriptors: the service manager's store (`LISTEN_FDS`,
 //! `LISTEN_FDNAMES`, for this pid) at a start, or the predecessor's (`AGENTRUN_NET_UPGRADE`) in
@@ -203,6 +205,18 @@ pub struct Inherited {
 }
 
 impl Inherited {
+    /// Descriptors as the service manager would hand them, for tests.
+    #[cfg(test)]
+    pub(crate) fn of(named: impl IntoIterator<Item = (&'static str, OwnedFd)>) -> Self {
+        Inherited {
+            descriptors: named
+                .into_iter()
+                .map(|(name, fd)| (name.to_owned(), fd))
+                .collect(),
+            from_predecessor: false,
+        }
+    }
+
     /// Takes the descriptor named `name`.
     pub fn take(&mut self, name: &str) -> Option<OwnedFd> {
         self.descriptors.remove(name)
@@ -325,12 +339,7 @@ pub fn spawn_candidate(
         })?;
         named.push(format!("{name}={}", fd.as_raw_fd()));
     }
-    let child = Command::new(executable)
-        .args(arguments)
-        .env(UPGRADE_ENV, named.join(","))
-        .env_remove("LISTEN_PID")
-        .env_remove("LISTEN_FDS")
-        .env_remove("LISTEN_FDNAMES")
+    let child = candidate_command(executable, arguments, &named.join(","))
         .spawn()
         .context(UpgradeSnafu {
             step: "start the candidate",
@@ -339,6 +348,28 @@ pub fn spawn_candidate(
         let _ = set_inheritable(fd, false);
     }
     child
+}
+
+/// The command of a candidate that inherits `named` (`<name>=<fd>,...`): this process's
+/// environment, less what the service manager set for this process alone. The candidate keeps
+/// the notify socket and the watchdog's period, without the pid that names the period this
+/// process's: it becomes the unit's main process, and one that read the period as another
+/// process's would never feed the watchdog, which then aborts the unit a period after this
+/// process's last feed.
+fn candidate_command(
+    executable: &std::path::Path,
+    arguments: &[std::ffi::OsString],
+    named: &str,
+) -> Command {
+    let mut command = Command::new(executable);
+    command
+        .args(arguments)
+        .env(UPGRADE_ENV, named)
+        .env_remove("WATCHDOG_PID")
+        .env_remove("LISTEN_PID")
+        .env_remove("LISTEN_FDS")
+        .env_remove("LISTEN_FDNAMES");
+    command
 }
 
 fn set_inheritable(fd: &OwnedFd, inheritable: bool) -> io::Result<()> {

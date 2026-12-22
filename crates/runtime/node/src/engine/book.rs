@@ -236,6 +236,26 @@ impl EngineBook {
         released
     }
 
+    /// The VMM `vmm`, kept charged to its exit, runs the guest of `record`'s row again: what it
+    /// kept is the room in flight of the row's step to its full charge, which the commit that
+    /// carries the answered intent settles. `None` where the VMM keeps too little for that.
+    pub fn runs_again(
+        &mut self,
+        sandbox: SandboxId,
+        vmm: BackendId,
+        record: &SandboxRecord,
+    ) -> Option<Intent> {
+        let full = self.charge_in(record, ChargeClass::Full);
+        let admission = self.ledger.readmit_exiting(&vmm, sandbox, full);
+        if admission.is_none() {
+            self.ledger.release_exited(&vmm);
+        }
+        admission.map(|admission| Intent {
+            admission: Some(admission),
+            exiting: None,
+        })
+    }
+
     /// What a still-exiting VMM keeps charged, if anything.
     pub fn exiting(&self, vmm: &BackendId) -> Option<Charge> {
         self.ledger.exiting(vmm)

@@ -58,7 +58,8 @@ pub enum StartupPhase {
     Declined(String),
 }
 
-/// A pushed template's startup checkpoints of the node's class, as its holdings read them.
+/// A pushed template's startup checkpoints of the node's class, as its holdings read them: a
+/// template with none is named with its level alone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TemplateStartups {
     /// The template's level.
@@ -174,6 +175,9 @@ impl Entry {
 #[derive(Debug, Default)]
 struct State {
     entries: Vec<Entry>,
+    /// Each template the last push named, by its reference, with its level, in push order: a
+    /// template with no checkpoint of the node's class has no entry.
+    templates: Vec<(String, DistributionLevel)>,
     worker: bool,
     /// What this set last added to the process's checkpoints of each state.
     reported: [i64; StartupFillState::CARDINALITY],
@@ -243,10 +247,21 @@ impl PushedStartups {
     }
 
     /// Each pushed template's startup checkpoints of the node's class, by the template's
-    /// reference.
+    /// reference: every template the push names, those with no such checkpoint too, since a
+    /// level asks of them what it asks of their root alone.
     pub fn by_template(&self) -> std::collections::BTreeMap<String, TemplateStartups> {
         let mut templates = std::collections::BTreeMap::<String, TemplateStartups>::new();
-        for entry in &self.state.lock().entries {
+        let state = self.state.lock();
+        for (reference, level) in &state.templates {
+            templates
+                .entry(reference.clone())
+                .or_insert_with(|| TemplateStartups {
+                    level: *level,
+                    held: Vec::new(),
+                    unheld: 0,
+                });
+        }
+        for entry in &state.entries {
             let template =
                 templates
                     .entry(entry.template.clone())
@@ -403,6 +418,10 @@ impl PushedStartups {
             }
         }
         state.entries = entries;
+        state.templates = templates
+            .iter()
+            .map(|template| (template.artifact_id.clone(), level_of(template.level)))
+            .collect();
         state.report();
         let start = !state.worker
             && state

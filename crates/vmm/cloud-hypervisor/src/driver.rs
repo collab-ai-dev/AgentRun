@@ -1345,6 +1345,14 @@ impl Inner {
             }
         };
         let spec = found.manifest.spec.spec();
+        // The cap is put back to the size the manifest records: a control process that ended
+        // between a cap's write and the record of its size left a cap of another size. A cap
+        // that cannot be written is logged and the VM is adopted.
+        if spec.boot.resizable()
+            && let Err(error) = spawned.leaf.write_vcpu_max(spec.size.vcpus())
+        {
+            tracing::warn!(backend_id = %found.backend_id, %error, vcpus = spec.size.vcpus(), "an adopted VM's vCPU cap was not written");
+        }
         self.shares.lock().adopted(
             found.backend_id,
             owed_share(spec.priority, spec.size.vcpus()),

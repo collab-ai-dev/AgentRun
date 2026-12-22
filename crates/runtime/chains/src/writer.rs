@@ -119,6 +119,35 @@ impl Writer {
     }
 }
 
+/// Stands an empty writer over the parent of the sealed writer `name` in `dir`, in its place:
+/// what the sealed file holds was given back to the guest, which writes it again. The checkpoint
+/// that links the sealed file keeps it. Answers whether `name` was sealed; an open writer stays.
+pub fn stand_again(dir: &Path, name: &str) -> Result<bool> {
+    let path = dir.join(name);
+    let header = header_of(&path)?;
+    if !header.sealed {
+        return Ok(false);
+    }
+    std::fs::remove_file(&path).context(IoSnafu {
+        op: "remove a sealed writer",
+        path: &path,
+    })?;
+    Writer::create(
+        dir,
+        name,
+        header.parent_kind,
+        &header.parent_name,
+        header.size,
+        WriterOptions {
+            flush_policy: header.flush_policy,
+            payload_cache: header.payload_cache,
+            allocate_ahead: header.allocate_ahead,
+            rebase: false,
+        },
+    )?;
+    Ok(true)
+}
+
 /// Whether the delta at `path` is sealed.
 pub fn is_sealed(path: &Path) -> Result<bool> {
     Ok(header_of(path)?.sealed)

@@ -55,6 +55,20 @@ impl<D: Driver + 'static> Engine<D> {
         )
         .map_err(|error| EngineError::invalid(error.to_string()))?;
         let boot = entry.record.boot_shape;
+        // A boot that only grows gives memory back by a pause of its filesystem alone and a
+        // resume that names the size: a conflict with what it runs as, whatever the size asked,
+        // where a size no boot of its shape could run at is refused below as unsupported.
+        if target.mem_mib() < current.mem_mib()
+            && boot.mem_resize().is_some()
+            && !boot.mem_movable()
+        {
+            return Err(EngineError::conflict(
+                sandbox,
+                entry.state,
+                "a resize to a smaller memory of a boot that only grows: pause it filesystem_only \
+                 and resume it at the size",
+            ));
+        }
         boot.check(target)
             .map_err(|error| EngineError::Unsupported {
                 what: error.to_string(),
@@ -66,12 +80,6 @@ impl<D: Driver + 'static> Engine<D> {
             return Err(EngineError::invalid(
                 "a resize that grows one resource and shrinks the other is sent as two",
             ));
-        }
-        if target.mem_mib() < current.mem_mib() && !boot.mem_movable() {
-            return Err(EngineError::Unsupported {
-                what: "a smaller memory of a VM whose memory is not movable".into(),
-                location: snafu::location!(),
-            });
         }
         let bound = request
             .budget

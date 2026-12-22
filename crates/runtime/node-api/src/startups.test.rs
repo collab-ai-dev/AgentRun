@@ -244,6 +244,45 @@ fn a_declined_checkpoint_is_kept_with_its_reason_and_one_of_another_class_is_not
 }
 
 #[test]
+fn a_pushed_template_with_no_checkpoint_of_the_node_s_class_is_named_with_its_level() {
+    let startups = PushedStartups::new();
+    let now = Instant::now();
+    // No checkpoint at all: the holdings still read the level the push names it at.
+    let (held, start) = startups.apply(&[template("full", Vec::new())], &class(), now);
+    assert!(held.is_empty());
+    assert!(!start, "nothing is wanted");
+    let named = TemplateStartups {
+        level: DistributionLevel::Full,
+        held: Vec::new(),
+        unheld: 0,
+    };
+    assert_eq!(
+        startups.by_template().into_values().collect::<Vec<_>>(),
+        vec![named.clone()]
+    );
+    // Only a checkpoint of another class: nothing of it is kept, and the template is named.
+    let mut other = startup(&artifact_text(1), 1);
+    other.cpu_template = "t9".to_owned();
+    startups.apply(&[template("full", vec![other])], &class(), now);
+    assert_eq!(
+        startups.by_template().into_values().collect::<Vec<_>>(),
+        vec![named]
+    );
+    // The level follows the push, and a template that leaves it is forgotten.
+    startups.apply(&[template("hot", Vec::new())], &class(), now);
+    assert_eq!(
+        startups
+            .by_template()
+            .into_values()
+            .map(|template| template.level)
+            .collect::<Vec<_>>(),
+        vec![DistributionLevel::Hot]
+    );
+    startups.apply(&[], &class(), now);
+    assert!(startups.by_template().is_empty());
+}
+
+#[test]
 fn the_set_reports_its_checkpoints_by_state_as_they_move() {
     let startups = PushedStartups::new();
     let (one, two) = (artifact_text(1), artifact_text(2));

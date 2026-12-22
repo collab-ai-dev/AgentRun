@@ -110,6 +110,9 @@ pub struct ReclaimHold {
     pub held: Arc<AtomicBool>,
     /// The file pages at the last stop, in bytes.
     pub floor: AtomicU64,
+    /// A `stop_reclaim` stopped the kernel's module: the pacer starts it again as a reclaim it
+    /// saw run, though a capture may have stopped it before the pacer's first look.
+    pub module: AtomicBool,
 }
 
 /// The reclaim steps.
@@ -431,6 +434,9 @@ impl Reclaim {
             .read(&self.paths.meminfo)
             .map_or(0, |meminfo| file_pages(&meminfo));
         self.hold.floor.store(floor, Ordering::Relaxed);
+        if !context {
+            self.hold.module.store(true, Ordering::Relaxed);
+        }
         self.hold.held.store(true, Ordering::Relaxed);
         ReclaimResult::Ran
     }

@@ -666,3 +666,14 @@ hold_margin_secs = 180
 rounds_at_once = 2
 busy_cpu_permille = 10
 start_deferral_secs = 30
+
+# Where the control process writes its metrics beside serving them: once when it stops, to
+# `metrics/exit.prom` under `run_dir` unless `exit_file` names another, keeping the last text as
+# `exit.prom.last`; and, where `[metrics.periodic]` names a file of its own, every `interval_secs`
+# (at least 10, 60 by default). A file that cannot be written is logged and never holds a stop.
+[metrics]
+exit_snapshot = true
+# exit_file = "/run/agentrun/metrics/exit.prom"
+# [metrics.periodic]
+# file = "/run/agentrun/metrics/now.prom"
+# interval_secs = 60

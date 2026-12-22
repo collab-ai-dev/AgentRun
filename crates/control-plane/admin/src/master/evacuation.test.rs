@@ -292,3 +292,41 @@ async fn the_sweep_starts_keyed_migrations_and_reads_them_before_asking_again() 
     assert_eq!(last.state, EvacuationState::Incomplete);
     assert_eq!(rig.api.state.lock().started.len(), 1);
 }
+
+#[tokio::test]
+async fn an_evacuation_that_ends_records_what_its_last_look_saw_left() {
+    let rig = Rig::new();
+    let held = rig.hold().await;
+    let now = rig.clock.now_ms();
+    let mut r = row(now + 600_000);
+    r.remaining = Some(3);
+    rig.store.state.lock().evacuations = vec![r];
+    let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
+    let mut memory = EvacuationMemory::default();
+    let mut v = view("n1", 1, now);
+    v.drain = Drain::Empty;
+    v.roster = Some(Vec::new());
+    rig.facts.state.lock().views = vec![v];
+    run(&rig.ctx, &rig.api, &registry, &mut memory, held)
+        .await
+        .unwrap();
+    let last = rig.store.state.lock().progress.last().unwrap().1.clone();
+    assert_eq!(last.state, EvacuationState::Completed);
+    assert_eq!(
+        last.remaining,
+        Some(0),
+        "nothing is left of the 3 last seen"
+    );
+
+    // With no look at the node, the row keeps what was last seen.
+    let mut late = row(now);
+    late.remaining = Some(3);
+    rig.store.state.lock().evacuations = vec![late];
+    rig.facts.state.lock().views = Vec::new();
+    run(&rig.ctx, &rig.api, &registry, &mut memory, held)
+        .await
+        .unwrap();
+    let last = rig.store.state.lock().progress.last().unwrap().1.clone();
+    assert_eq!(last.state, EvacuationState::Incomplete);
+    assert_eq!(last.remaining, Some(3));
+}

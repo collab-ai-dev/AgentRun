@@ -9,6 +9,7 @@ use agentrun_internal_api::models::{
     ArchiveTarget, ArtifactSharing, NetworkPolicyReference, QuotaMode, RedisDegradeMode,
     RemoteMemoryBackend, RootfsRealization, SandboxClass, TenantVirt,
 };
+use agentrun_telemetry::ExportSection;
 use agentrun_tls::ListenerMode;
 use serde::Deserialize;
 
@@ -56,6 +57,9 @@ pub struct ServerConfig {
     /// The metrics scraper's tokens; absent, nobody reaches the metrics route.
     #[serde(default)]
     pub metrics_scraper: Option<ServiceSection>,
+    /// The files the metrics are written to: once at exit, and every interval.
+    #[serde(default)]
+    pub metrics: ExportSection,
     /// The operator's tokens (evacuations).
     #[serde(default)]
     pub operator: Option<ServiceSection>,
@@ -918,6 +922,9 @@ impl ServerConfig {
                     .map_err(|error| ApiError::config(error.to_string()))?;
             }
         }
+        self.metrics
+            .settings()
+            .map_err(|error| ApiError::config(format!("[metrics]: {error:?}")))?;
         for class in self.classes.keys() {
             if class != "latency_sensitive" && class != "best_effort" {
                 return refuse(format!("classes.{class} names no class"));
@@ -1026,6 +1033,7 @@ impl ServerConfig {
                 a.redis.clone(),
                 a.ticket.clone(),
                 a.e2b.clone(),
+                a.metrics.clone(),
             )
         };
         if fixed(self) != fixed(running) {

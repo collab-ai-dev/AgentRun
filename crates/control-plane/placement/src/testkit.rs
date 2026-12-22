@@ -32,3 +32,38 @@ pub fn open_view(
     }
     view
 }
+
+/// A full report of the state `state_seq` of a node that commits `committed` memory and holds
+/// `ready` idle sandboxes of [`tenant`] 0 under the warm key `key`.
+pub fn stock_report(
+    state_seq: u64,
+    committed: u64,
+    key: &str,
+    ready: u64,
+) -> agentrun_fact_wire::FactPayload {
+    use agentrun_fact_wire::node::v1 as facts;
+    let mut report = full_report(state_seq, 1, &[], &[]);
+    report.totals.as_mut().unwrap().committed = Some(occupancy(&[(MEMORY, committed)]));
+    report.tenants = None;
+    report.tenant_dict = vec![facts::TenantDictEntry {
+        ordinal: 0,
+        tenant_id: tenant(0).to_string(),
+    }];
+    report.warm_keys_reset = true;
+    report.warm_keys = vec![facts::WarmKeyDictEntry {
+        ordinal: 0,
+        key: key.to_owned(),
+    }];
+    report.warm = Some(facts::WarmSection {
+        upserts: vec![facts::WarmStockEntry {
+            tenant_ordinal: 0,
+            key_ordinal: 0,
+            ready,
+            creating: 0,
+            oldest_ready_age_secs: None,
+        }],
+        removed: Vec::new(),
+        digest: warm_digest(&[(&tenant(0).to_string(), key, ready, 0, None)]),
+    });
+    agentrun_fact_wire::FactPayload::state(report)
+}

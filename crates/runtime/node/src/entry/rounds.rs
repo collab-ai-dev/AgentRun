@@ -319,12 +319,8 @@ fn first_parent<D: Driver + 'static>(
             }
             let record = crate::entry::create::load_checkpoint(core, &checkpoint).ok();
             // A closure restored over the remote process's devices names its chain in its
-            // served record, and the node holds it whole before its rounds lie over it.
-            let served = record.as_ref().and_then(|record| {
-                crate::subsystems::ServedClosure::read(std::path::Path::new(&record.directory))
-                    .ok()
-                    .flatten()
-            });
+            // served record.
+            let served = record.as_ref().and_then(served_of);
             let chain = record
                 .as_ref()
                 .and_then(|record| {
@@ -341,15 +337,8 @@ fn first_parent<D: Driver + 'static>(
                         .and_then(|closure| closure.memory.as_ref())
                         .map(|chain| ChainIdentity::from_bytes(*chain.document.as_bytes()))
                 });
-            let held = |chain: ChainIdentity| {
-                core.publication.holds_chain(chain)
-                    || served.as_ref().is_some_and(|closure| {
-                        hold_served(core, closure, artifact.tenant(), sandbox)
-                            && core.publication.holds_chain(chain)
-                    })
-            };
             match chain {
-                Some(chain) if held(chain) => Some(Some(chain)),
+                Some(chain) if core.publication.holds_chain(chain) => Some(Some(chain)),
                 _ => {
                     tracing::debug!(%sandbox, %checkpoint, "the chain a guest's memory lies over is not held whole; it takes no round");
                     None
@@ -359,26 +348,42 @@ fn first_parent<D: Driver + 'static>(
     }
 }
 
-/// How long a handoff waits for the chains its guest's served closure stands on before its
-/// rounds, which it takes only over a chain the node holds whole.
+/// How long a handoff waits, its guest running, for the chains the guest's served closure stands
+/// on.
 const SERVED_HOLD_BOUND_MS: i64 = 20_000;
 
-/// Holds the chains of the served closure a guest stands on whole, so its rounds lie over them;
-/// answers whether that held.
+/// What the remote process serves the checkpoint `record` from, where it does.
+fn served_of(record: &crate::engine::CheckpointRecord) -> Option<crate::subsystems::ServedClosure> {
+    crate::subsystems::ServedClosure::read(Path::new(&record.directory))
+        .ok()
+        .flatten()
+}
+
+/// Holds the chains of the served closure a guest stands on whole, so its rounds and its stop
+/// lie over what the node can send: a node that cannot hold them refuses the move while the
+/// guest still runs. A guest over no served closure, and one whose closure goes to the origin,
+/// hold nothing here.
 fn hold_served<D: Driver + 'static>(
     core: &Core<D>,
-    closure: &crate::subsystems::ServedClosure,
-    tenant: agentrun_identity::TenantId,
-    sandbox: agentrun_identity::SandboxId,
-) -> bool {
-    let deadline = u64::try_from(core.now_ms().saturating_add(SERVED_HOLD_BOUND_MS)).unwrap_or(0);
-    match crate::entry::served_hold::hold_served(core, closure, tenant, deadline) {
-        Ok(_) => true,
-        Err(error) => {
-            tracing::info!(%sandbox, %error, "the chains a guest's served closure stands on are not held");
-            false
-        }
+    entry: &SandboxEntry,
+    artifact: agentrun_identity::ArtifactId,
+) -> crate::error::Result<()> {
+    if !core.archives.handoffs_to_peers() {
+        return Ok(());
     }
+    let over = MemoryStart::of(&entry.record).and_then(|start| start.written_over());
+    let Some(WrittenOver::Checkpoint(checkpoint)) = over else {
+        return Ok(());
+    };
+    let Some(closure) = crate::entry::create::load_checkpoint(core, &checkpoint)
+        .ok()
+        .as_ref()
+        .and_then(served_of)
+    else {
+        return Ok(());
+    };
+    let deadline = u64::try_from(core.now_ms().saturating_add(SERVED_HOLD_BOUND_MS)).unwrap_or(0);
+    crate::entry::served_hold::hold_served(core, &closure, artifact.tenant(), deadline).map(|_| ())
 }
 
 /// Runs a running handoff's rounds; answers how they ended.
@@ -406,6 +411,12 @@ pub(crate) fn run_rounds<D: Driver + 'static>(
                 "the record of the handoff's rounds disagrees with the VMM".to_owned(),
             );
         }
+    }
+    if let Err(error) = hold_served(core, entry, run.artifact_id) {
+        tracing::warn!(%sandbox, ?error, "the chains a guest's served closure stands on are not held: the move is refused before the stop");
+        return RoundsOutcome::Refused(format!(
+            "the node can neither send nor reference what the guest's checkpoint lies over: {error}"
+        ));
     }
     let Some(budget) = RoundsBudget::of(handoff) else {
         return RoundsOutcome::None;

@@ -2,10 +2,11 @@
 //! ingress's reads (data plane), the metrics scrape, the operators' and services' routes. Each takes
 //! a token of its own role; an error answers the internal error body.
 
-use agentrun_identity::{NodeId, NodeTag, SandboxId};
+use agentrun_identity::{InstanceId, NodeId, NodeTag, SandboxId};
 use agentrun_internal_api::models as internal;
 use agentrun_internal_api::validate::Validated;
 use agentrun_metrics::TextEncoder;
+use agentrun_scheduling::NodeKey;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, State as Axum};
@@ -87,6 +88,7 @@ async fn metrics(Axum(s): Axum<State>, headers: HeaderMap) -> Response {
     if let Err(error) = s.auth.role(&headers, &[Role::MetricsScraper]) {
         return super::internal_error(&error);
     }
+    s.auth.policies().note_age();
     let text = TextEncoder::encode_to_string(s.registry);
     (
         StatusCode::OK,
@@ -891,6 +893,22 @@ async fn start_evacuation(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes)
                 s.nodes.view().get(&node).cloned().ok_or_else(|| {
                     ApiError::refused(PublicCode::NotFound, "no such admitted node")
                 })?;
+            let key = NodeKey::new(node.clone(), InstanceId::from_uuid(entry.instance));
+            match s.service.creator().placer().operator_drain(&key) {
+                Some(true) => {}
+                Some(false) => {
+                    return Err(ApiError::refused(
+                        PublicCode::LifecycleConflict,
+                        format!("{node} is not drained by its operator: it still admits creates"),
+                    ));
+                }
+                None => {
+                    return Err(ApiError::refused(
+                        PublicCode::OwnerUnavailable,
+                        format!("{node} states no drain to this server now"),
+                    ));
+                }
+            }
             let now = i64::try_from(s.service.clock().unix_ms()).unwrap_or(i64::MAX);
             let start = internal::EvacuationStart {
                 node_id: request.node_id,
@@ -899,13 +917,16 @@ async fn start_evacuation(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes)
                     i64::try_from(request.deadline_secs.saturating_mul(1_000)).unwrap_or(i64::MAX),
                 ),
             };
-            relay::<internal::Evacuation>(
-                &s,
-                Method::POST,
-                "/internal/v1/node-evacuations",
-                Some(encode("evacuation", &start)?),
-            )
-            .await
+            let (_, evacuation) = s
+                .store
+                .call::<internal::Evacuation>(
+                    Method::POST,
+                    "/internal/v1/node-evacuations",
+                    Some(encode("evacuation", &start)?),
+                )
+                .await?;
+            // The admin worker's sweep carries it out from here.
+            Answer::json(StatusCode::ACCEPTED, &evacuation)
         }
         .await,
     )

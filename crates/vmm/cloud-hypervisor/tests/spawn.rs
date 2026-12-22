@@ -87,6 +87,7 @@ fn a_spawned_vmm_runs_jailed_in_its_leaf_and_its_exit_is_seen() {
     let name = format!("archspawn-{}", std::process::id());
     let system = tempfile::Builder::new().prefix(&name).tempdir().unwrap();
     fs::set_permissions(system.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    let binary = reachable_copy(&binary, system.path());
     let tree = CgroupTree::new(mount, &name, system.path());
     let made = Made {
         name: name.clone(),
@@ -329,12 +330,7 @@ fn a_spawned_vmm_runs_jailed_in_its_leaf_and_its_exit_is_seen() {
         drop(made);
         return;
     };
-    // A copy the VMM's account can reach: the named binary may sit under a home the account
-    // cannot search, where a node installs it in a system directory.
-    let copy = system.path().join("cloud-hypervisor");
-    fs::copy(&vmm, &copy).unwrap();
-    fs::set_permissions(&copy, fs::Permissions::from_mode(0o755)).unwrap();
-    let vmm = copy;
+    let vmm = reachable_copy(&vmm, system.path());
     let backend_id = BackendId::new(BackendKind::CloudHypervisor, 0x5eed, 2).unwrap();
     let run_dir = RunDir::new(system.path(), backend_id);
     run_dir.create(None).unwrap();
@@ -398,6 +394,18 @@ fn a_spawned_vmm_runs_jailed_in_its_leaf_and_its_exit_is_seen() {
         std::thread::sleep(Duration::from_millis(10));
     }
     drop(made);
+}
+
+/// A copy of `binary` in `dir`, under its own name, which a VMM's account can reach and execute:
+/// the named binary may sit under a home the account cannot search, where a node installs it in a
+/// system directory.
+#[cfg(target_os = "linux")]
+fn reachable_copy(binary: &std::path::Path, dir: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let copy = dir.join(binary.file_name().unwrap());
+    std::fs::copy(binary, &copy).unwrap();
+    std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    copy
 }
 
 /// A field of a process's status, its words joined by one space.

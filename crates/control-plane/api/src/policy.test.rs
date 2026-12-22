@@ -21,6 +21,27 @@ fn only_a_strictly_higher_revision_replaces_the_snapshot() {
 }
 
 #[test]
+fn a_snapshot_is_as_old_as_the_store_s_last_word_of_it() {
+    let hour = Duration::from_secs(3_600);
+    let holder = PolicyHolder::new();
+    assert_eq!(holder.age_at(Instant::now()), None);
+    // A boot from a file an hour old, and a minute since.
+    holder.install(snapshot(3, vec![]));
+    holder.vouched_ago(hour);
+    let minute = Duration::from_secs(60);
+    let old = |holder: &PolicyHolder| holder.age_at(Instant::now()).unwrap() >= hour;
+    assert!(holder.age_at(Instant::now() + minute).unwrap() >= hour + minute);
+    // An older revision says nothing of the one held; the held one again, and a newer one, do.
+    assert!(!holder.install(snapshot(2, vec![])));
+    assert!(old(&holder));
+    assert!(!holder.install(snapshot(3, vec![])));
+    assert!(!old(&holder));
+    holder.vouched_ago(hour);
+    assert!(holder.install(snapshot(4, vec![])));
+    assert!(!old(&holder));
+}
+
+#[test]
 fn a_tenant_is_authorized_against_its_policy() {
     let holder = PolicyHolder::new();
     holder.install(snapshot(1, vec![policy("tenant01", 2, false)]));

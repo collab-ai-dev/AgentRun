@@ -305,29 +305,34 @@ impl Pacer {
         }
     }
 
-    /// Writes the age a seed gave where the context's scheme holds another; a running context
-    /// takes it at once.
-    fn write_age(&self, running: bool, looks: &mut Looks) {
+    /// Writes the age a seed gave where the reclaim holds another: the context's scheme in
+    /// aggregation intervals, the module's parameter in microseconds. A running reclaim takes
+    /// it at once by a commit; a stopped one reads it when it starts.
+    fn write_age(&self, paced: Paced, running: bool, looks: &mut Looks) {
         let Some(age) = *self.age_ms.lock() else {
             return;
         };
         if looks.written_age == Some(age) {
             return;
         }
-        let path = scheme(&self.paths.damon).join("access_pattern/age/min");
-        if self
-            .system
-            .write(&path, &age_intervals(age).to_string())
-            .is_err()
-        {
+        let (path, value, commit, commits) = match paced {
+            Paced::Context => (
+                scheme(&self.paths.damon).join("access_pattern/age/min"),
+                age_intervals(age).to_string(),
+                state(&self.paths.damon),
+                "commit",
+            ),
+            Paced::Module => (
+                self.paths.module.join("min_age"),
+                age.saturating_mul(1_000).to_string(),
+                self.paths.module.join("commit_inputs"),
+                "Y",
+            ),
+        };
+        if self.system.write(&path, &value).is_err() {
             return;
         }
-        if running
-            && self
-                .system
-                .write(&state(&self.paths.damon), "commit")
-                .is_err()
-        {
+        if running && self.system.write(&commit, commits).is_err() {
             return;
         }
         looks.written_age = Some(age);
@@ -337,10 +342,12 @@ impl Pacer {
     /// grew past its floor.
     pub fn look(&self) {
         let mut looks = self.looks.lock();
+        // A module that a capture's stop stopped ran, whether or not a look saw it.
+        let stopped = self.hold.module.load(Ordering::Relaxed);
         // A reclaim age a seed gave starts the context where no reclaim runs.
         let idle = match self.reclaim() {
             None => true,
-            Some((Paced::Module, false)) => looks.paced.is_none(),
+            Some((Paced::Module, false)) => looks.paced.is_none() && !stopped,
             Some(_) => false,
         };
         if idle {
@@ -349,16 +356,15 @@ impl Pacer {
         let Some((paced, running)) = self.reclaim() else {
             return;
         };
-        // The module is paced only where it was found running; the context always.
+        // The module is paced only where it ran: found running, or stopped by a capture. The
+        // context always.
         if looks.paced.is_none() {
-            if paced == Paced::Module && !running {
+            if paced == Paced::Module && !running && !stopped {
                 return;
             }
             looks.paced = Some(paced);
         }
-        if paced == Paced::Context {
-            self.write_age(running, &mut looks);
-        }
+        self.write_age(paced, running, &mut looks);
         if running {
             if !looks.running {
                 // Started since the last look: its run counts from here.

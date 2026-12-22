@@ -1,6 +1,7 @@
-//! The API server's metric families. The binary registers [`API_METRICS`] with its registry.
+//! The API server's metric families. The binary registers [`API_METRICS`] and
+//! [`REPLICA_METRICS`] with its registry.
 
-use agentrun_metrics::{Collection, Counter, LabelSet};
+use agentrun_metrics::{Collection, Counter, Gauge, LabelSet};
 
 /// A rate-limited route group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
@@ -67,6 +68,38 @@ pub struct ApiMetrics {
 
 /// The process's API server families.
 pub static API_METRICS: ApiMetrics = ApiMetrics::new();
+
+/// Where a create's read of a template version was answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "source")]
+pub enum TemplateReadSource {
+    /// The replica's own short-lived catalog.
+    Catalog,
+    /// The control store, whatever it answered.
+    Store,
+}
+
+/// What a replica serves from: its copies of the store's records.
+#[derive(Collection)]
+#[metrics(prefix = "agentrun_")]
+pub struct ReplicaMetrics {
+    /// How long ago the store last vouched for the tenant policy snapshot this replica serves
+    /// from.
+    pub policy_snapshot_age_seconds: Gauge,
+    /// Template versions read for a create, by where the read was answered.
+    pub template_reads_total: Counter<TemplateReadSource, { TemplateReadSource::CARDINALITY }>,
+    /// Refills of warm stock a take of this replica started.
+    pub warm_refill_total: Counter,
+}
+
+/// The process's families of what it serves from.
+pub static REPLICA_METRICS: ReplicaMetrics = ReplicaMetrics::new();
+
+impl std::fmt::Debug for ReplicaMetrics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReplicaMetrics").finish_non_exhaustive()
+    }
+}
 
 /// The API server's closed set of edge events.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]

@@ -23,6 +23,13 @@ fn the_api_server_s_deploy_example_parses_and_checks() {
         config.tenants[0].rate_limits.as_ref().map(|r| r.mode),
         Some(RateMode::Shadow)
     );
+    assert!(
+        config
+            .metrics
+            .settings()
+            .unwrap()
+            .is_some_and(|export| export.exit_snapshot)
+    );
     // A copied cell offers migration: the section states every setting.
     assert!(
         config

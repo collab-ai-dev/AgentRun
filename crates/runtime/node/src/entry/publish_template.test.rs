@@ -297,6 +297,14 @@ fn a_publication_cuts_frozen_and_uploads_the_next_version() {
             internal::PublishedImageRole::Upper,
         ]
     );
+    // The node states the compression of the images it wrote; the layer it kept, whose objects
+    // it did not write, states none.
+    let written: Vec<_> = published
+        .images
+        .iter()
+        .map(|i| i.object_compression.is_some())
+        .collect();
+    assert_eq!(written, [true, false, true, true]);
     assert_eq!(published.lower_manifests.len(), 3);
     assert_eq!(published.virtual_size, 1 << 30);
     assert!(published.startup.is_none());
@@ -379,6 +387,53 @@ fn a_publication_of_another_version_or_origin_is_refused() {
         Err(EngineError::InvalidRequest { .. })
     ));
     assert!(!node.host.calls().contains(&"cut_root"));
+}
+
+/// A sandbox of a template the node names `name`, whose frozen identity carries `root`.
+fn create_configured(node: &FakeNode, name: &str, root: &str) -> SandboxId {
+    use crate::subsystems::StartAssembly as _;
+
+    let mut template = node.assembly.resolve_template(TEMPLATE).unwrap();
+    template.reference = name.to_owned();
+    template.identity = Some(serde_json::json!({ "backend": "simulated", "root": root }));
+    node.assembly.pulled.lock().push((template, None));
+    let id = crate::testing::sandbox();
+    node.engine()
+        .create(node.template_request(id, name))
+        .unwrap();
+    id
+}
+
+#[test]
+fn a_sandbox_of_a_node_configured_template_publishes_the_version_its_root_names() {
+    let node = FakeNode::new();
+    // The version as its registration names it: an artifact the node's own template, held
+    // under a name, never carries.
+    let mut version = source(&node);
+    version.template.artifact = ArtifactId::new_v7(false, crate::testing::tenant()).to_string();
+    let id = create_configured(&node, "overlay", &version.template.manifest.to_string());
+    let tools = Tools::new(&node.dir.path().join("origin"), change());
+    let booted = TemplateOrder {
+        source: version.clone(),
+        ..order(&node, id)
+    };
+    let published = node.engine().publish_template(&booted, &tools).unwrap();
+    let upper: serde_json::Value = serde_json::to_value(&published.manifest).unwrap();
+    assert_eq!(upper["artifact_id"], booted.version.to_string());
+
+    // Another version, of another root, is not what the sandbox booted.
+    let mut other = source(&node);
+    other.template.artifact = version.template.artifact.clone();
+    let stored = tools.stored.lock().len();
+    let refused = TemplateOrder {
+        source: other,
+        ..order(&node, id)
+    };
+    assert!(matches!(
+        node.engine().publish_template(&refused, &tools),
+        Err(EngineError::InvalidRequest { .. })
+    ));
+    assert_eq!(tools.stored.lock().len(), stored);
 }
 
 #[test]
@@ -677,4 +732,69 @@ fn a_publication_of_a_root_served_from_a_device_reads_its_decoded_realization() 
         .flatten()
         .any(|entry| entry.metadata().unwrap().ino() == inode);
     assert!(retained, "the realization is retained as a file base");
+}
+
+/// Tools of a host whose disk builder is not proven.
+struct NoDiskBuilder(Tools);
+
+impl PublishTools for NoDiskBuilder {
+    fn check_disk_builder(&self, dir: &Path) -> Result<(), BoxError> {
+        assert!(
+            dir.is_dir(),
+            "the proof is given the publication's directory"
+        );
+        Err(BoxError::new(EngineError::invalid(
+            "mkfs.ext4 reads no stream",
+        )))
+    }
+
+    fn encode_layer(
+        &self,
+        plan: &LayerPlan,
+        out: &Path,
+        direct_out: &Path,
+    ) -> Result<LayerReport, BoxError> {
+        self.0.encode_layer(plan, out, direct_out)
+    }
+
+    fn build_disk(
+        &self,
+        stream: &Path,
+        out: &Path,
+        size: u64,
+        uuid: &[u8; 16],
+        time: i64,
+    ) -> Result<(), BoxError> {
+        self.0.build_disk(stream, out, size, uuid, time)
+    }
+
+    fn store(
+        &self,
+        key: &str,
+        path: &Path,
+        size: u64,
+        digest: &str,
+        bound: Duration,
+    ) -> Result<(), BoxError> {
+        self.0.store(key, path, size, digest, bound)
+    }
+}
+
+#[test]
+fn a_host_that_cannot_build_the_disk_refuses_the_publication_before_the_guest_is_frozen() {
+    let node = FakeNode::new();
+    let id = node.create();
+    let tools = NoDiskBuilder(Tools::new(&node.dir.path().join("origin"), change()));
+    let refused = node.engine().publish_template(&order(&node, id), &tools);
+    assert!(
+        matches!(refused, Err(EngineError::Unsupported { .. })),
+        "{refused:?}"
+    );
+    // The guest was never frozen, and nothing was cut, encoded or stored.
+    assert!(!node.host.calls().contains(&"suspend"));
+    assert!(!node.host.calls().contains(&"cut_root"));
+    assert_eq!(cut_rows(&node), 0);
+    assert_eq!(pins(&node), 0);
+    assert!(tools.0.plans.lock().is_empty());
+    assert!(tools.0.stored.lock().is_empty());
 }

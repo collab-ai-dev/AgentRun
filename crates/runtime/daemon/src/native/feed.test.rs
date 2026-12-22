@@ -85,6 +85,15 @@ impl PolicySource for OnePolicy {
 
 /// A worker serving group management connections at `socket` until its token is cancelled.
 fn worker(socket: &Path, binds: Binds) -> (CancellationToken, std::thread::JoinHandle<()>) {
+    worker_as(socket, binds, vec![1; 16])
+}
+
+/// The worker of the group `id` names, binding with `binder`.
+fn worker_as<B: Binder + 'static>(
+    socket: &Path,
+    binds: B,
+    id: Vec<u8>,
+) -> (CancellationToken, std::thread::JoinHandle<()>) {
     std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
     let _ = std::fs::remove_file(socket);
     let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
@@ -101,7 +110,7 @@ fn worker(socket: &Path, binds: Binds) -> (CancellationToken, std::thread::JoinH
             let mut worker = Worker::new(
                 WorkerSettings::default(),
                 WorkerIdentity {
-                    id: vec![1; 16],
+                    id,
                     version: "ab".repeat(32),
                     pid: 1,
                     start_time: 1,
@@ -258,6 +267,80 @@ fn an_admission_reaches_its_groups_worker_with_its_policy_and_the_hub_and_its_re
     assert!(setup.plane.retiring().is_empty());
     stop.cancel();
     thread.join().unwrap();
+}
+
+#[test]
+fn a_guest_s_traffic_is_counted_from_the_counters_its_admit_carried() {
+    let setup = setup();
+    let binds = Binds::default();
+    let (stop, thread) = worker(
+        &management_socket(&setup.run_dir, &setup.group),
+        binds.clone(),
+    );
+    // The TAP's counters as the host reads them: the guest sends what the TAP receives.
+    let counters = Arc::new(Mutex::new(Some(wire::LinkCounters {
+        rx_bytes: 1_000,
+        rx_packets: 10,
+        tx_bytes: 2_000,
+        tx_packets: 20,
+    })));
+    let (read, asked) = (Arc::clone(&counters), Arc::new(Mutex::new(Vec::new())));
+    let names = Arc::clone(&asked);
+    setup.feeds.count_with(Arc::new(move |tap: &str| {
+        names.lock().push(tap.to_owned());
+        *read.lock()
+    }));
+    setup.plane.set_slot(
+        sandbox(),
+        agentrun_node::subsystems::SlotFacts {
+            jail: wire::NamespaceIdentity {
+                device: 1,
+                inode: 2,
+            },
+            interface: "tap-one".to_owned(),
+            listeners: Vec::new(),
+            gateway: "169.254.0.1".parse().unwrap(),
+        },
+    );
+    let key = (4, 0x8000_0001);
+    let soon = || Instant::now() + Duration::from_secs(5);
+    assert!(
+        setup.feeds.usage(key, soon()).is_none(),
+        "nothing serves it"
+    );
+    setup.plane.admit(&admission(key.1)).unwrap();
+    wait("the worker binds the admission", || {
+        !binds.0.lock().is_empty()
+    });
+    *counters.lock() = Some(wire::LinkCounters {
+        rx_bytes: 1_300,
+        rx_packets: 13,
+        tx_bytes: 7_000,
+        tx_packets: 24,
+    });
+    let traffic = setup.feeds.usage(key, soon()).unwrap();
+    assert_eq!(
+        (traffic.from_guest_bytes, traffic.from_guest_packets),
+        (300, 3)
+    );
+    assert_eq!(
+        (traffic.to_guest_bytes, traffic.to_guest_packets),
+        (5_000, 4)
+    );
+    // The worker states the time by its own clock, which stands at zero here.
+    assert_eq!(traffic.since_ms, 0);
+    assert!(asked.lock().iter().all(|tap| tap == "tap-one"));
+
+    // Counters that cannot be read count nothing, and an ended feed answers nothing.
+    *counters.lock() = None;
+    assert!(setup.feeds.usage(key, soon()).is_none());
+    *counters.lock() = Some(wire::LinkCounters::default());
+    stop.cancel();
+    thread.join().unwrap();
+    wait("the feed sees the loss", || {
+        !setup.feeds.connected(&setup.group)
+    });
+    assert!(setup.feeds.usage(key, soon()).is_none());
 }
 
 #[test]
@@ -525,4 +608,192 @@ fn an_admission_whose_worker_does_not_listen_yet_is_replayed_by_the_next_pass() 
     wait("the admission is replayed", || binds.0.lock().len() == 1);
     stop.cancel();
     thread.join().unwrap();
+}
+
+/// Records each bind's mark, and the mark of each admission whose sockets closed.
+#[derive(Clone, Default)]
+struct Tracked {
+    bound: Arc<Mutex<Vec<u32>>>,
+    closed: Arc<Mutex<Vec<u32>>>,
+}
+
+struct Closes(u32, Arc<Mutex<Vec<u32>>>);
+
+impl Drop for Closes {
+    fn drop(&mut self) {
+        self.1.lock().push(self.0);
+    }
+}
+
+impl Binder for Tracked {
+    fn bind(
+        &self,
+        _hub: Option<OwnedFd>,
+        _jail: Option<&wire::NamespaceIdentity>,
+        admission: &Arc<agentrun_egress::Admission>,
+    ) -> Result<Bound, String> {
+        let mark = admission.identity.mark;
+        self.bound.lock().push(mark);
+        Ok(Box::new(Closes(mark, Arc::clone(&self.closed))))
+    }
+}
+
+/// One control process's side of the groups recorded under a directory.
+struct Process {
+    supervisor: Arc<EgressSupervisor>,
+    plane: Arc<NetPlane>,
+    feeds: Arc<EgressFeeds>,
+    retired: Arc<Mutex<Vec<Key>>>,
+}
+
+/// The feeds of one control process over the groups recorded under `dir`.
+fn process(dir: &Path, recover: bool) -> Process {
+    let supervisor = Arc::new(EgressSupervisor::new(
+        dir.join("workers"),
+        SupervisorSettings {
+            max_executions: 2,
+            max_processes: 4,
+            spare_groups: 2,
+        },
+        Arc::new(Launched),
+    ));
+    if recover {
+        assert_eq!(supervisor.recover(), 2);
+    }
+    supervisor.offer_version(WorkerVersion {
+        version: "ab".repeat(32),
+        binary: "cd".repeat(32),
+    });
+    supervisor.prepare_all();
+    let plane = Arc::new(NetPlane::new(dir, Arc::new(NoLink)));
+    let retired = Arc::new(Mutex::new(Vec::new()));
+    let told = Arc::clone(&retired);
+    let feeds = EgressFeeds::new(
+        dir.join("run"),
+        Arc::clone(&plane),
+        Arc::new(|| Ok(OwnedFd::from(tempfile::tempfile().unwrap()))),
+        Arc::new(OnePolicy),
+        Arc::new(move |key| told.lock().push(key)),
+    );
+    plane.route_admissions(Arc::clone(&feeds) as _);
+    Process {
+        supervisor,
+        plane,
+        feeds,
+        retired,
+    }
+}
+
+#[test]
+fn a_restart_takes_each_admission_back_in_its_group_and_cuts_nothing_before_recovery_restated() {
+    let dir = tempfile::Builder::new()
+        .prefix("fd")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let run_dir = dir.path().join("run");
+    let sandboxes = ["6v7", "6v8", "6v9"].map(|tail| {
+        SandboxId::parse(&format!(
+            "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw{tail}-n9x8y7w6"
+        ))
+        .unwrap()
+    });
+    let of = |index: usize| {
+        let mut admission = admission(0x8000_0001 + index as u32);
+        admission.sandbox = sandboxes[index];
+        admission
+    };
+    let execution = |index: usize| ExecutionKey {
+        epoch: 4,
+        sandbox: sandboxes[index],
+        generation: 2,
+    };
+
+    // The first process: two executions fill one group, and the third goes to the other.
+    let Process {
+        supervisor,
+        plane,
+        feeds,
+        ..
+    } = process(dir.path(), false);
+    feeds.attach(Arc::clone(&supervisor));
+    let mut workers = Vec::new();
+    let mut tracked = Vec::new();
+    for (group, ..) in supervisor.groups() {
+        let binder = Tracked::default();
+        workers.push(worker_as(
+            &management_socket(&run_dir, &group),
+            binder.clone(),
+            group.as_bytes().to_vec(),
+        ));
+        tracked.push((group, binder));
+    }
+    for index in 0..3 {
+        plane.admit(&of(index)).unwrap();
+    }
+    let full = supervisor.group_of(&execution(0)).unwrap();
+    let other = supervisor.group_of(&execution(2)).unwrap();
+    assert_eq!(supervisor.group_of(&execution(1)), Some(full));
+    assert_ne!(other, full);
+    let binder = |group: Uuid| {
+        tracked
+            .iter()
+            .find(|(id, _)| *id == group)
+            .unwrap()
+            .1
+            .clone()
+    };
+    wait("every admission is bound", || {
+        binder(full).bound.lock().len() == 2 && binder(other).bound.lock().len() == 1
+    });
+
+    // The process ends: its connections with it. The workers serve on.
+    plane.route_admissions(Arc::new(NoLink));
+    drop((supervisor, plane, feeds));
+
+    // The next process takes the groups back, and each execution in the group that serves it.
+    let Process {
+        supervisor,
+        plane,
+        feeds,
+        retired,
+    } = process(dir.path(), true);
+    feeds.attach(Arc::clone(&supervisor));
+    for index in 0..3 {
+        let group = if index == 2 { other } else { full };
+        assert_eq!(supervisor.group_of(&execution(index)), Some(group));
+    }
+    // The first state names what the workers serve: nothing is cut before recovery restated.
+    assert_eq!(feeds.maintain(), 2);
+    // Recovery restates the third admission, retires the second, and knows nothing of the
+    // first.
+    plane.admit(&of(2)).unwrap();
+    plane.admit(&of(1)).unwrap();
+    plane.retire(sandboxes[1], 4, 0x8000_0002).unwrap();
+    wait("the retirement is confirmed", || {
+        retired.lock().contains(&(4, 0x8000_0002))
+    });
+    assert_eq!(*binder(full).closed.lock(), vec![0x8000_0002]);
+    assert!(binder(other).closed.lock().is_empty());
+    assert_eq!(
+        binder(other).bound.lock().len(),
+        1,
+        "an admission stated again as it is served is not bound again"
+    );
+    assert_eq!(
+        binder(full).bound.lock().len(),
+        2,
+        "no admission moved to another group"
+    );
+    // Recovery ended: what a worker serves beyond the node's admissions goes.
+    assert_eq!(feeds.settle(), 1);
+    wait("the admission nothing holds is retired", || {
+        binder(full).closed.lock().contains(&0x8000_0001)
+    });
+    assert!(supervisor.executions_of(&full).is_empty());
+    assert_eq!(supervisor.executions_of(&other), vec![execution(2)]);
+    assert!(binder(other).closed.lock().is_empty());
+    for (stop, thread) in workers {
+        stop.cancel();
+        thread.join().unwrap();
+    }
 }

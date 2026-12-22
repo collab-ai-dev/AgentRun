@@ -9,7 +9,7 @@ use agentrun_vmm_driver::jail::account::AccountConfig;
 use agentrun_vmm_driver::jail::cgroup::{CgroupTree, DEFAULT_READY_LEAVES, MemoryOverhead};
 use agentrun_vmm_driver::jail::empty_namespace_name;
 use agentrun_vmm_driver::pool::PoolConfig;
-use agentrun_vmm_driver::timeouts::Timeouts;
+use agentrun_vmm_driver::timeouts::{Timeouts, UNPLUG_STALL};
 use agentrun_vmm_driver::{DriverError, Result};
 use agentrun_vmm_ir::{HostProofs, KvmAbiClass, OwnerKey};
 
@@ -26,8 +26,6 @@ pub const DEFAULT_READ_AHEAD_KIB: u32 = 1024;
 pub const DEFAULT_BURST_RESTORES_AT: u32 = 10;
 /// The default `vmm.cloud_hv.api_ready_timeout_ms`.
 pub const DEFAULT_API_READY: Duration = Duration::from_secs(15);
-/// How long a shrink waits once the guest unplugged nothing more.
-pub const DEFAULT_UNPLUG_STALL: Duration = Duration::from_millis(2000);
 
 /// A desktop guest's devices.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -162,7 +160,7 @@ impl CloudHypervisorConfig {
             balloon_free_page_reporting: true,
             max_phys_bits: None,
             desktop: None,
-            unplug_stall: DEFAULT_UNPLUG_STALL,
+            unplug_stall: UNPLUG_STALL,
             backend_start: draw_backend_start(),
             ready_leaves: DEFAULT_READY_LEAVES,
             netns_path: PathBuf::from("/run/netns").join(empty_namespace_name("node")),

@@ -18,6 +18,9 @@
 //! - [`NetConnection`] is the management connection to `<run_dir>/net/net.sock`: `State` first,
 //!   then the changes, from a writer thread so an observer never blocks its writer; a reader
 //!   thread takes beats and answers resume asks.
+//! - A beat proves the network process serves. Once the node watches for one
+//!   ([`NetPlane::watch_link`]), a plane that has heard none for [`NET_GRACE`] is unserved, and
+//!   the node's traffic degraded, until the next beat.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
@@ -37,7 +40,9 @@ use ahash::{AHashMap, AHashSet};
 use parking_lot::{Condvar, Mutex};
 use prost::Message;
 
-use crate::subsystems::{EgressAdmission, NetworkPlane, SessionActivity};
+use crate::subsystems::{
+    EgressAdmission, NET_BEAT_BOUND, NET_GRACE, NetworkPlane, SessionActivity,
+};
 
 /// What the topology knows of a sandbox's slot that an `Admit` carries.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -305,6 +310,18 @@ pub struct NetPlane {
     /// The highest epoch of each sandbox's SDK route the owner acknowledged drained.
     sdk_drained: Mutex<AHashMap<SandboxId, u64>>,
     sdk_acknowledged: Condvar,
+    /// The network process's last proof that it serves. None on a node that watches no network
+    /// process.
+    served: Mutex<Option<Served>>,
+}
+
+/// When the network process last proved it serves.
+#[derive(Clone, Copy, Debug)]
+struct Served {
+    /// The start of the watch, then each beat.
+    at: std::time::Instant,
+    /// Whether a beat ever came.
+    beaten: bool,
 }
 
 impl std::fmt::Debug for NetPlane {
@@ -326,6 +343,7 @@ impl NetPlane {
             state: Mutex::new(PlaneState::default()),
             sdk_drained: Mutex::new(AHashMap::new()),
             sdk_acknowledged: Condvar::new(),
+            served: Mutex::new(None),
         }
     }
 
@@ -540,8 +558,36 @@ impl NetPlane {
         self.sdk_acknowledged.notify_all();
     }
 
-    /// Takes a beat: each sandbox's session activity.
+    /// Starts the watch for the network process's beats: from now the plane is unserved once
+    /// [`NET_GRACE`] passes with none. A watch that runs keeps its last proof.
+    pub fn watch_link(&self) {
+        self.served.lock().get_or_insert_with(|| Served {
+            at: std::time::Instant::now(),
+            beaten: false,
+        });
+    }
+
+    /// Whether, at `now`, the watched network process has not beaten for [`NET_GRACE`].
+    pub fn unserved_at(&self, now: std::time::Instant) -> bool {
+        self.served
+            .lock()
+            .is_some_and(|served| now.saturating_duration_since(served.at) >= NET_GRACE)
+    }
+
+    /// Whether, at `now`, the network process serves: its last beat is no older than
+    /// [`NET_BEAT_BOUND`].
+    pub fn up_at(&self, now: std::time::Instant) -> bool {
+        self.served.lock().is_some_and(|served| {
+            served.beaten && now.saturating_duration_since(served.at) < NET_BEAT_BOUND
+        })
+    }
+
+    /// Takes a beat: the network process serves, and each sandbox's session activity.
     pub fn beat(&self, beat: &wire::Beat) {
+        *self.served.lock() = Some(Served {
+            at: std::time::Instant::now(),
+            beaten: true,
+        });
         let mut state = self.state.lock();
         for activity in &beat.activity {
             let Ok(sandbox) = SandboxId::parse(&activity.sandbox_id) else {
@@ -615,6 +661,14 @@ impl NetworkPlane for NetPlane {
 }
 
 impl SessionActivity for NetPlane {
+    fn up(&self) -> bool {
+        self.up_at(std::time::Instant::now())
+    }
+
+    fn unserved(&self) -> bool {
+        self.unserved_at(std::time::Instant::now())
+    }
+
     fn has_open_session(&self, sandbox: SandboxId) -> bool {
         self.state.lock().sessions.get(&sandbox) == Some(&Sessions::Busy)
     }

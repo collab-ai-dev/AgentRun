@@ -140,3 +140,23 @@ fn activity_lists_only_sandboxes_that_had_a_session() {
     let activity = table.activity();
     assert_eq!(activity, vec![(sandbox(2), Ok(()))]);
 }
+
+#[test]
+fn the_routes_gauge_follows_the_table() {
+    // The gauge is the process's and other tests hold a few routes of their own: this table
+    // holds far more than all of them.
+    const MANY: u128 = 10_000;
+    let many = i64::try_from(MANY).unwrap();
+    let table = RouteTable::new();
+    table.restate((1..=MANY).map(|n| running(sandbox(n), run(1, 1))).collect());
+    assert!(METRICS.routes.value() >= many);
+    table.upsert(running(sandbox(MANY + 1), run(1, 1)));
+    // A route of a sandbox the table holds adds none.
+    table.upsert(running(sandbox(MANY + 1), run(1, 2)));
+    table.remove(&sandbox(1));
+    table.remove(&sandbox(1));
+    assert_eq!(table.len(), MANY as usize);
+    assert!(METRICS.routes.value() >= many);
+    table.restate(Vec::new());
+    assert!(METRICS.routes.value() < many);
+}

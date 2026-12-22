@@ -1249,6 +1249,56 @@ fn a_guest_that_runs_on_after_its_captures_takes_each_later_capture_as_a_layer()
 }
 
 #[test]
+fn a_held_guest_that_runs_again_is_captured_again_over_the_memory_it_stood_on() {
+    const PAGES: u64 = 16;
+    let fixture = layered_fixture();
+    let sandbox = sandbox();
+    let generation = ExecutionGeneration(1);
+    let spec = fixture.boot(sandbox, 1);
+    let first = fixture.capture("again-1", &spec, CaptureForm::Resumes);
+    write_image(&first, PAGES, &[0, 7]);
+    fixture.assembly.seal(sandbox, &first).unwrap().unwrap();
+    let run = fixture.assembly.run_dir(sandbox, generation);
+    let writer = run.join(super::MEMORY_WRITER);
+
+    // A handoff's stop seals the layer in place and stands no other: the guest is stopped.
+    let held_capture = |name: &str| {
+        let mut capture = fixture.capture(name, &spec, CaptureForm::Held);
+        capture.memory = MemoryForm::Layered;
+        let held: HeldChains =
+            serde_json::from_value(fixture.assembly.seal(sandbox, &capture).unwrap().unwrap())
+                .unwrap();
+        (capture, held.memory.unwrap())
+    };
+    let memory_of = |name: &str, capture: &Capture, head: &str| {
+        let hold = Hold::open(fixture.assembly.delta_root(), name).unwrap();
+        let base = capture.dir.join(super::MEMORY_BASE);
+        assert_eq!(hold.chain(head).unwrap().sealed().len(), 1);
+        read_memory(&hold, head, &base, PAGES)
+    };
+    write_memory_page(&writer, 3, 4);
+    let (stopped, head) = held_capture("again-2");
+    assert!(is_sealed(&writer).unwrap());
+
+    // The move did not commit: the guest runs again with its pages given back, and the layer of
+    // its next capture lies over the first image, as the one given back did.
+    fixture.assembly.ran_again(sandbox, generation).unwrap();
+    assert!(!is_sealed(&writer).unwrap());
+    write_memory_page(&writer, 3, 4);
+    write_memory_page(&writer, 9, 10);
+    let (moved, next) = held_capture("again-3");
+    assert_eq!(
+        memory_of("again-3", &moved, &next),
+        expected_memory(PAGES, &[0, 3, 7, 9])
+    );
+    // What the first stop sealed is untouched.
+    assert_eq!(
+        memory_of("again-2", &stopped, &head),
+        expected_memory(PAGES, &[0, 3, 7])
+    );
+}
+
+#[test]
 fn a_node_whose_backend_takes_no_layers_restores_an_image_as_the_image() {
     let fixture = fixture();
     let sandbox = sandbox();
@@ -1455,6 +1505,68 @@ fn a_checkpoint_that_drops_its_scratch_disks_restores_each_fresh_over_its_base()
         page.iter().all(|byte| *byte == 7),
         "the base, not what the guest wrote"
     );
+}
+
+/// What a checkpoint keeps of a scratch disk is read from its hold, never from its directory:
+/// one that keeps the disk links the drive's sealed delta under the hold's name, one that drops
+/// it links no delta of that drive, and both name the drive's base in the checkpoint directory.
+#[test]
+fn a_hold_links_a_scratch_drives_delta_only_where_its_checkpoint_keeps_the_disk() {
+    let fixture = fixture();
+    let base = fixture.dir.path().join("scratch-base.img");
+    fs::write(&base, vec![7u8; 1 << 16]).unwrap();
+    let template = fixture.assembly.resolve_template(TEMPLATE).unwrap();
+    let holds = fixture.dir.path().join("data").join("deltas").join("holds");
+    for (name, drops) in [("kept", false), ("dropped", true)] {
+        let sandbox = sandbox();
+        let mut spec = template.spec.clone();
+        spec.data_disks.push(agentrun_vmm_ir::DataDisk {
+            path: agentrun_vmm_ir::HostPath::from_path(&base).unwrap(),
+            size_bytes: 1 << 16,
+            read_only: false,
+            scratch: true,
+            block_size: agentrun_vmm_ir::BlockSize::B4096,
+        });
+        let position = spec.data_disks.len() - 1;
+        let spec = fixture
+            .assembly
+            .lay_out_boot(sandbox, ExecutionGeneration(1), &template, spec, None)
+            .unwrap();
+        let description = VmDescription::new(spec.clone()).unwrap();
+        let drive = description
+            .layout()
+            .drives()
+            .iter()
+            .find(|slot| slot.role == DriveRole::DataDisk { position })
+            .unwrap()
+            .index;
+        let drive = u32::try_from(drive).unwrap();
+        write_memory_page(spec.data_disks[position].path.as_path(), 0, 9);
+
+        let mut capture = fixture.capture(name, &spec, CaptureForm::Ends);
+        capture.drops_scratch = drops;
+        let held: HeldChains =
+            serde_json::from_value(fixture.assembly.seal(sandbox, &capture).unwrap().unwrap())
+                .unwrap();
+        assert_eq!(held.hold, name);
+        let hold = holds.join(name);
+        let of_scratch = format!(".d{drive}.");
+        let linked: Vec<String> = fs::read_dir(&hold)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|file| file.contains(&of_scratch) && file.ends_with(".cow"))
+            .collect();
+        if drops {
+            assert!(linked.is_empty(), "{linked:?}");
+        } else {
+            assert_eq!(linked, vec![sealed_name(name, drive, None)]);
+        }
+        assert!(
+            hold.join(sealed_name(name, root_drive(&spec), None))
+                .exists()
+        );
+        assert!(capture.dir.join(image_name(drive)).exists());
+    }
 }
 
 /// A start that took its VMM process first lays its run out in that process's chain directory,

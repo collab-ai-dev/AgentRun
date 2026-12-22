@@ -135,6 +135,7 @@ pub async fn publish(request: &PublishRequest) -> Result<Registration> {
 
     let client = OriginClient::new(ClientSettings::default()).context(OriginSnafu)?;
     let origin = Origin::open(&request.origin, &client).context(OriginSnafu)?;
+    origin.warmed().await.context(OriginSnafu)?;
     let mut copies: BTreeMap<String, ObjectCopy> = BTreeMap::new();
     for image in &images {
         // The layers before the document that names them.

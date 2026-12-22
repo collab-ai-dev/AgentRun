@@ -290,6 +290,14 @@ async fn a_direct_create_is_settled_to_the_replica_that_sent_it_and_kept_for_que
         agentrun_internal_api::boundary::from_slice(&ready.record).unwrap();
     assert_eq!(record.state, internal::NodeSandboxLifecycle::Running);
     assert_eq!(record.resources.mem_mib, 512);
+    assert!(
+        matches!(
+            record.application_start,
+            Some(internal::ApplicationStart::Started | internal::ApplicationStart::None)
+        ),
+        "a boot answers what became of its application: {:?}",
+        record.application_start
+    );
 
     let query = client(&node)
         .query_operation(authorized(wire::QueryOperationRequest {

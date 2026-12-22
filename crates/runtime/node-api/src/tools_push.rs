@@ -219,12 +219,19 @@ impl PushedFiles {
             );
         }
         for toolkit in self.toolkits.iter().flatten() {
-            let image = PushedFile::Toolkit(ToolkitImageRef {
-                digest: toolkit.digest.clone(),
-                size_bytes: toolkit.size_bytes,
+            // One file per image, at the copy any toolkit of it names.
+            let named = set.hold.iter_mut().find_map(|file| match file {
+                PushedFile::Toolkit(held) if held.digest == toolkit.digest => Some(held),
+                _ => None,
             });
-            if !set.hold.contains(&image) {
-                set.hold.push(image);
+            match named {
+                Some(held) if held.copy.is_none() => held.copy.clone_from(&toolkit.copy),
+                Some(_) => {}
+                None => set.hold.push(PushedFile::Toolkit(ToolkitImageRef {
+                    digest: toolkit.digest.clone(),
+                    size_bytes: toolkit.size_bytes,
+                    copy: toolkit.copy.clone(),
+                })),
             }
         }
         // What is kept names every file of the push and of the targets' pins, whatever node
@@ -257,10 +264,13 @@ impl PushedFiles {
             keep
         });
         set.toolkits_keep = self.toolkits.as_ref().map(|toolkits| {
-            toolkits
-                .iter()
-                .map(|toolkit| toolkit.digest.clone())
-                .collect()
+            let mut keep: Vec<String> = Vec::new();
+            for toolkit in toolkits {
+                if !keep.contains(&toolkit.digest) {
+                    keep.push(toolkit.digest.clone());
+                }
+            }
+            keep
         });
         set
     }

@@ -2283,7 +2283,7 @@ impl PlacementEngine {
                             None if self.settings.offers_enabled => {
                                 let chosen =
                                     self.pick_tickets(&feasible, &immediate, 1, false, ctx, now);
-                                self.start_tickets(operation, &grant, chosen, now)?;
+                                self.start_tickets(operation, &grant, chosen, ctx, now)?;
                             }
                             None => self.requeue(operation, now),
                         }
@@ -2297,7 +2297,7 @@ impl PlacementEngine {
                             ctx,
                             now,
                         );
-                        self.start_tickets(operation, &grant, chosen, now)?;
+                        self.start_tickets(operation, &grant, chosen, ctx, now)?;
                     }
                 }
             }
@@ -2406,8 +2406,13 @@ impl PlacementEngine {
             .observe_duration(millis(now.since(op.admitted_at)));
         op.sent_at = now;
         let request = &op.request;
-        ctx.claims
-            .claim(&node, operation, request.request.clone(), now);
+        ctx.claims.claim(
+            &node,
+            operation,
+            request.request.clone(),
+            request.warm_key.clone(),
+            now,
+        );
         let wire_request = wire::TryCreateRequest {
             version: None,
             operation_id: operation.to_string(),
@@ -2438,6 +2443,7 @@ impl PlacementEngine {
         operation: OperationId,
         grant: &AdmissionGrant,
         chosen: Vec<(NodeKey, bool)>,
+        ctx: &Context<'_>,
         now: UnixMs,
     ) -> Result<()> {
         if chosen.is_empty() {
@@ -2464,6 +2470,17 @@ impl PlacementEngine {
         let request = Arc::clone(&op.request);
         let mut tickets = Vec::with_capacity(chosen.len());
         for (node, _) in &chosen {
+            // A ticket claims no room, its offer holds that at the node; a stock build's is still a
+            // pick the next build of its key must see.
+            if let Some(key) = &request.warm_key {
+                ctx.claims.claim(
+                    node,
+                    operation,
+                    ResourceVector::new(),
+                    Some(key.clone()),
+                    now,
+                );
+            }
             let ticket = WaitTicket::new(WaitTicketParts {
                 ticket_id: ticket_id(operation, grant.generation(), node),
                 operation,

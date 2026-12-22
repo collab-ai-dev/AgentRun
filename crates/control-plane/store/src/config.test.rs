@@ -46,3 +46,27 @@ fn a_sqlite_backend_opens_from_its_settings() {
     let db = open(&settings, Arc::new(crate::backend::SystemClock)).unwrap();
     assert_eq!(db.backend(), "sqlite");
 }
+
+#[test]
+fn the_metrics_flags_name_absolute_files_that_differ() {
+    let flags = |exit: Option<&str>, file: Option<&str>, interval| MetricsFlags {
+        metrics_exit_file: exit.map(PathBuf::from),
+        metrics_file: file.map(PathBuf::from),
+        metrics_file_interval_secs: interval,
+    };
+    assert_eq!(flags(None, None, 60).export().unwrap(), None);
+    let export = flags(Some("/run/exit.prom"), Some("/run/now.prom"), 30)
+        .export()
+        .unwrap()
+        .unwrap();
+    assert!(export.exit_snapshot);
+    assert_eq!(export.exit_file, Path::new("/run/exit.prom"));
+    assert_eq!(export.periodic.unwrap().interval_secs, 30);
+    assert!(flags(Some("exit.prom"), None, 60).export().is_err());
+    assert!(flags(None, Some("/run/now.prom"), 9).export().is_err());
+    assert!(
+        flags(Some("/run/one.prom"), Some("/run/one.prom"), 60)
+            .export()
+            .is_err()
+    );
+}

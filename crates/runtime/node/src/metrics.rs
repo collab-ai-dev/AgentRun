@@ -7,7 +7,9 @@
 
 use std::time::Duration;
 
+use agentrun_launch::RefusalCode;
 use agentrun_metrics::{Collection, Counter, Gauge, Histogram, LabelSet};
+use agentrun_node_store::NodeState;
 use agentrun_telemetry::{PhaseMetrics, PhaseTimer};
 use agentrun_vmm_driver::{StartStep, StartSteps};
 
@@ -117,6 +119,124 @@ pub enum NoWarmReason {
     Capacity,
 }
 
+/// The state of a row the node counts: every state but the ended one, whose rows only keep an
+/// end's reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "state")]
+pub enum RowState {
+    /// A boot is starting.
+    Creating,
+    /// A start from an artifact.
+    Restoring,
+    /// Idle warm stock.
+    Warm,
+    /// A guest the node vouches for.
+    Running,
+    /// An online capture with no children.
+    Snapshotting,
+    /// An online capture with children.
+    Forking,
+    /// A pause capture.
+    Pausing,
+    /// A sealed checkpoint on this node.
+    Paused,
+    /// An archive commit may have been sent.
+    Archiving,
+    /// A restore of the sandbox's own checkpoint.
+    Resuming,
+    /// A rollback is replacing the VM.
+    RollingBack,
+    /// A kill is ending the run.
+    Killing,
+    /// The node cannot prove that no VM runs under the row.
+    Quarantined,
+}
+
+impl RowState {
+    /// The counted state of a row in `state`; none for an ended row.
+    pub fn of(state: NodeState) -> Option<Self> {
+        Some(match state {
+            NodeState::Creating => RowState::Creating,
+            NodeState::Restoring => RowState::Restoring,
+            NodeState::Warm => RowState::Warm,
+            NodeState::Running => RowState::Running,
+            NodeState::Snapshotting => RowState::Snapshotting,
+            NodeState::Forking => RowState::Forking,
+            NodeState::Pausing => RowState::Pausing,
+            NodeState::Paused => RowState::Paused,
+            NodeState::Archiving => RowState::Archiving,
+            NodeState::Resuming => RowState::Resuming,
+            NodeState::RollingBack => RowState::RollingBack,
+            NodeState::Killing => RowState::Killing,
+            NodeState::Quarantined => RowState::Quarantined,
+            NodeState::Ended => return None,
+        })
+    }
+}
+
+/// Why the node refused a create.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "code")]
+pub enum CreateRefusal {
+    /// No room: the ledger, host memory, the restore gate or a full data filesystem.
+    CapacityUnavailable,
+    /// The node cannot take the create now.
+    NodeBusy,
+    /// The node failed before admission.
+    NodeFault,
+    /// A constraint or the launch plan refuses the create here.
+    NodeInfeasible,
+    /// The admission fence is closed.
+    NodeDraining,
+    /// Warm stock would pass the warm ceiling.
+    WarmCeiling,
+    /// The snapshot the create restores is not ready.
+    SnapshotNotReady,
+    /// The request is malformed.
+    InvalidRequest,
+    /// The create was cancelled.
+    CreateCancelled,
+    /// The create's deadline passed.
+    RequestDeadlineExceeded,
+    /// Any other refusal: a shape no node of this kind fits, a stale name of the node, of the
+    /// scheduler, the offer or the operation.
+    Other,
+}
+
+impl From<RefusalCode> for CreateRefusal {
+    fn from(code: RefusalCode) -> Self {
+        match code {
+            RefusalCode::CapacityUnavailable => CreateRefusal::CapacityUnavailable,
+            RefusalCode::NodeBusy => CreateRefusal::NodeBusy,
+            RefusalCode::NodeFault => CreateRefusal::NodeFault,
+            RefusalCode::NodeInfeasible => CreateRefusal::NodeInfeasible,
+            RefusalCode::NodeDraining => CreateRefusal::NodeDraining,
+            RefusalCode::WarmCeiling => CreateRefusal::WarmCeiling,
+            RefusalCode::SnapshotNotReady => CreateRefusal::SnapshotNotReady,
+            RefusalCode::InvalidRequest => CreateRefusal::InvalidRequest,
+            RefusalCode::CreateCancelled => CreateRefusal::CreateCancelled,
+            RefusalCode::RequestDeadlineExceeded => CreateRefusal::RequestDeadlineExceeded,
+            RefusalCode::StaticInfeasible
+            | RefusalCode::CatalogIncompatible
+            | RefusalCode::SenderMismatch
+            | RefusalCode::StaleGeneration
+            | RefusalCode::DuplicateConflict
+            | RefusalCode::NodeIncarnationMismatch
+            | RefusalCode::OfferInvalidOrExpired => CreateRefusal::Other,
+        }
+    }
+}
+
+/// Where the node read the document of a network policy it did not hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "source")]
+pub enum PolicyReadSource {
+    /// The cell, for a start: the inline policy of a checkpoint another node captured.
+    ControlPlane,
+    /// The cell, for the tenant's catalog: a version its synchronization named.
+    Catalog,
+}
+
 /// 14 edges from 10 µs to 10 s.
 pub const LANE_WAIT_EDGES: [f64; 14] = [
     0.000_01, 0.000_025, 0.000_05, 0.000_1, 0.000_25, 0.000_5, 0.001, 0.002_5, 0.01, 0.05, 0.25,
@@ -136,12 +256,18 @@ pub struct EngineMetrics {
     /// Each call's wait for its lane.
     #[metric(buckets = LANE_WAIT_EDGES)]
     pub lane_wait_seconds: Histogram<14, LaneLabel, { LaneLabel::CARDINALITY }>,
+    /// The rows the node holds, by state; ended rows are not counted.
+    pub sandboxes: Gauge<RowState, { RowState::CARDINALITY }>,
+    /// Creates the node refused, by code: placed ones, and those of its own routes.
+    pub create_refusals_total: Counter<CreateRefusal, { CreateRefusal::CARDINALITY }>,
     /// The restore gate's bound.
     pub restores_limit: Gauge,
     /// The restores the gate holds, running or waiting for a place of the starts lane.
     pub restores_held: Gauge,
     /// The most restores the gate held at once.
     pub restores_held_peak: Gauge,
+    /// Fork children waiting in the restore gate for a place.
+    pub restores_waiting: Gauge,
     /// Restores the gate refused.
     pub restores_refused_total: Counter,
     /// Restores whose memory device, opened beside their disks, was not the one their layout
@@ -165,6 +291,21 @@ pub struct EngineMetrics {
     pub launch_plans: Gauge,
     /// 1 while the remote process serves, judged by its beats; 0 otherwise.
     pub remote_up: Gauge,
+    /// 1 while the network process serves, judged by its beats; 0 otherwise.
+    pub net_up: Gauge,
+    /// 1 while the node reports its traffic degraded: its mark epoch is retiring, or its
+    /// network process has not served for its grace.
+    pub net_traffic_degraded: Gauge,
+    /// Documents of network policies the node did not hold and read, by where from.
+    pub network_policy_content_reads_total:
+        Counter<PolicyReadSource, { PolicyReadSource::CARDINALITY }>,
+    /// Collector condemnations the node holds.
+    pub condemnations_held: Gauge,
+    /// Reads of a copy an enforced condemnation took that the node refused itself.
+    pub condemned_reads_refused_total: Counter,
+    /// Reads that named a copy a delivered condemnation took, in `observe` and `enforce`: the
+    /// node had not claimed it.
+    pub condemned_object_touches_total: Counter,
     /// The bytes captures' trims had their guests discard.
     pub capture_trim_bytes_total: Counter,
     /// Captures' trims the guest did not run to their end (out of budget, unsupported, failed).
@@ -231,6 +372,8 @@ pub struct EngineMetrics {
     pub hot_reclaimed_bytes_total: Counter,
     /// Hot jobs not started because the ledger had no room for them.
     pub hot_skipped_for_budget_total: Counter,
+    /// Takes of warm stock in flight.
+    pub warm_takes_in_flight: Gauge,
     /// The most takes of warm stock in flight at once since the start.
     pub warm_takes_in_flight_peak: Gauge,
     /// Idle warm stock no offer holds.

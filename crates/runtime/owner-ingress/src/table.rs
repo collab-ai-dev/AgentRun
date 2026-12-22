@@ -167,6 +167,7 @@ impl RouteTable {
                 }
                 None => {
                     self.routes.fetch_add(1, Ordering::AcqRel);
+                    METRICS.routes.inc();
                     Arc::new(SandboxSessions::new(route.run))
                 }
             };
@@ -193,6 +194,7 @@ impl RouteTable {
             .remove(sandbox);
         if let Some(slot) = removed {
             self.routes.fetch_sub(1, Ordering::AcqRel);
+            METRICS.routes.dec();
             slot.sessions.end();
         }
         shard.changed.notify_waiters();
@@ -236,7 +238,9 @@ impl RouteTable {
             }
             shard.changed.notify_waiters();
         }
-        self.routes.store(total, Ordering::Release);
+        let before = self.routes.swap(total, Ordering::AcqRel);
+        let gauge = |routes: usize| i64::try_from(routes).unwrap_or(i64::MAX);
+        METRICS.routes.add(gauge(total) - gauge(before));
         self.full_state.store(true, Ordering::Release);
         for shard in self.shards.iter() {
             shard.changed.notify_waiters();

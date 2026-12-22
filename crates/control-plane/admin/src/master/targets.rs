@@ -78,6 +78,17 @@ impl TargetsMemory {
         self.revision
     }
 
+    /// The memory after its tenure ended: nothing read and nothing accepted, with the revision
+    /// kept. The store gives a holder that claims again within its lease the fence it had, and
+    /// a node takes a push of a fence it knows only at a higher revision: one counted again
+    /// from 0 would be refused until the fence moved.
+    pub fn ended(&self) -> Self {
+        TargetsMemory {
+            revision: self.revision,
+            ..TargetsMemory::default()
+        }
+    }
+
     /// Moves to `set`, raising the revision when it changed.
     pub fn adopt(&mut self, set: TargetSet) -> bool {
         if self.set.as_ref() == Some(&set) {
