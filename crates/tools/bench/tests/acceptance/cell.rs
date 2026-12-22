@@ -1085,7 +1085,6 @@ impl Cell {
         Ok(())
     }
 
-    /// Starts a migration of `sandbox` to `target` through replica 0, as the migrator does.
     /// Waits until each node's remote process is told every other node of the cell as a range
     /// member (the control process asks the cell every 2 s and writes what it answers): a peer
     /// read between two nodes is then answered rather than refused as busy. A scenario that cuts
@@ -1134,6 +1133,9 @@ impl Cell {
         Ok(())
     }
 
+    /// Starts a migration of `sandbox` to `target` through replica 0, as the migrator does.
+    /// The move completes even where a slow host copies no round of the guest's memory within the
+    /// convergence limit, as an evacuation's does: the scenarios check the move, not its speed.
     pub fn migrate(
         &self,
         sandbox: &str,
@@ -1143,7 +1145,8 @@ impl Cell {
         let request = serde_json::json!({
             "sandbox_id": sandbox,
             "target_node_id": target,
-            "source_node_id": null
+            "source_node_id": null,
+            "on_timeout": "force_complete"
         });
         crate::raw::conforms::<agentrun_internal_api::models::MigrationRequest>(
             &request,

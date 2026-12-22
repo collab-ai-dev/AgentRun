@@ -4604,6 +4604,14 @@ fn closure_export_import() -> Outcome {
     );
     crate::node::until("the target holds the sandbox", SETTLE, || {
         owner_node(&cell, &id) == Some(target)
+    })
+    .map_err(|error| {
+        // The same key answers the operation it began, with how it ended.
+        let ended = cell.migrate(&id.to_string(), &cell.nodes[target].setup.name, "f16");
+        format!(
+            "{error}; the migration: {:?}",
+            ended.map(|answer| answer.body)
+        )
     })?;
     cell.block_on(async {
         until_state(&client, &id, &["running"], SETTLE).await?;

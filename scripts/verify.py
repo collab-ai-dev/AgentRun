@@ -32,7 +32,7 @@ class GateFailure(Exception):
     pass
 
 
-def run(cmd, cwd=ROOT, capture=False, env=None):
+def run(cmd, cwd=ROOT, capture=False, env=None, excerpt=lambda out: out[-8000:]):
     printable = " ".join(cmd)
     print(f"  $ {printable}", flush=True)
     result = subprocess.run(
@@ -45,7 +45,7 @@ def run(cmd, cwd=ROOT, capture=False, env=None):
     )
     if result.returncode != 0:
         if capture and result.stdout:
-            print(result.stdout[-8000:])
+            print(excerpt(result.stdout))
         raise GateFailure(f"`{printable}` exited {result.returncode}")
     return result.stdout if capture else ""
 
@@ -1116,6 +1116,12 @@ def scratch_filesystem():
     return f"TMPDIR {scratch} is on {filesystem_type(scratch)}"
 
 
+def test_failures(out):
+    """What `cargo test --no-fail-fast` printed of each failed test, wherever in the run it was."""
+    sections = re.findall(r"^failures:\n\n(---- .*?)^test result: FAILED", out, re.M | re.S)
+    return "\n".join([section[-8000:] for section in sections] + [out[-4000:]])
+
+
 def gate_tests():
     print(f"  {scratch_filesystem()}", flush=True)
     # The acceptance scenario of the pinned E2B SDK runs the environment the conformance gate
@@ -1123,9 +1129,10 @@ def gate_tests():
     python = e2b_sdk_python()
     print(f"  AGENTRUN_E2B_SDK_PYTHON={python}", flush=True)
     out = run(
-        ["cargo", "test", "--workspace", "--locked"],
+        ["cargo", "test", "--workspace", "--locked", "--no-fail-fast"],
         capture=True,
         env=dict(ENV, AGENTRUN_E2B_SDK_PYTHON=python),
+        excerpt=test_failures,
     )
     print("\n".join(line for line in out.splitlines() if line.startswith("test result:")))
     passed = sum(int(m) for m in re.findall(r"test result: ok\. (\d+) passed", out))
