@@ -689,7 +689,8 @@ pub struct NetSection<'a> {
 }
 
 /// The development profile (`agentrund --dev`): a standalone node on the simulated backend,
-/// listening on loopback, with every directory under one root.
+/// listening on loopback, with every directory under one root. Its processes request no CPU: the
+/// simulated guests take none, and the default requests leave a host of 4 CPUs none to sell.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct DevProfile {
     /// The root every directory of the profile is under.
@@ -706,6 +707,10 @@ impl DevProfile {
         configuration.node.run_dir = self.root.join("run");
         configuration.api.listen = Some(Listen::Tcp(self.listen));
         configuration.vmm.backend = Some(Backend::Simulated);
+        let components = &mut configuration.capacity.components;
+        components.control.cpu_millicores = 0;
+        components.remote.cpu_millicores = 0;
+        components.network.cpu_millicores = 0;
         configuration.auth.ticket_seed_file = Some(self.root.join("system/ticket.seed"));
         configuration.auth.ticket_kid = Some("dev".into());
         configuration.auth.ticket_keys = vec![TicketKey {

@@ -120,6 +120,10 @@ node_token_file = "{root}/node.token"
 fact_listen = "127.0.0.1:0"
 fact_transport = "loopback-cleartext"
 
+# The default requests leave a host of 4 CPUs none to sell.
+[capacity.components]
+remote = {{ memory_mib = 4096, cpu_millicores = 0 }}
+
 [api]
 listen = "127.0.0.1:0"
 

@@ -310,7 +310,6 @@ replica_id = "api-{index}"
 public_endpoint = "http://127.0.0.1:{port}"
 ingress_endpoint = "http://127.0.0.1:{port}"
 boot_snapshot_file = "{r}/api-{index}-boot.json"
-boot_store_deadline_ms = 2000
 {api_server}{machine}
 
 [placement]
