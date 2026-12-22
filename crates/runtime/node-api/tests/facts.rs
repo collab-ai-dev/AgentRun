@@ -185,11 +185,16 @@ async fn rows_that_change_reach_the_roster_and_an_ack_answers_a_report() {
     let node = TestNode::new();
     let mut stream = opened(&node).await;
     let sandbox = node.create();
-    let RosterOutcome::Applied { upserted, removed } = stream.roster().await else {
-        panic!("an incremental delta");
-    };
-    assert!(removed.is_empty());
-    assert!(upserted.contains(&sandbox.id()));
+    // The store's cursor passes other commits too, which a delta states with no entry.
+    loop {
+        let RosterOutcome::Applied { upserted, removed } = stream.roster().await else {
+            panic!("an incremental delta");
+        };
+        assert!(removed.is_empty());
+        if upserted.contains(&sandbox.id()) {
+            break;
+        }
+    }
     stream
         .send(facts::fact_request::Body::Ack(facts::FactAck {
             acked_sequence: 4,
@@ -271,9 +276,7 @@ async fn a_drain_reaches_the_host_section() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_drain_held_or_ended_is_reported_at_once_not_at_the_next_beat() {
-    // A beat a minute away: only a report at once carries the drain within the bound.
-    let node = TestNode::build(|_, api| api.beat_interval = Duration::from_secs(60), true);
-    let mut stream = opened(&node).await;
+    let (node, mut stream) = quiet().await;
     let router = node.router();
     for hold in [true, false] {
         let method = if hold { "POST" } else { "DELETE" };
@@ -522,4 +525,107 @@ async fn the_inventory_names_the_origin_the_restore_format_and_the_peer_key_and_
     assert!(holdings.templates.contains_key("t0a1b2c3/base@1"));
     assert_eq!(state.images().map(|images| images.len()), Some(0));
     assert_eq!(state.warm().count(), 0);
+}
+
+/// A stream of a node whose beat is a minute away: what it says before is said of a change.
+async fn quiet() -> (TestNode, Stream) {
+    let node = TestNode::build(|_, api| api.beat_interval = Duration::from_secs(60), true);
+    let stream = opened(&node).await;
+    (node, stream)
+}
+
+fn totals(stream: &Stream) -> (u64, u64) {
+    let totals = stream.consumer.state().totals().unwrap();
+    (totals.capacity_revision, totals.committed.get("sandbox"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn room_that_is_taken_or_freed_is_reported_when_it_moves() {
+    let (node, mut stream) = quiet().await;
+    let (first, held) = totals(&stream);
+    assert_eq!(held, 0);
+    let asked = tokio::time::Instant::now();
+    let sandbox = node.create();
+    while totals(&stream).1 != 1 {
+        stream.state().await;
+    }
+    let (taken, _) = totals(&stream);
+    assert!(taken > first, "the room moved with its revision");
+    // Nothing asks the node: the sandbox ends on its own.
+    kill(&node, sandbox);
+    while totals(&stream).1 != 0 {
+        stream.state().await;
+    }
+    assert!(totals(&stream).0 > taken);
+    assert!(
+        asked.elapsed() < Duration::from_secs(3),
+        "well before the beat"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_stream_of_a_node_reads_the_same_states() {
+    let (node, mut one) = quiet().await;
+    let mut other = opened(&node).await;
+    for _ in 0..3 {
+        node.create();
+    }
+    while totals(&one).1 != 3 {
+        one.state().await;
+    }
+    while totals(&other).1 != 3 {
+        other.state().await;
+    }
+    assert_eq!(totals(&one), totals(&other));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_two_states_of_one_revision_differ_and_none_passes_the_ceiling() {
+    use std::collections::HashMap;
+    let node = TestNode::build(
+        |settings, _| settings.ceiling = agentrun_launch::Charge::new(6, 6_000, 6_000, 60_000, 0),
+        true,
+    );
+    let mut stream = opened(&node).await;
+    let ceiling = agentrun_launch::Charge::new(6, 6_000, 6_000, 60_000, 0)
+        .to_resource_vector()
+        .unwrap();
+    let mut seen: HashMap<u64, String> = HashMap::new();
+    let mut reads = 0;
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..3u64)
+            .map(|n| {
+                let node = &node;
+                scope.spawn(move || {
+                    let tenant = agentrun_identity::TenantId::from_value(200 + n).unwrap();
+                    for _ in 0..25 {
+                        let sandbox =
+                            agentrun_identity::SandboxId::standalone_create(tenant, node.tag());
+                        // A full node refuses: either way the room moves only as rows do.
+                        if node.engine().create(node.boot_request(sandbox)).is_ok() {
+                            kill(node, sandbox);
+                        }
+                    }
+                })
+            })
+            .collect();
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                while !workers.iter().all(|worker| worker.is_finished()) || reads < 20 {
+                    stream.state().await;
+                    reads += 1;
+                    let state = stream.consumer.state();
+                    // The totals fit the ceiling and are the sum of what the tenants hold.
+                    assert_eq!(state.check(&ceiling), None);
+                    let totals = state.totals().unwrap();
+                    let said = format!("{:?} {:?}", totals.committed, totals.offered);
+                    let before = seen
+                        .entry(totals.capacity_revision)
+                        .or_insert_with(|| said.clone());
+                    assert_eq!(*before, said, "revision {}", totals.capacity_revision);
+                }
+            });
+        });
+    });
+    assert!(seen.len() > 1);
 }

@@ -1,13 +1,17 @@
-//! State reports: the node's state at one instant ([`StateSnapshot`]), its publication under a
-//! rising `state_seq` ([`StatePublisher`]), and each stream's encoder of full and change reports
-//! against what it sent last ([`StateEncoder`]), with the stream's tenant ordinals
-//! ([`TenantOrdinals`]).
+//! State reports: the node's state at one instant ([`StateSnapshot`]), and each stream's encoder
+//! of full and change reports against what it sent last ([`StateEncoder`]), with the stream's
+//! tenant ordinals ([`TenantOrdinals`]).
 //!
-//! A snapshot reads the ledger and the live rows, the placement actor's queue and the ledger's
-//! offers, the warm index, the template holdings, the checkpoints the node holds decoded and the
-//! mount plane's live mounts. Disk and network are not measured and are never sent; the range
-//! provider's inventory is the remote process's, so the section is stated absent (the node
-//! hints nothing) in a full report.
+//! A snapshot is built in two parts. What placement moves (the room held, by tenant, and
+//! offered, the host's standing, the tickets and offers, the warm stock) is read from memory,
+//! the room under one hold of the ledger, so its totals never disagree. What the node holds
+//! ([`Vitals`]: the templates, the decoded checkpoints, the live mounts, the range provider's
+//! inventory) is read from files and the node database, at each beat. A part that did not change
+//! is the same shared value in the next snapshot, so a stream finds a change by comparing
+//! pointers first, and the digests are computed once for every stream.
+//!
+//! Disk and network are not measured and are never sent; the range provider's inventory is the
+//! remote process's, so the section is stated absent (the node hints nothing) in a full report.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -17,12 +21,10 @@ use agentrun_fact_wire::node::v1 as facts;
 use agentrun_fact_wire::{TENANT_ORDINALS, WARM_KEY_ORDINALS};
 use agentrun_identity::TenantId;
 use agentrun_launch::{Charge, PressureLevel};
-use agentrun_node::{CHECKPOINT_KIND, DrainProgress, Engine, FenceReason, SNAPSHOT_KIND};
-use agentrun_node_store::NodeState;
+use agentrun_node::{CHECKPOINT_KIND, DrainProgress, Engine, PlacementActor, SNAPSHOT_KIND};
 use agentrun_scheduling::standard_catalog;
 use agentrun_vmm_driver::Driver;
 use ahash::AHashMap;
-use parking_lot::Mutex;
 use snafu::ResultExt;
 
 use crate::error::{LaunchSnafu, NodeApiError, Result, StoreSnafu};
@@ -141,62 +143,265 @@ fn wire_occupancy(entries: &[(u32, u64)]) -> facts::OccupancyVector {
     }
 }
 
-/// The node's state at one instant.
+/// What one tenant holds, as the reports state it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TenantHeld {
+    charge: Charge,
+    /// The charge by catalog ordinal.
+    held: Arc<[(u32, u64)]>,
+    /// The entry's part of the section's digest.
+    hash: u64,
+}
+
+/// What the tenants hold.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Tenants {
+    held: BTreeMap<TenantId, TenantHeld>,
+    digest: u64,
+}
+
+impl Tenants {
+    /// What `tenants` hold; those that hold what they held in `before` are its entries.
+    fn next(
+        before: &Arc<Tenants>,
+        tenants: &[(TenantId, Charge)],
+        catalog: &CatalogIndex,
+    ) -> Result<Arc<Self>> {
+        let mut held = BTreeMap::new();
+        let mut moved = false;
+        for (tenant, charge) in tenants {
+            let entry = match before.held.get(tenant) {
+                Some(entry) if entry.charge == *charge => entry.clone(),
+                _ => {
+                    moved = true;
+                    let occupancy = catalog.occupancy(charge)?;
+                    TenantHeld {
+                        charge: *charge,
+                        hash: catalog.tenant_hash(tenant, &occupancy),
+                        held: occupancy.into(),
+                    }
+                }
+            };
+            if !entry.held.is_empty() {
+                held.insert(*tenant, entry);
+            }
+        }
+        if !moved && held.len() == before.held.len() {
+            return Ok(Arc::clone(before));
+        }
+        let digest = held
+            .values()
+            .fold(0u64, |digest, entry| digest.wrapping_add(entry.hash));
+        Ok(Arc::new(Tenants { held, digest }))
+    }
+}
+
+/// The warm stock by tenant and key.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Warm {
+    stock: BTreeMap<(TenantId, String), WarmCount>,
+    digest: u64,
+}
+
+impl Warm {
+    pub(crate) fn of(stock: BTreeMap<(TenantId, String), WarmCount>) -> Self {
+        let digest = stock.iter().fold(0u64, |digest, ((tenant, key), count)| {
+            digest.wrapping_add(warm_entry_hash(
+                tenant.as_str(),
+                key,
+                count.ready,
+                count.creating,
+                count.oldest_ready_age_secs,
+            ))
+        });
+        Warm { stock, digest }
+    }
+
+    /// The warm stock of `engine` now.
+    pub(crate) fn read<D: Driver + 'static>(engine: &Engine<D>) -> Self {
+        Warm::of(warm_counts(engine))
+    }
+}
+
+/// What the node holds, read at each beat.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct StateSnapshot {
-    /// What the live rows commit, by catalog ordinal.
-    pub committed: Vec<(u32, u64)>,
-    /// What each tenant's live rows commit, by catalog ordinal.
-    pub tenants: BTreeMap<TenantId, Vec<(u32, u64)>>,
-    /// Host pressure.
-    pub pressure: i32,
-    /// The admission fence is closed for the operator's drain.
-    pub draining: bool,
-    /// The drain's progress.
-    pub drain_progress: i32,
-    /// The node's traffic is degraded: placement ranks the node last.
-    pub traffic_degraded: bool,
-    /// Running sandboxes.
-    pub running: u64,
-    /// Paused sandboxes.
-    pub paused: u64,
-    /// Sandboxes in a transition.
-    pub inflight: u32,
-    /// What live offers hold, by catalog ordinal.
-    pub offered: Vec<(u32, u64)>,
-    /// Wait tickets the placement actor holds.
-    pub queued_tickets: u32,
-    /// Live offers.
-    pub live_offers: u32,
-    /// The placement actor's queue revision.
-    pub queue_revision: u64,
+pub(crate) struct Vitals {
     /// The template holdings; none where the node states none.
-    pub holdings: Option<Arc<Holdings>>,
+    pub(crate) holdings: Option<Arc<Holdings>>,
+    /// The holdings section's digest.
+    holdings_digest: u64,
     /// The checkpoints whose memory the node holds decoded, by artifact ID, and whether a guest
     /// maps it now.
-    pub images: Vec<(String, bool)>,
-    /// Warm stock by tenant and key.
-    pub warm: BTreeMap<(TenantId, String), WarmCount>,
+    pub(crate) images: Vec<(String, bool)>,
     /// The live mounts each provider holds, in the inventory's provider order.
-    pub mounts: Vec<u32>,
+    pub(crate) mounts: Vec<u32>,
     /// The remote process's provider inventory, while it is valid.
-    pub range_provider: Option<facts::RangeProviderInventory>,
+    pub(crate) range_provider: Option<facts::RangeProviderInventory>,
+}
+
+impl Vitals {
+    pub(crate) fn of(
+        holdings: Option<Arc<Holdings>>,
+        images: Vec<(String, bool)>,
+        mounts: Vec<u32>,
+        range_provider: Option<facts::RangeProviderInventory>,
+    ) -> Self {
+        let holdings_digest = holdings.as_ref().map_or(0, |holdings| {
+            holdings
+                .templates
+                .iter()
+                .fold(0u64, |digest, (template, holding)| {
+                    digest.wrapping_add(holding_entry_hash(
+                        template,
+                        &holding.identity_digest,
+                        holding.readiness,
+                    ))
+                })
+        });
+        Vitals {
+            holdings,
+            holdings_digest,
+            images,
+            mounts,
+            range_provider,
+        }
+    }
+
+    /// Reads what `engine` and `sources` hold now. It reads files and the node database: run it
+    /// in the reads lane.
+    pub(crate) fn read<D: Driver + 'static>(
+        engine: &Engine<D>,
+        sources: &ReportSources,
+    ) -> Result<Self> {
+        let holdings = sources.holdings.as_ref().map(|holdings| {
+            holdings.read(engine, &|| {
+                sources
+                    .startups
+                    .as_ref()
+                    .map(|startups| startups.by_template())
+                    .unwrap_or_default()
+            })
+        });
+        let mounts = crate::facts::inventory::mount_providers(sources.mount_plane.as_deref())
+            .into_iter()
+            .map(|(_, _, held)| held)
+            .collect();
+        let range_provider = sources
+            .range_provider
+            .as_ref()
+            .and_then(|(source, endpoint)| {
+                let identity = engine.identity();
+                crate::facts::provider::stated(
+                    &source.read()?,
+                    &endpoint.get()?,
+                    format!("{}/{}", identity.node_id(), identity.instance()),
+                    now_ms(),
+                )
+            });
+        Ok(Vitals::of(
+            holdings,
+            held_images(engine)?,
+            mounts,
+            range_provider,
+        ))
+    }
+}
+
+/// The node's state at one instant.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct StateSnapshot {
+    /// The room held and offered with its capacity revision, and the queue with its own.
+    pub(crate) totals: facts::StateTotals,
+    /// What each tenant holds.
+    pub(crate) tenants: Arc<Tenants>,
+    /// The host's pressure and memory, the drain and the traffic.
+    pub(crate) host: facts::HostState,
+    /// The sandboxes by what they do.
+    pub(crate) counts: facts::SandboxCounts,
+    /// The warm stock.
+    pub(crate) warm: Arc<Warm>,
+    /// What the node holds.
+    pub(crate) vitals: Arc<Vitals>,
+}
+
+fn count(of: usize) -> u32 {
+    u32::try_from(of).unwrap_or(u32::MAX)
+}
+
+impl StateSnapshot {
+    /// The state of `engine` and `actor` now, beside `warm` and `vitals`. It reads memory only;
+    /// what did not change since `before` is shared with it.
+    pub(crate) fn read<D: Driver + 'static>(
+        engine: &Engine<D>,
+        actor: &PlacementActor<D>,
+        catalog: &CatalogIndex,
+        before: &StateSnapshot,
+        warm: Arc<Warm>,
+        vitals: Arc<Vitals>,
+    ) -> Result<Self> {
+        let (queue_revision, tickets, offers) = actor.queue();
+        let (host, room) = engine.node_standing(actor.stopped());
+        let progress = match engine.drain_progress() {
+            DrainProgress::Open => facts::DrainProgress::Open,
+            DrainProgress::Draining => facts::DrainProgress::Draining,
+            DrainProgress::Empty => facts::DrainProgress::Empty,
+        };
+        let held = room.view.held().unwrap_or(room.view.ceiling);
+        Ok(StateSnapshot {
+            totals: facts::StateTotals {
+                capacity_revision: room.revision,
+                queue_revision,
+                committed: Some(wire_occupancy(&catalog.occupancy(&held)?)),
+                offered: Some(wire_occupancy(&catalog.occupancy(&room.view.offered)?)),
+                queued_tickets: count(tickets),
+                live_offers: count(offers),
+            },
+            tenants: Tenants::next(&before.tenants, &room.tenants, catalog)?,
+            host: facts::HostState {
+                pressure: pressure(host.pressure) as i32,
+                host_memory: host.memory.map(|(total_mib, used_mib)| facts::HostMemory {
+                    total_mib,
+                    used_mib,
+                }),
+                traffic_degraded: host.traffic_degraded,
+                draining: host.draining,
+                drain_progress: progress as i32,
+            },
+            counts: facts::SandboxCounts {
+                running: room.rows.running as u64,
+                paused: room.rows.paused as u64,
+                inflight: count(room.rows.moving + room.view.accepts),
+            },
+            warm,
+            vitals,
+        })
+    }
+}
+
+/// A snapshot as the node published it.
+#[derive(Clone, Debug)]
+pub(crate) struct Published {
+    pub(crate) snapshot: Arc<StateSnapshot>,
+    /// Rises with each snapshot that differs from the one before.
+    pub(crate) state_seq: u64,
+    /// Rises with each beat.
+    pub(crate) beat_seq: u64,
 }
 
 /// The warm stock of one tenant and key.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct WarmCount {
+pub(crate) struct WarmCount {
     /// Idle stock a take may move.
-    pub ready: u64,
+    pub(crate) ready: u64,
     /// Stock being built.
-    pub creating: u64,
+    pub(crate) creating: u64,
     /// How long the oldest idle stock has been ready, in seconds.
-    pub oldest_ready_age_secs: Option<u64>,
+    pub(crate) oldest_ready_age_secs: Option<u64>,
 }
 
-/// What a snapshot reads beside the engine.
-pub(crate) struct ReportSources<D: Driver + 'static> {
-    pub(crate) actor: Option<Arc<agentrun_node::PlacementActor<D>>>,
+/// What the vitals are read from beside the engine.
+#[derive(Default)]
+pub(crate) struct ReportSources {
     pub(crate) mount_plane: Option<Arc<agentrun_mounts::MountPlane>>,
     pub(crate) holdings: Option<Arc<TemplateHoldings>>,
     /// The pushed templates' startup checkpoints, which the holdings read.
@@ -206,19 +411,6 @@ pub(crate) struct ReportSources<D: Driver + 'static> {
         Arc<crate::facts::ProviderInventorySource>,
         crate::settings::PeerEndpointSource,
     )>,
-}
-
-impl<D: Driver + 'static> ReportSources<D> {
-    /// No source: the engine's own state only.
-    pub(crate) fn none() -> Self {
-        ReportSources {
-            actor: None,
-            mount_plane: None,
-            holdings: None,
-            startups: None,
-            range_provider: None,
-        }
-    }
 }
 
 fn now_ms() -> i64 {
@@ -289,173 +481,6 @@ fn pressure(level: PressureLevel) -> facts::Pressure {
     }
 }
 
-impl StateSnapshot {
-    /// The state of `engine` now. It reads the ledger's policy and every live row: run it in the
-    /// reads lane.
-    pub fn of<D: Driver + 'static>(engine: &Engine<D>) -> Result<Self> {
-        Self::read(engine, &CatalogIndex::standard(0)?)
-    }
-
-    pub(crate) fn read<D: Driver + 'static>(
-        engine: &Engine<D>,
-        catalog: &CatalogIndex,
-    ) -> Result<Self> {
-        Self::read_with(engine, catalog, &ReportSources::none())
-    }
-
-    /// The state of `engine` and of what `sources` read now.
-    pub(crate) fn read_with<D: Driver + 'static>(
-        engine: &Engine<D>,
-        catalog: &CatalogIndex,
-        sources: &ReportSources<D>,
-    ) -> Result<Self> {
-        let rows = engine.store().live_rows();
-        let mut by_tenant: BTreeMap<TenantId, Charge> = BTreeMap::new();
-        let mut total = Charge::ZERO;
-        let (mut running, mut paused, mut inflight) = (0u64, 0u64, 0u32);
-        engine.with_book(|book| {
-            for row in &rows {
-                let charge = book.charge_of(row);
-                if let Some(sum) = total.checked_add(&charge) {
-                    total = sum;
-                }
-                let held = by_tenant
-                    .entry(row.record.tenant_id)
-                    .or_insert(Charge::ZERO);
-                if let Some(sum) = held.checked_add(&charge) {
-                    *held = sum;
-                }
-                match row.state {
-                    NodeState::Running => running += 1,
-                    NodeState::Paused | NodeState::Archiving => paused += 1,
-                    NodeState::Ended | NodeState::Warm | NodeState::Quarantined => {}
-                    _ => inflight = inflight.saturating_add(1),
-                }
-            }
-        });
-        let mut tenants = BTreeMap::new();
-        for (tenant, charge) in by_tenant {
-            let held = catalog.occupancy(&charge)?;
-            if !held.is_empty() {
-                tenants.insert(tenant, held);
-            }
-        }
-        let ledger = engine.ledger_view();
-        let (queued_tickets, queue_revision) = sources.actor.as_ref().map_or((0, 0), |actor| {
-            let (tickets, _) = actor.held();
-            (tickets, actor.queue_revision())
-        });
-        let mounts = crate::facts::inventory::mount_providers(sources.mount_plane.as_deref())
-            .into_iter()
-            .map(|(_, _, held)| held)
-            .collect();
-        let range_provider = sources
-            .range_provider
-            .as_ref()
-            .and_then(|(source, endpoint)| {
-                let identity = engine.identity();
-                crate::facts::provider::stated(
-                    &source.read()?,
-                    &endpoint.get()?,
-                    format!("{}/{}", identity.node_id(), identity.instance()),
-                    now_ms(),
-                )
-            });
-        let fence = engine.fence();
-        let progress = match engine.drain_progress() {
-            DrainProgress::Open => facts::DrainProgress::Open,
-            DrainProgress::Draining => facts::DrainProgress::Draining,
-            DrainProgress::Empty => facts::DrainProgress::Empty,
-        };
-        Ok(StateSnapshot {
-            committed: catalog.occupancy(&total)?,
-            tenants,
-            pressure: pressure(engine.pressure()) as i32,
-            draining: fence.has(FenceReason::Drain),
-            drain_progress: progress as i32,
-            traffic_degraded: engine.traffic_degraded(),
-            running,
-            paused,
-            inflight,
-            offered: catalog.occupancy(&ledger.offered)?,
-            queued_tickets: u32::try_from(queued_tickets).unwrap_or(u32::MAX),
-            live_offers: u32::try_from(ledger.offers).unwrap_or(u32::MAX),
-            queue_revision,
-            holdings: sources.holdings.as_ref().map(|holdings| {
-                holdings.read(engine, &|| {
-                    sources
-                        .startups
-                        .as_ref()
-                        .map(|startups| startups.by_template())
-                        .unwrap_or_default()
-                })
-            }),
-            images: held_images(engine)?,
-            warm: warm_counts(engine),
-            mounts,
-            range_provider,
-        })
-    }
-}
-
-/// A snapshot as the node published it.
-#[derive(Clone, Debug)]
-pub(crate) struct Published {
-    pub(crate) snapshot: Arc<StateSnapshot>,
-    pub(crate) state_seq: u64,
-    pub(crate) capacity_revision: u64,
-    pub(crate) beat_seq: u64,
-}
-
-#[derive(Debug, Default)]
-struct PublisherState {
-    last: Option<Arc<StateSnapshot>>,
-    state_seq: u64,
-    capacity_revision: u64,
-    beat_seq: u64,
-}
-
-/// The node's published state: `state_seq` rises with each snapshot that differs from the one
-/// before, the capacity revision with each change of what the rows commit, and `beat_seq` with
-/// every publication.
-#[derive(Debug, Default)]
-pub(crate) struct StatePublisher {
-    state: Mutex<PublisherState>,
-}
-
-impl StatePublisher {
-    /// Publishes a snapshot.
-    pub(crate) fn publish(&self, snapshot: StateSnapshot) -> Published {
-        let mut state = self.state.lock();
-        state.beat_seq += 1;
-        let changed = state.last.as_deref() != Some(&snapshot);
-        if changed {
-            let committed_moved = state
-                .last
-                .as_ref()
-                .is_none_or(|last| last.committed != snapshot.committed);
-            if committed_moved {
-                state.capacity_revision += 1;
-            }
-            state.state_seq += 1;
-            state.last = Some(Arc::new(snapshot));
-        }
-        Published {
-            snapshot: state.last.clone().unwrap_or_default(),
-            state_seq: state.state_seq,
-            capacity_revision: state.capacity_revision,
-            beat_seq: state.beat_seq,
-        }
-    }
-}
-
-impl StatePublisher {
-    /// The capacity revision of the last publication.
-    pub(crate) fn capacity_revision(&self) -> u64 {
-        self.state.lock().capacity_revision
-    }
-}
-
 /// A stream's tenant ordinals: bound on first use, introduced by the report or delta that first
 /// uses them, cleared with a roster reset on both ends.
 #[derive(Debug, Default)]
@@ -502,7 +527,6 @@ impl TenantOrdinals {
 #[derive(Clone, Debug)]
 struct Sent {
     state_seq: u64,
-    capacity_revision: u64,
     snapshot: Arc<StateSnapshot>,
 }
 
@@ -546,17 +570,15 @@ impl WarmKeyOrdinals {
 #[derive(Debug)]
 pub(crate) struct StateEncoder {
     sections: BTreeSet<i32>,
-    catalog: Arc<CatalogIndex>,
     last: Option<Sent>,
     warm_keys: WarmKeyOrdinals,
 }
 
 impl StateEncoder {
     /// An encoder of the sections a reader subscribed to.
-    pub(crate) fn new(sections: impl IntoIterator<Item = i32>, catalog: Arc<CatalogIndex>) -> Self {
+    pub(crate) fn new(sections: impl IntoIterator<Item = i32>) -> Self {
         StateEncoder {
             sections: sections.into_iter().collect(),
-            catalog,
             last: None,
             warm_keys: WarmKeyOrdinals::default(),
         }
@@ -582,106 +604,72 @@ impl StateEncoder {
             beat_seq: published.beat_seq,
             ..facts::StateReport::default()
         };
-        let unchanged = |pick: &dyn Fn(&StateSnapshot) -> bool| {
-            base.as_ref().is_some_and(|sent| pick(&sent.snapshot))
-        };
+        let old = base.as_ref().map(|sent| &*sent.snapshot);
         if self.reads(facts::StateSection::Totals)
-            && !(unchanged(&|old| {
-                old.committed == snapshot.committed
-                    && old.offered == snapshot.offered
-                    && old.queued_tickets == snapshot.queued_tickets
-                    && old.live_offers == snapshot.live_offers
-                    && old.queue_revision == snapshot.queue_revision
-            }) && base
-                .as_ref()
-                .is_some_and(|sent| sent.capacity_revision == published.capacity_revision))
+            && old.is_none_or(|old| old.totals != snapshot.totals)
         {
-            report.totals = Some(facts::StateTotals {
-                capacity_revision: published.capacity_revision,
-                queue_revision: snapshot.queue_revision.saturating_add(1),
-                committed: Some(wire_occupancy(&snapshot.committed)),
-                offered: Some(wire_occupancy(&snapshot.offered)),
-                queued_tickets: snapshot.queued_tickets,
-                live_offers: snapshot.live_offers,
-            });
+            report.totals = Some(snapshot.totals.clone());
         }
         if self.reads(facts::StateSection::Tenants) {
-            report.tenants = self.tenants(base.as_ref(), snapshot, ordinals)?;
+            report.tenants = tenants_section(old, snapshot, ordinals)?;
         }
-        if self.reads(facts::StateSection::Host)
-            && !unchanged(&|old| {
-                old.pressure == snapshot.pressure
-                    && old.draining == snapshot.draining
-                    && old.drain_progress == snapshot.drain_progress
-                    && old.traffic_degraded == snapshot.traffic_degraded
-            })
+        if self.reads(facts::StateSection::Host) && old.is_none_or(|old| old.host != snapshot.host)
         {
-            report.host = Some(facts::HostState {
-                pressure: snapshot.pressure,
-                host_memory: None,
-                traffic_degraded: snapshot.traffic_degraded,
-                draining: snapshot.draining,
-                drain_progress: snapshot.drain_progress,
-            });
+            report.host = Some(snapshot.host);
         }
         if self.reads(facts::StateSection::Counts)
-            && !unchanged(&|old| {
-                old.running == snapshot.running
-                    && old.paused == snapshot.paused
-                    && old.inflight == snapshot.inflight
-            })
+            && old.is_none_or(|old| old.counts != snapshot.counts)
         {
-            report.counts = Some(facts::SandboxCounts {
-                running: snapshot.running,
-                paused: snapshot.paused,
-                inflight: snapshot.inflight,
-            });
-        }
-        if self.reads(facts::StateSection::Holdings) {
-            report.holdings = holdings_section(base.as_ref(), snapshot);
-        }
-        if self.reads(facts::StateSection::Images)
-            && !unchanged(&|old| old.images == snapshot.images)
-        {
-            report.images = Some(facts::MemoryImages {
-                images: snapshot
-                    .images
-                    .iter()
-                    .map(|(checkpoint, mapped)| facts::MemoryImage {
-                        checkpoint: checkpoint.clone(),
-                        mapped: *mapped,
-                    })
-                    .collect(),
-            });
+            report.counts = Some(snapshot.counts);
         }
         if self.reads(facts::StateSection::Warm) {
             if base.is_none() {
                 self.warm_keys.clear();
                 report.warm_keys_reset = true;
             }
-            report.warm = self.warm(base.as_ref(), snapshot, ordinals)?;
+            report.warm = self.warm(old, snapshot, ordinals)?;
             report.warm_keys = std::mem::take(&mut self.warm_keys.additions);
         }
-        // The inventory is stated whole at the first report and whenever it changes; a node with
-        // none states the section empty, which withdraws its hints.
-        if self.reads(facts::StateSection::RangeProvider)
-            && (base.is_none() || !unchanged(&|old| old.range_provider == snapshot.range_provider))
-        {
-            report.range_provider = Some(facts::RangeProviderSection {
-                inventory: snapshot.range_provider.clone(),
-            });
-        }
-        if self.reads(facts::StateSection::Mounts)
-            && !unchanged(&|old| old.mounts == snapshot.mounts)
-        {
-            report.mounts = Some(facts::MountsSection {
-                counts: snapshot.mounts.clone(),
-            });
+        let now = &snapshot.vitals;
+        let held = old.map(|old| &old.vitals);
+        if held.is_none_or(|held| !Arc::ptr_eq(held, now)) {
+            if self.reads(facts::StateSection::Holdings) {
+                report.holdings = holdings_section(held.map(|held| &**held), now);
+            }
+            if self.reads(facts::StateSection::Images)
+                && held.is_none_or(|held| held.images != now.images)
+            {
+                report.images = Some(facts::MemoryImages {
+                    images: now
+                        .images
+                        .iter()
+                        .map(|(checkpoint, mapped)| facts::MemoryImage {
+                            checkpoint: checkpoint.clone(),
+                            mapped: *mapped,
+                        })
+                        .collect(),
+                });
+            }
+            // The inventory is stated whole at the first report and whenever it changes; a node
+            // with none states the section empty, which withdraws its hints.
+            if self.reads(facts::StateSection::RangeProvider)
+                && held.is_none_or(|held| held.range_provider != now.range_provider)
+            {
+                report.range_provider = Some(facts::RangeProviderSection {
+                    inventory: now.range_provider.clone(),
+                });
+            }
+            if self.reads(facts::StateSection::Mounts)
+                && held.is_none_or(|held| held.mounts != now.mounts)
+            {
+                report.mounts = Some(facts::MountsSection {
+                    counts: now.mounts.clone(),
+                });
+            }
         }
         report.tenant_dict = ordinals.take_additions();
         self.last = Some(Sent {
             state_seq: report.state_seq,
-            capacity_revision: published.capacity_revision,
             snapshot: Arc::clone(snapshot),
         });
         Ok(report)
@@ -689,103 +677,94 @@ impl StateEncoder {
 
     fn warm(
         &mut self,
-        base: Option<&Sent>,
+        old: Option<&StateSnapshot>,
         snapshot: &StateSnapshot,
         ordinals: &mut TenantOrdinals,
     ) -> Result<Option<facts::WarmSection>> {
-        let empty = BTreeMap::new();
-        let before = base.map_or(&empty, |sent| &sent.snapshot.warm);
-        if base.is_some() && *before == snapshot.warm {
+        let now = &snapshot.warm;
+        if old.is_some_and(|old| Arc::ptr_eq(&old.warm, now) || old.warm == *now) {
             return Ok(None);
         }
-        let mut section = facts::WarmSection::default();
-        for ((tenant, key), count) in &snapshot.warm {
-            if base.is_some() && before.get(&(*tenant, key.clone())) == Some(count) {
+        let empty = BTreeMap::new();
+        let before = old.map_or(&empty, |old| &old.warm.stock);
+        let mut section = facts::WarmSection {
+            digest: now.digest,
+            ..facts::WarmSection::default()
+        };
+        for (entry, count) in &now.stock {
+            if before.get(entry) == Some(count) {
                 continue;
             }
             section.upserts.push(facts::WarmStockEntry {
-                tenant_ordinal: ordinals.ordinal(*tenant)?,
-                key_ordinal: self.warm_keys.ordinal(key)?,
+                tenant_ordinal: ordinals.ordinal(entry.0)?,
+                key_ordinal: self.warm_keys.ordinal(&entry.1)?,
                 ready: count.ready,
                 creating: count.creating,
                 oldest_ready_age_secs: count.oldest_ready_age_secs,
             });
         }
-        for (tenant, key) in before.keys() {
-            if !snapshot.warm.contains_key(&(*tenant, key.clone())) {
+        for entry in before.keys() {
+            if !now.stock.contains_key(entry) {
                 section.removed.push(facts::WarmStockRef {
-                    tenant_ordinal: ordinals.ordinal(*tenant)?,
-                    key_ordinal: self.warm_keys.ordinal(key)?,
+                    tenant_ordinal: ordinals.ordinal(entry.0)?,
+                    key_ordinal: self.warm_keys.ordinal(&entry.1)?,
                 });
             }
         }
-        section.digest = snapshot
-            .warm
-            .iter()
-            .fold(0u64, |digest, ((tenant, key), count)| {
-                digest.wrapping_add(warm_entry_hash(
-                    tenant.as_str(),
-                    key,
-                    count.ready,
-                    count.creating,
-                    count.oldest_ready_age_secs,
-                ))
-            });
-        Ok(Some(section))
-    }
-
-    fn tenants(
-        &self,
-        base: Option<&Sent>,
-        snapshot: &StateSnapshot,
-        ordinals: &mut TenantOrdinals,
-    ) -> Result<Option<facts::TenantSection>> {
-        let empty = BTreeMap::new();
-        let before = base.map_or(&empty, |sent| &sent.snapshot.tenants);
-        if base.is_some() && *before == snapshot.tenants {
-            return Ok(None);
-        }
-        let mut section = facts::TenantSection::default();
-        for (tenant, held) in &snapshot.tenants {
-            if before.get(tenant) == Some(held) && base.is_some() {
-                continue;
-            }
-            section.upserts.push(facts::TenantOccupancy {
-                tenant_ordinal: ordinals.ordinal(*tenant)?,
-                held: Some(wire_occupancy(held)),
-            });
-        }
-        for tenant in before.keys() {
-            if !snapshot.tenants.contains_key(tenant) {
-                section.removed.push(ordinals.ordinal(*tenant)?);
-            }
-        }
-        section.digest = snapshot
-            .tenants
-            .iter()
-            .fold(0u64, |digest, (tenant, held)| {
-                digest.wrapping_add(self.catalog.tenant_hash(tenant, held))
-            });
         Ok(Some(section))
     }
 }
 
+/// The tenants section against what the stream sent last: none where it did not change.
+fn tenants_section(
+    old: Option<&StateSnapshot>,
+    snapshot: &StateSnapshot,
+    ordinals: &mut TenantOrdinals,
+) -> Result<Option<facts::TenantSection>> {
+    let now = &snapshot.tenants;
+    if old.is_some_and(|old| Arc::ptr_eq(&old.tenants, now) || old.tenants == *now) {
+        return Ok(None);
+    }
+    let empty = BTreeMap::new();
+    let before = old.map_or(&empty, |old| &old.tenants.held);
+    let mut section = facts::TenantSection {
+        digest: now.digest,
+        ..facts::TenantSection::default()
+    };
+    for (tenant, entry) in &now.held {
+        if before
+            .get(tenant)
+            .is_some_and(|before| before.charge == entry.charge)
+        {
+            continue;
+        }
+        section.upserts.push(facts::TenantOccupancy {
+            tenant_ordinal: ordinals.ordinal(*tenant)?,
+            held: Some(wire_occupancy(&entry.held)),
+        });
+    }
+    for tenant in before.keys() {
+        if !now.held.contains_key(tenant) {
+            section.removed.push(ordinals.ordinal(*tenant)?);
+        }
+    }
+    Ok(Some(section))
+}
+
 /// The holdings section against what the stream sent last: none where it did not change; in a
 /// full report every holding the node states.
-fn holdings_section(
-    base: Option<&Sent>,
-    snapshot: &StateSnapshot,
-) -> Option<facts::HoldingsSection> {
-    let now = snapshot.holdings.as_deref()?;
+fn holdings_section(old: Option<&Vitals>, vitals: &Vitals) -> Option<facts::HoldingsSection> {
+    let now = vitals.holdings.as_deref()?;
     let empty = Holdings::default();
-    let before = base.and_then(|sent| sent.snapshot.holdings.as_deref());
+    let before = old.and_then(|old| old.holdings.as_deref());
     if before == Some(now) {
         return None;
     }
     let before = before.unwrap_or(&empty);
-    let full = base.is_none();
+    let full = old.is_none();
     let mut section = facts::HoldingsSection {
         revision: now.revision,
+        digest: vitals.holdings_digest,
         ..facts::HoldingsSection::default()
     };
     for (template, holding) in &now.templates {
@@ -812,16 +791,6 @@ fn holdings_section(
             .cloned()
             .collect();
     }
-    section.digest = now
-        .templates
-        .iter()
-        .fold(0u64, |digest, (template, holding)| {
-            digest.wrapping_add(holding_entry_hash(
-                template,
-                &holding.identity_digest,
-                holding.readiness,
-            ))
-        });
     Some(section)
 }
 

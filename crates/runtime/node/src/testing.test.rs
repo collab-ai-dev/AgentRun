@@ -4337,6 +4337,20 @@ impl FakeNode {
         self.boot();
     }
 
+    /// The room a boot of the test template is charged.
+    pub fn charge_of_boot(&self) -> agentrun_launch::Charge {
+        self.settings
+            .charge_policy
+            .running(&agentrun_launch::SandboxDemand {
+                vcpus: 2,
+                memory_mib: 2_048,
+                disk_mib: 1_024,
+                scratch_mib: 0,
+                native_network: false,
+            })
+            .unwrap()
+    }
+
     /// A create of a boot of the test template.
     pub fn boot_request(&self, sandbox: SandboxId) -> CreateRequest {
         CreateRequest {

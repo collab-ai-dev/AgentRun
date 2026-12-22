@@ -376,20 +376,18 @@ impl<D: Driver + 'static> Engine<D> {
         remote: RemoteCheckpoint,
         disks: Vec<RemoteDisk>,
     ) -> Result<CreateOutcome> {
-        self.create_from_published_with(request, remote, disks, None, StartOptions::default())
+        self.create_from_published_with(request, remote, disks, StartOptions::default())
     }
 
-    /// [`Engine::create_from_published`] that binds `options` beside its request and, where
-    /// `offer` names a ready offer of the placement actor, redeems it.
+    /// [`Engine::create_from_published`] that binds `options` beside its request.
     pub fn create_from_published_with(
         &self,
         request: CreateRequest,
         remote: RemoteCheckpoint,
         disks: Vec<RemoteDisk>,
-        offer: Option<OperationId>,
         options: StartOptions,
     ) -> Result<CreateOutcome> {
-        self.create_from_published_as(request, remote, disks, None, offer, options)
+        self.create_from_published_as(request, remote, disks, None, options)
     }
 
     /// A restore of a published checkpoint, as a create or, where `warm` names it, as stock: the
@@ -401,7 +399,6 @@ impl<D: Driver + 'static> Engine<D> {
         remote: RemoteCheckpoint,
         disks: Vec<RemoteDisk>,
         warm: Option<&crate::entry::warm::WarmSpec>,
-        offer: Option<OperationId>,
         options: StartOptions,
     ) -> Result<CreateOutcome> {
         let core = &self.core;
@@ -418,18 +415,19 @@ impl<D: Driver + 'static> Engine<D> {
         }
         if self.holds_checkpoint(artifact_id) {
             self.core.disk_settling.recall(&remote, &disks);
-            return self.create_with(&request, warm, offer, &options);
+            return self.create_with(&request, warm, &options);
         }
         let sealing = self.fetch_unheld(&request, &remote, &disks, options.roots)?;
-        let created = self.create_with(&request, warm, offer, &options);
+        let created = self.create_with(&request, warm, &options);
         drop(sealing);
         created
     }
 
     /// Fetches the closure of `remote`'s checkpoint where the node does not hold it, under the
     /// closure's lock, which a create waits for within its budget: a settle that fetches the
-    /// closure meanwhile leaves it held, and nothing is fetched again.
-    pub(crate) fn fetch_unheld(
+    /// closure meanwhile leaves it held, and nothing is fetched again. The closure stays while
+    /// the answered guard does, which the caller keeps until its create ran.
+    pub fn fetch_unheld(
         &self,
         request: &CreateRequest,
         remote: &RemoteCheckpoint,

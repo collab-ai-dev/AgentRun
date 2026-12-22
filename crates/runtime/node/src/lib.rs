@@ -51,12 +51,13 @@ pub use agentrun_node_store::{DiagnosticsRange, StoredSample, StoredSentry};
 pub use background::{Background, MEMORY_SAMPLE_PERIOD, parse_meminfo};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use engine::{
-    Access, AdmissionFence, AttemptGuard, AttemptJoin, Attempts, CHECKPOINT_KIND, CheckpointRecord,
-    DrainProgress, Engine, EngineBook, EngineParts, Entered, ErrorRecord, Exit, FenceReason,
-    GateState, HandoffRecord, Intent, Lane, LaneError, LaneKind, Lanes, NodeIdentity,
-    OWNER_KEY_FILE, OperationRequest, OwnPauseRetry, Phase, ProbeState, RecoveryGate, RestorePlace,
-    RootfsSection, SNAPSHOT_KIND, SandboxGuard, SandboxLocks, StartGuard, StockClaim, StockCount,
-    StockView, TimingSection, UnrecordedKill, UnrecordedKills, WarmStock, load_or_create_owner_key,
+    AcceptedCreate, Access, AdmissionFence, AttemptGuard, AttemptJoin, Attempts, CHECKPOINT_KIND,
+    CheckpointRecord, DrainProgress, Engine, EngineBook, EngineParts, Entered, ErrorRecord, Exit,
+    FenceReason, GateState, HandoffRecord, HeldStock, HostStanding, Intent, Lane, LaneError,
+    LaneKind, Lanes, Moves, NodeIdentity, OWNER_KEY_FILE, OperationRequest, OwnPauseRetry, Phase,
+    PlacedCreate, ProbeState, RecoveryGate, RestorePlace, RoomStanding, RootfsSection, RowTally,
+    SNAPSHOT_KIND, SandboxGuard, SandboxLocks, StartGuard, StockClaim, StockCount, StockView,
+    TimingSection, UnrecordedKill, UnrecordedKills, WarmStock, load_or_create_owner_key,
     random_bytes,
 };
 pub use entry::encode::{EncodeRecord, SelectedObject, SelectedRecord};
@@ -102,8 +103,7 @@ pub use metrics::{
     timeline,
 };
 pub use placement::{
-    ActorEvent, ActorSettings, OfferClaim, OfferView, PlacementActor, Redeemed, TicketEnd,
-    TicketRequest,
+    ActorEvent, ActorSettings, OfferClaim, OfferView, PlacementActor, TicketEnd, TicketRequest,
 };
 pub use recovery::{InventoryReport, SettleReport};
 pub use settings::{DiagnosticsSettings, EngineSettings, LaneBounds};

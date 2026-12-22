@@ -38,12 +38,15 @@ fn charge() -> impl Strategy<Value = Charge> {
 #[derive(Clone, Debug)]
 enum Op {
     AdmitStart(usize, Charge, bool),
+    Accept(usize, Charge),
+    ReleaseAccepted(usize),
+    AdmitAccepted(usize, usize, Option<Charge>),
     Commit(usize),
     Abandon(usize),
     ReserveOffer(usize, Charge, bool),
     ReleaseOffer(usize),
     ReleaseAllOffers,
-    Redeem(usize, usize, bool),
+    AcceptOffer(usize),
     AdmitWithHold(usize, usize, Charge),
     AdmitStep(usize, Charge),
     Shrink(usize, u8, Option<usize>),
@@ -59,7 +62,11 @@ fn op() -> impl Strategy<Value = Op> {
         2 => (0..OPERATIONS, charge(), any::<bool>()).prop_map(|(o, c, h)| Op::ReserveOffer(o, c, h)),
         1 => (0..OPERATIONS).prop_map(Op::ReleaseOffer),
         1 => Just(Op::ReleaseAllOffers),
-        2 => (0..OPERATIONS, 0..SANDBOXES, any::<bool>()).prop_map(|(o, s, m)| Op::Redeem(o, s, m)),
+        2 => (0..OPERATIONS).prop_map(Op::AcceptOffer),
+        2 => (0..OPERATIONS, charge()).prop_map(|(o, c)| Op::Accept(o, c)),
+        1 => (0..OPERATIONS).prop_map(Op::ReleaseAccepted),
+        3 => (0..OPERATIONS, 0..SANDBOXES, proptest::option::of(charge()))
+            .prop_map(|(o, s, c)| Op::AdmitAccepted(o, s, c)),
         1 => (0..OPERATIONS, 0..SANDBOXES, charge()).prop_map(|(o, s, c)| Op::AdmitWithHold(o, s, c)),
         2 => (0..SANDBOXES, charge()).prop_map(|(s, c)| Op::AdmitStep(s, c)),
         2 => (0..SANDBOXES, any::<u8>(), proptest::option::of(0..VMMS))
@@ -69,24 +76,40 @@ fn op() -> impl Strategy<Value = Op> {
     ]
 }
 
+/// The tenant whose creates `operation` names: the one of the sandboxes of its index's parity.
+fn tenant_of(index: usize) -> TenantId {
+    sandbox(index).tenant()
+}
+
 fn sum(charges: impl IntoIterator<Item = Charge>) -> Charge {
     charges.into_iter().fold(Charge::ZERO, |total, charge| {
         total.checked_add(&charge).unwrap()
     })
 }
 
-/// Every total is the sum of what it holds, per tenant too, and all of them fit the ceiling.
+/// Every total is the sum of what it holds, the tenants' sums are the room held, and all of
+/// them fit the ceiling.
 fn check(ledger: &CapacityLedger, admissions: &[AdmissionId]) {
     let view = ledger.view();
     let rows = (0..SANDBOXES).filter_map(|i| ledger.row_charge(&sandbox(i)));
     assert_eq!(view.committed, sum(rows));
-    for tenant in [1, 2] {
-        let tenant_id = TenantId::from_value(tenant).unwrap();
+    let tenants = ledger.tenants().map(|(tenant, held)| {
+        assert!(!held.is_zero(), "{tenant} is kept and holds nothing");
+        *held
+    });
+    assert_eq!(Some(sum(tenants)), view.held());
+    for tenant in [tenant_of(0), tenant_of(1)] {
+        // At least its rows and its accepted creates.
         let rows = (0..SANDBOXES)
-            .filter(|i| sandbox(*i).tenant() == tenant_id)
+            .filter(|i| tenant_of(*i) == tenant)
             .filter_map(|i| ledger.row_charge(&sandbox(i)));
-        assert_eq!(ledger.tenant_charge(&tenant_id), sum(rows));
+        let accepted = (0..OPERATIONS)
+            .filter(|i| tenant_of(*i) == tenant)
+            .filter_map(|i| ledger.accepted(&operation(i)));
+        assert!(sum(rows.chain(accepted)).fits_within(&ledger.tenant_charge(&tenant)));
     }
+    let accepted = (0..OPERATIONS).filter_map(|i| ledger.accepted(&operation(i)));
+    assert_eq!(view.accepted, sum(accepted));
     let offers = (0..OPERATIONS).filter_map(|i| ledger.offer(&operation(i)).map(|(c, _)| c));
     assert_eq!(view.offered, sum(offers));
     let in_flight = admissions.iter().filter_map(|id| ledger.in_flight(*id));
@@ -99,7 +122,7 @@ fn check(ledger: &CapacityLedger, admissions: &[AdmissionId]) {
         "{used:?} exceeds {:?}",
         view.ceiling
     );
-    assert!(view.committed_and_offered_fit());
+    assert!(view.held_and_offered_fit());
 }
 
 fn shrink(current: Charge, key: u8) -> Charge {
@@ -177,20 +200,40 @@ fn run(ops: Vec<Op>) {
                 ledger.release_all_offers();
                 assert_eq!(ledger.release_all_offers(), Charge::ZERO);
             }
-            Op::Redeem(o, s, matching) => {
-                if ledger.row_charge(&sandbox(s)).is_some() {
+            Op::AcceptOffer(o) => match ledger.accept_offer(operation(o), tenant_of(o)) {
+                Ok(room) => {
+                    assert_eq!(ledger.offer(&operation(o)), None);
+                    assert_eq!(ledger.accepted(&operation(o)), Some(room));
+                    assert_eq!(ledger.view().used(), before.used());
+                }
+                Err(_) => assert_eq!(ledger.view(), before),
+            },
+            Op::Accept(o, c) => {
+                let accepted = ledger.accept(operation(o), tenant_of(o), c, conditions(false));
+                if accepted.is_err() {
+                    assert_eq!(ledger.view(), before);
+                }
+            }
+            Op::ReleaseAccepted(o) => {
+                ledger.release_accepted(&operation(o));
+                let after = ledger.view();
+                assert_eq!(ledger.release_accepted(&operation(o)), None);
+                assert_eq!(ledger.view(), after);
+            }
+            Op::AdmitAccepted(o, s, c) => {
+                // The sandbox of a create is one of the create's tenant.
+                if ledger.row_charge(&sandbox(s)).is_some() || tenant_of(s) != tenant_of(o) {
                     continue;
                 }
-                let charge = match (ledger.offer(&operation(o)), matching) {
-                    (Some((room, _)), true) => room,
-                    (Some((room, _)), false) => {
-                        room.with(agentrun_launch::Resource::Disk, room.disk_mib() + 1)
-                    }
-                    (None, _) => Charge::new(1, 1, 1, 1, 0),
-                };
-                match ledger.redeem_offer(operation(o), sandbox(s), charge) {
+                let room = ledger.accepted(&operation(o));
+                let charge = c.or(room).unwrap_or(Charge::ZERO);
+                match ledger.admit_accepted(&operation(o), sandbox(s), charge) {
                     Ok(id) => admissions.push(id),
-                    Err(_) => assert_eq!(ledger.view(), before),
+                    Err(_) => {
+                        assert_eq!(ledger.view(), before);
+                        // The room accepted always serves the create it was accepted for.
+                        assert!(room.is_none_or(|room| !charge.fits_within(&room)));
+                    }
                 }
             }
             Op::AdmitWithHold(o, s, c) => {
@@ -246,6 +289,9 @@ fn run(ops: Vec<Op>) {
         ledger.abandon(*id);
     }
     ledger.release_all_offers();
+    for i in 0..OPERATIONS {
+        ledger.release_accepted(&operation(i));
+    }
     for i in 0..SANDBOXES {
         ledger
             .release_row(&sandbox(i), Some(vmm(i % VMMS)))
@@ -257,6 +303,7 @@ fn run(ops: Vec<Op>) {
     let view = ledger.view();
     assert_eq!(view.used(), Some(Charge::ZERO));
     assert_eq!((view.rows, view.offers, view.in_flight), (0, 0, 0));
+    assert_eq!(view.accepts, 0);
     assert_eq!(ledger.tenants().count(), 0);
 }
 
@@ -278,7 +325,8 @@ fn a_fixed_sequence_of_every_kind_of_change() {
         Op::Commit(0),
         Op::ReserveOffer(0, Charge::new(1, 2_000, 2_000, 4_000, 1), false),
         Op::ReserveOffer(1, Charge::new(1, 1_000, 1_000, 1_000, 0), true),
-        Op::Redeem(0, 1, true),
+        Op::AcceptOffer(0),
+        Op::AdmitAccepted(0, 4, None),
         Op::AdmitWithHold(1, 2, Charge::new(1, 1_000, 1_500, 1_000, 0)),
         Op::Commit(1),
         Op::Commit(2),

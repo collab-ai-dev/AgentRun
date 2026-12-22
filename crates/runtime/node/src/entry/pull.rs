@@ -30,7 +30,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use agentrun_artifact_format::DiskChainDocument;
-use agentrun_identity::OperationId;
 use agentrun_internal_api::models as internal;
 use agentrun_launch::{Refusal, RefusalCode, RefusalSubject};
 use agentrun_layer_codec::{ChainReader, ReadScratch};
@@ -227,19 +226,17 @@ impl<D: Driver + 'static> Engine<D> {
         request: CreateRequest,
         pull: TemplatePull,
     ) -> Result<CreateOutcome> {
-        self.create_pulling_with(request, pull, None, StartOptions::default())
+        self.create_pulling_with(request, pull, StartOptions::default())
     }
 
-    /// [`Engine::create_pulling`] that binds `options` beside its request and, where `offer`
-    /// names a ready offer of the placement actor, redeems it.
+    /// [`Engine::create_pulling`] that binds `options` beside its request.
     pub fn create_pulling_with(
         &self,
         request: CreateRequest,
         pull: TemplatePull,
-        offer: Option<OperationId>,
         options: StartOptions,
     ) -> Result<CreateOutcome> {
-        self.create_pulling_as(request, pull, None, offer, options)
+        self.create_pulling_as(request, pull, None, options)
     }
 
     /// [`Engine::create_pulling_with`] that builds warm stock where `warm` names its key.
@@ -248,7 +245,6 @@ impl<D: Driver + 'static> Engine<D> {
         mut request: CreateRequest,
         pull: TemplatePull,
         warm: Option<&WarmSpec>,
-        offer: Option<OperationId>,
         options: StartOptions,
     ) -> Result<CreateOutcome> {
         let core = &self.core;
@@ -271,19 +267,9 @@ impl<D: Driver + 'static> Engine<D> {
         }
         if core.assembly.resolve_template(reference).is_ok() {
             self.hold_pool_of(&pull, request.budget)?;
-            return self.create_with(&request, warm, offer, &options);
+            return self.create_with(&request, warm, &options);
         }
-        if let Some(origin) = &core.settings.durable_origin
-            && *origin != pull.origin
-        {
-            return Err(EngineError::refused(
-                Refusal::new(
-                    RefusalCode::NodeInfeasible,
-                    "the template is published to another origin than the node's",
-                )
-                .with_subject(RefusalSubject::Origin(pull.origin.clone())),
-            ));
-        }
+        self.check_origin(&pull.origin)?;
         // A pulled template's root stands on what the remote process fetched: a start that
         // allows no served root is no start of a template this node does not hold.
         if !options.roots.served {
@@ -307,7 +293,7 @@ impl<D: Driver + 'static> Engine<D> {
                 location: snafu::location!(),
             });
         }
-        self.create_with(&request, warm, offer, &options)
+        self.create_with(&request, warm, &options)
     }
 
     /// Holds the tools files the held template of `pull` pins, within `budget`. The pool lets a
@@ -359,6 +345,20 @@ impl<D: Driver + 'static> Engine<D> {
         Ok(())
     }
 
+    /// Refuses a template published to another origin than the one the node reads.
+    pub fn check_origin(&self, origin: &str) -> Result<()> {
+        match &self.core.settings.durable_origin {
+            Some(durable) if durable != origin => Err(EngineError::refused(
+                Refusal::new(
+                    RefusalCode::NodeInfeasible,
+                    "the template is published to another origin than the node's",
+                )
+                .with_subject(RefusalSubject::Origin(origin.to_owned())),
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// Pulls the registered template a restore of one of its checkpoints lays out over (its
     /// images and the tools image it pins), or joins its pull in flight, within `budget`: a
     /// checkpoint names the template's files where the node that captured it held them, and a
@@ -374,17 +374,7 @@ impl<D: Driver + 'static> Engine<D> {
         {
             return self.hold_pool_of(pull, budget);
         }
-        if let Some(origin) = &core.settings.durable_origin
-            && *origin != pull.origin
-        {
-            return Err(EngineError::refused(
-                Refusal::new(
-                    RefusalCode::NodeInfeasible,
-                    "the template is published to another origin than the node's",
-                )
-                .with_subject(RefusalSubject::Origin(pull.origin.clone())),
-            ));
-        }
+        self.check_origin(&pull.origin)?;
         if core.gate.in_inventory() {
             return Err(EngineError::recovering("its inventory"));
         }
@@ -459,11 +449,7 @@ impl<D: Driver + 'static> Engine<D> {
         {
             return None;
         }
-        if let Some(origin) = &core.settings.durable_origin
-            && *origin != pull.origin
-        {
-            return None;
-        }
+        self.check_origin(&pull.origin).ok()?;
         pull.images
             .iter()
             .map(|document| served_image(document, &pull.copies))

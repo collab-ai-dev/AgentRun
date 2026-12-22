@@ -294,103 +294,124 @@ fn any_offered(wanted: &[String], offered: &[String]) -> bool {
     wanted.iter().any(|item| contains(offered, item))
 }
 
-/// The static checks of the constraints.
-fn constraints_hold(node: &NodeSnapshot, demand: &CreateDemand<'_>) -> Result<(), Infeasibility> {
-    let constraints = demand.constraints;
+/// The constraint a node does not meet, and what the create asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Unmet<'a> {
+    /// The create is pinned to another node.
+    Pinned,
+    /// The node is of another kind.
+    Kind(VirtRequirement),
+    /// A capability the node does not have.
+    Capability(&'a str),
+    /// A CPU template it does not run.
+    CpuTemplate(&'a str),
+    /// A restore format it does not read.
+    RestoreFormat(&'a RestoreFormat),
+    /// A template it published its holdings without.
+    Template(&'a str),
+    /// An origin it does not read.
+    Origin(&'a str),
+    /// Memory backends it serves none of; whether it withdrew one while its remote process is
+    /// down.
+    MemoryBackends(&'a [String], bool),
+    /// Root realizations it serves none of; whether it withdrew one.
+    RootRealizations(&'a [String], bool),
+    /// An agent wire major it does not restore.
+    AgentWire(u32),
+    /// A mount provider it does not have, or that holds fewer mounts than the start needs.
+    MountProvider(&'a str),
+}
+
+impl From<Unmet<'_>> for Infeasibility {
+    fn from(unmet: Unmet<'_>) -> Self {
+        match unmet {
+            Unmet::Pinned => Infeasibility::Pinned,
+            Unmet::Kind(_) => Infeasibility::Kind,
+            Unmet::MemoryBackends(_, true) | Unmet::RootRealizations(_, true) => {
+                Infeasibility::WithdrawnBackend
+            }
+            _ => Infeasibility::Constraint,
+        }
+    }
+}
+
+/// The first of `constraints` that `node` does not meet, whatever its room; `template_key` is
+/// the holdings reference of the create's template. The scheduler filters the nodes by it, and
+/// a node judges by it what it is sent.
+pub fn unmet_constraint<'a>(
+    node: &NodeSnapshot,
+    constraints: &'a PlacementConstraints,
+    template_key: Option<&'a str>,
+) -> Option<Unmet<'a>> {
     if constraints
         .pinned_node
         .as_ref()
         .is_some_and(|pinned| *pinned != node.key.node_id)
     {
-        return Err(Infeasibility::Pinned);
+        return Some(Unmet::Pinned);
     }
     if constraints.virt != VirtRequirement::Any
         && !node.kind.is_some_and(|kind| constraints.virt.admits(kind))
     {
-        return Err(Infeasibility::Kind);
+        return Some(Unmet::Kind(constraints.virt));
     }
-    if !constraints
+    if let Some(capability) = constraints
         .required_capabilities
         .iter()
-        .all(|capability| contains(&node.capabilities, capability))
+        .find(|capability| !contains(&node.capabilities, capability))
     {
-        return Err(Infeasibility::Constraint);
+        return Some(Unmet::Capability(capability));
     }
-    if constraints
-        .cpu_template
-        .as_ref()
-        .is_some_and(|template| !contains(&node.cpu_templates, template))
+    if let Some(template) = &constraints.cpu_template
+        && !contains(&node.cpu_templates, template)
     {
-        return Err(Infeasibility::Constraint);
+        return Some(Unmet::CpuTemplate(template));
     }
-    if constraints
-        .restore_format
-        .as_ref()
-        .is_some_and(|saved| !node.restore_formats.iter().any(|read| read.reads(saved)))
+    if let Some(saved) = &constraints.restore_format
+        && !node.restore_formats.iter().any(|read| read.reads(saved))
     {
-        return Err(Infeasibility::Constraint);
+        return Some(Unmet::RestoreFormat(saved));
     }
     if constraints.template.is_some()
-        && let (Some(holdings), Some(key)) = (&node.holdings, demand.template_key)
+        && let (Some(holdings), Some(key)) = (&node.holdings, template_key)
         && !holdings.contains_key(key)
     {
-        return Err(Infeasibility::Constraint);
+        return Some(Unmet::Template(key));
     }
-    if constraints
-        .origin
-        .as_ref()
-        .is_some_and(|origin| !contains(&node.origins, origin))
+    if let Some(origin) = &constraints.origin
+        && !contains(&node.origins, origin)
     {
-        return Err(Infeasibility::Constraint);
+        return Some(Unmet::Origin(origin));
     }
-    let holds_image = node.holds_image(constraints.memory_image.as_ref());
-    if !constraints.memory_backends.is_empty()
-        && !holds_image
-        && !any_offered(&constraints.memory_backends, &node.memory_backends)
+    let backends = &constraints.memory_backends;
+    if !backends.is_empty()
+        && !node.holds_image(constraints.memory_image.as_ref())
+        && !any_offered(backends, &node.memory_backends)
     {
-        return Err(
-            if any_offered(
-                &constraints.memory_backends,
-                &node.withdrawn_memory_backends,
-            ) {
-                Infeasibility::WithdrawnBackend
-            } else {
-                Infeasibility::Constraint
-            },
-        );
+        let withdrawn = any_offered(backends, &node.withdrawn_memory_backends);
+        return Some(Unmet::MemoryBackends(backends, withdrawn));
     }
-    if !constraints.root_realizations.is_empty()
-        && !any_offered(&constraints.root_realizations, &node.root_realizations)
+    let roots = &constraints.root_realizations;
+    if !roots.is_empty() && !any_offered(roots, &node.root_realizations) {
+        let withdrawn = any_offered(roots, &node.withdrawn_root_realizations);
+        return Some(Unmet::RootRealizations(roots, withdrawn));
+    }
+    if let Some(major) = constraints.agent_wire_major
+        && !node.agent_wire_majors.contains(&major)
     {
-        return Err(
-            if any_offered(
-                &constraints.root_realizations,
-                &node.withdrawn_root_realizations,
-            ) {
-                Infeasibility::WithdrawnBackend
-            } else {
-                Infeasibility::Constraint
-            },
-        );
+        return Some(Unmet::AgentWire(major));
     }
-    if constraints
-        .agent_wire_major
-        .is_some_and(|major| !node.agent_wire_majors.contains(&major))
-    {
-        return Err(Infeasibility::Constraint);
-    }
-    for mount in &constraints.mounts {
-        let room = node
-            .mounts
-            .binary_search_by(|room| room.provider.as_str().cmp(&mount.provider))
-            .ok()
-            .and_then(|index| node.mounts.get(index));
-        match room {
-            Some(room) if !room.withdrawn && room.max_mounts >= mount.count => {}
-            _ => return Err(Infeasibility::Constraint),
-        }
-    }
-    Ok(())
+    constraints
+        .mounts
+        .iter()
+        .find(|mount| {
+            node.mounts
+                .binary_search_by(|room| room.provider.as_str().cmp(&mount.provider))
+                .ok()
+                .and_then(|index| node.mounts.get(index))
+                .is_none_or(|room| room.withdrawn || room.max_mounts < mount.count)
+        })
+        .map(|mount| Unmet::MountProvider(&mount.provider))
 }
 
 /// Whether each mount provider the create needs has room now.
@@ -465,8 +486,8 @@ pub fn assess(
     if node.domain != *demand.domain {
         return Assessment::Infeasible(Infeasibility::OtherDomain);
     }
-    if let Err(why) = constraints_hold(node, demand) {
-        return Assessment::Infeasible(why);
+    if let Some(unmet) = unmet_constraint(node, demand.constraints, demand.template_key) {
+        return Assessment::Infeasible(unmet.into());
     }
     let revisions = node.revisions();
     let mut query = demand.refusal;

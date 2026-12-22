@@ -79,6 +79,7 @@ then the ledger, and code that holds the ledger runs no statement.**
 | `capacity` | The sum of every live row's charge, total and per tenant; rebuilt from the rows at open |
 | `offers` | Room promised to live ready offers and inbound holds, by operation; a node holds at most one live offer for an operation ([contracts/placement.md](../contracts/placement.md#messages)); never written to disk |
 | `admitting` | The room of admissions decided and not committed yet; counted against every decision until the commit settles it |
+| `accepted` | The room of creates a scheduler was told `creating` for and whose row is not committed yet, by operation, with the tenant's part; stated as committed room and never written to disk |
 | `exiting` | For each VMM a kill or pause ended that is still exiting, what its row gave up: kept charged until the release after the exit |
 
 | Row state | Charged |
@@ -102,8 +103,11 @@ as room in flight.
 
 5. Under the ledger, the room in flight becomes the row's charge; a start that fails before its commit gives it back.
 
-A create that **redeems a ready offer** skips step 3: it checks that its charge equals the offer's and moves the
-offer's room into room in flight before step 1, so a release that races it finds no offer. A restore that a migration
+A **placed create** has its room before its start: the node holds it as `accepted` before it answers `creating`, checked
+against the ceiling as in step 3 with the host's memory and the filesystems, and the start turns that room into room in
+flight without a check. A create that **redeems a ready offer** gets it from the offer, under one hold of the ledger, so
+no other decision takes the room in between. A start charged more than the room held for it is checked for the rest; one
+charged less gives the rest back. A restore that a migration
 brought uses the target's **inbound hold**: at step 3 the store frees the hold's room and checks the start under the
 same hold of the ledger, so no other decision spends the room between the two. A **step that charges more** (a resume,
 a grow) is admitted again for what it adds; one that charges the same or less is not. What a step gives up while a VMM
@@ -125,7 +129,9 @@ memory above `capacity.memory.min_available_mib` (1,024), with one compare-and-s
 3. The reservation is held until the guest is ready, then until the reading after next; a start that fails gives it back
 at once; a guest that ends first gives it back when its VMM is reaped.
 
-An offer is checked without reserving; the create that redeems it reserves without being refused. A sampler thread
+A placed create reserves before the node answers it. An offer is checked against the last reading less what the live
+offers and the reservations take, and reserves nothing; the create that redeems it reserves without being refused. A
+sampler thread
 reads `/proc/meminfo` once a second.
 
 ### The restore gate
@@ -220,33 +226,46 @@ advance the capacity revision on every sample. **A scheduler ranks a pressed nod
 
 ## The placement actor
 
-One task owns all mutable placement state, behind a bounded mailbox. **It never computes a committed total**: after each
-change of what the rows charge or the offers hold, the store publishes a view under the ledger, in the order of the
-changes; the actor takes the newest view before each turn. After every turn it checks that committed plus offered fits
-allocatable; a failed check stops the actor, and the node is a candidate for nothing.
+One actor owns the wait tickets and the ready offers, under one lock. **It never computes a committed total**: it reserves
+an offer's room in the ledger, which decides. The node wakes the actor at each change of what the rows charge, what
+accepted creates and offers hold, the drain, the pressure, the warm stock and the attached channels, and every 100 ms for
+what ends by time. After every turn it checks that what the node holds and offers fits allocatable; a failed check stops
+the actor: the node reports itself as draining at once, takes no more placements and says so in its log.
 
-A **direct create** is checked in order: protocol version; node ID and incarnation; decode and digests; a known operation
-answers from its record; `not_after` and scheduling domain; constraints (`node_infeasible` with a subject); static fit;
-drain; free room (an early filter; the ledger decides); the catalog; then the runtime adapter queues it for a worker (a
-full queue is `node_busy`, retry after 1 s). The task that received a create checks its shape against the profile (one
-sandbox slot, integral non-zero vCPU, memory and disk) and decodes its workload before the actor's turn; the turn only
-checks the operation's record, sets what is left of the create's budget and its deadline, and queues it. A placement
-worker takes a create from the queue, waits for a place of the starts lane on its own thread, then runs the create to its
-end. The end of a create reaches the actor on a channel of its own: before each turn the actor takes every end that waits
-there, and only then a command of its mailbox; ends are sent to the actor as they arrive, none waiting for the answer to
-the one before. One turn issues at most `min(node.placement_workers, 16)` ready offers. Evidence (sandbox-lab): historical
-measurement M-287: a placed burst of 1,000 creates had its last guest ready at 127-186 ms with 240 workers against
-631-714 ms with 16; the end of a create reached the actor in 0.2-0.5 ms against 10-19 ms through the mailbox. A start of a template the node does not hold goes first to the **prepare
+A **create of a scheduler** is judged before it is answered, in order: protocol version; node ID and incarnation; the
+operation, where the node knows it (below); `not_after`; scheduling domain (`sender_mismatch`); the workload's size and the
+shape (one sandbox slot, integral non-zero vCPU, memory and disk); the constraints, by the same function the scheduler
+filters by (`node_infeasible` with a subject and the holdings revision); the size of the empty node (`static_infeasible`);
+the drain; the meanings of the resources (`catalog_incompatible`); the network policies its workload names, which the node
+fetches where it lacks them; a place among `placement_workers + worker_queue_capacity` creates (`node_busy`, retry after
+1 s); and last the room with the host's memory (`capacity_unavailable`), or the offer it redeems. **Only then the node
+answers `creating`, with the capacity revision of the first report that holds the create.** Nothing before the last check
+holds anything, so a caller that goes away leaves nothing behind; after it, a task of the node's own runs the create, which
+no caller ends. A placement worker takes the create, waits for a place of the starts lane and runs it to its end. The
+create's budget counts from its receipt, so it also pays for its wait. One turn of the actor issues at most
+`min(node.placement_workers, 16)` ready offers and is followed by another while more would fit. Evidence (sandbox-lab):
+historical measurement M-287: a placed burst of 1,000 creates had its last guest ready at 127-186 ms with 240 workers
+against 631-714 ms with 16.
+
+**What the node knows of an operation** is in memory: the creates it runs, the ends of the last 15 minutes and an index of
+the live rows by operation, filled at open. A later delivery must ask the same as the first (resources, their meanings,
+constraints and workload), else it is refused `duplicate_conflict`; one of a lower generation is `stale_generation`. A
+ready create is answered from its row, so its answer ends with its sandbox; another end is kept 15 minutes. Only a query
+searches the store for a row the index does not hold.
+
+A start of a template the node does not hold goes first to the **prepare
 stage**, which pulls the template's manifests (one flight per template, 8 pulls per origin, a busy answer about the origin
 past that) and lays out a restore's closure beside it, as tasks that hold no worker.
 
-A **wait ticket** reserves nothing. Tickets queue by scheduling class (the resource digest), ordered by (arrival,
-operation); after every turn the actor promotes the earliest head that fits (or that warm stock of its key serves),
+A **wait ticket** reserves nothing and is judged as a create is, by what the node is. The ticket of an operation the node
+already holds is answered with it (`ticket_committed`). Tickets queue by scheduling class (the resource digest), ordered by
+(arrival, operation); in each turn the actor promotes the earliest head that fits (or that warm stock of its key serves),
 reserves the room in the ledger (what the create will be charged: guest, overhead, disk, and the network slot when the
-ticket's resources ask for one), and broadcasts a **ready offer** with a fence and a TTL of 2 s ± 200 ms on the node's
-monotonic clock. No offer is reserved while no scheduler subscribes. The actor ticks every 100 ms: a rising drain fence
-evicts every ticket and offer; tickets expire at `min(not_after, now + 30 s)`; while the host's ublk room is low, the
-memory device leaves the backends the tick reads. [contracts/placement.md](../contracts/placement.md) holds the messages.
+ticket's resources ask for one) while the host's memory and disks would take the start, and sends the ticket's scheduler a
+**ready offer** with a fence and a TTL of 2 s ± 200 ms on the node's monotonic clock; the jitter follows from the operation.
+**An offer that lapses ends its ticket** (`ticket_expired`): its scheduler may queue the operation again. A scheduler with no
+channel is offered nothing: its live offers go back when its channel ends, and its tickets when none came back within an
+offer's TTL. A rising drain fence evicts every ticket and offer; tickets expire at `min(not_after, now + 30 s)`. [contracts/placement.md](../contracts/placement.md) holds the messages.
 
 ### Typed refusals
 
@@ -274,9 +293,9 @@ the node, not of the request. A scheduler reads a create's later settlement, and
 phase the create was sent in.
 
 One function classes every error before admission (verdict, fault, busy, capacity, request at fault, cancelled, expired,
-warm ceiling, snapshot not ready); an origin error names the one origin the node reads. A refusal from the runtime adapter
-or the catalog check is kept as a commit record until `not_after` plus 15 minutes, so a replay sees the same answer;
-capacity, busy and warm-ceiling refusals keep none, so a later delivery is judged again. A scheduler keeps shape and
+warm ceiling, snapshot not ready); an origin error names the one origin the node reads. A create refused before it was
+accepted keeps no record: a later delivery is judged again. One accepted and refused then is kept 15 minutes, so a replay
+sees the same answer, except for want of room, a place or warm stock. A scheduler keeps shape and
 subject memory at most 60 s.
 
 ## Invariants
@@ -291,24 +310,28 @@ subject memory at most 60 s.
 
 5. Host pressure ranks a node and never fences it.
 
-6. No offer is reserved while no scheduler subscribes.
+6. No offer is reserved for a scheduler with no channel.
 
-7. A start's host memory reservation lapses only after a reading taken after its guest ran, or after its VMM is reaped.
+7. A create answered `creating` holds its room: it is refused for want of room only where its start is charged more than
+its request said.
+
+8. A start's host memory reservation lapses only after a reading taken after its guest ran, or after its VMM is reaped.
 
 ## Failures
 
 | Failure | Behavior |
 |---|---|
-| The capacity check fails | The actor stops; the node serves running sandboxes and is a candidate for nothing |
+| The capacity check fails | The actor stops; the node reports itself as draining, serves running sandboxes and is a candidate for nothing |
 | Worker queue full | `node_busy` with a retry, no record |
 | A template's pull refused, or every pull of its origin taken | The create is refused with the pull's answer about the origin; every create that waited hears the same |
 | Remote process down | A start that needs a backing is a fault; the inventory states the withdrawn backends |
 | A worker panics before admission; after admission | `node_fault`; the create fails as `ambiguous` |
-| Daemon restart | Offers and tickets disappear; a query finds a create by its durable row |
+| Daemon restart | Offers, tickets and accepted creates with no row disappear; a query finds a create by its durable row, and answers that it has none otherwise |
+| A scheduler goes away | Its creates run to their end and are kept for its query; its offers go back at once |
 | Host memory below the floor, or reserved by earlier starts | Creates, restores, warm builds and offers refused as retryable capacity |
 | Restore gate full | Retryable capacity, no record |
 | The starts lane full | The start waits: a placed create on its worker, any other on the async side holding no thread; nothing is refused |
-| A placement channel's frames queue full | The node ends the channel; the scheduler reattaches and asks for each create it has no end of; the node answers from its record for 15 minutes ([contracts/placement.md](../contracts/placement.md#the-channel)) |
+| A placement channel's frames queue full | The node ends the channel; the scheduler reattaches and asks for each create it has no end of; the node answers from its row or its record ([contracts/placement.md](../contracts/placement.md#the-channel)) |
 | The ledger has no room | Retryable capacity; the refusal's detail names the resource that is short (sandboxes, vCPU, memory or disk), what was asked and what is left |
 
 ## Settings

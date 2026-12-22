@@ -15,21 +15,51 @@ fn catalog() -> Arc<CatalogIndex> {
 
 fn snapshot(catalog: &CatalogIndex, tenants: &[(TenantId, Charge)]) -> StateSnapshot {
     let mut total = Charge::ZERO;
-    let mut held = BTreeMap::new();
-    for (tenant, charge) in tenants {
+    for (_, charge) in tenants {
         total = total.checked_add(charge).unwrap();
-        held.insert(*tenant, catalog.occupancy(charge).unwrap());
     }
     StateSnapshot {
-        committed: catalog.occupancy(&total).unwrap(),
-        tenants: held,
-        pressure: facts::Pressure::Normal as i32,
-        draining: false,
-        drain_progress: facts::DrainProgress::Open as i32,
-        running: tenants.len() as u64,
-        paused: 0,
-        inflight: 0,
+        totals: facts::StateTotals {
+            capacity_revision: 1,
+            committed: Some(wire_occupancy(&catalog.occupancy(&total).unwrap())),
+            offered: Some(wire_occupancy(&[])),
+            ..facts::StateTotals::default()
+        },
+        tenants: Tenants::next(&Arc::default(), tenants, catalog).unwrap(),
+        host: facts::HostState {
+            pressure: facts::Pressure::Normal as i32,
+            drain_progress: facts::DrainProgress::Open as i32,
+            ..facts::HostState::default()
+        },
+        counts: facts::SandboxCounts {
+            running: tenants.len() as u64,
+            ..facts::SandboxCounts::default()
+        },
         ..StateSnapshot::default()
+    }
+}
+
+/// Publishes snapshots as the node does: the sequence of the state rises with a change.
+#[derive(Default)]
+struct States(Option<Published>);
+
+impl States {
+    fn publish(&mut self, snapshot: StateSnapshot) -> Published {
+        let (state_seq, beat_seq) = self
+            .0
+            .as_ref()
+            .map_or((0, 0), |last| (last.state_seq, last.beat_seq));
+        let same = self
+            .0
+            .as_ref()
+            .is_some_and(|last| *last.snapshot == snapshot);
+        let published = Published {
+            snapshot: Arc::new(snapshot),
+            state_seq: state_seq + u64::from(!same),
+            beat_seq: beat_seq + 1,
+        };
+        self.0 = Some(published.clone());
+        published
     }
 }
 
@@ -89,43 +119,40 @@ fn a_charge_occupies_the_catalog_by_ordinal_in_its_units() {
 }
 
 #[test]
-fn the_publisher_moves_its_sequences_only_with_the_state() {
+fn a_tenant_that_holds_what_it_held_is_the_same_entry_and_an_equal_set_the_same_value() {
     let catalog = catalog();
-    let publisher = StatePublisher::default();
-    let first = publisher.publish(snapshot(&catalog, &[]));
-    assert_eq!(
-        (first.state_seq, first.capacity_revision, first.beat_seq),
-        (1, 1, 1)
-    );
-    let same = publisher.publish(snapshot(&catalog, &[]));
-    assert_eq!(
-        (same.state_seq, same.capacity_revision, same.beat_seq),
-        (1, 1, 2)
-    );
-    let mut drained = snapshot(&catalog, &[]);
-    drained.draining = true;
-    let host = publisher.publish(drained);
-    assert_eq!(
-        (host.state_seq, host.capacity_revision),
-        (2, 1),
-        "the host is not capacity"
-    );
-    let more = publisher.publish(snapshot(
+    let one = Charge::new(1, 1_000, 256, 1_024, 0);
+    let two = Charge::new(1, 2_000, 512, 1_024, 0);
+    let first = Tenants::next(
+        &Arc::default(),
+        &[(tenant(0), one), (tenant(1), two)],
         &catalog,
-        &[(tenant(0), Charge::new(1, 1_000, 256, 1, 0))],
+    )
+    .unwrap();
+    let same = Tenants::next(&first, &[(tenant(0), one), (tenant(1), two)], &catalog).unwrap();
+    assert!(Arc::ptr_eq(&first, &same));
+    let moved = Tenants::next(&first, &[(tenant(0), one), (tenant(2), two)], &catalog).unwrap();
+    assert!(Arc::ptr_eq(
+        &first.held[&tenant(0)].held,
+        &moved.held[&tenant(0)].held
     ));
-    assert_eq!((more.state_seq, more.capacity_revision), (3, 2));
-    assert_eq!(publisher.capacity_revision(), 2);
+    // The digest is of what is held, however the set came to be.
+    let afresh = Tenants::next(
+        &Arc::default(),
+        &[(tenant(2), two), (tenant(0), one)],
+        &catalog,
+    )
+    .unwrap();
+    assert_eq!(moved, afresh);
+    let empty = Tenants::next(&moved, &[], &catalog).unwrap();
+    assert_eq!(*empty, Tenants::default());
 }
 
 #[test]
 fn full_and_change_reports_apply_with_matching_digests() {
     let catalog = catalog();
-    let publisher = StatePublisher::default();
-    let mut encoder = StateEncoder::new(
-        ALL.iter().map(|section| *section as i32),
-        Arc::clone(&catalog),
-    );
+    let mut publisher = States::default();
+    let mut encoder = StateEncoder::new(ALL.iter().map(|section| *section as i32));
     let mut ordinals = TenantOrdinals::default();
     let mut reader = Reader::new(&catalog);
     let one = Charge::new(1, 1_000, 256, 1_024, 0);
@@ -197,8 +224,8 @@ fn full_and_change_reports_apply_with_matching_digests() {
 #[test]
 fn the_host_section_reports_degraded_traffic_and_its_return() {
     let catalog = catalog();
-    let publisher = StatePublisher::default();
-    let mut encoder = StateEncoder::new([facts::StateSection::Host as i32], Arc::clone(&catalog));
+    let mut publisher = States::default();
+    let mut encoder = StateEncoder::new([facts::StateSection::Host as i32]);
     let mut ordinals = TenantOrdinals::default();
     let first = encoder
         .report(
@@ -209,7 +236,7 @@ fn the_host_section_reports_degraded_traffic_and_its_return() {
         .unwrap();
     assert!(first.host.is_some_and(|host| !host.traffic_degraded));
     let mut degraded = snapshot(&catalog, &[]);
-    degraded.traffic_degraded = true;
+    degraded.host.traffic_degraded = true;
     let change = encoder
         .report(&publisher.publish(degraded), false, &mut ordinals)
         .unwrap();
@@ -230,8 +257,8 @@ fn the_host_section_reports_degraded_traffic_and_its_return() {
 #[test]
 fn a_reader_reads_only_its_sections() {
     let catalog = catalog();
-    let publisher = StatePublisher::default();
-    let mut encoder = StateEncoder::new([facts::StateSection::Host as i32], Arc::clone(&catalog));
+    let mut publisher = States::default();
+    let mut encoder = StateEncoder::new([facts::StateSection::Host as i32]);
     let report = encoder
         .report(
             &publisher.publish(snapshot(
@@ -285,45 +312,49 @@ fn holdings(revision: u64, templates: &[(&str, u8)]) -> Option<Arc<Holdings>> {
     }))
 }
 
-fn warm(entries: &[(TenantId, &str, u64, u64)]) -> BTreeMap<(TenantId, String), WarmCount> {
-    entries
-        .iter()
-        .map(|(tenant, key, ready, creating)| {
-            (
-                (*tenant, (*key).to_owned()),
-                WarmCount {
-                    ready: *ready,
-                    creating: *creating,
-                    oldest_ready_age_secs: (*ready > 0).then_some(7),
-                },
-            )
-        })
-        .collect()
+fn warm(entries: &[(TenantId, &str, u64, u64)]) -> Arc<Warm> {
+    Arc::new(Warm::of(
+        entries
+            .iter()
+            .map(|(tenant, key, ready, creating)| {
+                (
+                    (*tenant, (*key).to_owned()),
+                    WarmCount {
+                        ready: *ready,
+                        creating: *creating,
+                        oldest_ready_age_secs: (*ready > 0).then_some(7),
+                    },
+                )
+            })
+            .collect(),
+    ))
 }
 
 #[test]
 fn holdings_warm_stock_images_mounts_and_offers_travel_and_apply() {
     let catalog = catalog();
-    let publisher = StatePublisher::default();
-    let mut encoder = StateEncoder::new(
-        ALL.iter().map(|section| *section as i32),
-        Arc::clone(&catalog),
-    );
+    let mut publisher = States::default();
+    let mut encoder = StateEncoder::new(ALL.iter().map(|section| *section as i32));
     let mut ordinals = TenantOrdinals::default();
     let mut reader = Reader::new(&catalog);
     let one = Charge::new(1, 1_000, 256, 1_024, 0);
     let mut first = snapshot(&catalog, &[(tenant(0), one)]);
-    first.offered = catalog.occupancy(&Charge::new(1, 500, 128, 0, 0)).unwrap();
-    first.queued_tickets = 2;
-    first.live_offers = 1;
-    first.queue_revision = 4;
-    first.holdings = holdings(0, &[("t0a1b2c3/base@1", 0), ("t0a1b2c3/py@2", 3)]);
-    first.warm = warm(&[(tenant(0), "base", 2, 1), (tenant(1), "py", 0, 1)]);
-    first.images = vec![(
+    let offered = catalog.occupancy(&Charge::new(1, 500, 128, 0, 0)).unwrap();
+    first.totals.offered = Some(wire_occupancy(&offered));
+    first.totals.queued_tickets = 2;
+    first.totals.live_offers = 1;
+    first.totals.queue_revision = 5;
+    let images = vec![(
         "art1-t0a1b2c3-0123456789abcdef0123456789abcdef".to_owned(),
         false,
     )];
-    first.mounts = vec![1, 0];
+    first.vitals = Arc::new(Vitals::of(
+        holdings(0, &[("t0a1b2c3/base@1", 0), ("t0a1b2c3/py@2", 3)]),
+        images.clone(),
+        vec![1, 0],
+        None,
+    ));
+    first.warm = warm(&[(tenant(0), "base", 2, 1), (tenant(1), "py", 0, 1)]);
     let full = encoder
         .report(&publisher.publish(first.clone()), false, &mut ordinals)
         .unwrap();
@@ -349,9 +380,13 @@ fn holdings_warm_stock_images_mounts_and_offers_travel_and_apply() {
 
     // A template is forgotten, one key's stock moves, another key appears and one leaves.
     let mut second = first.clone();
-    second.holdings = holdings(1, &[("t0a1b2c3/py@2", 3)]);
+    second.vitals = Arc::new(Vitals::of(
+        holdings(1, &[("t0a1b2c3/py@2", 3)]),
+        images,
+        vec![0, 0],
+        None,
+    ));
     second.warm = warm(&[(tenant(0), "base", 1, 0), (tenant(2), "go", 1, 0)]);
-    second.mounts = vec![0, 0];
     let change = encoder
         .report(&publisher.publish(second.clone()), false, &mut ordinals)
         .unwrap();
@@ -381,8 +416,8 @@ fn holdings_warm_stock_images_mounts_and_offers_travel_and_apply() {
 #[test]
 fn a_stream_s_warm_keys_start_again_with_each_full_report() {
     let catalog = catalog();
-    let publisher = StatePublisher::default();
-    let mut encoder = StateEncoder::new([facts::StateSection::Warm as i32], Arc::clone(&catalog));
+    let mut publisher = States::default();
+    let mut encoder = StateEncoder::new([facts::StateSection::Warm as i32]);
     let mut ordinals = TenantOrdinals::default();
     let mut state = snapshot(&catalog, &[]);
     state.warm = warm(&[(tenant(0), "base", 1, 0)]);
@@ -396,4 +431,97 @@ fn a_stream_s_warm_keys_start_again_with_each_full_report() {
         1,
         "a full report introduces its keys again"
     );
+}
+
+/// A small generator, so that a failure names its seed.
+struct Draw(u64);
+
+impl Draw {
+    fn below(&mut self, bound: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % bound
+    }
+}
+
+/// Whatever changes between two reports and however many states a slow stream passes over, its
+/// reader holds the state of the last report: every section's digest is checked as it applies.
+#[test]
+fn a_reader_follows_any_history_of_states_through_the_reports_it_gets() {
+    let catalog = catalog();
+    for seed in 1..=40u64 {
+        let mut draw = Draw(seed * 0x9e37_79b9);
+        let mut publisher = States::default();
+        let mut encoder = StateEncoder::new(ALL.iter().map(|section| *section as i32));
+        let mut ordinals = TenantOrdinals::default();
+        let mut reader = Reader::new(&catalog);
+        let mut held: BTreeMap<TenantId, Charge> = BTreeMap::new();
+        let mut stock: BTreeMap<(TenantId, String), WarmCount> = BTreeMap::new();
+        let mut state = snapshot(&catalog, &[]);
+        for step in 0..250u64 {
+            for _ in 0..=draw.below(3) {
+                let who = tenant(draw.below(12));
+                match draw.below(6) {
+                    0 => {
+                        held.remove(&who);
+                    }
+                    1 | 2 => {
+                        let cpus = 1 + draw.below(4);
+                        held.insert(who, Charge::new(1, cpus * 1_000, 256, 1, 0));
+                    }
+                    3 => {
+                        let key = format!("key-{}", draw.below(5));
+                        let count = WarmCount {
+                            ready: draw.below(3),
+                            creating: draw.below(2),
+                            oldest_ready_age_secs: None,
+                        };
+                        if count == WarmCount::default() {
+                            stock.remove(&(who, key));
+                        } else {
+                            stock.insert((who, key), count);
+                        }
+                    }
+                    4 => state.host.draining = !state.host.draining,
+                    _ => {
+                        state.vitals = Arc::new(Vitals::of(
+                            holdings(step, &[("a/b@1", 0)][..usize::from(draw.below(2) == 0)]),
+                            Vec::new(),
+                            vec![u32::try_from(draw.below(3)).unwrap()],
+                            None,
+                        ));
+                    }
+                }
+            }
+            let tenants: Vec<(TenantId, Charge)> =
+                held.iter().map(|(who, charge)| (*who, *charge)).collect();
+            let now = snapshot(&catalog, &tenants);
+            state.totals = now.totals;
+            state.totals.capacity_revision = step + 1;
+            state.tenants = Tenants::next(&state.tenants, &tenants, &catalog).unwrap();
+            state.warm = Arc::new(Warm::of(stock.clone()));
+            let published = publisher.publish(state.clone());
+            if draw.below(3) == 0 {
+                continue;
+            }
+            let full = draw.below(20) == 0;
+            let report = encoder.report(&published, full, &mut ordinals).unwrap();
+            reader.apply(&report);
+            assert_eq!(
+                reader.state.tenants().count(),
+                held.len(),
+                "seed {seed}, step {step}"
+            );
+            for (who, charge) in &held {
+                assert_eq!(
+                    reader.held(*who).unwrap().get("vcpu"),
+                    charge.to_resource_vector().unwrap().get("vcpu"),
+                    "seed {seed}, step {step}"
+                );
+            }
+            assert_eq!(reader.state.warm().count(), stock.len());
+            assert_eq!(reader.state.host().unwrap().draining, state.host.draining);
+        }
+    }
 }

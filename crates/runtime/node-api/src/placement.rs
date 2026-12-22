@@ -3,24 +3,28 @@
 //! - **The channel** (`PlacementChannel`): the scheduler's hello is checked (major, node,
 //!   incarnation, a non-zero stream epoch, at least one known section; a first frame that is not
 //!   a hello and a second hello end it), answered `hello_ack` with the same identity, the
-//!   inventory and a full state report. The node writes it from two queues: the frames queue
-//!   (one place for each create the node can have in flight and `event_capacity` places for
-//!   events; a frame that finds it full ends the channel) and the state queue (one report,
-//!   encoded from the newest state when its place frees; written after every 64 frames while
-//!   both hold something). A newer epoch of a scheduler instance replaces its channel.
-//! - **Creates** (`TryCreate`): checked in order (version; node and incarnation; a known
-//!   operation answers its record; `not_after`; domain; the drain; the workload and its shape;
-//!   a place among the creates the node holds, else `node_busy`), answered `creating`, run by a
-//!   placement worker in the starts lane, and settled to the replica that sent it
-//!   (`create_settled`). The end is kept 15 minutes for `QueryOperation`; a capacity, busy or
-//!   warm-ceiling refusal keeps none.
-//! - **Tickets and offers** ([`offers`]): a wait ticket is checked (node and incarnation, the
-//!   sender, `not_after`, the drain, its shape) and queued by the engine's placement actor,
-//!   which answers `ticket_ack`, promotes heads to ready offers and ends tickets
-//!   (`ticket_terminated`); the actor ticks every 100 ms. A create with an offer redeems the live
-//!   offer it names, then runs as a create whose admission takes the offer's room. A take runs
-//!   the engine's take of warm stock, of an offered sandbox where the request names one.
+//!   inventory and a full state report, in that order and before any other frame. From there
+//!   the frames go first, from their queue (one place for each create the node can have in
+//!   flight and `event_capacity` places for events; a frame that finds it full ends the
+//!   channel), and a report of the node's newest state where it moved, after at most 64 frames.
+//!   A newer epoch of a scheduler instance replaces its channel.
+//! - **Creates** (`TryCreate`): judged before the reply, in order: the version; the node and
+//!   incarnation; a known operation answers its record, where the request is the same;
+//!   `not_after`; the domain; the workload and its shape; the constraints; the size of the empty
+//!   node; the drain; the resources' meanings; a place among the creates the node holds, else
+//!   `node_busy`; and the room, with the host memory. `creating` is answered once the room is
+//!   held, with the capacity revision from which on the node's reports contain it. A placement
+//!   worker then runs the create in the starts lane and settles it to the replica that sent it
+//!   (`create_settled`). An end other than ready is kept 15 minutes; a ready create is known by
+//!   its row; a capacity, busy or warm-ceiling refusal keeps none.
+//! - **Tickets and offers** ([`offers`]): a wait ticket is judged as a create is and queued by
+//!   the engine's placement actor, which answers `ticket_ack`, promotes heads to ready offers
+//!   and ends tickets (`ticket_terminated`); the actor runs whenever the node's room moves, and
+//!   every 100 ms. A create with an offer redeems the live offer it names once nothing can
+//!   refuse it any more, then runs in the offer's room. A take runs the engine's take of warm
+//!   stock, of an offered sandbox where the request names one.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -30,28 +34,39 @@ use agentrun_fact_wire::node::v1 as facts;
 use agentrun_fact_wire::{FactPayload, compress};
 use agentrun_identity::{InstanceId, OperationId, SandboxId, SemanticDigest, TenantId};
 use agentrun_internal_api::models as internal;
-use agentrun_launch::{Refusal, RefusalCode, RefusalPhase, RefusalSubject};
-use agentrun_node::{CreateRefusal, EngineError, FenceReason, LaneKind, METRICS};
-use agentrun_node_store::NodeState;
+use agentrun_launch::{
+    Charge, PreAdmissionClass, Refusal, RefusalCode, RefusalPhase, RefusalSubject, SandboxDemand,
+};
+use agentrun_node::{
+    AcceptedCreate, CreateRefusal, Engine, EngineError, FenceReason, LaneKind, METRICS, OfferClaim,
+    PlacedCreate,
+};
+use agentrun_node_store::{NodeState, SandboxEntry};
 use agentrun_placement_wire::PLACEMENT;
 use agentrun_placement_wire::placement::v1 as wire;
 use agentrun_placement_wire::placement::v1::node_placement_server::NodePlacement;
+use agentrun_scheduling::{NodeSnapshot, Unmet, catalog_agrees, unmet_constraint};
 use agentrun_vmm_driver::Driver;
 use ahash::AHashMap;
 use parking_lot::Mutex;
+use prost::Message;
+use sha2::{Digest, Sha256};
 use snafu::ResultExt;
 use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::error::{NodeApiError, StoreSnafu};
-use crate::facts::{StateEncoder, TenantOrdinals, admit, sections, status_of};
-use crate::record::{created_record, disk_mib, served_from_of};
+use crate::facts::{State, StateEncoder, TenantOrdinals, admit, sections, status_of};
+use crate::record::{Owner, created_record, disk_mib, served_from_of};
 use crate::server::Shared;
 use crate::settings::PlacementBounds;
 use crate::start::{Attempt, WorkloadStart, workload_start};
 
+mod fetch;
 mod offers;
+
+use fetch::{Fetches, Missing};
 
 /// How long the end of a create is kept for a query.
 pub const COMMIT_REPLAY_TTL: Duration = Duration::from_secs(15 * 60);
@@ -70,37 +85,195 @@ const CHANNEL_OUT: usize = 64;
 
 const MIB: u64 = 1 << 20;
 
+/// What a placed create asks: a later delivery of its operation must ask the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Asked {
+    generation: u64,
+    /// The digest of the resources, their meanings, the constraints and the workload.
+    request: [u8; 32],
+    workload: SemanticDigest,
+}
+
+impl Asked {
+    fn of(
+        generation: u64,
+        resources: Option<&facts::ResourceVector>,
+        meanings: &[wire::ResourceMeaning],
+        constraints: Option<&wire::PlacementConstraints>,
+        workload: &[u8],
+    ) -> Self {
+        // The parts travel as one message, so each one's end is told.
+        let parts = wire::TryCreateRequest {
+            resource_request: resources.cloned(),
+            meanings: meanings.to_vec(),
+            constraints: constraints.cloned(),
+            ..wire::TryCreateRequest::default()
+        };
+        let workload = SemanticDigest::of_bytes(workload);
+        let mut hash = Sha256::new();
+        hash.update(workload.as_bytes());
+        hash.update(parts.encode_to_vec());
+        Asked {
+            generation,
+            request: hash.finalize().into(),
+            workload,
+        }
+    }
+
+    /// Why this request is no later delivery of the one the node `holds`, where it is not. One
+    /// of a later generation is: the operation has one create here.
+    fn differs_from(&self, holds: &Asked) -> Option<Refusal> {
+        if self.request != holds.request {
+            return Some(another_request());
+        }
+        (self.generation < holds.generation).then(|| {
+            Refusal::new(
+                RefusalCode::StaleGeneration,
+                "a create of a lower generation than the operation's",
+            )
+        })
+    }
+}
+
+fn another_request() -> Refusal {
+    Refusal::new(
+        RefusalCode::DuplicateConflict,
+        "the operation asked for another create here",
+    )
+}
+
 /// A kept end of a create.
 #[derive(Clone, Debug)]
 struct Kept {
-    reply: wire::CreateReply,
+    asked: Asked,
+    /// How it ended; none for a ready create, whose row says what became of it.
+    reply: Option<wire::CreateReply>,
+    /// Whether it replaced the application its restore brought, which no row says.
+    restarted: bool,
     until: Instant,
 }
 
-/// A create a placement worker holds.
+/// A create the node answered for and a placement worker runs.
 #[derive(Clone, Debug)]
 struct Holding {
+    asked: Asked,
     accepted: wire::CreateAccepted,
+    /// Whether the create replaces the application its restore brings.
+    restarts: bool,
+    /// Told when the create is cancelled: one that waits stops waiting.
+    cancelled: Arc<Notify>,
 }
 
-/// The state queue: one report, encoded when its place frees.
+/// The creates the node knows by their operation, beside its rows.
 #[derive(Debug, Default)]
-struct StateSlot {
-    wanted: Mutex<Option<bool>>,
-    notify: Notify,
+struct Records {
+    holding: AHashMap<OperationId, Holding>,
+    kept: AHashMap<OperationId, Kept>,
+    /// The kept ends, the first to go first: each is kept as long.
+    order: VecDeque<(Instant, OperationId)>,
 }
 
-impl StateSlot {
-    /// Asks for a report; `full` stays asked until one is written.
-    fn request(&self, full: bool) {
-        let mut wanted = self.wanted.lock();
-        *wanted = Some(wanted.unwrap_or(false) || full);
-        drop(wanted);
-        self.notify.notify_one();
+/// What the records say of an operation.
+#[derive(Clone, Debug)]
+struct Recorded {
+    asked: Asked,
+    /// The answer; none where the row of the create has it.
+    reply: Option<wire::CreateReply>,
+    restarted: bool,
+}
+
+impl Records {
+    fn find(&self, operation: &OperationId) -> Option<Recorded> {
+        if let Some(holding) = self.holding.get(operation) {
+            return Some(Recorded {
+                asked: holding.asked,
+                reply: Some(creating(operation, holding.accepted.clone())),
+                restarted: false,
+            });
+        }
+        self.kept.get(operation).map(|kept| Recorded {
+            asked: kept.asked,
+            reply: kept.reply.clone(),
+            restarted: kept.restarted,
+        })
     }
 
-    fn take(&self) -> Option<bool> {
-        self.wanted.lock().take()
+    /// Drops the ends kept their time.
+    fn expire(&mut self, now: Instant) {
+        while let Some((until, operation)) = self.order.front().copied()
+            && until <= now
+        {
+            self.order.pop_front();
+            if self
+                .kept
+                .get(&operation)
+                .is_some_and(|kept| kept.until <= now)
+            {
+                self.kept.remove(&operation);
+            }
+        }
+    }
+
+    /// Ends a create the node held, and keeps how it ended. A refusal for want of room, of a
+    /// place or of stock is not kept: the next delivery is judged again.
+    fn end(&mut self, operation: OperationId, reply: &wire::CreateReply, now: Instant) {
+        use wire::create_reply::Outcome;
+        let Some(holding) = self.holding.remove(&operation) else {
+            return;
+        };
+        let reply = match &reply.outcome {
+            Some(Outcome::Ready(_)) => None,
+            Some(Outcome::Rejected(rejection))
+                if matches!(
+                    wire::RejectionCode::try_from(rejection.code),
+                    Ok(wire::RejectionCode::CapacityUnavailable
+                        | wire::RejectionCode::NodeBusy
+                        | wire::RejectionCode::WarmCeiling)
+                ) =>
+            {
+                return;
+            }
+            _ => Some(reply.clone()),
+        };
+        let until = now + COMMIT_REPLAY_TTL;
+        self.order.push_back((until, operation));
+        self.kept.insert(
+            operation,
+            Kept {
+                asked: holding.asked,
+                reply,
+                restarted: holding.restarts,
+                until,
+            },
+        );
+    }
+}
+
+fn creating(operation: &OperationId, accepted: wire::CreateAccepted) -> wire::CreateReply {
+    wire::CreateReply {
+        operation_id: operation.to_string(),
+        outcome: Some(wire::create_reply::Outcome::Creating(accepted)),
+    }
+}
+
+/// One of the places for creates the node holds, given back when it is dropped.
+#[derive(Debug)]
+struct CreatePlace(Arc<AtomicUsize>);
+
+impl CreatePlace {
+    /// A place, where fewer than `limit` are taken.
+    fn take(held: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+        held.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |held| {
+            (held < limit).then_some(held + 1)
+        })
+        .ok()?;
+        Some(CreatePlace(Arc::clone(held)))
+    }
+}
+
+impl Drop for CreatePlace {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -109,8 +282,11 @@ impl StateSlot {
 struct Attached {
     epoch: u64,
     frames: mpsc::Sender<wire::node_frame::Payload>,
-    state: Arc<StateSlot>,
+    /// The scheduler asked for a full report.
+    full: Arc<AtomicBool>,
     ended: Arc<AtomicBool>,
+    /// Wakes the writer for `full` and `ended`.
+    woken: Arc<Notify>,
 }
 
 impl Attached {
@@ -125,9 +301,14 @@ impl Attached {
         }
     }
 
+    fn ask_full(&self) {
+        self.full.store(true, Ordering::SeqCst);
+        self.woken.notify_one();
+    }
+
     fn end(&self) {
         self.ended.store(true, Ordering::SeqCst);
-        self.state.notify.notify_one();
+        self.woken.notify_one();
     }
 }
 
@@ -135,71 +316,42 @@ impl Attached {
 #[derive(Debug)]
 pub(crate) struct PlacementState {
     bounds: PlacementBounds,
+    /// When this process began to serve.
+    since: Instant,
     channels: Mutex<AHashMap<String, Attached>>,
-    kept: Mutex<AHashMap<OperationId, Kept>>,
-    holding: Mutex<AHashMap<OperationId, Holding>>,
-    creates: AtomicUsize,
-    workers: Arc<Semaphore>,
-    /// Whether the placement actor's tick runs.
-    ticking: AtomicBool,
+    records: Mutex<Records>,
+    creates: Arc<AtomicUsize>,
+    workers: Semaphore,
+    fetches: Arc<Fetches>,
+    /// Whether the placement actor runs.
+    acting: AtomicBool,
 }
 
 impl PlacementState {
     pub(crate) fn new(bounds: PlacementBounds) -> Self {
         PlacementState {
             bounds,
+            since: Instant::now(),
             channels: Mutex::new(AHashMap::new()),
-            kept: Mutex::new(AHashMap::new()),
-            holding: Mutex::new(AHashMap::new()),
-            creates: AtomicUsize::new(0),
-            workers: Arc::new(Semaphore::new(bounds.workers.max(1))),
-            ticking: AtomicBool::new(false),
+            records: Mutex::new(Records::default()),
+            creates: Arc::new(AtomicUsize::new(0)),
+            workers: Semaphore::new(bounds.workers.max(1)),
+            fetches: Arc::default(),
+            acting: AtomicBool::new(false),
         }
-    }
-
-    /// Asks every attached channel for a report of the node's state at once.
-    pub(crate) fn report_now(&self) {
-        for attached in self.channels.lock().values() {
-            attached.state.request(false);
-        }
-    }
-
-    fn kept(&self, operation: &OperationId) -> Option<wire::CreateReply> {
-        let mut kept = self.kept.lock();
-        let now = Instant::now();
-        kept.retain(|_, entry| entry.until > now);
-        kept.get(operation).map(|entry| entry.reply.clone())
-    }
-
-    fn keep(&self, operation: OperationId, reply: &wire::CreateReply) {
-        if let Some(wire::create_reply::Outcome::Rejected(rejection)) = &reply.outcome {
-            let code = wire::RejectionCode::try_from(rejection.code).ok();
-            if matches!(
-                code,
-                Some(
-                    wire::RejectionCode::CapacityUnavailable
-                        | wire::RejectionCode::NodeBusy
-                        | wire::RejectionCode::WarmCeiling
-                )
-            ) {
-                return;
-            }
-        }
-        self.kept.lock().insert(
-            operation,
-            Kept {
-                reply: reply.clone(),
-                until: Instant::now() + COMMIT_REPLAY_TTL,
-            },
-        );
     }
 
     /// Pushes a settled create to the replica that sent it; a reply that already carried the
     /// end is never pushed.
     fn settle(&self, scheduler: &str, reply: wire::CreateReply) {
+        self.push(scheduler, wire::node_frame::Payload::CreateSettled(reply));
+    }
+
+    /// Queues a frame for `scheduler`, where its channel is attached.
+    fn push(&self, scheduler: &str, payload: wire::node_frame::Payload) {
         let attached = self.channels.lock().get(scheduler).cloned();
         if let Some(attached) = attached
-            && !attached.push(wire::node_frame::Payload::CreateSettled(reply))
+            && !attached.push(payload)
         {
             self.detach(scheduler, &attached);
         }
@@ -652,228 +804,662 @@ impl<D: Driver + 'static> PlacementServer<D> {
             .map_err(|error| Status::failed_precondition(error.to_string()))
     }
 
-    /// Checks a create before it is queued, as a direct create, answering its refusal in
-    /// `phase` (a create with an offer's own): its refusal, or the engine's create.
-    async fn check_create(
+    /// Decodes a judged create's workload and fetches the policies it names: the engine's
+    /// create.
+    async fn prepare(
         &self,
-        request: &wire::TryCreateRequest,
+        create: &Judged<'_>,
         operation: OperationId,
-        phase: RefusalPhase,
-    ) -> Result<WorkloadStart, wire::CreateReply> {
+    ) -> Result<WorkloadStart, NodeApiError> {
         let shared = &self.shared;
-        let op = request.operation_id.as_str();
-        let refuse =
-            |code: RefusalCode, detail: &str| rejected(op, Refusal::new(code, detail), phase);
-        if request.not_after_unix_ms != 0 && now_ms() > request.not_after_unix_ms {
-            return Err(refuse(
-                RefusalCode::RequestDeadlineExceeded,
-                "the create's not_after passed",
-            ));
-        }
-        if request.domain_id != shared.settings.domain_id {
-            return Err(rejected(
-                op,
-                Refusal::new(RefusalCode::NodeInfeasible, "another placement domain")
-                    .with_subject(RefusalSubject::Constraint("domain_id".to_owned())),
-                phase,
-            ));
-        }
-        if shared.engine.fence().has(FenceReason::Drain) {
-            return Err(refuse(RefusalCode::NodeDraining, "the node drains"));
-        }
-        if request.workload.is_empty() || request.workload.len() > WORKLOAD_MAX_BYTES {
-            return Err(refuse(
-                RefusalCode::InvalidRequest,
-                "a workload is 1 byte to 64 KiB",
-            ));
-        }
-        let workload: internal::NodeWorkload = crate::boundary::internal(&request.workload)
-            .map_err(|error| reply_of_error(op, &error, phase))?;
-        let Some(resources) = shape(request.resource_request.as_ref()) else {
-            return Err(refuse(
-                RefusalCode::InvalidRequest,
-                "a create asks for one sandbox, whole vCPUs and memory and disk in MiB",
-            ));
-        };
+        let mut workload: internal::NodeWorkload = crate::boundary::internal(create.workload)?;
         let tenant = TenantId::parse(&workload.tenant_id)
-            .map_err(|error| refuse(RefusalCode::InvalidRequest, &error.to_string()))?;
+            .map_err(|error| NodeApiError::invalid(error.to_string()))?;
         let identity = shared.engine.identity();
-        let sandbox =
-            SandboxId::create_attempt(tenant, operation, identity.instance(), identity.node_tag());
-        let mut workload = workload;
-        if request.budget_ms > 0 {
-            workload.budget_ms = workload.budget_ms.min(request.budget_ms);
+        if create.budget_ms > 0 {
+            workload.budget_ms = workload.budget_ms.min(create.budget_ms);
         }
-        let not_after_ms = (request.not_after_unix_ms != 0)
-            .then(|| i64::try_from(request.not_after_unix_ms).unwrap_or(i64::MAX));
         crate::start::ensure_policies(
             &shared.settings.native(),
             shared.settings.policy_sync.as_ref(),
             &tenant,
             &workload.network,
-            std::time::Duration::from_millis(workload.budget_ms),
+            Duration::from_millis(workload.budget_ms),
         )
-        .await
-        .map_err(|error| reply_of_error(op, &error, phase))?;
+        .await?;
         workload_start(
             &workload,
-            Some(&resources),
+            Some(&create.resources),
             Attempt {
-                sandbox,
+                sandbox: SandboxId::create_attempt(
+                    tenant,
+                    operation,
+                    identity.instance(),
+                    identity.node_tag(),
+                ),
                 placement_operation_id: Some(operation),
                 target_instance: Some(identity.instance()),
-                not_after_ms,
-                digest: SemanticDigest::of_bytes(&request.workload),
+                not_after_ms: (create.not_after_ms != 0)
+                    .then(|| i64::try_from(create.not_after_ms).unwrap_or(i64::MAX)),
+                digest: create.asked.workload,
             },
             shared.engine.settings().max_create_budget,
             shared.settings.native(),
         )
-        .map_err(|error| reply_of_error(op, &error, phase))
     }
 
-    /// The reply of an operation the node knows: its kept end, the create a worker holds, or
-    /// its durable row.
-    async fn known(
+    /// The reply of an operation the node knows, by its records or its row. `asked` is what a
+    /// create of it asks now, which the known one must have asked; a query asks nothing. A
+    /// create of an operation neither knows is new, or an earlier process's.
+    pub(crate) async fn known(
         &self,
         operation: OperationId,
-        text: &str,
+        asked: Option<(&Asked, RefusalPhase)>,
     ) -> Result<Option<wire::CreateReply>, Status> {
-        let placement = &self.shared.placement;
-        if let Some(reply) = placement.kept(&operation) {
+        let text = operation.to_string();
+        let recorded = self.shared.placement.records.lock().find(&operation);
+        if let (Some((asked, phase)), Some(recorded)) = (asked, &recorded)
+            && let Some(refusal) = asked.differs_from(&recorded.asked)
+        {
+            return Ok(Some(rejected(&text, refusal, phase)));
+        }
+        if let Some(Recorded {
+            reply: Some(reply), ..
+        }) = recorded
+        {
             return Ok(Some(reply));
         }
-        if let Some(holding) = placement.holding.lock().get(&operation).cloned() {
-            return Ok(Some(wire::CreateReply {
-                operation_id: text.to_owned(),
-                outcome: Some(wire::create_reply::Outcome::Creating(holding.accepted)),
-            }));
+        let placed = self.shared.engine.placed(&operation);
+        if placed.is_none() && recorded.is_none() && asked.is_some() {
+            return Ok(None);
         }
         let owner = self.shared.owner.clone();
-        let text = text.to_owned();
-        let capacity_revision = self.shared.publisher.capacity_revision();
+        let restarted = recorded.as_ref().is_some_and(|known| known.restarted);
+        let asked = asked
+            .filter(|_| recorded.is_none())
+            .map(|(asked, phase)| (asked.workload, phase));
         self.shared
             .run(LaneKind::Reads, move |engine| {
-                for shard in engine.store().shards() {
-                    let Some(row) = shard
-                        .read(|view| view.row_by_placement(&operation))
-                        .context(StoreSnafu)?
-                    else {
-                        continue;
-                    };
-                    let view = engine.get(row.sandbox_id)?;
-                    // The row keeps no word of a replaced application: a replay answers it
-                    // restored.
-                    let record = created_record(&view, &owner, disk_mib(engine, &view), false)?;
-                    let accepted = wire::CreateAccepted {
-                        node_operation_id: text.clone(),
-                        capacity_revision,
-                        served_from: served(served_from_of(&view)) as i32,
-                        sandbox_id: row.sandbox_id.to_string(),
-                        record: Vec::new(),
-                    };
-                    let outcome = match row.state {
-                        NodeState::Creating | NodeState::Restoring => {
-                            wire::create_reply::Outcome::Creating(accepted)
-                        }
-                        NodeState::Quarantined => {
-                            wire::create_reply::Outcome::Indeterminate(wire::CreateIndeterminate {})
-                        }
-                        NodeState::Ended => {
-                            let restart_end =
-                                if row.record.end_reason.as_deref() == Some("cancelled") {
-                                    shard
-                                        .read(|view| view.cancellation(&row.sandbox_id))
-                                        .context(StoreSnafu)?
-                                        .and_then(|cancel| cancel.ended)
-                                } else {
-                                    None
-                                };
-                            ended_outcome(&text, row.record.end_reason.as_deref(), restart_end)
-                        }
-                        _ => wire::create_reply::Outcome::Ready(wire::CreateAccepted {
-                            record: serde_json::to_vec(&record).unwrap_or_default(),
-                            ..accepted
-                        }),
-                    };
-                    return Ok(Some(wire::CreateReply {
-                        operation_id: text,
-                        outcome: Some(outcome),
-                    }));
+                let Some(row) = row_of(engine, &operation, placed)? else {
+                    return Ok(None);
+                };
+                if let Some((workload, phase)) = asked
+                    && row
+                        .record
+                        .create_digest
+                        .is_some_and(|digest| digest != workload)
+                {
+                    return Ok(Some(rejected(&text, another_request(), phase)));
                 }
-                Ok(None)
+                row_reply(engine, &owner, &text, &row, restarted).map(Some)
             })
             .await
             .map_err(|error| status_of(&error))
     }
 
-    /// Runs an admitted create on a placement worker and settles it.
-    fn run_create(
+    /// The answer of a create an earlier process of this incarnation ran and ended: its records
+    /// went with it, and its ended row is in no index. It is looked for while a later delivery
+    /// of such a create may still come.
+    async fn of_an_earlier_process(
         &self,
-        operation: OperationId,
-        text: String,
-        scheduler: String,
-        start: WorkloadStart,
-        offer: Option<OperationId>,
-    ) {
-        let shared = Arc::clone(&self.shared);
-        let resolver = shared.settings.resolver.clone();
-        tokio::spawn(async move {
-            let placement = &shared.placement;
-            let place = Arc::clone(&placement.workers).acquire_owned().await;
-            let owner = shared.owner.clone();
-            let capacity_revision = shared.publisher.capacity_revision();
-            let op = text.clone();
-            let restarted = start.options.restart_application;
-            let result = match place {
-                Ok(_place) => {
-                    shared
-                        .run(LaneKind::Starts, move |engine| {
-                            let outcome = crate::control::start_workload(
-                                engine,
-                                resolver.as_deref(),
-                                start,
-                                offer,
-                            )?;
-                            let view = &outcome.sandbox;
-                            let record =
-                                created_record(view, &owner, disk_mib(engine, view), restarted)?;
-                            Ok(wire::CreateReply {
-                                operation_id: op.clone(),
-                                outcome: Some(wire::create_reply::Outcome::Ready(
-                                    wire::CreateAccepted {
-                                        node_operation_id: op,
-                                        capacity_revision,
-                                        served_from: served(served_from_of(view)) as i32,
-                                        sandbox_id: view.sandbox_id().to_string(),
-                                        record: serde_json::to_vec(&record).context(
-                                            crate::error::EncodeSnafu { what: "a record" },
-                                        )?,
-                                    },
-                                )),
-                            })
-                        })
-                        .await
+        operation: &str,
+        create: &agentrun_node::CreateRequest,
+        phase: RefusalPhase,
+    ) -> Result<Option<wire::CreateReply>, Status> {
+        if self.shared.placement.since.elapsed() > COMMIT_REPLAY_TTL {
+            return Ok(None);
+        }
+        let owner = self.shared.owner.clone();
+        let (text, sandbox, digest) = (operation.to_owned(), create.sandbox_id, create.digest);
+        self.shared
+            .run(LaneKind::Reads, move |engine| {
+                let row = engine
+                    .store()
+                    .shard_for(&sandbox)
+                    .read(|view| view.row(&sandbox))
+                    .context(StoreSnafu)?;
+                let Some(row) = row else {
+                    return Ok(None);
+                };
+                if row.record.create_digest.is_some_and(|ran| ran != digest) {
+                    return Ok(Some(rejected(&text, another_request(), phase)));
                 }
-                Err(_) => Err(NodeApiError::refused(
-                    InternalCode::CapacityUnavailable,
-                    "the placement workers stopped",
-                )),
-            };
-            let phase = if offer.is_some() {
-                RefusalPhase::CreateWithOffer
-            } else {
-                RefusalPhase::DirectCreate
-            };
-            let reply = result.unwrap_or_else(|error| reply_of_error(&text, &error, phase));
-            if let Some(offer) = offer {
-                shared.actor.create_ended(&offer);
+                row_reply(engine, &owner, &text, &row, false).map(Some)
+            })
+            .await
+            .map_err(|error| status_of(&error))
+    }
+
+    /// Answers a create, direct or with the offer `claim` names.
+    async fn answer_create(
+        &self,
+        parts: Parts<'_>,
+        claim: Option<OfferClaim>,
+    ) -> Result<wire::CreateReply, Status> {
+        let received = Instant::now();
+        let shared = &self.shared;
+        let text = parts.operation_id;
+        let phase = if claim.is_some() {
+            RefusalPhase::CreateWithOffer
+        } else {
+            RefusalPhase::DirectCreate
+        };
+        let refuse = |refusal: Refusal| Ok(rejected(text, refusal, phase));
+        let Ok(operation) = OperationId::parse(text) else {
+            return refuse(Refusal::new(
+                RefusalCode::InvalidRequest,
+                "an operation ID that does not parse",
+            ));
+        };
+        // The incarnation is checked before the operation's record: a create of another
+        // incarnation is refused and keeps no record.
+        if !self.ours(parts.node_id, parts.instance_uid) {
+            return refuse(Refusal::new(
+                RefusalCode::NodeIncarnationMismatch,
+                "the create names another node or incarnation",
+            ));
+        }
+        let asked = Asked::of(
+            parts.generation,
+            parts.request.resources,
+            parts.request.meanings,
+            parts.request.constraints,
+            parts.workload,
+        );
+        if let Some(reply) = self.known(operation, Some((&asked, phase))).await? {
+            return Ok(reply);
+        }
+        let state = shared.state().await.map_err(|error| status_of(&error))?;
+        // A refusal before the queue keeps no record: the next delivery is judged again. The
+        // ends of queued creates are kept.
+        let judged = match judge_create(shared, &state.traits, &parts, asked) {
+            Ok(judged) => judged,
+            Err(refusal) => {
+                let revision = state.traits.holdings_revision;
+                return Ok(judged_at(rejected(text, refusal, phase), revision));
             }
-            placement.keep(operation, &reply);
-            placement.holding.lock().remove(&operation);
-            placement.creates.fetch_sub(1, Ordering::SeqCst);
+        };
+        let start = match self.prepare(&judged, operation).await {
+            Ok(start) => start,
+            Err(error) => return Ok(reply_of_error(text, &error, phase)),
+        };
+        if let Some(reply) = self
+            .of_an_earlier_process(text, &start.create, phase)
+            .await?
+        {
+            return Ok(reply);
+        }
+        // An offer promised the create its place with its room.
+        let limit = if claim.is_some() {
+            usize::MAX
+        } else {
+            shared.placement.bounds.creates()
+        };
+        let Some(place) = CreatePlace::take(&shared.placement.creates, limit) else {
+            return refuse(Refusal::busy(
+                "every placement worker and queue place is taken",
+                BUSY_RETRY_AFTER_MS,
+            ));
+        };
+        let cancelled = Arc::new(Notify::new());
+        let held = {
+            let mut records = shared.placement.records.lock();
+            // Another delivery of the operation may have come this far first.
+            if records.find(&operation).is_some() || shared.engine.placed(&operation).is_some() {
+                None
+            } else {
+                let accepted = match &claim {
+                    Some(claim) => shared.actor.redeem(claim, Instant::now()),
+                    None => shared.engine.accept_create(&PlacedCreate {
+                        operation,
+                        tenant: start.create.sandbox_id.tenant(),
+                        charge: judged.charge,
+                        guest_mib: judged.resources.mem_mib,
+                        class: start.create.class,
+                        builds_stock: start.warm.is_some(),
+                    }),
+                };
+                let accepted = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(refusal) => return refuse(refusal),
+                };
+                let answer = wire::CreateAccepted {
+                    node_operation_id: text.to_owned(),
+                    capacity_revision: accepted.revision(),
+                    served_from: match start.create.source {
+                        agentrun_node::StartSource::Template { .. } => wire::ServedFrom::Template,
+                        agentrun_node::StartSource::Checkpoint { .. }
+                        | agentrun_node::StartSource::Startup { .. } => wire::ServedFrom::Snapshot,
+                    } as i32,
+                    sandbox_id: start.create.sandbox_id.to_string(),
+                    record: Vec::new(),
+                };
+                records.holding.insert(
+                    operation,
+                    Holding {
+                        asked,
+                        accepted: answer.clone(),
+                        restarts: start.options.restart_application,
+                        cancelled: Arc::clone(&cancelled),
+                    },
+                );
+                Some((accepted, answer))
+            }
+        };
+        let Some((accepted, answer)) = held else {
+            drop(place);
+            return Ok(self
+                .known(operation, Some((&asked, phase)))
+                .await?
+                .unwrap_or_else(|| indeterminate(text)));
+        };
+        offers::run_actor(shared);
+        self.run_create(
+            Run {
+                operation,
+                scheduler: parts.scheduler_instance_id.to_owned(),
+                start,
+                accepted: Arc::new(accepted),
+                phase,
+                received,
+                cancelled,
+            },
+            place,
+        );
+        Ok(creating(&operation, answer))
+    }
+
+    /// Runs an accepted create on a placement worker and settles it. The task is nobody's
+    /// call: a scheduler that goes away ends neither the create nor what it holds.
+    fn run_create(&self, run: Run<D>, place: CreatePlace) {
+        let shared = Arc::clone(&self.shared);
+        tokio::spawn(async move {
+            let (operation, phase) = (run.operation, run.phase);
+            let scheduler = run.scheduler.clone();
+            let reply = match started(&shared, run).await {
+                Ok(reply) => *reply,
+                Err(error) => reply_of_error(&operation.to_string(), &error, phase),
+            };
+            let placement = &shared.placement;
+            placement
+                .records
+                .lock()
+                .end(operation, &reply, Instant::now());
+            drop(place);
             placement.settle(&scheduler, reply);
         });
     }
+}
+
+/// An accepted create on its way to a worker.
+struct Run<D: Driver + 'static> {
+    operation: OperationId,
+    scheduler: String,
+    start: WorkloadStart,
+    accepted: Arc<AcceptedCreate<D>>,
+    phase: RefusalPhase,
+    received: Instant,
+    cancelled: Arc<Notify>,
+}
+
+/// What `wait` answers, or the refusal of a create cancelled meanwhile. A start that runs in a
+/// lane is not left so: the engine's own cancel ends it.
+async fn unless_cancelled<T>(
+    cancelled: &Notify,
+    wait: impl Future<Output = T>,
+) -> Result<T, Arc<NodeApiError>> {
+    tokio::select! {
+        answer = wait => Ok(answer),
+        () = cancelled.notified() => Err(Arc::new(NodeApiError::from(EngineError::Refused {
+            refusal: Refusal::new(RefusalCode::CreateCancelled, "cancelled before its start"),
+            location: snafu::location!(),
+        }))),
+    }
+}
+
+/// Runs an accepted create to its reply. A worker that finds the node lacks what the start names
+/// gives it back, and the start waits for the fetch with no worker.
+async fn started<D: Driver + 'static>(
+    shared: &Arc<Shared<D>>,
+    run: Run<D>,
+) -> Result<Box<wire::CreateReply>, Arc<NodeApiError>> {
+    let budget = run.start.create.budget;
+    let mut start = run.start;
+    let mut fetched = false;
+    loop {
+        let missing = {
+            let worker = shared.placement.workers.acquire();
+            let _worker = unless_cancelled(&run.cancelled, worker).await?;
+            let task = Arc::clone(shared);
+            let accepted = Arc::clone(&run.accepted);
+            let (operation, received) = (run.operation.to_string(), run.received);
+            let mut asked = start.clone();
+            let ran = shared.run(LaneKind::Starts, move |engine| {
+                asked.create.budget = budget.saturating_sub(received.elapsed());
+                start_accepted(&task, engine, &operation, asked, &accepted, fetched)
+            });
+            match ran.await.map_err(Arc::new)? {
+                Step::Done(reply) => return Ok(reply),
+                Step::Lacks(missing) => missing,
+            }
+        };
+        fetched = true;
+        let left = budget.saturating_sub(run.received.elapsed());
+        let fetch = fetch::fetch(shared, &mut start, missing, left);
+        unless_cancelled(&run.cancelled, fetch).await??;
+    }
+}
+
+/// How far a worker brought a create.
+enum Step {
+    /// To its end.
+    Done(Box<wire::CreateReply>),
+    /// It starts once the node holds this.
+    Lacks(Missing),
+}
+
+/// Starts an accepted create in the room held for it, unless it lacks what was not `fetched`
+/// yet.
+fn start_accepted<D: Driver + 'static>(
+    shared: &Shared<D>,
+    engine: &Engine<D>,
+    operation: &str,
+    start: WorkloadStart,
+    accepted: &AcceptedCreate<D>,
+    fetched: bool,
+) -> Result<Step, NodeApiError> {
+    if start.create.budget.is_zero() {
+        return Err(NodeApiError::from(EngineError::Refused {
+            refusal: Refusal::classify(
+                PreAdmissionClass::Expired,
+                "the create waited its whole budget for a worker",
+            ),
+            location: snafu::location!(),
+        }));
+    }
+    if !fetched && let Some(missing) = fetch::missing(engine, &start) {
+        return Ok(Step::Lacks(missing));
+    }
+    let owner = &shared.owner;
+    let restarted = start.options.restart_application;
+    let resolver = shared.settings.resolver.as_deref();
+    let outcome = crate::control::start_workload(engine, resolver, start)?;
+    let view = &outcome.sandbox;
+    let record = created_record(view, owner, disk_mib(engine, view), restarted)?;
+    Ok(Step::Done(Box::new(wire::CreateReply {
+        operation_id: operation.to_owned(),
+        outcome: Some(wire::create_reply::Outcome::Ready(wire::CreateAccepted {
+            node_operation_id: operation.to_owned(),
+            capacity_revision: accepted.revision(),
+            served_from: served(served_from_of(view)) as i32,
+            sandbox_id: view.sandbox_id().to_string(),
+            record: serde_json::to_vec(&record)
+                .context(crate::error::EncodeSnafu { what: "a record" })?,
+        })),
+    })))
+}
+
+/// The row a placement operation created: the one of `placed`, or else the one a search of
+/// every shard finds, which reads ended rows too.
+fn row_of<D: Driver + 'static>(
+    engine: &Engine<D>,
+    operation: &OperationId,
+    placed: Option<SandboxId>,
+) -> Result<Option<SandboxEntry>, NodeApiError> {
+    if let Some(sandbox) = placed {
+        return engine
+            .store()
+            .shard_for(&sandbox)
+            .read(|view| view.row(&sandbox))
+            .context(StoreSnafu);
+    }
+    for shard in engine.store().shards() {
+        let row = shard
+            .read(|view| view.row_by_placement(operation))
+            .context(StoreSnafu)?;
+        if row.is_some() {
+            return Ok(row);
+        }
+    }
+    Ok(None)
+}
+
+/// The reply of the create that made `row`, as the row stands now. No row says whether the
+/// create `restarted` the application its restore brought: a process that did not run it answers
+/// it restored.
+fn row_reply<D: Driver + 'static>(
+    engine: &Engine<D>,
+    owner: &Owner,
+    text: &str,
+    row: &SandboxEntry,
+    restarted: bool,
+) -> Result<wire::CreateReply, NodeApiError> {
+    use wire::create_reply::Outcome;
+    let view = engine.get(row.sandbox_id)?;
+    let accepted = wire::CreateAccepted {
+        node_operation_id: text.to_owned(),
+        capacity_revision: engine.capacity_revision(),
+        served_from: served(served_from_of(&view)) as i32,
+        sandbox_id: row.sandbox_id.to_string(),
+        record: Vec::new(),
+    };
+    let outcome = match row.state {
+        NodeState::Creating | NodeState::Restoring => Outcome::Creating(accepted),
+        NodeState::Quarantined => Outcome::Indeterminate(wire::CreateIndeterminate {}),
+        NodeState::Ended => {
+            let restart_end = if row.record.end_reason.as_deref() == Some("cancelled") {
+                engine
+                    .store()
+                    .shard_for(&row.sandbox_id)
+                    .read(|view| view.cancellation(&row.sandbox_id))
+                    .context(StoreSnafu)?
+                    .and_then(|cancel| cancel.ended)
+            } else {
+                None
+            };
+            ended_outcome(text, row.record.end_reason.as_deref(), restart_end)
+        }
+        _ => {
+            let record = created_record(&view, owner, disk_mib(engine, &view), restarted)?;
+            Outcome::Ready(wire::CreateAccepted {
+                record: serde_json::to_vec(&record)
+                    .context(crate::error::EncodeSnafu { what: "a record" })?,
+                ..accepted
+            })
+        }
+    };
+    Ok(wire::CreateReply {
+        operation_id: text.to_owned(),
+        outcome: Some(outcome),
+    })
+}
+
+/// What a create and a wait ticket ask of the node, as they travel.
+#[derive(Clone, Copy)]
+pub(crate) struct RequestParts<'a> {
+    pub(crate) domain_id: &'a str,
+    pub(crate) resources: Option<&'a facts::ResourceVector>,
+    pub(crate) meanings: &'a [wire::ResourceMeaning],
+    pub(crate) constraints: Option<&'a wire::PlacementConstraints>,
+}
+
+/// A create as it travels, direct or with an offer.
+struct Parts<'a> {
+    operation_id: &'a str,
+    node_id: &'a str,
+    instance_uid: &'a str,
+    generation: u64,
+    not_after_ms: u64,
+    request: RequestParts<'a>,
+    workload: &'a [u8],
+    scheduler_instance_id: &'a str,
+    budget_ms: u64,
+}
+
+/// A create the node could hold.
+struct Judged<'a> {
+    asked: Asked,
+    resources: internal::ResourceRequest,
+    charge: Charge,
+    workload: &'a [u8],
+    budget_ms: u64,
+    not_after_ms: u64,
+}
+
+fn judge_create<'a, D: Driver + 'static>(
+    shared: &Shared<D>,
+    traits: &NodeSnapshot,
+    parts: &Parts<'a>,
+    asked: Asked,
+) -> Result<Judged<'a>, Refusal> {
+    if shared.actor.stopped() {
+        return Err(Refusal::new(
+            RefusalCode::NodeFault,
+            "the node's placement stopped",
+        ));
+    }
+    if parts.not_after_ms != 0 && now_ms() > parts.not_after_ms {
+        return Err(Refusal::new(
+            RefusalCode::RequestDeadlineExceeded,
+            "the create's not_after passed",
+        ));
+    }
+    if parts.workload.is_empty() || parts.workload.len() > WORKLOAD_MAX_BYTES {
+        return Err(Refusal::new(
+            RefusalCode::InvalidRequest,
+            "a workload is 1 byte to 64 KiB",
+        ));
+    }
+    let (resources, charge) = judge(shared, traits, &parts.request)?;
+    Ok(Judged {
+        asked,
+        resources,
+        charge,
+        workload: parts.workload,
+        budget_ms: parts.budget_ms,
+        not_after_ms: parts.not_after_ms,
+    })
+}
+
+/// Judges what a create or a ticket asks by what the node is, whatever its room: the resources
+/// and the charge of its row, or the first reason the node could not hold it even empty and
+/// open.
+pub(crate) fn judge<D: Driver + 'static>(
+    shared: &Shared<D>,
+    traits: &NodeSnapshot,
+    request: &RequestParts<'_>,
+) -> Result<(internal::ResourceRequest, Charge), Refusal> {
+    let refuse = |code: RefusalCode, detail: String| Err(Refusal::new(code, detail));
+    if request.domain_id != shared.settings.domain_id {
+        return refuse(
+            RefusalCode::SenderMismatch,
+            format!("the sender places in the domain {:?}", request.domain_id),
+        );
+    }
+    let Some(resources) = shape(request.resources) else {
+        return refuse(
+            RefusalCode::InvalidRequest,
+            "a create asks for one sandbox, whole vCPUs and memory and disk in MiB".to_owned(),
+        );
+    };
+    let constraints = agentrun_placement_wire::convert::constraints(request.constraints)
+        .map_err(|error| Refusal::new(RefusalCode::InvalidRequest, error.to_string()))?;
+    let template = constraints.template.as_ref().map(ToString::to_string);
+    if let Some(unmet) = unmet_constraint(traits, &constraints, template.as_deref()) {
+        return Err(unmet_refusal(unmet));
+    }
+    // A networked create's row holds a network slot, and only a node with a native network
+    // gives its row a network.
+    let native_network = shared.settings.native_network && network_slots(request.resources) > 0;
+    let charge = shared
+        .engine
+        .settings()
+        .charge_policy
+        .running(&SandboxDemand {
+            vcpus: resources.vcpus,
+            memory_mib: resources.mem_mib,
+            disk_mib: resources.disk_mib,
+            scratch_mib: 0,
+            native_network,
+        })
+        .map_err(|error| Refusal::new(RefusalCode::InvalidRequest, error.to_string()))?;
+    shared.engine.fits_empty(&charge)?;
+    if shared.engine.fence().has(FenceReason::Drain) {
+        return refuse(RefusalCode::NodeDraining, "the node drains".to_owned());
+    }
+    let meanings = request
+        .meanings
+        .iter()
+        .map(agentrun_placement_wire::convert::meaning)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| Refusal::new(RefusalCode::InvalidRequest, error.to_string()))?;
+    if !catalog_agrees(&traits.catalog, &meanings) {
+        return refuse(
+            RefusalCode::CatalogIncompatible,
+            "a resource the node reads differently".to_owned(),
+        );
+    }
+    Ok((resources, charge))
+}
+
+/// The refusal of a constraint the node does not meet, naming it.
+fn unmet_refusal(unmet: Unmet<'_>) -> Refusal {
+    let first = |names: &[String]| names.first().cloned().unwrap_or_default();
+    let (subject, detail) = match unmet {
+        Unmet::Pinned => (
+            RefusalSubject::Constraint("pinned_node_id".to_owned()),
+            "the create is pinned to another node",
+        ),
+        Unmet::Kind(_) => (
+            RefusalSubject::Constraint("virt".to_owned()),
+            "the node is of another kind",
+        ),
+        Unmet::Capability(name) => (
+            RefusalSubject::Constraint(name.to_owned()),
+            "a capability the node does not have",
+        ),
+        Unmet::CpuTemplate(name) => (
+            RefusalSubject::CpuTemplate(name.to_owned()),
+            "a CPU template the node does not run",
+        ),
+        Unmet::RestoreFormat(format) => (
+            RefusalSubject::RestoreFormat(format.family.clone()),
+            "a restore format the node does not read",
+        ),
+        Unmet::Template(name) => (
+            RefusalSubject::Template(name.to_owned()),
+            "a template the node does not hold",
+        ),
+        Unmet::Origin(name) => (
+            RefusalSubject::Origin(name.to_owned()),
+            "an origin the node does not read",
+        ),
+        Unmet::MemoryBackends(names, _) => (
+            RefusalSubject::MemoryBackend(first(names)),
+            "a memory backend the node does not serve now",
+        ),
+        Unmet::RootRealizations(names, _) => (
+            RefusalSubject::RootRealization(first(names)),
+            "a root realization the node does not serve now",
+        ),
+        Unmet::AgentWire(_) => (
+            RefusalSubject::Constraint("agent_wire_major".to_owned()),
+            "an agent wire the node does not restore",
+        ),
+        Unmet::MountProvider(name) => (
+            RefusalSubject::MountProvider(name.to_owned()),
+            "live mounts the node cannot hold",
+        ),
+    };
+    Refusal::new(RefusalCode::NodeInfeasible, detail).with_subject(subject)
+}
+
+/// `reply` with the holdings revision its refusal was judged at.
+fn judged_at(mut reply: wire::CreateReply, holdings_revision: u64) -> wire::CreateReply {
+    if let Some(wire::create_reply::Outcome::Rejected(rejection)) = &mut reply.outcome {
+        rejection.holdings_revision = holdings_revision;
+    }
+    reply
 }
 
 type ChannelStream = std::pin::Pin<Box<ReceiverStream<Result<wire::NodeFrame, Status>>>>;
@@ -907,17 +1493,24 @@ impl<D: Driver + 'static> NodePlacement for PlacementServer<D> {
         agentrun_identity::SchedulerInstanceId::parse(&hello.scheduler_instance_id)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let sections = sections(&hello.sections)?;
-        let bounds = self.shared.placement.bounds;
-        let (frames, frames_out) = mpsc::channel(bounds.frames());
+        // Everything that can fail or wait is done before the channel is visible.
+        let state = self
+            .shared
+            .state()
+            .await
+            .map_err(|error| status_of(&error))?;
+        let (frames, frames_out) = mpsc::channel(self.shared.placement.bounds.frames());
         let attached = Attached {
             epoch: hello.stream_epoch,
             frames,
-            state: Arc::new(StateSlot::default()),
+            full: Arc::new(AtomicBool::new(false)),
             ended: Arc::new(AtomicBool::new(false)),
+            woken: Arc::new(Notify::new()),
         };
+        let scheduler = hello.scheduler_instance_id.clone();
         {
             let mut channels = self.shared.placement.channels.lock();
-            if let Some(held) = channels.get(&hello.scheduler_instance_id) {
+            if let Some(held) = channels.get(&scheduler) {
                 if held.epoch > hello.stream_epoch {
                     return Err(Status::failed_precondition(
                         "an older stream epoch than the attached channel's",
@@ -925,55 +1518,41 @@ impl<D: Driver + 'static> NodePlacement for PlacementServer<D> {
                 }
                 held.end();
             }
-            channels.insert(hello.scheduler_instance_id.clone(), attached.clone());
+            channels.insert(scheduler.clone(), attached.clone());
         }
-        self.shared.actor.subscribe();
-        offers::ensure_ticker(&self.shared);
-        let scheduler = hello.scheduler_instance_id.clone();
-        attached.push(wire::node_frame::Payload::HelloAck(hello));
-        let inventory = self
-            .shared
-            .inventory()
-            .await
-            .map_err(|error| status_of(&error))?;
-        let sent_inventory = inventory.inventory_revision;
-        attached.push(inventory_payload(inventory)?);
-        attached.state.request(true);
+        self.shared.actor.subscribe(&scheduler);
+        offers::run_actor(&self.shared);
         let (out, receiver) = mpsc::channel(CHANNEL_OUT);
-        let shared = Arc::clone(&self.shared);
-        let reader_attached = attached.clone();
-        let reader_shared = Arc::clone(&self.shared);
-        let reader_scheduler = scheduler.clone();
         let last_sequence = first.sequence;
-        tokio::spawn(async move {
-            let ended = read_channel(
-                &reader_shared,
-                &reader_scheduler,
-                &reader_attached,
-                inbound,
-                last_sequence,
-            )
-            .await;
-            if let Err(status) = ended {
-                tracing::debug!(scheduler = %reader_scheduler, %status, "a placement channel ended");
+        tokio::spawn({
+            let (shared, scheduler, attached) = (
+                Arc::clone(&self.shared),
+                scheduler.clone(),
+                attached.clone(),
+            );
+            async move {
+                let ended =
+                    read_channel(&shared, &scheduler, &attached, inbound, last_sequence).await;
+                if let Err(status) = ended {
+                    tracing::debug!(%scheduler, %status, "a placement channel ended");
+                }
+                attached.end();
+                shared.placement.detach(&scheduler, &attached);
+                shared.actor.unsubscribe(&scheduler, Instant::now());
             }
-            reader_attached.end();
-            reader_shared
-                .placement
-                .detach(&reader_scheduler, &reader_attached);
-            let events = reader_shared.actor.unsubscribe();
-            offers::route(&reader_shared, events);
         });
+        let shared = Arc::clone(&self.shared);
         tokio::spawn(async move {
-            let ended = write_channel(
-                &shared,
-                sections,
-                &attached,
-                frames_out,
-                &out,
-                sent_inventory,
-            )
-            .await;
+            let writer = ChannelWriter {
+                out: &out,
+                sequence: 0,
+                encoder: StateEncoder::new(sections),
+                ordinals: TenantOrdinals::default(),
+                sent_inventory: None,
+            };
+            let ended = writer
+                .run(&shared, hello, state, &attached, frames_out)
+                .await;
             if let Err(status) = ended {
                 let _ = out.send(Err(status)).await;
             }
@@ -990,87 +1569,23 @@ impl<D: Driver + 'static> NodePlacement for PlacementServer<D> {
         admit(&self.shared, &request)?;
         let request = request.into_inner();
         Self::version(request.version.as_ref())?;
-        let text = request.operation_id.clone();
-        let Ok(operation) = OperationId::parse(&text) else {
-            return Ok(Response::new(rejected(
-                &text,
-                Refusal::new(
-                    RefusalCode::InvalidRequest,
-                    "an operation ID that does not parse",
-                ),
-                RefusalPhase::DirectCreate,
-            )));
-        };
-        // The incarnation is checked before the operation's record: a create of another
-        // incarnation is refused and keeps no record.
-        if !self.ours(&request.node_id, &request.instance_uid) {
-            return Ok(Response::new(rejected(
-                &text,
-                Refusal::new(
-                    RefusalCode::NodeIncarnationMismatch,
-                    "the create names another node or incarnation",
-                ),
-                RefusalPhase::DirectCreate,
-            )));
-        }
-        if let Some(reply) = self.known(operation, &text).await? {
-            return Ok(Response::new(reply));
-        }
-        // A refusal before the queue keeps no record: the next delivery is judged again. The
-        // ends of queued creates are kept.
-        let start = match self
-            .check_create(&request, operation, RefusalPhase::DirectCreate)
-            .await
-        {
-            Ok(start) => start,
-            Err(reply) => return Ok(Response::new(reply)),
-        };
-        let placement = &self.shared.placement;
-        let limit = placement.bounds.creates();
-        let admitted = placement
-            .creates
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |held| {
-                (held < limit).then_some(held + 1)
-            })
-            .is_ok();
-        if !admitted {
-            return Ok(Response::new(rejected(
-                &text,
-                Refusal::busy(
-                    "every placement worker and queue place is taken",
-                    BUSY_RETRY_AFTER_MS,
-                ),
-                RefusalPhase::DirectCreate,
-            )));
-        }
-        let accepted = wire::CreateAccepted {
-            node_operation_id: text.clone(),
-            capacity_revision: self.shared.publisher.capacity_revision(),
-            served_from: match start.create.source {
-                agentrun_node::StartSource::Template { .. } => wire::ServedFrom::Template,
-                agentrun_node::StartSource::Checkpoint { .. }
-                | agentrun_node::StartSource::Startup { .. } => wire::ServedFrom::Snapshot,
-            } as i32,
-            sandbox_id: start.create.sandbox_id.to_string(),
-            record: Vec::new(),
-        };
-        placement.holding.lock().insert(
-            operation,
-            Holding {
-                accepted: accepted.clone(),
+        let parts = Parts {
+            operation_id: &request.operation_id,
+            node_id: &request.node_id,
+            instance_uid: &request.instance_uid,
+            generation: request.generation,
+            not_after_ms: request.not_after_unix_ms,
+            request: RequestParts {
+                domain_id: &request.domain_id,
+                resources: request.resource_request.as_ref(),
+                meanings: &request.meanings,
+                constraints: request.constraints.as_ref(),
             },
-        );
-        self.run_create(
-            operation,
-            text.clone(),
-            request.scheduler_instance_id,
-            start,
-            None,
-        );
-        Ok(Response::new(wire::CreateReply {
-            operation_id: text,
-            outcome: Some(wire::create_reply::Outcome::Creating(accepted)),
-        }))
+            workload: &request.workload,
+            scheduler_instance_id: &request.scheduler_instance_id,
+            budget_ms: request.budget_ms,
+        };
+        self.answer_create(parts, None).await.map(Response::new)
     }
 
     async fn create_with_offer(
@@ -1080,103 +1595,42 @@ impl<D: Driver + 'static> NodePlacement for PlacementServer<D> {
         admit(&self.shared, &request)?;
         let request = request.into_inner();
         Self::version(request.version.as_ref())?;
-        let Some(offer) = request.offer.clone() else {
-            return Ok(Response::new(offers::refused(
-                "",
-                Refusal::new(
-                    RefusalCode::InvalidRequest,
-                    "a create with an offer names it",
-                ),
-            )));
-        };
-        let text = offer.operation_id.clone();
-        if !self.ours(&offer.node_id, &offer.instance_uid) {
-            return Ok(Response::new(offers::refused(
-                &text,
-                Refusal::new(
-                    RefusalCode::NodeIncarnationMismatch,
-                    "the offer names another node or incarnation",
-                ),
-            )));
-        }
-        let claim = match offers::claim_of(Some(&offer), request.resource_request.as_ref()) {
-            Ok(claim) => claim,
-            Err(refusal) => return Ok(Response::new(offers::refused(&text, refusal))),
-        };
-        let operation = claim.operation;
-        if let Some(reply) = self.known(operation, &text).await? {
-            return Ok(Response::new(reply));
-        }
-        let redeemed = match self.shared.actor.redeem(&claim, Instant::now()) {
-            Ok(redeemed) => redeemed,
-            Err(refusal) => return Ok(Response::new(offers::refused(&text, refusal))),
-        };
-        if redeemed.warm_sandbox.is_some() {
-            self.shared.actor.create_ended(&operation);
-            return Ok(Response::new(offers::refused(
-                &text,
-                Refusal::new(
-                    RefusalCode::InvalidRequest,
-                    "an offer of warm stock is redeemed by its take",
-                ),
-            )));
-        }
-        // The create, checked as a direct create of the offer's operation.
-        let direct = wire::TryCreateRequest {
-            version: request.version,
-            operation_id: text.clone(),
-            node_id: offer.node_id.clone(),
-            instance_uid: offer.instance_uid.clone(),
+        let claim =
+            match offers::claim_of(request.offer.as_ref(), request.resource_request.as_ref()) {
+                Ok(claim) => claim,
+                Err(refusal) => {
+                    let operation = request
+                        .offer
+                        .as_ref()
+                        .map_or("", |offer| offer.operation_id.as_str());
+                    return Ok(Response::new(rejected(
+                        operation,
+                        refusal,
+                        RefusalPhase::CreateWithOffer,
+                    )));
+                }
+            };
+        let offer = request.offer.unwrap_or_default();
+        let parts = Parts {
+            operation_id: &offer.operation_id,
+            node_id: &offer.node_id,
+            instance_uid: &offer.instance_uid,
             generation: offer.generation,
-            not_after_unix_ms: request.not_after_unix_ms,
-            domain_id: self.shared.settings.domain_id.clone(),
-            resource_request: request.resource_request.clone(),
-            workload: request.workload.clone(),
-            meanings: request.meanings.clone(),
-            constraints: request.constraints.clone(),
-            scheduler_instance_id: request.scheduler_instance_id.clone(),
+            not_after_ms: request.not_after_unix_ms,
+            request: RequestParts {
+                // The ticket's domain was judged; the offer names its node.
+                domain_id: &self.shared.settings.domain_id,
+                resources: request.resource_request.as_ref(),
+                meanings: &request.meanings,
+                constraints: request.constraints.as_ref(),
+            },
+            workload: &request.workload,
+            scheduler_instance_id: &request.scheduler_instance_id,
             budget_ms: request.budget_ms,
         };
-        let start = match self
-            .check_create(&direct, operation, RefusalPhase::CreateWithOffer)
+        self.answer_create(parts, Some(claim))
             .await
-        {
-            Ok(start) => start,
-            Err(reply) => {
-                self.shared.actor.create_ended(&operation);
-                return Ok(Response::new(reply));
-            }
-        };
-        let placement = &self.shared.placement;
-        placement.creates.fetch_add(1, Ordering::SeqCst);
-        let accepted = wire::CreateAccepted {
-            node_operation_id: text.clone(),
-            capacity_revision: self.shared.publisher.capacity_revision(),
-            served_from: match start.create.source {
-                agentrun_node::StartSource::Template { .. } => wire::ServedFrom::Template,
-                agentrun_node::StartSource::Checkpoint { .. }
-                | agentrun_node::StartSource::Startup { .. } => wire::ServedFrom::Snapshot,
-            } as i32,
-            sandbox_id: start.create.sandbox_id.to_string(),
-            record: Vec::new(),
-        };
-        placement.holding.lock().insert(
-            operation,
-            Holding {
-                accepted: accepted.clone(),
-            },
-        );
-        self.run_create(
-            operation,
-            text.clone(),
-            request.scheduler_instance_id,
-            start,
-            Some(operation),
-        );
-        Ok(Response::new(wire::CreateReply {
-            operation_id: text,
-            outcome: Some(wire::create_reply::Outcome::Creating(accepted)),
-        }))
+            .map(Response::new)
     }
 
     async fn take_warm(
@@ -1219,7 +1673,7 @@ impl<D: Driver + 'static> NodePlacement for PlacementServer<D> {
         let request = request.into_inner();
         Self::version(request.version.as_ref())?;
         let outcome = match OperationId::parse(&request.operation_id) {
-            Ok(operation) => self.known(operation, &request.operation_id).await?,
+            Ok(operation) => self.known(operation, None).await?,
             Err(_) => None,
         };
         Ok(Response::new(wire::QueryOperationReply {
@@ -1235,10 +1689,16 @@ impl<D: Driver + 'static> NodePlacement for PlacementServer<D> {
         admit(&self.shared, &request)?;
         let request = request.into_inner();
         Self::version(request.version.as_ref())?;
+        if request.node_id != self.shared.engine.identity().node_id().as_str() {
+            return Err(Status::invalid_argument("the cancel names another node"));
+        }
         if !self.ours(&request.node_id, &request.instance_uid) {
-            return Err(Status::failed_precondition(
-                "the cancel names another node or incarnation",
-            ));
+            // This incarnation never admits a create of another, and every VM of an earlier
+            // one ended with it.
+            return Ok(Response::new(wire::CancelCreateReply {
+                operation_id: request.operation_id,
+                outcome: wire::CancelOutcome::Ended as i32,
+            }));
         }
         let operation = OperationId::parse(&request.operation_id)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
@@ -1255,7 +1715,13 @@ impl<D: Driver + 'static> NodePlacement for PlacementServer<D> {
             .await
             .map_err(|error| status_of(&error))?;
         let outcome = match outcome {
-            agentrun_node::CancelOutcome::Ended => wire::CancelOutcome::Ended,
+            agentrun_node::CancelOutcome::Ended => {
+                // A create that waits for a worker or a pull stops waiting.
+                if let Some(held) = self.shared.placement.records.lock().holding.get(&operation) {
+                    held.cancelled.notify_one();
+                }
+                wire::CancelOutcome::Ended
+            }
             agentrun_node::CancelOutcome::Ready(_) => wire::CancelOutcome::Ready,
         };
         Ok(Response::new(wire::CancelCreateReply {
@@ -1292,7 +1758,7 @@ fn state_payload(report: facts::StateReport) -> Result<wire::node_frame::Payload
 /// Reads a scheduler's frames: each frame's sequence rises; tickets, cancels and declines go to
 /// the placement actor, a resync asks for a full report.
 async fn read_channel<D: Driver + 'static>(
-    shared: &Shared<D>,
+    shared: &Arc<Shared<D>>,
     scheduler: &str,
     attached: &Attached,
     mut inbound: Streaming<wire::SchedulerFrame>,
@@ -1322,132 +1788,127 @@ async fn read_channel<D: Driver + 'static>(
             Some(wire::scheduler_frame::Payload::DeclineOffer(decline)) => {
                 offers::decline(shared, &decline);
             }
-            Some(wire::scheduler_frame::Payload::Resync(_)) => attached.state.request(true),
+            Some(wire::scheduler_frame::Payload::Resync(_)) => {
+                shared.publish_now(false);
+                attached.ask_full();
+            }
             None => return Err(Status::invalid_argument("a frame with no payload")),
         }
     }
     Ok(())
 }
 
-/// Why a wait ticket is refused before the actor sees it: the node and incarnation, the
-/// sender, `not_after` and the drain; none where it passes.
-fn ticket_checks<D: Driver + 'static>(
-    shared: &Shared<D>,
-    scheduler: &str,
-    ticket: &wire::WaitTicket,
-) -> Option<Refusal> {
-    let identity = shared.engine.identity();
-    let ours = ticket.node_id == identity.node_id().as_str()
-        && InstanceId::parse(&ticket.instance_uid).is_ok_and(|id| id == identity.instance());
-    if !ours {
-        return Some(Refusal::new(
-            RefusalCode::NodeIncarnationMismatch,
-            "the ticket names another node or incarnation",
-        ));
-    }
-    if ticket.scheduler_instance_id != scheduler {
-        return Some(Refusal::new(
-            RefusalCode::SenderMismatch,
-            "the ticket names another scheduler than the channel's",
-        ));
-    }
-    if ticket.not_after_unix_ms != 0 && now_ms() > ticket.not_after_unix_ms {
-        return Some(Refusal::new(
-            RefusalCode::RequestDeadlineExceeded,
-            "the ticket's not_after passed",
-        ));
-    }
-    if shared.engine.fence().has(FenceReason::Drain) {
-        return Some(Refusal::new(RefusalCode::NodeDraining, "the node drains"));
-    }
-    None
+/// The writer of one channel.
+struct ChannelWriter<'a> {
+    out: &'a mpsc::Sender<Result<wire::NodeFrame, Status>>,
+    sequence: u64,
+    encoder: StateEncoder,
+    ordinals: TenantOrdinals,
+    sent_inventory: Option<u64>,
 }
 
-/// Writes a channel from its two queues.
-async fn write_channel<D: Driver + 'static>(
-    shared: &Shared<D>,
-    sections: Vec<i32>,
-    attached: &Attached,
-    mut frames: mpsc::Receiver<wire::node_frame::Payload>,
-    out: &mpsc::Sender<Result<wire::NodeFrame, Status>>,
-    mut sent_inventory: u64,
-) -> Result<(), Status> {
-    let mut sequence = 0u64;
-    let mut written = 0u64;
-    let mut encoder = StateEncoder::new(sections, Arc::clone(&shared.catalog));
-    let mut ordinals = TenantOrdinals::default();
-    let mut beat = tokio::time::interval(shared.settings.beat_interval);
-    beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    beat.reset();
-    loop {
-        if attached.ended.load(Ordering::SeqCst) {
-            return Err(Status::resource_exhausted(
-                "the channel ended: its frames queue filled, or a newer channel replaced it",
-            ));
-        }
-        let mut next = frames.try_recv().ok();
-        if (next.is_none() || written % FRAMES_PER_REPORT == FRAMES_PER_REPORT - 1)
-            && let Some(full) = attached.state.take()
-        {
-            let published = shared
-                .published()
-                .await
-                .map_err(|error| status_of(&error))?;
-            let report = encoder
-                .report(&published, full, &mut ordinals)
-                .map_err(|error| status_of(&error))?;
-            sequence += 1;
-            written += 1;
-            let frame = wire::NodeFrame {
-                sequence,
-                payload: Some(state_payload(report)?),
-            };
-            if out.send(Ok(frame)).await.is_err() {
-                return Ok(());
+impl ChannelWriter<'_> {
+    /// Writes a frame; `false` once the scheduler went away.
+    async fn send(&mut self, payload: wire::node_frame::Payload) -> bool {
+        self.sequence += 1;
+        let frame = wire::NodeFrame {
+            sequence: self.sequence,
+            payload: Some(payload),
+        };
+        self.out.send(Ok(frame)).await.is_ok()
+    }
+
+    /// Writes the report of `state`: everything where `full`, else what changed since the last
+    /// one written. An inventory that moved (the remote process started or stopped serving)
+    /// goes before it.
+    async fn report(&mut self, state: &State, full: bool) -> Result<bool, Status> {
+        let revision = state.inventory.inventory_revision;
+        if self.sent_inventory != Some(revision) {
+            self.sent_inventory = Some(revision);
+            let inventory = facts::NodeInventory::clone(&state.inventory);
+            if !self.send(inventory_payload(inventory)?).await {
+                return Ok(false);
             }
         }
-        if next.is_none() {
-            let notified = attached.state.notify.notified();
+        let report = self
+            .encoder
+            .report(&state.published, full, &mut self.ordinals)
+            .map_err(|error| status_of(&error))?;
+        Ok(self.send(state_payload(report)?).await)
+    }
+
+    /// Writes the hello's answer, the inventory and the full state, then the frames as they
+    /// come, and a report whenever the node's state moved, after at most
+    /// [`FRAMES_PER_REPORT`] frames.
+    async fn run<D: Driver + 'static>(
+        mut self,
+        shared: &Shared<D>,
+        hello: wire::Hello,
+        mut state: Arc<State>,
+        attached: &Attached,
+        mut frames: mpsc::Receiver<wire::node_frame::Payload>,
+    ) -> Result<(), Status> {
+        let mut states = shared.publisher.subscribe();
+        if let Some(newer) = states.borrow_and_update().clone() {
+            state = newer;
+        }
+        if !self.send(wire::node_frame::Payload::HelloAck(hello)).await
+            || !self.report(&state, true).await?
+        {
+            return Ok(());
+        }
+        // Whether a report waits, and the frames written since it does.
+        let mut waits = false;
+        let mut ahead = 0;
+        loop {
+            if attached.ended.load(Ordering::SeqCst) {
+                return Err(Status::resource_exhausted(
+                    "the channel ended: its frames queue filled, or a newer channel replaced it",
+                ));
+            }
+            waits = waits
+                || attached.full.load(Ordering::SeqCst)
+                || states.has_changed().unwrap_or(false);
+            let next = if waits && ahead >= FRAMES_PER_REPORT {
+                None
+            } else {
+                frames.try_recv().ok()
+            };
+            if let Some(payload) = next {
+                ahead += u64::from(waits);
+                if !self.send(payload).await {
+                    return Ok(());
+                }
+                continue;
+            }
+            if waits {
+                (waits, ahead) = (false, 0);
+                let full = attached.full.swap(false, Ordering::SeqCst);
+                if let Some(newer) = states.borrow_and_update().clone() {
+                    state = newer;
+                }
+                if !self.report(&state, full).await? {
+                    return Ok(());
+                }
+                continue;
+            }
             tokio::select! {
                 payload = frames.recv() => match payload {
-                    Some(payload) => next = Some(payload),
-                    None => return Ok(()),
-                },
-                () = notified => continue,
-                _ = beat.tick() => {
-                    // An inventory that moved (the remote process started or stopped
-                    // serving) goes before the beat's report.
-                    if let Some(inventory) = shared
-                        .inventory_moved(sent_inventory)
-                        .await
-                        .map_err(|error| status_of(&error))?
-                    {
-                        sent_inventory = inventory.inventory_revision;
-                        sequence += 1;
-                        written += 1;
-                        let frame = wire::NodeFrame {
-                            sequence,
-                            payload: Some(inventory_payload(inventory)?),
-                        };
-                        if out.send(Ok(frame)).await.is_err() {
+                    Some(payload) => {
+                        if !self.send(payload).await {
                             return Ok(());
                         }
                     }
-                    attached.state.request(false);
-                    continue;
+                    None => return Ok(()),
+                },
+                changed = states.changed() => {
+                    if changed.is_err() {
+                        return Ok(());
+                    }
+                    waits = true;
                 }
-                () = out.closed() => return Ok(()),
-            }
-        }
-        if let Some(payload) = next {
-            sequence += 1;
-            written += 1;
-            let frame = wire::NodeFrame {
-                sequence,
-                payload: Some(payload),
-            };
-            if out.send(Ok(frame)).await.is_err() {
-                return Ok(());
+                () = attached.woken.notified() => {}
+                () = self.out.closed() => return Ok(()),
             }
         }
     }

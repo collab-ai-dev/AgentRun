@@ -50,7 +50,8 @@ pub use acquisition::{
 pub use analysis::{
     Assessment, BestOf, CreateDemand, HoldingFlags, HostMemory, Infeasibility,
     LOCALITY_BUCKET_LIMIT, MountRoom, NodeContext, NodeSnapshot, RestoreFormat, SampleWalk,
-    Selection, Selector, assess, fill_rank, ranks_whole_list, shape_digest, workload_digest,
+    Selection, Selector, Unmet, assess, fill_rank, ranks_whole_list, shape_digest,
+    unmet_constraint, workload_digest,
 };
 pub use catalog::{
     AccountingPolicy, AllocationModel, CATALOG_PROFILE_REVISION, MIB, ResourceDescriptor,

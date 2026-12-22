@@ -196,16 +196,18 @@ impl HostMemoryAdmission {
         ))
     }
 
-    /// Checks an offer without reserving: the refusal a start would meet now, if any.
+    /// Checks an offer without reserving, beside the `promised` bytes the live offers' starts
+    /// will reserve: the refusal a start would meet now, if any.
     pub fn check(
         &self,
         class: SandboxClass,
         pressure: PressureLevel,
         guest_mib: u64,
+        promised: u64,
     ) -> std::result::Result<(), Refusal> {
         Self::refuse_class(class, pressure)?;
         let bytes = self.reservation_bytes(guest_mib);
-        if bytes > self.room_bytes() {
+        if bytes.saturating_add(promised) > self.room_bytes() {
             return Err(self.short(bytes));
         }
         Ok(())

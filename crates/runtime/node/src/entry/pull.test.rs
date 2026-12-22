@@ -150,12 +150,7 @@ fn a_start_that_allows_no_served_root_pulls_nothing() {
     };
     let error = node
         .engine()
-        .create_pulling_with(
-            node.template_request(sandbox(), PULLED),
-            pull,
-            None,
-            options,
-        )
+        .create_pulling_with(node.template_request(sandbox(), PULLED), pull, options)
         .unwrap_err();
     assert_eq!(
         refusal(&error),

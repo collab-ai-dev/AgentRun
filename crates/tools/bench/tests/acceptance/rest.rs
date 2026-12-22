@@ -1696,6 +1696,7 @@ fn v01_managed() -> Outcome {
     let answered = |outcome: CallOutcome, what: &str| match outcome {
         CallOutcome::Answered(reply) => Ok(reply),
         CallOutcome::Unknown(error) => Err(format!("{what}: no answer: {error}")),
+        CallOutcome::NotSent => Err(format!("{what}: never sent")),
     };
     // (e) A create whose `not_after` passed at receipt: refused before any row.
     let late = agentrun_identity::OperationId::new_create();
@@ -3739,14 +3740,29 @@ fn v14() -> Outcome {
         );
         let o1_offers = channel.offers((1, true)).await?;
         ensure!(o1_offers == (1, true), "o1: {o1_offers:?}");
-        // o1 expires unredeemed: its room goes back once and its ticket waits again, then is
-        // offered anew (o2). A ticket of the operation sent again is answered as queued.
+        // o1 expires unredeemed: its room goes back once and its ticket ends with it. The
+        // operation's next ticket, of the same generation, is offered anew (o2).
+        let ended = loop {
+            match channel.event().await? {
+                Node::TicketTerminated(ended) => break ended,
+                Node::ReadyOffer(offer) => {
+                    return Err(format!("offered again with no new ticket: {offer:?}"));
+                }
+                _ => {}
+            }
+        };
+        ensure!(
+            ended.reason == wire::TicketTerminalReason::TicketExpired as i32
+                && ended.operation_id == o1.operation_id,
+            "o1's expiry ends its ticket as {ended:?}"
+        );
+        let ticket = channel.ticket(operation, 1, tenant);
+        channel.send(Send::EnqueueTicket(ticket)).await?;
         let o2 = loop {
             match channel.event().await? {
-                Node::ReadyOffer(offer) if offer.offer_id != o1.offer_id => break offer,
-                Node::ReadyOffer(_) => {}
+                Node::ReadyOffer(offer) => break offer,
                 Node::TicketTerminated(ended) => {
-                    return Err(format!("the ticket ended at o1's expiry: {ended:?}"));
+                    return Err(format!("the second ticket ended: {ended:?}"));
                 }
                 _ => {}
             }
@@ -4594,12 +4610,20 @@ fn closure_export_import() -> Outcome {
     let id = cell.block_on(async { id_of(&create_running(&client).await?) })?;
     let source = owner_node(&cell, &id).ok_or("no node holds the sandbox")?;
     let target = (source + 1) % 2;
+    // A node states its peer endpoint only once its remote process opened it, after its first
+    // registration: a move asked before that has no node to go to.
+    cell.until_peers_known()?;
     let before = origin_objects(&cell);
     let answer = cell.migrate(&id.to_string(), &cell.nodes[target].setup.name, "f16")?;
     ensure!(
         answer.status < 300,
         "a running migration is refused: {} {}",
         answer.status,
+        answer.body
+    );
+    ensure!(
+        answer.body["status"] != "failed",
+        "the migration ended before it began: {}",
         answer.body
     );
     crate::node::until("the target holds the sandbox", SETTLE, || {

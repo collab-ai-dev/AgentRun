@@ -283,3 +283,90 @@ fn a_held_vmm_that_runs_again_charges_its_row_as_announced() {
     let view = book.view();
     assert!(view.exiting.is_zero() && view.admitting.is_zero());
 }
+
+fn placed_entry(
+    sandbox: agentrun_identity::SandboxId,
+    state: NodeState,
+    operation: OperationId,
+) -> Arc<SandboxEntry> {
+    let mut placed = SandboxEntry::clone(&entry(sandbox, state));
+    placed.placement_operation_id = Some(operation);
+    Arc::new(placed)
+}
+
+#[test]
+fn the_live_rows_are_counted_and_found_by_their_operation() {
+    let mut book = book();
+    let operation = OperationId::from_uuid(agentrun_identity::Uuid::now_v7());
+    let (id, other) = (sandbox(), sandbox());
+    book.rebuild(&[
+        placed_entry(id, NodeState::Creating, operation),
+        entry(other, NodeState::Paused),
+    ]);
+    let tally = |book: &mut EngineBook| book.standing(HostStanding::default()).rows;
+    let rows = |running, paused, moving| RowTally {
+        running,
+        paused,
+        moving,
+    };
+    assert_eq!(tally(&mut book), rows(0, 1, 1));
+    assert_eq!(book.placed(&operation), Some(id));
+    let mut step = |before: NodeState, after: NodeState| {
+        book.committed(&RowChange {
+            shard: 0,
+            sandbox_id: id,
+            before: Some(placed_entry(id, before, operation)),
+            after: Some(placed_entry(id, after, operation)),
+        });
+        (tally(&mut book), book.placed(&operation))
+    };
+    assert_eq!(
+        step(NodeState::Creating, NodeState::Running),
+        (rows(1, 1, 0), Some(id))
+    );
+    assert_eq!(
+        step(NodeState::Running, NodeState::Ended),
+        (rows(0, 1, 0), None)
+    );
+}
+
+#[test]
+fn the_revision_rises_with_the_room_and_the_host_and_with_nothing_else() {
+    let mut book = book();
+    let moves = Moves::default();
+    let mut told = moves.subscribe();
+    book.count_from(1_000, moves);
+    let calm = HostStanding::default();
+    let first = book.standing(calm).revision;
+    assert!(first >= 1_000);
+    assert_eq!(book.standing(calm).revision, first, "nothing moved");
+
+    let id = sandbox();
+    book.committed(&change(id, None, Some(NodeState::Running)));
+    book.settle();
+    let taken = book.standing(calm);
+    assert_eq!(taken.revision, first + 1);
+    assert_eq!(taken.tenants.len(), 1);
+    assert!(told.has_changed().unwrap());
+    told.mark_unchanged();
+
+    // A step that charges the same moves no room.
+    book.committed(&change(
+        id,
+        Some(NodeState::Running),
+        Some(NodeState::Pausing),
+    ));
+    book.settle();
+    assert_eq!(book.standing(calm).revision, taken.revision);
+    assert!(!told.has_changed().unwrap());
+
+    // The same room beside another host is another standing.
+    let drains = HostStanding {
+        draining: true,
+        ..calm
+    };
+    let drained = book.standing(drains).revision;
+    assert_eq!(drained, taken.revision + 1);
+    assert_eq!(book.standing(drains).revision, drained);
+    assert_eq!(book.standing(calm).revision, drained + 1);
+}

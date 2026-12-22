@@ -1,14 +1,15 @@
 //! A node's inventory as a consumer keeps it: checked against the node dialled, with its
 //! catalog decoded once so every occupancy vector after it decodes by ordinal with no sort.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::FACT_PLANE;
 use crate::node::v1 as facts;
 use agentrun_identity::{InstanceId, NodeId, NodeTag};
 use agentrun_scheduling::{
-    AccountingPolicy, AllocationModel, DomainId, NodeKey, NodeKind, ResourceDescriptor,
-    ResourceMeaning, ResourceName, ResourceUnit, ResourceVector, RestoreFormat,
+    AccountingPolicy, AllocationModel, DomainId, MountRoom, NodeKey, NodeKind, NodeSnapshot,
+    PressureLevel, ResourceDescriptor, ResourceMeaning, ResourceName, ResourceUnit, ResourceVector,
+    RestoreFormat,
 };
 use snafu::{ResultExt, ensure};
 
@@ -226,6 +227,49 @@ fn names(values: &[i32], name: fn(i32) -> Result<&'static str>) -> Result<Vec<St
 }
 
 impl Inventory {
+    /// The node as its inventory alone states it: open, empty, with no holdings published. The
+    /// reader of its reports states the rest.
+    pub fn snapshot(&self) -> NodeSnapshot {
+        let mut mounts: Vec<MountRoom> = self
+            .mount_providers
+            .iter()
+            .map(|provider| MountRoom {
+                provider: provider.name.clone(),
+                max_mounts: provider.max_mounts,
+                held: 0,
+                withdrawn: provider.withdrawn,
+            })
+            .collect();
+        mounts.sort_by(|left, right| left.provider.cmp(&right.provider));
+        NodeSnapshot {
+            key: self.key.clone(),
+            domain: self.domain.clone(),
+            kind: self.kind,
+            placeable: true,
+            capabilities: self.capabilities.clone(),
+            cpu_templates: self.cpu_templates.clone(),
+            restore_formats: self.restore_formats.clone(),
+            origins: self.origins.clone(),
+            memory_backends: self.memory_backends.clone(),
+            withdrawn_memory_backends: self.withdrawn_memory_backends.clone(),
+            root_realizations: self.root_realizations.clone(),
+            withdrawn_root_realizations: self.withdrawn_root_realizations.clone(),
+            agent_wire_majors: self.agent_wire_majors.clone(),
+            mounts,
+            catalog: self.catalog.meanings().to_vec(),
+            allocatable: self.allocatable.clone(),
+            free: self.allocatable.clone(),
+            pressure: PressureLevel::Normal,
+            traffic_degraded: false,
+            holdings: None,
+            holdings_revision: 0,
+            images: BTreeMap::new(),
+            capacity_revision: 0,
+            host_memory: None,
+            warm_stock: BTreeMap::new(),
+        }
+    }
+
     /// Decodes an inventory; one of another node or incarnation than `expected` is refused.
     pub fn decode(wire: &facts::NodeInventory, expected: Option<&NodeKey>) -> Result<Self> {
         FACT_PLANE.admit(wire.version.as_ref())?;

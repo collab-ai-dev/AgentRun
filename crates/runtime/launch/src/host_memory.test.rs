@@ -58,7 +58,7 @@ fn reservations_stop_exactly_at_the_floor() {
 fn a_host_below_its_floor_admits_nothing() {
     let host = admission(GIB - 1);
     assert!(host.reserve(LS, PressureLevel::Normal, 1).is_err());
-    assert!(host.check(LS, PressureLevel::Normal, 1).is_err());
+    assert!(host.check(LS, PressureLevel::Normal, 1, 0).is_err());
     let at_floor = admission(GIB);
     assert!(at_floor.reserve(LS, PressureLevel::Normal, 1).is_err());
     let one_mib_above = admission(GIB + MIB);
@@ -72,7 +72,7 @@ fn a_best_effort_start_is_refused_at_high_pressure() {
     for pressure in [PressureLevel::High, PressureLevel::Critical] {
         let refusal = host.reserve(BE, pressure, 512).unwrap_err();
         assert!(refusal.detail().starts_with("HOST_PRESSURE"), "{refusal}");
-        assert!(host.check(BE, pressure, 512).is_err());
+        assert!(host.check(BE, pressure, 512, 0).is_err());
         assert!(host.reserve(LS, pressure, 512).is_ok());
     }
 }
@@ -80,10 +80,18 @@ fn a_best_effort_start_is_refused_at_high_pressure() {
 #[test]
 fn an_offer_is_checked_without_reserving_and_its_create_is_never_refused() {
     let host = admission(GIB + 256 * MIB);
-    host.check(LS, PressureLevel::Normal, 2_048).unwrap();
+    host.check(LS, PressureLevel::Normal, 2_048, 0).unwrap();
+    // What the live offers promised is not promised twice.
+    let promised = host.room_bytes() - host.reservation_bytes(2_048);
+    host.check(LS, PressureLevel::Normal, 2_048, promised)
+        .unwrap();
+    assert!(
+        host.check(LS, PressureLevel::Normal, 2_048, promised + 1)
+            .is_err()
+    );
     assert_eq!(host.reserved_bytes(), 0);
     let first = host.reserve(LS, PressureLevel::Normal, 2_048).unwrap();
-    assert!(host.check(LS, PressureLevel::Normal, 2_048).is_err());
+    assert!(host.check(LS, PressureLevel::Normal, 2_048, 0).is_err());
     // The create that redeems the offer reserves past the floor.
     let redeemed = host.reserve_redeemed(2_048);
     assert_eq!(redeemed.bytes(), 256 * MIB);

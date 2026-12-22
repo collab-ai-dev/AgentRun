@@ -284,7 +284,6 @@ impl<D: Driver + 'static> Engine<D> {
         self.create_with(
             &request.create,
             Some(&spec),
-            None,
             &crate::entry::StartOptions::default(),
         )
     }
@@ -302,7 +301,7 @@ impl<D: Driver + 'static> Engine<D> {
             network_open: false,
             frozen: true,
         };
-        self.create_with(&request.create, Some(&spec), None, &StartOptions::default())
+        self.create_with(&request.create, Some(&spec), &StartOptions::default())
     }
 
     /// Builds stock that binds `options` beside its create: the network its egress is admitted
@@ -323,7 +322,7 @@ impl<D: Driver + 'static> Engine<D> {
             network_open: request.network_open,
             frozen: false,
         };
-        self.create_with(&request.create, Some(&spec), None, &options)
+        self.create_with(&request.create, Some(&spec), &options)
     }
 
     /// Builds stock as `build` says, of a template the node holds or, where `pull` names it, of
@@ -340,16 +339,15 @@ impl<D: Driver + 'static> Engine<D> {
     ) -> Result<CreateOutcome> {
         let spec = stock_spec(&create, build, &options)?;
         match pull {
-            Some(pull) => self.create_pulling_as(create, pull, Some(&spec), None, options),
-            None => self.create_with(&create, Some(&spec), None, &options),
+            Some(pull) => self.create_pulling_as(create, pull, Some(&spec), options),
+            None => self.create_with(&create, Some(&spec), &options),
         }
     }
 
     /// Builds stock as `build` says by a restore of the published checkpoint `remote` (a
     /// registered template's startup checkpoint): the node that holds it restores it as it lies,
     /// any other fetches its closure first. The stock owes the checkpoint's `after_restore` hook
-    /// to its take. Stock is built with no request mount, is never resizable, and redeems no
-    /// offer.
+    /// to its take. Stock is built with no request mount, and is never resizable.
     pub fn build_stock_from_published(
         &self,
         create: CreateRequest,
@@ -359,7 +357,7 @@ impl<D: Driver + 'static> Engine<D> {
         options: StartOptions,
     ) -> Result<CreateOutcome> {
         let spec = stock_spec(&create, build, &options)?;
-        self.create_from_published_as(create, remote, disks, Some(&spec), None, options)
+        self.create_from_published_as(create, remote, disks, Some(&spec), options)
     }
 
     /// Takes warm stock, in the take's fixed order.
