@@ -203,6 +203,63 @@ fn malformed_reports_end_the_stream() {
 }
 
 #[test]
+fn a_report_past_a_limit_is_refused_and_changes_nothing() {
+    let catalog = catalog();
+    let mut dictionaries = Dictionaries::default();
+    let mut state = NodeState::new();
+    applied(
+        state
+            .apply(&full_report(1, 1, &[], &[]), &catalog, &mut dictionaries)
+            .unwrap(),
+    );
+    let holding = |n: usize| facts::TemplateHolding {
+        template: format!("tenant01/base@{n}"),
+        identity_digest: String::new(),
+        ..facts::TemplateHolding::default()
+    };
+    let hash = |n: usize| super::holding(&holding(n)).hash;
+    let holdings = |from: usize, to: usize, digest: u64| facts::HoldingsSection {
+        upserts: (from..to).map(holding).collect(),
+        removed: Vec::new(),
+        revision: 1,
+        digest: (from..to).fold(digest, |digest, n| digest.wrapping_add(hash(n))),
+    };
+    // At the limit, then one more.
+    let mut full = change(2, 1);
+    full.holdings = Some(holdings(0, limits::TEMPLATES, 0));
+    applied(state.apply(&full, &catalog, &mut dictionaries).unwrap());
+    let before = state.clone();
+    let digest = full.holdings.unwrap().digest;
+    let mut more = change(3, 2);
+    more.holdings = Some(holdings(limits::TEMPLATES, limits::TEMPLATES + 1, digest));
+    assert!(state.apply(&more, &catalog, &mut dictionaries).is_err());
+    assert_eq!(state, before);
+    // A name no template has.
+    let mut long = change(3, 2);
+    long.holdings = Some(facts::HoldingsSection {
+        upserts: vec![facts::TemplateHolding {
+            template: "t".repeat(limits::NAME_BYTES + 1),
+            ..facts::TemplateHolding::default()
+        }],
+        ..facts::HoldingsSection::default()
+    });
+    assert!(state.apply(&long, &catalog, &mut dictionaries).is_err());
+    // The images it holds decoded.
+    let image = |n: usize| facts::MemoryImage {
+        checkpoint: format!("art1-t0a1b2c3-{n:032x}"),
+        mapped: false,
+    };
+    let mut images = change(3, 2);
+    images.images = Some(facts::MemoryImages {
+        images: (0..=limits::IMAGES).map(image).collect(),
+    });
+    assert!(state.apply(&images, &catalog, &mut dictionaries).is_err());
+    assert_eq!(state, before);
+    images.images.as_mut().unwrap().images.pop();
+    applied(state.apply(&images, &catalog, &mut dictionaries).unwrap());
+}
+
+#[test]
 fn an_ordinal_names_another_tenant_only_after_a_full_report_said_so() {
     let catalog = catalog();
     let mut dictionaries = Dictionaries::default();

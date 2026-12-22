@@ -840,6 +840,10 @@ fn millis(ms: u64) -> Duration {
     Duration::from_millis(ms)
 }
 
+/// How long after the first round a create no node seen can hold may wait for the nodes that did
+/// not report yet.
+const SURVEY_MS: u64 = 30_000;
+
 /// How often the engine forgets idle shapes and expired claims.
 const KEEP_EVERY_MS: u64 = 1_000;
 
@@ -864,6 +868,11 @@ pub struct PlacementEngine {
     track: Track,
     /// The membership the engine last ended the departed nodes of.
     membership_epoch: Option<u64>,
+    /// When the first round was.
+    started: Option<UnixMs>,
+    /// Whether a create no node seen can hold ends for that: most of the cell reported once, or
+    /// [`SURVEY_MS`] passed since the first round.
+    surveyed: bool,
     /// An attempt was filed at a node outside the membership.
     departed: bool,
     parked: AHashMap<ResourceVector, u64>,
@@ -898,6 +907,8 @@ impl PlacementEngine {
             builds: Vec::new(),
             track: Track::default(),
             membership_epoch: None,
+            started: None,
+            surveyed: false,
             departed: false,
             parked: AHashMap::new(),
             unobserved: BTreeMap::new(),
@@ -1652,6 +1663,10 @@ impl PlacementEngine {
         }
         match why {
             Unsent::Requeue(why) => self.requeue(operation, why, now),
+            // A node that did not report yet may take it.
+            Unsent::Fail(Reason::Unsupported) if !self.surveyed => {
+                self.requeue(operation, Requeue::NoRoom, now);
+            }
             Unsent::Fail(why) => self.fail(operation, why, true, now),
             Unsent::Declined => self.decline_build(operation, now),
         }
@@ -2607,6 +2622,8 @@ impl PlacementEngine {
         self.send_cancels(ctx, now);
 
         // 5. Take the node list, the live room and the tenants' holdings that moved.
+        let started = *self.started.get_or_insert(now);
+        self.surveyed |= ctx.view.is_surveyed() || now.since(started) >= SURVEY_MS;
         ctx.view.cell()
     }
 
@@ -2716,7 +2733,7 @@ impl PlacementEngine {
                 .observe(tenant, usage, running)
                 .context(SchedulingSnafu)?;
         }
-        for operation in self.fair.set_bound(cell.bound) {
+        for operation in self.fair.set_bound(cell.bound.filter(|_| self.surveyed)) {
             self.fail(operation, Reason::Unsupported, false, now);
         }
 

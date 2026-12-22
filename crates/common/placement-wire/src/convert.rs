@@ -8,6 +8,7 @@ use agentrun_fact_wire::convert::{
     memory_backend_name, root_realization_name, wire_memory_backend, wire_resource_vector,
     wire_root_realization,
 };
+use agentrun_fact_wire::limits;
 use agentrun_fact_wire::node::v1 as facts;
 use agentrun_identity::{
     ArtifactId, InstanceId, NodeId, OfferId, OperationId, SandboxId, TemplateVersion, TenantId,
@@ -74,6 +75,11 @@ pub fn constraints(wire: Option<&wire::PlacementConstraints>) -> Result<Placemen
     let Some(wire) = wire else {
         return Ok(PlacementConstraints::default());
     };
+    if wire.required_capabilities.len() > limits::CAPABILITIES
+        || wire.mounts.len() > limits::MOUNT_PROVIDERS
+    {
+        return malformed("placement constraints", "more than a create may ask for");
+    }
     let pinned_node = if wire.pinned_node_id.is_empty() {
         None
     } else {

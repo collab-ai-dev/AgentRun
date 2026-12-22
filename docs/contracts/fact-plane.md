@@ -63,6 +63,22 @@ bytes framed). A reader applies a report only to the state named by `base_seq`:
 | Malformed, or an unknown ordinal | The stream ends |
 | Otherwise | Applied in place |
 
+## Limits
+
+A reader keeps every list of every node and creates look things up in them, so one node must not make them long. A message past a limit is malformed:
+it is refused whole when it is decoded, and the stream ends. A node keeps within the same limits before it publishes: of too many templates it leaves out first
+those it holds no bytes of, and of too many checkpoints the oldest.
+
+| What a node states | At most |
+|---|---|
+| A name (template, origin, capability, CPU template, snapshot format, mount provider) | 240 bytes, never empty |
+| Resources of its catalog; every resource it sells is in the catalog | 64 |
+| Capabilities | 64 |
+| Qualified CPU templates; restore formats; mount providers | 32 each |
+| Agent wires; origins | 8 each |
+| Templates in `holdings` (a node is asked for no template its holdings leave out, so the limit is far above what a node registers) | 16,384 |
+| Checkpoints in `images` | 4,096 |
+
 ## Roster
 
 A **roster entry** has eight fields: the 128-bit sandbox key, the tenant ordinal, the execution UUID, the lifecycle state, the expiry rounded up to

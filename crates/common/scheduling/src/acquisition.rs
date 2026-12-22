@@ -284,6 +284,9 @@ pub enum Mechanism {
         /// Whether nodes with room go first.
         room_first: bool,
     },
+    /// None now: no node is known to have room, and with no offers to wait for one the create
+    /// waits in the queue.
+    AwaitCapacity,
     /// None: stock is built from room nobody waits for, and there is none to be sure of.
     Declined,
 }
@@ -315,7 +318,11 @@ pub fn mechanism(input: &MechanismInput, settings: &PlacementSettings) -> Mechan
         };
     }
     if !settings.offers_enabled {
-        return Mechanism::Direct;
+        return if input.immediate > 0 {
+            Mechanism::Direct
+        } else {
+            Mechanism::AwaitCapacity
+        };
     }
     if settings.is_large(input.vcpus, input.memory_mib) {
         return Mechanism::Tickets {

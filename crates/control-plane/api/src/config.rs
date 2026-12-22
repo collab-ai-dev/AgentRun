@@ -618,7 +618,7 @@ pub struct TenantSection {
     /// Fairness: the most operations queued.
     #[serde(default = "d_max_queued")]
     pub max_queued_operations: u32,
-    /// Fairness: the most operations admitted and not settled.
+    /// Fairness: the most operations admitted, or accepted by a node, that no report shows yet.
     #[serde(default = "d_max_admitted")]
     pub max_admitted_operations: u32,
     /// Fairness: the most running sandboxes.

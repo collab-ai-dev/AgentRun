@@ -231,6 +231,13 @@ fn mount_providers_are_named_and_bounded() {
         named.providers.insert(name.into(), provider.clone());
         assert!(keys(|c| named.check(c)).is_empty(), "{name:?}");
     }
+    let mut many = mounts.clone();
+    for n in many.providers.len()..32 {
+        many.providers.insert(format!("s3-{n}"), provider.clone());
+    }
+    assert!(keys(|c| many.check(c)).is_empty());
+    many.providers.insert("one-more".into(), provider.clone());
+    assert_eq!(keys(|c| many.check(c)), ["mounts.providers"]);
     let too_long = format!("{longest}0");
     for name in ["s3_main", "-s3", ".s3", "S3", too_long.as_str()] {
         let mut named = mounts.clone();

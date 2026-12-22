@@ -155,6 +155,29 @@ fn each_template_whose_identity_resolves_is_held_and_the_revision_rises_with_the
 }
 
 #[test]
+fn past_the_limit_the_templates_with_no_bytes_here_are_left_out_first() {
+    let held = |readiness| Holding {
+        identity_digest: String::new(),
+        readiness,
+    };
+    let all: BTreeMap<String, Holding> = [("a", 0), ("b", HEAD), ("c", 0), ("d", ENCODED)]
+        .map(|(name, readiness)| (name.to_owned(), held(readiness)))
+        .into();
+    for (limit, left) in [
+        (5, "abcd"),
+        (4, "abcd"),
+        (3, "bcd"),
+        (2, "bd"),
+        (1, "d"),
+        (0, ""),
+    ] {
+        let mut kept = all.clone();
+        keep_within(&mut kept, limit);
+        assert_eq!(kept.keys().cloned().collect::<String>(), left, "{limit}");
+    }
+}
+
+#[test]
 fn a_root_s_flags_are_what_the_node_holds_of_it_and_a_local_root_has_none() {
     let [one, _] = artifacts();
     let mut source = Source {

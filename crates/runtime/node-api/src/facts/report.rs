@@ -13,10 +13,12 @@
 //! The network is not measured and is never sent; the range provider's inventory is the remote
 //! process's, so the section is stated absent (the node hints nothing) in a full report.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use agentrun_fact_wire::digest::{holding_entry_hash, tenant_entry_hash, warm_entry_hash};
+use agentrun_fact_wire::limits::IMAGES;
 use agentrun_fact_wire::node::v1 as facts;
 use agentrun_fact_wire::{TENANT_ORDINALS, WARM_KEY_ORDINALS};
 use agentrun_identity::TenantId;
@@ -503,10 +505,17 @@ fn held_images<D: Driver + 'static>(engine: &Engine<D>) -> Result<Vec<(String, b
         .node()
         .read(|view| view.artifacts())
         .context(StoreSnafu)?;
-    let mut images: Vec<(String, bool)> = rows
+    let mut held: Vec<_> = rows
         .into_iter()
         .filter(|row| row.kind == CHECKPOINT_KIND || row.kind == SNAPSHOT_KIND)
-        .map(|row| (row.artifact_id.to_string(), false))
+        .map(|row| (Reverse(row.created_at_ms), row.artifact_id))
+        .collect();
+    // Of more than a node may state, the newest.
+    held.sort_unstable();
+    held.truncate(IMAGES);
+    let mut images: Vec<(String, bool)> = held
+        .into_iter()
+        .map(|(_, artifact)| (artifact.to_string(), false))
         .collect();
     images.sort();
     images.dedup();

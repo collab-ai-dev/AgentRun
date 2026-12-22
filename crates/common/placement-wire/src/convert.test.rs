@@ -20,6 +20,24 @@ fn vectors(file: &str) -> Vec<serde_json::Value> {
 }
 
 #[test]
+fn constraints_past_a_node_s_limits_are_refused() {
+    let of = |capabilities: usize, mounts: usize| wire::PlacementConstraints {
+        required_capabilities: (0..capabilities).map(|n| format!("cap.{n}")).collect(),
+        mounts: (0..mounts)
+            .map(|n| wire::MountDemand {
+                provider: format!("p{n:02}"),
+                count: 1,
+            })
+            .collect(),
+        ..wire::PlacementConstraints::default()
+    };
+    let (capabilities, mounts) = (limits::CAPABILITIES, limits::MOUNT_PROVIDERS);
+    assert!(constraints(Some(&of(capabilities, mounts))).is_ok());
+    assert!(constraints(Some(&of(capabilities + 1, 0))).is_err());
+    assert!(constraints(Some(&of(0, mounts + 1))).is_err());
+}
+
+#[test]
 fn constraints_round_trip() {
     let expected = PlacementConstraints {
         required_capabilities: vec!["virt.hardware".to_owned(), "net.v6".to_owned()],

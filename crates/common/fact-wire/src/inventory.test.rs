@@ -46,6 +46,91 @@ fn another_major_and_bad_fields_are_refused() {
 }
 
 #[test]
+fn an_inventory_past_a_limit_is_refused_whole() {
+    fn texts(count: usize) -> Vec<String> {
+        (0..count).map(|n| format!("item-{n}")).collect()
+    }
+    fn providers(count: usize) -> Vec<facts::MountProvider> {
+        texts(count)
+            .into_iter()
+            .map(|name| facts::MountProvider {
+                name,
+                max_mounts: 1,
+                withdrawn: false,
+            })
+            .collect()
+    }
+    fn formats(count: usize) -> Vec<facts::RestoreFormat> {
+        texts(count)
+            .into_iter()
+            .map(|family| facts::RestoreFormat {
+                family,
+                revision: 1,
+            })
+            .collect()
+    }
+    type Fill = fn(&mut facts::NodeInventory, usize);
+    let lists: [(&str, usize, Fill); 7] = [
+        ("capabilities", limits::CAPABILITIES, |wire, count| {
+            wire.capabilities = texts(count);
+        }),
+        ("CPU templates", limits::CPU_TEMPLATES, |wire, count| {
+            wire.cpu.as_mut().unwrap().qualified_templates = texts(count);
+        }),
+        ("restore formats", limits::RESTORE_FORMATS, |wire, count| {
+            wire.restore_formats = formats(count);
+        }),
+        ("agent wires", limits::AGENT_WIRES, |wire, count| {
+            wire.agent_wires = vec!["1.0".to_owned(); count];
+        }),
+        ("mount providers", limits::MOUNT_PROVIDERS, |wire, count| {
+            wire.mount_providers = providers(count);
+        }),
+        ("origins", limits::ORIGINS, |wire, count| {
+            wire.origins = texts(count);
+        }),
+        ("a name", limits::NAME_BYTES, |wire, bytes| {
+            wire.origins = vec!["o".repeat(bytes)];
+        }),
+    ];
+    for (what, limit, fill) in lists {
+        let mut wire = test_support::inventory("node-a", 1);
+        fill(&mut wire, limit);
+        assert!(
+            Inventory::decode(&wire, None).is_ok(),
+            "{what} at the limit"
+        );
+        fill(&mut wire, limit + 1);
+        assert!(Inventory::decode(&wire, None).is_err(), "{what} past it");
+    }
+    // The catalog.
+    let mut wire = test_support::inventory("node-a", 1);
+    let catalog = wire.catalog.as_mut().unwrap();
+    let last = catalog.descriptors.last().unwrap().clone();
+    for n in catalog.descriptors.len()..limits::RESOURCES {
+        catalog.descriptors.push(facts::ResourceDescriptor {
+            name: format!("extra_{n}"),
+            ..last.clone()
+        });
+    }
+    assert!(Inventory::decode(&wire, None).is_ok());
+    let catalog = wire.catalog.as_mut().unwrap();
+    catalog.descriptors.push(facts::ResourceDescriptor {
+        name: "one_more".to_owned(),
+        ..last
+    });
+    assert!(Inventory::decode(&wire, None).is_err());
+    // What it sells is what its catalog names.
+    let mut wire = test_support::inventory("node-a", 1);
+    let sold = wire.allocatable.as_mut().unwrap();
+    sold.entries.push(facts::ResourceEntry {
+        name: "zeta".to_owned(),
+        quantity: 1,
+    });
+    assert!(Inventory::decode(&wire, None).is_err());
+}
+
+#[test]
 fn an_occupancy_decodes_by_ordinal_into_name_order() {
     let inventory = Inventory::decode(&test_support::inventory("node-a", 1), None).unwrap();
     let catalog = &inventory.catalog;

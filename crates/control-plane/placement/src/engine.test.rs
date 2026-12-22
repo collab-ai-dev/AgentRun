@@ -2855,6 +2855,67 @@ fn a_member_that_never_reported_holds_no_room_and_stops_no_create() {
 }
 
 #[test]
+fn no_create_ends_for_good_before_most_of_the_cell_reported() {
+    // A node that did not report yet may hold what the others cannot.
+    let (mut harness, keys) = one_reports(10);
+    harness.engine.submit(request(1, 1_000), UnixMs(1)).unwrap();
+    for (at, key) in keys.iter().enumerate().take(8).skip(1) {
+        harness.reports(key, 1, 0, 0, true);
+        let effects = harness.round(10 * at as u64);
+        assert!(effects.is_empty(), "{effects:?}");
+        assert_eq!(
+            harness.engine.state(operation(1)),
+            Some(OperationState::Queued)
+        );
+    }
+    harness.reports(&keys[8], 1, 0, 0, true);
+    let effects = harness.round(100);
+    assert_eq!(refused(&effects), Some(Err(&Reason::Unsupported)));
+
+    // Where the others never report, it waits half a minute.
+    let (mut harness, keys) = one_reports(10);
+    harness.engine.submit(request(1, 1_000), UnixMs(1)).unwrap();
+    harness.round(10);
+    harness.beat(30_000);
+    assert!(harness.round(30_009).is_empty());
+    let effects = harness.round(30_010);
+    assert_eq!(refused(&effects), Some(Err(&Reason::Unsupported)));
+    // And from then on the cell that is seen decides.
+    harness
+        .engine
+        .submit(request(2, 1_000), UnixMs(30_020))
+        .unwrap();
+    let effects = harness.round(30_030);
+    assert_eq!(refused(&effects), Some(Err(&Reason::Unsupported)));
+    assert_eq!(harness.view.live_nodes(), 1);
+    assert_eq!(keys.len(), 10);
+}
+
+#[test]
+fn with_offers_off_a_create_waits_for_a_node_with_room_and_asks_no_other() {
+    let mut harness = Harness::with(
+        3,
+        PlacementSettings {
+            offers_enabled: false,
+            ..PlacementSettings::default()
+        },
+    );
+    let keys: Vec<NodeKey> = harness.view.attached().cloned().collect();
+    for key in &keys {
+        harness.reports(key, 2, 256, 0, true);
+    }
+    harness.engine.submit(request(1, 64), UnixMs(0)).unwrap();
+    for round in 1..=10 {
+        let effects = harness.round(100 * round);
+        assert!(effects.is_empty(), "{effects:?}");
+    }
+    // One node frees room: the next round places the create there.
+    harness.reports(&keys[1], 3, 128, 1_010, true);
+    let (op, _, node, _) = try_create(&harness.round(1_100));
+    assert_eq!((op, node), (operation(1), keys[1].clone()));
+}
+
+#[test]
 fn a_node_that_joins_adds_its_room_and_stops_no_create() {
     let mut harness = Harness::direct(1);
     let first: Vec<NodeKey> = harness.view.attached().cloned().collect();

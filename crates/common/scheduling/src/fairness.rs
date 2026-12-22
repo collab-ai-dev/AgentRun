@@ -114,10 +114,13 @@ impl Weight {
     /// The weight of a tenant that configures none.
     pub const DEFAULT: Weight = Weight(1);
 
-    /// A weight; 0 is refused.
+    /// The largest weight.
+    pub const MAX: u32 = 1_000_000;
+
+    /// A weight, 1 to [`Weight::MAX`].
     pub fn new(weight: u32) -> Result<Self> {
-        if weight == 0 {
-            return invalid("scheduling weight", "zero");
+        if weight == 0 || weight > Self::MAX {
+            return invalid("scheduling weight", "not 1 to 1,000,000");
         }
         Ok(Weight(weight))
     }
@@ -262,8 +265,6 @@ pub enum TenantStanding {
 pub struct TenantLoad {
     /// Operations queued.
     pub queued: u32,
-    /// Operations admitted and not settled.
-    pub admitted: u32,
     /// Sandboxes the live reports show.
     pub running: u32,
     /// Creates this replica admitted or a node accepted that no report shows yet, less those
@@ -297,12 +298,13 @@ impl TenantTerms {
         queued < self.max_queued_operations
     }
 
-    /// Where `load` stands against the terms. The creates under way count as running, so a burst
-    /// admitted in one round stays within the running limit.
+    /// Where `load` stands against the terms. The creates under way count against both limits: as
+    /// running, so a burst admitted in one round stays within the running limit, and as admitted
+    /// until a report shows them.
     pub const fn standing(&self, load: TenantLoad) -> TenantStanding {
         if load.running.saturating_add(load.under_way) >= self.max_running_sandboxes {
             TenantStanding::AtRunningLimit
-        } else if load.admitted >= self.max_admitted_operations {
+        } else if load.under_way >= self.max_admitted_operations {
             TenantStanding::AtAdmittedLimit
         } else {
             TenantStanding::Open

@@ -166,12 +166,17 @@ fn limits_unfile_a_tenant_and_the_running_limit_ends_its_queue() {
     assert_eq!(fair.standing(tenant(0)), TenantStanding::AtAdmittedLimit);
     assert_eq!(decide(&fair, &big_room()), None);
 
-    // Accepted by a node: the admitted slot frees and the create counts as running.
+    // Accepted by a node: the create keeps its place until a report shows it.
     fair.charge(operation(1), ChargeEvent::Accepted).unwrap();
+    assert_eq!(fair.standing(tenant(0)), TenantStanding::AtAdmittedLimit);
+    assert_eq!(decide(&fair, &big_room()), None);
+    fair.observe(tenant(0), vector(&[("vcpu", 1)]), 1).unwrap();
+    fair.charge(operation(1), ChargeEvent::ReportReached)
+        .unwrap();
     assert_eq!(fair.standing(tenant(0)), TenantStanding::Open);
     assert_eq!(decide(&fair, &big_room()).unwrap().operation, operation(2));
 
-    fair.observe(tenant(0), vector(&[("vcpu", 1)]), 1).unwrap();
+    fair.observe(tenant(0), vector(&[("vcpu", 2)]), 2).unwrap();
     assert_eq!(fair.standing(tenant(0)), TenantStanding::AtRunningLimit);
     assert_eq!(
         fair.enqueue(create(3, 0, 3, 1, 1)).unwrap(),

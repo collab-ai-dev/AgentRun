@@ -136,7 +136,6 @@ impl TenantBook {
     fn load(&self) -> TenantLoad {
         TenantLoad {
             queued: u32::try_from(self.queue.len()).unwrap_or(u32::MAX),
-            admitted: self.admitted,
             running: self.observed_running,
             under_way: self.admitted.saturating_add(self.creating),
         }

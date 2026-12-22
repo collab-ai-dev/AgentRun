@@ -18,6 +18,7 @@ use snafu::{ResultExt, ensure};
 use crate::convert::{memory_backend_name, resource_vector, root_realization_name};
 use crate::error::{FencedSnafu, IdentitySnafu, Result, SchedulingSnafu, malformed};
 use crate::held::{Held, Row};
+use crate::limits;
 
 /// A node's resource catalog: its descriptors by ordinal, and the order of their names.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -70,6 +71,11 @@ impl Catalog {
         let Some(wire) = wire else {
             return malformed("inventory", "no resource catalog");
         };
+        limits::within(
+            "resource catalog",
+            wire.descriptors.len(),
+            limits::RESOURCES,
+        )?;
         let mut names = Vec::with_capacity(wire.descriptors.len());
         let mut meanings = Vec::with_capacity(wire.descriptors.len());
         for descriptor in &wire.descriptors {
@@ -207,6 +213,47 @@ fn names(values: &[i32], name: fn(i32) -> Result<&'static str>) -> Result<Vec<St
     Ok(sorted_unique(names))
 }
 
+/// Refuses an inventory that states more than a node may.
+fn check_limits(wire: &facts::NodeInventory) -> Result<()> {
+    limits::names(
+        "capabilities",
+        wire.capabilities.iter().map(String::as_str),
+        limits::CAPABILITIES,
+    )?;
+    if let Some(cpu) = &wire.cpu {
+        limits::names(
+            "CPU templates",
+            cpu.qualified_templates.iter().map(String::as_str),
+            limits::CPU_TEMPLATES,
+        )?;
+        limits::within(
+            "current CPU template",
+            cpu.current_template.len(),
+            limits::NAME_BYTES,
+        )?;
+    }
+    limits::names(
+        "restore formats",
+        wire.restore_formats
+            .iter()
+            .map(|format| format.family.as_str()),
+        limits::RESTORE_FORMATS,
+    )?;
+    limits::within("agent wires", wire.agent_wires.len(), limits::AGENT_WIRES)?;
+    limits::names(
+        "mount providers",
+        wire.mount_providers
+            .iter()
+            .map(|provider| provider.name.as_str()),
+        limits::MOUNT_PROVIDERS,
+    )?;
+    limits::names(
+        "origins",
+        wire.origins.iter().map(String::as_str),
+        limits::ORIGINS,
+    )
+}
+
 impl Inventory {
     /// The node as its inventory alone states it: open, empty, with no holdings published. The
     /// reader of its reports states the rest.
@@ -252,6 +299,7 @@ impl Inventory {
         if wire.beat_interval_secs == 0 {
             return malformed("inventory", "a beat interval of zero");
         }
+        check_limits(wire)?;
         let capabilities = sorted_unique(wire.capabilities.iter().cloned());
         let kind = NodeKind::of_capabilities(capabilities.iter().map(String::as_str));
         let mut cpu_templates = Vec::new();
@@ -306,6 +354,16 @@ impl Inventory {
             })
             .collect();
         let (catalog, meanings) = Catalog::decode(wire.catalog.as_ref())?;
+        let allocatable = resource_vector(wire.allocatable.as_ref())?;
+        if allocatable
+            .iter()
+            .any(|(name, _)| catalog.columns().binary_search(name).is_err())
+        {
+            return malformed(
+                "inventory",
+                "a resource it sells that its catalog does not name",
+            );
+        }
         let traits = NodeTraits {
             domain,
             kind,
@@ -329,7 +387,7 @@ impl Inventory {
             tag: NodeTag::parse(&wire.node_tag).context(IdentitySnafu { what: "node tag" })?,
             revision: wire.inventory_revision,
             catalog: CATALOGS.share(catalog),
-            allocatable: resource_vector(wire.allocatable.as_ref())?,
+            allocatable,
             beat_ms: u64::from(wire.beat_interval_secs) * 1_000,
             traits: TRAITS.share(traits),
             counted_at,

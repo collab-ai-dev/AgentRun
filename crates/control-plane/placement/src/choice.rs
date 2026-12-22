@@ -123,25 +123,19 @@ impl Order {
         };
         let sent = match mechanism(&input, &self.settings) {
             Mechanism::Declined => return self.nothing(Unsent::Declined),
+            Mechanism::AwaitCapacity => return self.nothing(Unsent::Requeue(Requeue::NoRoom)),
             Mechanism::Tickets { fanout, room_first } => {
                 let order = ticket_order(&feasible, &immediate, room_first);
                 self.tickets(pick(order, fanout as usize, board, now), board, now)
             }
-            Mechanism::Direct => {
-                let pool = if immediate.is_empty() {
-                    &feasible
-                } else {
-                    &immediate
-                };
-                match pick(pool.iter(), 1, board, now).pop() {
-                    Some(picked) => self.direct(picked, board, claims, now),
-                    None if input.stock_build => return self.nothing(Unsent::Declined),
-                    None if self.settings.offers_enabled => {
-                        self.tickets(pick(feasible.iter(), 1, board, now), board, now)
-                    }
-                    None => return self.nothing(Unsent::Requeue(Requeue::Trial)),
+            Mechanism::Direct => match pick(immediate.iter(), 1, board, now).pop() {
+                Some(picked) => self.direct(picked, board, claims, now),
+                None if input.stock_build => return self.nothing(Unsent::Declined),
+                None if self.settings.offers_enabled => {
+                    self.tickets(pick(feasible.iter(), 1, board, now), board, now)
                 }
-            }
+                None => return self.nothing(Unsent::Requeue(Requeue::Trial)),
+            },
         };
         sent.unwrap_or_else(|error| {
             // It ends this create and no other of the round.

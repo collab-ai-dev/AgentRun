@@ -288,6 +288,15 @@ fn the_mechanism_follows_pressure_size_and_stock() {
         ..settings
     };
     assert_eq!(mechanism(&high, &no_offers), Mechanism::Direct);
+    // With no room now and no offer to wait for, nobody is asked.
+    for pressure in [Pressure::Low, Pressure::Suspect, Pressure::High] {
+        let full = MechanismInput {
+            pressure,
+            immediate: 0,
+            ..high
+        };
+        assert_eq!(mechanism(&full, &no_offers), Mechanism::AwaitCapacity);
+    }
     let scarce_stock = MechanismInput {
         calm: false,
         ..stock

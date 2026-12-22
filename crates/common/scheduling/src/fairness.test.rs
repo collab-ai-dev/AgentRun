@@ -45,6 +45,8 @@ fn ratios_compare_exactly() {
 #[test]
 fn weights_and_shares_are_bounded() {
     assert!(Weight::new(0).is_err());
+    assert!(Weight::new(Weight::MAX).is_ok());
+    assert!(Weight::new(Weight::MAX + 1).is_err());
     assert_eq!(Weight::default().get(), 1);
     assert!(Share::from_ppm(PPM + 1).is_err());
     assert_eq!(Share::WHOLE.ratio(), Ratio::ONE);
@@ -119,15 +121,17 @@ fn standing_follows_the_limits() {
         max_queued_operations: 4,
         ..TenantTerms::default()
     };
-    let load = |admitted, running| TenantLoad {
-        under_way: 0,
+    let load = |under_way, running| TenantLoad {
         queued: 0,
-        admitted,
         running,
+        under_way,
     };
-    assert_eq!(terms.standing(load(1, 2)), TenantStanding::Open);
-    assert_eq!(terms.standing(load(2, 2)), TenantStanding::AtAdmittedLimit);
-    assert_eq!(terms.standing(load(2, 3)), TenantStanding::AtRunningLimit);
+    assert_eq!(terms.standing(load(1, 1)), TenantStanding::Open);
+    assert_eq!(terms.standing(load(2, 0)), TenantStanding::AtAdmittedLimit);
+    // What is under way counts as running too.
+    assert_eq!(terms.standing(load(1, 2)), TenantStanding::AtRunningLimit);
+    assert_eq!(terms.standing(load(2, 1)), TenantStanding::AtRunningLimit);
+    assert_eq!(terms.standing(load(0, 3)), TenantStanding::AtRunningLimit);
     assert!(terms.accepts_queued(3));
     assert!(!terms.accepts_queued(4));
 }

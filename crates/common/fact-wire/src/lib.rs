@@ -10,6 +10,7 @@
 //! - [`digest`]: the section digests and the roster's canonical entry and set digest.
 //! - [`dictionary`]: the per-connection tenant and warm key ordinals.
 //! - [`codec`]: compressed facts and the frame bounds.
+//! - [`limits`]: how much one node may state of itself.
 //! - [`convert`]: checked conversions of resource vectors, memory backends and root realizations.
 //! - The consumer view: [`inventory`], [`state`] (a node's applied reports), [`roster`] (its
 //!   sandbox set under the set digest) and [`consumer`] (one stream's facts in order).
@@ -25,6 +26,7 @@ pub mod digest;
 mod error;
 mod held;
 pub mod inventory;
+pub mod limits;
 pub mod roster;
 pub mod state;
 #[cfg(any(test, feature = "test-support"))]

@@ -25,6 +25,7 @@ use crate::digest::{holding_entry_hash, readiness_byte, tenant_entry_hash, warm_
 use crate::error::{Result, SchedulingSnafu, malformed};
 use crate::held::{Held, Row};
 use crate::inventory::Catalog;
+use crate::limits;
 
 /// The totals section: revisions, committed and offered room, tickets and offers.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -258,6 +259,7 @@ fn warm_hash(key: &StockKey, stock: &WarmStock) -> u64 {
 }
 
 fn images(wire: &facts::MemoryImages) -> Result<BTreeMap<ArtifactId, bool>> {
+    limits::within("memory images", wire.images.len(), limits::IMAGES)?;
     wire.images
         .iter()
         .map(|image| {
@@ -465,7 +467,7 @@ impl NodeState {
             None => None,
         };
         let holdings = match &report.holdings {
-            Some(section) => match base.stage_holdings(section) {
+            Some(section) => match base.stage_holdings(section)? {
                 Ok(staged) => Some(staged),
                 Err(gap) => return Ok(ReportOutcome::Gap(gap)),
             },
@@ -716,7 +718,15 @@ trait Stage {
     fn stage_holdings(
         &self,
         section: &facts::HoldingsSection,
-    ) -> GapOr<(Staged<Arc<str>, Holding>, u64, u64)> {
+    ) -> Result<GapOr<(Staged<Arc<str>, Holding>, u64, u64)>> {
+        limits::names(
+            "holdings",
+            section
+                .upserts
+                .iter()
+                .map(|upsert| upsert.template.as_str()),
+            limits::TEMPLATES,
+        )?;
         let empty = SharedMap::new();
         let (held, mut digest) = self.holdings().map_or((&empty, 0), |holdings| {
             (&holdings.templates, holdings.digest)
@@ -725,10 +735,10 @@ trait Stage {
         let mut removed = Vec::with_capacity(section.removed.len());
         for template in &section.removed {
             let Some(old) = held.get(template.as_str()) else {
-                return Err(Gap::Entry("a removal of a holding not held"));
+                return Ok(Err(Gap::Entry("a removal of a holding not held")));
             };
             if !touched.insert(template.as_str()) {
-                return Err(Gap::Entry("a holding named twice"));
+                return Ok(Err(Gap::Entry("a holding named twice")));
             }
             digest = digest.wrapping_sub(old.hash);
             removed.push(TEXTS.share(template.as_str()));
@@ -736,7 +746,7 @@ trait Stage {
         let mut upserts = Vec::with_capacity(section.upserts.len());
         for upsert in &section.upserts {
             if !touched.insert(upsert.template.as_str()) {
-                return Err(Gap::Entry("a holding named twice"));
+                return Ok(Err(Gap::Entry("a holding named twice")));
             }
             let new = holding(upsert);
             if let Some(old) = held.get(upsert.template.as_str()) {
@@ -746,9 +756,18 @@ trait Stage {
             upserts.push((TEXTS.share(upsert.template.as_str()), new));
         }
         if digest != section.digest {
-            return Err(Gap::Digest("the holdings digest differs"));
+            return Ok(Err(Gap::Digest("the holdings digest differs")));
         }
-        Ok((Staged { upserts, removed }, section.revision, digest))
+        let fresh = upserts
+            .iter()
+            .filter(|(template, _)| !held.contains_key(template))
+            .count();
+        limits::within(
+            "holdings",
+            (held.len() + fresh).saturating_sub(removed.len()),
+            limits::TEMPLATES,
+        )?;
+        Ok(Ok((Staged { upserts, removed }, section.revision, digest)))
     }
 
     #[allow(clippy::type_complexity)]

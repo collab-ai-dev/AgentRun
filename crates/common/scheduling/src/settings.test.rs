@@ -14,9 +14,16 @@ fn the_defaults_are_valid() {
 #[test]
 fn bounds_are_checked() {
     let base = PlacementSettings::default();
+    // Equal levels spread every create over the cell.
+    let spread = PlacementSettings {
+        fill_low_percent: 100,
+        fill_high_percent: 100,
+        ..base
+    };
+    assert!(spread.validate().is_ok());
     for settings in [
         PlacementSettings {
-            fill_low_percent: 90,
+            fill_low_percent: 91,
             ..base
         },
         PlacementSettings {

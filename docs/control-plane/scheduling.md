@@ -164,10 +164,12 @@ products; ties by arrival, then tenant ID; no history).
 
 4. A candidate stays within the tenant's `max_admitted_operations`, `max_running_sandboxes` and maximum share per resource. The running limit counts what the live reports show plus the
 creates this replica has under way (`admitted` and `creating` charges; an unknown outcome does not count), so a burst admitted in one round stays within it; each replica counts its own.
+The admitted limit counts the same creates: one leaves it with the first report that shows it, a few milliseconds after its node took it.
 A tenant at its running limit has its queued creates ended at once (`quota_exceeded`), at the end of the round in which it reached the limit, so none waits for a sandbox to end.
 
 A request larger than every live node is offered to no queue and ended `unsupported_combination` at once (the bound is the most of each resource one node of the
-round's list holds; a bound that shrank withdraws what no longer fits). In production, each tenant has its configured weight and limits, no guaranteed share and a 100 %
+round's list holds, a draining one included; a bound that shrank withdraws what no longer fits). **No create ends for good before the cell was seen**: until 90 % of the admitted nodes are live, or 30 s
+passed since the replica's first round, a create that no node seen so far can hold waits in the queue. In production, each tenant has its configured weight and limits, no guaranteed share and a 100 %
 maximum share: weighted DRF with FIFO and backfill. A reload that changes a tenant's terms installs a new policy that the engine takes first; the fair queue is rebuilt
 from the policy, the charges in flight and the queued operations.
 

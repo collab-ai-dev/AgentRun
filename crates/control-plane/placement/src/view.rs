@@ -678,6 +678,12 @@ impl NodeView {
         self.bound.as_ref()
     }
 
+    /// Whether so many of the membership's nodes are live, nine in ten, that what none of them
+    /// can hold no node of the cell can.
+    pub fn is_surveyed(&self) -> bool {
+        self.live_nodes() * 10 >= self.membership.len() * 9
+    }
+
     /// How many nodes are live.
     pub fn live_nodes(&self) -> usize {
         self.live
