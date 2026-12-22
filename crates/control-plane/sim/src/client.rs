@@ -22,12 +22,15 @@ use agentrun_scheduling::{
 use crate::event::Event;
 use crate::exec::{Slot, poll_once};
 use crate::invariants::ViolationKind;
-use crate::net::{CallKind, TAKE_TIMEOUT_MS};
+use crate::net::{CallKind, LOOK_TIMEOUT_MS, LostTake, TAKE_TIMEOUT_MS};
 use crate::node::Start;
 use crate::sim::{Phase, Simulation};
 
 /// How long an API server waits for a stock build.
 pub const STOCK_BUILD_TIMEOUT_MS: u64 = 30_000;
+
+/// When a take that was not answered is looked for at its node, from its exchange's end.
+const LOST_TAKE_LOOKS_MS: [u64; 3] = [250, 1_000, 3_000];
 
 /// How the caller's create holds its tenant's quota.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -287,7 +290,6 @@ impl Simulation {
                 operation,
                 tenant,
                 key,
-                ask: 0,
             },
             TAKE_TIMEOUT_MS,
         );
@@ -295,44 +297,34 @@ impl Simulation {
     }
 
     /// A take's answer (`None` when the call got none): the taken sandbox, or on to placement.
-    /// A take not answered goes on as an ordinary create and is asked again after 250 ms, 1 s
-    /// and 3 s; a sandbox the node took meanwhile is reaped by ID.
+    /// After a take that was not answered the create goes on under an operation of its own, and
+    /// what the take took is looked for and killed.
     pub(crate) fn take_answered(
         &mut self,
         operation: OperationId,
-        tenant: TenantId,
-        key: WarmKeyText,
-        ask: u8,
         node: &NodeKey,
         answer: Option<Option<SandboxId>>,
     ) {
         let Some(record) = self.creates.get(&operation) else {
             return;
         };
-        if ask > 0 {
-            match answer {
-                Some(Some(sandbox)) => {
-                    // The sandbox the caller was answered with is the caller's.
-                    let ours = record
-                        .outcome
-                        .as_ref()
-                        .is_some_and(|outcome| outcome.sandboxes().contains(&sandbox));
-                    if !ours {
-                        self.stats.takes_reaped += 1;
-                        self.strays.insert(sandbox);
-                        self.kill_sandbox(sandbox);
-                    }
-                }
-                Some(None) => {}
-                None => self.ask_take_again(operation, tenant, key, ask, node),
-            }
-            return;
-        }
-        if record.outcome.is_some() {
-            return;
-        }
+        let replica = record.replica;
+        let waits = record.outcome.is_none();
         match answer {
-            Some(Some(sandbox)) => {
+            None => {
+                let lost = LostTake {
+                    take: operation,
+                    replica,
+                    since: self.clock.now(),
+                    look: 0,
+                };
+                self.look_later(lost, node.clone());
+                if waits {
+                    let create = self.goes_on(operation);
+                    self.place(create);
+                }
+            }
+            Some(Some(sandbox)) if waits => {
                 self.stats.taken += 1;
                 self.answer(
                     operation,
@@ -342,60 +334,65 @@ impl Simulation {
                     },
                 );
             }
-            Some(None) => self.place(operation),
-            None => {
-                self.ask_take_again(operation, tenant, key, 0, node);
-                self.place(operation);
-            }
+            Some(None) if waits => self.place(operation),
+            Some(_) => {}
         }
     }
 
-    fn ask_take_again(
-        &mut self,
-        operation: OperationId,
-        tenant: TenantId,
-        key: WarmKeyText,
-        ask: u8,
-        node: &NodeKey,
-    ) {
-        let wait = match ask {
-            0 => 250,
-            1 => 1_000,
-            2 => 3_000,
-            _ => return,
-        };
-        let now = self.clock.now();
-        self.q.at(
-            now.plus(wait),
-            Event::TakeAgain {
-                operation,
-                tenant,
-                key,
-                ask: ask + 1,
-                node: node.clone(),
-            },
-        );
+    /// Gives the create of an unanswered take an operation of its own.
+    fn goes_on(&mut self, take: OperationId) -> OperationId {
+        let create = OperationId::from_uuid(Uuid::from_bytes(self.q.rng().bytes16()));
+        if let Some(mut record) = self.creates.remove(&take) {
+            record.operation = create;
+            self.creates.insert(create, record);
+            self.lost_takes.insert(take, create);
+        }
+        create
     }
 
-    /// A take not answered is asked again under its operation.
-    pub(crate) fn take_again(
+    /// The create that began as `operation`: another where its take was not answered.
+    pub(crate) fn create_of(&self, operation: OperationId) -> OperationId {
+        self.lost_takes
+            .get(&operation)
+            .copied()
+            .unwrap_or(operation)
+    }
+
+    /// Asks the node of a lost take at the next of its instants, if one is left.
+    fn look_later(&mut self, lost: LostTake, node: NodeKey) {
+        let Some(after) = LOST_TAKE_LOOKS_MS.get(lost.look) else {
+            self.unsettled_takes.insert(lost.take);
+            return;
+        };
+        let at = lost.since.plus(*after).max(self.clock.now());
+        self.q.at(at, Event::LookForTake(lost, node));
+    }
+
+    /// Asks a node what became of a take it did not answer. The search dies with its replica.
+    pub(crate) fn look_for_take(&mut self, lost: LostTake, node: NodeKey) {
+        let (r, generation) = lost.replica;
+        if !self.replicas[r].up || self.replicas[r].generation != generation {
+            self.unsettled_takes.insert(lost.take);
+            return;
+        }
+        self.send_call(node, CallKind::Disposition(lost), LOOK_TIMEOUT_MS);
+    }
+
+    /// What a node knows of a lost take: the sandbox it names is killed, whatever it is.
+    pub(crate) fn lost_take_found(
         &mut self,
-        operation: OperationId,
-        tenant: TenantId,
-        key: WarmKeyText,
-        ask: u8,
+        lost: LostTake,
         node: NodeKey,
+        found: Option<SandboxId>,
     ) {
-        self.send_call(
-            node,
-            CallKind::Take {
-                operation,
-                tenant,
-                key,
-                ask,
-            },
-            TAKE_TIMEOUT_MS,
-        );
+        let Some(sandbox) = found else {
+            let look = lost.look + 1;
+            self.look_later(LostTake { look, ..lost }, node);
+            return;
+        };
+        self.stats.takes_reaped += 1;
+        self.strays.insert(sandbox);
+        self.kill_sandbox(sandbox);
     }
 
     /// The quota's acquire and the placement step of a create.
@@ -671,6 +668,7 @@ impl Simulation {
 
     /// A caller stops waiting: the engine cancels the operation.
     pub(crate) fn client_leaves(&mut self, operation: OperationId) {
+        let operation = self.create_of(operation);
         let Some(record) = self.creates.get(&operation) else {
             return;
         };
@@ -689,6 +687,7 @@ impl Simulation {
     /// The create's time ends at the API server: the engine ends the operation and answers what it
     /// may have left. A replica that is gone answers nothing, so its caller is refused here.
     pub(crate) fn client_timeout(&mut self, operation: OperationId) {
+        let operation = self.create_of(operation);
         let Some(record) = self.creates.get_mut(&operation) else {
             return;
         };

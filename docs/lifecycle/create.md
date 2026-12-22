@@ -232,7 +232,7 @@ stock restores the stock's checkpoint under the restore gate and in a place of t
 journal records the take's operation before a VM starts. A take is never cancelled at its node: before the exchange of
 step 4 it has changed nothing, and from the exchange the sandbox is the caller's; a caller that left before the API server
 published the take's answer has the API server kill the sandbox it took. A failed take does not fail the create: the caller goes on with a
-create placed on a node.
+create placed on a node, under an operation of its own where the take was sent and not answered.
 
 ## Cancel a create
 

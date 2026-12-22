@@ -19,6 +19,7 @@ fn entry(n: u8) -> NodeEntry {
         }),
         restore_format: None,
         cpu_templates: Vec::new(),
+        kind: None,
         memory_bytes: 0,
     }
 }

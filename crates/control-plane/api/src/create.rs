@@ -26,7 +26,7 @@ use agentrun_internal_api::models as internal;
 use agentrun_scheduling::{
     DISK, FailureClass, MEMORY, NATIVE_NETWORK_SLOTS, NodeKey, NodeSnapshot, PlacementConstraints,
     ResourceMeaning, ResourceVector, RestoreFormat, SANDBOX, TemplateDistance, UnixMs, Unplaced,
-    VCPU, VirtRequirement, standard_catalog,
+    VCPU, standard_catalog,
 };
 
 use crate::answer::same_shape;
@@ -530,19 +530,16 @@ impl CreateBoundary {
             return Err(invalid("the start is larger than 64 KiB"));
         }
         let mut constraints = start.constraints.clone();
-        constraints.virt = match policy.virt {
-            internal::TenantVirt::Any => VirtRequirement::Any,
-            internal::TenantVirt::Hardware => VirtRequirement::Hardware,
-            internal::TenantVirt::Pvm => VirtRequirement::Pvm,
-        };
+        constraints.virt = crate::policy::virt_of(policy);
         let constraints = constraints
             .normalize()
             .map_err(|e| invalid(format!("the placement constraints: {e}")))?;
         let (resources, meanings) = self.resources(&start, network.native)?;
-        let operation = mode.operation.unwrap_or_else(OperationId::new_create);
+        let mut operation = mode.operation.unwrap_or_else(OperationId::new_create);
         if mode.warm.is_none()
             && let Some(profile) = &covering
-            && let Some(taken) = self
+        {
+            let take = self
                 .take_first(
                     caller,
                     &request,
@@ -552,9 +549,18 @@ impl CreateBoundary {
                     operation,
                     Duration::from_millis(timeout_ms.saturating_sub(spent_ms)),
                 )
-                .await
-        {
-            return Ok(Created::Sandbox(Box::new(taken)));
+                .await;
+            match take {
+                warm::TakeEnd::Taken(sandbox) => return Ok(Created::Sandbox(sandbox)),
+                warm::TakeEnd::NotTaken => {}
+                // Its node may hold a sandbox of the take, which is looked for by the take's
+                // operation and killed: the create goes on under one of its own, so what it
+                // starts on the same node is never taken for the take's.
+                warm::TakeEnd::Unanswered => {
+                    let take = std::mem::replace(&mut operation, OperationId::new_create());
+                    tracing::info!(%take, %operation, "a take went unanswered; the create goes on under an operation of its own");
+                }
+            }
         }
         let place = PlaceRequest {
             operation,

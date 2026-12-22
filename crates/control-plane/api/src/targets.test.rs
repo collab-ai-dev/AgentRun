@@ -15,6 +15,7 @@ fn admitted(name: &str) -> Arc<NodeEntry> {
         fact_address: None,
         peer: None,
         restore_format: None,
+        kind: None,
         cpu_templates: Vec::new(),
         memory_bytes: 64 << 30,
     })
@@ -78,7 +79,7 @@ fn placement(room: Room) -> RestorePlacement<'static> {
         excluded: &[],
         artifact: None,
         room,
-        class: None,
+        admits: Admits::default(),
     }
 }
 
@@ -191,19 +192,88 @@ fn a_memory_restore_passes_over_a_node_of_another_class() {
         Some(MemoryClass {
             cpu_template: "T2",
             restore_format,
+            kind: None,
         })
     };
     let wanted = RestorePlacement {
-        class: class(Some(("firecracker", 2))),
+        admits: Admits {
+            class: class(Some(("firecracker", 2))),
+            ..Admits::default()
+        },
         ..placement(room(1, 512, 512))
     };
     let of_class = restore_targets(nodes.clone(), &[], &wanted);
     assert_eq!(names(&of_class), ["node-b", "node-e"]);
     // A format that is not known bounds nothing; the template still does.
     let wanted = RestorePlacement {
-        class: class(None),
+        admits: Admits {
+            class: class(None),
+            ..Admits::default()
+        },
         ..wanted
     };
     let of_template = restore_targets(nodes, &[], &wanted);
     assert_eq!(names(&of_template), ["node-b", "node-c", "node-d"]);
+}
+
+#[test]
+fn a_node_of_another_kind_than_the_tenant_asks_for_is_no_target() {
+    use VirtRequirement::{Any, Hardware, Pvm};
+    let of = |name: &str, kind| {
+        let mut node = (*admitted(name)).clone();
+        node.kind = kind;
+        Arc::new(node)
+    };
+    let nodes = [
+        of("node-a", Some(NodeKind::Hardware)),
+        of("node-b", Some(NodeKind::Pvm)),
+        // Its registration names no kind.
+        of("node-c", None),
+    ];
+    let room = room(1, 512, 512);
+    let ask = |virt, facts: &[Arc<NodeSnapshot>]| {
+        let wanted = RestorePlacement {
+            admits: Admits { virt, class: None },
+            ..placement(room)
+        };
+        names(&restore_targets(nodes.clone(), facts, &wanted))
+    };
+    assert_eq!(ask(Hardware, &[]), ["node-a"]);
+    assert_eq!(ask(Pvm, &[]), ["node-b"]);
+    assert_eq!(ask(Any, &[]), ["node-a", "node-b", "node-c"]);
+
+    // What the node's facts state comes before its registration.
+    let mut fact = (*stated(&nodes[2], room, PressureLevel::Normal, &[])).clone();
+    fact.kind = Some(NodeKind::Pvm);
+    assert_eq!(ask(Pvm, &[Arc::new(fact)]), ["node-c", "node-b"]);
+}
+
+#[test]
+fn a_memory_restore_stays_on_the_kind_it_was_taken_on() {
+    let of = |name: &str, kind| {
+        let mut node = (*admitted(name)).clone();
+        node.kind = kind;
+        Arc::new(node)
+    };
+    let nodes = [
+        of("node-a", Some(NodeKind::Hardware)),
+        of("node-b", Some(NodeKind::Pvm)),
+        of("node-c", None),
+    ];
+    let wanted = RestorePlacement {
+        admits: Admits {
+            class: Some(MemoryClass {
+                cpu_template: "",
+                restore_format: None,
+                kind: Some(NodeKind::Pvm),
+            }),
+            ..Admits::default()
+        },
+        ..placement(room(1, 512, 512))
+    };
+    // A node that names no kind refuses what it cannot restore.
+    assert_eq!(
+        names(&restore_targets(nodes, &[], &wanted)),
+        ["node-b", "node-c"]
+    );
 }

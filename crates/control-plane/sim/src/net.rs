@@ -24,6 +24,8 @@ use crate::sim::{REPORT_DEBOUNCE_MS, SandboxLife, Simulation, Stream};
 
 /// How long a take waits for its node.
 pub const TAKE_TIMEOUT_MS: u64 = 1_000;
+/// How long one look for a take that was not answered waits for its node.
+pub const LOOK_TIMEOUT_MS: u64 = 500;
 /// How long a kill waits before it is sent again to a node that did not hear it.
 pub const KILL_RETRY_MS: u64 = 1_000;
 /// How long a connection outlives a silence: past it, the node's channels end at both ends.
@@ -78,14 +80,27 @@ pub enum CallKind {
         tenant: TenantId,
         /// The key.
         key: WarmKeyText,
-        /// 0 for the take; 1 to 3 for the asks again of a take not answered.
-        ask: u8,
     },
+    /// The question what became of a take that was not answered.
+    Disposition(LostTake),
     /// The kill of a sandbox.
     Kill {
         /// The sandbox.
         sandbox: SandboxId,
     },
+}
+
+/// The search for a take that was not answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LostTake {
+    /// The take's operation.
+    pub take: OperationId,
+    /// The replica that searches, and its start.
+    pub replica: (usize, u64),
+    /// When the take's exchange ended.
+    pub since: UnixMs,
+    /// Which look at the node this is, from 0.
+    pub look: usize,
 }
 
 /// A call in flight.
@@ -170,11 +185,14 @@ impl Simulation {
                 let (answer, outs) = self.nodes[n].cancel_create(operation, now);
                 (outs, Some(CallReply::Cancel(answer)))
             }
+            CallKind::Disposition(lost) => {
+                let found = self.nodes[n].disposition(lost.take);
+                (Vec::new(), Some(CallReply::Disposition(found)))
+            }
             CallKind::Take {
                 operation,
                 tenant,
                 key: warm_key,
-                ..
             } => {
                 let (operation, tenant, warm_key) = (*operation, *tenant, warm_key.clone());
                 let ttl = self.config.ttl_secs.saturating_mul(1_000);
@@ -272,16 +290,11 @@ impl Simulation {
                         answer: Ok(answer),
                     }),
                 ),
-            (
-                CallKind::Take {
-                    operation,
-                    tenant,
-                    key,
-                    ask,
-                },
-                CallReply::Take(taken),
-            ) => {
-                self.take_answered(operation, tenant, key, ask, &node, Some(taken));
+            (CallKind::Take { operation, .. }, CallReply::Take(taken)) => {
+                self.take_answered(operation, &node, Some(taken));
+            }
+            (CallKind::Disposition(lost), CallReply::Disposition(found)) => {
+                self.lost_take_found(lost, node, found);
             }
             (CallKind::Kill { sandbox }, CallReply::Killed) => {
                 self.killing.remove(&sandbox);
@@ -343,12 +356,8 @@ impl Simulation {
                     answer: Err(timeout_error("cancel")),
                 }),
             ),
-            CallKind::Take {
-                operation,
-                tenant,
-                key,
-                ask,
-            } => self.take_answered(operation, tenant, key, ask, &node, None),
+            CallKind::Take { operation, .. } => self.take_answered(operation, &node, None),
+            CallKind::Disposition(lost) => self.lost_take_found(lost, node, None),
             CallKind::Kill { sandbox } => {
                 // Sent again while a node may still hold the sandbox.
                 let now = self.clock.now();
@@ -476,6 +485,7 @@ impl Simulation {
                             tenant,
                             operation,
                             taken_by: None,
+                            taken_at: None,
                             warm,
                             born: now,
                             ready: None,
@@ -508,6 +518,7 @@ impl Simulation {
                     }
                     if let Some(life) = self.lives.get_mut(&sandbox) {
                         life.taken_by = Some(operation);
+                        life.taken_at = Some(now);
                         life.warm = false;
                         life.expires_at = expires;
                     }

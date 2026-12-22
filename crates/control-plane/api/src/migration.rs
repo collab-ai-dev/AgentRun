@@ -30,8 +30,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_error::PublicCode;
-use agentrun_identity::{ExecutionId, OperationId, SandboxId, SemanticDigest};
+use agentrun_identity::{ExecutionId, OperationId, SandboxId, SemanticDigest, TenantId};
 use agentrun_internal_api::models as internal;
+use agentrun_scheduling::VirtRequirement;
 use axum::http::Method;
 
 use crate::config::MigrationSettings;
@@ -42,7 +43,9 @@ use crate::owner::Resolved;
 use crate::policy::TenantCaller;
 use crate::service::ApiService;
 use crate::store::encode;
-use crate::targets::{MemoryClass, RESTORE_TARGETS, RestorePlacement, Room, restore_targets};
+use crate::targets::{
+    Admits, MemoryClass, RESTORE_TARGETS, RestorePlacement, Room, fact_of, restore_targets,
+};
 
 /// How long a target may fail to hold a closure before the commit is refused.
 pub const HOLD_RETRY_WINDOW: Duration = Duration::from_secs(5);
@@ -238,7 +241,12 @@ impl ApiService {
                 )));
             }
         };
-        let target = self.migration_target(&source, &record, request.target_node_id.as_deref());
+        let target = self.migration_target(
+            &source,
+            &record,
+            crate::policy::virt_of(&caller.policy),
+            request.target_node_id.as_deref(),
+        );
         let now = now_ms(self);
         let deadline = now.saturating_add(
             i64::try_from(settings.deadline_secs.saturating_mul(1_000)).unwrap_or(i64::MAX),
@@ -312,33 +320,43 @@ impl ApiService {
         &self,
         source: &NodeEntry,
         record: &internal::NodeSandboxRecord,
+        virt: VirtRequirement,
         asked: Option<&str>,
     ) -> Option<Arc<NodeEntry>> {
         source.peer.as_ref()?;
         let view = self.nodes().view();
+        let facts = self.creator().placer().node_facts();
         let mut others = view
             .nodes()
             .filter(|node| node.node_id != source.node_id && node.peer.is_some())
             .cloned();
-        // A node the migrator names is asked whatever its facts say: its own ledger decides.
+        // A node the migrator names is asked whatever room its facts state: its own ledger
+        // decides. The tenant's kind of node is no question of room, and no node checks it.
         if let Some(asked) = asked {
-            return others.find(|node| node.node_id.as_str() == asked);
+            let kind = Admits { virt, class: None };
+            return others.find(|node| {
+                node.node_id.as_str() == asked && kind.admits(node, fact_of(&facts, node))
+            });
         }
         restore_targets(
             others,
-            &self.creator().placer().node_facts(),
+            &facts,
             &RestorePlacement {
                 source: None,
                 excluded: &[],
                 artifact: None,
                 room: Room::of(&record.resources),
-                class: Some(MemoryClass {
-                    cpu_template: &record.cpu_template,
-                    restore_format: source
-                        .restore_format
-                        .as_ref()
-                        .map(|(family, revision)| (family.as_str(), *revision)),
-                }),
+                admits: Admits {
+                    virt,
+                    class: Some(MemoryClass {
+                        cpu_template: &record.cpu_template,
+                        restore_format: source
+                            .restore_format
+                            .as_ref()
+                            .map(|(family, revision)| (family.as_str(), *revision)),
+                        kind: source.kind,
+                    }),
+                },
             },
         )
         .into_iter()
@@ -871,6 +889,7 @@ impl ApiService {
         &self,
         recovery: &internal::HandoffRecovery,
         spec: &internal::SandboxRestoreSpec,
+        tenant: TenantId,
     ) -> Option<Arc<NodeEntry>> {
         let mut excluded: Vec<agentrun_identity::Uuid> = recovery
             .attempts
@@ -888,10 +907,16 @@ impl ApiService {
                 excluded: &excluded,
                 artifact: artifact.as_ref(),
                 room: Room::of(&spec.resources),
-                class: Some(MemoryClass {
-                    cpu_template: &spec.cpu_template,
-                    restore_format: None,
-                }),
+                admits: Admits {
+                    virt: self.creator().tenant_virt(tenant),
+                    class: Some(MemoryClass {
+                        cpu_template: &spec.cpu_template,
+                        restore_format: None,
+                        kind: view
+                            .incarnation(&recovery.source.node_id, &recovery.source.instance_uid)
+                            .and_then(|source| source.kind),
+                    }),
+                },
             },
         )
         .into_iter()
@@ -1006,7 +1031,7 @@ impl ApiService {
                 let next = if last {
                     entry_of(&recovery.source)
                 } else {
-                    self.next_candidate(recovery, &anchor.restore_spec)
+                    self.next_candidate(recovery, &anchor.restore_spec, sandbox.tenant())
                         .or_else(|| entry_of(&recovery.source))
                 };
                 let Some(next) = next.filter(|_| !spent) else {
@@ -1406,12 +1431,16 @@ impl ApiService {
             excluded: &[active.owner.instance_uid],
             artifact: artifact.as_ref(),
             room: Room::of(&active.restore_spec.resources),
-            class: (replica.resume_mode == internal::ResumeMode::MemoryRestore).then_some(
-                MemoryClass {
-                    cpu_template: &active.restore_spec.cpu_template,
-                    restore_format: None,
-                },
-            ),
+            admits: Admits {
+                virt: crate::policy::virt_of(policy),
+                class: (replica.resume_mode == internal::ResumeMode::MemoryRestore).then_some(
+                    MemoryClass {
+                        cpu_template: &active.restore_spec.cpu_template,
+                        restore_format: None,
+                        kind: None,
+                    },
+                ),
+            },
         };
         let facts = self.creator().placer().node_facts();
         let elsewhere = view

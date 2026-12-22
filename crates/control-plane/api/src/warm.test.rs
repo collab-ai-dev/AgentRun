@@ -205,7 +205,7 @@ mod lost {
 
     use agentrun_identity::{InstanceId, NodeId, NodeTag, OperationId, SandboxId, TenantId, Uuid};
 
-    use super::super::{LostTake, handed_over, lost_looks, settle_lost_take};
+    use super::super::{Handed, LostTake, handed_over, lost_looks, settle_lost_take};
     use crate::nodes::{NodeAdmissions, NodeClient, NodeEntry, NodeTable};
     use crate::testkit::Scripted;
 
@@ -382,7 +382,7 @@ mod lost {
             Duration::from_millis(150),
         )
         .await;
-        assert!(answer.is_none());
+        assert!(matches!(answer, Handed::Refused));
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert_eq!(
             transport.count(ORIGIN, "GET", &disposition_path(refused)),
@@ -1230,5 +1230,118 @@ mod restore {
             .unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(fixture.placer.placed.lock().is_empty());
+    }
+
+    /// A cell whose node reports one running and one frozen sandbox of the stock a startup
+    /// restore takes.
+    fn stocked() -> Fixture {
+        let fixture = fixture(vec![restore_profile(None)]);
+        fixture.transport.answer(
+            STORE,
+            "GET",
+            LATEST,
+            200,
+            version(&[(1, 1, class("t2"), true)]),
+        );
+        let running = restore_key(&checkpoint(1), 1, None);
+        for key in [running.clone(), frozen_of(&running)] {
+            fixture.placer.held.lock().push(WarmHeld {
+                node: node_key(),
+                key,
+                ready: 1,
+                creating: 0,
+            });
+        }
+        fixture
+    }
+
+    #[tokio::test]
+    async fn a_create_after_an_unanswered_take_keeps_its_sandbox_and_the_taken_one_is_killed() {
+        let fixture = stocked();
+        fixture.transport.lose(NODE, "POST", TAKE);
+        // The create lands on the node that may hold the taken sandbox.
+        let sandbox = fixture
+            .boundary
+            .create(&fixture.caller, create(startup_restore()))
+            .await;
+        assert_eq!(
+            fixture.transport.count(NODE, "POST", TAKE),
+            1,
+            "an unanswered take is not sent again, for the other tier neither"
+        );
+        let take = fixture.transport.last_body(NODE, "POST", TAKE).unwrap();
+        let take =
+            OperationId::from_uuid(Uuid::parse(take["operation_id"].as_str().unwrap()).unwrap());
+        let placed = fixture.placer.placed.lock().clone();
+        assert_eq!(placed.len(), 1);
+        assert_ne!(placed[0].operation, take, "an operation of its own");
+
+        // The node says what the take's operation took: that sandbox alone is killed.
+        let taken = SandboxId::create_attempt(
+            fixture.caller.tenant,
+            take,
+            InstanceId::from_uuid(instance()),
+            NodeTag::parse("node0001").unwrap(),
+        );
+        let disposition = format!("/internal/v1/operations/{}/disposition", take.uuid());
+        fixture.transport.answer(
+            NODE,
+            "GET",
+            &disposition,
+            200,
+            json!({"operation_id": take.uuid(), "disposition": "applied", "phase": "applied",
+                "sandbox": record(&taken.to_string(), "nodea", instance()),
+                "execution_id": null, "pause_sealed": null, "fork_source_sealed": null,
+                "checkpoint_failure": null, "error": null, "template_published": null,
+                "updated_at": 5}),
+        );
+        let kill = |sandbox: &str| format!("/internal/v1/sandboxes/{sandbox}:kill");
+        let killed = kill(&taken.to_string());
+        fixture
+            .transport
+            .answer(NODE, "POST", &killed, 200, json!({}));
+        for _ in 0..400 {
+            if fixture.transport.count(NODE, "POST", &killed) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(fixture.transport.count(NODE, "POST", &killed), 1);
+        if let Ok(sandbox) = sandbox {
+            assert_eq!(
+                fixture
+                    .transport
+                    .count(NODE, "POST", &kill(&sandbox.sandbox_id)),
+                0
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_take_that_never_left_goes_on_to_the_next_stock_and_keeps_its_operation() {
+        // No script answers the take: no connection stood for it.
+        let fixture = stocked();
+        let _ = fixture
+            .boundary
+            .create(&fixture.caller, create(startup_restore()))
+            .await;
+        assert_eq!(fixture.transport.count(NODE, "POST", TAKE), 2, "both tiers");
+        let take = fixture.transport.last_body(NODE, "POST", TAKE).unwrap();
+        let placed = fixture.placer.placed.lock().clone();
+        assert_eq!(placed.len(), 1);
+        assert_eq!(
+            take["operation_id"].as_str(),
+            Some(placed[0].operation.uuid().to_string().as_str())
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let disposition = format!(
+            "/internal/v1/operations/{}/disposition",
+            placed[0].operation.uuid()
+        );
+        assert_eq!(
+            fixture.transport.count(NODE, "GET", &disposition),
+            0,
+            "nothing to look for"
+        );
     }
 }

@@ -80,6 +80,8 @@ pub struct SandboxLife {
     pub operation: OperationId,
     /// The create that took it, for warm stock.
     pub taken_by: Option<OperationId>,
+    /// When it was taken.
+    pub taken_at: Option<UnixMs>,
     /// Whether it is warm stock not taken.
     pub warm: bool,
     /// When its node admitted it.
@@ -175,6 +177,12 @@ pub struct Simulation {
     pub(crate) creates: BTreeMap<OperationId, CreateRecord>,
     pub(crate) given: BTreeMap<SandboxId, OperationId>,
     pub(crate) strays: BTreeSet<SandboxId>,
+    /// The create each unanswered take was made for, by the take's operation: the create goes on
+    /// under another.
+    pub(crate) lost_takes: BTreeMap<OperationId, OperationId>,
+    /// The unanswered takes whose search ended without an answer: their sandboxes live to their
+    /// TTL.
+    pub(crate) unsettled_takes: BTreeSet<OperationId>,
     pub(crate) killing: BTreeSet<SandboxId>,
     pub(crate) lives: BTreeMap<SandboxId, SandboxLife>,
     pub(crate) alive: BTreeSet<SandboxId>,
@@ -333,6 +341,8 @@ impl Simulation {
             creates: BTreeMap::new(),
             given: BTreeMap::new(),
             strays: BTreeSet::new(),
+            lost_takes: BTreeMap::new(),
+            unsettled_takes: BTreeSet::new(),
             killing: BTreeSet::new(),
             lives: BTreeMap::new(),
             alive: BTreeSet::new(),
@@ -818,13 +828,7 @@ impl Simulation {
                 admin,
             } => self.warm_create(tenant, key, operation, slot, admin),
             Event::KillAgain(sandbox) => self.kill_sandbox(sandbox),
-            Event::TakeAgain {
-                operation,
-                tenant,
-                key,
-                ask,
-                node,
-            } => self.take_again(operation, tenant, key, ask, node),
+            Event::LookForTake(lost, node) => self.look_for_take(lost, node),
             Event::Keepalive { node, since } => self.keepalive(node, since),
             Event::FaultStart(fault) => self.fault_start(fault)?,
             Event::FaultScripted(scripted) => self.fault_scripted(scripted),

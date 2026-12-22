@@ -11,7 +11,8 @@ use std::sync::Arc;
 use agentrun_identity::{ArtifactId, Uuid};
 use agentrun_internal_api::models as internal;
 use agentrun_scheduling::{
-    DISK, MEMORY, NATIVE_NETWORK_SLOTS, NodeSnapshot, PressureLevel, SANDBOX, VCPU,
+    DISK, MEMORY, NATIVE_NETWORK_SLOTS, NodeKind, NodeSnapshot, PressureLevel, SANDBOX, VCPU,
+    VirtRequirement,
 };
 
 use crate::nodes::NodeEntry;
@@ -72,12 +73,14 @@ pub struct MemoryClass<'a> {
     pub cpu_template: &'a str,
     /// The checkpoint's restore format, where it is known: its family and revision.
     pub restore_format: Option<(&'a str, u64)>,
+    /// The kind of node it was taken on, where it is known: only that kind reads its memory.
+    pub kind: Option<NodeKind>,
 }
 
 impl MemoryClass<'_> {
     /// Whether `node` may restore the class. A node that states no class is not passed over:
     /// it refuses what it cannot restore.
-    fn admits(&self, node: &NodeEntry) -> bool {
+    fn admits(&self, node: &NodeEntry, kind: Option<NodeKind>) -> bool {
         let template = self.cpu_template.is_empty()
             || node.cpu_templates.is_empty()
             || node.cpu_templates.iter().any(|t| t == self.cpu_template);
@@ -87,8 +90,43 @@ impl MemoryClass<'_> {
             }
             _ => true,
         };
-        template && format
+        let same_kind = match (self.kind, kind) {
+            (Some(taken_on), Some(kind)) => taken_on == kind,
+            _ => true,
+        };
+        template && format && same_kind
     }
+}
+
+/// What a node must be to run a start, whatever room it has.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Admits<'a> {
+    /// The kind of node the tenant's policy asks for.
+    pub virt: VirtRequirement,
+    /// The class its memory needs; none for a start that reads the disk alone.
+    pub class: Option<MemoryClass<'a>>,
+}
+
+impl Admits<'_> {
+    /// Whether `node`, of which the placement step states `fact`, may run the start. A node
+    /// that names no kind is passed over where the tenant asks for one: nothing after this
+    /// choice reads the tenant's policy.
+    pub fn admits(&self, node: &NodeEntry, fact: Option<&NodeSnapshot>) -> bool {
+        let kind = fact.and_then(|fact| fact.kind).or(node.kind);
+        let virt =
+            self.virt == VirtRequirement::Any || kind.is_some_and(|kind| self.virt.admits(kind));
+        virt && self.class.is_none_or(|class| class.admits(node, kind))
+    }
+}
+
+/// The fact of `node`'s incarnation among `facts`.
+pub fn fact_of<'a>(facts: &'a [Arc<NodeSnapshot>], node: &NodeEntry) -> Option<&'a NodeSnapshot> {
+    facts
+        .iter()
+        .find(|fact| {
+            fact.key.node_id == node.node_id && fact.key.incarnation.uuid() == node.instance
+        })
+        .map(Arc::as_ref)
 }
 
 /// What a start ranks its targets by.
@@ -102,13 +140,13 @@ pub struct RestorePlacement<'a> {
     pub artifact: Option<&'a ArtifactId>,
     /// The room the start needs.
     pub room: Room,
-    /// The class its memory needs; none for a start that reads the disk alone.
-    pub class: Option<MemoryClass<'a>>,
+    /// What a node must be to run it.
+    pub admits: Admits<'a>,
 }
 
-/// The nodes a start tries, best first, at most [`RESTORE_TARGETS`]. A node whose class cannot
-/// restore the checkpoint is passed over; so is one the placement step states is not placeable
-/// or has no room in a resource it sells. The rest rank calm host pressure first, then a node
+/// The nodes a start tries, best first, at most [`RESTORE_TARGETS`]. A node of another kind than
+/// the tenant's policy asks for, or whose class cannot restore the checkpoint, is passed over; so
+/// is one the placement step states is not placeable or has no room in a resource it sells. The rest rank calm host pressure first, then a node
 /// that holds a decoded memory image of the checkpoint, then the node the sandbox left, then
 /// the most starts of this size its free room holds, then its free memory. A node the placement
 /// step states nothing of ranks after them all.
@@ -120,11 +158,11 @@ pub fn restore_targets(
     let mut ranked: Vec<_> = nodes
         .into_iter()
         .filter(|node| !placement.excluded.contains(&node.instance))
-        .filter(|node| placement.class.is_none_or(|class| class.admits(node)))
         .filter_map(|node| {
-            let fact = facts.iter().find(|fact| {
-                fact.key.node_id == node.node_id && fact.key.incarnation.uuid() == node.instance
-            });
+            let fact = fact_of(facts, &node);
+            if !placement.admits.admits(&node, fact) {
+                return None;
+            }
             let fits = fact.map_or(0, |fact| placement.room.fits(fact));
             if fact.is_some_and(|fact| !fact.placeable) || (fact.is_some() && fits == 0) {
                 return None;

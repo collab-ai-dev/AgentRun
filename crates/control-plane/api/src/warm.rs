@@ -13,8 +13,9 @@
 //!
 //! The take goes before quota and placement: on the live nodes that report ready stock of the
 //! create's key (running first, then frozen), most stock first, at most three asks within a
-//! quarter of the caller's wait and 3 s. A taken sandbox is answered `served_from: warm`; any
-//! other outcome goes on as an ordinary create under the same operation.
+//! quarter of the caller's wait and 3 s. A taken sandbox is answered `served_from: warm`. A take
+//! that took nothing goes on as an ordinary create under the same operation; one that went
+//! unanswered asks no further node, and its create goes on under an operation of its own.
 //!
 //! The node's budget keeps back a quarter of the take's wait, at most 1 s, for the answer's way
 //! back, so a node that spends its budget still answers while its caller listens. A take whose
@@ -40,6 +41,7 @@ use agentrun_domain::{WarmKey, WarmScope};
 use agentrun_error::PublicCode;
 use agentrun_identity::{ArtifactId, OperationId, SandboxId, TenantId};
 use agentrun_internal_api::models as internal;
+use agentrun_scheduling::VirtRequirement;
 use ahash::AHashMap;
 use http::Method;
 use parking_lot::Mutex;
@@ -92,6 +94,28 @@ fn lost_looks(budget: Duration) -> [Duration; 3] {
         Duration::from_secs(1),
         Duration::from_secs(3).max(budget.saturating_add(Duration::from_secs(1))),
     ]
+}
+
+/// How a take ended.
+#[derive(Debug)]
+pub(crate) enum TakeEnd {
+    /// A node handed over a sandbox.
+    Taken(Box<public::Sandbox>),
+    /// No node took one: nothing runs of the take.
+    NotTaken,
+    /// A node was sent the take and did not answer: it may hold a sandbox of the take's
+    /// operation, which a search looks for and kills.
+    Unanswered,
+}
+
+/// What a node answered to a take sent to it.
+enum Handed {
+    /// Its answer.
+    Answer(Box<crate::nodes::NodeAnswer<internal::NodeTakeResponse>>),
+    /// It refused, or the take never reached it: it took nothing.
+    Refused,
+    /// No answer to a take that may have reached it.
+    Unanswered,
 }
 
 /// What a search for a lost take found.
@@ -463,6 +487,16 @@ fn hook_allowance(start: &internal::NodeStart) -> Duration {
 }
 
 impl CreateBoundary {
+    /// The kind of node the policy of `tenant` asks for, as the held snapshot states it.
+    pub(crate) fn tenant_virt(&self, tenant: TenantId) -> VirtRequirement {
+        self.warm
+            .as_ref()
+            .and_then(|parts| parts.policies.get(tenant))
+            .map_or(VirtRequirement::Any, |policy| {
+                crate::policy::virt_of(&policy)
+            })
+    }
+
     /// The boundary reading `parts` for warm stock.
     pub fn with_warm(mut self, parts: WarmParts) -> Self {
         self.warm = Some(parts);
@@ -995,8 +1029,7 @@ impl CreateBoundary {
             })
     }
 
-    /// The take of a create its profile covers: answered where a node handed over a sandbox of
-    /// the create's key, none where the create goes on. A startup restore's key is that of the
+    /// The take of a create its profile covers. A startup restore's key is that of the
     /// checkpoint its resolved start restores, and its take waits longer by the synchronous
     /// `after_restore` hook the take runs.
     #[allow(clippy::too_many_arguments)]
@@ -1009,7 +1042,24 @@ impl CreateBoundary {
         workload: &internal::NodeWorkload,
         operation: OperationId,
         wait: Duration,
-    ) -> Option<public::Sandbox> {
+    ) -> TakeEnd {
+        self.try_take(caller, request, start, profile, workload, operation, wait)
+            .await
+            .unwrap_or(TakeEnd::NotTaken)
+    }
+
+    /// [`Self::take_first`], none where nothing was taken.
+    #[allow(clippy::too_many_arguments)]
+    async fn try_take(
+        self: &Arc<Self>,
+        caller: &TenantCaller,
+        request: &public::CreateSandboxRequest,
+        start: &Start,
+        profile: &internal::StoreWarmProfile,
+        workload: &internal::NodeWorkload,
+        operation: OperationId,
+        wait: Duration,
+    ) -> Option<TakeEnd> {
         let client = self.warm.as_ref()?.client.clone();
         let class: public::SandboxClass = same_shape("class", &workload.class).ok()?;
         let profile_network: Option<public::NetworkInput> = profile
@@ -1070,7 +1120,10 @@ impl CreateBoundary {
         let (mounts, live_fs) = super::live_mounts_of(&start.start);
         let view = self.nodes.view();
         for held in held.into_iter().take(TAKE_ASKS) {
-            let node = view.get(&held.node.node_id)?.clone();
+            // A holder that left the node table is passed.
+            let Some(node) = view.get(&held.node.node_id).cloned() else {
+                continue;
+            };
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             if left.is_zero() {
                 return None;
@@ -1128,7 +1181,7 @@ impl CreateBoundary {
                 .await;
                 let again = deadline.saturating_duration_since(tokio::time::Instant::now());
                 match answer {
-                    Some(answer)
+                    Handed::Answer(answer)
                         if asks < HELD_ASKS && !again.is_zero() && stock_held(&answer.body) =>
                     {
                         left = again;
@@ -1138,9 +1191,18 @@ impl CreateBoundary {
                     other => break other,
                 }
             };
-            let Some(answer) = answer else {
-                tracing::debug!(node = %node.node_id, "a take's node did not answer");
-                continue;
+            let answer = match answer {
+                Handed::Answer(answer) => answer,
+                Handed::Refused => {
+                    tracing::debug!(node = %node.node_id, "a take's node refused it");
+                    continue;
+                }
+                // Asked of another node, or of this one's other stock, the take could end with
+                // two sandboxes of one operation.
+                Handed::Unanswered => {
+                    tracing::debug!(node = %node.node_id, "a take's node did not answer");
+                    return Some(TakeEnd::Unanswered);
+                }
             };
             let outcome = answer.body.outcome;
             let refused = answer.body.error.clone();
@@ -1175,7 +1237,7 @@ impl CreateBoundary {
             sandbox.served_from = Some(public::ServedFrom::Warm);
             sandbox.connect_ticket = Some(ticket.token);
             sandbox.ticket_expires_at = Some(ticket.expires_at_ms);
-            return Some(sandbox);
+            return Some(TakeEnd::Taken(Box::new(sandbox)));
         }
         None
     }
@@ -1261,7 +1323,7 @@ async fn handed_over(
     body: Vec<u8>,
     left: Duration,
     budget: Duration,
-) -> Option<crate::nodes::NodeAnswer<internal::NodeTakeResponse>> {
+) -> Handed {
     let (answer, received) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let taken = match client
@@ -1275,16 +1337,19 @@ async fn handed_over(
             .await
         {
             Ok(taken) => taken,
-            Err(error) if error.is_unreachable() => {
+            Err(error) if error.is_unreachable() && !error.never_began() => {
                 // The caller hears of no answer at once; the take is settled meanwhile.
                 drop(answer);
                 settle_lost_take(&nodes, &client, &node, operation, lost_looks(budget)).await;
                 return;
             }
-            // A refusal: the node took nothing.
-            Err(_) => return,
+            // A refusal, or a take that never left: the node took nothing.
+            Err(_) => {
+                let _ = answer.send(Handed::Refused);
+                return;
+            }
         };
-        let Err(unreceived) = answer.send(taken) else {
+        let Err(Handed::Answer(unreceived)) = answer.send(Handed::Answer(Box::new(taken))) else {
             return;
         };
         // The caller went away: what the take took is a stray of its operation.
@@ -1311,7 +1376,7 @@ async fn handed_over(
         )
         .await;
     });
-    received.await.ok()
+    received.await.unwrap_or(Handed::Unanswered)
 }
 
 fn kill_outcome(outcome: internal::NodeWarmKillOutcome) -> internal::WarmStockKillOutcome {

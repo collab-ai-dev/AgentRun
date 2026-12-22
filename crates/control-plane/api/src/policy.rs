@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use agentrun_error::{Condition, PublicCode};
 use agentrun_identity::TenantId;
-use agentrun_internal_api::models::{TenantPolicy, TenantPolicySnapshot};
+use agentrun_internal_api::models::{TenantPolicy, TenantPolicySnapshot, TenantVirt};
+use agentrun_scheduling::VirtRequirement;
 use ahash::{AHashMap, AHashSet};
 use arc_swap::ArcSwapOption;
 use parking_lot::Mutex;
@@ -66,6 +67,15 @@ pub struct PolicyHolder {
     /// When the store last vouched for the held snapshot: an instant, and how old its word was
     /// then. No request reads it.
     vouched: Mutex<Option<(Instant, Duration)>>,
+}
+
+/// The kind of node a tenant's policy asks for.
+pub fn virt_of(policy: &TenantPolicy) -> VirtRequirement {
+    match policy.virt {
+        TenantVirt::Any => VirtRequirement::Any,
+        TenantVirt::Hardware => VirtRequirement::Hardware,
+        TenantVirt::Pvm => VirtRequirement::Pvm,
+    }
 }
 
 impl PolicyHolder {

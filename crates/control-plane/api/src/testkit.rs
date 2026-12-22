@@ -143,6 +143,7 @@ pub(crate) struct Scripted {
     answers: parking_lot::Mutex<HashMap<CallKey, ScriptedAnswer>>,
     calls: parking_lot::Mutex<Vec<Call>>,
     delay: parking_lot::Mutex<Option<std::time::Duration>>,
+    lost: parking_lot::Mutex<std::collections::HashSet<CallKey>>,
 }
 
 impl Scripted {
@@ -210,6 +211,13 @@ impl Scripted {
         *self.delay.lock() = Some(wait);
     }
 
+    /// Makes `method path` reach `origin` and lose its answer.
+    pub(crate) fn lose(&self, origin: &str, method: &str, path: &str) {
+        self.lost
+            .lock()
+            .insert((origin.to_owned(), method.to_owned(), path.to_owned()));
+    }
+
     /// The calls of `method path` at `origin` so far.
     pub(crate) fn count(&self, origin: &str, method: &str, path: &str) -> usize {
         self.calls
@@ -257,6 +265,9 @@ impl crate::transport::PeerTransport for Scripted {
                 key.2.clone(),
                 request.body.clone(),
             ));
+            if self.lost.lock().contains(&key) {
+                return Err(crate::transport::NoAnswer::Lost("reset".to_owned()));
+            }
             let delay = *self.delay.lock();
             if let Some(wait) = delay {
                 if wait >= request.deadline {

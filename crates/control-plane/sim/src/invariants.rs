@@ -340,6 +340,10 @@ impl Simulation {
                 continue;
             };
             let op = life.taken_by.unwrap_or(life.operation);
+            if self.unsettled_takes.contains(&op) {
+                continue;
+            }
+            let op = self.create_of(op);
             let Some(record) = self.creates.get(&op) else {
                 continue;
             };
@@ -348,7 +352,8 @@ impl Simulation {
             };
             let settled = sandbox.state == SandboxState::Running
                 && life
-                    .ready
+                    .taken_at
+                    .or(life.ready)
                     .is_some_and(|at| now.since(at) >= ORPHAN_GRACE_MS)
                 && node.life == Life::Up
                 && now.since(node.life_since) >= ORPHAN_GRACE_MS

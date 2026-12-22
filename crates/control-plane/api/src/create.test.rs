@@ -111,6 +111,7 @@ fn node(
         peer: None,
         restore_format: format.map(|(f, r)| (f.to_owned(), r)),
         cpu_templates: templates.iter().map(|t| (*t).to_owned()).collect(),
+        kind: None,
         memory_bytes: memory_mib * MIB,
     }
 }

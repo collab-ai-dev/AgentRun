@@ -32,7 +32,7 @@ use crate::nodes::{self, NodeAnswer, NodeClient, NodeEntry, NodeTable};
 use crate::owner::{OwnerResolution, Resolved};
 use crate::policy::TenantCaller;
 use crate::store::{StoreClient, encode};
-use crate::targets::{MemoryClass, RestorePlacement, Room, restore_targets};
+use crate::targets::{Admits, MemoryClass, RestorePlacement, Room, fact_of, restore_targets};
 use crate::tickets::TicketIssue;
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -1019,7 +1019,7 @@ impl ApiService {
     /// operation the admin worker's fork coordinator drives. The operation derives from the tenant,
     /// the sandbox and the key, and stages the fork source's checkpoint, whose ID derives from it;
     /// a retry with the key replays the operation and places nothing more. Each child ranks the
-    /// parent's node first; with `publish` (a snapshot always) every other admitted node follows,
+    /// parent's node first; with `publish` (a snapshot always) every other admitted node that can restore it follows,
     /// so a child the parent's node cannot take restores the published checkpoint elsewhere. A
     /// `spread` sends each node at most `max_per_node` children first.
     pub async fn fork(
@@ -1049,11 +1049,27 @@ impl ApiService {
             operation,
             agentrun_identity::ArtifactPurpose::ForkSource,
         );
+        let admits = Admits {
+            virt: crate::policy::virt_of(policy),
+            class: Some(MemoryClass {
+                cpu_template: &record.cpu_template,
+                restore_format: parent
+                    .restore_format
+                    .as_ref()
+                    .map(|(family, revision)| (family.as_str(), *revision)),
+                kind: parent.kind,
+            }),
+        };
+        let facts = self.create.placer().node_facts();
         let mut others: Vec<internal::NodeInstanceKey> = self
             .nodes
             .view()
             .nodes()
             .filter(|node| node.node_id != parent.node_id)
+            .filter(|node| {
+                let fact = fact_of(&facts, node);
+                fact.is_none_or(|fact| fact.placeable) && admits.admits(node, fact)
+            })
             .map(|node| internal::NodeInstanceKey {
                 node_id: node.node_id.to_string(),
                 instance_uid: node.instance,
@@ -1345,6 +1361,10 @@ impl ApiService {
                     .restore_format
                     .as_ref()
                     .map(|format| (format.family.as_str(), format.revision)),
+                kind: artifact
+                    .restore_format
+                    .as_ref()
+                    .and_then(|format| nodes::kind_of(format.virt)),
             });
         let targets = restore_targets(
             view.nodes().cloned(),
@@ -1358,7 +1378,10 @@ impl ApiService {
                     mem_mib,
                     disk_mib: anchor.restore_spec.resources.disk_mib,
                 },
-                class,
+                admits: Admits {
+                    virt: crate::policy::virt_of(&caller.policy),
+                    class,
+                },
             },
         );
         if targets.is_empty() {

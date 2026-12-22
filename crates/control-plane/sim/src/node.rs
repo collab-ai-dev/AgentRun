@@ -1119,6 +1119,22 @@ impl SimNode {
         (Some(id), out)
     }
 
+    /// The sandbox `operation` left here: one it created before one it took, as a node reads its
+    /// records.
+    pub fn disposition(&self, operation: OperationId) -> Option<SandboxId> {
+        let created = self
+            .sandboxes
+            .values()
+            .find(|s| s.operation == operation && s.taken_by.is_none());
+        created
+            .or_else(|| {
+                self.sandboxes
+                    .values()
+                    .find(|s| s.taken_by == Some(operation))
+            })
+            .map(|s| s.id)
+    }
+
     /// Idle stock of `(tenant, key)`: each sandbox and its age.
     pub fn idle_stock(&self, tenant: TenantId, key: &str, now: UnixMs) -> Vec<(SandboxId, u64)> {
         self.sandboxes

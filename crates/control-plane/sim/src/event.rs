@@ -12,6 +12,7 @@ use agentrun_scheduling::{NodeKey, TicketTerminalReason, WaitTicket, WarmKeyText
 
 use crate::admin::{AdminLoop, StreamFrame};
 use crate::exec::Slot;
+use crate::net::LostTake;
 use crate::node::NodeTimer;
 
 /// A message a replica sends a node over its placement channel, one-way.
@@ -49,6 +50,8 @@ pub enum CallReply {
     Cancel(agentrun_cp_placement::client::CancelAnswer),
     /// A take's answer.
     Take(Option<SandboxId>),
+    /// What an operation left at the node; none where the node knows nothing of it.
+    Disposition(Option<SandboxId>),
     /// A kill was done.
     Killed,
 }
@@ -284,19 +287,8 @@ pub enum Event {
     },
     /// A kill of a sandbox that its node did not hear is tried again.
     KillAgain(SandboxId),
-    /// A take not answered is asked again.
-    TakeAgain {
-        /// The create.
-        operation: OperationId,
-        /// Its tenant.
-        tenant: TenantId,
-        /// The key.
-        key: WarmKeyText,
-        /// Which ask.
-        ask: u8,
-        /// The node.
-        node: NodeKey,
-    },
+    /// A take that was not answered is looked for at its node.
+    LookForTake(LostTake, NodeKey),
     /// A silent node's connections reach their keepalive.
     Keepalive {
         /// The node.
@@ -352,7 +344,7 @@ impl Event {
             Event::AdminFrame { .. } => "admin-frame",
             Event::WarmCreate { .. } => "warm-create",
             Event::KillAgain(_) => "kill-again",
-            Event::TakeAgain { .. } => "take-again",
+            Event::LookForTake(..) => "look-for-take",
             Event::Keepalive { .. } => "keepalive",
             Event::FaultStart(_) => "fault-start",
             Event::FaultScripted(_) => "fault-scripted",
