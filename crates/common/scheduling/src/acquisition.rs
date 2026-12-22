@@ -183,6 +183,8 @@ pub struct ShapePressure {
     observations: u32,
     refusals_ppm: u64,
     last_seen: UnixMs,
+    /// An observation fell short of recovery, and the shape was not `low` since.
+    strained: bool,
 }
 
 impl ShapePressure {
@@ -194,12 +196,23 @@ impl ShapePressure {
             observations: 0,
             refusals_ppm: 0,
             last_seen: now,
+            strained: false,
         }
     }
 
     /// The pressure now.
     pub const fn pressure(&self) -> Pressure {
         self.pressure
+    }
+
+    /// Whether nothing says that room is scarce: the pressure is `low`, or the shape was observed
+    /// and no observation since it is known fell short of recovery. Stock is built only then.
+    pub const fn is_calm(&self) -> bool {
+        match self.pressure {
+            Pressure::Low => true,
+            Pressure::Suspect => self.observations > 0 && !self.strained,
+            Pressure::High => false,
+        }
     }
 
     /// The capacity refusal average.
@@ -226,12 +239,14 @@ impl ShapePressure {
         self.last_seen = self.last_seen.max(now);
         self.observations = self.observations.saturating_add(1);
         let signals = Signals::of(census, self.refusals_ppm);
+        let recovered = signals.recovered();
+        self.strained |= !recovered;
         if signals.danger() {
             self.pressure = Pressure::High;
             self.recovering_since = None;
             return self.pressure;
         }
-        if self.observations < RECOVERY_OBSERVATIONS || !signals.recovered() {
+        if self.observations < RECOVERY_OBSERVATIONS || !recovered {
             self.recovering_since = None;
             if self.pressure == Pressure::Low {
                 self.pressure = Pressure::Suspect;
@@ -245,7 +260,10 @@ impl ShapePressure {
                 // The second window starts here.
                 self.recovering_since = Some(now);
             }
-            Pressure::Suspect if held >= RECOVERY_HOLD_MS => self.pressure = Pressure::Low,
+            Pressure::Suspect if held >= RECOVERY_HOLD_MS => {
+                self.pressure = Pressure::Low;
+                self.strained = false;
+            }
             _ => {}
         }
         self.pressure
@@ -265,6 +283,8 @@ pub enum Mechanism {
         /// Whether nodes with room go first.
         room_first: bool,
     },
+    /// None: stock is built from room nobody waits for, and there is none to be sure of.
+    Declined,
 }
 
 /// What decides a grant's mechanism.
@@ -280,10 +300,19 @@ pub struct MechanismInput {
     pub memory_mib: u64,
     /// The create builds warm stock.
     pub stock_build: bool,
+    /// Nothing says that room for the shape is scarce ([`ShapePressure::is_calm`]).
+    pub calm: bool,
 }
 
 /// The mechanism of a grant.
 pub fn mechanism(input: &MechanismInput, settings: &PlacementSettings) -> Mechanism {
+    if input.stock_build {
+        return if input.calm && input.immediate > 0 {
+            Mechanism::Direct
+        } else {
+            Mechanism::Declined
+        };
+    }
     if !settings.offers_enabled {
         return Mechanism::Direct;
     }
@@ -291,16 +320,6 @@ pub fn mechanism(input: &MechanismInput, settings: &PlacementSettings) -> Mechan
         return Mechanism::Tickets {
             fanout: settings.large_ticket_fanout,
             room_first: true,
-        };
-    }
-    if input.stock_build {
-        return if input.pressure == Pressure::Low && input.immediate > 0 {
-            Mechanism::Direct
-        } else {
-            Mechanism::Tickets {
-                fanout: 1,
-                room_first: false,
-            }
         };
     }
     match input.pressure {

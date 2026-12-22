@@ -9,7 +9,9 @@ use std::collections::BTreeSet;
 use agentrun_cp_admin::CallError;
 use agentrun_cp_admin::CallResult;
 use agentrun_cp_derived::Acquire;
-use agentrun_cp_placement::engine::{Outcome, PlaceRequest, Reason, Unplaceable};
+use agentrun_cp_placement::engine::{
+    CreateKind, Outcome, PlaceRequest, Reason, StockTake, Unplaceable,
+};
 use agentrun_domain::{Budget, ReturnMargin, Size, TtlSecs};
 use agentrun_error::{Condition, PublicAnswer, PublicCode};
 use agentrun_identity::{OperationId, SandboxId, TenantId, Uuid};
@@ -428,11 +430,20 @@ impl Simulation {
         if charge == Charge::Held {
             record.acquired_at = Some(self.clock.now());
         }
-        let warm_key = record.stock.as_ref().and(record.warm_key.clone());
-        let start = Start {
+        let of_key = |key: Option<&WarmKeyText>| Start {
             tenant: tenant.id.to_string(),
             ttl_secs: TtlSecs::new(self.config.ttl_secs).map_or(300, TtlSecs::secs),
-            warm_key: warm_key.as_ref().map(|k| k.as_str().to_owned()),
+            warm_key: key.map(|k| k.as_str().to_owned()),
+        };
+        let (start, kind) = match (&record.stock, record.warm_key.clone()) {
+            (Some(_), Some(key)) => (of_key(Some(&key)), CreateKind::Build { key }),
+            (_, key) => {
+                let stock = key.map(|key| StockTake {
+                    take: of_key(Some(&key)).encode(),
+                    key,
+                });
+                (of_key(None), CreateKind::Create { stock })
+            }
         };
         let request = PlaceRequest {
             operation,
@@ -443,7 +454,7 @@ impl Simulation {
             meanings: Vec::new(),
             constraints: PlacementConstraints::default(),
             workload: start.encode(),
-            warm_key,
+            kind,
         };
         let now = self.clock.now();
         match self.replicas[r].submit(request, now) {
@@ -564,6 +575,18 @@ impl Simulation {
             return;
         }
         match outcome {
+            Ok(placed) if placed.from_stock => {
+                // The build of the stock holds its quota.
+                self.stats.taken_by_offer += 1;
+                self.release(t, charge);
+                self.answer(
+                    operation,
+                    ClientOutcome::Taken {
+                        node: placed.node,
+                        sandbox: placed.sandbox,
+                    },
+                );
+            }
             Ok(placed) => {
                 let named = self.attempt_sandbox(tenant, operation, &placed.node);
                 if named != Some(placed.sandbox) {
@@ -584,7 +607,8 @@ impl Simulation {
                 );
             }
             Err(why) => {
-                let sandboxes = self.attempt_ids(tenant, operation, &why.attempts);
+                let mut sandboxes = self.attempt_ids(tenant, operation, &why.attempts);
+                sandboxes.extend(&why.taken);
                 for node in &why.attempts {
                     let known = self
                         .creates

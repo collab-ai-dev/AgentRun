@@ -1,6 +1,7 @@
 //! Cancel of a create: the cancel is recorded before the lock, so a create that arrives after
 //! it never starts; a running attempt is cancelled; a row still being created, or quarantined,
-//! is ended; a row that became ready answers `ready` with its record.
+//! is ended; a row that became ready answers `ready` with its record. The operation of a take
+//! that took a sandbox answers `ready` too.
 
 use agentrun_identity::{OperationId, SandboxId};
 use agentrun_node_store::{CancelRecord, NodeState, WriterUse};
@@ -53,10 +54,10 @@ impl<D: Driver + 'static> Engine<D> {
             .context(StoreSnafu)?;
         let _lock = core.lock(sandbox, Access::Kill)?;
         let Some(entry) = core.row_any(&sandbox)? else {
-            return Ok(CancelOutcome::Ended);
+            return self.cancel_take(placement_operation_id);
         };
         match entry.state {
-            NodeState::Ended => Ok(CancelOutcome::Ended),
+            NodeState::Ended => self.cancel_take(placement_operation_id),
             NodeState::Creating | NodeState::Restoring | NodeState::Quarantined => {
                 let operation = OperationId::new_create();
                 end_run(
@@ -71,5 +72,24 @@ impl<D: Driver + 'static> Engine<D> {
             }
             _ => Ok(CancelOutcome::Ready(self.view(entry))),
         }
+    }
+
+    /// The end of the operation's take, where it asked one: from its commit the sandbox is the
+    /// caller's, and ending it is a kill. A take not begun yet finds the cancel recorded.
+    fn cancel_take(&self, operation: Option<OperationId>) -> Result<CancelOutcome> {
+        let Some(operation) = operation else {
+            return Ok(CancelOutcome::Ended);
+        };
+        // A take in flight holds the lock of the sandbox it picked until it is decided.
+        let _lock = match self.core.stock.taking(&operation).flatten() {
+            Some(stock) => Some(self.core.lock(stock, Access::Kill)?),
+            None => None,
+        };
+        Ok(match self.taken_by(&operation)? {
+            Some(entry) if entry.state != NodeState::Ended => {
+                CancelOutcome::Ready(self.view(entry))
+            }
+            _ => CancelOutcome::Ended,
+        })
     }
 }

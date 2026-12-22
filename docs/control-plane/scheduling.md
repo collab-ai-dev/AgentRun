@@ -226,8 +226,7 @@ placement (with this replica's in-flight claims) of the busiest resource the cre
 needs none. It is read to 1/64 of the node, so nodes about as full as each other tie and the stable tie spreads a burst among them. Every node fills to the low level first; between the levels the fullest node takes a create, so other nodes keep
 the room a large create needs. Past bucket 48 of 64, both distances count as the furthest, so the nodes nearest a template do not take every create until full. A stock build
 re-reads the loads of its key and claims its pick under one lock, so creates of one key dispatched in one round each see the picks before them. The pick
-is part of the replica's in-flight account whichever way the build goes (a direct create's claim, or a ticket's, which claims no room); it counts until
-the claim ends, for at most 5 s. A take counts the other way: the replica subtracts each sandbox it took from the node's stock until the node's next state
+is part of the replica's in-flight account, with the claim of its direct create; it counts until the claim ends, for at most 5 s. A take counts the other way: the replica subtracts each sandbox it took from the node's stock until the node's next state
 report, for at most 5 s, because the take's replacement is placed at once and the last report still shows the stock whole. A report that
 came before the take's answer shows it already, and nothing is subtracted.
 
@@ -319,18 +318,26 @@ immediate candidates ÷ feasible ones.
 | `high` | Never | Tickets to the best `ticket_fanout` (3) feasible nodes |
 | Any, a large create (above `large_above_vcpus` 32 or `large_above_memory_mib` 65,536) | Never | Tickets to the best `large_ticket_fanout` (8), nodes with room first |
 
-A stock build gets one Direct attempt at `low` and none otherwise. Pressure changes the mechanism only, never order or charge.
+A stock build gets one Direct attempt while its shape is **calm** and has an immediate candidate, and none otherwise: it never waits on a ticket and never
+returns to the queue, so stock is built only from room no caller waits for. A shape is calm at `low`, and at `suspect` while every observation since it became known met every recovery
+condition: a replica that has just started, or that sees a shape for the first time, builds stock at once in a roomy cell instead of sending the warm
+controller into its backoff. One observation that falls short ends the calm until the shape is `low`. A build that is not sent in the first round after its submission, or whose attempt its node
+refused, answers `capacity_unavailable`. Pressure changes the mechanism only, never order or charge.
 
 **Direct path.** Move the operation to `committing` toward the chosen node before any byte is sent; claim the request against the node in the in-flight account; send `TryCreate`
 with the remaining budget (a call of its own that waits for no other create to the node); a transport error or timeout makes the attempt `indeterminate`. The claim ends when the
 node's report reaches the reply's capacity revision, on a refusal, on detach, or after 10 s.
 
-**Queued path.** Send a `WaitTicket` to each chosen node; an offer arrives on the node's offer pump; offer collection takes the first valid offer, moves the operation to
-`committing` and sends `CreateWithOffer` (or `TakeWarm` for an offer of warm stock); then it cancels the other tickets and declines the other offers, one-way (a node's TTL covers a
+**Queued path.** Send a `WaitTicket` to each chosen node, naming the running warm key of a create that idle stock may serve (frozen stock needs room to be restored in,
+so it serves no offer); an offer arrives on the node's offer pump; offer collection takes the first valid offer, moves the operation to
+`committing` and sends `CreateWithOffer`, or for an offer of warm stock one `TakeWarm` of the sandbox it names, with the operation's own ID and the time left; then it cancels the other tickets and declines the other offers, one-way (a node's TTL covers a
 lost one). An operation whose tickets bring no offer within `ticket_reprobe_ms` (5,000) returns to the queue and walks the view again; one with no ticket left at a node it has a channel to
 returns at once. The wait matches every event by the ticket it names, so the end of an earlier generation's ticket does not end the next wait at the same node; a ticket that ends
 `generation_superseded` has a newer holder and returns nothing to the queue. An offer that comes back on a new channel for a ticket still held is used; one older than its own TTL since
 it was received is skipped. The engine is told of a redeem before its call leaves, so the attempt is known while the answer is out.
+
+An offer of stock for an operation that takes none is declined at once, and its ticket with it. A take that answers `no_warm`, whose stock's guest does not serve, or that has no time left leaves the create as it was:
+it returns to the queue with no retry spent, and the node may be asked again. A take with no answer is an unknown attempt like any other, and an ambiguous end names the sandbox it asked for.
 
 ## Attempts and retries
 

@@ -36,6 +36,7 @@ use crate::engine::{
 };
 use crate::error::{ChannelEndedSnafu, Result};
 use crate::metrics::{PLACEMENT_METRICS, Resync, TurnPart};
+use crate::redeem::{Redeem, Redemption};
 use crate::view::{Applied, NodeView, Pulse};
 use crate::wait::{OfferWait, WaitEvent, WaitStep};
 use agentrun_fact_wire::{DrainProgress, FactEvent, FactPayload};
@@ -369,30 +370,8 @@ impl<D: NodeDialer> PlacementWorker<D> {
 
     /// The warm stock of `tenant` each live, undrained node last reported, by key.
     pub fn warm_stock(&self, tenant: agentrun_identity::TenantId) -> Vec<WarmHeld> {
-        let core = self.shared.core.lock();
-        let mut held = Vec::new();
-        for node in core.view.membership() {
-            if !core.view.is_live(node) {
-                continue;
-            }
-            let Some(state) = core.view.state(node) else {
-                continue;
-            };
-            if state.host().is_some_and(|host| host.draining) {
-                continue;
-            }
-            for ((owner, key), stock) in state.warm() {
-                if *owner == tenant {
-                    held.push(WarmHeld {
-                        node: node.clone(),
-                        key: key.as_str().to_owned(),
-                        ready: stock.ready,
-                        creating: stock.creating,
-                    });
-                }
-            }
-        }
-        held
+        let now = self.shared.clock.now();
+        warm_held(&self.shared.core.lock().view, tenant, now)
     }
 
     /// Counts one sandbox this replica took of `held`, stock of `tenant` that
@@ -508,6 +487,34 @@ fn count_take(
     if ready >= held.ready {
         claims.take(&held.node, key, state.state_seq(), now);
     }
+}
+
+/// The idle stock of `tenant` on the nodes that can serve a take at `now`: live ones that do not
+/// drain.
+fn warm_held(view: &NodeView, tenant: agentrun_identity::TenantId, now: UnixMs) -> Vec<WarmHeld> {
+    let mut held = Vec::new();
+    for node in view.membership() {
+        if !view.is_live_at(node, now) {
+            continue;
+        }
+        let Some(state) = view.state(node) else {
+            continue;
+        };
+        if state.host().is_some_and(|host| host.draining) {
+            continue;
+        }
+        for ((owner, key), stock) in state.warm() {
+            if *owner == tenant {
+                held.push(WarmHeld {
+                    node: node.clone(),
+                    key: key.as_str().to_owned(),
+                    ready: stock.ready,
+                    creating: stock.creating,
+                });
+            }
+        }
+    }
+    held
 }
 
 /// Whether the operator's drain of `node` holds in `view`; none where it is not live there or
@@ -1058,7 +1065,7 @@ fn carry_out<D: NodeDialer>(shared: &Arc<Shared<D>>, effect: Effect) {
             operation,
             dispatch,
             tickets,
-            create,
+            redeem,
             reprobe_ms,
         } => {
             let (sender, receiver) = mpsc::channel(WAIT_MAILBOX);
@@ -1086,7 +1093,7 @@ fn carry_out<D: NodeDialer>(shared: &Arc<Shared<D>>, effect: Effect) {
                 operation,
                 dispatch,
                 tickets,
-                create,
+                redeem,
                 reprobe_ms,
             };
             tokio::spawn(wait.run(receiver));
@@ -1208,7 +1215,7 @@ struct TicketDispatch<D: NodeDialer> {
     operation: OperationId,
     dispatch: u64,
     tickets: Vec<WaitTicket>,
-    create: Arc<wire::CreateWithOfferRequest>,
+    redeem: Arc<Redeem>,
     reprobe_ms: u64,
 }
 
@@ -1283,7 +1290,7 @@ impl<D: NodeDialer> TicketDispatch<D> {
                 refusals: Vec::new(),
             };
         }
-        let not_after = UnixMs(self.create.not_after_unix_ms);
+        let not_after = self.redeem.not_after();
         let left = not_after.since(self.shared.clock.now());
         let deadline =
             tokio::time::Instant::now() + Duration::from_millis(self.reprobe_ms.min(left));
@@ -1299,7 +1306,12 @@ impl<D: NodeDialer> TicketDispatch<D> {
             };
             match wait.on(event, self.shared.clock.now()) {
                 WaitStep::Wait => {}
-                WaitStep::Decline(offer) => self.decline(&offer),
+                WaitStep::Decline { offer, end } => {
+                    self.decline(&offer);
+                    if let Some(outcome) = end {
+                        return *outcome;
+                    }
+                }
                 WaitStep::End(outcome) => return *outcome,
                 WaitStep::Redeem(offer) => {
                     let outcome = self.redeem(&offer, not_after).await;
@@ -1329,10 +1341,12 @@ impl<D: NodeDialer> TicketDispatch<D> {
             refusals: Vec::new(),
         });
         self.end.unless_told(unless_told);
-        let mut request = (*self.create).clone();
-        request.offer = Some(offer.wire.clone());
-        request.budget_ms = not_after.since(self.shared.clock.now());
-        client.create_with_offer(request).await
+        let left_ms = not_after.since(self.shared.clock.now());
+        match self.redeem.of(offer, left_ms) {
+            Some(Redemption::Create(request)) => client.create_with_offer(*request).await,
+            Some(Redemption::Take(request)) => client.take_warm(*request).await,
+            None => CallOutcome::NotSent,
+        }
     }
 }
 

@@ -46,6 +46,8 @@ pub struct Stats {
     pub takes: u64,
     /// Takes that took stock.
     pub taken: u64,
+    /// Creates a wait ticket's offer of idle stock served.
+    pub taken_by_offer: u64,
     /// Sandboxes a take not answered took, reaped by ID.
     pub takes_reaped: u64,
     /// Warm stock builds.
@@ -386,9 +388,10 @@ impl fmt::Display for Report {
         )?;
         writeln!(
             f,
-            "warm: takes {} taken {} reaped {} builds {} killed {}; idle at the end {:?}",
+            "warm: takes {} taken {} by offer {} reaped {} builds {} killed {}; idle at the end {:?}",
             self.stats.takes,
             self.stats.taken,
+            self.stats.taken_by_offer,
             self.stats.takes_reaped,
             self.stats.stock_builds,
             self.stats.stock_killed,

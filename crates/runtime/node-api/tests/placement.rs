@@ -731,6 +731,7 @@ async fn a_ticket_is_offered_and_its_create_redeems_the_offer() {
             instance_uid: node.instance().to_string(),
             take: canon(&take).unwrap(),
             sandbox_id: String::new(),
+            budget_ms: 0,
         }))
         .await
         .unwrap()
@@ -1725,4 +1726,239 @@ async fn a_template_of_another_origin_is_refused_with_nothing_read() {
         assert_eq!(rejection(&end).0, wire::RejectionCode::NodeInfeasible);
     }
     assert_eq!(origin.reads(), 0);
+}
+
+const STOCK_KEY: &str = "boot:k";
+
+/// Builds one idle sandbox of [`STOCK_KEY`] by a direct create.
+async fn stocked(node: &TestNode, channel: &mut Channel, replica: &str) -> String {
+    let mut start: serde_json::Value = serde_json::from_slice(&workload()).unwrap();
+    start["start"]["warm"] = json!({"key": STOCK_KEY, "network_open": true});
+    let build = OperationId::from_uuid(Uuid::now_v7());
+    client(node)
+        .try_create(authorized(wire::TryCreateRequest {
+            workload: canon(&start).unwrap(),
+            ..try_create(node, &build, replica)
+        }))
+        .await
+        .unwrap();
+    let wire::node_frame::Payload::CreateSettled(built) = channel.event().await else {
+        panic!("the build settles on the channel");
+    };
+    let Some(wire::create_reply::Outcome::Ready(built)) = built.outcome else {
+        panic!("the stock is ready: {built:?}");
+    };
+    built.sandbox_id
+}
+
+/// The take that redeems `offer`, as a create carries it: it names no node and no budget.
+fn taking(node: &TestNode, offer: &wire::ReadyOffer) -> wire::TakeWarmRequest {
+    let mut take: serde_json::Value = serde_json::from_slice(&workload()).unwrap();
+    let take = json!({
+        "request_id": Uuid::now_v7().to_string(),
+        "operation_id": offer.operation_id,
+        "tenant_id": tenant().as_str(),
+        "key": STOCK_KEY,
+        "resources": {"vcpus": 1, "mem_mib": 512, "disk_mib": 1_024},
+        "effective_lifecycle": take["effective_lifecycle"].take(),
+        "network": take["network"].take(),
+        "labels": {"app": "x"}
+    });
+    wire::TakeWarmRequest {
+        version: Some(V1),
+        operation_id: offer.operation_id.clone(),
+        node_id: "node1".to_owned(),
+        instance_uid: node.instance().to_string(),
+        take: canon(&take).unwrap(),
+        sandbox_id: offer.warm_sandbox_id.clone(),
+        budget_ms: 5_000,
+    }
+}
+
+/// A node with room for one sandbox, which its idle stock holds.
+fn node_of_one() -> TestNode {
+    TestNode::build(
+        |settings, _| {
+            settings.ceiling =
+                agentrun_launch::Charge::new(1, 1_000_000, 10_000_000, 100_000_000, 8);
+            settings.warm_max_fraction = 1.0;
+        },
+        true,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_node_offers_its_idle_stock_to_a_ticket_of_its_key_and_a_take_redeems_it() {
+    let node = node_of_one();
+    let replica = scheduler();
+    let mut channel = Channel::open(&node, hello(&node, &replica, 1))
+        .await
+        .unwrap();
+    let stock = stocked(&node, &mut channel, &replica).await;
+    let operation = OperationId::from_uuid(Uuid::now_v7());
+    channel
+        .send(wire::scheduler_frame::Payload::EnqueueTicket(
+            wire::WaitTicket {
+                warm_key: STOCK_KEY.to_owned(),
+                ..ticket(&node, &replica, &operation)
+            },
+        ))
+        .await;
+    let offer = loop {
+        if let wire::node_frame::Payload::ReadyOffer(offer) = channel.event().await {
+            break offer;
+        }
+    };
+    assert_eq!(offer.warm_sandbox_id, stock, "the offer names the sandbox");
+    assert!(
+        node.api.engine().ledger_view().offered.is_zero(),
+        "and holds no room"
+    );
+    let unknown = client(&node)
+        .query_operation(authorized(wire::QueryOperationRequest {
+            version: Some(V1),
+            operation_id: operation.to_string(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(unknown.outcome, None);
+
+    let took = client(&node)
+        .take_warm(authorized(taking(&node, &offer)))
+        .await
+        .unwrap()
+        .into_inner();
+    let Some(wire::create_reply::Outcome::Ready(ready)) = &took.outcome else {
+        panic!("the take redeems the offer: {took:?}");
+    };
+    assert_eq!(ready.sandbox_id, stock);
+    assert_eq!(ready.served_from, wire::ServedFrom::Warm as i32);
+    let record: internal::NodeSandboxRecord =
+        agentrun_internal_api::boundary::from_slice(&ready.record).unwrap();
+    assert_eq!(record.state, internal::NodeSandboxLifecycle::Running);
+    assert_eq!(record.labels.get("app").map(String::as_str), Some("x"));
+    assert_eq!(node.api.placement_actor().held(), (0, 0));
+
+    // A replica that heard no answer asks, sends the take again, or cancels: each time the
+    // sandbox is the one the take took.
+    let known = client(&node)
+        .query_operation(authorized(wire::QueryOperationRequest {
+            version: Some(V1),
+            operation_id: operation.to_string(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .outcome
+        .expect("the node knows the take");
+    let again = client(&node)
+        .take_warm(authorized(taking(&node, &offer)))
+        .await
+        .unwrap()
+        .into_inner();
+    // A create of the operation starts no second sandbox beside it.
+    let create = client(&node)
+        .try_create(authorized(try_create(&node, &operation, &replica)))
+        .await
+        .unwrap()
+        .into_inner();
+    for reply in [known, again, create] {
+        let Some(wire::create_reply::Outcome::Ready(same)) = &reply.outcome else {
+            panic!("ready: {reply:?}");
+        };
+        assert_eq!(
+            (&same.sandbox_id, same.served_from),
+            (&stock, wire::ServedFrom::Warm as i32)
+        );
+    }
+    let cancelled = client(&node)
+        .cancel_create(authorized(wire::CancelCreateRequest {
+            version: Some(V1),
+            operation_id: operation.to_string(),
+            node_id: "node1".to_owned(),
+            instance_uid: node.instance().to_string(),
+            tenant_id: tenant().to_string(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(cancelled.outcome, wire::CancelOutcome::Ready as i32);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ticket_of_a_key_with_no_idle_stock_is_offered_room() {
+    let node = TestNode::new();
+    let replica = scheduler();
+    let mut channel = Channel::open(&node, hello(&node, &replica, 1))
+        .await
+        .unwrap();
+    let operation = OperationId::from_uuid(Uuid::now_v7());
+    channel
+        .send(wire::scheduler_frame::Payload::EnqueueTicket(
+            wire::WaitTicket {
+                warm_key: STOCK_KEY.to_owned(),
+                ..ticket(&node, &replica, &operation)
+            },
+        ))
+        .await;
+    let offer = loop {
+        if let wire::node_frame::Payload::ReadyOffer(offer) = channel.event().await {
+            break offer;
+        }
+    };
+    assert_eq!(offer.warm_sandbox_id, "");
+    assert!(!node.api.engine().ledger_view().offered.is_zero());
+    // Its create redeems it as any other.
+    let reply = client(&node)
+        .create_with_offer(authorized(redeeming(&offer, &replica)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        matches!(
+            reply.outcome,
+            Some(wire::create_reply::Outcome::Creating(_))
+        ),
+        "{reply:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_take_of_an_offered_sandbox_that_is_gone_answers_no_warm() {
+    let node = TestNode::new();
+    let replica = scheduler();
+    let mut channel = Channel::open(&node, hello(&node, &replica, 1))
+        .await
+        .unwrap();
+    let stock = stocked(&node, &mut channel, &replica).await;
+    let first = wire::ReadyOffer {
+        operation_id: OperationId::from_uuid(Uuid::now_v7()).to_string(),
+        warm_sandbox_id: stock,
+        ..wire::ReadyOffer::default()
+    };
+    let took = client(&node)
+        .take_warm(authorized(taking(&node, &first)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        matches!(took.outcome, Some(wire::create_reply::Outcome::Ready(_))),
+        "{took:?}"
+    );
+    let second = wire::ReadyOffer {
+        operation_id: OperationId::from_uuid(Uuid::now_v7()).to_string(),
+        ..first
+    };
+    let late = client(&node)
+        .take_warm(authorized(taking(&node, &second)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        late.outcome,
+        Some(wire::create_reply::Outcome::NoWarm(wire::TakeNoWarm {
+            stock_held: false
+        }))
+    );
 }

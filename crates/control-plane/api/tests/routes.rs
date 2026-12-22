@@ -222,6 +222,11 @@ async fn an_approximate_quota_refuses_past_its_limit_and_a_failed_create_gives_i
         "{}",
         unplaced.body
     );
+    // The build of a sandbox of idle stock holds its quota: the create it serves holds none.
+    cell.placer.push(Script::Stock { on: 0 });
+    let served = create().await;
+    assert_eq!(served.status, StatusCode::CREATED, "{}", served.body);
+    assert_eq!(served.body["served_from"], "warm");
     let first = create().await;
     assert_eq!(first.status, StatusCode::CREATED, "{}", first.body);
     let second = create().await;
@@ -232,8 +237,8 @@ async fn an_approximate_quota_refuses_past_its_limit_and_a_failed_create_gives_i
         second.body
     );
     assert_eq!(second.body["code"], "quota_exceeded");
-    // Two creates reached the placement step; the refused one did not.
-    assert_eq!(cell.placer.requests.lock().len(), 2);
+    // Three creates reached the placement step; the refused one did not.
+    assert_eq!(cell.placer.requests.lock().len(), 3);
     // A tenant with no approximate quota is not counted.
     for _ in 0..2 {
         let reply = cell

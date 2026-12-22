@@ -36,6 +36,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use agentrun_api::models as public;
+use agentrun_cp_placement::engine::StockTake;
 use agentrun_domain::{GuestNetworkShape, SandboxClass, SandboxLimits, Size, StartDigest};
 use agentrun_domain::{WarmKey, WarmScope};
 use agentrun_error::PublicCode;
@@ -106,6 +107,36 @@ pub(crate) enum TakeEnd {
     /// A node was sent the take and did not answer: it may hold a sandbox of the take's
     /// operation, which a search looks for and kills.
     Unanswered,
+    /// A node forbids the caller what it asks: so would every node, of the create too.
+    Forbidden(ApiError),
+}
+
+/// What a create asks of a node that holds idle stock its profile keeps for it.
+#[derive(Debug, Clone)]
+pub(crate) struct TakePlan {
+    /// The keys the stock is built under.
+    keys: StockKeys,
+    /// The take. Each sending says of which operation and key, at which node, and for how long.
+    take: internal::NodeTakeRequest,
+    /// What a synchronous hook the take runs may add to it.
+    hook: Duration,
+}
+
+impl TakePlan {
+    /// The take that redeems an offer of running stock for the wait tickets of `operation`: the
+    /// request that carries it names the node and the time left.
+    pub(super) fn for_offers(&self, operation: OperationId) -> Option<StockTake> {
+        let take = internal::NodeTakeRequest {
+            request_id: agentrun_identity::Uuid::now_v7(),
+            operation_id: operation.uuid(),
+            key: self.keys.running.clone(),
+            ..self.take.clone()
+        };
+        Some(StockTake {
+            key: agentrun_scheduling::WarmKeyText::parse(&self.keys.running).ok()?,
+            take: crate::store::encode("warm take", &take).ok()?,
+        })
+    }
 }
 
 /// What a node answered to a take sent to it.
@@ -114,6 +145,8 @@ enum Handed {
     Answer(Box<crate::nodes::NodeAnswer<internal::NodeTakeResponse>>),
     /// It refused, or the take never reached it: it took nothing.
     Refused,
+    /// It forbids the caller what the take asks.
+    Forbidden(ApiError),
     /// No answer to a take that may have reached it.
     Unanswered,
 }
@@ -1029,38 +1062,19 @@ impl CreateBoundary {
             })
     }
 
-    /// The take of a create its profile covers. A startup restore's key is that of the
-    /// checkpoint its resolved start restores, and its take waits longer by the synchronous
-    /// `after_restore` hook the take runs.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn take_first(
-        self: &Arc<Self>,
+    /// What the create asks of a holder of stock of `profile`, which covers it; none where no
+    /// stock serves it. A startup restore's keys are those of the checkpoint its resolved start
+    /// restores, and its take waits longer by the synchronous `after_restore` hook the take runs.
+    pub(super) async fn take_plan(
+        &self,
         caller: &TenantCaller,
         request: &public::CreateSandboxRequest,
         start: &Start,
         profile: &internal::StoreWarmProfile,
         workload: &internal::NodeWorkload,
         operation: OperationId,
-        wait: Duration,
-    ) -> TakeEnd {
-        self.try_take(caller, request, start, profile, workload, operation, wait)
-            .await
-            .unwrap_or(TakeEnd::NotTaken)
-    }
-
-    /// [`Self::take_first`], none where nothing was taken.
-    #[allow(clippy::too_many_arguments)]
-    async fn try_take(
-        self: &Arc<Self>,
-        caller: &TenantCaller,
-        request: &public::CreateSandboxRequest,
-        start: &Start,
-        profile: &internal::StoreWarmProfile,
-        workload: &internal::NodeWorkload,
-        operation: OperationId,
-        wait: Duration,
-    ) -> Option<TakeEnd> {
-        let client = self.warm.as_ref()?.client.clone();
+    ) -> Option<TakePlan> {
+        self.warm.as_ref()?;
         let class: public::SandboxClass = same_shape("class", &workload.class).ok()?;
         let profile_network: Option<public::NetworkInput> = profile
             .network
@@ -1092,6 +1106,103 @@ impl CreateBoundary {
             .ok()
             .flatten()?,
         };
+        let (toolkit_mounts, export_path) = super::toolkits_of(&start.start);
+        let (mounts, live_fs) = super::live_mounts_of(&start.start);
+        let take = internal::NodeTakeRequest {
+            restart_application: request.restart_application,
+            env: request.env.clone(),
+            budget_ms: None,
+            request_id: agentrun_telemetry::request_id_or_new().uuid(),
+            expected_instance: None,
+            operation_id: operation.uuid(),
+            tenant_id: caller.tenant.to_string(),
+            key: keys.running.clone(),
+            resources: internal::ResourceRequest {
+                vcpus: start.vcpus,
+                mem_mib: start.mem_mib,
+                disk_mib: start.disk_mib.max(1),
+            },
+            effective_lifecycle: workload.effective_lifecycle.clone(),
+            network: workload.network.clone(),
+            labels: workload.labels.clone(),
+            // A policy that does not convert takes no stock: the create places instead.
+            source_policy: match &request.source_policy {
+                Some(policy) => Some(same_shape("source policy", policy).ok()?),
+                None => None,
+            },
+            replica_period_secs: workload.replica_period_secs,
+            diagnostics: workload.diagnostics.clone(),
+            memory_guard: workload.memory_guard.clone(),
+            mounts,
+            live_fs,
+            toolkit_mounts,
+            export_path,
+        };
+        Some(TakePlan {
+            keys,
+            take,
+            hook: hook_allowance(&start.start),
+        })
+    }
+
+    /// Asks the holders of the plan's stock for a sandbox, before the create is placed.
+    pub(super) async fn take_first(
+        self: &Arc<Self>,
+        caller: &TenantCaller,
+        profile: &internal::StoreWarmProfile,
+        plan: &TakePlan,
+        wait: Duration,
+    ) -> TakeEnd {
+        self.try_take(caller, profile, plan, wait)
+            .await
+            .unwrap_or(TakeEnd::NotTaken)
+    }
+
+    /// The stock of `key` the nodes report, what is being built included.
+    fn reported_stock(&self, tenant: TenantId, key: &str) -> u64 {
+        self.placer
+            .warm_stock(tenant)
+            .iter()
+            .filter(|held| held.key == key)
+            .fold(0, |sum: u64, held| {
+                sum.saturating_add(held.ready).saturating_add(held.creating)
+            })
+    }
+
+    /// An offer of running stock served the create `operation`: its replacement is built where
+    /// the profile is left short.
+    pub(super) fn offer_taken(
+        self: &Arc<Self>,
+        caller: &TenantCaller,
+        profile: &internal::StoreWarmProfile,
+        plan: &TakePlan,
+        operation: OperationId,
+    ) {
+        // No node reports a sandbox an offer holds.
+        let reported = self
+            .reported_stock(caller.tenant, &plan.keys.running)
+            .saturating_add(1);
+        self.seed_refill(
+            caller,
+            profile,
+            &plan.keys,
+            &plan.keys.running,
+            reported,
+            operation,
+        );
+    }
+
+    /// [`Self::take_first`], none where nothing was taken.
+    async fn try_take(
+        self: &Arc<Self>,
+        caller: &TenantCaller,
+        profile: &internal::StoreWarmProfile,
+        plan: &TakePlan,
+        wait: Duration,
+    ) -> Option<TakeEnd> {
+        let client = self.warm.as_ref()?.client.clone();
+        let keys = &plan.keys;
+        let operation = OperationId::from_uuid(plan.take.operation_id);
         let mut held = self.placer.warm_stock(caller.tenant);
         held.retain(|held| held.key == keys.running || held.key == keys.frozen);
         // The stock of each key before the take, what is being built included.
@@ -1114,10 +1225,8 @@ impl CreateBoundary {
         let deadline = tokio::time::Instant::now()
             + (wait / 4)
                 .min(TAKE_WAIT_MAX)
-                .saturating_add(hook_allowance(&start.start))
+                .saturating_add(plan.hook)
                 .min(wait);
-        let (toolkit_mounts, export_path) = super::toolkits_of(&start.start);
-        let (mounts, live_fs) = super::live_mounts_of(&start.start);
         let view = self.nodes.view();
         for held in held.into_iter().take(TAKE_ASKS) {
             // A holder that left the node table is passed.
@@ -1129,37 +1238,14 @@ impl CreateBoundary {
                 return None;
             }
             let mut take = internal::NodeTakeRequest {
-                restart_application: request.restart_application,
-                env: request.env.clone(),
                 budget_ms: Some(budget_ms(left)),
-                request_id: agentrun_telemetry::request_id_or_new().uuid(),
-                expected_instance: internal::NodeInstanceKey {
+                request_id: agentrun_identity::Uuid::now_v7(),
+                expected_instance: Some(internal::NodeInstanceKey {
                     node_id: node.node_id.to_string(),
                     instance_uid: node.instance,
-                },
-                operation_id: operation.uuid(),
-                tenant_id: caller.tenant.to_string(),
+                }),
                 key: held.key.clone(),
-                resources: internal::ResourceRequest {
-                    vcpus: start.vcpus,
-                    mem_mib: start.mem_mib,
-                    disk_mib: start.disk_mib.max(1),
-                },
-                effective_lifecycle: workload.effective_lifecycle.clone(),
-                network: workload.network.clone(),
-                labels: workload.labels.clone(),
-                // A policy that does not convert takes no stock: the create places instead.
-                source_policy: match &request.source_policy {
-                    Some(policy) => Some(same_shape("source policy", policy).ok()?),
-                    None => None,
-                },
-                replica_period_secs: workload.replica_period_secs,
-                diagnostics: workload.diagnostics.clone(),
-                memory_guard: workload.memory_guard.clone(),
-                mounts: mounts.clone(),
-                live_fs: live_fs.clone(),
-                toolkit_mounts: toolkit_mounts.clone(),
-                export_path: export_path.clone(),
+                ..plan.take.clone()
             };
             // A node whose stock a probe holds is asked again at once, within the take's wait.
             let mut left = left;
@@ -1197,6 +1283,7 @@ impl CreateBoundary {
                     tracing::debug!(node = %node.node_id, "a take's node refused it");
                     continue;
                 }
+                Handed::Forbidden(error) => return Some(TakeEnd::Forbidden(error)),
                 // Asked of another node, or of this one's other stock, the take could end with
                 // two sandboxes of one operation.
                 Handed::Unanswered => {
@@ -1225,7 +1312,7 @@ impl CreateBoundary {
             } else {
                 frozen
             };
-            self.seed_refill(caller, profile, &keys, &held.key, reported, operation);
+            self.seed_refill(caller, profile, keys, &held.key, reported, operation);
             let Ok(mut sandbox) = crate::convert::record(&record, Some(&node.data_plane_address))
             else {
                 continue;
@@ -1344,8 +1431,17 @@ async fn handed_over(
                 return;
             }
             // A refusal, or a take that never left: the node took nothing.
-            Err(_) => {
-                let _ = answer.send(Handed::Refused);
+            Err(error) => {
+                let _ = answer.send(
+                    if error.peer_code() == Some(internal::InternalErrorCode::Forbidden) {
+                        Handed::Forbidden(ApiError::refused(
+                            PublicCode::Forbidden,
+                            error.public_message(agentrun_error::OperationKind::Create),
+                        ))
+                    } else {
+                        Handed::Refused
+                    },
+                );
                 return;
             }
         };

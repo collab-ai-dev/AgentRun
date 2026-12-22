@@ -229,9 +229,9 @@ on the stock's node:
 
 A take of running stock needs no VM admission and works at any host pressure. A take of frozen
 stock restores the stock's checkpoint under the restore gate and in a place of the starts lane, within the caller's budget; its resume
-journal records the take's operation before a VM starts. A take is never cancelled at its node: before the exchange of
+journal records the take's operation before a VM starts. A take in flight is never cut short at its node: before the exchange of
 step 4 it has changed nothing, and from the exchange the sandbox is the caller's; a caller that left before the API server
-published the take's answer has the API server kill the sandbox it took. A failed take does not fail the create: the caller goes on with a
+published the take's answer has the API server kill the sandbox it took. A take whose operation was cancelled before step 4's sandbox was locked gives it back and takes nothing. A failed take does not fail the create: the caller goes on with a
 create placed on a node, under an operation of its own where the take was sent and not answered.
 
 ## Cancel a create
@@ -247,6 +247,9 @@ create placed on a node, under an operation of its own where the take was sent a
 ended: answer `ended`. A frozen stock build not yet ready is destroyed: `ended`.
 
 4. A row that became ready answers `ready` with its record. Ending it is a kill.
+
+A cancel or a query of a take finds the sandbox by the take's operation, whatever ID the stock was built under: a cancel waits for a take in flight and answers
+`ready` for the sandbox it took, and a query answers `creating` while the take runs.
 
 A cancel for another incarnation answers `ended`: that incarnation's runs died with its host.
 

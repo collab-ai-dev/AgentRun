@@ -26,7 +26,7 @@ fn request(n: u8, memory: u64) -> PlaceRequest {
         meanings: Vec::new(),
         constraints: PlacementConstraints::default(),
         workload: b"{}".to_vec(),
-        warm_key: None,
+        kind: CreateKind::Create { stock: None },
     }
 }
 
@@ -300,7 +300,7 @@ fn a_refused_create_returns_to_the_queue_and_tries_another_node() {
 /// A build of stock under `key`.
 fn stock_build(n: u8, key: &str) -> PlaceRequest {
     PlaceRequest {
-        warm_key: Some(warm_key(key)),
+        kind: CreateKind::Build { key: warm_key(key) },
         ..request(n, 1)
     }
 }
@@ -341,8 +341,9 @@ fn picked(effects: &[Effect]) -> Vec<NodeKey> {
 #[test]
 fn stock_builds_of_one_key_in_one_round_are_spread_over_the_nodes() {
     for direct in [true, false] {
-        let mut harness = half_full(3, direct);
-        for n in 1..=6 {
+        let mut harness = half_full(8, direct);
+        // Two callers build 24 each, one after the other in turn.
+        for n in 1..=48 {
             harness
                 .engine
                 .submit(stock_build(n, "k1"), UnixMs(0))
@@ -355,14 +356,14 @@ fn stock_builds_of_one_key_in_one_round_are_spread_over_the_nodes() {
         }
         assert_eq!(
             sent.values().copied().collect::<Vec<_>>(),
-            [2, 2, 2],
+            [6; 8],
             "direct {direct}"
         );
         // Another key is spread on its own, and a pick counts for five seconds at most.
         let node = sent.keys().next().unwrap();
         let counted =
             |key: &str, at: u64| harness.claims.stock_sent(node, &warm_key(key), UnixMs(at));
-        assert_eq!(counted("k1", 5_009), 2);
+        assert_eq!(counted("k1", 5_009), 6);
         assert_eq!(counted("k1", 5_010), 0);
         assert_eq!(counted("k2", 11), 0);
     }
@@ -397,15 +398,18 @@ fn a_take_s_replacement_goes_to_the_node_the_take_left_short() {
     }
 }
 
+/// The end a build of stock that found no room for it answers.
+const DECLINED: Reason = Reason::Unplaced(Unplaced::NoCapacity);
+
 #[test]
-fn a_node_at_its_warm_ceiling_comes_last_for_a_stock_build() {
+fn a_refused_stock_build_ends_and_a_node_at_its_warm_ceiling_comes_last_for_the_next() {
     let mut harness = half_full(2, true);
     harness
         .engine
         .submit(stock_build(1, "k1"), UnixMs(0))
         .unwrap();
     let (op, dispatch, first, _) = try_create(&harness.round(10));
-    harness.result(
+    let effects = harness.result(
         answered(
             op,
             dispatch,
@@ -414,7 +418,12 @@ fn a_node_at_its_warm_ceiling_comes_last_for_a_stock_build() {
         ),
         20,
     );
-    // The refused build tries the other node anyway; builds of other keys are told by the mark.
+    // One attempt: whoever asked for the stock asks again later.
+    assert_eq!(refused(&effects), Some(Err(&DECLINED)));
+    assert_eq!(ledger(&effects), std::slice::from_ref(&first));
+    assert!(harness.claims.sum(&first, UnixMs(20)).is_empty());
+    assert_eq!(harness.engine.fairness().charge_phase(op), None);
+    // Builds of other keys are told by the mark.
     for n in 2..=8 {
         harness
             .engine
@@ -422,7 +431,7 @@ fn a_node_at_its_warm_ceiling_comes_last_for_a_stock_build() {
             .unwrap();
     }
     let sent = picked(&harness.round(30));
-    assert_eq!(sent.len(), 8);
+    assert_eq!(sent.len(), 7);
     assert!(!sent.contains(&first), "{sent:?}");
     // Past the mark the node takes stock again.
     harness.beat(5_020);
@@ -433,6 +442,240 @@ fn a_node_at_its_warm_ceiling_comes_last_for_a_stock_build() {
             .unwrap();
     }
     assert!(picked(&harness.round(5_020)).contains(&first));
+}
+
+#[test]
+fn a_stock_build_waits_for_no_room_where_a_caller_s_create_does() {
+    // No node has room for either.
+    let mut harness = half_full(3, false);
+    let full = |n| PlaceRequest {
+        request: ResourceVector::of(&[("memory", 160), ("sandbox", 1)]).unwrap(),
+        ..stock_build(n, "k1")
+    };
+    harness.engine.submit(full(1), UnixMs(0)).unwrap();
+    harness
+        .engine
+        .submit(
+            PlaceRequest {
+                kind: CreateKind::Create { stock: None },
+                ..full(2)
+            },
+            UnixMs(0),
+        )
+        .unwrap();
+    let effects = harness.round(10);
+    let ended: Vec<OperationId> = effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Settle { operation, outcome } => {
+                assert_eq!(outcome.as_ref().unwrap_err().reason, DECLINED);
+                Some(*operation)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ended, [operation(1)]);
+    assert!(effects.iter().any(
+        |effect| matches!(effect, Effect::Tickets { operation: op, .. } if *op == operation(2))
+    ));
+    assert_eq!(harness.engine.fairness().charge_phase(operation(1)), None);
+    assert_eq!(
+        DECLINED.public_answer().code,
+        PublicCode::CapacityUnavailable
+    );
+}
+
+#[test]
+fn a_stock_build_the_round_after_it_grants_nothing_ends() {
+    let mut harness = half_full(2, false);
+    harness
+        .engine
+        .submit(stock_build(1, "k1"), UnixMs(0))
+        .unwrap();
+    // Every node is silent: nothing is granted.
+    let effects = harness.round(15_000);
+    assert!(matches!(refused(&effects), Some(Err(Reason::Unplaced(_)))));
+    assert!(picked(&effects).is_empty());
+}
+
+/// One node with room, where every create waits on tickets for its size.
+fn lone_ticketing() -> Harness {
+    Harness::with(
+        1,
+        PlacementSettings {
+            large_above_vcpus: 0,
+            ..PlacementSettings::default()
+        },
+    )
+}
+
+/// A create that idle stock of `key` may serve.
+fn takes_stock(n: u8, key: &str) -> PlaceRequest {
+    PlaceRequest {
+        request: ResourceVector::of(&[("memory", 64), ("sandbox", 1), ("vcpu", 2_000)]).unwrap(),
+        kind: CreateKind::Create {
+            stock: Some(StockTake {
+                key: warm_key(key),
+                take: b"take".to_vec(),
+            }),
+        },
+        ..request(n, 64)
+    }
+}
+
+/// An idle sandbox of the stock: its ID names the operation that built it.
+fn idle() -> SandboxId {
+    SandboxId::new(tenant(0), 9, NodeTag::parse("node0002").unwrap())
+}
+
+/// The offer of [`idle`] at `node` for `op`.
+fn offer_of_stock(op: OperationId, node: &NodeKey) -> Offer {
+    let mut wire = offer_of(op, node).wire;
+    wire.warm_sandbox_id = idle().to_string();
+    convert::offer(&wire).unwrap()
+}
+
+/// What `redeem` hears of the take of an offer of stock.
+fn took(op: OperationId, dispatch: u64, node: &NodeKey, outcome: CallOutcome) -> DispatchResult {
+    DispatchResult::Tickets {
+        operation: op,
+        dispatch,
+        outcome: TicketsOutcome::Redeemed {
+            offer: Box::new(offer_of_stock(op, node)),
+            outcome,
+            refusals: Vec::new(),
+        },
+    }
+}
+
+fn no_warm(op: OperationId) -> wire::CreateReply {
+    wire::CreateReply {
+        operation_id: op.to_string(),
+        outcome: Some(wire::create_reply::Outcome::NoWarm(wire::TakeNoWarm {
+            stock_held: false,
+        })),
+    }
+}
+
+/// The dispatch, the tickets and the redeem of the tickets among `effects`.
+fn tickets_of(effects: &[Effect]) -> (u64, Vec<WaitTicket>, Arc<Redeem>) {
+    effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Tickets {
+                dispatch,
+                tickets,
+                redeem,
+                ..
+            } => Some((*dispatch, tickets.clone(), Arc::clone(redeem))),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no tickets in {effects:?}"))
+}
+
+#[test]
+fn a_ticket_names_the_stock_that_may_serve_its_create_and_an_offer_of_it_is_taken() {
+    let mut harness = lone_ticketing();
+    let op = operation(1);
+    harness
+        .engine
+        .submit(takes_stock(1, "k1"), UnixMs(0))
+        .unwrap();
+    let (dispatch, tickets, redeem) = tickets_of(&harness.round(10));
+    for ticket in &tickets {
+        assert_eq!(ticket.parts().warm_key, Some(warm_key("k1")));
+    }
+    let node = tickets[0].parts().node.clone();
+    // An offer of stock is redeemed by the take of the sandbox it names, one of room by a create.
+    let Some(crate::redeem::Redemption::Take(take)) = redeem.of(&offer_of_stock(op, &node), 900)
+    else {
+        panic!("not a take");
+    };
+    assert_eq!(take.operation_id, op.to_string());
+    assert_eq!(take.sandbox_id, idle().to_string());
+    assert_eq!(take.take, b"take");
+    assert_eq!(take.budget_ms, 900);
+    assert_eq!(take.instance_uid, node.incarnation.to_string());
+    assert!(matches!(
+        redeem.of(&offer_of(op, &node), 900),
+        Some(crate::redeem::Redemption::Create(_))
+    ));
+
+    let mut reply = accepted(op, true, 5);
+    if let Some(wire::create_reply::Outcome::Ready(ready)) = &mut reply.outcome {
+        ready.sandbox_id = idle().to_string();
+    }
+    let effects = harness.result(took(op, dispatch, &node, CallOutcome::Answered(reply)), 20);
+    let Some(Ok(placed)) = settled(&effects) else {
+        panic!("not placed: {effects:?}");
+    };
+    assert!(placed.from_stock);
+    assert_eq!(placed.sandbox, idle());
+    assert_eq!(placed.node, node);
+    assert_eq!(harness.engine.state(op), Some(OperationState::Ready));
+}
+
+#[test]
+fn a_take_that_finds_no_sandbox_spends_nothing_and_its_node_may_be_asked_again() {
+    let op = operation(1);
+    let ends: [fn(OperationId) -> CallOutcome; 3] = [
+        |op| CallOutcome::Answered(no_warm(op)),
+        // The stock's guest does not serve: the create starts one of its own.
+        |op| CallOutcome::Answered(failed(op, wire::FailureClass::GuestFault)),
+        |_| CallOutcome::NotSent,
+    ];
+    for end in ends {
+        // One node: the create can go nowhere else.
+        let mut harness = lone_ticketing();
+        harness
+            .engine
+            .submit(takes_stock(1, "k1"), UnixMs(0))
+            .unwrap();
+        let (dispatch, tickets, _) = tickets_of(&harness.round(10));
+        let node = tickets[0].parts().node.clone();
+        let effects = harness.result(took(op, dispatch, &node, end(op)), 20);
+        assert!(settled(&effects).is_none(), "{effects:?}");
+        assert_eq!(harness.engine.state(op), Some(OperationState::Queued));
+        assert!(harness.claims.sum(&node, UnixMs(20)).is_empty());
+        let (_, tickets, _) = tickets_of(&harness.round(30));
+        assert_eq!(tickets[0].parts().node, node);
+        assert_eq!(tickets[0].parts().generation.get(), 2);
+    }
+}
+
+#[test]
+fn a_take_whose_answer_never_came_is_asked_about_and_its_ambiguous_end_names_the_sandbox() {
+    let mut harness = lone_ticketing();
+    let op = operation(1);
+    harness
+        .engine
+        .submit(takes_stock(1, "k1"), UnixMs(0))
+        .unwrap();
+    let (dispatch, tickets, _) = tickets_of(&harness.round(10));
+    let node = tickets[0].parts().node.clone();
+    let lost = CallOutcome::Unknown(TimeoutSnafu { what: "take" }.build());
+    let effects = harness.result(took(op, dispatch, &node, lost), 20);
+    assert!(settled(&effects).is_none(), "{effects:?}");
+    assert_eq!(
+        harness.engine.state(op),
+        Some(OperationState::Indeterminate)
+    );
+    let effects = harness.round(1_100);
+    assert!(asks(&effects, &node, op), "{effects:?}");
+    // Nothing is heard until past the deadline: the caller learns which sandbox it may hold.
+    let effects = (1..=13)
+        .map(|n| {
+            harness.beat(n * 5_000);
+            harness.round(n * 5_000)
+        })
+        .find(|effects| settled(effects).is_some())
+        .unwrap();
+    let Some(Err(why)) = settled(&effects) else {
+        panic!("placed: {effects:?}");
+    };
+    assert_eq!(why.reason, Reason::Unplaced(Unplaced::OutcomeAmbiguous));
+    assert_eq!(why.taken, [idle()]);
+    assert_eq!(why.attempts, [node]);
 }
 
 #[test]
@@ -1379,6 +1622,7 @@ fn only_a_create_that_left_no_sandbox_gives_its_quota_charge_back() {
         let why = Unplaceable {
             reason,
             attempts: attempted.then(|| node.clone()).into_iter().collect(),
+            taken: Vec::new(),
         };
         assert_eq!(why.leaves_no_sandbox(), left_none, "{why:?}");
     }

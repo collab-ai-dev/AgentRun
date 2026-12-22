@@ -10,9 +10,7 @@ use agentrun_fact_wire::node::v1 as facts;
 use agentrun_identity::{InstanceId, OfferId, OperationId, SandboxId, TenantId};
 use agentrun_internal_api::models as internal;
 use agentrun_launch::{Refusal, RefusalCode, RefusalPhase};
-use agentrun_node::{
-    ActorEvent, EngineError, LaneKind, OfferClaim, TakeRequest, TicketEnd, TicketRequest,
-};
+use agentrun_node::{ActorEvent, EngineError, OfferClaim, TicketEnd, TicketRequest};
 use agentrun_placement_wire::placement::v1 as wire;
 use agentrun_scheduling::NodeSnapshot;
 use agentrun_vmm_driver::Driver;
@@ -21,17 +19,12 @@ use sha2::{Digest, Sha256};
 
 use super::{
     BUSY_RETRY_AFTER_MS, PlacementServer, RequestParts, judge, now_ms, rejection, reply_of_error,
-    served,
 };
 use crate::error::NodeApiError;
-use crate::record::{created_record, disk_mib, served_from_of};
 use crate::server::Shared;
 
 /// The actor's tick.
 pub(crate) const TICK: Duration = Duration::from_millis(100);
-
-/// A take's budget where the take names none.
-const TAKE_BUDGET: Duration = Duration::from_secs(60);
 
 /// The scheduling class of a resource request: SHA-256 of its encoding.
 pub(crate) fn class_of(vector: Option<&facts::ResourceVector>) -> [u8; 32] {
@@ -302,28 +295,17 @@ pub(crate) fn claim_of(
     })
 }
 
-/// The engine's take of a placed `TakeWarm`.
-pub(crate) fn take_request<D: Driver + 'static>(
-    shared: &Shared<D>,
+/// The take of `request`, which names its operation.
+fn take_of(
     request: &wire::TakeWarmRequest,
     operation: OperationId,
-) -> Result<TakeRequest, NodeApiError> {
+) -> Result<(internal::NodeTakeRequest, Option<SandboxId>), NodeApiError> {
     let take: internal::NodeTakeRequest = crate::boundary::internal(&request.take)?;
     if OperationId::from_uuid(take.operation_id) != operation {
         return Err(NodeApiError::invalid(
             "the take names another operation than its request",
         ));
     }
-    let identity = shared.engine.identity();
-    if take.expected_instance.node_id != identity.node_id().as_str()
-        || InstanceId::from_uuid(take.expected_instance.instance_uid) != identity.instance()
-    {
-        return Err(NodeApiError::from(EngineError::StaleInstance {
-            location: snafu::location!(),
-        }));
-    }
-    let tenant = TenantId::parse(&take.tenant_id)
-        .map_err(|error| NodeApiError::invalid(error.to_string()))?;
     let offered = if request.sandbox_id.is_empty() {
         None
     } else {
@@ -332,72 +314,84 @@ pub(crate) fn take_request<D: Driver + 'static>(
                 .map_err(|error| NodeApiError::invalid(error.to_string()))?,
         )
     };
-    Ok(TakeRequest {
-        operation_id: operation,
-        target_instance: Some(identity.instance()),
-        tenant,
-        key: take.key.clone(),
-        offered,
-        budget: take
-            .budget_ms
-            .map_or(TAKE_BUDGET, Duration::from_millis)
-            .min(shared.engine.settings().max_create_budget),
-        lifecycle: crate::start::lifecycle_policy(&take.effective_lifecycle),
-        labels: take.labels.clone().into_iter().collect(),
-        metadata: Default::default(),
-        restart_application: take.restart_application.unwrap_or(false),
-    })
+    Ok((take, offered))
 }
 
-/// Runs a take in the mutations lane: the reply of the sandbox it took, `no_warm`, or its
-/// refusal. A take ends the operation's offer and ticket, if any.
+/// Runs a take, which the engine bounds by itself: the reply of the sandbox it took, `no_warm`,
+/// or its refusal. A take ends the operation's offer and ticket, if any.
 pub(crate) async fn run_take<D: Driver + 'static>(
     shared: &Arc<Shared<D>>,
     request: &wire::TakeWarmRequest,
     operation: OperationId,
 ) -> wire::CreateReply {
+    use wire::create_reply::Outcome;
     let text = request.operation_id.clone();
-    let take = match take_request(shared, request, operation) {
-        Ok(take) => take,
-        Err(error) => return reply_of_error(&text, &error, RefusalPhase::DirectCreate),
+    let phase = if request.sandbox_id.is_empty() {
+        RefusalPhase::DirectCreate
+    } else {
+        RefusalPhase::CreateWithOffer
     };
-    let owner = shared.owner.clone();
-    let op = text.clone();
-    let held = take.offered.and_then(|sandbox| {
+    let (take, offered) = match take_of(request, operation) {
+        Ok(take) => take,
+        Err(error) => return reply_of_error(&text, &error, phase),
+    };
+    if let Some(named) = &take.expected_instance
+        && !crate::take::names_this_node(shared, named)
+    {
+        return reply_of_error(
+            &text,
+            &NodeApiError::from(EngineError::StaleInstance {
+                location: snafu::location!(),
+            }),
+            phase,
+        );
+    }
+    // From here the offer cannot lapse under the take.
+    let held = offered.and_then(|sandbox| {
         shared
             .actor
             .redeem_stock(&operation, &sandbox, Instant::now())
     });
-    let result = shared
-        .run(LaneKind::Mutations, move |engine| {
-            let outcome = engine.take(take)?;
-            let view = &outcome.sandbox;
-            let record = created_record(view, &owner, disk_mib(engine, view), false)?;
-            Ok(wire::CreateReply {
-                operation_id: op.clone(),
-                outcome: Some(wire::create_reply::Outcome::Ready(wire::CreateAccepted {
-                    node_operation_id: op,
-                    capacity_revision: engine.capacity_revision(),
-                    served_from: served(served_from_of(view)) as i32,
-                    sandbox_id: view.sandbox_id().to_string(),
-                    record: serde_json::to_vec(&record)
-                        .map_err(|error| NodeApiError::invalid(error.to_string()))?,
-                })),
-            })
-        })
-        .await;
+    let left = (request.budget_ms > 0).then(|| Duration::from_millis(request.budget_ms));
+    let took = crate::take::run(shared, &take, offered, left).await;
     drop(held);
-    match result {
-        Ok(reply) => reply,
-        Err(error) => match error.engine() {
-            Some(EngineError::NoWarm { stock_held, .. }) => wire::CreateReply {
-                operation_id: text,
-                outcome: Some(wire::create_reply::Outcome::NoWarm(wire::TakeNoWarm {
-                    stock_held: *stock_held,
-                })),
-            },
-            _ => reply_of_error(&text, &error, RefusalPhase::DirectCreate),
+    let outcome = match took {
+        Ok(crate::take::Took::Sandbox {
+            sandbox,
+            record,
+            capacity_revision,
+        }) => match serde_json::to_vec(&record) {
+            Ok(encoded) => Outcome::Ready(wire::CreateAccepted {
+                node_operation_id: text.clone(),
+                capacity_revision,
+                served_from: wire::ServedFrom::Warm as i32,
+                sandbox_id: sandbox.to_string(),
+                record: encoded,
+            }),
+            Err(error) => {
+                tracing::error!(%operation, %error, "the record of a take does not encode");
+                Outcome::Indeterminate(wire::CreateIndeterminate {})
+            }
         },
+        Ok(crate::take::Took::NoWarm { stock_held }) => {
+            Outcome::NoWarm(wire::TakeNoWarm { stock_held })
+        }
+        // The stock went back for want of room for what the take adds to it: the node says
+        // nothing of the create's own room, which it was not asked for.
+        Err(error)
+            if error
+                .engine()
+                .and_then(EngineError::refusal)
+                .is_some_and(|refusal| refusal.code() == RefusalCode::CapacityUnavailable) =>
+        {
+            tracing::debug!(%operation, %error, "a take found no room and gave its stock back");
+            Outcome::NoWarm(wire::TakeNoWarm { stock_held: false })
+        }
+        Err(error) => return reply_of_error(&text, &error, phase),
+    };
+    wire::CreateReply {
+        operation_id: text,
+        outcome: Some(outcome),
     }
 }
 

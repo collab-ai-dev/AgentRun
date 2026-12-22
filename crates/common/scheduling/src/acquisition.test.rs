@@ -125,6 +125,32 @@ fn an_observation_between_takes_low_back_to_suspect() {
 }
 
 #[test]
+fn a_shape_is_calm_while_all_that_was_observed_was_recovered_and_again_once_it_is_low() {
+    let mut shape = ShapePressure::new(UnixMs(0));
+    assert!(!shape.is_calm(), "nothing was observed");
+    // The pressure is still suspect, for want of time alone.
+    assert_eq!(shape.observe(&healthy(), UnixMs(0)), Pressure::Suspect);
+    assert!(shape.is_calm());
+    // One observation that falls short ends it until the shape is low.
+    assert_eq!(shape.observe(&between(), UnixMs(100)), Pressure::Suspect);
+    assert!(!shape.is_calm());
+    for (at, pressure, calm) in [
+        (200, Pressure::Suspect, false),
+        (1_199, Pressure::Suspect, false),
+        (1_200, Pressure::Low, true),
+    ] {
+        assert_eq!(shape.observe(&healthy(), UnixMs(at)), pressure, "{at}");
+        assert_eq!(shape.is_calm(), calm, "{at}");
+    }
+    shape.observe(&danger(), UnixMs(1_300));
+    assert!(!shape.is_calm());
+    shape.observe(&healthy(), UnixMs(1_400));
+    shape.observe(&healthy(), UnixMs(6_400));
+    assert_eq!(shape.pressure(), Pressure::Suspect);
+    assert!(!shape.is_calm(), "suspect after a danger is no calm");
+}
+
+#[test]
 fn a_break_in_recovery_starts_its_window_again() {
     use Pressure::{High, Low, Suspect};
     let mut shape = ShapePressure::new(UnixMs(0));
@@ -192,6 +218,7 @@ fn the_mechanism_follows_pressure_size_and_stock() {
         vcpus: 2,
         memory_mib: 2_048,
         stock_build: false,
+        calm: true,
     };
     assert_eq!(mechanism(&input, &settings), Mechanism::Direct);
     let suspect_none = MechanismInput {
@@ -225,23 +252,45 @@ fn the_mechanism_follows_pressure_size_and_stock() {
             room_first: true
         }
     );
+    // Stock is sent once to a node with room while the shape is calm, whatever its size; else
+    // nothing is sent and nothing waits.
     let stock = MechanismInput {
         stock_build: true,
-        pressure: Pressure::Suspect,
         ..input
     };
-    assert!(matches!(
-        mechanism(&stock, &settings),
-        Mechanism::Tickets { fanout: 1, .. }
-    ));
-    let stock_low = MechanismInput {
-        stock_build: true,
-        ..input
-    };
-    assert_eq!(mechanism(&stock_low, &settings), Mechanism::Direct);
+    assert_eq!(mechanism(&stock, &settings), Mechanism::Direct);
+    let large_stock = MechanismInput { vcpus: 33, ..stock };
+    assert_eq!(mechanism(&large_stock, &settings), Mechanism::Direct);
+    for declined in [
+        MechanismInput {
+            pressure: Pressure::Suspect,
+            calm: false,
+            ..stock
+        },
+        MechanismInput {
+            pressure: Pressure::High,
+            calm: false,
+            ..stock
+        },
+        MechanismInput {
+            immediate: 0,
+            ..stock
+        },
+        MechanismInput {
+            immediate: 0,
+            ..large_stock
+        },
+    ] {
+        assert_eq!(mechanism(&declined, &settings), Mechanism::Declined);
+    }
     let no_offers = PlacementSettings {
         offers_enabled: false,
         ..settings
     };
     assert_eq!(mechanism(&high, &no_offers), Mechanism::Direct);
+    let scarce_stock = MechanismInput {
+        calm: false,
+        ..stock
+    };
+    assert_eq!(mechanism(&scarce_stock, &no_offers), Mechanism::Declined);
 }

@@ -45,6 +45,7 @@ use crate::metrics::{
     AttemptResult, Mechanism as SentBy, OperationsIn, PLACEMENT_METRICS, PassedOver, Requeue, Step,
     StrayReason,
 };
+use crate::redeem::Redeem;
 use crate::sample::{Lookup, Probe, census, sample};
 use crate::track::{Filed, Track};
 use crate::view::NodeView;
@@ -83,8 +84,51 @@ pub struct PlaceRequest {
     pub constraints: PlacementConstraints,
     /// The encoded start, carried byte for byte.
     pub workload: Vec<u8>,
-    /// The warm key of a stock build.
-    pub warm_key: Option<WarmKeyText>,
+    /// What it has to do with idle stock.
+    pub kind: CreateKind,
+}
+
+/// What a create has to do with idle stock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CreateKind {
+    /// A sandbox a caller waits for.
+    Create {
+        /// The idle stock that may serve it in place of a start.
+        stock: Option<StockTake>,
+    },
+    /// Stock built ahead of its takes: sent once, to the node that holds least of it, while
+    /// nothing says that room is scarce, and declined otherwise. It never waits.
+    Build {
+        /// Its key.
+        key: WarmKeyText,
+    },
+}
+
+/// The idle stock that may serve a create, and the take that asks for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StockTake {
+    /// The key of the stock.
+    pub key: WarmKeyText,
+    /// The encoded take, carried byte for byte.
+    pub take: Vec<u8>,
+}
+
+impl PlaceRequest {
+    /// The key of a build of stock.
+    pub fn build_key(&self) -> Option<&WarmKeyText> {
+        match &self.kind {
+            CreateKind::Build { key } => Some(key),
+            CreateKind::Create { .. } => None,
+        }
+    }
+
+    /// The stock that may serve a caller's create.
+    pub fn stock(&self) -> Option<&StockTake> {
+        match &self.kind {
+            CreateKind::Create { stock } => stock.as_ref(),
+            CreateKind::Build { .. } => None,
+        }
+    }
 }
 
 /// A placed sandbox.
@@ -100,6 +144,8 @@ pub struct Placed {
     pub record: Vec<u8>,
     /// The admission that placed it.
     pub generation: AdmissionGeneration,
+    /// It was idle stock, which an offer named and a take handed over.
+    pub from_stock: bool,
 }
 
 /// Why a create was not placed.
@@ -145,6 +191,9 @@ pub struct Unplaceable {
     pub reason: Reason,
     /// The nodes its attempts went to, each once, in dispatch order.
     pub attempts: Vec<NodeKey>,
+    /// The sandboxes of idle stock its takes asked for and may have left it: they carry an ID of
+    /// their own, not one a create derives at its node.
+    pub taken: Vec<SandboxId>,
 }
 
 impl Unplaceable {
@@ -153,6 +202,7 @@ impl Unplaceable {
         Unplaceable {
             reason,
             attempts: Vec::new(),
+            taken: Vec::new(),
         }
     }
 
@@ -272,8 +322,8 @@ pub enum Effect {
         dispatch: u64,
         /// One ticket per node.
         tickets: Vec<WaitTicket>,
-        /// The create, to redeem an offer with.
-        create: Arc<wire::CreateWithOfferRequest>,
+        /// What redeems the offer.
+        redeem: Arc<Redeem>,
         /// How long the tickets may bring no offer.
         reprobe_ms: u64,
     },
@@ -319,7 +369,8 @@ pub enum Effect {
 /// How the tickets of a dispatch ended.
 #[derive(Debug)]
 pub enum TicketsOutcome {
-    /// An offer was redeemed: the reply of `CreateWithOffer`.
+    /// An offer was redeemed: the reply of `CreateWithOffer`, or of the `TakeWarm` of the sandbox
+    /// it names.
     Redeemed {
         /// The offer.
         offer: Box<Offer>,
@@ -475,6 +526,8 @@ struct Attempt {
     /// The phase its node answers it in, then and later: the create's settlement and the
     /// answer to a query about it are read in it.
     phase: RejectionPhase,
+    /// It takes idle stock and starts nothing.
+    takes_stock: bool,
 }
 
 impl Attempt {
@@ -490,6 +543,7 @@ impl Attempt {
             generation,
             sent_at: now,
             phase,
+            takes_stock: false,
             knowledge: AttemptKnowledge::Sent,
             sandbox,
             creating: false,
@@ -812,6 +866,8 @@ pub struct PlacementEngine {
     operations: BTreeMap<OperationId, Operation>,
     pending: VecDeque<OperationId>,
     pending_by_tenant: BTreeMap<TenantId, u32>,
+    /// The builds of stock the next round judges.
+    builds: Vec<OperationId>,
     track: Track,
     /// The membership the engine last ended the departed nodes of.
     membership_epoch: Option<u64>,
@@ -841,6 +897,7 @@ impl PlacementEngine {
             operations: BTreeMap::new(),
             pending: VecDeque::new(),
             pending_by_tenant: BTreeMap::new(),
+            builds: Vec::new(),
             track: Track::default(),
             membership_epoch: None,
             departed: false,
@@ -973,6 +1030,13 @@ impl PlacementEngine {
                 placed: None,
             },
         );
+        if self
+            .operations
+            .get(&operation)
+            .is_some_and(|op| op.request.build_key().is_some())
+        {
+            self.builds.push(operation);
+        }
         self.pending.push_back(operation);
         *self.pending_by_tenant.entry(tenant).or_insert(0) += 1;
         Ok(())
@@ -1025,6 +1089,14 @@ impl PlacementEngine {
         let outcome = outcome.map_err(|reason| Unplaceable {
             reason,
             attempts: op.ledger(),
+            taken: op
+                .attempts
+                .iter()
+                .filter(|attempt| {
+                    attempt.takes_stock && attempt.knowledge != AttemptKnowledge::Refused
+                })
+                .filter_map(|attempt| attempt.sandbox)
+                .collect(),
         });
         // Each create's end, where the cell reads it: which node, or why none, after how many
         // attempts.
@@ -1247,6 +1319,10 @@ impl PlacementEngine {
         if op.state.is_settled() {
             // The caller left: only the charge remains to let go.
             self.drop_charge(operation, false);
+            return;
+        }
+        if op.request.build_key().is_some() {
+            self.decline_build(operation, now);
             return;
         }
         let create = QueuedCreate {
@@ -1570,8 +1646,10 @@ impl PlacementEngine {
                 .as_ref()
                 .map_or(AdmissionGeneration::FIRST, AdmissionGrant::generation);
             let sandbox = warm_sandbox.or_else(|| attempt_sandbox(view, &op.request, node));
-            op.attempts
-                .push(Attempt::new(node.clone(), generation, sandbox, phase, now));
+            op.attempts.push(Attempt {
+                takes_stock: warm_sandbox.is_some(),
+                ..Attempt::new(node.clone(), generation, sandbox, phase, now)
+            });
             PLACEMENT_METRICS
                 .step_seconds
                 .with(Step::Sent)
@@ -1790,6 +1868,7 @@ impl PlacementEngine {
         let subjects = op.subjects.clone();
         let owns_charge = op.owns_charge(node);
         let placed_here = op.placed.as_ref() == Some(node);
+        let takes_stock = op.attempt(node).is_some_and(|attempt| attempt.takes_stock);
         if placed_here && !matches!(reply, NodeReply::Ready(_)) {
             // The caller has this attempt's ready sandbox: a stale answer changes nothing.
             return;
@@ -1810,14 +1889,25 @@ impl PlacementEngine {
         };
         match reply {
             NodeReply::Ready(accepted) => {
-                ctx.board.weigh(node, Answer::Accepted, &subjects, 0, now);
+                // A take starts nothing: it says nothing of what the create would carry.
+                let answer = if takes_stock {
+                    Answer::Taken
+                } else {
+                    Answer::Accepted
+                };
+                ctx.board.weigh(node, answer, &subjects, 0, now);
                 let first = !self.was_admitted(operation, node);
                 self.set_knowledge(operation, node, AttemptKnowledge::Admitted);
                 self.note_end(operation, node, Some(accepted.sandbox));
                 self.accepted_charge(
                     operation,
                     node,
-                    accepted.capacity_revision,
+                    // The node's report counts a sandbox of stock since it was built.
+                    if takes_stock {
+                        0
+                    } else {
+                        accepted.capacity_revision
+                    },
                     owns_charge,
                     ctx,
                 );
@@ -1844,6 +1934,7 @@ impl PlacementEngine {
                         sandbox: accepted.sandbox,
                         record: accepted.record,
                         generation,
+                        from_stock: takes_stock,
                     }),
                     now,
                 );
@@ -1894,6 +1985,15 @@ impl PlacementEngine {
                 }
             }
             NodeReply::Indeterminate => self.unknown(operation, node, ctx, now),
+            // The sandbox was the stock's: that its guest does not serve says nothing of the
+            // create, which starts one of its own.
+            NodeReply::Failed {
+                class: FailureClass::GuestFault,
+                ..
+            } if takes_stock => {
+                ctx.board.weigh(node, Answer::TakeFault, &subjects, 0, now);
+                self.took_none(operation, node, went_on, owns_charge, now);
+            }
             NodeReply::Failed { class, code, .. } => {
                 ctx.claims.release(node, operation);
                 ctx.board
@@ -1935,25 +2035,33 @@ impl PlacementEngine {
                 }
             }
             NodeReply::NoWarm { .. } => {
-                self.set_knowledge(operation, node, AttemptKnowledge::Refused);
-                self.note_end(operation, node, None);
-                if went_on {
-                    if owns_charge {
-                        self.drop_charge(operation, false);
-                    }
-                    return;
-                }
-                self.fail(
-                    operation,
-                    Reason::Failed {
-                        class: FailureClass::Invalid,
-                        code: NodeErrorCode::InvalidRequest,
-                    },
-                    true,
-                    now,
-                );
+                self.took_none(operation, node, went_on, owns_charge, now);
             }
         }
+    }
+
+    /// The take of an offered sandbox left nothing: the create is as it was before the offer, and
+    /// its node may be asked again.
+    fn took_none(
+        &mut self,
+        operation: OperationId,
+        node: &NodeKey,
+        went_on: bool,
+        owns_charge: bool,
+        now: UnixMs,
+    ) {
+        self.set_knowledge(operation, node, AttemptKnowledge::Refused);
+        self.note_end(operation, node, None);
+        if went_on {
+            if owns_charge {
+                self.drop_charge(operation, false);
+            }
+            return;
+        }
+        if let Some(op) = self.operations.get_mut(&operation) {
+            op.tried.remove(node);
+        }
+        self.requeue(operation, Requeue::NoStock, now);
     }
 
     /// A node took an attempt the operation went on without: the attempt is ended at the node
@@ -2402,6 +2510,12 @@ impl PlacementEngine {
         self.load_pending(now);
 
         let admitted = self.admit(ctx, now);
+        // Stock never waits: a build this round had no use for ends.
+        for operation in std::mem::take(&mut self.builds) {
+            if self.state(operation) == Some(OperationState::Queued) {
+                self.decline_build(operation, now);
+            }
+        }
         if admitted.is_err() {
             // What the fairness adds up no longer adds up: every sum is made again from the
             // charges and queues it holds, and the next round admits from them.
@@ -2770,7 +2884,7 @@ impl PlacementEngine {
                 subjects: &subjects,
                 holds_image: false,
             },
-            stock_key: request.warm_key.as_ref(),
+            stock_key: request.build_key(),
         };
         let carried: Vec<Subject> = subjects
             .iter()
@@ -2807,7 +2921,8 @@ impl PlacementEngine {
                     immediate: immediate.len(),
                     vcpus: u32::try_from(request.request.get(VCPU) / 1_000).unwrap_or(u32::MAX),
                     memory_mib: mib,
-                    stock_build: request.warm_key.is_some(),
+                    stock_build: request.build_key().is_some(),
+                    calm: self.acquisition.is_calm(&request.request),
                 };
                 match mechanism(&input, &self.settings) {
                     Mechanism::Direct => {
@@ -2820,6 +2935,7 @@ impl PlacementEngine {
                             Some((node, trial)) => {
                                 self.start_direct(operation, &grant, node, trial, ctx, now)?;
                             }
+                            None if input.stock_build => self.decline_build(operation, now),
                             None if self.settings.offers_enabled => {
                                 let chosen =
                                     self.pick_tickets(&feasible, &immediate, 1, false, ctx, now);
@@ -2839,6 +2955,7 @@ impl PlacementEngine {
                         );
                         self.start_tickets(operation, &grant, chosen, ctx, now)?;
                     }
+                    Mechanism::Declined => self.decline_build(operation, now),
                 }
             }
             Selection::Unsupported => self.fail(operation, Reason::Unsupported, true, now),
@@ -2850,6 +2967,19 @@ impl PlacementEngine {
             }
         }
         Ok(())
+    }
+
+    /// Ends a build of stock that is not sent, or whose one attempt left nothing: it is built from
+    /// room nobody waits for, and whoever asked for it asks again later.
+    fn decline_build(&mut self, operation: OperationId, now: UnixMs) {
+        let Some(op) = self.operations.get(&operation) else {
+            return;
+        };
+        if op.attempts.is_empty() {
+            PLACEMENT_METRICS.stock_builds_declined_total.inc();
+        }
+        let why = Unplaced::of(op.summary());
+        self.fail(operation, Reason::Unplaced(why), true, now);
     }
 
     /// The first immediate candidate, best first, that is not tripped, or the trial of one that
@@ -2984,7 +3114,7 @@ impl PlacementEngine {
             &node,
             operation,
             request.request.clone(),
-            request.warm_key.clone(),
+            request.build_key().cloned(),
             now,
         );
         self.effects.push(Effect::TryCreate {
@@ -3033,7 +3163,7 @@ impl PlacementEngine {
                     request: request.request.clone(),
                     meanings: request.meanings.clone(),
                     constraints: request.constraints.clone(),
-                    warm_key: request.warm_key.clone(),
+                    warm_key: request.stock().map(|stock| stock.key.clone()),
                 })
                 .context(SchedulingSnafu)
             })
@@ -3046,7 +3176,7 @@ impl PlacementEngine {
                 return Err(error);
             }
         };
-        let create = Arc::new(wire::CreateWithOfferRequest {
+        let create = wire::CreateWithOfferRequest {
             version: None,
             offer: None,
             resource_request: Some(agentrun_fact_wire::convert::wire_resource_vector(
@@ -3058,6 +3188,11 @@ impl PlacementEngine {
             budget_ms: grant.budget_ms(now),
             not_after_unix_ms: grant.not_after().0,
             scheduler_instance_id: self.scheduler.to_string(),
+        };
+        let redeem = Arc::new(Redeem {
+            operation,
+            create,
+            take: request.stock().map(|stock| stock.take.clone()),
         });
 
         self.dispatch_seq += 1;
@@ -3069,27 +3204,17 @@ impl PlacementEngine {
         op.dispatch = Some(dispatch);
         op.parked = true;
         *self.parked.entry(request.request.clone()).or_insert(0) += 1;
-        for (node, trial) in chosen {
-            // A ticket claims no room, its offer holds that at the node; a stock build's is still
-            // a pick the next build of its key must see.
-            if let Some(key) = &request.warm_key {
-                ctx.claims.claim(
-                    &node,
-                    operation,
-                    ResourceVector::new(),
-                    Some(key.clone()),
-                    now,
-                );
-            }
-            if trial {
-                op.trials.push(node);
-            }
-        }
+        // A ticket claims no room: its offer holds that at the node.
+        op.trials.extend(
+            chosen
+                .into_iter()
+                .filter_map(|(node, trial)| trial.then_some(node)),
+        );
         self.effects.push(Effect::Tickets {
             operation,
             dispatch,
             tickets,
-            create,
+            redeem,
             reprobe_ms: self.settings.ticket_reprobe_ms,
         });
         Ok(())

@@ -107,7 +107,7 @@ pub struct EngineBook {
     host: HostStanding,
     moves: Moves,
     rows: RowTally,
-    /// The sandbox of each live row a placement operation created.
+    /// The sandbox of each live row a placement operation created or took.
     placed: AHashMap<OperationId, SandboxId>,
     policy: ChargePolicy,
     intents: AHashMap<SandboxId, Intent>,
@@ -247,7 +247,7 @@ impl EngineBook {
         }
     }
 
-    /// The sandbox the placement operation `operation` created here, while its row lives.
+    /// The sandbox the placement operation `operation` created or took here, while its row lives.
     pub fn placed(&self, operation: &OperationId) -> Option<SandboxId> {
         self.placed.get(operation).copied()
     }
@@ -256,16 +256,22 @@ impl EngineBook {
     fn follow(&mut self, before: Option<&SandboxEntry>, after: Option<&SandboxEntry>) {
         if let Some(row) = before {
             self.rows.leave(row.state);
-            if let Some(operation) = &row.placement_operation_id {
-                self.placed.remove(operation);
+            for operation in [row.placement_operation_id, row.take_operation_id]
+                .into_iter()
+                .flatten()
+            {
+                self.placed.remove(&operation);
             }
         }
         if let Some(row) = after {
             self.rows.enter(row.state);
-            if let Some(operation) = row.placement_operation_id
-                && row.state != NodeState::Ended
-            {
-                self.placed.insert(operation, row.sandbox_id);
+            if row.state != NodeState::Ended {
+                for operation in [row.placement_operation_id, row.take_operation_id]
+                    .into_iter()
+                    .flatten()
+                {
+                    self.placed.insert(operation, row.sandbox_id);
+                }
             }
         }
     }

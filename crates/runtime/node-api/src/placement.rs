@@ -869,6 +869,14 @@ impl<D: Driver + 'static> PlacementServer<D> {
         {
             return Ok(Some(reply));
         }
+        // A take in flight will answer for the operation: until then its end is open.
+        if let Some(stock) = self.shared.engine.taking(&operation) {
+            return Ok(Some(taking_reply(
+                &text,
+                stock,
+                self.shared.engine.capacity_revision(),
+            )));
+        }
         let placed = self.shared.engine.placed(&operation);
         if placed.is_none() && recorded.is_none() && asked.is_some() {
             return Ok(None);
@@ -884,6 +892,7 @@ impl<D: Driver + 'static> PlacementServer<D> {
                     return Ok(None);
                 };
                 if let Some((workload, phase)) = asked
+                    && row.take_operation_id != Some(operation)
                     && row
                         .record
                         .create_digest
@@ -1215,7 +1224,10 @@ fn row_of<D: Driver + 'static>(
     }
     for shard in engine.store().shards() {
         let row = shard
-            .read(|view| view.row_by_placement(operation))
+            .read(|view| match view.row_by_placement(operation)? {
+                Some(row) => Ok(Some(row)),
+                None => view.row_by_take(operation),
+            })
             .context(StoreSnafu)?;
         if row.is_some() {
             return Ok(row);
@@ -1224,7 +1236,24 @@ fn row_of<D: Driver + 'static>(
     Ok(None)
 }
 
-/// The reply of the create that made `row`, as the row stands now. No row says whether the
+/// The reply of an operation whose take runs, on `stock` once it picked one.
+fn taking_reply(text: &str, stock: Option<SandboxId>, capacity_revision: u64) -> wire::CreateReply {
+    wire::CreateReply {
+        operation_id: text.to_owned(),
+        outcome: Some(match stock {
+            Some(sandbox) => wire::create_reply::Outcome::Creating(wire::CreateAccepted {
+                node_operation_id: text.to_owned(),
+                capacity_revision,
+                served_from: wire::ServedFrom::Warm as i32,
+                sandbox_id: sandbox.to_string(),
+                record: Vec::new(),
+            }),
+            None => wire::create_reply::Outcome::Indeterminate(wire::CreateIndeterminate {}),
+        }),
+    }
+}
+
+/// The reply of the create or the take that made `row` the operation's, as the row stands now. No row says whether the
 /// create `restarted` the application its restore brought: a process that did not run it answers
 /// it restored.
 fn row_reply<D: Driver + 'static>(

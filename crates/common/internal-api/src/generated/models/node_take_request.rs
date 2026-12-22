@@ -17,8 +17,8 @@ pub struct NodeTakeRequest {
     pub budget_ms: Option<u64>,
     #[serde(rename = "request_id")]
     pub request_id: agentrun_identity::Uuid,
-    #[serde(rename = "expected_instance")]
-    pub expected_instance: models::NodeInstanceKey,
+    #[serde(rename = "expected_instance", skip_serializing_if = "Option::is_none")]
+    pub expected_instance: Option<models::NodeInstanceKey>,
     #[serde(rename = "operation_id")]
     pub operation_id: agentrun_identity::Uuid,
     #[serde(rename = "tenant_id")]
@@ -57,7 +57,6 @@ pub struct NodeTakeRequest {
 impl NodeTakeRequest {
     pub fn new(
         request_id: agentrun_identity::Uuid,
-        expected_instance: models::NodeInstanceKey,
         operation_id: agentrun_identity::Uuid,
         tenant_id: String,
         key: String,
@@ -71,7 +70,7 @@ impl NodeTakeRequest {
             env: None,
             budget_ms: None,
             request_id,
-            expected_instance,
+            expected_instance: None,
             operation_id,
             tenant_id,
             key,

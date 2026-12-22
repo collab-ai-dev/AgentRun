@@ -1,5 +1,6 @@
 use agentrun_cp_placement::client::CallOutcome;
 use agentrun_identity::{InstanceId, NodeId, NodeTag, Uuid};
+use agentrun_placement_wire::placement::v1 as wire;
 use agentrun_scheduling::{MEMORY, PlacementConstraints, SANDBOX, VCPU};
 
 use super::*;
@@ -76,7 +77,7 @@ fn place(operation: OperationId) -> PlaceRequest {
             warm_key: None,
         }
         .encode(),
-        warm_key: None,
+        kind: agentrun_cp_placement::engine::CreateKind::Create { stock: None },
     }
 }
 

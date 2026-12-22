@@ -46,6 +46,43 @@ fn an_operator_s_drain_is_read_only_from_a_node_s_live_stream() {
 }
 
 #[test]
+fn a_take_sees_the_stock_of_its_own_tenant_on_nodes_that_can_serve_it() {
+    let node = testkit::key("node-0", 1);
+    let mut view = testkit::open_view(2, 0, UnixMs(0));
+    view.apply(&node, &testkit::stock_report(2, 0, "k1", 20), UnixMs(0))
+        .unwrap();
+    let held = |view: &NodeView, tenant, at| warm_held(view, testkit::tenant(tenant), UnixMs(at));
+    let stock = WarmHeld {
+        node: node.clone(),
+        key: "k1".to_owned(),
+        ready: 20,
+        creating: 0,
+    };
+    assert_eq!(held(&view, 0, 1), std::slice::from_ref(&stock));
+    // Another tenant's take sees none of it, under the same key neither.
+    assert!(held(&view, 1, 1).is_empty());
+    // Three silent beats end a node's liveness, whether or not a round ran.
+    assert_eq!(held(&view, 0, 14_999), [stock]);
+    assert!(held(&view, 0, 15_001).is_empty());
+
+    let mut draining = view.clone();
+    let mut report = testkit::full_report(3, 1, &[], &[]);
+    report.host = Some(testkit::host(true));
+    report.warm = None;
+    draining
+        .apply(&node, &FactPayload::state(report), UnixMs(1))
+        .unwrap();
+    assert!(held(&draining, 0, 1).is_empty());
+
+    let mut left = view.clone();
+    left.set_membership([testkit::key("node-1", 1)].into());
+    assert!(held(&left, 0, 1).is_empty());
+
+    view.detach(&node);
+    assert!(held(&view, 0, 1).is_empty());
+}
+
+#[test]
 fn a_take_is_counted_once_whichever_of_its_answer_and_its_report_comes_first() {
     let mut view = testkit::open_view(1, 0, UnixMs(0));
     let node = testkit::key("node-0", 1);

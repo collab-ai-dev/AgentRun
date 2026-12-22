@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_cp_placement::client::{CallOutcome, NodeClient};
-use agentrun_cp_placement::engine::{PlaceRequest, Reason};
+use agentrun_cp_placement::engine::{CreateKind, PlaceRequest, Reason, StockTake};
 use agentrun_cp_placement::worker::{PlacementWorker, WorkerConfig, WorkerParts};
 use agentrun_identity::{OperationId, SchedulerInstanceId, Uuid};
 use agentrun_placement_wire::placement::v1 as wire;
@@ -51,7 +51,7 @@ fn request(n: u8, memory: u64) -> PlaceRequest {
         meanings: Vec::new(),
         constraints: PlacementConstraints::default(),
         workload: br#"{"start":{}}"#.to_vec(),
-        warm_key: None,
+        kind: CreateKind::Create { stock: None },
     }
 }
 
@@ -290,6 +290,45 @@ async fn a_fragmented_cell_waits_on_tickets_and_redeems_an_offer() {
             >= 2
     })
     .await;
+}
+
+#[tokio::test]
+async fn an_offer_of_idle_stock_is_redeemed_by_one_take_of_the_sandbox_it_names() {
+    let cell = cell_with_room_but_fragmented().await;
+    for node in &cell.nodes {
+        node.on_ticket(OnTicket::OfferStock);
+    }
+    let key = agentrun_scheduling::WarmKeyText::parse("k1").unwrap();
+    let mut request = request(2, 64);
+    request.kind = CreateKind::Create {
+        stock: Some(StockTake {
+            key: key.clone(),
+            take: b"take".to_vec(),
+        }),
+    };
+    let placed = cell.worker.place(request).await.unwrap();
+    assert!(placed.from_stock);
+    assert_eq!(placed.sandbox, support::idle_stock());
+    let mut takes = Vec::new();
+    for node in &cell.nodes {
+        node.seen(|seen| {
+            assert!(seen.redeems.is_empty() && seen.try_creates.is_empty());
+            for ticket in &seen.tickets {
+                assert_eq!(ticket.warm_key, key.as_str());
+            }
+            takes.extend(seen.takes.iter().map(|take| (node.key(), take.clone())));
+        });
+    }
+    let [(node, take)] = takes.as_slice() else {
+        panic!("not one take: {takes:?}");
+    };
+    assert_eq!(*node, placed.node);
+    assert_eq!(take.operation_id, operation(2).to_string());
+    assert_eq!(take.sandbox_id, placed.sandbox.to_string());
+    assert_eq!(take.node_id, node.node_id.to_string());
+    assert_eq!(take.instance_uid, node.incarnation.to_string());
+    assert_eq!(take.take, b"take");
+    assert!(take.budget_ms > 0);
 }
 
 async fn cell_with_room_but_fragmented() -> Cell {
@@ -557,7 +596,13 @@ async fn every_unary_call_tells_the_node_its_bound_and_a_create_with_none_left_i
 
     let _ = client.try_create(create(1_000)).await;
     let _ = client.try_create(create(60_000)).await;
-    let _ = client.take_warm(wire::TakeWarmRequest::default()).await;
+    let take = |budget_ms| wire::TakeWarmRequest {
+        budget_ms,
+        ..wire::TakeWarmRequest::default()
+    };
+    let none = client.take_warm(take(0)).await;
+    assert!(matches!(none, CallOutcome::NotSent), "{none:?}");
+    let _ = client.take_warm(take(60_000)).await;
     let _ = client.query_operation(operation(7)).await;
     let _ = client
         .cancel_create(operation(7), request(7, 64).tenant)

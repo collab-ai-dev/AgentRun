@@ -121,6 +121,7 @@ caches (`cache_*{cache}`, `sparse` or `hydration`) and the replica rounds.
 | `agentrun_placement_nodes_assessed_total`, `agentrun_placement_walks_total{end}` (`found`, `exhausted`, `whole`) | The cost of choosing a node |
 | `agentrun_placement_attempts_total{mechanism,result}` (`direct`, `offer`; `accepted`, `capacity`, `busy`, `stale`, `fault`, `refused`, `unknown`) | Attempts by what the node answered. A rising share of `unknown` comes before ambiguous creates |
 | `agentrun_placement_tickets_total{end}`, `agentrun_placement_offers_total{end}` (`redeemed`, `declined`, `expired`, `cancelled`, `terminated`, `node_lost`) | Wait tickets and offers by how they ended |
+| `agentrun_placement_stock_builds_declined_total` | Builds of warm stock not sent because room was not plentiful. Steady growth with empty stock means the cell is short of room, not that the warm controller failed |
 | `agentrun_placement_requeues_total{reason}`, `agentrun_placement_attempts_passed_over_total{reason}` (`node_lost`, `node_left`, `no_record`, `deadline`), `agentrun_placement_strays_total{reason}` | Creates queued again; attempts an operation went on without (how often two sandboxes are possible); sandboxes nobody asked for any more |
 | `agentrun_placement_charges{phase}`, `agentrun_placement_operations{state}` | Local charges and operations held; both return to zero in a cell at rest |
 | `agentrun_placement_pressure_shapes{state}` | Request shapes by their pressure |

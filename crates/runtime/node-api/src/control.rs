@@ -27,7 +27,7 @@ use agentrun_node::{
     EnvironmentUpdate, FenceOutcome, JobPhase, KillOutcome, LaneKind, Mutation, PatchRequest,
     PauseRequest, PublicationKind, PublicationOrder, PublicationStatus, RemoteCheckpoint,
     RemoteDisk, ResizeRequest, RestoreStatus, ResumeRequest, RollbackRequest, SandboxView,
-    StartOptions, StartSource, TakeRequest, WarmKillOutcome,
+    StartOptions, StartSource, WarmKillOutcome,
 };
 use agentrun_node_store::{NodeState, OperationPhase};
 use agentrun_vmm_driver::Driver;
@@ -1529,109 +1529,35 @@ async fn warm_take<D: Driver + 'static>(
 
 async fn warm_take_inner<D: Driver + 'static>(shared: &Shared<D>, body: &[u8]) -> Result<Response> {
     let request: internal::NodeTakeRequest = decode(body)?;
-    let identity = shared.engine.identity();
-    if request.expected_instance.node_id != identity.node_id().as_str()
-        || request.expected_instance.instance_uid != identity.instance().uuid()
-    {
+    let Some(named) = &request.expected_instance else {
+        return Err(NodeApiError::invalid("a take names the node it asks"));
+    };
+    if !crate::take::names_this_node(shared, named) {
         // A take at another incarnation is retried once the owner is known again.
         return Err(crate::error::NotServingSnafu {
             phase: "another incarnation",
         }
         .build());
     }
-    let diagnostics = crate::start::diagnostics_of(request.diagnostics.as_ref())?;
-    if request
-        .replica_period_secs
-        .is_some_and(|period| period < crate::mobility::MIN_REPLICA_PERIOD_SECS)
-    {
-        return Err(NodeApiError::invalid(
-            "a replica period is at least 30 seconds",
-        ));
-    }
-    let source_policy = request
-        .source_policy
-        .as_ref()
-        .map(serde_json::to_value)
-        .transpose()
-        .map_err(|error| NodeApiError::invalid(format!("a source policy: {error}")))?;
-    let tenant = TenantId::parse(&request.tenant_id).context(IdentitySnafu { what: "tenant" })?;
-    let max = shared.engine.settings().max_create_budget;
-    crate::start::ensure_policies(
-        &shared.settings.native(),
-        shared.settings.policy_sync.as_ref(),
-        &tenant,
-        &request.network,
-        request
-            .budget_ms
-            .map_or(max, |ms| Duration::from_millis(ms.max(1)).min(max)),
-    )
-    .await?;
-    let take = TakeRequest {
-        operation_id: OperationId::from_uuid(request.operation_id),
-        target_instance: Some(identity.instance()),
-        tenant,
-        key: request.key.clone(),
-        offered: None,
-        budget: request
-            .budget_ms
-            .map_or(max, |ms| Duration::from_millis(ms.max(1)).min(max)),
-        lifecycle: lifecycle_policy(&request.effective_lifecycle),
-        labels: request.labels.clone().into_iter().collect(),
-        metadata: std::collections::BTreeMap::new(),
-        restart_application: request.restart_application.unwrap_or(false),
+    let answer = match crate::take::run(shared, &request, None, None).await? {
+        crate::take::Took::Sandbox { record, .. } => internal::NodeTakeResponse {
+            outcome: internal::NodeTakeOutcome::Taken,
+            sandbox: Some(*record),
+            error: None,
+        },
+        // Stock held by a probe is named, so the caller asks this node again at once; a plain
+        // `no_warm` carries no error.
+        crate::take::Took::NoWarm { stock_held } => internal::NodeTakeResponse {
+            outcome: internal::NodeTakeOutcome::NoWarm,
+            sandbox: None,
+            error: stock_held.then(|| internal::InternalError {
+                code: internal::InternalErrorCode::StockHeld,
+                message: "a probe holds the idle stock of the key".to_owned(),
+                retryable: true,
+                request_id: crate::answer::request_id(),
+            }),
+        },
     };
-    let options = StartOptions {
-        mounts: live_mounts(request.mounts.as_ref(), request.live_fs.as_ref())?,
-        network: network_binding(&request.network, &tenant, &shared.settings.native())?,
-        environment: request
-            .env
-            .clone()
-            .unwrap_or_default()
-            .into_iter()
-            .collect(),
-        toolkits: crate::start::toolkit_start(
-            request.toolkit_mounts.as_ref(),
-            request.export_path.as_ref(),
-        ),
-        early_kill: request.memory_guard.as_ref().map(|guard| guard.early_kill),
-        diagnostics,
-        replica_period_secs: request.replica_period_secs,
-        source_policy,
-        ..StartOptions::default()
-    };
-    let owner = shared.owner.clone();
-    let restarted = options.restart_application;
-    let answer = shared
-        .run(LaneKind::Starts, move |engine| {
-            match engine.take_with(take, options) {
-                Ok(outcome) => Ok(internal::NodeTakeResponse {
-                    outcome: internal::NodeTakeOutcome::Taken,
-                    sandbox: Some(created_record(
-                        &outcome.sandbox,
-                        &owner,
-                        disk_mib(engine, &outcome.sandbox),
-                        restarted,
-                    )?),
-                    error: None,
-                }),
-                // Stock held by a probe is named, so the caller asks this node again at once; a
-                // plain `no_warm` carries no error.
-                Err(error @ agentrun_node::EngineError::NoWarm { stock_held, .. }) => {
-                    Ok(internal::NodeTakeResponse {
-                        outcome: internal::NodeTakeOutcome::NoWarm,
-                        sandbox: None,
-                        error: stock_held.then(|| internal::InternalError {
-                            code: internal::InternalErrorCode::StockHeld,
-                            message: error.to_string(),
-                            retryable: true,
-                            request_id: crate::answer::request_id(),
-                        }),
-                    })
-                }
-                Err(error) => Err(error.into()),
-            }
-        })
-        .await?;
     Ok(json(StatusCode::OK, &answer))
 }
 

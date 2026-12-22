@@ -107,7 +107,7 @@ fn the_end_of_an_earlier_ticket_does_not_end_the_wait_of_the_next() {
     // An offer for the old ticket is not this wait's either.
     assert!(matches!(
         wait.on(offer(1, 1, 1_000), NOW),
-        WaitStep::Decline(_)
+        WaitStep::Decline { end: None, .. }
     ));
     assert!(redeems(&wait.on(offer(1, 2, 1_000), NOW), 1));
 }
@@ -180,8 +180,46 @@ fn a_ticket_that_could_not_be_sent_is_not_waited_for() {
     assert_eq!(wait.waits_at().collect::<Vec<_>>(), [&node(2)]);
     assert!(matches!(
         wait.on(offer(1, 1, 1_000), NOW),
-        WaitStep::Decline(_)
+        WaitStep::Decline { end: None, .. }
     ));
     let step = wait.on(WaitEvent::ChannelEnded { node: node(2) }, NOW);
     assert!(matches!(step, WaitStep::End(_)), "{step:?}");
+}
+
+#[test]
+fn an_offer_of_stock_is_for_a_ticket_that_names_a_key_alone() {
+    let stock = |at| {
+        let WaitEvent::Offer { mut offer, at } = offer(at, 1, 1_000) else {
+            unreachable!()
+        };
+        offer.warm_sandbox = Some(agentrun_identity::SandboxId::new(
+            tenant(0),
+            9,
+            agentrun_identity::NodeTag::parse("node0002").unwrap(),
+        ));
+        WaitEvent::Offer { offer, at }
+    };
+    let keyed = |at| {
+        let mut parts = ticket(at, 1).parts().clone();
+        parts.warm_key = Some(agentrun_scheduling::WarmKeyText::parse("k1").unwrap());
+        WaitTicket::new(parts).unwrap()
+    };
+    let mut wait = OfferWait::new(&[keyed(1), keyed(2)]);
+    assert!(redeems(&wait.on(stock(1), NOW), 1));
+
+    // The declined offer ends its ticket at the node: the wait goes on with the others, and ends
+    // with the last.
+    let mut wait = OfferWait::new(&[ticket(1, 1), ticket(2, 1)]);
+    assert!(matches!(
+        wait.on(stock(1), NOW),
+        WaitStep::Decline { end: None, .. }
+    ));
+    assert_eq!(wait.waits_at().collect::<Vec<_>>(), [&node(2)]);
+    let step = wait.on(stock(2), NOW);
+    assert!(
+        matches!(&step, WaitStep::Decline { end: Some(end), .. }
+            if matches!(**end, TicketsOutcome::Dropped { .. })),
+        "{step:?}"
+    );
+    assert!(wait.close().is_empty());
 }

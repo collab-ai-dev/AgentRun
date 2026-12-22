@@ -62,8 +62,14 @@ pub enum WaitStep {
     Wait,
     /// It redeems the offer, and hears nothing more until the redeem ended.
     Redeem(Box<Offer>),
-    /// It has no use for the offer, tells the node, and goes on.
-    Decline(Box<Offer>),
+    /// It has no use for the offer, tells the node, and goes on, or ends where `end` says how: no
+    /// other ticket is out.
+    Decline {
+        /// The offer.
+        offer: Box<Offer>,
+        /// How the wait ended.
+        end: Option<Box<TicketsOutcome>>,
+    },
     /// It ended.
     End(Box<TicketsOutcome>),
 }
@@ -84,6 +90,8 @@ struct Held {
     ticket: WaitTicketId,
     node: NodeKey,
     generation: AdmissionGeneration,
+    /// It names the key of idle stock its operation takes.
+    takes_stock: bool,
     standing: Standing,
 }
 
@@ -104,6 +112,7 @@ impl OfferWait {
                     ticket: ticket.parts().ticket_id,
                     node: ticket.parts().node.clone(),
                     generation: ticket.parts().generation,
+                    takes_stock: ticket.parts().warm_key.is_some(),
                     standing: Standing::Out,
                 })
                 .collect(),
@@ -158,9 +167,19 @@ impl OfferWait {
                         && held.node == offer.node
                         && held.generation == offer.generation
                 };
-                if !self.tickets.iter().any(mine) {
+                let Some(ticket) = self.tickets.iter().find(|held| mine(held)) else {
                     offers.with(WaitEnd::Declined).inc();
-                    return WaitStep::Decline(offer);
+                    return WaitStep::Decline { offer, end: None };
+                };
+                if offer.warm_sandbox.is_some() && !ticket.takes_stock {
+                    // The offer used the ticket up, and the sandbox would stay held for its time.
+                    offers.with(WaitEnd::Declined).inc();
+                    self.end_tickets(mine, WaitEnd::Declined);
+                    let end = match self.go_on() {
+                        WaitStep::End(outcome) => Some(outcome),
+                        _ => None,
+                    };
+                    return WaitStep::Decline { offer, end };
                 }
                 if now.since(at) >= offer.remaining_ttl_ms {
                     // It ended at its node: a redeem would only be refused.

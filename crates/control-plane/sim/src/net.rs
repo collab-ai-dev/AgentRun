@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use agentrun_cp_placement::PlacementError;
 use agentrun_cp_placement::client::CallOutcome;
 use agentrun_cp_placement::engine::{DispatchResult, Effect, NodeEvent, TicketsOutcome};
+use agentrun_cp_placement::redeem::Redemption;
 use agentrun_cp_placement::wait::{OfferWait, WaitEvent, WaitStep};
 use agentrun_fact_wire::FactPayload;
 use agentrun_identity::{InstanceId, OperationId, SandboxId, TenantId, WaitTicketId};
@@ -56,7 +57,7 @@ pub enum CallKind {
         /// The offer.
         offer: Box<Offer>,
         /// The request.
-        request: Box<wire::CreateWithOfferRequest>,
+        request: Box<Redemption>,
     },
     /// A query of an operation.
     Query {
@@ -174,7 +175,11 @@ impl Simulation {
             }
             CallKind::Redeem { request, .. } => {
                 let request = request.clone();
-                (self.nodes[n].create_with_offer(id, &request, now), None)
+                let outs = match &*request {
+                    Redemption::Create(create) => self.nodes[n].create_with_offer(id, create, now),
+                    Redemption::Take(take) => self.nodes[n].take_warm(id, take, now),
+                };
+                (outs, None)
             }
             CallKind::Query { operation, .. } => {
                 let answer = self.nodes[n].query(*operation).map(Box::new);
@@ -1137,7 +1142,7 @@ impl Simulation {
             operation,
             dispatch,
             tickets,
-            create,
+            redeem,
             reprobe_ms,
         } = effect
         else {
@@ -1152,14 +1157,14 @@ impl Simulation {
         }
         self.stats.ticket_dispatches += 1;
         let now = self.clock.now();
-        let left = UnixMs(create.not_after_unix_ms).since(now);
+        let left = redeem.not_after().since(now);
         let empty = wait.waits_at().next().is_none();
         self.replicas[r].collections.insert(
             operation,
             Collection {
                 dispatch,
                 wait,
-                create,
+                redeem,
                 redeeming: None,
             },
         );
@@ -1198,12 +1203,15 @@ impl Simulation {
         };
         match c.wait.on(event, now) {
             WaitStep::Wait => {}
-            WaitStep::Decline(offer) => {
+            WaitStep::Decline { offer, end } => {
                 self.channel_send(
                     r,
                     &offer.node,
                     ChannelMsg::Decline(operation, offer.offer_id),
                 );
+                if let Some(outcome) = end {
+                    self.finish_collection(r, operation, *outcome);
+                }
             }
             WaitStep::End(outcome) => self.finish_collection(r, operation, *outcome),
             WaitStep::Redeem(offer) => self.redeem(r, operation, offer),
@@ -1218,17 +1226,15 @@ impl Simulation {
         let Some(c) = self.replicas[r].collections.get_mut(&operation) else {
             return;
         };
-        let left = UnixMs(c.create.not_after_unix_ms).since(now);
-        if !sent || left == 0 {
+        let left = c.redeem.not_after().since(now);
+        let request = c.redeem.of(&offer, left).filter(|_| sent && left > 0);
+        let Some(request) = request else {
             let outcome = c.wait.redeemed(offer, CallOutcome::NotSent);
             self.finish_collection(r, operation, outcome);
             return;
-        }
+        };
         let dispatch = c.dispatch;
-        let mut request = (*c.create).clone();
-        request.offer = Some(offer.wire.clone());
-        request.budget_ms = left;
-        let timeout = self.call_budget_ms(request.budget_ms);
+        let timeout = self.call_budget_ms(left);
         let node = offer.node.clone();
         // The engine knows of the attempt before the call leaves.
         self.engine_hears(

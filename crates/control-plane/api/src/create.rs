@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_api::models as public;
-use agentrun_cp_placement::engine::{PlaceRequest, Reason};
+use agentrun_cp_placement::engine::{CreateKind, PlaceRequest, Reason};
 use agentrun_domain::{Budget, ReturnMargin, TemplatePin};
 use agentrun_error::{Condition, PublicCode};
 use agentrun_identity::{ArtifactId, OperationId, SandboxId, TenantId};
@@ -536,21 +536,16 @@ impl CreateBoundary {
             .map_err(|e| invalid(format!("the placement constraints: {e}")))?;
         let (resources, meanings) = self.resources(&start, network.native)?;
         let mut operation = mode.operation.unwrap_or_else(OperationId::new_create);
-        if mode.warm.is_none()
-            && let Some(profile) = &covering
-        {
-            let take = self
-                .take_first(
-                    caller,
-                    &request,
-                    &start,
-                    profile,
-                    &workload,
-                    operation,
-                    Duration::from_millis(timeout_ms.saturating_sub(spent_ms)),
-                )
-                .await;
-            match take {
+        let plan = match &covering {
+            Some(profile) if mode.warm.is_none() => self
+                .take_plan(caller, &request, &start, profile, &workload, operation)
+                .await
+                .map(|plan| (profile, plan)),
+            _ => None,
+        };
+        if let Some((profile, plan)) = &plan {
+            let left = Duration::from_millis(timeout_ms.saturating_sub(spent_ms));
+            match self.take_first(caller, profile, plan, left).await {
                 warm::TakeEnd::Taken(sandbox) => return Ok(Created::Sandbox(sandbox)),
                 warm::TakeEnd::NotTaken => {}
                 // Its node may hold a sandbox of the take, which is looked for by the take's
@@ -560,8 +555,21 @@ impl CreateBoundary {
                     let take = std::mem::replace(&mut operation, OperationId::new_create());
                     tracing::info!(%take, %operation, "a take went unanswered; the create goes on under an operation of its own");
                 }
+                warm::TakeEnd::Forbidden(error) => return Err(error),
             }
         }
+        let kind = match &mode.warm {
+            Some(spec) => CreateKind::Build {
+                key: agentrun_scheduling::WarmKeyText::parse(&spec.key)
+                    .map_err(|error| invalid(format!("the warm key: {error}")))?,
+            },
+            // A create that waits by ticket is served by stock that becomes idle meanwhile.
+            None => CreateKind::Create {
+                stock: plan
+                    .as_ref()
+                    .and_then(|(_, plan)| plan.for_offers(operation)),
+            },
+        };
         let place = PlaceRequest {
             operation,
             tenant: caller.tenant,
@@ -575,16 +583,23 @@ impl CreateBoundary {
             meanings,
             constraints,
             workload: encoded,
-            warm_key: mode
-                .warm
-                .as_ref()
-                .and_then(|spec| agentrun_scheduling::WarmKeyText::parse(&spec.key).ok()),
+            kind,
         };
         let charge = self.quota.acquire(caller.tenant, &caller.policy).await?;
         let wait = Duration::from_millis(timeout_ms.saturating_sub(spent_ms));
         let why = match self.placer.place(place, wait).await {
             // Stock is not a public sandbox: its build answers the ID it built.
             Ok(placed) if mode.warm.is_some() => return Ok(Created::Stock(placed.sandbox)),
+            Ok(placed) if placed.from_stock => {
+                // The build of the stock holds its quota.
+                self.quota.release(charge).await;
+                if let Some((profile, plan)) = &plan {
+                    self.offer_taken(caller, profile, plan, operation);
+                }
+                return self
+                    .ready(placed, public::ServedFrom::Warm)
+                    .map(|sandbox| Created::Sandbox(Box::new(sandbox)));
+            }
             Ok(placed) => {
                 return self
                     .ready(placed, start.served_from)
@@ -595,7 +610,8 @@ impl CreateBoundary {
         if why.leaves_no_sandbox() {
             self.quota.release(charge).await;
         }
-        let attempts = self.attempt_ids(caller.tenant, operation, &why.attempts);
+        let mut attempts = self.attempt_ids(caller.tenant, operation, &why.attempts);
+        attempts.extend(&why.taken);
         tracing::info!(%operation, reason = ?why.reason, attempts = why.attempts.len(), "a create was not placed");
         Err(refusal(&why.reason).with_sandbox_ids(attempts))
     }

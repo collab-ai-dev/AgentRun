@@ -37,6 +37,12 @@ impl Acquisition {
             .map_or(Pressure::Suspect, ShapePressure::pressure)
     }
 
+    /// Whether nothing says that room for `shape` is scarce; an untracked shape is not known to be
+    /// calm.
+    pub fn is_calm(&self, shape: &ResourceVector) -> bool {
+        self.shapes.get(shape).is_some_and(ShapePressure::is_calm)
+    }
+
     /// The state of `shape`; none for a new shape while the table is full. No tracked shape makes
     /// room for it: the one that would go may be the one under pressure.
     fn entry(&mut self, shape: &ResourceVector, now: UnixMs) -> Option<&mut ShapePressure> {

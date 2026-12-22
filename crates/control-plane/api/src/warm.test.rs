@@ -457,6 +457,8 @@ mod restore {
     struct Recorder {
         held: Mutex<Vec<WarmHeld>>,
         placed: Mutex<Vec<PlaceRequest>>,
+        /// The idle sandbox an offer of stock answers the next caller's create with.
+        offered: Mutex<Option<SandboxId>>,
         /// The takes counted, each with how many placements came before it.
         taken: Mutex<Vec<(WarmHeld, usize)>>,
     }
@@ -470,6 +472,19 @@ mod restore {
             Box::pin(async move {
                 self.placed.lock().push(request.clone());
                 let node = node_key();
+                if request.stock().is_some()
+                    && let Some(sandbox) = self.offered.lock().take()
+                {
+                    let record = record(&sandbox.to_string(), "nodea", instance());
+                    return Ok(Placed {
+                        operation: request.operation,
+                        node,
+                        sandbox,
+                        record: serde_json::to_vec(&record).unwrap(),
+                        generation: AdmissionGeneration::FIRST,
+                        from_stock: true,
+                    });
+                }
                 Ok(Placed {
                     operation: request.operation,
                     sandbox: SandboxId::create_attempt(
@@ -481,6 +496,7 @@ mod restore {
                     node,
                     record: Vec::new(),
                     generation: AdmissionGeneration::FIRST,
+                    from_stock: false,
                 })
             })
         }
@@ -1027,7 +1043,7 @@ mod restore {
         assert_eq!(placed.len(), 1);
         assert_eq!(placed[0].operation, operation);
         assert_eq!(
-            placed[0].warm_key.as_ref().map(|key| key.as_str()),
+            placed[0].build_key().map(|key| key.as_str()),
             Some(keys.frozen.as_str())
         );
         let workload: internal::NodeWorkload = serde_json::from_slice(&placed[0].workload).unwrap();
@@ -1186,7 +1202,7 @@ mod restore {
             OperationId::from_uuid(Uuid::parse(take["operation_id"].as_str().unwrap()).unwrap());
         assert_eq!(placed[0].operation, OperationId::warm_refill(operation, 0));
         assert_eq!(
-            placed[0].warm_key.as_ref().map(|key| key.as_str()),
+            placed[0].build_key().map(|key| key.as_str()),
             Some(running.as_str())
         );
     }
@@ -1253,6 +1269,90 @@ mod restore {
             });
         }
         fixture
+    }
+
+    fn idle_sandbox(fixture: &Fixture) -> SandboxId {
+        SandboxId::create_attempt(
+            fixture.caller.tenant,
+            OperationId::new_create(),
+            InstanceId::from_uuid(instance()),
+            NodeTag::parse("node0001").unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_create_with_no_stock_in_view_is_served_by_an_offer_of_it() {
+        let fixture = fixture(vec![restore_profile(None)]);
+        fixture.transport.answer(
+            STORE,
+            "GET",
+            LATEST,
+            200,
+            version(&[(1, 1, class("t2"), true)]),
+        );
+        let running = restore_key(&checkpoint(1), 1, None);
+        let idle = idle_sandbox(&fixture);
+        *fixture.placer.offered.lock() = Some(idle);
+        let mut request = startup_restore();
+        request["env"] = json!({"A": "1"});
+        request["restart_application"] = json!(true);
+        let sandbox = fixture
+            .boundary
+            .create(&fixture.caller, create(request))
+            .await
+            .unwrap();
+        assert_eq!(sandbox.served_from, Some(public::ServedFrom::Warm));
+        assert_eq!(sandbox.sandbox_id, idle.to_string());
+        assert_eq!(fixture.transport.count(NODE, "POST", TAKE), 0);
+
+        // The step held all a take of the running key says, but its node and its time.
+        let placed = fixture.placer.placed.lock()[0].clone();
+        let stock = placed.stock().unwrap();
+        assert_eq!(stock.key.as_str(), running);
+        let take: internal::NodeTakeRequest = serde_json::from_slice(&stock.take).unwrap();
+        assert_eq!(take.key, running);
+        assert_eq!(take.operation_id, placed.operation.uuid());
+        assert_eq!(take.tenant_id, TENANT);
+        assert!(take.env.is_some());
+        assert_eq!(take.expected_instance, None);
+        assert_eq!(take.budget_ms, None);
+
+        // The profile keeps two and one went: a replacement is built.
+        for _ in 0..200 {
+            if fixture.placer.placed.lock().len() > 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let built = fixture.placer.placed.lock()[1].clone();
+        assert_eq!(
+            built.build_key().map(|key| key.as_str()),
+            Some(running.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_forbidden_take_ends_the_create_with_its_error() {
+        let fixture = stocked();
+        fixture.transport.answer(
+            NODE,
+            "POST",
+            TAKE,
+            403,
+            json!({"code": "forbidden", "message": "not this tenant's", "retryable": false,
+                "request_id": instance()}),
+        );
+        let error = fixture
+            .boundary
+            .create(&fixture.caller, create(startup_restore()))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.public_code(agentrun_error::OperationKind::Create),
+            PublicCode::Forbidden
+        );
+        assert_eq!(fixture.transport.count(NODE, "POST", TAKE), 1);
+        assert!(fixture.placer.placed.lock().is_empty());
     }
 
     #[tokio::test]

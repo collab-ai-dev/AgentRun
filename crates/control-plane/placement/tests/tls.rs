@@ -141,7 +141,7 @@ async fn a_create_is_placed_over_mutual_tls_on_a_local_socket() {
             meanings: Vec::new(),
             constraints: PlacementConstraints::default(),
             workload: b"{}".to_vec(),
-            warm_key: None,
+            kind: agentrun_cp_placement::engine::CreateKind::Create { stock: None },
         })
         .await
         .unwrap();

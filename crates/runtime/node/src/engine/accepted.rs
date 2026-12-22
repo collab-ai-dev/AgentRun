@@ -184,9 +184,14 @@ impl<D: Driver + 'static> Engine<D> {
         }
     }
 
-    /// The sandbox the placement operation `operation` created here, while its row lives.
+    /// The sandbox the placement operation `operation` created or took here, while its row lives.
     pub fn placed(&self, operation: &OperationId) -> Option<SandboxId> {
         self.core.with_book(|book| book.placed(operation))
+    }
+
+    /// Whether a take of `operation` runs, and the sandbox of stock it picked.
+    pub fn taking(&self, operation: &OperationId) -> Option<Option<SandboxId>> {
+        self.core.stock.taking(operation)
     }
 
     /// The host memory the start of a guest of `guest_mib` reserves, in bytes.

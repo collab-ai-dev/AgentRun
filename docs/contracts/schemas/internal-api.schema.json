@@ -10354,7 +10354,6 @@
    "additionalProperties": false,
    "required": [
     "request_id",
-    "expected_instance",
     "operation_id",
     "tenant_id",
     "key",

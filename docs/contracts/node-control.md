@@ -97,7 +97,8 @@ says: request objects refuse unknown fields, integers only, times in Unix millis
 **Configured starts** (`boot_configured`, `restore_startup_local`, `restore_snapshot_configured`) carry `application`, the start in the
 template start's shape: the node fills it from its configuration's template; a request that names a different start is refused.
 
-**NodeTake** (the placement protocol's `take`): `request_id`, `expected_instance`, `operation_id`, `tenant_id`, `key` (the warm key), `resources`,
+**NodeTake** (the placement protocol's `take`): `request_id`, `expected_instance` (absent in a take the placement protocol carries, whose request
+names the node and the incarnation; required on the HTTP route), `operation_id`, `tenant_id`, `key` (the warm key), `resources`,
 `effective_lifecycle`, `network`, `labels`, `source_policy` (or null); optional `restart_application`, `env`, `budget_ms`, `replica_period_secs`,
 `diagnostics`, `memory_guard`, `mounts` (at most 16), `live_fs`, `toolkit_mounts` (at most 8), `export_path`. Answer: `outcome` (`taken`, `no_warm`,
 `rejected`), `sandbox` (a NodeRecord, or null), `error` (or null).

@@ -55,7 +55,7 @@ async fn a_replica_with_no_placement_names_no_attempt() {
                 meanings: Vec::new(),
                 constraints: agentrun_scheduling::PlacementConstraints::default(),
                 workload: Vec::new(),
-                warm_key: None,
+                kind: agentrun_cp_placement::engine::CreateKind::Create { stock: None },
             },
             std::time::Duration::from_secs(1),
         )

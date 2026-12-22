@@ -5,7 +5,7 @@
 
 use agentrun_identity::{OperationId, SandboxId, TenantId};
 use agentrun_launch::{Charge, Resource};
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
 use parking_lot::Mutex;
 
 use crate::engine::Moves;
@@ -82,8 +82,8 @@ struct Inner {
     order: AHashMap<(TenantId, String), Vec<SandboxId>>,
     /// Builds in flight, with their key and charge.
     building: AHashMap<SandboxId, (TenantId, String, Charge)>,
-    /// Takes in flight.
-    takes: AHashSet<OperationId>,
+    /// Takes in flight, each with the sandbox it picked.
+    takes: AHashMap<OperationId, Option<SandboxId>>,
     /// Ready offers' holds.
     offers: AHashMap<OperationId, SandboxId>,
     takes_total: u64,
@@ -295,9 +295,10 @@ impl WarmStock {
     /// Marks a take's operation running. A second delivery in flight is refused.
     pub(crate) fn begin_take(&self, operation: OperationId) -> Option<TakeGuard<'_>> {
         let mut inner = self.inner.lock();
-        if !inner.takes.insert(operation) {
+        if inner.takes.contains_key(&operation) {
             return None;
         }
+        inner.takes.insert(operation, None);
         inner.takes_total += 1;
         if inner.takes.len() > inner.takes_peak {
             inner.takes_peak = inner.takes.len();
@@ -360,6 +361,9 @@ impl WarmStock {
             entry.claim = Some(StockClaim::Take(operation));
             if let Some(held) = entry.held_for.take() {
                 inner.offers.remove(&held);
+            }
+            if let Some(picked) = inner.takes.get_mut(&operation) {
+                *picked = Some(sandbox);
             }
             drop(inner);
             self.moved();
@@ -525,6 +529,11 @@ impl WarmStock {
         let mut counts: Vec<_> = counts.into_iter().collect();
         counts.sort_by(|a, b| a.0.cmp(&b.0));
         counts
+    }
+
+    /// Whether a take of `operation` runs, and the sandbox it picked last.
+    pub fn taking(&self, operation: &OperationId) -> Option<Option<SandboxId>> {
+        self.inner.lock().takes.get(operation).copied()
     }
 
     /// The takes in flight now.

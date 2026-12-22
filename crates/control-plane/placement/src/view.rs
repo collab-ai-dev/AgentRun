@@ -655,6 +655,11 @@ impl NodeView {
         self.nodes.get(key).is_some_and(|entry| entry.live)
     }
 
+    /// Whether a node is live at `now`, whether or not a round has looked at it since.
+    pub fn is_live_at(&self, key: &NodeKey, now: UnixMs) -> bool {
+        self.compute_live(key, now)
+    }
+
     /// Since when a node's state has a gap no full report closed.
     pub fn gap_since(&self, key: &NodeKey) -> Option<UnixMs> {
         self.nodes.get(key).and_then(|entry| entry.gap_since)

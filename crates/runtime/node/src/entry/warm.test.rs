@@ -104,6 +104,59 @@ fn a_build_commits_warm_stock_with_no_deadline_and_a_take_hands_it_over() {
         .unwrap();
 }
 
+fn attempt_of(node: &FakeNode, operation: OperationId) -> agentrun_identity::SandboxId {
+    let identity = node.engine().identity();
+    agentrun_identity::SandboxId::create_attempt(
+        tenant(),
+        operation,
+        identity.instance(),
+        identity.node_tag(),
+    )
+}
+
+#[test]
+fn a_take_s_operation_names_the_sandbox_it_took_and_its_cancel_answers_ready() {
+    let node = FakeNode::new();
+    let id = build(&node);
+    let engine = node.engine();
+    let request = take(KEY);
+    let operation = request.operation_id;
+    assert_eq!(engine.placed(&operation), None);
+    engine.take(request).unwrap();
+    assert_eq!(engine.placed(&operation), Some(id));
+    assert_eq!(engine.taking(&operation), None, "it ended");
+    let crate::CancelOutcome::Ready(taken) = engine
+        .cancel_create(attempt_of(&node, operation), Some(operation))
+        .unwrap()
+    else {
+        panic!("the sandbox is the caller's: ending it is a kill");
+    };
+    assert_eq!(taken.sandbox_id(), id);
+    assert_eq!(engine.get(id).unwrap().state(), NodeState::Running);
+}
+
+#[test]
+fn a_take_whose_operation_was_cancelled_leaves_the_stock_idle() {
+    let node = FakeNode::new();
+    let id = build(&node);
+    let engine = node.engine();
+    let request = take(KEY);
+    let operation = request.operation_id;
+    assert!(matches!(
+        engine
+            .cancel_create(attempt_of(&node, operation), Some(operation))
+            .unwrap(),
+        crate::CancelOutcome::Ended
+    ));
+    assert!(matches!(
+        engine.take(request).unwrap_err(),
+        EngineError::Cancelled { .. }
+    ));
+    assert_eq!(engine.placed(&operation), None);
+    // Another caller gets it.
+    assert_eq!(engine.take(take(KEY)).unwrap().sandbox.sandbox_id(), id);
+}
+
 #[test]
 fn a_take_of_another_key_or_tenant_costs_nothing() {
     let node = FakeNode::new();

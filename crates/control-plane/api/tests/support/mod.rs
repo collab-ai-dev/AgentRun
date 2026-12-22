@@ -661,6 +661,8 @@ type Change = Box<dyn FnOnce(&mut internal::NodeSandboxRecord) + Send>;
 pub enum Script {
     /// Ready on node `on` (an index of the cell's nodes).
     Ready { on: usize },
+    /// Served by idle stock of node `on`.
+    Stock { on: usize },
     /// Not placed after attempts on `attempts` (indexes of the cell's nodes).
     Fail { attempts: Vec<usize>, why: Reason },
 }
@@ -700,7 +702,8 @@ impl Placer for FakePlacer {
                 .pop_front()
                 .unwrap_or(Script::Ready { on: 0 });
             match script {
-                Script::Ready { on } => {
+                Script::Ready { on } | Script::Stock { on } => {
+                    let from_stock = matches!(script, Script::Stock { .. });
                     let node = &self.nodes[on];
                     let sandbox = node.attempt(request.tenant, request.operation);
                     let record = node.record(&sandbox);
@@ -711,11 +714,13 @@ impl Placer for FakePlacer {
                         sandbox,
                         record: serde_json::to_vec(&record).unwrap(),
                         generation: AdmissionGeneration::FIRST,
+                        from_stock,
                     })
                 }
                 Script::Fail { attempts, why } => Err(Unplaceable {
                     reason: why,
                     attempts: attempts.iter().map(|i| self.nodes[*i].key()).collect(),
+                    taken: Vec::new(),
                 }),
             }
         })

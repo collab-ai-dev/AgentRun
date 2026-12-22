@@ -265,12 +265,15 @@ impl<S: PlacementService> NodeClient<S> {
         )
     }
 
-    /// Takes idle warm stock.
+    /// Takes the sandbox of idle stock an offer names.
     pub async fn take_warm(&self, mut request: wire::TakeWarmRequest) -> CallOutcome {
         request.version = Some(PLACEMENT);
+        let Some(budget) = self.call_budget(request.budget_ms) else {
+            return CallOutcome::NotSent;
+        };
         let mut client = self.inner.clone();
-        let request = self.timed(request, self.timeout);
-        Self::outcome(self.bounded("take warm", client.take_warm(request)).await)
+        let request = self.timed(request, budget);
+        Self::outcome(Self::within(budget, "take warm", client.take_warm(request)).await)
     }
 
     /// What the node knows of an operation: `None` when it knows nothing.

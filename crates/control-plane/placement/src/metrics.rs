@@ -156,6 +156,8 @@ pub enum Requeue {
     Trial,
     /// The channel ended before it was sent, or under every ticket.
     ChannelEnded,
+    /// The sandbox of stock an offer named was gone or did not serve.
+    NoStock,
 }
 
 /// Why an operation went on without an attempt: how often two sandboxes are possible.
@@ -410,6 +412,8 @@ pub struct PlacementMetrics {
     pub offers_total: Counter<WaitEnd, { WaitEnd::CARDINALITY }>,
     /// Creates that went back to the queue, by why.
     pub requeues_total: Counter<Requeue, { Requeue::CARDINALITY }>,
+    /// Builds of stock no node was asked for: room for them was scarce or not known to be there.
+    pub stock_builds_declined_total: Counter,
     /// Attempts an operation went on without, by why.
     pub attempts_passed_over_total: Counter<PassedOver, { PassedOver::CARDINALITY }>,
     /// Sandboxes nobody asked for any more, by why.

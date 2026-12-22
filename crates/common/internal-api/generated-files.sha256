@@ -1,5 +1,5 @@
 a61eb692c17929a1d3810ef90f4a985d636aec28f4891cca701e16968104cce4  ../../../package-lock.json
-90e7d512327ed05fcde8e7a117baf64afe006ec45d57b17092c25beca93e3a52  ../../../specs/openapi/internal.yaml
+253a0d505bd8a8189057ccfa0d16fb9e99c9b469ab6014f58786c793a0e6eb6d  ../../../specs/openapi/internal.yaml
 3e7645b00a5b332a5832e224e33ad55cf9993974dbe14cdcbf9c631249de841c  ../../../tools/codegen/lib/checks.mjs
 5e32db1fb48fc6580435c7a412026852a71e8f57cadbb29a78bfc955761b164b  ../../../tools/codegen/lib/document.mjs
 c565ecbf7b93a3a1db75f36c9c5e187fcfed6e349f39e2f2af2446ff5b4995b8  ../../../tools/codegen/lib/generate.mjs
@@ -277,7 +277,7 @@ b5d6cf4f785445f07e8f96d93ce07fc7e810c00a37d0bdfcf0563ad19f6d12ab  src/generated/
 5179feea5715cc24e6da671fe4cdef1a194c6e356138d6c22596f68b0a165318  src/generated/models/node_sandbox_record.rs
 a3c032c0aee89a78bf5deb9ddce80d3faa16841916f8f42d17d28e3793fce15e  src/generated/models/node_start.rs
 e572dd2d7721acaf95619a396095f19a6198c8d2bdcab6c9854168b5851929ee  src/generated/models/node_take_outcome.rs
-8dca5b2be69f84e7095e32c6877157a00c38b288de1f72d0040bc205cc70ce05  src/generated/models/node_take_request.rs
+84a2e8812e9d49644039fc616c268669e5dc694f5509b2df431b01fe3004c5fe  src/generated/models/node_take_request.rs
 669716a6f136ed9bad52dcea634f33ec0c24d868e7d1b29d1ebaab458d217836  src/generated/models/node_take_response.rs
 193da0ce354b146854237d44b019dc7568b8ad08f319e1bcd069b86d71e4d990  src/generated/models/node_template_prepare_request.rs
 d6e1621a1e4b8a435b433f0d28d69568534068ef0312b79ae8855455e93265ce  src/generated/models/node_template_publish_request.rs
@@ -484,4 +484,4 @@ beed2036d4a7847c068a9850e7a7c93df80919ea66d48c8be2442bde76dd3de6  src/generated/
 1bf1eaf2c418a7b3ff02f7bd7307e5dd0ad5caca1e27b11bb418757b643c3098  src/generated/models/warm_stock_listed.rs
 1aca10db665f9b7b9f1d2dc9f513d49287e54a0a9b391af31eb45891fd98390f  src/generated/models/warm_template_kind.rs
 80819dc3c04a5073a3c7752ce494f4c58fbfb335435fd5bff9ba9ad374a8f1f2  src/generated/models/warm_template_view.rs
-ac137f7fb8b288277c8d1e36c49b1ac39ef6f01f2c5671abea567cd4e9ef0027  src/generated/validate.rs
+bd5ddf4b89e28b8dc15bb1ea83fff03a0eb82d71036cbb5a43349465ca6a3e37  src/generated/validate.rs

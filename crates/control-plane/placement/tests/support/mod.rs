@@ -55,11 +55,18 @@ pub enum OnCreate {
     Slow(Duration),
 }
 
+/// The idle sandbox of the stock a fake node offers.
+pub fn idle_stock() -> SandboxId {
+    SandboxId::new(tenant(), 77, NodeTag::parse("node0001").unwrap())
+}
+
 /// What a fake node does with a wait ticket.
 #[derive(Clone, Debug)]
 pub enum OnTicket {
     /// Acknowledge it and offer room after the delay.
     Offer(Duration),
+    /// Acknowledge it and offer the idle sandbox [`idle_stock`].
+    OfferStock,
     /// Refuse it.
     Reject(wire::RejectionCode),
     /// Acknowledge it and never offer.
@@ -73,6 +80,7 @@ pub struct Seen {
     pub tokens: Vec<Option<String>>,
     pub try_creates: Vec<wire::TryCreateRequest>,
     pub redeems: Vec<wire::CreateWithOfferRequest>,
+    pub takes: Vec<wire::TakeWarmRequest>,
     pub tickets: Vec<wire::WaitTicket>,
     pub cancelled_tickets: Vec<wire::CancelTicket>,
     pub declines: Vec<wire::OfferDisposition>,
@@ -410,7 +418,11 @@ impl NodePlacement for FakeNode {
                                 ))
                                 .await;
                             }
-                            OnTicket::Offer(delay) => {
+                            OnTicket::Offer(_) | OnTicket::OfferStock => {
+                                let (delay, stock) = match behavior {
+                                    OnTicket::Offer(delay) => (delay, String::new()),
+                                    _ => (Duration::ZERO, idle_stock().to_string()),
+                                };
                                 node.push(wire::node_frame::Payload::TicketAck(wire::TicketAck {
                                     operation_id: ticket.operation_id.clone(),
                                     ticket_id: ticket.ticket_id.clone(),
@@ -430,7 +442,7 @@ impl NodePlacement for FakeNode {
                                         resource_digest: vec![0; 32],
                                         generation: ticket.generation,
                                         remaining_ttl_ms: 5_000,
-                                        warm_sandbox_id: String::new(),
+                                        warm_sandbox_id: stock,
                                     },
                                 ))
                                 .await;
@@ -575,6 +587,14 @@ impl NodePlacement for FakeNode {
     ) -> Result<Response<wire::CreateReply>, Status> {
         self.bound("take_warm", &request);
         let request = request.into_inner();
+        self.state.seen.lock().takes.push(request.clone());
+        if request.sandbox_id == idle_stock().to_string() {
+            let mut reply = self.ready(&request.operation_id);
+            if let Some(wire::create_reply::Outcome::Ready(ready)) = &mut reply.outcome {
+                ready.sandbox_id = request.sandbox_id;
+            }
+            return Ok(Response::new(reply));
+        }
         Ok(Response::new(wire::CreateReply {
             operation_id: request.operation_id,
             outcome: Some(wire::create_reply::Outcome::NoWarm(wire::TakeNoWarm {

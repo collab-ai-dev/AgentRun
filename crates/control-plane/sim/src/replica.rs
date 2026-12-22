@@ -14,11 +14,11 @@ use agentrun_cp_placement::claims::InFlightClaims;
 use agentrun_cp_placement::engine::{
     Context, DispatchResult, Effect, NodeEvent, PlaceRequest, PlacementEngine, Reason,
 };
+use agentrun_cp_placement::redeem::Redeem;
 use agentrun_cp_placement::view::{Applied, NodeView};
 use agentrun_cp_placement::wait::OfferWait;
 use agentrun_fact_wire::{FactEvent, FactPayload};
 use agentrun_identity::{OperationId, SchedulerInstanceId, TenantId};
-use agentrun_placement_wire::placement::v1 as wire;
 use agentrun_scheduling::{
     DomainId, MAX_COMMANDS_PER_TURN, NodeKey, PlacementSettings, ResourceVector, Round,
     TenantTerms, Turn, UnixMs, Wake,
@@ -50,8 +50,8 @@ pub struct Collection {
     pub dispatch: u64,
     /// Which offer it takes, and when it ends.
     pub wait: OfferWait,
-    /// The create to redeem an offer with.
-    pub create: Arc<wire::CreateWithOfferRequest>,
+    /// What redeems the offer.
+    pub redeem: Arc<Redeem>,
     /// The call of the redeem in flight, where an offer was taken.
     pub redeeming: Option<u64>,
 }

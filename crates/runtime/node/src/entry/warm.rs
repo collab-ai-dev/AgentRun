@@ -485,6 +485,15 @@ impl<D: Driver + 'static> Engine<D> {
                 _ => core.stock.remove(&sandbox),
             }
         };
+        // A cancel is recorded before it looks for the take, and the pick is known before the
+        // record is read: one of the two sees the other.
+        if self.cancelled(request.tenant, operation)? {
+            core.stock.unclaim(&entry.sandbox_id);
+            return Err(EngineError::Cancelled {
+                sandbox: entry.sandbox_id,
+                location: snafu::location!(),
+            });
+        }
         timeline.lap(PhaseLabel::TakePick);
         // From here the sandbox is the caller's: a failure destroys it, but for a room or a
         // capacity failure, which gives the stock back.
@@ -1028,8 +1037,27 @@ impl<D: Driver + 'static> Engine<D> {
         }
     }
 
+    /// Whether the operation was cancelled here: its cancel is kept under the sandbox a create
+    /// of it would make.
+    fn cancelled(&self, tenant: TenantId, operation: OperationId) -> Result<bool> {
+        let core = &self.core;
+        let attempt = SandboxId::create_attempt(
+            tenant,
+            operation,
+            core.identity.instance(),
+            core.identity.node_tag(),
+        );
+        core.store
+            .shard_for(&attempt)
+            .read(|view| Ok(view.cancellation(&attempt)?.is_some()))
+            .context(StoreSnafu)
+    }
+
     /// The row a committed take of `operation` took.
-    fn taken_by(&self, operation: &OperationId) -> Result<Option<std::sync::Arc<SandboxEntry>>> {
+    pub(super) fn taken_by(
+        &self,
+        operation: &OperationId,
+    ) -> Result<Option<std::sync::Arc<SandboxEntry>>> {
         for shard in self.core.store.shards() {
             if let Some(entry) = shard
                 .read(|view| view.row_by_take(operation))

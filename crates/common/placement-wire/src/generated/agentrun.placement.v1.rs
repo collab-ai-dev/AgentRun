@@ -324,6 +324,9 @@ pub struct TakeWarmRequest {
     /// an offered warm sandbox, or empty for any idle stock of the key
     #[prost(string, tag = "6")]
     pub sandbox_id: ::prost::alloc::string::String,
+    /// what the caller has left as the take is sent; 0: the budget the take names
+    #[prost(uint64, tag = "7")]
+    pub budget_ms: u64,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct QueryOperationRequest {

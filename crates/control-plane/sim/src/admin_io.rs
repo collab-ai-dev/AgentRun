@@ -297,6 +297,7 @@ impl Simulation {
                             WarmStockKillOutcome::Killed
                         }
                         WarmKill::Taken => WarmStockKillOutcome::Taken,
+                        WarmKill::HeldForOffer => WarmStockKillOutcome::HeldForOffer,
                         WarmKill::NotFound => WarmStockKillOutcome::NotFound,
                     }
                 }
