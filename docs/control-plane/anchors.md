@@ -141,6 +141,8 @@ enters the local view. A Redis error falls through.
 
 4. Ask the node that the tag names: `GET /internal/v1/sandboxes/{id}`, bounded by
 `tag_question_timeout_ms` (200). A run that the node holds is the candidate and is published.
+A tag the node table does not hold reads the node registry first, with a read that begins after the
+question: one already in flight may have left the store before the node registered.
 
 5. Read the anchor.
 

@@ -1988,17 +1988,32 @@ fn owed<D: Driver + 'static>(core: &Core<D>) -> Result<Vec<(i64, Job)>> {
     Ok(jobs)
 }
 
-/// The memory chain the node's publication of `artifact` encoded and its root names: none where
-/// no job of it is past its encode.
+/// The memory chain the node's publication of `artifact` encoded and its root names, whatever
+/// became of the job since: none before its encode. Whether the store still holds the chain is
+/// the caller's to ask.
 pub(crate) fn published_memory_chain<D: Driver + 'static>(
     core: &Core<D>,
     artifact: &ArtifactId,
 ) -> Option<agentrun_identity::ChainIdentity> {
     let job = read_job(core, artifact).ok()??;
-    if !matches!(job.phase, JobPhase::Sending | JobPhase::Published) {
-        return None;
-    }
     job.record.encoded.as_ref()?.memory_chain
+}
+
+/// The memory chain of a checkpoint whose hold keeps memory layers over the served chain
+/// `parent`: the layers encoded here as one generation over it, as the checkpoint's publication
+/// encodes them. None where the hold keeps no memory layers.
+pub(crate) fn layers_over_served<D: Driver + 'static>(
+    core: &Core<D>,
+    checkpoint: &crate::engine::CheckpointRecord,
+    artifact: ArtifactId,
+    parent: agentrun_identity::ChainIdentity,
+) -> Result<Option<agentrun_identity::ChainIdentity>> {
+    let flight = core.encodes.enter(artifact);
+    let running = flight.lock();
+    let encoded = served_memory_plan(core, checkpoint, artifact, parent);
+    drop(running);
+    core.encodes.leave(artifact, &flight);
+    Ok(encoded?.map(|(_, chain)| chain))
 }
 
 /// The chain the node's publication of `artifact` took as sealed for its checkpoint's memory

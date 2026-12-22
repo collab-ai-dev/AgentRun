@@ -177,12 +177,14 @@ impl Flattens {
                         if matches!(end, FlattenEnd::Flattened { .. }) {
                             METRICS.flattens_total.inc();
                         }
+                        // Before its answer: an ask that comes after the end starts a flatten of
+                        // its own.
+                        this.running.lock().remove(&key);
                         sender.send_replace(Some(FlattenOutcome {
                             version: RecordVersion::CURRENT,
-                            key: key.clone(),
+                            key,
                             end,
                         }));
-                        this.running.lock().remove(&key);
                     });
                     receiver
                 }

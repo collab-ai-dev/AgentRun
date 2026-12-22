@@ -121,3 +121,55 @@ async fn a_document_over_its_kind_or_a_failed_fetch_is_refused() {
     assert!(error.refusal().1);
     assert_eq!(fetches.free_kib(), 64 << 10);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_after_a_failed_fetch_starts_its_own() {
+    let fetches = DocumentFetches::new(64 << 10);
+    for _ in 0..2_000 {
+        fetches
+            .read("chains/a", DocumentKind::Other, None, || async {
+                Err(RemoteError::refused("no holder yet", true))
+            })
+            .await
+            .unwrap_err();
+        // The failure was answered: the next reader takes none of it.
+        let read = fetches
+            .read("chains/a", DocumentKind::Other, None, || async {
+                Ok(Bytes::from_static(b"a"))
+            })
+            .await
+            .unwrap();
+        assert_eq!(read.bytes().as_ref(), b"a");
+    }
+    assert_eq!(fetches.in_flight(), 0);
+    assert_eq!(fetches.free_kib(), 64 << 10);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_that_comes_as_the_last_one_leaves_gets_its_document() {
+    async fn document() -> crate::error::Result<Bytes> {
+        tokio::task::yield_now().await;
+        Ok(Bytes::from_static(b"a"))
+    }
+    let fetches = DocumentFetches::new(64 << 10);
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Joins or starts the fetch, is polled once and leaves at its passed deadline, over and over.
+    let leaving = tokio::spawn({
+        let (fetches, done) = (fetches.clone(), Arc::clone(&done));
+        async move {
+            while !done.load(Ordering::Acquire) {
+                let read = fetches.read("chains/a", DocumentKind::Other, None, document);
+                let _ = tokio::time::timeout(Duration::ZERO, read).await;
+            }
+        }
+    });
+    for _ in 0..20_000 {
+        let read = fetches
+            .read("chains/a", DocumentKind::Other, None, document)
+            .await
+            .unwrap();
+        assert_eq!(read.bytes().as_ref(), b"a");
+    }
+    done.store(true, Ordering::Release);
+    leaving.await.unwrap();
+}

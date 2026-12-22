@@ -138,6 +138,11 @@ fn starts_that_race_serve_the_one_incarnation_kept() {
 #[test]
 fn the_descriptor_need_grows_with_the_sandboxes_and_the_threads() {
     let mut configuration = NodeConfiguration::default();
+    // The default requests leave a host of 4 CPUs or fewer none to sell.
+    let components = &mut configuration.capacity.components;
+    components.control.cpu_millicores = 0;
+    components.remote.cpu_millicores = 0;
+    components.network.cpu_millicores = 0;
     let dir = tempfile::tempdir().unwrap();
     let ceiling = super::sellable(&configuration, BackendKind::Simulated, dir.path()).unwrap();
     let settings =

@@ -127,7 +127,9 @@ The first round lies over a checkpoint's chain only where all of these hold, els
 captures every page:
 
 - the checkpoint is the handoff's tenant's, so a moved checkpoint never names another tenant's objects;
-- an encode installed the checkpoint's memory chain on its artifact row;
+- the node knows a chain of the checkpoint's whole memory, its local layers included: the four chains it may take, and
+  their order, are in [node/memory/capture.md](../node/memory/capture.md#what-the-first-round-lies-over). A checkpoint
+  that lies over a served closure carries that closure's record; the chain in it holds none of the checkpoint's own layers;
 - the node's publication store holds the chain's document and every object it names, so the target can fetch them from
   this node as its peer, with room for one round and the stop (`max_generation_depth`). A chain with no such room is not
   folded into the first round ([lifecycle/migration.md](../lifecycle/migration.md), step 7): its guest takes no round.

@@ -1093,7 +1093,7 @@ fn a_disk_over_holes_with_no_filesystem_stays_a_blob() {
 /// device: its served record names `chain` (the chain a seed of its `memory.base` encodes,
 /// unless another is given) as the chain the device served. Answers the checkpoint and the
 /// seed's document.
-fn served_layers(
+pub(crate) fn served_layers(
     node: &FakeNode,
     chain: Option<String>,
 ) -> (

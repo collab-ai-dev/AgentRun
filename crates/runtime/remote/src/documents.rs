@@ -10,6 +10,9 @@
 //! 3. Once the document arrives it gives back all but its own length, and keeps that until its
 //!    last reader (and its store write) release it.
 //! 4. At most 512 roots or 128 other documents are fetched at once.
+//! 5. A fetch leaves the table before it answers, and with its last reader under the table's
+//!    lock: a reader joins a fetch that is still to end, or starts its own. It never takes the
+//!    failure of a fetch that ended before it came.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -115,18 +118,31 @@ struct Leave<'a> {
 
 impl Drop for Leave<'_> {
     fn drop(&mut self) {
+        // A fetch that ended has left the table, and another reader keeps one that runs.
+        let ended = self.flight.outcome.borrow().is_some();
+        let stays = |readers: usize| (ended || readers > 1).then(|| readers - 1);
+        if self
+            .flight
+            .readers
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, stays)
+            .is_ok()
+        {
+            return;
+        }
+        // The last one leaves under the table's lock, so none joins the fetch it aborts.
+        let mut flights = self.fetches.inner.flights.lock();
         if self.flight.readers.fetch_sub(1, Ordering::AcqRel) == 1
             && self.flight.outcome.borrow().is_none()
         {
-            if let Some(abort) = self.flight.abort.lock().take() {
-                abort.abort();
-            }
-            let mut flights = self.fetches.inner.flights.lock();
             if flights
                 .get(self.key)
                 .is_some_and(|f| Arc::ptr_eq(f, &self.flight))
             {
                 flights.remove(self.key);
+            }
+            drop(flights);
+            if let Some(abort) = self.flight.abort.lock().take() {
+                abort.abort();
             }
         }
     }
@@ -260,11 +276,14 @@ impl DocumentFetches {
                 })
             }
             .await;
-            sender.send_replace(Some(outcome));
-            let mut flights = inner.flights.lock();
-            if flights.get(&key).is_some_and(|f| Arc::ptr_eq(f, &ours)) {
-                flights.remove(&key);
+            {
+                let mut flights = inner.flights.lock();
+                if flights.get(&key).is_some_and(|f| Arc::ptr_eq(f, &ours)) {
+                    flights.remove(&key);
+                }
             }
+            // Out of the lock: a woken reader that reads on would wait for it at once.
+            sender.send_replace(Some(outcome));
         });
         *flight.abort.lock() = Some(task.abort_handle());
         flight

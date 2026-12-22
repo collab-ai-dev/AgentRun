@@ -310,7 +310,6 @@ replica_id = "api-{index}"
 public_endpoint = "http://127.0.0.1:{port}"
 ingress_endpoint = "http://127.0.0.1:{port}"
 boot_snapshot_file = "{r}/api-{index}-boot.json"
-boot_store_deadline_ms = 2000
 {api_server}{machine}
 
 [placement]
@@ -1085,7 +1084,6 @@ impl Cell {
         Ok(())
     }
 
-    /// Starts a migration of `sandbox` to `target` through replica 0, as the migrator does.
     /// Waits until each node's remote process is told every other node of the cell as a range
     /// member (the control process asks the cell every 2 s and writes what it answers): a peer
     /// read between two nodes is then answered rather than refused as busy. A scenario that cuts
@@ -1134,16 +1132,24 @@ impl Cell {
         Ok(())
     }
 
+    /// Starts a migration of `sandbox` to `target` through replica 0, as the migrator does.
+    /// The move completes even where a slow host copies no round of the guest's memory within the
+    /// convergence limit, as an evacuation's does: the scenarios check the move, not its speed.
+    /// It waits first until the replica knows every node's peer endpoint. The remote process opens
+    /// it after its channel, so on a slow host a node registers without it and states it up to a
+    /// second later; until then no sandbox moves from the node or to it.
     pub fn migrate(
         &self,
         sandbox: &str,
         target: &str,
         key: &str,
     ) -> Result<crate::raw::Answer, String> {
+        self.until_peers_known()?;
         let request = serde_json::json!({
             "sandbox_id": sandbox,
             "target_node_id": target,
-            "source_node_id": null
+            "source_node_id": null,
+            "on_timeout": "force_complete"
         });
         crate::raw::conforms::<agentrun_internal_api::models::MigrationRequest>(
             &request,

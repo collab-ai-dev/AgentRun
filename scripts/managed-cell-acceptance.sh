@@ -3989,9 +3989,10 @@ moved_disk_sum() { # <id>: a digest of the guest's files, read from the disk and
 
 section_moved_archive() { # <id>: the archive of a moved sandbox holds what only its moves carried
   acc_note "a moved sandbox's archive"
-  local id="$1" status before
+  local id="$1" status before memory
   # The older layers of its disk came from a peer: no origin was sent them before this archive.
   guest_writes "${id}" /moved "before the archive" > /dev/null
+  memory="$(fill_memory "${id}")"
   before="$(moved_disk_sum "${id}")"
   [[ "${before}" =~ ^[0-9a-f]{32} ]] || acc_fail "the moved guest's files were not read: ${before}"
   status="$(pause "${id}" '{"retention":"archived"}')"
@@ -4007,7 +4008,35 @@ section_moved_archive() { # <id>: the archive of a moved sandbox holds what only
     acc_expect "it reads the files it had" "${before}" "$(moved_disk_sum "${id}")"
   else
     acc_fail "a moved sandbox did not run again from its archive: $(head -c 300 "${last}")"
+    return
   fi
+  # The guest wrote nothing to its memory's file since the pause: only the layer the pause sealed
+  # holds it, and a move right after the resume carries it.
+  moves_its_memory "${id}" "its archive" "${memory}"
+  memory="$(fill_memory "${id}")"
+  pause "${id}" '{"retention":"node_local"}' > /dev/null
+  wait_state "${id}" paused 60
+  resume "${id}" > /dev/null
+  if wait_state "${id}" running 60; then
+    moves_its_memory "${id}" "a pause its node kept" "${memory}"
+  else
+    acc_fail "a moved sandbox did not run again from a pause its node kept: $(head -c 300 "${last}")"
+  fi
+}
+
+fill_memory() { # <id>: writes 16 MiB of random bytes into the guest's memory; their digest
+  guest "$1" 'head -c 16777216 /dev/urandom > /dev/shm/moved && sha256sum /dev/shm/moved | cut -d" " -f1' | tr -d '\r'
+}
+
+moves_its_memory() { # <id> <what it resumed from> <digest>: the memory it had before the pause is its own after a move
+  local id="$1" from="$2" before="$3" status t
+  [[ "${before}" =~ ^[0-9a-f]{64}$ ]] || acc_fail "the guest's memory was not filled before ${from}: ${before}"
+  t="$(owner_index "${id}")"
+  t="$(next_node "${t:-0}")"
+  read -r status _ <<< "$(move "${id}" "${t}")"
+  acc_expect "resumed from ${from}, it moves" completed "${status}"
+  acc_expect "and the memory it had before the pause moved with it" "${before}" \
+    "$(guest "${id}" 'sha256sum /dev/shm/moved | cut -d" " -f1' | tr -d '\r')"
 }
 
 section_handoff_stops() {
