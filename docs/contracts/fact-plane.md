@@ -104,10 +104,11 @@ inside one bucket sends nothing.
 
 | Dictionary | Capacity | Introduced by | Cleared | Exhausted |
 |---|---|---|---|---|
-| Tenant | 1,024 ordinals | The report or delta that first uses a tenant | A roster reset, on both ends | The node reseeds with a full reset; a fresh dictionary that cannot hold every live tenant ends the stream |
+| Tenant | 1,024 ordinals | The report or delta that first uses a tenant | A roster reset, or `tenants_reset` on a full report, on both ends | The node reseeds: a delta that finds none left goes as a reset, a report as a full report; a fresh dictionary that cannot hold every live tenant ends the stream |
 | Warm key | 4,096 ordinals | The report that first uses a key | `warm_keys_reset` on a full report | The node reseeds with a full report; more keys than a fresh dictionary holds ends the stream |
 
-Ordinals are per connection and never rebound within one; a consumer refuses an ordinal it was not told about, an ordinal bound to two tenants, and one at
+Tenants and keys that came and went keep their ordinals until a dictionary is cleared, so a long connection runs out of them however few are live: that
+costs one full report, never the connection. Ordinals are per connection and never rebound between two clears; a consumer refuses an ordinal it was not told about, an ordinal bound to two tenants, and one at
 or past the capacity.
 
 ## Compression and bounds

@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use agentrun_cp_placement::client::{Keyring, NodeDialer, NodeTarget};
@@ -99,6 +100,7 @@ struct State {
     records: Mutex<BTreeMap<String, wire::CreateReply>>,
     channel: Mutex<Option<mpsc::Sender<Result<wire::NodeFrame, Status>>>>,
     sequence: Mutex<u64>,
+    deaf: AtomicBool,
 }
 
 /// A scripted node.
@@ -120,6 +122,7 @@ impl FakeNode {
                 records: Mutex::new(BTreeMap::new()),
                 channel: Mutex::new(None),
                 sequence: Mutex::new(0),
+                deaf: AtomicBool::new(false),
             }),
         }
     }
@@ -146,6 +149,11 @@ impl FakeNode {
             .records
             .lock()
             .insert(operation.to_string(), reply);
+    }
+
+    /// Handles no frame of the channel from now on; the channel stays open.
+    pub fn stop_reading(&self) {
+        self.state.deaf.store(true, Ordering::Relaxed);
     }
 
     /// Ends the channel from the node's side.
@@ -400,6 +408,9 @@ impl NodePlacement for FakeNode {
         let node = self.clone();
         tokio::spawn(async move {
             while let Ok(Some(frame)) = inbound.message().await {
+                if node.state.deaf.load(Ordering::Relaxed) {
+                    std::future::pending::<()>().await;
+                }
                 match frame.payload {
                     Some(wire::scheduler_frame::Payload::EnqueueTicket(ticket)) => {
                         node.state.seen.lock().tickets.push(ticket.clone());

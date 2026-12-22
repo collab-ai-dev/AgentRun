@@ -525,3 +525,59 @@ fn a_reader_follows_any_history_of_states_through_the_reports_it_gets() {
         }
     }
 }
+
+/// Tenants and warm keys come and go for longer than the stream has ordinals: the report that finds
+/// none left is a full one with fresh dictionaries, the next is a change again, and the reader never
+/// loses the state.
+#[test]
+fn a_stream_that_ran_out_of_ordinals_starts_its_dictionaries_again() {
+    let catalog = catalog();
+    let mut publisher = States::default();
+    let mut encoder = StateEncoder::new(ALL.iter().map(|section| *section as i32));
+    let mut ordinals = TenantOrdinals::default();
+    let mut reader = Reader::new(&catalog);
+    let mut again = Vec::new();
+    for step in 0..5_000u64 {
+        let mut state = snapshot(
+            &catalog,
+            &[(tenant(step / 4), Charge::new(1, 1_000, 1, 1, 0))],
+        );
+        state.warm = warm(&[(tenant(step / 4), &format!("key-{step}"), 1, 0)]);
+        let report = encoder
+            .report(&publisher.publish(state), false, &mut ordinals)
+            .unwrap();
+        let full = report.base_seq == 0;
+        assert_eq!(full, report.warm_keys_reset);
+        if full && step > 0 {
+            assert!(report.tenants_reset);
+            assert_eq!(report.warm_keys.len(), 1, "only what is live is named");
+            assert_eq!(report.tenant_dict.len(), 1);
+            again.push(step);
+        }
+        reader.apply(&report);
+        assert!(reader.held(tenant(step / 4)).is_some(), "after step {step}");
+    }
+    // Each step names a new key and every fourth a new tenant.
+    assert_eq!(again, [4_096], "4,096 keys, or 1,024 tenants");
+}
+
+#[test]
+fn more_live_tenants_than_a_fresh_dictionary_holds_is_an_error_and_never_a_part_of_them() {
+    let catalog = catalog();
+    let mut publisher = States::default();
+    let mut encoder = StateEncoder::new([facts::StateSection::Tenants as i32]);
+    let held: Vec<(TenantId, Charge)> = (0..1_025)
+        .map(|n| (tenant(n), Charge::new(1, 1, 1, 1, 0)))
+        .collect();
+    let published = publisher.publish(snapshot(&catalog, &held));
+    assert!(
+        encoder
+            .report(&published, true, &mut TenantOrdinals::default())
+            .is_err()
+    );
+    let published = publisher.publish(snapshot(&catalog, &held[1..]));
+    let report = encoder
+        .report(&published, true, &mut TenantOrdinals::default())
+        .unwrap();
+    assert_eq!(report.tenants.unwrap().upserts.len(), 1_024);
+}

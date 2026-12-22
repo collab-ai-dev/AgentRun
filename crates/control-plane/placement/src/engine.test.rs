@@ -1,5 +1,5 @@
 use agentrun_identity::NodeTag;
-use agentrun_scheduling::{Share, WarmKeyText};
+use agentrun_scheduling::{Pressure, Share, WarmKeyText};
 
 use std::collections::VecDeque;
 
@@ -1644,9 +1644,13 @@ impl Harness {
 
     /// Queues create `n` and sends it at `now`.
     fn sends(&mut self, n: u8, now: u64) -> (OperationId, u64, NodeKey) {
-        self.engine.submit(request(n, 64), UnixMs(now)).unwrap();
-        let effects = self.round(now);
-        let (op, dispatch, node, _) = try_create(&effects);
+        self.sends_shape(n, 64, now)
+    }
+
+    /// Queues create `n` of `memory` and sends it at `now`.
+    fn sends_shape(&mut self, n: u8, memory: u64, now: u64) -> (OperationId, u64, NodeKey) {
+        self.engine.submit(request(n, memory), UnixMs(now)).unwrap();
+        let (op, dispatch, node, _) = try_create(&self.round(now));
         assert_eq!(op, operation(n));
         (op, dispatch, node)
     }
@@ -2739,4 +2743,318 @@ fn a_charge_and_its_claim_stay_until_a_report_reaches_the_create() {
     harness.round(2_110);
     assert_eq!(harness.charges(), 0);
     assert!(harness.claims.sum(&node, UnixMs(2_110)).is_empty());
+}
+
+// ---- what a round does with the nodes it knows
+
+/// The dispatch and the tickets of `op` among `effects`.
+fn tickets_for(effects: &[Effect], op: OperationId) -> Option<(u64, Vec<NodeKey>)> {
+    effects.iter().find_map(|effect| match effect {
+        Effect::Tickets {
+            operation,
+            dispatch,
+            tickets,
+            ..
+        } if *operation == op => Some((
+            *dispatch,
+            tickets.iter().map(|t| t.parts().node.clone()).collect(),
+        )),
+        _ => None,
+    })
+}
+
+/// The creates `effects` sends, by operation.
+fn sent(effects: &[Effect]) -> Vec<(OperationId, u64, NodeKey)> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::TryCreate {
+                operation,
+                dispatch,
+                node,
+                ..
+            } => Some((*operation, *dispatch, node.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A cell of `nodes` where every node but the first has a member's place and no report yet.
+fn one_reports(nodes: usize) -> (Harness, Vec<NodeKey>) {
+    let mut harness = Harness::direct(nodes);
+    let keys: Vec<NodeKey> = harness.view.attached().cloned().collect();
+    harness.view = NodeView::new(DomainId::default_domain(), 3);
+    harness.view.set_membership(keys.iter().cloned().collect());
+    harness.reports(&keys[0], 1, 0, 0, true);
+    (harness, keys)
+}
+
+#[test]
+fn a_member_that_never_reported_holds_no_room_and_stops_no_create() {
+    let (mut harness, keys) = one_reports(2);
+    // Its channel is open; its state is not known.
+    harness.view.attach(keys[1].clone(), UnixMs(0));
+    assert_eq!(harness.view.membership().len(), 2);
+    harness.engine.submit(request(1, 64), UnixMs(1)).unwrap();
+    let effects = harness.round(10);
+    let (op, dispatch, node, _) = try_create(&effects);
+    assert_eq!(node, keys[0], "only a node that reported is asked");
+    assert_eq!(harness.view.totals().headroom.get("memory"), 256);
+    assert_eq!(harness.view.live_nodes(), 1);
+    let effects = harness.result(answered(op, dispatch, node, accepted(op, true, 2)), 20);
+    assert!(matches!(settled(&effects), Some(Ok(_))));
+
+    // It reports, holding 16: its room counts beside the other's from the next round.
+    harness.reports(&keys[1], 1, 16, 30, true);
+    harness.round(40);
+    assert_eq!(harness.view.totals().headroom.get("memory"), 256 + 240);
+    assert_eq!(harness.view.live_nodes(), 2);
+}
+
+#[test]
+fn a_node_that_joins_adds_its_room_and_stops_no_create() {
+    let mut harness = Harness::direct(1);
+    let first: Vec<NodeKey> = harness.view.attached().cloned().collect();
+    let (op, dispatch, node) = harness.sends(1, 10);
+    assert_eq!(node, first[0]);
+    harness.result(answered(op, dispatch, node, accepted(op, true, 1)), 11);
+    harness.round(12);
+    assert_eq!(harness.view.totals().headroom.get("memory"), 256);
+
+    let joined = testkit::key("node-new", 1);
+    harness
+        .view
+        .set_membership([first[0].clone(), joined.clone()].into_iter().collect());
+    // The round between its admission and its first report grants as before.
+    let (op, dispatch, node) = harness.sends(2, 20);
+    assert_eq!(node, first[0]);
+    harness.result(answered(op, dispatch, node, accepted(op, true, 1)), 21);
+    harness.reports(&joined, 1, 0, 30, true);
+    let (_, _, _) = harness.sends(3, 40);
+    assert_eq!(harness.view.live_nodes(), 2);
+    assert_eq!(harness.view.totals().headroom.get("memory"), 512);
+}
+
+#[test]
+fn a_resource_one_node_states_first_stops_no_create() {
+    let mut harness = Harness::direct(1);
+    let node: Vec<NodeKey> = harness.view.attached().cloned().collect();
+    // The node now sells a resource that no other node, no tenant and no create names.
+    let mut inventory = testkit::inventory(node[0].node_id.as_str(), 1);
+    inventory.inventory_revision = 2;
+    let catalog = inventory.catalog.as_mut().unwrap();
+    let sandbox = catalog.descriptors.iter().find(|d| d.name == "sandbox");
+    let mut entry = sandbox.unwrap().clone();
+    entry.name = "accelerator".to_owned();
+    catalog.descriptors.push(entry);
+    let allocatable = inventory.allocatable.as_mut().unwrap();
+    allocatable
+        .entries
+        .push(agentrun_fact_wire::node::v1::ResourceEntry {
+            name: "accelerator".to_owned(),
+            quantity: 4,
+        });
+    allocatable.entries.sort_by(|a, b| a.name.cmp(&b.name));
+    harness
+        .view
+        .apply(&node[0], &FactPayload::inventory(inventory), UnixMs(5))
+        .unwrap();
+    harness.reports(&node[0], 2, 0, 6, false);
+    let (_, _, asked) = harness.sends(1, 10);
+    assert_eq!(asked, node[0]);
+}
+
+#[test]
+fn four_rounds_of_one_create_each_send_and_place_one_each() {
+    let mut harness = Harness::direct(2);
+    let mut held: BTreeMap<NodeKey, (u64, u64)> = BTreeMap::new();
+    for n in 1..=4u8 {
+        let now = u64::from(n) * 100;
+        harness.engine.submit(request(n, 64), UnixMs(now)).unwrap();
+        let grants = sent(&harness.round(now));
+        assert_eq!(grants.len(), 1, "round {n}");
+        let (op, dispatch, node) = grants[0].clone();
+        assert_eq!(op, operation(n));
+        let of = held.entry(node.clone()).or_insert((1, 0));
+        *of = (of.0 + 1, of.1 + 64);
+        let (revision, committed) = *of;
+        let effects = harness.result(
+            answered(op, dispatch, node.clone(), accepted(op, true, revision)),
+            now + 1,
+        );
+        assert!(matches!(settled(&effects), Some(Ok(_))), "round {n}");
+        harness.reports(&node, revision, committed, now + 2, false);
+        assert!(sent(&harness.round(now + 3)).is_empty(), "no grant is left");
+        assert_eq!(harness.charges(), 0, "round {n}");
+    }
+}
+
+#[test]
+fn the_pressure_of_a_shape_is_the_room_some_node_has_for_it() {
+    let mut harness = Harness::with(2, PlacementSettings::default());
+    // 40 free on each node: 80 in all, more than either create asks for.
+    let nodes: Vec<NodeKey> = harness.view.attached().cloned().collect();
+    for node in &nodes {
+        harness.reports(node, 2, 216, 1, false);
+    }
+    let (small, large) = (request(1, 32), request(2, 64));
+    harness.engine.submit(small.clone(), UnixMs(2)).unwrap();
+    let effects = harness.round(10);
+    assert_eq!(sent(&effects).len(), 1, "32 fits a node now");
+    assert_ne!(
+        harness.engine.acquisition.pressure(&small.request),
+        Pressure::High
+    );
+    let (op, dispatch, node) = sent(&effects)[0].clone();
+    harness.result(
+        answered(
+            op,
+            dispatch,
+            node.clone(),
+            rejected(op, RejectionCode::NodeBusy),
+        ),
+        11,
+    );
+    harness.engine.cancel(op, UnixMs(12));
+    harness.round(13);
+    harness.engine.submit(large.clone(), UnixMs(5_000)).unwrap();
+    harness.beat(5_000);
+    let effects = harness.round(5_001);
+    assert!(sent(&effects).is_empty(), "no one node has 64: {effects:?}");
+    let (_, asked) = tickets_for(&effects, operation(2)).unwrap();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(
+        harness.engine.acquisition.pressure(&large.request),
+        Pressure::High
+    );
+    assert_ne!(
+        harness.engine.acquisition.pressure(&small.request),
+        Pressure::High,
+        "the pressure of one shape is not another's"
+    );
+}
+
+#[test]
+fn a_refusal_for_good_is_asked_for_once_by_every_create_of_the_shape() {
+    let mut harness = Harness::direct(1);
+    let (op, dispatch, node) = harness.sends(1, 10);
+    let effects = harness.result(
+        answered(
+            op,
+            dispatch,
+            node.clone(),
+            rejected(op, RejectionCode::StaticInfeasible),
+        ),
+        11,
+    );
+    let mut ends = refused(&effects).map(|end| end.unwrap_err().clone());
+    if ends.is_none() {
+        ends = refused(&harness.round(12)).map(|end| end.unwrap_err().clone());
+    }
+    let first = ends.unwrap();
+
+    harness.engine.submit(request(2, 64), UnixMs(20)).unwrap();
+    let effects = harness.round(20);
+    assert!(
+        sent(&effects).is_empty(),
+        "the same shape is not asked again"
+    );
+    assert_eq!(refused(&effects), Some(Err(&first)));
+    assert!(ledger(&effects).is_empty(), "and names no attempt");
+
+    let (_, _, asked) = harness.sends_shape(3, 32, 30);
+    assert_eq!(asked, node, "another shape is");
+}
+
+#[test]
+fn a_run_of_refusals_sends_the_create_to_tickets_at_nodes_it_has_not_tried() {
+    // Six nodes look empty and refuse for want of room: what they report is behind.
+    let mut harness = Harness::new(6);
+    harness.engine.submit(request(1, 64), UnixMs(0)).unwrap();
+    let op = operation(1);
+    let mut tried: Vec<NodeKey> = Vec::new();
+    let mut now = 10;
+    let waits = loop {
+        let effects = harness.round(now);
+        if let Some((_, nodes)) = tickets_for(&effects, op) {
+            break nodes;
+        }
+        let (_, dispatch, node) = sent(&effects)[0].clone();
+        assert!(!tried.contains(&node), "{node} was tried twice");
+        tried.push(node.clone());
+        assert!(tried.len() < 6, "it never waited");
+        harness.result(
+            answered(
+                op,
+                dispatch,
+                node,
+                rejected(op, RejectionCode::CapacityUnavailable),
+            ),
+            now + 1,
+        );
+        now += 10;
+    };
+    assert!(tried.len() > 1, "one refusal is no pressure");
+    assert!(waits.iter().all(|node| !tried.contains(node)), "{waits:?}");
+    assert_eq!(
+        harness.engine.acquisition.pressure(&request(1, 64).request),
+        Pressure::High
+    );
+    assert_eq!(
+        harness.engine.operations[&op].retries_left,
+        PlacementSettings::default().create_retries,
+        "no retry is spent"
+    );
+}
+
+#[test]
+fn a_create_no_node_could_ever_hold_ends_at_once_beside_one_that_is_placed() {
+    let mut harness = Harness::direct(2);
+    harness.engine.submit(request(1, 1_000), UnixMs(0)).unwrap();
+    harness.engine.submit(request(2, 64), UnixMs(0)).unwrap();
+    let effects = harness.round(10);
+    assert_eq!(refused(&effects), Some(Err(&Reason::Unsupported)));
+    assert!(ledger(&effects).is_empty());
+    let grants = sent(&effects);
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0].0, operation(2));
+}
+
+#[test]
+fn a_node_whose_channel_ends_ends_the_charge_that_waits_for_its_report() {
+    let mut harness = Harness::direct(1);
+    let (op, dispatch, node) = harness.sends(1, 10);
+    let effects = harness.result(
+        answered(op, dispatch, node.clone(), accepted(op, true, 9)),
+        11,
+    );
+    assert!(matches!(settled(&effects), Some(Ok(_))));
+    harness.round(12);
+    assert_eq!(harness.charges(), 1, "it waits for the node's report");
+    // The node's room left the total with its channel: a charge would be taken from the others'.
+    harness.detaches(&node, 20);
+    harness.round(21);
+    assert_eq!(harness.charges(), 0);
+    // It is back and holds the create in what it reports: nothing is charged a second time.
+    harness.reports(&node, 9, 64, 30, true);
+    harness.event(NodeEvent::Attached { node: node.clone() }, 30);
+    harness.round(31);
+    assert_eq!(harness.charges(), 0);
+    assert_eq!(harness.view.totals().headroom.get("memory"), 256 - 64);
+}
+
+#[test]
+fn a_retry_under_high_pressure_waits_at_the_nodes_it_did_not_try() {
+    let mut harness = Harness::new(3);
+    let (op, dispatch, first) = harness.sends(1, 10);
+    // The cell fills while the create is under way: no node has room for it now.
+    let nodes: Vec<NodeKey> = harness.view.attached().cloned().collect();
+    for node in &nodes {
+        harness.reports(node, 2, 200, 11, false);
+    }
+    harness.result(answered(op, dispatch, first.clone(), host_fault(op)), 12);
+    let effects = harness.round(20);
+    let (_, asked) = tickets_for(&effects, op).unwrap_or_else(|| panic!("{effects:?}"));
+    let others: BTreeSet<NodeKey> = nodes.iter().filter(|n| **n != first).cloned().collect();
+    assert_eq!(asked.into_iter().collect::<BTreeSet<_>>(), others);
 }

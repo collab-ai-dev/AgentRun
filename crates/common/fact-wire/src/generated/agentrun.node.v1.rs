@@ -240,6 +240,9 @@ pub struct StateReport {
     /// full reports only: the warm-key dictionary starts again
     #[prost(bool, tag = "17")]
     pub warm_keys_reset: bool,
+    /// full reports only: the tenant dictionary starts again
+    #[prost(bool, tag = "18")]
+    pub tenants_reset: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct StateTotals {

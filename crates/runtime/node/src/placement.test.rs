@@ -69,9 +69,9 @@ fn ends(events: &[ActorEvent]) -> Vec<(OperationId, TicketEnd)> {
         .collect()
 }
 
-/// A charge of `vcpus` and little else.
-fn small(vcpus: u64) -> Charge {
-    Charge::new(vcpus, 1_000, 1_000, 1_000, 0)
+/// A charge of `sandboxes` and little else.
+fn small(sandboxes: u64) -> Charge {
+    Charge::new(sandboxes, 1_000, 1_000, 1_000, 0)
 }
 
 fn claim(offer: &OfferView) -> OfferClaim {
@@ -571,4 +571,249 @@ fn a_ceiling_below_what_the_node_holds_is_no_fault() {
     actor.subscribe(SCHEDULER);
     assert!(actor.run(Instant::now()).is_empty());
     assert!(!actor.stopped());
+}
+
+#[test]
+fn a_ticket_takes_one_place_of_its_scheduler_and_its_tenant_and_gives_both_back() {
+    let node = FakeNode::new();
+    let actor = PlacementActor::new(
+        node.engine().clone(),
+        ActorSettings {
+            tickets_per_scheduler: 1,
+            tickets_per_tenant: 1,
+            ticket_ttl: Duration::from_secs(1),
+            offer_jitter: Duration::ZERO,
+            ..ActorSettings::default()
+        },
+    );
+    let other_tenant = agentrun_identity::TenantId::parse("t0a1b2c4").unwrap();
+    let of = |operation, generation, scheduler: &str, tenant| {
+        let mut request = ticket(&node, operation, generation);
+        request.scheduler = scheduler.to_owned();
+        request.tenant = tenant;
+        request
+    };
+    let now = Instant::now();
+    let refused = |request| actor.enqueue(request, now, 0).unwrap_err().code();
+    let (a, b, c, d) = (op(), op(), op(), op());
+
+    let first = of(a, 1, SCHEDULER, tenant());
+    actor.enqueue(first.clone(), now, 0).unwrap();
+    actor.enqueue(first, now, 0).unwrap();
+    assert_eq!(actor.held(), (1, 0), "a repeat takes no second place");
+    assert_eq!(
+        refused(of(b, 1, SCHEDULER, other_tenant)),
+        RefusalCode::NodeBusy,
+        "the scheduler's place is taken"
+    );
+    assert_eq!(
+        refused(of(b, 1, OTHER, tenant())),
+        RefusalCode::NodeBusy,
+        "the tenant's place is taken"
+    );
+    // The operation moves to another scheduler and tenant: both of its places move with it.
+    actor
+        .enqueue(of(a, 2, OTHER, other_tenant), now, 0)
+        .unwrap();
+    let second = of(b, 1, SCHEDULER, tenant());
+    let id = second.ticket_id.clone();
+    actor.enqueue(second, now, 0).unwrap();
+    // A replacement that finds no place frees nobody's: B still holds its scheduler's.
+    assert_eq!(
+        refused(of(a, 3, SCHEDULER, other_tenant)),
+        RefusalCode::NodeBusy
+    );
+    assert_eq!(
+        refused(of(c, 1, SCHEDULER, tenant())),
+        RefusalCode::NodeBusy
+    );
+    assert_eq!(actor.cancel(&b, &id).len(), 1);
+    actor
+        .enqueue(of(c, 1, SCHEDULER, tenant()), now, 0)
+        .unwrap();
+    assert_eq!(actor.held(), (2, 0));
+    // Their time ends, and every place is free again.
+    let later = now + Duration::from_secs(1);
+    assert_eq!(ends(&actor.run(later)).len(), 2);
+    assert_eq!(actor.held(), (0, 0));
+    actor
+        .enqueue(of(d, 1, SCHEDULER, tenant()), later, 1_000)
+        .unwrap();
+}
+
+#[test]
+fn a_head_that_waited_for_room_is_offered_it_when_it_frees() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let actor = actor(&node);
+    actor.subscribe(SCHEDULER);
+    let now = Instant::now();
+    // Every place but two is held.
+    let free = engine.ledger_view().free();
+    let (holder, all_but_two) = (
+        op(),
+        Charge::new(free.sandboxes() - 2, 1_000, 1_000, 1_000, 0),
+    );
+    engine
+        .with_book(|book| book.reserve_offer(holder, all_but_two, Default::default()))
+        .unwrap();
+    let (large, little) = (op(), op());
+    let mut request = ticket(&node, large, 1);
+    request.charge = small(8);
+    request.class = [8; 32];
+    assert!(offers(&actor.enqueue(request, now, 10).unwrap()).is_empty());
+    let mut request = ticket(&node, little, 1);
+    request.charge = small(2);
+    request.class = [2; 32];
+    request.arrival_ms = 2;
+    let made = offers(&actor.enqueue(request, now, 10).unwrap());
+    assert_eq!(made.len(), 1, "the later one fits");
+    assert_eq!(made[0].operation, little);
+    engine.with_book(|book| book.release_offer(&holder));
+    let made = offers(&actor.run(now));
+    assert_eq!(made.len(), 1);
+    assert_eq!(made[0].operation, large);
+}
+
+#[test]
+fn the_earliest_arrival_of_a_shape_is_offered_first_whenever_it_was_queued() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let actor = actor(&node);
+    actor.subscribe(SCHEDULER);
+    let now = Instant::now();
+    let holder = op();
+    let free = engine.ledger_view().free();
+    engine
+        .with_book(|book| book.reserve_offer(holder, free, Default::default()))
+        .unwrap();
+    let mut by_arrival = Vec::new();
+    for arrival in [9, 2, 5] {
+        let mut request = ticket(&node, op(), 1);
+        request.arrival_ms = arrival;
+        by_arrival.push((arrival, request.operation));
+        actor.enqueue(request, now, 10).unwrap();
+    }
+    by_arrival.sort_unstable();
+    engine.with_book(|book| book.release_offer(&holder));
+    let made: Vec<OperationId> = offers(&actor.run(now))
+        .into_iter()
+        .map(|offer| offer.operation)
+        .collect();
+    let earliest: Vec<OperationId> = by_arrival.into_iter().map(|(_, op)| op).collect();
+    assert_eq!(made, earliest);
+}
+
+#[test]
+fn stock_an_offer_held_is_idle_again_once_the_offer_is_declined_or_past_its_time() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let id = sandbox();
+    engine
+        .build_warm(warm_request(node.boot_request(id), KEY))
+        .unwrap();
+    let actor = actor(&node);
+    actor.subscribe(SCHEDULER);
+    let now = Instant::now();
+    let offered = |operation, now, now_ms| {
+        let mut request = ticket(&node, operation, 1);
+        request.warm_key = Some(KEY.to_owned());
+        let offer = offers(&actor.enqueue(request, now, now_ms).unwrap())
+            .pop()
+            .unwrap();
+        assert_eq!(offer.warm_sandbox, Some(id));
+        offer
+    };
+    let first = offered(op(), now, 0);
+    actor.decline(&first.operation, &first.offer_id);
+    assert_eq!(actor.held(), (0, 0));
+    // It is offered again, to another create, and that offer's time ends.
+    let second = offered(op(), now, 0);
+    let later = now + Duration::from_secs(2);
+    assert!(
+        actor.redeem_stock(&second.operation, &id, later).is_none(),
+        "an offer past its time holds no stock for a take"
+    );
+    assert_eq!(ends(&actor.run(later)).len(), 1);
+    let third = offered(op(), later, 2_000);
+    assert_eq!(third.warm_sandbox, Some(id));
+}
+
+#[test]
+fn a_ticket_that_lapsed_tells_its_holder_and_its_operation_may_wait_again() {
+    let node = FakeNode::new();
+    let actor = actor(&node);
+    actor.subscribe(SCHEDULER);
+    let now = Instant::now();
+    let free = node.engine().ledger_view().free();
+    node.engine()
+        .with_book(|book| book.reserve_offer(op(), free, Default::default()))
+        .unwrap();
+    let operation = op();
+    let mut request = ticket(&node, operation, 1);
+    request.not_after_ms = Some(1_000);
+    actor.enqueue(request, now, 0).unwrap();
+    let events = actor.run(now + Duration::from_millis(1_001));
+    let [
+        ActorEvent::Ended {
+            scheduler,
+            operation: ended,
+            reason: TicketEnd::Expired,
+            ..
+        },
+    ] = &events[..]
+    else {
+        panic!("{events:?}");
+    };
+    assert_eq!((scheduler.as_str(), *ended), (SCHEDULER, operation));
+    assert_eq!(actor.held(), (0, 0));
+    let mut again = ticket(&node, operation, 1);
+    again.not_after_ms = Some(9_000);
+    actor
+        .enqueue(again, now + Duration::from_millis(1_001), 1_001)
+        .unwrap();
+    assert_eq!(actor.held(), (1, 0));
+}
+
+#[test]
+fn a_ticket_the_node_could_never_serve_leaves_nothing_behind() {
+    let node = FakeNode::new();
+    let actor = actor(&node);
+    actor.subscribe(SCHEDULER);
+    let now = Instant::now();
+    let too_many = node.engine().settings().ceiling.sandboxes() + 1;
+    let (revision, _, _) = actor.queue();
+    for _ in 0..1_000 {
+        let mut request = ticket(&node, op(), 1);
+        request.charge = small(too_many);
+        assert_eq!(
+            actor.enqueue(request, now, 10).unwrap_err().code(),
+            RefusalCode::StaticInfeasible
+        );
+    }
+    assert_eq!(actor.queue(), (revision, 0, 0), "nothing is remembered");
+}
+
+/// Whichever of an offer and the end of its scheduler's channel comes first, the room is back
+/// once both happened.
+#[test]
+fn a_scheduler_that_leaves_while_room_is_offered_keeps_none_of_it() {
+    let node = FakeNode::new();
+    let actor = actor(&node);
+    let now = Instant::now();
+    for _ in 0..200 {
+        actor.subscribe(SCHEDULER);
+        let operation = op();
+        let request = ticket(&node, operation, 1);
+        let id = request.ticket_id.clone();
+        std::thread::scope(|scope| {
+            scope.spawn(|| actor.enqueue(request, now, 10).unwrap());
+            scope.spawn(|| actor.unsubscribe(SCHEDULER, now));
+        });
+        actor.run(now);
+        assert_eq!(actor.held().1, 0, "no offer outlives the channel");
+        assert!(node.engine().ledger_view().offered.is_zero());
+        actor.cancel(&operation, &id);
+        assert_eq!(actor.held(), (0, 0));
+    }
 }

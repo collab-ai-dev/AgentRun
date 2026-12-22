@@ -200,9 +200,13 @@ async fn rows_that_change_reach_the_roster_and_an_ack_answers_a_report() {
             acked_sequence: 4,
         }))
         .await;
-    let changes = stream.state().await;
-    assert!(!changes.full);
-    assert_eq!(stream.consumer.state().counts().unwrap().running, 1);
+    // A report of a moment before may be on its way still.
+    loop {
+        assert!(!stream.state().await.full);
+        if stream.consumer.state().counts().unwrap().running == 1 {
+            break;
+        }
+    }
     assert_eq!(
         stream
             .consumer
@@ -628,4 +632,37 @@ async fn no_two_states_of_one_revision_differ_and_none_passes_the_ceiling() {
         });
     });
     assert!(seen.len() > 1);
+}
+
+/// The host's memory decides what the node offers: a reading that changes it is a new revision,
+/// one that says the same is none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_of_the_host_s_memory_is_told_under_a_revision_of_its_own() {
+    use agentrun_launch::MemoryReading;
+    let (node, mut stream) = quiet().await;
+    let (first, _) = totals(&stream);
+    let tight = MemoryReading {
+        total_bytes: 65_536 << 20,
+        available_bytes: 2_048 << 20,
+        ..MemoryReading::default()
+    };
+    node.engine().record_memory(&tight);
+    while stream
+        .consumer
+        .state()
+        .host()
+        .is_none_or(|host| host.host_memory.is_none())
+        || totals(&stream).0 == first
+    {
+        stream.state().await;
+    }
+    let (told, _) = totals(&stream);
+    assert!(told > first);
+    // The same again changes nothing, and nothing is told of it: the next word is the drain's.
+    node.engine().record_memory(&tight);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    node.engine().hold_drain("maintenance").unwrap();
+    stream.state().await;
+    let host = stream.consumer.state().host().unwrap();
+    assert!(host.draining);
 }

@@ -1962,3 +1962,175 @@ async fn a_take_of_an_offered_sandbox_that_is_gone_answers_no_warm() {
         }))
     );
 }
+
+/// A scheduler that reads slowly while the node has much to tell it: the state is told in between,
+/// at most a bounded number of frames late, and no frame is lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_waits_for_a_bounded_number_of_frames() {
+    let node = TestNode::build(|_, api| api.beat_interval = Duration::from_secs(60), true);
+    let replica = scheduler();
+    let mut channel = Channel::open(&node, hello(&node, &replica, 1))
+        .await
+        .unwrap();
+    // Nothing is read yet. Each ticket no node of this size holds is answered by one frame.
+    let mut last = None;
+    for _ in 0..400 {
+        let mut never = ticket(&node, &replica, &operation());
+        never.resource_request = Some(vector(10_000, 512));
+        channel
+            .send(wire::scheduler_frame::Payload::EnqueueTicket(never))
+            .await;
+    }
+    // The last one is queued: every frame before it is in line.
+    channel
+        .send(wire::scheduler_frame::Payload::EnqueueTicket(ticket(
+            &node,
+            &replica,
+            &operation(),
+        )))
+        .await;
+    while node.api.placement_actor().held().0 == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    node.engine().hold_drain("maintenance").unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let (mut refused, mut told_after) = (0, None);
+    while refused < 400 {
+        let sequence = channel.last;
+        let payload = channel.next().await.unwrap();
+        assert_eq!(channel.last, sequence + 1, "no frame is missing");
+        if matches!(payload, wire::node_frame::Payload::TicketRejected(_)) {
+            refused += 1;
+        }
+        let state = channel.consumer.state();
+        if told_after.is_none() && state.host().is_some_and(|host| host.draining) {
+            told_after = Some(refused);
+        }
+        last = Some(payload);
+    }
+    assert!(last.is_some());
+    let told_after = told_after.expect("the drain is told among the refusals");
+    // What was on its way when the drain began, and the frames a report lets pass.
+    assert!(told_after <= 64 + 64 + 4, "told after {told_after} frames");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_create_s_end_is_told_once_and_every_later_question_is_answered_the_same() {
+    let node = TestNode::new();
+    let replica = scheduler();
+    let mut channel = Channel::open(&node, hello(&node, &replica, 1))
+        .await
+        .unwrap();
+    let mine = operation();
+    let request = try_create(&node, &mine, &replica);
+    accepted(&create(&node, request.clone()).await);
+    let wire::node_frame::Payload::CreateSettled(settled) = channel.event().await else {
+        panic!("settled");
+    };
+    let Some(wire::create_reply::Outcome::Ready(ready)) = &settled.outcome else {
+        panic!("{settled:?}");
+    };
+    // Delivered again, and asked about: the reply says it, and no frame does.
+    for reply in [
+        create(&node, request).await,
+        query(&node, &mine).await.unwrap(),
+    ] {
+        let Some(wire::create_reply::Outcome::Ready(again)) = reply.outcome else {
+            panic!("{reply:?}");
+        };
+        assert_eq!(again.sandbox_id, ready.sandbox_id);
+        assert_eq!(again.served_from, ready.served_from);
+    }
+    let mut never = ticket(&node, &replica, &operation());
+    never.resource_request = Some(vector(10_000, 512));
+    channel
+        .send(wire::scheduler_frame::Payload::EnqueueTicket(never))
+        .await;
+    let next = channel.event().await;
+    assert!(
+        matches!(next, wire::node_frame::Payload::TicketRejected(_)),
+        "a second settlement: {next:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fault_is_kept_for_a_later_delivery_and_a_busy_refusal_is_not() {
+    let node = TestNode::build(
+        |_, api| {
+            api.placement.workers = 1;
+            api.placement.worker_queue_capacity = 0;
+        },
+        true,
+    );
+    let replica = scheduler();
+    let mut channel = Channel::open(&node, hello(&node, &replica, 1))
+        .await
+        .unwrap();
+    node.host.inject(FakeFault::GuestSilent);
+    let first = operation();
+    let mut request = try_create(&node, &first, &replica);
+    request.budget_ms = 400;
+    accepted(&create(&node, request.clone()).await);
+    // The one worker is taken: another create is busy, each time it is asked.
+    let second = try_create(&node, &operation(), &replica);
+    for _ in 0..2 {
+        assert_eq!(
+            rejection(&create(&node, second.clone()).await).0,
+            wire::RejectionCode::NodeBusy
+        );
+    }
+    let wire::node_frame::Payload::CreateSettled(settled) = channel.event().await else {
+        panic!("settled");
+    };
+    assert!(matches!(
+        settled.outcome,
+        Some(wire::create_reply::Outcome::Failed(_))
+    ));
+    // The fault's guest would answer now, but the create ended: it is not started again.
+    assert_eq!(create(&node, request).await, settled);
+    assert_eq!(query(&node, &first).await.unwrap(), settled);
+    // The busy one left no word of itself and is judged anew.
+    accepted(&create(&node, second).await);
+}
+
+/// A create whose guest is slow holds nobody: its node answers a query of it, a ticket and another
+/// create meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_start_holds_no_other_question_of_the_channel() {
+    let node = TestNode::new();
+    let replica = scheduler();
+    let mut channel = Channel::open(&node, hello(&node, &replica, 1))
+        .await
+        .unwrap();
+    node.host.inject(FakeFault::GuestSilent);
+    let slow = operation();
+    let mut request = try_create(&node, &slow, &replica);
+    request.budget_ms = 3_000;
+    let started = std::time::Instant::now();
+    accepted(&create(&node, request).await);
+    let reply = query(&node, &slow).await.unwrap();
+    assert!(matches!(
+        reply.outcome,
+        Some(wire::create_reply::Outcome::Creating(_))
+    ));
+    let waiting = operation();
+    channel
+        .send(wire::scheduler_frame::Payload::EnqueueTicket(ticket(
+            &node, &replica, &waiting,
+        )))
+        .await;
+    assert!(matches!(
+        channel.event().await,
+        wire::node_frame::Payload::TicketAck(_)
+    ));
+    let other = operation();
+    accepted(&create(&node, try_create(&node, &other, &replica)).await);
+    loop {
+        if let wire::node_frame::Payload::CreateSettled(settled) = channel.event().await {
+            assert_eq!(settled.operation_id, other.to_string());
+            break;
+        }
+    }
+    assert!(started.elapsed() < Duration::from_secs(2), "it held them");
+}

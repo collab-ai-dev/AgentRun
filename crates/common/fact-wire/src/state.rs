@@ -380,6 +380,12 @@ impl NodeState {
         if !full && report.warm_keys_reset {
             return malformed("state report", "a warm key reset in a change report");
         }
+        if !full && report.tenants_reset {
+            return malformed("state report", "a tenant reset in a change report");
+        }
+        if report.tenants_reset {
+            dictionaries.tenants.clear();
+        }
         for entry in &report.tenant_dict {
             let tenant = TenantId::parse(&entry.tenant_id)
                 .or_else(|_| malformed("tenant dictionary", "a tenant ID that does not parse"))?;

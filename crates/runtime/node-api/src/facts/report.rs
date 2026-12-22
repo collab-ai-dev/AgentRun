@@ -482,7 +482,7 @@ fn pressure(level: PressureLevel) -> facts::Pressure {
 }
 
 /// A stream's tenant ordinals: bound on first use, introduced by the report or delta that first
-/// uses them, cleared with a roster reset on both ends.
+/// uses them, cleared on both ends with a roster reset or with a full report that says so.
 #[derive(Debug, Default)]
 pub(crate) struct TenantOrdinals {
     bound: AHashMap<TenantId, u32>,
@@ -590,7 +590,26 @@ impl StateEncoder {
 
     /// The next report: a full one where nothing was sent or `full` asks it, otherwise the
     /// changes since the last report this stream sent.
+    ///
+    /// A stream binds an ordinal to every tenant and key it ever named. Where none is left, both
+    /// dictionaries start again with a full report; what a fresh one cannot hold is an error.
     pub(crate) fn report(
+        &mut self,
+        published: &Published,
+        full: bool,
+        ordinals: &mut TenantOrdinals,
+    ) -> Result<facts::StateReport> {
+        if let Ok(report) = self.encode(published, full, ordinals) {
+            return Ok(report);
+        }
+        ordinals.clear();
+        self.warm_keys.clear();
+        let mut report = self.encode(published, true, ordinals)?;
+        report.tenants_reset = true;
+        Ok(report)
+    }
+
+    fn encode(
         &mut self,
         published: &Published,
         full: bool,

@@ -189,6 +189,27 @@ fn malformed_reports_end_the_stream() {
     let mut report = change(2, 1);
     report.warm_keys_reset = true;
     assert!(state.apply(&report, &catalog, &mut dictionaries).is_err());
+    // A tenant reset in one.
+    let mut report = change(2, 1);
+    report.tenants_reset = true;
+    assert!(state.apply(&report, &catalog, &mut dictionaries).is_err());
+}
+
+#[test]
+fn an_ordinal_names_another_tenant_only_after_a_full_report_said_so() {
+    let catalog = catalog();
+    let mut dictionaries = Dictionaries::default();
+    let mut state = NodeState::new();
+    let entries = [(MEMORY, 16)];
+    let first = full_report(1, 1, &[(0, tenant(0), &entries)], &[]);
+    state.apply(&first, &catalog, &mut dictionaries).unwrap();
+    // The same ordinal, another tenant.
+    let mut second = full_report(2, 1, &[(0, tenant(1), &entries)], &[]);
+    assert!(state.apply(&second, &catalog, &mut dictionaries).is_err());
+    second.tenants_reset = true;
+    state.apply(&second, &catalog, &mut dictionaries).unwrap();
+    assert_eq!(state.tenant(&tenant(1)), Some(&held(&entries)));
+    assert_eq!(state.tenant(&tenant(0)), None);
 }
 
 #[test]

@@ -287,7 +287,8 @@ impl RosterFeed {
 
     /// The delta a stream at `since` needs: a reset for a new stream or one below the journal's
     /// low-water mark, the changes up to the cursor otherwise, or `None` when the stream is at
-    /// the cursor.
+    /// the cursor. Changes that find no tenant ordinal left go as a reset too, which starts the
+    /// stream's dictionary again.
     pub(crate) fn delta(
         &self,
         since: Option<u64>,
@@ -301,30 +302,44 @@ impl RosterFeed {
             Some(cursor) if cursor >= state.cursor => return Ok(None),
             Some(_) => false,
         };
+        if !reset && let Ok(delta) = state.delta(since, own, ordinals) {
+            return Ok(Some(delta));
+        }
+        state.delta(None, own, ordinals).map(Some)
+    }
+}
+
+impl FeedState {
+    /// The changes after `since`, or a reset where it names nothing.
+    fn delta(
+        &self,
+        since: Option<u64>,
+        own: NodeTag,
+        ordinals: &mut TenantOrdinals,
+    ) -> Result<facts::RosterDelta> {
         let mut delta = facts::RosterDelta {
-            from_seq: since.filter(|_| !reset).unwrap_or(0),
-            to_seq: state.cursor,
-            reset,
-            count: state.digest.count,
-            digest: state.digest.sum_bytes().to_vec(),
+            from_seq: since.unwrap_or(0),
+            to_seq: self.cursor,
+            reset: since.is_none(),
+            count: self.digest.count,
+            digest: self.digest.sum_bytes().to_vec(),
             ..facts::RosterDelta::default()
         };
-        if reset {
-            ordinals.clear();
-            for entry in state.entries.values() {
-                delta.upserts.push(entry.wire(own, ordinals)?);
-            }
-        } else {
-            let from = delta.from_seq;
-            for (_, key) in state.journal.range(from + 1..=state.cursor) {
-                match state.entries.get(key) {
+        if let Some(from) = since {
+            for (_, key) in self.journal.range(from + 1..=self.cursor) {
+                match self.entries.get(key) {
                     Some(entry) => delta.upserts.push(entry.wire(own, ordinals)?),
                     None => delta.removed.push(key.to_be_bytes().to_vec()),
                 }
             }
+        } else {
+            ordinals.clear();
+            for entry in self.entries.values() {
+                delta.upserts.push(entry.wire(own, ordinals)?);
+            }
         }
         delta.tenants = ordinals.take_additions();
-        Ok(Some(delta))
+        Ok(delta)
     }
 }
 

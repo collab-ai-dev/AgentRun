@@ -14,7 +14,8 @@ use agentrun_cp_placement::worker::{PlacementWorker, WorkerConfig, WorkerParts};
 use agentrun_identity::{OperationId, SchedulerInstanceId, Uuid};
 use agentrun_placement_wire::placement::v1 as wire;
 use agentrun_scheduling::{
-    DomainId, PlacementConstraints, PlacementSettings, ResourceVector, UnixMs, Unplaced,
+    DomainId, PlacementConstraints, PlacementSettings, ResourceVector, TenantTerms, UnixMs,
+    Unplaced,
 };
 
 use support::{
@@ -634,4 +635,91 @@ async fn every_unary_call_tells_the_node_its_bound_and_a_create_with_none_left_i
             ("cancel_create", 5_000),
         ]
     );
+}
+
+#[tokio::test]
+async fn an_offer_for_one_create_is_taken_while_another_waits_without_one() {
+    let cell = cell_with_room_but_fragmented().await;
+    for node in &cell.nodes {
+        node.on_ticket(OnTicket::Hold);
+    }
+    let cell = Arc::new(cell);
+    let waiting = {
+        let cell = Arc::clone(&cell);
+        tokio::spawn(async move { cell.worker.place(request(1, 64)).await })
+    };
+    eventually(|| tickets(&cell) == 3).await;
+    // The first holds its tickets; only the second is offered room.
+    for node in &cell.nodes {
+        node.on_ticket(OnTicket::Offer(Duration::ZERO));
+    }
+    let second = tokio::time::timeout(Duration::from_secs(2), cell.worker.place(request(2, 64)));
+    let placed = second.await.expect("it waited for the first").unwrap();
+    assert_eq!(placed.operation, operation(2));
+    assert!(!waiting.is_finished(), "the first still waits");
+    waiting.abort();
+}
+
+/// How many tickets the nodes of `cell` got.
+fn tickets(cell: &Cell) -> usize {
+    cell.nodes
+        .iter()
+        .map(|node| node.seen(|seen| seen.tickets.len()))
+        .sum()
+}
+
+#[tokio::test]
+async fn a_wait_for_an_offer_ends_with_the_create_s_time_and_leaves_nothing() {
+    let cell = cell_with_room_but_fragmented().await;
+    for node in &cell.nodes {
+        node.on_ticket(OnTicket::Hold);
+    }
+    let mut short = request(1, 64);
+    short.not_after = short.arrival.plus(700);
+    let outcome = cell.worker.place(short).await;
+    assert_eq!(outcome.unwrap_err().reason, Reason::DeadlineExceeded);
+    // Its tickets are withdrawn, and the next create of its size finds the room it waited for.
+    eventually(|| {
+        let ended: usize = cell
+            .nodes
+            .iter()
+            .map(|node| node.seen(|seen| seen.cancelled_tickets.len()))
+            .sum();
+        ended >= 3
+    })
+    .await;
+    for node in &cell.nodes {
+        node.on_ticket(OnTicket::Offer(Duration::ZERO));
+    }
+    cell.worker.place(request(2, 64)).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_caller_that_leaves_a_wait_waits_for_no_node() {
+    let cell = Arc::new(cell_with_room_but_fragmented().await);
+    // One create at a time: the next is sent once the first is over.
+    let one = TenantTerms {
+        max_admitted_operations: 1,
+        ..TenantTerms::default()
+    };
+    cell.worker.set_terms(tenant(), one).unwrap();
+    for node in &cell.nodes {
+        node.on_ticket(OnTicket::Hold);
+    }
+    let waiting = {
+        let cell = Arc::clone(&cell);
+        tokio::spawn(async move { cell.worker.place(request(1, 64)).await })
+    };
+    eventually(|| tickets(&cell) == 3).await;
+    // Every node's channel reads nothing more: a ticket's cancel is never answered.
+    for node in &cell.nodes {
+        node.stop_reading();
+    }
+    waiting.abort();
+    assert!(waiting.await.unwrap_err().is_cancelled());
+    let next = cell.worker.place(request(2, 32));
+    tokio::time::timeout(Duration::from_millis(500), next)
+        .await
+        .expect("the first still holds its place")
+        .unwrap();
 }
