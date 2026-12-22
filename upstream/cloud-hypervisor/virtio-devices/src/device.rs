@@ -26,8 +26,10 @@ use vm_virtio::{AccessPlatform, VirtioDeviceType};
 use vmm_sys_util::eventfd::EventFd;
 
 use crate::epoll_helper::EpollHelperError;
+use crate::failed_worker::FailedWorker;
 use crate::seccomp_filters::Thread;
 use crate::thread_helper::spawn_virtio_thread;
+use crate::worker_pause;
 use crate::{
     ActivateError, ActivateResult, Error, GuestMemory, GuestRegion, MmapRegion,
     VIRTIO_F_RING_INDIRECT_DESC,
@@ -410,6 +412,19 @@ impl VirtioCommon {
                 error!("spawn_worker called before activate()");
                 return Err(ActivateError::BadActivate);
             };
+            // A worker that fails goes on answering the device's pauses.
+            let failed = match (&self.pause_evt, &self.paused_sync) {
+                (Some(pause_evt), Some(paused_sync)) => Some(FailedWorker {
+                    kill_evt: workers
+                        .kill_evt()
+                        .try_clone()
+                        .map_err(ActivateError::CloneEventFd)?,
+                    pause_evt: pause_evt.try_clone().map_err(ActivateError::CloneEventFd)?,
+                    paused: Arc::clone(&self.paused),
+                    paused_sync: Arc::clone(paused_sync),
+                }),
+                _ => None,
+            };
             spawn_virtio_thread(
                 name,
                 seccomp_action,
@@ -418,6 +433,7 @@ impl VirtioCommon {
                 exit_evt,
                 device_status,
                 interrupt_cb,
+                failed,
                 f,
             )
         };
@@ -484,6 +500,7 @@ impl Pausable for VirtioCommon {
 
         // If already paused, return early to avoid deadlock waiting on barrier
         // for worker threads that are already parked.
+        let _asked = worker_pause::ask(&self.paused, self.paused_sync.as_deref());
         if self.paused.swap(true, Ordering::SeqCst) {
             return Ok(());
         }

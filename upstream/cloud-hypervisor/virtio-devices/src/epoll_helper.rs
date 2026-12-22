@@ -18,6 +18,8 @@ use log::debug;
 use thiserror::Error;
 use vmm_sys_util::eventfd::EventFd;
 
+use crate::worker_pause;
+
 pub struct EpollHelper {
     pause_evt: EventFd,
     epoll_file: File,
@@ -177,6 +179,9 @@ impl EpollHelper {
         // as the device thread should not start processing anything before the
         // device has been resumed.
         while paused.load(Ordering::SeqCst) {
+            if worker_pause::is_asked(paused_sync) {
+                break;
+            }
             thread::park();
             handler.parked();
         }
@@ -224,6 +229,7 @@ impl EpollHelper {
 
                         // Acknowledge the pause is effective by using the
                         // paused_sync barrier.
+                        let _leaving = worker_pause::enter(paused_sync);
                         paused_sync.wait();
 
                         // We loop here to handle spurious park() returns.
@@ -306,6 +312,7 @@ impl EpollHelper {
 
                         // Acknowledge the pause is effective by using the
                         // paused_sync barrier.
+                        let _leaving = worker_pause::enter(paused_sync);
                         paused_sync.wait();
 
                         // We loop here to handle spurious park() returns.
