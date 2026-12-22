@@ -24,11 +24,24 @@ enum Behavior {
     Echo,
     SpeaksFirst,
     Http,
+    /// Answers no connect.
+    Silent,
 }
 
 struct FakeUpstream {
     behavior: Behavior,
     connects: Mutex<Vec<(SocketAddr, u32)>>,
+    /// The connects under way.
+    dialing: AtomicUsize,
+}
+
+/// Counts a connect while its future lives.
+struct Dial<'a>(&'a AtomicUsize);
+
+impl Drop for Dial<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Upstream for FakeUpstream {
@@ -40,7 +53,12 @@ impl Upstream for FakeUpstream {
     }
 
     async fn connect(&self, destination: SocketAddr, mark: u32) -> io::Result<DuplexStream> {
+        self.dialing.fetch_add(1, Ordering::SeqCst);
+        let _dial = Dial(&self.dialing);
         self.connects.lock().push((destination, mark));
+        if self.behavior == Behavior::Silent {
+            std::future::pending::<()>().await;
+        }
         let (ours, mut theirs) = duplex(64 * 1024);
         let behavior = self.behavior;
         tokio::spawn(async move {
@@ -79,6 +97,7 @@ impl Upstream for FakeUpstream {
                         .serve_connection(TokioIo::new(theirs), service)
                         .await;
                 }
+                Behavior::Silent => {}
             }
         });
         Ok(ours)
@@ -139,6 +158,7 @@ fn flow_context(
         upstream: Arc::new(FakeUpstream {
             behavior,
             connects: Mutex::new(Vec::new()),
+            dialing: AtomicUsize::new(0),
         }),
         dns: Arc::new(FakeDns {
             asked: AtomicUsize::new(0),
@@ -158,6 +178,49 @@ async fn run(context: FlowContext<FakeUpstream, FakeDns>, send: &[u8]) -> (FlowE
     let mut received = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(5), guest.read_to_end(&mut received)).await;
     (flow.await.unwrap(), received)
+}
+
+/// Waits, for at most 5 s, until `count` connects of `upstream` are under way.
+async fn dialing(upstream: &FakeUpstream, count: usize) {
+    for _ in 0..500 {
+        if upstream.dialing.load(Ordering::SeqCst) == count {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!(
+        "{} connects are under way, not {count}",
+        upstream.dialing.load(Ordering::SeqCst)
+    );
+}
+
+#[tokio::test]
+async fn a_connect_ends_with_the_guest_it_was_for() {
+    let context = flow_context(policy(POLICY), Behavior::Silent, "192.0.2.100:80", 8);
+    let upstream = Arc::clone(&context.upstream);
+    let cut = context.admission.cut.clone();
+    let (client, _guest) = duplex(1024);
+    let flow = tokio::spawn(context.serve_tcp(client, None));
+    dialing(&upstream, 1).await;
+    cut.cancel();
+    assert_eq!(flow.await.unwrap(), FlowEnd::Cut);
+    dialing(&upstream, 0).await;
+    assert_eq!(upstream.connects.lock().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connect_nobody_answers_ends_within_its_bound() {
+    let context = flow_context(policy(POLICY), Behavior::Silent, "192.0.2.100:80", 8);
+    let upstream = Arc::clone(&context.upstream);
+    let bound = context.settings.connect_timeout();
+    let (client, _guest) = duplex(1024);
+    let started = Instant::now();
+    let end = tokio::time::timeout(bound * 2, context.serve_tcp(client, None))
+        .await
+        .unwrap();
+    assert_eq!(end, FlowEnd::Unreachable);
+    assert_eq!(started.elapsed().as_secs(), bound.as_secs());
+    assert_eq!(upstream.dialing.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

@@ -4,9 +4,9 @@
 //! server past every policy; node-wide denials are judged before any protocol byte is read. A
 //! binding that does not inspect judges every flow by its address. On an inspecting binding a
 //! flow is recognized from at most 64 bytes of its prefix: an address-authorized flow may
-//! connect upstream before recognition (and the connect always finishes) but sends no client
-//! payload before authorization; its deadline starts at its first byte, and an upstream that
-//! speaks first makes it opaque. Any other flow must be recognized within the inspect bound.
+//! connect upstream before recognition, a connect it goes on with and that ends with it, but
+//! sends no client payload before authorization; its deadline starts at its first byte, and an
+//! upstream that speaks first makes it opaque. Any other flow must be recognized within the inspect bound.
 //! Recognized HTTP and TLS never downgrade after a parser failure.
 
 use std::future::Future;
@@ -25,6 +25,7 @@ use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::time::Instant;
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::admission::{Admission, FlowPermit};
 use crate::audit::{AuditDecision, AuditEvent, AuditLog, AuditProtocol, AuditRecord, AuditSubject};
@@ -66,6 +67,10 @@ pub trait Upstream: Send + Sync + 'static {
     /// question the host cannot answer counts as held.
     fn holds(&self, address: IpAddr) -> bool;
 }
+
+/// A flow's connect under way, or the stream it answered. It ends with its flow: one that went on
+/// alone would hold a socket and a port of a guest that is gone, past the guest's flow places.
+type Connecting<S> = AbortOnDropHandle<io::Result<S>>;
 
 /// How a flow ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -374,11 +379,17 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
             };
         }
 
-        // An address-authorized flow connects at once; the connect always finishes.
+        // An address-authorized flow connects at once, and goes on with that connect whatever its
+        // client turns out to speak: a second one would send a second SYN.
         let mut early = authorized.is_ok().then(|| {
             let upstream = Arc::clone(&self.upstream);
             let mark = self.admission.identity.mark;
-            tokio::spawn(async move { upstream.connect(original, mark).await })
+            let within = self.settings.connect_timeout();
+            Connecting::new(tokio::spawn(async move {
+                tokio::time::timeout(within, upstream.connect(original, mark))
+                    .await
+                    .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+            }))
         });
         let inspect = self.settings.inspect_timeout();
         let mut prefix = Vec::with_capacity(RECOGNITION_BOUND);
@@ -493,7 +504,7 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
                         _ => break recognize(&prefix, true),
                     }
                 };
-                let ready = Some(tokio::spawn(async move { Ok(upstream) }));
+                let ready = Some(Connecting::new(tokio::spawn(async move { Ok(upstream) })));
                 match recognition {
                     Recognition::Tls => self.tls(client, prefix, ready).await,
                     Recognition::Http => self.http(client, prefix, ready).await,
@@ -522,7 +533,7 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         &self,
         mut client: C,
         mut prefix: Vec<u8>,
-        early: Option<tokio::task::JoinHandle<io::Result<U::Stream>>>,
+        early: Option<Connecting<U::Stream>>,
     ) -> FlowEnd
     where
         C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -605,7 +616,7 @@ impl<U: Upstream, T: DnsTransport + 'static> FlowContext<U, T> {
         &self,
         client: C,
         prefix: Vec<u8>,
-        early: Option<tokio::task::JoinHandle<io::Result<U::Stream>>>,
+        early: Option<Connecting<U::Stream>>,
     ) -> FlowEnd
     where
         C: AsyncRead + AsyncWrite + Unpin + Send + 'static,

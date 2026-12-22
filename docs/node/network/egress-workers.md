@@ -313,7 +313,7 @@ the extension `metrics` (`management.metrics`).
 |---|---|
 | When the inspect deadline starts | An address-authorized flow may stay idle with no deadline; its deadline starts at the first client byte. Any other flow's starts at accept |
 | ClientHello read | 2,048-byte reads until 18,437 bytes, all within `inspect_timeout` |
-| Pre-recognition connect | Started at once for an address-authorized flow and always finished, even after recognition ("dropping it could send a second SYN") |
+| Pre-recognition connect | Started at once for an address-authorized flow, which goes on with it after recognition ("dropping it could send a second SYN"). It ends with its flow and within `connect_timeout`: a guest that is gone, or a client refused, leaves no connect behind |
 | Accept failure | Logged; the loop sleeps 50 ms and goes on |
 | Denial log | Per admission, a token bucket of 20 with 10 a second refill; a held-back denial is counted, and the next written line carries the count. Every denial is still counted in the metrics |
 | HTTP/1 server and client | Default hyper http1 settings. There is no header-read, keep-alive-idle or response-header timeout of the worker's own; a request is bounded only by `connect_timeout`, the admission's cut and the peers. `work.check()` fences are taken after connect, before the request is sent and after the response head |
