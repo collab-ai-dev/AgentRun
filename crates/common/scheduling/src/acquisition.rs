@@ -346,6 +346,11 @@ pub fn mechanism(input: &MechanismInput, settings: &PlacementSettings) -> Mechan
 /// How many nodes a large create's walk looks at before nodes without room are enough for it.
 pub const LARGE_WITHIN: usize = 256;
 
+/// How many nodes the walk of a create under high pressure looks at before nodes without room are
+/// enough for it: a ticket where there is room is an offer at once, and a full cell costs each
+/// create no more than this.
+pub const TICKETS_WITHIN: usize = 64;
+
 /// How many holders of a template a create that needs room now looks at before it goes on to the
 /// whole list.
 pub const HOLDERS_WITHIN: usize = 256;
@@ -353,8 +358,6 @@ pub const HOLDERS_WITHIN: usize = 256;
 /// What a create looks for in the node list, by what it can use there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Need {
-    /// Nodes that could ever hold it: a wait ticket may stand at any of them.
-    Static,
     /// Nodes with room for it now.
     Immediate,
     /// Nodes with room for it now, or any that could ever hold it once the walk looked at so many.
@@ -390,7 +393,10 @@ pub fn reach(
             settings.large_ticket_fanout,
         )
     } else if pressure == Pressure::High {
-        of(Need::Static, settings.ticket_fanout)
+        of(
+            Need::ImmediateWithin(TICKETS_WITHIN),
+            settings.ticket_fanout,
+        )
     } else {
         of(Need::Immediate, 1)
     }

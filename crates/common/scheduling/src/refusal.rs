@@ -299,6 +299,19 @@ impl Subject {
             Subject::Template(_) | Subject::TemplateIdentity(_) | Subject::Artifact(_)
         )
     }
+
+    /// Whether a create carries it as one of several that do for it: a node that refuses one
+    /// serves none of them, and a create that any other of its kind does for may still go there.
+    const fn is_alternative(&self) -> bool {
+        matches!(
+            self,
+            Subject::MemoryBackend(_) | Subject::RootRealization(_)
+        )
+    }
+
+    fn is_like(&self, other: &Subject) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
+    }
 }
 
 /// The codes the refusal memory keeps.
@@ -450,14 +463,13 @@ impl RefusalMemory {
         self.len() == 0
     }
 
-    /// Remembers `refusal` of a create of `shape` and `workload`, made at `now` while the node
-    /// stood at `revisions`. A code the memory does not keep changes nothing; answers whether
-    /// the refusal was kept.
+    /// Remembers `refusal` of the create `refused`, made at `now` while the node stood at
+    /// `revisions`. A code the memory does not keep changes nothing; answers whether the refusal
+    /// was kept.
     pub fn remember(
         &mut self,
         refusal: &Refusal,
-        shape: ShapeDigest,
-        workload: WorkloadDigest,
+        refused: &RefusalQuery<'_>,
         revisions: NodeRevisions,
         now: UnixMs,
     ) -> bool {
@@ -479,13 +491,22 @@ impl RefusalMemory {
         };
         match (code, &refusal.subject) {
             (RememberedCode::NodeInfeasible, Some(subject)) => {
+                // The node names one of the alternatives, and serves none.
+                if subject.is_alternative() {
+                    let others = refused
+                        .subjects
+                        .iter()
+                        .filter(|other| other.is_like(subject));
+                    self.subjects
+                        .extend(others.map(|other| (other.clone(), record)));
+                }
                 self.subjects.insert(subject.clone(), record);
             }
             (RememberedCode::NodeInfeasible, None) => {
-                self.workloads.insert(workload, record);
+                self.workloads.insert(refused.workload, record);
             }
             _ => {
-                self.shapes.insert(shape, record);
+                self.shapes.insert(refused.shape, record);
             }
         }
         true
@@ -508,8 +529,8 @@ impl RefusalMemory {
     }
 
     /// Whether a live refusal takes the node out for the create: a `static_infeasible` or
-    /// `catalog_incompatible` of its shape, or a `node_infeasible` of its workload or of any
-    /// subject it carries.
+    /// `catalog_incompatible` of its shape, or a `node_infeasible` of its workload, of any
+    /// subject it carries, or of every one of its memory backends or root realizations.
     pub fn excludes(
         &self,
         query: &RefusalQuery<'_>,
@@ -530,13 +551,25 @@ impl RefusalMemory {
         {
             return true;
         }
+        if self.subjects.is_empty() {
+            return false;
+        }
+        let refused = |subject: &Subject| {
+            self.subjects
+                .get(subject)
+                .is_some_and(|record| record.applies(Some(subject), revisions, now))
+        };
         query.subjects.iter().any(|subject| {
             if query.holds_image && matches!(subject, Subject::MemoryBackend(_)) {
                 return false;
             }
-            self.subjects
-                .get(subject)
-                .is_some_and(|record| record.applies(Some(subject), revisions, now))
+            refused(subject)
+                && (!subject.is_alternative()
+                    || query
+                        .subjects
+                        .iter()
+                        .filter(|other| other.is_like(subject))
+                        .all(refused))
         })
     }
 

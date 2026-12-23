@@ -253,6 +253,32 @@ async fn an_approximate_quota_refuses_past_its_limit_and_a_failed_create_gives_i
     }
 }
 
+/// A create past its tenant's rate costs nothing: it is refused before anything is placed.
+#[tokio::test]
+async fn a_create_past_its_tenant_s_rate_is_refused_before_it_is_placed() {
+    let limits = "[tenants.rate_limits]\ncreate = { rate = 1, period_secs = 10 }";
+    let cell = Cell::with(store_router(), limits).await;
+    let create = |token| {
+        cell.call(
+            Method::POST,
+            "/v1/sandboxes",
+            Some(token),
+            Some(json!({"source": {"kind": "boot", "template": "base"}})),
+        )
+    };
+    let first = create(OTHER_TOKEN).await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.body);
+    let second = create(OTHER_TOKEN).await;
+    assert_eq!(second.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(second.body["code"], "rate_limited");
+    assert_eq!(second.header("retry-after"), Some("10"));
+    assert_eq!(second.header("ratelimit-limit"), Some("1"));
+    assert_eq!(cell.placer.requests.lock().len(), 1);
+    // The budget is this tenant's own.
+    let other = create(TENANT_TOKEN).await;
+    assert_eq!(other.status, StatusCode::CREATED, "{}", other.body);
+}
+
 #[tokio::test]
 async fn create_refusals() {
     let cell = Cell::new().await;

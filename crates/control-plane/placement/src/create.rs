@@ -144,13 +144,18 @@ impl Create {
             meanings: &self.request.meanings,
             constraints: &self.request.constraints,
             template_key: self.template_key.as_deref(),
-            refusal: RefusalQuery {
-                shape: self.shape,
-                workload: self.workload,
-                subjects: &self.subjects,
-                holds_image: false,
-            },
+            refusal: self.refusal_query(),
             stock_key: self.stock_key.as_ref(),
+        }
+    }
+
+    /// What of it a node's refusal may be about.
+    pub(crate) fn refusal_query(&self) -> RefusalQuery<'_> {
+        RefusalQuery {
+            shape: self.shape,
+            workload: self.workload,
+            subjects: &self.subjects,
+            holds_image: false,
         }
     }
 }
@@ -216,3 +221,7 @@ pub(crate) fn subjects_of(constraints: &PlacementConstraints) -> Vec<Subject> {
     );
     subjects
 }
+
+#[cfg(test)]
+#[path = "create.test.rs"]
+mod tests;

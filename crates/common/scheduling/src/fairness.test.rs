@@ -168,3 +168,28 @@ fn tenants_file_by_deficit_then_share_then_arrival_then_id() {
     keys.sort();
     assert_eq!(keys, [deep, shallow, low, early, late, tie, met]);
 }
+
+/// A cell that sells none of a resource, or nothing yet, gives nobody a share of it.
+#[test]
+fn a_cell_that_sells_nothing_gives_no_share() {
+    let usage = vector(&[("vcpu", 10)]);
+    let share = FairShare::of(&usage, &ResourceVector::new(), Weight::DEFAULT);
+    assert_eq!(share.dominant(), Ratio::ZERO);
+}
+
+proptest::proptest! {
+    /// The dominant share of what fits in the cell is at most all of it, and none only for
+    /// nothing.
+    #[test]
+    fn the_share_of_what_fits_is_at_most_the_whole(
+        sold in proptest::array::uniform2(1u64..1_000_000),
+        ppm in proptest::array::uniform2(0u64..=1_000_000),
+    ) {
+        let part = |sold: u64, ppm: u64| sold * ppm / 1_000_000;
+        let capacity = vector(&[("memory", sold[0]), ("vcpu", sold[1])]);
+        let usage = vector(&[("memory", part(sold[0], ppm[0])), ("vcpu", part(sold[1], ppm[1]))]);
+        let share = FairShare::of(&usage, &capacity, Weight::DEFAULT);
+        proptest::prop_assert!(share.dominant() <= Ratio::ONE);
+        proptest::prop_assert_eq!(share.dominant() == Ratio::ZERO, usage.is_zero());
+    }
+}

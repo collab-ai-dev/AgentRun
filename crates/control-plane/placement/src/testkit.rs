@@ -58,10 +58,11 @@ impl FedView {
     }
 
     /// Opens a channel to `node`.
-    pub fn attach(&mut self, node: NodeKey, now: UnixMs) {
+    pub fn attach(&mut self, node: NodeKey, now: UnixMs) -> Pulse {
         let pulse = self.view.attach(node.clone(), now);
         self.readers
-            .insert(node.clone(), (FactReader::new(node, 3), pulse));
+            .insert(node.clone(), (FactReader::new(node, 3), pulse.clone()));
+        pulse
     }
 
     /// Reads a payload of `node`'s channel and has the view take it.

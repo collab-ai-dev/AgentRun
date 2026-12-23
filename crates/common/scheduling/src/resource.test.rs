@@ -142,3 +142,49 @@ fn a_bound_rises_to_the_most_of_each_resource() {
     bound.raise_to(&vector(&[("memory", 3), ("disk", 7), ("vcpu", 2)]));
     assert_eq!(bound, vector(&[("vcpu", 5), ("memory", 3), ("disk", 7)]));
 }
+
+#[test]
+fn a_request_fits_what_is_left_beside_what_is_held() {
+    let free = vector(&[("memory", 16), ("vcpu", 8)]);
+    let request = vector(&[("memory", 8), ("vcpu", 2)]);
+    for (request, held, fits) in [
+        (&request, ("vcpu", 6), true),
+        (&request, ("vcpu", 7), false),
+        (&request, ("memory", 16), false),
+        (&request, ("disk", 99), true),
+        (&ResourceVector::new(), ("vcpu", 99), true),
+    ] {
+        let held_vector = vector(&[held]);
+        assert_eq!(request.fits_in_less(&free, &held_vector), fits, "{held:?}");
+    }
+}
+
+#[test]
+fn a_subtraction_leaves_nothing_of_what_was_less() {
+    let left = vector(&[("memory", 4), ("vcpu", 10)]);
+    let taken = vector(&[("disk", 1), ("memory", 9), ("vcpu", 3)]);
+    assert_eq!(left.saturating_sub(&taken), vector(&[("vcpu", 7)]));
+}
+
+proptest::proptest! {
+    /// What is added and taken away again leaves what there was.
+    #[test]
+    fn adding_and_taking_away_changes_nothing(
+        left in proptest::array::uniform4(0u64..1_000_000),
+        more in proptest::array::uniform4(0u64..1_000_000),
+    ) {
+        let of = |quantities: [u64; 4]| {
+            vector(&[
+                ("disk", quantities[0]),
+                ("memory", quantities[1]),
+                ("sandbox", quantities[2]),
+                ("vcpu", quantities[3]),
+            ])
+        };
+        let (left, more) = (of(left), of(more));
+        let mut sum = left.checked_add(&more).unwrap();
+        proptest::prop_assert!(more.fits_in(&sum));
+        sum.checked_sub_assign(&more).unwrap();
+        proptest::prop_assert_eq!(sum, left);
+    }
+}

@@ -73,3 +73,108 @@ fn a_descriptor_is_validated() {
     descriptor.capacity_family.clear();
     assert!(descriptor.validate().is_err());
 }
+
+/// The digest is a contract between processes built apart: worked out here from the canonical
+/// form, outside this crate.
+#[test]
+fn a_descriptor_s_digest_is_the_sha256_of_its_canonical_form() {
+    let vcpu = &standard_catalog().unwrap()[1];
+    let digest: String = vcpu
+        .digest()
+        .unwrap()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(
+        digest,
+        "1f6aa3007268d46fe424db6aa178051dff5dbc78c4269fb9d919748c54d7be1d"
+    );
+}
+
+/// A digest that skipped a field would let two nodes disagree in silence.
+#[test]
+fn every_field_of_a_descriptor_is_in_its_digest() {
+    let vcpu = standard_catalog().unwrap()[1].clone();
+    let changed = [
+        ResourceDescriptor {
+            name: ResourceName::parse("vcpus").unwrap(),
+            ..vcpu.clone()
+        },
+        ResourceDescriptor {
+            unit: ResourceUnit::Count,
+            ..vcpu.clone()
+        },
+        ResourceDescriptor {
+            quantum: 100,
+            ..vcpu.clone()
+        },
+        ResourceDescriptor {
+            capacity_family: "threads".to_owned(),
+            ..vcpu.clone()
+        },
+        ResourceDescriptor {
+            allocation: AllocationModel::IntegralScalar,
+            ..vcpu.clone()
+        },
+        ResourceDescriptor {
+            accounting: AccountingPolicy::ReserveRequest,
+            ..vcpu.clone()
+        },
+    ];
+    let digests: std::collections::BTreeSet<[u8; 32]> = changed
+        .iter()
+        .chain([&vcpu])
+        .map(|descriptor| descriptor.digest().unwrap())
+        .collect();
+    assert_eq!(digests.len(), changed.len() + 1);
+}
+
+/// One physical budget is sold under one name: two would sell it twice.
+#[test]
+fn the_standard_catalog_sells_each_budget_once() {
+    let catalog = standard_catalog().unwrap();
+    let families: std::collections::BTreeSet<&str> = catalog
+        .iter()
+        .map(|descriptor| descriptor.capacity_family.as_str())
+        .collect();
+    assert_eq!(families.len(), catalog.len());
+}
+
+#[test]
+fn a_disagreement_names_its_resource() {
+    let mut catalog = standard_meanings([SANDBOX, VCPU, MEMORY, DISK]).unwrap();
+    catalog.sort();
+    let given = standard_meanings([VCPU, MEMORY]).unwrap();
+    let read = |asked: &[&'static str], given: &[ResourceMeaning]| {
+        disagreement(&catalog, asked.iter().copied(), given).map(str::to_owned)
+    };
+    assert_eq!(read(&[VCPU, MEMORY], &given), None);
+    assert_eq!(read(&[], &[]), None);
+    // One asked for with no meaning, and a meaning of one not asked for.
+    assert_eq!(read(&[VCPU, MEMORY, DISK], &given).as_deref(), Some(DISK));
+    assert_eq!(read(&[VCPU], &given).as_deref(), Some(MEMORY));
+    // One the node reads otherwise, and one it does not sell.
+    let mut other = given.clone();
+    other[1].descriptor_digest[0] ^= 1;
+    assert_eq!(read(&[VCPU, MEMORY], &other).as_deref(), Some(MEMORY));
+    let network = standard_meanings([NATIVE_NETWORK_SLOTS]).unwrap();
+    assert_eq!(
+        read(&[NATIVE_NETWORK_SLOTS], &network).as_deref(),
+        Some(NATIVE_NETWORK_SLOTS)
+    );
+}
+
+/// Two processes that built the catalog apart agree on every meaning, in either direction and
+/// whatever the order each states it in.
+#[test]
+fn catalogs_built_apart_agree() {
+    let sorted = |names: [&str; 5]| {
+        let mut meanings = standard_meanings(names).unwrap();
+        meanings.sort();
+        meanings
+    };
+    let one = sorted([SANDBOX, VCPU, MEMORY, DISK, NATIVE_NETWORK_SLOTS]);
+    let other = sorted([NATIVE_NETWORK_SLOTS, DISK, MEMORY, VCPU, SANDBOX]);
+    assert!(catalog_agrees(&one, &other) && catalog_agrees(&other, &one));
+    assert!(standard_meanings(["gpu"]).unwrap().is_empty());
+}

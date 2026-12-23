@@ -223,6 +223,41 @@ pub fn catalog_agrees(catalog: &[ResourceMeaning], meanings: &[ResourceMeaning])
     })
 }
 
+/// What the standard catalog means by each of the resources `asked`, in their order; one it
+/// does not name is left out.
+pub fn standard_meanings<'a>(
+    asked: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<ResourceMeaning>> {
+    let catalog = standard_catalog()?;
+    asked
+        .into_iter()
+        .filter_map(|name| catalog.iter().find(|known| known.name.as_str() == name))
+        .map(ResourceDescriptor::meaning)
+        .collect()
+}
+
+/// The first resource that `catalog` and the sender of a request read differently, where the
+/// request asks for the resources `asked`: one of another descriptor, one the catalog does not
+/// name, one the sender gave no meaning of, or a meaning of a resource it does not ask for.
+pub fn disagreement<'a>(
+    catalog: &[ResourceMeaning],
+    asked: impl Iterator<Item = &'a str> + Clone,
+    meanings: &'a [ResourceMeaning],
+) -> Option<&'a str> {
+    let unnamed = asked
+        .clone()
+        .find(|name| !meanings.iter().any(|given| given.name.as_str() == *name));
+    unnamed.or_else(|| {
+        meanings
+            .iter()
+            .find(|given| {
+                !catalog_agrees(catalog, std::slice::from_ref(given))
+                    || !asked.clone().any(|name| name == given.name.as_str())
+            })
+            .map(|given| given.name.as_str())
+    })
+}
+
 #[cfg(test)]
 #[path = "catalog.test.rs"]
 mod tests;

@@ -125,6 +125,7 @@ fn ranks(args: &ThreadsArgs, raced: &mut Vec<Raced>) -> Result<()> {
             let work = |thread: usize, round: usize| {
                 let operation = operation(round * threads + thread);
                 let probe = Probe {
+                    look: 0,
                     demand: creates.demand(operation),
                     tried: &tried,
                     carried: &[],

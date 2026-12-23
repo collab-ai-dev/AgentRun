@@ -132,8 +132,10 @@ pub enum Reports {
 }
 
 /// How long a replica's engine holds its state, in microseconds. What arrives meanwhile waits:
-/// with none of it a replica is infinitely fast, and no queue ever grows.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// with none of it a replica is infinitely fast, and no queue ever grows. The defaults are what
+/// the engine takes on a laptop's core: a round of one create 4 to 5 us, and 22 us a create at
+/// 5,000 creates a second, whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ServiceTime {
     /// A turn.
     pub turn_us: u64,
@@ -143,6 +145,17 @@ pub struct ServiceTime {
     pub create_us: u64,
     /// Each state of a node.
     pub report_us: u64,
+}
+
+impl Default for ServiceTime {
+    fn default() -> Self {
+        ServiceTime {
+            turn_us: 5,
+            answer_us: 3,
+            create_us: 10,
+            report_us: 3,
+        }
+    }
 }
 
 /// How often a fault starts and how long it lasts.

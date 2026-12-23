@@ -1861,6 +1861,18 @@ fn native_network(cell: &Cell, at: usize) -> bool {
     cell.nodes[at].configuration.network.native.enabled
 }
 
+/// What the standard catalog means by each of `entries`, as every sender states it.
+fn meanings(
+    entries: &[agentrun_fact_wire::node::v1::ResourceEntry],
+) -> Result<Vec<agentrun_placement_wire::placement::v1::ResourceMeaning>, String> {
+    let names = entries.iter().map(|entry| entry.name.as_str());
+    let meanings = agentrun_scheduling::standard_meanings(names).ctx("the resources' meanings")?;
+    Ok(meanings
+        .iter()
+        .map(agentrun_placement_wire::convert::wire_meaning)
+        .collect())
+}
+
 /// A direct create of the test template, as an API server builds it.
 pub(crate) fn try_create(
     cell: &Cell,
@@ -1891,6 +1903,8 @@ pub(crate) fn try_create(
         "archive_target": "none"
     });
     crate::raw::conforms::<agentrun_internal_api::models::NodeWorkload>(&workload, "workload")?;
+    let entries = shape(native_network(cell, at));
+    let meanings = meanings(&entries)?;
     Ok(agentrun_placement_wire::placement::v1::TryCreateRequest {
         version: None,
         operation_id: operation.to_string(),
@@ -1899,12 +1913,10 @@ pub(crate) fn try_create(
         generation: 1,
         not_after_unix_ms: 0,
         domain_id: "default".to_owned(),
-        resource_request: Some(facts::ResourceVector {
-            entries: shape(native_network(cell, at)),
-        }),
+        resource_request: Some(facts::ResourceVector { entries }),
         // Canonical JSON: the map's keys are sorted, nothing insignificant is written.
         workload: serde_json::to_vec(&workload).ctx("the workload")?,
-        meanings: Vec::new(),
+        meanings,
         constraints: None,
         scheduler_instance_id: agentrun_identity::SchedulerInstanceId::new_v7().to_string(),
         budget_ms: 20_000,
@@ -3690,22 +3702,22 @@ impl PlacementChannel {
         operation: agentrun_identity::OperationId,
         generation: u64,
         tenant: agentrun_identity::TenantId,
-    ) -> agentrun_placement_wire::placement::v1::WaitTicket {
+    ) -> Result<agentrun_placement_wire::placement::v1::WaitTicket, String> {
         use agentrun_fact_wire::node::v1 as facts;
-        agentrun_placement_wire::placement::v1::WaitTicket {
+        let entries = shape(self.native);
+        Ok(agentrun_placement_wire::placement::v1::WaitTicket {
+            meanings: meanings(&entries)?,
             ticket_id: agentrun_identity::Uuid::now_v7().to_string(),
             operation_id: operation.to_string(),
             node_id: self.node_id.clone(),
             instance_uid: self.instance_uid.clone(),
             scheduler_instance_id: self.scheduler.clone(),
-            resource_request: Some(facts::ResourceVector {
-                entries: shape(self.native),
-            }),
+            resource_request: Some(facts::ResourceVector { entries }),
             generation,
             domain_id: "default".to_owned(),
             tenant_id: tenant.to_string(),
             ..Default::default()
-        }
+        })
     }
 }
 
@@ -3725,7 +3737,7 @@ fn v14() -> Outcome {
     cell.block_on(async {
         let mut channel = PlacementChannel::open(&cell, 0).await?;
         let operation = agentrun_identity::OperationId::new_create();
-        let ticket = channel.ticket(operation, 1, tenant);
+        let ticket = channel.ticket(operation, 1, tenant)?;
         channel.send(Send::EnqueueTicket(ticket)).await?;
         let Node::TicketAck(_) = channel.event().await? else {
             return Err("the ticket is not acknowledged".to_owned());
@@ -3756,7 +3768,7 @@ fn v14() -> Outcome {
                 && ended.operation_id == o1.operation_id,
             "o1's expiry ends its ticket as {ended:?}"
         );
-        let ticket = channel.ticket(operation, 1, tenant);
+        let ticket = channel.ticket(operation, 1, tenant)?;
         channel.send(Send::EnqueueTicket(ticket)).await?;
         let o2 = loop {
             match channel.event().await? {
@@ -3798,6 +3810,7 @@ fn v14() -> Outcome {
                 version: None,
                 offer: Some(o2.clone()),
                 resource_request: create.resource_request.clone(),
+                meanings: create.meanings.clone(),
                 workload: create.workload.clone(),
                 scheduler_instance_id: channel.scheduler.clone(),
                 budget_ms: create.budget_ms,
@@ -3836,7 +3849,7 @@ fn v14() -> Outcome {
 
         // The variant: a ticket of generation 2 replaces the live offer of generation 1.
         let operation = agentrun_identity::OperationId::new_create();
-        let ticket = channel.ticket(operation, 1, tenant);
+        let ticket = channel.ticket(operation, 1, tenant)?;
         channel.send(Send::EnqueueTicket(ticket)).await?;
         let Node::TicketAck(_) = channel.event().await? else {
             return Err("the variant's ticket is not acknowledged".to_owned());
@@ -3844,7 +3857,7 @@ fn v14() -> Outcome {
         let Node::ReadyOffer(old) = channel.event().await? else {
             return Err("the variant's ticket is not offered".to_owned());
         };
-        let ticket = channel.ticket(operation, 2, tenant);
+        let ticket = channel.ticket(operation, 2, tenant)?;
         channel.send(Send::EnqueueTicket(ticket)).await?;
         let mut superseded = false;
         let mut acknowledged = false;
@@ -3890,6 +3903,7 @@ fn v14() -> Outcome {
                 version: None,
                 offer: Some(old),
                 resource_request: create.resource_request.clone(),
+                meanings: create.meanings.clone(),
                 workload: create.workload.clone(),
                 scheduler_instance_id: channel.scheduler.clone(),
                 budget_ms: create.budget_ms,
@@ -3905,7 +3919,7 @@ fn v14() -> Outcome {
             rejection_code(&reply) == "REJECTION_CODE_OFFER_INVALID_OR_EXPIRED",
             "the redeem of the old offer answers {reply:?}"
         );
-        let ticket = channel.ticket(operation, 1, tenant);
+        let ticket = channel.ticket(operation, 1, tenant)?;
         channel.send(Send::EnqueueTicket(ticket)).await?;
         match channel.event().await? {
             Node::TicketRejected(rejected) => ensure!(

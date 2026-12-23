@@ -91,6 +91,18 @@ fn the_rules_of_a_start_refuse() {
             "rate",
         ),
         (
+            MINIMAL.replace("auth_epoch = 1", "auth_epoch = 1\n[tenants.rate_limits]\nlist = { rate = 1, burst = 0 }"),
+            "burst",
+        ),
+        (
+            MINIMAL.replace("auth_epoch = 1", "auth_epoch = 1\n[tenants.rate_limits]\nlist = { rate = 1, period_secs = 3601 }"),
+            "period",
+        ),
+        (
+            MINIMAL.replace("auth_epoch = 1", "auth_epoch = 1\n[tenants.rate_limits]\ncreates = { rate = 1 }"),
+            "a group that is none",
+        ),
+        (
             MINIMAL.replace("auth_epoch = 1", "auth_epoch = 1\n[tenants.rate_limits]\npause_per_sandbox = { limit = 1, period_secs = 0 }"),
             "pause",
         ),

@@ -188,6 +188,16 @@ fn resources() -> facts::ResourceVector {
     }
 }
 
+/// What the standard catalog means by each of `resources`.
+fn meanings(resources: &facts::ResourceVector) -> Vec<wire::ResourceMeaning> {
+    let names = resources.entries.iter().map(|entry| entry.name.as_str());
+    agentrun_scheduling::standard_meanings(names)
+        .unwrap()
+        .iter()
+        .map(agentrun_placement_wire::convert::wire_meaning)
+        .collect()
+}
+
 fn try_create(node: &TestNode, operation: &OperationId, scheduler: &str) -> wire::TryCreateRequest {
     wire::TryCreateRequest {
         version: Some(V1),
@@ -199,7 +209,7 @@ fn try_create(node: &TestNode, operation: &OperationId, scheduler: &str) -> wire
         domain_id: String::new(),
         resource_request: Some(resources()),
         workload: workload(),
-        meanings: Vec::new(),
+        meanings: meanings(&resources()),
         constraints: None,
         scheduler_instance_id: scheduler.to_owned(),
         budget_ms: 5_000,
@@ -613,6 +623,7 @@ async fn a_ticket_is_offered_and_its_create_redeems_the_offer() {
         instance_uid: node.instance().to_string(),
         scheduler_instance_id: scheduler.to_owned(),
         resource_request: Some(resources()),
+        meanings: meanings(&resources()),
         generation: 1,
         tenant_id: tenant().to_string(),
         ..wire::WaitTicket::default()
@@ -656,6 +667,7 @@ async fn a_ticket_is_offered_and_its_create_redeems_the_offer() {
                 ..offer.clone()
             }),
             resource_request: Some(resources()),
+            meanings: meanings(&resources()),
             workload: workload(),
             scheduler_instance_id: replica.clone(),
             budget_ms: 5_000,
@@ -678,6 +690,7 @@ async fn a_ticket_is_offered_and_its_create_redeems_the_offer() {
             version: Some(V1),
             offer: Some(offer.clone()),
             resource_request: Some(resources()),
+            meanings: meanings(&resources()),
             workload: workload(),
             scheduler_instance_id: replica.clone(),
             budget_ms: 5_000,
@@ -792,6 +805,7 @@ async fn a_networked_create_redeems_its_offer(native_network: bool) {
                 instance_uid: node.instance().to_string(),
                 scheduler_instance_id: replica.clone(),
                 resource_request: Some(networked.clone()),
+                meanings: meanings(&networked),
                 generation: 1,
                 tenant_id: tenant().to_string(),
                 ..wire::WaitTicket::default()
@@ -808,6 +822,7 @@ async fn a_networked_create_redeems_its_offer(native_network: bool) {
         .create_with_offer(authorized(wire::CreateWithOfferRequest {
             version: Some(V1),
             offer: Some(offer),
+            meanings: meanings(&networked),
             resource_request: Some(networked),
             workload: workload(),
             scheduler_instance_id: replica.clone(),
@@ -854,6 +869,7 @@ async fn a_cancelled_ticket_ends_and_its_offer_s_room_goes_back() {
                 instance_uid: node.instance().to_string(),
                 scheduler_instance_id: replica.clone(),
                 resource_request: Some(resources()),
+                meanings: meanings(&resources()),
                 generation: 1,
                 tenant_id: tenant().to_string(),
                 ..wire::WaitTicket::default()
@@ -1109,14 +1125,38 @@ async fn what_the_node_is_not_refuses_a_create_and_a_ticket_with_its_subject() {
 
     // A replica that reads a resource differently.
     let mut foreign = try_create(&node, &operation(), &replica);
-    foreign.meanings = vec![wire::ResourceMeaning {
-        name: "vcpu".to_owned(),
-        descriptor_digest: vec![7; 32],
-    }];
-    assert_eq!(
-        rejection(&create(&node, foreign).await).0,
-        wire::RejectionCode::CatalogIncompatible
-    );
+    for meaning in &mut foreign.meanings {
+        if meaning.name == "vcpu" {
+            meaning.descriptor_digest = vec![7; 32];
+        }
+    }
+    // One that says nothing of a resource it asks for, and one that means a resource it does not
+    // ask for.
+    let mut silent = try_create(&node, &operation(), &replica);
+    silent.meanings.retain(|meaning| meaning.name != "memory");
+    let mut wider = try_create(&node, &operation(), &replica);
+    wider.meanings = meanings(&facts::ResourceVector {
+        entries: resources()
+            .entries
+            .into_iter()
+            .chain([facts::ResourceEntry {
+                name: "native_network_slots".to_owned(),
+                quantity: 1,
+            }])
+            .collect(),
+    });
+    for (request, resource) in [
+        (foreign, "vcpu"),
+        (silent, "memory"),
+        (wider, "native_network_slots"),
+    ] {
+        let reply = create(&node, request).await;
+        assert_eq!(
+            rejection(&reply).0,
+            wire::RejectionCode::CatalogIncompatible
+        );
+        assert!(format!("{reply:?}").contains(resource), "{reply:?}");
+    }
     assert!(node.engine().ledger_view().used().unwrap().is_zero());
 }
 
@@ -1232,6 +1272,7 @@ fn ticket(node: &TestNode, scheduler: &str, operation: &OperationId) -> wire::Wa
         instance_uid: node.instance().to_string(),
         scheduler_instance_id: scheduler.to_owned(),
         resource_request: Some(resources()),
+        meanings: meanings(&resources()),
         generation: 1,
         tenant_id: tenant().to_string(),
         ..wire::WaitTicket::default()
@@ -1262,6 +1303,7 @@ fn redeeming(offer: &wire::ReadyOffer, replica: &str) -> wire::CreateWithOfferRe
         version: Some(V1),
         offer: Some(offer.clone()),
         resource_request: Some(resources()),
+        meanings: meanings(&resources()),
         workload: workload(),
         scheduler_instance_id: replica.to_owned(),
         budget_ms: 5_000,

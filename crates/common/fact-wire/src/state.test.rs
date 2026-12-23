@@ -415,3 +415,116 @@ fn the_scheduler_checks_catch_inconsistent_reports() {
         Some("the tenants do not hold what the totals commit")
     );
 }
+
+/// What a node sells bounds what it holds, what it offers, and both together.
+#[test]
+fn a_node_holds_and_offers_no_more_than_it_sells() {
+    let catalog = catalog();
+    let allocatable = held(&[(SANDBOX, 100), (VCPU, 64_000), (MEMORY, 256)]);
+    let read = |committed: u64, offered: u64| {
+        let mut state = NodeState::new();
+        let held = [(MEMORY, committed)];
+        let report = full_report(1, 1, &[(0, tenant(0), &held)], &[(MEMORY, offered)]);
+        applied(
+            state
+                .apply(&report, &catalog, &mut Dictionaries::default())
+                .unwrap(),
+        );
+        state.check(&allocatable)
+    };
+    assert_eq!(read(200, 56), None);
+    assert!(read(257, 0).is_some());
+    assert!(read(1, 257).is_some());
+    assert!(read(200, 57).is_some());
+}
+
+/// A tenant's holding of a resource the node does not sell cannot be charged: it ends the
+/// stream, and is not dropped in silence.
+#[test]
+fn a_holding_of_an_unnamed_resource_ends_the_stream() {
+    let mut report = full_report(1, 1, &[(0, tenant(0), &[(MEMORY, 1)])], &[]);
+    let upserts = &mut report.tenants.as_mut().unwrap().upserts;
+    upserts[0].held = Some(occupancy(&[(17, 1)]));
+    let applied = NodeState::new().apply(&report, &catalog(), &mut Dictionaries::default());
+    assert!(applied.is_err());
+}
+
+/// Stock and holdings a report leaves out were not read: what was read last stays. Whole
+/// sections with nothing in them say that nothing is there.
+#[test]
+fn a_section_left_out_is_not_an_empty_one() {
+    let catalog = catalog();
+    let mut dictionaries = Dictionaries::default();
+    let mut state = NodeState::new();
+    let stated = |state_seq| {
+        let mut report = full_report(state_seq, 1, &[], &[]);
+        report.tenant_dict = vec![facts::TenantDictEntry {
+            ordinal: 0,
+            tenant_id: tenant(0).to_string(),
+        }];
+        report.warm_keys_reset = true;
+        report.warm_keys = vec![facts::WarmKeyDictEntry {
+            ordinal: 0,
+            key: "k1".to_owned(),
+        }];
+        report
+    };
+    let mut report = stated(1);
+    let readiness = crate::digest::readiness_byte(true, false, false, false, false, false);
+    report.holdings = Some(facts::HoldingsSection {
+        revision: 1,
+        upserts: vec![facts::TemplateHolding {
+            template: "aaaaaaaa/base@1".to_owned(),
+            identity_digest: "sha256:ab".to_owned(),
+            head: true,
+            ..facts::TemplateHolding::default()
+        }],
+        removed: Vec::new(),
+        digest: crate::digest::holding_entry_hash("aaaaaaaa/base@1", "sha256:ab", readiness),
+    });
+    report.warm = Some(facts::WarmSection {
+        upserts: vec![facts::WarmStockEntry {
+            tenant_ordinal: 0,
+            key_ordinal: 0,
+            ready: 3,
+            creating: 0,
+            oldest_ready_age_secs: None,
+        }],
+        removed: Vec::new(),
+        digest: test_support::warm_digest(&[(&tenant(0).to_string(), "k1", 3, 0, None)]),
+    });
+    applied(state.apply(&report, &catalog, &mut dictionaries).unwrap());
+    let before = state.clone();
+    applied(
+        state
+            .apply(&change(2, 1), &catalog, &mut dictionaries)
+            .unwrap(),
+    );
+    assert_eq!(state.holdings().unwrap().templates.len(), 1);
+    assert_eq!(state.warm().len(), 1);
+    // Nothing moved, so nothing was copied.
+    assert!(state.warm().is(before.warm()));
+
+    // Another report of the same room says that the stock went.
+    let mut report = change(3, 2);
+    report.warm = Some(facts::WarmSection {
+        upserts: Vec::new(),
+        removed: vec![facts::WarmStockRef {
+            tenant_ordinal: 0,
+            key_ordinal: 0,
+        }],
+        digest: 0,
+    });
+    applied(state.apply(&report, &catalog, &mut dictionaries).unwrap());
+    assert_eq!(state.warm().len(), 0);
+    assert_eq!(before.warm().len(), 1, "a reader keeps what it read");
+    // A whole report states both sections, empty.
+    let mut report = stated(4);
+    report.holdings = Some(facts::HoldingsSection {
+        revision: 2,
+        ..facts::HoldingsSection::default()
+    });
+    report.warm = Some(facts::WarmSection::default());
+    applied(state.apply(&report, &catalog, &mut dictionaries).unwrap());
+    assert!(state.holdings().unwrap().templates.is_empty());
+}

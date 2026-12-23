@@ -49,18 +49,18 @@ pub use acquisition::{
     CENSUS_NODES, CENSUS_WHOLE_BELOW_FEASIBLE, CENSUS_WHOLE_BELOW_IMMEDIATE, Census, HIGH_HOLD_MS,
     HOLDERS_WITHIN, LARGE_WITHIN, MAX_TRACKED_SHAPES, Mechanism, MechanismInput, Need, Pressure,
     RECOVERY_HOLD_MS, RECOVERY_OBSERVATIONS, REFUSAL_WEIGHT_PPM, Reach, SHAPE_IDLE_MS,
-    ShapePressure, Signals, mechanism, reach,
+    ShapePressure, Signals, TICKETS_WITHIN, mechanism, reach,
 };
 pub use analysis::{
     Assessment, BestOf, CreateDemand, Holding, HoldingFlags, HostMemory, Infeasibility,
     LOCALITY_BUCKET_LIMIT, MountProvider, NodeContext, NodeSnapshot, NodeTraits, RestoreFormat,
-    SampleWalk, Selection, Selector, StockKey, Unmet, WarmStock, assess, fill_rank,
+    SampleWalk, Selection, Selector, StockKey, Unmet, WarmStock, assess, fill_rank, no_room_rank,
     ranks_whole_list, settled_by_traits, shape_digest, spread_places, unmet_constraint,
     unmet_trait, workload_digest,
 };
 pub use catalog::{
     AccountingPolicy, AllocationModel, CATALOG_PROFILE_REVISION, MIB, ResourceDescriptor,
-    ResourceUnit, catalog_agrees, standard_catalog,
+    ResourceUnit, catalog_agrees, disagreement, standard_catalog, standard_meanings,
 };
 pub use drr::{DeficitRoundRobin, DrrItem, Served};
 pub use evidence::{Answer, FaultEntry, MAX_SUBJECT_SCORES, TAKE_BUSY_RETRY_AFTER_MS};
@@ -101,9 +101,9 @@ pub use ticket::{
     WaitTicketParts,
 };
 pub use turn::{
-    DEFAULT_ROUND_INTERVAL_MS, FORGET_TERMINAL_AFTER_MS, MAX_ANSWERS_PER_TURN,
-    MAX_COMMANDS_PER_TURN, MAX_WAITING_RESULTS, NODE_MAILBOX_CAPACITY, QUEUE_LOAD_LIMIT,
-    READINESS_ROUND_INTERVALS, RECONCILE_PER_ROUND, Round, RoundStep, Turn, Wake, engine_ready,
+    DEFAULT_ROUND_INTERVAL_MS, FORGET_TERMINAL_AFTER_MS, MAX_ANSWERS_PER_TURN, MAX_WAITING_RESULTS,
+    NODE_MAILBOX_CAPACITY, QUEUE_LOAD_LIMIT, READINESS_ROUND_INTERVALS, RECONCILE_PER_ROUND, Round,
+    RoundStep, Turn, Wake, engine_ready,
 };
 pub use value::{
     DomainId, MAX_DOMAIN_ID_LEN, MAX_WARM_KEY_TEXT_LEN, NodeKey, UnixMs, WarmKey, WarmKeyText,

@@ -72,6 +72,8 @@ pub enum OnTicket {
     Reject(wire::RejectionCode),
     /// Acknowledge it and never offer.
     Hold,
+    /// Answer it with the create the node committed for it, ready, after the delay.
+    Commit(Duration),
 }
 
 /// What a fake node saw.
@@ -457,6 +459,13 @@ impl NodePlacement for FakeNode {
                                     },
                                 ))
                                 .await;
+                            }
+                            OnTicket::Commit(delay) => {
+                                tokio::time::sleep(delay).await;
+                                let sandbox = idle_stock();
+                                let reply = accepted(&ticket.operation_id, true, &sandbox);
+                                node.push(wire::node_frame::Payload::TicketCommitted(reply))
+                                    .await;
                             }
                             OnTicket::Hold => {
                                 node.push(wire::node_frame::Payload::TicketAck(wire::TicketAck {

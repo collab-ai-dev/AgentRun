@@ -48,6 +48,9 @@ pub struct Probe<'a> {
     pub tried: &'a BTreeSet<NodeKey>,
     /// The subjects whose fault scores the create carries.
     pub carried: &'a [Subject],
+    /// Which look of the create it is: each walks the list in another order, so that a create that
+    /// found no room comes by nodes it has not seen.
+    pub look: u64,
     /// Of the stock it builds, what takes left each node short of since its last report.
     pub taken: Option<&'a AHashMap<NodeKey, u64>>,
 }
@@ -107,6 +110,12 @@ struct Walk<'a> {
 }
 
 impl Walk<'_> {
+    /// The walk of one of the two lists of `len` nodes a look goes through.
+    fn walk(&self, list: u64, len: usize) -> SampleWalk {
+        let salt = self.probe.look.wrapping_mul(2).wrapping_add(list);
+        SampleWalk::new(&self.probe.demand.operation, salt, len)
+    }
+
     fn look(&mut self, place: usize) {
         let node = &self.nodes[place];
         self.looked += 1;
@@ -125,15 +134,12 @@ impl Walk<'_> {
             return visited;
         };
         let holders = self.nodes.holders(template);
-        for step in SampleWalk::new(&self.probe.demand.operation, 1, holders.len()) {
-            let found = match reach.need {
-                Need::Static => self.selector.usable_found(),
-                Need::Immediate | Need::ImmediateWithin(_) if visited.len() >= HOLDERS_WITHIN => {
-                    break;
-                }
-                Need::Immediate | Need::ImmediateWithin(_) => self.selector.immediate_found(),
+        for step in self.walk(1, holders.len()) {
+            let most = match reach.need {
+                Need::Immediate => HOLDERS_WITHIN,
+                Need::ImmediateWithin(most) => most,
             };
-            if found >= reach.count {
+            if visited.len() >= most || self.selector.immediate_found() >= reach.count {
                 break;
             }
             if let Some(place) = holders.place(step) {
@@ -150,12 +156,11 @@ impl Walk<'_> {
         let usable_before = self.selector.usable_found();
         let immediate_before = self.selector.immediate_found();
         let looked_before = self.looked;
-        for place in SampleWalk::new(&self.probe.demand.operation, 0, self.nodes.len()) {
+        for place in self.walk(0, self.nodes.len()) {
             let usable = self.selector.usable_found() - usable_before;
             let immediate = self.selector.immediate_found() - immediate_before;
             let looked = self.looked - looked_before;
             let served = match reach.need {
-                Need::Static => true,
                 Need::Immediate => immediate >= reach.count,
                 Need::ImmediateWithin(most) => immediate >= reach.count || looked >= most,
             };

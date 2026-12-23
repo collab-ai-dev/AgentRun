@@ -39,6 +39,9 @@ struct Fixture {
     stock: Option<StockKey>,
     tried: BTreeSet<NodeKey>,
     pressure: Pressure,
+    /// The vCPUs asked for: more than 32 are a large create.
+    vcpus: u32,
+    look: u64,
 }
 
 impl Fixture {
@@ -69,6 +72,8 @@ impl Fixture {
             stock: None,
             tried: BTreeSet::new(),
             pressure: Pressure::Low,
+            vcpus: 1,
+            look: 1,
         }
     }
 
@@ -116,6 +121,7 @@ impl Fixture {
 
     fn run_on(&self, list: &NodeList, op: u64) -> Sample {
         let probe = Probe {
+            look: self.look,
             demand: self.demand(op),
             tried: &self.tried,
             carried: &[],
@@ -127,7 +133,7 @@ impl Fixture {
             settings: &self.settings,
             now: UnixMs(1),
         };
-        let reach = reach(self.pressure, 1, 64, &self.settings);
+        let reach = reach(self.pressure, self.vcpus, 64, &self.settings);
         sample(list, &probe, &lookup, reach, AttemptSummary::default())
     }
 
@@ -192,9 +198,19 @@ fn a_create_that_leaves_tickets_does_not_read_a_full_cell_whole() {
     assert!(Signals::of(&census, 0).danger());
     fixture.pressure = Pressure::High;
     let sample = fixture.run(2);
-    assert_eq!((sample.looked, sample.end), (4, WalkEnd::Found));
+    let within = agentrun_scheduling::TICKETS_WITHIN;
+    assert_eq!((sample.looked, sample.end), (within, WalkEnd::Found));
     let (now, ever) = candidates(&sample);
-    assert_eq!((now.len(), ever.len()), (0, 4));
+    assert_eq!((now.len(), ever.len()), (0, 8));
+    // Of the nodes looked at, the few with room are the first a ticket goes to.
+    for place in (0..5_000).step_by(16) {
+        fixture.nodes[place].free = memory(64);
+    }
+    let roomy = immediate(&fixture.run(2));
+    assert!(!roomy.is_empty() && roomy.iter().all(|place| place % 16 == 0));
+    for place in (0..5_000).step_by(16) {
+        fixture.nodes[place].free = memory(0);
+    }
     // Without tickets only room helps it: whether there is any is worth every node.
     fixture.settings.offers_enabled = false;
     let sample = fixture.run(2);
@@ -336,8 +352,12 @@ fn a_sample_applies_every_filter_a_whole_pass_does() {
             subject: None,
             holdings_revision: 0,
         },
-        ShapeDigest([0; 16]),
-        WorkloadDigest([0; 16]),
+        &agentrun_scheduling::RefusalQuery {
+            shape: ShapeDigest([0; 16]),
+            workload: WorkloadDigest([0; 16]),
+            subjects: &[],
+            holds_image: false,
+        },
         fixture.nodes[0].revisions(),
         UnixMs(0),
     );
@@ -657,4 +677,30 @@ fn a_build_of_stock_reads_every_node_and_goes_where_its_key_is_shortest() {
     let sample = fixture.run(1);
     assert_eq!((sample.looked, sample.end), (100, WalkEnd::Whole));
     assert_eq!(immediate(&sample)[0], 42);
+}
+
+/// A large create that waits again sees other nodes than before, and leaves its tickets with
+/// those of them that lack least.
+#[test]
+fn each_look_of_a_large_create_is_at_other_nodes_and_takes_the_nearest_to_room() {
+    let mut fixture = Fixture::new(2_000, 256);
+    fixture.vcpus = 64;
+    fixture.request = memory(128);
+    for (place, node) in fixture.nodes.iter_mut().enumerate() {
+        node.free = memory(place as u64 % 64);
+    }
+    let mut seen = BTreeSet::new();
+    for look in 1..=3 {
+        fixture.look = look;
+        let sample = fixture.run(7);
+        assert_eq!(sample.looked, agentrun_scheduling::LARGE_WITHIN);
+        let (immediate, feasible) = candidates(&sample);
+        assert!(immediate.is_empty());
+        assert_eq!(feasible.len(), 8);
+        for place in feasible {
+            assert!(place % 64 >= 58, "{} free where 63 are", place % 64);
+            seen.insert(place);
+        }
+    }
+    assert!(seen.len() >= 20, "{} nodes in three looks", seen.len());
 }

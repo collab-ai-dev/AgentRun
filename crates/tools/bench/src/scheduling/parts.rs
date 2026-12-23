@@ -327,6 +327,7 @@ fn size(nodes: usize, args: &PartsArgs) -> Result<Sized> {
     }
     let choose = |list: &NodeList, lookup: &Lookup<'_>, pressure: Pressure, round: usize| {
         let probe = Probe {
+            look: 0,
             demand: creates.demand(operation(round)),
             tried: &tried,
             carried: &[],
@@ -359,6 +360,7 @@ fn size(nodes: usize, args: &PartsArgs) -> Result<Sized> {
     let clear = lookup(&board, &claims);
     let whole = timed(rounds.div_ceil(10), |round| {
         let probe = Probe {
+            look: 0,
             demand: creates.demand(operation(round)),
             tried: &tried,
             carried: &[],
@@ -449,6 +451,7 @@ fn size(nodes: usize, args: &PartsArgs) -> Result<Sized> {
     let seen = lookup(&board, &burst);
     for round in 0..nodes {
         let probe = Probe {
+            look: 0,
             demand: creates.demand(operation(round)),
             tried: &tried,
             carried: &[],

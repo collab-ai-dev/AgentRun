@@ -186,8 +186,12 @@ fn an_inventory_clears_refusal_memory_and_snapshots_are_shared() {
                 subject: None,
                 holdings_revision: 0,
             },
-            agentrun_scheduling::ShapeDigest([0; 16]),
-            agentrun_scheduling::WorkloadDigest([0; 16]),
+            &agentrun_scheduling::RefusalQuery {
+                shape: agentrun_scheduling::ShapeDigest([0; 16]),
+                workload: agentrun_scheduling::WorkloadDigest([0; 16]),
+                subjects: &[],
+                holds_image: false,
+            },
             first[0].revisions(),
             UnixMs(0),
         );
@@ -731,4 +735,121 @@ fn a_cell_names_each_tenant_whose_holdings_moved_once() {
         moved(&mut view),
         BTreeMap::from([(tenant(0), 0), (tenant(1), 2)])
     );
+}
+
+/// The totals are the sums of every live node's, by tenant; a node that said nothing yet is no
+/// part of them, and one that left takes its own away.
+#[test]
+fn the_totals_of_a_cell_are_the_sums_of_its_reports() {
+    let mut view = view();
+    let nodes = [key("node-a", 1), key("node-b", 1), key("node-c", 1)];
+    view.set_membership(members(&nodes));
+    let holds = |sandboxes| full_report(1, 1, &[(0, tenant(0), &[(SANDBOX, sandboxes)])], &[]);
+    open(&mut view, &nodes[0], holds(3), UnixMs(0));
+    open(&mut view, &nodes[1], holds(4), UnixMs(0));
+    view.attach(nodes[2].clone(), UnixMs(0));
+    assert_eq!(view.live_nodes(), 2);
+    assert_eq!(view.totals().capacity.get("sandbox"), 200);
+    assert_eq!(view.totals().usage[&tenant(0)].get("sandbox"), 7);
+    assert_eq!(view.totals().usage.get(&tenant(1)), None);
+    view.detach(&nodes[0]);
+    assert_eq!(view.live_nodes(), 1);
+    assert_eq!(view.totals().capacity.get("sandbox"), 100);
+    assert_eq!(view.totals().usage[&tenant(0)].get("sandbox"), 4);
+}
+
+/// Everything a take or a restore reads of a node reaches its entry in the list.
+#[test]
+fn a_node_s_entry_says_what_it_last_reported() {
+    use agentrun_scheduling::{PressureLevel, WarmKeyText};
+    let mut view = view();
+    let a = key("node-a", 1);
+    view.set_membership(members(std::slice::from_ref(&a)));
+    view.attach(a.clone(), UnixMs(0));
+    let mut inventory = testkit::inventory("node-a", 1);
+    inventory.cpu.as_mut().unwrap().qualified_templates = vec!["t2".to_owned(), "t9".to_owned()];
+    view.apply(&a, &FactPayload::inventory(inventory), UnixMs(0))
+        .unwrap();
+    let report = |state_seq, ready, elevated| {
+        let FactPayload::State(report) = testkit::stock_report(state_seq, 0, "k1", ready) else {
+            unreachable!("a state");
+        };
+        let mut report = facts::StateReport::clone(&report);
+        let host = report.host.as_mut().unwrap();
+        host.traffic_degraded = elevated;
+        if elevated {
+            host.pressure = facts::Pressure::Elevated as i32;
+        }
+        FactPayload::state(report)
+    };
+    view.apply(&a, &report(1, 2, true), UnixMs(1_000)).unwrap();
+    let entry = Arc::clone(&view.nodes()[0]);
+    assert_eq!(entry.traits.cpu_templates, ["t2", "t9"]);
+    assert_eq!(entry.pressure, PressureLevel::Elevated);
+    assert!(entry.traffic_degraded && entry.placeable);
+    let stock = (tenant(0), WarmKeyText::parse("k1").unwrap());
+    assert_eq!(entry.warm_stock.get(&stock).unwrap().ready, 2);
+    // The next report replaces it, and leaves what was handed out.
+    view.apply(&a, &report(2, 1, false), UnixMs(2_000)).unwrap();
+    let next = &view.nodes()[0];
+    assert_eq!(next.warm_stock.get(&stock).unwrap().ready, 1);
+    assert!(!next.traffic_degraded);
+    assert_eq!(entry.warm_stock.get(&stock).unwrap().ready, 2);
+}
+
+/// Any frame keeps a node, a beat that says nothing new among them: an idle cell does not age
+/// out.
+#[test]
+fn a_node_that_repeats_itself_stays() {
+    let mut view = view();
+    let a = key("node-a", 1);
+    view.set_membership(members(std::slice::from_ref(&a)));
+    open(&mut view, &a, full_report(1, 1, &[], &[]), UnixMs(1_000));
+    view.heard(&a, UnixMs(14_000));
+    view.refresh(UnixMs(15_999));
+    assert!(view.is_live(&a));
+    let beat = facts::StateReport {
+        state_seq: 2,
+        base_seq: 1,
+        beat_seq: 2,
+        ..facts::StateReport::default()
+    };
+    view.apply(&a, &FactPayload::state(beat), UnixMs(28_000))
+        .unwrap();
+    view.refresh(UnixMs(42_999));
+    assert!(view.is_live(&a));
+    view.refresh(UnixMs(43_000));
+    assert!(!view.is_live(&a));
+}
+
+/// The reader of a channel stamps what it hears without the view: a round of any length loses no
+/// node that spoke meanwhile, and still finds the one that did not.
+#[test]
+fn a_view_held_for_twenty_seconds_loses_no_node_that_spoke() {
+    let mut view = view();
+    let nodes: Vec<NodeKey> = (0..4).map(|n| key(&format!("node-{n}"), 1)).collect();
+    view.set_membership(members(&nodes));
+    let mut pulses = Vec::new();
+    for node in &nodes {
+        pulses.push(view.attach(node.clone(), UnixMs(0)));
+        let inventory = testkit::inventory(node.node_id.as_str(), 1);
+        view.apply(node, &FactPayload::inventory(inventory), UnixMs(0))
+            .unwrap();
+        let report = FactPayload::state(full_report(1, 1, &[], &[]));
+        view.apply(node, &report, UnixMs(0)).unwrap();
+    }
+    let round = &mut view;
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for now in (5_000..=20_000).step_by(5_000) {
+                for pulse in &pulses[1..] {
+                    pulse.beat(UnixMs(now));
+                }
+            }
+        });
+    });
+    round.refresh(UnixMs(20_000));
+    let live: Vec<bool> = nodes.iter().map(|node| round.is_live(node)).collect();
+    assert_eq!(live, [false, true, true, true]);
+    assert_eq!(*view.totals(), view.rebuild_totals());
 }

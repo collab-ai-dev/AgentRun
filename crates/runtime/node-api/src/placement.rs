@@ -45,7 +45,7 @@ use agentrun_node_store::{NodeState, SandboxEntry};
 use agentrun_placement_wire::PLACEMENT;
 use agentrun_placement_wire::placement::v1 as wire;
 use agentrun_placement_wire::placement::v1::node_placement_server::NodePlacement;
-use agentrun_scheduling::{NodeSnapshot, Unmet, catalog_agrees, unmet_constraint};
+use agentrun_scheduling::{NodeSnapshot, Unmet, disagreement, unmet_constraint};
 use agentrun_vmm_driver::Driver;
 use ahash::AHashMap;
 use parking_lot::Mutex;
@@ -1422,10 +1422,16 @@ pub(crate) fn judge<D: Driver + 'static>(
         .map(agentrun_placement_wire::convert::meaning)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| Refusal::new(RefusalCode::InvalidRequest, error.to_string()))?;
-    if !catalog_agrees(&traits.traits.catalog, &meanings) {
+    let asked = request
+        .resources
+        .into_iter()
+        .flat_map(|vector| &vector.entries)
+        .filter(|entry| entry.quantity > 0)
+        .map(|entry| entry.name.as_str());
+    if let Some(name) = disagreement(&traits.traits.catalog, asked, &meanings) {
         return refuse(
             RefusalCode::CatalogIncompatible,
-            "a resource the node reads differently".to_owned(),
+            format!("the node and the sender do not read the resource {name} alike"),
         );
     }
     Ok((resources, charge))

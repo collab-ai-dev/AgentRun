@@ -188,3 +188,141 @@ fn bands_are_eighths() {
     assert_eq!(FaultBand::of_level(u32::MAX), FaultBand::WORST);
     assert_eq!(TRIP_AT, LEVEL_ONE * 5 / 8);
 }
+
+/// One thing that happens to a score, or time that passes.
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    Fault,
+    Busy(u64),
+    Success,
+    Wait(u64),
+}
+
+fn steps() -> impl proptest::strategy::Strategy<Value = Vec<Step>> {
+    use proptest::prelude::*;
+    let step = prop_oneof![
+        Just(Step::Fault),
+        (0u64..10_000).prop_map(Step::Busy),
+        Just(Step::Success),
+        (0..4 * HALF_LIFE_MS).prop_map(Step::Wait),
+    ];
+    proptest::collection::vec(step, 1..200)
+}
+
+/// The score after `steps`, and when the last one ended.
+fn after(steps: &[Step]) -> (FaultScore, UnixMs) {
+    let (mut score, mut now) = (FaultScore::clear(), UnixMs(1_000_000));
+    for step in steps {
+        match *step {
+            Step::Fault => score.record(FaultEvent::Fault, now),
+            Step::Busy(retry_after_ms) => score.record(FaultEvent::Busy { retry_after_ms }, now),
+            Step::Success => score.record(FaultEvent::Success, now),
+            Step::Wait(ms) => now = now.plus(ms),
+        }
+    }
+    (score, now)
+}
+
+proptest::proptest! {
+    #[test]
+    fn each_event_moves_the_level_its_own_way_and_below_one(steps in steps()) {
+        for (taken, step) in steps.iter().enumerate() {
+            let (before, now) = after(&steps[..taken]);
+            let (score, _) = after(&steps[..=taken]);
+            let (was, is) = (before.level_at(now), score.level_at(now));
+            proptest::prop_assert!(is < LEVEL_ONE);
+            match step {
+                Step::Fault | Step::Busy(_) => proptest::prop_assert!(is >= was),
+                Step::Success => proptest::prop_assert!(is <= was),
+                Step::Wait(_) => {}
+            }
+        }
+    }
+
+    #[test]
+    fn a_level_only_falls_with_time_and_a_clock_that_goes_back_leaves_it(
+        steps in steps(),
+        waits in proptest::array::uniform2(0..8 * HALF_LIFE_MS),
+        back in 0u64..1_000_000,
+    ) {
+        let (score, now) = after(&steps);
+        let (first, then) = (now.plus(waits[0]), now.plus(waits[0] + waits[1]));
+        proptest::prop_assert!(score.level_at(then) <= score.level_at(first));
+        // Read before its last change, it is what that change left.
+        let changed = score.level_at(score.changed_at);
+        proptest::prop_assert_eq!(
+            score.level_at(UnixMs(score.changed_at.0.saturating_sub(back))),
+            changed
+        );
+    }
+
+    #[test]
+    fn three_half_lives_clear_any_score_that_did_not_trip(steps in steps()) {
+        let (score, now) = after(&steps);
+        // A hold is for a time of its own, and shorter.
+        let later = now.plus(3 * HALF_LIFE_MS);
+        proptest::prop_assert_eq!(score.band_at(later), FaultBand::CLEAR);
+    }
+
+    #[test]
+    fn a_trip_lasts_exactly_as_long_as_its_level(faults in 2usize..8, waits in 0u64..30) {
+        let (score, now) = after(&vec![Step::Fault; faults]);
+        let read = now.plus(waits * HALF_LIFE_MS);
+        proptest::prop_assert_eq!(score.is_tripped_at(read), score.level_at(read) >= NONE_BELOW);
+        proptest::prop_assert!(waits < 6 || !score.is_tripped_at(read));
+    }
+
+    #[test]
+    fn a_node_that_fails_every_other_time_never_trips(flaps in 1usize..64) {
+        let (mut score, now) = (FaultScore::clear(), UnixMs(1_000));
+        for _ in 0..flaps {
+            score.record(FaultEvent::Fault, now);
+            proptest::prop_assert!(!score.is_tripped_at(now));
+            proptest::prop_assert!(score.level_at(now) >= LEVEL_ONE / 2);
+            score.record(FaultEvent::Success, now);
+            proptest::prop_assert_eq!(score.band_at(now), FaultBand::CLEAR);
+        }
+    }
+}
+
+/// `n` faults at one instant leave all but one part in 2 to the `n`.
+#[test]
+fn a_burst_of_faults_has_a_closed_form() {
+    for n in 1u32..=16 {
+        let (score, now) = after(&vec![Step::Fault; n as usize]);
+        let exact = LEVEL_ONE - (LEVEL_ONE >> n);
+        assert!(score.level_at(now).abs_diff(exact) <= n, "{n} faults");
+    }
+}
+
+/// A busy answer holds a score for as long as it said, also once its level is gone.
+#[test]
+fn a_score_is_not_clear_while_a_hold_runs() {
+    let now = UnixMs(1_000);
+    let mut score = FaultScore::clear();
+    score.record(
+        FaultEvent::Busy {
+            retry_after_ms: BUSY_HOLD_MAX_MS,
+        },
+        now,
+    );
+    score.level = 0;
+    let end = now.plus(BUSY_HOLD_MAX_MS);
+    assert!(!score.is_clear_at(UnixMs(end.0 - 1)));
+    assert!(score.is_clear_at(end));
+}
+
+/// A trip that time ended leaves nothing behind: the next one takes two faults again, and then
+/// one trial.
+#[test]
+fn a_trip_that_decayed_away_starts_the_next_from_nothing() {
+    let (mut score, now) = after(&[Step::Fault, Step::Fault]);
+    assert_eq!(score.gate_at(now, false, None), Gate::Trial);
+    let later = now.plus(30_000);
+    assert_eq!(score.gate_at(later, false, None), Gate::Open);
+    score.record(FaultEvent::Fault, later);
+    assert_eq!(score.gate_at(later, false, None), Gate::Open);
+    score.record(FaultEvent::Fault, later);
+    assert_eq!(score.gate_at(later, false, None), Gate::Trial);
+    assert_eq!(score.gate_at(later, true, Some(later)), Gate::Shut);
+}

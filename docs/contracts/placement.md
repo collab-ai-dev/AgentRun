@@ -76,7 +76,7 @@ workers and left 745 and 45 admitted creates settled to nobody; at the bound abo
 | `CreateReply` | `operation_id` and one outcome: `creating` or `ready` (`CreateAccepted`: the node's operation ID, the sandbox ID and the encoded record), `rejected` (`Rejection`), `indeterminate`, `failed` (`CreateFailed`: class and node error code), `no_warm` |
 | `Rejection` | `code`, `phase`, `detail` (for logs, and for the caller's message when the rejection fails the create), optional `subject` with the holdings revision, `retry_after_ms` for busy, `ticket_id` for a refused ticket |
 | `PlacementConstraints` | Pin, CPU templates, a template (a filter only against a node that has published its holdings and lacks it), origins, restore formats, remote memory backends, root realizations, a memory image, agent wire major, required capabilities, `virt`, mount demands per provider, a registered template (rank only: a node that lacks it pulls it) and a memory base (rank only) |
-| `ResourceMeaning` | A resource name and its descriptor digest |
+| `ResourceMeaning` | A resource name and its descriptor digest. A ticket or a create carries one for each resource it asks for and for no other; a node that sells no such resource, or reads one otherwise, refuses it `catalog_incompatible` and names the resource in the detail |
 
 A node holds at most one ticket and one live offer for an operation. A ticket of a lower generation than the operation's is
 refused `stale_generation`; the same ticket sent again is answered as queued again, and another ticket of the same generation is

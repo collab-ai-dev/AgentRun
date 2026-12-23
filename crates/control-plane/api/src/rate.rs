@@ -26,7 +26,7 @@ use crate::metrics::{API_METRICS, DecisionLabel, GroupLabel, ModeLabel, RateLabe
 
 const NANOS_PER_SEC: u64 = 1_000_000_000;
 
-/// The entries a tenant's pause map holds before spent ones are pruned.
+/// The fewest entries a tenant's pause map holds before it drops any.
 pub const PAUSE_PRUNE_AT: usize = 4_096;
 
 /// The groups a budget names, in table order.
@@ -187,22 +187,41 @@ impl Bucket {
     }
 }
 
+/// Where the pause bucket of each sandbox stands.
+#[derive(Debug)]
+struct PauseTats {
+    of: AHashMap<SandboxId, u64>,
+    /// How many entries it holds before it drops those whose budget is full again: twice what the
+    /// last look left, so that a map of sandboxes paused lately is not walked for each pause.
+    prune_at: usize,
+}
+
+impl PauseTats {
+    fn new(of: AHashMap<SandboxId, u64>) -> Self {
+        PauseTats {
+            prune_at: PAUSE_PRUNE_AT.max(of.len() * 2),
+            of,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct PauseBuckets {
     gcra: Gcra,
-    tats: Mutex<AHashMap<SandboxId, u64>>,
+    tats: Mutex<PauseTats>,
 }
 
 impl PauseBuckets {
     fn take(&self, sandbox: SandboxId, now: u64) -> Check {
         let mut tats = self.tats.lock();
-        if tats.len() >= PAUSE_PRUNE_AT {
-            tats.retain(|_, tat| *tat > now);
+        if tats.of.len() >= tats.prune_at {
+            tats.of.retain(|_, tat| *tat > now);
+            tats.prune_at = PAUSE_PRUNE_AT.max(tats.of.len() * 2);
         }
-        let tat = tats.get(&sandbox).copied().unwrap_or(0);
+        let tat = tats.of.get(&sandbox).copied().unwrap_or(0);
         let check = self.gcra.check(tat, now);
         if let Check::Admitted { next, .. } = check {
-            tats.insert(sandbox, next);
+            tats.of.insert(sandbox, next);
         }
         check
     }
@@ -221,7 +240,7 @@ impl TenantBuckets {
             groups: budgets(&limits).map(|b| b.map(|b| Bucket::new(Gcra::of(b, replicas), 0))),
             pause: limits.pause_per_sandbox.map(|p| PauseBuckets {
                 gcra: Gcra::pause(p),
-                tats: Mutex::new(AHashMap::new()),
+                tats: Mutex::new(PauseTats::new(AHashMap::new())),
             }),
             limits,
         }
@@ -241,11 +260,12 @@ impl TenantBuckets {
             let carried: AHashMap<SandboxId, u64> = old
                 .tats
                 .lock()
+                .of
                 .iter()
                 .map(|(sandbox, tat)| (*sandbox, new.gcra.carry(&old.gcra, *tat, now)))
                 .filter(|(_, tat)| *tat > now)
                 .collect();
-            *new.tats.lock() = carried;
+            *new.tats.lock() = PauseTats::new(carried);
         }
         fresh
     }

@@ -312,3 +312,25 @@ fn ticket_reasons_and_tenants_are_checked() {
     assert!(tenant("aaaaaaaa").is_ok());
     assert!(tenant("AAAAAAAA").is_err());
 }
+
+/// A ready answer names its sandbox and carries a record of at most 64 KiB, and what the tenant
+/// wrote into it is printed nowhere.
+#[test]
+fn a_ready_record_is_bounded_and_not_printed() {
+    let read = |reply_: &wire::CreateReply| {
+        reply(reply_, operation(), RejectionPhase::DirectCreate).map_err(|error| error.to_string())
+    };
+    let whole = vec![b'x'; MAX_BODY_BYTES];
+    assert!(read(&accepted_reply(true, &whole)).is_ok());
+    let more = vec![b'x'; MAX_BODY_BYTES + 1];
+    assert!(read(&accepted_reply(true, &more)).is_err());
+    let mut nameless = accepted_reply(true, b"{}");
+    if let Some(wire::create_reply::Outcome::Ready(ready)) = &mut nameless.outcome {
+        ready.sandbox_id.clear();
+    }
+    assert!(read(&nameless).is_err());
+    let label = br#"{"labels":{"owner":"a secret"}}"#;
+    let printed = format!("{:?}", read(&accepted_reply(true, label)).unwrap());
+    assert!(printed.contains(&format!("record_bytes: {}", label.len())));
+    assert!(!printed.contains("secret") && !printed.contains(&format!("{}", label[0])));
+}

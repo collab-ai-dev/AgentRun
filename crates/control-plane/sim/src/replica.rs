@@ -22,8 +22,8 @@ use agentrun_cp_placement::wait::OfferWait;
 use agentrun_fact_wire::FactPayload;
 use agentrun_identity::{OperationId, SchedulerInstanceId, TenantId};
 use agentrun_scheduling::{
-    DomainId, MAX_COMMANDS_PER_TURN, NodeKey, PlacementSettings, ResourceVector, Round, StockKey,
-    TenantTerms, Turn, UnixMs, Wake,
+    DomainId, NodeKey, PlacementSettings, ResourceVector, Round, StockKey, TenantTerms, Turn,
+    UnixMs, Wake,
 };
 use snafu::ResultExt;
 
@@ -395,7 +395,6 @@ impl Replica {
         );
         let plan = Turn::plan(
             self.pending.len(),
-            self.commands.len(),
             Wake {
                 tick: tick || due,
                 arrival,
@@ -418,10 +417,7 @@ impl Replica {
                 Turned::Event(event) => self.engine.apply_event(event, &mut ctx, now),
             }
         }
-        for _ in 0..plan.commands.min(MAX_COMMANDS_PER_TURN) {
-            let Some(command) = self.commands.pop_front() else {
-                break;
-            };
+        while let Some(command) = self.commands.pop_front() {
             match command {
                 Leave::Cancel(operation) => self.engine.cancel(operation, now),
                 Leave::Expire(operation) => self.engine.expire(operation, now),

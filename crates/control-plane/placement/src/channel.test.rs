@@ -72,6 +72,13 @@ fn the_hello_names_the_identity_and_the_sections() {
 
 #[test]
 fn nothing_is_read_before_the_hello_answer() {
+    for other in ["node-b", ""] {
+        let mut session = session();
+        let mut ack = ack(&session);
+        ack.node_id = other.to_owned();
+        let answer = node_frame(1, wire::node_frame::Payload::HelloAck(ack));
+        assert!(session.receive(&answer).is_err(), "{other:?}");
+    }
     let mut session = session();
     let state = node_frame(
         1,

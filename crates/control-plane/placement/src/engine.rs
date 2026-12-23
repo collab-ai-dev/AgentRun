@@ -1434,8 +1434,7 @@ impl PlacementEngine {
         ctx.view.remember(node, |memory| {
             memory.remember(
                 &kept,
-                create.shape(),
-                create.workload(),
+                &create.refusal_query(),
                 agentrun_scheduling::NodeRevisions {
                     incarnation: node.incarnation,
                     capacity_revision,

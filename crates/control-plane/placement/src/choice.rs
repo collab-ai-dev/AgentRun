@@ -83,6 +83,7 @@ impl Order {
             demand: self.create.demand(self.grant.domain()),
             tried: &self.tried,
             carried: self.create.carried(),
+            look: self.grant.generation().get(),
             taken: taken.as_ref(),
         };
         let lookup = Lookup {

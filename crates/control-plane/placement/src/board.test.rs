@@ -88,3 +88,74 @@ fn the_board_is_shared_across_threads() {
     }
     assert!(board.is_empty());
 }
+
+/// What fails at one origin never closes the node to what does not read it.
+#[test]
+fn the_faults_of_an_origin_trip_no_node() {
+    let board = FaultBoard::new();
+    let node = key("node-0", 1);
+    let origin = |name: &str| Subject::Origin(name.to_owned());
+    let (failing, other) = (origin("o"), origin("p"));
+    let refused = Answer::Rejected {
+        code: RejectionCode::NodeFault,
+        subject: Some(&failing),
+        retry_after_ms: 0,
+    };
+    let carried = std::slice::from_ref(&failing);
+    let now = UnixMs(0);
+    board.weigh(&node, refused, carried, 0, now);
+    assert_eq!(board.look(&node, carried, 0, now).1.get(), 4);
+    for _ in 0..8 {
+        board.weigh(&node, refused, carried, 0, now);
+    }
+    for clear in [std::slice::from_ref(&other), &[]] {
+        assert_eq!(
+            board.look(&node, clear, 0, now),
+            (Gate::Open, FaultBand::CLEAR)
+        );
+    }
+    assert_eq!(board.look(&node, carried, 0, now).0, Gate::Open);
+}
+
+/// Threads that weigh the answers of the same nodes at once leave what one alone would: after a
+/// success at each, every node is clear and open.
+#[test]
+fn threads_that_weigh_the_same_nodes_agree() {
+    const NODES: usize = 64;
+    let board = Arc::new(FaultBoard::new());
+    let node = |n: usize| key(&format!("node-{n}"), 1);
+    std::thread::scope(|scope| {
+        for t in 0..8usize {
+            let board = &board;
+            scope.spawn(move || {
+                for round in 0..200usize {
+                    let node = node((round * 7 + t * 13) % NODES);
+                    let answer = if (round + t) % 3 == 0 {
+                        Answer::Accepted
+                    } else {
+                        Answer::NoAnswer
+                    };
+                    board.weigh(&node, answer, &[], 0, UnixMs(0));
+                    let (_, band) = board.look(&node, &[], 0, UnixMs(0));
+                    assert!(band <= FaultBand::WORST);
+                }
+            });
+        }
+    });
+    let shut = (0..NODES)
+        .filter(|n| board.look(&node(*n), &[], 0, UnixMs(0)).0 != Gate::Open)
+        .count() as i64;
+    assert_eq!(board.census(UnixMs(0)).tripped, shut);
+    for n in 0..NODES {
+        for _ in 0..3 {
+            board.weigh(&node(n), Answer::Accepted, &[], 0, UnixMs(0));
+        }
+    }
+    assert_eq!(board.census(UnixMs(0)), Marked::default());
+    for n in 0..NODES {
+        assert_eq!(
+            board.look(&node(n), &[], 0, UnixMs(0)),
+            (Gate::Open, FaultBand::CLEAR)
+        );
+    }
+}

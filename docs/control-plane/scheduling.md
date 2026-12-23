@@ -64,18 +64,19 @@ node's `creating` or `ready`); none includes the node's start.
 
 ## The turn
 
-The engine and a **fact applier** share the node view and membership under one lock. The applier answers settled creates at once and applies states in batches
-(an idle replica applies a state at once; a busy one spends at most about half its time on states, folding the states that arrive meanwhile into one per node,
-and waits at most 10 ms; a batch yields every 128 slots; M-68: Ready p50 84 to 53 ms and p99 199 to 114 ms against states applied
-one by one, while a batch with no cap raised p99 from 67 to 99 ms at 10,000 creates a second with offers off). Per slot it applies the node's facts, ends the in-flight claims the report reached (after the view
-holds the report, so a reader counts a create twice for a moment and never misses one), puts warm stock on the take board, and moves each create the node
-settled to its outcome by compare-and-set.
+**Nobody waits for a round.** One task owns the engine, its operations and its fairness, and no lock is around them. A caller goes through the **door**: it is let in or refused
+against the loads the engine last told and what came in since, under a lock held for one insert, and waits there for its outcome. Handlers read the node list the last round published.
 
-The engine runs one turn at a time, a plain function that waits for nothing: apply answers and dispatch results (bounded), handle commands (bounded), then,
+The channel's reader, one a node, checks each report and folds it into the node's one **slot**, which holds the newest whole state; it stamps the node as heard without any lock, so a round of any
+length loses no node that spoke meanwhile. A **fact applier** moves the slots into the node view, which it shares with the engine under a lock taken for one node at a time: an idle replica applies a state at
+once; a busy one rests after each batch of 128 for as long as the batch took, at most 10 ms. Per slot it puts the facts into the view, ends the in-flight claims the report reached (after the view
+holds the report, so a reader counts a create twice for a moment and never misses one) and puts warm stock on the take board. A create its node settled goes to the engine at once and waits for no state.
+
+The engine runs one turn at a time, a plain function that waits for nothing: apply answers and dispatch results (bounded), take what came in at the door, then,
 where a tick or an arrival woke it, one admission round. Answers come first so a replica learns what its own earlier work did before it admits. A round waits
 while too many results wait for the engine (only the engine drains them, so no node can hold the gate closed). Readiness closes when the engine has not turned
-for 50 round intervals or the applier ended. Bounds per turn: 8,192 answers and dispatch results, 1,024 commands; at most
-8,192 results waiting for the engine; the fairness pass examines at most 4,096 newly queued operations
+for 50 round intervals or the applier ended. Bounds per turn: 8,192 answers and dispatch results; a round waits while more than
+8,192 results wait for the engine; the fairness pass examines at most 4,096 newly queued operations
 (`queue_load_limit`); each node's connection mailbox holds 1,024 messages.
 
 **An operation's states.** `queued`, `admitted`, `dispatching`, `waiting_node`, `offered`, `committing`, `indeterminate`,
@@ -108,15 +109,18 @@ for 50 round intervals or the applier ended. Bounds per turn: 8,192 answers and 
 
 5. Send due cancels of attempts the operation let go.
 
-6. Take the node list from the view (shared handles: only nodes that changed are rebuilt). With no live admitted node, settle cancellations and stop.
+6. Take the node list from the view: a list in chunks of 32 shared with the last one, of which only what changed is copied. With no live admitted node, settle cancellations and stop.
 
-7. Read the headroom and domain usage the view keeps from live, non-stale reports.
+7. Read the headroom the view keeps from live, non-stale reports, and the holdings of the tenants whose holdings moved. The view is not read after this, so reports go on being applied beside the grants.
 
 8. Ask the fairness for admission grants (it loads only operations it does not hold yet; a cancelled one that holds no charge leaves the fair queue).
 
 9. End each operation larger than every node as `unsupported`.
 
-10. Observe pressure for each grant's shape and start one dispatch task per grant.
+10. Observe pressure for each grant's shape, at most 32 kinds of create a round (one past them goes by what was last seen), and start one dispatch task per grant.
+
+What a step costs follows what changed: each kind of thing that is due (a report a charge waits for, a question, a cancel, an operation to forget) is filed by its instant or by its node, so neither
+ended operations nor silent nodes are walked. The dispatch task chooses the node itself, on another thread than the round, and tells the engine before it calls.
 
 A dispatch task calls its node and waits for the answer, up to the call timeout; it sends what it found to the engine, which applies it when it arrives. **A node
 that does not answer holds one task and one grant; no other create waits for it.** The dispatch continues from ticket enqueue through offer consumption without
@@ -194,8 +198,16 @@ unanswered, `host_faults` when an admitted attempt failed or every refusal was a
 
 ### The sample
 
-A create looks at a sample, not every node: a keyed permutation of the node list picked by the operation ID (no node twice, no allocation, no fixed distance between its steps, since names follow racks) applies the filters and stops at
-the **fourth** node that can host the create now, or at the end of the list; the create ranks what it found. A create ranks the whole list when the list holds 16 nodes or
+A create looks at a sample, not every node: a keyed permutation of the node list picked by the operation ID and the admission's generation (no node twice, no allocation, no fixed distance between its steps, since names follow racks; a create that waits again
+looks at other nodes than before) applies the filters and stops once it found what the create can use, or at the end of the list; the create ranks what it found:
+
+| The create | Stops at |
+|---|---|
+| Is sent at once (`low` or `suspect`, or offers off) | The fourth node that can host it now |
+| Leaves tickets (`high`) | The fourth node that can host it now; after 64 nodes, four that could ever hold it are enough: a cell without room is not read whole for each create |
+| Is large | The eighth node that can host it now; after 256 nodes, eight that could ever hold it are enough |
+
+A create ranks the whole list when the list holds 16 nodes or
 fewer, names a memory image, or builds stock. A create that names a template walks the template's **holders** first (an index of nodes whose objects of it are local) until it
 has found the sample size of them, then walks the list and ranks both. A take samples the same way over the nodes holding idle stock of its key (eight of more than 32). Evidence (sandbox-lab): historical measurement M-25: at 5,000 nodes a rank over every node took 1,518 µs, the best of a sample
 of four 1.4 µs.
@@ -203,7 +215,9 @@ of four 1.4 µs.
 **Layouts that keep a rank cheap.** Resource names and domain IDs are interned, each in a table of at most 4,096 for the
 process's life: a copy copies a pointer, and two names compare by pointer (a name past the bound keeps its own text). A
 resource vector is a list sorted by name, decoded from the wire by the catalog ordinal of each descriptor, with no sort. A
-node's tenants are one packed row of quantities each, in the node's resource order. The in-flight account and the fault board
+node's tenants are one packed row of quantities each, in the node's resource order; its tenants, holdings and stock are maps in shared chunks, of which a change copies one. What nodes state alike
+(the catalog, the kind, the lists of templates, formats, origins and capabilities) is held once for all of them. Beside the list stand dense columns of each node's free room, which a census reads
+without touching the nodes, and an index of the holders of each template and stock key, which moves with the list. The in-flight account and the fault board
 each keep 64 shards on cache lines of their own, so a rank reads a node with one lookup under one shard lock, and a healthy
 cell's fault board answers from one atomic count. A round counts one census per kind of create (request shape, constraints,
 meanings and domain) and reuses it for every create of that kind. An API server's directory rows name their owner by an index
@@ -220,7 +234,7 @@ into an owner table.
 | 5 | Stock of the key held or sent, less what was taken (stock builds) | Less |
 | 6 | Template distance (from `registered_template` or `template`) | Realized, complete, registered, not held |
 | 7 | Memory distance (from `memory_image` and `memory_base`) | A mapped image, a decoded image, none, of the checkpoint or its memory's base, whichever is nearer |
-| 8 | Fill level | Below `fill_low_percent` (20) lower use; up to `fill_high_percent` (90) higher use; above it lower use again; a node without room now last |
+| 8 | Fill level | Below `fill_low_percent` (20) lower use; up to `fill_high_percent` (90) higher use; above it lower use again; nodes without room now last, the one that lacks least of what is asked first |
 | 9 | Stable tie | FNV-1a of operation and node ID with a 64-bit mixer, then the node key |
 
 **Pressure, traffic and the fault band rank and never exclude**, so a cell whose every node is pressed or failing still places. Utilization is the larger of the use after
@@ -229,7 +243,7 @@ needs none. It is read to 1/64 of the node, so nodes about as full as each other
 the room a large create needs. Past bucket 48 of 64, both distances count as the furthest, so the nodes nearest a template do not take every create until full. A stock build
 re-reads the loads of its key and claims its pick under one lock, so creates of one key dispatched in one round each see the picks before them. The pick
 is part of the replica's in-flight account, with the claim of its direct create; it counts until the claim ends, for at most 5 s. A take counts the other way: the replica subtracts each sandbox it took from the node's stock until the node's next state
-report, for at most 5 s, because the take's replacement is placed at once and the last report still shows the stock whole. A report that
+report, because the take's replacement is placed at once and the last report still shows the stock whole. A report that
 came before the take's answer shows it already, and nothing is subtracted.
 
 ### Fault scores and refusal memory
@@ -288,13 +302,15 @@ new channel's included): refusals of a shape digest (`capacity_unavailable`, `st
 code, the incarnation, the node's capacity revision and holdings revision at the time, and expires 60 s later (a constant, not a
 setting). It applies while it has not expired, the incarnation is the same, a template subject's holdings revision has not
 advanced, a mount provider's capacity revision has not advanced, and, for `capacity_unavailable`, the node's capacity revision
-has not advanced. Expired entries are pruned at the start of every admission turn and filtered on every read. Every other code
+has not advanced. Expired entries are filtered on every read and dropped by a round at most every 100 ms. Every other code
 is not remembered (`node_busy` and `node_fault` only weigh); a `warm_ceiling` marks the node at its ceiling in the stock spread
 for 5 s or until its next report.
 
 **How a refusal acts.** A live `static_infeasible` or `catalog_incompatible` of the request's shape, or a live `node_infeasible`
 of its workload or of any subject it carries, takes the node out (a memory-backend subject no longer does once the node holds
-the restored memory image decoded). **A live `capacity_unavailable` only makes the node not immediate**: it stays feasible and
+the restored memory image decoded). A create allows any of its memory backends, and any of its root realizations: a refusal
+that names one is remembered for each the refused create allowed, and takes the node out for a create only when all it allows
+of that kind are refused. **A live `capacity_unavailable` only makes the node not immediate**: it stays feasible and
 a ticket candidate, so it gets no direct attempt, and the full nodes that tickets and offers wait on are never excluded. A node is
 immediate when it has no live capacity refusal of the request's resources, its free room less this replica's claims in flight
 holds the request, and every mount provider it needs has room.
@@ -375,7 +391,9 @@ The engine asks `QueryOperation` when an answer was lost, when the node attaches
 attempt, at most 64 a round. It sends `CancelCreate` with a backoff from 200 ms to 2 s until answered, and at the latest 5 s after the node can no longer begin the create (the deadline plus
 the skew); then the cancel **lapses** and the tenant's room comes back. A cancel the node may have missed is sent again at once when
 its node attaches or speaks again after a silence. A ready answer for an attempt the operation went on
-without is a stray sandbox to kill, and its kill ends the attempt.
+without is a stray sandbox to kill, and its kill ends the attempt. A replica kills at most 256 strays at once and keeps 4,096 waiting; past them the oldest is left to its time to live, with a warning.
+
+An operation that ended keeps its tenant, deadline, request and attempts for ten minutes, and not its start: a workload of up to 64 KiB is dropped with the create's end.
 
 **A create that ends for want of a node or of time while an attempt of it may have left a sandbox ends `outcome_ambiguous`,** whatever ended it, so the caller looks before it creates again.
 An attempt leaves that doubt when its node refuses, fails or cancels it for certain. The engine ends every operation by its own deadline, also where its caller's word was lost, and a caller

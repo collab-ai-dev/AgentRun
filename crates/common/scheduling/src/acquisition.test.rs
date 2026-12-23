@@ -312,8 +312,9 @@ fn a_walk_goes_as_far_as_its_mechanism_has_a_use_for() {
     let four = |need| Reach { need, count: 4 };
     assert_eq!(of(Pressure::Low, 2, &settings), four(Need::Immediate));
     assert_eq!(of(Pressure::Suspect, 2, &settings), four(Need::Immediate));
-    // Three tickets, and a choice among four nodes for them.
-    assert_eq!(of(Pressure::High, 2, &settings), four(Need::Static));
+    // Three tickets, best where there is room: a few nodes are looked at for it.
+    let within = Need::ImmediateWithin(TICKETS_WITHIN);
+    assert_eq!(of(Pressure::High, 2, &settings), four(within));
     let large = settings.large_above_vcpus + 1;
     for pressure in [Pressure::Low, Pressure::High] {
         assert_eq!(
@@ -330,4 +331,28 @@ fn a_walk_goes_as_far_as_its_mechanism_has_a_use_for() {
         ..settings
     };
     assert_eq!(of(Pressure::High, large, &without), four(Need::Immediate));
+}
+
+/// Too few nodes heard is danger however well those that were heard do, for as long as it lasts.
+#[test]
+fn a_cell_mostly_unheard_never_gets_low() {
+    let mut shape = ShapePressure::new(UnixMs(0));
+    let thin = Census {
+        listed: 1,
+        membership: 10,
+        ..healthy()
+    };
+    for second in 0..8 {
+        assert_eq!(shape.observe(&thin, UnixMs(second * 1_000)), Pressure::High);
+    }
+}
+
+/// One refusal is no scarcity, whatever the shape was thought of before.
+#[test]
+fn one_refusal_alone_raises_nothing() {
+    let mut shape = ShapePressure::new(UnixMs(0));
+    shape.feed(true, UnixMs(0));
+    assert_eq!(shape.observe(&healthy(), UnixMs(0)), Pressure::Suspect);
+    // Nor does it let the shape be low before more was heard.
+    assert_eq!(shape.observe(&healthy(), UnixMs(9_000)), Pressure::Suspect);
 }

@@ -85,8 +85,9 @@ answers. Two settings change what a run measures:
 - `--reports-at-beat`: nodes state their state at their beat only, where they otherwise do so at every change too. Every
   invariant holds in both. In a saturated cell (`scheduling`, 8 nodes, 60 creates a second for 120 s, seeds 1 to 3, the
   same arrivals in both) nodes that report at the beat only had 13 to 15 % fewer creates placed.
-- `--service-us turn,answer,create,report`: how long a replica's engine holds its state. Without it an engine is
-  infinitely fast and no queue grows in a replica.
+- `--service-us turn,answer,create,report`: how long a replica's engine holds its state, in microseconds: 5, 3, 10
+  and 3 by default, as the scheduling bench measures it. Larger times let queues grow in a replica; with zeros an engine is
+  infinitely fast.
 
 A run ends with no charge, no operation older than 10 minutes and no room of an ended offer. An attempt whose
 replica crashed before its silent node spoke again is counted, not refused: its sandbox lives until its TTL

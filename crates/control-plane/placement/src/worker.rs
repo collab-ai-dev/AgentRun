@@ -1033,7 +1033,6 @@ fn turn<D: NodeDialer>(
     );
     let plan = Turn::plan(
         pending.len(),
-        0,
         Wake {
             tick: wake.tick || due,
             arrival: wake.arrival,

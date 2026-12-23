@@ -723,3 +723,22 @@ async fn a_caller_that_leaves_a_wait_waits_for_no_node() {
         .expect("the first still holds its place")
         .unwrap();
 }
+
+/// A node that finds a ticket's create already under way answers with it: the create is ready
+/// there, and the room another node offers it goes back at once.
+#[tokio::test]
+async fn a_create_a_node_had_committed_declines_what_another_offers() {
+    let cell = cell(&[("node-a", 200), ("node-b", 200)], settings()).await;
+    cell.nodes[0].on_ticket(OnTicket::Commit(Duration::from_millis(5)));
+    cell.nodes[1].on_ticket(OnTicket::Offer(Duration::from_millis(100)));
+    let placed = cell.worker.place(request(1, 64)).await.unwrap();
+    assert_eq!(placed.node, cell.nodes[0].key());
+    let other = &cell.nodes[1];
+    eventually(|| other.seen(|seen| seen.declines.len() == 1)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    other.seen(|seen| {
+        assert_eq!(seen.declines.len(), 1);
+        assert_eq!(seen.declines[0].operation_id, operation(1).to_string());
+        assert!(seen.redeems.is_empty() && seen.try_creates.is_empty());
+    });
+}

@@ -50,3 +50,23 @@ fn idle_shapes_are_forgotten_and_the_table_is_bounded() {
         Pressure::Suspect
     );
 }
+
+/// What is scarce for one shape says nothing of another.
+#[test]
+fn one_scarce_shape_leaves_another_low() {
+    let mut acquisition = Acquisition::new();
+    let cell = |fit_slots, immediate| Census {
+        fit_slots,
+        parked: 0,
+        listed: 2,
+        membership: 2,
+        immediate,
+        feasible: 2,
+    };
+    for at in (0..6).map(|second| UnixMs(second * 1_000)) {
+        acquisition.observe(&shape(2), &cell(8, 2), at);
+        acquisition.observe(&shape(60), &cell(0, 0), at);
+    }
+    assert_eq!(acquisition.pressure(&shape(2)), Pressure::Low);
+    assert_eq!(acquisition.pressure(&shape(60)), Pressure::High);
+}

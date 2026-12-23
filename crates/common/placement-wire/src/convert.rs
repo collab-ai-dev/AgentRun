@@ -356,7 +356,7 @@ pub fn rejection(wire: &wire::Rejection, phase: RejectionPhase) -> NodeRejection
 }
 
 /// A node's sandbox, accepted for a create.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Accepted {
     /// The node's operation.
     pub node_operation: String,
@@ -366,6 +366,18 @@ pub struct Accepted {
     pub sandbox: SandboxId,
     /// The node's sandbox record as JSON; present when ready.
     pub record: Vec<u8>,
+}
+
+/// The record holds what the tenant wrote, its labels among it: only its length is printed.
+impl std::fmt::Debug for Accepted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Accepted")
+            .field("node_operation", &self.node_operation)
+            .field("capacity_revision", &self.capacity_revision)
+            .field("sandbox", &self.sandbox)
+            .field("record_bytes", &self.record.len())
+            .finish()
+    }
 }
 
 /// A node's answer to a create.

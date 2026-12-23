@@ -3428,3 +3428,117 @@ fn a_late_sandbox_s_operation_is_forgotten_after_its_time() {
     harness.round(forgotten);
     assert_eq!(harness.engine.state(op), None);
 }
+
+/// The creates that wait on tickets are counted by shape, whatever ends each wait: a count that
+/// drifted would hold its shape at high pressure for good.
+#[test]
+fn the_waiting_creates_of_a_shape_are_counted_as_they_come_and_go() {
+    let mut harness = Harness::new(12);
+    let nodes: Vec<NodeKey> = harness.view.attached().cloned().collect();
+    for node in &nodes {
+        harness.reports(node, 2, 216, 1, false);
+    }
+    // 40 free on each node, 480 in all, and 64 or 80 asked: every create is granted and waits.
+    for n in 1..=7 {
+        let memory = if n == 7 { 80 } else { 64 };
+        harness
+            .engine
+            .submit(request(n, memory), UnixMs(2))
+            .unwrap();
+    }
+    let effects = harness.round(10);
+    let count = |harness: &Harness, memory| {
+        let shape = request(0, memory).request;
+        harness.engine.parked(&shape)
+    };
+    assert_eq!((count(&harness, 64), count(&harness, 80)), (6, 1));
+    let (dispatch, _) = tickets_for(&effects, operation(1)).unwrap();
+    // One has its caller leave, and one finds that nobody took its tickets.
+    harness.engine.cancel(operation(2), UnixMs(11));
+    let (left, _) = tickets_for(&effects, operation(2)).unwrap();
+    for (n, dispatch) in [(1, dispatch), (2, left)] {
+        harness.result(
+            DispatchResult::Tickets {
+                operation: operation(n),
+                dispatch,
+                outcome: TicketsOutcome::Reprobe {
+                    refusals: Vec::new(),
+                },
+            },
+            12,
+        );
+    }
+    assert_eq!((count(&harness, 64), count(&harness, 80)), (4, 1));
+    for n in 3..=7 {
+        let (dispatch, _) = tickets_for(&effects, operation(n)).unwrap();
+        harness.result(
+            DispatchResult::Tickets {
+                operation: operation(n),
+                dispatch,
+                outcome: TicketsOutcome::Reprobe {
+                    refusals: Vec::new(),
+                },
+            },
+            13,
+        );
+    }
+    assert!(harness.engine.parked.is_empty());
+}
+
+/// A snapshot a node has not built yet says nothing of the next create of it: the same node is
+/// asked again and serves it.
+#[test]
+fn a_snapshot_that_was_not_ready_is_asked_for_again() {
+    let mut harness = Harness::new(1);
+    let (op, dispatch, node) = harness.sends(1, 10);
+    let early = rejected(op, RejectionCode::SnapshotNotReady);
+    harness.result(answered(op, dispatch, node.clone(), early), 20);
+    let effects = harness.round(30);
+    assert_eq!(
+        refused(&effects),
+        Some(Err(&Reason::Unplaced(Unplaced::SnapshotNotReady)))
+    );
+    assert_eq!(harness.remembered(&node), 0);
+    let (op, dispatch, again) = harness.sends(2, 40);
+    assert_eq!(again, node);
+    let effects = harness.result(answered(op, dispatch, node, accepted(op, true, 1)), 50);
+    assert!(matches!(settled(&effects), Some(Ok(_))));
+}
+
+/// A caller that left a create whose node cannot be reached leaves its charge behind: a sandbox
+/// may exist, until the node says otherwise or can start none any more.
+#[test]
+fn a_node_that_cannot_be_reached_keeps_the_charge_of_a_caller_that_left() {
+    let mut harness = Harness::new(2);
+    let (op, dispatch, node) = harness.sends(1, 10);
+    harness.result(unknown_direct(op, dispatch, &node), 20);
+    harness.engine.cancel(op, UnixMs(30));
+    let effects = harness.engine.take_effects();
+    assert_eq!(ledger(&effects), vec![node.clone()]);
+    for now in (1..=60).map(|second| second * 1_000) {
+        harness.beat(now);
+        for effect in harness.round(now) {
+            if let Effect::Cancel {
+                node, operation, ..
+            } = effect
+            {
+                harness.event(
+                    NodeEvent::Cancelled {
+                        node,
+                        operation,
+                        answer: Err(TimeoutSnafu { what: "cancel" }.build()),
+                    },
+                    now,
+                );
+            }
+        }
+        assert_eq!(
+            harness
+                .engine
+                .fairness()
+                .charges_in(ChargePhase::Indeterminate),
+            1
+        );
+        assert_eq!(harness.engine.state(op), Some(OperationState::Cancelled));
+    }
+}

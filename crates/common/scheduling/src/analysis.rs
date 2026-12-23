@@ -313,6 +313,20 @@ impl NodeSnapshot {
             });
         sold.max(host)
     }
+
+    /// How much of `request` the node has no room for beside `claims`, of the resource it lacks
+    /// most of: in parts per million of what is asked.
+    pub fn lacking_ppm(&self, claims: &ResourceVector, request: &ResourceVector) -> u64 {
+        request
+            .iter()
+            .map(|(name, asked)| {
+                let held = claims.quantity(name);
+                let room = self.free.quantity(name).saturating_sub(held);
+                share_ppm(u128::from(asked.saturating_sub(room)), asked)
+            })
+            .max()
+            .unwrap_or(0)
+    }
 }
 
 /// `used` of `total` in parts per million, at most a million; of nothing, all of it is used.
@@ -586,17 +600,14 @@ impl NodeTraits {
 /// among them.
 const FILL_BUCKETS: u64 = 64;
 
-/// The fill rank of a node without room now: past every node with some.
+/// The first fill rank of a node without room now: past every node with some.
 const FILL_NO_ROOM: u32 = 3 * (FILL_BUCKETS as u32 + 1);
 
 /// The fill rank of a node whose use after placement is `use_ppm`; less ranks better. Below the
 /// low level the emptiest node ranks first, so every node reaches that level before one is
 /// filled past it; between the levels the fullest, so other nodes keep the room a large create
-/// needs; above the high level the emptiest again; a node without room now ranks last.
-pub fn fill_rank(use_ppm: u64, room_now: bool, settings: &PlacementSettings) -> u32 {
-    if !room_now {
-        return FILL_NO_ROOM;
-    }
+/// needs; above the high level the emptiest again.
+pub fn fill_rank(use_ppm: u64, settings: &PlacementSettings) -> u32 {
     let use_ppm = use_ppm.min(u64::from(PPM));
     let level = |percent: u8| u64::from(percent) * (u64::from(PPM) / 100);
     let tier = FILL_BUCKETS as u32 + 1;
@@ -608,6 +619,13 @@ pub fn fill_rank(use_ppm: u64, room_now: bool, settings: &PlacementSettings) -> 
     } else {
         2 * tier + bucket
     }
+}
+
+/// The fill rank of a node that lacks room now for `lacking_ppm` of what a create asks: past
+/// every node with room, and the one that lacks least first, since that much has to end there
+/// before the create can start.
+pub fn no_room_rank(lacking_ppm: u64) -> u32 {
+    FILL_NO_ROOM + bucket_of(lacking_ppm)
 }
 
 /// The bucket of a use, rounded down.
@@ -696,7 +714,11 @@ pub fn assess(
             stock_of_key,
             template,
             memory,
-            fill: fill_rank(use_ppm, room_now, settings),
+            fill: if room_now {
+                fill_rank(use_ppm, settings)
+            } else {
+                no_room_rank(node.lacking_ppm(context.claims, demand.request))
+            },
         },
     )
 }

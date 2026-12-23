@@ -360,8 +360,7 @@ fn tried_shut_and_capacity_refused_nodes_stand_apart() {
             subject: None,
             holdings_revision: 0,
         },
-        demand.view().refusal.shape,
-        demand.view().refusal.workload,
+        &demand.view().refusal,
         node.revisions(),
         UnixMs(500),
     );
@@ -402,8 +401,7 @@ fn a_refused_subject_takes_the_node_out() {
             subject: Some(Subject::Origin("s3-main".to_owned())),
             holdings_revision: 0,
         },
-        ShapeDigest([0; 16]),
-        WorkloadDigest([0; 16]),
+        &demand.view().refusal,
         node.revisions(),
         UnixMs(500),
     );
@@ -416,19 +414,19 @@ fn a_refused_subject_takes_the_node_out() {
 #[test]
 fn the_fill_rank_fills_every_node_to_the_low_level_first() {
     let settings = PlacementSettings::default();
-    let rank = |percent: u64| fill_rank(percent * 10_000, true, &settings);
+    let rank = |percent: u64| fill_rank(percent * 10_000, &settings);
     let order = [5, 10, 80, 30, 95].map(rank);
     assert!(order.is_sorted(), "{order:?}");
     assert!(rank(19) < rank(90));
     assert!(rank(90) < rank(20));
     assert!(rank(91) < rank(99));
-    assert!(rank(100) < fill_rank(0, false, &settings));
+    assert!(rank(100) < no_room_rank(0));
 }
 
 #[test]
 fn nodes_within_one_bucket_of_use_tie() {
     let settings = PlacementSettings::default();
-    let rank = |ppm: u64| fill_rank(ppm, true, &settings);
+    let rank = |ppm: u64| fill_rank(ppm, &settings);
     assert_eq!(rank(410_000), rank(410_001));
     assert_eq!(rank(406_250), rank(421_874));
     assert_ne!(rank(421_874), rank(421_875));
@@ -882,4 +880,218 @@ proptest! {
         let immediate = free_memory.saturating_sub(claims) >= 100;
         prop_assert_eq!(standing(&first) == Some(Standing::Immediate), immediate);
     }
+}
+
+/// What a node says it presents lets it take what asks for just that; a node that says nothing
+/// presents nothing.
+#[test]
+fn a_node_takes_what_it_presents() {
+    let present: Vec<(&str, Change)> = vec![
+        (
+            "one of several memory backends",
+            Box::new(|_, demand| {
+                demand.constraints.memory_backends = vec!["device".to_owned(), "map".to_owned()];
+            }),
+        ),
+        (
+            "one of several root realizations",
+            Box::new(|_, demand| {
+                demand.constraints.root_realizations = vec!["none".to_owned(), "served".to_owned()];
+            }),
+        ),
+        (
+            "its agent wire",
+            Box::new(|_, demand| demand.constraints.agent_wire_major = Some(1)),
+        ),
+        (
+            "its CPU template",
+            Box::new(|_, demand| demand.constraints.cpu_template = Some("t2".to_owned())),
+        ),
+        (
+            "its origin",
+            Box::new(|_, demand| demand.constraints.origin = Some("s3-main".to_owned())),
+        ),
+        (
+            "its restore format",
+            Box::new(|_, demand| {
+                demand.constraints.restore_format = Some(RestoreFormat {
+                    family: "firecracker".to_owned(),
+                    revision: 1,
+                });
+            }),
+        ),
+        (
+            "all the mounts of a provider",
+            Box::new(|_, demand| {
+                demand.constraints.mounts = vec![MountDemand {
+                    provider: "fuse".to_owned(),
+                    count: 4,
+                }];
+            }),
+        ),
+    ];
+    for (what, ask) in present {
+        let mut node = snapshot("n1");
+        let mut demand = Demand::new();
+        ask(&mut node, &mut demand);
+        assert_eq!(
+            standing(&assess_with(&node, &Context::new(), &demand)),
+            Some(Standing::Immediate),
+            "{what}"
+        );
+        let own = NodeTraits {
+            catalog: catalog(),
+            kind: Some(NodeKind::Hardware),
+            ..NodeTraits::default()
+        };
+        node.traits = Arc::new(own);
+        assert_eq!(
+            why(&assess_with(&node, &Context::new(), &demand)),
+            Some(Infeasibility::Constraint),
+            "{what}"
+        );
+    }
+}
+
+/// A provider a node withdrew serves no mount, whatever room it has.
+#[test]
+fn a_withdrawn_provider_serves_no_mount() {
+    let mut node = snapshot("n1");
+    let mut demand = Demand::new();
+    demand.constraints.mounts = vec![MountDemand {
+        provider: "fuse".to_owned(),
+        count: 1,
+    }];
+    assert!(standing(&assess_with(&node, &Context::new(), &demand)).is_some());
+    traits(&mut node).mounts[0].withdrawn = true;
+    assert_eq!(
+        why(&assess_with(&node, &Context::new(), &demand)),
+        Some(Infeasibility::Constraint)
+    );
+}
+
+/// The base of a checkpoint is near its memory and is not its memory: the rest still needs a
+/// backend.
+#[test]
+fn a_held_base_ranks_near_and_still_needs_a_backend() {
+    let image = |last: u8| -> ArtifactId {
+        format!("art1-aaaaaaaa-0190f5a87c3e7d4a9b2c1234567890{last:02x}")
+            .parse()
+            .unwrap()
+    };
+    let mut node = snapshot("n1");
+    Arc::make_mut(&mut node.images).insert(image(1), false);
+    let mut demand = Demand::new();
+    demand.constraints.memory_backends = vec!["device".to_owned()];
+    demand.constraints.memory_image = Some(image(2));
+    demand.constraints.memory_base = Some(image(1));
+    assert_eq!(score(&node, &demand).memory, MemoryDistance::Decoded);
+    traits(&mut node).memory_backends.clear();
+    assert_eq!(
+        why(&assess_with(&node, &Context::new(), &demand)),
+        Some(Infeasibility::Constraint)
+    );
+}
+
+/// The checks go in one order, so a node that lacks several things names the same one to
+/// everybody.
+#[test]
+fn the_first_constraint_a_node_lacks_is_the_one_named() {
+    let template = "aaaaaaaa/base@1";
+    let mut constraints = PlacementConstraints {
+        pinned_node: Some(NodeId::parse("n2").unwrap()),
+        virt: VirtRequirement::Pvm,
+        required_capabilities: vec!["gpu".to_owned()],
+        cpu_template: Some("t9".to_owned()),
+        restore_format: Some(RestoreFormat {
+            family: "other".to_owned(),
+            revision: 1,
+        }),
+        template: Some(template.parse().unwrap()),
+        origin: Some("gcs".to_owned()),
+        memory_backends: vec!["map".to_owned()],
+        root_realizations: vec!["none".to_owned()],
+        agent_wire_major: Some(9),
+        mounts: vec![MountDemand {
+            provider: "nfs".to_owned(),
+            count: 1,
+        }],
+        ..PlacementConstraints::default()
+    };
+    let mut node = snapshot("n1");
+    node.holdings = Some(SharedMap::new());
+    let name = |constraints: &PlacementConstraints| {
+        let unmet = unmet_constraint(&node, constraints, Some(template));
+        unmet.map(|unmet| {
+            let text = format!("{unmet:?}");
+            text.split(['(', ' ']).next().unwrap().to_owned()
+        })
+    };
+    type Cure = fn(&mut PlacementConstraints);
+    let cures: [(&str, Cure); 11] = [
+        ("Pinned", |of| of.pinned_node = None),
+        ("Kind", |of| of.virt = VirtRequirement::Any),
+        ("Capability", |of| of.required_capabilities.clear()),
+        ("CpuTemplate", |of| of.cpu_template = None),
+        ("RestoreFormat", |of| of.restore_format = None),
+        ("Template", |of| of.template = None),
+        ("Origin", |of| of.origin = None),
+        ("MemoryBackends", |of| of.memory_backends.clear()),
+        ("RootRealizations", |of| of.root_realizations.clear()),
+        ("AgentWire", |of| of.agent_wire_major = None),
+        ("MountProvider", |of| of.mounts.clear()),
+    ];
+    for (named, cure) in cures {
+        assert_eq!(name(&constraints).as_deref(), Some(named));
+        cure(&mut constraints);
+    }
+    assert_eq!(name(&constraints), None);
+}
+
+/// A restore needs a memory backend unless its own memory is decoded at the node, mapped or not.
+#[test]
+fn only_the_memory_itself_relieves_a_restore_of_its_backend() {
+    let image = |last: u8| -> ArtifactId {
+        format!("art1-aaaaaaaa-0190f5a87c3e7d4a9b2c1234567890{last:02x}")
+            .parse()
+            .unwrap()
+    };
+    let mut demand = Demand::new();
+    demand.constraints.memory_backends = vec!["device".to_owned()];
+    demand.constraints.memory_image = Some(image(1));
+    for (held, takes) in [
+        (None, false),
+        (Some((image(1), true)), true),
+        (Some((image(1), false)), true),
+        (Some((image(2), true)), false),
+    ] {
+        let mut node = snapshot("n1");
+        traits(&mut node).memory_backends.clear();
+        if let Some((image, mapped)) = held {
+            Arc::make_mut(&mut node.images).insert(image, mapped);
+        }
+        let assessed = assess_with(&node, &Context::new(), &demand);
+        assert_eq!(standing(&assessed).is_some(), takes, "{held:?}");
+    }
+}
+
+/// Of nodes without room the one that lacks least ranks first, whatever resource it lacks: it is
+/// the first where enough may end.
+#[test]
+fn a_node_that_nearly_has_room_ranks_before_one_that_has_none() {
+    let asked = vector(&[("memory", 1_000), ("vcpu", 100)]);
+    let lacking = |memory: u64, vcpu: u64, claimed: u64| {
+        let mut node = snapshot("n1");
+        node.free = vector(&[("memory", memory), ("vcpu", vcpu)]);
+        node.lacking_ppm(&vector(&[("vcpu", claimed)]), &asked)
+    };
+    assert_eq!(lacking(1_000, 100, 0), 0);
+    assert_eq!(lacking(900, 100, 0), 100_000);
+    assert_eq!(lacking(900, 40, 0), 600_000);
+    assert_eq!(lacking(900, 100, 50), 500_000);
+    assert_eq!(lacking(0, 100, 0), 1_000_000);
+    let settings = PlacementSettings::default();
+    let ranks = [0, 100_000, 600_000, 1_000_000].map(no_room_rank);
+    assert!(ranks.is_sorted_by(|a, b| a < b));
+    assert!((0..=100).all(|percent| fill_rank(percent * 10_000, &settings) < ranks[0]));
 }
