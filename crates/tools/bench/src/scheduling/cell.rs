@@ -166,7 +166,10 @@ pub(crate) struct Ran {
     /// Whether the run waited for every sandbox to end, and what was left then.
     pub(crate) drained: bool,
     pub(crate) live: u64,
+    /// The sandboxes the nodes hold, read one node after another, and what the counts of admissions
+    /// and releases allow for that while: one number in a cell at rest.
     pub(crate) live_at_nodes: u64,
+    pub(crate) live_by_counts: std::ops::RangeInclusive<u64>,
     /// The class of each node, and the creates each admitted.
     pub(crate) classes: Vec<usize>,
     pub(crate) by_node: Vec<u64>,
@@ -598,16 +601,26 @@ pub(crate) async fn run(args: &CellArgs, grounds: &Grounds) -> Result<Ran> {
             .gauges
             .retain(|name, _| !name.starts_with("charges"));
     }
+    // Sandboxes end while the nodes are read, unless the run waited for the last of them.
+    let counts = || {
+        let released = tally.released.load(Ordering::Acquire);
+        (tally.admitted.load(Ordering::Acquire), released)
+    };
+    let (admitted, released) = counts();
     let mut live_at_nodes = 0;
     for (node, _) in nodes.all.iter() {
         node.room.check();
         live_at_nodes += node.room.live();
     }
+    let (admitted_after, released_after) = counts();
+    let live_by_counts =
+        admitted.saturating_sub(released_after)..=admitted_after.saturating_sub(released);
     let samples = std::mem::take(&mut *samples.lock());
     let ran = Ran {
         load,
         live: live(&tally),
         live_at_nodes,
+        live_by_counts,
         classes: scenario.classes(args.nodes as usize),
         by_node: nodes
             .all

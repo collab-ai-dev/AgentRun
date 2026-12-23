@@ -972,14 +972,17 @@ fn apply_update<D: NodeDialer>(shared: &Shared<D>, slot: &Slot, update: Update) 
 async fn engine_loop<D: NodeDialer>(
     closes: Closes<D>,
     mut engine: PlacementEngine,
-    mut results: mpsc::UnboundedReceiver<Turned>,
+    results: mpsc::UnboundedReceiver<Turned>,
 ) {
     let shared = &closes.0;
     let interval = Duration::from_millis(shared.config.settings.round_interval_ms);
     let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_round = shared.clock.now();
-    let mut pending: VecDeque<Turned> = VecDeque::new();
+    let mut answers = Answers {
+        results,
+        taken: VecDeque::new(),
+    };
     loop {
         let mut wake = Wake::default();
         tokio::select! {
@@ -987,24 +990,19 @@ async fn engine_loop<D: NodeDialer>(
             // creates that wait.
             biased;
             () = shared.door.leaving.notified() => {}
-            turned = results.recv() => match turned {
-                Some(turned) => pending.push_back(turned),
+            turned = answers.results.recv() => match turned {
+                Some(turned) => answers.taken.push_back(turned),
                 None => break,
             },
             () = shared.door.arrival.notified() => wake.arrival = true,
             _ = tick.tick() => wake.tick = true,
         }
-        while pending.len() < MAX_ANSWERS_PER_TURN * 2 {
-            match results.try_recv() {
-                Ok(turned) => pending.push_back(turned),
-                Err(_) => break,
-            }
-        }
+        answers.hear();
         PLACEMENT_METRICS
             .result_backlog_largest
-            .record(i64::try_from(pending.len() + results.len()).unwrap_or(i64::MAX));
+            .record(i64::try_from(answers.waiting()).unwrap_or(i64::MAX));
         let before = last_round;
-        turn(shared, &mut engine, &mut pending, &mut last_round, wake);
+        turn(shared, &mut engine, &mut answers, &mut last_round, wake);
         if last_round != before {
             // The next tick is an interval after the last round, whatever that one ran for.
             tick.reset();
@@ -1012,11 +1010,36 @@ async fn engine_loop<D: NodeDialer>(
     }
 }
 
+/// What came of the engine's dispatches.
+struct Answers {
+    results: mpsc::UnboundedReceiver<Turned>,
+    /// Those out of the channel, oldest first.
+    taken: VecDeque<Turned>,
+}
+
+impl Answers {
+    /// Takes out of the channel what this turn and the next apply.
+    fn hear(&mut self) {
+        while self.taken.len() < MAX_ANSWERS_PER_TURN * 2 {
+            match self.results.try_recv() {
+                Ok(turned) => self.taken.push_back(turned),
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// How many wait for the engine, with those still in the channel: a round that heard only of
+    /// the ones taken would add to a backlog it does not see.
+    fn waiting(&self) -> usize {
+        self.taken.len() + self.results.len()
+    }
+}
+
 /// One turn of the engine.
 fn turn<D: NodeDialer>(
     shared: &Arc<Shared<D>>,
     engine: &mut PlacementEngine,
-    pending: &mut VecDeque<Turned>,
+    answers: &mut Answers,
     last_round: &mut UnixMs,
     wake: Wake,
 ) {
@@ -1037,13 +1060,15 @@ fn turn<D: NodeDialer>(
         wake,
     );
     let plan = Turn::plan(
-        pending.len(),
+        answers.waiting(),
         Wake {
             tick: wake.tick || due,
             arrival: wake.arrival,
         },
     );
-    for turned in pending.drain(..plan.answers) {
+    // One that came since the last look at the channel waits for the next turn.
+    let heard = plan.answers.min(answers.taken.len());
+    for turned in answers.taken.drain(..heard) {
         // One lock for each: a full turn of results holds up no report for longer than one of
         // them takes.
         shared.view.with(|view| {
@@ -1104,7 +1129,7 @@ fn turn<D: NodeDialer>(
     // The door hears first: a caller answered below may be back at once.
     shared.door.tell_loads(engine.take_loads());
     shared.door.forget(&engine.take_forgotten());
-    if engine.take_wake() || !pending.is_empty() {
+    if engine.take_wake() || !answers.taken.is_empty() {
         shared.door.arrival.notify_one();
     }
     for effect in engine.take_effects() {

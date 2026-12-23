@@ -250,3 +250,42 @@ async fn a_dispatch_that_sends_nothing_holds_no_room() {
         assert_eq!(shared.claims.count(&testkit::key("node-0", 1)), 0);
     }
 }
+
+#[tokio::test]
+async fn a_round_waits_while_too_many_answers_do_also_those_still_in_the_channel() {
+    const SHARE: usize = MAX_ANSWERS_PER_TURN;
+    let (config, parts) = parts();
+    let mut engine =
+        PlacementEngine::new(config.settings, config.scheduler, config.domain.clone()).unwrap();
+    // No task runs: the test turns the engine itself.
+    let (shared, results, _waiting) = Shared::new(config, parts);
+    let mut answers = Answers {
+        results,
+        taken: VecDeque::new(),
+    };
+    for _ in 0..4 * SHARE + 1 {
+        let answer = Turned::Event(Box::new(NodeEvent::Query {
+            node: testkit::key("node-0", 1),
+            operation: OperationId::new_create(),
+            answer: Ok(None),
+        }));
+        assert!(shared.results.send(answer).is_ok());
+    }
+    let mut turned = |left: usize| {
+        let mut last = UnixMs(0);
+        answers.hear();
+        assert_eq!(answers.waiting(), left);
+        let wake = Wake {
+            tick: true,
+            arrival: false,
+        };
+        turn(&shared, &mut engine, &mut answers, &mut last, wake);
+        last > UnixMs(0)
+    };
+    // More than the bound still wait after each of three turns; after the fourth only one does.
+    assert!(!turned(4 * SHARE + 1));
+    assert!(!turned(3 * SHARE + 1));
+    assert!(!turned(2 * SHARE + 1));
+    assert!(turned(SHARE + 1));
+    assert!(turned(1));
+}

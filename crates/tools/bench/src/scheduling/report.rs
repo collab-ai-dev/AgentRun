@@ -372,10 +372,12 @@ impl CellReport {
         );
         hold(
             "what was admitted and not released is what the nodes hold",
-            ran.live == ran.live_at_nodes,
+            ran.live_by_counts.contains(&ran.live_at_nodes),
             format!(
-                "{} by the counts, {} at the nodes",
-                ran.live, ran.live_at_nodes
+                "{} to {} by the counts, {} at the nodes",
+                ran.live_by_counts.start(),
+                ran.live_by_counts.end(),
+                ran.live_at_nodes
             ),
         );
         let ends = self.args.virtual_time || self.args.lifetime_ms.max <= 10_000;
