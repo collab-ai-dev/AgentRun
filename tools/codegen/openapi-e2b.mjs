@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // OpenAPI code generation of the E2B-compatible document: `write` regenerates the facade crate's checked-in models;
-// `check` regenerates them into a scratch directory and compares byte for byte, writing nothing under source control.
+// `check` fails where the manifest does not hold, and, where anything changed since the commit the checkout builds on,
+// regenerates into a scratch directory and compares byte for byte, writing nothing under source control.
 //
 // The document is not one of the native API's documents, so it has its own configuration
 // (`tools/codegen/openapi-e2b.config.json`) and its own route version, and it takes no part in the error code check
@@ -18,7 +19,7 @@ import { checkDocument } from './lib/checks.mjs';
 import { GenerationError, fail, readStrictYaml } from './lib/document.mjs';
 import { runGenerator, typeMappings } from './lib/generate.mjs';
 import { placeJar } from './lib/jar.mjs';
-import { MANIFEST, listFiles, manifestText, sha256 } from './lib/manifest.mjs';
+import { MANIFEST, listFiles, manifestText, sha256, signatureProblems, unchangedSinceBase } from './lib/manifest.mjs';
 import { postPass, rustfmt } from './lib/postpass.mjs';
 import { hoistInlineStructs, projectTo30, structModels } from './lib/project.mjs';
 import { emitValidator } from './lib/validator.mjs';
@@ -26,6 +27,7 @@ import { emitValidator } from './lib/validator.mjs';
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const CONFIG_FILE = 'tools/codegen/openapi-e2b.config.json';
 const GENERATED = 'src/generated';
+const STALE = 'the checked-in generated code is stale: run code generation (npm run codegen)';
 
 function readJson(rel) {
   return JSON.parse(fs.readFileSync(path.join(REPO, rel), 'utf8'));
@@ -116,6 +118,16 @@ async function main(mode) {
   const problems = checkDocument(doc, target);
   if (problems.length) fail(problems);
 
+  if (mode === 'check') {
+    const signed = { repo: REPO, crate: target.crate, inputs: inputsOf(base, config) };
+    const stale = signatureProblems(signed);
+    if (stale.length) fail([...stale, STALE]);
+    if (unchangedSinceBase(signed)) {
+      console.error(`${target.name}: its manifest holds and nothing changed since the base commit`);
+      return;
+    }
+  }
+
   const checkDir = path.join(REPO, 'target', 'codegen-check');
   const digestFile = path.join(checkDir, `${target.name}.sha256`);
   if (mode === 'check' && fs.existsSync(digestFile) && fs.readFileSync(digestFile, 'utf8').trim() === checkDigest(base, config)) {
@@ -127,7 +139,7 @@ async function main(mode) {
   const version = openapitools['generator-cli']?.version;
   if (!openapitools['generator-cli']?.storageDir) fail(`${base.generator.openapitools}: no storageDir`);
   const storageDir = path.resolve(REPO, openapitools['generator-cli'].storageDir);
-  await placeJar({ version, pins: base.generator.sha256, storageDir, url: base.generator.download });
+  await placeJar({ version, pins: base.generator.sha256, storageDir, urls: base.generator.download });
 
   const scratch = path.join(REPO, 'target', 'codegen', `openapi-e2b-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
   fs.mkdirSync(scratch, { recursive: true });
@@ -143,7 +155,7 @@ async function main(mode) {
       console.error(`${target.name}: wrote ${target.crate}/${GENERATED} and ${MANIFEST}`);
     } else {
       const found = compareTrees(out, crateDir, target.crate);
-      if (found.length) fail([...found, 'the checked-in generated code is stale: run code generation (npm run codegen)']);
+      if (found.length) fail([...found, STALE]);
       fs.mkdirSync(checkDir, { recursive: true });
       fs.writeFileSync(digestFile, `${checkDigest(base, config)}\n`);
       console.error(`${target.name}: generated code matches ${target.spec}`);

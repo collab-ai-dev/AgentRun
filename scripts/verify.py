@@ -246,7 +246,7 @@ def gate_contracts():
         raise GateFailure("npm is not installed")
     run(["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"])
     scripts = json.loads(read(os.path.join(ROOT, "package.json"))).get("scripts", {})
-    for script in ("check:codegen", "check:spec-routes", "check:generated-typescript"):
+    for script in ("check:codegen", "test:codegen", "check:spec-routes", "check:generated-typescript"):
         if script in scripts:
             run(["npm", "run", "--silent", script])
         elif script == "check:codegen":
