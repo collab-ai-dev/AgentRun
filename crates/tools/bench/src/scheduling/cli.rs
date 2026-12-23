@@ -40,7 +40,7 @@ pub(crate) enum Command {
 #[derive(Clone, Debug, Args, Serialize)]
 pub(crate) struct CellArgs {
     /// A built-in scenario (small, mixed, fragmentation, heterogeneous, large-fleet,
-    /// business-mix) or a JSON file.
+    /// business-mix, turnover) or a JSON file.
     #[arg(long, default_value = "mixed")]
     pub(crate) scenario: String,
     #[arg(long, default_value_t = 32, value_parser = clap::value_parser!(u32).range(1..=100_000))]

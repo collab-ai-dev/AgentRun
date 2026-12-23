@@ -39,6 +39,17 @@ fn the_business_mix_has_its_shares_and_means() {
     assert!((gib - 7.29).abs() < 0.2, "{gib}");
 }
 
+/// The turnover cell asks for the business mix, of nodes that its memory fills first.
+#[test]
+fn the_turnover_cell_asks_for_the_business_mix() {
+    let mix = Scenario::load("business-mix").unwrap();
+    let turnover = Scenario::load("turnover").unwrap();
+    assert_eq!(turnover.workloads, mix.workloads);
+    let node = turnover.sells(0, 1.0);
+    assert_eq!(node.vcpu_millicores(), 1_200_000);
+    assert_eq!(node.memory_mib(), 1_000 * 1_024);
+}
+
 #[test]
 fn phases_come_in_their_order() {
     let scenario = Scenario::load("fragmentation").unwrap();

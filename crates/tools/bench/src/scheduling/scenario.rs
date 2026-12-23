@@ -81,7 +81,7 @@ const SANDBOX_SLOTS: u64 = 4_096;
 /// The disk of a sandbox; a node has it for each of its slots.
 const DISK_MIB: u64 = 4_096;
 
-const BUILT_IN: [(&str, &str); 6] = [
+const BUILT_IN: [(&str, &str); 7] = [
     ("small", include_str!("scenarios/small.json")),
     ("mixed", include_str!("scenarios/mixed.json")),
     (
@@ -94,6 +94,7 @@ const BUILT_IN: [(&str, &str); 6] = [
     ),
     ("large-fleet", include_str!("scenarios/large-fleet.json")),
     ("business-mix", include_str!("scenarios/business-mix.json")),
+    ("turnover", include_str!("scenarios/turnover.json")),
 ];
 
 impl Scenario {
