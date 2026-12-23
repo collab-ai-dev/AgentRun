@@ -386,18 +386,16 @@ impl Replica {
 
     /// One turn at `now`, woken by a tick or by what arrived.
     pub fn turn(&mut self, now: UnixMs, tick: bool) -> Result<TurnReport> {
-        let arrival = std::mem::take(&mut self.arrival);
-        let due = Round::is_due(
-            self.last_round,
-            now,
-            self.settings.round_interval_ms,
-            arrival,
-        );
+        let wake = Wake {
+            tick,
+            arrival: std::mem::take(&mut self.arrival),
+        };
+        let due = Round::is_due(self.last_round, now, self.settings.round_interval_ms, wake);
         let plan = Turn::plan(
             self.pending.len(),
             Wake {
-                tick: tick || due,
-                arrival,
+                tick: wake.tick || due,
+                ..wake
             },
         );
         let mut report = TurnReport::default();

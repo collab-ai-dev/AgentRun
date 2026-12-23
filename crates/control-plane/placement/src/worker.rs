@@ -1003,7 +1003,12 @@ async fn engine_loop<D: NodeDialer>(
         PLACEMENT_METRICS
             .result_backlog_largest
             .record(i64::try_from(pending.len() + results.len()).unwrap_or(i64::MAX));
+        let before = last_round;
         turn(shared, &mut engine, &mut pending, &mut last_round, wake);
+        if last_round != before {
+            // The next tick is an interval after the last round, whatever that one ran for.
+            tick.reset();
+        }
     }
 }
 
@@ -1029,7 +1034,7 @@ fn turn<D: NodeDialer>(
         *last_round,
         now,
         shared.config.settings.round_interval_ms,
-        wake.arrival,
+        wake,
     );
     let plan = Turn::plan(
         pending.len(),

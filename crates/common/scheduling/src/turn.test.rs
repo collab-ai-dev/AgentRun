@@ -87,7 +87,9 @@ fn no_count_caps_a_round() {
 
 #[test]
 fn a_round_is_due_on_arrival_or_after_the_interval() {
-    assert!(Round::is_due(UnixMs(0), UnixMs(10), 100, true));
-    assert!(!Round::is_due(UnixMs(0), UnixMs(99), 100, false));
-    assert!(Round::is_due(UnixMs(0), UnixMs(100), 100, false));
+    let due = |at, tick, arrival| Round::is_due(UnixMs(0), UnixMs(at), 100, Wake { tick, arrival });
+    assert!(due(10, false, true));
+    assert!(!due(99, false, false));
+    assert!(due(99, true, false), "a tick by a clock a moment behind");
+    assert!(due(100, false, false));
 }

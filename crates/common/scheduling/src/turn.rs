@@ -184,10 +184,11 @@ impl Round {
         true
     }
 
-    /// Whether a round is due at `now` after one at `last`: an arrival makes it due at the next
-    /// turn, and a round runs at least every `round_interval_ms`.
-    pub fn is_due(last: UnixMs, now: UnixMs, round_interval_ms: u64, arrival: bool) -> bool {
-        arrival || now.since(last) >= round_interval_ms
+    /// Whether a round is due at `now` after one at `last`: an arrival or a tick makes it due,
+    /// and where answers keep the turns from hearing the tick, the interval that passed does. A
+    /// tick is no question of the clock: one that comes a moment early by it is no tick to skip.
+    pub fn is_due(last: UnixMs, now: UnixMs, round_interval_ms: u64, wake: Wake) -> bool {
+        wake.arrival || wake.tick || now.since(last) >= round_interval_ms
     }
 }
 

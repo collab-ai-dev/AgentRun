@@ -100,6 +100,23 @@ fn fill_levels_decide_whether_large_creates_find_room() {
     assert_eq!(of(20, 100), 2);
 }
 
+/// A tenant at its admitted limit goes on at every round: no tick is lost to the clock's rounding.
+#[test]
+fn a_tenant_at_its_admitted_limit_places_that_many_each_round() {
+    let report = sound(&CellArgs {
+        nodes: 200,
+        schedulers: 1,
+        tenants: 1,
+        rate: 4_000.0,
+        duration_ms: Some(3_000),
+        max_admitted_operations: 128,
+        max_queued_operations: 1_000,
+        ..cell()
+    });
+    // Ten rounds a second, and no create of another caller wakes one.
+    assert!(report.ready >= 3 * 1_200, "{}", report.text());
+}
+
 #[test]
 fn a_cell_without_offers_sends_no_ticket() {
     let args = CellArgs {
