@@ -27,7 +27,7 @@ use agentrun_node::{
     CHECKPOINT_KIND, DrainProgress, Engine, HostStanding, PlacementActor, RoomStanding,
     SNAPSHOT_KIND,
 };
-use agentrun_scheduling::standard_catalog;
+use agentrun_scheduling::{SharedMap, standard_catalog};
 use agentrun_vmm_driver::Driver;
 use ahash::AHashMap;
 use snafu::ResultExt;
@@ -158,10 +158,11 @@ pub(crate) struct TenantHeld {
     hash: u64,
 }
 
-/// What the tenants hold.
+/// What the tenants hold. Two states share the entries that did not change between them, so a
+/// state and each stream's difference from what it sent last cost what moved.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Tenants {
-    held: BTreeMap<TenantId, TenantHeld>,
+    held: SharedMap<TenantId, TenantHeld>,
     digest: u64,
 }
 
@@ -172,32 +173,55 @@ impl Tenants {
         tenants: &[(TenantId, Charge)],
         catalog: &CatalogIndex,
     ) -> Result<Arc<Self>> {
-        let mut held = BTreeMap::new();
-        let mut moved = false;
+        let mut next = Tenants::clone(before);
+        let mut holding = 0;
         for (tenant, charge) in tenants {
-            let entry = match before.held.get(tenant) {
-                Some(entry) if entry.charge == *charge => entry.clone(),
-                _ => {
-                    moved = true;
-                    let occupancy = catalog.occupancy(charge)?;
-                    TenantHeld {
-                        charge: *charge,
-                        hash: catalog.tenant_hash(tenant, &occupancy),
-                        held: occupancy.into(),
-                    }
-                }
+            if next
+                .held
+                .get(tenant)
+                .is_some_and(|entry| entry.charge == *charge)
+            {
+                holding += 1;
+                continue;
+            }
+            let occupancy = catalog.occupancy(charge)?;
+            if occupancy.is_empty() {
+                next.drop_entry(tenant);
+                continue;
+            }
+            holding += 1;
+            let entry = TenantHeld {
+                charge: *charge,
+                hash: catalog.tenant_hash(tenant, &occupancy),
+                held: occupancy.into(),
             };
-            if !entry.held.is_empty() {
-                held.insert(*tenant, entry);
+            next.digest = next.digest.wrapping_add(entry.hash);
+            if let Some(old) = next.held.insert(*tenant, entry) {
+                next.digest = next.digest.wrapping_sub(old.hash);
             }
         }
-        if !moved && held.len() == before.held.len() {
+        if next.held.len() != holding {
+            let named: BTreeSet<&TenantId> = tenants.iter().map(|(tenant, _)| tenant).collect();
+            let left: Vec<TenantId> = next
+                .held
+                .keys()
+                .filter(|tenant| !named.contains(tenant))
+                .copied()
+                .collect();
+            for tenant in &left {
+                next.drop_entry(tenant);
+            }
+        }
+        if next.held.is(&before.held) {
             return Ok(Arc::clone(before));
         }
-        let digest = held
-            .values()
-            .fold(0u64, |digest, entry| digest.wrapping_add(entry.hash));
-        Ok(Arc::new(Tenants { held, digest }))
+        Ok(Arc::new(next))
+    }
+
+    fn drop_entry(&mut self, tenant: &TenantId) {
+        if let Some(old) = self.held.remove(tenant) {
+            self.digest = self.digest.wrapping_sub(old.hash);
+        }
     }
 }
 
@@ -796,30 +820,27 @@ fn tenants_section(
     ordinals: &mut TenantOrdinals,
 ) -> Result<Option<facts::TenantSection>> {
     let now = &snapshot.tenants;
-    if old.is_some_and(|old| Arc::ptr_eq(&old.tenants, now) || old.tenants == *now) {
+    let empty = SharedMap::new();
+    let before = old.map_or(&empty, |old| &old.tenants.held);
+    let changes = SharedMap::changes(before, &now.held);
+    if old.is_some() && changes.is_empty() {
         return Ok(None);
     }
-    let empty = BTreeMap::new();
-    let before = old.map_or(&empty, |old| &old.tenants.held);
     let mut section = facts::TenantSection {
         digest: now.digest,
         ..facts::TenantSection::default()
     };
-    for (tenant, entry) in &now.held {
-        if before
-            .get(tenant)
-            .is_some_and(|before| before.charge == entry.charge)
-        {
-            continue;
+    for change in &changes {
+        if let Some(entry) = change.after {
+            section.upserts.push(facts::TenantOccupancy {
+                tenant_ordinal: ordinals.ordinal(*change.key)?,
+                held: Some(wire_occupancy(&entry.held)),
+            });
         }
-        section.upserts.push(facts::TenantOccupancy {
-            tenant_ordinal: ordinals.ordinal(*tenant)?,
-            held: Some(wire_occupancy(&entry.held)),
-        });
     }
-    for tenant in before.keys() {
-        if !now.held.contains_key(tenant) {
-            section.removed.push(ordinals.ordinal(*tenant)?);
+    for change in &changes {
+        if change.after.is_none() {
+            section.removed.push(ordinals.ordinal(*change.key)?);
         }
     }
     Ok(Some(section))

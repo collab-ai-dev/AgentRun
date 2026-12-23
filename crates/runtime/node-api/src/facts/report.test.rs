@@ -136,8 +136,8 @@ fn a_tenant_that_holds_what_it_held_is_the_same_entry_and_an_equal_set_the_same_
     assert!(Arc::ptr_eq(&first, &same));
     let moved = Tenants::next(&first, &[(tenant(0), one), (tenant(2), two)], &catalog).unwrap();
     assert!(Arc::ptr_eq(
-        &first.held[&tenant(0)].held,
-        &moved.held[&tenant(0)].held
+        &first.held.get(&tenant(0)).unwrap().held,
+        &moved.held.get(&tenant(0)).unwrap().held
     ));
     // The digest is of what is held, however the set came to be.
     let afresh = Tenants::next(
@@ -149,6 +149,36 @@ fn a_tenant_that_holds_what_it_held_is_the_same_entry_and_an_equal_set_the_same_
     assert_eq!(moved, afresh);
     let empty = Tenants::next(&moved, &[], &catalog).unwrap();
     assert_eq!(*empty, Tenants::default());
+}
+
+/// However the tenants of a node come, change and go, the kept digest is that of the same set made
+/// afresh, and what did not change is shared with the state before.
+#[test]
+fn a_set_of_tenants_followed_change_by_change_is_the_set_made_afresh() {
+    let catalog = catalog();
+    let mut standing: BTreeMap<TenantId, Charge> = BTreeMap::new();
+    let mut kept = Arc::<Tenants>::default();
+    let mut draw = 7u64;
+    for step in 0..600u64 {
+        draw = draw.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        let who = tenant((draw >> 33) % 90);
+        match (draw >> 60) % 4 {
+            0 => drop(standing.remove(&who)),
+            // A tenant that holds nothing is as one that is not there.
+            1 => drop(standing.insert(who, Charge::default())),
+            _ => drop(standing.insert(who, Charge::new(1, 1_000 * (1 + step % 7), 256, 64, 0))),
+        }
+        let listed: Vec<_> = standing
+            .iter()
+            .map(|(who, charge)| (*who, *charge))
+            .collect();
+        let next = Tenants::next(&kept, &listed, &catalog).unwrap();
+        let afresh = Tenants::next(&Arc::default(), &listed, &catalog).unwrap();
+        assert_eq!(next, afresh, "at step {step}");
+        assert!(SharedMap::changes(&kept.held, &next.held).len() <= 1);
+        kept = next;
+    }
+    assert!(kept.held.len() > 20);
 }
 
 #[test]
