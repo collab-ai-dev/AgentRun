@@ -198,7 +198,7 @@ and lost, so that nobody tries it again without new evidence.
 | A state change costs only the tenants it moved: the tenant map shared as chunks, unchanged sections told by pointer | [control-plane/facts.md](../control-plane/facts.md) | M-16, M-24, M-354 |
 | A replica keeps one copy of what a node holds | [control-plane/facts.md](../control-plane/facts.md) | M-24 |
 | One roster entry and one packed directory row a sandbox | [control-plane/api-servers.md](../control-plane/api-servers.md) | M-100 |
-| The fact applier beside the engine, applying in batches; no shared state across replicas | [control-plane/scheduling.md](../control-plane/scheduling.md) | M-28 |
+| The fact applier beside the engine, applying in batches; no shared state across replicas | [control-plane/scheduling.md](../control-plane/scheduling.md) | M-28, M-68 |
 | A window of 1,024 admitted operations a tenant | [control-plane/scheduling.md](../control-plane/scheduling.md) | M-67 |
 | Node connections opened at attach and kept; no request waits for a handshake | [security/isolation.md](../security/isolation.md), [control-plane/api-servers.md](../control-plane/api-servers.md) | M-69 |
 | A lock-free rate limiter: one compare-and-swap on a padded atomic, no allocation | [contracts/api/README.md](../contracts/api/README.md#rate-limits) | goal |

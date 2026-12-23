@@ -479,7 +479,7 @@ attempt its node has no record of is passed over at once, with a cancel: a node 
 
 | Key | Default |
 |---|---|
-| `placement.fill_low_percent`, `fill_high_percent` | 20, 90 (with the large-create path and the ticket re-probe, M-65: timeouts of the largest shape at load 0.95 fell from 346-388 to 0; the fill levels alone changed nothing measurable) |
+| `placement.fill_low_percent`, `fill_high_percent` | 20, 90 (M-65: at load 0.95 creates of the largest shape that timed out: 384 and 421 of 5,900 with spread placement and no path for large creates, 8 and 17 with the levels, 0 to 3 with the levels and that path) |
 | `placement.ticket_fanout`, `large_ticket_fanout` | 3, 8 |
 | `placement.large_above_vcpus`, `large_above_memory_mib` | 32, 65,536 |
 | `placement.ticket_reprobe_ms` | 2,000 (M-27; at load 0.95 of 1,000 simulated nodes 12 and 14 of 593,000 creates timed out at 5,000, 0 to 3 at 2,000; at 1.5 times the cell's capacity a ready create costs 4.6 messages instead of 3.6) |
