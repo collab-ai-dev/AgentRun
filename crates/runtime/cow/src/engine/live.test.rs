@@ -148,49 +148,58 @@ fn concurrent_alone_holds_never_overlap() {
     assert!(map.try_hold(0..64, Hold::Alone));
 }
 
-/// The resident KiB of the mapping that holds `address`. Linux only: it reads
-/// `/proc/self/smaps`.
+/// The resident KiB of the pages `words` lies on. Linux only: it reads `/proc/self/pagemap`, a
+/// word a page. The mapping's own count in `smaps` would add its neighbours': the kernel joins
+/// adjacent anonymous mappings into one, whoever allocated them.
 #[cfg(target_os = "linux")]
-fn resident_kib_at(address: usize) -> u64 {
-    let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
-    let mut inside = false;
-    for line in smaps.lines() {
-        let first = line.split_whitespace().next().unwrap_or("");
-        if let Some((start, end)) = first.split_once('-')
-            && let (Ok(start), Ok(end)) = (
-                usize::from_str_radix(start, 16),
-                usize::from_str_radix(end, 16),
-            )
-        {
-            inside = (start..end).contains(&address);
-            continue;
-        }
-        if inside && let Some(rest) = line.strip_prefix("Rss:") {
-            return rest.trim().trim_end_matches("kB").trim().parse().unwrap();
-        }
-    }
-    panic!("no mapping holds {address:#x}");
+fn resident_kib_of(words: &[AtomicU64]) -> usize {
+    use std::os::unix::fs::FileExt;
+    const PRESENT: u64 = 1 << 63;
+    let page = rustix::param::page_size();
+    let range = words.as_ptr_range();
+    let (first, end) = (
+        range.start as usize / page,
+        (range.end as usize).div_ceil(page),
+    );
+    let mut entries = vec![0u8; (end - first) * 8];
+    std::fs::File::open("/proc/self/pagemap")
+        .unwrap()
+        .read_exact_at(&mut entries, first as u64 * 8)
+        .unwrap();
+    let present = entries
+        .chunks_exact(8)
+        .filter(|entry| u64::from_ne_bytes((*entry).try_into().unwrap()) & PRESENT != 0)
+        .count();
+    present * page / 1024
 }
 
 /// A drive costs no memory for blocks no one touched: the live map of a 256 GiB disk (64 MiB,
 /// one byte a block) stays unresident until its blocks change. Linux only: it reads the
-/// residency of the map's own mapping.
+/// residency of the map's own pages.
 #[cfg(target_os = "linux")]
 #[test]
 fn an_untouched_live_map_costs_no_resident_memory() {
     let blocks = (256u64 << 30) / 4096;
     let map = LiveMap::new(blocks);
+    // Resident memory beside the maps is not theirs. An allocation this large is a mapping of its
+    // own, which the kernel often places beside the last one and joins with it.
+    let mut neighbour = vec![0u8; 40 << 20];
+    neighbour[..4 << 20].fill(1);
+    neighbour[36 << 20..].fill(1);
     let empty = OwnershipMap::new(256 << 30).unwrap();
     let opened = LiveMap::from_map(&empty);
     for live in [&map, &opened] {
-        let resident = resident_kib_at(live.words.as_ptr() as usize);
+        let resident = resident_kib_of(&live.words);
         // At most one transparent huge page, which the allocator's own header faults in.
         assert!(
             resident <= 2048 + 64,
             "a map of 64 MiB holds {resident} KiB resident"
         );
     }
-    map.set(5..6, Ownership::Data);
+    drop(std::hint::black_box(neighbour));
+    // What the blocks changed is counted: a byte a block.
+    map.set(0..4 << 20, Ownership::Data);
+    assert!(resident_kib_of(&map.words) >= 4 << 10);
     assert_eq!(map.get(5), Ownership::Data);
     assert_eq!(opened.get(blocks - 1), Ownership::Inherit);
 }

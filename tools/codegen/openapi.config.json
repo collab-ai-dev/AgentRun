@@ -1,7 +1,10 @@
 {
   "generator": {
     "openapitools": "tools/codegen/openapitools.json",
-    "download": "https://repo1.maven.org/maven2/org/openapitools/openapi-generator-cli/{version}/openapi-generator-cli-{version}.jar",
+    "download": [
+      "https://repo1.maven.org/maven2/org/openapitools/openapi-generator-cli/{version}/openapi-generator-cli-{version}.jar",
+      "https://maven-central.storage-download.googleapis.com/maven2/org/openapitools/openapi-generator-cli/{version}/openapi-generator-cli-{version}.jar"
+    ],
     "sha256": {
       "7.24.0": "4b83ccc6fd43056c8c631cd0195e5100bd0550912502527bab09ac76152dab0c"
     }

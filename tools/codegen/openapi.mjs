@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// OpenAPI code generation: `write` regenerates the checked-in models of every document; `check` regenerates
-// them into a scratch directory and compares byte for byte, writing nothing under source control.
+// OpenAPI code generation: `write` regenerates the checked-in models of every document; `check` fails where the
+// manifest does not hold, and regenerates into a scratch directory and compares byte for byte the documents that
+// changed since the commit the checkout builds on, writing nothing under source control.
 //
 // Steps: read each 3.1 document strictly, run the checks that fail generation, place the pinned generator jar,
 // name inline structs, project to 3.0, generate Rust models (models only), run the post-pass, emit the boundary
@@ -15,7 +16,7 @@ import { checkDocument, checkInternalCodes } from './lib/checks.mjs';
 import { GenerationError, fail, readStrictYaml } from './lib/document.mjs';
 import { runGenerator, typeMappings } from './lib/generate.mjs';
 import { placeJar } from './lib/jar.mjs';
-import { MANIFEST, listFiles, manifestText, sha256 } from './lib/manifest.mjs';
+import { MANIFEST, listFiles, manifestText, sha256, signatureProblems, unchangedSinceBase } from './lib/manifest.mjs';
 import { postPass, rustfmt } from './lib/postpass.mjs';
 import { hoistInlineStructs, projectTo30, structModels } from './lib/project.mjs';
 import { emitValidator } from './lib/validator.mjs';
@@ -23,6 +24,7 @@ import { emitValidator } from './lib/validator.mjs';
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const CONFIG_FILE = 'tools/codegen/openapi.config.json';
 const GENERATED = 'src/generated';
+const STALE = 'the checked-in generated code is stale: run code generation (npm run codegen)';
 
 function readJson(rel) {
   return JSON.parse(fs.readFileSync(path.join(REPO, rel), 'utf8'));
@@ -115,7 +117,15 @@ async function main(mode) {
   const checkDir = path.join(REPO, 'target', 'codegen-check');
   let pending = [...docs.values()];
   if (mode === 'check') {
-    pending = pending.filter(({ target }) => {
+    const signed = ({ target }) => ({ repo: REPO, crate: target.crate, inputs: [...config.inputs, target.spec] });
+    const stale = pending.flatMap((d) => signatureProblems(signed(d)));
+    if (stale.length) fail([...stale, STALE]);
+    pending = pending.filter((d) => {
+      const { target } = d;
+      if (unchangedSinceBase(signed(d))) {
+        console.error(`${target.name}: its manifest holds and nothing changed since the base commit`);
+        return false;
+      }
       const file = path.join(checkDir, `${target.name}.sha256`);
       const same = fs.existsSync(file) && fs.readFileSync(file, 'utf8').trim() === checkDigest(config, target);
       if (same) console.error(`${target.name}: unchanged since its last check`);
@@ -128,7 +138,7 @@ async function main(mode) {
   const version = openapitools['generator-cli']?.version;
   const storageDir = path.resolve(REPO, openapitools['generator-cli']?.storageDir ?? '');
   if (!openapitools['generator-cli']?.storageDir) fail(`${config.generator.openapitools}: no storageDir`);
-  await placeJar({ version, pins: config.generator.sha256, storageDir, url: config.generator.download });
+  await placeJar({ version, pins: config.generator.sha256, storageDir, urls: config.generator.download });
 
   const scratch = path.join(REPO, 'target', 'codegen', `openapi-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
   fs.mkdirSync(scratch, { recursive: true });
@@ -155,7 +165,7 @@ async function main(mode) {
         }
       }
     }
-    if (problems.length) fail([...problems, 'the checked-in generated code is stale: run code generation (npm run codegen)']);
+    if (problems.length) fail([...problems, STALE]);
   } finally {
     fs.rmSync(scratch, { recursive: true, force: true });
   }

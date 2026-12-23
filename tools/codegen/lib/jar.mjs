@@ -2,12 +2,14 @@
 //
 // Order: the checkout's copy, else the host cache (AGENTRUN_CODEGEN_CACHE, else
 // $XDG_CACHE_HOME/agentrun/openapi-generator, else ~/.cache/agentrun/openapi-generator), else a download into
-// the cache. A copy whose digest differs is deleted; every copy lands by one rename.
+// the cache, from the first of its sources that serves the pinned file. A copy whose digest differs is deleted;
+// every copy lands by one rename.
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 import { fail } from './document.mjs';
 
@@ -42,17 +44,46 @@ function landByRename(dir, name, write) {
   }
 }
 
-async function download(url, file) {
-  const res = await fetch(url, { redirect: 'follow' });
-  if (!res.ok) fail(`downloading ${url} answered ${res.status}`);
-  fs.writeFileSync(file, Buffer.from(await res.arrayBuffer()));
+/** The waits before the sources are asked again, in ms: a registry that limits its callers answers 429 for a while. */
+const WAITS_MS = [5_000, 20_000];
+/** The longest one source may take to serve the file. */
+const SOURCE_TIMEOUT_MS = 120_000;
+
+/** Writes the file with the digest `want` to `file` from the first of `urls` that serves it, each asked once a round. */
+async function download(urls, want, file, waits, log) {
+  const failures = [];
+  for (const wait of [0, ...waits]) {
+    if (wait > 0) {
+      log(`asking again in ${wait / 1000} s: ${failures.at(-1)}`);
+      await sleep(wait);
+    }
+    for (const url of urls) {
+      try {
+        const res = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(SOURCE_TIMEOUT_MS) });
+        if (!res.ok) {
+          await res.body?.cancel();
+          failures.push(`${url} answered ${res.status}`);
+          continue;
+        }
+        fs.writeFileSync(file, Buffer.from(await res.arrayBuffer()));
+      } catch (error) {
+        failures.push(`${url}: ${error.cause?.code ?? error.message}`);
+        continue;
+      }
+      const got = sha256File(file);
+      if (got === want) return;
+      failures.push(`${url} served a file with SHA-256 ${got}, the pin is ${want}`);
+    }
+  }
+  fail(`the generator was not downloaded:\n  ${failures.join('\n  ')}`);
 }
 
 /**
  * Places the pinned jar at `<storageDir>/<version>.jar` and answers its path.
- * `pins` maps each version to its SHA-256; a version with no pin is refused.
+ * `pins` maps each version to its SHA-256; a version with no pin is refused. `urls` are the sources in the order they
+ * are asked, `waits` the pauses between two rounds over them.
  */
-export async function placeJar({ version, pins, storageDir, url, log = console.error }) {
+export async function placeJar({ version, pins, storageDir, urls, waits = WAITS_MS, log = console.error }) {
   const want = pins[version];
   if (!/^[0-9a-f]{64}$/.test(want ?? '')) fail(`the generator version ${version} has no SHA-256 pin`);
   const name = `${version}.jar`;
@@ -62,15 +93,13 @@ export async function placeJar({ version, pins, storageDir, url, log = console.e
   const cacheDir = hostCacheDir();
   const cached = path.join(cacheDir, name);
   if (!verified(cached, want, log)) {
-    const from = url.replaceAll('{version}', version);
+    const sources = urls.map((url) => url.replaceAll('{version}', version));
     log(`downloading the generator ${version} into ${cacheDir}`);
     fs.mkdirSync(cacheDir, { recursive: true });
     // A partial or wrong download never carries the final name.
     const tmp = path.join(cacheDir, `.${name}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.download`);
     try {
-      await download(from, tmp);
-      const digest = sha256File(tmp);
-      if (digest !== want) fail(`the downloaded generator ${version} has SHA-256 ${digest}, the pin is ${want}`);
+      await download(sources, want, tmp, waits, log);
       fs.renameSync(tmp, cached);
     } finally {
       fs.rmSync(tmp, { force: true });
