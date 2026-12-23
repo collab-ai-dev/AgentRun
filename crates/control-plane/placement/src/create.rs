@@ -8,7 +8,7 @@ use agentrun_scheduling::{
     Subject, UnixMs, VCPU, WorkloadDigest, shape_digest, workload_digest,
 };
 
-use crate::engine::{PlaceRequest, Reason};
+use crate::engine::{CreateKind, PlaceRequest, Reason};
 
 /// A create that passed the checks no lock is needed for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,6 +61,43 @@ impl Create {
             stock_key: request.build_key().map(|key| (request.tenant, key.clone())),
             request,
         })
+    }
+
+    /// Lets go of what only a create still to be sent needs: its start, the take of stock and
+    /// what it asks of its node. What says which create it was stays.
+    pub fn end(&mut self) {
+        self.request.workload = Vec::new();
+        self.request.meanings = Vec::new();
+        self.request.constraints = PlacementConstraints::default();
+        if let CreateKind::Create { stock } = &mut self.request.kind {
+            *stock = None;
+        }
+    }
+
+    /// The create as [`Self::end`] leaves it, beside this one.
+    pub fn ended(&self) -> Self {
+        Create {
+            request: PlaceRequest {
+                operation: self.request.operation,
+                tenant: self.request.tenant,
+                arrival: self.request.arrival,
+                not_after: self.request.not_after,
+                request: self.request.request.clone(),
+                meanings: Vec::new(),
+                constraints: PlacementConstraints::default(),
+                workload: Vec::new(),
+                kind: match &self.request.kind {
+                    CreateKind::Create { .. } => CreateKind::Create { stock: None },
+                    build @ CreateKind::Build { .. } => build.clone(),
+                },
+            },
+            shape: self.shape,
+            workload: self.workload,
+            subjects: self.subjects.clone(),
+            carried: self.carried.clone(),
+            template_key: self.template_key.clone(),
+            stock_key: self.stock_key.clone(),
+        }
     }
 
     /// The digest of what it asks of a node.

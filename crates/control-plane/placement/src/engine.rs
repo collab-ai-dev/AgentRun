@@ -1073,6 +1073,7 @@ impl PlacementEngine {
         outcome: std::result::Result<Placed, Reason>,
         now: UnixMs,
     ) {
+        let skew = self.settings.clock_skew_allowance_ms;
         let Some(op) = self.operations.get_mut(&operation) else {
             return;
         };
@@ -1080,8 +1081,8 @@ impl PlacementEngine {
             return;
         }
         op.settled_at = Some(now);
-        let request = Arc::clone(&op.request);
-        self.track.answered(operation, self.ends_at(&request));
+        let ends_at = op.request.not_after.plus(skew);
+        self.track.answered(operation, ends_at);
         self.track
             .forget_at(operation, now.plus(FORGET_TERMINAL_AFTER_MS));
         let Some(op) = self.operations.get(&operation) else {
@@ -1122,6 +1123,14 @@ impl PlacementEngine {
             }
         }
         self.effects.push(Effect::Settle { operation, outcome });
+        // It is sent no more, and its record stays for a while: the large part of it goes now.
+        if let Some(op) = self.operations.get_mut(&operation) {
+            match Arc::get_mut(&mut op.request) {
+                Some(create) => create.end(),
+                // Its dispatch still reads it.
+                None => op.request = Arc::new(op.request.ended()),
+            }
+        }
     }
 
     /// Changes the attempt of `operation` at `node`, and moves its entries in the files with it.
@@ -1827,6 +1836,8 @@ impl PlacementEngine {
             op.tried.remove(node);
         }
         self.requeue(operation, Requeue::ChannelEnded, now);
+        // No answer and no report follows a call that never left.
+        self.wake = true;
     }
 
     /// The phase the latest attempt of `operation` at `node` is answered in; a direct create's

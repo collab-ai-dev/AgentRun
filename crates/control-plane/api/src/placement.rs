@@ -5,6 +5,7 @@
 //! read from the node table's admissions at each dial ([`AdmittedTokens`]). A create it does not
 //! place carries its attempt ledger, so the boundary names every attempt's sandbox.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,6 +18,7 @@ use agentrun_cp_placement::view::RangeInventory;
 use agentrun_cp_placement::worker::{Membership, PlacementWorker, Strays};
 use agentrun_identity::{InstanceId, OperationId, SandboxId, TenantId};
 use agentrun_scheduling::{NodeKey, StockKey, TenantTerms};
+use parking_lot::Mutex;
 
 use crate::error::{ApiError, Result};
 use crate::nodes::{NodeClient, NodeTable};
@@ -233,18 +235,62 @@ impl Placer for NoPlacement {
 }
 
 /// The stray reaper: a ready sandbox an operation went on without (its caller left, or another
-/// attempt answered first) is killed at its node. Each kill is a task of its own that asks
-/// again with a backoff until the node answers, and gives up where the incarnation is no longer
-/// admitted, since its runs died with it.
+/// attempt answered first) is killed at its node. A kill is asked again with a backoff until the
+/// node answers, and given up where the incarnation is no longer admitted, since its runs died
+/// with it. A bounded number of kills runs at once, the oldest strays first; past a bounded
+/// backlog the oldest is left to its TTL.
 #[derive(Debug)]
 pub struct StrayReaper {
     nodes: Arc<NodeTable>,
     client: Arc<NodeClient>,
     runtime: tokio::runtime::Handle,
+    backlog: Arc<Mutex<Backlog>>,
 }
 
 /// How many times a stray's kill is asked before it is left to its TTL.
 pub const STRAY_KILL_ATTEMPTS: u32 = 8;
+
+/// The kills that run at once: a node that answers none holds its own strays and few others'.
+const KILLS_AT_ONCE: usize = 256;
+
+/// The strays that wait for a kill.
+const STRAYS_WAITING: usize = 4_096;
+
+/// A sandbox to kill.
+#[derive(Debug)]
+struct Stray {
+    node: NodeKey,
+    operation: OperationId,
+    sandbox: SandboxId,
+}
+
+/// The strays that wait, oldest first, and the tasks that kill them.
+#[derive(Debug, Default)]
+struct Backlog {
+    waiting: VecDeque<Stray>,
+    killing: usize,
+}
+
+impl Backlog {
+    /// Files a stray: whether a task is to be started for the backlog, and the stray it leaves
+    /// to its TTL where it is full.
+    fn push(&mut self, stray: Stray) -> (bool, Option<Stray>) {
+        let left = (self.waiting.len() >= STRAYS_WAITING)
+            .then(|| self.waiting.pop_front())
+            .flatten();
+        self.waiting.push_back(stray);
+        let start = self.killing < KILLS_AT_ONCE;
+        self.killing += usize::from(start);
+        (start, left)
+    }
+
+    /// The next stray of a task that finished its last; the task ends where there is none.
+    fn next(&mut self) -> Option<Stray> {
+        let next = self.waiting.pop_front();
+        self.killing -= usize::from(next.is_none());
+        next
+    }
+}
 
 impl StrayReaper {
     /// The reaper over the node table and its control client, spawning on the current runtime.
@@ -255,6 +301,7 @@ impl StrayReaper {
             nodes,
             client,
             runtime,
+            backlog: Arc::default(),
         })
     }
 
@@ -335,19 +382,41 @@ impl StrayReaper {
 impl Strays for StrayReaper {
     fn stray(&self, node: &NodeKey, operation: OperationId, sandbox: SandboxId) {
         tracing::info!(%node, %operation, %sandbox, "a stray sandbox to kill");
+        let (start, left) = self.backlog.lock().push(Stray {
+            node: node.clone(),
+            operation,
+            sandbox,
+        });
+        if let Some(Stray {
+            node,
+            operation,
+            sandbox,
+        }) = left
+        {
+            tracing::warn!(%node, %operation, %sandbox, "too many strays wait: this one is left to its TTL");
+        }
+        if !start {
+            return;
+        }
         let nodes = Arc::clone(&self.nodes);
         let client = Arc::clone(&self.client);
-        let node = node.clone();
+        let backlog = Arc::clone(&self.backlog);
         self.runtime.spawn(async move {
-            let _ = StrayReaper::kill(
-                &nodes,
-                &client,
-                &node,
-                operation,
-                sandbox,
-                Duration::from_millis(200),
-            )
-            .await;
+            loop {
+                let next = backlog.lock().next();
+                let Some(stray) = next else {
+                    return;
+                };
+                let _ = StrayReaper::kill(
+                    &nodes,
+                    &client,
+                    &stray.node,
+                    stray.operation,
+                    stray.sandbox,
+                    Duration::from_millis(200),
+                )
+                .await;
+            }
         });
     }
 }

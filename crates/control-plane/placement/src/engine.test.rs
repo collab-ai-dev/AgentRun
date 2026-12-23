@@ -3162,3 +3162,269 @@ fn a_retry_under_high_pressure_waits_at_the_nodes_it_did_not_try() {
     let others: BTreeSet<NodeKey> = nodes.iter().filter(|n| **n != first).cloned().collect();
     assert_eq!(asked.into_iter().collect::<BTreeSet<_>>(), others);
 }
+
+fn unknown_direct(op: OperationId, dispatch: u64, node: &NodeKey) -> DispatchResult {
+    DispatchResult::Direct {
+        operation: op,
+        dispatch,
+        node: node.clone(),
+        outcome: CallOutcome::Unknown(TimeoutSnafu { what: "try create" }.build()),
+    }
+}
+
+/// An answer to an earlier dispatch of an operation that went back to the queue changes nothing
+/// of its present one.
+#[test]
+fn an_answer_to_an_earlier_dispatch_does_not_end_the_present_one() {
+    let mut harness = Harness::new(3);
+    harness.engine.submit(request(1, 64), UnixMs(0)).unwrap();
+    let (op, first, old, _) = try_create(&harness.round(10));
+    let full = || rejected(op, RejectionCode::CapacityUnavailable);
+    harness.result(answered(op, first, old.clone(), full()), 20);
+    let (_, second, node, wire) = try_create(&harness.round(30));
+    assert_eq!(wire.generation, 2);
+    let effects = harness.result(answered(op, first, old, full()), 40);
+    assert!(settled(&effects).is_none());
+    assert_eq!(harness.engine.state(op), Some(OperationState::Committing));
+    assert_eq!(harness.claims.held(&node).unwrap().get("memory"), 64);
+    let effects = harness.result(answered(op, second, node, accepted(op, true, 1)), 50);
+    assert!(matches!(settled(&effects), Some(Ok(_))));
+}
+
+/// Another create under an operation in use is refused, and the first goes on as it was asked.
+#[test]
+fn an_operation_names_one_create() {
+    let mut harness = Harness::new(1);
+    harness.engine.submit(request(1, 64), UnixMs(0)).unwrap();
+    assert_eq!(
+        harness.engine.submit(request(1, 128), UnixMs(1)),
+        Err(Reason::Duplicate)
+    );
+    assert_eq!(harness.engine.load(tenant(0)).queued, 1);
+    let effects = harness.round(10);
+    let (_, _, node, _) = try_create(&effects);
+    assert_eq!(harness.claims.held(&node).unwrap().get("memory"), 64);
+    // It is admitted once: the next round has nothing to send.
+    assert!(sends_nothing(&harness.round(20)));
+    assert_eq!(
+        harness.engine.fairness().charges_in(ChargePhase::Admitted),
+        1
+    );
+}
+
+/// The queue a tenant's limit is held to follows each create into it and out of it, and an ended
+/// create is forgotten after its time.
+#[test]
+fn the_depth_of_a_queue_follows_each_create_and_an_ended_one_is_forgotten() {
+    let mut harness = Harness::new(3);
+    let queued = |harness: &Harness| harness.engine.load(tenant(0)).queued;
+    harness.engine.submit(request(1, 64), UnixMs(0)).unwrap();
+    harness.engine.submit(request(2, 64), UnixMs(0)).unwrap();
+    assert_eq!(queued(&harness), 2);
+    let effects = harness.round(10);
+    assert_eq!(queued(&harness), 0);
+    let (op, dispatch, node, _) = try_create(&effects);
+    let full = rejected(op, RejectionCode::CapacityUnavailable);
+    harness.result(answered(op, dispatch, node, full), 20);
+    assert_eq!(queued(&harness), 1);
+    harness.engine.cancel(op, UnixMs(30));
+    assert_eq!(queued(&harness), 0);
+    let forgotten = 30 + FORGET_TERMINAL_AFTER_MS;
+    harness.round(forgotten - 1);
+    assert_eq!(harness.engine.state(op), Some(OperationState::Cancelled));
+    harness.round(forgotten);
+    assert_eq!(harness.engine.state(op), None);
+    assert!(harness.engine.take_forgotten().contains(&op));
+}
+
+/// A create that came earlier goes first, whichever reached the engine first.
+#[test]
+fn a_tenant_s_creates_go_in_the_order_they_came() {
+    let mut harness = Harness::new(1);
+    for (n, arrival) in [(1, 500), (2, 100)] {
+        let mut create = request(n, 64);
+        create.arrival = UnixMs(arrival);
+        harness.engine.submit(create, UnixMs(500)).unwrap();
+    }
+    let effects = harness.round(510);
+    let sent: Vec<OperationId> = effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::TryCreate { operation, .. } => Some(*operation),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, vec![operation(2), operation(1)]);
+}
+
+/// The node of an attempt is on record before its call leaves, so a caller that leaves at once
+/// is still told of it, the node is told to end it, and the operation is not forgotten while its
+/// node owes an answer.
+#[test]
+fn an_attempt_is_on_record_before_its_call_leaves() {
+    let mut harness = Harness::new(2);
+    harness.engine.submit(request(1, 64), UnixMs(0)).unwrap();
+    let (op, _, node, _) = try_create(&harness.round(10));
+    let recorded = &harness.engine.operations[&op];
+    assert_eq!(recorded.attempts.len(), 1);
+    assert_eq!(recorded.attempts[0].node, node);
+    assert_eq!(recorded.attempts[0].knowledge, AttemptKnowledge::Sent);
+    assert!(recorded.tried.contains(&node));
+
+    harness.engine.cancel(op, UnixMs(11));
+    let effects = harness.engine.take_effects();
+    assert_eq!(refused(&effects), Some(Err(&Reason::Cancelled)));
+    assert_eq!(ledger(&effects), vec![node.clone()]);
+    assert!(cancels(&harness.round(20), &node));
+    assert!(harness.engine.fairness().holds(op));
+    // Its dispatch never told how the call went.
+    harness.round(11 + FORGET_TERMINAL_AFTER_MS);
+    assert_eq!(harness.engine.state(op), Some(OperationState::Cancelled));
+}
+
+/// A create a node's host failed starts over at another node: one retry spent, the first node on
+/// record as tried and holding nothing of it.
+#[test]
+fn a_retry_starts_over_and_keeps_the_node_it_tried() {
+    let mut harness = Harness::new(3);
+    harness.engine.submit(request(1, 64), UnixMs(0)).unwrap();
+    let (op, dispatch, node, _) = try_create(&harness.round(10));
+    let retries = harness.engine.operations[&op].retries_left;
+    harness.result(answered(op, dispatch, node.clone(), host_fault(op)), 20);
+    let waiting = &harness.engine.operations[&op];
+    assert_eq!(waiting.state, OperationState::Queued);
+    assert_eq!(waiting.retries_left, retries - 1);
+    assert_eq!(waiting.dispatch, None);
+    assert!(waiting.tried.contains(&node));
+    assert!(harness.claims.held(&node).is_none());
+    assert_eq!(harness.engine.fairness().charge_phase(op), None);
+}
+
+/// Only what lets a create go elsewhere starts a round: one that waits for room waits for the
+/// next arrival or tick, or a full cell would run round after round.
+#[test]
+fn a_create_back_in_the_queue_wakes_a_round_only_where_something_changed() {
+    // No node has room, and offers are off.
+    let mut harness = Harness::with(
+        1,
+        PlacementSettings {
+            offers_enabled: false,
+            ..PlacementSettings::default()
+        },
+    );
+    harness.engine.submit(request(1, 200), UnixMs(0)).unwrap();
+    harness.engine.submit(request(2, 200), UnixMs(0)).unwrap();
+    let effects = harness.round(10);
+    assert_eq!(effects.len(), 1, "one fits: {effects:?}");
+    assert!(!harness.engine.take_wake());
+    let (op, dispatch, node, _) = try_create(&effects);
+    // A refusal says nothing of other nodes.
+    let full = rejected(op, RejectionCode::CapacityUnavailable);
+    harness.result(answered(op, dispatch, node, full), 20);
+    assert_eq!(harness.engine.state(op), Some(OperationState::Queued));
+    assert!(!harness.engine.take_wake());
+
+    // A call that never left, and an attempt its node has no record of.
+    let mut harness = Harness::new(2);
+    let (op, dispatch, node) = harness.sends(1, 10);
+    let unsent = DispatchResult::Direct {
+        operation: op,
+        dispatch,
+        node,
+        outcome: CallOutcome::NotSent,
+    };
+    harness.engine.take_wake();
+    harness.result(unsent, 20);
+    assert!(harness.engine.take_wake());
+    let (_, dispatch, node, _) = try_create(&harness.round(30));
+    harness.result(unknown_direct(op, dispatch, &node), 40);
+    harness.round(50);
+    harness.engine.take_wake();
+    harness.event(says(&node, op, None), 60);
+    assert_eq!(harness.engine.state(op), Some(OperationState::Queued));
+    assert!(harness.engine.take_wake());
+}
+
+/// An operation that ended in doubt keeps its attempt; what its node says later ends the charge
+/// and places nothing again.
+#[test]
+fn an_ambiguous_end_keeps_its_attempt_and_is_not_placed_again() {
+    let mut harness = Harness::new(2);
+    let mut short = request(1, 64);
+    short.not_after = UnixMs(1_000);
+    harness.engine.submit(short, UnixMs(0)).unwrap();
+    let (op, dispatch, node, _) = try_create(&harness.round(10));
+    harness.result(unknown_direct(op, dispatch, &node), 20);
+    harness.beat(2_001);
+    let effects = harness.round(2_001);
+    assert_eq!(
+        refused(&effects),
+        Some(Err(&Reason::Unplaced(Unplaced::OutcomeAmbiguous)))
+    );
+    let retries = harness.engine.operations[&op].retries_left;
+    let effects = harness.event(says(&node, op, Some(host_fault(op))), 2_010);
+    assert!(settled(&effects).is_none() && sends_nothing(&effects));
+    assert!(sends_nothing(&harness.round(2_020)));
+    let ended = &harness.engine.operations[&op];
+    assert_eq!(ended.state, OperationState::Failed);
+    assert_eq!(ended.retries_left, retries);
+    assert_eq!(ended.attempts.len(), 1);
+    assert_eq!(harness.engine.fairness().charge_phase(op), None);
+}
+
+/// An ended create stays on record without its start, whoever still reads it.
+#[test]
+fn an_ended_create_keeps_no_start() {
+    let big = |n: u8| {
+        let mut create = request(n, 16);
+        create.workload = vec![7; 64 << 10];
+        create.constraints.origin = Some("s3-main".to_owned());
+        create
+    };
+    let mut harness = Harness::new(2);
+    // One is placed; one ends while its dispatch still holds it.
+    harness.engine.submit(big(1), UnixMs(0)).unwrap();
+    let (op, dispatch, node, _) = try_create(&harness.round(10));
+    harness.result(answered(op, dispatch, node, accepted(op, true, 1)), 20);
+    harness.engine.submit(big(2), UnixMs(20)).unwrap();
+    let read = Arc::clone(&harness.engine.operations[&operation(2)].request);
+    harness.engine.cancel(operation(2), UnixMs(30));
+    for n in [1, 2] {
+        let kept = &harness.engine.operations[&operation(n)].request;
+        assert!(kept.workload.is_empty());
+        assert_eq!(kept.constraints, PlacementConstraints::default());
+        assert_eq!(kept.workload(), read.workload());
+        assert_eq!(kept.shape(), read.shape());
+        assert_eq!(kept.subjects(), read.subjects());
+        assert_eq!(kept.not_after, read.not_after);
+    }
+    assert_eq!(read.workload.len(), 64 << 10);
+}
+
+/// The late sandbox of a caller that left is killed once, and its operation is forgotten after
+/// its time.
+#[test]
+fn a_late_sandbox_s_operation_is_forgotten_after_its_time() {
+    let mut harness = Harness::new(2);
+    let (op, dispatch, node) = harness.sends(1, 10);
+    harness.engine.cancel(op, UnixMs(20));
+    harness.engine.take_effects();
+    let effects = harness.result(
+        answered(op, dispatch, node.clone(), accepted(op, true, 2)),
+        30,
+    );
+    assert_eq!(strays(&effects), 1);
+    harness
+        .view
+        .apply(
+            &node,
+            &FactPayload::state(testkit::committed_report(2, 2, 64)),
+            UnixMs(40),
+        )
+        .unwrap();
+    let forgotten = 20 + FORGET_TERMINAL_AFTER_MS;
+    assert!(!cancels(&harness.round(forgotten - 1), &node));
+    assert!(harness.engine.state(op).is_some());
+    harness.round(forgotten);
+    assert_eq!(harness.engine.state(op), None);
+}
