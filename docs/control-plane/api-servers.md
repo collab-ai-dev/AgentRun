@@ -154,7 +154,7 @@ it; `archived_resume_timeout_secs` (1 to 3,600); `tag_question_timeout_ms` (1 to
 - What the artifact planner gives a node: `max_starting_per_node` 16 (1 to 65,536) and `min_free_disk_mib` 1 (1 to 2^30)
 ([scheduling.md](scheduling.md#settings)).
 
-- `placement`: `round_interval_ms` 100; `offer_budget_ms` 50 (above 0 and below the round interval); node connect and request
+- `placement`: `round_interval_ms` 100; node connect and request
 timeouts 5,000 ms each (the request timeout at most the create wait); `node_keep_alive_interval_ms` 10,000 and
 `node_keep_alive_timeout_ms` 5,000 on the placement channels; `create_return_margin_ms` below `create_return_margin_from_ms`.
 

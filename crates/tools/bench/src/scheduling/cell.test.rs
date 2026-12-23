@@ -94,8 +94,10 @@ fn fill_levels_decide_whether_large_creates_find_room() {
         assert_eq!(report.shapes["small"].ready, 384);
         report.shapes["large"].ready
     };
-    // Spread nearly evenly, eight nodes keep 16 vCPUs each: no room for 48.
-    assert_eq!(of(99, 100), 0);
+    // Spread evenly, eight nodes keep 16 vCPUs each: no room for 48.
+    assert_eq!(of(100, 100), 0);
+    // Packed to nine tenths, 384 vCPUs fill six nodes and part of a seventh.
+    assert_eq!(of(0, 90), 1);
     assert_eq!(of(0, 100), 2);
     assert_eq!(of(20, 100), 2);
 }
