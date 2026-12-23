@@ -224,7 +224,12 @@ impl Load {
         let planned = self.planned_us(index);
         let now = clock.load_us();
         if planned > now {
-            tokio::time::sleep_until(clock.load_at(planned.div_ceil(1_000)).await).await;
+            // A timer ends on a whole millisecond: one of the last does not end past the arrivals.
+            let last = self
+                .stops_ms
+                .map_or(u64::MAX, |stops| stops.saturating_sub(1));
+            let at = planned.div_ceil(1_000).min(last);
+            tokio::time::sleep_until(clock.load_at(at).await).await;
         }
         let now = clock.load_us();
         if self.stops_ms.is_some_and(|stops| now >= stops * 1_000) {

@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use agentrun_identity::{NodeTag, OperationId, TenantId, Uuid};
 use agentrun_scheduling::{
-    Answer, Candidate, DomainId, Holding, HoldingFlags, PlacementConstraints, Pressure, Refusal,
-    RefusalMemory, RefusalQuery, RejectionCode, ResourceMeaning, ResourceName, SAMPLE_IMMEDIATE,
-    ShapeDigest, Signals, StockKey, Unplaced, WarmKeyText, WorkloadDigest, reach,
+    Answer, Candidate, DomainId, FaultBand, Holding, HoldingFlags, PlacementConstraints, Pressure,
+    Refusal, RefusalMemory, RefusalQuery, RejectionCode, ResourceMeaning, ResourceName,
+    SAMPLE_IMMEDIATE, ShapeDigest, Signals, StockKey, Unplaced, WarmKeyText, WorkloadDigest, reach,
 };
 
 use super::*;
@@ -703,4 +703,24 @@ fn each_look_of_a_large_create_is_at_other_nodes_and_takes_the_nearest_to_room()
         }
     }
     assert!(seen.len() >= 20, "{} nodes in three looks", seen.len());
+}
+
+/// A create goes to a node that speaks while any does, however full it is, and leaves a ticket,
+/// which puts nothing in doubt, where none does.
+#[test]
+fn a_node_whose_beat_is_overdue_gets_no_create_directly() {
+    let mut fixture = Fixture::new(40, 256);
+    for node in fixture.nodes.iter_mut().skip(1) {
+        node.quiet = true;
+    }
+    fixture.nodes[0].free = memory(64);
+    for op in 0..20 {
+        let (now, ever) = candidates(&fixture.run(op));
+        assert_eq!((now, ever[0]), (vec![0], 0));
+    }
+    fixture.nodes[0].quiet = true;
+    let (now, ever) = candidates(&fixture.run(1));
+    assert_eq!((now.len(), ever.len()), (0, 8));
+    // A fault weighs no more than the silence does.
+    assert_eq!(fixture.nodes[0].band(FaultBand::CLEAR), FaultBand::WORST);
 }

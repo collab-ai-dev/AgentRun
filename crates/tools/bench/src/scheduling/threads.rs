@@ -192,6 +192,7 @@ fn takes(args: &ThreadsArgs, raced: &mut Vec<Raced>) -> Result<()> {
         };
         let view = StockView {
             pulse: pulses[at].clone(),
+            quiet_after_ms: 7_500,
             silent_after_ms: 15_000,
             stock: [(key.clone(), stock)].into_iter().collect(),
             draining: false,

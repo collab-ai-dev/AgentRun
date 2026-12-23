@@ -171,6 +171,10 @@ pub struct NodeSnapshot {
     pub live: bool,
     /// Live, opened, fresh, not draining: a target for new creates.
     pub placeable: bool,
+    /// Its beat is overdue. It may be late or gone: a create sent to it now may be in doubt for
+    /// as long as it takes to know, so it gets wait tickets, which leave no doubt, and no direct
+    /// attempt, and it ranks behind the nodes that speak.
+    pub quiet: bool,
     /// Its operator drains it.
     pub operator_drain: bool,
     /// What it sells.
@@ -218,6 +222,7 @@ impl NodeSnapshot {
             traits,
             live: true,
             placeable: true,
+            quiet: false,
             operator_drain: false,
             free: allocatable.clone(),
             allocatable,
@@ -312,6 +317,11 @@ impl NodeSnapshot {
                 share_ppm(u128::from(memory.used_mib), memory.total_mib)
             });
         sold.max(host)
+    }
+
+    /// The band the node ranks by where its faults give it `faults`.
+    pub fn band(&self, faults: FaultBand) -> FaultBand {
+        if self.quiet { FaultBand::WORST } else { faults }
     }
 
     /// How much of `request` the node has no room for beside `claims`, of the resource it lacks
@@ -668,6 +678,7 @@ pub fn assess(
     } else if context.gate == Gate::Shut {
         Standing::Shut
     } else if room_now
+        && !node.quiet
         && !context
             .refusals
             .capacity_refused(demand.refusal.shape, &revisions, context.now)
@@ -708,7 +719,7 @@ pub fn assess(
         standing,
         Score {
             traffic_degraded: node.traffic_degraded,
-            fault_band: context.band,
+            fault_band: node.band(context.band),
             pressure: node.pressure,
             at_warm_ceiling,
             stock_of_key,

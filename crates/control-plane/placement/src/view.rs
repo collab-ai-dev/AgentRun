@@ -70,6 +70,11 @@ pub const DEFAULT_BEAT_MS: u64 = 5_000;
 /// How often a round looks at every node's liveness.
 const REFRESH_EVERY_MS: u64 = 100;
 
+/// How long after a node's last frame its beat of `beat_ms` is overdue: half a beat late.
+const fn quiet_after(beat_ms: u64) -> u64 {
+    beat_ms.saturating_add(beat_ms / 2)
+}
+
 /// When a node was last heard, shared by the view and the reader of the node's channel: the
 /// reader stamps each frame as it comes, so a node never looks silent because the view was busy.
 #[derive(Clone, Debug)]
@@ -163,7 +168,10 @@ struct NodeEntry {
     /// is ever reached.
     fell_at: Option<UnixMs>,
     live: bool,
-    /// Until when it is live if nothing more is heard of it, as filed; none while it is not live.
+    /// It is live and its beat is overdue.
+    quiet: bool,
+    /// When it is looked at next if nothing more is heard of it, as filed: when its beat is
+    /// overdue, then when it goes silent; none while it is not live.
     due: Option<UnixMs>,
     refusals: Arc<RefusalMemory>,
     /// Its number in the index of template holders.
@@ -231,8 +239,10 @@ pub struct NodeView {
     /// The most of each resource one live node holds; none until it is worked out again.
     bound: Option<ResourceVector>,
     refreshed: Option<UnixMs>,
-    /// The live nodes by the instant they go silent at the earliest.
+    /// The live nodes by the instant their beat is overdue, or they go silent, at the earliest.
     due: BTreeSet<(UnixMs, NodeKey)>,
+    /// The live nodes whose beat is overdue.
+    quiet: BTreeSet<NodeKey>,
     /// The attached nodes that are not live.
     waiting: BTreeSet<NodeKey>,
     /// The nodes whose refusals are remembered.
@@ -262,6 +272,7 @@ impl NodeView {
             bound: None,
             refreshed: None,
             due: BTreeSet::new(),
+            quiet: BTreeSet::new(),
             waiting: BTreeSet::new(),
             refusing: BTreeSet::new(),
         }
@@ -329,6 +340,7 @@ impl NodeView {
                 facts: Facts::default(),
                 pulse: pulse.clone(),
                 live: false,
+                quiet: false,
                 due: None,
                 refusals: Arc::default(),
                 ordinal,
@@ -517,23 +529,28 @@ impl NodeView {
             if live {
                 self.waiting.remove(key);
             } else {
+                entry.quiet = false;
+                self.quiet.remove(key);
                 self.waiting.insert(key.clone());
             }
         }
         self.file_due(key);
     }
 
-    /// Files when the node is looked at next: when it goes silent if nothing more is heard of it.
+    /// Files when the node is looked at next: when its beat is overdue if nothing more is heard of
+    /// it, and once it is, when it goes silent.
     fn file_due(&mut self, key: &NodeKey) {
         let Some(entry) = self.nodes.get_mut(key) else {
             return;
         };
         let due = entry.live.then(|| {
             let beat_ms = entry.beat_ms().unwrap_or(DEFAULT_BEAT_MS);
+            let silent = self.silent_beats.saturating_mul(beat_ms);
+            let quiet = quiet_after(beat_ms).min(silent);
             entry
                 .pulse
                 .at()
-                .plus(self.silent_beats.saturating_mul(beat_ms))
+                .plus(if entry.quiet { silent } else { quiet })
         });
         if due != entry.due {
             if let Some(was) = std::mem::replace(&mut entry.due, due) {
@@ -596,14 +613,29 @@ impl NodeView {
             }
             _ => {}
         }
+        let Some(entry) = self.nodes.get_mut(key) else {
+            return;
+        };
+        let beat_ms = entry.beat_ms().unwrap_or(DEFAULT_BEAT_MS);
+        let quiet = entry.live && now.since(entry.pulse.at()) >= quiet_after(beat_ms);
+        if quiet != entry.quiet {
+            entry.quiet = quiet;
+            self.dirty.extend(entry.place);
+            if quiet {
+                self.quiet.insert(key.clone());
+            } else {
+                self.quiet.remove(key);
+            }
+        }
     }
 
     /// Moves every node's liveness to `now`: a node silent past its beats leaves the totals, and
-    /// one heard again joins them. A live node is looked at once in its silent beats and not
-    /// before: what is heard of it meanwhile only puts the instant off.
+    /// one heard again joins them; one whose beat is overdue is quiet until it is heard. A node
+    /// that speaks is looked at once in a beat and a half and not before: what is heard of it
+    /// meanwhile only puts the instant off.
     pub fn refresh(&mut self, now: UnixMs) {
         self.refreshed = Some(now);
-        let mut looked: Vec<NodeKey> = self.waiting.iter().cloned().collect();
+        let mut looked: Vec<NodeKey> = self.waiting.iter().chain(&self.quiet).cloned().collect();
         while self.due.first().is_some_and(|(due, _)| *due <= now) {
             let Some((_, key)) = self.due.pop_first() else {
                 break;
@@ -707,6 +739,7 @@ impl NodeView {
         let host = state.host().copied().unwrap_or_default();
         Some(StockView {
             pulse: entry.pulse.clone(),
+            quiet_after_ms: quiet_after(inventory.beat_ms),
             silent_after_ms: self.silent_beats.saturating_mul(inventory.beat_ms),
             stock: if inventory.traits.domain == self.domain {
                 state.warm().clone()
@@ -968,6 +1001,7 @@ fn snapshot_of(entry: &NodeEntry) -> Option<NodeSnapshot> {
         traits: Arc::clone(&inventory.traits),
         live: entry.live,
         placeable: entry.live && !host.draining,
+        quiet: entry.quiet,
         operator_drain: state
             .host()
             .is_some_and(|host| host.drain_progress != DrainProgress::Open),

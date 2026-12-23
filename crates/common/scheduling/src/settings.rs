@@ -46,7 +46,7 @@ impl Default for PlacementSettings {
             large_ticket_fanout: 8,
             large_above_vcpus: 32,
             large_above_memory_mib: 65_536,
-            ticket_reprobe_ms: 5_000,
+            ticket_reprobe_ms: 2_000,
             offers_enabled: true,
             clock_skew_allowance_ms: 1_000,
             create_retries: 1,

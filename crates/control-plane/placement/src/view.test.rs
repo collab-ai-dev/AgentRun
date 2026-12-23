@@ -127,6 +127,47 @@ fn a_silent_node_holds_nothing() {
     assert_eq!(view.totals().usage[&tenant(0)].get("vcpu"), 1_000);
 }
 
+/// Between a late beat and silence a node is quiet: it still counts, and the list says so once.
+#[test]
+fn a_node_whose_beat_is_overdue_is_quiet_until_it_speaks() {
+    let mut view = view();
+    let (a, b) = (key("node-a", 1), key("node-b", 1));
+    view.set_membership(members(&[a.clone(), b.clone()]));
+    let holds = |tenant_of| full_report(1, 1, &[(0, tenant(tenant_of), &[(VCPU, 1_000)])], &[]);
+    open(&mut view, &a, holds(0), UnixMs(0));
+    open(&mut view, &b, holds(1), UnixMs(0));
+    let quiet = |view: &mut NodeView| -> Vec<bool> {
+        let list = view.nodes();
+        [&a, &b].map(|key| list.get(key).unwrap().quiet).to_vec()
+    };
+    view.refresh(UnixMs(7_499));
+    assert_eq!(quiet(&mut view), [false, false]);
+    // One speaks in time, by a frame that brings no facts.
+    view.heard(&b, UnixMs(7_499));
+    view.refresh(UnixMs(7_500));
+    assert_eq!(quiet(&mut view), [true, false]);
+    assert!(view.is_live(&a) && view.nodes().get(&a).unwrap().placeable);
+    assert_eq!(*view.totals(), view.rebuild_totals());
+    assert_eq!(view.totals().usage.len(), 2);
+
+    view.heard(&a, UnixMs(9_000));
+    view.refresh(UnixMs(9_100));
+    assert_eq!(quiet(&mut view), [false, false]);
+
+    // It is quiet again, then silent, and holds nothing; a new channel of it starts clear.
+    view.refresh(UnixMs(16_500));
+    assert_eq!(quiet(&mut view), [true, true]);
+    view.refresh(UnixMs(24_000));
+    assert!(!view.is_live(&a) && !view.is_live(&b));
+    assert_eq!(quiet(&mut view), [false, false]);
+    assert_eq!(*view.totals(), LiveTotals::default());
+    view.detach(&a);
+    open(&mut view, &a, holds(0), UnixMs(25_000));
+    view.refresh(UnixMs(25_100));
+    assert_eq!(quiet(&mut view), [false, false]);
+    assert!(view.is_live(&a));
+}
+
 #[test]
 fn facts_of_another_incarnation_are_dropped_and_leaving_detaches() {
     let mut view = view();

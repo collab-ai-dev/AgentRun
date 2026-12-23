@@ -428,7 +428,7 @@ impl Planner<'_> {
             traffic_degraded: node.traffic_degraded,
             at_spread: false,
             at_starts: false,
-            band,
+            band: node.band(band),
             pressure: node.pressure,
             own_memory: MemoryDistance::None,
             unopened: false,

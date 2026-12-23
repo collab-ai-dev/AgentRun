@@ -141,6 +141,7 @@ pub(crate) fn stock_of(
 ) -> agentrun_cp_placement::takes::StockView {
     agentrun_cp_placement::takes::StockView {
         pulse: pulse.clone(),
+        quiet_after_ms: 7_500,
         silent_after_ms: 15_000,
         stock: stock
             .into_iter()

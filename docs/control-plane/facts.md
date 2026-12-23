@@ -166,5 +166,6 @@ fails the whole round.
 | The consumer's queue is full at the node | The node ends that stream only |
 | A malformed frame | The consumer ends the stream without applying it |
 | The node's inventory changes | The node ends every stream; consumers reopen |
+| A node whose beat is half a beat overdue | It gets wait tickets only, no direct create and no take, until it speaks |
 | A node silent for `placement.node_silent_beats` | It leaves candidates, fairness, quota and takes; its identity row stays |
 | The reap master changes | The holder's streams close; the next holder opens its own |

@@ -63,7 +63,7 @@ pub(crate) struct CellArgs {
     pub(crate) large_above_vcpus: u32,
     #[arg(long, default_value_t = 65_536)]
     pub(crate) large_above_memory_mib: u64,
-    #[arg(long, default_value_t = 5_000)]
+    #[arg(long, default_value_t = 2_000)]
     pub(crate) ticket_reprobe_ms: u64,
     /// No tickets and no offers.
     #[arg(long)]

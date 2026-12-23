@@ -8,6 +8,7 @@ use proptest::prelude::*;
 use super::*;
 use crate::testkit;
 
+const QUIET_MS: u64 = 7_500;
 const SILENT_MS: u64 = 15_000;
 
 /// A board, its faults, and the pulses of the channels open to it.
@@ -44,6 +45,7 @@ fn stock(ready: u64, creating: u64) -> WarmStock {
 fn view(pulse: &Pulse, held: &[(StockKey, WarmStock)]) -> StockView {
     StockView {
         pulse: pulse.clone(),
+        quiet_after_ms: QUIET_MS,
         silent_after_ms: SILENT_MS,
         stock: held.iter().cloned().collect(),
         draining: false,
@@ -203,15 +205,17 @@ fn a_take_ignores_stock_that_is_not_its_own_or_cannot_be_used() {
     cell.holds(&node(1), 5, |view| view.draining = true);
     assert_eq!(cell.node_of(1, 1), None, "it drains");
 
-    // A beat alone keeps the stock of a node usable, and three silent ones end it.
+    // A beat alone keeps the stock of a node usable, and an overdue one ends that: the stock is
+    // still counted while the node may only be late.
     cell.holds(&node(2), 5, |_| {});
-    assert_eq!(cell.node_of(1, SILENT_MS - 1), Some(node(2)));
-    assert_eq!(cell.node_of(1, SILENT_MS), None);
-    cell.pulses[&node(2)].beat(UnixMs(10_000));
-    assert_eq!(cell.node_of(1, SILENT_MS), Some(node(2)));
+    assert_eq!(cell.node_of(1, QUIET_MS - 1), Some(node(2)));
+    assert_eq!(cell.node_of(1, QUIET_MS), None);
+    assert!(cell.board.nodes(&k1(), UnixMs(QUIET_MS)).contains(&node(2)));
+    cell.pulses[&node(2)].beat(UnixMs(QUIET_MS));
+    assert_eq!(cell.node_of(1, QUIET_MS), Some(node(2)));
 
     // Nor is a node asked that answered this take already.
-    assert!(cell.reserve(1, &[node(2)], SILENT_MS).is_none());
+    assert!(cell.reserve(1, &[node(2)], QUIET_MS).is_none());
 }
 
 #[test]

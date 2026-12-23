@@ -190,7 +190,11 @@ A node is **statically feasible** when: it is active and in the domain; it satis
 memory or a held memory image, root realization, agent wire major, required capabilities, live mount providers with room); it has not refused this workload or a subject
 the operation carries; its catalog agrees with the operation's meanings; its allocatable holds the request and it has not refused the shape as infeasible; the operation
 has not tried it (a tried node counts as feasible but is no candidate); and it is not taking trials only, or its trial is free. A feasible node is **immediate** when its
-free room, less this replica's in-flight claims, holds the request, and each provider's limit holds the start's mounts. The selector keeps the best eight of each set.
+free room, less this replica's in-flight claims, holds the request, each provider's limit holds the start's mounts, and it is not **quiet**. The selector keeps the best eight of each set.
+
+A live node is quiet once its beat is half a beat overdue (7.5 s after its last frame at the default), until it speaks. It may be late or gone, and a create sent to a node that is gone stays in doubt until the node is
+judged lost, 15 s after its last frame. So a quiet node gets no direct create and serves no take: it is a candidate for wait tickets, which leave no doubt, and ranks behind the nodes that speak. It still counts in
+fairness, quota and headroom. Without this, creates that a lost node had left went to the next lost node: with 20 % of 500 nodes silent at once, 21 of 150,000 creates ended `outcome_ambiguous`, and none with it.
 
 With no feasible node the operation ends `unsupported`, or is requeued when no active node is in view or a node withdrew the needed backend while its remote process is down;
 with a feasible node whose trial is out it waits as `awaiting_trial`; when every feasible node was tried it ends unplaced: `outcome_ambiguous` when an attempt may be
@@ -228,7 +232,7 @@ into an owner table.
 | Order | Key | Better |
 |---|---|---|
 | 1 | `traffic_degraded` | false |
-| 2 | Fault band | Lower: the worst of the node's own and each subject the create carries, in eighths |
+| 2 | Fault band | Lower: the worst of the node's own and each subject the create carries, in eighths; the worst band for a quiet node |
 | 3 | Host pressure | `normal`, `elevated`, `high`, `critical` |
 | 4 | At warm ceiling (stock builds) | false |
 | 5 | Stock of the key held or sent, less what was taken (stock builds) | Less |
@@ -349,7 +353,7 @@ node's report reaches the reply's capacity revision, on a refusal, on detach, or
 **Queued path.** Send a `WaitTicket` to each chosen node, naming the running warm key of a create that idle stock may serve (frozen stock needs room to be restored in,
 so it serves no offer); an offer arrives on the node's offer pump; offer collection takes the first valid offer, moves the operation to
 `committing` and sends `CreateWithOffer`, or for an offer of warm stock one `TakeWarm` of the sandbox it names, with the operation's own ID and the time left; then it cancels the other tickets and declines the other offers, one-way (a node's TTL covers a
-lost one). An operation whose tickets bring no offer within `ticket_reprobe_ms` (5,000) returns to the queue and walks the view again; one with no ticket left at a node it has a channel to
+lost one). An operation whose tickets bring no offer within `ticket_reprobe_ms` (2,000) returns to the queue and walks the view again; one with no ticket left at a node it has a channel to
 returns at once. The wait matches every event by the ticket it names, so the end of an earlier generation's ticket does not end the next wait at the same node; a ticket that ends
 `generation_superseded` has a newer holder and returns nothing to the queue. An offer that comes back on a new channel for a ticket still held is used; one older than its own TTL since
 it was received is skipped. The engine is told of a redeem before its call leaves, so the attempt is known while the answer is out.
@@ -478,7 +482,7 @@ attempt its node has no record of is passed over at once, with a cancel: a node 
 | `placement.fill_low_percent`, `fill_high_percent` | 20, 90 (with the large-create path and the ticket re-probe, M-65: timeouts of the largest shape at load 0.95 fell from 346-388 to 0; the fill levels alone changed nothing measurable) |
 | `placement.ticket_fanout`, `large_ticket_fanout` | 3, 8 |
 | `placement.large_above_vcpus`, `large_above_memory_mib` | 32, 65,536 |
-| `placement.ticket_reprobe_ms` | 5,000 |
+| `placement.ticket_reprobe_ms` | 2,000 (at load 0.95 of 1,000 simulated nodes, creates that timed out: 12 and 14 of 593,000 at 5,000, none at 2,000 for either seed; at 1.5 times the cell's capacity a ready create costs 4.6 messages instead of 3.6) |
 | `placement.offers_enabled` | `true` (M-66: node refusals 182 with offers against 2,220 without; ten replicas with offers matched a one-replica ideal up to load 0.95) |
 | `placement.clock_skew_allowance_ms` | 1,000 |
 | `placement.create_retries` | 1 |

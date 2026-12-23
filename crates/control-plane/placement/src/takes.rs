@@ -35,6 +35,9 @@ const WALK: u64 = 3;
 pub struct StockView {
     /// When it was last heard.
     pub pulse: Pulse,
+    /// How long after that its beat is overdue, in milliseconds: no take asks it from then on,
+    /// since one it does not answer is in doubt.
+    pub quiet_after_ms: u64,
     /// How long after that it is live, in milliseconds.
     pub silent_after_ms: u64,
     /// Its stock.
@@ -111,13 +114,14 @@ impl Row {
     /// Whether the node can serve a take at `now`.
     fn serves(&self, now: UnixMs) -> bool {
         !self.view.draining
-            && now.since(self.view.pulse.at()) < self.view.silent_after_ms
+            && now.since(self.view.pulse.at()) < self.view.quiet_after_ms
             && now.0 >= self.skip_until.load(Ordering::Relaxed)
     }
 
     /// Whether a report of `view` changes nothing here.
     fn says(&self, view: &StockView) -> bool {
         !self.spoken_for.load(Ordering::Acquire)
+            && self.view.quiet_after_ms == view.quiet_after_ms
             && self.view.silent_after_ms == view.silent_after_ms
             && self.view.draining == view.draining
             && self.view.pressure == view.pressure
