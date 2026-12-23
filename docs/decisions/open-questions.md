@@ -65,7 +65,12 @@ A PVM node's runtime acceptance on a cloud provider's PVM host has not run. Meas
 ### Scheduler concurrency
 
 Scheduler concurrency and independent progress of requests under load are not settled upstream. Measurement with the scheduling scale harness
-([implementation/benchmarks.md](../implementation/benchmarks.md#scheduling-scale-harness)).
+([implementation/benchmarks.md](../implementation/benchmarks.md#scheduling-scale-harness)) has settled part of it here: a replica that is offered more than
+its engine can place keeps every node live and refuses the excess at the tenants' queue limits (M-28). What stays open: the gate that holds a round back counts
+the answers that wait for the engine, not the creates sent and not answered, so a replica whose processors are taken by other work still builds up a backlog
+(37,000 to 118,000 answers at 40,000 creates a second on a laptop with twice its load) and answers late, up to the callers' deadline. **Meanwhile**: the tenants'
+`max_admitted_operations` and `max_queued_operations` bound both. A bound on the creates under way in a replica needs a run on a deployment's host, because one that
+is too low lets silent nodes hold back others' creates.
 
 ### OverlayBD release
 

@@ -193,12 +193,12 @@ and lost, so that nobody tries it again without new evidence.
 |---|---|---|
 | A sample of four nodes, holders first | [control-plane/scheduling.md](../control-plane/scheduling.md#the-sample) | M-25 |
 | The filed fair order | [control-plane/scheduling.md](../control-plane/scheduling.md#fairness) | M-26 |
-| Interned names, packed tenants, 64 shards, one census per kind of create | [control-plane/scheduling.md](../control-plane/scheduling.md#the-sample) | M-25, M-326 |
-| Offers and fill levels | [control-plane/scheduling.md](../control-plane/scheduling.md) | M-65, M-66 |
+| Interned names, packed tenants, 64 shards, one census per kind of create | [control-plane/scheduling.md](../control-plane/scheduling.md#the-sample) | M-25, M-26 |
+| Offers and fill levels | [control-plane/scheduling.md](../control-plane/scheduling.md) | M-27, M-65, M-66 |
 | A state change costs only the tenants it moved: the tenant map shared as chunks, unchanged sections told by pointer | [control-plane/facts.md](../control-plane/facts.md) | M-16, M-24, M-354 |
-| A replica keeps one copy of what a node holds | [control-plane/facts.md](../control-plane/facts.md) | M-339 |
+| A replica keeps one copy of what a node holds | [control-plane/facts.md](../control-plane/facts.md) | M-24 |
 | One roster entry and one packed directory row a sandbox | [control-plane/api-servers.md](../control-plane/api-servers.md) | M-100 |
-| The fact applier beside the engine, applying in batches; no shared state across replicas | [control-plane/scheduling.md](../control-plane/scheduling.md) | M-28, M-68 |
+| The fact applier beside the engine, applying in batches; no shared state across replicas | [control-plane/scheduling.md](../control-plane/scheduling.md) | M-28 |
 | A window of 1,024 admitted operations a tenant | [control-plane/scheduling.md](../control-plane/scheduling.md) | M-67 |
 | Node connections opened at attach and kept; no request waits for a handshake | [security/isolation.md](../security/isolation.md), [control-plane/api-servers.md](../control-plane/api-servers.md) | M-69 |
 | A lock-free rate limiter: one compare-and-swap on a padded atomic, no allocation | [contracts/api/README.md](../contracts/api/README.md#rate-limits) | goal |

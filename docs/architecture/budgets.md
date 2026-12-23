@@ -56,5 +56,6 @@ its reservation for the measured peak, about 6 GiB at 1,000 guests.
 |---|---|---|
 | Streams per node | `2 × (M + 2 × ceil(M / 4)) + 4` for M API server replicas | Rule |
 | Per sandbox per API server replica | One roster entry (80 bytes) and one directory row (56 bytes), 140 bytes computed | Evidence (sandbox-lab): measured resident cost 475 bytes a sandbox at 500 nodes × 2,000 sandboxes (806 before the view's last change; an upper bound), and building the view of 1,000,000 sandboxes 3.0 s (M-100) |
-| A node report absorbed by a replica | 42.3 µs full (200 tenants), 2.0 to 2.2 µs for one moved tenant | Evidence (sandbox-lab), M-16 |
+| A node report absorbed by a replica | 65 to 66 µs full (200 tenants, 100 templates), 2.0 to 2.1 µs for one moved tenant | Evidence (AgentRun), M-16 |
+| What a replica keeps of a node | 15.6 KiB at 200 tenants and 100 templates | Evidence (AgentRun), M-24 |
 | Nodes per cell | No code bound; every replica dials every node twice | Design goal, not measured |

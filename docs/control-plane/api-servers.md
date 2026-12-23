@@ -86,9 +86,8 @@ replica refuses a start or reload that finds two identities holding one secret.
 with a reason); at `evict_after_secs` (3,600) the node is `evicted` and its sandboxes stop counting against quota. A server
 refuses to start unless evict is at least lost and at least 600 (the deadline bucket), and evict must equal the admin worker's.
 Placement uses a node's facts for at most `placement_max_staleness_secs` (15, three 5 s beats). **Measured scale of one
-replica**: one engine kept pace with 20,000 creates a second on 1,000 and 5,000 simulated nodes at 0.38 to 0.49 of a core,
-p99 8 to 10 ms (M-326, measured before resource vectors were interned); ten replicas delivered 100,000 a second on 5,000 nodes with nothing refused (M-67, M-68); the view and each
-channel's reader keep 23.4 KiB a node a replica at 200 tenants and 100 templates (simulation and benches, diagnostic).
+replica** (Evidence (AgentRun), M-24, M-26, M-28; simulation and benches on a laptop, diagnostic): the engine takes 0.26 of a core at 10,000 creates a second on 5,000
+nodes, and one core places 40,000 to 50,000 a second; the view and each channel's reader keep 15.6 KiB a node at 200 tenants and 100 templates.
 
 **Call deadlines.** Every call to a node or the store takes one of these:
 

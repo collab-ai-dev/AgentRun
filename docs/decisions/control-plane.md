@@ -192,9 +192,9 @@ that the record names as its home; this page holds the reasons only.
 | Problem | Full reports from thousands of nodes cost the engine and the network more than the changes they carry. |
 | Baseline | Each report carries a base and a state sequence, upserts and removals with a section digest, and a resync request for a full report. Home: [contracts/fact-plane.md](../contracts/fact-plane.md). |
 | Alternatives | A full report on every beat. |
-| Cost | At 200 tenants a full report is 20,258 bytes and the engine's cost of a report fell from 44.6-45.0 us to 2.8 us (M-24). |
+| Cost | At 200 tenants a full report is 22,034 bytes and takes a replica 65-66 us; a change of one tenant is 116 bytes and takes 2.0-2.1 us (M-16). |
 | Failure | A lost increment is caught by the section digest and answered by a resync. |
-| Evidence | Evidence (sandbox-lab): CP-DR-88; M-24. |
+| Evidence | Evidence (sandbox-lab): CP-DR-88. Evidence (AgentRun): M-16, M-24. |
 | Qualification | A test that a full report at every bound fits the frame limit. |
 | Reversal | None. |
 
@@ -233,9 +233,9 @@ that the record names as its home; this page holds the reasons only.
 | Problem | A fairness pass over every tenant on every round costs more than the creates it orders. |
 | Baseline | Guarantee first, then weighted dominant share, without lanes or usage history; the cost of a pass follows what changed since the last pass. A tenant at its running limit is refused with `429` at once. Home: [control-plane/scheduling.md](../control-plane/scheduling.md#fairness). |
 | Alternatives | Lane arithmetic (it held creates whose share passed 6.4 % of the domain); a usage history (it only grew); a separate fairness task (its round trips pushed p99 to 713 ms). |
-| Cost | At 500 nodes and 5,000 creates a second, the engine's share of a core fell from 0.82 to 0.19-0.20 (M-26). |
+| Cost | At 5,000 creates a second the whole engine takes 0.10-0.11 of a core with 500 nodes and 0.12-0.14 with 5,000 (M-26). |
 | Failure | None. |
-| Evidence | Evidence (sandbox-lab): DR-173, DR-201, CP-DR-90, CP-DR-153; M-26. |
+| Evidence | Evidence (sandbox-lab): DR-173, DR-201, CP-DR-90, CP-DR-153. Evidence (AgentRun): M-26. |
 | Qualification | A test that the filed order decides as comparing every tenant did. |
 | Reversal | None. |
 
@@ -257,11 +257,11 @@ that the record names as its home; this page holds the reasons only.
 | Field | Record |
 |---|---|
 | Problem | Ranking every node for every create grows with the cell and packs creates. |
-| Baseline | The walk order is a Feistel permutation keyed by the operation ID; the first four nodes that can host the create are ranked; template holders are walked first; ties break by a 64-bit mixer; the in-flight account has 64 shards. Home: [control-plane/scheduling.md](../control-plane/scheduling.md#the-sample). |
-| Alternatives | Ranking every node (1,518 us a create at 5,000 nodes); an FNV tie-break (200 creates over 50 equal nodes chose 14); one lock for the account. Under lagging reports a sample of four gave about 40 % fewer refusals than a sample of eight. |
-| Cost | Ranking a create costs 1.4 us; 32 threads rank 1,276,000 a second; creates of a template held by 5 % of nodes start on a holder 100 % of the time, against 19 % before (M-25). |
+| Baseline | The walk order is a Feistel permutation keyed by the operation ID and the admission's generation, so a create that waits again looks at other nodes; the first four nodes that can host the create are ranked; under high pressure a create without room looks at 64 nodes before it leaves tickets; template holders are walked first; ties break by a 64-bit mixer; the in-flight account has 64 shards. Home: [control-plane/scheduling.md](../control-plane/scheduling.md#the-sample). |
+| Alternatives | Ranking every node (1,285-1,320 us a create at 5,000 nodes); an FNV tie-break (200 creates over 50 equal nodes chose 14); one lock for the account. Under lagging reports a sample of four gave about 40 % fewer refusals than a sample of eight. |
+| Cost | The choice for a create costs 1.3-1.4 us at 5,000 nodes; eight threads of a laptop choose for 1.56-1.59 M creates a second (M-25). |
 | Failure | A holder that holds only a registration is missed by the holder walk. |
-| Evidence | Evidence (sandbox-lab): CP-DR-82, issue 087; M-25. |
+| Evidence | Evidence (sandbox-lab): CP-DR-82, issue 087. Evidence (AgentRun): M-25, M-27. |
 | Qualification | Tests: the same operation walks the same nodes; a whole walk is exact. |
 | Reversal | Measured refusals under lagging reports favor another sample size. |
 
@@ -270,11 +270,11 @@ that the record names as its home; this page holds the reasons only.
 | Field | Record |
 |---|---|
 | Problem | Spreading leaves no room for a large create anywhere; packing concentrates failures. |
-| Baseline | Below 20 % use the emptiest node takes a create; from 20 % to 90 % the fullest; above 90 % the emptiest again. A create above 32 vCPU or 64 GiB sends tickets to 8 nodes and waits on offers; a ticket wait looks again after 5 s. Home: [control-plane/scheduling.md](../control-plane/scheduling.md#ranking). |
+| Baseline | Below 20 % use the emptiest node takes a create; from 20 % to 90 % the fullest; above 90 % the emptiest again. A create above 32 vCPU or 64 GiB sends tickets to 8 nodes and waits on offers; a ticket wait looks again after 2 s, at other nodes; of nodes without room those that lack least of what is asked get its tickets first. Home: [control-plane/scheduling.md](../control-plane/scheduling.md#ranking). |
 | Alternatives | A node holding freed room for a large ticket; trying direct while tickets wait (two starts of one create). |
 | Cost | The concentration of sandboxes and the blast radius of a node failure are not measured. |
-| Failure | Before this rule, every create that timed out with offers on was the largest shape: 400 of 4,493 at load 0.95 (M-27). |
-| Evidence | Evidence (sandbox-lab): CP-DR-154 (replacing the spread of CP-DR-82 and CP-DR-148); M-27. |
+| Failure | At load 0.95 every create that times out is of the largest shape: 0 to 3 of 5,900, against 10 and 37 where a create that waited again looked at the same nodes (M-27). |
+| Evidence | Evidence (sandbox-lab): CP-DR-154 (replacing the spread of CP-DR-82 and CP-DR-148). Evidence (AgentRun): M-27, M-65. |
 | Qualification | The scheduling scale harness at loads 0.8 and 0.95 with a large-shape mix. |
 | Reversal | A measured failure concentration that costs more than the starvation it prevents. |
 
@@ -311,9 +311,9 @@ that the record names as its home; this page holds the reasons only.
 | Problem | Under heavy admission load, local overload looked like node failure: a replica's view of live nodes collapsed. |
 | Baseline | An engine turn is a plain function with no wait. Settled creates go to the one replica that sent them. A fact applier beside the engine keeps the view, and the reader stamps liveness, not the applier. A stalled applier closes readiness. Home: [control-plane/scheduling.md](../control-plane/scheduling.md#the-turn). |
 | Alternatives | One engine task that both admits and applies facts; a dedicated engine thread alone (it did not fix the collapse). |
-| Cost | On 5,000 nodes at 100,000 creates a second on ten replicas, Ready p50 fell from 93 to 71 ms and p99 from 236 to 153 ms (M-28). |
+| Cost | One more task a replica. A state waits 29 ms at most at 5,000 creates a second on 5,000 nodes and ten replicas (M-28). |
 | Failure | Before: at about 200,000 admissions a second the live list fell from 5,000 nodes to 2-5 while `capacity_unavailable` stayed 0. |
-| Evidence | Evidence (sandbox-lab): CP-DR-150, CP-DR-151, CP-DR-155, issue 504 (simulation with mock nodes; diagnostic). |
+| Evidence | Evidence (sandbox-lab): CP-DR-150, CP-DR-151, CP-DR-155, issue 504 (simulation with mock nodes; diagnostic). Evidence (AgentRun): M-28: one replica offered twice what its engine can place keeps every node live. |
 | Qualification | A test that a pass admits from the view the applier keeps; readiness closes on a stalled engine. |
 | Reversal | None. |
 
@@ -388,7 +388,7 @@ catches a regression. A re-implementation is most likely to reopen CP-16, CP-18,
 | Control store correctness under concurrency | A single process's mutex hid missing isolation | Compaction lost open operations; probe freshness was judged by a stale clock; a second process could open the database; a panic after commit answered as a failure (bug 214, issue 059) | CP-4 | Store tests on both backends; the 44-step store drill | The cost of synchronous replication is not measured |
 | Transient fault against verdict | One refusal code meant both | A node was excluded for 60 s; a one-node cell answered `400` (bug 114) | CP-22 | Fault score and trial tests | The constants are design goals |
 | An ID's time read as authority | It looks free and harmless | Version 8 IDs were never admitted; every warm-stock create failed | CP-11 | The ID time lint | None |
-| Starvation of large creates | Spreading leaves no large room anywhere | 400 of 4,493 timeouts, all the largest shape, at load 0.95 | CP-20 | The scale harness with a large-shape mix | Failure concentration not measured |
+| Starvation of large creates | Spreading leaves no large room anywhere, and a create that waits again at the same nodes finds none | 10 and 37 timeouts, all the largest shape, at load 0.95 (M-27) | CP-20 | The scale harness with a large-shape mix | Failure concentration not measured |
 
 Open in sandbox-lab at the source checkpoint: placement framework steps (issue 504), placement state at thousands of nodes (issue 115), a burst on a cell
 against a node's worker queue (issue 062), and the archived-resume drills on Linux/KVM (issue 056). [open-questions.md](open-questions.md) does not

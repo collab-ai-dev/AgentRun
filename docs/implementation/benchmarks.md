@@ -169,7 +169,7 @@ adaptive figures) does not generalize to another origin.
 ## Catalog
 
 What each bench measures, the host it needs, and the parameters its runs decided. Bench names are AgentRun's; the M-rows hold the
-source's runs.
+source's runs, and AgentRun's own where a row names its commit.
 
 ### Node lifecycle levels and bursts
 
@@ -193,10 +193,10 @@ source's runs.
 | Bench | Measures | Decided |
 |---|---|---|
 | Scheduling harness | Production engines against mock nodes; offers on or off; virtual or wall time | Large creates (M-27), offers (M-66), fill levels and the large path (M-65), admitted operations (M-67), applier batches (M-28, M-68) |
-| Placement | A rank over every node against a sample | Sampling (M-25) |
+| Placement | A choice over a sample against a look at every node, on one thread and on many | Sampling (M-25) |
 | Placement concurrency | Threads, replicas, ingest, view and list | The view's memory (M-100) |
-| Placement rounds | Whole engine rounds over simulated nodes | One call a create; fairness inside the engine (M-26) |
-| Fact plane | Encoded sizes, journal coalescing; exits non-zero when a claim misses | State reports (M-16, M-24) |
+| Placement rounds | Whole engine rounds over simulated nodes; the time inside `place()` before its first wait | One call a create; fairness inside the engine (M-26) |
+| Fact plane | Encoded sizes, the cost of a report, and the memory a replica keeps of a node | State reports (M-16, M-24) |
 | Control store calls | The store router over loopback on a real disk, SQLite and PostgreSQL | M-1, M-22, tombstone retention |
 | Node store, node store burst | A commit beside readers; writer holds and waits | A shard a boot (M-42), the store build and background steps (M-52) |
 | Owner lookup | The proxy's caches, born and moved, 1 to 64 threads | Padded shards (M-17) |

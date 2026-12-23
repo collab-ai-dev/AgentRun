@@ -130,8 +130,8 @@ waiting for the engine; every wait is bounded by the original request deadline.
 
 The fair scheduler divides by capacity and usage of **live nodes only** (an admitted incarnation whose report arrived within three beats): a silent node holds
 nothing and adds nothing. Headroom is the free room of live nodes not draining. The view keeps the totals as reports arrive, moving them in place by the tenants a
-change report names. Evidence (sandbox-lab): absorbing a report took 42.3 µs with every one of 200 tenants and 230 µs with 1,024 templates as well, and 2.0 to 2.2 µs
-for one tenant moved, on a shared host ([provenance.md](../provenance.md#measurements), M-16).
+change report names. Evidence (AgentRun): absorbing a report takes 65 to 66 µs with every one of 200 tenants, 272 to 273 µs with 1,024 templates as well, and 2.0 to 2.1 µs
+for one tenant moved ([provenance.md](../provenance.md#measurements), M-16).
 
 **The filed order.** The scheduler keeps the tenants with something queued filed in two ordered sets, so a decision's cost
 follows what changed rather than the number of tenants:
@@ -145,8 +145,8 @@ A decision reads a set best first and stops at the first tenant that no later on
 `max_admitted_operations` or `max_running_sandboxes` stops is not filed, so a decision never reads past tenants at their
 limits. A tenant is filed again when its usage or its queue changes, and every tenant when the capacity changes. Ratios are
 compared by cross products in 256-bit integers, never by division. A test compares each decision of random sequences with a
-decision that compares every tenant. Evidence (sandbox-lab): historical measurement M-26: at 500 nodes and 5,000 creates a
-second the engine's share of a core fell from 0.82 to 0.19-0.20 (shared lab host, upper bounds).
+decision that compares every tenant. Evidence (AgentRun): M-26: at 5,000 creates a second the engine takes 0.10 to 0.11 of a
+core with 500 nodes and 0.12 to 0.14 with 5,000.
 
 Each round replaces every tenant's `running` term with observed usage; the fairness keeps this replica's own local charges beside it:
 
@@ -213,8 +213,8 @@ looks at other nodes than before) applies the filters and stops once it found wh
 
 A create ranks the whole list when the list holds 16 nodes or
 fewer, names a memory image, or builds stock. A create that names a template walks the template's **holders** first (an index of nodes whose objects of it are local) until it
-has found the sample size of them, then walks the list and ranks both. A take samples the same way over the nodes holding idle stock of its key (eight of more than 32). Evidence (sandbox-lab): historical measurement M-25: at 5,000 nodes a rank over every node took 1,518 µs, the best of a sample
-of four 1.4 µs.
+has found the sample size of them, then walks the list and ranks both. A take samples the same way over the nodes holding idle stock of its key (eight of more than 32). Evidence (AgentRun): M-25: at 5,000 nodes the choice after four nodes takes 1.3 to 1.4 µs, a look at every node
+of a cell without room 1,285 to 1,320 µs, and 19 µs where the create leaves tickets.
 
 **Layouts that keep a rank cheap.** Resource names and domain IDs are interned, each in a table of at most 4,096 for the
 process's life: a copy copies a pointer, and two names compare by pointer (a name past the bound keeps its own text). A
@@ -482,8 +482,8 @@ attempt its node has no record of is passed over at once, with a cancel: a node 
 | `placement.fill_low_percent`, `fill_high_percent` | 20, 90 (with the large-create path and the ticket re-probe, M-65: timeouts of the largest shape at load 0.95 fell from 346-388 to 0; the fill levels alone changed nothing measurable) |
 | `placement.ticket_fanout`, `large_ticket_fanout` | 3, 8 |
 | `placement.large_above_vcpus`, `large_above_memory_mib` | 32, 65,536 |
-| `placement.ticket_reprobe_ms` | 2,000 (at load 0.95 of 1,000 simulated nodes, creates that timed out: 12 and 14 of 593,000 at 5,000, none at 2,000 for either seed; at 1.5 times the cell's capacity a ready create costs 4.6 messages instead of 3.6) |
-| `placement.offers_enabled` | `true` (M-66: node refusals 182 with offers against 2,220 without; ten replicas with offers matched a one-replica ideal up to load 0.95) |
+| `placement.ticket_reprobe_ms` | 2,000 (M-27; at load 0.95 of 1,000 simulated nodes 12 and 14 of 593,000 creates timed out at 5,000, 0 to 3 at 2,000; at 1.5 times the cell's capacity a ready create costs 4.6 messages instead of 3.6) |
+| `placement.offers_enabled` | `true` (M-66: above the cell's capacity 0.6 to 2.5 points more of the creates are ready in time and nodes refuse next to none, for four to six messages a ready create instead of one to two; below it nothing changes but 0.1 to 0.3 messages) |
 | `placement.clock_skew_allowance_ms` | 1,000 |
 | `placement.create_retries` | 1 |
 | `placement.node_silent_beats` | 3 (at least 2) |
@@ -491,7 +491,7 @@ attempt its node has no record of is passed over at once, with a cancel: a node 
 | `placement.node_connect_timeout_ms`, `node_request_timeout_ms` | 5,000, 5,000 |
 | `placement.node_keep_alive_interval_ms`, `node_keep_alive_timeout_ms` | 10,000, 5,000 |
 | `placement.create_wait_timeout_secs` | 60 |
-| Per tenant: `scheduling_weight`, `max_queued_operations`, `max_admitted_operations`, `max_running_sandboxes` | 1, 1,000, 1,024, 10,000 (M-67: at 128 admitted operations the first tenant lost up to 32,207 creates at its queue limit; at 1,024 none, p99 163-222 ms) |
+| Per tenant: `scheduling_weight`, `max_queued_operations`, `max_admitted_operations`, `max_running_sandboxes` | 1, 1,000, 1,024, 10,000 (M-67: through one replica a tenant with 128 admitted operations gets 1,215 creates a second, with 1,024 at least 20,000) |
 | `api_server.min_free_disk_mib` | 1: the least free disk in each of a node's two trees for the artifact planner to give it a start |
 | `api_server.max_starting_per_node` | 16: the artifact planner passes over a node whose reported starts in flight plus this replica's unreported ones reach it; a fork ranks such a node last. From the knee of starts at once on one 240-core host: 335 a second at 16 (10.69 ms), 574 at 32 (18.18 ms), 181 at 8 (8.83 ms); re-measure on other hardware |
 
