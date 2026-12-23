@@ -2134,3 +2134,64 @@ async fn a_slow_start_holds_no_other_question_of_the_channel() {
     }
     assert!(started.elapsed() < Duration::from_secs(2), "it held them");
 }
+
+/// How long the answers to 1,000 creates at once take, with few sandboxes on the node and with
+/// 4,096: a create is looked up in memory, whatever the node holds.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement: run it alone, with --release --ignored --nocapture"]
+async fn the_answer_to_a_burst_of_creates_beside_4096_sandboxes() {
+    const BURST: usize = 1_000;
+    let node = TestNode::build(
+        |settings, api| {
+            settings.ceiling =
+                agentrun_launch::Charge::new(20_000, 20_000_000, 20_000_000, 40_000_000, 0);
+            api.placement.worker_queue_capacity = 2 * BURST;
+        },
+        true,
+    );
+    let replica = scheduler();
+    let ask = || {
+        let mut request = try_create(&node, &operation(), &replica);
+        request.resource_request = Some(vector(1, 512));
+        request
+    };
+    let mut held = 0;
+    // The first burst warms the node up.
+    for rows in [0, 0, 4_096] {
+        while held < rows {
+            node.create();
+            held += 1;
+        }
+        let mut waits = Vec::with_capacity(BURST);
+        let mut burst = tokio::task::JoinSet::new();
+        for request in (0..BURST).map(|_| ask()) {
+            let mut client = client(&node);
+            burst.spawn(async move {
+                let sent = std::time::Instant::now();
+                let reply = client.try_create(authorized(request)).await.unwrap();
+                (sent.elapsed(), reply.into_inner())
+            });
+        }
+        while let Some(answer) = burst.join_next().await {
+            let (took, reply) = answer.unwrap();
+            accepted(&reply);
+            waits.push(took);
+        }
+        waits.sort_unstable();
+        println!(
+            "beside {held} sandboxes: p50 {:?}, p99 {:?}, all {:?}",
+            waits[BURST / 2],
+            waits[BURST * 99 / 100],
+            waits[BURST - 1]
+        );
+        // The burst runs to its end before the next one.
+        loop {
+            let room = node.engine().node_standing(false).1;
+            if room.view.accepts == 0 && room.rows.moving == 0 {
+                held = room.rows.running;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
