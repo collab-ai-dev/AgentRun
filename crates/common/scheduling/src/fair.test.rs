@@ -43,6 +43,7 @@ fn scheduler() -> FairScheduler {
 fn decide(fair: &FairScheduler, room: &ResourceVector) -> Option<Decision> {
     let filed = fair.decide(room).unwrap();
     assert_eq!(filed, fair.decide_by_scan(room).unwrap());
+    assert_eq!(filed, the_rule(fair, room));
     filed
 }
 
@@ -281,6 +282,35 @@ fn a_requeued_create_returns_to_its_place_with_the_next_generation() {
     fair.requeue(operation(1)).unwrap();
     assert_eq!(fair.admit(operation(1)).unwrap().generation().get(), 3);
     assert!(fair.requeue(operation(9)).is_err());
+}
+
+#[test]
+fn a_create_that_fails_after_its_report_returns_to_its_place_with_the_next_generation() {
+    let mut fair = scheduler();
+    let early = create(1, 0, 1, 1, 1);
+    fair.enqueue(early.clone()).unwrap();
+    fair.enqueue(create(2, 0, 2, 1, 1)).unwrap();
+    let last = fair.admit(operation(1)).unwrap();
+    fair.charge(operation(1), ChargeEvent::Accepted).unwrap();
+    // While its charge is there it is held, and is not queued a second time.
+    assert!(
+        fair.requeue_reported(early.clone(), Some(last.clone()))
+            .is_err()
+    );
+    assert_eq!(
+        fair.charge(operation(1), ChargeEvent::ReportReached)
+            .unwrap(),
+        None
+    );
+    assert!(fair.requeue(operation(1)).is_err(), "no charge returns");
+    fair.requeue_reported(early.clone(), Some(last.clone()))
+        .unwrap();
+    assert!(fair.requeue_reported(early, Some(last)).is_err());
+    assert_eq!(fair.load(tenant(0)).queued, 2);
+    assert_eq!(decide(&fair, &big_room()).unwrap().operation, operation(1));
+    let again = fair.admit(operation(1)).unwrap();
+    assert_eq!(again.generation().get(), 2);
+    assert_eq!(fair.usage(tenant(0)).unwrap().get("vcpu"), 1);
 }
 
 #[test]
@@ -776,6 +806,83 @@ fn step() -> impl Strategy<Value = Step> {
     ]
 }
 
+/// The rule itself, from the charges, the queues and the terms alone, with no code of the
+/// scheduler: a tenant below its guarantee first, the largest deficit before the others; then the
+/// lowest dominant share over the weight; then the earliest head; then the tenant's name. Of its
+/// first 17 creates the first that fits the room and the tenant's cap.
+fn the_rule(fair: &FairScheduler, room: &ResourceVector) -> Option<Decision> {
+    const WHOLE: u128 = 1_000_000;
+    let of = |vector: &ResourceVector, name| u128::from(vector.get(name));
+    // The deficit, the total it is of, the use, the use's weighted total, and the head's arrival.
+    let mut first: Option<([u128; 4], u64, Decision)> = None;
+    for (tenant, book) in &fair.tenants {
+        let held = |phases: &[ChargePhase]| {
+            let of_tenant = |charge: &&Charge| charge.entry.create.tenant == *tenant;
+            let held = fair.charges.values().filter(of_tenant);
+            held.filter(|charge| phases.contains(&charge.phase))
+                .collect::<Vec<_>>()
+        };
+        let under_way = held(&[ChargePhase::Admitted, ChargePhase::Creating]).len() as u32;
+        let all = [
+            ChargePhase::Admitted,
+            ChargePhase::Creating,
+            ChargePhase::Indeterminate,
+        ];
+        let charges = held(&all);
+        let uses = |name| {
+            let charged = charges.iter().map(|c| of(&c.entry.create.request, name));
+            of(&book.observed, name) + charged.sum::<u128>()
+        };
+        let terms = &book.terms;
+        if book.observed_running + under_way >= terms.max_running_sandboxes
+            || under_way >= terms.max_admitted_operations
+        {
+            continue;
+        }
+        // The larger of the shares of what the cell has, as a fraction.
+        let (mut used, mut total) = (0, 1);
+        for name in ["vcpu", "memory"] {
+            let (mine, cell) = (uses(name), of(&fair.capacity, name));
+            if cell > 0 && mine * total > used * cell {
+                (used, total) = (mine, cell);
+            }
+        }
+        let cap = u128::from(terms.max_share.ppm());
+        let fits = |create: &QueuedCreate| {
+            ["vcpu", "memory"].iter().all(|name| {
+                let (asks, cell) = (of(&create.request, name), of(&fair.capacity, name));
+                asks <= of(room, name) && (cell == 0 || (uses(name) + asks) * WHOLE <= cap * cell)
+            })
+        };
+        let window = book.queue.values().take(17);
+        let Some(next) = window
+            .map(|entry| &entry.create)
+            .find(|create| fits(create))
+        else {
+            continue;
+        };
+        let head = book.queue.values().next().unwrap().create.arrival.0;
+        let guarantee = terms
+            .guaranteed_share
+            .map_or(0, |share| u128::from(share.ppm()));
+        let deficit = (guarantee * total).saturating_sub(used * WHOLE);
+        let weighted = total * u128::from(terms.weight.get());
+        let goes_first = first.as_ref().is_none_or(|(best, arrival, decision)| {
+            (best[0] * total)
+                .cmp(&(deficit * best[1]))
+                .then((used * best[3]).cmp(&(best[2] * weighted)))
+                .then((head, *tenant).cmp(&(*arrival, decision.tenant)))
+                .is_lt()
+        });
+        if goes_first {
+            let (tenant, operation) = (*tenant, next.operation);
+            let rank = [deficit, total, used, weighted];
+            first = Some((rank, head, Decision { tenant, operation }));
+        }
+    }
+    first.map(|(_, _, decision)| decision)
+}
+
 /// Applies one step; answers what it decided, so two runs can be compared.
 fn apply(
     fair: &mut FairScheduler,
@@ -926,12 +1033,13 @@ proptest! {
             prop_assert_eq!(&fair.limited, &limited);
             for (cpu, mem) in &rooms {
                 let room = vector(&[("vcpu", *cpu), ("memory", *mem)]);
-                prop_assert_eq!(fair.decide(&room).unwrap(), fair.decide_by_scan(&room).unwrap());
+                let decided = fair.decide(&room).unwrap();
+                prop_assert_eq!(decided, the_rule(&fair, &room));
+                prop_assert_eq!(decided, fair.decide_by_scan(&room).unwrap());
             }
-            prop_assert_eq!(
-                fair.decide(&big_room()).unwrap(),
-                fair.decide_by_scan(&big_room()).unwrap()
-            );
+            let decided = fair.decide(&big_room()).unwrap();
+            prop_assert_eq!(decided, the_rule(&fair, &big_room()));
+            prop_assert_eq!(decided, fair.decide_by_scan(&big_room()).unwrap());
         }
     }
 
