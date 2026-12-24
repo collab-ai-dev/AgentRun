@@ -50,6 +50,7 @@ pub fn catalog() -> Vec<Scenario> {
         Scenario::run("r2.redis-loss", "R2", "With Redis lost, ownership, termination and authorization are unchanged", redis_loss),
         Scenario::run("r2.replica-loss", "R2", "A replica killed mid-burst: every answered create usable, every dead replica's attempt listed and deletable", replica_loss).within(Duration::from_secs(300)),
         Scenario::run("r2.cold-restores", "R2", "Restores of published checkpoints on nodes that hold nothing, from the origin and a peer, under five bursts of 1,000", crate::cold::cold_restores).within(Duration::from_secs(5400)),
+        Scenario::run("r2.churn", "R2", "A cell holds a population that turns over, with pauses, archives, forks, callers that leave and a replica that restarts: nothing it keeps grows, and it ends as it began", crate::churn::churn).within(crate::churn::bound()),
         Scenario::run("r2.encode-crash", "R2", "A crash at each step of the selected-result protocol installs exactly one chain", encode_crash),
         Scenario::run("r2.archived-resume-replay", "R2", "An exact replay of a completed archived resume answers its result", archived_resume_replay),
     ]
@@ -1023,15 +1024,21 @@ fn warm_frozen() -> Outcome {
         ..CellSetup::default()
     })?;
     let client = cell.client(0)?;
+    let base = cell.registered_base()?;
     cell.block_on(async {
-        let request = model(json!({"source": {"kind": "boot", "template": crate::node::TEMPLATE}, "count": 2, "frozen_count": 2}))?;
+        let request = model(
+            json!({"source": {"kind": "boot", "template": base}, "count": 2, "frozen_count": 2}),
+        )?;
         client
             .set_warm_profile("frozen-pool", &request)
             .await
             .ctx("set a frozen warm profile")?;
         let deadline = tokio::time::Instant::now() + SETTLE;
         loop {
-            let profile = client.get_warm_profile("frozen-pool").await.ctx("read the profile")?;
+            let profile = client
+                .get_warm_profile("frozen-pool")
+                .await
+                .ctx("read the profile")?;
             let value = serde_json::to_value(&profile).ctx("profile")?;
             let ready = value["ready"].as_u64().unwrap_or(0);
             if ready >= 2 {
@@ -1044,7 +1051,7 @@ fn warm_frozen() -> Outcome {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         let request: CreateSandboxRequest = model(json!({
-            "source": {"kind": "boot", "template": crate::node::TEMPLATE},
+            "source": {"kind": "boot", "template": base},
             "delivery": {"warm": "prefer"}
         }))?;
         for _ in 0..2 {
@@ -1177,7 +1184,7 @@ fn cell_pause_memory() -> Outcome {
     cell.block_on(async {
         let created = create_running(&client).await?;
         let id = id_of(&created)?;
-        let paused = pause(&client, &id, json!({})).await?;
+        let paused = pause(&client, &id, json!({"retention": "node_local"})).await?;
         ensure!(paused == "paused", "the pause answers `{paused}`");
         let resumed = other
             .resume_sandbox(&id, &model::<ResumeRequest>(json!({}))?)
@@ -1203,7 +1210,8 @@ fn cell_pause_filesystem() -> Outcome {
     let client = cell.client(0)?;
     cell.block_on(async {
         let id = id_of(&create_running(&client).await?)?;
-        let paused = pause(&client, &id, json!({"kind": "filesystem_only"})).await?;
+        let local = json!({"kind": "filesystem_only", "retention": "node_local"});
+        let paused = pause(&client, &id, local).await?;
         ensure!(
             paused == "paused",
             "the filesystem pause answers `{paused}`"
@@ -1371,6 +1379,7 @@ fn cell_kill() -> Outcome {
 fn store_outage() -> Outcome {
     let mut cell = cell(2, 1)?;
     let client = cell.client(0)?;
+    let base = cell.registered_base()?;
     let before = cell.block_on(async { id_of(&create_running(&client).await?) })?;
     cell.store.stop();
     let during = cell.block_on(async {
@@ -1378,9 +1387,7 @@ fn store_outage() -> Outcome {
             .await
             .map_err(|e| format!("a create with the store down: {e}"))?;
         // A store write fails retryably.
-        let request = model(
-            json!({"source": {"kind": "boot", "template": crate::node::TEMPLATE}, "count": 1}),
-        )?;
+        let request = model(json!({"source": {"kind": "boot", "template": base}, "count": 1}))?;
         match client.set_warm_profile("outage", &request).await {
             Ok(_) => return Err("a store write succeeded with the store down".to_owned()),
             Err(error) => ensure!(

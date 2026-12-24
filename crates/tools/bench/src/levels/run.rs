@@ -22,6 +22,7 @@ use crate::authority::{Authority, Conditions, decide};
 use crate::host::{self, Host, Pressure, StallPpm};
 use crate::levels::args::{Level, LevelArgs};
 use crate::levels::baseline::Baseline;
+use crate::levels::churn;
 use crate::levels::error::{EXIT_USAGE, LevelsError, NodeSnafu, ReadFileSnafu, Result, UsageSnafu};
 use crate::levels::metrics::{self, NamedPhase, PoolServed};
 use crate::levels::node::{Created, Node, create_request};
@@ -137,6 +138,10 @@ async fn run_level(
         Level::Density => density(&node, args, &mut report).await,
         Level::Arrival => arrival(&node, args, &mut report).await,
         Level::Fanout => fanout(&node, args, &mut report).await,
+        Level::Churn => {
+            let request = request(args, boot_source(args), "never")?;
+            churn::churn(&node, args, request, &mut report).await
+        }
         unported => UsageSnafu {
             message: format!(
                 "not yet ported: --level {}: {}",

@@ -173,6 +173,13 @@ pub fn catalog() -> Vec<Scenario> {
         )
         .within(Duration::from_secs(3600)),
         Scenario::run(
+            "r1.churn",
+            "R1",
+            "A node holds a population that turns over: nothing it counts grows, and it ends as it began",
+            crate::churn::one_node,
+        )
+        .within(Duration::from_secs(300)),
+        Scenario::run(
             "r1.restart.unreached-kill-point",
             "R1",
             "A kill point taken out or dropped unreached leaves no trap: a snapshot passes both points and the guest serves",

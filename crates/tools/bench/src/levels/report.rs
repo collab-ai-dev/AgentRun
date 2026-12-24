@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::host::{Pressure, StallPpm};
 use crate::levels::args::Level;
 use crate::levels::baseline::Comparison;
+use crate::levels::churn::ChurnFigures;
 use crate::levels::metrics::PhaseDelta;
 
 /// The report's schema.
@@ -178,6 +179,8 @@ pub struct LevelReport {
     pub target_met: Option<bool>,
     /// The density level's figures.
     pub density: Option<DensityFigures>,
+    /// The churn level's figures.
+    pub churn: Option<ChurnFigures>,
     /// The arrival level's figures, by offered rate.
     pub rates: BTreeMap<String, RateFigures>,
     /// The judgement of `--baselines`, where named.

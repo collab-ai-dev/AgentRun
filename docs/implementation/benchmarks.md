@@ -413,6 +413,32 @@ against 38 ms on PostgreSQL, and holds every other writer for that time. The vie
 numbers in M-362 to M-364. One store took 10,200 registrations of nodes a second on PostgreSQL and 14,300 on SQLite with three followers
 (M-365): at such a rate 5,000 nodes that all come back at once take half a second, which nobody has measured with so many.
 
+## Turnover
+
+What a cell keeps for every sandbox it ever had (an entry of a map, an open stream, a row, a slot) shows after thousands of creates, not
+after the few of a drill. The acceptance scenario `r2.churn` holds a population that turns over: each slot creates a sandbox, runs one
+command, keeps it for a while and ends it. One life in 20 pauses, one in 50 archives and resumes, one in 100 forks four children, one
+caller in 200 leaves before its answer, and a replica restarts. The cell is three simulated nodes, two API servers, the admin worker and the
+store in one process, so it runs without KVM.
+
+Every gauge that counts something, the rows of every table, open descriptors, VMMs and resident memory are sampled, and a line through
+the samples after the warm-up judges each (the median of the slopes between them, so that one late sample moves nothing). Memory may
+end at most 2 % above where its line starts, and descriptors 10 %. No count may grow; one of a node may move by half the population, since the
+scheduler divides that anew all the time. A table that keeps a sandbox after its end until the
+collector prunes it is reported and not judged. Then the load ends, and within 120 s nothing may be left of it.
+
+`agentrun-bench --level churn` is the same for one node with guests that are real: `--population` slots, each guest kept 10 to 15 s, 600 s for its
+figures and `--duration-secs 3600` for what grows. It reads the sizes from the node's metrics, so memory, descriptors and network
+namespaces are read by whoever runs it on the host. Scenario `r1.churn` runs it against a simulated node.
+
+A run in the tests lasts half a minute: it finds a leak of a count, and says of memory that it is too short to judge. A soak is the same run
+made longer:
+
+```sh
+AGENTRUN_CHURN_SECS=3600 AGENTRUN_CHURN_POPULATION=300 AGENTRUN_CHURN_REPORT=/tmp/churn.json \
+  cargo test --release -p agentrun-bench --test acceptance -- r2.churn --exact
+```
+
 ## The head of a report
 
 Every bench but the levels, the cold cell and the codecs opens its JSON report with one head: `build.commit`, the tree the binary was
@@ -446,6 +472,22 @@ The workloads that count, each a set of `cell` arguments:
 | Burst: far more creates than the cell takes, for a few seconds | The view collapse | Every node stays live |
 
 Its results are diagnostic ([Simulation](#simulation)).
+
+One set is recorded as an example: 1,000 nodes of 64 vCPUs, 3 replicas, 200 tenants and creates of 1 vCPU for 30 s, of which the first 10 s are not
+counted. A start takes 10 ms and each way of the link 1 ms, so a create needs at least 12 ms. Medians of three runs, with the lowest and the highest:
+
+| Creates a second | vCPUs sold | Ready a second | p50, ms | p99, ms | Cores, engines and replicas' runtimes |
+|---|---|---|---|---|---|
+| 10,000 | 32 % | 10,000 | 16.5 (15.6 to 17.6) | 42 (24 to 84) | 1.1 and 3.9 |
+| 20,000 | 32 % | 20,000 | 24 (22 to 41) | 77 (74 to 256) | 1.6 and 7.1 |
+| 10,000 | 90 % | 10,000 | 16.4 (15.6 to 17.4) | 24 (20 to 91) | 1.2 and 4.1 |
+| 20,000 | 92 % | 20,000 (17,900 to 20,000) | 30 (21 to 40) | 97 (92 to 2,380) | 1.6 and 7.3 |
+
+No create failed or ran twice, and no node was taken for silent in any of the twelve runs. The host was a laptop of 8 cores that also ran other
+work, and the replicas, the nodes and the load share it: at 20,000 a second their threads were busy for more than 8 cores' worth of time, so that rate says
+as much of the host as of the design. One run at that rate fell behind for some seconds, went over to offers and caught up; why was not looked into. The
+spread between equal runs is larger than the difference between a cell a third full and one nine tenths full, so nothing is claimed about that. The numbers
+set no budget (M-366).
 
 ## Sentry performance comparison
 

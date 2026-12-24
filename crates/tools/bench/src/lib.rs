@@ -12,5 +12,6 @@ pub mod head;
 pub mod host;
 pub mod levels;
 pub mod origin;
+pub mod soak;
 pub mod stats;
 pub mod steps;

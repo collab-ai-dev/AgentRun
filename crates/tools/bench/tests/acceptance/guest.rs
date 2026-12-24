@@ -111,7 +111,7 @@ impl Controls {
 }
 
 /// The program of the acceptance guest's hooks: its one argument names the point.
-const HOOK_PROGRAM: &str = "acceptance-hook";
+pub const HOOK_PROGRAM: &str = "acceptance-hook";
 
 /// The hooks every acceptance guest holds: a sync hook at each point that fails only where the
 /// controls say, so a failure is ignored.

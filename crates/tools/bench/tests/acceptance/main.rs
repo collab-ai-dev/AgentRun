@@ -15,6 +15,7 @@
 mod appimages;
 mod burst;
 mod cell;
+mod churn;
 mod cli;
 mod cold;
 mod dirty;

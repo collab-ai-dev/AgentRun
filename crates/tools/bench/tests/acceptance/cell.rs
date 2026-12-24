@@ -66,6 +66,11 @@ const WARM_TOKEN: &str = "warm-controller-token-0123456789";
 pub(crate) const MIGRATOR_TOKEN: &str = "migrator-token-0123456789";
 const TICKET_SEED: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 
+/// Every metric of the cell's own processes, as a scrape writes them.
+pub fn scrape() -> String {
+    agentrun_metrics::TextEncoder::encode_to_string(&REGISTRY)
+}
+
 /// A CA and the identities it issues.
 pub struct Pki {
     ca_pem: String,
@@ -156,6 +161,23 @@ impl StoreProcess {
             .ctx("age the releases")
     }
 
+    /// How many rows each table holds, by its name.
+    pub fn rows(&self) -> Result<Vec<(&'static str, i64)>, String> {
+        use agentrun_cp_store::backend::{Access, Tx};
+        use agentrun_cp_store::schema::Table;
+
+        let store = self.store.as_ref().ok_or("the store does not serve")?;
+        let count = |tx: &mut dyn Tx| {
+            Table::ALL
+                .iter()
+                .map(|table| Ok((table.def().name, tx.count(*table, &[])?)))
+                .collect()
+        };
+        store
+            .call_blocking(Access::Read, &count)
+            .ctx("count the store's rows")
+    }
+
     /// Opens the database and serves the store API.
     pub fn start(&mut self, runtime: &tokio::runtime::Runtime) -> Outcome {
         let settings = agentrun_cp_store::config::BackendSettings::Sqlite {
@@ -195,8 +217,10 @@ impl StoreProcess {
         Ok(())
     }
 
-    /// Stops serving: every call refused at the transport.
+    /// Stops serving: every call refused at the transport. The database is free once the last call
+    /// under way has ended.
     pub fn stop(&mut self) {
+        self.store = None;
         if let Some(stop) = self.stop.take() {
             stop.cancel();
         }
@@ -286,6 +310,18 @@ impl Default for CellSetup {
             node: String::new(),
         }
     }
+}
+
+/// How a registered template starts over the simulated backend: the guest double answers the
+/// application running, and a guest's ports are the host's, so readiness is a command the host
+/// runs.
+fn stand_in_start() -> serde_json::Value {
+    json!({
+        "argv": ["/usr/local/bin/app"],
+        "env": {},
+        "readiness": {"probe": {"kind": "exec", "argv": ["true"]}, "period_ms": 100, "timeout_secs": 30},
+        "envd": true
+    })
 }
 
 fn node_name(index: usize) -> String {
@@ -546,33 +582,39 @@ impl Cell {
         self.register_root(name, Some(manifest), "0.2.0", start)
     }
 
-    fn register_root(
-        &self,
-        name: &str,
-        manifest: Option<&Path>,
-        envd_version: &str,
-        start: Option<serde_json::Value>,
-    ) -> Outcome {
+    /// Registers the template `base` of the tenant `acme`, as
+    /// [`Cell::register_envd_template`] does, and answers its whole name. Over the simulated
+    /// backend its workload has the hooks of the template that the nodes are configured with.
+    pub fn registered_base(&self) -> Result<String, String> {
+        let start = (!crate::real::is_real()).then(|| {
+            let hook = |point: &str| {
+                json!({
+                    "action": {"kind": "exec", "argv": [crate::guest::HOOK_PROGRAM, point]},
+                    "mode": "sync", "on_failure": "ignore", "timeout_ms": 60_000
+                })
+            };
+            let mut start = stand_in_start();
+            start["hooks"] = json!({
+                "before_checkpoint": hook("before_checkpoint"),
+                "after_restore": hook("after_restore")
+            });
+            start
+        });
+        self.register_root("base", None, "0.2.0", start)?;
         let tenant = self.tenant.ok_or("the cell names no tenant `acme`")?;
+        Ok(format!("{}/base", tenant.as_str()))
+    }
+
+    /// Stages a tools release of stand-in images and makes it the active one.
+    pub fn activate_stand_in_tools(&self, name: &str) -> Outcome {
         let objects = self.root.join("origin").join("objects");
         std::fs::create_dir_all(&objects).ctx("the origin's objects")?;
-        let (root, tools) = if crate::real::is_real() {
-            let kit = crate::real::kit()?;
-            (
-                upload_root(manifest.unwrap_or(&kit.root_manifest), &objects)?,
-                upload_kit_tools(&objects)?,
-            )
-        } else if let Some(manifest) = manifest {
-            (
-                upload_root(manifest, &objects)?,
-                upload_stand_in_tools(&objects, envd_version)?,
-            )
-        } else {
-            (
-                self.upload_stand_in_root(name, tenant, &objects)?,
-                upload_stand_in_tools(&objects, envd_version)?,
-            )
-        };
+        let tools = upload_stand_in_tools(&objects, "0.2.0")?;
+        self.activate_tools(name, &tools).map(|_| ())
+    }
+
+    /// Stages `tools` as the release of `name` and makes it the active one; answers its name.
+    fn activate_tools(&self, name: &str, tools: &UploadedTools) -> Result<String, String> {
         let architecture = if cfg!(target_arch = "aarch64") {
             "aarch64"
         } else {
@@ -589,10 +631,10 @@ impl Cell {
         let mut envd = plain.clone();
         envd["flavor"] = json!("envd");
         envd["envd_version"] = json!(tools.envd_version);
-        let mut stage = json!({"images": [plain, envd]});
+        let mut stage = json!({"images": [plain, envd], "origin_id": "origin-a"});
         // A real backend's guest boots the release's kernel: the kit's.
         if crate::real::is_real() {
-            let mut kernel = upload_kit_kernel(&objects)?;
+            let mut kernel = upload_kit_kernel(&self.root.join("origin").join("objects"))?;
             kernel["architecture"] = json!(architecture);
             stage["kernels"] = json!([kernel]);
         }
@@ -627,6 +669,37 @@ impl Cell {
                 answer.body
             );
         }
+        Ok(release)
+    }
+
+    fn register_root(
+        &self,
+        name: &str,
+        manifest: Option<&Path>,
+        envd_version: &str,
+        start: Option<serde_json::Value>,
+    ) -> Outcome {
+        let tenant = self.tenant.ok_or("the cell names no tenant `acme`")?;
+        let objects = self.root.join("origin").join("objects");
+        std::fs::create_dir_all(&objects).ctx("the origin's objects")?;
+        let (root, tools) = if crate::real::is_real() {
+            let kit = crate::real::kit()?;
+            (
+                upload_root(manifest.unwrap_or(&kit.root_manifest), &objects)?,
+                upload_kit_tools(&objects)?,
+            )
+        } else if let Some(manifest) = manifest {
+            (
+                upload_root(manifest, &objects)?,
+                upload_stand_in_tools(&objects, envd_version)?,
+            )
+        } else {
+            (
+                self.upload_stand_in_root(name, tenant, &objects)?,
+                upload_stand_in_tools(&objects, envd_version)?,
+            )
+        };
+        let release = self.activate_tools(name, &tools)?;
         let start = if let Some(start) = start {
             start
         } else if crate::real::is_real() {
@@ -638,14 +711,7 @@ impl Cell {
                 "envd": true
             })
         } else {
-            // The guest double answers the application running; a guest's ports are the
-            // host's, so readiness is a command the host runs.
-            json!({
-                "argv": ["/usr/local/bin/app"],
-                "env": {},
-                "readiness": {"probe": {"kind": "exec", "argv": ["true"]}, "period_ms": 100, "timeout_secs": 30},
-                "envd": true
-            })
+            stand_in_start()
         };
         let registration: agentrun_sdk::models::TemplateRegistration =
             crate::steps::model(json!({

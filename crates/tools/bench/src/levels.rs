@@ -27,6 +27,10 @@
 //!   200 and 400 a second), open loop, each rate after the stock refilled.
 //! - `fanout`: restores of one checkpoint the level takes (or of `--from-snapshot`) up to
 //!   `--samples`, none torn down until all are built.
+//! - `churn`: `--population` slots that each boot a guest, run `--exec-argv` in it, keep it for
+//!   `--dwell-ms` and up to `--dwell-spread-ms` more, and end it, for `--duration-secs`. Its
+//!   creates and commands after `--warmup-secs`, and the line through every gauge of the node
+//!   that counts something: one that grows, or stays above its start after the end, fails it.
 //!
 //! The node answers no phase timing on a create, so a sequential level's phases come from the
 //! deltas of the node's `/metrics` around each measured create; a burst has none. A report
@@ -35,6 +39,7 @@
 
 pub mod args;
 pub mod baseline;
+pub mod churn;
 pub mod error;
 pub mod metrics;
 pub mod node;

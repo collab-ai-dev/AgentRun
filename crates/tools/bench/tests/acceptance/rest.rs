@@ -577,10 +577,9 @@ fn migration_paused() -> Outcome {
     let client = cell.client(0)?;
     let id = cell.block_on(async {
         let id = id_of(&create_running(&client).await?)?;
-        client
-            .pause_sandbox(&id, &PauseRequest::default())
-            .await
-            .ctx("pause")?;
+        // One that is archived is on no node, and there is nothing to move.
+        let stays = model::<PauseRequest>(json!({"retention": "node_local"}))?;
+        client.pause_sandbox(&id, &stays).await.ctx("pause")?;
         Ok::<_, String>(id)
     })?;
     let source = owner_node(&cell, &id).ok_or("no node holds the paused sandbox")?;
@@ -2203,15 +2202,18 @@ fn v03_take() -> Outcome {
         ..CellSetup::default()
     })?;
     let client = cell.client(0)?;
+    let base = cell.registered_base()?;
     cell.block_on(async {
-        let profile = model(json!({"source": {"kind": "boot", "template": crate::node::TEMPLATE}, "count": 1, "frozen_count": 1}))?;
+        let profile = model(
+            json!({"source": {"kind": "boot", "template": base}, "count": 1, "frozen_count": 1}),
+        )?;
         client
             .set_warm_profile("take-pool", &profile)
             .await
             .ctx("set a frozen warm profile")
     })?;
     let take: agentrun_sdk::models::CreateSandboxRequest = model(json!({
-        "source": {"kind": "boot", "template": crate::node::TEMPLATE},
+        "source": {"kind": "boot", "template": base},
         "delivery": {"warm": "prefer"}
     }))?;
     let controls = std::sync::Arc::clone(&cell.nodes[0].workload.controls);
@@ -4339,9 +4341,11 @@ fn node_state(cell: &Cell, id: &agentrun_sdk::SandboxId) -> String {
 }
 
 /// Creates a sandbox and pauses it archived; answers once the node holds its archive at the
-/// commit (`archiving`), before the next archive pass sends it.
+/// commit (`archiving`), whose request the link holds until the caller cuts or changes the link.
 fn archive_until_committing(cell: &Cell) -> Result<agentrun_sdk::SandboxId, String> {
     let client = cell.client(0)?;
+    let link = &cell.links[0].to_cell;
+    link.hold(COMMIT_PATH);
     let id = cell.block_on(async {
         let id = id_of(&create_running(&client).await?)?;
         client
@@ -4356,7 +4360,7 @@ fn archive_until_committing(cell: &Cell) -> Result<agentrun_sdk::SandboxId, Stri
     let deadline = std::time::Instant::now() + SETTLE;
     loop {
         let state = node_state(cell, &id);
-        if state == "archiving" {
+        if state == "archiving" && link.holds() > 0 {
             return Ok(id);
         }
         if std::time::Instant::now() > deadline {
@@ -4637,6 +4641,7 @@ fn tracing_note(line: &str) {
 fn template_registration() -> Outcome {
     let cell = cell(2, 1)?;
     let client = cell.client(0)?;
+    cell.activate_stand_in_tools("python")?;
     // Documents that decode, over objects that nobody stored: the control plane reads no origin.
     let version = agentrun_artifact_format::test_support::overlay("python");
     let mut copies = std::collections::BTreeMap::new();

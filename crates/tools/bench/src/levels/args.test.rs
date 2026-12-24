@@ -225,6 +225,12 @@ fn every_flag_of_the_surface_is_named() {
         "nic_probe_budget_secs",
         "fs_tag",
         "fs_busy_hold_secs",
+        "population",
+        "dwell_ms",
+        "dwell_spread_ms",
+        "duration_secs",
+        "warmup_secs",
+        "ramp_secs",
         "target_ms",
         "require_target",
     ];
@@ -388,4 +394,18 @@ fn the_bearers_stay_out_of_the_recorded_arguments() {
     assert!(recorded.get("control_token").is_none());
     assert!(!recorded.to_string().contains("secret-c"));
     assert_eq!(recorded["level"], "warm");
+}
+
+#[test]
+fn a_churn_reads_the_node_s_metrics_and_outlasts_its_warm_up() {
+    let churn = |more: &[&str]| {
+        let base = ["agentrun-bench", "--level", "churn", "--token", "t"];
+        LevelArgs::parse_from([&base[..], more].concat()).check()
+    };
+    assert_eq!(churn(&["--control-token", "c"]), Ok(()));
+    assert!(churn(&[]).unwrap_err().contains("--control-token"));
+    for wrong in ["--population=0", "--warmup-secs=600"] {
+        let refused = churn(&["--control-token", "c", wrong]).unwrap_err();
+        assert!(refused.contains("--population above zero"), "{refused}");
+    }
 }
