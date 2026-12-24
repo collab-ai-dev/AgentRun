@@ -1,7 +1,6 @@
 """The control plane through the facade, as the SDK meets it: create, connect, list and query, timeouts,
 pause and resume, metrics, kill, and every refusal a client can provoke without harming the cell."""
 
-import datetime
 import os
 import secrets
 
@@ -85,15 +84,8 @@ def case_create_from_the_snapshot_template():
         raise Skip("E2B_COMPAT_SNAPSHOT_TEMPLATE names no template with a startup snapshot")
     sbx = target.create(target.SNAPSHOT_TEMPLATE)
     equal(sbx.get_info().state, RUNNING, "the state")
-    equal(sbx.commands.run("echo ready", user=target.USER).stdout, "ready\n", "a command's output")
-
-
-def case_a_create_restores_the_startup_snapshot():
-    raise Skip(
-        "not observable: the facade restores a ready startup checkpoint (its unit test "
-        "a_ready_startup_checkpoint_makes_the_start_a_restore_of_the_exact_version), and no answer the SDK reads "
-        "tells a restore from a boot; data_plane.a_restored_daemon_accepts_a_credential_of_its_own is the live check"
-    )
+    if "guest" in target.HAS:
+        equal(sbx.commands.run("echo ready", user=target.USER).stdout, "ready\n", "a command's output")
 
 
 # ---------------------------------------------------------------- deadlines
@@ -118,11 +110,13 @@ def case_set_timeout():
 
 def case_kill_at_the_deadline():
     sbx = target.create(timeout=5)
+    target.pass_time(6)
     check(eventually(lambda: gone(sbx.sandbox_id), 90, 2), "still found 90 s after a 5 s deadline")
 
 
 def case_pause_at_the_deadline():
     sbx = target.create(timeout=10, lifecycle={"on_timeout": "pause", "auto_resume": True})
+    target.pass_time(11)
     check(eventually(lambda: sbx.get_info().state == PAUSED, 90, 2), "not paused 90 s after a 10 s deadline")
     equal(sbx.get_info().lifecycle, {"on_timeout": "pause", "auto_resume": True}, "the lifecycle the detail answers")
     raises(SandboxNotFoundException, lambda: Sandbox.set_timeout(sbx.sandbox_id, 60))
@@ -230,7 +224,7 @@ def case_metrics():
     check(one.cpu_count >= 1 and one.mem_total > 0, f"the figures: {one}")
     check(0 <= one.mem_used <= one.mem_total, f"memory used {one.mem_used} of {one.mem_total}")
     check(one.timestamp.tzinfo is not None, "the sample's time has no zone")
-    near((datetime.datetime.now(datetime.timezone.utc) - one.timestamp).total_seconds(), 0, "the sample's age")
+    near(target.left(one.timestamp), 0, "the sample's age")
     sbx.pause()
     error = raises(SandboxException, sbx.get_metrics)
     return f"cpu {one.cpu_used_pct}% of {one.cpu_count}, mem {one.mem_used}/{one.mem_total}; paused: {error}"
@@ -328,7 +322,6 @@ CASES = [
     case_create,
     case_create_with_the_default_template,
     case_create_from_the_snapshot_template,
-    case_a_create_restores_the_startup_snapshot,
     case_connect_extends_the_deadline,
     case_set_timeout,
     case_kill_at_the_deadline,

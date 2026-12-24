@@ -1,7 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 //! The official E2B Python SDK against the facade over the in-memory backend (templates `base`, `snap`
-//! and `plain`), served on a loopback listener: the simulated target of the SDK's qualification suite.
+//! and `plain`), served on a loopback listener: the same suite that a cell runs, against a target with no
+//! guest and with a clock, native creates, tenants and a rate verdict that the suite reads and sets.
 //!
 //! The suite runs only where `AGENTRUN_E2B_SDK_PYTHON` names a Python interpreter with the pinned SDK
 //! installed (the verification script builds one); elsewhere the test reports that it did not run. Beside
@@ -25,7 +26,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde_json::{Value, json};
-use support::{Harness, Memory, SDK_DOMAIN, alice, bob, key, revoked};
+use support::{Harness, Memory, SDK_DOMAIN, alice, bob, revoked};
 
 /// The interpreter that runs the suite.
 const PYTHON: &str = "AGENTRUN_E2B_SDK_PYTHON";
@@ -119,16 +120,20 @@ fn the_official_sdk_passes_the_simulated_qualification_suite() {
     let harness = Harness::mounted(Some(PREFIX));
     let app = harness.app().merge(simulator(Arc::clone(&harness.backend)));
     let (address, runtime) = serve(app);
-    let suite = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/e2b/conformance.py");
+    let suite = Path::new(env!("CARGO_MANIFEST_DIR")).join("conformance/run.py");
     let status = Command::new(python)
         .arg(&suite)
+        .arg("-v")
         .env("E2B_API_URL", format!("http://{address}{PREFIX}"))
         .env("E2B_API_KEY", alice())
         .env("E2B_DOMAIN", SDK_DOMAIN)
+        .env("E2B_COMPAT_TEMPLATE", "base")
+        .env("E2B_COMPAT_PLAIN_TEMPLATE", "plain")
+        .env("E2B_COMPAT_SNAPSHOT_TEMPLATE", "snap")
+        .env("E2B_COMPAT_CAPABILITIES", "clock,native,tenants,rate")
         .env("AGENTRUN_E2B_SIM_URL", format!("http://{address}"))
         .env("AGENTRUN_E2B_OTHER_KEY", bob())
         .env("AGENTRUN_E2B_REVOKED_KEY", revoked())
-        .env("AGENTRUN_E2B_UNKNOWN_KEY", key('e'))
         .env("NO_PROXY", "127.0.0.1,localhost")
         .env("no_proxy", "127.0.0.1,localhost")
         .status()

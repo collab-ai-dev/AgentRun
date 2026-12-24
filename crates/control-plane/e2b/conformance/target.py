@@ -1,4 +1,11 @@
-"""The cell a conformance run targets, as its environment addresses it, and the checks every suite uses.
+"""What a conformance run targets, as its environment addresses it, and the checks every suite uses: a cell, or
+the facade over the simulated backend, which answers in seconds and has no guest.
+
+    E2B_COMPAT_CAPABILITIES                    what the target can do beside the facade, by the names of
+                                               CAPABILITIES, with commas; unset is a cell's, `guest`. A case
+                                               names what it needs and is skipped, with the reason, without it
+    AGENTRUN_E2B_SIM_URL                       the simulator's routes (`clock`, `native`, `rate`)
+    AGENTRUN_E2B_OTHER_KEY, AGENTRUN_E2B_REVOKED_KEY   keys of another and of a revoked tenant (`tenants`)
 
     E2B_API_URL, E2B_API_KEY, E2B_DOMAIN       the facade, a key of the tenant that owns the templates, the
                                                SDK domain (`<port>-<sandbox>.<domain>` reaches a guest port)
@@ -15,6 +22,7 @@
     SSL_CERT_FILE                              the CA of the TLS front of `*.<E2B_DOMAIN>`
 """
 
+import datetime
 import json
 import os
 import ssl
@@ -37,8 +45,51 @@ USER = env("E2B_COMPAT_USER")
 RUN = ("e2b-conformance", env("E2B_COMPAT_RUN") or "unnamed")
 
 
+# What a target may be able to do beside the facade itself.
+CAPABILITIES = {
+    "guest": "a guest runs behind each sandbox, so commands, files, ports and mounts are real",
+    "clock": "the run moves the target's clock, so a deadline passes at once",
+    "native": "the run reads the native creates and records behind the facade",
+    "tenants": "the run holds the keys of another tenant and of a revoked one",
+    "rate": "the run sets the verdict of the tenant's rate limit",
+}
+HAS = frozenset((env("E2B_COMPAT_CAPABILITIES") or "guest").split(","))
+
+
+def known(names):
+    """`names`, each of which is a capability: a misspelled one would skip its case for ever."""
+    unknown = sorted(set(names) - set(CAPABILITIES))
+    if unknown:
+        raise ValueError(f"no such capability: {', '.join(unknown)} (one of {', '.join(CAPABILITIES)})")
+    return names
+
+
+known(HAS)
+
+
+def needs(*capabilities):
+    """Marks a case that runs only where the target has every one of `capabilities`."""
+
+    def mark(case):
+        case.needs = known(capabilities)
+        return case
+
+    return mark
+
+
+def lacks(case):
+    """Why the target cannot serve `case`; None where it can."""
+    absent = [name for name in getattr(case, "needs", ()) if name not in HAS]
+    return "; ".join(f"needs `{name}`: {CAPABILITIES[name]}" for name in absent) or None
+
+
 def missing():
-    return [name for name in REQUIRED if not env(name)]
+    required = list(REQUIRED)
+    if HAS & {"clock", "native", "rate"}:
+        required.append("AGENTRUN_E2B_SIM_URL")
+    if "tenants" in HAS:
+        required += ["AGENTRUN_E2B_OTHER_KEY", "AGENTRUN_E2B_REVOKED_KEY"]
+    return [name for name in required if not env(name)]
 
 
 def reach(family):
@@ -82,13 +133,13 @@ def near(actual, expected, what, slack=15):
         raise Failed(f"{what}: {actual:.0f}, expected {expected} within {slack}")
 
 
-def raises(exception, call, prefix=None):
-    """Runs `call`, which must raise `exception` (that class or a subclass), whose text starts with
-    `prefix` where one is given; answers the exception."""
+def raises(exception, call, prefix=None, exactly=False):
+    """Runs `call`, which must raise `exception` (that class or a subclass; `exactly` that class), whose text
+    starts with `prefix` where one is given; answers the exception."""
     try:
         call()
     except Exception as error:  # noqa: BLE001
-        if not isinstance(error, exception):
+        if not isinstance(error, exception) or (exactly and type(error) is not exception):
             raise Failed(f"raised {type(error).__name__}({error}), expected {exception.__name__}") from error
         if prefix is not None and not str(error).startswith(prefix):
             raise Failed(f"{type(error).__name__}({error}) does not start with {prefix!r}") from error
@@ -112,9 +163,22 @@ def settles(probe, expected, what, secs=15):
         equal(probe(), expected, what)
 
 
+def now():
+    """The target's time: the simulator's where it has a clock of its own."""
+    if "clock" in HAS:
+        return datetime.datetime.fromtimestamp(sim("GET", "/_sim/now")["now_ms"] / 1000, tz=datetime.timezone.utc)
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def pass_time(seconds):
+    """Moves a clock the run can move past `seconds`; on a cell the case's own poll waits for them."""
+    if "clock" in HAS:
+        sim("POST", "/_sim/advance", {"ms": int(seconds * 1000)})
+
+
 def left(end_at):
     """Seconds from now to an SDK deadline."""
-    return end_at.timestamp() - time.time()
+    return (end_at - now()).total_seconds()
 
 
 # ---------------------------------------------------------------- sandboxes of the run
@@ -193,3 +257,13 @@ def native(method, path, body=None):
         return status, json.loads(text) if text else None
     except ValueError:
         return status, None
+
+
+# ---------------------------------------------------------------- the simulator
+
+
+def sim(method, path, body=None):
+    """A call of the simulator's routes; answers its JSON, None where it has no such thing."""
+    status, text = http(method, env("AGENTRUN_E2B_SIM_URL").rstrip("/") + path, None, body)
+    check(status < 500, f"{method} {path} answered {status}")
+    return json.loads(text) if text and status < 300 else None

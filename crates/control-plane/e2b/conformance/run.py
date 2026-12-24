@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""The E2B SDK conformance suite against a real cell: every case of the control-plane, data-plane and volume
-suites, run through the official Python SDK (the qualified release) against the cell's facade and, for the
-data plane, its ingress behind a TLS front of `*.<E2B_DOMAIN>`.
+"""The E2B SDK conformance suite: every case of the control-plane, translation, data-plane and volume suites, run
+through the official Python SDK (the qualified release) against a target. The target is a cell, with its ingress
+behind a TLS front of `*.<E2B_DOMAIN>` for the data plane, or the facade over the simulated backend, against which
+the same files run in seconds; it names what it is able to do, and a case that needs more is skipped there.
 
     run.py [-v] [--results FILE] [--only TEXT]
 
@@ -16,7 +17,7 @@ AGENTRUN_E2B_SDK_CANDIDATE=1.
 
 One line a case, then `e2b conformance: P of T cases passed`, T counting the cases that ran (a skipped case
 did not); the exit status is non-zero unless every case that ran passed and at least one ran. A case the
-cell cannot serve is a skip with its reason, never a pass.
+target cannot serve is a skip with its reason, never a pass; a case that needs a capability nobody knows ends the run.
 """
 
 import argparse
@@ -28,7 +29,7 @@ import time
 import traceback
 
 QUALIFIED = "2.26.0"
-SUITES = ("control_plane", "data_plane", "volumes")
+SUITES = ("control_plane", "translation", "data_plane", "volumes")
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -72,6 +73,9 @@ def run_case(case, verbose):
     started = time.monotonic()
     verdict, detail = "ok", ""
     try:
+        lacking = target.lacks(case)
+        if lacking:
+            raise target.Skip(lacking)
         note = case()
         detail = note or ""
     except target.Skip as skip:

@@ -1831,9 +1831,10 @@ def gate_store_postgres():
 E2B_SDK_VERSION = "2.26.0"
 E2B_SDK_WHEEL = f"e2b-{E2B_SDK_VERSION}-py3-none-any.whl"
 E2B_SDK_SHA256 = "55cdb88b30d3026084fff862275815d88ffd37665814f73f09beea9c057de5bc"
-# The control-plane cases of the simulated target: 12 operations, 4 egress cases, 7 refusals.
-E2B_CASES = 23
-E2B_COUNT = re.compile(r"^e2b conformance: (\d+) of (\d+) cases passed", re.M)
+# The suite against the simulated target: the cases that run there, and those that need a guest or a volume. The
+# numbers are exact, so a case that is lost, or that a target quietly stops being able to serve, is seen.
+E2B_CASES = (55, 31)
+E2B_COUNT = re.compile(r"^e2b conformance: (\d+) of (\d+) cases passed \((\d+) skipped", re.M)
 
 
 def e2b_digest_problems(name, actual, expected):
@@ -1842,15 +1843,15 @@ def e2b_digest_problems(name, actual, expected):
     return []
 
 
-def e2b_count_problems(output, minimum):
+def e2b_count_problems(output, cases):
     counts = E2B_COUNT.findall(output)
     if not counts:
         return ["the E2B SDK suite reported no count: it did not run"]
-    passed, total = (int(n) for n in counts[-1])
-    if total < minimum:
-        return [f"the E2B SDK suite ran {total} cases, fewer than its {minimum}"]
-    if passed != total:
-        return [f"{total - passed} of {total} E2B SDK cases failed"]
+    passed, ran, skipped = (int(n) for n in counts[-1])
+    if (ran, skipped) != cases:
+        return [f"the E2B SDK suite ran {ran} cases and skipped {skipped}, not {cases[0]} and {cases[1]}"]
+    if passed != ran:
+        return [f"{ran - passed} of {ran} E2B SDK cases failed"]
     return []
 
 
@@ -1866,7 +1867,7 @@ def e2b_sdk_python():
     cache = os.path.join(base, E2B_SDK_VERSION)
     venv = os.path.join(cache, "venv")
     python = os.path.join(venv, "bin", "python")
-    requirements = os.path.join(ROOT, "tests", "e2b", "requirements.txt")
+    requirements = os.path.join(ROOT, "crates", "control-plane", "e2b", "conformance", "requirements.txt")
     stamp = os.path.join(venv, ".agentrun-installed")
     wanted = f"{E2B_SDK_SHA256}\n{read(requirements)}"
     if os.path.exists(python) and os.path.exists(stamp) and read(stamp) == wanted:
@@ -1906,8 +1907,15 @@ def gate_e2b_conformance():
         (E2B_SDK_WHEEL, hashlib.sha256(b"planted").hexdigest(), E2B_SDK_SHA256),
         "E2B SDK digest",
     )
-    prove(e2b_count_problems, ("e2b conformance: 0 of 0 cases passed\n", E2B_CASES), "E2B SDK case count")
-    prove(e2b_count_problems, ("e2b conformance: 22 of 23 cases passed\n", E2B_CASES), "E2B SDK failed case")
+    ran, skipped = E2B_CASES
+    for label, counts in {
+        "no case": (0, 0, 0),
+        "a failed case": (ran - 1, ran, skipped),
+        "a lost case": (ran - 1, ran - 1, skipped),
+        "a case skipped": (ran - 1, ran - 1, skipped + 1),
+    }.items():
+        line = "e2b conformance: {} of {} cases passed ({} skipped; e2b==0)\n".format(*counts)
+        prove(e2b_count_problems, (line, E2B_CASES), f"E2B SDK suite, {label}")
     python = e2b_sdk_python()
     env = dict(ENV, AGENTRUN_E2B_SDK_PYTHON=python)
     printable = "cargo test --locked -p agentrun-cp-e2b --test sdk -- --nocapture"
@@ -1916,7 +1924,7 @@ def gate_e2b_conformance():
         printable.split(), cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
     )
     output = result.stdout
-    print("\n".join(line for line in output.splitlines() if re.match(r"(ok   |FAIL |e2b conformance:|refused:)", line)))
+    print("\n".join(line for line in output.splitlines() if re.match(r"(ok   |skip |FAIL |e2b conformance:|refused:)", line)))
     if result.returncode != 0:
         print(output[-8000:])
     bad = e2b_count_problems(output, E2B_CASES)

@@ -243,7 +243,8 @@ which `initdb` and the server refuse, the gate builds the tests as root and runs
 unprivileged account (`AGENTRUN_TEST_POSTGRES_ACCOUNT`, default `postgres`).
 
 19. **E2B conformance**: the official E2B SDK against the facade on the simulated backend
-([contracts/e2b-facade.md](../contracts/e2b-facade.md)).
+([contracts/e2b-facade.md](../contracts/e2b-facade.md)). The suite is the one that the cell drill runs. Its target names what it can do, a case names what it needs, and the gate holds the exact
+number of cases that ran and that were skipped.
 
 20. **Formats differential**: the reader-independent half of the OverlayBD conformance corpus.
 

@@ -303,7 +303,8 @@ def case_egress_denies_a_denied_ipv6_address():
     check(not ok, f"the denied IPv6 address was reached: {line}")
 
 
-CASES = [
+# Every case runs something in a guest or reaches one.
+CASES = [target.needs("guest")(case) for case in (
     case_commands_run,
     case_commands_exit_code,
     case_commands_stdout_and_stderr,
@@ -329,4 +330,4 @@ CASES = [
     case_egress_deny_all_by_internet_access_reaches_only_allow_out,
     case_egress_allows_only_an_ipv6_allow_out,
     case_egress_denies_a_denied_ipv6_address,
-]
+)]

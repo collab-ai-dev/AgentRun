@@ -15,7 +15,7 @@ import urllib.parse
 from e2b import CommandExitException, Sandbox, SandboxException, Volume, VolumeException
 
 import target
-from target import Skip, check, equal, eventually, raises
+from target import Skip, check, equal, eventually, needs, raises
 
 MOUNT = "/mnt/conformance"
 
@@ -150,6 +150,7 @@ def case_more_than_16_mounts():
 # ---------------------------------------------------------------- a mounted volume
 
 
+@needs("guest")
 def case_a_volume_is_mounted():
     sbx = target.create(volume_mounts={MOUNT: volume()})
     line = mounted(sbx)
@@ -157,6 +158,7 @@ def case_a_volume_is_mounted():
     return line
 
 
+@needs("guest")
 def case_a_volume_takes_its_access():
     sbx = target.create(volume_mounts={MOUNT: volume()})
     probe = f"{MOUNT}/conformance-{secrets.token_hex(4)}"
@@ -172,6 +174,7 @@ def case_a_volume_takes_its_access():
     return f"a {access() or 'default'} mount takes a write"
 
 
+@needs("guest")
 def case_a_volume_is_mounted_again_after_a_resume():
     name = volume()
     if access() == "read_only":
@@ -188,6 +191,7 @@ def case_a_volume_is_mounted_again_after_a_resume():
         run(same, f"rm -f {probe}")
 
 
+@needs("guest")
 def case_a_cached_volume_keeps_its_bounds_and_its_mapped_stores_through_a_pause():
     if access() == "read_only":
         raise Skip("the run's volume is read-only: a mount of it takes no write")
@@ -229,7 +233,9 @@ def case_mounts_that_name_two_hold_budgets():
     check("one value" in str(error), f"the refusal of two budgets does not say the budget is one value: {error}")
 
 
+@needs("guest")
 def case_a_hold_budget_past_its_bound():
+    # The bound is checked by the create behind the facade, which the simulated one does not have.
     mounts = {MOUNT: f"{provider()}://conformance?access=exclusive&hold_budget_ms=600001"}
     error = raises(SandboxException, lambda: target.create(volume_mounts=mounts), "400:")
     check("hold_budget_ms" in str(error), f"the refusal does not name hold_budget_ms: {error}")

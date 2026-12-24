@@ -33,7 +33,6 @@ fn a_request_refuses_unknown_fields_at_every_depth() {
 fn one_release_of_the_sdk_is_qualified_everywhere() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     for (file, prefix) in [
-        ("tests/e2b/conformance.py", "QUALIFIED = "),
         (
             "crates/control-plane/e2b/conformance/run.py",
             "QUALIFIED = ",

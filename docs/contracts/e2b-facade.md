@@ -294,9 +294,15 @@ cell (the facade over an in-process simulated backend with templates `base`, `sn
 and a live managed cell with a guest running the pinned daemon. The suite refuses an unqualified
 installed release unless it is run as a candidate, and refuses to run with `E2B_SANDBOX_URL` set.
 
+Both targets run the same files, those of `agentrun-cp-e2b`, so a case cannot be in one and missing from the other. The
+target names what it can do beside the facade: a guest behind each sandbox (a cell), or a clock that the run moves, native creates
+that it reads, other tenants' keys and a rate verdict that it sets (the simulated cell). A case names what it needs; without it the
+case is reported as skipped with the reason, never as passed, and a need that nobody knows ends the run.
+
 | Group | Cases |
 |---|---|
-| Control plane (both targets) | create; create with no template; create from a snapshot; `set_timeout`; connect extends and resumes; a second pause; kill twice; pause at timeout; metrics; list by metadata, by state and by page; 4 egress cases; 7 refusals |
+| Control plane (both targets) | create; create with no template; create from a snapshot; `set_timeout`; connect extends and resumes; a second pause; kill twice; kill and pause at timeout; metrics; list by metadata, by state and by page; 3 egress shapes; 12 refusals; the refusals of a volume name |
+| Translation (simulated only) | the native create behind a request; a restore of a ready startup snapshot; a deadline to the second; the metrics' exact figures; 3 egress documents; a refused create makes no native one; a revoked tenant; another tenant's sandbox; a spent rate budget |
 | Data plane (live only) | commands; environment variables; files; resume keeps processes; reconnect; the metadata document's ID; port 80; a restored credential; the default template; 4 egress-reach cases |
 | Owed in the live target | a directory watch; a daemon replacement; traffic that triggers auto-resume; ticket expiry; the live refusals of `network.rules` and `mcp`; a live `volumeMounts` mount; a list of archived sandboxes; `is_running()` |
 
