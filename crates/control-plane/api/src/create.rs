@@ -1155,7 +1155,8 @@ impl CreateBoundary {
     }
 
     /// Binds a create's toolkit mounts and export path to its start: each toolkit the caller's
-    /// and ready, mount *i* at index *i*.
+    /// and ready, mount *i* at index *i*. The guest paths are checked with those of its other
+    /// mounts, or for those alone.
     async fn bind_toolkits(
         &self,
         tenant: TenantId,
@@ -1165,7 +1166,7 @@ impl CreateBoundary {
     ) -> Result<()> {
         let asked = request.toolkits.as_deref().unwrap_or_default();
         if asked.is_empty() && request.exports.is_none() {
-            return Ok(());
+            return check_start_paths(&[], request, slots);
         }
         let ids: Vec<&str> = asked.iter().map(|mount| mount.toolkit.as_str()).collect();
         let toolkits = self.catalog.toolkits().with(tenant, &ids).await?;

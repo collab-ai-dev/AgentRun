@@ -808,6 +808,42 @@ fn a_take_of_stock_carries_the_boot_s_mounts_and_their_policy() {
 }
 
 #[test]
+fn every_kind_of_start_carries_its_mounts_and_their_policy() {
+    use internal::NodeStart::{
+        NodeBootConfigured, NodeBootRegistered, NodeRestoreSnapshotConfigured,
+        NodeRestoreSnapshotRegistered, NodeRestoreStartupLocal, NodeRestoreStartupRegistered,
+    };
+    let volume = serde_json::json!({
+        "name": "vol",
+        "guest_path": "/vol",
+        "source": {"kind": "provider", "provider": "fs", "volume": "v1", "access": "exclusive"},
+        "snapshot_policy": "excluded"
+    });
+    let request = create_with(serde_json::json!([volume.clone()]), true);
+    for of in [
+        NodeBootConfigured(internal::NodeBootConfigured::default()),
+        NodeBootRegistered(internal::NodeBootRegistered::default()),
+        NodeRestoreStartupLocal(internal::NodeRestoreStartupLocal::default()),
+        NodeRestoreStartupRegistered(internal::NodeRestoreStartupRegistered::default()),
+        NodeRestoreSnapshotConfigured(internal::NodeRestoreSnapshotConfigured::default()),
+        NodeRestoreSnapshotRegistered(internal::NodeRestoreSnapshotRegistered::default()),
+    ] {
+        let mut start = configured_boot();
+        start.start = of;
+        bind_mounts(&mut start, &request).unwrap();
+        let sent = serde_json::to_value(&start.start).unwrap();
+        let kind = &sent["kind"];
+        assert_eq!(
+            sent["mounts"],
+            serde_json::json!([volume.clone()]),
+            "{kind}"
+        );
+        assert_eq!(sent["live_fs"]["capture"], "detach_on_pause", "{kind}");
+        assert_eq!(start.needs.mounts.len(), 1, "{kind}");
+    }
+}
+
+#[test]
 fn a_cache_bound_on_an_uncached_mount_is_refused() {
     let volume = |access: &str, extra: serde_json::Value| {
         let mut mount = serde_json::json!({

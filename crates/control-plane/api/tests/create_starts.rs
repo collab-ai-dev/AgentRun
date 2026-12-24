@@ -317,10 +317,13 @@ async fn a_create_with_volumes_asks_each_provider_for_its_mounts() {
         volume("three", "nas-a", "shared_write"),
     ]);
     let body = json!({"source": boot("base"), "mounts": mounts,
-        "live_fs": {"delivery": "nfs", "capture": "detach_on_pause"}});
+        "live_fs": {"delivery": "nfs", "capture": "remount_on_resume"}});
     let (request, workload) = started(&cell, body).await;
+    let capture = &workload["start"]["live_fs"]["capture"];
+    assert_eq!(capture, "remount_on_resume");
     let carried: Vec<[&Value; 3]> = (workload["start"]["mounts"].as_array().unwrap().iter())
         .map(|m| {
+            assert_eq!(m["snapshot_policy"], "excluded");
             [
                 &m["guest_path"],
                 &m["source"]["provider"],
@@ -340,6 +343,39 @@ async fn a_create_with_volumes_asks_each_provider_for_its_mounts() {
         .map(|mount| (mount.provider.as_str(), mount.count))
         .collect();
     assert_eq!(asked, [("nas-a", 2), ("nas-b", 1)]);
+}
+
+/// The node would refuse each of these as well, after room was held there.
+#[tokio::test]
+async fn mounts_that_contradict_each_other_are_refused_before_a_node_is_asked() {
+    let cell = Cell::new().await;
+    let volume = |name: &str, path: &str| {
+        json!({"name": name, "guest_path": path, "snapshot_policy": "excluded",
+            "source": {"kind": "provider", "provider": "nas", "volume": name,
+                "access": "read_only"}})
+    };
+    let one = volume("one", "/one");
+    let live_fs = json!({"delivery": "nfs", "capture": "detach_on_pause"});
+    for (mounts, live_fs) in [
+        (json!([]), &live_fs),
+        (json!([one]), &Value::Null),
+        (json!([one, volume("one", "/two")]), &live_fs),
+        (json!([one, volume("two", "/one")]), &live_fs),
+        (json!([one, volume("two", "/one/below")]), &live_fs),
+        (json!([volume("one", "relative")]), &live_fs),
+        (json!([volume("one", "/a/../b")]), &live_fs),
+        (json!([volume("one", "/proc")]), &live_fs),
+    ] {
+        let mut body = json!({"source": boot("base"), "mounts": mounts});
+        if !live_fs.is_null() {
+            body["live_fs"] = live_fs.clone();
+        }
+        let no = refused(&cell, TENANT_TOKEN, body, StatusCode::BAD_REQUEST).await;
+        assert_eq!(no["code"], "invalid_request", "{no}");
+    }
+    let good = json!({"source": boot("base"), "live_fs": live_fs,
+        "mounts": [one, volume("two", "/two")]});
+    started(&cell, good).await;
 }
 
 /// The versions prepared and those that are not: a boot takes the latest at the size asked, a
@@ -585,4 +621,86 @@ async fn stock_of_a_version_another_replica_deleted_is_handed_out_for_seconds_at
     tokio::time::sleep(Duration::from_secs(6)).await;
     take();
     refused(&cell, TENANT_TOKEN, pinned(), StatusCode::NOT_FOUND).await;
+}
+
+/// The plan is all that the coordinator has: what of the running sandbox becomes the version, how
+/// large it is, and what its guest runs already. Nobody waits for it past its end.
+#[tokio::test]
+async fn an_accepted_publication_says_what_is_captured_and_until_when() {
+    const HALF_AN_HOUR_MS: i64 = 1_800_000;
+    let cell = Cell::new().await;
+    let owner = cell.tenant();
+    let source = register_template(&cell.store, owner, "python", 1).await;
+    let id = cell.create().await;
+    {
+        let mut records = cell.nodes[0].records.lock();
+        let record = records.get_mut(&id.to_string()).unwrap();
+        record.template_ref = source.clone();
+        (record.resources.vcpus, record.resources.mem_mib) = (3, 1_536);
+    }
+    // A newer release came after the version was made.
+    tools(&cell, "r9", "1.0").await;
+    for (memory, of) in [(Some("source"), "source"), (None, "version")] {
+        let mut body = json!({"name": "mine", "origin": "o1", "drop_page_cache": false});
+        if let Some(memory) = memory {
+            body["memory"] = json!(memory);
+        }
+        let before = support::life::now_ms();
+        let path = format!("/v1/sandboxes/{id}:template");
+        let accepted = cell
+            .call_with(
+                Method::POST,
+                &path,
+                Some(TENANT_TOKEN),
+                Some(body),
+                &key(of),
+            )
+            .await;
+        assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.body);
+        let operation = accepted.body["operation_id"].as_str().unwrap();
+        let path = format!("/internal/v1/operations/{operation}");
+        let (_, held) = cell.store_call(Method::GET, &path, Value::Null).await;
+        let since = held["deadline"].as_i64().unwrap() - HALF_AN_HOUR_MS;
+        assert!(
+            (before..=support::life::now_ms()).contains(&since),
+            "{held}"
+        );
+
+        let plan = &held["coordinator_plan"]["template_publish"];
+        let startup = &plan["startup"];
+        assert_eq!(startup["snapshot_of"], of);
+        assert_eq!(
+            (&startup["vcpus"], &startup["mem_mib"]),
+            (&json!(3), &json!(1_536))
+        );
+        let request = &plan["request"];
+        assert_eq!(request["drop_page_cache"], false);
+        assert_eq!(request["source"]["artifact_id"], source.as_str());
+        assert_eq!(request["startup"]["snapshot_of"], of);
+        let release = &request["startup"]["tools"]["release"];
+        assert_eq!(release, "r1", "{request}");
+    }
+}
+
+#[tokio::test]
+async fn how_an_expiry_pauses_is_said_only_of_one_that_pauses() {
+    let cell = Cell::new().await;
+    let body = |lifecycle: Value| json!({"source": boot("base"), "lifecycle": lifecycle});
+    for lifecycle in [
+        json!({"expiry_pause_kind": "filesystem_only"}),
+        json!({"expiry_pause_kind": "filesystem_only", "on_expiry": "kill"}),
+    ] {
+        let no = refused(
+            &cell,
+            TENANT_TOKEN,
+            body(lifecycle),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert_eq!(no["code"], "unsupported_combination", "{no}");
+    }
+    let good = json!({"expiry_pause_kind": "filesystem_only", "on_expiry": "pause"});
+    let (_, workload) = started(&cell, body(good)).await;
+    let sent = &workload["effective_lifecycle"];
+    assert_eq!(sent["expiry_pause_kind"], "filesystem_only", "{workload}");
 }
