@@ -16,7 +16,9 @@ use ipnet::IpNet;
 use serde::Deserialize;
 use snafu::ResultExt;
 
+use crate::connection::ConnectionBounds;
 use crate::error::{IngressError, InvalidConfigSnafu, KeySnafu, ParseConfigSnafu, ReadConfigSnafu};
+use crate::server::HEAD_TIMEOUT;
 
 /// The configuration file.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -48,6 +50,14 @@ pub struct IngressConfig {
     /// the sum of the owner's own waits, so that the owner's answer reaches the client.
     #[serde(default = "default_response_header_timeout_ms")]
     pub response_header_timeout_ms: u64,
+    /// How long a client's connection stays open between two requests. A balancer or proxy in
+    /// front keeps its idle connections for less, or it uses one that was just closed.
+    #[serde(default = "default_client_idle_timeout_secs")]
+    pub client_idle_timeout_secs: u64,
+    /// How long an answer or a tunnel stays open without a byte either way; 0 waits for ever. It
+    /// is above the owner's own bound for a silent stream, which then ends it first.
+    #[serde(default = "default_relay_idle_timeout_secs")]
+    pub relay_idle_timeout_secs: u64,
     /// How long a stop lets relays finish.
     #[serde(default = "default_drain_secs")]
     pub drain_secs: u64,
@@ -141,6 +151,13 @@ fn default_request_idle_timeout_ms() -> u64 {
 }
 fn default_response_header_timeout_ms() -> u64 {
     120_000
+}
+fn default_client_idle_timeout_secs() -> u64 {
+    // Most balancers keep a connection to a backend for 60 s.
+    75
+}
+fn default_relay_idle_timeout_secs() -> u64 {
+    620
 }
 fn default_drain_secs() -> u64 {
     10
@@ -236,6 +253,18 @@ impl IngressConfig {
             self.response_header_timeout_ms,
             100..=3_600_000,
         )?;
+        in_range(
+            "client_idle_timeout_secs",
+            self.client_idle_timeout_secs,
+            1..=3_600,
+        )?;
+        if self.relay_idle_timeout_secs != 0 {
+            in_range(
+                "relay_idle_timeout_secs, unless 0,",
+                self.relay_idle_timeout_secs,
+                60..=86_400,
+            )?;
+        }
         if self.owner_connect_timeout_ms >= self.response_header_timeout_ms {
             return refuse(format!(
                 "owner_connect_timeout_ms ({}) is below response_header_timeout_ms ({})",
@@ -294,6 +323,18 @@ impl IngressConfig {
             return refuse(format!("[metrics]: {error:?}"));
         }
         Ok(())
+    }
+
+    /// The bounds of a client's connection. An exchange is silent too while an owner works on its
+    /// answer, so the bound on silence is never below the waits for the head.
+    pub fn connection_bounds(&self) -> ConnectionBounds {
+        let waits = self.head_bounds();
+        let silence = Duration::from_secs(self.relay_idle_timeout_secs);
+        ConnectionBounds {
+            head: HEAD_TIMEOUT,
+            idle: Duration::from_secs(self.client_idle_timeout_secs),
+            silence: (!silence.is_zero()).then(|| silence.max(waits.head).max(waits.body_idle)),
+        }
     }
 
     /// The scheme sealed into the forwarded metadata.

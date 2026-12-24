@@ -19,14 +19,16 @@
 //! credential, and never decides that a sandbox is gone: only an API server's answer says so.
 
 use std::error::Error as StdError;
-use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agentrun_identity::RequestId;
-use agentrun_relay::{HeadBounds, Unanswered, await_head};
+use agentrun_relay::{
+    CopyEnd, Direction, HeadBounds, NOT_HERE_HEADER, NOT_SWITCHED_HEADER, ORIGIN_CLAIMS, Silence,
+    StallBody, StallBounds, StallTable, StallWatch, Unanswered, await_head, copy_both,
+};
 use agentrun_telemetry::{InboundId, REQUEST_ID_HEADER, request_id_from_header};
 use agentrun_ticket::{
     Access, FORWARDED_AT_HEADER, FORWARDED_FOR_HEADER, FORWARDED_PROTO_HEADER,
@@ -49,7 +51,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::body::{BodySlot, client_body};
 use crate::checks::{self, connection_tokens};
 use crate::client::TrustedProxies;
-use crate::drain::{Drain, wait_phase};
+use crate::connection::{ClientConnection, ConnectionBounds, Open, OpenBody};
+use crate::drain::Drain;
 use crate::error::{ConnectionLimitSnafu, RequestError, SdkPortSnafu, TicketSnafu};
 use crate::metrics::{AnswerCode, EVENTS, ForwardOutcome, METRICS, REQUESTS, count_cut};
 use crate::owner_client::{OwnerClients, Sent};
@@ -57,12 +60,10 @@ use crate::owners::{Attempts, Candidate, ControlPlane, MAX_CANDIDATES, OwnerLook
 use crate::route::{
     self, ACCESS_TOKEN_HEADER, IngressOrigin, Route, SDK_DAEMON_PORT, host_name, sdk_label,
 };
+use crate::streams::OwnerStream;
 
 /// The header that carries the verified ticket to the owner.
 pub const CAPABILITY_HEADER: &str = "x-agentrun-capability";
-
-/// The header that marks an owner's own `not_here`.
-pub const NOT_HERE_HEADER: &str = "x-agentrun-owner-not-here";
 
 /// The prefix of the headers only the ingress and owners write.
 const INTERNAL_PREFIX: &str = "x-agentrun-";
@@ -80,13 +81,8 @@ const HOP_BY_HOP: [&str; 9] = [
     "upgrade",
 ];
 
-/// The forwarding headers a client may send; the owner regenerates them for the guest.
-const CLIENT_FORWARDING: [&str; 4] = [
-    "forwarded",
-    "x-forwarded-for",
-    "x-forwarded-proto",
-    "x-forwarded-host",
-];
+/// The silence that stands for none: longer than a process lives.
+const NO_SILENCE: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
 
 /// The body of every answer of the ingress.
 pub type ProxyBody = UnsyncBoxBody<Bytes, Box<dyn StdError + Send + Sync>>;
@@ -114,6 +110,8 @@ pub struct IngressSettings {
     pub head_bounds: HeadBounds,
     /// Relays at once.
     pub max_connections: usize,
+    /// The bounds of a client's connection.
+    pub connection: ConnectionBounds,
 }
 
 /// The public ingress of one replica.
@@ -126,6 +124,7 @@ pub struct PublicIngress<C> {
     owners: Arc<OwnerLookup<C>>,
     clients: OwnerClients,
     drain: Arc<Drain>,
+    stalls: Arc<StallTable>,
 }
 
 impl<C> std::fmt::Debug for PublicIngress<C> {
@@ -155,12 +154,14 @@ impl Drop for RelayPermit {
     }
 }
 
-/// An owner's answer on its way to the client: the permit is held until it ends.
+/// An owner's answer on its way to the client: it holds the permit, and keeps the client's
+/// connection open, until it ends.
 struct RelayBody {
-    inner: Incoming,
+    inner: StallBody<Incoming>,
     /// Whether the answer came over a connection that other requests share.
     shared: bool,
     _permit: Option<RelayPermit>,
+    _open: Open,
 }
 
 impl Body for RelayBody {
@@ -204,6 +205,49 @@ impl Drop for Tunnel {
     }
 }
 
+/// One tunnel between a client and an owner.
+struct Bridge {
+    silence: Duration,
+    /// The longest both sides take to hand over their streams once the heads are answered.
+    open_within: Duration,
+    stall: Option<StallWatch>,
+    shared: bool,
+    client: Arc<ClientConnection>,
+    _owner: OwnerStream,
+    _permit: Option<RelayPermit>,
+}
+
+impl Bridge {
+    async fn run(self, client: OnUpgrade, owner: OnUpgrade) {
+        let _tunnel = Tunnel::open();
+        let stop = self.client.stop();
+        let both = async { tokio::try_join!(client, owner) };
+        let opened = tokio::select! {
+            biased;
+            () = stop.cancelled() => return,
+            opened = tokio::time::timeout(self.open_within, both) => opened,
+        };
+        let Ok(Ok((client, owner))) = opened else {
+            tracing::debug!("an upgrade did not complete on both sides");
+            return;
+        };
+        let copied = copy_both(
+            TokioIo::new(client),
+            TokioIo::new(owner),
+            Silence::Both(self.silence),
+            self.stall.map(|watch| (Direction::Down, watch)),
+            stop.cancelled(),
+        )
+        .await;
+        if let CopyEnd::Failed(error) = &copied.end
+            && self.shared
+        {
+            count_cut(error);
+        }
+        tracing::debug!(up = copied.up, down = copied.down, end = ?copied.end, "a tunnel ended");
+    }
+}
+
 /// One request on its way to an owner.
 struct Forward {
     request_id: RequestId,
@@ -215,6 +259,8 @@ struct Forward {
     cookie: Option<String>,
     permit: Option<RelayPermit>,
     slot: Arc<BodySlot>,
+    client: Arc<ClientConnection>,
+    open: Open,
 }
 
 /// The time now, in Unix seconds.
@@ -235,6 +281,11 @@ pub fn strip_hop_by_hop(headers: &mut HeaderMap) {
     for name in HOP_BY_HOP {
         headers.remove(name);
     }
+}
+
+/// The status of a guest that did not switch protocols, as an owner names it over HTTP/2.
+fn not_switched(headers: &HeaderMap) -> Option<StatusCode> {
+    StatusCode::from_bytes(headers.get(NOT_SWITCHED_HEADER)?.as_bytes()).ok()
 }
 
 fn is_not_here(response: &Response<Incoming>) -> bool {
@@ -273,7 +324,18 @@ impl<C: ControlPlane> PublicIngress<C> {
             owners,
             clients,
             drain,
+            stalls: StallTable::new(StallBounds::default()),
         }
+    }
+
+    /// The settings.
+    pub fn settings(&self) -> &IngressSettings {
+        &self.settings
+    }
+
+    /// The streams of shared connections whose clients may take nothing.
+    pub fn stalls(&self) -> &Arc<StallTable> {
+        &self.stalls
     }
 
     /// The owner lookup.
@@ -286,19 +348,20 @@ impl<C: ControlPlane> PublicIngress<C> {
         &self.drain
     }
 
-    /// Answers one request from `peer`.
+    /// Answers one request that came over `client`.
     pub async fn handle(
         &self,
         request: Request<Incoming>,
-        peer: SocketAddr,
+        client: &Arc<ClientConnection>,
     ) -> Response<ProxyBody> {
+        let open = client.open();
         let started = std::time::Instant::now();
         let (request_id, inbound) =
             request_id_from_header(request.headers().get(REQUEST_ID_HEADER));
         if inbound == InboundId::Replaced {
             EVENTS.record_invalid_request_id();
         }
-        let response = match self.serve(request, peer, request_id).await {
+        let response = match self.serve(request, client, open, request_id).await {
             Ok(response) => response,
             Err(error) => {
                 let code = error.data_plane_code();
@@ -333,7 +396,8 @@ impl<C: ControlPlane> PublicIngress<C> {
     async fn serve(
         &self,
         request: Request<Incoming>,
-        peer: SocketAddr,
+        connection: &Arc<ClientConnection>,
+        open: Open,
         request_id: RequestId,
     ) -> Result<Response<ProxyBody>, RequestError> {
         if !self.drain.is_open() {
@@ -376,7 +440,10 @@ impl<C: ControlPlane> PublicIngress<C> {
             .try_acquire_owned()
             .map_err(|_| ConnectionLimitSnafu.build())?;
         let permit = RelayPermit::new(permit);
-        let client = self.trusted.client(peer.ip(), &parts.headers).to_string();
+        let client = self
+            .trusted
+            .client(connection.peer().ip(), &parts.headers)
+            .to_string();
         let upgrade = shape.upgrade.is_some();
         let on_upgrade = if upgrade {
             parts.extensions.remove::<OnUpgrade>()
@@ -406,7 +473,13 @@ impl<C: ControlPlane> PublicIngress<C> {
             on_upgrade,
             cookie,
             permit: Some(permit),
-            slot: BodySlot::new(client_body(body)),
+            slot: BodySlot::new(if body.is_end_stream() {
+                client_body(body)
+            } else {
+                OpenBody::new(body, open.clone()).boxed_unsync()
+            }),
+            client: Arc::clone(connection),
+            open,
         };
         self.forward(forward).await
     }
@@ -429,7 +502,7 @@ impl<C: ControlPlane> PublicIngress<C> {
         if route.origin == IngressOrigin::Sdk {
             headers.remove(ACCESS_TOKEN_HEADER);
         }
-        for name in CLIENT_FORWARDING {
+        for name in ORIGIN_CLAIMS {
             headers.remove(name);
         }
         let internal: Vec<HeaderName> = headers
@@ -561,7 +634,9 @@ impl<C: ControlPlane> PublicIngress<C> {
                         ));
                     }
                 }
-                Ok(Sent::Answered(response)) => return self.answer(response, &mut forward),
+                Ok(Sent::Answered(response)) => {
+                    return self.answer(response, &origin, &mut forward);
+                }
                 Ok(Sent::NeverConnected { reason, dialed }) => {
                     if !dialed && !std::mem::replace(&mut redialed, true) {
                         tracing::debug!(owner = %origin, reason = %reason, "another request's dial was given up; dialling again");
@@ -609,12 +684,21 @@ impl<C: ControlPlane> PublicIngress<C> {
     fn answer(
         &self,
         mut response: Response<Incoming>,
+        origin: &Arc<str>,
         forward: &mut Forward,
     ) -> Result<Response<ProxyBody>, RequestError> {
         // The connection to a TLS owner carries the streams of many sandboxes.
         let shared = response.version() == http::Version::HTTP_2;
+        let kept_status = if shared && forward.upgrade {
+            not_switched(response.headers())
+        } else {
+            None
+        };
         let switched = response.status() == StatusCode::SWITCHING_PROTOCOLS
-            || (forward.upgrade && shared && response.status() == StatusCode::OK);
+            || (forward.upgrade
+                && shared
+                && kept_status.is_none()
+                && response.status() == StatusCode::OK);
         if switched {
             let Some(client_upgrade) = forward.on_upgrade.take() else {
                 METRICS.forwards_total.with(ForwardOutcome::Failed).inc();
@@ -655,37 +739,32 @@ impl<C: ControlPlane> PublicIngress<C> {
             {
                 parts.headers.append(SET_COOKIE, value);
             }
-            let guard = self.drain.guard();
-            let mut phase = self.drain.subscribe();
-            let permit = forward.permit.take();
-            tokio::spawn(async move {
-                let _permit = permit;
-                let _guard = guard;
-                let _tunnel = Tunnel::open();
-                let (client, owner) = tokio::join!(client_upgrade, owner_upgrade);
-                let (Ok(client), Ok(owner)) = (client, owner) else {
-                    tracing::debug!("an upgrade did not complete on both sides");
-                    return;
-                };
-                let mut client = TokioIo::new(client);
-                let mut owner = TokioIo::new(owner);
-                tokio::select! {
-                    copied = tokio::io::copy_bidirectional(&mut client, &mut owner) => {
-                        match copied {
-                            Ok((up, down)) => tracing::debug!(up, down, "a bridged stream ended"),
-                            Err(error) if shared => count_cut(&error),
-                            Err(error) => tracing::debug!(%error, "a bridged stream failed"),
-                        }
-                    }
-                    _ = wait_phase(&mut phase, true) => {}
-                }
-            });
+            let tunnel = Bridge {
+                silence: self.settings.connection.silence.unwrap_or(NO_SILENCE),
+                open_within: self.settings.head_bounds.head,
+                stall: shared.then(|| {
+                    let end = forward.client.stop().clone();
+                    self.stalls.watch(forward.route.sandbox, end)
+                }),
+                shared,
+                client: Arc::clone(&forward.client),
+                _owner: self
+                    .owners
+                    .streams()
+                    .open(origin, forward.client.stop().clone()),
+                _permit: forward.permit.take(),
+            };
+            tokio::spawn(tunnel.run(client_upgrade, owner_upgrade));
             return Ok(Response::from_parts(parts, empty()));
         }
         METRICS.forwards_total.with(ForwardOutcome::Answered).inc();
         let (mut parts, body) = response.into_parts();
         strip_hop_by_hop(&mut parts.headers);
         parts.headers.remove(NOT_HERE_HEADER);
+        parts.headers.remove(NOT_SWITCHED_HEADER);
+        if let Some(status) = kept_status {
+            parts.status = status;
+        }
         if parts.headers.contains_key(TRANSFER_ENCODING) {
             parts.headers.remove(CONTENT_LENGTH);
         }
@@ -695,12 +774,17 @@ impl<C: ControlPlane> PublicIngress<C> {
             parts.headers.append(SET_COOKIE, value);
         }
         let permit = forward.permit.take();
+        let watch = shared.then(|| {
+            let end = forward.client.stop().clone();
+            self.stalls.watch(forward.route.sandbox, end)
+        });
         Ok(Response::from_parts(
             parts,
             boxed(RelayBody {
-                inner: body,
+                inner: StallBody::new(body, watch),
                 shared,
                 _permit: permit,
+                _open: forward.open.clone(),
             }),
         ))
     }

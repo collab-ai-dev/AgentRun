@@ -77,6 +77,8 @@ Further control process families, gauges (g), counters (c) and histograms (h):
 | `agentrun_net_session_refusals_total{reason}` (`held`, `state`; and `limit`, `request`, `route`, `guest` for the refusals of the other checks) | New sessions refused by the route ([node/network/ingress.md](../node/network/ingress.md#the-route-table)) |
 | `agentrun_net_session_route_waits_total{outcome}` (`moved`, `timed_out`) | New sessions that met a route on its way to running and waited ([node/network/ingress.md](../node/network/ingress.md#routes-on-their-way-to-running)) |
 | `agentrun_net_sessions_open`, `agentrun_net_relay_bytes_total{direction}` (`up`, `down`) | Sessions open now, and the bytes relayed between clients and guests |
+| `agentrun_net_connection_errors_total{reason}` (`no_error`, `enhance_your_calm`, `protocol`, `other`, `broken`) | Data-plane connections that ended with an error; each cut every stream on it |
+| `agentrun_net_stalled_streams_total`, `agentrun_net_silent_exchanges_total` | Streams ended because too many of them stood still, and exchanges with a guest that ended because no byte moved for their bound |
 | `agentrun_net_wakes_total{outcome}` (`resumed`, `refused`, `unanswered`), `agentrun_net_sdk_closes_total`, `agentrun_net_channel_refusals_total` | Wakes of paused sandboxes asked of the control process, drained closes of SDK routes acknowledged, and network channel connections refused or ended for a broken rule |
 | Process | `events_total{event}` (`invalid_request_id`), `http_requests_total{status_class}` and `http_request_duration_seconds` of the data listener, counted and timed at the answer's head (a session's life is not a request's duration); `log_events_dropped_total` |
 
@@ -112,6 +114,10 @@ caches (`cache_*{cache}`, `sparse` or `hydration`) and the replica rounds.
 |---|---|
 | `agentrun_list_nodes_unreached_total`, `agentrun_list_anchors_unread_total` | Nodes a list did not reach and anchors it did not read: the only sign that a list (an E2B one included) was partial |
 | `agentrun_policy_snapshot_age_seconds` | Age of the tenant policy snapshot a replica serves from: how long ago the store last answered it or said that nothing is newer; a replica that booted from its boot snapshot starts at the file's age |
+| `agentrun_node_table_age_seconds` | Age of the node table a replica routes by: how long ago its newest read of the whole registry was sent ([control-plane/api-servers.md](../control-plane/api-servers.md#the-node-table)) |
+| `agentrun_nodes_unadmitted` | Registered nodes whose incarnation this replica's configuration does not admit. Above 0 for 10 minutes, a reload is missing or was refused: alert on it |
+| `agentrun_api_node_feed_rows_total`, `agentrun_api_node_registry_reads_total{why}` (`first`, `periodic`, `refused`) | Rows the node watch answered, and reads of the whole registry |
+| `agentrun_api_unknown_tags_total{answer}` (`absent`, `found`, `behind`) | Sandbox IDs whose tag no node of the table bears, by what came of them |
 | `agentrun_policies_unpushed` | Configured tenants whose policy the store has neither taken nor refused yet |
 | `agentrun_policies_stale` | Configured tenants whose file states an older credential epoch than the store holds; their tokens are refused on this replica |
 | `agentrun_template_reads_total{source}` (`catalog`, `store`), `agentrun_warm_refill_total` | Template versions read for creates, by where the read was answered; refills a take started |

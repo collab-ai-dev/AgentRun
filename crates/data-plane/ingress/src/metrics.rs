@@ -113,6 +113,11 @@ pub struct IngressMetrics {
     /// Requests, answers and bridged upgrades that the end of their shared connection to a TLS
     /// owner cut, by the reason it was told.
     pub streams_cut_total: Counter<SharedEnd, { SharedEnd::CARDINALITY }>,
+    /// Streams of shared connections ended because their clients took nothing for long, and those
+    /// of too many others with them.
+    pub stalled_streams_total: Counter,
+    /// Client connections ended because no byte moved for the bound while an exchange was open.
+    pub silent_connections_total: Counter,
     /// Relays holding a connection permit.
     pub relays: Gauge,
     /// Bridged upgrades.
@@ -129,6 +134,8 @@ pub struct IngressMetrics {
     pub node_table_empty_total: Counter,
     /// Routes dropped because their node left the node table.
     pub routes_dropped_total: Counter,
+    /// Tunnels ended because their node was withdrawn from the cell.
+    pub withdrawn_tunnels_total: Counter,
     /// Calls to the API servers, by how they ended.
     pub api_calls_total: Counter<ApiOutcome, { ApiOutcome::CARDINALITY }>,
 }

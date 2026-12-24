@@ -4,6 +4,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod answers;
 #[path = "../../src/public_path/cell.rs"]
 mod cell;
 
@@ -113,6 +114,21 @@ fn the_shipped_ingress_waits_longer_than_the_shipped_node() {
         node.longest_head_wait()
     );
     assert!(ingress.body_idle > node.stream_idle_timeout);
+    // The owner ends a silent stream first, too.
+    let client = ingress_example().unwrap().connection_bounds();
+    assert!(client.silence.unwrap() > node.stream_idle_timeout);
+}
+
+/// The side that sends requests closes an idle connection first, by a margin: else a request
+/// meets a connection that was just closed.
+#[test]
+fn the_owner_keeps_an_idle_connection_longer_than_the_ingress() {
+    let margin = std::time::Duration::from_secs(15);
+    let owner = agentrun_owner_ingress::server::KEPT_IDLE;
+    assert!(owner >= agentrun_dp_ingress::IDLE_TIMEOUT + margin);
+    // The balancer in front of the ingress is the sender there; most keep a connection for 60 s.
+    let client = ingress_example().unwrap().connection_bounds();
+    assert!(client.idle >= std::time::Duration::from_secs(60) + margin);
 }
 
 /// A guest that answers `/slow` 8 s after the request, longer than a guest had for its first

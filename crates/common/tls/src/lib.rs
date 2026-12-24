@@ -39,4 +39,6 @@ pub use identity::{CLIENT_ALPN, HopIdentity, IdentityFiles, PeerCertificates, SE
 pub use listener::{HopConnection, HopListener, HopStream, ListenerMode, ListenerSettings};
 pub use role::{CallerRole, HopPeer, Transport};
 pub use secret::{MAX_SECRET_BYTES, read_secret_file};
-pub use shared::{MAX_PENDING_RESETS, SharedEnd};
+pub use shared::{
+    CONNECTION_WINDOW, MAX_PENDING_RESETS, MAX_STREAMS, SEND_BUFFER, STREAM_WINDOW, SharedEnd,
+};

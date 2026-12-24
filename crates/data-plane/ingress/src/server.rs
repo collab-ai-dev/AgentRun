@@ -1,17 +1,24 @@
-//! The public listener: HTTP/1.1 with upgrades, every accepted connection with `TCP_NODELAY`.
-//! A stop closes admission (no new connection, and each open one finishes its request and
-//! closes), and ends every connection once the drain ends.
+//! The public listener: HTTP/1.1 with upgrades, every accepted connection with `TCP_NODELAY` and
+//! keepalive probes. A stop closes admission (no new connection, an idle one closes, and one with
+//! a request finishes it and closes), and ends every connection once the drain ends.
 
 use std::convert::Infallible;
+use std::future::{Future, poll_fn};
 use std::net::SocketAddr;
+use std::pin::pin;
 use std::sync::Arc;
+use std::task::{Poll, ready};
+use std::time::Duration;
 
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
+use socket2::{SockRef, TcpKeepalive};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::time::Instant;
 
 use crate::checks::MAX_HEADER_BYTES;
-use crate::drain::wait_phase;
+use crate::connection::{ClientConnection, ClientSocket, Due};
+use crate::metrics::METRICS;
 use crate::owners::ControlPlane;
 use crate::proxy::PublicIngress;
 
@@ -22,9 +29,26 @@ pub const READ_BUFFER_BYTES: usize = MAX_HEADER_BYTES + 32 * 1024;
 /// Headers a request may carry at most.
 pub const MAX_HEADERS: usize = 512;
 
+/// From the first byte of a request's head to its last.
+pub const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a client is quiet before the kernel asks whether it is still there. With the probes
+/// that follow, one that vanished while nothing was in flight is found within two minutes.
+pub const CLIENT_KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
+
+/// The time between two of those questions.
+pub const CLIENT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// The questions without an answer that end a connection.
+pub const CLIENT_KEEPALIVE_PROBES: u32 = 4;
+
 /// Serves `listener` until the ingress's drain closes admission.
 pub async fn serve<C: ControlPlane>(listener: TcpListener, ingress: Arc<PublicIngress<C>>) {
-    let mut phase = ingress.drain().subscribe();
+    let closing = ingress.drain().idle().clone();
+    let sweeping = Arc::clone(ingress.stalls()).run(ingress.drain().streams().clone(), |ended| {
+        METRICS.stalled_streams_total.add(ended);
+    });
+    tokio::spawn(sweeping);
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
@@ -34,12 +58,25 @@ pub async fn serve<C: ControlPlane>(listener: TcpListener, ingress: Arc<PublicIn
                 }
                 Err(error) => {
                     tracing::warn!(error = %error, "accept failed");
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             },
-            _ = wait_phase(&mut phase, false) => return,
+            () = closing.cancelled() => return,
         }
     }
+}
+
+/// Sets what every accepted socket has: no delay of small writes, and probes that find a client
+/// that vanished. There is no bound on unacknowledged data (`TCP_USER_TIMEOUT`): it would also
+/// end a client that is there and does not read for a while, such as a paused player.
+fn prepare(stream: &TcpStream) -> std::io::Result<()> {
+    stream.set_nodelay(true)?;
+    SockRef::from(stream).set_tcp_keepalive(
+        &TcpKeepalive::new()
+            .with_time(CLIENT_KEEPALIVE_IDLE)
+            .with_interval(CLIENT_KEEPALIVE_INTERVAL)
+            .with_retries(CLIENT_KEEPALIVE_PROBES),
+    )
 }
 
 async fn connection<C: ControlPlane>(
@@ -47,32 +84,78 @@ async fn connection<C: ControlPlane>(
     peer: SocketAddr,
     ingress: Arc<PublicIngress<C>>,
 ) {
-    let _guard = ingress.drain().guard();
-    let mut phase = ingress.drain().subscribe();
-    if let Err(error) = stream.set_nodelay(true) {
-        tracing::debug!(error = %error, "cannot set TCP_NODELAY");
+    if let Err(error) = prepare(&stream) {
+        tracing::debug!(error = %error, "cannot set the options of a client's socket");
     }
-    let handler = Arc::clone(&ingress);
-    let service = service_fn(move |request| {
-        let handler = Arc::clone(&handler);
-        async move { Ok::<_, Infallible>(handler.handle(request, peer).await) }
+    let drain = ingress.drain();
+    let client = ClientConnection::new(peer, drain.streams().child_token(), drain.guard());
+    let closing = drain.idle().child_token();
+    let bounds = ingress.settings().connection;
+    let service = service_fn({
+        let (ingress, client) = (Arc::clone(&ingress), Arc::clone(&client));
+        move |request| {
+            let (ingress, client) = (Arc::clone(&ingress), Arc::clone(&client));
+            async move { Ok::<_, Infallible>(ingress.handle(request, &client).await) }
+        }
     });
     let mut builder = hyper::server::conn::http1::Builder::new();
     builder
         .timer(TokioTimer::new())
+        // The connection's own timer bounds a slow head and an idle connection.
+        .header_read_timeout(None)
         .max_buf_size(READ_BUFFER_BYTES)
         .max_headers(MAX_HEADERS)
         .keep_alive(true);
-    let conn = builder
-        .serve_connection(TokioIo::new(stream), service)
-        .with_upgrades();
-    tokio::pin!(conn);
-    tokio::select! {
-        _ = conn.as_mut() => return,
-        _ = wait_phase(&mut phase, false) => conn.as_mut().graceful_shutdown(),
-    }
-    tokio::select! {
-        _ = conn.as_mut() => {}
-        _ = wait_phase(&mut phase, true) => {}
+    let socket = ClientSocket::new(stream, Arc::clone(&client));
+    let mut conn = pin!(
+        builder
+            .serve_connection(TokioIo::new(socket), service)
+            .with_upgrades()
+    );
+    // Tokens and a timer of this connection alone: a wait that connections share would take a
+    // lock they share at each wake of each of them.
+    let mut stopped = pin!(client.stop().cancelled());
+    let mut admission_closed = pin!(closing.cancelled());
+    let mut finishing = false;
+    let mut timer = pin!(tokio::time::sleep(bounds.idle));
+    let ended = poll_fn(|cx| {
+        if stopped.as_mut().poll(cx).is_ready() || conn.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        if !finishing && admission_closed.as_mut().poll(cx).is_ready() {
+            finishing = true;
+            if client.is_idle() {
+                return Poll::Ready(None);
+            }
+            conn.as_mut().graceful_shutdown();
+            if conn.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(None);
+            }
+        }
+        // The timer moves back only when an earlier end came up, and forward only when it fires.
+        while let Some((at, due)) = client.due(&bounds) {
+            if at < timer.deadline() {
+                timer.as_mut().reset(at);
+            }
+            ready!(timer.as_mut().poll(cx));
+            if at <= Instant::now() {
+                return Poll::Ready(Some(due));
+            }
+            timer.as_mut().reset(at);
+        }
+        Poll::Pending
+    })
+    .await;
+    match ended {
+        Some(Due::Silence) => {
+            METRICS.silent_connections_total.inc();
+            tracing::debug!(%peer, "no byte moved while an exchange was open; the connection ends");
+        }
+        Some(due) => tracing::debug!(%peer, ?due, "a client's connection ends"),
+        None => {}
     }
 }
+
+#[cfg(test)]
+#[path = "server.test.rs"]
+mod tests;

@@ -14,6 +14,26 @@ use h2::Reason;
 /// reset no longer counts towards it, so this many small records are what it adds.
 pub const MAX_PENDING_RESETS: usize = 4_096;
 
+/// The window of one stream: what its sender may send before the reader took anything. It bounds
+/// one stream to a window for each round trip, about 1 GiB/s at 0.5 ms.
+pub const STREAM_WINDOW: u32 = 512 * 1024;
+
+/// The window of the whole connection, the largest HTTP/2 has.
+///
+/// The receiver gives window back when the bytes are read, so the unread bytes of a stream that
+/// stands still take from the window of every other stream. With the library's 1 MiB two uploads
+/// nobody read stopped a connection, and with it the traffic of an eighth of a node's sandboxes.
+/// This one is above the windows of all streams together: a stream stops only itself.
+pub const CONNECTION_WINDOW: u32 = (1 << 31) - 1;
+
+/// The streams one connection carries.
+pub const MAX_STREAMS: u32 = 4_095;
+
+/// What a sender keeps of one stream while the connection takes nothing.
+pub const SEND_BUFFER: usize = 128 * 1024;
+
+const _: () = assert!(MAX_STREAMS as u64 * STREAM_WINDOW as u64 <= CONNECTION_WINDOW as u64);
+
 /// Why a connection that several requests shared ended, as an end of it was told.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "reason")]

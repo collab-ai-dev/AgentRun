@@ -37,6 +37,9 @@ use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 
 pub const ID: &str = "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6";
+
+/// The sandboxes of the node: the one of [`ID`] and its neighbours.
+pub const SANDBOXES: u128 = 48;
 pub const PORT: u16 = 8080;
 const FORWARDING_KEY: [u8; 32] = [9; 32];
 
@@ -102,6 +105,15 @@ pub fn sandbox() -> Result<SandboxId, Failure> {
     Ok(SandboxId::parse(ID)?)
 }
 
+/// The `n`th sandbox of the node; the first is the one of [`ID`].
+pub fn neighbour(n: u128) -> Result<SandboxId, Failure> {
+    let first = sandbox()?;
+    Ok(match n {
+        0 => first,
+        n => SandboxId::new(first.tenant(), n, first.tag()),
+    })
+}
+
 fn issuer() -> Result<TicketIssuer, Failure> {
     Ok(TicketIssuer::new(KeyId::parse("k1")?, &[7; 32]))
 }
@@ -112,10 +124,15 @@ fn keys() -> Result<KeySet, Failure> {
 
 /// The path of `rest` on the path origin, with a ticket for it.
 pub fn target(rest: &str) -> Result<String, Failure> {
+    target_of(&sandbox()?, rest)
+}
+
+/// The path of `rest` of `sandbox` on the path origin, with a ticket for it.
+pub fn target_of(sandbox: &SandboxId, rest: &str) -> Result<String, Failure> {
     let ticket = issuer()?
-        .issue_ingress(sandbox()?, PORT, Some(600), agentrun_dp_ingress::unix_now())?
+        .issue_ingress(*sandbox, PORT, Some(600), agentrun_dp_ingress::unix_now())?
         .into_token();
-    Ok(format!("/sandbox/{ID}/{PORT}{rest}?cap={ticket}"))
+    Ok(format!("/sandbox/{sandbox}/{PORT}{rest}?cap={ticket}"))
 }
 
 /// The certificate authority of a cell.
@@ -162,7 +179,7 @@ impl Pki {
     }
 }
 
-/// The public path of one sandbox.
+/// The public path of one node.
 pub struct PublicPath {
     /// The public listener.
     pub address: SocketAddr,
@@ -174,7 +191,25 @@ pub struct PublicPath {
     _control: UnixStream,
 }
 
-/// The owner of a running sandbox: its state arrives over the network channel, as a control
+/// The state of the `n`th sandbox, running and open to the public path.
+fn route(n: u128) -> Result<wire::Route, Failure> {
+    Ok(wire::Route {
+        sandbox_id: neighbour(n)?.to_string(),
+        state: Lifecycle::Running as i32,
+        resume_mode: None,
+        vsock: Some(b"/run/vm/vsock.sock".to_vec()),
+        tenancy: 1,
+        execution_id: ExecutionId::from_uuid(Uuid::from_bytes([1; 16]))
+            .as_bytes()
+            .to_vec(),
+        sdk: None,
+        data_plane: DataPlane::Open as i32,
+        auto_resume: None,
+        desktop: None,
+    })
+}
+
+/// The owner of the node's running sandboxes: its state arrives over the network channel, as a control
 /// process sends it.
 async fn owner(
     guest: Guest,
@@ -194,20 +229,7 @@ async fn owner(
     let state = wire::ToNet {
         version: Some(ContractVersion::NET.into()),
         message: Some(wire::to_net::Message::State(wire::State {
-            routes: vec![wire::Route {
-                sandbox_id: ID.to_owned(),
-                state: Lifecycle::Running as i32,
-                resume_mode: None,
-                vsock: Some(b"/run/vm/vsock.sock".to_vec()),
-                tenancy: 1,
-                execution_id: ExecutionId::from_uuid(Uuid::from_bytes([1; 16]))
-                    .as_bytes()
-                    .to_vec(),
-                sdk: None,
-                data_plane: DataPlane::Open as i32,
-                auto_resume: None,
-                desktop: None,
-            }],
+            routes: (0..SANDBOXES).map(route).collect::<Result<_, _>>()?,
             admissions: vec![],
             retiring: vec![],
         })),
@@ -285,6 +307,7 @@ async fn ingress(origin: String, identity: Option<HopIdentity>) -> Result<Socket
             sdk_domain: None,
             head_bounds: example.head_bounds(),
             max_connections: 1024,
+            connection: example.connection_bounds(),
         },
         OfflineVerifier::new(keys()?, 30),
         ForwardingKey::new(&FORWARDING_KEY),

@@ -73,6 +73,24 @@ which knows what happened to the request, answers first: `request_idle_timeout_m
 guest's dial, the forwarder's answer), 60 s for the wake, and its `response_header_timeout_ms`: 110 s with the shipped values. No message
 carries one side's bounds to the other; a test compares the example files that ship.
 
+### Connections of clients
+
+| A client's connection | Ends |
+|---|---|
+| Has begun a request's head | 10 s after the head's first byte |
+| Is between two requests | `client_idle_timeout_secs` (75) after the last byte |
+| Has a request, an answer or a tunnel open | `relay_idle_timeout_secs` (620) without a byte either way (`agentrun_ingress_silent_connections_total`) |
+| Has a client that vanished while nothing was in flight | After four unanswered keepalive probes: 60 s idle, 15 s between them |
+
+**On each hop the side that sends requests closes an idle connection first**, or a request meets a connection that was just closed. A balancer
+in front keeps its idle connections to the proxy for less than 75 s; the proxy keeps its own to a cleartext owner for 30 s, where the owner keeps
+them for 75 s.
+
+The bound on silence covers a client that stopped reading and a guest that says nothing more: each would hold a permit, two connections and the
+guest's session for ever, and keep the sandbox from pausing. It is above the node's `stream_idle_timeout_secs`, so that the owner ends such a
+stream first. An event stream sends something at least every 10 minutes. `TCP_USER_TIMEOUT` is not set: it would also end a living client that
+does not read for a while.
+
 ### Connections to owners
 
 For a cleartext owner the proxy picks one
@@ -81,7 +99,8 @@ an upgrade being an extended CONNECT stream whose `200` it answers the client as
 keepalive on a cleartext connection (15 s idle, 5 s between 3 probes) and by HTTP/2 pings on a TLS one. `TCP_USER_TIMEOUT` is not set: it
 would also end an upload to a living guest that pauses.
 
-A connection to a TLS owner carries streams of many sandboxes and tenants, so its end cuts them all. The proxy counts the streams cut
+A connection to a TLS owner carries streams of many sandboxes and tenants. A stream whose client reads nothing stops only itself, and too many of
+them end ([node/network/ingress.md](../node/network/ingress.md#the-listener)). The connection's end cuts them all. The proxy counts the streams cut
 (`agentrun_ingress_streams_cut_total{reason}`), the owner the connections
 (`agentrun_net_connection_errors_total{reason}`). The reason is `no_error`, `enhance_your_calm`, `protocol`, `other` or `broken`; a request
 the owner had read learns only that the connection is gone, `broken`, and the owner's own count has the reason.
@@ -154,6 +173,8 @@ A replica reads the table every `node_table_refresh_secs` (30, plus up to a tent
 - A table without nodes replaces one with nodes only when a second API server answers it too, or the only one three times in a row.
 - **A node that leaves the table takes its routes with it**: at the refresh that shows it, and at the second one for a route that an older view wrote back. So a withdrawn node
   gets no request by the route cache after two periods.
+- **The WebSockets to such a node end** once it is absent for a whole period and a second API server, where there is one, does not name it either
+  (`agentrun_ingress_withdrawn_tunnels_total`): a node somebody controls would not end them.
 
 `agentrun_ingress_node_table_refreshed_timestamp_seconds` is the time of the last read; its age is what to alert on.
 
@@ -178,7 +199,7 @@ as an 8-byte big-endian length then its bytes, with no separator:
 
 Vectors: `vectors/forwarded-metadata/`. The owner removes the four headers, refuses a set whose time
 is more than `forwarded_metadata_max_age_secs` (30) from its own clock in either direction or whose signature is wrong, and regenerates `X-Forwarded-For`, `X-Forwarded-Proto`,
-`X-Forwarded-Host` and `Forwarded` for the guest.
+`X-Forwarded-Host`, `X-Real-IP` and `Forwarded` for the guest.
 
 ## Errors
 
@@ -195,7 +216,7 @@ is more than `forwarded_metadata_max_age_secs` (30) from its own clock in either
 
 ## Stop and drain
 
-A stop closes admission, lets relays finish for `drain_secs` (10), then ends what is left and waits up to 2 s. A client whose stream ends reconnects to another replica;
+A stop closes admission and every connection between two requests, lets relays finish for `drain_secs` (10), then ends what is left and waits up to 2 s. A client whose stream ends reconnects to another replica;
 replicas stand in for each other. Metrics are served on a second listener (`--metrics-listen`, `127.0.0.1:2681`) that only the operator's collector reaches.
 
 ## What it never does
@@ -243,6 +264,7 @@ replicas stand in for each other. Metrics are served on a second listener (`--me
 | `ticket_keys` | `kid` and Ed25519 public key of every ticket key; at least one |
 | `metadata_key_file` | 32 bytes, unpadded base64url, a regular file of at most 16 KiB with no group or other permission, not a symlink |
 | `owner_connect_timeout_ms`, `request_idle_timeout_ms`, `response_header_timeout_ms` | 300 (1 to 5,000), 620,000 and 120,000 (100 to 3,600,000); [Waits](#waits). The first is below the third |
+| `client_idle_timeout_secs`, `relay_idle_timeout_secs` | 75 (1 to 3,600) and 620 (60 to 86,400, or 0 for no bound); [Connections of clients](#connections-of-clients) |
 | `max_connections`, `drain_secs`, `clock_skew_secs` | Bounds |
 | `sdk_domain` | Serve the E2B SDK origin under this domain |
 | `control_plane.endpoints`, `service_token_file` | API server origins and the one service token |

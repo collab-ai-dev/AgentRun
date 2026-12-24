@@ -4,6 +4,18 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
 use super::*;
 
+fn ends(run: &CancellationToken, stop: &CancellationToken) -> Ends {
+    Ends {
+        run: run.clone(),
+        stop: stop.clone(),
+        stalls: None,
+    }
+}
+
+fn no_end() -> Ends {
+    ends(&CancellationToken::new(), &CancellationToken::new())
+}
+
 #[tokio::test]
 async fn bytes_cross_both_ways_and_half_close_is_kept() {
     let (client, mut client_peer) = duplex(1024);
@@ -12,8 +24,7 @@ async fn bytes_cross_both_ways_and_half_close_is_kept() {
         client,
         guest,
         Liveness::Idle(Duration::from_secs(10)),
-        CancellationToken::new(),
-        CancellationToken::new(),
+        no_end(),
     ));
     client_peer.write_all(b"ping").await.unwrap();
     client_peer.shutdown().await.unwrap();
@@ -45,8 +56,7 @@ async fn an_agent_stream_ends_when_either_peer_is_silent() {
         client,
         guest,
         Liveness::Agent(Duration::from_secs(45)),
-        CancellationToken::new(),
-        CancellationToken::new(),
+        no_end(),
     ));
     // The client keeps talking; the guest says nothing.
     for _ in 0..4 {
@@ -64,8 +74,7 @@ async fn a_port_stream_ends_only_with_no_byte_either_way() {
         client,
         guest,
         Liveness::Idle(Duration::from_secs(610)),
-        CancellationToken::new(),
-        CancellationToken::new(),
+        no_end(),
     ));
     for _ in 0..3 {
         tokio::time::sleep(Duration::from_secs(600)).await;
@@ -90,8 +99,7 @@ async fn a_run_change_or_a_stop_ends_the_stream_at_once() {
             client,
             guest,
             Liveness::Idle(Duration::from_secs(600)),
-            ended.clone(),
-            stop.clone(),
+            ends(&ended, &stop),
         ));
         if which == 0 {
             ended.cancel()
@@ -108,4 +116,40 @@ async fn a_run_change_or_a_stop_ends_the_stream_at_once() {
             }
         );
     }
+}
+
+/// Of the streams of shared connections, the one whose guest took nothing for the longest time
+/// goes when its sandbox has too many.
+#[tokio::test(start_paused = true)]
+async fn a_stream_whose_guest_takes_nothing_is_one_too_many() {
+    let stalls = StallTable::new(agentrun_relay::StallBounds {
+        per_sandbox: 1,
+        ..Default::default()
+    });
+    let mut streams = Vec::new();
+    for _ in 0..2 {
+        let (client, mut client_peer) = duplex(64);
+        let (guest, guest_peer) = duplex(64);
+        let relay = tokio::spawn(relay(
+            client,
+            guest,
+            Liveness::Idle(Duration::from_secs(600)),
+            Ends {
+                stalls: Some((Arc::clone(&stalls), crate::support::sandbox(1))),
+                ..no_end()
+            },
+        ));
+        let sending = tokio::spawn(async move {
+            let _ = client_peer.write_all(&[0; 1024]).await;
+        });
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        streams.push((relay, guest_peer, sending));
+    }
+    tokio::time::sleep(Duration::from_secs(31)).await;
+    assert_eq!(stalls.sweep(), 1);
+    let mut streams = streams.into_iter();
+    let (first, _guest, _sending) = streams.next().unwrap();
+    assert_eq!(first.await.unwrap().end, RelayEnd::Stalled);
+    let (second, _guest, _sending) = streams.next().unwrap();
+    assert!(!second.is_finished());
 }

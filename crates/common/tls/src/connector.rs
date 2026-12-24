@@ -27,6 +27,7 @@ use crate::error::{
     TimedOutSnafu,
 };
 use crate::identity::{CLIENT_ALPN, HopIdentity};
+use crate::shared::{CONNECTION_WINDOW, SEND_BUFFER, STREAM_WINDOW};
 
 /// A boxed error, as the gRPC service contract takes.
 pub type BoxError = Box<dyn StdError + Send + Sync>;
@@ -47,6 +48,10 @@ pub struct ConnectorSettings {
     pub ping_interval: Duration,
     /// A ping unanswered this long closes its connection.
     pub ping_timeout: Duration,
+    /// Whether the requests of many sandboxes share a connection, so that no stream may stop
+    /// another: the windows and buffers are then those both ends of such a hop take
+    /// ([`STREAM_WINDOW`], [`CONNECTION_WINDOW`], [`SEND_BUFFER`]), else the HTTP library's.
+    pub shared: bool,
 }
 
 impl Default for ConnectorSettings {
@@ -58,6 +63,7 @@ impl Default for ConnectorSettings {
             idle_timeout: Duration::from_secs(600),
             ping_interval: Duration::from_secs(20),
             ping_timeout: Duration::from_secs(10),
+            shared: false,
         }
     }
 }
@@ -248,7 +254,15 @@ where
 {
     /// A pool dialing with `identity`. It spawns its connections' tasks on the current runtime.
     pub fn new(identity: HopIdentity, settings: ConnectorSettings) -> Self {
-        let client = Client::builder(TokioExecutor::new())
+        let mut client = Client::builder(TokioExecutor::new());
+        if settings.shared {
+            // Never the adaptive window: it sets both sizes again, and to the same one.
+            client
+                .http2_initial_stream_window_size(STREAM_WINDOW)
+                .http2_initial_connection_window_size(CONNECTION_WINDOW)
+                .http2_max_send_buf_size(SEND_BUFFER);
+        }
+        let client = client
             .timer(TokioTimer::new())
             .pool_timer(TokioTimer::new())
             .http2_only(true)

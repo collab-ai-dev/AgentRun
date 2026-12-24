@@ -130,6 +130,7 @@ path = "tests/acceptance/main.rs"
 harness = false
 
 [dev-dependencies]
+http-body-util = { workspace = true, features = ["channel"] }
 agentrun-agent-core.workspace = true
 agentrun-artifact-format.workspace = true
 agentrun-image-builder.workspace = true

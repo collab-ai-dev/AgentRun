@@ -3,7 +3,10 @@
 
 use std::sync::Arc;
 
-use agentrun_relay::{BodyProgress, HeadBounds, Unanswered, WatchedBody, await_head};
+use agentrun_relay::{
+    BodyProgress, HeadBounds, Heard, HeardIo, NOT_SWITCHED_HEADER, StallBody, Unanswered,
+    WatchedBody, await_head,
+};
 use base64::Engine as _;
 use bytes::Bytes;
 use http::header::{
@@ -15,11 +18,12 @@ use http_body_util::BodyExt;
 use hyper::body::Body as HttpBody;
 use hyper_util::rt::TokioIo;
 
-use crate::body::{Body, BodyError, SessionBody};
+use crate::body::{Body, BodyError};
 use crate::guest::{GuestDial, GuestStream};
 use crate::headers::{self, ACCESS_TOKEN_HEADER, ForwardedFor};
+use crate::metrics::METRICS;
 use crate::refusal::{Refusal, RefusalReason};
-use crate::relay::{Liveness, relay};
+use crate::relay::{Ends, Liveness, relay};
 use crate::request::{Parsed, WEBSOCKET_UPGRADE};
 use crate::route::SdkRoute;
 use crate::sdk::SdkFlight;
@@ -56,15 +60,35 @@ where
     let upgrade = exchange.parsed.upgrade.as_deref() == Some(WEBSOCKET_UPGRADE);
     let client_upgrade = upgrade.then(|| hyper::upgrade::on(&mut request));
 
+    let heard = Arc::new(Heard::default());
     let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
-        .handshake::<_, WatchedBody<B, Arc<BodyProgress>>>(TokioIo::new(guest))
+        .handshake::<_, StallBody<WatchedBody<B, Arc<BodyProgress>>>>(TokioIo::new(HeardIo::new(
+            guest,
+            Arc::clone(&heard),
+        )))
         .await
         .map_err(|_| Refusal::unavailable(RefusalReason::Guest, "the guest port's HTTP failed"))?;
-    let ended = permit.ended();
-    tokio::spawn(async move {
-        tokio::select! {
-            _ = connection.with_upgrades() => {}
-            () = ended.cancelled() => {}
+    // The session lasts as long as the exchange with the guest. The task that drives it holds the
+    // permit, not the answer's body: nobody asks a body for more while its client reads nothing.
+    let session = Arc::new((permit, exchange.flight));
+    let own = session.0.ended().child_token();
+    let bounds = HeadBounds {
+        body_idle: ingress.config.stream_idle_timeout,
+        head: ingress.config.response_header_timeout,
+    };
+    tokio::spawn({
+        let (session, own) = (Arc::clone(&session), own.clone());
+        async move {
+            tokio::select! {
+                biased;
+                () = own.cancelled() => {}
+                _ = connection.with_upgrades() => {}
+                () = heard.silence(bounds.body_idle.max(bounds.head)) => {
+                    METRICS.silent_exchanges_total.inc();
+                    tracing::debug!("an exchange with a guest moved no byte for its bound");
+                }
+            }
+            drop(session);
         }
     });
 
@@ -121,11 +145,12 @@ where
         .map_err(|_| Refusal::invalid("the forwarded path is not a URI path"))?;
     head.extensions = http::Extensions::new();
     let progress = Arc::new(BodyProgress::new(body.is_end_stream()));
-    let outbound = Request::from_parts(head, WatchedBody::new(body, Arc::clone(&progress)));
-    let bounds = HeadBounds {
-        body_idle: ingress.config.stream_idle_timeout,
-        head: ingress.config.response_header_timeout,
-    };
+    let sandbox = exchange.parsed.sandbox_id;
+    let body = StallBody::new(
+        WatchedBody::new(body, Arc::clone(&progress)),
+        http2.then(|| ingress.stalls.watch(sandbox, own)),
+    );
+    let outbound = Request::from_parts(head, body);
 
     // Once the request went, the guest may have acted on it: only a request that comes back whole
     // was never sent.
@@ -161,9 +186,11 @@ where
             answer.remove(SEC_WEBSOCKET_ACCEPT);
         }
         let liveness = Liveness::Idle(ingress.config.stream_idle_timeout);
-        let stop = ingress.stops.sessions.clone();
-        let sandbox = exchange.parsed.sandbox_id;
-        let flight = exchange.flight;
+        let ends = Ends {
+            run: session.0.ended(),
+            stop: ingress.stops.sessions.clone(),
+            stalls: http2.then(|| (Arc::clone(&ingress.stalls), sandbox)),
+        };
         tokio::spawn(async move {
             let (client, guest) = match tokio::join!(client_upgrade, guest_upgrade) {
                 (Ok(client), Ok(guest)) => (TokioIo::new(client), TokioIo::new(guest)),
@@ -172,18 +199,30 @@ where
                     return;
                 }
             };
-            let outcome = relay(client, guest, liveness, permit.ended(), stop).await;
+            let outcome = relay(client, guest, liveness, ends).await;
             tracing::debug!(
                 %sandbox, target = "ingress", up = outcome.up, down = outcome.down,
                 end = ?outcome.end, "a stream ended"
             );
-            drop((permit, flight));
+            drop(session);
         });
         return Ok(upgrade_response(http2, WEBSOCKET_UPGRADE, answer));
     }
 
     headers::from_guest(response.headers_mut(), false, sdk);
+    if http2 && upgrade {
+        // The peer asked with a CONNECT, whose `2xx` would say that the tunnel is open.
+        let status = response.status();
+        response
+            .headers_mut()
+            .insert(NOT_SWITCHED_HEADER, HeaderValue::from(status.as_u16()));
+        if status.is_success() {
+            *response.status_mut() = StatusCode::NOT_IMPLEMENTED;
+        }
+    }
     let (head, body) = response.into_parts();
-    let body = SessionBody::new(body, permit, exchange.flight);
-    Ok(Response::from_parts(head, body.boxed()))
+    Ok(Response::from_parts(
+        head,
+        body.map_err(BodyError::from).boxed(),
+    ))
 }

@@ -14,6 +14,7 @@ use agentrun_identity::SandboxId;
 use ahash::AHashMap;
 use tokio::sync::Notify;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use crate::metrics::{METRICS, WaitOutcome};
 use crate::route::{Meets, Route};
@@ -58,6 +59,7 @@ pub struct RouteTable {
     shards: Box<[Shard]>,
     full_state: AtomicBool,
     routes: AtomicUsize,
+    stop: CancellationToken,
 }
 
 impl Default for RouteTable {
@@ -73,7 +75,13 @@ impl RouteTable {
             shards: (0..ROUTE_SHARDS).map(|_| Shard::default()).collect(),
             full_state: AtomicBool::new(false),
             routes: AtomicUsize::new(0),
+            stop: CancellationToken::new(),
         }
+    }
+
+    /// The token that ends the sessions of every sandbox.
+    pub fn stop(&self) -> &CancellationToken {
+        &self.stop
     }
 
     /// Whether the table has heard a full state.
@@ -168,7 +176,7 @@ impl RouteTable {
                 None => {
                     self.routes.fetch_add(1, Ordering::AcqRel);
                     METRICS.routes.inc();
-                    Arc::new(SandboxSessions::new(route.run))
+                    Arc::new(SandboxSessions::new(route.run, &self.stop))
                 }
             };
             slots.insert(
@@ -224,7 +232,7 @@ impl RouteTable {
                             slot.sessions.follow(route.run);
                             slot.sessions
                         }
-                        None => Arc::new(SandboxSessions::new(route.run)),
+                        None => Arc::new(SandboxSessions::new(route.run, &self.stop)),
                     };
                     let route = Arc::new(route);
                     stated.push((Arc::clone(&route), Arc::clone(&sessions)));

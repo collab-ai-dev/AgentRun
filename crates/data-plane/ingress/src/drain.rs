@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::sync::{Notify, watch};
+use tokio_util::sync::CancellationToken;
 
 /// How long a stop waits for what it ended.
 pub const END_WAIT: Duration = Duration::from_secs(2);
@@ -25,6 +26,8 @@ pub enum Phase {
 #[derive(Debug)]
 pub struct Drain {
     phase: watch::Sender<Phase>,
+    closing: CancellationToken,
+    ending: CancellationToken,
     active: AtomicUsize,
     idle: Notify,
 }
@@ -57,6 +60,8 @@ impl Drain {
     pub fn new() -> Arc<Self> {
         Arc::new(Drain {
             phase: watch::channel(Phase::Open).0,
+            closing: CancellationToken::new(),
+            ending: CancellationToken::new(),
             active: AtomicUsize::new(0),
             idle: Notify::new(),
         })
@@ -70,6 +75,18 @@ impl Drain {
     /// The phase, to wait on.
     pub fn subscribe(&self) -> watch::Receiver<Phase> {
         self.phase.subscribe()
+    }
+
+    /// Cancelled when admission closes: a connection with nothing open goes. Each connection waits
+    /// on a child of its own.
+    pub fn idle(&self) -> &CancellationToken {
+        &self.closing
+    }
+
+    /// Cancelled when the drain ends: every connection and tunnel goes. Each waits on a child of
+    /// its own.
+    pub fn streams(&self) -> &CancellationToken {
+        &self.ending
     }
 
     /// Counts one unit of work until the guard drops.
@@ -101,32 +118,21 @@ impl Drain {
     /// Stops: closes admission, waits up to `drain_for`, ends what is left, waits up to 2 s.
     pub async fn stop(&self, drain_for: Duration) -> Stopped {
         self.phase.send_replace(Phase::Draining);
+        self.closing.cancel();
         if self.wait_idle(drain_for).await {
             self.phase.send_replace(Phase::Stopped);
+            self.ending.cancel();
             return Stopped { ended: 0, left: 0 };
         }
         let ended = self.active();
         self.phase.send_replace(Phase::Stopped);
+        self.ending.cancel();
         self.wait_idle(END_WAIT).await;
         Stopped {
             ended,
             left: self.active(),
         }
     }
-}
-
-/// Waits until `phase` is past `Open` (`stopped` false) or at `Stopped` (`stopped` true); a closed
-/// channel counts as stopped.
-pub async fn wait_phase(phase: &mut watch::Receiver<Phase>, stopped: bool) {
-    let _ = phase
-        .wait_for(|p| {
-            if stopped {
-                *p == Phase::Stopped
-            } else {
-                *p != Phase::Open
-            }
-        })
-        .await;
 }
 
 #[cfg(test)]

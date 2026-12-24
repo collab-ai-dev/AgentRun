@@ -3,6 +3,7 @@ use std::sync::atomic::AtomicUsize;
 use agentrun_identity::{NodeTag, RequestId, SandboxId, TenantId};
 use agentrun_internal_api::models::{DataPlaneNode, DataPlaneOwner};
 use parking_lot::Mutex;
+use tokio_util::sync::CancellationToken;
 
 use super::*;
 use crate::owners::{Attempts, Candidate, LookupSettings, TableAnswer};
@@ -280,4 +281,37 @@ async fn a_stop_does_not_wait_for_a_refresh() {
         .await
         .unwrap()
         .unwrap();
+}
+
+/// A tunnel to a node that somebody controls ends with the node's place in the cell, once a second
+/// API server has no such node either.
+#[tokio::test(start_paused = true)]
+async fn the_tunnels_to_a_withdrawn_node_end() {
+    let both = || Some(vec![("nodeaaaa", A), ("nodebbbb", B)]);
+    let one = || Some(vec![("nodeaaaa", A)]);
+    let servers = Servers::new(vec![both(), both()]);
+    let lookup = lookup(&servers);
+    lookup.refresh().await.unwrap();
+    let (to_a, to_b) = (CancellationToken::new(), CancellationToken::new());
+    let _a = lookup.streams().open(&Arc::from(A), to_a.clone());
+    let _b = lookup.streams().open(&Arc::from(B), to_b.clone());
+
+    // Away for one refresh and back again.
+    servers.serve(0, one());
+    lookup.refresh().await.unwrap();
+    servers.serve(0, both());
+    tokio::time::advance(Duration::from_secs(30)).await;
+    lookup.refresh().await.unwrap();
+    // One API server with an older view.
+    servers.serve(0, one());
+    for _ in 0..4 {
+        lookup.refresh().await.unwrap();
+        tokio::time::advance(Duration::from_secs(30)).await;
+    }
+    assert!(!to_b.is_cancelled());
+
+    servers.serve(1, one());
+    lookup.refresh().await.unwrap();
+    assert!(to_b.is_cancelled());
+    assert!(!to_a.is_cancelled());
 }

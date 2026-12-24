@@ -75,6 +75,12 @@ pub struct IngressMetrics {
     /// Data-plane connections that ended with an error, by the reason: each cut every stream of
     /// every sandbox on it.
     pub connection_errors_total: Counter<SharedEnd, { SharedEnd::CARDINALITY }>,
+    /// Streams of shared connections ended because their guests took nothing for long, and those
+    /// of too many others with them.
+    pub stalled_streams_total: Counter,
+    /// Exchanges with a guest that ended because no byte moved for their bound: the guest had no
+    /// more to say, or the client did not read.
+    pub silent_exchanges_total: Counter,
     /// Drained closes of SDK routes acknowledged.
     pub sdk_closes_total: Counter,
     /// Network channel connections the process refused or ended for a broken rule.

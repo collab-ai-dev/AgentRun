@@ -93,6 +93,7 @@ impl<C: ControlPlane> OwnerLookup<C> {
                 route.seen + UNLISTED_REFRESHES <= refresh && table.tag(&route.origin).is_none()
             });
         }
+        self.end_withdrawn(first.endpoint).await;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |now| now.as_secs());
@@ -100,6 +101,55 @@ impl<C: ControlPlane> OwnerLookup<C> {
             .node_table_refreshed_timestamp_seconds
             .set(i64::try_from(now).unwrap_or(i64::MAX));
         Ok(nodes)
+    }
+
+    /// Ends the tunnels to nodes that left the cell: absent for a whole period from what `asked`
+    /// answers, and from a second API server's table where there is one. A server that lost sight
+    /// of a node for a moment ends nothing.
+    async fn end_withdrawn(&self, asked: usize) {
+        let Some(table) = self.table() else { return };
+        let now = Instant::now();
+        let withdrawn: Vec<_> = {
+            let open = self.streams().origins();
+            let mut absent = self.absent().lock();
+            absent.retain(|origin, _| table.tag(origin).is_none() && open.contains(origin));
+            for origin in open {
+                if table.tag(&origin).is_none() {
+                    absent.entry(origin).or_insert(now);
+                }
+            }
+            let period = self.settings().refresh_period;
+            absent
+                .iter()
+                .filter(|(_, since)| now.duration_since(**since) >= period)
+                .map(|(origin, _)| Arc::clone(origin))
+                .collect()
+        };
+        if withdrawn.is_empty() {
+            return;
+        }
+        let second = if self.control().endpoints() > 1 {
+            match self.control().node_table(&[asked]).await {
+                Ok(second) => Some(self.parsed(&second.table)),
+                // Nobody confirms it: the next refresh asks again.
+                Err(_) => return,
+            }
+        } else {
+            None
+        };
+        for origin in withdrawn {
+            if second
+                .as_ref()
+                .is_some_and(|table| table.tag(&origin).is_some())
+            {
+                continue;
+            }
+            let ended = self.streams().end(&origin);
+            METRICS
+                .withdrawn_tunnels_total
+                .add(u64::try_from(ended).unwrap_or(u64::MAX));
+            tracing::warn!(owner = %origin, ended, "a node left the cell; the tunnels to it end");
+        }
     }
 
     /// Refreshes the table every period, and soon after an unknown tag, until `stop` is set. A

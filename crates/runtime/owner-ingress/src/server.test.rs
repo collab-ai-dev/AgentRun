@@ -140,9 +140,22 @@ async fn a_websocket_on_the_forwarded_route_is_bridged() {
 /// A WebSocket over an extended CONNECT to the forwarded route, with or without the key of an
 /// HTTP/1.1 client; answers the head.
 async fn forwarded_connect(key: Option<&str>) -> http::Response<hyper::body::Incoming> {
+    let response = connect_to(key, "/ws").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["sec-websocket-protocol"], "chat");
+    assert_eq!(response.headers()["x-seen-version"], "13");
+    assert!(
+        !response
+            .headers()
+            .contains_key(agentrun_relay::NOT_SWITCHED_HEADER)
+    );
+    response
+}
+
+async fn connect_to(key: Option<&str>, path: &str) -> http::Response<hyper::body::Incoming> {
     let (address, h, _accepting) = start().await;
     let token = ingress_ticket(&h.issuer, sandbox(1), 8080);
-    let forwarded = forwarded_request(&token, 8080, "/ws", Method::GET);
+    let forwarded = forwarded_request(&token, 8080, path, Method::GET);
     let stream = TcpStream::connect(address).await.unwrap();
     let (mut sender, connection) =
         hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
@@ -167,11 +180,20 @@ async fn forwarded_connect(key: Option<&str>) -> http::Response<hyper::body::Inc
     request
         .extensions_mut()
         .insert(hyper::ext::Protocol::from_static("websocket"));
-    let response = sender.send_request(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.headers()["sec-websocket-protocol"], "chat");
-    assert_eq!(response.headers()["x-seen-version"], "13");
-    response
+    sender.send_request(request).await.unwrap()
+}
+
+/// To the public ingress a `200` would say that the tunnel is open.
+#[tokio::test]
+async fn a_guest_that_does_not_switch_is_no_open_tunnel_over_http2() {
+    let response = connect_to(Some("dGhlIHNhbXBsZSBub25jZQ=="), "/page").await;
+    assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(
+        response.headers()[agentrun_relay::NOT_SWITCHED_HEADER],
+        "200"
+    );
+    let page = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(page.starts_with(b"GET /page"), "{page:?}");
 }
 
 #[tokio::test]
@@ -224,10 +246,18 @@ async fn a_drain_stops_accepting_and_ends_what_is_left() {
         .unwrap();
     let response = sender.send_request(request).await.unwrap();
     let mut stream = TokioIo::new(hyper::upgrade::on(response).await.unwrap());
+    let ticket = ingress_ticket(&h.issuer, sandbox(1), 8080);
+    let flowing = Arc::clone(&h.ingress)
+        .handle(forwarded_request(&ticket, 8080, "/flood", Method::GET))
+        .await
+        .into_body();
     accepting.cancel();
     // The relayed session ends once the drain bound passes; the default bound here is 10 s,
     // so the test cancels the session stop as the drain's end does.
     h.ingress.stops().sessions.cancel();
+    // An answer that still flows ends with it.
+    let flowing = tokio::time::timeout(Duration::from_secs(5), flowing.collect()).await;
+    assert!(flowing.unwrap().is_err());
     let mut rest = Vec::new();
     let read = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut rest)).await;
     assert!(read.is_ok());

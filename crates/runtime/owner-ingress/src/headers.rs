@@ -1,13 +1,15 @@
 //! What owner ingress changes in the headers it relays.
 //!
 //! Toward the guest: `Authorization`, `Cookie`, the capability header and the forwarded
-//! metadata are stripped, hop-by-hop headers go, and `X-Forwarded-*` and `Forwarded` are
-//! regenerated. From the guest: hop-by-hop headers go with every header `Connection` names
-//! (except `Upgrade` on an upgrade), `Set-Cookie` and the `not_here` marker go (a guest cannot
+//! metadata are stripped, hop-by-hop headers go, every header a client may claim its origin in
+//! goes, and `X-Forwarded-For`, `-Proto`, `-Host`, `X-Real-IP` and `Forwarded` are written anew.
+//! From the guest: hop-by-hop headers go with every header `Connection` names
+//! (except `Upgrade` on an upgrade), `Set-Cookie` and the owner's own marks go (a guest cannot
 //! speak for the node that serves it), and `Referrer-Policy: no-referrer` is added.
 
 use std::net::IpAddr;
 
+use agentrun_relay::{NOT_HERE_HEADER, NOT_SWITCHED_HEADER, ORIGIN_CLAIMS};
 use agentrun_ticket::{
     FORWARDED_AT_HEADER, FORWARDED_FOR_HEADER, FORWARDED_PROTO_HEADER, FORWARDED_SIGNATURE_HEADER,
 };
@@ -16,8 +18,6 @@ use http::header::{
     PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, REFERRER_POLICY, SET_COOKIE, TE, TRAILER,
     TRANSFER_ENCODING, UPGRADE,
 };
-
-use crate::refusal::NOT_HERE_HEADER;
 
 /// The header the public ingress carries the verified ticket in.
 pub const CAPABILITY_HEADER: &str = "x-agentrun-capability";
@@ -28,6 +28,7 @@ pub const ACCESS_TOKEN_HEADER: &str = "x-access-token";
 const X_FORWARDED_FOR: &str = "x-forwarded-for";
 const X_FORWARDED_PROTO: &str = "x-forwarded-proto";
 const X_FORWARDED_HOST: &str = "x-forwarded-host";
+const X_REAL_IP: &str = "x-real-ip";
 
 /// Hop-by-hop headers beside those `Connection` names.
 const HOP_BY_HOP: [&str; 2] = ["keep-alive", "proxy-connection"];
@@ -92,12 +93,12 @@ pub fn to_guest(
         FORWARDED_PROTO_HEADER,
         FORWARDED_AT_HEADER,
         FORWARDED_SIGNATURE_HEADER,
-        X_FORWARDED_FOR,
-        X_FORWARDED_PROTO,
-        X_FORWARDED_HOST,
-        FORWARDED.as_str(),
         NOT_HERE_HEADER,
-    ] {
+        NOT_SWITCHED_HEADER,
+    ]
+    .into_iter()
+    .chain(ORIGIN_CLAIMS)
+    {
         headers.remove(name);
     }
     if let Some(protocol) = upgrade
@@ -108,7 +109,8 @@ pub fn to_guest(
     }
     let Some(forwarded) = forwarded else { return };
     if let Ok(value) = HeaderValue::from_str(forwarded.client) {
-        headers.insert(X_FORWARDED_FOR, value);
+        headers.insert(X_FORWARDED_FOR, value.clone());
+        headers.insert(X_REAL_IP, value);
     }
     if let Ok(value) = HeaderValue::from_str(forwarded.scheme) {
         headers.insert(X_FORWARDED_PROTO, value);
@@ -165,6 +167,7 @@ pub fn from_guest(headers: &mut HeaderMap, upgrade: bool, sdk: bool) {
     remove_hop_by_hop(headers, upgrade);
     headers.remove(SET_COOKIE);
     headers.remove(NOT_HERE_HEADER);
+    headers.remove(NOT_SWITCHED_HEADER);
     if sdk {
         headers.remove(ACCESS_TOKEN_HEADER);
     }

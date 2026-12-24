@@ -25,6 +25,12 @@ request_idle_timeout_ms = 620000
 # before and after a wake, the dial of the guest, its forwarder's answer), 60 s for the wake, and
 # its `response_header_timeout_ms`. That is 110 s with the values nodes ship with.
 response_header_timeout_ms = 120000
+# How long a client's connection stays open between two requests. A balancer or proxy in front keeps
+# its idle connections to the ingress for less, or it sends requests into closed ones.
+client_idle_timeout_secs = 75
+# How long an answer or a WebSocket stays open without a byte either way; 0 waits for ever. Above the
+# nodes' `stream_idle_timeout_secs`. An event stream has to send something in this time.
+relay_idle_timeout_secs = 620
 drain_secs = 10
 clock_skew_secs = 30
 

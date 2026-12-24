@@ -25,6 +25,7 @@ mod cache;
 pub mod checks;
 mod client;
 mod config;
+mod connection;
 mod drain;
 mod error;
 mod metrics;
@@ -36,13 +37,15 @@ pub mod proxy;
 mod refresh;
 pub mod route;
 mod server;
+mod streams;
 
 pub use api::{AnswerClass, ApiClient, MAX_API_ANSWER_BYTES};
 pub use body::{BodySlot, ClientBody, LentBody, client_body};
 pub use cache::{Cache, SHARDS};
 pub use client::{TrustedProxies, X_FORWARDED_FOR};
 pub use config::{ControlPlaneConfig, IngressConfig, TicketKeyConfig, TlsConfig};
-pub use drain::{Drain, DrainGuard, END_WAIT, Phase, Stopped, wait_phase};
+pub use connection::{ClientConnection, ConnectionBounds};
+pub use drain::{Drain, DrainGuard, END_WAIT, Phase, Stopped};
 pub use error::{ApiError, IngressError, RequestError};
 pub use metrics::{
     AnswerCode, ApiOutcome, EVENTS, ForwardOutcome, IngressEvent, IngressMetrics, LookupSource,
@@ -55,8 +58,9 @@ pub use owners::{
     MAX_CANDIDATES, OwnerLookup, Refusal, TableAnswer,
 };
 pub use peers::{PeerHealth, PeerMark, SILENT_MEMORY, UNREACHABLE_MEMORY};
-pub use proxy::{
-    CAPABILITY_HEADER, IngressSettings, NOT_HERE_HEADER, ProxyBody, PublicIngress, unix_now,
-};
+pub use proxy::{CAPABILITY_HEADER, IngressSettings, ProxyBody, PublicIngress, unix_now};
 pub use route::{IngressOrigin, Route, SDK_DAEMON_PORT};
-pub use server::{MAX_HEADERS, READ_BUFFER_BYTES, serve};
+pub use server::{
+    CLIENT_KEEPALIVE_IDLE, CLIENT_KEEPALIVE_INTERVAL, CLIENT_KEEPALIVE_PROBES, HEAD_TIMEOUT,
+    MAX_HEADERS, READ_BUFFER_BYTES, serve,
+};

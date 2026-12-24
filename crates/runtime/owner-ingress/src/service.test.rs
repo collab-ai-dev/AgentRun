@@ -49,6 +49,29 @@ impl GuestDial for FakeGuest {
     }
 }
 
+type GuestBody = http_body_util::combinators::BoxBody<Bytes, io::Error>;
+
+fn whole(body: Full<Bytes>) -> GuestBody {
+    body.map_err(|never| match never {}).boxed()
+}
+
+/// A body that gives one piece and then nothing, or one piece after the other for ever.
+fn endless(flood: bool) -> GuestBody {
+    let (mut sender, body) = http_body_util::channel::Channel::<Bytes, io::Error>::new(1);
+    tokio::spawn(async move {
+        while sender
+            .send_data(Bytes::from(vec![b'x'; 16 * 1024]))
+            .await
+            .is_ok()
+        {
+            if !flood {
+                std::future::pending::<()>().await;
+            }
+        }
+    });
+    body.boxed()
+}
+
 async fn guest_side(mut stream: DuplexStream, port: u32, refuse: Option<&'static str>) {
     if port == AGENT_PORT {
         let mut buffer = [0u8; 1024];
@@ -111,11 +134,15 @@ async fn guest_side(mut stream: DuplexStream, port: u32, refuse: Option<&'static
                 .header("x-seen-version", version)
                 .body(Full::new(Bytes::new()))
                 .unwrap();
-            return Ok::<_, io::Error>(response);
+            return Ok::<_, io::Error>(response.map(whole));
         }
         match request.uri().path() {
             "/never" => return std::future::pending().await,
             "/hangup" => return Err(io::ErrorKind::ConnectionReset.into()),
+            path @ ("/quiet" | "/flood") => {
+                let flood = path == "/flood";
+                return Ok(Response::new(endless(flood)));
+            }
             _ => {}
         }
         let mut seen = String::new();
@@ -138,7 +165,7 @@ async fn guest_side(mut stream: DuplexStream, port: u32, refuse: Option<&'static
             .header("x-access-token", "daemon-secret")
             .header("connection", "x-hidden")
             .header("x-hidden", "1")
-            .body(Full::new(Bytes::from(seen)))
+            .body(whole(Full::new(Bytes::from(seen))))
             .unwrap();
         Ok(response)
     });
@@ -250,6 +277,17 @@ async fn text_of(response: Response<crate::body::Body>) -> (StatusCode, http::He
     )
 }
 
+/// Waits until no session is open: the task that talks to the guest gives it back.
+async fn no_session(h: &Harness) {
+    for _ in 0..200 {
+        if h.ingress.limits.open() == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("{} sessions are still open", h.ingress.limits.open());
+}
+
 fn state(h: &Harness, routes: Vec<crate::route::Route>) {
     h.ingress.table.restate(routes);
 }
@@ -317,7 +355,7 @@ async fn a_sandbox_not_held_is_not_here_on_the_forwarded_route_and_unavailable_o
         .handle(forwarded_request(&token, 8080, "/", Method::GET))
         .await;
     assert_eq!(response.status(), StatusCode::MISDIRECTED_REQUEST);
-    assert_eq!(response.headers()[crate::NOT_HERE_HEADER], "1");
+    assert_eq!(response.headers()[agentrun_relay::NOT_HERE_HEADER], "1");
 
     let token = connect_ticket(&h.issuer, sandbox(1));
     let (status, code, _) =
@@ -424,18 +462,14 @@ async fn the_forwarded_route_rewrites_headers_both_ways() {
         assert!(!seen.contains(gone), "{gone} reached the guest: {seen}");
     }
     assert!(headers.get("set-cookie").is_none());
-    assert!(headers.get(crate::NOT_HERE_HEADER).is_none());
+    assert!(headers.get(agentrun_relay::NOT_HERE_HEADER).is_none());
     assert!(headers.get("x-hidden").is_none());
     assert_eq!(headers["referrer-policy"], "no-referrer");
     assert_eq!(
         headers["x-access-token"], "daemon-secret",
         "not the SDK route"
     );
-    assert_eq!(
-        h.ingress.limits.open(),
-        0,
-        "the session ended with its body"
-    );
+    no_session(&h).await;
 }
 
 #[tokio::test]
@@ -480,7 +514,7 @@ async fn the_sandbox_bound_answers_connection_limit() {
         (StatusCode::TOO_MANY_REQUESTS, Some("connection_limit"))
     );
     drop(held);
-    assert_eq!(h.ingress.limits.open(), 0);
+    no_session(&h).await;
 }
 
 #[tokio::test]
@@ -680,13 +714,67 @@ async fn a_run_change_ends_a_flowing_body() {
     state(&h, vec![running(sandbox(1), run(1, 1))]);
     let token = ingress_ticket(&h.issuer, sandbox(1), 8080);
     let response = Arc::clone(&h.ingress)
-        .handle(forwarded_request(&token, 8080, "/", Method::GET))
+        .handle(forwarded_request(&token, 8080, "/quiet", Method::GET))
         .await;
     assert_eq!(response.status(), StatusCode::OK);
     h.ingress.table.upsert(running(sandbox(1), run(2, 2)));
     let result = response.into_body().collect().await;
     assert!(result.is_err(), "the old run's body ends");
-    assert_eq!(h.ingress.limits.open(), 0);
+    no_session(&h).await;
+}
+
+/// Neither a guest that says nothing more nor a client that reads nothing holds a session for
+/// longer than its bound, and the client learns that the answer is not whole.
+#[tokio::test]
+async fn an_answer_on_which_nothing_moves_gives_its_session_back() {
+    let bound = Duration::from_millis(300);
+    let h = harness_with(
+        IngressConfig {
+            stream_idle_timeout: bound,
+            response_header_timeout: bound,
+            ..IngressConfig::default()
+        },
+        FakeGuest::default(),
+    );
+    state(&h, vec![running(sandbox(1), run(1, 1))]);
+    let token = ingress_ticket(&h.issuer, sandbox(1), 8080);
+    for path in ["/quiet", "/flood"] {
+        let response = Arc::clone(&h.ingress)
+            .handle(forwarded_request(&token, 8080, path, Method::GET))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(h.ingress.limits.open(), 1);
+        // The client holds the answer and does not ask for more of it.
+        let started = std::time::Instant::now();
+        no_session(&h).await;
+        assert!(started.elapsed() >= Duration::from_millis(200), "{path}");
+        assert!(response.into_body().collect().await.is_err(), "{path}");
+    }
+}
+
+/// An answer that flows for longer than the bound is not silent.
+#[tokio::test]
+async fn an_answer_that_is_read_slowly_lives() {
+    let h = harness_with(
+        IngressConfig {
+            stream_idle_timeout: Duration::from_millis(300),
+            response_header_timeout: Duration::from_millis(300),
+            ..IngressConfig::default()
+        },
+        FakeGuest::default(),
+    );
+    state(&h, vec![running(sandbox(1), run(1, 1))]);
+    let token = ingress_ticket(&h.issuer, sandbox(1), 8080);
+    let response = Arc::clone(&h.ingress)
+        .handle(forwarded_request(&token, 8080, "/flood", Method::GET))
+        .await;
+    let mut body = response.into_body();
+    for _ in 0..12 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for _ in 0..4 {
+            body.frame().await.unwrap().unwrap();
+        }
+    }
 }
 
 #[tokio::test]

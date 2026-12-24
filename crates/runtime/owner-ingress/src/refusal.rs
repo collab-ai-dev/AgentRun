@@ -8,14 +8,12 @@ use std::fmt;
 
 use agentrun_error::{BodyCode, DataPlaneCode, ErrorBody};
 use agentrun_identity::RequestId;
+use agentrun_relay::NOT_HERE_HEADER;
 use bytes::Bytes;
 use http::header::{CONTENT_TYPE, HeaderValue, RETRY_AFTER};
 use http::{Method, Response, StatusCode};
 
 use crate::body::{Body, full};
-
-/// The header that marks the owner's own `not_here`.
-pub const NOT_HERE_HEADER: &str = "x-agentrun-owner-not-here";
 
 /// What a refusal answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

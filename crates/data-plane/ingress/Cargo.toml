@@ -36,7 +36,9 @@ parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 snafu.workspace = true
+socket2.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 toml.workspace = true
 tracing.workspace = true
 

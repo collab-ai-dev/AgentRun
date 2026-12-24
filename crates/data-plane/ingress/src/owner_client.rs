@@ -111,6 +111,7 @@ impl OwnerClients {
                         ConnectorSettings {
                             connect_timeout,
                             dial_timeout: connect_timeout,
+                            shared: true,
                             ..ConnectorSettings::default()
                         },
                     )

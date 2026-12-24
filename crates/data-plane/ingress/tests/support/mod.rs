@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use agentrun_dp_ingress::{
-    ApiError, ControlPlane, Drain, IngressSettings, LookupSettings, OwnerClients, OwnerLookup,
-    PublicIngress, TableAnswer, TrustedProxies, serve,
+    ApiError, ConnectionBounds, ControlPlane, Drain, IngressSettings, LookupSettings, OwnerClients,
+    OwnerLookup, PublicIngress, TableAnswer, TrustedProxies, serve,
 };
 use agentrun_identity::{NodeTag, RequestId, SandboxId};
 use agentrun_internal_api::models::{DataPlaneNode, DataPlaneNodeTable, DataPlaneOwner};
@@ -115,6 +115,36 @@ pub enum Behavior {
     Hangup,
     /// Switches protocols and echoes the stream.
     Upgrade,
+    /// Answers 200 and one piece of a body, and then nothing more.
+    Quiet,
+    /// Answers 200 and a body that does not end, as fast as it is read.
+    Flood,
+    /// Answers 200 and this many bytes, one after each wait.
+    Drip(usize, Duration),
+}
+
+/// The body of a fake owner's answer.
+pub type OwnerBody = http_body_util::combinators::BoxBody<Bytes, std::io::Error>;
+
+/// `count` pieces of `size` bytes, each after `wait`, and then the end or nothing more.
+fn pieces(count: usize, size: usize, wait: Duration, ends: bool) -> OwnerBody {
+    let (mut sender, body) = http_body_util::channel::Channel::<Bytes, std::io::Error>::new(1);
+    tokio::spawn(async move {
+        for _ in 0..count {
+            tokio::time::sleep(wait).await;
+            if sender
+                .send_data(Bytes::from(vec![b'x'; size]))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+        if !ends {
+            std::future::pending::<()>().await;
+        }
+    });
+    body.boxed()
 }
 
 /// One request a fake owner saw.
@@ -204,8 +234,9 @@ pub fn sealed(method: &str, target: &str, headers: &HeaderMap) -> bool {
         .is_ok()
 }
 
-fn respond(status: u16, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
-    let mut response = Response::new(Full::new(body.into()));
+fn respond(status: u16, body: impl Into<Bytes>) -> Response<OwnerBody> {
+    let body = Full::new(body.into()).map_err(|never| match never {});
+    let mut response = Response::new(body.boxed());
     *response.status_mut() = StatusCode::from_u16(status).unwrap();
     response
 }
@@ -214,7 +245,7 @@ async fn owner_answer(
     mut request: Request<Incoming>,
     seen: Arc<Mutex<Vec<Seen>>>,
     behavior: Behavior,
-) -> Result<Response<Full<Bytes>>, std::io::Error> {
+) -> Result<Response<OwnerBody>, std::io::Error> {
     let method = request.method().to_string();
     let target = request.uri().to_string();
     let headers = request.headers().clone();
@@ -303,6 +334,16 @@ async fn owner_answer(
                     Ok(respond(200, body))
                 }
                 Behavior::Never => std::future::pending().await,
+                Behavior::Quiet => {
+                    Ok(respond(200, "").map(|_| pieces(1, 5, Duration::ZERO, false)))
+                }
+                Behavior::Flood => {
+                    Ok(respond(200, "")
+                        .map(|_| pieces(usize::MAX, 16 * 1024, Duration::ZERO, false)))
+                }
+                Behavior::Drip(count, wait) => {
+                    Ok(respond(200, "").map(|_| pieces(count, 1, wait, true)))
+                }
                 Behavior::Held(release) => {
                     release.notified().await;
                     Ok(respond(200, body))
@@ -413,6 +454,7 @@ pub struct Options {
     pub connect_timeout: Duration,
     pub trusted: Vec<ipnet::IpNet>,
     pub identity: Option<agentrun_tls::HopIdentity>,
+    pub connection: ConnectionBounds,
 }
 
 impl Default for Options {
@@ -426,6 +468,11 @@ impl Default for Options {
             connect_timeout: Duration::from_millis(500),
             trusted: Vec::new(),
             identity: None,
+            connection: ConnectionBounds {
+                head: Duration::from_secs(10),
+                idle: Duration::from_secs(75),
+                silence: None,
+            },
         }
     }
 }
@@ -457,6 +504,7 @@ pub async fn start(control: FakeControl, options: Options) -> Harness {
             sdk_domain: Some(SDK_DOMAIN.to_owned()),
             head_bounds: options.head_bounds,
             max_connections: options.max_connections,
+            connection: options.connection,
         },
         OfflineVerifier::new(keys, 30),
         ForwardingKey::new(&FORWARDING_KEY),

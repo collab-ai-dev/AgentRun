@@ -153,6 +153,7 @@ async fn run(flags: Flags, config: IngressConfig) -> Result<(), String> {
             sdk_domain: config.sdk_domain.clone(),
             head_bounds: config.head_bounds(),
             max_connections: config.max_connections,
+            connection: config.connection_bounds(),
         },
         verifier,
         forwarding,

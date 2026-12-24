@@ -1,7 +1,8 @@
 //! The data-plane listener: HTTP/1.1, and HTTP/2 with extended CONNECT (RFC 8441), over
 //! cleartext on loopback or behind a trusted proxy, TLS, or either told apart by the first byte.
-//! A connection carries up to 4,096 streams and is pinged every 20 s; every accepted connection
-//! sets `TCP_NODELAY`.
+//! A connection carries up to 4,095 streams, whose windows together are below its own, so that one
+//! that nobody reads stops only itself, and is pinged every 20 s; every accepted connection sets
+//! `TCP_NODELAY`.
 //!
 //! A drain stops accepting, lets the connections finish for the drain bound, then ends the rest
 //! and every session still relayed.
@@ -11,7 +12,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_node_config::Transport;
-use agentrun_tls::{HopIdentity, MAX_PENDING_RESETS, PeerCertificates, SharedEnd};
+use agentrun_tls::{
+    CONNECTION_WINDOW, HopIdentity, MAX_PENDING_RESETS, MAX_STREAMS, PeerCertificates, SEND_BUFFER,
+    STREAM_WINDOW, SharedEnd,
+};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
@@ -25,11 +29,13 @@ use crate::guest::GuestDial;
 use crate::metrics::METRICS;
 use crate::service::Ingress;
 
-/// The streams one connection carries.
-pub const MAX_STREAMS: u32 = 4_096;
-
 /// The idle ping interval of an HTTP/2 connection.
 pub const PING_INTERVAL: Duration = Duration::from_secs(20);
+
+/// How long a kept HTTP/1.1 connection waits for its next request, or for the rest of a request's
+/// head. The public ingress closes an unused connection after 30 s: the side that sends closes
+/// first, or a request would meet a connection that was just closed.
+pub const KEPT_IDLE: Duration = Duration::from_secs(75);
 
 /// The first byte of a TLS handshake record.
 const TLS_HANDSHAKE: u8 = 22;
@@ -62,6 +68,11 @@ pub async fn serve<D: GuestDial>(
     accepting: CancellationToken,
 ) {
     let graceful = GracefulShutdown::new();
+    let serving = CancellationToken::new();
+    tokio::spawn(Arc::clone(&ingress.stalls).run(serving.clone(), |ended| {
+        METRICS.stalled_streams_total.add(ended);
+    }));
+    let _serving = serving.drop_guard();
     loop {
         let accepted = tokio::select! {
             accepted = listener.accept() => accepted,
@@ -142,13 +153,19 @@ async fn connection<D, S>(
         async move { Ok::<_, Infallible>(ingress.handle(request).await) }
     });
     let mut builder = auto::Builder::new(TokioExecutor::new());
-    builder.http1().timer(TokioTimer::new());
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(KEPT_IDLE);
     builder
         .http2()
         .timer(TokioTimer::new())
         .enable_connect_protocol()
         .max_concurrent_streams(MAX_STREAMS)
         .max_pending_accept_reset_streams(MAX_PENDING_RESETS)
+        .initial_stream_window_size(STREAM_WINDOW)
+        .initial_connection_window_size(CONNECTION_WINDOW)
+        .max_send_buf_size(SEND_BUFFER)
         .keep_alive_interval(PING_INTERVAL);
     let served = builder
         .serve_connection_with_upgrades(TokioIo::new(stream), service)

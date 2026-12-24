@@ -32,7 +32,9 @@ use agentrun_error::ErrorExt;
 use agentrun_identity::{NodeTag, RequestId, SandboxId};
 use agentrun_internal_api::models::{DataPlaneNodeTable, DataPlaneOwner};
 use agentrun_singleflight::FlightGroup;
+use ahash::AHashMap;
 use arc_swap::ArcSwapOption;
+use parking_lot::Mutex;
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 
@@ -45,6 +47,7 @@ use crate::error::{
 use crate::metrics::{ForwardOutcome, LookupSource, METRICS};
 use crate::node_table::{NodeTable, normalize_origin};
 use crate::peers::{PeerHealth, PeerMark, SILENT_MEMORY, UNREACHABLE_MEMORY};
+use crate::streams::OwnerStreams;
 
 /// Owners a request is sent to at most.
 pub const MAX_CANDIDATES: usize = 3;
@@ -276,6 +279,10 @@ pub struct OwnerLookup<C> {
     refreshes: AtomicU64,
     /// The answers without a node in a row.
     empty_answers: AtomicU32,
+    /// The tunnels, by the owner they lead to.
+    streams: Arc<OwnerStreams>,
+    /// The owners with a tunnel that are not in the table, and since when.
+    absent: Mutex<AHashMap<Arc<str>, Instant>>,
     routes: Cache<CachedRoute>,
     refusals: Cache<Remembered>,
     /// When an API server was last asked about a sandbox because its known owner is marked.
@@ -309,6 +316,8 @@ impl<C: ControlPlane> OwnerLookup<C> {
             newest: watch::Sender::new(None),
             refreshes: AtomicU64::new(0),
             empty_answers: AtomicU32::new(0),
+            streams: Arc::default(),
+            absent: Mutex::default(),
             routes: Cache::new(settings.route_cache_entries),
             refusals: Cache::new(settings.route_cache_entries),
             asked: Cache::new(settings.route_cache_entries),
@@ -357,6 +366,15 @@ impl<C: ControlPlane> OwnerLookup<C> {
 
     pub(crate) fn empty_answers(&self) -> &AtomicU32 {
         &self.empty_answers
+    }
+
+    /// The open tunnels, by the owner they lead to.
+    pub fn streams(&self) -> &Arc<OwnerStreams> {
+        &self.streams
+    }
+
+    pub(crate) fn absent(&self) -> &Mutex<AHashMap<Arc<str>, Instant>> {
+        &self.absent
     }
 
     pub(crate) fn refresh_wanted(&self) -> &Notify {

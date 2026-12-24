@@ -6,8 +6,8 @@ use crate::support::run;
 #[test]
 fn both_bounds_refuse_and_a_dropped_permit_gives_its_places_back() {
     let limits = Arc::new(SessionLimits::new(3, 2));
-    let first = Arc::new(SandboxSessions::new(None));
-    let second = Arc::new(SandboxSessions::new(None));
+    let first = Arc::new(SandboxSessions::new(None, &CancellationToken::new()));
+    let second = Arc::new(SandboxSessions::new(None, &CancellationToken::new()));
     let a = limits.reserve(&first, 1).unwrap();
     let _b = limits.reserve(&first, 1).unwrap();
     assert_eq!(limits.reserve(&first, 1).unwrap_err(), LimitHit::Sandbox);
@@ -23,7 +23,10 @@ fn both_bounds_refuse_and_a_dropped_permit_gives_its_places_back() {
 #[test]
 fn another_run_ends_the_old_runs_sessions_and_the_same_run_keeps_them() {
     let limits = Arc::new(SessionLimits::new(10, 10));
-    let sessions = Arc::new(SandboxSessions::new(Some(run(1, 1))));
+    let sessions = Arc::new(SandboxSessions::new(
+        Some(run(1, 1)),
+        &CancellationToken::new(),
+    ));
     let mut permit = limits.reserve(&sessions, 1).unwrap();
     permit.bind(Some(run(1, 1)));
     let ended = permit.ended();
@@ -35,7 +38,7 @@ fn another_run_ends_the_old_runs_sessions_and_the_same_run_keeps_them() {
 
 #[test]
 fn a_bind_to_another_run_drains_the_old_binding() {
-    let sessions = SandboxSessions::new(Some(run(1, 1)));
+    let sessions = SandboxSessions::new(Some(run(1, 1)), &CancellationToken::new());
     let old = sessions.bind(Some(run(1, 1)));
     let new = sessions.bind(Some(run(2, 2)));
     assert!(old.is_cancelled());
@@ -47,7 +50,7 @@ fn a_bind_to_another_run_drains_the_old_binding() {
 #[test]
 fn activity_is_busy_while_open_and_idle_since_the_last_close() {
     let limits = Arc::new(SessionLimits::new(10, 10));
-    let sessions = Arc::new(SandboxSessions::new(None));
+    let sessions = Arc::new(SandboxSessions::new(None, &CancellationToken::new()));
     assert_eq!(sessions.activity(), None);
     let permit = limits.reserve(&sessions, 5).unwrap();
     assert_eq!(sessions.activity(), Some(Ok(())));
@@ -61,7 +64,7 @@ fn activity_is_busy_while_open_and_idle_since_the_last_close() {
 #[test]
 fn an_unbound_permit_is_never_ended() {
     let limits = Arc::new(SessionLimits::new(1, 1));
-    let sessions = Arc::new(SandboxSessions::new(None));
+    let sessions = Arc::new(SandboxSessions::new(None, &CancellationToken::new()));
     let permit = limits.reserve(&sessions, 1).unwrap();
     sessions.end();
     assert!(!permit.ended().is_cancelled());

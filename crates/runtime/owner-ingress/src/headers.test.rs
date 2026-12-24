@@ -65,6 +65,39 @@ fn toward_the_guest_credentials_and_metadata_go_and_forwarding_is_regenerated() 
     assert_eq!(headers["accept"], "*/*");
 }
 
+/// Whichever header an application believes, no client can say in it where its request came from.
+#[test]
+fn a_client_cannot_claim_its_origin_in_any_header() {
+    let mut headers = HeaderMap::new();
+    for name in ORIGIN_CLAIMS {
+        headers.append(name, HeaderValue::from_static("198.51.100.9"));
+    }
+    to_guest(
+        &mut headers,
+        None,
+        Some(ForwardedFor {
+            client: "203.0.113.7",
+            scheme: "https",
+            host: "",
+        }),
+    );
+    let mut left: Vec<_> = headers.iter().collect();
+    left.sort_by_key(|(name, _)| name.as_str().to_owned());
+    let left: Vec<_> = left
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.to_str().unwrap()))
+        .collect();
+    assert_eq!(
+        left,
+        [
+            ("forwarded", "for=203.0.113.7;proto=https"),
+            ("x-forwarded-for", "203.0.113.7"),
+            ("x-forwarded-proto", "https"),
+            ("x-real-ip", "203.0.113.7"),
+        ]
+    );
+}
+
 #[test]
 fn an_upgrade_keeps_upgrade_toward_the_guest() {
     let mut headers = map(&[("connection", "Upgrade"), ("upgrade", "websocket")]);

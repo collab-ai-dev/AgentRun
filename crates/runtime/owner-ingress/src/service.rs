@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use agentrun_error::DataPlaneCode;
 use agentrun_identity::SandboxId;
+use agentrun_relay::{StallBounds, StallTable};
 use agentrun_telemetry::{InboundId, REQUEST_ID_HEADER, request_id_from_header};
 use agentrun_ticket::{ForwardedMetadata, ForwardedScheme, ForwardingKey, KeySet, OfflineVerifier};
 use arc_swap::ArcSwap;
@@ -31,7 +32,7 @@ use crate::control::ControlLink;
 use crate::guest::{AGENT_PORT, FORWARD_PORT, Forwarded, GuestDial, forward};
 use crate::metrics::{METRICS, RefusalLabel};
 use crate::refusal::{Refusal, RefusalReason};
-use crate::relay::Liveness;
+use crate::relay::{Ends, Liveness};
 use crate::request::{Parsed, Target};
 use crate::route::{Meets, Route};
 use crate::session::{LimitHit, SessionLimits, SessionPermit};
@@ -40,7 +41,7 @@ use crate::wake::Wakes;
 use crate::{forward as forwarding, request, sdk};
 
 /// The stops of a draining process.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Stops {
     /// Cancelled at a hot upgrade's handoff: agent streams end, so their clients reconnect to
     /// the candidate.
@@ -60,6 +61,7 @@ pub struct Ingress<D> {
     pub(crate) dial: D,
     pub(crate) config: IngressConfig,
     pub(crate) stops: Stops,
+    pub(crate) stalls: Arc<StallTable>,
 }
 
 impl<D> std::fmt::Debug for Ingress<D> {
@@ -83,6 +85,10 @@ impl<D: GuestDial> Ingress<D> {
         forwarding: ForwardingKey,
         dial: D,
     ) -> Self {
+        let stops = Stops {
+            agents: CancellationToken::new(),
+            sessions: table.stop().clone(),
+        };
         Ingress {
             limits: Arc::new(SessionLimits::new(
                 config.max_node_connections,
@@ -95,7 +101,8 @@ impl<D: GuestDial> Ingress<D> {
             forwarding,
             dial,
             config,
-            stops: Stops::default(),
+            stops,
+            stalls: StallTable::new(StallBounds::default()),
         }
     }
 
@@ -276,17 +283,23 @@ impl<D: GuestDial> Ingress<D> {
         // 7. Bind and dial; 8. relay.
         permit.bind(slot.route.run);
         let route = Arc::clone(&slot.route);
+        let stalls = (request.version() == Version::HTTP_2)
+            .then(|| (Arc::clone(&self.stalls), parsed.sandbox_id));
         match parsed.target.clone() {
             Target::Agent => {
                 let guest = self.dial_port(&route, AGENT_PORT).await?;
                 let liveness = Liveness::Agent(self.config.agent_silence);
-                let stop = self.stops.agents.clone();
+                let ends = Ends {
+                    run: permit.ended(),
+                    stop: self.stops.agents.clone(),
+                    stalls,
+                };
                 Ok(upgrade_to_relay(
                     &mut request,
                     guest,
                     permit,
                     liveness,
-                    stop,
+                    ends,
                     parsed.sandbox_id,
                     "agent",
                 ))
@@ -294,13 +307,17 @@ impl<D: GuestDial> Ingress<D> {
             Target::Port(port) => {
                 let guest = self.dial_forward(&route, port).await?;
                 let liveness = Liveness::Idle(self.config.stream_idle_timeout);
-                let stop = self.stops.sessions.clone();
+                let ends = Ends {
+                    run: permit.ended(),
+                    stop: self.stops.sessions.clone(),
+                    stalls,
+                };
                 Ok(upgrade_to_relay(
                     &mut request,
                     guest,
                     permit,
                     liveness,
-                    stop,
+                    ends,
                     parsed.sandbox_id,
                     "port",
                 ))
@@ -437,7 +454,7 @@ fn upgrade_to_relay<B, S>(
     guest: S,
     permit: SessionPermit,
     liveness: Liveness,
-    stop: CancellationToken,
+    ends: Ends,
     sandbox: SandboxId,
     target: &'static str,
 ) -> Response<Body>
@@ -454,8 +471,7 @@ where
                 return;
             }
         };
-        let ended = permit.ended();
-        let outcome = crate::relay::relay(client, guest, liveness, ended, stop).await;
+        let outcome = crate::relay::relay(client, guest, liveness, ends).await;
         tracing::debug!(
             %sandbox, target, up = outcome.up, down = outcome.down, end = ?outcome.end,
             "a stream ended"

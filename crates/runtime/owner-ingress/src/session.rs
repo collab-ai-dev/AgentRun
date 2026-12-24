@@ -26,6 +26,8 @@ struct Binding {
 #[derive(Debug)]
 pub(crate) struct SandboxSessions {
     open: AtomicU32,
+    /// Ends the sessions of every sandbox; each binding's token is a child of it.
+    stop: CancellationToken,
     binding: Mutex<Binding>,
     /// Whether a session opened since the process started.
     had_session: AtomicBool,
@@ -38,13 +40,14 @@ pub(crate) struct SandboxSessions {
 }
 
 impl SandboxSessions {
-    /// The sessions of a sandbox whose route names `run`.
-    pub(crate) fn new(run: Option<Run>) -> Self {
+    /// The sessions of a sandbox whose route names `run`; `stop` ends them too.
+    pub(crate) fn new(run: Option<Run>, stop: &CancellationToken) -> Self {
         SandboxSessions {
             open: AtomicU32::new(0),
+            stop: stop.clone(),
             binding: Mutex::new(Binding {
                 run,
-                ended: CancellationToken::new(),
+                ended: stop.child_token(),
             }),
             had_session: AtomicBool::new(false),
             last_closed: AtomicI64::new(0),
@@ -63,7 +66,7 @@ impl SandboxSessions {
         binding.ended.cancel();
         *binding = Binding {
             run,
-            ended: CancellationToken::new(),
+            ended: self.stop.child_token(),
         };
         true
     }
@@ -72,7 +75,7 @@ impl SandboxSessions {
     pub(crate) fn end(&self) {
         let mut binding = self.binding.lock();
         binding.ended.cancel();
-        binding.ended = CancellationToken::new();
+        binding.ended = self.stop.child_token();
     }
 
     /// The token of `run`'s sessions. A binding of another run is drained first: the next
@@ -83,7 +86,7 @@ impl SandboxSessions {
             binding.ended.cancel();
             *binding = Binding {
                 run,
-                ended: CancellationToken::new(),
+                ended: self.stop.child_token(),
             };
         }
         binding.ended.clone()

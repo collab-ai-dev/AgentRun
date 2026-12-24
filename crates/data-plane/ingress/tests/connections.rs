@@ -1,0 +1,225 @@
+//! What bounds a client's connection: an idle one, a slow head, an exchange on which nothing
+//! moves, and a stop. The bounds are short here and the clock is the real one: a paused clock
+//! runs ahead while a task waits for a socket.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod support;
+
+use std::time::{Duration, Instant};
+
+use agentrun_dp_ingress::ConnectionBounds;
+use support::*;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+const HOST: &str = "ingress.example.com";
+
+fn millis(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+/// A cell with one owner that behaves so, and a public ingress with these bounds.
+async fn cell(behavior: Behavior, head: u64, idle: u64, silence: Option<u64>) -> Harness {
+    let owner = fake_owner().await;
+    owner.set(behavior);
+    let control = FakeControl::default();
+    control.route_tag_to(&owner.origin());
+    let options = Options {
+        max_connections: 1,
+        connection: ConnectionBounds {
+            head: millis(head),
+            idle: millis(idle),
+            silence: silence.map(millis),
+        },
+        ..Options::default()
+    };
+    start(control, options).await
+}
+
+fn head(rest: &str) -> String {
+    let target = path_target(8080, "/", &ticket(ID, 8080));
+    format!("GET {target} HTTP/1.1\r\nHost: {HOST}\r\n{rest}\r\n")
+}
+
+/// Reads until the head of an answer is whole.
+async fn read_head(stream: &mut TcpStream) -> String {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(stream.read_u8().await.unwrap());
+    }
+    String::from_utf8(head).unwrap()
+}
+
+/// The time until the other end closes `stream`; what arrives before is dropped.
+async fn closed_after(stream: &mut TcpStream) -> Duration {
+    let started = Instant::now();
+    let mut buffer = [0; 1024];
+    let closing = async { while matches!(stream.read(&mut buffer).await, Ok(1..)) {} };
+    tokio::time::timeout(Duration::from_secs(10), closing)
+        .await
+        .expect("the connection closes");
+    started.elapsed()
+}
+
+/// Waits until the one relay permit is free again.
+async fn permit_is_free(h: &Harness) {
+    let target = path_target(8080, "/", &ticket(ID, 8080));
+    for _ in 0..500 {
+        let mut stream = TcpStream::connect(h.address).await.unwrap();
+        let request = format!("GET {target} HTTP/1.1\r\nHost: {HOST}\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        if read_head(&mut stream).await.starts_with("HTTP/1.1 200") {
+            return;
+        }
+        tokio::time::sleep(millis(10)).await;
+    }
+    panic!("the permit is still held");
+}
+
+#[tokio::test]
+async fn a_client_that_stops_reading_gives_its_permit_back() {
+    let h = cell(Behavior::Flood, 10_000, 10_000, Some(400)).await;
+    let mut stopped = TcpStream::connect(h.address).await.unwrap();
+    stopped.write_all(head("").as_bytes()).await.unwrap();
+    stopped.read_exact(&mut [0; 64 * 1024]).await.unwrap();
+    let started = Instant::now();
+    permit_is_free(&h).await;
+    assert!(started.elapsed() >= millis(300), "{:?}", started.elapsed());
+    drop(stopped);
+}
+
+#[tokio::test]
+async fn an_answer_that_goes_silent_ends() {
+    let h = cell(Behavior::Quiet, 10_000, 10_000, Some(400)).await;
+    let mut client = TcpStream::connect(h.address).await.unwrap();
+    client.write_all(head("").as_bytes()).await.unwrap();
+    read_head(&mut client).await;
+    let waited = closed_after(&mut client).await;
+    assert!(
+        waited >= millis(300) && waited < millis(5_000),
+        "{waited:?}"
+    );
+    permit_is_free(&h).await;
+}
+
+#[tokio::test]
+async fn an_exchange_that_moves_slowly_lives() {
+    // One byte each 50 ms to the client, for four times the bound.
+    let h = cell(Behavior::Drip(24, millis(50)), 200, 200, Some(300)).await;
+    let raw = send_raw(h.address, head("Connection: close\r\n").as_bytes()).await;
+    assert_eq!((raw.status, raw.body.len()), (200, 24));
+    // The same the other way: an upload longer than each bound, with no answer until its end.
+    let h = cell(Behavior::Echo, 200, 200, Some(300)).await;
+    let mut client = TcpStream::connect(h.address).await.unwrap();
+    let request = head("Content-Length: 24\r\nConnection: close\r\n").replace("GET", "POST");
+    client.write_all(request.as_bytes()).await.unwrap();
+    for _ in 0..24 {
+        tokio::time::sleep(millis(50)).await;
+        client.write_all(b"x").await.unwrap();
+    }
+    let raw = read_raw(&mut client).await;
+    assert_eq!((raw.status, raw.body.len()), (200, 24));
+}
+
+#[tokio::test]
+async fn an_idle_connection_takes_another_request_until_its_bound() {
+    let h = cell(Behavior::Echo, 200, 800, Some(200)).await;
+    let mut client = TcpStream::connect(h.address).await.unwrap();
+    for _ in 0..3 {
+        // Longer than a head may take and than an exchange may be silent.
+        tokio::time::sleep(millis(400)).await;
+        client.write_all(head("").as_bytes()).await.unwrap();
+        assert!(read_head(&mut client).await.starts_with("HTTP/1.1 200"));
+    }
+    let waited = closed_after(&mut client).await;
+    assert!(
+        waited >= millis(700) && waited < millis(5_000),
+        "{waited:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_head_that_trickles_in_ends_with_its_bound() {
+    let h = cell(Behavior::Echo, 400, 10_000, None).await;
+    let client = TcpStream::connect(h.address).await.unwrap();
+    let (mut read, mut write) = client.into_split();
+    let started = Instant::now();
+    let trickle = tokio::spawn(async move {
+        for byte in head("").bytes() {
+            if write.write_all(&[byte]).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(millis(40)).await;
+        }
+        write
+    });
+    let _ = read.read(&mut [0; 64]).await;
+    let waited = started.elapsed();
+    assert!(
+        waited >= millis(350) && waited < millis(5_000),
+        "{waited:?}"
+    );
+    trickle.abort();
+}
+
+/// Opens a WebSocket and moves one message.
+async fn websocket(h: &Harness) -> TcpStream {
+    let mut stream = TcpStream::connect(h.address).await.unwrap();
+    let request = head(
+        "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n",
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    assert!(read_head(&mut stream).await.starts_with("HTTP/1.1 101"));
+    echo(&mut stream).await;
+    stream
+}
+
+async fn echo(stream: &mut TcpStream) {
+    stream.write_all(b"hello").await.unwrap();
+    let mut echoed = [0; 5];
+    stream.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, b"hello");
+}
+
+#[tokio::test]
+async fn a_tunnel_ends_only_by_its_own_silence() {
+    let h = cell(Behavior::Upgrade, 200, 200, Some(1_000)).await;
+    let mut stream = websocket(&h).await;
+    for _ in 0..3 {
+        // Longer than a head may take and than a connection may be idle.
+        tokio::time::sleep(millis(500)).await;
+        echo(&mut stream).await;
+    }
+    let waited = closed_after(&mut stream).await;
+    assert!(
+        waited >= millis(900) && waited < millis(5_000),
+        "{waited:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_stop_closes_an_idle_connection_at_once_and_an_open_stream_at_its_end() {
+    let h = cell(Behavior::Upgrade, 10_000, 10_000, None).await;
+    let mut tunnel = websocket(&h).await;
+    let mut idle = TcpStream::connect(h.address).await.unwrap();
+    let mut kept = TcpStream::connect(h.address).await.unwrap();
+    kept.write_all(format!("GET /livez HTTP/1.1\r\nHost: {HOST}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    assert!(read_head(&mut kept).await.starts_with("HTTP/1.1 200"));
+    tokio::time::sleep(millis(50)).await;
+    let stopping = tokio::spawn({
+        let drain = std::sync::Arc::clone(&h.drain);
+        async move { drain.stop(millis(1_000)).await }
+    });
+    assert!(closed_after(&mut idle).await < millis(500));
+    assert!(closed_after(&mut kept).await < millis(500));
+    echo(&mut tunnel).await;
+    let waited = closed_after(&mut tunnel).await;
+    assert!(
+        waited >= millis(300) && waited < millis(3_000),
+        "{waited:?}"
+    );
+    assert!(stopping.await.unwrap().ended >= 1);
+}
