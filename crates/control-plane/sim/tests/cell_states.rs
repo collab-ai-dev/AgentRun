@@ -5,6 +5,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use agentrun_cp_sim::workload::{Batch, Fault, Faults, Scripted, TenantPlan};
@@ -312,4 +313,38 @@ fn a_tenant_at_its_running_limit_is_refused_at_once() {
     let ready = placed(&report);
     assert!((20..=22).contains(&ready), "{ready} ready: {report}");
     assert_eq!(report.stats.timed_out, 0, "{report}");
+}
+
+/// Nodes fall silent with creates on their way to them. Those creates go elsewhere once the silent
+/// beats have passed, and with ten times as many beats not before the nodes speak again. No other
+/// create waits for them.
+#[test]
+fn the_silent_beats_decide_when_a_create_leaves_a_lost_node() {
+    const SILENT_FROM: u64 = 3;
+    let placed_at = |beats: u32| {
+        let mut config = at_once(1, 0, 10, 59);
+        config.tenants[0].max_admitted = 4;
+        config.placement.node_silent_beats = beats;
+        config.batches = vec![batch(0, 200, 1_000, 50)];
+        config.scripted = (0..3)
+            .map(|node| scripted(Fault::Silent, node, SILENT_FROM * 1_000, 60_000))
+            .collect();
+        let report = run(config);
+        assert_eq!(placed(&report), 200, "{report}");
+        report.stats.placed_at_secs
+    };
+    let (usual, patient) = (placed_at(3), placed_at(30));
+    // Three beats of five seconds, and the time to find it out.
+    let lost = SILENT_FROM + 15;
+    let after = |placed: &BTreeMap<u64, u64>, second| -> u64 {
+        placed.range(second..).map(|(_, count)| count).sum()
+    };
+    assert!(after(&usual, lost) > 0, "none was caught: {usual:?}");
+    assert_eq!(after(&usual, lost + 3), 0, "{usual:?}");
+    assert_eq!(
+        after(&patient, lost),
+        after(&patient, lost + 3),
+        "{patient:?}"
+    );
+    assert_eq!(after(&patient, lost), after(&usual, lost), "{patient:?}");
 }
