@@ -4,7 +4,7 @@ use super::VersionImages;
 use crate::error::{FormatError, Result};
 use crate::frozen::Frozen;
 use crate::manifest::{ArtifactKind, Manifest};
-use crate::roles::RootRole;
+use crate::roles::{FilesystemProfile, RootRole};
 use crate::test_support::{blob, image, manifest, windows};
 
 fn upper(layers: &[&Frozen<Manifest>], metadata: Option<&Frozen<Manifest>>) -> RootRole {
@@ -85,6 +85,29 @@ fn a_root_that_does_not_boot_is_refused() {
         let (root, chain) = image("top", role);
         let refused = why(VersionImages::check(root, chain.bytes(), Vec::new()));
         assert!(refused.contains(kind), "{refused}");
+    }
+}
+
+#[test]
+fn a_filesystem_that_no_drive_of_a_guest_holds_is_refused() {
+    let (layer, _) = image("one", RootRole::OverlayLower);
+    let (_, chain) = image("top", upper(&[&layer], None));
+    for (block_size, boots) in [(512, false), (1_024, false), (4_096, true), (8_192, false)] {
+        let mut document = chain.document().clone();
+        document.filesystem = FilesystemProfile::Ext4 {
+            block_size,
+            incompat_features: 0x2c2,
+            ro_compat_features: 0x46b,
+        };
+        let document = document.freeze().unwrap();
+        let named = ObjectDigest::of_bytes(document.bytes());
+        let size = document.bytes().len() as u64;
+        let root = manifest(ArtifactKind::Rootfs, vec![blob("chain", named, size)]);
+        let checked = VersionImages::check(root, document.bytes(), vec![layer.clone()]);
+        assert_eq!(checked.is_ok(), boots, "{block_size}");
+        if !boots {
+            assert!(why(checked).contains(&format!("{block_size}-byte blocks")));
+        }
     }
 }
 

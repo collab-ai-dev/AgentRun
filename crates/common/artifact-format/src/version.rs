@@ -12,9 +12,13 @@ use crate::disk_chain::DiskChainDocument;
 use crate::error::{Result, invalid};
 use crate::frozen::Frozen;
 use crate::manifest::{ArtifactKind, Blob, Manifest};
-use crate::roles::{RootRole, Runtime};
+use crate::roles::{FilesystemProfile, RootRole, Runtime};
 
 const WHAT: &str = "a template version";
+
+/// The block size of the drives that a root and its layers are attached as. A guest mounts no
+/// filesystem of smaller blocks on them, and none of blocks larger than its page.
+const DRIVE_BLOCK: u32 = 4096;
 
 /// The blob of a root image's manifest that is its disk chain document.
 const CHAIN_BLOB: &str = "chain";
@@ -90,6 +94,15 @@ impl VersionImages {
                 );
             }
         };
+        if let FilesystemProfile::Ext4 { block_size, .. }
+        | FilesystemProfile::Erofs { block_size, .. } = chain.document().filesystem
+            && block_size != DRIVE_BLOCK
+        {
+            return invalid(
+                WHAT,
+                format!("a filesystem of {block_size}-byte blocks, not of {DRIVE_BLOCK}"),
+            );
+        }
         let mut lowers = Vec::with_capacity(names.len());
         for name in names {
             match given.remove(&name) {

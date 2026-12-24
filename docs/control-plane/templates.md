@@ -25,7 +25,7 @@ A bare name has no version, no access rule and no warm stock.
 2. Refuse a backend that does not boot the guest's runtime (Firecracker boots no firmware), and `published` together with `grants`.
 
 3. Check the images together: the inline manifest against `manifest_digest`, the disk chain document against the blob the manifest names,
-the root's role (an overlay's upper or a whole disk), the manifest of every layer and metadata image the document names and no other, and
+the root's role (an overlay's upper or a whole disk), the 4,096-byte blocks of an overlay's filesystem, which are those of its drive, the manifest of every layer and metadata image the document names and no other, and
 one copy of every object those manifests name and of no other. The guest runtime and the size of the root disk are read from the
 document, never taken from the caller: a version never changes, so what is wrong here would fail every create of it.
 
