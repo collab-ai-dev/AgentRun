@@ -19,6 +19,7 @@ use agentrun_cp_store::serve::ListenFlags;
 use agentrun_cp_store::{CallBounds, Store};
 use agentrun_metrics::{Exporter, Registry};
 use clap::Parser;
+use tokio::signal::unix::{Signal, SignalKind, signal};
 
 /// The control store.
 #[derive(Debug, Parser)]
@@ -120,34 +121,20 @@ fn tokens(flags: &Flags) -> Result<RoleTokens, String> {
     })
 }
 
-async fn shutdown() {
-    let interrupt = tokio::signal::ctrl_c();
-    #[cfg(unix)]
-    {
-        let mut term =
-            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-                Ok(s) => s,
-                Err(_) => {
-                    let _ = interrupt.await;
-                    return;
-                }
-            };
-        tokio::select! {
-            _ = interrupt => {}
-            _ = term.recv() => {}
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = interrupt.await;
+fn watched(kind: SignalKind) -> Result<Signal, String> {
+    signal(kind).map_err(|e| format!("cannot watch the signals: {e}"))
+}
+
+/// Resolves when the store is told to stop.
+async fn told(terminate: &mut Signal, interrupt: &mut Signal) {
+    tokio::select! {
+        _ = terminate.recv() => {}
+        _ = interrupt.recv() => {}
     }
 }
 
 /// Reads the role token files again on each `SIGHUP`. Tokens that do not check leave the old ones.
-fn reload_on_hangup(flags: Flags, tokens: Arc<Tokens>) -> Result<(), String> {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut hangup =
-        signal(SignalKind::hangup()).map_err(|e| format!("cannot take SIGHUP: {e}"))?;
+fn reload_on_hangup(mut hangup: Signal, flags: Flags, tokens: Arc<Tokens>) {
     tokio::spawn(async move {
         while hangup.recv().await.is_some() {
             let read = self::tokens(&flags);
@@ -157,7 +144,6 @@ fn reload_on_hangup(flags: Flags, tokens: Arc<Tokens>) -> Result<(), String> {
             }
         }
     });
-    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -222,6 +208,9 @@ fn main() -> ExitCode {
 }
 
 async fn serve(flags: Flags) -> Result<(), String> {
+    // Until a process takes a signal, it ends the process: a tool that writes a token and sends
+    // `SIGHUP` right after a start would kill the store. What stops it may end the open below.
+    let hangup = watched(SignalKind::hangup())?;
     let settings = settings(&flags)?;
     let tokens = Tokens::of(&tokens(&flags)?).map_err(|e| e.to_string())?;
     let identity = flags.listen.check().map_err(|e| e.to_string())?;
@@ -242,6 +231,8 @@ async fn serve(flags: Flags) -> Result<(), String> {
         .map_err(|e| format!("the open of the database ended: {e}"))?
         .map_err(|e| format!("cannot open the database: {e:?}"))?;
     tracing::info!(backend = db.backend(), "the database is open at its layout");
+    let mut terminate = watched(SignalKind::terminate())?;
+    let mut interrupt = watched(SignalKind::interrupt())?;
     REGISTRY.register_collection(&METRICS);
     agentrun_tls::register_metrics(&REGISTRY);
     let exporter = flags
@@ -267,9 +258,20 @@ async fn serve(flags: Flags) -> Result<(), String> {
     health.map_err(|e| e.to_string())?;
     tokio::spawn(agentrun_tls::keep_identities(std::future::pending()));
     let listen = flags.listen.clone();
-    reload_on_hangup(flags, Arc::clone(&state.tokens))?;
+    reload_on_hangup(hangup, flags, Arc::clone(&state.tokens));
+    let store = state.store.clone();
+    let stop = async {
+        told(&mut terminate, &mut interrupt).await;
+        tracing::info!("stopping: not ready any more");
+        store.leaves();
+        tokio::select! {
+            () = tokio::time::sleep(listen.lame_duck()) => {}
+            () = told(&mut terminate, &mut interrupt) => {}
+        }
+        tracing::info!("stopping: no connection is accepted");
+    };
     let router = http::router(state);
-    listen.serve(listener, router, shutdown()).await;
+    listen.serve(listener, router, stop).await;
     agentrun_telemetry::finish_export(exporter);
     Ok(())
 }

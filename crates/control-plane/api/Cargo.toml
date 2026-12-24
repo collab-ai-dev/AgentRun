@@ -28,6 +28,7 @@ agentrun-internal-api.workspace = true
 agentrun-metrics.workspace = true
 agentrun-network-policy.workspace = true
 agentrun-scheduling.workspace = true
+agentrun-secret-file.workspace = true
 agentrun-singleflight.workspace = true
 agentrun-telemetry.workspace = true
 agentrun-ticket.workspace = true
@@ -64,6 +65,7 @@ agentrun-cp-store.workspace = true
 agentrun-fact-wire = { workspace = true, features = ["test-support"] }
 proptest.workspace = true
 rcgen.workspace = true
+serde-saphyr.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tokio-stream.workspace = true

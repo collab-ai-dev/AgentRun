@@ -73,6 +73,8 @@ system path, no namespace of its own and the system calls of a service.
 
 | Unit | Account | Its settings | Stop |
 |---|---|---|---|
+| `agentrun-api-server.service` | `agentrun-api-server` | `/etc/agentrun-api-server/api-server.toml`; the boot snapshot is in `/var/lib/agentrun-api-server` | 90 s; `lame_duck_secs`, `stop_drain_secs` and 7 s |
+| `agentrun-store.service` | `agentrun-store` | Flags, in `/etc/agentrun-store/store.env` (`store.example.env`) | 45 s; `--lame-duck-secs`, and 30 s for open calls |
 | `agentrun-admin.service` | `agentrun-admin` | Flags, in `/etc/agentrun-admin/admin.env` (`admin.example.env`); its worker ID is the host's name | 30 s; the passes that run have 10 s |
 | `agentrun-collector.service` | `agentrun-collector` | `/etc/agentrun-collector/collector.toml` | 30 s; a round is left where it waits |
 
@@ -103,12 +105,14 @@ service account token except the operator's.
 | Liveness waits longer than the longest time the listener is closed while the process works | A stop that lets work finish is not a hang |
 | `terminationGracePeriodSeconds` is above the longest stop | Nothing is killed that would have ended |
 | `maxUnavailable: 0` where replicas serve | A rollout never has fewer replicas than it began with |
-| What a start needs while other processes are down is on a volume that outlives the container | The ingress's node table |
+| What a start needs while other processes are down is on a volume that outlives the container | The ingress's node table, the API server's boot snapshot |
+| Replicas spread over hosts, where they can | Two on one host end together |
 | A metrics listener that is not loopback stands behind a `NetworkPolicy` that admits the scraper alone | It has no authentication |
 | A listener in cleartext has a `ClusterIP` Service, never a load balancer | Its requests carry credentials |
 
-Every manifest follows them. The probes of the admin worker and the collector are on their metrics listeners, and say whether the store answers them: a rollout with a token that the store refuses
-stops at its first pod. The ingress ships an `Ingress` object that ends TLS, whose pods' networks `trusted_proxy_cidrs` has to name, and placeholders that the binary refuses by name.
+Every manifest follows them. The API server's asks `/healthz` for liveness, which answers whatever the store, Redis or a node does, so that no outage of these restarts a replica; a new replica is
+ready once it can place a create, and serves 5 s before an old one stops. The probes of the admin worker and the collector are on their metrics listeners, and say whether the store answers them: a rollout with a token that the store refuses
+stops at its first pod. The ingress ships an `Ingress` object that ends TLS, whose pods' networks `trusted_proxy_cidrs` has to name, and placeholders that the binary refuses by name; so does the API server's, for its two public URLs. A manifest lists beside its Secret every key that a start needs.
 
 ## Checks
 

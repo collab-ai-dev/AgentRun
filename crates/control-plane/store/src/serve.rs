@@ -41,6 +41,10 @@ pub struct ListenFlags {
     /// for a probe that shows no certificate.
     #[arg(long)]
     pub health_listen: Option<SocketAddr>,
+    /// How long a stopping store serves on while `/readyz` says that it is not ready, so that a
+    /// balancer sees it before a connection is refused. None is waited without `--health-listen`.
+    #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(0..=60))]
+    pub lame_duck_secs: u64,
     /// The connections the store API holds at once: the next one waits to be accepted.
     #[arg(long, default_value_t = 4_096, value_parser = clap::value_parser!(u32).range(1..=65_536))]
     pub max_connections: u32,
@@ -90,6 +94,12 @@ impl ListenFlags {
             .fail();
         }
         Ok(identity)
+    }
+
+    /// How long a stop serves on: a store that no probe asks does not wait for one.
+    pub fn lame_duck(&self) -> Duration {
+        let secs = self.health_listen.map_or(0, |_| self.lame_duck_secs);
+        Duration::from_secs(secs)
     }
 
     /// Binds the store API's listener. A TLS caller shows a certificate of the cell's CA; each

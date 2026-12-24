@@ -35,7 +35,7 @@ static REGISTRY: Registry = Registry::new();
 #[command(name = "agentrun-collector", version)]
 struct Flags {
     /// The configuration file.
-    #[arg(long, default_value = "/etc/agentrun-cp/collector.toml")]
+    #[arg(long, default_value = "/etc/agentrun-collector/collector.toml")]
     config: PathBuf,
     /// Check the configuration and exit; `--check=full` reads the secret files and the certificate
     /// that it names too.

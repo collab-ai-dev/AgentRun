@@ -165,7 +165,13 @@ fn every_flag_the_operator_and_admin_manifests_pass_is_accepted() {
 }
 
 /// The deployments whose pods copy their Secret into memory before they start.
-const WITH_SECRETS: [&str; 3] = ["agentrun-ingress", "agentrun-admin", "agentrun-collector"];
+const WITH_SECRETS: [&str; 5] = [
+    "agentrun-ingress",
+    "agentrun-api-server",
+    "agentrun-store",
+    "agentrun-admin",
+    "agentrun-collector",
+];
 
 fn named<'a>(list: &'a Value, name: &str) -> Option<&'a Value> {
     list.as_array()?.iter().find(|item| item["name"] == name)
@@ -303,10 +309,19 @@ fn a_rollout_waits_for_each_new_pod_and_loses_none() {
                 .map(|field| probe[field].as_u64().unwrap())
         };
         assert_eq!(probe("readinessProbe", "/readyz"), [2, 1, 2], "{name}");
-        assert_eq!(probe("livenessProbe", "/livez"), [10, 5, 6], "{name}");
-        assert_eq!(pod["terminationGracePeriodSeconds"], 30, "{name}");
+        let alive = match name {
+            "agentrun-api-server" | "agentrun-store" => "/healthz",
+            _ => "/livez",
+        };
+        assert_eq!(probe("livenessProbe", alive), [10, 5, 6], "{name}");
+        // The longest stop of each is written beside it.
+        let grace = pod["terminationGracePeriodSeconds"].as_u64().unwrap();
+        assert!((30..=90).contains(&grace), "{name}");
         assert!(pod["topologySpreadConstraints"][0].is_object(), "{name}");
         // The metrics have no authentication.
+        if named(&main["ports"], "metrics").is_none() {
+            continue;
+        }
         let policy = of("NetworkPolicy", name).unwrap()["spec"]["ingress"].clone();
         let to_metrics = policy
             .as_array()

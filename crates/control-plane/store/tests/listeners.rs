@@ -66,6 +66,7 @@ fn flags(transport: ListenerMode, files: Option<&IdentityFiles>) -> ListenFlags 
         listen: "127.0.0.1:0".parse().unwrap(),
         transport,
         health_listen: None,
+        lame_duck_secs: 5,
         max_connections: 2,
         tls_cert: files.map(|f| f.certificate.clone()),
         tls_key: files.map(|f| f.key.clone()),
@@ -293,11 +294,70 @@ async fn a_head_that_never_ends_holds_its_place_for_ten_seconds() {
 
 /// Whether `/healthz` answers 200 over a connection of its own.
 async fn is_healthy(address: SocketAddr) -> bool {
+    asked(address, "/healthz").await == Some(200)
+}
+
+/// The status of a probe's answer, over a connection of its own; none where nothing is accepted.
+async fn asked(address: SocketAddr, path: &str) -> Option<u16> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
-    let ask = b"GET /healthz HTTP/1.1\r\nhost: store\r\nconnection: close\r\n\r\n";
-    stream.write_all(ask).await.unwrap();
+    let mut stream = tokio::net::TcpStream::connect(address).await.ok()?;
+    let ask = format!("GET {path} HTTP/1.1\r\nhost: store\r\nconnection: close\r\n\r\n");
+    stream.write_all(ask.as_bytes()).await.ok()?;
     let mut answer = String::new();
-    stream.read_to_string(&mut answer).await.unwrap();
-    answer.starts_with("HTTP/1.1 200")
+    stream.read_to_string(&mut answer).await.ok()?;
+    answer.strip_prefix("HTTP/1.1 ")?.get(..3)?.parse().ok()
+}
+
+/// The process itself, told to stop: it is not ready at once, serves on for its lame duck, and
+/// accepts nothing afterwards.
+#[tokio::test]
+async fn a_stopping_store_serves_on_until_its_balancer_has_seen_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let free = || {
+        let bound = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        bound.local_addr().unwrap()
+    };
+    let (api, health) = (free(), free());
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_agentrun-store"));
+    for role in ["api-server", "admin-worker", "collector", "scraper"] {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.path().join(role);
+        std::fs::write(&path, format!("{role}-{}", "0".repeat(40))).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        command.arg(format!("--{role}-token-file")).arg(path);
+    }
+    command.args(["--backend", "sqlite", "--sqlite-path"]);
+    command.arg(dir.path().join("store.db"));
+    command.arg(format!("--listen={api}"));
+    command.arg(format!("--health-listen={health}"));
+    command.arg("--lame-duck-secs=2").kill_on_drop(true);
+    let mut store = command.spawn().unwrap();
+    let pid = store.id().unwrap().to_string();
+    let send = |signal: &str| {
+        let sent = Command::new("kill").args([signal, &pid]).status().unwrap();
+        assert!(sent.success());
+    };
+    let until = async |what: &str, status: Option<u16>| {
+        for _ in 0..400 {
+            if asked(health, "/readyz").await == status {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("{what}");
+    };
+    until("never ready", Some(200)).await;
+    send("-HUP");
+    assert!(is_healthy(health).await);
+
+    send("-TERM");
+    let told = std::time::Instant::now();
+    until("ready while it stops", Some(503)).await;
+    assert!(is_healthy(health).await);
+    assert_eq!(asked(api, "/healthz").await, Some(200), "it serves on");
+    let ended = tokio::time::timeout(Duration::from_secs(20), store.wait()).await;
+    assert!(ended.unwrap().unwrap().success());
+    let took = told.elapsed();
+    assert!(took >= Duration::from_secs(2), "{took:?}");
+    assert_eq!(asked(api, "/healthz").await, None);
 }

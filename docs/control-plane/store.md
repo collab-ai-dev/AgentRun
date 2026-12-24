@@ -344,7 +344,8 @@ queue. A connection that has sent no whole head of a request 10 s after it was a
 for 120 s; one of HTTP/2 carries 1,024 requests at once, is pinged every 30 s, and ends where its caller resets requests faster than they
 are dropped. The port for probes has 64 places of its own.
 
-`/healthz` answers while the process serves. `/readyz` answers `200` while the database answered within the last 5 s
+`/healthz` answers while the process serves. A store that is told to stop is not ready from that moment, serves on for `--lame-duck-secs` (5; none without `--health-listen`) so that a balancer
+sees it before a connection is refused, and then leaves its open calls 30 s. `/readyz` answers `200` while the database answered within the last 5 s
 (the store asks it every 2 s, outside the call bounds) and `503` otherwise, so a replica that lost its database leaves the
 Service and is not restarted for it. Neither needs a token.
 

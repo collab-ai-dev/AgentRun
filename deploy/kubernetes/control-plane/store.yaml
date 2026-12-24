@@ -1,16 +1,35 @@
-# The control store: two replicas over one PostgreSQL database. Its role tokens, the database
-# connection string and its certificate (`tls.crt`, `tls.key`, and the CA of the cell's processes
-# in `ca.crt`) come from the Secret `agentrun-store`. The certificate names the Service.
+# The control store: two replicas over one PostgreSQL database.
+#
+# Before it starts, fill the Secret `agentrun-store` with:
+#
+#   postgres-url, postgres-ca.crt   the database's connection string, and the CA of its certificate
+#   api-server.token, admin-worker.token, collector.token, scraper.token   one token a role
+#   tls.crt, tls.key, ca.crt   its certificate, which names the Service, and the CA of the cell's
+#                              processes
+#
+# A changed Secret needs a rollout: put a digest of it into the pod template's annotation
+# `agentrun.io/configuration`.
 #
 # A cell whose callers still speak cleartext moves without a gap: `--transport=permissive` serves
 # both on one port, the callers move to https URLs, and `tls` follows once
 # `agentrun_control_store_connections_total{transport="cleartext"}` stands still.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: agentrun-store
+type: Opaque
+data: {}
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: agentrun-store
 spec:
   replicas: 2
+  strategy:
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   selector:
     matchLabels:
       app.kubernetes.io/name: agentrun-store
@@ -20,6 +39,8 @@ spec:
         app.kubernetes.io/name: agentrun-store
     spec:
       automountServiceAccountToken: false
+      # Longer than a whole stop: --lame-duck-secs, and 30 s for the calls that are open.
+      terminationGracePeriodSeconds: 45
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -27,6 +48,13 @@ spec:
         fsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: agentrun-store
       initContainers:
         # A mounted Secret is links that the pod's group may read, which no AgentRun process takes
         # for a secret file. This copy, in memory, is files of the process's own account.
@@ -79,17 +107,21 @@ spec:
               containerPort: 2671
             - name: health
               containerPort: 2674
-          # Ready is a store whose database answered in the last seconds; alive, any store.
+          # Ready is a store whose database answered in the last seconds, until the first moment of a
+          # stop, in which it serves on for --lame-duck-secs; alive, any store.
           readinessProbe:
             httpGet:
               path: /readyz
               port: health
-            periodSeconds: 5
+            periodSeconds: 2
+            timeoutSeconds: 1
+            failureThreshold: 2
           livenessProbe:
             httpGet:
               path: /healthz
               port: health
             periodSeconds: 10
+            timeoutSeconds: 5
             failureThreshold: 6
           resources:
             requests:

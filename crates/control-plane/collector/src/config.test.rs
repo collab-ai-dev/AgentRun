@@ -13,8 +13,8 @@ root = "/var/lib/agentrun/origin"
 
 /// Every configuration names them, and no check reads them.
 const TOKENS: &str = r#"
-store_token_file = "/etc/agentrun-cp/collector/store.token"
-node_control_token_file = "/etc/agentrun-cp/collector/nodes.tokens"
+store_token_file = "/etc/agentrun-collector/store.token"
+node_control_token_file = "/etc/agentrun-collector/nodes.tokens"
 "#;
 
 fn parse(text: &str) -> Result<CollectorConfig, CollectorError> {
@@ -65,9 +65,9 @@ node_concurrency = 8
 [metrics]
 listen = "0.0.0.0:9000"
 [tls]
-certificate = "/etc/agentrun-cp/tls/cert.pem"
-key = "/etc/agentrun-cp/tls/key.pem"
-ca = "/etc/agentrun-cp/tls/ca.pem"
+certificate = "/etc/agentrun-collector/cert.pem"
+key = "/etc/agentrun-collector/key.pem"
+ca = "/etc/agentrun-collector/ca.pem"
 {ORIGIN}"#
     );
     let config = parse(&text).unwrap();

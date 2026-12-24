@@ -58,8 +58,9 @@ zstd.workspace = true
 [dev-dependencies]
 futures-util.workspace = true
 rcgen.workspace = true
+serde-saphyr.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["process", "test-util"] }
 tower.workspace = true
 
 [lints]

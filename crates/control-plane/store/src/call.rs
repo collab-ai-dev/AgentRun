@@ -9,7 +9,7 @@
 //! transaction, so a rerun is safe.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use agentrun_metrics::GaugeSeries;
@@ -60,6 +60,8 @@ struct Inner {
     permits: Arc<Semaphore>,
     admitted: AtomicUsize,
     opened: Instant,
+    /// Whether the process stops: it serves on, and is not ready.
+    is_leaving: AtomicBool,
     /// Milliseconds after `opened` until which the database counts as reached.
     ready_until: AtomicU64,
 }
@@ -205,6 +207,7 @@ impl Store {
                 permits: Arc::new(Semaphore::new(threads)),
                 admitted: AtomicUsize::new(0),
                 opened: Instant::now(),
+                is_leaving: AtomicBool::new(false),
                 ready_until: AtomicU64::new(0),
             }),
         }
@@ -322,9 +325,16 @@ impl Store {
         running.transaction(access, body)
     }
 
-    /// Whether the database answered a moment ago ([`Store::watch_database`] asks it).
+    /// Whether callers may be sent here: the database answered a moment ago
+    /// ([`Store::watch_database`] asks it), and the process does not stop.
     pub fn is_ready(&self) -> bool {
-        self.uptime_ms(Duration::ZERO) < self.inner.ready_until.load(Ordering::Relaxed)
+        !self.inner.is_leaving.load(Ordering::Relaxed)
+            && self.uptime_ms(Duration::ZERO) < self.inner.ready_until.load(Ordering::Relaxed)
+    }
+
+    /// The first step of a stop: the store answers its calls as before, and is not ready.
+    pub fn leaves(&self) {
+        self.inner.is_leaving.store(true, Ordering::Relaxed);
     }
 
     fn uptime_ms(&self, more: Duration) -> u64 {

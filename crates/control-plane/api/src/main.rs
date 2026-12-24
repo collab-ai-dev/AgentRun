@@ -50,12 +50,19 @@ use tokio::signal::unix::{Signal, SignalKind};
 #[command(name = "agentrun-api-server", version)]
 struct Flags {
     /// The configuration file.
-    #[arg(long, default_value = "/etc/agentrun/api-server.toml")]
+    #[arg(long, default_value = "/etc/agentrun-api-server/api-server.toml")]
     config: PathBuf,
     /// Validates the configuration file and exits; `--check=full` reads the secret files and the
     /// certificate it names too.
     #[arg(long, value_enum, num_args = 0..=1, require_equals = true, default_missing_value = "file")]
     check: Option<Check>,
+    /// Copies the files of a mounted Secret into the directory of `--into`, as this process may read
+    /// them, prints their names and exits. Needs no configuration: a pod's first container runs it.
+    #[arg(long, value_name = "DIR", requires = "into")]
+    install_secrets: Option<PathBuf>,
+    /// Where `--install-secrets` puts them.
+    #[arg(long, value_name = "DIR", requires = "install_secrets")]
+    into: Option<PathBuf>,
 }
 
 /// What a check reads.
@@ -81,6 +88,18 @@ const STOP_BLOCKING: Duration = Duration::from_secs(1);
 
 fn main() -> ExitCode {
     let flags = Flags::parse();
+    if let (Some(from), Some(into)) = (&flags.install_secrets, &flags.into) {
+        return match agentrun_secret_file::install_secrets(from, into) {
+            Ok(names) => {
+                println!("agentrun-api-server: installed {}", names.join(", "));
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("agentrun-api-server: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let config = match ServerConfig::load(&flags.config) {
         Ok(config) => config,
         Err(error) => {

@@ -1690,7 +1690,7 @@ def gate_deployment_configurations():
     out = run(["cargo", "test", "--locked", "-p", "agentrun-cp-operator", "--lib", "manifests"], capture=True)
     for filter_ in ("units", "setup"):
         out += run(["cargo", "test", "--locked", "-p", "agentrun-daemon", "--lib", filter_], capture=True)
-    for package in ("dp-ingress", "cp-admin", "cp-collector"):
+    for package in ("dp-ingress", "cp-api", "cp-store", "cp-admin", "cp-collector"):
         out += run(
             ["cargo", "test", "--locked", "-p", f"agentrun-{package}", "--test", "deploy_example"], capture=True
         )
