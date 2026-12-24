@@ -5,11 +5,10 @@ use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use agentrun_bench::head::{Figures, Head, Metrics};
 use agentrun_bench::stats::Summary;
 use clap::Args;
 use serde::Serialize;
-
-use crate::record;
 
 /// Steps between two looks at the clock's flag.
 const BATCH: u64 = 64;
@@ -47,6 +46,13 @@ pub struct Cell {
     pub ns: Vec<f64>,
     /// Their median.
     pub median_ns: Option<f64>,
+}
+
+impl Figures for Cell {
+    fn figures(&self, metrics: &mut Metrics) {
+        let name = format!("{}/{}/ns", self.case, self.threads);
+        metrics.lower(name, self.median_ns, "ns");
+    }
 }
 
 /// Runs `step` on `threads` threads for `time`; answers the nanoseconds one thread took for a
@@ -147,10 +153,11 @@ fn disturbance(cells: &[Cell], processors: usize) -> Vec<(&'static str, f64)> {
         .collect()
 }
 
-/// Prints the record of `bench`. With a limit, it fails when the threads of a case disturb each
-/// other more.
-pub fn finish(bench: &'static str, args: &Cells, cells: &[Cell]) -> ExitCode {
-    if let Err(error) = record::print(bench, cells) {
+/// Prints the report that `head` opened. With a limit, it fails when the threads of a case disturb
+/// each other more.
+pub fn finish(head: Head, args: &Cells, cells: &[Cell]) -> ExitCode {
+    let bench = head.bench.clone();
+    if let Err(error) = head.print(cells) {
         eprintln!("agentrun-bench-{bench}: {error}");
         return ExitCode::FAILURE;
     }

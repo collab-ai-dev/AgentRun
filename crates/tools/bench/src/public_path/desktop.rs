@@ -10,7 +10,7 @@
 //! - `memory`: the resident memory of the whole process, stubs included, before a session and with
 //!   the sessions open and used.
 //!
-//! It prints one JSON record.
+//! It prints one JSON report.
 
 #![forbid(unsafe_code)]
 
@@ -20,7 +20,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agentrun_allocator as _;
-use agentrun_bench::stats::Summary;
+use agentrun_bench::head::{Figures, Head, Metrics};
+use agentrun_bench::stats::{Summary, median};
 use agentrun_desktop_protocol::{
     CertificatePin, CleanPathAnswer, CleanPathRequest, DesktopProxyAccess, Secret,
 };
@@ -43,7 +44,6 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 mod metered;
-mod record;
 
 const MIB: usize = 1 << 20;
 const ORIGIN: &str = "https://desktop.example.com";
@@ -111,6 +111,20 @@ struct Cell {
     case: String,
     at_once: usize,
     rounds: Vec<Round>,
+}
+
+impl Figures for Cell {
+    fn figures(&self, metrics: &mut Metrics) {
+        let name = |figure: &str| format!("{}/{}/{figure}", self.case, self.at_once);
+        let middle =
+            |figure: fn(&Round) -> Option<f64>| median(self.rounds.iter().filter_map(figure));
+        let cpu = if self.case == "input" { "us" } else { "ms/GiB" };
+        metrics.lower(name("gateway cpu"), middle(|round| round.gateway_cpu), cpu);
+        metrics.lower(name("p50"), middle(|round| round.p50_us), "us");
+        metrics.lower(name("p99"), middle(|round| round.p99_us), "us");
+        metrics.lower(name("memory"), middle(|round| round.session_kib), "KiB");
+        metrics.higher(name("rate"), middle(|round| round.mib_per_second), "MiB/s");
+    }
 }
 
 /// The owner and the guests behind it: an upgrade, the RDP listener's greeting and TLS, and then
@@ -406,6 +420,7 @@ impl Bench {
 
 fn bench() -> Result<(), Failure> {
     let flags = Flags::parse();
+    let head = Head::open("desktop", false);
     let page = std::env::temp_dir().join(format!("agentrun-bench-desktop-{}", std::process::id()));
     std::fs::create_dir(&page)?;
     std::fs::write(page.join("index.html"), "<!doctype html>")?;
@@ -424,7 +439,7 @@ fn bench() -> Result<(), Failure> {
         cells
     });
     std::fs::remove_dir_all(&page)?;
-    record::print("desktop", &cells?)?;
+    head.print(&cells?)?;
     Ok(())
 }
 

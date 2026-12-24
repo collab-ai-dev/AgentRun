@@ -3,19 +3,14 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
-use agentrun_bench::authority::{Authority, Conditions, decide};
-use agentrun_bench::host::{Host, command_output};
+use agentrun_bench::head::{Figures, Metrics};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 
 use crate::cell::{Busy, CellSample, Ran, loses_nodes};
 use crate::cli::CellArgs;
 use crate::load::{Ending, Got};
 use crate::readings::Readings;
 use crate::scenario::Scenario;
-
-/// The version of the reports; results of two versions are not compared.
-const SCHEMA: u32 = 1;
 
 /// What no run of the harness can show.
 const LIMITS: [&str; 6] = [
@@ -26,58 +21,6 @@ const LIMITS: [&str; 6] = [
     "Every take of warm stock finds none.",
     "In virtual time computing costs nothing: policy shows, throughput does not.",
 ];
-
-/// Where and of what a run was made.
-#[derive(Clone, Debug, Serialize)]
-pub(crate) struct Origin {
-    schema: u32,
-    commit: Option<String>,
-    /// The tree differed from the commit.
-    dirty: Option<bool>,
-    binary_sha256: Option<String>,
-    build: &'static str,
-    command: Vec<String>,
-    host: Host,
-    load_average: Option<String>,
-    authority: Authority,
-    authority_reasons: Vec<&'static str>,
-}
-
-impl Origin {
-    pub(crate) fn read() -> Self {
-        let host = Host::read(false);
-        let debug_build = cfg!(debug_assertions);
-        let decision = decide(&Conditions {
-            debug_build,
-            linux: cfg!(target_os = "linux"),
-            nested_guest: host.nested_guest,
-            simulated_vmm: false,
-            attested_exclusive: false,
-            pressure_readable: false,
-            stall_within_baseline: None,
-            other_runs_seen: false,
-        });
-        let binary = std::env::current_exe().and_then(std::fs::read).ok();
-        let load_average = if cfg!(target_os = "linux") {
-            std::fs::read_to_string("/proc/loadavg").ok()
-        } else {
-            command_output("sysctl", &["-n", "vm.loadavg"])
-        };
-        Origin {
-            schema: SCHEMA,
-            commit: command_output("git", &["rev-parse", "HEAD"]),
-            dirty: command_output("git", &["status", "--porcelain", "--untracked-files=no"])
-                .map(|changes| !changes.trim().is_empty()),
-            binary_sha256: binary.map(|bytes| hex::encode(Sha256::digest(bytes))),
-            build: if debug_build { "debug" } else { "release" },
-            command: std::env::args().collect(),
-            host,
-            load_average: load_average.map(|text| text.trim().to_owned()),
-            authority: decision.authority,
-            authority_reasons: decision.reasons,
-        }
-    }
-}
 
 /// Exact order statistics, by nearest rank.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
@@ -104,6 +47,12 @@ impl Quantiles {
             max: last as f64 / unit,
         })
     }
+}
+
+/// Names the median and the 99th percentile of `of` as figures of `name`.
+pub(crate) fn times(metrics: &mut Metrics, name: &str, of: &Quantiles, unit: &'static str) {
+    metrics.lower(format!("{name}/p50"), Some(of.p50), unit);
+    metrics.lower(format!("{name}/p99"), Some(of.p99), unit);
 }
 
 /// How the creates of one shape ended.
@@ -215,6 +164,28 @@ pub(crate) struct Messages {
     pub(crate) broken_deltas: u64,
     /// Creates, tickets and offers for each ready create.
     pub(crate) for_each_ready: f64,
+}
+
+impl Figures for CellReport {
+    fn figures(&self, metrics: &mut Metrics) {
+        let nodes = self.args.nodes;
+        if let Some(latency) = &self.latency_ms {
+            times(metrics, &format!("{nodes} nodes/ready"), latency, "ms");
+        }
+        if let Some(door) = &self.door_us {
+            times(metrics, &format!("{nodes} nodes/door"), door, "us");
+        }
+        let ready = self.throughput.ready_per_second;
+        metrics.higher(format!("{nodes} nodes/ready a second"), Some(ready), "1/s");
+        let failed = (self.failed + self.timed_out) as f64;
+        metrics.lower(format!("{nodes} nodes/not ready"), Some(failed), "creates");
+        let messages = self.messages.for_each_ready;
+        metrics.lower(
+            format!("{nodes} nodes/messages"),
+            Some(messages),
+            "a ready create",
+        );
+    }
 }
 
 impl CellReport {

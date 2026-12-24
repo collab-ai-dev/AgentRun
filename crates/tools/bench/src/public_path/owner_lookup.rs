@@ -3,7 +3,7 @@
 //!
 //! 65,536 sandboxes on 64 nodes, one in 10 moved to another node and one in 100 deleted. `settled`
 //! looks up sandboxes of a cell where none moved, `born` those that stayed on the node they were
-//! born on in the mixed cell, and `moved` a mix of all three. It prints one JSON record. An API
+//! born on in the mixed cell, and `moved` a mix of all three. It prints one JSON report. An API
 //! server that is asked during a cell ends the bench: the cell would have measured that.
 
 #![forbid(unsafe_code)]
@@ -15,6 +15,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use agentrun_allocator as _;
+use agentrun_bench::head::Head;
 use agentrun_dp_ingress::{
     ApiError, Attempts, Candidate, ControlPlane, LookupSettings, OwnerLookup, TableAnswer,
 };
@@ -24,7 +25,6 @@ use agentrun_internal_api::models::{
 };
 use clap::Parser;
 
-mod record;
 mod steps;
 
 const NODES: u64 = 64;
@@ -125,6 +125,7 @@ fn cell(sandboxes: &[SandboxId], moved: bool) -> Option<(Arc<Double>, OwnerLooku
 
 fn main() -> ExitCode {
     let flags = Flags::parse();
+    let head = Head::open("owner-lookup", false);
     let Ok(tenant) = TenantId::parse("t0a1b2c3") else {
         return ExitCode::FAILURE;
     };
@@ -174,5 +175,5 @@ fn main() -> ExitCode {
         eprintln!("agentrun-bench-owner-lookup: an API server was asked during a cell");
         return ExitCode::FAILURE;
     }
-    steps::finish("owner-lookup", &flags.cells, &cells)
+    steps::finish(head, &flags.cells, &cells)
 }

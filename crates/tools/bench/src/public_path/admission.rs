@@ -6,7 +6,7 @@
 //! - `tenant`: 1,024 sandboxes of one tenant.
 //! - `one`: one sandbox on every thread.
 //!
-//! It prints one JSON record.
+//! It prints one JSON report.
 
 #![forbid(unsafe_code)]
 
@@ -14,12 +14,12 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use agentrun_allocator as _;
+use agentrun_bench::head::Head;
 use agentrun_dp_ingress::{Admission, AdmissionBounds};
 use agentrun_identity::{NodeTag, SandboxId, TenantId};
 use clap::Parser;
 use tokio::sync::Semaphore;
 
-mod record;
 mod steps;
 
 const RELAYS: usize = 16_384;
@@ -45,6 +45,7 @@ fn sandboxes(tenants: usize) -> Option<Vec<SandboxId>> {
 
 fn main() -> ExitCode {
     let flags = Flags::parse();
+    let head = Head::open("admission", false);
     let (Some(many), Some(tenant)) = (sandboxes(64), sandboxes(1)) else {
         eprintln!("agentrun-bench-admission: the sandboxes could not be named");
         return ExitCode::FAILURE;
@@ -77,5 +78,5 @@ fn main() -> ExitCode {
             })
         },
     );
-    steps::finish("admission", &flags.cells, &cells)
+    steps::finish(head, &flags.cells, &cells)
 }

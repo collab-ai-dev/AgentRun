@@ -45,7 +45,19 @@ never judged against the sequential baseline. The metrics are wall p50 and p90 a
 baseline files live in the repository, one per host and level; a change meant to cost time replaces its host's file in the same
 commit, so a regression is always a visible diff.
 
+The baselines of the levels are judged by `agentrun-bench-baseline`. Of any other bench, `scripts/bench-compare.py baseline` makes
+one file of at least 10 exclusive reports of one tree, one host and one set of arguments, and `scripts/bench-compare.py judge` names
+each figure whose median over the new reports is worse than the baseline's worst run. Both refuse a report that is not `exclusive`.
+
 ### A/B in turns
+
+**`scripts/bench-compare.py ab --base REV --bench "COMMAND"` is the daily tool.** It builds the bench of both trees, each into a target
+directory of its own, and refuses a pair of programs that name the same tree or not the tree they should: a shared target directory
+has handed one tree's program to the other. A round runs each program twice, A B B A and the next one B A A B. The two runs of one
+program in a round should be equal, so the most they ever differ by is the noise of that figure on that host. A figure differs only
+where the ratio of the arms is outside its noise, the same way, in at least four rounds of five; at least five rounds count. A round
+in which other programs used more than 5 % of the bench's processors (`--cpus`, with the threads that share their cores) is dropped;
+`--shared` keeps it, and the result says so. It ends with 1 when a figure is worse.
 
 Two arms run **in turns on one host in one session**: A, B, B, A, or interleaved rounds whose first arm alternates, judged on the
 paired difference. **Read the pair, not the column**: one binary's burst p50 ranged from 10 to 18 ms between runs (M-104), so two
@@ -197,7 +209,7 @@ source's runs, and AgentRun's own where a row names its commit.
 | Placement concurrency | Threads, replicas, ingest, view and list | The view's memory (M-100) |
 | Placement rounds | Whole engine rounds over simulated nodes; the time inside `place()` before its first wait | One call a create; fairness inside the engine (M-26) |
 | Fact plane | Encoded sizes, the cost of a report, and the memory a replica keeps of a node | State reports (M-16, M-24) |
-| Control store calls | The store router over loopback on a real disk, SQLite and PostgreSQL | M-1, M-22, tombstone retention |
+| Control store calls (`agentrun-bench-control store-calls`) | The store router over loopback on a real disk, SQLite and PostgreSQL, called by the API server's client: a sandbox's archive, resume, confirm and kill, reads of its anchor, polls of a registry at rest, resumes that race; by callers and by tombstones held | M-1, M-22, tombstone retention |
 | Node store, node store burst | A commit beside readers; writer holds and waits | A shard a boot (M-42), the store build and background steps (M-52) |
 | Owner lookup (`agentrun-bench-owner-lookup`) | The proxy's caches: a cell where no sandbox moved, those that stayed, and the mix; 1 to 64 threads | Padded shards (M-17), no lock on an empty shard |
 | Ticket verify (`agentrun-bench-ticket-verify`) | The full check, a remembered ticket, one ticket on every thread, and more tickets than the table has places; 1 to 64 threads | The table (M-23, M-101); a shared lock and a use mark for each bucket. CI runs it with 1 and 64 threads: a remembered check may take at most 2.5 times longer beside the others than alone, once the processors are shared out |
@@ -289,7 +301,7 @@ needs (quiet, lab, cell), what it decides, what must exist first, and its state.
 
 | Decides | Run |
 |---|---|
-| Regression detection | The first baselines (10 exclusive runs a level and host); the A/B script that runs A, B, B, A |
+| Regression detection | The first baselines (10 exclusive runs a level and host, and of each control-plane bench) |
 | Burst defaults | 400 and 500 distinct restores; device spare buffers; playback floors at 16, 32 and 64; local resumes in a burst; the writer's hold histograms at 1,000 × 2; the cross-node application cells again with the page cache dropped before every burst, at 1 ms and 30 ms (no cell has run so; M-319's cells met the page cache their push left); a burst of more than 128 distinct checkpoints at the default started devices |
 | Distribution (application templates) | The origin's requests by object (base image layers, memory chain, writable disk) through a first start 30 ms away, with and without the memory record held; why twenty templates held `hot` or `head` take 12 s to usable in their first burst at 30 ms where one template takes 4.2 to 4.5 s; every earlier figure with a round trip above 1 ms on a sized link |
 | Guest path (bursts) | The Cloud Hypervisor burst whose last fifth answers its first vsock connection 0.35 to 1.3 s late (one burst in six); the 0.6 to 1.7 s of a create's answer no stage covers (one burst in six); the first command of a create, which takes about three quarters of its time to usable; a restore of a snapshot built with the reclaim stopped |
@@ -310,9 +322,25 @@ A bench of the control store's calls (anchor writes and reads, operations, the r
 PostgreSQL, with concurrent callers, decides the store's throughput ceiling and its lock order's cost (M-1 is SQLite on a shared
 host; M-22 compares SQLite and PostgreSQL on one disk).
 
+`agentrun-bench-control store-calls --backend sqlite` measures a file of its own in `--dir`; `--backend postgres --postgres-bin DIR`
+starts a server of its own there with the server's own durability and stops it at the end, and `--postgres-url-file` names one that
+runs. A call is timed from its sending to its decoded answer. **A refused call is counted and never timed**: a store that refuses more
+would look faster. Every round sends the same calls, so both databases must accept and refuse the same numbers, and the run ends with
+1 when an answer is not the one its call must get. `--tombstones 0,100000` measures the same calls in stores that remember so many
+ended sandboxes. `--planted-us` holds each call in the store, which shows that the timed interval contains it. Operations, the ready
+transition and condemnations are not in it yet.
+
+## The head of a report
+
+Every bench but the levels, the cold cell and the codecs opens its JSON report with one head: `build.commit`, the tree the binary was
+built from (`AGENTRUN_BUILD_COMMIT` at its build), the binary's hash and profile, the commit of the tree the run was started in and
+whether that differed, the command, the host, the load and the pressure at the start and at the end, other VMMs, nodes and benches
+seen, and the authority with its reasons. `metrics` names each figure once, with its unit and which way is better: the names are the
+same in every run with the same arguments, and `scripts/bench-compare.py` reads nothing else.
+
 ## Scheduling scale harness
 
-`agentrun-bench-scheduling` has five commands, each of which writes a JSON report with its arguments, commit, binary hash and host:
+`agentrun-bench-scheduling` has five commands, each of which writes a JSON report:
 
 | Command | What it runs |
 |---|---|

@@ -9,18 +9,18 @@
 //! - `full-cycled`: the whole check over the same 16,384 tokens; the difference to `forgotten` is
 //!   what the table costs when it never helps.
 //!
-//! It prints one JSON record.
+//! It prints one JSON report.
 
 #![forbid(unsafe_code)]
 
 use std::process::ExitCode;
 
 use agentrun_allocator as _;
+use agentrun_bench::head::Head;
 use agentrun_identity::{NodeTag, SandboxId, TenantId};
 use agentrun_ticket::{KeyId, KeySet, OfflineVerifier, TicketIssuer};
 use clap::Parser;
 
-mod record;
 mod steps;
 
 const NOW: i64 = 1_800_000_000;
@@ -51,6 +51,7 @@ fn tokens(issuer: &TicketIssuer) -> Option<Vec<String>> {
 
 fn main() -> ExitCode {
     let flags = Flags::parse();
+    let head = Head::open("ticket-verify", false);
     let Ok(kid) = KeyId::parse("k1") else {
         return ExitCode::FAILURE;
     };
@@ -92,5 +93,5 @@ fn main() -> ExitCode {
             )
         },
     );
-    steps::finish("ticket-verify", &flags.cells, &cells)
+    steps::finish(head, &flags.cells, &cells)
 }

@@ -9,7 +9,7 @@
 //! - `dial`: a connection to the owner and one small answer, in clear, over TLS with a session
 //!   ticket and with a full handshake.
 //!
-//! Every case but `dial` runs over a cleartext owner and over a TLS one. It prints one JSON record.
+//! Every case but `dial` runs over a cleartext owner and over a TLS one. It prints one JSON report.
 
 #![forbid(unsafe_code)]
 
@@ -17,7 +17,8 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use agentrun_allocator as _;
-use agentrun_bench::stats::Summary;
+use agentrun_bench::head::{Figures, Head, Metrics};
+use agentrun_bench::stats::{Summary, median};
 use agentrun_dp_ingress::{BodySlot, LentBody, OwnerClients, Sent};
 use bytes::Bytes;
 use cell::{Failure, Pki, PublicPath, placed, sandbox, target};
@@ -33,7 +34,6 @@ use tokio::net::TcpStream;
 
 mod cell;
 mod metered;
-mod record;
 
 const MIB: usize = 1 << 20;
 const REQUEST_BYTES: usize = 2 * 1024;
@@ -119,6 +119,31 @@ struct Cell {
     hop: &'static str,
     at_once: usize,
     rounds: Vec<Round>,
+}
+
+impl Figures for Cell {
+    fn figures(&self, metrics: &mut Metrics) {
+        let name = |figure: &str| format!("{} {}/{}/{figure}", self.case, self.hop, self.at_once);
+        let middle =
+            |figure: fn(&Round) -> Option<f64>| median(self.rounds.iter().filter_map(figure));
+        let cpu = if matches!(self.case.as_str(), "request" | "dial") {
+            "us"
+        } else {
+            "ms/GiB"
+        };
+        if self.case != "dial" {
+            let ingress = middle(|round| Some(round.ingress_cpu));
+            metrics.lower(name("ingress cpu"), ingress, cpu);
+        }
+        metrics.lower(
+            name("owner cpu"),
+            middle(|round| Some(round.owner_cpu)),
+            cpu,
+        );
+        metrics.lower(name("p50"), middle(|round| round.p50_us), "us");
+        metrics.lower(name("p99"), middle(|round| round.p99_us), "us");
+        metrics.higher(name("rate"), middle(|round| round.mib_per_second), "MiB/s");
+    }
 }
 
 /// A guest port: requests get [`ANSWER_BYTES`]; an upgrade to `/up/<bytes>` reads that many and
@@ -439,6 +464,7 @@ impl Bench {
 
 fn bench() -> Result<(), Failure> {
     let flags = Flags::parse();
+    let head = Head::open("hop", false);
     let load = Metered::new("load", flags.workers)?;
     let bench = Bench {
         ingress: Metered::new("ingress", flags.workers)?,
@@ -446,7 +472,7 @@ fn bench() -> Result<(), Failure> {
         flags,
     };
     let cells = load.runtime.block_on(bench.run())?;
-    record::print("hop", &cells)?;
+    head.print(&cells)?;
     Ok(())
 }
 

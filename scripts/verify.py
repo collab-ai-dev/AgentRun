@@ -1024,6 +1024,12 @@ def issue_status():
     return status
 
 
+def gate_bench_compare():
+    """The comparison of benches sees a planted tenth, claims nothing within the noise, and refuses one
+    tree for two."""
+    run([sys.executable, os.path.join("scripts", "bench-compare.test.py")], capture=True)
+
+
 def gate_drill_steps():
     script = {"drill": 'acc_unported "$1: a move is seen" "no counter"\n'}
     row = "drill\t*: a move is seen\t0001\n"
@@ -1522,6 +1528,13 @@ def gate_store_postgres():
                     capture=True,
                     env=dict(ENV, **variables),
                 )
+                # The bench of the store's calls starts a server of its own, which refuses to run as
+                # the superuser: the two databases must accept and refuse the same calls.
+                run(
+                    ["cargo", "test", "--locked", "-p", "agentrun-bench", "--test", "control", "both_databases"],
+                    capture=True,
+                    env=dict(ENV, **variables),
+                )
             else:
                 # Built by the caller, run by the account, which reaches neither the toolchain nor
                 # the target directory: each test executable is copied where it can read it.
@@ -1868,6 +1881,7 @@ GATES = [
     ("upstream-tests", gate_upstream_tests),
     ("shell", gate_shell),
     ("drill-steps", gate_drill_steps),
+    ("bench-compare", gate_bench_compare),
     ("sentry-lists", gate_sentry_lists),
     ("view-matrix", gate_view_matrix),
     ("clippy", gate_clippy),

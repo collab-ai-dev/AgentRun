@@ -7,6 +7,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 
+use agentrun_bench::head::{Figures, Metrics};
 use agentrun_cp_placement::slot::{FactReader, Read};
 use agentrun_cp_placement::view::{NodeView, Pulse};
 use agentrun_fact_wire::digest::{holding_entry_hash, readiness_byte};
@@ -20,7 +21,7 @@ use serde::Serialize;
 use crate::cli::FactsArgs;
 use crate::error::{IoSnafu, Result, refuse};
 use crate::parts::{NOW, Source, failed};
-use crate::report::Quantiles;
+use crate::report::{Quantiles, times};
 use snafu::ResultExt;
 
 /// What each tenant holds: some of everything a node sells.
@@ -189,6 +190,20 @@ pub(crate) struct FactsReport {
     pub(crate) nodes: usize,
     pub(crate) fact_plane: u32,
     pub(crate) shapes: Vec<Shaped>,
+}
+
+impl Figures for FactsReport {
+    fn figures(&self, metrics: &mut Metrics) {
+        for of in &self.shapes {
+            let shape = format!("{} tenants, {} templates", of.tenants, of.templates);
+            let name = |figure: &str| format!("{shape}/{figure}");
+            metrics.lower(name("a node"), Some(of.kib_a_node), "KiB");
+            metrics.lower(name("full report"), Some(of.full_bytes as f64), "bytes");
+            metrics.lower(name("change"), Some(of.change_bytes as f64), "bytes");
+            times(metrics, &name("take a full report"), &of.full_us, "us");
+            times(metrics, &name("take a change"), &of.change_us, "us");
+        }
+    }
 }
 
 impl FactsReport {

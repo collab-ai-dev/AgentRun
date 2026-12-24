@@ -36,6 +36,11 @@ path = "src/crc.rs"
 name = "agentrun-bench-scheduling"
 path = "src/scheduling/main.rs"
 
+# What the control plane's own parts cost: the control store's calls over loopback.
+[[bin]]
+name = "agentrun-bench-control"
+path = "src/control/main.rs"
+
 # What the public ingress pays to find a sandbox's owner, without a network.
 [[bin]]
 name = "agentrun-bench-owner-lookup"
@@ -74,6 +79,9 @@ virtual-time = ["tokio/test-util"]
 # The scheduling bench's maps of a mock node, on the path of every create.
 ahash.workspace = true
 agentrun-allocator.workspace = true
+# The control bench calls the production control store with the API server's own client.
+agentrun-cp-api.workspace = true
+agentrun-cp-store.workspace = true
 # The scheduling bench runs the production placement worker.
 agentrun-cp-placement.workspace = true
 # The desktop bench runs the production gateway between stubs that speak its protocol.
@@ -111,6 +119,8 @@ agentrun-sdk.workspace = true
 agentrun-ticket.workspace = true
 agentrun-tls.workspace = true
 # The public path's client, guest and owner speak HTTP themselves.
+# The control bench's planted cost: a layer over the store's router.
+axum.workspace = true
 bytes.workspace = true
 clap.workspace = true
 crc32c.workspace = true
@@ -137,6 +147,8 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 snafu.workspace = true
+# The control bench's databases.
+tempfile.workspace = true
 # The levels bench's runtime and its bare metrics exchange; the cold cell's commands.
 tokio = { workspace = true, features = ["process"] }
 tokio-rustls.workspace = true
@@ -162,11 +174,9 @@ agentrun-artifact-format = { workspace = true, features = ["test-support"] }
 agentrun-image-builder.workspace = true
 agentrun-agent-state.workspace = true
 agentrun-cp-admin.workspace = true
-agentrun-cp-api.workspace = true
 agentrun-cp-collector.workspace = true
 agentrun-cp-derived.workspace = true
 agentrun-cp-placement.workspace = true
-agentrun-cp-store.workspace = true
 # v05's engine cases run the copy-on-write engine in a child the harness kills.
 agentrun-cow.workspace = true
 agentrun-daemon.workspace = true
@@ -188,7 +198,6 @@ agentrun-secret-file.workspace = true
 agentrun-vmm-ir = { workspace = true, features = ["test-support"] }
 agentrun-vmm-driver.workspace = true
 agentrun-vmm-simulated.workspace = true
-axum.workspace = true
 # The burst's calls of a guest's services: one HTTP/1.1 request through a port stream, framed by
 # its length and bounded, never read to the guest's close.
 hyper = { workspace = true, features = ["client", "server", "http1"] }
@@ -201,7 +210,6 @@ rustix = { workspace = true, features = ["fs", "process", "pty", "termios", "thr
 socket2.workspace = true
 # The OCI scenarios' derived image layers.
 tar.workspace = true
-tempfile.workspace = true
 # `test-util`: the scheduling bench's cells in virtual time.
 tokio = { workspace = true, features = ["process", "fs", "test-util"] }
 # Scenario node-file lines merge over the harness's own tables.

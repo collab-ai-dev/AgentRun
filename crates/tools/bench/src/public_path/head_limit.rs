@@ -3,7 +3,7 @@
 //! two arrays of that length for each request. The bench serves requests of `--headers` headers and
 //! answers of 1 KiB over one kept connection in memory, so that nothing but the library is counted.
 //!
-//! It prints one JSON record. The rounds of the limits are interleaved, so that a change of the
+//! It prints one JSON report. The rounds of the limits are interleaved, so that a change of the
 //! host's load meets each alike.
 
 #![forbid(unsafe_code)]
@@ -16,6 +16,7 @@ use std::task::{Context, Poll};
 use std::time::Instant;
 
 use agentrun_allocator as _;
+use agentrun_bench::head::{Figures, Head, Metrics};
 use agentrun_bench::stats::Summary;
 use bytes::Bytes;
 use clap::Parser;
@@ -24,8 +25,6 @@ use hyper::rt::ReadBufCursor;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
 use serde::Serialize;
-
-mod record;
 
 /// The flags.
 #[derive(Debug, Parser)]
@@ -56,6 +55,13 @@ struct Limit {
     ns: Vec<f64>,
     /// Their median.
     median_ns: Option<f64>,
+}
+
+impl Figures for Limit {
+    fn figures(&self, metrics: &mut Metrics) {
+        let name = format!("limit {}/{}/ns", self.limit, self.headers);
+        metrics.lower(name, self.median_ns, "ns");
+    }
 }
 
 /// A client in memory: the same request again and again, and no eye for the answers.
@@ -146,6 +152,7 @@ async fn round(limit: usize, client: Client) -> Option<f64> {
 
 fn main() -> ExitCode {
     let flags = Flags::parse();
+    let head = Head::open("head-limit", false);
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread().build() else {
         return ExitCode::FAILURE;
     };
@@ -174,7 +181,7 @@ fn main() -> ExitCode {
             ns,
         })
         .collect();
-    if let Err(error) = record::print("head-limit", &cells) {
+    if let Err(error) = head.print(&cells) {
         eprintln!("agentrun-bench-head-limit: {error}");
         return ExitCode::FAILURE;
     }
