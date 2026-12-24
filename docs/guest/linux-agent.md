@@ -132,6 +132,8 @@ offset it holds for each stream.
 2. Each output stream keeps its last bytes in a ring addressed by offset, at most 256 KiB, under one budget: a ring keeps a
 floor of 64 KiB and grows past it only while there is room; a stream that wants room evicts the output of the process
 that exited first. A stream is read whether or not a client is attached, so a detached process never blocks.
+Short reads share the 32 KiB blocks they are read into, so a process that writes short lines makes the agent hold little more than
+its rings count.
 
 3. An attached client more than its ring's window behind stops the stream's reader: a slow client slows its process as a
 pipe would, and loses no byte.
