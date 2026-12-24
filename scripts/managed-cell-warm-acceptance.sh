@@ -314,14 +314,14 @@ rise_of() { # <before> <after>: what a total rose by; "?" where either is not re
   if numeric "$1" && numeric "$2"; then printf '%s\n' "$(( $2 - $1 ))"; else echo '?'; fi
 }
 
-refills_started() { # the refills the API server's takes started; "?" where it does not say
+refills_built() { # the stock the API server built in place of taken stock; "?" where it does not say
   local value
   local -a args=(-sS --fail --max-time 30 -H "Authorization: Bearer $(cat "${CELL_METRICS_TOKEN_FILE}")")
   [[ -n "${CELL_CA_FILE:-}" ]] && args+=(--cacert "${CELL_CA_FILE}")
   [[ -n "${CELL_CLIENT_CERT_FILE:-}" ]] \
     && args+=(--cert "${CELL_CLIENT_CERT_FILE}" --key "${CELL_CLIENT_KEY_FILE}")
   value="$(curl "${args[@]}" "${CELL_API_ENDPOINT}/internal/v1/metrics" 2>> "${dir}/curl.log" \
-    | awk '$1 == "agentrun_warm_refill_total" { print $2 }')"
+    | awk '$1 == "agentrun_warm_refills_total{result=\"built\"}" { print $2 }')"
   if numeric "${value}"; then echo "${value}"; else echo '?'; fi
 }
 
@@ -521,7 +521,7 @@ cleanup() {
   end_all
 }
 trap 'rc=$?; cleanup; exit "${rc}"' EXIT
-trap 'acc_note "the warm drill was stopped; its sandboxes and profiles are ended"; exit 1' TERM INT
+trap 'acc_note "the warm drill was stopped; its sandboxes and profiles are ended"; exit 1' TERM INT HUP
 
 # ---------------------------------------------------------------------------------------------
 # The names every section shares.
@@ -724,11 +724,10 @@ section_take() {
   room_for 2 "a take" || return
   ready_for_take "${take_profile}" "${take_count}" || return
   scrape_nodes take-before
-  refills="$(refills_started)"
+  refills="$(refills_built)"
   q0="$(quota_used)"
   create "$(merge "{\"source\":${take_source}}" "${recorded}")"
   scrape_nodes take-after
-  refills="$(rise_of "${refills}" "$(refills_started)")"
   taken="${sid}"
   acc_expect "a take is served from warm stock" warm "${served:-${status} $(field 'd.get("code")')}"
   [[ -n "${taken}" ]] || return
@@ -754,7 +753,6 @@ section_take() {
   else
     acc_fail "the take is served by one node, which held idle stock: takes ${takes0[*]} -> ${takes1[*]}, idle before ${ready0[*]}"
   fi
-  acc_expect "the take started one refill at the API server" 1 "${refills}"
   default_digest="$(jread "${dir}/created.json" 'd["effective_network"]["policy_digest"]')"
   q1="$(quota_used)"
   if numeric "${q0}" && numeric "${q1}" && (( q1 == q0 || q1 == q0 + 1 )); then
@@ -788,6 +786,8 @@ section_take() {
   else
     acc_fail "the refill did not restore ${take_count} within 180 s: $(profile_reads)"
   fi
+  # Counted once it stands: the warm controller builds what a take's own replacement did not.
+  acc_expect "the API server built one replacement for the take" 1 "$(rise_of "${refills}" "$(refills_built)")"
   # The profile reads what the nodes last reported, which may still count the sandbox taken.
   wait_stock $(( base_stock + stock_total )) 120
   # shellcheck disable=SC2046

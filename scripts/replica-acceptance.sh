@@ -67,7 +67,7 @@ continue_stopped() {
 }
 trap continue_stopped EXIT
 trap 'exit 130' INT
-trap 'exit 143' TERM
+trap 'exit 143' TERM HUP
 
 http() { # <url> <token file> <method> [body]: prints the status; the answer is in ${out}
   local args=(-sS -o "${out}" -w '%{http_code}' -X "$3" --max-time 60 -H "Authorization: Bearer $(cat "$2")")

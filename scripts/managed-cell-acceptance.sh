@@ -1715,10 +1715,12 @@ store_args() { # <port>
 
 write_tcp_proxy() {
   cat > "${work}/tcp_proxy.py" <<'PY'
-"""A TCP proxy in front of the store's replicas: each connection to the first that accepts."""
-import socket, sys, threading
+"""A TCP proxy in front of the store's replicas: connections go to them in turn, and past one that
+does not accept."""
+import itertools, socket, sys, threading
 
 listen, upstreams = int(sys.argv[1]), [int(p) for p in sys.argv[2:]]
+turns = itertools.count()
 
 
 def pump(a, b):
@@ -1739,7 +1741,8 @@ def pump(a, b):
 
 
 def serve(client):
-    for port in upstreams:
+    first = next(turns) % len(upstreams)
+    for port in upstreams[first:] + upstreams[:first]:
         try:
             upstream = socket.create_connection(("127.0.0.1", port), timeout=2)
             upstream.settimeout(None)
@@ -2336,7 +2339,7 @@ teardown() {
 acc_alone "at start"
 acc_scratch_create_fs "${image}" "${mount_dir}" "${size}" "${scratch_fs}"
 trap teardown EXIT
-trap on_signal TERM INT
+trap on_signal TERM INT HUP
 mkdir -p "${secrets}" "${config_dir}" "${certs}" "${work}"
 chmod 0711 "${mount_dir}"
 if [[ -x scripts/doctor.sh ]]; then
@@ -3851,7 +3854,7 @@ section_metrics() {
   status="$(mc_http "${file}" GET "${api_url}/internal/v1/metrics" "${secrets}/metrics-scraper-token")"
   status_is "the API server's metrics answer the scraper's token" 200 "${status}"
   scrape_check "the API server" "${file}" agentrun_events_total agentrun_policy_snapshot_age_seconds \
-    agentrun_template_reads_total agentrun_warm_refill_total
+    agentrun_template_reads_total agentrun_warm_refills_total
   age="$(series_in "${file}" agentrun_policy_snapshot_age_seconds)"
   # It polls the store every 5 s, and the store answers.
   if [[ "${age}" =~ ^[0-9]+(\.[0-9]+)?$ ]] && (( ${age%.*} < 30 )); then
@@ -5317,6 +5320,23 @@ store_refuses_retryably() {
 }
 store_reads() { [[ "$(store_read_status)" == 200 ]]; }
 
+store_replica_calls() { # <a|b>: the store calls that replica ran since it started
+  local port="${store_a_port}" file="${work}/store-$1.prom"
+  [[ "$1" == b ]] && port="${store_b_port}"
+  mc_http "${file}" GET "${store_url%%://*}://127.0.0.1:${port}/internal/v1/metrics" "${secrets}/store-scraper-token" > /dev/null
+  metric_value "${file}" agentrun_control_store_calls_total
+}
+both_stores_served() { # both replicas carry the cell, or the drill tests one of them
+  local which count
+  for which in a b; do
+    count="$(store_replica_calls "${which}")"
+    if [[ "${count}" =~ ^[0-9]+$ ]] && (( count > 0 )); then
+      acc_pass "store-${which} ran ${count} store calls"
+    else
+      acc_fail "store-${which} ran no store call: its peer carried the whole cell (${count:-no answer})"
+    fi
+  done
+}
 start_store_replica() { # <a|b>: one store replica again, behind the TCP proxy
   local which="$1" port="${store_a_port}" args=()
   [[ "${which}" == b ]] && port="${store_b_port}"
@@ -5364,6 +5384,8 @@ section_store_drill() {
   for (( i = 0; i < 6; i++ )); do
     id="$(archived_sandbox)" && ids+=("${id}")
   done
+  # Before the kill: a replica that starts again counts from zero.
+  both_stores_served
   if (( ${#ids[@]} == 6 )); then
     resumes=("${ids[@]:0:3}")
     kills=("${ids[@]:3:3}")
@@ -5375,7 +5397,7 @@ section_store_drill() {
       pids+=($!)
     done
     sleep 0.2
-    # The proxy hands each connection to the first replica that accepts: store-a carries the burst.
+    # The proxy hands connections out in turn: store-a carries about half of the burst.
     kill -KILL "$(pid_of store-a)" 2>/dev/null
     wait "${pids[@]}"
     for i in 0 1 2; do
@@ -5998,6 +6020,21 @@ export_cell() {
   if (( warm || fault || burst || e2b )); then
     [[ -n "${ACC_OVERLAY_OBJECTS:-}" ]] && acc_overlay_digest "${ACC_OVERLAY_OBJECTS}" > /dev/null \
       || acc_die "the cell has no encoded template image for its sub-drill to register"
+  fi
+  # The burst's second template has content of its own: over the same image the nodes hold every byte
+  # already, and a create of it pulls nothing.
+  if (( burst )); then
+    cp --reflink=auto "${mount_dir}/rootfs.ext4" "${mount_dir}/rootfs-origin.ext4" \
+      && head -c 67108864 /dev/urandom > "${work}/burst-origin.bin" \
+      && debugfs -w -R "write ${work}/burst-origin.bin /burst-origin.bin" "${mount_dir}/rootfs-origin.ext4" 2>> "${work}/debugfs.log" \
+      && debugfs -R "stat /burst-origin.bin" "${mount_dir}/rootfs-origin.ext4" 2>&1 | grep -q '^Inode:' \
+      || acc_die "the burst's second template image was not made: $(tail -1 "${work}/debugfs.log")"
+    rm -f "${work}/burst-origin.bin"
+    CELL_ORIGIN_TEMPLATE_OBJECTS="$(
+      acc_overlay_root "${mount_dir}/rootfs-origin.ext4" "${mount_dir}/overlay-burst-origin" "${bin}" > /dev/null \
+        && printf '%s\n' "${ACC_OVERLAY_OBJECTS}"
+    )" || acc_die "the burst's second template image was not encoded"
+    export CELL_ORIGIN_TEMPLATE_OBJECTS
   fi
   export CELL_API_ENDPOINT="${api_url}" CELL_TENANT_TOKEN_FILE="${secrets}/tenant-token"
   # A sub-drill speaks to an API that answers over TLS through the cell's authority.

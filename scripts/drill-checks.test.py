@@ -8,8 +8,11 @@ that a case replaces to break the product."""
 import json
 import os
 import re
+import socket
 import subprocess
+import sys
 import tempfile
+import threading
 import unittest
 
 SCRIPTS = os.path.dirname(os.path.abspath(__file__))
@@ -17,6 +20,7 @@ CELL = "managed-cell-acceptance.sh"
 WARM = "managed-cell-warm-acceptance.sh"
 BURST = "managed-cell-burst-acceptance.sh"
 REPLICA = "replica-acceptance.sh"
+FAULT = "managed-cell-fault-acceptance.sh"
 
 # What every case starts from. A wait asks a few times and never sleeps.
 COMMON = r"""
@@ -42,9 +46,13 @@ mint_connect() { echo ticket; }
 """
 
 
-def function(script, name):
+def source(script):
     with open(os.path.join(SCRIPTS, script)) as handle:
-        text = handle.read()
+        return handle.read()
+
+
+def function(script, name):
+    text = source(script)
     found = re.search(rf"^{re.escape(name)}\(\) \{{.* \}}$", text, re.M) or re.search(
         rf"^{re.escape(name)}\(\) \{{.*?^\}}$", text, re.M | re.S
     )
@@ -401,25 +409,101 @@ printf 'torn' > "${T}/node/vms/vm-1/torn.json"
         survives = 'sleep() { :; }\nkill() { [[ "$1" == -KILL && "$2" == "$(cat "${T}/pager")" ]] || builtin kill "$@"; }'
         self.broken(self.lost(survives), "processes of the lost node run on")
 
-    def test_a_stopped_control_process_goes_on_however_the_drill_ends(self):
-        with open(os.path.join(SCRIPTS, REPLICA)) as handle:
-            text = handle.read()
-        trap = "trap continue_stopped EXIT"
-        self.assertIn(f"\n{trap}\n", text)
-        for ending in ("exit 1", "kill -TERM $$; :", ":"):
-            for armed in (True, False):
-                process = subprocess.Popen(["/bin/sleep", "60"])
+    def test_a_stopped_process_goes_on_however_its_drill_ends(self):
+        for drill, name, setup in (
+            (REPLICA, "continue_stopped", "stopped_pid={pid}"),
+            (FAULT, "resume_process", "pid={pid}; continued=0"),
+        ):
+            traps = re.findall(r"^trap .*(?:EXIT|INT|TERM|HUP).*$", source(drill), re.M)
+            self.assertTrue(traps, drill)
+            for ending in ("exit 1", "kill -TERM $$; :", "kill -HUP $$; :", ":"):
+                for armed in (True, False):
+                    process = subprocess.Popen(["/bin/sleep", "60"])
+                    try:
+                        script = "\n".join(
+                            ["stopped_pid=''; continued=0", function(drill, name)]
+                            + (traps if armed else [])
+                            + [f"kill -STOP {process.pid}", setup.format(pid=process.pid), ending]
+                        )
+                        subprocess.run(["bash", "-c", script], capture_output=True, check=False)
+                        state = subprocess.run(["ps", "-o", "stat=", "-p", str(process.pid)], capture_output=True, text=True, check=False).stdout
+                        self.assertEqual(state.startswith("T"), not armed, (drill, ending, armed, state))
+                    finally:
+                        process.kill()
+                        process.wait()
+
+    def test_a_closed_terminal_ends_a_cell_drill_as_a_termination_does(self):
+        # The exit trap runs on a hang-up too. What a trap does beside it, to end the drill that runs
+        # below and to fail the run, is done only for the signals it names.
+        for name in sorted(os.listdir(SCRIPTS)):
+            if not re.match(r"(managed-cell|replica).*-acceptance\.sh$", name):
+                continue
+            for line in re.findall(r"^trap .*$", source(name), re.M):
+                if " TERM" in line:
+                    self.assertIn(" HUP", line, f"{name}: {line}")
+
+    # The proxy in front of two store replicas.
+
+    def test_two_store_replicas_both_carry_the_cell(self):
+        program = re.search(r"<<'PY'\n(.*?)^PY$", function(CELL, "write_tcp_proxy"), re.M | re.S).group(1)
+        proxy = os.path.join(self.dir.name, "tcp_proxy.py")
+        with open(proxy, "w") as out:
+            out.write(program)
+        upstreams = []
+
+        def answer(server, name):
+            while True:
                 try:
-                    script = "\n".join(
-                        ['stopped_pid=""', function(REPLICA, "continue_stopped"), trap if armed else ":", "trap 'exit 143' TERM"]
-                        + [f"kill -STOP {process.pid}", f"stopped_pid={process.pid}", ending]
-                    )
-                    subprocess.run(["bash", "-c", script], capture_output=True, check=False)
-                    state = subprocess.run(["ps", "-o", "stat=", "-p", str(process.pid)], capture_output=True, text=True, check=False).stdout
-                    self.assertEqual(state.startswith("T"), not armed, (ending, armed, state))
-                finally:
-                    process.kill()
-                    process.wait()
+                    client, _ = server.accept()
+                except OSError:
+                    return
+                client.sendall(name)
+                client.close()
+
+        for name in (b"a", b"b"):
+            server = socket.create_server(("127.0.0.1", 0))
+            threading.Thread(target=answer, args=(server, name), daemon=True).start()
+            upstreams.append(server)
+        with socket.create_server(("127.0.0.1", 0)) as free:
+            port = free.getsockname()[1]
+        process = subprocess.Popen([sys.executable, proxy, str(port), *(str(u.getsockname()[1]) for u in upstreams)])
+        try:
+
+            def ask():
+                for _ in range(200):
+                    try:
+                        with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
+                            return client.recv(1)
+                    except ConnectionRefusedError:
+                        threading.Event().wait(0.05)
+                raise AssertionError("the proxy does not listen")
+
+            ask()
+            answers = [ask() for _ in range(8)]
+            self.assertEqual((answers.count(b"a"), answers.count(b"b")), (4, 4))
+            # A replica that is gone is passed over, whoever's turn it is.
+            if sys.platform == "linux":
+                upstreams[0].shutdown(socket.SHUT_RDWR)  # Else the accept that waits keeps it open.
+            upstreams[0].close()
+            self.assertEqual({ask() for _ in range(4)}, {b"b"})
+        finally:
+            process.kill()
+            process.wait()
+            for server in upstreams:
+                server.close()
+
+    def served(self, idle=""):
+        stubs = [
+            'store_url=http://127.0.0.1:1; store_a_port=71; store_b_port=72',
+            "mc_http() { printf '%s' \"$3\" > \"${T}/asked\"; }",
+            f"metric_value() {{ [[ -n '{idle}' && \"$(cat \"${{T}}/asked\")\" == *:{idle or 0}/* ]] && echo 0 || echo 12; }}",
+        ]
+        return self.verdicts(CELL, ["store_replica_calls", "both_stores_served"], "\n".join(stubs), "both_stores_served")
+
+    def test_a_store_replica_that_ran_no_call_does_not_pass(self):
+        self.sound(self.served())
+        self.broken(self.served("71"), "store-a ran no store call")
+        self.broken(self.served("72"), "store-b ran no store call")
 
 
 if __name__ == "__main__":

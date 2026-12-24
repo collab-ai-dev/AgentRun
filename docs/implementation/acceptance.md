@@ -497,7 +497,7 @@ Each is a release scenario, run where its milestone ships the behavior; its expe
 
 14. **A stopped remote process.**
 
-   - The remote process is stopped for 3 s (under the 8 s hung bound): creates wait.
+   - The remote process is stopped for 3 s (under the 5 s hung bound): creates wait.
 
    - Stopped for 12 s: backings are withdrawn and creates fail at once, never `400`.
 

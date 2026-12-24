@@ -204,14 +204,14 @@ SC=$RUN/scripts
 log() { printf '%s %s\n' "$(date +%H:%M:%S)" "$*" | tee -a "$LOG"; }
 die() { log "FAIL $*"; exit 1; }
 stop() {
-  trap - INT TERM
+  trap - INT TERM HUP
   log "stopped"
   local re
   re=$(printf '%s' "$WORK" | sed 's/[][\.*^$+?(){}|]/\\&/g')
   pkill -TERM -f -- "$re/(runs|baselines|references)/" 2> /dev/null
   kill 0
 }
-trap stop INT TERM
+trap stop INT TERM HUP
 runs_part() { [[ -z $RERUN || " $PARTS " == *" $1 "* ]]; }
 
 digest() { # digest WORDS... FILES...

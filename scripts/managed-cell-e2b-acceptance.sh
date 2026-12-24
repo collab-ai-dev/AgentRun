@@ -213,7 +213,7 @@ on_signal() {
 }
 
 trap cleanup EXIT
-trap on_signal TERM INT
+trap on_signal TERM INT HUP
 
 # ---------------------------------------------------------------------------------------------
 # The cell as the SDK sees it

@@ -21,7 +21,7 @@ source scripts/acceptance-lib.sh
 
 : "${CELL_API_ENDPOINT:?}" "${CELL_TENANT_TOKEN_FILE:?}" "${CELL_TENANT_ID:?}" "${CELL_BENCH_BIN:?}"
 : "${CELL_BENCH_VCPUS:?}" "${CELL_BENCH_MEM_MIB:?}" "${CELL_TEMPLATE:?}" "${CELL_REMOTE_IMAGE_BIN:?}"
-: "${CELL_ORIGIN_CONFIG:?}" "${CELL_TEMPLATE_OBJECTS:?}" "${CELL_ACCEPTANCE_DIR:?}" "${CELL_REPORT_DIR:?}"
+: "${CELL_ORIGIN_CONFIG:?}" "${CELL_TEMPLATE_OBJECTS:?}" "${CELL_ORIGIN_TEMPLATE_OBJECTS:?}" "${CELL_ACCEPTANCE_DIR:?}" "${CELL_REPORT_DIR:?}"
 
 placement=()
 while (( $# > 0 )); do
@@ -44,14 +44,17 @@ dir="${CELL_REPORT_DIR}/burst"
 mkdir -p "${dir}"
 (( ${#placement[@]} > 0 )) && acc_note "the nodes' placement settings: ${placement[*]}"
 
-# The template's manifest, from the encoder's report beside the objects: a drill that cannot
-# register its template cannot run.
+# The templates' manifests, from the encoder's reports beside the objects: a drill that cannot
+# register its templates cannot run.
 manifest="$(acc_overlay_digest "${CELL_TEMPLATE_OBJECTS}")"
 [[ -n "${manifest}" ]] || acc_die "the overlay root ${CELL_TEMPLATE_OBJECTS} names no manifest"
+origin_manifest="$(acc_overlay_digest "${CELL_ORIGIN_TEMPLATE_OBJECTS}")"
+[[ -n "${origin_manifest}" ]] || acc_die "the overlay root ${CELL_ORIGIN_TEMPLATE_OBJECTS} names no manifest"
+[[ "${origin_manifest}" != "${manifest}" ]] || acc_die "the two templates of the burst are one image: the second pulls nothing"
 
-register() { # <name>: publishes the cell's template image and registers it under the tenant
-  local name="$1" reg="${dir}/${1}-registration.json" status
-  "${CELL_REMOTE_IMAGE_BIN}" publish --dir "${CELL_TEMPLATE_OBJECTS}" --origin "${CELL_ORIGIN_CONFIG}" \
+register() { # <name> <objects> <manifest>: publishes an image and registers it under the tenant
+  local name="$1" objects="$2" manifest="$3" reg="${dir}/${1}-registration.json" status
+  "${CELL_REMOTE_IMAGE_BIN}" publish --dir "${objects}" --origin "${CELL_ORIGIN_CONFIG}" \
     --manifest "${manifest}" \
     --backend "${ACC_TEMPLATE_BACKEND:-firecracker}" > "${reg}" 2>> "${dir}/remote-image.log" \
     || { acc_fail "the template ${name} was not published: $(tail -2 "${dir}/remote-image.log" | tr '\n' ' ')"; return 1; }
@@ -119,10 +122,10 @@ PY
   fi
 }
 
-register burst || exit 1
+register burst "${CELL_TEMPLATE_OBJECTS}" "${manifest}" || exit 1
 burst alone
 if (( origin_concurrency > 0 )); then
-  register burst-origin || exit 1
+  register burst-origin "${CELL_ORIGIN_TEMPLATE_OBJECTS}" "${origin_manifest}" || exit 1
   burst results --origin-template "${CELL_TENANT_ID}/burst-origin" --origin-concurrency "${origin_concurrency}"
 fi
 acc_verdict

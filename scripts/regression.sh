@@ -11,7 +11,7 @@
 #          [--mount-root DIR] [--oci-cache DIR] [--ci-tmpdir DIR] [--exec-samples N]
 #          [--transfer-bytes N] [--handoff-stops SPEC]
 #          [--store-postgres FILE [--postgres-stop CMD --postgres-start CMD]] [--changed COMMIT]
-#          [--strict] [--base REPORT_DIR] [--no-build] [--prepare-host]
+#          [--strict] [--aio-latest] [--base REPORT_DIR] [--no-build] [--prepare-host]
 #        scripts/regression.sh --list | --changed COMMIT --list
 #
 #   --tree DIR            the checkout whose binaries and drills are tested (default this one)
@@ -67,6 +67,7 @@
 #   --transfer-bytes N    accepted and not used here: this tree builds no guest transfer bench,
 #                         which linux-kvm counts as unported
 #   --handoff-stops SPEC  cell-migration's stop table (AGENTRUN_HANDOFF_STOPS)
+#   --aio-latest          the newest release of the AIO image, not the pinned one
 #   --strict              a step AgentRun cannot take yet (scripts/unported-steps.tsv) fails its item
 #                         too (ACC_STRICT=1): the run before a release
 #   --base REPORT_DIR     the report of an earlier run, of the commit this one is compared with: for
@@ -80,8 +81,8 @@
 # AGENTRUN_CLOUD_HYPERVISOR, AGENTRUN_CLOUD_HYPERVISOR_KERNEL, AGENTRUN_E2B_PYTHON). The deployment's
 # own keys (AGENTRUN_CONFIG, _DATA_DIR, _ARTIFACT_ROOT, _ENDPOINT, the token files) name another
 # deployment's node: every item gets them empty, which no profile an item reads fills again, so
-# linux-kvm runs a node of its own. AGENTRUN_AIO_IMAGE names the AIO image
-# [ghcr.io/agent-infra/sandbox:latest].
+# linux-kvm runs a node of its own. AGENTRUN_AIO_IMAGE names the AIO image; its default is a digest,
+# so that two runs of a comparison test one image, and --aio-latest takes the newest release instead.
 #
 # The phases: first, alone, linux-kvm and linux-kvm-cloudhv (they measure latency, so they run
 # beside nothing); then every other drill in lanes, with ci.sh beside them at the scheduler's own
@@ -146,6 +147,8 @@ REG_DRILLS=(
 # --keep --size --scratch-fs --port-base: how a run is set up
 # The OCI layouts the template drills read, each saved once per host from the host's docker.
 REG_OCI_IMAGES=(ubuntu=ubuntu:24.04 debian=debian:bookworm-slim alpine=alpine:3.20 python=python:3.12-alpine)
+# The AIO image, release 1.11.0.
+REG_AIO_IMAGE=ghcr.io/agent-infra/sandbox@sha256:6328d7fd2f0ff0b4c147c3d05b3df1ce331f4a482eb6e550ecd64ed1fcf906e7
 
 # drill_planes <name>: the native planes a drill's nodes take, what acc_slot_claim is called with.
 drill_planes() {
@@ -290,6 +293,7 @@ envd=""
 e2b_python="${AGENTRUN_E2B_PYTHON:-}"
 suites=0
 strict=0
+aio_latest=0
 base_report=""
 changed=""
 list=0
@@ -332,6 +336,7 @@ while (( $# > 0 )); do
     --e2b-python) e2b_python="${2:-}"; shift 2 || usage ;;
     --suites) suites=1; shift ;;
     --strict) strict=1; shift ;;
+    --aio-latest) aio_latest=1; shift ;;
     --base) base_report="${2:-}"; shift 2 || usage ;;
     --changed) changed="${2:-}"; [[ -n "${changed}" ]] || usage; shift 2 || usage ;;
     --list) list=1; shift ;;
@@ -707,7 +712,7 @@ fi
 # annotated io.containerd.manifest.subject is dropped; a layout must hold exactly one image.
 declare -A oci_missing=()
 case "$(uname -m)" in x86_64) docker_arch=amd64 ;; aarch64) docker_arch=arm64 ;; *) docker_arch="$(uname -m)" ;; esac
-aio_image="${AGENTRUN_AIO_IMAGE:-ghcr.io/agent-infra/sandbox:latest}"
+aio_image="${AGENTRUN_AIO_IMAGE:-${REG_AIO_IMAGE}}"
 aio_release="${aio_image##*:}"
 [[ "${aio_image}" == *:* ]] || aio_release=latest
 reg_oci_save() { # <name> <image>
@@ -739,6 +744,14 @@ PY
   ) 9> "${oci_cache}/.lock" >> "${report_dir}/oci-layouts.log" 2>&1 \
     || { oci_missing["${name}"]="the OCI layout of ${image} was not saved; see ${report_dir}/oci-layouts.log"; return 1; }
 }
+if (( aio_latest )) && selected_has aio; then
+  # The release of today by its digest: the cache of layouts would hand out the first one it saved.
+  docker pull -q --platform "linux/${docker_arch}" "${REG_AIO_IMAGE%%@*}:latest" >> "${report_dir}/oci-layouts.log" 2>&1 \
+    && aio_image="$(docker image inspect --format '{{index .RepoDigests 0}}' "${REG_AIO_IMAGE%%@*}:latest")" \
+    || acc_die "the newest AIO image was not pulled; see ${report_dir}/oci-layouts.log"
+  aio_release="${aio_image##*:}"
+  acc_note "the AIO image is ${aio_image}"
+fi
 if selected_has template || selected_has aio; then
   for pair in "${REG_OCI_IMAGES[@]}"; do
     reg_oci_save "${pair%%=*}" "${pair#*=}"

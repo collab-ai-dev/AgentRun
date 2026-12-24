@@ -493,6 +493,62 @@ def gate_metrics_text():
         raise GateFailure("a crate other than agentrun-metrics writes Prometheus HELP/TYPE lines: " + ", ".join(bad))
 
 
+METRIC_NAME = re.compile(r"\bagentrun_[a-z0-9_]+")
+
+
+def served_metric_names(files):
+    """The families that the code declares: a field of a collection under its prefix, and a name
+    that production code writes out."""
+    served = set()
+    for text in files:
+        served.update(re.findall(r'"(agentrun_[a-z0-9_]*[a-z0-9])"', text))
+        for m in re.finditer(r'#\[metrics\(prefix\s*=\s*"([^"]+)"\)\]', text):
+            struct = re.compile(r"\bstruct\s+\w+[^{;]*\{(.*?)^\s*\}", re.S | re.M).search(text, m.end())
+            if not struct:
+                continue
+            body = re.sub(r"//[^\n]*", "", struct.group(1))
+            field = r"((?:#\[(?:[^\[\]]|\[[^\]]*\])*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?([a-z_][a-z0-9_]*)\s*:(?!:)"
+            for attrs, name in re.findall(field, body):
+                given = re.search(r'\bname\s*=\s*"([^"]+)"', attrs)
+                served.add(m.group(1) + (given.group(1) if given else name))
+    return served
+
+
+def drill_metric_violations(scripts, served, crates):
+    """A drill that reads a metric nobody serves reads nothing, and either never passes or never fails."""
+    bad = []
+    for path, text in scripts:
+        for i, line in enumerate(text.split("\n")):
+            for name in METRIC_NAME.findall(line):
+                family = re.sub(r"_(?:bucket|sum|count)$", "", name)
+                if name in served or family in served or name in crates:
+                    continue
+                if name.endswith("_") and any(s.startswith(name) for s in served):
+                    continue
+                bad.append(f"{path}:{i + 1}: {name}")
+    return bad
+
+
+def gate_drill_metrics():
+    code = '#[metrics(prefix = "agentrun_x_")]\npub struct M {\n    /// Doc: text.\n    #[metric(name = "b_total")]\n    pub c: Counter,\n    pub d: Gauge<(), 1>,\n}\n'
+    served = served_metric_names([code])
+    if served != {"agentrun_x_b_total", "agentrun_x_d"}:
+        raise GateFailure(f"the drill metrics check reads the planted collection as {sorted(served)}")
+    prove(drill_metric_violations, ([("x.sh", "grep agentrun_x_c x.prom")], served, set()), "drill metrics")
+    files = []
+    for crate in workspace().values():
+        files += [read(p) for p in rust_files(crate.dir, include_tests=False)]
+    crates = {name.replace("-", "_") for name in workspace()}
+    scripts = [
+        (os.path.join("scripts", name), read(os.path.join(ROOT, "scripts", name)))
+        for name in sorted(os.listdir(os.path.join(ROOT, "scripts")))
+        if name.endswith((".sh", ".py")) and name != "verify.py"
+    ]
+    bad = drill_metric_violations(scripts, served_metric_names(files), crates)
+    if bad:
+        raise GateFailure("a script reads a metric that no code declares: " + ", ".join(bad))
+
+
 # The processes that call the store, the nodes and the API servers over their internal routes.
 PATH_CALLERS = ("agentrun-cp-api", "agentrun-cp-admin", "agentrun-cp-collector")
 
@@ -1874,6 +1930,7 @@ GATES = [
     ("anyhow-boundary", gate_anyhow_boundary),
     ("code-rules", gate_code_rules),
     ("metrics-text", gate_metrics_text),
+    ("drill-metrics", gate_drill_metrics),
     ("peer-paths", gate_peer_paths),
     ("launch-and-time-hints", gate_launch_and_time_hints),
     ("contract-numbers", gate_contract_numbers),
