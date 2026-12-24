@@ -88,10 +88,10 @@ rounds' chain ([where the rounds are encoded](#where-the-rounds-are-encoded)).
 - A round's target fetch that fails (the cell or the target refused it, or no answer came) is a round that failed: every round is
   given back and the stop captures every page, rather than failing the move.
 - A peer answers `busy` to a caller its view of the members does not name yet; the view trails the cell by a refresh (asked
-  every 2 s), so a target whose node joined moments ago meets it. **Reading taken**: a round's fetch has no other holder, so its
-  chain document is asked again while answered busy, the pause doubling from 100 ms to 1 s, for at most 5 s and never past the
-  fetch's deadline (its objects' range reads already ask again until the deadline). A closure's import from a holder does not:
-  the next holder, then the origin, is tried, and a busy holder that held the import to its deadline would starve them. Rounds that cannot be given back refuse the capture:
+  every 2 s), so a target whose node joined or started again moments ago meets it. **Reading taken**: a read that has one peer to
+  ask (a round's fetch, and a closure's import where the hold names one holder) asks again while answered busy, the pause doubling
+  from 50 ms to 500 ms, until its deadline. An import with another holder to try does not: a busy holder that held it to its
+  deadline would starve the next one. Rounds that cannot be given back refuse the capture:
   the guest runs on and the migration is told `source_failed`, `running_on_source`.
 - A root cut a driver refuses as unsupported (the root is no local chain) ends the cuts and the rounds go on; any other refusal is
   read as no room in the root's chain and ends the rounds `deepest`. Each cut takes an operation of its own, since a driver names

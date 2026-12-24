@@ -92,6 +92,14 @@ fn a_hold_imports_from_each_holder_that_states_a_peer_endpoint() {
         "{:?}",
         import.refusal(1_000_000)
     );
+    assert!(import.sole_source, "its busy answer is waited out");
+    let two = held(json!([
+        {"instance": instance, "endpoint_id": "ab".repeat(32), "direct_addresses": ["10.0.0.1:7443"]},
+        {"instance": instance, "endpoint_id": "cd".repeat(32), "direct_addresses": ["10.0.0.2:7443"]},
+    ]));
+    let two = super::imports_of(&two, artifact, 1_000_000);
+    assert_eq!(two.len(), 2);
+    assert!(two.iter().all(|import| !import.sole_source));
     // No deadline named: 30 minutes at most.
     let mut open = request.clone();
     open.deadline_at = 0;

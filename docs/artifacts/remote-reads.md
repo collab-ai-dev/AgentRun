@@ -567,7 +567,7 @@ member, whatever source a request names.
 | A cached chunk fails its CRC32C | The record is cleared and the chunk is fetched again within the read's budget |
 | A span fails its format's own check (a frame's checksum) | The span is withdrawn (flights and records), read again from **remote sources only** under a validator, one attempt at a time with a backoff of 10 to 250 ms, within the original read's budget; only validated bytes are cached. A complete local copy of the object is then compared, and renamed aside and removed if it differs; the next fill brings it back. `remote.checksum_checked_formats` (false) adds a CRC check to formats that check themselves |
 | Discovery is unavailable | Origins and unexpired hints; members expire within 125 s |
-| A member expired, or joined and is not in the provider's view yet | The provider answers busy; the consumer passes it over for 100 ms |
+| A member expired, or joined or started again and is not in the provider's view yet | The provider answers busy; the consumer passes it over for 100 ms. A read with that one peer to ask (a handoff's round, a hold with one holder) asks again after 50 ms, doubling to 500 ms, until its deadline |
 | A root disagrees with the admitted artifact, manifest or chain | The read fails; it is never accepted from another source |
 | A guest's read fails or passes `remote_read.guest_read_deadline_secs` (30) | A served disk's block request answers an I/O error and the device serves on; a page fault (a pager, a mapped pmem device, a memory device under guest memory) cannot return an error, so the VM ends. A pause waits for a fault in progress, for up to the deadline |
 

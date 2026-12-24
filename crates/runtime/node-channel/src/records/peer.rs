@@ -49,6 +49,9 @@ pub struct PeerImport {
     pub manifest: ContentDigest,
     pub root: ObjectDigest,
     pub source: NamedPeer,
+    /// No other holder is left to try: a busy answer of this one is waited out until the deadline.
+    #[serde(default)]
+    pub sole_source: bool,
     pub limits: ImportLimits,
     pub deadline_unix_millis: u64,
 }

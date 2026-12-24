@@ -3,8 +3,9 @@
 //!
 //! - **Trusted node membership** (the default): the key must be a current member bound to the
 //!   exact node incarnation the request names. A key the view does not name, or names with a
-//!   lapsed entry, is answered busy (the view trails the cluster by a refresh); a key named as
-//!   another incarnation is refused.
+//!   lapsed entry or as another incarnation of its node, is answered busy (the view trails the
+//!   cluster by a refresh, and a node that started again asks before it names the new one); a
+//!   key that names itself another node is refused.
 //! - **An endpoint allow list** (standalone nodes): the key must be on the list.
 
 use std::collections::{HashMap, HashSet};
@@ -113,6 +114,11 @@ impl MemberView {
     }
 }
 
+/// The node of an incarnation, `<node>/<instance>`.
+fn node_of(instance: &str) -> &str {
+    instance.rsplit_once('/').map_or(instance, |(node, _)| node)
+}
+
 /// How a provider authorizes its callers.
 #[derive(Debug, Clone)]
 pub enum Authorization {
@@ -135,8 +141,11 @@ impl Authorization {
             Authorization::Membership(view) => match view.get(endpoint) {
                 None => Verdict::Busy,
                 Some(member) if member.expires_at <= now => Verdict::Busy,
-                Some(member) if member.node_instance != node_instance => Verdict::Refuse,
-                Some(_) => Verdict::Admit,
+                Some(member) if member.node_instance == node_instance => Verdict::Admit,
+                Some(member) if node_of(&member.node_instance) == node_of(node_instance) => {
+                    Verdict::Busy
+                }
+                Some(_) => Verdict::Refuse,
             },
         }
     }

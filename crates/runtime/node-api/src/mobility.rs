@@ -407,11 +407,10 @@ fn imports_of(
         0 => now_ms + IMPORT_MOST_MS,
         at => at.min(now_ms + IMPORT_MOST_MS),
     };
-    request
-        .held
-        .holders
-        .iter()
-        .filter_map(named_peer)
+    let sources: Vec<_> = request.held.holders.iter().filter_map(named_peer).collect();
+    let sole_source = sources.len() == 1;
+    sources
+        .into_iter()
         .map(|source| agentrun_node::subsystems::PeerImport {
             attempt: OperationId::new_create(),
             holder: String::new(),
@@ -419,6 +418,7 @@ fn imports_of(
             manifest,
             root,
             source,
+            sole_source,
             limits: IMPORT_LIMITS,
             deadline_unix_millis: deadline,
         })

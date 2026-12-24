@@ -259,14 +259,24 @@ async fn a_caller_is_admitted_by_the_key_it_proved_and_its_incarnation() {
 
     let member = identity(4);
     admit(&provider.view, &member, "node-d/1");
-    let impostor = PeerClient::new(member, "node-d/2".into(), ClientSettings::default());
+    let started_again =
+        PeerClient::new(member.clone(), "node-d/2".into(), ClientSettings::default());
+    let read = range(&started_again, &peer, digest, 8192, 0, 4096);
+    assert!(
+        matches!(
+            started_again.range(&peer, read, soon()).await,
+            Err(PeerFailure::Busy)
+        ),
+        "a member's next incarnation waits for the view"
+    );
+    let impostor = PeerClient::new(member, "node-x/1".into(), ClientSettings::default());
     let read = range(&impostor, &peer, digest, 8192, 0, 4096);
     assert!(
         matches!(
             impostor.range(&peer, read, soon()).await,
             Err(PeerFailure::Refused { .. })
         ),
-        "a key named as another incarnation is refused"
+        "a key named as another node is refused"
     );
 
     let mut claimed = range(&impostor, &peer, digest, 8192, 0, 4096);
@@ -445,6 +455,64 @@ async fn named_peer_fetches_bring_documents_and_objects_in() {
         .join("hydrated")
         .join(ObjectName::Content(a).to_string());
     assert_eq!(std::fs::read(stored).unwrap(), big);
+}
+
+/// A node that has just started again asks its one source before the source's view names it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_waits_for_its_source_to_know_the_node_and_no_longer_than_its_deadline() {
+    let provider = provider(AdmissionLimits::default()).await;
+    let consumer = identity(11);
+    let client = PeerClient::new(
+        consumer.clone(),
+        "node-k/2".into(),
+        ClientSettings::default(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let imports = PeerImports::new(
+        client,
+        dir.path().join("imports"),
+        Vec::new(),
+        Engine::new(EngineSettings::default()).scheduler().clone(),
+    );
+    let document = br#"{"a":"round"}"#;
+    let digest = digest_of(document);
+    std::fs::write(provider.documents.join(digest.to_string()), document).unwrap();
+    let fetch = |digest: ObjectDigest, bound: u64| {
+        imports.fetch_document(PeerDocumentFetch {
+            holder: "node-k/2".into(),
+            source: NamedPeer {
+                endpoint: provider.server.endpoint().to_string(),
+                instance: "node-a/1".into(),
+                addresses: vec![provider.address],
+            },
+            digest,
+            maximum_bytes: 1 << 20,
+            deadline_unix_millis: agentrun_remote::clock::unix_millis() + bound,
+        })
+    };
+
+    // The view names the node's incarnation from before its restart, and does so past the
+    // deadline.
+    admit(&provider.view, &consumer, "node-k/1");
+    let started = Instant::now();
+    let error = fetch(digest, 700).await.unwrap_err();
+    assert!(error.to_string().contains("busy"), "{error}");
+    assert!(started.elapsed() > Duration::from_millis(300));
+    assert!(started.elapsed() < Duration::from_millis(1_500));
+
+    // It is refreshed while the round asks.
+    let (view, member) = (Arc::clone(&provider.view), consumer.clone());
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        admit(&view, &member, "node-k/2");
+    });
+    let fetched = fetch(digest, 10_000).await.unwrap();
+    assert_eq!(fetched.as_ref(), document);
+
+    // A refusal is not waited out.
+    let started = Instant::now();
+    fetch(digest_of(b"absent"), 10_000).await.unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(5));
 }
 
 #[tokio::test(flavor = "multi_thread")]

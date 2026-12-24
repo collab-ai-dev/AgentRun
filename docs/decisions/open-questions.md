@@ -108,9 +108,10 @@ A start holds the node store's one writer on its answer path (group commit is in
 
 ### Round fetch after a target restart
 
-A target that restarted seconds before a running move can refuse both of a round's chain documents from its source, and the target fetches each round once, so the move fails
-as `target_failed` and the sandbox runs on at the source. **Settled**: one fetch for each round, as built; the move is asked again. **Options not taken**: the target asks again within the
-round's call when the refusal is temporary; the source publishes a round before it asks.
+A target that restarted seconds before a running move failed a round's fetch in about 10 ms, so the move ended as `target_failed`. **Cause**: the source's view of the members trails
+the cell by a refresh, so it does not name the target's new incarnation yet, and the target took the first answer of the one peer it has to ask. **Settled**: that answer is busy, also where the
+view still names the node's incarnation from before its restart, and a read with one peer to ask waits it out until the read's deadline
+([open-questions-mobility.md](open-questions-mobility.md#smaller-readings-of-the-rounds)). **Option not taken**: the source publishes a round before it asks.
 
 ### Control process memory at CPU-sized lanes
 

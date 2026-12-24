@@ -68,7 +68,7 @@ A provider authorizes before it reads metadata or bytes; the request's own claim
 
 | Mode | Selected by | Check |
 |---|---|---|
-| Trusted node membership (default) | No explicit list | The caller key is a current member bound to the exact node incarnation the request names; a key the view does not name, or names with a lapsed entry, is answered busy (the view trails the cluster by a refresh); a key named as another incarnation is refused |
+| Trusted node membership (default) | No explicit list | The caller key is a current member bound to the exact node incarnation the request names; a key the view does not name, or names with a lapsed entry or as another incarnation of the node, is answered busy (the view trails the cluster by a refresh); a key that names itself another node is refused |
 | Endpoint allow list | `remote_block.range_provider.allowed_endpoints` | The caller key is on the list (standalone nodes) |
 
 **The nodes of a cluster trust each other** at this layer: a provider serves only an object it holds complete and pinned under its own name, and that

@@ -1,6 +1,11 @@
 //! Reads from one named peer, with no origin and no discovery: an explicit import of a
 //! handoff's recovery closure, and a running handoff's documents and objects.
 //!
+//! A peer answers busy while its view of the members trails the cell (a node that has just
+//! started again asks it) or its share for this node is spent. Where the read has that one peer to
+//! ask, it asks again until its deadline; an import with another holder to try answers busy at
+//! once. Any other answer ends the read.
+//!
 //! An import is refused before a worker is admitted where its deadline is not ahead or more
 //! than 30 min ahead, its limits are out of range, or its source names no address or more
 //! than 32. Two imports run at once; one past them waits for a worker in arrival order until its
@@ -183,9 +188,13 @@ impl PeerImports {
     ) -> Result<PeerImported> {
         self.bind(request, dir).await?;
         let mut fetched_bytes = 0u64;
-        let root = self
-            .client
-            .root(
+        let busy_until = if request.sole_source {
+            until
+        } else {
+            Instant::now()
+        };
+        let root = while_busy(busy_until, "a closure's root", || {
+            self.client.root(
                 peer,
                 RootRead {
                     version: version(),
@@ -200,8 +209,9 @@ impl PeerImports {
                 },
                 until,
             )
-            .await
-            .map_err(RemoteError::from)?;
+        })
+        .await
+        .map_err(RemoteError::from)?;
         check_root(&root, &request.root, &request.artifact, &request.manifest)?;
         fetched_bytes += root.len() as u64;
         let mut document_bytes = root.len() as u64;
@@ -222,9 +232,8 @@ impl PeerImports {
                     false,
                 ));
             }
-            // An import has other holders, and the origin, to try: a busy answer is its own.
             let document = self
-                .document(peer, &digest, left, until, Instant::now())
+                .document(peer, &digest, left, until, busy_until)
                 .await?;
             fetched_bytes += document.len() as u64;
             document_bytes += document.len() as u64;
@@ -370,7 +379,7 @@ impl PeerImports {
         until: Instant,
         busy_until: Instant,
     ) -> Result<Bytes> {
-        let document = while_busy(busy_until, || {
+        let document = while_busy(busy_until, "a document", || {
             self.client.document(
                 peer,
                 DocumentRead {
@@ -407,17 +416,9 @@ impl PeerImports {
         let _turn = tokio::time::timeout_at(until, Arc::clone(&self.fetches).acquire_owned())
             .await
             .map_err(|_| RemoteError::refused("the fetch's deadline passed", true))?;
-        // A round's fetch has no other holder to try: a provider whose view of the members
-        // trails the cell is asked again for a while.
-        let busy_until = until.min(Instant::now() + BUSY_WAIT_MOST);
-        self.document(
-            &peer,
-            &request.digest,
-            request.maximum_bytes,
-            until,
-            busy_until,
-        )
-        .await
+        // A round's fetch has no other holder to try.
+        self.document(&peer, &request.digest, request.maximum_bytes, until, until)
+            .await
     }
 
     /// Fetches into `store` the objects of `request` it does not hold complete.
@@ -555,39 +556,52 @@ enum Linking {
     None,
 }
 
-/// Links the complete local copy of `object` at `target` under a private name, copying across
-/// filesystems; `false` where the node holds none.
-/// How long an object's range read answered busy waits before it asks again.
-const BUSY_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+/// The first pause of a read answered busy before it asks again.
+const BUSY_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// The longest pause between two asks of a read answered busy.
-const BUSY_PAUSE_MOST: std::time::Duration = std::time::Duration::from_secs(1);
-
-/// How long a round's document read asks again while answered busy: a little over two
-/// refreshes of a provider's view of the members (asked of the cell every 2 s).
-pub(crate) const BUSY_WAIT_MOST: std::time::Duration = std::time::Duration::from_secs(5);
+const BUSY_PAUSE_MOST: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Runs `read` again while the peer answers busy, the pause doubling from [`BUSY_PAUSE`] to
 /// [`BUSY_PAUSE_MOST`], as long as the next ask would start before `until`: a busy answer (the
 /// peer's view of the members trails the cell, or its share for this consumer is spent) can be
-/// answered later. Any other answer is the read's.
-async fn while_busy<T, F, Fut>(until: Instant, mut read: F) -> std::result::Result<T, PeerFailure>
+/// answered later. Any other answer is the read's. A read that met one logs once, with how many.
+async fn while_busy<T, F, Fut>(
+    until: Instant,
+    what: &str,
+    mut read: F,
+) -> std::result::Result<T, PeerFailure>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = std::result::Result<T, PeerFailure>>,
 {
+    let started = Instant::now();
     let mut pause = BUSY_PAUSE;
+    let mut busy = 0u32;
     loop {
-        match read().await {
-            Err(PeerFailure::Busy) if Instant::now() + pause < until => {
-                tokio::time::sleep(pause).await;
-                pause = (pause * 2).min(BUSY_PAUSE_MOST);
-            }
-            answer => return answer,
+        let answer = read().await;
+        let is_busy = matches!(answer, Err(PeerFailure::Busy));
+        busy += u32::from(is_busy);
+        if is_busy && Instant::now() + pause < until {
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(BUSY_PAUSE_MOST);
+            continue;
         }
+        if busy > 0 {
+            tracing::info!(
+                what,
+                busy,
+                waited_ms = started.elapsed().as_millis(),
+                answered = !is_busy,
+                "a peer answered busy"
+            );
+        }
+        return answer;
     }
 }
 
+/// Links the complete local copy of `object` at `target` under a private name, copying across
+/// filesystems; `false` where the node holds none.
 fn link_held(dirs: &[PathBuf], object: &SizedDigest, target: &Path) -> bool {
     let name = ObjectName::Content(object.digest).to_string();
     for dir in dirs {
@@ -627,10 +641,9 @@ async fn fetch_object(
     let mut offset = 0;
     while offset < object.size {
         let length = (object.size - offset).min(PEER_EXTENT);
-        let turn = scheduler.acquire(RequestClass::Fill, 0, false, false).await;
         let span_start = offset / agentrun_remote_reads::CHUNK;
         let span_end = (offset + length).div_ceil(agentrun_remote_reads::CHUNK);
-        let read = RangeRead {
+        let read = || RangeRead {
             version: version(),
             request_id: PeerClient::request_id(),
             artifact_id: String::new(),
@@ -649,19 +662,18 @@ async fn fetch_object(
                 .unwrap_or(u64::MAX),
             priority: RangePriority::Foreground as i32,
         };
-        let bytes = match client.range(peer, read, until).await {
+        // A pause holds no place among the node's requests.
+        let asked = while_busy(until, "an object", || async {
+            let _turn = scheduler.acquire(RequestClass::Fill, 0, false, false).await;
+            client.range(peer, read(), until).await
+        });
+        let bytes = match asked.await {
             Ok(bytes) => bytes,
-            Err(PeerFailure::Busy) => {
-                drop(turn);
-                tokio::time::sleep(BUSY_PAUSE).await;
-                continue;
-            }
             Err(failure) => {
                 let _ = std::fs::remove_file(&staging);
                 return Err(RemoteError::from(failure));
             }
         };
-        drop(turn);
         hasher.update(&bytes);
         let writer = Arc::clone(&file);
         let at = offset;
