@@ -16,6 +16,7 @@ SCRIPTS = os.path.dirname(os.path.abspath(__file__))
 CELL = "managed-cell-acceptance.sh"
 WARM = "managed-cell-warm-acceptance.sh"
 BURST = "managed-cell-burst-acceptance.sh"
+REPLICA = "replica-acceptance.sh"
 
 # What every case starts from. A wait asks a few times and never sleeps.
 COMMON = r"""
@@ -300,6 +301,125 @@ guest() {{ printf '{answer}'; }}
         self.broken(self.burst({"creates": counts(80, 0, 3)}), "failed: expected 0, got 3")
         self.broken(self.burst({"creates": counts(12, 0, 0)}), "only 12 creates")
         self.broken(self.burst({"notes": ["nothing said"]}), "left no report that counts its creates")
+
+    # -- what the delta rounds of a replica carried
+
+    # The guest is a directory here and its writer a process; each committed round copies the
+    # directory, as `carry` does it. The guest comes back from the last copy.
+    ROUNDS = r"""
+id=sbx
+dir="${T}"
+writer_at="--dir /root/replica-writer"
+samples="${T}/samples"
+: > "${samples}"
+mkdir -p "${T}/live/root" "${T}/live/shm" "${T}/back"
+machine="${T}/live"
+base64() { if [[ "$1" == -w0 ]]; then python3 -c 'import base64,sys; print(base64.b64encode(sys.stdin.buffer.read()).decode(), end="")'; else command base64 "$@"; fi; }
+export -f base64
+guest() {
+  local c="${2//\/root\//${machine}/root/}"
+  c="${c//\/dev\/shm\//${machine}/shm/}"
+  bash -c "${c}" 2>> "${T}/guest.log" | sed 's/"cold": false/"cold": true/'
+  return "${PIPESTATUS[0]}"
+}
+sleep() { command sleep 0.05; }
+acc_now_ms() { python3 -c 'import time; print(int(time.time() * 1000))'; }
+carry() { rm -rf "${T}/back/root" "${T}/back/shm"; cp -R "${T}/live/root" "${T}/live/shm" "${T}/back/"; }
+echo 0 > "${T}/round"
+round_of() {
+  local r; r=$(( $(cat "${T}/round") + 1 )); echo "${r}" > "${T}/round"
+  if (( r % 3 == 0 )); then
+    kill -STOP "$(cat "${T}/live/shm/replica-writer.pid")"; carry "$(( r / 3 ))"
+    kill -CONT "$(cat "${T}/live/shm/replica-writer.pid")"
+  fi
+  echo $(( r / 3 + 1 ))
+}
+"""
+    ROUNDS_BODY = r"""
+start_writer "${id}"
+mc_until 1 true
+until sample "${id}" first; do command sleep 0.05; done
+first_copy="${sampled}"
+kill -STOP "$(cat "${T}/live/shm/replica-writer.pid")"; cp -R "${T}/live/root" "${T}/live/shm" "${T}/back/"
+kill -CONT "$(cat "${T}/live/shm/replica-writer.pid")"
+sample "${id}" first; first_copy="${sampled}"
+command sleep 0.3
+watch_rounds "${id}" 4 60 || acc_fail "the rounds were not seen"
+[[ "${last_round}" == 5 ]] || acc_fail "the last round reads ${last_round}"
+command sleep 0.3
+sample "${id}" seen
+machine="${T}/back"
+judge_writer "${id}" "${first_copy}" "${floor}"
+"""
+
+    def rounds(self, broken=""):
+        names = ["start_writer", "signal_writer", "sample", "watch_rounds", "judge_writer"]
+        return self.verdicts(REPLICA, names, self.ROUNDS + broken, self.ROUNDS_BODY)
+
+    def test_a_replica_whose_delta_rounds_carry_nothing_does_not_pass(self):
+        self.sound(self.rounds())
+        # Every round is committed, and the replica stays the first full copy.
+        self.broken(self.rounds("carry() { :; }"), "no delta round was exercised")
+        # The first delta is carried and those after it are not.
+        self.broken(
+            self.rounds('eval "whole_$(declare -f carry)"; carry() { (( $1 > 1 )) || whole_carry; }'),
+            "the guest lost more than its last round",
+        )
+        # The disk's delta is carried and the memory's is not.
+        disk_only = 'carry() { rm -rf "${T}/back/root"; cp -R "${T}/live/root" "${T}/back/"; }'
+        self.broken(self.rounds(disk_only), "blocks in its memory are wrong")
+
+    # -- the processes of a lost host
+
+    LOST = r"""
+dir="${T}"
+mkdir -p "${T}/node/vms/vm-1" "${T}/node/memory-backings/sbx-1" "${T}/node/root-backings/sbx-1" "${T}/node/root-backings/sbx-0"
+start_ticks() { kill -0 "$1" 2>/dev/null && [[ "$(ps -o stat= -p "$1")" != Z* ]] && echo 77; }
+for name in vmm pager block other; do
+  /bin/sleep 60 > /dev/null 2>&1 & echo $! > "${T}/${name}"
+  disown
+done
+printf '{"pid":%s,"process_start_ticks":77}' "$(cat "${T}/vmm")" > "${T}/node/vms/vm-1/owner.json"
+printf '{"pid":%s,"start_time":77}' "$(cat "${T}/pager")" > "${T}/node/memory-backings/sbx-1/pager.owner.json"
+printf '{"pid":%s,"start_time":77}' "$(cat "${T}/block")" > "${T}/node/root-backings/sbx-1/owner.json"
+printf '{"pid":%s,"start_time":76}' "$(cat "${T}/other")" > "${T}/node/root-backings/sbx-0/owner.json"
+printf 'torn' > "${T}/node/vms/vm-1/torn.json"
+"""
+
+    def lost(self, broken="", body=""):
+        try:
+            return self.verdicts(REPLICA, ["recorded", "end_recorded"], self.LOST + broken, 'end_recorded "${T}/node"\n' + body)
+        finally:
+            for name in ("vmm", "pager", "block", "other"):
+                with open(os.path.join(self.dir.name, name)) as handle:
+                    subprocess.run(["kill", "-KILL", handle.read().strip()], capture_output=True, check=False)
+
+    def test_a_lost_host_leaves_no_process_and_no_other_process_is_ended(self):
+        gone = 'for name in vmm pager block; do check "the ${name} is gone" eval "! start_ticks $(cat "${T}/${name}")"; done\n'
+        spared = 'check "a pid that another process has by now is left alone" start_ticks "$(cat "${T}/other")" > /dev/null\n'
+        self.sound(self.lost(body=gone + spared + 'check "three were ended" test "$(wc -l < "${T}/ended" | tr -d " ")" = 3'))
+        survives = 'sleep() { :; }\nkill() { [[ "$1" == -KILL && "$2" == "$(cat "${T}/pager")" ]] || builtin kill "$@"; }'
+        self.broken(self.lost(survives), "processes of the lost node run on")
+
+    def test_a_stopped_control_process_goes_on_however_the_drill_ends(self):
+        with open(os.path.join(SCRIPTS, REPLICA)) as handle:
+            text = handle.read()
+        trap = "trap continue_stopped EXIT"
+        self.assertIn(f"\n{trap}\n", text)
+        for ending in ("exit 1", "kill -TERM $$; :", ":"):
+            for armed in (True, False):
+                process = subprocess.Popen(["/bin/sleep", "60"])
+                try:
+                    script = "\n".join(
+                        ['stopped_pid=""', function(REPLICA, "continue_stopped"), trap if armed else ":", "trap 'exit 143' TERM"]
+                        + [f"kill -STOP {process.pid}", f"stopped_pid={process.pid}", ending]
+                    )
+                    subprocess.run(["bash", "-c", script], capture_output=True, check=False)
+                    state = subprocess.run(["ps", "-o", "stat=", "-p", str(process.pid)], capture_output=True, text=True, check=False).stdout
+                    self.assertEqual(state.startswith("T"), not armed, (ending, armed, state))
+                finally:
+                    process.kill()
+                    process.wait()
 
 
 if __name__ == "__main__":

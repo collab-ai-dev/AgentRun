@@ -39,7 +39,7 @@ A scenario passes only on the host its release names, recorded as [test-strategy
 |---|---|
 | Paused and running migration | Each step interrupted on either side: the sandbox ends on exactly one node, or rolls back |
 | Evacuation | A drained node empties within its deadline; failures are named |
-| Host loss | A withdrawn host's replicated sandboxes restore elsewhere; nothing restores for a node that is only silent |
+| Host loss | A withdrawn host's replicated sandboxes restore elsewhere with what their last delta round held, on disk and in memory, and not only with the first full copy; nothing restores for a node that is only silent |
 | Cloud Hypervisor, PVM | The R1 scenarios each backend admits |
 
 ## R4: other guests and the sentry
