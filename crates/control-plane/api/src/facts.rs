@@ -207,7 +207,7 @@ impl std::fmt::Debug for FactPlane {
 }
 
 /// The hint of a roster entry's state.
-fn hint_of(state: u8) -> HintState {
+pub(crate) fn hint_of(state: u8) -> HintState {
     match state {
         // Creating, restoring, resuming.
         1 | 2 | 7 => HintState::Restoring,

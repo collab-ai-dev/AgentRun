@@ -203,11 +203,18 @@ pub fn entry_of(node: &NodeEntry, record: &NodeSandboxRecord) -> Option<Entry> {
         NodeSandboxLifecycle::PausedLocalReady | NodeSandboxLifecycle::Archiving => {
             HintState::Paused
         }
-        NodeSandboxLifecycle::CreatingFromArtifact | NodeSandboxLifecycle::Resuming => {
-            HintState::Restoring
-        }
+        // A guest that still boots takes no more traffic than one whose memory still loads.
+        NodeSandboxLifecycle::Creating
+        | NodeSandboxLifecycle::CreatingFromArtifact
+        | NodeSandboxLifecycle::Resuming => HintState::Restoring,
+        NodeSandboxLifecycle::Running
+        | NodeSandboxLifecycle::Snapshotting
+        | NodeSandboxLifecycle::Pausing
+        | NodeSandboxLifecycle::Forking
+        | NodeSandboxLifecycle::RollingBack
+        | NodeSandboxLifecycle::Killing
+        | NodeSandboxLifecycle::Quarantined => HintState::Running,
         NodeSandboxLifecycle::TerminalLocal | NodeSandboxLifecycle::Warm => return None,
-        _ => HintState::Running,
     };
     Some(Entry {
         sandbox_id: record.sandbox_id.clone(),

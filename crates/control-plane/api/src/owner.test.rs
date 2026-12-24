@@ -176,6 +176,41 @@ fn code(error: ApiError) -> PublicCode {
     error.public_code(OperationKind::Other)
 }
 
+/// A read of a node's record and its roster write the same key: whichever speaks last, the
+/// directory says one thing of a state.
+#[test]
+fn a_record_and_a_roster_say_the_same_of_each_state() {
+    use NodeSandboxLifecycle as S;
+    let f = fixture(true);
+    let view = f.owner.nodes().view();
+    let instance = agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1));
+    let node = view.incarnation("nodea", &instance).unwrap();
+    let mut record = record(ID, "nodea", instance);
+    for (state, number) in [
+        (S::Creating, 1),
+        (S::CreatingFromArtifact, 2),
+        (S::Running, 3),
+        (S::Snapshotting, 4),
+        (S::Pausing, 5),
+        (S::PausedLocalReady, 6),
+        (S::Resuming, 7),
+        (S::Forking, 8),
+        (S::RollingBack, 9),
+        (S::Killing, 10),
+        (S::Archiving, 11),
+        (S::Quarantined, 13),
+    ] {
+        record.state = state;
+        let read = entry_of(node, &record).unwrap().state;
+        assert_eq!(read, crate::facts::hint_of(number), "{state:?}");
+    }
+    // Neither a run that ended nor stock that nobody took is anybody's sandbox to route to.
+    for state in [S::TerminalLocal, S::Warm] {
+        record.state = state;
+        assert!(entry_of(node, &record).is_none(), "{state:?}");
+    }
+}
+
 #[tokio::test]
 async fn another_tenant_s_sandbox_is_absent() {
     let f = fixture(true);
