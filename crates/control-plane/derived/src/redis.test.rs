@@ -145,21 +145,41 @@ async fn the_quota_scripts_count_as_the_memory_backend_does() {
         }};
     }
     assert_eq!(
-        same!(acquire("t1", 1, 1)),
+        same!(acquire("t1", 1, 1, 1, 0)),
         crate::Acquire::Granted { used: 1 }
     );
     assert_eq!(
-        same!(acquire("t1", 1, 1)),
+        same!(acquire("t1", 1, 1, 1, 0)),
         crate::Acquire::Granted { used: 2 }
     );
-    assert_eq!(same!(acquire("t1", 1, 1)), crate::Acquire::Full);
-    assert_eq!(same!(release("t1")), 1);
-    assert_eq!(same!(release("t2")), 0);
-    assert!(same!(reconcile(&counts(7), 3, lease_until)));
-    assert!(!same!(reconcile(&counts(1), 2, lease_until)));
-    assert!(!same!(reconcile(&counts(1), 4, local_now_ms() + 1_000)));
+    assert_eq!(same!(acquire("t1", 1, 1, 1, 0)), crate::Acquire::Full);
+    assert_eq!(same!(give_back("t1", 1)), 1);
+    assert_eq!(same!(give_back("t2", 1)), 0);
+    assert!(same!(reconcile(&counts(7), 3, lease_until, 60_000)));
+    assert!(!same!(reconcile(&counts(1), 2, lease_until, 60_000)));
+    assert!(!same!(reconcile(
+        &counts(1),
+        4,
+        local_now_ms() + 1_000,
+        60_000
+    )));
     assert_eq!(
-        same!(acquire("t1", 9, 0)),
+        same!(acquire("t1", 9, 0, 1, 0)),
         crate::Acquire::Granted { used: 8 }
     );
+    // All or none, and what is owed goes back first.
+    assert_eq!(same!(acquire("t1", 9, 0, 2, 0)), crate::Acquire::Full);
+    assert_eq!(
+        same!(acquire("t1", 9, 0, 2, 1)),
+        crate::Acquire::Granted { used: 9 }
+    );
+    assert_eq!(same!(give_back("t1", 4)), 5);
+    // A count believed for no time is one nobody corrects.
+    assert!(same!(reconcile(&counts(7), 5, lease_until, -1)));
+    assert_eq!(same!(acquire("t1", 7, 0, 1, 0)), crate::Acquire::Uncounted);
+    // Many tenants take one round trip each 256, whatever the server knows of the script.
+    let many: std::collections::BTreeMap<String, u64> =
+        (0..300).map(|n| (format!("m{n}"), n)).collect();
+    assert!(same!(reconcile(&many, 5, lease_until, 60_000)));
+    assert_eq!(same!(give_back("m299", 1)), 298);
 }

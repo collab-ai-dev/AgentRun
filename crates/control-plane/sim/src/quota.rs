@@ -76,8 +76,12 @@ impl QuotaSink for SimQuotaSink {
         counts: &BTreeMap<String, u64>,
         fence: u64,
         lease_until_ms: i64,
+        trusted_ms: i64,
     ) -> agentrun_cp_derived::Result<bool> {
-        let answer = self.counter.reconcile(counts, fence, lease_until_ms).await;
+        let answer = self
+            .counter
+            .reconcile(counts, fence, lease_until_ms, trusted_ms)
+            .await;
         self.log.record(Reconcile {
             at_ms: self.clock.now_i64(),
             fence,

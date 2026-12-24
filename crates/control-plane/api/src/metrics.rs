@@ -92,8 +92,11 @@ pub struct ApiMetrics {
     pub node_answers_refused_total: Counter<NodeAnswerLabel, { NodeAnswerLabel::CARDINALITY }>,
     /// Stray sandboxes this replica was to kill, by how that ended.
     pub strays_total: Counter<StrayEndLabel, { StrayEndLabel::CARDINALITY }>,
-    /// Quota charges of ended creates left to the reconcile, since too many waited.
+    /// Quota charges left to the reconcile: too many ended creates waited, or the derived state did
+    /// not take them back.
     pub quota_charges_left_total: Counter,
+    /// Acquires that met a full quota counter nobody had corrected in time.
+    pub quota_uncounted_total: Counter,
 }
 
 /// The process's API server families.

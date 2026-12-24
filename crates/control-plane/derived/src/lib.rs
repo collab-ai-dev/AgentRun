@@ -5,7 +5,7 @@
 //! - [`local_view`]: each replica's copy-on-write view of the directory, read without a lock.
 //! - [`writer`]: the directory writer's coalescing, bounded queue.
 //! - [`deadlines`]: the reap owner's fenced mirror of every incarnation's deadlines, read fail-closed.
-//! - [`quota`]: each tenant's approximate quota counter: acquired and adjusted by API servers,
+//! - [`quota`]: each tenant's approximate quota counter: charged and given back by API servers,
 //!   overwritten under the tenure's fence by the reap owner.
 //! - [`backend`]: the client behind a trait, with an in-memory implementation; the Redis one is
 //!   built with the `redis` feature.
@@ -24,7 +24,7 @@ pub mod redis;
 pub mod state;
 pub mod writer;
 
-pub use backend::{DerivedBackend, MemoryBackend, QuotaRecord};
+pub use backend::{DerivedBackend, MemoryBackend, QuotaAnswer, QuotaAsk, QuotaRecord, QuotaRound};
 pub use config::DerivedConfig;
 pub use deadlines::{DeadlineEntry, DeadlineMirror, DeadlineView};
 pub use directory::{Answer, Change, Entry, HintState, Owner, Version, Warm};

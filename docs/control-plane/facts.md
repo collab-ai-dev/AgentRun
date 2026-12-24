@@ -135,7 +135,9 @@ Only the reap tenure holder reconciles approximate quota. Each round:
 
 4. Count unique sandboxes per tenant from the anchor table: every sandbox in the live rosters, plus archived anchors, less deleted anchors.
 
-5. Write each approximate tenant's count to Redis under the tenure fence.
+5. Write the count of **every** tenant with an approximate quota to Redis under the tenure fence, zeros included. A tenant whose
+sandboxes all ended between two rounds appears in no roster, and its counter is what refuses its next create. The tenants come from
+the policy snapshot: without one, nothing is written. A round trip carries 256 counters, and one that fails is sent once more.
 
 A node admitted and not live holds nothing, so its tenants' quota is released at the next round. An anchor whose tenant differs from the tenant its sandbox ID encodes
 fails the whole round.

@@ -1091,7 +1091,14 @@ impl CreateBoundary {
                                 )
                                 .await
                             {
-                                Ok(answer) => kill_outcome(answer.body.outcome),
+                                Ok(answer) => {
+                                    // A stock sandbox holds the charge of its build.
+                                    if answer.body.outcome == internal::NodeWarmKillOutcome::Killed
+                                    {
+                                        self.quota.ended(sandbox, &caller.policy);
+                                    }
+                                    kill_outcome(answer.body.outcome)
+                                }
                                 Err(_) => internal::WarmStockKillOutcome::Unavailable,
                             }
                         }

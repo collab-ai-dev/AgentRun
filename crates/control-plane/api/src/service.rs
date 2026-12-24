@@ -34,6 +34,7 @@ use crate::error::{ApiError, Result};
 use crate::nodes::{self, NodeAnswer, NodeClient, NodeEntry, NodeTable};
 use crate::owner::{OwnerResolution, Resolved};
 use crate::policy::{PolicyHolder, TenantCaller};
+use crate::quota::{Charge, QuotaGate};
 use crate::store::{StoreClient, encode};
 use crate::targets::{self, Memory, Restore, Room};
 use crate::tickets::TicketIssue;
@@ -192,6 +193,7 @@ pub struct ApiService {
     client: Arc<NodeClient>,
     store: Arc<StoreClient>,
     create: Arc<CreateBoundary>,
+    quota: Arc<QuotaGate>,
     tickets: Arc<TicketIssue>,
     policies: Option<Arc<PolicyHolder>>,
     clock: Arc<dyn Clock>,
@@ -421,6 +423,7 @@ impl ApiService {
         client: Arc<NodeClient>,
         store: Arc<StoreClient>,
         create: Arc<CreateBoundary>,
+        quota: Arc<QuotaGate>,
         tickets: Arc<TicketIssue>,
         clock: Arc<dyn Clock>,
         list: ListSettings,
@@ -431,6 +434,7 @@ impl ApiService {
             client,
             store,
             create,
+            quota,
             tickets,
             policies: None,
             clock,
@@ -712,7 +716,11 @@ impl ApiService {
         let resolved = self.owner.resolve(caller.tenant, sandbox).await;
         let node = match resolved {
             Ok(Resolved::Archived(anchor)) => {
-                return self.delete_archived(&anchor, operation).await;
+                let reply = self.delete_archived(&anchor, operation).await?;
+                if !reply.replayed {
+                    self.quota.ended(sandbox, &caller.policy);
+                }
+                return Ok(reply);
             }
             Ok(Resolved::Node { node, .. }) => node,
             Err(error)
@@ -743,6 +751,9 @@ impl ApiService {
         }
         if let Some(entry) = crate::owner::entry_of(&node, &record) {
             self.owner.forget(&sandbox, entry.version);
+        }
+        if !answer.replayed {
+            self.quota.ended(sandbox, &caller.policy);
         }
         Ok(Reply {
             status: StatusCode::OK,
@@ -1238,7 +1249,10 @@ impl ApiService {
             .create
             .network_authority(caller.tenant, &caller.policy)
             .await?;
-        let (view, created) = self
+        let charge = self
+            .charge_children(caller, operation, children.iter())
+            .await?;
+        let asked = self
             .store
             .create_operation(&internal::OperationCreateRequest {
                 operation_id: uuid_of(operation),
@@ -1275,12 +1289,43 @@ impl ApiService {
                 children,
                 deadline: operation_deadline(self, FORK_LIFETIME_MS),
             })
-            .await?;
+            .await;
+        // The children of an operation the store holds have the charge, and so may those of one it
+        // did not answer about.
+        if !matches!(&asked, Ok((_, true)) | Err(ApiError::Unreachable { .. })) {
+            self.quota.release(charge);
+        }
+        let (view, created) = asked?;
         Ok(Reply {
             status: StatusCode::ACCEPTED,
             body: convert::operation(&view)?,
             replayed: !created,
         })
+    }
+
+    /// Takes a charge of the tenant's quota for each of `children` that has a node to start on. A
+    /// retry of a fork the store holds takes none, whatever the tenant holds now.
+    async fn charge_children(
+        &self,
+        caller: &TenantCaller,
+        operation: OperationId,
+        children: impl Iterator<Item = &internal::InternalOperationChild>,
+    ) -> Result<Charge> {
+        let starting = children
+            .filter(|child| child.state == internal::OperationChildState::Pending)
+            .count() as u64;
+        let refused = match self
+            .quota
+            .acquire(caller.tenant, &caller.policy, starting)
+            .await
+        {
+            Ok(charge) => return Ok(charge),
+            Err(refused) => refused,
+        };
+        match self.store.operation(uuid_of(operation)).await? {
+            Some(_) => Ok(Charge::Nothing),
+            None => Err(refused),
+        }
     }
 
     /// Replaces a running sandbox's VM with a restore of one of its own ready checkpoints, on

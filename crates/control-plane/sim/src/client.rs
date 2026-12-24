@@ -507,6 +507,8 @@ impl Simulation {
             tenant.id.as_str(),
             tenant.quota.limit,
             tenant.quota.margin,
+            1,
+            0,
         ));
         drop(_guard);
         match acquired {
@@ -518,7 +520,7 @@ impl Simulation {
                 self.stats.quota_full += 1;
                 Err(PublicCode::QuotaExceeded.answer())
             }
-            Some(Err(_)) | None => {
+            Some(Ok(Acquire::Uncounted) | Err(_)) | None => {
                 self.stats.quota_unanswered += 1;
                 match tenant.quota.unavailable() {
                     QuotaDecision::Admit => Ok(Charge::Nothing),
@@ -552,7 +554,7 @@ impl Simulation {
         }
         let tenant = self.tenants[t].id;
         let _guard = self.runtime.enter();
-        let released = poll_once(self.quota.release(tenant.as_str()));
+        let released = poll_once(self.quota.give_back(tenant.as_str(), 1));
         if !matches!(released, Some(Ok(_))) {
             self.stats.quota_release_failed += 1;
         }

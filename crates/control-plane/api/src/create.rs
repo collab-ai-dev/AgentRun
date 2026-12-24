@@ -606,14 +606,14 @@ impl CreateBoundary {
             kind,
         };
         let runs_for = place.not_after.0.saturating_sub(self.clock.unix_ms());
-        let charge = Charged::new(
+        let mut charge = Charged::new(
             Arc::clone(&self.quota),
             Arc::clone(&self.placer),
             operation,
             tokio::time::Instant::now()
                 + Duration::from_millis(runs_for)
                 + self.settings.clock_skew_allowance,
-            self.quota.acquire(caller.tenant, &caller.policy).await?,
+            self.quota.acquire(caller.tenant, &caller.policy, 1).await?,
         );
         let wait = Duration::from_millis(timeout_ms.saturating_sub(spent_ms));
         let why = match self.placer.place(place, wait).await {
@@ -625,7 +625,7 @@ impl CreateBoundary {
             }
             Ok(placed) if placed.born == Born::Stock => {
                 // The build of the stock holds its quota.
-                charge.give_back().await;
+                charge.give_back();
                 let sandbox = self.ready(caller, placed, public::ServedFrom::Warm)?;
                 if let Some((profile, plan)) = &plan {
                     self.offer_taken(caller, profile, plan, operation);
@@ -639,10 +639,12 @@ impl CreateBoundary {
             }
             Err(why) => why,
         };
-        if why.leaves_no_sandbox() {
-            charge.give_back().await;
-        }
         let attempts = self.attempt_ids(caller.tenant, operation, &why);
+        if why.leaves_no_sandbox() {
+            charge.give_back();
+        } else {
+            charge.failed(&attempts);
+        }
         tracing::info!(%operation, reason = ?why.reason, attempts = why.attempts.len(), "a create was not placed");
         Err(refusal(&why.reason).with_sandbox_ids(attempts))
     }

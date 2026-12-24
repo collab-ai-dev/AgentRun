@@ -39,6 +39,50 @@ pub struct QuotaRecord {
     pub fence: u64,
 }
 
+/// How long a quota counter lives after the last write to it, in seconds. One that nobody has
+/// touched for so long counts nothing that runs.
+pub const QUOTA_KEY_TTL_SECS: i64 = 3_600;
+
+/// How long a counter that starts with a charge is believed before a reconcile has counted it, in
+/// milliseconds.
+pub const QUOTA_FIRST_TRUST_MS: i64 = 60_000;
+
+/// What an acquire asks of a quota counter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuotaAsk {
+    /// The most the counter may hold after it.
+    pub ceiling: u64,
+    /// The charges it takes, all or none.
+    pub charges: u64,
+    /// The charges the caller still owes the counter, given back first.
+    pub returned: u64,
+}
+
+/// What a quota counter answers an acquire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuotaAnswer {
+    /// The charges are taken; the counter now holds so many.
+    Charged(u64),
+    /// The counter has no room for them.
+    Full,
+    /// The counter has no room by a count nobody has corrected in time, so it may hold sandboxes
+    /// that ended long ago.
+    Uncounted,
+}
+
+/// One round of overwrites of the quota counters, by the holder of the reap tenure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuotaRound {
+    /// The tenure's fence: a counter that holds a newer one is not written.
+    pub fence: u64,
+    /// The end of the tenure, by the store's clock.
+    pub lease_until_ms: i64,
+    /// Nothing is written this close to the end of the tenure.
+    pub margin_ms: i64,
+    /// How long the written counts are believed.
+    pub trusted_ms: i64,
+}
+
 /// What the derived state asks of its store.
 pub trait DerivedBackend: Send + Sync + 'static {
     /// Publishes a directory entry under `key`, renewing the key's life for `ttl_secs`.
@@ -72,27 +116,23 @@ pub trait DerivedBackend: Send + Sync + 'static {
         key: &str,
     ) -> impl Future<Output = Result<Vec<(String, String)>>> + Send;
 
-    /// Charges one sandbox to the quota counter under `key` while it holds fewer than
-    /// `ceiling`; answers the count after the charge, or `None` when the counter is full.
+    /// Takes charges from the quota counter under `key`, or tells why it has none.
     fn quota_acquire(
         &self,
         key: &str,
-        ceiling: u64,
-    ) -> impl Future<Output = Result<Option<u64>>> + Send;
+        ask: QuotaAsk,
+    ) -> impl Future<Output = Result<QuotaAnswer>> + Send;
 
-    /// Moves the counter under `key` by `delta`, never below zero; answers the count after.
-    fn quota_adjust(&self, key: &str, delta: i64) -> impl Future<Output = Result<u64>> + Send;
+    /// Gives `charges` back to the counter under `key`, never below zero; answers the count after.
+    fn quota_return(&self, key: &str, charges: u64) -> impl Future<Output = Result<u64>> + Send;
 
-    /// Overwrites the counter under `key` with `used` under `fence`: refused (`false`) when the
-    /// counter holds a newer fence, or the store's clock is within `margin_ms` of
-    /// `lease_until_ms`.
-    fn quota_reconcile(
+    /// Overwrites each counter of `counts` (a key and its count) as `round` says, in one round
+    /// trip. `false` when one was refused: the counter holds a newer fence, or the tenure is too
+    /// near its end.
+    fn quota_overwrite(
         &self,
-        key: &str,
-        used: u64,
-        fence: u64,
-        lease_until_ms: i64,
-        margin_ms: i64,
+        counts: &[(String, u64)],
+        round: QuotaRound,
     ) -> impl Future<Output = Result<bool>> + Send;
 
     /// The store's clock in Unix milliseconds.
@@ -103,7 +143,34 @@ pub trait DerivedBackend: Send + Sync + 'static {
 struct Stored {
     entries: AHashMap<String, (Entry, i64)>,
     deadlines: AHashMap<String, AHashMap<String, String>>,
-    quotas: AHashMap<String, QuotaRecord>,
+    quotas: AHashMap<String, Counter>,
+}
+
+/// A quota counter as the store holds it.
+#[derive(Clone, Copy, Debug, Default)]
+struct Counter {
+    record: QuotaRecord,
+    /// Its count is believed until then.
+    trusted_until_ms: i64,
+    /// It leaves the store then.
+    expires_at_ms: i64,
+}
+
+impl Stored {
+    /// The counter under `key`; one that is absent or past its life starts at zero, believed for
+    /// the first while.
+    fn counter(&mut self, key: &str, now: i64) -> &mut Counter {
+        let new = Counter {
+            trusted_until_ms: now + QUOTA_FIRST_TRUST_MS,
+            expires_at_ms: now + QUOTA_KEY_TTL_SECS * 1_000,
+            ..Counter::default()
+        };
+        let counter = self.quotas.entry(key.to_owned()).or_insert(new);
+        if counter.expires_at_ms <= now {
+            *counter = new;
+        }
+        counter
+    }
 }
 
 /// The derived state in one replica's memory: the same rules as the Redis scripts.
@@ -157,7 +224,13 @@ impl MemoryBackend {
 
     /// The quota counter under `key`, as a reconcile or an acquire left it.
     pub fn quota(&self, key: &str) -> Option<QuotaRecord> {
-        self.stored.lock().quotas.get(key).copied()
+        let now = self.clock.load(Ordering::SeqCst);
+        self.stored
+            .lock()
+            .quotas
+            .get(key)
+            .filter(|counter| counter.expires_at_ms > now)
+            .map(|counter| counter.record)
     }
 
     fn gate(&self) -> Result<()> {
@@ -263,42 +336,64 @@ impl DerivedBackend for MemoryBackend {
         Ok(out)
     }
 
-    async fn quota_acquire(&self, key: &str, ceiling: u64) -> Result<Option<u64>> {
-        self.gate()?;
-        let mut stored = self.stored.lock();
-        let record = stored.quotas.entry(key.to_owned()).or_default();
-        if record.used >= ceiling {
-            return Ok(None);
-        }
-        record.used += 1;
-        Ok(Some(record.used))
-    }
-
-    async fn quota_adjust(&self, key: &str, delta: i64) -> Result<u64> {
-        self.gate()?;
-        let mut stored = self.stored.lock();
-        let record = stored.quotas.entry(key.to_owned()).or_default();
-        record.used = record.used.saturating_add_signed(delta);
-        Ok(record.used)
-    }
-
-    async fn quota_reconcile(
-        &self,
-        key: &str,
-        used: u64,
-        fence: u64,
-        lease_until_ms: i64,
-        margin_ms: i64,
-    ) -> Result<bool> {
+    async fn quota_acquire(&self, key: &str, ask: QuotaAsk) -> Result<QuotaAnswer> {
         self.gate()?;
         let now = self.clock.load(Ordering::SeqCst);
         let mut stored = self.stored.lock();
-        let record = stored.quotas.entry(key.to_owned()).or_default();
-        if fence < record.fence || lease_until_ms.saturating_sub(now) < margin_ms {
+        let counter = stored.counter(key, now);
+        let used = counter.record.used.saturating_sub(ask.returned);
+        counter.record.used = used;
+        counter.expires_at_ms = now + QUOTA_KEY_TTL_SECS * 1_000;
+        if used + ask.charges <= ask.ceiling {
+            counter.record.used = used + ask.charges;
+            return Ok(QuotaAnswer::Charged(counter.record.used));
+        }
+        Ok(if now > counter.trusted_until_ms {
+            QuotaAnswer::Uncounted
+        } else {
+            QuotaAnswer::Full
+        })
+    }
+
+    async fn quota_return(&self, key: &str, charges: u64) -> Result<u64> {
+        self.gate()?;
+        let now = self.clock.load(Ordering::SeqCst);
+        let mut stored = self.stored.lock();
+        let Some(counter) = stored
+            .quotas
+            .get_mut(key)
+            .filter(|counter| counter.expires_at_ms > now)
+        else {
+            return Ok(0);
+        };
+        counter.record.used = counter.record.used.saturating_sub(charges);
+        Ok(counter.record.used)
+    }
+
+    async fn quota_overwrite(&self, counts: &[(String, u64)], round: QuotaRound) -> Result<bool> {
+        self.gate()?;
+        let now = self.clock.load(Ordering::SeqCst);
+        if round.lease_until_ms.saturating_sub(now) < round.margin_ms {
             return Ok(false);
         }
-        *record = QuotaRecord { used, fence };
-        Ok(true)
+        let mut stored = self.stored.lock();
+        let mut applied = true;
+        for (key, used) in counts {
+            let counter = stored.counter(key, now);
+            if round.fence < counter.record.fence {
+                applied = false;
+                continue;
+            }
+            *counter = Counter {
+                record: QuotaRecord {
+                    used: *used,
+                    fence: round.fence,
+                },
+                trusted_until_ms: now + round.trusted_ms,
+                expires_at_ms: now + QUOTA_KEY_TTL_SECS * 1_000,
+            };
+        }
+        Ok(applied)
     }
 
     async fn now_ms(&self) -> Result<i64> {

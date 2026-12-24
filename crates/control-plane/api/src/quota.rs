@@ -1,26 +1,35 @@
-//! The approximate quota at the create boundary.
+//! The approximate quota where sandboxes start and end.
 //!
-//! A create of a tenant whose policy names an `approx` quota acquires one charge in the derived
-//! state before it is queued, while the tenant holds fewer than `quota_limit` plus `quota_margin`;
-//! a full counter answers `429 quota_exceeded`. A placed create keeps its charge. Any other gives
-//! it back: at once where it left no sandbox for sure, else ([`Charged`]) once what became of
-//! every attempt is known, or no node may start one any more. The reap tenure holder's reconcile,
-//! which counts what the nodes hold, is what corrects a replica that ended before it could.
+//! A create of a tenant whose policy names an `approx` quota takes one charge in the derived state
+//! before it is queued, and a fork one for each child it will start, all or none, while the tenant
+//! stays within `quota_limit` plus `quota_margin`; a full counter answers `429 quota_exceeded`. A
+//! placed create keeps its charge. Any other gives it back: at once where it left no sandbox for
+//! sure, else ([`Charged`]) once what became of every attempt is known, or no node may start one
+//! any more. A kill gives back the charge of the run it ended, unless it ends what a failed create
+//! left here, whose charge went back with the create.
 //!
-//! When the derived state does not answer, the tenant's `redis_degrade` decides: `fail_closed`
-//! refuses `503`; `local_rate_limit` admits from a token bucket in this replica
-//! (`local_bucket_capacity`, refilled at `local_refill_per_second`), and an empty bucket answers
-//! `quota_exceeded`.
+//! No caller waits for a charge that goes back: [`QuotaGate::run`] adds up what each tenant's
+//! counter is owed and sends it, and an acquire takes along what its tenant is owed, so a caller
+//! that ends a sandbox to start another finds the room. What is lost on the way, and every sandbox
+//! that ended without a kill, is corrected by the reap tenure holder's reconcile, which counts
+//! what the nodes hold.
+//!
+//! When the derived state does not answer, or answers with a full counter nobody corrected in
+//! time, the tenant's `redis_degrade` decides: `fail_closed` refuses `503`; `local_rate_limit`
+//! admits from a token bucket in this replica (`local_bucket_capacity`, refilled at
+//! `local_refill_per_second`), and an empty bucket answers `quota_exceeded`.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use agentrun_cp_derived::{Acquire, QuotaCounter};
 use agentrun_error::{Condition, PublicCode};
-use agentrun_identity::{OperationId, TenantId};
+use agentrun_identity::{OperationId, SandboxId, TenantId};
 use agentrun_internal_api::models::{QuotaMode, RedisDegradeMode, TenantPolicy};
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use parking_lot::Mutex;
+use tokio::sync::Notify;
 
 use crate::clock::Clock;
 use crate::derived::AnyBackend;
@@ -36,9 +45,21 @@ const NANOS_PER_SEC: f64 = 1_000_000_000.0;
 pub enum Charge {
     /// Nothing: the tenant has no approximate quota, or a degraded admit took a local token.
     Nothing,
-    /// One charge in the tenant's counter.
-    Held(TenantId),
+    /// Charges in the tenant's counter.
+    Held {
+        /// Whose counter.
+        tenant: TenantId,
+        /// How many.
+        charges: u64,
+    },
 }
+
+/// The sandbox IDs of failed creates a replica remembers, the newest: a tenant that ends one of
+/// them gets no second charge back.
+const REFUNDED: usize = 4_096;
+
+/// The tenants a round of give-backs tells the derived state of at once.
+const AT_ONCE: usize = 16;
 
 /// The charges of ended creates that may wait at once for what became of their attempts. Past
 /// it, a charge is left to the reconcile.
@@ -56,6 +77,8 @@ pub struct Charged {
     /// From then on no node may start the create.
     until: tokio::time::Instant,
     charge: Charge,
+    /// What the create may have left at the nodes.
+    attempts: Vec<SandboxId>,
 }
 
 impl Charged {
@@ -73,7 +96,14 @@ impl Charged {
             operation,
             until,
             charge,
+            attempts: Vec::new(),
         }
+    }
+
+    /// The create failed and may have left `attempts`, which its caller is told to delete: such a
+    /// delete gives nothing back, since this charge goes back for all of them.
+    pub fn failed(&mut self, attempts: &[SandboxId]) {
+        self.attempts = attempts.to_vec();
     }
 
     /// The create is placed: its sandbox holds the charge.
@@ -81,15 +111,10 @@ impl Charged {
         self.charge = Charge::Nothing;
     }
 
-    /// The create left no sandbox for sure, or its sandbox holds a charge of its own. It goes
-    /// back though this wait is cut short.
-    pub async fn give_back(mut self) {
+    /// The create left no sandbox for sure, or its sandbox holds a charge of its own.
+    pub fn give_back(mut self) {
         let charge = std::mem::replace(&mut self.charge, Charge::Nothing);
-        if charge == Charge::Nothing {
-            return;
-        }
-        let gate = Arc::clone(&self.gate);
-        let _ = tokio::spawn(async move { gate.release(charge).await }).await;
+        self.gate.release(charge);
     }
 }
 
@@ -99,6 +124,7 @@ impl Drop for Charged {
         if charge == Charge::Nothing {
             return;
         }
+        self.gate.refunded.lock().add(&self.attempts);
         // Past its runtime a replica gives nothing back.
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
@@ -117,7 +143,7 @@ impl Drop for Charged {
                 }
             };
             let _ = tokio::time::timeout_at(until, ended).await;
-            place.0.release(charge).await;
+            place.0.release(charge);
         });
     }
 }
@@ -153,6 +179,33 @@ pub struct QuotaGate {
     clock: Arc<dyn Clock>,
     /// The charges of ended creates that wait for what became of their attempts.
     waiting: AtomicUsize,
+    /// What each tenant's counter is owed, not sent yet.
+    owed: Mutex<AHashMap<TenantId, u64>>,
+    /// Something is owed.
+    owes: Notify,
+    refunded: Mutex<Refunded>,
+}
+
+/// The newest sandbox IDs of failed creates whose charge went back, or will.
+#[derive(Debug, Default)]
+struct Refunded {
+    ids: AHashSet<SandboxId>,
+    order: VecDeque<SandboxId>,
+}
+
+impl Refunded {
+    fn add(&mut self, sandboxes: &[SandboxId]) {
+        for sandbox in sandboxes {
+            if self.ids.insert(*sandbox) {
+                self.order.push_back(*sandbox);
+            }
+        }
+        while self.order.len() > REFUNDED {
+            if let Some(oldest) = self.order.pop_front() {
+                self.ids.remove(&oldest);
+            }
+        }
+    }
 }
 
 impl QuotaGate {
@@ -163,61 +216,114 @@ impl QuotaGate {
             buckets: Mutex::new(AHashMap::new()),
             clock,
             waiting: AtomicUsize::new(0),
+            owed: Mutex::default(),
+            owes: Notify::new(),
+            refunded: Mutex::default(),
         }
     }
 
-    /// Acquires one charge for a create of `tenant` under `policy`, or refuses it.
-    pub async fn acquire(&self, tenant: TenantId, policy: &TenantPolicy) -> Result<Charge> {
-        if policy.quota_mode != QuotaMode::Approx {
+    /// Takes `charges` for what `tenant` starts under `policy`, all or none, or refuses it.
+    pub async fn acquire(
+        &self,
+        tenant: TenantId,
+        policy: &TenantPolicy,
+        charges: u64,
+    ) -> Result<Charge> {
+        if policy.quota_mode != QuotaMode::Approx || charges == 0 {
             return Ok(Charge::Nothing);
         }
-        let key = tenant.to_string();
-        match self
+        let returned = self.owed.lock().remove(&tenant).unwrap_or(0);
+        let answer = self
             .counter
-            .acquire(&key, policy.quota_limit, policy.quota_margin)
-            .await
-        {
-            Ok(Acquire::Granted { .. }) => Ok(Charge::Held(tenant)),
-            Ok(Acquire::Full) => Err(ApiError::refused(
-                PublicCode::QuotaExceeded,
-                "the tenant holds its quota of sandboxes",
-            )),
+            .acquire(
+                &tenant.to_string(),
+                policy.quota_limit,
+                policy.quota_margin,
+                charges,
+                returned,
+            )
+            .await;
+        match answer {
+            Ok(Acquire::Granted { .. }) => return Ok(Charge::Held { tenant, charges }),
+            Ok(Acquire::Full) => {
+                return Err(ApiError::refused(
+                    PublicCode::QuotaExceeded,
+                    "the tenant holds its quota of sandboxes",
+                ));
+            }
+            Ok(Acquire::Uncounted) => {
+                API_METRICS.quota_uncounted_total.inc();
+                tracing::warn!(%tenant, "a full quota counter was not corrected in time: no admin worker counts");
+            }
             Err(error) => {
-                tracing::debug!(tenant = %tenant, error = %error, "the quota acquire failed");
-                match policy.redis_degrade {
-                    RedisDegradeMode::FailClosed => Err(ApiError::refused_when(
-                        PublicCode::Internal,
-                        Condition::RetryableDependency,
-                        "the tenant's quota cannot be read now",
-                    )),
-                    RedisDegradeMode::LocalRateLimit => {
-                        if self.take_local(tenant, policy) {
-                            Ok(Charge::Nothing)
-                        } else {
-                            Err(ApiError::refused(
-                                PublicCode::QuotaExceeded,
-                                "the tenant's quota cannot be read and its local budget is spent",
-                            ))
-                        }
-                    }
-                }
+                API_METRICS.quota_charges_left_total.add(returned);
+                tracing::debug!(%tenant, %error, "the quota acquire failed");
             }
         }
-    }
-
-    /// Gives a charge back: its create ended with no sandbox and no unknown attempt. A failure is
-    /// logged; the next reconcile corrects the count.
-    pub async fn release(&self, charge: Charge) {
-        let Charge::Held(tenant) = charge else {
-            return;
-        };
-        if let Err(error) = self.counter.release(&tenant.to_string()).await {
-            tracing::debug!(tenant = %tenant, error = %error, "a quota charge was not given back");
+        match policy.redis_degrade {
+            RedisDegradeMode::FailClosed => Err(ApiError::refused_when(
+                PublicCode::Internal,
+                Condition::RetryableDependency,
+                "the tenant's quota cannot be read now",
+            )),
+            RedisDegradeMode::LocalRateLimit if self.take_local(tenant, policy, charges) => {
+                Ok(Charge::Nothing)
+            }
+            RedisDegradeMode::LocalRateLimit => Err(ApiError::refused(
+                PublicCode::QuotaExceeded,
+                "the tenant's quota cannot be read and its local budget is spent",
+            )),
         }
     }
 
-    /// Takes one token of `tenant`'s local bucket.
-    fn take_local(&self, tenant: TenantId, policy: &TenantPolicy) -> bool {
+    /// Gives a charge back: what it was taken for did not start, or its sandbox holds another.
+    pub fn release(&self, charge: Charge) {
+        if let Charge::Held { tenant, charges } = charge {
+            self.owe(tenant, charges);
+        }
+    }
+
+    /// The run of `sandbox` ended now, by a kill of its tenant under `policy`: its charge goes
+    /// back, unless it went back with the create that left it.
+    pub fn ended(&self, sandbox: SandboxId, policy: &TenantPolicy) {
+        if policy.quota_mode == QuotaMode::Approx && !self.refunded.lock().ids.contains(&sandbox) {
+            self.owe(sandbox.tenant(), 1);
+        }
+    }
+
+    fn owe(&self, tenant: TenantId, charges: u64) {
+        *self.owed.lock().entry(tenant).or_default() += charges;
+        self.owes.notify_one();
+    }
+
+    /// Sends what the counters are owed, one call for each tenant whatever came together. A call
+    /// that fails is not repeated: whether it was applied is unknown, and the next reconcile
+    /// corrects the count.
+    pub async fn settle(&self) {
+        let owed: Vec<(TenantId, u64)> = self.owed.lock().drain().collect();
+        crate::push::each(owed, AT_ONCE, |(tenant, charges)| {
+            let counter = self.counter.clone();
+            async move {
+                if let Err(error) = counter.give_back(&tenant.to_string(), charges).await {
+                    API_METRICS.quota_charges_left_total.add(charges);
+                    tracing::debug!(%tenant, charges, %error, "quota charges were not given back");
+                }
+            }
+        })
+        .await;
+    }
+
+    /// Gives back what is owed, for ever.
+    pub async fn run(&self) {
+        loop {
+            self.owes.notified().await;
+            self.settle().await;
+        }
+    }
+
+    /// Takes `charges` tokens of `tenant`'s local bucket.
+    fn take_local(&self, tenant: TenantId, policy: &TenantPolicy, charges: u64) -> bool {
+        let wanted = charges as f64;
         let capacity = policy.local_bucket_capacity as f64;
         let now = self.clock.monotonic_ns();
         let mut buckets = self.buckets.lock();
@@ -228,8 +334,8 @@ impl QuotaGate {
         let elapsed = now.saturating_sub(bucket.at_ns) as f64 / NANOS_PER_SEC;
         bucket.tokens = (bucket.tokens + elapsed * policy.local_refill_per_second).min(capacity);
         bucket.at_ns = now;
-        if bucket.tokens >= 1.0 {
-            bucket.tokens -= 1.0;
+        if bucket.tokens >= wanted {
+            bucket.tokens -= wanted;
             true
         } else {
             false

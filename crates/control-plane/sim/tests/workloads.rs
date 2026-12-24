@@ -34,7 +34,9 @@ fn holds(workload: Workload, seed: u64) -> Report {
     let answered: u64 = report.stats.outcomes.values().sum();
     assert!(answered > 0, "{report}");
     assert!(report.stats.admin_rounds > 0, "{report}");
-    assert!(report.stats.reconciles > 0, "{report}");
+    // The reap master counts for the tenants with an approximate quota, where there are any.
+    let counted = report.stats.quota_granted + report.stats.quota_full > 0;
+    assert!(!counted || report.stats.reconciles > 0, "{report}");
     report
 }
 

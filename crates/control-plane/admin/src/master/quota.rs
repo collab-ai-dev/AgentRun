@@ -1,13 +1,16 @@
 //! Quota reconciliation, every quota interval, by the tenure holder only:
 //!
-//! 1. Take the admitted incarnations from the registry.
-//! 2. Keep those whose stream here delivered its inventory, a report and a roster reset, and
+//! 1. Take the tenants with an approximate quota from the policy snapshot; without one, write
+//!    nothing.
+//! 2. Take the admitted incarnations from the registry.
+//! 3. Keep those whose stream here delivered its inventory, a report and a roster reset, and
 //!    spoke within three beats.
-//! 3. Write nothing when that set is empty.
-//! 4. Count unique sandboxes per tenant: every sandbox in the live rosters, plus archived
+//! 4. Write nothing when that set is empty: seeing nothing is not a count of zero.
+//! 5. Count unique sandboxes per tenant: every sandbox in the live rosters, plus archived
 //!    anchors, less deleted anchors.
-//! 5. Write each approximate tenant's count under the tenure fence; a tenant written before and
-//!    absent now is written zero, so a node that is admitted and not live holds nothing.
+//! 6. Write the count of each of those tenants under the tenure fence, zeros included: a tenant
+//!    whose sandboxes all ended between two rounds appears in no roster, and its counter is what
+//!    refuses its next create. A node that is admitted and not live holds nothing.
 //!
 //! A roster entry whose tenant differs from the tenant its sandbox ID encodes fails the round.
 
@@ -33,7 +36,6 @@ pub const STATE_QUERY: usize = 1024;
 #[derive(Debug, Default)]
 pub struct QuotaMemory {
     last: Option<Duration>,
-    written: BTreeSet<String>,
 }
 
 /// The roster sandboxes of the live admitted streams, by sandbox ID; `None` with no live stream.
@@ -74,29 +76,42 @@ pub fn check_tenants(roster: &BTreeMap<&str, &RosterSandbox>) -> Result<()> {
     Ok(())
 }
 
-/// The counts to write: live roster sandboxes neither archived nor ended, plus each tenant's
-/// archived anchors; tenants written before and absent now are written zero.
+/// The counts to write: for each `approximate` tenant its live roster sandboxes neither archived
+/// nor ended, plus its archived anchors, zero where it has none.
 pub fn counts(
+    approximate: &BTreeSet<&str>,
     roster: &BTreeMap<&str, &RosterSandbox>,
     archived: &BTreeSet<String>,
     ended: &BTreeSet<String>,
     archived_counts: &BTreeMap<String, u64>,
-    written_before: &BTreeSet<String>,
 ) -> BTreeMap<String, u64> {
-    let mut out: BTreeMap<String, u64> = BTreeMap::new();
+    let mut out: BTreeMap<String, u64> = approximate
+        .iter()
+        .map(|tenant| ((*tenant).to_owned(), 0))
+        .collect();
     for (id, s) in roster {
         if archived.contains(*id) || ended.contains(*id) {
             continue;
         }
-        *out.entry(s.tenant_id.clone()).or_insert(0) += 1;
+        if let Some(count) = out.get_mut(&s.tenant_id) {
+            *count += 1;
+        }
     }
     for (tenant, n) in archived_counts {
-        *out.entry(tenant.clone()).or_insert(0) += n;
-    }
-    for tenant in written_before {
-        out.entry(tenant.clone()).or_insert(0);
+        if let Some(count) = out.get_mut(tenant) {
+            *count += n;
+        }
     }
     out
+}
+
+/// How long the written counts are believed: two intervals, and never under a minute, so one round
+/// that is late or lost does not turn a counter into one nobody maintains.
+fn trusted_ms<P: Ports>(ctx: &Context<P>) -> i64 {
+    let interval = ctx.settings.quota_reconcile_interval;
+    i64::try_from((interval * 2).as_millis())
+        .unwrap_or(i64::MAX)
+        .max(60_000)
 }
 
 /// One step.
@@ -114,7 +129,20 @@ pub async fn run<P: Ports>(
     {
         return Ok(());
     }
+    let Some(snapshot) = policies.get() else {
+        tracing::warn!("no quota was reconciled: the policies are not read yet");
+        return Ok(());
+    };
+    let approximate: BTreeSet<&str> = snapshot
+        .policies
+        .iter()
+        .filter(|p| p.quota_mode == QuotaMode::Approx)
+        .map(|p| p.tenant_id.as_str())
+        .collect();
     memory.last = Some(now);
+    if approximate.is_empty() {
+        return Ok(());
+    }
     let views = ctx.facts.views();
     let Some(roster) = live_rosters(registry, &views, ctx.now_ms()) else {
         return Ok(());
@@ -143,32 +171,16 @@ pub async fn run<P: Ports>(
         .into_iter()
         .map(|t| (t.tenant_id, t.archived))
         .collect();
-    let mut out = counts(
-        &roster,
-        &archived,
-        &ended,
-        &archived_counts,
-        &memory.written,
-    );
-    if let Some(snapshot) = policies.get() {
-        let approximate: BTreeSet<&str> = snapshot
-            .policies
-            .iter()
-            .filter(|p| p.quota_mode == QuotaMode::Approx)
-            .map(|p| p.tenant_id.as_str())
-            .collect();
-        out.retain(|tenant, _| approximate.contains(tenant.as_str()));
-    }
+    let out = counts(&approximate, &roster, &archived, &ended, &archived_counts);
     if !ctx.tenure.holds_fence(held.fence) {
         return Ok(());
     }
     match ctx
         .quota
-        .reconcile(&out, held.fence, held.lease_until_ms)
+        .reconcile(&out, held.fence, held.lease_until_ms, trusted_ms(ctx))
         .await
     {
         Ok(true) => {
-            memory.written = out.keys().cloned().collect();
             ctx.metrics.quota_reconciles_total.inc();
         }
         Ok(false) => tracing::debug!("the quota reconcile was refused by its fence"),

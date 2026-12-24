@@ -11,7 +11,10 @@ use redis::aio::ConnectionManager;
 use redis::{Client, Script};
 use snafu::ResultExt;
 
-use crate::backend::{DeadlineWrite, DerivedBackend};
+use crate::backend::{
+    DeadlineWrite, DerivedBackend, QUOTA_FIRST_TRUST_MS, QUOTA_KEY_TTL_SECS, QuotaAnswer, QuotaAsk,
+    QuotaRound,
+};
 use crate::config::{DerivedConfig, check_clock};
 use crate::directory::{Answer, Entry, Version, padded};
 use crate::error::{ClientSnafu, Result, UnavailableSnafu};
@@ -72,32 +75,54 @@ redis.call('HSET', KEYS[1], '__fence', ARGV[1])
 return 1
 ";
 
-/// Charges one sandbox to a quota counter below its ceiling (ARGV[1]): the count after, or `-1`
-/// when the counter is full.
+/// Takes charges from a quota counter: ARGV is its ceiling, the charges, the charges given back
+/// first, how long a new counter is believed (milliseconds) and the counter's life (seconds).
+/// Answers the count after, `-1` when there is no room, `-2` when there is none by a count that is
+/// believed no longer.
 pub const QUOTA_ACQUIRE_SCRIPT: &str = r"
-local used = tonumber(redis.call('HGET', KEYS[1], 'used') or '0')
-if used >= tonumber(ARGV[1]) then return -1 end
-return redis.call('HINCRBY', KEYS[1], 'used', 1)
+local cur = redis.call('HMGET', KEYS[1], 'used', 'until')
+local held = tonumber(cur[1] or '0')
+local used = math.max(held - tonumber(ARGV[3]), 0)
+local take = tonumber(ARGV[2])
+local room = used + take <= tonumber(ARGV[1])
+if room then used = used + take end
+if room or used ~= held then redis.call('HSET', KEYS[1], 'used', string.format('%d', used)) end
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+local believed = tonumber(cur[2] or '0')
+if not cur[2] then
+  believed = now + tonumber(ARGV[4])
+  redis.call('HSET', KEYS[1], 'until', string.format('%d', believed))
+end
+redis.call('EXPIRE', KEYS[1], ARGV[5])
+if room then return used end
+if now > believed then return -2 end
+return -1
 ";
 
-/// Moves a quota counter by ARGV[1], never below zero: the count after.
-pub const QUOTA_ADJUST_SCRIPT: &str = r"
-local used = tonumber(redis.call('HGET', KEYS[1], 'used') or '0') + tonumber(ARGV[1])
-if used < 0 then used = 0 end
-redis.call('HSET', KEYS[1], 'used', used)
+/// Gives ARGV[1] charges back to a quota counter, never below zero: the count after. A counter that
+/// is not there stays away.
+pub const QUOTA_RETURN_SCRIPT: &str = r"
+local held = redis.call('HGET', KEYS[1], 'used')
+if not held then return 0 end
+local used = math.max(tonumber(held) - tonumber(ARGV[1]), 0)
+redis.call('HSET', KEYS[1], 'used', string.format('%d', used))
 return used
 ";
 
 /// Overwrites a quota counter under a fence: ARGV is the fence (20 digits), the count, the
-/// tenure's `lease_until` and the margin, in milliseconds. A lower fence than the one held, or a
-/// tenure within the margin of its end by Redis's own clock, changes nothing.
-pub const QUOTA_RECONCILE_SCRIPT: &str = r"
+/// tenure's `lease_until` and the margin, how long the count is believed (milliseconds) and the
+/// counter's life (seconds). A lower fence than the one held, or a tenure within the margin of its
+/// end by Redis's own clock, changes nothing.
+pub const QUOTA_OVERWRITE_SCRIPT: &str = r"
 local held = redis.call('HGET', KEYS[1], 'fence')
 if held and ARGV[1] < held then return 0 end
 local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 if tonumber(ARGV[3]) - now < tonumber(ARGV[4]) then return 0 end
-redis.call('HSET', KEYS[1], 'used', ARGV[2], 'fence', ARGV[1])
+redis.call('HSET', KEYS[1], 'used', ARGV[2], 'fence', ARGV[1],
+  'until', string.format('%d', now + tonumber(ARGV[5])))
+redis.call('EXPIRE', KEYS[1], ARGV[6])
 return 1
 ";
 
@@ -113,8 +138,8 @@ pub struct RedisBackend {
     remove: Script,
     deadline: Script,
     quota_acquire: Script,
-    quota_adjust: Script,
-    quota_reconcile: Script,
+    quota_return: Script,
+    quota_overwrite: Script,
 }
 
 impl std::fmt::Debug for RedisBackend {
@@ -127,6 +152,14 @@ impl std::fmt::Debug for RedisBackend {
 
 fn boxed(error: redis::RedisError) -> Box<dyn std::error::Error + Send + Sync> {
     Box::new(error)
+}
+
+/// A pipeline whose first command makes sure the server knows `script`: the calls that follow name
+/// it by its hash.
+fn loading(script: &str) -> redis::Pipeline {
+    let mut pipe = redis::pipe();
+    pipe.cmd("SCRIPT").arg("LOAD").arg(script).ignore();
+    pipe
 }
 
 fn local_now_ms() -> i64 {
@@ -147,8 +180,8 @@ impl RedisBackend {
             remove: Script::new(REMOVE_SCRIPT),
             deadline: Script::new(DEADLINE_SCRIPT),
             quota_acquire: Script::new(QUOTA_ACQUIRE_SCRIPT),
-            quota_adjust: Script::new(QUOTA_ADJUST_SCRIPT),
-            quota_reconcile: Script::new(QUOTA_RECONCILE_SCRIPT),
+            quota_return: Script::new(QUOTA_RETURN_SCRIPT),
+            quota_overwrite: Script::new(QUOTA_OVERWRITE_SCRIPT),
         });
         let weak = Arc::downgrade(&backend);
         tokio::spawn(async move {
@@ -293,25 +326,33 @@ impl DerivedBackend for RedisBackend {
         Ok(fields)
     }
 
-    async fn quota_acquire(&self, key: &str, ceiling: u64) -> Result<Option<u64>> {
+    async fn quota_acquire(&self, key: &str, ask: QuotaAsk) -> Result<QuotaAnswer> {
         let mut conn = self.connection()?;
         let code: i64 = self
             .quota_acquire
             .key(key)
-            .arg(ceiling)
+            .arg(ask.ceiling)
+            .arg(ask.charges)
+            .arg(ask.returned)
+            .arg(QUOTA_FIRST_TRUST_MS)
+            .arg(QUOTA_KEY_TTL_SECS)
             .invoke_async(&mut conn)
             .await
             .map_err(boxed)
             .context(ClientSnafu)?;
-        Ok(u64::try_from(code).ok())
+        Ok(match u64::try_from(code) {
+            Ok(used) => QuotaAnswer::Charged(used),
+            Err(_) if code == -2 => QuotaAnswer::Uncounted,
+            Err(_) => QuotaAnswer::Full,
+        })
     }
 
-    async fn quota_adjust(&self, key: &str, delta: i64) -> Result<u64> {
+    async fn quota_return(&self, key: &str, charges: u64) -> Result<u64> {
         let mut conn = self.connection()?;
         let used: i64 = self
-            .quota_adjust
+            .quota_return
             .key(key)
-            .arg(delta)
+            .arg(charges)
             .invoke_async(&mut conn)
             .await
             .map_err(boxed)
@@ -319,27 +360,28 @@ impl DerivedBackend for RedisBackend {
         Ok(u64::try_from(used).unwrap_or(0))
     }
 
-    async fn quota_reconcile(
-        &self,
-        key: &str,
-        used: u64,
-        fence: u64,
-        lease_until_ms: i64,
-        margin_ms: i64,
-    ) -> Result<bool> {
+    async fn quota_overwrite(&self, counts: &[(String, u64)], round: QuotaRound) -> Result<bool> {
         let mut conn = self.connection()?;
-        let code: i64 = self
-            .quota_reconcile
-            .key(key)
-            .arg(padded(fence))
-            .arg(used)
-            .arg(lease_until_ms)
-            .arg(margin_ms)
-            .invoke_async(&mut conn)
+        let mut calls = loading(QUOTA_OVERWRITE_SCRIPT);
+        for (key, used) in counts {
+            calls
+                .cmd("EVALSHA")
+                .arg(self.quota_overwrite.get_hash())
+                .arg(1)
+                .arg(key)
+                .arg(padded(round.fence))
+                .arg(used)
+                .arg(round.lease_until_ms)
+                .arg(round.margin_ms)
+                .arg(round.trusted_ms)
+                .arg(QUOTA_KEY_TTL_SECS);
+        }
+        let answers: Vec<i64> = calls
+            .query_async(&mut conn)
             .await
             .map_err(boxed)
             .context(ClientSnafu)?;
-        Ok(code == 1)
+        Ok(answers.iter().all(|code| *code == 1))
     }
 
     async fn now_ms(&self) -> Result<i64> {

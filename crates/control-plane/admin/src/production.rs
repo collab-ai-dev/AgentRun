@@ -8,8 +8,8 @@ use std::time::Duration;
 use agentrun_cp_derived::backend::DeadlineWrite;
 use agentrun_cp_derived::redis::RedisBackend;
 use agentrun_cp_derived::{
-    Answer, DeadlineMirror, DerivedBackend, DerivedConfig, Entry, MemoryBackend, QuotaCounter,
-    Version,
+    Answer, DeadlineMirror, DerivedBackend, DerivedConfig, Entry, MemoryBackend, QuotaAnswer,
+    QuotaAsk, QuotaCounter, QuotaRound, Version,
 };
 use agentrun_identity::ProcessEpoch;
 use agentrun_tls::{ConnectorSettings, HopIdentity, IdentityFiles, PooledConnector};
@@ -91,38 +91,29 @@ impl DerivedBackend for Backend {
     async fn quota_acquire(
         &self,
         key: &str,
-        ceiling: u64,
-    ) -> agentrun_cp_derived::Result<Option<u64>> {
+        ask: QuotaAsk,
+    ) -> agentrun_cp_derived::Result<QuotaAnswer> {
         match self {
-            Backend::Redis(r) => r.quota_acquire(key, ceiling).await,
-            Backend::Memory(m) => m.quota_acquire(key, ceiling).await,
+            Backend::Redis(r) => r.quota_acquire(key, ask).await,
+            Backend::Memory(m) => m.quota_acquire(key, ask).await,
         }
     }
 
-    async fn quota_adjust(&self, key: &str, delta: i64) -> agentrun_cp_derived::Result<u64> {
+    async fn quota_return(&self, key: &str, charges: u64) -> agentrun_cp_derived::Result<u64> {
         match self {
-            Backend::Redis(r) => r.quota_adjust(key, delta).await,
-            Backend::Memory(m) => m.quota_adjust(key, delta).await,
+            Backend::Redis(r) => r.quota_return(key, charges).await,
+            Backend::Memory(m) => m.quota_return(key, charges).await,
         }
     }
 
-    async fn quota_reconcile(
+    async fn quota_overwrite(
         &self,
-        key: &str,
-        used: u64,
-        fence: u64,
-        lease_until_ms: i64,
-        margin_ms: i64,
+        counts: &[(String, u64)],
+        round: QuotaRound,
     ) -> agentrun_cp_derived::Result<bool> {
         match self {
-            Backend::Redis(r) => {
-                r.quota_reconcile(key, used, fence, lease_until_ms, margin_ms)
-                    .await
-            }
-            Backend::Memory(m) => {
-                m.quota_reconcile(key, used, fence, lease_until_ms, margin_ms)
-                    .await
-            }
+            Backend::Redis(r) => r.quota_overwrite(counts, round).await,
+            Backend::Memory(m) => m.quota_overwrite(counts, round).await,
         }
     }
 

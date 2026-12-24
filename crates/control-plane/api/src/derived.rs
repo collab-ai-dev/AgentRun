@@ -6,7 +6,10 @@ use std::sync::Arc;
 
 use agentrun_cp_derived::backend::DeadlineWrite;
 use agentrun_cp_derived::redis::RedisBackend;
-use agentrun_cp_derived::{Answer, DerivedBackend, DerivedState, Entry, MemoryBackend, Version};
+use agentrun_cp_derived::{
+    Answer, DerivedBackend, DerivedState, Entry, MemoryBackend, QuotaAnswer, QuotaAsk, QuotaRound,
+    Version,
+};
 
 /// The backend this replica's derived state runs over.
 #[derive(Clone, Debug)]
@@ -99,53 +102,44 @@ impl DerivedBackend for AnyBackend {
     fn quota_acquire(
         &self,
         key: &str,
-        ceiling: u64,
-    ) -> impl Future<Output = agentrun_cp_derived::Result<Option<u64>>> + Send {
+        ask: QuotaAsk,
+    ) -> impl Future<Output = agentrun_cp_derived::Result<QuotaAnswer>> + Send {
         let this = self.clone();
         let key = key.to_owned();
         async move {
             match &this {
-                AnyBackend::Memory(b) => b.quota_acquire(&key, ceiling).await,
-                AnyBackend::Redis(b) => b.quota_acquire(&key, ceiling).await,
+                AnyBackend::Memory(b) => b.quota_acquire(&key, ask).await,
+                AnyBackend::Redis(b) => b.quota_acquire(&key, ask).await,
             }
         }
     }
 
-    fn quota_adjust(
+    fn quota_return(
         &self,
         key: &str,
-        delta: i64,
+        charges: u64,
     ) -> impl Future<Output = agentrun_cp_derived::Result<u64>> + Send {
         let this = self.clone();
         let key = key.to_owned();
         async move {
             match &this {
-                AnyBackend::Memory(b) => b.quota_adjust(&key, delta).await,
-                AnyBackend::Redis(b) => b.quota_adjust(&key, delta).await,
+                AnyBackend::Memory(b) => b.quota_return(&key, charges).await,
+                AnyBackend::Redis(b) => b.quota_return(&key, charges).await,
             }
         }
     }
 
-    fn quota_reconcile(
+    fn quota_overwrite(
         &self,
-        key: &str,
-        used: u64,
-        fence: u64,
-        lease_until_ms: i64,
-        margin_ms: i64,
+        counts: &[(String, u64)],
+        round: QuotaRound,
     ) -> impl Future<Output = agentrun_cp_derived::Result<bool>> + Send {
         let this = self.clone();
-        let key = key.to_owned();
+        let counts = counts.to_vec();
         async move {
             match &this {
-                AnyBackend::Memory(b) => {
-                    b.quota_reconcile(&key, used, fence, lease_until_ms, margin_ms)
-                        .await
-                }
-                AnyBackend::Redis(b) => {
-                    b.quota_reconcile(&key, used, fence, lease_until_ms, margin_ms)
-                        .await
-                }
+                AnyBackend::Memory(b) => b.quota_overwrite(&counts, round).await,
+                AnyBackend::Redis(b) => b.quota_overwrite(&counts, round).await,
             }
         }
     }

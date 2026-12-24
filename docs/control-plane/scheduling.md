@@ -405,11 +405,25 @@ whose time ended is answered by the engine, with the attempts that may have left
 
 ## Approximate quota
 
-Quota is approximate with an O(1) acquire: a create acquires the tenant's charge in the derived state (`{prefix}:quota:{tenant}`) before it is queued, within `quota_margin`; a full
-quota answers `429 quota_exceeded`. **Only the reap tenure holder reconciles** ([control-plane/facts.md](facts.md#quota-reconciliation)): each round counts the tenant's sandboxes from
-the live streams' rosters plus archived anchors, less deleted anchors, and writes the count under its fence; a node admitted and not live holds nothing, so its tenants' quota is
-released at the next round, and a holder with no live stream writes nothing. Without Redis a tenant degrades by its `redis_degrade`: `fail_closed` refuses `503`; `local_rate_limit`
-admits from a token bucket in the replica ([control-plane/store.md](store.md#degradation-per-call)). An unknown create attempt keeps its quota charge until it ends at its node.
+Quota is approximate with an O(1) acquire. The counter of a tenant (`{prefix}:quota:{tenant}`) lives in the derived state.
+
+| Event | The counter |
+|---|---|
+| A create | Takes one charge before it is queued, within `quota_margin`; a full counter answers `429 quota_exceeded` |
+| A fork | Takes one charge for each child that has a node to start on, all or none; one that does not fit is refused whole, before its operation exists. A retry of a fork the store holds takes none |
+| A create that is not placed | Gives its charge back: at once where it left no sandbox for sure, else when its attempts have ended at their nodes |
+| A kill, an archived delete, a kill of idle stock | Gives one charge back for the run it ended. A repeat gives none, and neither does a delete of what a failed create named |
+| An expiry, or a give-back that was lost | Corrected by the reconcile |
+
+A kill does not wait for the counter. The replica adds up what each counter is owed and sends it, and a create or a fork takes along what
+its tenant is owed: a caller that kills a sandbox to start another finds the room.
+
+**Only the reap tenure holder reconciles** ([control-plane/facts.md](facts.md#quota-reconciliation)). While no holder counts, a counter only rises by what expires. So each
+reconcile states how long its count is believed (two intervals, at least 60 s; 60 s from the first charge of a new counter). A full counter past
+that time is no answer. A counter that nobody writes for an hour leaves the store.
+
+Without an answer a tenant degrades by its `redis_degrade`: `fail_closed` refuses `503`; `local_rate_limit`
+admits from a token bucket in the replica ([control-plane/store.md](store.md#degradation-per-call)).
 
 ## What each replica keeps
 

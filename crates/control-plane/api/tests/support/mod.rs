@@ -887,6 +887,8 @@ pub struct Cell {
     pub store: Router,
     pub nodes: Vec<Arc<FakeNode>>,
     pub placer: Arc<FakePlacer>,
+    /// The derived state the server runs over.
+    pub derived: MemoryBackend,
     pub secrets: MapSecrets,
     pub dir: tempfile::TempDir,
 }
@@ -1078,7 +1080,8 @@ impl Cell {
             killed: Arc::default(),
         });
         let config = ServerConfig::parse(&config_text(dir.path(), extra_tenant)).unwrap();
-        let server = Self::boot(config, &transport, &secrets, &placer)
+        let derived = MemoryBackend::new(0);
+        let server = Self::boot_over(config, &transport, &secrets, &placer, &derived)
             .await
             .unwrap();
         let mut cell = Cell {
@@ -1088,6 +1091,7 @@ impl Cell {
             store,
             nodes,
             placer,
+            derived,
             secrets,
             dir,
         };
@@ -1113,6 +1117,18 @@ impl Cell {
         secrets: &MapSecrets,
         placer: &Arc<FakePlacer>,
     ) -> agentrun_cp_api::Result<Arc<ApiServer>> {
+        let derived = MemoryBackend::new(0);
+        Self::boot_over(config, transport, secrets, placer, &derived).await
+    }
+
+    /// Boots a replica over `derived`, which another may share.
+    pub async fn boot_over(
+        config: ServerConfig,
+        transport: &RouterTransport,
+        secrets: &MapSecrets,
+        placer: &Arc<FakePlacer>,
+        derived: &MemoryBackend,
+    ) -> agentrun_cp_api::Result<Arc<ApiServer>> {
         let placer = Arc::clone(placer);
         ApiServer::boot(
             config,
@@ -1121,7 +1137,7 @@ impl Cell {
                 clock: Arc::new(SystemClock::new()),
                 registry: &REGISTRY,
                 secrets: Arc::new(secrets.clone()),
-                derived: AnyBackend::Memory(MemoryBackend::default()),
+                derived: AnyBackend::Memory(derived.clone()),
                 placer: Box::new(move |_, _| Ok(placer as Arc<dyn Placer>)),
             },
         )

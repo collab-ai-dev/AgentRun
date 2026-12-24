@@ -458,6 +458,7 @@ pub struct ApiServer {
     clock: Arc<dyn Clock>,
     kept_from: Mutex<Option<KeptFrom>>,
     push: Arc<PolicyPush>,
+    quota: Arc<QuotaGate>,
     reloading: tokio::sync::Mutex<()>,
     state: State,
     auth: Arc<Auth>,
@@ -590,7 +591,7 @@ impl ApiServer {
             CreateBoundary::new(
                 create_settings(&config)?,
                 Arc::clone(&placer),
-                quota,
+                Arc::clone(&quota),
                 Arc::clone(&catalog),
                 Arc::clone(&nodes),
                 Arc::clone(&owner),
@@ -615,6 +616,7 @@ impl ApiServer {
                 Arc::clone(&client),
                 Arc::clone(&store),
                 create,
+                Arc::clone(&quota),
                 tickets,
                 Arc::clone(&parts.clock),
                 ListSettings {
@@ -669,6 +671,7 @@ impl ApiServer {
             clock: parts.clock,
             kept_from: Mutex::new(None),
             push,
+            quota,
             reloading: tokio::sync::Mutex::new(()),
             state,
             auth,
@@ -1051,6 +1054,11 @@ impl ApiServer {
         tasks.vital("directory writer", writer.run(std::future::pending::<()>()));
         let push = Arc::clone(&self.push);
         tasks.restarted("policy push", move || Arc::clone(&push).run());
+        let quota = Arc::clone(&self.quota);
+        tasks.restarted("quota give-backs", move || {
+            let quota = Arc::clone(&quota);
+            async move { quota.run().await }
+        });
         let this = Arc::clone(self);
         tasks.restarted("tenant registration", move || {
             let this = Arc::clone(&this);
