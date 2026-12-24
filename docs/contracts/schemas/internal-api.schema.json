@@ -861,6 +861,18 @@
    }
   },
   {
+   "path": "/internal/v1/nodes:heard",
+   "method": "POST",
+   "summary": "How long ago this API server heard each of some nodes on their placement channels",
+   "credential": [
+    "migrator"
+   ],
+   "request": "NodeContactQuery",
+   "answers": {
+    "200": "NodesHeard"
+   }
+  },
+  {
    "path": "/internal/v1/evacuations",
    "method": "POST",
    "summary": "Start moving every running sandbox off a node",
@@ -7808,6 +7820,48 @@
      "description": "One entry for each incarnation asked for that is in the registry.",
      "items": {
       "$ref": "#/$defs/NodeContactState"
+     }
+    }
+   }
+  },
+  "NodeHeard": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "instance",
+    "silent_ms"
+   ],
+   "properties": {
+    "instance": {
+     "$ref": "#/$defs/NodeInstanceKey"
+    },
+    "silent_ms": {
+     "description": "Since the last frame of this incarnation on its placement channel, also where the channel ended since; null where this server never had one.",
+     "oneOf": [
+      {
+       "type": "integer",
+       "format": "int64",
+       "minimum": 0
+      },
+      {
+       "type": "null"
+      }
+     ]
+    }
+   }
+  },
+  "NodesHeard": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "nodes"
+   ],
+   "properties": {
+    "nodes": {
+     "type": "array",
+     "description": "One entry for each incarnation asked for.",
+     "items": {
+      "$ref": "#/$defs/NodeHeard"
      }
     }
    }
