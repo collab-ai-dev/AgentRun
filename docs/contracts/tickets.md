@@ -57,7 +57,8 @@ A bucket's readers share its lock, and each place has a mark that a request sets
 first place its hand meets without a mark, so a ticket in use stays while others come by once.
 Measured (M-23, M-101): the full check 41.1 to 41.2 us; a remembered ticket 823 to 1,125 ns; one ticket on 64 threads 10.5 us;
 a pool too large for the table costs at most 1 us more than the full check. A copy-on-write table lost: a hit took 430 ns at
-64 threads, but a miss 60 us against 42 us for the full check.
+64 threads, but a miss 60 us against 42 us for the full check. With one ticket on eight threads, the mark and the shared lock took 23 % off
+a check. Evidence (AgentRun): M-358.
 
 Neither verifier holds tenant state: tenant authorization happens at issue. A revoked tenant gets no further ticket, and its issued
 tickets run to `exp`.

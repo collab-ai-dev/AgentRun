@@ -26,7 +26,7 @@ gets no processor would cut the streams of every other sandbox on the connection
 **One stream stops only itself.** The streams of a connection belong to many tenants. Both ends of this hop give each stream a window of
 512 KiB and the connection the largest window there is, 2^31 - 1 bytes, which is above all stream windows together; a sender keeps at most
 128 KiB of a stream that its connection does not take. With the HTTP library's windows, two uploads that nobody read stopped every stream of the
-connection.
+connection. Evidence (AgentRun): M-357.
 
 Bytes that nobody reads then wait in the process. A stream is stalled when bytes for its reader are ready and the reader took none for
 30 s. One sandbox has at most 64 stalled streams and the process 1,024; past either the one that stands still for the longest time ends
