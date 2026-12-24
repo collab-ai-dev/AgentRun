@@ -423,10 +423,16 @@ async fn a_malformed_profile_is_refused_and_not_kept() {
     }
     let mut no_cpu = good();
     no_cpu["vcpus"] = json!(0);
-    let nothing = json!({"kind": "boot", "template": ""});
+    let of = |template: &str| json!({"kind": "boot", "template": template});
     for (what, source, count) in [
         ("no stock", good(), 0),
-        ("no template", nothing, 1),
+        ("no template", of(""), 1),
+        ("no owner", of("base"), 1),
+        (
+            "no version after the @",
+            of(&format!("{}/base@one", s.a)),
+            1,
+        ),
         ("no vCPU", no_cpu, 1),
     ] {
         let answer = s.put(&s.a, "web", source, count, 10).await;
