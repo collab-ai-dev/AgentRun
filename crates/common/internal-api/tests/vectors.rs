@@ -170,6 +170,7 @@ models! {
     NodeWarmListRequest
     NodeWarmListResponse
     NodeWatchBatch
+    NodesHeard
     ObjectReachAnswer
     ObjectReachQuery
     OperationChanges
