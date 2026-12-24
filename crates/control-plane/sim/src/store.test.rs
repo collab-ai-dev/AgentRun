@@ -13,6 +13,7 @@ fn claim(store: &SimStore, holder: &str) -> CallResult<ReapLease> {
         &ReapLeaseClaim {
             holder: holder.to_owned(),
             lease_ttl_secs: 15,
+            release: None,
         },
     ))
     .unwrap()

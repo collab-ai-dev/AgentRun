@@ -19583,6 +19583,9 @@ fn check_reap_lease_claim(v: &Value, at: &At<'_>) -> R {
                 refuse(below(x1116, 1), at1117, "below 1")?;
                 refuse(above(x1116, 300), at1117, "above 300")?;
             }
+            "release" => {
+                refuse(!(x1116.is_boolean()), at1117, "not boolean")?;
+            }
             _ => {
                 return at1117.fail("unknown field");
             }
@@ -21589,6 +21592,7 @@ fn check_store_archive_commit(v: &Value, at: &At<'_>) -> R {
 fn check_store_distributed_templates(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "templates"), at, "missing field templates")?;
+    refuse(missing(v, "left_out"), at, "missing field left_out")?;
     for (k1292, x1293) in v.as_object().into_iter().flatten() {
         let at1294 = &At::Key(at, k1292);
         match k1292.as_str() {
@@ -21599,6 +21603,10 @@ fn check_store_distributed_templates(v: &Value, at: &At<'_>) -> R {
                     let at1296 = &At::Index(at1294, i);
                     check_registered_template_ref(x1295, at1296)?;
                 }
+            }
+            "left_out" => {
+                refuse(!(is_integer(x1293)), at1294, "not integer")?;
+                refuse(below(x1293, 0), at1294, "below 0")?;
             }
             _ => {
                 return at1294.fail("unknown field");

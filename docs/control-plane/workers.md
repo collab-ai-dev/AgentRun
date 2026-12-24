@@ -33,6 +33,8 @@ deadline mirror, so an old holder that wakes from a pause is refused by comparis
 
 The claim waits for nothing but the store. Once a replica loses the tenure, its holder's rounds are dropped where they wait, its fact streams close and no new one opens; what a round remembered
 belongs to the fence it was learned under, and the first round of another fence begins with nothing. A stop drops the rounds at once and gives the passes that run 10 s.
+A second after the rounds the holder gives the tenure back (`release` in its claim): the store ends the lease, and the next replica holds the tenure at its next claim, within a third of the
+lifetime, instead of at the lease's end. The fence is spent all the same. Without an answer within 2 s the lease runs out as after a crash.
 
 ## Operation reconciliation
 

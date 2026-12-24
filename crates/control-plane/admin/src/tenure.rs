@@ -131,6 +131,7 @@ impl Tenure {
         let request = ReapLeaseClaim {
             holder: self.holder.clone(),
             lease_ttl_secs: self.ttl.as_secs(),
+            release: None,
         };
         let lease = match store.claim_tenure(&self.cell_id, &request).await {
             Ok(lease) => lease,
@@ -266,9 +267,25 @@ impl Tenure {
         is_held.then(act)
     }
 
-    /// Gives the tenure up locally (the process stops).
-    pub fn drop_held(&self) {
+    /// Gives the tenure up locally (the process stops). Answers whether it was held.
+    pub fn drop_held(&self) -> bool {
+        let was_held = self.holds();
         self.keep(&mut self.held.lock(), None);
+        was_held
+    }
+
+    /// Gives the tenure back to the store, so that the next holder need not wait until the lease
+    /// runs out. Nothing follows from the answer: without one the lease runs out.
+    pub async fn give_back<S: StoreApi>(&self, store: &S) {
+        let request = ReapLeaseClaim {
+            holder: self.holder.clone(),
+            lease_ttl_secs: 1,
+            release: Some(true),
+        };
+        match store.claim_tenure(&self.cell_id, &request).await {
+            Ok(_) => tracing::info!("the cell tenure was given back"),
+            Err(error) => tracing::info!(%error, "the cell tenure was not given back"),
+        }
     }
 }
 

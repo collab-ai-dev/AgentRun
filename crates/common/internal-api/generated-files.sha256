@@ -1,5 +1,5 @@
 a61eb692c17929a1d3810ef90f4a985d636aec28f4891cca701e16968104cce4  ../../../package-lock.json
-2017750a05cfb5df691e5898556cbd6aa965fad8f2680711c8e51b960271bbaa  ../../../specs/openapi/internal.yaml
+8901661000fa967369b3490d1610a2c51d985a210806924da21ae3bfb4ca795b  ../../../specs/openapi/internal.yaml
 d6ec93bd1339b6babc867391ae50927ab4eac938264bd065853f75df6a9404aa  ../../../tools/codegen/lib/checks.mjs
 432aa99afb4734daf31c08bfd8cd73569530749e153c16141e61d3e52e71b1c0  ../../../tools/codegen/lib/document.mjs
 c565ecbf7b93a3a1db75f36c9c5e187fcfed6e349f39e2f2af2446ff5b4995b8  ../../../tools/codegen/lib/generate.mjs
@@ -367,7 +367,7 @@ a2595944e7601c11e4c603f4176186cfa4f7f8f6d8e7ac9659f4d074382e7ce3  src/generated/
 02b3fdb0f708fb32cb32e628f665bdb9523d3d80d824afb6931e957d03ad3a10  src/generated/models/readiness_probe.rs
 e976d219be14bc4353430d3d18bd6d7ea1c3aa54760add8451d38e6a2086a917  src/generated/models/ready_artifact_descriptor.rs
 17e27aebcee4387c592e96ceb90c53fdde80bcfbecdea1432477acf7ed0e74f8  src/generated/models/reap_lease.rs
-63203a5bd0811253816d63051171ca37f03e06c276dd60a23c4b202e64de2926  src/generated/models/reap_lease_claim.rs
+59ff97370b16205a956e002dd10a62d1beb7d7600e3f02f5cf4279dc58731013  src/generated/models/reap_lease_claim.rs
 fd277bccdfeb1ce01df51a44c1ab8876f23c5228859c637a8b9b8fa8bc0f4058  src/generated/models/recovery_binding.rs
 760f03ba0d38279b46d255135e608359bb2001032e53ac8dbc0340a1a07101bf  src/generated/models/redis_degrade_mode.rs
 23e28c9d5ee3a58e97218d2ad4e85bb1b5ce5c8338e778260384b88751d51a1c  src/generated/models/registered_startup_ref.rs
@@ -427,7 +427,7 @@ d165ae758f29e199ffb5ef3962dc8de576a36bceac0ea326bbce3a822e6e646d  src/generated/
 c4b43d8ae88dc43a0209fb8c6d2aff6dd51ea25b5c9b48a24a98e4233fbd0d36  src/generated/models/startup_snapshot_of.rs
 c12aeb84876e3fde6f374f9175aaf04a1ffac3723b98ca38815013c31ab6dde0  src/generated/models/store_archive_abandon.rs
 91ab9f7d1e180abd303ab7192e005eddf8264633176b1a3aaa4b74d49b19013e  src/generated/models/store_archive_commit.rs
-78b7141596de5204ab6da2b8d12f1c50a5302bf7bb21083b86d3f0d3e575500d  src/generated/models/store_distributed_templates.rs
+6ce22432a9c4baa6a2f7b03869e3fd16181fcf613ee0a56f2ce76a31b9b364c7  src/generated/models/store_distributed_templates.rs
 f301836ff39b6d2d306dff0b3c2111a6606e09c0e622832d4f3feaca154128ca  src/generated/models/store_handoff_answer.rs
 32a0b890cb52e37ca44b4c9cce8b230a4c0135eca4b7e20bdb539362e012b3b5  src/generated/models/store_handoff_commit.rs
 52553be1dfdf8cc20adca38f603119471fcc7ad92d49ebfd88fffd52c4fc768d  src/generated/models/store_replica_commit.rs
@@ -517,4 +517,4 @@ beed2036d4a7847c068a9850e7a7c93df80919ea66d48c8be2442bde76dd3de6  src/generated/
 1bf1eaf2c418a7b3ff02f7bd7307e5dd0ad5caca1e27b11bb418757b643c3098  src/generated/models/warm_stock_listed.rs
 1aca10db665f9b7b9f1d2dc9f513d49287e54a0a9b391af31eb45891fd98390f  src/generated/models/warm_template_kind.rs
 80819dc3c04a5073a3c7752ce494f4c58fbfb335435fd5bff9ba9ad374a8f1f2  src/generated/models/warm_template_view.rs
-ce1b859a29411acf421b694d7edfd3cd8aebf829149ac44d2059ae95818f1a5f  src/generated/validate.rs
+5d6f613ac4b703784dd66c5872532f5191eaa4b17d26ef61a7c0c958eebb1eb4  src/generated/validate.rs

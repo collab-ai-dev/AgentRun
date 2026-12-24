@@ -278,7 +278,9 @@ missing checkpoint never boots the template.
 `PUT /v1/templates/{owner}/{name}/distribution` asks every node that reads the template's origin to hold the name's latest version ahead of
 starts, at a level: `head` (the manifests and documents), `hot` (also the data a start reads first, within a budget), `disk` (the disk whole)
 or `full` (disk and memory whole). A first registration gives the name `hot` while the cell holds fewer than 512 entries; the cell holds at
-most 1,024 (a full set answers `503`). Beyond its level, a request may ask settled forms of the startup checkpoints: `flat_disk` (at `disk`
+most 1,024 (a full set answers `503`). While the latest version has no startup checkpoint yet, the set also has the older one that starts restore. The set
+stands in this order: the latest version of each name, by owner and name, then those older ones; what does not fit is cut from the end, so a name never
+loses its latest version to another, and `agentrun_admin_templates_not_pushed` counts the older ones without room. Beyond its level, a request may ask settled forms of the startup checkpoints: `flat_disk` (at `disk`
 and `full`, asked there by default) and `flat_memory` (at `full`). A form asked at another level is refused (`invalid_request`): that
 level holds no whole disk, or no whole memory, to settle it from. The admin worker pushes the set to every node whose last accepted set
 differs, when the template generation moves and at least every 30 s. `GET .../distribution` answers the owner alone how many nodes the

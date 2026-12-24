@@ -590,6 +590,9 @@ async fn the_cell_distributes_1024_names_at_most() {
     }
     let set = owner.distributed().await;
     assert_eq!(set.len(), 1_024);
+    let path = format!("{TEMPLATES}/distributed");
+    let told = owner.cell.get(&path, ADMIN).await;
+    assert_eq!(told.expect(200)["left_out"], 3, "and it says so");
     for n in [3u128, 4, 5] {
         let holds = |artifact: &str| set.iter().any(|t| t["artifact_id"] == artifact);
         assert!(holds(&template_artifact(&owner.id, 3_000 + n)));

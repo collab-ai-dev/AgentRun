@@ -238,6 +238,8 @@ pub struct StoreState {
     pub ready_record: InternalArtifactRecord,
     pub distributed: Vec<RegisteredTemplateRef>,
     pub distributed_reads: usize,
+    /// How many versions the store says it has no room for.
+    pub left_out: u32,
     pub startups: Vec<StoreTemplateStartupRecord>,
     pub registrations: Vec<StoreTemplateRegistration>,
     /// The artifact of the version that a registration is answered with; its own without one.
@@ -311,7 +313,13 @@ impl StoreApi for FakeStore {
             return Err(unanswered());
         }
         let until = now + claim.lease_ttl_secs as i64 * 1000;
+        let gives_back = claim.release == Some(true);
         let next = match s.tenure.clone() {
+            None if gives_back => return Err(refused(InternalErrorCode::LifecycleConflict, 409)),
+            Some((h, f, u, o)) if gives_back => {
+                let ends = if h == claim.holder { u.min(now) } else { u };
+                (h, f, ends, o)
+            }
             Some((h, f, u, o)) if u > now && h == claim.holder => (h, f, until.max(u), o),
             Some((h, f, u, o)) if u > now => (h, f, u, o),
             Some((_, f, _, _)) => (claim.holder.clone(), f + 1, until, now),
@@ -321,7 +329,7 @@ impl StoreApi for FakeStore {
         self.clock.advance(s.claim_answer_ms);
         Ok(ReapLease {
             cell_id: name.to_owned(),
-            granted: next.0 == claim.holder,
+            granted: next.0 == claim.holder && !gives_back,
             holder: next.0,
             fence: next.1,
             lease_until: next.2,
@@ -798,6 +806,7 @@ impl StoreApi for FakeStore {
         s.distributed_reads += 1;
         Ok(StoreDistributedTemplates {
             templates: s.distributed.clone(),
+            left_out: s.left_out,
         })
     }
 

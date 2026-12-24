@@ -75,6 +75,7 @@ async fn a_claim_goes_to_its_route_with_the_bearer_and_decodes() {
     let claim = ReapLeaseClaim {
         holder: "a".to_owned(),
         lease_ttl_secs: 15,
+        release: None,
     };
     let got = store.claim_tenure("default", &claim).await.unwrap();
     assert_eq!(got, lease);

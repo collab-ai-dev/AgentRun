@@ -30,9 +30,6 @@ use crate::tenure::Held;
 /// The longest the distributed set goes unread.
 pub const SET_MAX_AGE: Duration = Duration::from_secs(30);
 
-/// The most templates a push carries.
-pub const MAX_TEMPLATES: usize = 1024;
-
 /// Pushes sent at once.
 pub const PUSHES: usize = 32;
 
@@ -91,7 +88,7 @@ pub struct TargetsMemory {
     encoded: Option<EncodedPush>,
     /// The last node served.
     after: Option<NodeIdentity>,
-    /// Whether the last set had more templates than a push takes.
+    /// Whether the store had no room for some versions when it was read last.
     is_cut: bool,
 }
 
@@ -198,15 +195,15 @@ pub async fn run<P: Ports>(
             .map_err(call("read the tools releases"))?;
         let (tools, kernels) = tools_of(&releases);
         memory.templates = distributed.templates;
-        let left_out = memory.templates.len().saturating_sub(MAX_TEMPLATES);
+        let left_out = i64::from(distributed.left_out);
         if left_out > 0 && !memory.is_cut {
             tracing::warn!(
                 left_out,
-                "a push has no room for every distributed template"
+                "nodes are not told of every version that starts restore"
             );
         }
         memory.is_cut = left_out > 0;
-        memory.templates.truncate(MAX_TEMPLATES);
+        ctx.metrics.templates_not_pushed.set(left_out);
         memory.tools = tools;
         memory.kernels = kernels;
         memory.read_at = Some(now);

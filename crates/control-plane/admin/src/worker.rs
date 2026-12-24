@@ -37,6 +37,13 @@ use crate::warm::WarmController;
 /// store takes back the leases of the others by itself.
 pub const STOP_GRACE: Duration = Duration::from_secs(10);
 
+/// How long after the holder's last round its tenure is given back. What that round sent last has
+/// arrived by then: a warm create carries no fence, and a claim would take the tenure again.
+const GIVE_BACK_AFTER: Duration = Duration::from_secs(1);
+
+/// How long the store has to take the tenure back.
+const GIVE_BACK_WITHIN: Duration = Duration::from_secs(2);
+
 /// How many periods a loop may let pass before its next round ends, besides the time of the
 /// longest call.
 const QUIET_PERIODS: u32 = 6;
@@ -266,7 +273,7 @@ impl<P: Ports> Worker<P> {
     }
 
     /// Runs every loop until `shutdown` completes. The holder's rounds end at once then; the
-    /// passes that run have [`STOP_GRACE`].
+    /// passes that run have [`STOP_GRACE`], and the tenure goes back to the store beside them.
     pub async fn run(self: Arc<Self>, shutdown: impl Future<Output = ()> + Send) {
         let (stop_tx, stop_rx) = watch::channel(false);
         let loops: Vec<_> = (0..self.pulses.loops.len())
@@ -282,12 +289,22 @@ impl<P: Ports> Worker<P> {
             let _ = handle.await;
         }
         let _ = dispatch.await;
-        self.ctx.tenure.drop_held();
+        let was_held = self.ctx.tenure.drop_held();
         self.release();
-        let passes = self.reconciler.settled();
-        if tokio::time::timeout(STOP_GRACE, passes).await.is_err() {
-            tracing::warn!("passes still run at the end of the stop: their leases run out");
-        }
+        let settle = async {
+            let passes = self.reconciler.settled();
+            if tokio::time::timeout(STOP_GRACE, passes).await.is_err() {
+                tracing::warn!("passes still run at the end of the stop: their leases run out");
+            }
+        };
+        let give_back = async {
+            if was_held {
+                tokio::time::sleep(GIVE_BACK_AFTER).await;
+                let given = self.ctx.tenure.give_back(&self.ctx.store);
+                let _ = tokio::time::timeout(GIVE_BACK_WITHIN, given).await;
+            }
+        };
+        tokio::join!(settle, give_back);
     }
 }
 

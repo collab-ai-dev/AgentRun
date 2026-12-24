@@ -7433,6 +7433,7 @@ components:
       properties:
         holder: {type: string}
         lease_ttl_secs: {type: integer, format: int64, minimum: 1, maximum: 300}
+        release: {type: boolean, description: "The holder gives the tenure back: its lease ends now, and the next claim starts a tenure. The answer grants nothing; of a tenure that another one holds, nothing changes."}
     RecoveryBinding:
       type: object
       additionalProperties: false
@@ -8014,12 +8015,13 @@ components:
     StoreDistributedTemplates:
       type: object
       additionalProperties: false
-      required: [templates]
+      required: [templates, left_out]
       properties:
         templates:
           type: array
           maxItems: 1024
           items: {$ref: "#/components/schemas/RegisteredTemplateRef"}
+        left_out: {type: integer, format: int32, minimum: 0, description: Versions beside the latest of their names that the list had no room for; a start that restores one of them finds nothing ahead on its node.}
     StoreHandoffAnswer:
       type: object
       additionalProperties: false

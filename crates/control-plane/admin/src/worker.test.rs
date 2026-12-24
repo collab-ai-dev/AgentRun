@@ -94,8 +94,37 @@ async fn a_stop_ends_a_round_that_waits() {
     let worker = Arc::new(Worker::new(Arc::clone(&rig.ctx), ProcessEpoch::new_v7()));
     let start = tokio::time::Instant::now();
     worker.run(tokio::time::sleep(Duration::from_secs(7))).await;
-    assert_eq!(start.elapsed(), Duration::from_secs(7));
+    // And the second after which the tenure goes back.
+    assert_eq!(start.elapsed(), Duration::from_secs(8));
     assert_eq!(rig.api.state.lock().advanced.len(), 1);
+}
+
+/// A replica that stops ends its lease, so the next one holds the tenure at its next claim and
+/// not when the lease runs out. One that did not hold it leaves the holder's lease alone.
+#[tokio::test(start_paused = true)]
+async fn a_stop_gives_the_tenure_back() {
+    let rig = Rig::live(crate::config::Settings::default());
+    let holder = Arc::new(Worker::new(Arc::clone(&rig.ctx), ProcessEpoch::new_v7()));
+    let clock: Arc<dyn crate::clock::Clock> = rig.clock.clone();
+    let ttl = Duration::from_secs(15);
+    let next = crate::tenure::Tenure::new("default".to_owned(), "w2".to_owned(), ttl, clock);
+    let while_it_runs = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        next.claim(&rig.store).await
+    };
+    let seen = Arc::new(parking_lot::Mutex::new(None));
+    let kept = Arc::clone(&seen);
+    holder
+        .run(async { *kept.lock() = Some(while_it_runs.await) })
+        .await;
+    assert_eq!(*seen.lock(), Some(Claim::Elsewhere));
+    let claimed = next.claim(&rig.store).await;
+    assert_eq!(claimed, Claim::Acquired { fence: 2 });
+
+    let standby = Arc::new(Worker::new(Arc::clone(&rig.ctx), ProcessEpoch::new_v7()));
+    let stops = tokio::time::sleep(Duration::from_secs(1));
+    standby.run(stops).await;
+    assert_eq!(next.claim(&rig.store).await, Claim::Renewed);
 }
 
 /// A process whose loop hangs is started again; one that holds no tenure is not.

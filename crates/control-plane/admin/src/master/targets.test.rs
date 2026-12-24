@@ -3,7 +3,7 @@ use agentrun_internal_api::models::{
 };
 
 use super::*;
-use crate::testkit::{Rig, node_record, speaking};
+use crate::testkit::{Rig, node_record, pass_time, speaking};
 
 /// A release of `images` and `kernels`, each a digest.
 fn release(state: ToolsReleaseState, images: &[&str], kernels: &[&str]) -> ToolsRelease {
@@ -260,6 +260,25 @@ async fn a_push_whose_answer_was_lost_is_sent_once_more() {
     assert_eq!(pushes, [1, 2, 2, 2]);
     let failures = &rig.ctx.metrics.call_failures_total;
     assert_eq!(failures.get(Target::Node), 1);
+}
+
+/// The versions that the store had no room for are counted, until a later read has room.
+#[tokio::test]
+async fn the_versions_that_no_node_is_told_of_are_counted() {
+    let rig = Rig::new();
+    let registry = many(1);
+    let (policies, mut memory) = (Policies::default(), TargetsMemory::default());
+    for left_out in [0, 76, 0] {
+        rig.store.state.lock().left_out = left_out;
+        let held = pass_time(&rig, 30_000).await;
+        let facts = speaking(&rig, &registry);
+        let round = run(&rig.ctx, &registry, &facts, &policies, &mut memory, held);
+        round.await.unwrap();
+        let counted = rig.ctx.metrics.templates_not_pushed.value();
+        assert_eq!(counted, i64::from(left_out));
+    }
+    // Nothing of the set changed, so the node was told once.
+    assert_eq!(rig.nodes.state.lock().targets.len(), 1);
 }
 
 /// A dead node costs no connection: it is told once it speaks again.

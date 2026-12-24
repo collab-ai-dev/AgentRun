@@ -1378,7 +1378,8 @@ pub fn changes(tx: &mut dyn Tx, since: &FeedMark) -> Result<TemplateCatalogChang
 
 /// Every template nodes are asked to hold, at its name's level: the latest version of each name,
 /// and beside it the version that a start from the bare name restores while the latest has no
-/// checkpoint yet. Where not all fit, every name has its latest.
+/// checkpoint yet. Where not all fit, every name has its latest, and the answer says how many of the
+/// others are left out.
 pub fn distributed(tx: &mut dyn Tx) -> Result<StoreDistributedTemplates> {
     let select = Select::from(Table::TemplateNames)
         .when(Cond::NotNull("distribution_level"))
@@ -1398,13 +1399,8 @@ pub fn distributed(tx: &mut dyn Tx) -> Result<StoreDistributedTemplates> {
         }
     }
     let most = usize::try_from(DISTRIBUTED_MAX).unwrap_or(usize::MAX);
-    if wanted.len() > most {
-        tracing::warn!(
-            left_out = wanted.len() - most,
-            "nodes are not told of every version that starts restore"
-        );
-        wanted.truncate(most);
-    }
+    let left_out = u32::try_from(wanted.len().saturating_sub(most)).unwrap_or(u32::MAX);
+    wanted.truncate(most);
     let mut out = Vec::new();
     for record in records(tx, &wanted)? {
         let Some(level) = record.distribution else {
@@ -1438,7 +1434,10 @@ pub fn distributed(tx: &mut dyn Tx) -> Result<StoreDistributedTemplates> {
             mount_slots: record.mount_slots.clone(),
         });
     }
-    Ok(StoreDistributedTemplates { templates: out })
+    Ok(StoreDistributedTemplates {
+        templates: out,
+        left_out,
+    })
 }
 
 /// What a node reads a startup checkpoint by, or none where the record does not say all of it: a

@@ -3,7 +3,8 @@
 //!
 //! A claim locks the row: the incumbent with an unexpired lease renews, and only `lease_until`
 //! moves; another holder's unexpired lease gives no lease; a vacant or expired lease starts a new
-//! tenure with `fence + 1` (1 when the row is first inserted) and `observer_resumed_at = now`.
+//! tenure with `fence + 1` (1 when the row is first inserted) and `observer_resumed_at = now`. A
+//! holder that stops gives its tenure back: the lease ends at once, so nobody waits for it.
 
 use agentrun_internal_api::models::{ReapLease, ReapLeaseClaim};
 
@@ -61,7 +62,7 @@ impl Tenure {
     }
 }
 
-/// Claims or renews a tenure.
+/// Claims or renews a tenure, or gives it back.
 pub fn claim(tx: &mut dyn Tx, name: &str, claim: &ReapLeaseClaim) -> Result<ReapLease> {
     if claim.holder.is_empty() {
         return refuse(Refusal::InvalidRequest, "a tenure's holder is empty");
@@ -73,6 +74,19 @@ pub fn claim(tx: &mut dyn Tx, name: &str, claim: &ReapLeaseClaim) -> Result<Reap
         .saturating_mul(1000);
     let until = now.saturating_add(ttl_ms);
     let current = row.as_ref().map(Tenure::from_row).transpose()?;
+    if claim.release == Some(true) {
+        let Some(mut held) = current else {
+            return refuse(
+                Refusal::LifecycleConflict,
+                format!("no tenure {name} is held"),
+            );
+        };
+        if held.holder == claim.holder && held.lease_until > now {
+            held.lease_until = now;
+            tx.update(&held.row()?)?;
+        }
+        return Ok(held.lease(false));
+    }
     let next = match current {
         Some(t) if t.lease_until > now && t.holder == claim.holder => Tenure {
             lease_until: until.max(t.lease_until),

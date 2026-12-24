@@ -278,6 +278,8 @@ pub struct AdminMetrics {
     pub target_pushes_total: Counter<(), 1>,
     /// Admitted nodes that did not take the current template targets.
     pub nodes_without_targets: Gauge<(), 1>,
+    /// Versions that starts restore and that no node is told of, for want of room in the set.
+    pub templates_not_pushed: Gauge<(), 1>,
     /// Admitted nodes whose fact stream does not speak.
     pub nodes_without_stream: Gauge<(), 1>,
     /// Admitted nodes whose control token the token file does not hold.
@@ -315,6 +317,7 @@ impl AdminMetrics {
             &self.restores_in_doubt,
             &self.replicas_waiting,
             &self.nodes_without_targets,
+            &self.templates_not_pushed,
             &self.nodes_without_stream,
             &self.nodes_without_token,
         ] {
