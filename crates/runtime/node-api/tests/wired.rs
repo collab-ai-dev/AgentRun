@@ -337,6 +337,28 @@ async fn a_restore_and_a_fork_s_child_start_on_no_node_of_another_kind() {
             assert_eq!(record.archive_target.as_deref(), Some("object_storage"));
         }
     }
+    // Asked for again, a child that ended says so, and its coordinator waits for it no longer.
+    let ended = child("any");
+    let path = "/internal/v1/sandboxes:materialize";
+    let materialize = async || {
+        let body = Some(ended.clone());
+        call(&router, "POST", path, Some(CONTROL), &[], body).await
+    };
+    let ready = materialize().await;
+    assert_eq!(ready.body["outcome"], "ready", "{:#}", ready.body);
+    let id = SandboxId::parse(ended["sandbox_id"].as_str().unwrap()).unwrap();
+    let operation = OperationId::from_uuid(Uuid::now_v7());
+    let kill = agentrun_node::Mutation {
+        operation_id: operation,
+        digest: SemanticDigest::of_bytes(b"kill"),
+        run: None,
+    };
+    node.engine().kill(id, kill).unwrap();
+    let gone = materialize().await;
+    assert_eq!(gone.status, StatusCode::OK, "{:#}", gone.body);
+    assert_eq!(gone.body["outcome"], "rejected");
+    assert_eq!(gone.body["error"]["code"], "gone", "{:#}", gone.body);
+
     body["virt"] = json!("hardware");
     let restored = restore(&body).await;
     assert_eq!(restored.status, StatusCode::OK, "{:#}", restored.body);

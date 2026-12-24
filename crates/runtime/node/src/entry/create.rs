@@ -41,7 +41,9 @@ use crate::entry::warm::WarmSpec;
 use crate::entry::{
     CreateOutcome, CreateRequest, StartOptions, StartSource, ended_draft, running_deadline,
 };
-use crate::error::{AmbiguousSnafu, EngineError, Result, StaleInstanceSnafu, StoreSnafu};
+use crate::error::{
+    AmbiguousSnafu, EndedSnafu, EngineError, Result, StaleInstanceSnafu, StoreSnafu,
+};
 use crate::kp;
 use crate::metrics::{OperationLabel, PhaseLabel, Timeline, record_ready, record_steps};
 use crate::restore::{RestoreFailure, RestoreInput, guest_failure, restore_vm};
@@ -774,7 +776,9 @@ impl<D: Driver + 'static> Engine<D> {
     }
 
     /// A row for this ID answers from the row: a `running` or `warm` row of the same create is
-    /// a replay; a row in any other state is a conflict.
+    /// a replay; a row in any other state is a conflict. A fork's child that ran is a replay
+    /// whatever it does by then, an archive or a move that took it from here included; one whose
+    /// row ended here is over, since no delivery of a create starts an ended row again.
     pub(crate) fn dedup(
         &self,
         request: &CreateRequest,
@@ -791,10 +795,20 @@ impl<D: Driver + 'static> Engine<D> {
             || (request.placement_operation_id.is_some()
                 && entry.placement_operation_id == request.placement_operation_id);
         // A finished restore answers its delivery again whatever its run does by then.
-        let restored = options.archived.is_some_and(|lease| {
-            lease.tenancy == entry.record.tenancy && entry.state.shows_finished_restore()
-        });
+        let finished = entry.state.shows_finished_restore();
+        let restored = options
+            .archived
+            .is_some_and(|lease| lease.tenancy == entry.record.tenancy && finished);
+        let ended = options.fork_child && entry.state == NodeState::Ended;
+        if ended && same && entry.record.ended_here == Some(true) {
+            return Err(EndedSnafu {
+                sandbox: entry.sandbox_id,
+            }
+            .build());
+        }
         if (restored
+            || ended
+            || options.fork_child && finished
             || matches!(entry.state, NodeState::Running | NodeState::Warm)
             || crate::entry::warm::is_frozen_stock(&entry))
             && same

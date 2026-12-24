@@ -71,7 +71,7 @@ ceiling are the ones that the fork's acceptance read, never the parent's. A plan
 |---|---|
 | No node can take it at acceptance | The child is `rejected` and names no node. The fork is refused `capacity_unavailable` only when no child fits. |
 | Refused, and another node may take it | It moves to its next candidate under a new ID; [the code decides](../control-plane/workers.md#fork-coordinator) |
-| Unknown outcome | It stays bound to its node and is asked for again there under the same ID, until the fork's child deadline (`fork_child_deadline_secs`, 600). Then a pending child is rejected `attempt_expired`, and an unknown one is cancelled at its instance, which is owed the cancel as a node notice when it does not answer. |
+| Unknown outcome | It stays bound to its node and is asked for again there under the same ID: a child that ran answers ready, whatever became of it since, and one that ended there is `gone` and is rejected at once. Else until the fork's child deadline (`fork_child_deadline_secs`, 600). Then a pending child is rejected `attempt_expired`, and an unknown one is cancelled at its instance, which is owed the cancel as a node notice when it does not answer. |
 | Its node leaves the cell | Before it was sent, it moves to its next candidate. After that it is `rejected` with `owner_unavailable`. |
 | Cancelled | Terminal, `attempt_cancelled` |
 

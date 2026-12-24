@@ -751,6 +751,13 @@ fn archived(node: &FakeNode) -> (agentrun_identity::SandboxId, agentrun_identity
             },
         )
         .unwrap();
+    archive_all(node);
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Ended);
+    (id, paused.checkpoint().unwrap())
+}
+
+/// Runs the archives to their commits.
+fn archive_all(node: &FakeNode) {
     for _ in 0..6 {
         node.clock.advance(1_000);
         node.engine().run_chores();
@@ -759,8 +766,6 @@ fn archived(node: &FakeNode) -> (agentrun_identity::SandboxId, agentrun_identity
             node.engine().turn_publication(status.artifact_id).unwrap();
         }
     }
-    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Ended);
-    (id, paused.checkpoint().unwrap())
 }
 
 /// Marks the checkpoint `artifact` of `id` as a held capture's diff over the rounds' chain
@@ -887,6 +892,74 @@ fn a_full_node_that_holds_the_room_takes_the_guest() {
     assert_eq!(engine.inbound_holds(), others);
     // Its room came once: nobody else fits, now as before.
     assert!(hold(200_000).is_err());
+}
+
+/// Whoever asks again for a child hears what became of it, and waits for none that is over.
+#[test]
+fn a_child_asked_for_again_says_whether_it_ran_or_ended() {
+    let node = FakeNode::new();
+    let source = node.create();
+    let snapshot = crate::SnapshotRequest {
+        mutation: mutation(),
+        hook_timeout_ms: None,
+    };
+    let artifact_id = node
+        .engine()
+        .snapshot(source, snapshot)
+        .unwrap()
+        .artifact_id;
+    let child = || {
+        let mut request = node.boot_request(sandbox());
+        request.source = crate::StartSource::Checkpoint { artifact_id };
+        request
+    };
+    let ask = |request: &crate::CreateRequest| {
+        let options = crate::StartOptions {
+            fork_child: true,
+            ..crate::StartOptions::default()
+        };
+        node.engine().create_with_options(request.clone(), options)
+    };
+    let pause = |id, archived| {
+        let request = crate::PauseRequest {
+            mutation: mutation(),
+            filesystem_only: false,
+            drop_page_cache: false,
+            hook_timeout_ms: None,
+            archived,
+        };
+        node.engine().pause(id, request).unwrap();
+    };
+
+    let kept = child();
+    assert!(!ask(&kept).unwrap().replayed);
+    pause(kept.sandbox_id, false);
+    let again = ask(&kept).unwrap();
+    assert!(again.replayed);
+    assert_eq!(again.sandbox.state(), NodeState::Paused);
+
+    let killed = child();
+    ask(&killed).unwrap();
+    node.engine().kill(killed.sandbox_id, mutation()).unwrap();
+    let over = ask(&killed).unwrap_err();
+    assert!(matches!(over, crate::EngineError::Ended { .. }), "{over}");
+
+    // It lives on in its archive.
+    let left = child();
+    ask(&left).unwrap();
+    pause(left.sandbox_id, true);
+    archive_all(&node);
+    let row = node.engine().get(left.sandbox_id).unwrap();
+    assert_eq!(row.state(), NodeState::Ended);
+    assert!(ask(&left).unwrap().replayed);
+    // Another create of the ID is none of its deliveries.
+    let mut other = left;
+    other.digest = agentrun_identity::SemanticDigest::of_bytes(b"other");
+    let refused = ask(&other).unwrap_err();
+    assert!(matches!(
+        refused,
+        crate::EngineError::IdempotencyConflict { .. }
+    ));
 }
 
 #[test]

@@ -818,6 +818,31 @@ async fn a_child_that_may_run_at_its_node_is_asked_for_again_there() {
     }
 }
 
+/// Its answer was lost, and it ended before it was asked for again: it is made nowhere else, and
+/// the fork does not wait for its deadline.
+#[tokio::test(start_paused = true)]
+async fn a_child_that_ended_at_its_node_is_rejected_when_the_node_says_so() {
+    let (rig, _) = cell(vec![child(0, vec![key("n1", 1), key("n2", 2)])], 2);
+    publish_ready(&rig);
+    let script = vec![
+        refusal(InternalErrorCode::LifecycleConflict),
+        refusal(InternalErrorCode::Gone),
+    ];
+    let slot = ("n1".to_owned(), 0);
+    rig.nodes.state.lock().materialize.insert(slot, script);
+    let _worker = Passes::start(&rig, "w/1");
+    let (view, after) = ended(&rig).await;
+    let children = view.children.as_slice();
+    assert_eq!(children[0].state, OperationChildState::Rejected);
+    assert_eq!(
+        children[0].error.as_ref().map(|error| error.code),
+        Some(InternalErrorCode::Gone)
+    );
+    assert!(after <= 5, "{after} s");
+    let nodes = rig.nodes.state.lock();
+    assert!(nodes.materialized.iter().all(|(node, _)| node == "n1"));
+}
+
 /// Three children, the second of which `n1` never answers for; `n2` is free and could take it.
 fn one_child_unanswered() -> Rig {
     let both = vec![key("n1", 1), key("n2", 2)];
