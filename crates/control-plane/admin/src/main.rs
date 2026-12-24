@@ -144,14 +144,18 @@ async fn serve(flags: Flags) -> Result<(), String> {
             false => Err("the store answered no claim within a lease"),
         }
     };
-    let listener = listener.with_routes(health_router(ready));
+    let worker = Arc::new(Worker::new(Arc::clone(&ctx), epoch));
+    let live = {
+        let worker = Arc::clone(&worker);
+        move || worker.is_live()
+    };
+    let listener = listener.with_routes(health_router(live, ready));
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let metrics = tokio::spawn(listener.serve(async move {
         let mut stop_rx = stop_rx;
         let _ = stop_rx.changed().await;
     }));
     tracing::info!(worker = %ctx.settings.worker_id, cell = %ctx.settings.cell_id, "the admin worker runs");
-    let worker = Arc::new(Worker::new(ctx, epoch));
     let stopped = async move {
         tokio::select! {
             _ = terminate.recv() => {}

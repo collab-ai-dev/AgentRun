@@ -346,8 +346,11 @@ The admin worker's flags, with their defaults (design goals, not measured):
 | `warm_resolve_ttl_secs` | 60 | How long a resolution is remembered; 0 or at least the interval |
 | `worker_id`, `cell_id` | required, `default` | The worker and the cell its tenure is of |
 | `store_url` | `http://127.0.0.1:2671` | The control store |
+| `store_transport`, `api_server_transport` | by the URL's scheme | How each is reached: `tls`, `loopback-cleartext`, or `trusted-proxy` for cleartext off the host |
+| `tls_cert`, `tls_key`, `tls_ca` | none, all three or none | The worker's certificate and the cell's CA: without them no fact stream is dialled, and no warm stock is built |
 | `api_server_url` | none, repeatable (at most 16) | The API servers the warm controller and the migrator call |
 | `redis_url`, `redis_key_prefix`, `redis_deadline_ms` | none, `cp`, 500 | The deadline mirror; without a URL it lives in memory; the prefix must equal the API servers' |
+| `check`, `install_secrets` with `into` | none | Check the settings and exit; copy the files of a mounted Secret where this process may read them, and exit |
 | `metrics_listen`, `metrics_exit_file`, `metrics_file`, `metrics_file_interval_secs` | `127.0.0.1:2672`, none, none, 60 | Metrics, served and written |
 
 The admin worker takes flags alone, with no configuration file; its unit keeps them in one variable of an environment file. Its secrets are [secret files](../security/keys-and-credentials.md#rules) that
@@ -363,7 +366,7 @@ flags name:
 
 The worker reads the files again on `SIGHUP`, and within 5 s when one of them changed. It takes all of them or none: a file it refuses is logged and counted (`agentrun_admin_secret_reloads_total`), and
 the secrets in use stay. A node that joins needs its line here, and no restart. `--check` checks the flags; `--check=full` also reads the secret files and the certificate. The metrics listener also
-serves `/livez`, and `/readyz`: ready while the store answered a claim of the tenure within the last lease, whoever holds it.
+serves `/livez`, which fails when a loop ended no round within six of its periods and the start timeout (a replica without the tenure ends the holder's rounds at once), and `/readyz`: ready while the store answered a claim of the tenure within the last lease, whoever holds it.
 
 Checks: `interval_secs` above 0 and below the lease; the call timeout 1 to below the lease; the start timeout at least the call timeout; the quota interval above 0;
 at most 16 API servers, each an `http` or `https` URL with a host, and with any of them both roles' tokens;

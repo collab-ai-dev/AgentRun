@@ -187,6 +187,8 @@ pub struct StoreState {
     /// How long a claim's answer is under way after the store stamped its lease.
     pub claim_answer_ms: i64,
     pub registry: Vec<NodeRecord>,
+    /// How long a read of the registry takes.
+    pub registry_takes: Duration,
     /// The registry the feed last answered.
     pub registry_told: Vec<NodeRecord>,
     /// Every contact written, with its fence.
@@ -327,6 +329,8 @@ impl StoreApi for FakeStore {
 
     async fn node_changes(&self, after: &FeedMark, _limit: u32) -> CallResult<NodeWatchBatch> {
         self.gate("node_changes")?;
+        let takes = self.state.lock().registry_takes;
+        tokio::time::sleep(takes).await;
         let mut s = self.state.lock();
         // A test writes the registry whole. A changed one is answered as that of another history,
         // after which its reader reads all of it.
@@ -897,6 +901,8 @@ pub fn id_of(a: &SandboxAnchor) -> String {
 
 #[derive(Debug, Default)]
 pub struct NodesState {
+    /// The nodes that no token is held for.
+    pub without_token: BTreeSet<String>,
     /// The nodes that answer nothing.
     pub silent: BTreeSet<String>,
     /// How long the child of a slot takes to start.
@@ -996,6 +1002,10 @@ impl FakeNodes {
 }
 
 impl NodeApi for FakeNodes {
+    fn holds_token(&self, node_id: &str) -> bool {
+        !self.state.lock().without_token.contains(node_id)
+    }
+
     async fn push_targets(
         &self,
         node: &NodeTarget,

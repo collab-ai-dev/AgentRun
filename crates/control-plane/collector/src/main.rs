@@ -239,7 +239,7 @@ async fn run(flags: Flags, config: CollectorConfig) -> Result<ExitCode, String> 
             false => Err("the store did not answer the last claim of the tenure"),
         }
     };
-    let listener = listener.with_routes(health_router(ready));
+    let listener = listener.with_routes(health_router(|| Ok(()), ready));
     let mut metrics_stop = stop_rx.clone();
     tokio::spawn(async move {
         let stopped = async move {

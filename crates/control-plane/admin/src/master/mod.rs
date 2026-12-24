@@ -22,12 +22,13 @@ use std::sync::RwLock;
 use std::time::Duration;
 
 use agentrun_internal_api::feed::FeedMark;
-use agentrun_internal_api::models::TenantPolicySnapshot;
+use agentrun_internal_api::models::{NodeRecord, TenantPolicySnapshot};
 
 use crate::context::{Context, Ports};
 use crate::error::{AdminError, CallError, NotHolderSnafu, Result};
 use crate::facts::{FactView, NodeIdentity, NodeView};
 use crate::metrics::Step;
+use crate::nodes::NodeApi;
 use crate::registry::Registry;
 use crate::tenure::Held;
 
@@ -286,6 +287,10 @@ impl<P: Ports> MasterRound<P> {
         let silent = admitted.len().saturating_sub(speaking);
         let silent = i64::try_from(silent).unwrap_or(i64::MAX);
         ctx.metrics.nodes_without_stream.set(silent);
+        let has_none = |node: &&NodeRecord| !ctx.nodes.holds_token(&node.instance.node_id);
+        let without_token = admitted.iter().filter(has_none).count();
+        let without_token = i64::try_from(without_token).unwrap_or(i64::MAX);
+        ctx.metrics.nodes_without_token.set(without_token);
 
         let probed = ctx.settings.probe_timeout + budget::REAP;
         let body = reap::run(ctx, &registry, &mut facts, &mut memory.reap, held);

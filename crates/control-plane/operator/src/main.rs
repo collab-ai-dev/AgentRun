@@ -146,7 +146,7 @@ async fn serve(flags: Flags, settings: Settings, mut secrets: Secrets) -> Result
         let health = Arc::clone(&health);
         move || health.ready()
     };
-    let listener = listener.with_routes(health_router(ready));
+    let listener = listener.with_routes(health_router(|| Ok(()), ready));
     let (stop_tx, stop) = watch::channel(false);
     let stopped = |mut stop: watch::Receiver<bool>| async move {
         let _ = stop.wait_for(|told| *told).await;

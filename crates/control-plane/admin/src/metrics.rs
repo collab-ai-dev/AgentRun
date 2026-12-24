@@ -278,6 +278,8 @@ pub struct AdminMetrics {
     pub nodes_without_targets: Gauge<(), 1>,
     /// Admitted nodes whose fact stream does not speak.
     pub nodes_without_stream: Gauge<(), 1>,
+    /// Admitted nodes whose control token the token file does not hold.
+    pub nodes_without_token: Gauge<(), 1>,
     /// Quota rounds that wrote each tenant's counter.
     pub quota_reconciles_total: Counter<(), 1>,
     /// Quota rounds that wrote none, by why.
@@ -311,6 +313,7 @@ impl AdminMetrics {
             &self.replicas_waiting,
             &self.nodes_without_targets,
             &self.nodes_without_stream,
+            &self.nodes_without_token,
         ] {
             gauge.set(0);
         }

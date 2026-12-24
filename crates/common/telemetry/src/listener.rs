@@ -6,7 +6,6 @@ use std::future::Future;
 use std::net::SocketAddr;
 #[cfg(unix)]
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_http_server::{ServeBounds, Stop};
@@ -184,24 +183,23 @@ pub fn metrics_router(registry: &'static Registry) -> Router {
     Router::new().route("/metrics", get(move || render_metrics(registry)))
 }
 
-/// The health routes of a process that serves nobody: `GET /livez`, which answers while the process
-/// runs, and `GET /readyz`, which answers 503 with the reason while `ready` gives one.
-pub fn health_router(
-    ready: impl Fn() -> Result<(), &'static str> + Send + Sync + 'static,
-) -> Router {
-    let ready = Arc::new(ready);
-    let readyz = move || {
-        let ready = ready();
-        async move {
-            match ready {
-                Ok(()) => (StatusCode::OK, "ready"),
-                Err(why) => (StatusCode::SERVICE_UNAVAILABLE, why),
-            }
-        }
+/// The health routes of a process that serves nobody: `GET /livez` and `GET /readyz`, which answer
+/// 503 with the reason while `live`, or `ready`, gives one.
+pub fn health_router<L, R>(live: L, ready: R) -> Router
+where
+    L: Fn() -> Result<(), &'static str> + Clone + Send + Sync + 'static,
+    R: Fn() -> Result<(), &'static str> + Clone + Send + Sync + 'static,
+{
+    let answer = |found: Result<(), &'static str>, well| match found {
+        Ok(()) => (StatusCode::OK, well),
+        Err(why) => (StatusCode::SERVICE_UNAVAILABLE, why),
     };
     Router::new()
-        .route("/livez", get(|| async { "live" }))
-        .route("/readyz", get(readyz))
+        .route("/livez", get(move || async move { answer(live(), "live") }))
+        .route(
+            "/readyz",
+            get(move || async move { answer(ready(), "ready") }),
+        )
 }
 
 /// The answer to a scrape of `registry`: its text, rendered on a blocking thread so a large

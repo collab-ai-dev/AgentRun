@@ -97,3 +97,31 @@ async fn a_stop_ends_a_round_that_waits() {
     assert_eq!(start.elapsed(), Duration::from_secs(7));
     assert_eq!(rig.api.state.lock().advanced.len(), 1);
 }
+
+/// A process whose loop hangs is started again; one that holds no tenure is not.
+#[tokio::test(start_paused = true)]
+async fn a_loop_that_ends_no_round_makes_the_process_dead_and_a_standby_is_live() {
+    let minutes = |n: u64| Duration::from_secs(60 * n);
+    let standby = Rig::live(crate::config::Settings::default());
+    standby.store.state.lock().tenure = Some(("admin-b".to_owned(), 9, i64::MAX, 0));
+    let worker = Arc::new(Worker::new(
+        Arc::clone(&standby.ctx),
+        ProcessEpoch::new_v7(),
+    ));
+    let running = tokio::spawn(Arc::clone(&worker).run(tokio::time::sleep(minutes(30))));
+    tokio::time::sleep(minutes(29)).await;
+    assert_eq!(worker.is_live(), Ok(()));
+    running.await.unwrap();
+
+    // The store takes the claims, and never answers what the judgement asks first.
+    let rig = Rig::live(crate::config::Settings::default());
+    rig.store.state.lock().registry_takes = minutes(600);
+    let worker = Arc::new(Worker::new(Arc::clone(&rig.ctx), ProcessEpoch::new_v7()));
+    let running = tokio::spawn(Arc::clone(&worker).run(tokio::time::sleep(minutes(4))));
+    tokio::time::sleep(minutes(2)).await;
+    assert_eq!(worker.is_live(), Ok(()), "a round may wait for a slow call");
+    tokio::time::sleep(minutes(1)).await;
+    let dead = worker.is_live();
+    assert_eq!(dead, Err("a loop ended no round in its time"));
+    running.await.unwrap();
+}

@@ -14,12 +14,14 @@
 
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use agentrun_identity::ProcessEpoch;
 use tokio::sync::watch;
+use tokio::time::Instant;
 
+use crate::config::Settings;
 use crate::context::{Context, Ports};
 use crate::error::Result;
 use crate::facts::FactView;
@@ -35,6 +37,67 @@ use crate::warm::WarmController;
 /// store takes back the leases of the others by itself.
 pub const STOP_GRACE: Duration = Duration::from_secs(10);
 
+/// How many periods a loop may let pass before its next round ends, besides the time of the
+/// longest call.
+const QUIET_PERIODS: u32 = 6;
+
+/// When each loop last ended a round. A replica without the tenure ends the holder's rounds at
+/// once, so a loop that is silent hangs, whichever it is.
+#[derive(Debug)]
+struct Pulses {
+    since: Instant,
+    loops: [Pulse; 6],
+}
+
+#[derive(Debug)]
+struct Pulse {
+    of: Loop,
+    period: Duration,
+    /// The most time from one end to the next.
+    within: Duration,
+    /// Milliseconds after `since`.
+    ended_at: AtomicU64,
+}
+
+impl Pulses {
+    fn new(settings: &Settings) -> Self {
+        let tenure = (settings.lease_ttl / 3).max(Duration::from_millis(100));
+        let interval = settings.interval;
+        let pulse = |(of, period)| Pulse {
+            of,
+            period,
+            within: period * QUIET_PERIODS + settings.start_timeout,
+            ended_at: AtomicU64::new(0),
+        };
+        let loops = [
+            (Loop::Tenure, tenure),
+            (Loop::Reconcile, interval),
+            (Loop::Contacts, interval),
+            (Loop::Master, interval),
+            (Loop::Moves, interval),
+            (Loop::Warm, settings.warm.interval),
+        ];
+        Pulses {
+            since: Instant::now(),
+            loops: loops.map(pulse),
+        }
+    }
+
+    fn now(&self) -> u64 {
+        u64::try_from(self.since.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// The loop that ended no round in its time.
+    fn silent(&self) -> Option<Loop> {
+        let now = self.now();
+        let is_silent = |pulse: &&Pulse| {
+            let quiet = now.saturating_sub(pulse.ended_at.load(Ordering::Relaxed));
+            Duration::from_millis(quiet) > pulse.within
+        };
+        self.loops.iter().find(is_silent).map(|pulse| pulse.of)
+    }
+}
+
 /// The worker of one process.
 pub struct Worker<P: Ports> {
     ctx: Arc<Context<P>>,
@@ -44,6 +107,7 @@ pub struct Worker<P: Ports> {
     moves: MoveRound<P>,
     warm: WarmController<P>,
     held: AtomicBool,
+    pulses: Pulses,
 }
 
 impl<P: Ports> std::fmt::Debug for Worker<P> {
@@ -65,8 +129,19 @@ impl<P: Ports> Worker<P> {
             moves: MoveRound::new(Arc::clone(&ctx)),
             warm: WarmController::new(Arc::clone(&ctx), policies, epoch),
             held: AtomicBool::new(false),
+            pulses: Pulses::new(&ctx.settings),
             ctx,
         }
+    }
+
+    /// Whether every loop ended a round within its time, or why this process is started again. One
+    /// that holds no tenure is as live as the one that does.
+    pub fn is_live(&self) -> std::result::Result<(), &'static str> {
+        let Some(silent) = self.pulses.silent() else {
+            return Ok(());
+        };
+        tracing::error!(which = ?silent, "a loop ended no round in its time");
+        Err("a loop ended no round in its time")
     }
 
     /// One tenure claim; a lost tenure closes the holder's streams. It waits for the store and
@@ -159,26 +234,44 @@ impl<P: Ports> Worker<P> {
         self.holding(Loop::Warm, round).await;
     }
 
+    /// One round of `which`.
+    async fn round(&self, which: Loop) {
+        match which {
+            Loop::Tenure => drop(self.claim().await),
+            Loop::Reconcile => self.reconcile().await,
+            Loop::Contacts => self.contacts().await,
+            Loop::Master => self.master().await,
+            Loop::Moves => self.moves().await,
+            Loop::Warm => self.warm().await,
+        }
+    }
+
+    /// Runs the `nth` loop, a round every period of it, until `stop`, which also drops the round
+    /// that runs then.
+    async fn repeat(self: Arc<Self>, nth: usize, mut stop: watch::Receiver<bool>) {
+        let pulse = &self.pulses.loops[nth];
+        let mut ticker = tokio::time::interval(pulse.period);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let rounds = async {
+            loop {
+                ticker.tick().await;
+                self.round(pulse.of).await;
+                pulse.ended_at.store(self.pulses.now(), Ordering::Relaxed);
+            }
+        };
+        tokio::select! {
+            () = rounds => {}
+            _ = stop.wait_for(|is_stopping| *is_stopping) => {}
+        }
+    }
+
     /// Runs every loop until `shutdown` completes. The holder's rounds end at once then; the
     /// passes that run have [`STOP_GRACE`].
     pub async fn run(self: Arc<Self>, shutdown: impl Future<Output = ()> + Send) {
         let (stop_tx, stop_rx) = watch::channel(false);
-        let s = &self.ctx.settings;
-        let (interval, warm) = (s.interval, s.warm.interval);
-        let tenure = (s.lease_ttl / 3).max(Duration::from_millis(100));
-        let start = |period, body| spawn_loop(Arc::clone(&self), period, stop_rx.clone(), body);
-        let loops = [
-            start(tenure, |w| {
-                Box::pin(async move {
-                    w.claim().await;
-                })
-            }),
-            start(interval, |w| Box::pin(async move { w.reconcile().await })),
-            start(interval, |w| Box::pin(async move { w.contacts().await })),
-            start(interval, |w| Box::pin(async move { w.master().await })),
-            start(interval, |w| Box::pin(async move { w.moves().await })),
-            start(warm, |w| Box::pin(async move { w.warm().await })),
-        ];
+        let loops: Vec<_> = (0..self.pulses.loops.len())
+            .map(|nth| tokio::spawn(Arc::clone(&self).repeat(nth, stop_rx.clone())))
+            .collect();
         // The passes start when they are due, not when a round comes.
         let passes = Arc::clone(&self.reconciler);
         let stop = stop_rx.clone();
@@ -196,31 +289,6 @@ impl<P: Ports> Worker<P> {
             tracing::warn!("passes still run at the end of the stop: their leases run out");
         }
     }
-}
-
-type Body = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
-
-/// Runs `body` every `period` until `stop`, which also drops the one that runs then.
-fn spawn_loop<P: Ports>(
-    worker: Arc<Worker<P>>,
-    period: Duration,
-    mut stop: watch::Receiver<bool>,
-    body: fn(Arc<Worker<P>>) -> Body,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(period);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let rounds = async {
-            loop {
-                ticker.tick().await;
-                body(Arc::clone(&worker)).await;
-            }
-        };
-        tokio::select! {
-            () = rounds => {}
-            _ = stop.wait_for(|is_stopping| *is_stopping) => {}
-        }
-    })
 }
 
 #[cfg(test)]

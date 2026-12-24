@@ -110,11 +110,16 @@ async fn a_process_adds_its_health_routes() {
         true => Ok(()),
         false => Err("the store did not answer"),
     };
+    static HANGS: AtomicBool = AtomicBool::new(false);
+    let live = || match HANGS.load(Ordering::SeqCst) {
+        true => Err("a loop hangs"),
+        false => Ok(()),
+    };
     let any = MetricsAddress::Tcp("127.0.0.1:0".parse().unwrap());
     let listener = MetricsListener::bind(any, &REGISTRY)
         .await
         .unwrap()
-        .with_routes(health_router(ready));
+        .with_routes(health_router(live, ready));
     let MetricsAddress::Tcp(address) = listener.local_address().clone() else {
         panic!("bound a TCP address");
     };
@@ -124,6 +129,10 @@ async fn a_process_adds_its_health_routes() {
     }));
     let connect = || async { tokio::net::TcpStream::connect(address).await.unwrap() };
     assert!(exchange(connect().await, "/livez").await.ends_with("live"));
+    HANGS.store(true, Ordering::SeqCst);
+    let dead = exchange(connect().await, "/livez").await;
+    assert!(dead.starts_with("HTTP/1.1 503"), "{dead}");
+    assert!(dead.ends_with("a loop hangs"), "{dead}");
     let unready = exchange(connect().await, "/readyz").await;
     assert!(unready.starts_with("HTTP/1.1 503"), "{unready}");
     assert!(unready.ends_with("the store did not answer"), "{unready}");

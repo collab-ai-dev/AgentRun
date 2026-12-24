@@ -61,6 +61,12 @@ impl EncodedPush {
 
 /// The node control verbs the admin worker sends.
 pub trait NodeApi: Send + Sync + 'static {
+    /// Whether this process holds a token for the node: one that joined after the file was written
+    /// has none, and nothing here reaches it.
+    fn holds_token(&self, _node_id: &str) -> bool {
+        true
+    }
+
     /// Pushes the template targets.
     fn push_targets(
         &self,
@@ -286,6 +292,10 @@ impl HttpNodes {
 const NO_BODY: Option<&()> = None;
 
 impl NodeApi for HttpNodes {
+    fn holds_token(&self, node_id: &str) -> bool {
+        self.tokens.of(node_id).is_some()
+    }
+
     async fn push_targets(
         &self,
         node: &NodeTarget,
