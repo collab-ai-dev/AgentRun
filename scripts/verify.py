@@ -476,6 +476,34 @@ def gate_metrics_text():
         raise GateFailure("a crate other than agentrun-metrics writes Prometheus HELP/TYPE lines: " + ", ".join(bad))
 
 
+# The processes that call the store, the nodes and the API servers over their internal routes.
+PATH_CALLERS = ("agentrun-cp-api", "agentrun-cp-admin", "agentrun-cp-collector")
+
+
+def peer_path_violations(files):
+    """A path of an internal route written into a string that a value formats: a value that holds
+    `?` or `#` moves the caller's tenant out of the query."""
+    bad = []
+    for path, text in files:
+        for m in re.finditer(r'(?:format|write)!\s*\([^"]*"[^"]*/internal/v1[^"]*"', text):
+            if "{" in m.group(0):
+                bad.append(f"{path}:{text.count(chr(10), 0, m.start()) + 1}")
+    return bad
+
+
+def gate_peer_paths():
+    prove(peer_path_violations, ([("x.rs", 'let p = format!("/internal/v1/artifacts/{id}?reader={}", t);')],), "peer paths")
+    prove(peer_path_violations, ([("x.rs", 'let u = format!(\n    "{}/internal/v1/x", base);')],), "peer paths")
+    files = []
+    for name in PATH_CALLERS:
+        crate = workspace().get(name)
+        if crate:
+            files += [(p, read(p)) for p in rust_files(os.path.join(crate.dir, "src"), include_tests=False)]
+    bad = peer_path_violations(files)
+    if bad:
+        raise GateFailure("a peer's path is written with format! (build it with InternalPath): " + ", ".join(bad))
+
+
 TIME_HINT_ALLOWED = {"agentrun-identity"}
 
 
@@ -1581,6 +1609,7 @@ GATES = [
     ("anyhow-boundary", gate_anyhow_boundary),
     ("code-rules", gate_code_rules),
     ("metrics-text", gate_metrics_text),
+    ("peer-paths", gate_peer_paths),
     ("launch-and-time-hints", gate_launch_and_time_hints),
     ("fixtures", gate_fixtures),
     ("doc-references", gate_doc_references),

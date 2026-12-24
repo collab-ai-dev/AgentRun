@@ -140,11 +140,13 @@ async fn a_verb_reads_the_node_s_replay_and_refusal() {
         agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1)),
     ))
     .unwrap();
-    let path = format!("/internal/v1/sandboxes/{id}:touch");
+    let path = InternalPath::new("/internal/v1/sandboxes")
+        .segment(id)
+        .verb("touch");
     scripted.answer_with(
         "http://nodea",
         "POST",
-        &path,
+        path.as_str(),
         200,
         body,
         &[("idempotency-replayed", "true")],
@@ -164,7 +166,7 @@ async fn a_verb_reads_the_node_s_replay_and_refusal() {
     scripted.refuse(
         "http://nodea",
         "POST",
-        &path,
+        path.as_str(),
         409,
         "idempotency_conflict",
         false,
@@ -191,7 +193,7 @@ async fn a_verb_reads_the_node_s_replay_and_refusal() {
         .verb::<agentrun_internal_api::models::NodeSandboxRecord>(
             &unadmitted,
             Method::GET,
-            "/",
+            &InternalPath::new("/"),
             None,
             FAST,
         )

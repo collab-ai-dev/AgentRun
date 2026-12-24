@@ -13,10 +13,11 @@ use agentrun_internal_api::models::{
     NodeTemplatePrepareRequest, NodeTemplatePublishRequest, NodeToolkitBuild,
     NodeToolkitBuildRequest, TemplateTargetAck, TemplateTargetPush,
 };
+use agentrun_internal_api::path::{InternalPath, InternalUrl};
 use http::Method;
 
 use crate::error::{CallError, CallResult};
-use crate::http::{Call, HttpClient, decode, encode, escape};
+use crate::http::{Call, HttpClient, decode, encode};
 use crate::keyring::NodeTokens;
 
 /// Where a verb goes: one node incarnation's control address.
@@ -198,16 +199,16 @@ impl HttpNodes {
 
     /// The URL of `path` on the node: an address the node registered with its scheme as it is,
     /// `host:port` under this process's own scheme.
-    fn url(&self, node: &NodeTarget, path: &str) -> String {
+    fn url(&self, node: &NodeTarget, path: &InternalPath) -> InternalUrl {
         if node.control_address.contains("://") {
-            return format!("{}{path}", node.control_address.trim_end_matches('/'));
+            return path.at(&node.control_address);
         }
         let scheme = if self.client.speaks_tls() {
             "https"
         } else {
             "http"
         };
-        format!("{scheme}://{}{path}", node.control_address)
+        path.at(&format!("{scheme}://{}", node.control_address))
     }
 
     async fn json<T, B>(
@@ -215,7 +216,7 @@ impl HttpNodes {
         what: &'static str,
         method: Method,
         node: &NodeTarget,
-        url: String,
+        url: InternalUrl,
         body: Option<&B>,
         timeout: Duration,
     ) -> CallResult<T>
@@ -258,7 +259,7 @@ impl NodeApi for HttpNodes {
         node: &NodeTarget,
         push: &TemplateTargetPush,
     ) -> CallResult<TemplateTargetAck> {
-        let url = self.url(node, "/internal/v1/template-targets");
+        let url = self.url(node, &InternalPath::new("/internal/v1/template-targets"));
         self.json(
             "push template targets",
             Method::PUT,
@@ -276,10 +277,9 @@ impl NodeApi for HttpNodes {
         sandbox_id: &str,
         attempt: &NodeRestoreAttempt,
     ) -> CallResult<NodeRestoreStatus> {
-        let path = format!(
-            "/internal/v1/sandboxes/{}:restore-status",
-            escape(sandbox_id)
-        );
+        let path = InternalPath::new("/internal/v1/sandboxes")
+            .segment(sandbox_id)
+            .verb("restore-status");
         let url = self.url(node, &path);
         self.json(
             "read a restore's status",
@@ -298,10 +298,9 @@ impl NodeApi for HttpNodes {
         sandbox_id: &str,
         fence: &NodeRestoreFence,
     ) -> CallResult<NodeRestoreFenceAnswer> {
-        let path = format!(
-            "/internal/v1/sandboxes/{}:fence-restore",
-            escape(sandbox_id)
-        );
+        let path = InternalPath::new("/internal/v1/sandboxes")
+            .segment(sandbox_id)
+            .verb("fence-restore");
         let url = self.url(node, &path);
         self.json(
             "fence a restore",
@@ -320,7 +319,9 @@ impl NodeApi for HttpNodes {
         artifact_id: &str,
         request: &NodeArtifactReleaseRequest,
     ) -> CallResult<NodeArtifactReleaseResult> {
-        let path = format!("/internal/v1/artifacts/{}:release", escape(artifact_id));
+        let path = InternalPath::new("/internal/v1/artifacts")
+            .segment(artifact_id)
+            .verb("release");
         let url = self.url(node, &path);
         self.json(
             "release an artifact",
@@ -339,10 +340,9 @@ impl NodeApi for HttpNodes {
         sandbox_id: &str,
         request: &NodeCancelCreateRequest,
     ) -> CallResult<NodeCancelCreateAnswer> {
-        let path = format!(
-            "/internal/v1/sandboxes/{}:cancel-create",
-            escape(sandbox_id)
-        );
+        let path = InternalPath::new("/internal/v1/sandboxes")
+            .segment(sandbox_id)
+            .verb("cancel-create");
         let url = self.url(node, &path);
         self.json(
             "cancel a create",
@@ -361,7 +361,9 @@ impl NodeApi for HttpNodes {
         sandbox_id: &str,
         request: &NodeForkSourceRequest,
     ) -> CallResult<NodeOperationAccepted> {
-        let path = format!("/internal/v1/sandboxes/{}:fork-source", escape(sandbox_id));
+        let path = InternalPath::new("/internal/v1/sandboxes")
+            .segment(sandbox_id)
+            .verb("fork-source");
         let url = self.url(node, &path);
         self.json(
             "capture a fork source",
@@ -379,7 +381,10 @@ impl NodeApi for HttpNodes {
         node: &NodeTarget,
         request: &NodeTemplatePrepareRequest,
     ) -> CallResult<NodeOperationAccepted> {
-        let url = self.url(node, "/internal/v1/templates:prepare-startup");
+        let url = self.url(
+            node,
+            &InternalPath::new("/internal/v1/templates:prepare-startup"),
+        );
         self.json(
             "prepare a startup checkpoint",
             Method::POST,
@@ -399,10 +404,9 @@ impl NodeApi for HttpNodes {
     ) -> CallResult<NodeOperationAccepted> {
         let url = self.url(
             node,
-            &format!(
-                "/internal/v1/sandboxes/{}:publish-template",
-                escape(sandbox_id)
-            ),
+            &InternalPath::new("/internal/v1/sandboxes")
+                .segment(sandbox_id)
+                .verb("publish-template"),
         );
         self.json(
             "publish a template",
@@ -420,7 +424,9 @@ impl NodeApi for HttpNodes {
         node: &NodeTarget,
         operation_id: agentrun_identity::Uuid,
     ) -> CallResult<NodeOperationDisposition> {
-        let path = format!("/internal/v1/operations/{operation_id}/disposition");
+        let path = InternalPath::new("/internal/v1/operations")
+            .segment(operation_id)
+            .fixed("disposition");
         let url = self.url(node, &path);
         self.json(
             "read a disposition",
@@ -438,7 +444,10 @@ impl NodeApi for HttpNodes {
         node: &NodeTarget,
         request: &NodeMaterializeRequest,
     ) -> CallResult<NodeMaterializeResult> {
-        let url = self.url(node, "/internal/v1/sandboxes:materialize");
+        let url = self.url(
+            node,
+            &InternalPath::new("/internal/v1/sandboxes:materialize"),
+        );
         self.json(
             "materialize a child",
             Method::POST,
@@ -456,7 +465,9 @@ impl NodeApi for HttpNodes {
         artifact_id: &str,
         request: &NodePublicationRequest,
     ) -> CallResult<NodePublicationStatus> {
-        let path = format!("/internal/v1/artifacts/{}/publication", escape(artifact_id));
+        let path = InternalPath::new("/internal/v1/artifacts")
+            .segment(artifact_id)
+            .fixed("publication");
         let url = self.url(node, &path);
         self.json(
             "start a publication",
@@ -474,7 +485,9 @@ impl NodeApi for HttpNodes {
         node: &NodeTarget,
         artifact_id: &str,
     ) -> CallResult<NodePublicationStatus> {
-        let path = format!("/internal/v1/artifacts/{}/publication", escape(artifact_id));
+        let path = InternalPath::new("/internal/v1/artifacts")
+            .segment(artifact_id)
+            .fixed("publication");
         let url = self.url(node, &path);
         self.json(
             "read a publication",
@@ -492,7 +505,7 @@ impl NodeApi for HttpNodes {
         node: &NodeTarget,
         operation_id: agentrun_identity::Uuid,
     ) -> CallResult<NodeToolkitBuild> {
-        let path = format!("/internal/v1/toolkits/builds/{operation_id}");
+        let path = InternalPath::new("/internal/v1/toolkits/builds").segment(operation_id);
         let url = self.url(node, &path);
         self.json(
             "read a toolkit build",
@@ -510,7 +523,7 @@ impl NodeApi for HttpNodes {
         node: &NodeTarget,
         request: &NodeToolkitBuildRequest,
     ) -> CallResult<NodeToolkitBuild> {
-        let url = self.url(node, "/internal/v1/toolkits:build");
+        let url = self.url(node, &InternalPath::new("/internal/v1/toolkits:build"));
         self.json(
             "send a toolkit build",
             Method::POST,

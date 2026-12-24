@@ -6,6 +6,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use agentrun_internal_api::models::{NodeCondemnation, NodeCondemnationAck};
+use agentrun_internal_api::path::{InternalPath, InternalUrl};
 use http::Method;
 
 use crate::error::{CallError, NoTokenSnafu};
@@ -79,11 +80,11 @@ impl HttpNodes {
         })
     }
 
-    fn url(node: &AdmittedNode, origin: &str, condemnation: u64) -> String {
-        format!(
-            "{}/internal/v1/condemnations/{origin}/{condemnation}",
-            node.control_address.trim_end_matches('/')
-        )
+    fn url(node: &AdmittedNode, origin: &str, condemnation: u64) -> InternalUrl {
+        InternalPath::new("/internal/v1/condemnations")
+            .segment(origin)
+            .segment(condemnation)
+            .at(&node.control_address)
     }
 }
 

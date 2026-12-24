@@ -23,6 +23,7 @@ use agentrun_internal_api::models::{
     NodeNoticeBatch, OperationLeaseRequest, QuotaMode, ReapLeaseClaim, StoreWarmFailureRecord,
     TenantRecord, ToolkitFailRequest, ToolkitReadyRequest,
 };
+use agentrun_internal_api::path::InternalPath;
 use agentrun_metrics::Registry;
 use http::Method;
 use serde_json::{Value, json};
@@ -64,14 +65,14 @@ async fn send(
     base: &str,
     token: &str,
     method: Method,
-    path: &str,
+    path: &'static str,
     body: Option<Value>,
 ) -> CallResult<Raw> {
     client
         .call(Call {
             what: "a setup call",
             method,
-            url: format!("{base}{path}"),
+            url: InternalPath::new(path).at(base),
             token,
             body: body.map(|b| serde_json::to_vec(&b).unwrap()),
             headers: Vec::new(),

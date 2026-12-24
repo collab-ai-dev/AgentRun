@@ -48,19 +48,6 @@ pub fn decode(text: &str) -> Result<String> {
         .map_err(|_| ApiError::refused(PublicCode::InvalidRequest, "the query is not UTF-8"))
 }
 
-/// Percent-encodes one component: every byte but `[A-Za-z0-9._~-]`.
-pub fn encode_component(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for b in text.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-') {
-            out.push(char::from(b));
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
 /// The pairs of a query string.
 pub fn pairs(query: Option<&str>) -> Result<Vec<(String, String)>> {
     let Some(query) = query else {

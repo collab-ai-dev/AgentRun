@@ -16,11 +16,12 @@ use agentrun_internal_api::models::{
     StoreWarmFailureRecord, StoreWarmProfile, TenantPolicySnapshot, ToolkitFailRequest,
     ToolkitReadyRequest, ToolsReleases,
 };
+use agentrun_internal_api::path::InternalPath;
 use http::Method;
 use http::header::IF_NONE_MATCH;
 
 use crate::error::{CallError, CallResult};
-use crate::http::{Call, HttpClient, decode, encode, escape};
+use crate::http::{Call, HttpClient, decode, encode};
 
 /// The header beside a policy snapshot that carries the template generation.
 pub const TEMPLATE_GENERATION_HEADER: &str = "agentrun-template-generation";
@@ -282,11 +283,11 @@ impl HttpStore {
         }
     }
 
-    fn call(&self, what: &'static str, method: Method, path: String) -> Call<'_> {
+    fn call(&self, what: &'static str, method: Method, path: InternalPath) -> Call<'_> {
         Call {
             what,
             method,
-            url: format!("{}{}", self.base, path),
+            url: path.at(&self.base),
             token: &self.token,
             body: None,
             headers: Vec::new(),
@@ -298,7 +299,7 @@ impl HttpStore {
         &self,
         what: &'static str,
         method: Method,
-        path: String,
+        path: InternalPath,
         body: Option<&B>,
     ) -> CallResult<T>
     where
@@ -317,7 +318,7 @@ impl HttpStore {
         &self,
         what: &'static str,
         method: Method,
-        path: String,
+        path: InternalPath,
         body: Option<&B>,
     ) -> CallResult<()> {
         let mut call = self.call(what, method, path);
@@ -328,36 +329,34 @@ impl HttpStore {
     }
 }
 
-fn page(after: Option<&str>, limit: u32) -> String {
-    match after {
-        Some(after) => format!("after={}&limit={limit}", escape(after)),
-        None => format!("limit={limit}"),
-    }
+/// The path of one page: what follows `after`, `limit` items at most.
+fn page(path: InternalPath, after: Option<&str>, limit: u32) -> InternalPath {
+    path.query_opt("after", after).query("limit", limit)
 }
 
 const NO_BODY: Option<&()> = None;
 
 impl StoreApi for HttpStore {
     async fn claim_tenure(&self, name: &str, claim: &ReapLeaseClaim) -> CallResult<ReapLease> {
-        let path = format!("/internal/v1/reap-leases/{}", escape(name));
+        let path = InternalPath::new("/internal/v1/reap-leases").segment(name);
         self.json("claim the tenure", Method::PUT, path, Some(claim))
             .await
     }
 
     async fn node_snapshot(&self) -> CallResult<NodeRegistrySnapshot> {
-        let path = "/internal/v1/nodes/snapshot".to_owned();
+        let path = InternalPath::new("/internal/v1/nodes/snapshot");
         self.json("read the node registry", Method::GET, path, NO_BODY)
             .await
     }
 
     async fn record_contact(&self, contact: &NodeContactRecord) -> CallResult<()> {
-        let path = "/internal/v1/nodes/contact".to_owned();
+        let path = InternalPath::new("/internal/v1/nodes/contact");
         self.empty("record a node's contact", Method::POST, path, Some(contact))
             .await
     }
 
     async fn pending_operations(&self, limit: u32) -> CallResult<OperationEventBatch> {
-        let path = format!("/internal/v1/operations/pending?limit={limit}");
+        let path = InternalPath::new("/internal/v1/operations/pending").query("limit", limit);
         self.json("read pending operations", Method::GET, path, NO_BODY)
             .await
     }
@@ -366,7 +365,7 @@ impl StoreApi for HttpStore {
         &self,
         operation_id: agentrun_identity::Uuid,
     ) -> CallResult<InternalOperationView> {
-        let path = format!("/internal/v1/operations/{operation_id}");
+        let path = InternalPath::new("/internal/v1/operations").segment(operation_id);
         self.json("read an operation", Method::GET, path, NO_BODY)
             .await
     }
@@ -376,7 +375,7 @@ impl StoreApi for HttpStore {
         operation_id: agentrun_identity::Uuid,
         update: &OperationUpdateRequest,
     ) -> CallResult<InternalOperationView> {
-        let path = format!("/internal/v1/operations/{operation_id}");
+        let path = InternalPath::new("/internal/v1/operations").segment(operation_id);
         self.json("update an operation", Method::PATCH, path, Some(update))
             .await
     }
@@ -386,7 +385,9 @@ impl StoreApi for HttpStore {
         operation_id: agentrun_identity::Uuid,
         failure: &OperationFailureRequest,
     ) -> CallResult<InternalOperationView> {
-        let path = format!("/internal/v1/operations/{operation_id}/failure");
+        let path = InternalPath::new("/internal/v1/operations")
+            .segment(operation_id)
+            .fixed("failure");
         self.json("fail an operation", Method::POST, path, Some(failure))
             .await
     }
@@ -396,7 +397,9 @@ impl StoreApi for HttpStore {
         operation_id: agentrun_identity::Uuid,
         request: &OperationLeaseRequest,
     ) -> CallResult<OperationLease> {
-        let path = format!("/internal/v1/operations/{operation_id}/lease");
+        let path = InternalPath::new("/internal/v1/operations")
+            .segment(operation_id)
+            .fixed("lease");
         self.json("lease an operation", Method::POST, path, Some(request))
             .await
     }
@@ -406,7 +409,11 @@ impl StoreApi for HttpStore {
         after: Option<&str>,
         limit: u32,
     ) -> CallResult<SandboxAnchorSnapshot> {
-        let path = format!("/internal/v1/anchors/pending?{}", page(after, limit));
+        let path = page(
+            InternalPath::new("/internal/v1/anchors/pending"),
+            after,
+            limit,
+        );
         self.json("read pending anchors", Method::GET, path, NO_BODY)
             .await
     }
@@ -418,17 +425,19 @@ impl StoreApi for HttpStore {
         after: Option<&str>,
         limit: u32,
     ) -> CallResult<SandboxAnchorSnapshot> {
-        let path = format!(
-            "/internal/v1/anchors/replicated?node_id={}&instance_uid={instance_uid}&{}",
-            escape(node_id),
-            page(after, limit)
+        let path = page(
+            InternalPath::new("/internal/v1/anchors/replicated")
+                .query("node_id", node_id)
+                .query("instance_uid", instance_uid),
+            after,
+            limit,
         );
         self.json("read replicated anchors", Method::GET, path, NO_BODY)
             .await
     }
 
     async fn anchor(&self, sandbox_id: &str) -> CallResult<SandboxAnchor> {
-        let path = format!("/internal/v1/anchors/{}", escape(sandbox_id));
+        let path = InternalPath::new("/internal/v1/anchors").segment(sandbox_id);
         self.json("read an anchor", Method::GET, path, NO_BODY)
             .await
     }
@@ -438,36 +447,40 @@ impl StoreApi for HttpStore {
         sandbox_id: &str,
         command: &AnchorCommand,
     ) -> CallResult<AnchorWrite> {
-        let path = format!("/internal/v1/anchors/{}", escape(sandbox_id));
+        let path = InternalPath::new("/internal/v1/anchors").segment(sandbox_id);
         self.json("write an anchor", Method::PUT, path, Some(command))
             .await
     }
 
     async fn archived_counts(&self) -> CallResult<ArchivedAnchorCounts> {
-        let path = "/internal/v1/anchors/archived-counts".to_owned();
+        let path = InternalPath::new("/internal/v1/anchors/archived-counts");
         self.json("read archived counts", Method::GET, path, NO_BODY)
             .await
     }
 
     async fn anchor_states(&self, query: &AnchorStateQuery) -> CallResult<AnchorStates> {
-        let path = "/internal/v1/anchors/states".to_owned();
+        let path = InternalPath::new("/internal/v1/anchors/states");
         self.json("read anchor states", Method::POST, path, Some(query))
             .await
     }
 
     async fn prune(&self, request: &AnchorPruneRequest) -> CallResult<AnchorPruneAnswer> {
-        let path = "/internal/v1/anchors/prune".to_owned();
+        let path = InternalPath::new("/internal/v1/anchors/prune");
         self.json("prune tombstones", Method::POST, path, Some(request))
             .await
     }
 
     async fn handoffs(&self, after: Option<&str>, limit: u32) -> CallResult<HandoffRecoveryPage> {
-        let path = format!("/internal/v1/handoffs?{}", page(after, limit));
+        let path = page(InternalPath::new("/internal/v1/handoffs"), after, limit);
         self.json("read handoffs", Method::GET, path, NO_BODY).await
     }
 
     async fn evacuations(&self, after: Option<&str>, limit: u32) -> CallResult<EvacuationPage> {
-        let path = format!("/internal/v1/node-evacuations?{}", page(after, limit));
+        let path = page(
+            InternalPath::new("/internal/v1/node-evacuations"),
+            after,
+            limit,
+        );
         self.json("read evacuations", Method::GET, path, NO_BODY)
             .await
     }
@@ -477,7 +490,9 @@ impl StoreApi for HttpStore {
         node_id: &str,
         progress: &EvacuationProgress,
     ) -> CallResult<Evacuation> {
-        let path = format!("/internal/v1/node-evacuations/{}:progress", escape(node_id));
+        let path = InternalPath::new("/internal/v1/node-evacuations")
+            .segment(node_id)
+            .verb("progress");
         self.json(
             "record an evacuation's progress",
             Method::POST,
@@ -488,25 +503,27 @@ impl StoreApi for HttpStore {
     }
 
     async fn notices(&self, after: u64, limit: u32) -> CallResult<NodeNoticePage> {
-        let path = format!("/internal/v1/node-notices?after={after}&limit={limit}");
+        let path = InternalPath::new("/internal/v1/node-notices")
+            .query("after", after)
+            .query("limit", limit);
         self.json("read node notices", Method::GET, path, NO_BODY)
             .await
     }
 
     async fn owe_notices(&self, batch: &NodeNoticeBatch) -> CallResult<()> {
-        let path = "/internal/v1/node-notices".to_owned();
+        let path = InternalPath::new("/internal/v1/node-notices");
         self.empty("owe node notices", Method::POST, path, Some(batch))
             .await
     }
 
     async fn forget_notice(&self, notice_id: u64) -> CallResult<()> {
-        let path = format!("/internal/v1/node-notices/{notice_id}");
+        let path = InternalPath::new("/internal/v1/node-notices").segment(notice_id);
         self.empty("forget a node notice", Method::DELETE, path, NO_BODY)
             .await
     }
 
     async fn artifact(&self, artifact_id: &str) -> CallResult<InternalArtifactRecord> {
-        let path = format!("/internal/v1/artifacts/{}", escape(artifact_id));
+        let path = InternalPath::new("/internal/v1/artifacts").segment(artifact_id);
         self.json("read an artifact", Method::GET, path, NO_BODY)
             .await
     }
@@ -516,7 +533,9 @@ impl StoreApi for HttpStore {
         artifact_id: &str,
         request: &ArtifactSealRequest,
     ) -> CallResult<InternalArtifactRecord> {
-        let path = format!("/internal/v1/artifacts/{}:seal", escape(artifact_id));
+        let path = InternalPath::new("/internal/v1/artifacts")
+            .segment(artifact_id)
+            .verb("seal");
         self.json("seal an artifact", Method::POST, path, Some(request))
             .await
     }
@@ -526,7 +545,9 @@ impl StoreApi for HttpStore {
         artifact_id: &str,
         request: &StoreArtifactIndex,
     ) -> CallResult<()> {
-        let path = format!("/internal/v1/artifacts/{}/objects", escape(artifact_id));
+        let path = InternalPath::new("/internal/v1/artifacts")
+            .segment(artifact_id)
+            .fixed("objects");
         self.empty(
             "index an artifact's objects",
             Method::POST,
@@ -541,13 +562,15 @@ impl StoreApi for HttpStore {
         artifact_id: &str,
         request: &ArtifactReadyRequest,
     ) -> CallResult<InternalArtifactRecord> {
-        let path = format!("/internal/v1/artifacts/{}:ready", escape(artifact_id));
+        let path = InternalPath::new("/internal/v1/artifacts")
+            .segment(artifact_id)
+            .verb("ready");
         self.json("ready an artifact", Method::POST, path, Some(request))
             .await
     }
 
     async fn distributed_templates(&self) -> CallResult<StoreDistributedTemplates> {
-        let path = "/internal/v1/templates/distributed".to_owned();
+        let path = InternalPath::new("/internal/v1/templates/distributed");
         self.json("read the distributed templates", Method::GET, path, NO_BODY)
             .await
     }
@@ -559,7 +582,7 @@ impl StoreApi for HttpStore {
         self.json(
             "register a template",
             Method::POST,
-            "/internal/v1/templates".to_owned(),
+            InternalPath::new("/internal/v1/templates"),
             Some(registration),
         )
         .await
@@ -569,7 +592,7 @@ impl StoreApi for HttpStore {
         &self,
         record: &StoreTemplateStartupRecord,
     ) -> CallResult<StoreTemplateRecord> {
-        let path = "/internal/v1/templates:startup".to_owned();
+        let path = InternalPath::new("/internal/v1/templates:startup");
         self.json(
             "record a startup checkpoint",
             Method::POST,
@@ -580,7 +603,7 @@ impl StoreApi for HttpStore {
     }
 
     async fn pushed_toolkits(&self) -> CallResult<PushedToolkits> {
-        let path = "/internal/v1/toolkits/pushed".to_owned();
+        let path = InternalPath::new("/internal/v1/toolkits/pushed");
         self.json("read the pushed toolkits", Method::GET, path, NO_BODY)
             .await
     }
@@ -590,7 +613,9 @@ impl StoreApi for HttpStore {
         artifact_id: &str,
         request: &ToolkitReadyRequest,
     ) -> CallResult<StoreToolkit> {
-        let path = format!("/internal/v1/toolkits/{}:ready", escape(artifact_id));
+        let path = InternalPath::new("/internal/v1/toolkits")
+            .segment(artifact_id)
+            .verb("ready");
         self.json("settle a toolkit ready", Method::POST, path, Some(request))
             .await
     }
@@ -600,13 +625,15 @@ impl StoreApi for HttpStore {
         artifact_id: &str,
         request: &ToolkitFailRequest,
     ) -> CallResult<StoreToolkit> {
-        let path = format!("/internal/v1/toolkits/{}:fail", escape(artifact_id));
+        let path = InternalPath::new("/internal/v1/toolkits")
+            .segment(artifact_id)
+            .verb("fail");
         self.json("settle a toolkit failed", Method::POST, path, Some(request))
             .await
     }
 
     async fn tools_releases(&self) -> CallResult<ToolsReleases> {
-        let path = "/internal/v1/tools-releases".to_owned();
+        let path = InternalPath::new("/internal/v1/tools-releases");
         self.json("read the tools releases", Method::GET, path, NO_BODY)
             .await
     }
@@ -616,7 +643,7 @@ impl StoreApi for HttpStore {
         let mut call = self.call(
             what,
             Method::GET,
-            "/internal/v1/tenants/policies/snapshot".to_owned(),
+            InternalPath::new("/internal/v1/tenants/policies/snapshot"),
         );
         if let Some(revision) = held {
             call.headers
@@ -644,11 +671,11 @@ impl StoreApi for HttpStore {
         profile_id: &str,
         record: &StoreWarmFailureRecord,
     ) -> CallResult<StoreWarmProfile> {
-        let path = format!(
-            "/internal/v1/tenants/{}/warm-profiles/{}/failure",
-            escape(tenant_id),
-            escape(profile_id)
-        );
+        let path = InternalPath::new("/internal/v1/tenants")
+            .segment(tenant_id)
+            .fixed("warm-profiles")
+            .segment(profile_id)
+            .fixed("failure");
         self.json(
             "record a warm profile's failure",
             Method::PUT,

@@ -1590,6 +1590,64 @@ fn ready(id: &str, operation: agentrun_identity::Uuid, seed: &str) -> Value {
 }
 
 #[tokio::test]
+async fn a_call_that_does_not_name_its_tenant_is_refused_and_writes_nothing() {
+    let h = Harness::new();
+    let id = artifact_id(1);
+    let operation = op(9);
+    h.post(
+        "/internal/v1/artifacts",
+        ADMIN,
+        stage(&id, operation, "snapshot"),
+    )
+    .await
+    .expect(201);
+    let path = format!("/internal/v1/artifacts/{id}");
+    // A missing tenant is never any tenant: absent, under a name nobody reads, or twice.
+    for query in [
+        "".to_owned(),
+        "?".to_owned(),
+        format!("??tenant_id={TENANT}"),
+        format!("?reader={TENANT}"),
+        format!("?tenant_id={TENANT}&x=1"),
+        format!("?tenant_id={TENANT}&tenant_id=zzzzzzzz"),
+    ] {
+        h.delete(&format!("{path}{query}"), API)
+            .await
+            .refused(400, "invalid_request");
+        h.delete(&format!("/internal/v1/toolkits/{id}{query}"), API)
+            .await
+            .refused(400, "invalid_request");
+    }
+    // An API server's read names its reader on every route that applies the access rule.
+    for path in [
+        path.clone(),
+        format!("/internal/v1/templates/{TENANT}/base"),
+        format!("/internal/v1/templates/{TENANT}/base/versions"),
+    ] {
+        for query in [String::new(), format!("??reader={TENANT}")] {
+            h.get(&format!("{path}{query}"), API)
+                .await
+                .refused(400, "invalid_request");
+        }
+    }
+    let kept = h.get(&path, ADMIN).await;
+    assert_eq!(kept.expect(200)["state"], "staging");
+    // The route deletes snapshots: a toolkit under it is absent, as another tenant's is.
+    let toolkit = artifact_id(2);
+    let mut staged = stage(&toolkit, op(10), "toolkit");
+    staged["toolkit"] = json!({"owner": {"uid": 0, "gid": 0}, "pushed": false});
+    h.post("/internal/v1/artifacts", ADMIN, staged)
+        .await
+        .expect(201);
+    h.delete(
+        &format!("/internal/v1/artifacts/{toolkit}?tenant_id={TENANT}"),
+        API,
+    )
+    .await
+    .refused(404, "not_found");
+}
+
+#[tokio::test]
 async fn an_artifact_is_staged_sealed_made_ready_read_and_deleted() {
     let h = Harness::new();
     let a = node("node-a", 1);

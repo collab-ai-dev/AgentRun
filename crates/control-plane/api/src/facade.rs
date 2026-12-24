@@ -272,7 +272,10 @@ impl FacadeBackend for FacadeService {
         let caller = self.caller(caller)?;
         self.service
             .read_document::<agentrun_internal_api::models::SandboxUsage, _>(
-                &caller, sandbox, "usage", "",
+                &caller,
+                sandbox,
+                "usage",
+                &[],
             )
             .await
             .map_err(other)

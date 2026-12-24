@@ -9,10 +9,11 @@ use std::sync::Arc;
 
 use agentrun_api::models as public;
 use agentrun_cp_placement::nodes::NodeList;
-use agentrun_domain::{IdempotencyKey, PageLimit};
+use agentrun_domain::{IdempotencyKey, PageLimit, WarmProfileId};
 use agentrun_error::PublicCode;
-use agentrun_identity::{DigestRoute, TemplateName, TenantId};
+use agentrun_identity::{ArtifactId, DigestRoute, TemplateName, TenantId};
 use agentrun_internal_api::models as internal;
+use agentrun_internal_api::path::InternalPath;
 use agentrun_scheduling::{Holding, SharedMap};
 use base64::Engine as _;
 use http::{Method, StatusCode};
@@ -215,7 +216,11 @@ pub fn toolkit(stored: &internal::StoreToolkit) -> Option<public::Toolkit> {
 /// Every toolkit of the cell that is not deleted, and the hosts a build may fetch from.
 pub async fn toolkit_catalog(store: &StoreClient) -> Result<internal::StoreToolkitCatalog> {
     let (_, catalog) = store
-        .call(Method::GET, "/internal/v1/toolkits", None)
+        .call(
+            Method::GET,
+            &InternalPath::new("/internal/v1/toolkits"),
+            None,
+        )
         .await?;
     Ok(catalog)
 }
@@ -417,13 +422,18 @@ impl Resources {
     // ---- snapshots
 
     /// `GET /v1/snapshots/{artifact_id}`.
-    pub async fn get_snapshot(&self, caller: &TenantCaller, artifact: &str) -> Result<Answer> {
+    pub async fn get_snapshot(
+        &self,
+        caller: &TenantCaller,
+        artifact: ArtifactId,
+    ) -> Result<Answer> {
         let record: internal::InternalArtifactRecord = self
             .store
-            .find(&format!(
-                "/internal/v1/artifacts/{artifact}?reader={}",
-                caller.tenant
-            ))
+            .find(
+                &InternalPath::new("/internal/v1/artifacts")
+                    .segment(artifact)
+                    .query("reader", caller.tenant),
+            )
             .await?
             .ok_or_else(|| not_found("snapshot"))?;
         if record.kind != internal::ArtifactKind::Snapshot || record.recovery.is_some() {
@@ -436,18 +446,21 @@ impl Resources {
     pub async fn delete_snapshot(
         &self,
         caller: &TenantCaller,
-        artifact: &str,
+        artifact: ArtifactId,
         key: &IdempotencyKey,
     ) -> Result<Answer> {
         check_key(DigestRoute::SnapshotsDelete, &serde_json::Map::new(), key)?;
+        // The ID states its owner, and only the owner deletes.
+        if artifact.tenant() != caller.tenant {
+            return Err(not_found("snapshot"));
+        }
         let reply = self
             .store
             .send(
                 Method::DELETE,
-                &format!(
-                    "/internal/v1/artifacts/{artifact}?tenant_id={}",
-                    caller.tenant
-                ),
+                &InternalPath::new("/internal/v1/artifacts")
+                    .segment(artifact)
+                    .query("tenant_id", caller.tenant),
                 None,
             )
             .await?;
@@ -457,7 +470,7 @@ impl Resources {
         let record: internal::InternalArtifactRecord =
             crate::store::decode_reply(crate::Peer::Store, &reply)?;
         if let Some(catalog) = &self.catalog {
-            catalog.forget_startup(artifact);
+            catalog.forget_startup(&artifact.to_string());
         }
         Answer::ok(&snapshot(&record)?)
     }
@@ -479,7 +492,11 @@ impl Resources {
         )?;
         let (_, list): (_, internal::InternalArtifactListResponse) = self
             .store
-            .call(Method::POST, "/internal/v1/artifacts/query", Some(body))
+            .call(
+                Method::POST,
+                &InternalPath::new("/internal/v1/artifacts/query"),
+                Some(body),
+            )
             .await?;
         let mut ready: Vec<_> = list
             .artifacts
@@ -508,14 +525,17 @@ impl Resources {
 
     // ---- network policies
 
-    fn policy_path(tenant: TenantId, policy: &str, version: &str) -> Result<String> {
+    fn policy_path(tenant: TenantId, policy: &str, version: &str) -> Result<InternalPath> {
         agentrun_network_policy::PolicyId::parse(policy)
             .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))?;
         agentrun_network_policy::PolicyVersion::parse(version)
             .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))?;
-        Ok(format!(
-            "/internal/v1/tenants/{tenant}/network-policies/{policy}/versions/{version}"
-        ))
+        Ok(InternalPath::new("/internal/v1/tenants")
+            .segment(tenant)
+            .fixed("network-policies")
+            .segment(policy)
+            .fixed("versions")
+            .segment(version))
     }
 
     /// `PUT /v1/network-policies/{policy_id}/versions/{version}`: `201` with a new version, `200`
@@ -580,7 +600,7 @@ impl Resources {
         check_key(route, &serde_json::Map::new(), key)?;
         let path = Self::policy_path(caller.tenant, policy, version)?;
         let (method, path) = if revoke {
-            (Method::POST, format!("{path}/revoke"))
+            (Method::POST, path.fixed("revoke"))
         } else {
             (Method::DELETE, path)
         };
@@ -622,7 +642,7 @@ impl Resources {
             .store
             .call(
                 Method::POST,
-                "/internal/v1/network-policy-catalog:sync",
+                &InternalPath::new("/internal/v1/network-policy-catalog:sync"),
                 Some(encode("policy sync", &request)?),
             )
             .await?;
@@ -661,7 +681,7 @@ impl Resources {
     pub async fn warm_profiles(
         &self,
         caller: &TenantCaller,
-        profile: Option<&str>,
+        profile: Option<&WarmProfileId>,
         creator: &crate::create::CreateBoundary,
     ) -> Result<Answer> {
         let view = self.policies.view();
@@ -669,7 +689,7 @@ impl Resources {
             .iter()
             .flat_map(|v| v.snapshot().warm_profiles.iter())
             .filter(|p| p.tenant_id == caller.tenant.as_str())
-            .filter(|p| profile.is_none_or(|id| p.id == id))
+            .filter(|p| profile.is_none_or(|id| p.id == id.as_str()))
             .cloned()
             .collect();
         let mut profiles = Vec::with_capacity(stored.len());
@@ -699,7 +719,7 @@ impl Resources {
     pub async fn put_warm_profile(
         &self,
         caller: &TenantCaller,
-        profile: &str,
+        profile: &WarmProfileId,
         request: public::WarmProfileRequest,
         key: &IdempotencyKey,
     ) -> Result<Answer> {
@@ -720,10 +740,10 @@ impl Resources {
             .store
             .call(
                 Method::PUT,
-                &format!(
-                    "/internal/v1/tenants/{}/warm-profiles/{profile}",
-                    caller.tenant
-                ),
+                &InternalPath::new("/internal/v1/tenants")
+                    .segment(caller.tenant)
+                    .fixed("warm-profiles")
+                    .segment(profile),
                 Some(encode("warm profile", &body)?),
             )
             .await?;
@@ -735,7 +755,7 @@ impl Resources {
     pub async fn delete_warm_profile(
         &self,
         caller: &TenantCaller,
-        profile: &str,
+        profile: &WarmProfileId,
         key: &IdempotencyKey,
     ) -> Result<Answer> {
         check_key(
@@ -747,10 +767,10 @@ impl Resources {
             .store
             .call(
                 Method::DELETE,
-                &format!(
-                    "/internal/v1/tenants/{}/warm-profiles/{profile}",
-                    caller.tenant
-                ),
+                &InternalPath::new("/internal/v1/tenants")
+                    .segment(caller.tenant)
+                    .fixed("warm-profiles")
+                    .segment(profile),
                 None,
             )
             .await?;
@@ -765,13 +785,18 @@ impl Resources {
     }
 
     /// `GET /v1/toolkits` and `GET .../{toolkit_id}`.
-    pub async fn toolkits(&self, caller: &TenantCaller, id: Option<&str>) -> Result<Answer> {
+    pub async fn toolkits(&self, caller: &TenantCaller, id: Option<ArtifactId>) -> Result<Answer> {
+        // A toolkit is its tenant's alone, and its ID states the tenant.
+        if id.is_some_and(|id| id.tenant() != caller.tenant) {
+            return Err(not_found("toolkit"));
+        }
+        let id = id.map(|id| id.to_string());
         let catalog = self.catalog().await?;
         let mine: Vec<public::Toolkit> = catalog
             .toolkits
             .iter()
             .filter(|t| t.tenant_id == caller.tenant.as_str())
-            .filter(|t| id.is_none_or(|id| t.id == id))
+            .filter(|t| id.as_ref().is_none_or(|id| t.id == *id))
             .filter_map(toolkit)
             .collect();
         match id {
@@ -790,15 +815,20 @@ impl Resources {
     pub async fn delete_toolkit(
         &self,
         caller: &TenantCaller,
-        id: &str,
+        id: ArtifactId,
         key: &IdempotencyKey,
     ) -> Result<Answer> {
         check_key(DigestRoute::ToolkitsDelete, &serde_json::Map::new(), key)?;
+        if id.tenant() != caller.tenant {
+            return Err(not_found("toolkit"));
+        }
         let (_, stored): (_, internal::StoreToolkit) = self
             .store
             .call(
                 Method::DELETE,
-                &format!("/internal/v1/toolkits/{id}?tenant_id={}", caller.tenant),
+                &InternalPath::new("/internal/v1/toolkits")
+                    .segment(id)
+                    .query("tenant_id", caller.tenant),
                 None,
             )
             .await?;
@@ -815,11 +845,14 @@ impl Resources {
     pub async fn distribute_toolkit(
         &self,
         caller: &TenantCaller,
-        id: &str,
+        id: ArtifactId,
         request: public::ToolkitDistributionRequest,
         key: &IdempotencyKey,
     ) -> Result<Answer> {
         check_key(DigestRoute::ToolkitsDistribution, &request, key)?;
+        if id.tenant() != caller.tenant {
+            return Err(not_found("toolkit"));
+        }
         let body = internal::ToolkitPushRequest {
             tenant_id: caller.tenant.to_string(),
             pushed: request.pushed,
@@ -828,7 +861,9 @@ impl Resources {
             .store
             .call(
                 Method::PUT,
-                &format!("/internal/v1/toolkits/{id}/distribution"),
+                &InternalPath::new("/internal/v1/toolkits")
+                    .segment(id)
+                    .fixed("distribution"),
                 Some(encode("toolkit push", &body)?),
             )
             .await?;
@@ -863,14 +898,12 @@ impl Resources {
         version: Option<u64>,
     ) -> Result<internal::StoreTemplateRecord> {
         let name = Self::template_name(owner, name)?;
-        let mut path = format!(
-            "/internal/v1/templates/{}/{}?reader={}",
-            name.tenant(),
-            name.name(),
-            caller.tenant
-        );
+        let mut path = InternalPath::new("/internal/v1/templates")
+            .segment(name.tenant())
+            .segment(name.name())
+            .query("reader", caller.tenant);
         if let Some(version) = version {
-            path.push_str(&format!("&version={version}"));
+            path = path.query("version", version);
         }
         self.store
             .find(&path)
@@ -889,12 +922,12 @@ impl Resources {
     ) -> Result<Answer> {
         let limit = page_limit(limit)?;
         let template = Self::template_name(owner, name)?;
-        let mut path = format!(
-            "/internal/v1/templates/{}/{}/versions?reader={}&limit={limit}",
-            template.tenant(),
-            template.name(),
-            caller.tenant
-        );
+        let mut path = InternalPath::new("/internal/v1/templates")
+            .segment(template.tenant())
+            .segment(template.name())
+            .fixed("versions")
+            .query("reader", caller.tenant)
+            .query("limit", limit);
         if let Some(after) = cursor {
             let after: u64 = after.parse().map_err(|_| {
                 ApiError::refused(
@@ -902,7 +935,7 @@ impl Resources {
                     "the cursor is not one this API answered",
                 )
             })?;
-            path.push_str(&format!("&after={after}"));
+            path = path.query("after", after);
         }
         let (_, page): (_, internal::StoreTemplatePage) =
             self.store.call(Method::GET, &path, None).await?;
@@ -924,15 +957,11 @@ impl Resources {
         limit: Option<u64>,
     ) -> Result<Answer> {
         let limit = page_limit(limit)?;
-        let mut path = format!(
-            "/internal/v1/templates?owner={}&limit={limit}",
-            caller.tenant
-        );
+        let mut path = InternalPath::new("/internal/v1/templates")
+            .query("owner", caller.tenant)
+            .query("limit", limit);
         if let Some(after) = cursor {
-            path.push_str(&format!(
-                "&after={}",
-                crate::routes::query::encode_component(after)
-            ));
+            path = path.query("after", after);
         }
         let (_, page): (_, internal::StoreTemplatePage) =
             self.store.call(Method::GET, &path, None).await?;
@@ -1073,7 +1102,7 @@ impl Resources {
             .store
             .call(
                 Method::POST,
-                "/internal/v1/templates",
+                &InternalPath::new("/internal/v1/templates"),
                 Some(encode("template registration", &body)?),
             )
             .await?;
@@ -1111,11 +1140,10 @@ impl Resources {
             .store
             .call(
                 Method::DELETE,
-                &format!(
-                    "/internal/v1/templates/{}/{}?version={version}",
-                    template.tenant(),
-                    template.name()
-                ),
+                &InternalPath::new("/internal/v1/templates")
+                    .segment(template.tenant())
+                    .segment(template.name())
+                    .query("version", version),
                 None,
             )
             .await?;
@@ -1169,11 +1197,10 @@ impl Resources {
             .store
             .call(
                 Method::PUT,
-                &format!(
-                    "/internal/v1/templates/{}/{}/distribution",
-                    template.tenant(),
-                    template.name()
-                ),
+                &InternalPath::new("/internal/v1/templates")
+                    .segment(template.tenant())
+                    .segment(template.name())
+                    .fixed("distribution"),
                 Some(encode("distribution", &body)?),
             )
             .await?;

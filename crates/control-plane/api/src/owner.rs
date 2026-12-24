@@ -23,6 +23,7 @@ use agentrun_identity::{NodeTag, SandboxId, TenantId};
 use agentrun_internal_api::models::{
     ArchivedAnchor, InternalErrorCode, NodeSandboxLifecycle, NodeSandboxRecord, SandboxAnchor,
 };
+use agentrun_internal_api::path::InternalPath;
 use agentrun_singleflight::{Flight, FlightGroup};
 use http::{Method, StatusCode};
 
@@ -125,10 +126,9 @@ pub async fn ask(
     sandbox: &SandboxId,
     timeout: Duration,
 ) -> Asked {
-    let path = format!(
-        "/internal/v1/sandboxes/{sandbox}?tenant_id={}",
-        sandbox.tenant()
-    );
+    let path = InternalPath::new("/internal/v1/sandboxes")
+        .segment(sandbox)
+        .query("tenant_id", sandbox.tenant());
     let reply = match client.send(node, Method::GET, &path, None, timeout).await {
         Ok(reply) => reply,
         Err(error) => return Asked::Unavailable(error.to_string()),

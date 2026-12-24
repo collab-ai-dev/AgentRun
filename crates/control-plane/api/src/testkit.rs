@@ -283,7 +283,7 @@ impl crate::transport::PeerTransport for Scripted {
             let key = (
                 origin.to_owned(),
                 request.method.to_string(),
-                request.path.clone(),
+                request.path().to_string(),
             );
             self.calls.lock().push((
                 key.0.clone(),

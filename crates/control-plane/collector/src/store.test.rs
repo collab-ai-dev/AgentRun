@@ -68,7 +68,7 @@ fn node(id: &str, admitted: bool) -> Value {
 
 fn answer(method: &str, path: &str) -> Response {
     let body = match (method, path) {
-        ("PUT", "/internal/v1/reap-leases/collector:o1") => json!({
+        ("PUT", "/internal/v1/reap-leases/collector%3Ao1") => json!({
             "cell_id": "collector:o1", "holder": "c1", "fence": 2,
             "lease_until": 61000, "observer_resumed_at": 1000
         }),
@@ -205,7 +205,7 @@ async fn every_store_call_takes_its_route_and_model() {
     assert_eq!(
         routes,
         vec![
-            ("PUT", "/internal/v1/reap-leases/collector:o1"),
+            ("PUT", "/internal/v1/reap-leases/collector%3Ao1"),
             ("GET", "/internal/v1/origins/o1/condemnations"),
             ("POST", "/internal/v1/origins/o1/reached"),
             ("POST", "/internal/v1/origins/o1/condemnations"),

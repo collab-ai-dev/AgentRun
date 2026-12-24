@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use agentrun_internal_api::boundary;
 use agentrun_internal_api::models::InternalError;
+use agentrun_internal_api::path::InternalUrl;
 use agentrun_internal_api::validate::Validated;
 use agentrun_tls::{ConnectorSettings, HopIdentity, PooledConnector};
 use bytes::Bytes;
@@ -45,7 +46,7 @@ pub struct Call<'a> {
     /// The method.
     pub method: Method,
     /// The whole URL.
-    pub url: String,
+    pub url: InternalUrl,
     /// The bearer token.
     pub token: &'a str,
     /// The JSON body, if any.
@@ -107,7 +108,7 @@ impl HttpClient {
     async fn exchange(&self, call: Call<'_>) -> CallResult<Raw> {
         let what = call.what;
         let request = build(&call)?;
-        let response = if call.url.starts_with("https://") {
+        let response = if call.url.as_str().starts_with("https://") {
             let Some(tls) = &self.tls else {
                 return Err(CallError::transport(
                     what,
@@ -205,19 +206,6 @@ pub fn decode<T: Validated + DeserializeOwned>(what: &'static str, raw: &Raw) ->
         }
         .build()
     })
-}
-
-/// Escapes a path segment or a query value.
-pub fn escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            out.push(char::from(byte));
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
 }
 
 #[cfg(test)]

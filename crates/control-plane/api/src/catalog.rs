@@ -13,6 +13,7 @@ use agentrun_identity::TenantId;
 use agentrun_internal_api::models::{
     NetworkPolicyMetadata, NetworkPolicyRecord, StoreTemplateRecord,
 };
+use agentrun_internal_api::path::InternalPath;
 use ahash::AHashMap;
 use parking_lot::Mutex;
 
@@ -106,13 +107,12 @@ impl Catalog {
             return Ok(kept);
         }
         reads.with(TemplateReadSource::Store).inc();
-        let mut path = format!(
-            "/internal/v1/templates/{}/{}?reader={reader}",
-            name.tenant(),
-            name.name()
-        );
+        let mut path = InternalPath::new("/internal/v1/templates")
+            .segment(name.tenant())
+            .segment(name.name())
+            .query("reader", reader);
         if let Some(version) = pin.version() {
-            path.push_str(&format!("&version={version}"));
+            path = path.query("version", version);
         }
         let record: StoreTemplateRecord = self.store.find(&path).await?.ok_or_else(|| {
             ApiError::refused(
@@ -160,9 +160,12 @@ impl Catalog {
         if let Some(kept) = self.policies.lock().get(&key, now) {
             return Ok(kept);
         }
-        let path = format!(
-            "/internal/v1/tenants/{tenant}/network-policies/{policy_id}/versions/{version}"
-        );
+        let path = InternalPath::new("/internal/v1/tenants")
+            .segment(tenant)
+            .fixed("network-policies")
+            .segment(policy_id)
+            .fixed("versions")
+            .segment(version);
         let record: NetworkPolicyRecord = match self.store.find(&path).await? {
             Some(record) => record,
             None => {

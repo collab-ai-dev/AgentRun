@@ -223,18 +223,21 @@ fn uuid_or_400(text: &str) -> Result<agentrun_identity::Uuid, Response> {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PageQuery {
     after: Option<String>,
     limit: Option<i64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WatchQuery {
     after: Option<i64>,
     limit: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReplicatedQuery {
     node_id: String,
     instance_uid: String,
@@ -243,6 +246,7 @@ struct ReplicatedQuery {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ArchivedQuery {
     tenant_id: String,
     after: Option<String>,
@@ -250,17 +254,20 @@ struct ArchivedQuery {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReaderQuery {
     reader: Option<String>,
     version: Option<i64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TenantQuery {
     tenant_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct OwnerPageQuery {
     owner: String,
     after: Option<String>,
@@ -268,6 +275,7 @@ struct OwnerPageQuery {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct VersionsQuery {
     reader: Option<String>,
     after: Option<i64>,
@@ -275,11 +283,13 @@ struct VersionsQuery {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ChangesQuery {
     generation: Option<i64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct NoticesQuery {
     after: Option<i64>,
     limit: Option<i64>,
@@ -1009,8 +1019,11 @@ async fn delete_artifact(
 ) -> Response {
     admit_or_return!(s, headers, &[A]);
     let q = query_or_return!(query);
+    let Some(tenant_id) = q.tenant_id else {
+        return bad_request("a snapshot's delete names its tenant");
+    };
     respond(&s, Access::Write, move |tx| {
-        artifacts::delete(tx, &artifact_id, q.tenant_id.as_deref()).map(Answer::ok)
+        artifacts::delete(tx, &artifact_id, &tenant_id).map(Answer::ok)
     })
     .await
 }
@@ -1241,6 +1254,9 @@ async fn get_template(
 ) -> Response {
     admit_or_return!(s, headers, &[A]);
     let q = query_or_return!(query);
+    if q.reader.is_none() {
+        return bad_request("an API server's read names its reader");
+    }
     respond(&s, Access::Read, move |tx| {
         templates::read(tx, q.reader.as_deref(), &owner, &name, q.version).map(Answer::ok)
     })
@@ -1269,6 +1285,9 @@ async fn get_template_versions(
 ) -> Response {
     admit_or_return!(s, headers, &[A]);
     let q = query_or_return!(query);
+    if q.reader.is_none() {
+        return bad_request("an API server's read names its reader");
+    }
     let limit = page(q.limit);
     respond(&s, Access::Read, move |tx| {
         templates::versions(tx, q.reader.as_deref(), &owner, &name, q.after, limit).map(Answer::ok)

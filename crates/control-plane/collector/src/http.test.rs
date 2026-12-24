@@ -29,6 +29,10 @@ struct Seen {
     body: Vec<u8>,
 }
 
+fn at(origin: &str, path: &'static str) -> InternalUrl {
+    agentrun_internal_api::path::InternalPath::new(path).at(origin)
+}
+
 #[tokio::test]
 async fn a_call_sends_its_token_and_body_and_decodes_the_answer() {
     let seen = Arc::new(Mutex::new(Seen::default()));
@@ -59,7 +63,7 @@ async fn a_call_sends_its_token_and_body_and_decodes_the_answer() {
         .call(
             "a reach question",
             Method::POST,
-            &format!("http://{address}/reach"),
+            &at(&format!("http://{address}"), "/reach"),
             "secret-token",
             Some(&ObjectReachQuery::new(vec![key.clone()])),
         )
@@ -90,7 +94,7 @@ async fn a_refusal_carries_its_internal_code() {
         .call::<ObjectReachAnswer, ()>(
             "a read",
             Method::GET,
-            &format!("http://{address}/x"),
+            &at(&format!("http://{address}"), "/x"),
             "t",
             None,
         )
@@ -119,7 +123,7 @@ async fn an_error_without_a_body_keeps_its_status() {
         .call_empty(
             "a release",
             Method::GET,
-            &format!("http://{address}/x"),
+            &at(&format!("http://{address}"), "/x"),
             "t",
         )
         .await
@@ -139,7 +143,7 @@ async fn an_answer_that_breaks_its_schema_is_refused() {
         .call::<ObjectReachAnswer, ()>(
             "a read",
             Method::GET,
-            &format!("http://{address}/x"),
+            &at(&format!("http://{address}"), "/x"),
             "t",
             None,
         )
@@ -164,7 +168,7 @@ async fn a_silent_peer_times_out() {
         .call_empty(
             "a release",
             Method::DELETE,
-            &format!("http://{address}/x"),
+            &at(&format!("http://{address}"), "/x"),
             "t",
         )
         .await
@@ -182,7 +186,7 @@ async fn a_peer_that_refuses_connections_is_a_send_failure() {
         .call_empty(
             "a release",
             Method::DELETE,
-            &format!("http://{address}/x"),
+            &at(&format!("http://{address}"), "/x"),
             "t",
         )
         .await
@@ -194,17 +198,27 @@ async fn a_peer_that_refuses_connections_is_a_send_failure() {
 async fn an_https_peer_needs_an_identity_and_a_url_needs_a_scheme() {
     let caller = HttpCaller::new(None, Duration::from_secs(1));
     let error = caller
-        .call_empty("a release", Method::DELETE, "https://node.cell:7001/x", "t")
+        .call_empty(
+            "a release",
+            Method::DELETE,
+            &at("https://node.cell:7001", "/x"),
+            "t",
+        )
         .await
         .unwrap_err();
     assert!(matches!(error, CallError::NoIdentity { .. }), "{error:?}");
     let error = caller
-        .call_empty("a release", Method::DELETE, "node.cell:7001/x", "t")
+        .call_empty(
+            "a release",
+            Method::DELETE,
+            &at("node.cell:7001", "/x"),
+            "t",
+        )
         .await
         .unwrap_err();
     assert!(matches!(error, CallError::Url { .. }), "{error:?}");
     let error = caller
-        .call_empty("a release", Method::DELETE, "not a url", "t")
+        .call_empty("a release", Method::DELETE, &at("not a url", ""), "t")
         .await
         .unwrap_err();
     assert!(matches!(error, CallError::Url { .. }), "{error:?}");

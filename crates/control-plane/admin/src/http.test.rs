@@ -155,12 +155,6 @@ async fn an_https_url_without_an_identity_is_refused_locally() {
     assert!(store.archived_counts().await.unwrap_err().unknown());
 }
 
-#[test]
-fn escape_keeps_unreserved_bytes() {
-    assert_eq!(escape("ar1-abc_1.2~"), "ar1-abc_1.2~");
-    assert_eq!(escape("a/b c"), "a%2Fb%20c");
-}
-
 #[tokio::test]
 async fn a_node_call_presents_that_node_s_own_token() {
     let operation = agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(7));

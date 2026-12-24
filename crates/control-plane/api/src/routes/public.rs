@@ -3,8 +3,9 @@
 
 use agentrun_api::models as public;
 use agentrun_cp_e2b::RateGroup;
+use agentrun_domain::WarmProfileId;
 use agentrun_error::{OperationKind, PublicCode};
-use agentrun_identity::SandboxId;
+use agentrun_identity::{ArtifactId, SandboxId};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, State as Axum};
@@ -22,6 +23,22 @@ const OTHER: OperationKind = OperationKind::Other;
 
 fn sandbox_id(text: &str) -> Result<SandboxId> {
     SandboxId::parse(text).map_err(|_| ApiError::refused(PublicCode::NotFound, "no such sandbox"))
+}
+
+/// The ID of a snapshot or a toolkit. Its canonical text is the whole input: nothing of the path
+/// goes on that the ID does not hold.
+fn artifact_id(text: &str) -> Result<ArtifactId> {
+    ArtifactId::parse(text)
+        .ok()
+        .filter(|id| id.to_string() == text)
+        .ok_or_else(|| {
+            ApiError::refused(PublicCode::InvalidRequest, "the ID is not an artifact ID")
+        })
+}
+
+fn profile_id(text: &str) -> Result<WarmProfileId> {
+    WarmProfileId::parse(text)
+        .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))
 }
 
 fn no_route() -> ApiError {
@@ -398,7 +415,7 @@ async fn environment(Axum(s): Axum<State>, headers: HeaderMap, Path(id): Path<St
                 &caller,
                 sandbox,
                 "environment",
-                "",
+                &[],
             )
             .await?;
         Answer::ok(&status)
@@ -439,7 +456,7 @@ async fn application(Axum(s): Axum<State>, headers: HeaderMap, Path(id): Path<St
                 &caller,
                 sandbox,
                 "application",
-                "",
+                &[],
             )
             .await?;
         Answer::ok(&status)
@@ -484,7 +501,7 @@ async fn network_policy(
                 &caller,
                 sandbox,
                 "network-policy",
-                "",
+                &[],
             )
             .await?;
         Answer::ok(&status)
@@ -522,7 +539,10 @@ async fn usage(Axum(s): Axum<State>, headers: HeaderMap, Path(id): Path<String>)
         let usage: public::SandboxUsage = s
             .service
             .read_document::<agentrun_internal_api::models::SandboxUsage, _>(
-                &caller, sandbox, "usage", "",
+                &caller,
+                sandbox,
+                "usage",
+                &[],
             )
             .await?;
         Answer::ok(&usage)
@@ -539,7 +559,7 @@ async fn diagnostics(
     document(&s, &headers, &id, async |caller, sandbox| {
         let pairs = pairs(uri.query())?;
         only(&pairs, &["from_ms", "to_ms", "limit"])?;
-        let mut extra = String::new();
+        let mut extra = Vec::new();
         for name in ["from_ms", "to_ms", "limit"] {
             if let Some(value) = number(&pairs, name)? {
                 if name == "limit" && !(1..=2_000).contains(&value) {
@@ -548,7 +568,7 @@ async fn diagnostics(
                         "limit is not 1 to 2000",
                     ));
                 }
-                extra.push_str(&format!("&{name}={value}"));
+                extra.push((name, value));
             }
         }
         let diagnostics: public::SandboxDiagnostics =
@@ -583,7 +603,10 @@ async fn exports(Axum(s): Axum<State>, headers: HeaderMap, Path(id): Path<String
         let exports: public::SandboxExports = s
             .service
             .read_document::<agentrun_internal_api::models::NodeSandboxExports, _>(
-                &caller, sandbox, "exports", "",
+                &caller,
+                sandbox,
+                "exports",
+                &[],
             )
             .await?;
         Answer::ok(&exports)
@@ -757,7 +780,10 @@ async fn get_snapshot(
         &headers,
         |_| RateGroup::Read,
         OTHER,
-        async |caller| s.resources.get_snapshot(&caller, &id).await,
+        async |caller| {
+            let artifact = artifact_id(&id)?;
+            s.resources.get_snapshot(&caller, artifact).await
+        },
     )
     .await
 }
@@ -773,8 +799,9 @@ async fn delete_snapshot(
         |_| RateGroup::Delete,
         OTHER,
         async |caller| {
+            let artifact = artifact_id(&id)?;
             let key = idempotency_key(&headers)?;
-            s.resources.delete_snapshot(&caller, &id, &key).await
+            s.resources.delete_snapshot(&caller, artifact, &key).await
         },
     )
     .await
@@ -1020,8 +1047,9 @@ async fn get_warm_profile(
         |_| RateGroup::Read,
         OTHER,
         async |caller| {
+            let profile = profile_id(&id)?;
             s.resources
-                .warm_profiles(&caller, Some(&id), s.service.creator())
+                .warm_profiles(&caller, Some(&profile), s.service.creator())
                 .await
         },
     )
@@ -1040,10 +1068,11 @@ async fn put_warm_profile(
         |_| RateGroup::Mutate,
         OTHER,
         async |caller| {
+            let profile = profile_id(&id)?;
             let key = idempotency_key(&headers)?;
             let request: public::WarmProfileRequest = decode_public(&body)?;
             s.resources
-                .put_warm_profile(&caller, &id, request, &key)
+                .put_warm_profile(&caller, &profile, request, &key)
                 .await
         },
     )
@@ -1061,8 +1090,11 @@ async fn delete_warm_profile(
         |_| RateGroup::Delete,
         OTHER,
         async |caller| {
+            let profile = profile_id(&id)?;
             let key = idempotency_key(&headers)?;
-            s.resources.delete_warm_profile(&caller, &id, &key).await
+            s.resources
+                .delete_warm_profile(&caller, &profile, &key)
+                .await
         },
     )
     .await
@@ -1204,7 +1236,10 @@ async fn get_toolkit(Axum(s): Axum<State>, headers: HeaderMap, Path(id): Path<St
         &headers,
         |_| RateGroup::Read,
         OTHER,
-        async |caller| s.resources.toolkits(&caller, Some(&id)).await,
+        async |caller| {
+            let toolkit = artifact_id(&id)?;
+            s.resources.toolkits(&caller, Some(toolkit)).await
+        },
     )
     .await
 }
@@ -1220,8 +1255,9 @@ async fn delete_toolkit(
         |_| RateGroup::Delete,
         OTHER,
         async |caller| {
+            let toolkit = artifact_id(&id)?;
             let key = idempotency_key(&headers)?;
-            s.resources.delete_toolkit(&caller, &id, &key).await
+            s.resources.delete_toolkit(&caller, toolkit, &key).await
         },
     )
     .await
@@ -1239,10 +1275,11 @@ async fn distribute_toolkit(
         |_| RateGroup::Mutate,
         OTHER,
         async |caller| {
+            let toolkit = artifact_id(&id)?;
             let key = idempotency_key(&headers)?;
             let request: public::ToolkitDistributionRequest = decode_public(&body)?;
             s.resources
-                .distribute_toolkit(&caller, &id, request, &key)
+                .distribute_toolkit(&caller, toolkit, request, &key)
                 .await
         },
     )

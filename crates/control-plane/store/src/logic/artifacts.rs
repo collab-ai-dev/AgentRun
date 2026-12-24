@@ -808,17 +808,14 @@ pub fn read(
     Ok(artifact.record)
 }
 
-/// Marks an unreferenced artifact `deleting`. Any reference but its staging operation's refuses.
-pub fn delete(
-    tx: &mut dyn Tx,
-    artifact_id: &str,
-    tenant: Option<&str>,
-) -> Result<InternalArtifactRecord> {
+/// Marks an unreferenced snapshot of `tenant` `deleting`. Any reference but its staging
+/// operation's refuses; another tenant's snapshot and an artifact of another kind are absent.
+pub fn delete(tx: &mut dyn Tx, artifact_id: &str, tenant: &str) -> Result<InternalArtifactRecord> {
     let Some(mut artifact) = load(tx, artifact_id, Lock::Update, false)? else {
         return refuse(Refusal::NotFound, format!("no artifact {artifact_id}"));
     };
-    if let Some(tenant) = tenant
-        && artifact.record.tenant_id != tenant
+    if artifact.record.tenant_id != tenant
+        || artifact.record.kind != agentrun_internal_api::models::ArtifactKind::Snapshot
     {
         return refuse(Refusal::NotFound, format!("no artifact {artifact_id}"));
     }

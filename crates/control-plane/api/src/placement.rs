@@ -17,6 +17,7 @@ use agentrun_cp_placement::takes::{Reservation, StockCount, TakeAnswer};
 use agentrun_cp_placement::view::RangeInventory;
 use agentrun_cp_placement::worker::{Membership, PlacementWorker, Strays};
 use agentrun_identity::{InstanceId, OperationId, SandboxId, TenantId};
+use agentrun_internal_api::path::InternalPath;
 use agentrun_scheduling::{NodeKey, StockKey, TenantTerms};
 use parking_lot::Mutex;
 
@@ -338,7 +339,9 @@ impl StrayReaper {
         ) else {
             return false;
         };
-        let path = format!("/internal/v1/sandboxes/{sandbox}:kill");
+        let path = InternalPath::new("/internal/v1/sandboxes")
+            .segment(sandbox)
+            .verb("kill");
         let mut wait = backoff;
         for _ in 0..STRAY_KILL_ATTEMPTS {
             let Some(entry) = nodes

@@ -12,6 +12,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use agentrun_internal_api::path::InternalPath;
 use ahash::AHashMap;
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -34,8 +35,7 @@ pub const ANSWER_MAX_BYTES: usize = 8 << 20;
 pub struct PeerRequest {
     /// The method.
     pub method: Method,
-    /// The path and query, starting with `/`.
-    pub path: String,
+    path: InternalPath,
     /// The JSON body.
     pub body: Option<Vec<u8>>,
     /// Extra headers.
@@ -50,16 +50,21 @@ pub struct PeerRequest {
 
 impl PeerRequest {
     /// A call of `method` to `path` with the default bounds.
-    pub fn new(method: Method, path: impl Into<String>, deadline: Duration) -> Self {
+    pub fn new(method: Method, path: &InternalPath, deadline: Duration) -> Self {
         PeerRequest {
             method,
-            path: path.into(),
+            path: path.clone(),
             body: None,
             headers: Vec::new(),
             token: None,
             deadline,
             answer_max: ANSWER_MAX_BYTES,
         }
+    }
+
+    /// The path and query the call goes to.
+    pub fn path(&self) -> &InternalPath {
+        &self.path
     }
 
     /// The call with a JSON body.
@@ -87,8 +92,12 @@ impl PeerRequest {
     }
 
     fn into_http(self, origin: &str) -> Result<Request<Bytes>, String> {
-        let uri = format!("{}{}", origin.trim_end_matches('/'), self.path);
-        let mut builder = Request::builder().method(self.method).uri(uri);
+        // A peer reads the tenant of a call from its query: a path that could move it is not sent.
+        if !self.path.is_whole() {
+            return Err(format!("{} is not one path and one query", self.path));
+        }
+        let uri = self.path.at(origin);
+        let mut builder = Request::builder().method(self.method).uri(uri.as_str());
         if let Some(token) = &self.token {
             let value = HeaderValue::from_str(&format!("Bearer {token}"))
                 .map_err(|_| "the token is not a header value".to_owned())?;
@@ -302,14 +311,10 @@ impl PeerTransport for RouterTransport {
             };
             let max = request.answer_max;
             let deadline = request.deadline;
-            let path = request.path.clone();
-            let mut http = request
+            let http = request
                 .into_http("")
                 .map_err(NoAnswer::NeverSent)?
                 .map(Body::from);
-            *http.uri_mut() = path
-                .parse()
-                .map_err(|_| NoAnswer::NeverSent(format!("{path} is not a path")))?;
             let call = async {
                 let response = router
                     .call(http)

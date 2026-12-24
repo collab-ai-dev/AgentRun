@@ -28,6 +28,12 @@ fn single_number_boolean_and_only() {
 #[test]
 fn a_component_round_trips() {
     let text = "a b/c=d&é";
-    assert_eq!(decode(&encode_component(text)).unwrap(), text);
-    assert_eq!(encode_component("abc-._~"), "abc-._~");
+    assert_eq!(
+        decode(&agentrun_internal_api::path::encode_component(text)).unwrap(),
+        text
+    );
+    assert_eq!(
+        agentrun_internal_api::path::encode_component("abc-._~"),
+        "abc-._~"
+    );
 }

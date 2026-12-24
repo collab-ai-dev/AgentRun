@@ -33,6 +33,7 @@ use agentrun_cp_placement::planner::{Start, TARGETS};
 use agentrun_error::PublicCode;
 use agentrun_identity::{ExecutionId, OperationId, SandboxId, SemanticDigest, TenantId};
 use agentrun_internal_api::models as internal;
+use agentrun_internal_api::path::InternalPath;
 use axum::http::Method;
 
 use crate::config::MigrationSettings;
@@ -394,7 +395,9 @@ impl ApiService {
             .verb::<internal::NodeInboundHoldResult>(
                 &p.target,
                 Method::POST,
-                &format!("/internal/v1/sandboxes/{}:hold-inbound", p.sandbox),
+                &InternalPath::new("/internal/v1/sandboxes")
+                    .segment(p.sandbox)
+                    .verb("hold-inbound"),
                 Some(encode("inbound hold", &hold)?),
                 NODE_CALL,
             )
@@ -516,7 +519,9 @@ impl ApiService {
                 .send(
                     &source,
                     Method::POST,
-                    &format!("/internal/v1/sandboxes/{}:pause", p.sandbox),
+                    &InternalPath::new("/internal/v1/sandboxes")
+                        .segment(p.sandbox)
+                        .verb("pause"),
                     Some(request.clone()),
                     nodes::pause_deadline(None).max(NODE_CALL),
                 )
@@ -566,7 +571,9 @@ impl ApiService {
             .send(
                 target,
                 Method::POST,
-                &format!("/internal/v1/sandboxes/{sandbox}:release-inbound"),
+                &InternalPath::new("/internal/v1/sandboxes")
+                    .segment(sandbox)
+                    .verb("release-inbound"),
                 Some(bytes),
                 NODE_CALL,
             )
@@ -594,10 +601,9 @@ impl ApiService {
             .store()
             .call::<internal::InternalOperationView>(
                 Method::POST,
-                &format!(
-                    "/internal/v1/operations/{}/migration-failure",
-                    operation.uuid()
-                ),
+                &InternalPath::new("/internal/v1/operations")
+                    .segment(operation.uuid())
+                    .fixed("migration-failure"),
                 Some(encode("migration failure", &body)?),
             )
             .await?;
@@ -734,16 +740,17 @@ impl ApiService {
         // closure is held already.
         let committed_before = self
             .store()
-            .find::<internal::HandoffRecovery>(&format!(
-                "/internal/v1/handoffs/{}",
-                commit.sandbox_id
-            ))
+            .find::<internal::HandoffRecovery>(
+                &InternalPath::new("/internal/v1/handoffs").segment(&commit.sandbox_id),
+            )
             .await
             .ok()
             .flatten()
             .is_some_and(|recovery| recovery.migration_id == plan.migration_id);
         let body = encode("closure hold", &hold)?;
-        let path = format!("/internal/v1/artifacts/{}:hold", artifact.artifact_id);
+        let path = InternalPath::new("/internal/v1/artifacts")
+            .segment(&artifact.artifact_id)
+            .verb("hold");
         let stopped = Duration::from_millis(request.source_ms.unwrap_or(0));
         let window = HOLD_RETRY_WINDOW.saturating_sub(stopped);
         let started = tokio::time::Instant::now();
@@ -792,7 +799,7 @@ impl ApiService {
             .store()
             .call::<internal::ArchiveCommitAnswer>(
                 Method::POST,
-                "/internal/v1/archives/handoffs",
+                &InternalPath::new("/internal/v1/archives/handoffs"),
                 Some(encode("handoff commit", &wrapped)?),
             )
             .await?;
@@ -831,7 +838,9 @@ impl ApiService {
             .ok_or_else(|| conflict("the migration's target is not registered"))?;
         let now = u64::try_from(now_ms(self)).unwrap_or(0);
         let prefetch = round_prefetch(&request, peer_holder(&nodes, &caller), &operation, now)?;
-        let path = format!("/internal/v1/artifacts/{}:prefetch", request.artifact_id);
+        let path = InternalPath::new("/internal/v1/artifacts")
+            .segment(&request.artifact_id)
+            .verb("prefetch");
         let answer = self
             .client()
             .verb::<internal::NodeArtifactPrefetchResult>(
@@ -871,7 +880,9 @@ impl ApiService {
             };
             let Some(recovery) = self
                 .store()
-                .find::<internal::HandoffRecovery>(&format!("/internal/v1/handoffs/{sandbox}"))
+                .find::<internal::HandoffRecovery>(
+                    &InternalPath::new("/internal/v1/handoffs").segment(&sandbox),
+                )
                 .await?
             else {
                 // Not committed yet: the source drives it.
@@ -1048,7 +1059,9 @@ impl ApiService {
                     self.store()
                         .call::<internal::AnchorWrite>(
                             Method::POST,
-                            &format!("/internal/v1/handoffs/{sandbox}:exhaust"),
+                            &InternalPath::new("/internal/v1/handoffs")
+                                .segment(sandbox)
+                                .verb("exhaust"),
                             None,
                         )
                         .await?;
@@ -1076,7 +1089,9 @@ impl ApiService {
                 self.store()
                     .call::<internal::AnchorWrite>(
                         Method::POST,
-                        &format!("/internal/v1/handoffs/{sandbox}:assign"),
+                        &InternalPath::new("/internal/v1/handoffs")
+                            .segment(sandbox)
+                            .verb("assign"),
                         Some(encode("handoff assignment", &assign)?),
                     )
                     .await?;
@@ -1102,7 +1117,9 @@ impl ApiService {
             .send(
                 target,
                 Method::POST,
-                &format!("/internal/v1/sandboxes/{sandbox}:restore-status"),
+                &InternalPath::new("/internal/v1/sandboxes")
+                    .segment(sandbox)
+                    .verb("restore-status"),
                 Some(encode("restore status", &body)?),
                 NODE_CALL,
             )
@@ -1162,7 +1179,9 @@ impl ApiService {
                 .verb::<internal::NodeArtifactHoldResult>(
                     target,
                     Method::POST,
-                    &format!("/internal/v1/artifacts/{}:hold", held.artifact_id),
+                    &InternalPath::new("/internal/v1/artifacts")
+                        .segment(&held.artifact_id)
+                        .verb("hold"),
                     Some(encode("closure hold", &hold)?),
                     NODE_CALL,
                 )
@@ -1210,7 +1229,9 @@ impl ApiService {
             .verb::<internal::NodeResumeReady>(
                 target,
                 Method::POST,
-                &format!("/internal/v1/sandboxes/{sandbox}:restore"),
+                &InternalPath::new("/internal/v1/sandboxes")
+                    .segment(sandbox)
+                    .verb("restore"),
                 Some(encode("restore", &restore)?),
                 nodes::VM_WORK,
             )
@@ -1242,7 +1263,9 @@ impl ApiService {
         self.store()
             .call::<internal::AnchorWrite>(
                 Method::POST,
-                &format!("/internal/v1/handoffs/{sandbox}:confirm"),
+                &InternalPath::new("/internal/v1/handoffs")
+                    .segment(sandbox)
+                    .verb("confirm"),
                 Some(encode("handoff confirm", &confirm)?),
             )
             .await?;
@@ -1267,7 +1290,9 @@ impl ApiService {
             .send(
                 target,
                 Method::POST,
-                &format!("/internal/v1/sandboxes/{sandbox}:fence-restore"),
+                &InternalPath::new("/internal/v1/sandboxes")
+                    .segment(sandbox)
+                    .verb("fence-restore"),
                 Some(encode("restore fence", &body)?),
                 NODE_CALL,
             )
@@ -1309,7 +1334,9 @@ impl ApiService {
                     .send(
                         target,
                         Method::POST,
-                        &format!("/internal/v1/sandboxes/{sandbox}:discard-superseded-run"),
+                        &InternalPath::new("/internal/v1/sandboxes")
+                            .segment(sandbox)
+                            .verb("discard-superseded-run"),
                         Some(encoded),
                         NODE_CALL,
                     )
@@ -1341,7 +1368,7 @@ impl ApiService {
         self.store()
             .call::<internal::AnchorWrite>(
                 Method::PUT,
-                &format!("/internal/v1/anchors/{sandbox}"),
+                &InternalPath::new("/internal/v1/anchors").segment(sandbox),
                 Some(encode("anchor command", &revert)?),
             )
             .await?;
@@ -1355,10 +1382,11 @@ impl ApiService {
         sandbox: SandboxId,
     ) -> Result<internal::InternalArtifactRecord> {
         self.store()
-            .find(&format!(
-                "/internal/v1/artifacts/{artifact_id}?reader={}",
-                sandbox.tenant()
-            ))
+            .find(
+                &InternalPath::new("/internal/v1/artifacts")
+                    .segment(artifact_id)
+                    .query("reader", sandbox.tenant()),
+            )
             .await?
             .ok_or_else(|| {
                 ApiError::refused(
@@ -1506,7 +1534,7 @@ impl ApiService {
             self.store()
                 .call::<internal::AnchorWrite>(
                     Method::PUT,
-                    &format!("/internal/v1/anchors/{sandbox}"),
+                    &InternalPath::new("/internal/v1/anchors").segment(sandbox),
                     Some(encode("anchor command", &command)?),
                 )
                 .await?;
@@ -1543,7 +1571,9 @@ impl ApiService {
                 .verb::<internal::NodeResumeReady>(
                     &target,
                     Method::POST,
-                    &format!("/internal/v1/sandboxes/{sandbox}:restore"),
+                    &InternalPath::new("/internal/v1/sandboxes")
+                        .segment(sandbox)
+                        .verb("restore"),
                     Some(encode("restore", &restore)?),
                     nodes::VM_WORK,
                 )
@@ -1563,7 +1593,7 @@ impl ApiService {
                         .store()
                         .call::<internal::AnchorWrite>(
                             Method::PUT,
-                            &format!("/internal/v1/anchors/{sandbox}"),
+                            &InternalPath::new("/internal/v1/anchors").segment(sandbox),
                             Some(encode("anchor command", &confirm)?),
                         )
                         .await
@@ -1585,7 +1615,7 @@ impl ApiService {
                         .store()
                         .call::<internal::AnchorWrite>(
                             Method::PUT,
-                            &format!("/internal/v1/anchors/{sandbox}"),
+                            &InternalPath::new("/internal/v1/anchors").segment(sandbox),
                             Some(encode("anchor command", &revert)?),
                         )
                         .await?;

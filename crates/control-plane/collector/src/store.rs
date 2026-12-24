@@ -11,6 +11,7 @@ use agentrun_internal_api::models::{
     CondemnationRecordRequest, NodeInstanceKey, NodeRegistrySnapshot, ObjectReachAnswer,
     ObjectReachQuery, ReapLease, ReapLeaseClaim,
 };
+use agentrun_internal_api::path::{InternalPath, InternalUrl};
 use http::Method;
 
 use crate::error::CallError;
@@ -158,8 +159,8 @@ impl HttpStore {
         }
     }
 
-    fn url(&self, path: &str) -> String {
-        format!("{}{path}", self.base)
+    fn url(&self, path: &InternalPath) -> InternalUrl {
+        path.at(&self.base)
     }
 }
 
@@ -173,7 +174,7 @@ impl ControlStore for HttpStore {
             .call(
                 "a tenure claim",
                 Method::PUT,
-                &self.url(&format!("/internal/v1/reap-leases/{name}")),
+                &self.url(&InternalPath::new("/internal/v1/reap-leases").segment(name)),
                 &self.token,
                 Some(&claim),
             )
@@ -185,7 +186,11 @@ impl ControlStore for HttpStore {
             .call::<_, ()>(
                 "a read of the condemnations",
                 Method::GET,
-                &self.url(&format!("/internal/v1/origins/{origin}/condemnations")),
+                &self.url(
+                    &InternalPath::new("/internal/v1/origins")
+                        .segment(origin)
+                        .fixed("condemnations"),
+                ),
                 &self.token,
                 None,
             )
@@ -201,7 +206,11 @@ impl ControlStore for HttpStore {
             .call(
                 "a reach question",
                 Method::POST,
-                &self.url(&format!("/internal/v1/origins/{origin}/reached")),
+                &self.url(
+                    &InternalPath::new("/internal/v1/origins")
+                        .segment(origin)
+                        .fixed("reached"),
+                ),
                 &self.token,
                 Some(&query),
             )
@@ -217,7 +226,11 @@ impl ControlStore for HttpStore {
             .call(
                 "a condemnation's record",
                 Method::POST,
-                &self.url(&format!("/internal/v1/origins/{origin}/condemnations")),
+                &self.url(
+                    &InternalPath::new("/internal/v1/origins")
+                        .segment(origin)
+                        .fixed("condemnations"),
+                ),
                 &self.token,
                 Some(&request),
             )
@@ -234,9 +247,13 @@ impl ControlStore for HttpStore {
             .call(
                 "a condemnation's decision",
                 Method::PUT,
-                &self.url(&format!(
-                    "/internal/v1/origins/{origin}/condemnations/{condemnation}/decision"
-                )),
+                &self.url(
+                    &InternalPath::new("/internal/v1/origins")
+                        .segment(origin)
+                        .fixed("condemnations")
+                        .segment(condemnation)
+                        .fixed("decision"),
+                ),
                 &self.token,
                 Some(&request),
             )
@@ -253,9 +270,13 @@ impl ControlStore for HttpStore {
             .call(
                 "a condemnation's purge",
                 Method::PUT,
-                &self.url(&format!(
-                    "/internal/v1/origins/{origin}/condemnations/{condemnation}/purge"
-                )),
+                &self.url(
+                    &InternalPath::new("/internal/v1/origins")
+                        .segment(origin)
+                        .fixed("condemnations")
+                        .segment(condemnation)
+                        .fixed("purge"),
+                ),
                 &self.token,
                 Some(&request),
             )
@@ -268,7 +289,7 @@ impl ControlStore for HttpStore {
             .call::<_, ()>(
                 "a read of the admitted nodes",
                 Method::GET,
-                &self.url("/internal/v1/nodes/snapshot"),
+                &self.url(&InternalPath::new("/internal/v1/nodes/snapshot")),
                 &self.token,
                 None,
             )

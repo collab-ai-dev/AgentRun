@@ -226,7 +226,9 @@ answers carry `AgentRun-Template-Generation`. An idle cell costs a poll one revi
 
 Each caller presents a token of its own; the store admits it to its role's routes and to no other.
 `/healthz` needs none. No two roles may share a token. The store has no tenant credential: the API
-server passes the reader's tenant, and the store applies the read rule.
+server passes the reader's tenant, and the store applies the read rule. **A missing tenant is never
+any tenant**: a read of the API server role that names no reader, a delete that names no tenant, and a
+query parameter that the route does not know or that stands twice answer `400 invalid_request`.
 Every store route, its request and answer types are in [contracts/schemas/internal-api.schema.json](../contracts/schemas/internal-api.schema.json)
 (credential `internalBearer`: a service token whose role is checked here).
 

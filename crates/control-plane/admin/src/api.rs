@@ -14,11 +14,12 @@ use agentrun_internal_api::models::{
     MigrationRequest, MigrationView, WarmCreateRequest, WarmCreated, WarmResolution,
     WarmResolveRequest, WarmStockKillRequest, WarmStockKilled, WarmStockList, WarmStockListRequest,
 };
+use agentrun_internal_api::path::InternalPath;
 use http::Method;
 use http::header::HeaderName;
 
 use crate::error::{CallError, CallResult};
-use crate::http::{Call, HttpClient, Raw, decode, encode, escape};
+use crate::http::{Call, HttpClient, Raw, decode, encode};
 
 /// The most API servers a worker uses.
 pub const MAX_API_SERVERS: usize = 16;
@@ -126,7 +127,7 @@ impl HttpApiServers {
         &self,
         what: &'static str,
         method: Method,
-        path: &str,
+        path: &InternalPath,
         body: Option<Vec<u8>>,
         headers: Vec<(HeaderName, String)>,
     ) -> CallResult<Raw> {
@@ -138,7 +139,7 @@ impl HttpApiServers {
         &self,
         what: &'static str,
         method: Method,
-        path: &str,
+        path: &InternalPath,
         body: Option<Vec<u8>>,
         headers: Vec<(HeaderName, String)>,
         timeout: Duration,
@@ -154,7 +155,7 @@ impl HttpApiServers {
             let call = Call {
                 what,
                 method: method.clone(),
-                url: format!("{base}{path}"),
+                url: path.at(base),
                 token: &self.token,
                 body: body.clone(),
                 headers: headers.clone(),
@@ -173,7 +174,7 @@ impl HttpApiServers {
         &self,
         what: &'static str,
         method: Method,
-        path: &str,
+        path: &InternalPath,
         body: &B,
     ) -> CallResult<T>
     where
@@ -193,7 +194,7 @@ impl WarmApi for HttpApiServers {
         self.json(
             "resolve a warm source",
             Method::POST,
-            "/internal/v1/warm-stock:resolve",
+            &InternalPath::new("/internal/v1/warm-stock:resolve"),
             request,
         )
         .await
@@ -206,7 +207,7 @@ impl WarmApi for HttpApiServers {
             .send_within(
                 what,
                 Method::POST,
-                "/internal/v1/warm-stock:create",
+                &InternalPath::new("/internal/v1/warm-stock:create"),
                 Some(body),
                 Vec::new(),
                 self.start_timeout,
@@ -219,7 +220,7 @@ impl WarmApi for HttpApiServers {
         self.json(
             "list warm stock",
             Method::POST,
-            "/internal/v1/warm-stock:list",
+            &InternalPath::new("/internal/v1/warm-stock:list"),
             request,
         )
         .await
@@ -229,7 +230,7 @@ impl WarmApi for HttpApiServers {
         self.json(
             "kill warm stock",
             Method::POST,
-            "/internal/v1/warm-stock:kill",
+            &InternalPath::new("/internal/v1/warm-stock:kill"),
             request,
         )
         .await
@@ -239,7 +240,9 @@ impl WarmApi for HttpApiServers {
 impl MigratorApi for HttpApiServers {
     async fn advance(&self, migration_id: agentrun_identity::Uuid) -> CallResult<MigrationView> {
         let what = "advance a migration";
-        let path = format!("/internal/v1/migrations/{migration_id}:advance");
+        let path = InternalPath::new("/internal/v1/migrations")
+            .segment(migration_id)
+            .verb("advance");
         let raw = self
             .send(what, Method::POST, &path, None, Vec::new())
             .await?;
@@ -261,7 +264,7 @@ impl MigratorApi for HttpApiServers {
             .send(
                 what,
                 Method::POST,
-                "/internal/v1/migrations",
+                &InternalPath::new("/internal/v1/migrations"),
                 Some(body),
                 headers,
             )
@@ -271,7 +274,7 @@ impl MigratorApi for HttpApiServers {
 
     async fn migration(&self, migration_id: agentrun_identity::Uuid) -> CallResult<MigrationView> {
         let what = "read a migration";
-        let path = format!("/internal/v1/migrations/{migration_id}");
+        let path = InternalPath::new("/internal/v1/migrations").segment(migration_id);
         let raw = self
             .send(what, Method::GET, &path, None, Vec::new())
             .await?;
@@ -279,7 +282,9 @@ impl MigratorApi for HttpApiServers {
     }
 
     async fn recover(&self, sandbox_id: &str) -> CallResult<()> {
-        let path = format!("/internal/v1/sandboxes/{}:recover", escape(sandbox_id));
+        let path = InternalPath::new("/internal/v1/sandboxes")
+            .segment(sandbox_id)
+            .verb("recover");
         self.send("recover a sandbox", Method::POST, &path, None, Vec::new())
             .await
             .map(|_| ())

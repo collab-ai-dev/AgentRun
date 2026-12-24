@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use agentrun_internal_api::models::ToolsReleases;
+use agentrun_internal_api::path::InternalPath;
 use ahash::AHashMap;
 use arc_swap::ArcSwap;
 use http::Method;
@@ -37,7 +38,11 @@ impl ToolsCatalog {
     /// Reads the store's releases and installs them.
     pub async fn refresh(&self, store: &StoreClient) -> Result<()> {
         let (_, releases) = store
-            .call::<ToolsReleases>(Method::GET, "/internal/v1/tools-releases", None)
+            .call::<ToolsReleases>(
+                Method::GET,
+                &InternalPath::new("/internal/v1/tools-releases"),
+                None,
+            )
             .await?;
         self.install(&releases);
         Ok(())

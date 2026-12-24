@@ -50,5 +50,6 @@ pub use template::{
     TemplatePin,
 };
 pub use warm::{
-    RunningWarmKey, StartDigest, WARM_KEY_MAX_BYTES, WarmKey, WarmKeyForm, WarmScope, WarmSource,
+    RunningWarmKey, StartDigest, WARM_KEY_MAX_BYTES, WARM_PROFILE_ID_MAX_BYTES, WarmKey,
+    WarmKeyForm, WarmProfileId, WarmScope, WarmSource,
 };

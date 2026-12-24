@@ -20,6 +20,7 @@ use agentrun_internal_api::models::{
     CondemnationState, NodeCondemnation, NodeCondemnationAck, NodeInstanceKey, NodeRecord,
     ReapLeaseClaim,
 };
+use agentrun_internal_api::path::InternalPath;
 use agentrun_metrics::Registry;
 use agentrun_origin::{CopyKey, DirectoryOrigin, ObjectName, Origin, PhysicalCopy};
 use bytes::Bytes;
@@ -150,7 +151,7 @@ async fn a_round_runs_its_protocol_against_the_store_under_the_collector_role() 
         .call(
             "a registration",
             Method::POST,
-            &format!("{base}/internal/v1/registry/nodes"),
+            &InternalPath::new("/internal/v1/registry/nodes").at(&base),
             API,
             Some(&node_record(&node())),
         )
@@ -238,7 +239,7 @@ async fn the_collector_role_reaches_no_other_role_s_route() {
         .call_empty(
             "a policy snapshot",
             Method::GET,
-            &format!("{base}/internal/v1/tenants/policies/snapshot"),
+            &InternalPath::new("/internal/v1/tenants/policies/snapshot").at(&base),
             COLLECTOR,
         )
         .await
@@ -249,7 +250,7 @@ async fn the_collector_role_reaches_no_other_role_s_route() {
         .call::<NodeRecord, Value>(
             "a registration",
             Method::POST,
-            &format!("{base}/internal/v1/registry/nodes"),
+            &InternalPath::new("/internal/v1/registry/nodes").at(&base),
             COLLECTOR,
             Some(&node_record(&node())),
         )

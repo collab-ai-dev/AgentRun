@@ -4,6 +4,7 @@
 
 use agentrun_identity::{InstanceId, NodeId, NodeTag, SandboxId};
 use agentrun_internal_api::models as internal;
+use agentrun_internal_api::path::InternalPath;
 use agentrun_internal_api::validate::Validated;
 use agentrun_metrics::TextEncoder;
 use agentrun_scheduling::NodeKey;
@@ -151,7 +152,7 @@ fn caller_of(s: &State, node: &NodeId) -> Result<internal::NodeInstanceKey> {
 async fn relay<T: Validated + DeserializeOwned + Serialize>(
     s: &State,
     method: Method,
-    path: &str,
+    path: &InternalPath,
     body: Option<Vec<u8>>,
 ) -> Result<Answer> {
     let reply = s.store.send(method, path, body).await?;
@@ -218,7 +219,11 @@ async fn register(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> Resp
             s.store.register_node(&record).await?;
             let (_, decided): (_, internal::CondemnationList) = s
                 .store
-                .call(Method::GET, "/internal/v1/decided-condemnations", None)
+                .call(
+                    Method::GET,
+                    &InternalPath::new("/internal/v1/decided-condemnations"),
+                    None,
+                )
                 .await?;
             if let Err(why) = s.service.owner().refresh_nodes().await {
                 tracing::warn!(reason = %why, "the node table was not read after a registration");
@@ -244,7 +249,7 @@ async fn archive_commit(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -
             relay::<internal::ArchiveCommitAnswer>(
                 &s,
                 Method::POST,
-                "/internal/v1/archives/commits",
+                &InternalPath::new("/internal/v1/archives/commits"),
                 Some(encode("archive commit", &wrapped)?),
             )
             .await
@@ -292,7 +297,7 @@ async fn archive_abandon(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) 
             relay::<internal::ArchiveAbandonAnswer>(
                 &s,
                 Method::POST,
-                "/internal/v1/archives/abandonments",
+                &InternalPath::new("/internal/v1/archives/abandonments"),
                 Some(encode("archive abandon", &wrapped)?),
             )
             .await
@@ -361,7 +366,9 @@ async fn archive_fail(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> 
             s.store
                 .call::<internal::InternalOperationView>(
                     Method::POST,
-                    &format!("/internal/v1/operations/{}/failure", request.operation_id),
+                    &InternalPath::new("/internal/v1/operations")
+                        .segment(request.operation_id)
+                        .fixed("failure"),
                     Some(encode(
                         "operation failure",
                         &internal::OperationFailureRequest { error },
@@ -414,7 +421,7 @@ async fn replica_commit(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -
             relay::<internal::ReplicaCommitAnswer>(
                 &s,
                 Method::POST,
-                "/internal/v1/replicas/commits",
+                &InternalPath::new("/internal/v1/replicas/commits"),
                 Some(encode("replica commit", &wrapped)?),
             )
             .await
@@ -436,7 +443,7 @@ async fn replica_release(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) 
             relay::<internal::ReplicaReleaseAnswer>(
                 &s,
                 Method::POST,
-                "/internal/v1/replicas/releases",
+                &InternalPath::new("/internal/v1/replicas/releases"),
                 Some(encode("replica release", &wrapped)?),
             )
             .await
@@ -470,7 +477,9 @@ async fn artifact_verb(
                 .store
                 .send(
                     Method::POST,
-                    &format!("/internal/v1/artifacts/{artifact}/objects"),
+                    &InternalPath::new("/internal/v1/artifacts")
+                        .segment(artifact)
+                        .fixed("objects"),
                     Some(encode("artifact index", &wrapped)?),
                 )
                 .await?;
@@ -526,7 +535,9 @@ async fn copies_present(
             relay::<internal::OriginCopiesAnswer>(
                 &s,
                 Method::POST,
-                &format!("/internal/v1/origins/{origin_id}/present-copies"),
+                &InternalPath::new("/internal/v1/origins")
+                    .segment(&origin_id)
+                    .fixed("present-copies"),
                 Some(encode("copies lookup", &request)?),
             )
             .await
@@ -557,7 +568,7 @@ async fn policy_sync(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> R
                 .store
                 .call(
                     Method::POST,
-                    "/internal/v1/network-policy-catalog:sync",
+                    &InternalPath::new("/internal/v1/network-policy-catalog:sync"),
                     Some(encode("policy sync", &request)?),
                 )
                 .await?;
@@ -585,10 +596,10 @@ async fn policy_content(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -
                 decode_internal("policy content", &body)?;
             agentrun_identity::TenantId::parse(&request.tenant_id)
                 .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))?;
-            let path = format!(
-                "/internal/v1/tenants/{}/network-policy-objects/{}",
-                request.tenant_id, request.digest
-            );
+            let path = InternalPath::new("/internal/v1/tenants")
+                .segment(&request.tenant_id)
+                .fixed("network-policy-objects")
+                .segment(&request.digest);
             let document: internal::NetworkPolicyDocument =
                 s.store.find(&path).await?.ok_or_else(|| {
                     ApiError::refused(PublicCode::NotFound, "no such policy content")
@@ -921,7 +932,7 @@ async fn start_evacuation(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes)
                 .store
                 .call::<internal::Evacuation>(
                     Method::POST,
-                    "/internal/v1/node-evacuations",
+                    &InternalPath::new("/internal/v1/node-evacuations"),
                     Some(encode("evacuation", &start)?),
                 )
                 .await?;
@@ -945,7 +956,7 @@ async fn get_evacuation(
             relay::<internal::Evacuation>(
                 &s,
                 Method::GET,
-                &format!("/internal/v1/node-evacuations/{segment}"),
+                &InternalPath::new("/internal/v1/node-evacuations").segment(&segment),
                 None,
             )
             .await
@@ -970,7 +981,9 @@ async fn cancel_evacuation(
             relay::<internal::Evacuation>(
                 &s,
                 Method::POST,
-                &format!("/internal/v1/node-evacuations/{node}:cancel"),
+                &InternalPath::new("/internal/v1/node-evacuations")
+                    .segment(node)
+                    .verb("cancel"),
                 None,
             )
             .await

@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use agentrun_internal_api::boundary;
 use agentrun_internal_api::models::InternalError;
+use agentrun_internal_api::path::InternalUrl;
 use agentrun_internal_api::validate::Validated;
 use agentrun_tls::{ConnectorSettings, HopIdentity, PooledConnector};
 use bytes::Bytes;
@@ -82,7 +83,7 @@ impl HttpCaller {
         &self,
         what: &'static str,
         method: Method,
-        url: &str,
+        url: &InternalUrl,
         token: &str,
         body: Option<&B>,
     ) -> Result<T, CallError>
@@ -103,7 +104,7 @@ impl HttpCaller {
         &self,
         what: &'static str,
         method: Method,
-        url: &str,
+        url: &InternalUrl,
         token: &str,
     ) -> Result<(), CallError> {
         self.exchange(what, method, url, token, None)
@@ -116,10 +117,11 @@ impl HttpCaller {
         &self,
         what: &'static str,
         method: Method,
-        url: &str,
+        url: &InternalUrl,
         token: &str,
         body: Option<Vec<u8>>,
     ) -> Result<Bytes, CallError> {
+        let url = url.as_str();
         let uri: Uri = url.parse().ok().context(UrlSnafu { what, url })?;
         let mut builder = Request::builder()
             .method(method)

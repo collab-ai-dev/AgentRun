@@ -16,6 +16,7 @@ use agentrun_domain::{IdempotencyKey, PageLimit};
 use agentrun_error::PublicCode;
 use agentrun_identity::{DigestRoute, NodeId, OperationId, SandboxId, TenantId};
 use agentrun_internal_api::models as internal;
+use agentrun_internal_api::path::InternalPath;
 use agentrun_internal_api::seal::SealKeys;
 use agentrun_internal_api::validate::Validated;
 use agentrun_scheduling::NodeKey;
@@ -163,8 +164,24 @@ type OwnerAnswer<T> = (
 #[derive(Clone, Debug)]
 struct OwnerCall<'a> {
     method: Method,
-    path: &'a str,
+    path: &'a InternalPath,
     deadline: Duration,
+}
+
+/// The path of a read of `document` of a sandbox, for the caller's tenant.
+fn document_path(
+    caller: &TenantCaller,
+    sandbox: SandboxId,
+    document: &'static str,
+    query: &[(&'static str, u64)],
+) -> InternalPath {
+    let path = InternalPath::new("/internal/v1/sandboxes")
+        .segment(sandbox)
+        .fixed(document)
+        .query("tenant_id", caller.tenant);
+    query
+        .iter()
+        .fold(path, |path, (name, value)| path.query(name, value))
 }
 
 /// Every native operation.
@@ -541,12 +558,14 @@ impl ApiService {
         &self,
         caller: &TenantCaller,
         sandbox: SandboxId,
-        verb: &str,
+        verb: &'static str,
         body: &B,
         deadline: Duration,
     ) -> Result<Reply<public::Sandbox>> {
         let bytes = encode("node request", body)?;
-        let path = format!("/internal/v1/sandboxes/{sandbox}:{verb}");
+        let path = InternalPath::new("/internal/v1/sandboxes")
+            .segment(sandbox)
+            .verb(verb);
         let (node, answer) = self
             .on_owner::<internal::NodeSandboxRecord>(
                 caller,
@@ -586,7 +605,7 @@ impl ApiService {
             &request,
             key,
         )?;
-        let path = format!("/internal/v1/sandboxes/{sandbox}");
+        let path = InternalPath::new("/internal/v1/sandboxes").segment(sandbox);
         let (node, answer) = self
             .on_owner::<internal::NodeSandboxRecord>(
                 caller,
@@ -644,7 +663,9 @@ impl ApiService {
                 run: None,
             },
         )?;
-        let path = format!("/internal/v1/sandboxes/{sandbox}:kill");
+        let path = InternalPath::new("/internal/v1/sandboxes")
+            .segment(sandbox)
+            .verb("kill");
         let resolved = self.owner.resolve(caller.tenant, sandbox).await;
         let node = match resolved {
             Ok(Resolved::Archived(anchor)) => {
@@ -713,7 +734,7 @@ impl ApiService {
             .store
             .call(
                 Method::PUT,
-                &format!("/internal/v1/anchors/{}", anchor.sandbox_id),
+                &InternalPath::new("/internal/v1/anchors").segment(&anchor.sandbox_id),
                 Some(body),
             )
             .await?;
@@ -815,7 +836,9 @@ impl ApiService {
             store_replayed = !created;
         }
         let body = encode("pause", &node_request)?;
-        let path = format!("/internal/v1/sandboxes/{sandbox}:pause");
+        let path = InternalPath::new("/internal/v1/sandboxes")
+            .segment(sandbox)
+            .verb("pause");
         let deadline = nodes::pause_deadline(request.hook_timeout_ms);
         let (node, reply) = {
             let (node, _) = self.owner_node(caller, sandbox).await?;
@@ -931,7 +954,9 @@ impl ApiService {
                 .resume_archived(caller, sandbox, &anchor, &request, &body)
                 .await;
         }
-        let path = format!("/internal/v1/sandboxes/{sandbox}:resume");
+        let path = InternalPath::new("/internal/v1/sandboxes")
+            .segment(sandbox)
+            .verb("resume");
         let (node, before, answer) = self
             .on_owner_record::<internal::NodeResumeReady>(
                 caller,
@@ -984,7 +1009,9 @@ impl ApiService {
             operation_digest: digest_of(DigestRoute::SandboxesResize, &target)?,
             tenant_id: caller.tenant.to_string(),
         };
-        let path = format!("/internal/v1/sandboxes/{sandbox}:resize");
+        let path = InternalPath::new("/internal/v1/sandboxes")
+            .segment(sandbox)
+            .verb("resize");
         let (node, answer) = self
             .on_owner::<internal::NodeSandboxRecord>(
                 caller,
@@ -1230,10 +1257,11 @@ impl ApiService {
         )?;
         let record: internal::InternalArtifactRecord = self
             .store
-            .find(&format!(
-                "/internal/v1/artifacts/{}?reader={}",
-                request.snapshot_id, caller.tenant
-            ))
+            .find(
+                &InternalPath::new("/internal/v1/artifacts")
+                    .segment(&request.snapshot_id)
+                    .query("reader", caller.tenant),
+            )
             .await?
             .ok_or_else(|| ApiError::refused(PublicCode::NotFound, "no such snapshot"))?;
         if record.kind != internal::ArtifactKind::Snapshot || record.recovery.is_some() {
@@ -1250,7 +1278,9 @@ impl ApiService {
             Some(asked) => same_shape("root", asked)?,
             None => caller.policy.rootfs.clone(),
         };
-        let path = format!("/internal/v1/sandboxes/{sandbox}:rollback");
+        let path = InternalPath::new("/internal/v1/sandboxes")
+            .segment(sandbox)
+            .verb("rollback");
         let (node, before, answer) = self
             .on_owner_record::<internal::NodeResumeReady>(
                 caller,
@@ -1331,10 +1361,11 @@ impl ApiService {
         };
         let artifact: internal::InternalArtifactRecord = self
             .store
-            .find(&format!(
-                "/internal/v1/artifacts/{}?reader={}",
-                anchor.artifact_id, caller.tenant
-            ))
+            .find(
+                &InternalPath::new("/internal/v1/artifacts")
+                    .segment(&anchor.artifact_id)
+                    .query("reader", caller.tenant),
+            )
             .await?
             .ok_or_else(|| {
                 ApiError::refused(
@@ -1453,7 +1484,9 @@ impl ApiService {
                 expiry: None,
                 activation: None,
             };
-            let path = format!("/internal/v1/sandboxes/{sandbox}:restore");
+            let path = InternalPath::new("/internal/v1/sandboxes")
+                .segment(sandbox)
+                .verb("restore");
             let answered = self
                 .client
                 .verb::<internal::NodeResumeReady>(
@@ -1556,7 +1589,7 @@ impl ApiService {
                 .store
                 .call::<internal::AnchorWrite>(
                     Method::PUT,
-                    &format!("/internal/v1/anchors/{sandbox}"),
+                    &InternalPath::new("/internal/v1/anchors").segment(sandbox),
                     Some(body.clone()),
                 )
                 .await
@@ -1589,7 +1622,9 @@ impl ApiService {
             &request,
             key,
         )?;
-        let path = format!("/internal/v1/sandboxes/{sandbox}:resize");
+        let path = InternalPath::new("/internal/v1/sandboxes")
+            .segment(sandbox)
+            .verb("resize");
         let (node, answer) = self
             .on_owner::<internal::NodeSandboxRecord>(
                 caller,
@@ -1644,13 +1679,10 @@ impl ApiService {
         &self,
         caller: &TenantCaller,
         sandbox: SandboxId,
-        document: &str,
-        query: &str,
+        document: &'static str,
+        query: &[(&'static str, u64)],
     ) -> Result<P> {
-        let path = format!(
-            "/internal/v1/sandboxes/{sandbox}/{document}?tenant_id={}{query}",
-            caller.tenant
-        );
+        let path = document_path(caller, sandbox, document, query);
         let (_, answer) = self
             .on_owner::<T>(
                 caller,
@@ -1674,7 +1706,7 @@ impl ApiService {
         &self,
         caller: &TenantCaller,
         sandbox: SandboxId,
-        query: &str,
+        query: &[(&'static str, u64)],
     ) -> Result<P> {
         let owned = self
             .read_document::<internal::SandboxDiagnostics, P>(caller, sandbox, "diagnostics", query)
@@ -1694,10 +1726,7 @@ impl ApiService {
         let Some(node) = self.last_node(sandbox).await? else {
             return Err(ended);
         };
-        let path = format!(
-            "/internal/v1/sandboxes/{sandbox}/diagnostics?tenant_id={}{query}",
-            caller.tenant
-        );
+        let path = document_path(caller, sandbox, "diagnostics", query);
         let answer = self
             .client
             .verb::<internal::SandboxDiagnostics>(&node, Method::GET, &path, None, nodes::FAST)
@@ -1737,7 +1766,9 @@ impl ApiService {
             &request,
             key,
         )?;
-        let path = format!("/internal/v1/sandboxes/{sandbox}/environment");
+        let path = InternalPath::new("/internal/v1/sandboxes")
+            .segment(sandbox)
+            .fixed("environment");
         let (_, answer) = self
             .on_owner::<internal::EnvironmentStatus>(
                 caller,
@@ -1794,7 +1825,9 @@ impl ApiService {
             .creator()
             .selection(caller.tenant, &caller.policy, &request.policy)
             .await?;
-        let path = format!("/internal/v1/sandboxes/{sandbox}/network-policy");
+        let path = InternalPath::new("/internal/v1/sandboxes")
+            .segment(sandbox)
+            .fixed("network-policy");
         let (_, answer) = self
             .on_owner::<internal::NetworkBindingStatus>(
                 caller,
@@ -1848,7 +1881,9 @@ impl ApiService {
             &request,
             key,
         )?;
-        let path = format!("/internal/v1/sandboxes/{sandbox}/application/restart");
+        let path = InternalPath::new("/internal/v1/sandboxes")
+            .segment(sandbox)
+            .fixed("application/restart");
         let wait = nodes::VM_WORK + Duration::from_millis(request.timeout_ms.unwrap_or(0));
         let (_, answer) = self
             .on_owner::<internal::ApplicationStatus>(
@@ -1890,10 +1925,10 @@ impl ApiService {
         sandbox: SandboxId,
         request: public::SandboxSentryDumpsRequest,
     ) -> Result<public::SandboxSentryDumps> {
-        let path = format!(
-            "/internal/v1/sandboxes/{sandbox}/diagnostics/sentry-dumps?tenant_id={}",
-            caller.tenant
-        );
+        let path = InternalPath::new("/internal/v1/sandboxes")
+            .segment(sandbox)
+            .fixed("diagnostics/sentry-dumps")
+            .query("tenant_id", caller.tenant);
         let body = encode("sentry dumps", &request)?;
         let (_, answer) = self
             .on_owner::<internal::SandboxSentryDumps>(
@@ -2000,7 +2035,7 @@ impl ApiService {
                         .verb::<internal::NodeSandboxQueryResponse>(
                             &node,
                             Method::POST,
-                            "/internal/v1/sandboxes/query",
+                            &InternalPath::new("/internal/v1/sandboxes/query"),
                             Some(body),
                             deadline,
                         )
@@ -2042,13 +2077,11 @@ impl ApiService {
             query.states.is_empty() || query.states.contains(&public::SandboxState::Paused);
         let mut anchors_unread = false;
         if wants_paused && !cursor.anchors_done {
-            let mut path = format!(
-                "/internal/v1/anchors/archived?tenant_id={}&limit={}",
-                caller.tenant,
-                per_node.min(1_024)
-            );
+            let mut path = InternalPath::new("/internal/v1/anchors/archived")
+                .query("tenant_id", caller.tenant)
+                .query("limit", per_node.min(1_024));
             if let Some(after) = &cursor.anchors_after {
-                path.push_str(&format!("&after={after}"));
+                path = path.query("after", after);
             }
             match self
                 .store
@@ -2162,12 +2195,14 @@ impl ApiService {
         let versions_of = async |name: &str| -> Result<Option<internal::StoreTemplateRecord>> {
             let mut after: Option<String> = None;
             loop {
-                let mut path = format!(
-                    "/internal/v1/templates/{owner}/{name}/versions?reader={}&limit=256",
-                    caller.tenant
-                );
+                let mut path = InternalPath::new("/internal/v1/templates")
+                    .segment(owner)
+                    .segment(name)
+                    .fixed("versions")
+                    .query("reader", caller.tenant)
+                    .query("limit", 256);
                 if let Some(after) = &after {
-                    path.push_str(&format!("&after={after}"));
+                    path = path.query("after", after);
                 }
                 let Some(page) = self
                     .store
@@ -2197,9 +2232,11 @@ impl ApiService {
         let mut after: Option<String> = None;
         let mut read = 0usize;
         loop {
-            let mut path = format!("/internal/v1/templates?owner={owner}&limit=256");
+            let mut path = InternalPath::new("/internal/v1/templates")
+                .query("owner", owner)
+                .query("limit", 256);
             if let Some(after) = &after {
-                path.push_str(&format!("&after={after}"));
+                path = path.query("after", after);
             }
             let Some(page) = self
                 .store
@@ -2678,7 +2715,7 @@ impl ApiService {
                 .verb::<internal::NodeToolkitBuild>(
                     &node,
                     Method::POST,
-                    "/internal/v1/toolkits:build",
+                    &InternalPath::new("/internal/v1/toolkits:build"),
                     Some(body),
                     nodes::FAST,
                 )
@@ -2750,10 +2787,10 @@ impl ApiService {
                 copy: stored.copy.clone(),
             },
         )?;
-        let path = format!(
-            "/internal/v1/sandboxes/{sandbox}/exports?tenant_id={}",
-            caller.tenant
-        );
+        let path = InternalPath::new("/internal/v1/sandboxes")
+            .segment(sandbox)
+            .fixed("exports")
+            .query("tenant_id", caller.tenant);
         let (_, answer) = self
             .on_owner::<internal::NodeSandboxExports>(
                 caller,

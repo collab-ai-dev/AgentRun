@@ -733,7 +733,7 @@ fn snapshot_rollback(cell: &mut Cell, rounds: usize) -> Result<()> {
             cell.write(&|tx| artifacts::add_ref(tx, &id, &holder, artifacts::refs::ANCHOR))
                 .map_err(config)?;
             if cell
-                .write(&|tx| artifacts::delete(tx, &id, Some(TENANT)))
+                .write(&|tx| artifacts::delete(tx, &id, TENANT))
                 .is_ok()
             {
                 cell.violate(format!("{id}: a snapshot an anchor holds was deleted"));
@@ -743,7 +743,7 @@ fn snapshot_rollback(cell: &mut Cell, rounds: usize) -> Result<()> {
             cell.write(&|tx| artifacts::drop_ref(tx, &id, &holder))
                 .map_err(config)?;
         }
-        match cell.write(&|tx| artifacts::delete(tx, &id, Some(TENANT))) {
+        match cell.write(&|tx| artifacts::delete(tx, &id, TENANT)) {
             Ok(_) => cell.count("deleted"),
             Err(error) => cell.violate(format!(
                 "{id}: a free snapshot's delete was refused: {error}"
@@ -754,7 +754,7 @@ fn snapshot_rollback(cell: &mut Cell, rounds: usize) -> Result<()> {
         }
         // A delete sent again answers the same.
         if cell
-            .write(&|tx| artifacts::delete(tx, &id, Some(TENANT)))
+            .write(&|tx| artifacts::delete(tx, &id, TENANT))
             .is_err()
         {
             cell.violate(format!("{id}: a delete sent again was refused"));

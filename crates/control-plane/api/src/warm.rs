@@ -47,6 +47,7 @@ use agentrun_domain::{WarmKey, WarmScope};
 use agentrun_error::PublicCode;
 use agentrun_identity::{ArtifactId, OperationId, SandboxId, TenantId};
 use agentrun_internal_api::models as internal;
+use agentrun_internal_api::path::InternalPath;
 use agentrun_scheduling::{NodeKey, StockKey, VirtRequirement, WarmKeyText};
 use ahash::AHashMap;
 use http::Method;
@@ -214,7 +215,9 @@ pub(crate) async fn settle_lost_take(
         return LostTake::NotSearched;
     };
     let started = tokio::time::Instant::now();
-    let path = format!("/internal/v1/operations/{}/disposition", operation.uuid());
+    let path = InternalPath::new("/internal/v1/operations")
+        .segment(operation.uuid())
+        .fixed("disposition");
     for at in looks {
         tokio::time::sleep_until(started + at).await;
         let answer = match client
@@ -989,7 +992,7 @@ impl CreateBoundary {
                 .verb::<internal::NodeWarmListResponse>(
                     node,
                     Method::POST,
-                    "/internal/v1/warm:list",
+                    &InternalPath::new("/internal/v1/warm:list"),
                     Some(body),
                     crate::nodes::FAST,
                 )
@@ -1040,7 +1043,7 @@ impl CreateBoundary {
                                 .verb::<internal::NodeWarmKillResponse>(
                                     node,
                                     Method::POST,
-                                    "/internal/v1/warm:kill",
+                                    &InternalPath::new("/internal/v1/warm:kill"),
                                     Some(body),
                                     crate::nodes::FAST,
                                 )
@@ -1486,7 +1489,7 @@ async fn handed_over(ask: Ask) -> Handed {
                 .verb::<internal::NodeTakeResponse>(
                     &node,
                     Method::POST,
-                    "/internal/v1/warm:take",
+                    &InternalPath::new("/internal/v1/warm:take"),
                     Some(body),
                     left,
                 )

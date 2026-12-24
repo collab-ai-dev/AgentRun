@@ -24,6 +24,7 @@ use agentrun_domain::{Budget, ReturnMargin, TemplatePin};
 use agentrun_error::{Condition, PublicCode};
 use agentrun_identity::{ArtifactId, OperationId, SandboxId, TenantId};
 use agentrun_internal_api::models as internal;
+use agentrun_internal_api::path::InternalPath;
 use agentrun_scheduling::{
     DISK, FailureClass, MEMORY, NATIVE_NETWORK_SLOTS, NodeKey, PlacementConstraints,
     ResourceMeaning, ResourceVector, RestoreFormat, SANDBOX, TemplateDistance, UnixMs, Unplaced,
@@ -745,10 +746,11 @@ impl CreateBoundary {
         let record: internal::InternalArtifactRecord = self
             .catalog
             .store()
-            .find(&format!(
-                "/internal/v1/artifacts/{snapshot}?reader={}",
-                caller.tenant
-            ))
+            .find(
+                &InternalPath::new("/internal/v1/artifacts")
+                    .segment(snapshot)
+                    .query("reader", caller.tenant),
+            )
             .await?
             .ok_or_else(|| {
                 ApiError::refused(
@@ -898,13 +900,14 @@ impl CreateBoundary {
         let mut best: Option<internal::StoreTemplateRecord> = None;
         let mut after: Option<String> = None;
         for _ in 0..VERSION_PAGES_MAX {
-            let mut path = format!(
-                "/internal/v1/templates/{}/{}/versions?reader={reader}&limit={VERSION_PAGE}",
-                name.tenant(),
-                name.name()
-            );
+            let mut path = InternalPath::new("/internal/v1/templates")
+                .segment(name.tenant())
+                .segment(name.name())
+                .fixed("versions")
+                .query("reader", reader)
+                .query("limit", VERSION_PAGE);
             if let Some(after) = &after {
-                path.push_str(&format!("&after={after}"));
+                path = path.query("after", after);
             }
             let page: internal::StoreTemplatePage = self
                 .catalog

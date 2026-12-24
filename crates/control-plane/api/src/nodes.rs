@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use agentrun_identity::{NodeId, NodeTag};
 use agentrun_internal_api::models::{NodeRecord, NodeRegistrySnapshot};
+use agentrun_internal_api::path::InternalPath;
 use agentrun_internal_api::validate::Validated;
 use agentrun_scheduling::NodeKind;
 use ahash::AHashMap;
@@ -364,7 +365,7 @@ impl NodeClient {
         &self,
         node: &NodeEntry,
         method: Method,
-        path: &str,
+        path: &InternalPath,
         body: Option<Vec<u8>>,
         deadline: Duration,
     ) -> Result<PeerReply> {
@@ -398,7 +399,7 @@ impl NodeClient {
         &self,
         node: &NodeEntry,
         method: Method,
-        path: &str,
+        path: &InternalPath,
         body: Option<Vec<u8>>,
         deadline: Duration,
     ) -> Result<NodeAnswer<T>> {

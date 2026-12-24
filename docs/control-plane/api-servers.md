@@ -23,6 +23,13 @@ The API server has no roles: one binary serves every route on one listener, and 
 | Migration | Migrator | `/internal/v1/migrations`, `/internal/v1/evacuations` |
 | Health | None | `/healthz`, `/readyz` |
 
+**An identifier in a path.** The first act of a route is to parse each identifier its path holds into its typed form: no text of
+a request goes on. A sandbox, operation or template name that does not parse is absent (`404 not_found`), as another tenant's is;
+a snapshot, toolkit or warm-profile ID that does not parse answers `400 invalid_request`. A snapshot or toolkit ID states its
+tenant, so a delete of another tenant's answers `404` without a store call. The path of a call to the store or a node is built
+part by part, each value percent-encoded as one segment or one query value: a value never moves the caller's tenant out of
+the query.
+
 `/readyz` answers ready when the placement engine can run a round, which needs one live admitted node.
 
 ## Tasks

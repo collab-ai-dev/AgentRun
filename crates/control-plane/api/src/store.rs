@@ -10,6 +10,7 @@ use agentrun_internal_api::models::{
     InternalError, InternalOperationView, NodeRecord, NodeRegistrySnapshot, OperationCreateRequest,
     SandboxAnchor, TenantPolicy, TenantPolicySnapshot, TenantRecord, TenantRegistration,
 };
+use agentrun_internal_api::path::InternalPath;
 use agentrun_internal_api::validate::Validated;
 use http::{HeaderValue, Method, StatusCode, header};
 use serde::Serialize;
@@ -102,7 +103,7 @@ impl StoreClient {
     pub async fn send(
         &self,
         method: Method,
-        path: &str,
+        path: &InternalPath,
         body: Option<Vec<u8>>,
     ) -> Result<PeerReply> {
         self.send_with(method, path, body, None).await
@@ -111,7 +112,7 @@ impl StoreClient {
     async fn send_with(
         &self,
         method: Method,
-        path: &str,
+        path: &InternalPath,
         body: Option<Vec<u8>>,
         if_none_match: Option<u64>,
     ) -> Result<PeerReply> {
@@ -140,7 +141,7 @@ impl StoreClient {
     pub async fn call<T: Validated + DeserializeOwned>(
         &self,
         method: Method,
-        path: &str,
+        path: &InternalPath,
         body: Option<Vec<u8>>,
     ) -> Result<(StatusCode, T)> {
         let reply = self.send(method, path, body).await?;
@@ -151,7 +152,10 @@ impl StoreClient {
     }
 
     /// One call whose answer is `T`, or `None` where the store answers `404 not_found`.
-    pub async fn find<T: Validated + DeserializeOwned>(&self, path: &str) -> Result<Option<T>> {
+    pub async fn find<T: Validated + DeserializeOwned>(
+        &self,
+        path: &InternalPath,
+    ) -> Result<Option<T>> {
         let reply = self.send(Method::GET, path, None).await?;
         if reply.status == StatusCode::NOT_FOUND {
             let refusal = refusal_of(Peer::Store, &reply);
@@ -177,7 +181,11 @@ impl StoreClient {
             },
         )?;
         let (_, record) = self
-            .call(Method::POST, "/internal/v1/tenants", Some(body))
+            .call(
+                Method::POST,
+                &InternalPath::new("/internal/v1/tenants"),
+                Some(body),
+            )
             .await?;
         Ok(record)
     }
@@ -186,7 +194,11 @@ impl StoreClient {
     pub async fn put_policy(&self, policy: &TenantPolicy) -> Result<TenantPolicy> {
         let body = encode("tenant policy", policy)?;
         let (_, policy) = self
-            .call(Method::POST, "/internal/v1/tenants/policies", Some(body))
+            .call(
+                Method::POST,
+                &InternalPath::new("/internal/v1/tenants/policies"),
+                Some(body),
+            )
             .await?;
         Ok(policy)
     }
@@ -196,7 +208,7 @@ impl StoreClient {
         let reply = self
             .send_with(
                 Method::GET,
-                "/internal/v1/tenants/policies/snapshot",
+                &InternalPath::new("/internal/v1/tenants/policies/snapshot"),
                 None,
                 held,
             )
@@ -213,7 +225,11 @@ impl StoreClient {
     /// The admitted-node snapshot.
     pub async fn nodes_snapshot(&self) -> Result<NodeRegistrySnapshot> {
         let (_, snapshot) = self
-            .call(Method::GET, "/internal/v1/nodes/snapshot", None)
+            .call(
+                Method::GET,
+                &InternalPath::new("/internal/v1/nodes/snapshot"),
+                None,
+            )
             .await?;
         Ok(snapshot)
     }
@@ -222,14 +238,19 @@ impl StoreClient {
     pub async fn register_node(&self, record: &NodeRecord) -> Result<NodeRecord> {
         let body = encode("node record", record)?;
         let (_, record) = self
-            .call(Method::POST, "/internal/v1/registry/nodes", Some(body))
+            .call(
+                Method::POST,
+                &InternalPath::new("/internal/v1/registry/nodes"),
+                Some(body),
+            )
             .await?;
         Ok(record)
     }
 
     /// A sandbox's anchor, or `None` where it has none.
     pub async fn anchor(&self, sandbox: &SandboxId) -> Result<Option<SandboxAnchor>> {
-        self.find(&format!("/internal/v1/anchors/{sandbox}")).await
+        self.find(&InternalPath::new("/internal/v1/anchors").segment(sandbox))
+            .await
     }
 
     /// A cluster operation.
@@ -237,7 +258,7 @@ impl StoreClient {
         &self,
         operation: agentrun_identity::Uuid,
     ) -> Result<Option<InternalOperationView>> {
-        self.find(&format!("/internal/v1/operations/{operation}"))
+        self.find(&InternalPath::new("/internal/v1/operations").segment(operation))
             .await
     }
 
@@ -248,7 +269,11 @@ impl StoreClient {
     ) -> Result<(InternalOperationView, bool)> {
         let body = encode("operation", request)?;
         let (status, view) = self
-            .call(Method::POST, "/internal/v1/operations", Some(body))
+            .call(
+                Method::POST,
+                &InternalPath::new("/internal/v1/operations"),
+                Some(body),
+            )
             .await?;
         Ok((view, status == StatusCode::CREATED))
     }
