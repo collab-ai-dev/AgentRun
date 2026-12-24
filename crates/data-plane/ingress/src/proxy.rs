@@ -33,7 +33,8 @@ use agentrun_relay::{
 use agentrun_telemetry::{InboundId, REQUEST_ID_HEADER, request_id_from_header};
 use agentrun_ticket::{
     Access, FORWARDED_AT_HEADER, FORWARDED_FOR_HEADER, FORWARDED_PROTO_HEADER,
-    FORWARDED_SIGNATURE_HEADER, ForwardedMetadata, ForwardedScheme, ForwardingKey, now_secs,
+    FORWARDED_SIGNATURE_HEADER, ForwardedMetadata, ForwardedScheme, ForwardingKey, SDK_DAEMON_PORT,
+    now_secs,
 };
 use arc_swap::ArcSwap;
 use bytes::Bytes;
@@ -66,7 +67,7 @@ use crate::owner_client::{OwnerClients, Sent};
 use crate::owners::{Attempts, Candidate, ControlPlane, MAX_CANDIDATES, OwnerLookup};
 use crate::reload::Live;
 use crate::request_log::{RequestLine, RequestLog};
-use crate::route::{self, Domains, IngressOrigin, Redirect, Route, SDK_DAEMON_PORT, host_name};
+use crate::route::{self, Domains, IngressOrigin, Redirect, Route, host_name};
 use crate::streams::OwnerStream;
 
 /// The header that carries the verified ticket to the owner.

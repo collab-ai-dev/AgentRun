@@ -16,10 +16,10 @@ of the canonical JSON claims, and of an Ed25519 signature over exactly those pay
 |---|---|
 | `ver` | Claims version, 1; another version is refused by number |
 | `kid` | The signing key's ID: 1 to 128 characters of `[A-Za-z0-9._-]` |
-| `profile` | `connect`: the agent stream, every port, and a desktop guest's screen and pointer; `ingress`: one port through the path ingress |
+| `profile` | `connect`: the agent stream, every port, and a desktop guest's screen and pointer; `ingress`: one port through the path ingress; `port`: a raw stream to one guest port and nothing else, for what leaves the caller's hands, such as a browser's desktop link |
 | `tenant` | Must equal the tenant the `sandbox_id` encodes |
 | `sandbox_id` | The one sandbox granted |
-| `port` | Present on an `ingress` ticket only, 1 to 65535 |
+| `port` | Present on an `ingress` and a `port` ticket only, 1 to 65535 |
 | `iat` | Issue time, Unix seconds, for audit; refuses nothing |
 | `exp` | Expiry, Unix seconds |
 
@@ -37,7 +37,7 @@ One verifier, run by the public ingress and by owner ingress:
 
 2. Parse the claims; a payload of another `ver` is refused as that version (`unsupported_capability_version`).
 
-3. Check the shape: no unknown claim, the `kid` characters, the tenant against the `sandbox_id`, a port exactly on an `ingress` ticket, integer
+3. Check the shape: no unknown claim, the `kid` characters, the tenant against the `sandbox_id`, a port exactly on an `ingress` and a `port` ticket, integer
 `iat` and `exp`. Every refusal of steps 1 to 5 is `invalid_capability`.
 
 4. Find the public key by `kid`; an unknown `kid` is refused.
@@ -83,6 +83,7 @@ the network process's keys without cutting a connection.
 |---|---|
 | `connect` | `api_server.ticket_ttl_secs` (300) |
 | `ingress` | The request's `ttl_secs`, at most 86,400 |
+| `port` | The request's `ttl_secs`, 60 to 86,400; 28,800 where it names none, a working day in which a page may reconnect |
 
 ## Issue routes
 
@@ -92,6 +93,6 @@ caller's tenant owns the sandbox from the ID alone; neither reads the owner, and
 ## Vectors
 
 `vectors/tickets/` holds valid tickets of each profile with their verifying keys and expected claims, and invalid ones: another `ver`, an unknown
-`kid`, a tenant that does not match the ID, a port on a `connect` ticket, an unknown claim, a `kid` outside its characters, a flipped signature
+`kid`, a tenant that does not match the ID, a port on a `connect` ticket, none on a `port` ticket, another port under the signature, an unknown profile, an unknown claim, a `kid` outside its characters, a flipped signature
 byte, a ticket signed by another key, an expired ticket inside and outside the skew, an oversize token, and a token of the wrong shape. The checker's
 Ed25519 is RFC 8032's and checks itself against the RFC's first test vector.

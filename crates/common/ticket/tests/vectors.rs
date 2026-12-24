@@ -63,10 +63,13 @@ fn expected_refusal(name: &str, error: &TicketError) -> bool {
         "another ver" => matches!(error, TicketError::UnsupportedVersion { .. }),
         "unknown kid" => matches!(error, TicketError::UnknownKey { .. }),
         "tenant not the sandbox's" => error.malformation() == Some(Malformation::Tenant),
-        "port on a connect ticket" => error.malformation() == Some(Malformation::Port),
+        "port on a connect ticket" | "no port on a port ticket" => {
+            error.malformation() == Some(Malformation::Port)
+        }
+        "unknown profile" => error.malformation() == Some(Malformation::Profile),
         "unknown claim" => error.malformation() == Some(Malformation::UnknownClaim),
         "kid outside its characters" => error.malformation() == Some(Malformation::KeyId),
-        "flipped signature byte" | "signed by another key" => {
+        "flipped signature byte" | "signed by another key" | "another port under the signature" => {
             matches!(error, TicketError::BadSignature { .. })
         }
         "expired outside the skew" => matches!(error, TicketError::Expired { .. }),
@@ -131,14 +134,14 @@ fn the_issuer_writes_the_valid_tokens_byte_for_byte() {
     for item in load("tickets/tickets.valid.json") {
         assert!(item["keys"]["k1"].as_str().unwrap() == issuer.issuer_key().public_key_text());
         let claims = &item["expect"]["claims"];
+        let port = || {
+            let port = u16::try_from(claims["port"].as_u64().unwrap()).unwrap();
+            std::num::NonZeroU16::new(port).unwrap()
+        };
         let kind = match s(claims, "profile") {
             "connect" => TicketKind::Connect,
-            "ingress" => TicketKind::Ingress {
-                port: u16::try_from(claims["port"].as_u64().unwrap())
-                    .ok()
-                    .and_then(std::num::NonZeroU16::new)
-                    .unwrap(),
-            },
+            "ingress" => TicketKind::Ingress { port: port() },
+            "port" => TicketKind::Port { port: port() },
             other => panic!("profile {other}"),
         };
         let sandbox_id = SandboxId::parse(s(claims, "sandbox_id")).unwrap();

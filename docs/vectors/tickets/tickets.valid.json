@@ -41,6 +41,27 @@
     "skew_secs": 30
   },
   {
+    "name": "port",
+    "token": "atk1.eyJleHAiOjE3NjcyNTQ0MDAsImlhdCI6MTc2NzIyNTU5MCwia2lkIjoiazEiLCJwb3J0IjozMzg5LCJwcm9maWxlIjoicG9ydCIsInNhbmRib3hfaWQiOiJhcjEtdDBhMWIyYzMtMDNjNjF1ZGZ5NnZubGt4dHNsOXpjdzZ2Ny1uOXg4eTd3NiIsInRlbmFudCI6InQwYTFiMmMzIiwidmVyIjoxfQ._0zU_8O2P906XyJPxVPKq9HY_b-lOP5C0a2dZx9U6vkYD9Z_ndKLf3eE7NobA-ul-rZxGOH9pC9LNZOynz7TBw",
+    "expect": {
+      "claims": {
+        "ver": 1,
+        "kid": "k1",
+        "profile": "port",
+        "tenant": "t0a1b2c3",
+        "sandbox_id": "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6",
+        "iat": 1767225590,
+        "exp": 1767254400,
+        "port": 3389
+      }
+    },
+    "keys": {
+      "k1": "mFgHgLTIu_tSJb4nzNB9DpAB_ABFYTeLZR52T2JAWSg"
+    },
+    "now": 1767225600,
+    "skew_secs": 30
+  },
+  {
     "name": "expired inside the skew",
     "token": "atk1.eyJleHAiOjE3NjcyMjU1ODAsImlhdCI6MTc2NzIyNTU5MCwia2lkIjoiazEiLCJwcm9maWxlIjoiY29ubmVjdCIsInNhbmRib3hfaWQiOiJhcjEtdDBhMWIyYzMtMDNjNjF1ZGZ5NnZubGt4dHNsOXpjdzZ2Ny1uOXg4eTd3NiIsInRlbmFudCI6InQwYTFiMmMzIiwidmVyIjoxfQ.Gp1tq6gJ7WFu7qaj8WvIXdxVW1YyCahBkWG4DnsAoo52Ibz5UVLbZ-lvhwDwQu0lI4jgq3A0lxxcVLdKqhH_BA",
     "expect": {

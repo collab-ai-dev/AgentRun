@@ -26,12 +26,22 @@ pub(crate) const WAYS: usize = 8;
 /// The place in the key set that marks an empty slot; a key set never fills it.
 const EMPTY: u16 = u16::MAX;
 
+/// A profile without its port. Two profiles name one, so the port does not tell them apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum Profile {
+    Connect,
+    Ingress,
+    Port,
+}
+
 /// The claims of a ticket that passed, compactly: the key by its place in the key set the
 /// table belongs to, and the sandbox ID in its binary form.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Remembered {
     key: u16,
     port: u16,
+    profile: Profile,
     sandbox: [u8; 32],
     iat: i64,
     exp: i64,
@@ -42,6 +52,11 @@ impl Remembered {
         Remembered {
             key,
             port: ticket.port().unwrap_or(0),
+            profile: match ticket.kind() {
+                TicketKind::Connect => Profile::Connect,
+                TicketKind::Ingress { .. } => Profile::Ingress,
+                TicketKind::Port { .. } => Profile::Port,
+            },
             sandbox: ticket.sandbox_id().to_binary(),
             iat: ticket.issued_at(),
             exp: ticket.expires_at(),
@@ -52,9 +67,11 @@ impl Remembered {
     /// name a key of `keys`, which a table built for `keys` never holds.
     pub(crate) fn ticket(&self, keys: &KeySet) -> Option<Ticket> {
         let kid = *keys.at(self.key)?.kid();
-        let kind = match std::num::NonZeroU16::new(self.port) {
-            None => TicketKind::Connect,
-            Some(port) => TicketKind::Ingress { port },
+        let port = std::num::NonZeroU16::new(self.port);
+        let kind = match self.profile {
+            Profile::Connect => TicketKind::Connect,
+            Profile::Ingress => TicketKind::Ingress { port: port? },
+            Profile::Port => TicketKind::Port { port: port? },
         };
         let sandbox_id = SandboxId::from_binary(&self.sandbox).ok()?;
         Some(Ticket::new(kid, kind, sandbox_id, self.iat, self.exp))
@@ -77,6 +94,7 @@ const EMPTY_SLOT: Slot = Slot {
     claims: Remembered {
         key: EMPTY,
         port: 0,
+        profile: Profile::Connect,
         sandbox: [0u8; 32],
         iat: 0,
         exp: 0,

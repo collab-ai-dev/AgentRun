@@ -48,6 +48,42 @@
     "skew_secs": 30
   },
   {
+    "name": "no port on a port ticket",
+    "token": "atk1.eyJleHAiOjE3NjcyNTQ0MDAsImlhdCI6MTc2NzIyNTU5MCwia2lkIjoiazEiLCJwcm9maWxlIjoicG9ydCIsInNhbmRib3hfaWQiOiJhcjEtdDBhMWIyYzMtMDNjNjF1ZGZ5NnZubGt4dHNsOXpjdzZ2Ny1uOXg4eTd3NiIsInRlbmFudCI6InQwYTFiMmMzIiwidmVyIjoxfQ.nhfJ_U2xQUaX3_DQlfRVNm_tmUc7Y2vd2uironvT1SjcveBcpUEhg5phr7zx9W69pbAnKFHKqh8DxVPImHWlCA",
+    "expect": {
+      "refused": "invalid_capability"
+    },
+    "keys": {
+      "k1": "mFgHgLTIu_tSJb4nzNB9DpAB_ABFYTeLZR52T2JAWSg"
+    },
+    "now": 1767225600,
+    "skew_secs": 30
+  },
+  {
+    "name": "another port under the signature",
+    "token": "atk1.eyJleHAiOjE3NjcyNTQ0MDAsImlhdCI6MTc2NzIyNTU5MCwia2lkIjoiazEiLCJwb3J0IjoyMiwicHJvZmlsZSI6InBvcnQiLCJzYW5kYm94X2lkIjoiYXIxLXQwYTFiMmMzLTAzYzYxdWRmeTZ2bmxreHRzbDl6Y3c2djctbjl4OHk3dzYiLCJ0ZW5hbnQiOiJ0MGExYjJjMyIsInZlciI6MX0._0zU_8O2P906XyJPxVPKq9HY_b-lOP5C0a2dZx9U6vkYD9Z_ndKLf3eE7NobA-ul-rZxGOH9pC9LNZOynz7TBw",
+    "expect": {
+      "refused": "invalid_capability"
+    },
+    "keys": {
+      "k1": "mFgHgLTIu_tSJb4nzNB9DpAB_ABFYTeLZR52T2JAWSg"
+    },
+    "now": 1767225600,
+    "skew_secs": 30
+  },
+  {
+    "name": "unknown profile",
+    "token": "atk1.eyJleHAiOjE3NjcyMjU4OTAsImlhdCI6MTc2NzIyNTU5MCwia2lkIjoiazEiLCJwcm9maWxlIjoiYWRtaW4iLCJzYW5kYm94X2lkIjoiYXIxLXQwYTFiMmMzLTAzYzYxdWRmeTZ2bmxreHRzbDl6Y3c2djctbjl4OHk3dzYiLCJ0ZW5hbnQiOiJ0MGExYjJjMyIsInZlciI6MX0.WOiRG8r1o1UI06TH3UaOwqTsAtvDYQe7Grrcj7ikCwVY118zo9iHd2jdGaIzOzrnLzxeuTpV9qrZ-0K0r0ImAg",
+    "expect": {
+      "refused": "invalid_capability"
+    },
+    "keys": {
+      "k1": "mFgHgLTIu_tSJb4nzNB9DpAB_ABFYTeLZR52T2JAWSg"
+    },
+    "now": 1767225600,
+    "skew_secs": 30
+  },
+  {
     "name": "unknown claim",
     "token": "atk1.eyJleHAiOjE3NjcyMjU4OTAsImlhdCI6MTc2NzIyNTU5MCwia2lkIjoiazEiLCJub2RlIjoibjEiLCJwcm9maWxlIjoiY29ubmVjdCIsInNhbmRib3hfaWQiOiJhcjEtdDBhMWIyYzMtMDNjNjF1ZGZ5NnZubGt4dHNsOXpjdzZ2Ny1uOXg4eTd3NiIsInRlbmFudCI6InQwYTFiMmMzIiwidmVyIjoxfQ.ZitEIuAvv-omwXFJy8UeKxwMXcQZ_MQAg2D3aDY3pEwd5b0W8r-R09QfAitk5FKF1nyotGGi4uINH_Hm86PFCA",
     "expect": {

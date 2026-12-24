@@ -722,6 +722,11 @@ def make_ticket(seed: bytes, claims: dict) -> str:
     return "atk1." + b64u(payload) + "." + b64u(ed25519_sign(seed, payload))
 
 
+def with_claims(token: str, claims: dict) -> str:
+    """The token with other claims and the old signature."""
+    return "atk1." + b64u(canon(claims)) + "." + token.rsplit(".", 1)[1]
+
+
 def verify_ticket(token: str, keys: dict, now: int, skew: int):
     """Steps 1 to 6 of contracts/tickets.md, Verification. Answers the claims or a refusal code."""
     bad = {"refused": "invalid_capability"}
@@ -748,9 +753,9 @@ def verify_ticket(token: str, keys: dict, now: int, skew: int):
         return bad
     if "refused" in parsed or parsed.get("tenant") != claims.get("tenant"):
         return bad
-    if claims.get("profile") not in ("connect", "ingress"):
+    if claims.get("profile") not in ("connect", "ingress", "port"):
         return bad
-    if (claims["profile"] == "ingress") != ("port" in claims):
+    if (claims["profile"] != "connect") != ("port" in claims):
         return bad
     if "port" in claims and not (isinstance(claims["port"], int) and 1 <= claims["port"] <= 65535):
         return bad
@@ -774,6 +779,7 @@ def ticket_vectors():
     now = 1767225600
     base = {"ver": 1, "kid": "k1", "profile": "connect", "tenant": T, "sandbox_id": sid, "iat": now - 10, "exp": now + 290}
     ing = dict(base, profile="ingress", port=8080, exp=now + 3600)
+    raw = dict(base, profile="port", port=3389, exp=now + 28800)
     ctx = {"keys": keys, "now": now, "skew_secs": 30}
 
     def case(name, token, expect):
@@ -784,6 +790,7 @@ def ticket_vectors():
     valid = [
         case("connect", good, {"claims": base}),
         case("ingress", make_ticket(seed, ing), {"claims": ing}),
+        case("port", make_ticket(seed, raw), {"claims": raw}),
         case("expired inside the skew", make_ticket(seed, dict(base, exp=now - 20)), {"claims": dict(base, exp=now - 20)}),
     ]
     invalid = [
@@ -791,6 +798,9 @@ def ticket_vectors():
         case("unknown kid", make_ticket(seed, dict(base, kid="k9")), {"refused": "invalid_capability"}),
         case("tenant not the sandbox's", make_ticket(seed, dict(base, tenant="t9z9z9z9")), {"refused": "invalid_capability"}),
         case("port on a connect ticket", make_ticket(seed, dict(base, port=80)), {"refused": "invalid_capability"}),
+        case("no port on a port ticket", make_ticket(seed, {k: v for k, v in raw.items() if k != "port"}), {"refused": "invalid_capability"}),
+        case("another port under the signature", with_claims(make_ticket(seed, raw), dict(raw, port=22)), {"refused": "invalid_capability"}),
+        case("unknown profile", make_ticket(seed, dict(base, profile="admin")), {"refused": "invalid_capability"}),
         case("unknown claim", make_ticket(seed, dict(base, node="n1")), {"refused": "invalid_capability"}),
         case("kid outside its characters", make_ticket(seed, dict(base, kid="k 1")), {"refused": "invalid_capability"}),
         case("flipped signature byte", flipped, {"refused": "invalid_capability"}),

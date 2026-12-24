@@ -22,9 +22,6 @@ use http::{HeaderMap, Method};
 
 use crate::error::RequestError;
 
-/// The SDK daemon's port: served on the SDK origin only.
-pub const SDK_DAEMON_PORT: u16 = 49983;
-
 /// The query parameter of the path origin's first request.
 pub const CAP_QUERY: &str = "cap";
 

@@ -9,7 +9,7 @@ use tokio::net::TcpStream;
 
 use super::*;
 use crate::service::tests::{forwarded_request, harness};
-use crate::support::{connect_ticket, ingress_ticket, run, running, sandbox};
+use crate::support::{connect_ticket, ingress_ticket, port_ticket, run, running, sandbox};
 
 async fn start() -> (
     std::net::SocketAddr,
@@ -114,6 +114,54 @@ async fn an_extended_connect_over_http2_stands_for_the_upgrade() {
     let mut echoed = [0u8; 7];
     stream.read_exact(&mut echoed).await.unwrap();
     assert_eq!(&echoed, b"over h2");
+}
+
+/// What a browser's desktop link holds opens the desktop's port, as often as it is asked, and
+/// neither the agent nor anything else, before and after the ticket is a remembered one.
+#[tokio::test]
+async fn a_port_ticket_opens_its_port_and_nothing_else() {
+    let (address, h, _accepting) = start().await;
+    let token = port_ticket(&h.issuer, sandbox(1), 3389);
+    let id = sandbox(1).to_string();
+    let ask = async |head: http::request::Builder| {
+        let request = head.body(Empty::<Bytes>::new()).unwrap();
+        http1(address).await.send_request(request).await.unwrap()
+    };
+    let bearer = |path: String| {
+        Request::builder()
+            .uri(path)
+            .header("authorization", format!("Bearer {token}"))
+    };
+    let stream = |path: String| {
+        bearer(path)
+            .header("connection", "upgrade")
+            .header("upgrade", "agentrun-vsock")
+    };
+    for round in 0..3 {
+        let response = ask(stream(format!("/v1/sandboxes/{id}/ports/3389"))).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::SWITCHING_PROTOCOLS,
+            "round {round}"
+        );
+        let sealed = forwarded_request(&token, 3389, "/", Method::GET);
+        let mut forwarded = Request::builder().uri(sealed.uri().clone());
+        for (name, value) in sealed.headers() {
+            forwarded = forwarded.header(name, value);
+        }
+        for (what, head) in [
+            ("agent", stream(format!("/v1/sandboxes/{id}/agent"))),
+            ("another port", stream(format!("/v1/sandboxes/{id}/ports/22"))),
+            ("screen", bearer(format!("/v1/sandboxes/{id}/screen"))),
+            ("http", forwarded),
+        ] {
+            let response = ask(head).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{what} {round}");
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["code"], "capability_scope_denied", "{what} {round}");
+        }
+    }
 }
 
 #[tokio::test]

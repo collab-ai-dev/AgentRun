@@ -15,6 +15,7 @@ fn claims(exp: i64) -> Remembered {
     Remembered {
         key: 0,
         port: 0,
+        profile: Profile::Connect,
         sandbox: SandboxId::parse(SANDBOX).unwrap().to_binary(),
         iat: 0,
         exp,

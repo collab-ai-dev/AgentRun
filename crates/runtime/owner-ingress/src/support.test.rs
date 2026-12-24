@@ -62,15 +62,12 @@ pub(crate) fn connect_ticket(issuer: &TicketIssuer, sandbox: SandboxId) -> Strin
 
 /// An ingress ticket of `sandbox` for `port`, valid now.
 pub(crate) fn ingress_ticket(issuer: &TicketIssuer, sandbox: SandboxId, port: u16) -> String {
-    let now = crate::clock::unix_secs();
-    issuer
-        .sign(
-            TicketKind::Ingress {
-                port: std::num::NonZeroU16::new(port).unwrap(),
-            },
-            sandbox,
-            now,
-            now + 300,
-        )
-        .into_token()
+    let issued = issuer.issue_ingress(sandbox, port, None, crate::clock::unix_secs());
+    issued.unwrap().into_token()
+}
+
+/// A ticket of `sandbox` for a raw stream to `port`, valid now.
+pub(crate) fn port_ticket(issuer: &TicketIssuer, sandbox: SandboxId, port: u16) -> String {
+    let issued = issuer.issue_port(sandbox, port, None, crate::clock::unix_secs());
+    issued.unwrap().into_token()
 }

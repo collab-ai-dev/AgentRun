@@ -25,8 +25,8 @@ const NAME_CAP: usize = 10;
 const VALUE_CAP: usize = KID_MAX_LEN;
 
 /// Parses a payload and checks its shape: claims version, no unknown claim, the key ID's
-/// characters, the tenant against the sandbox ID, a port exactly on an `ingress` ticket, and
-/// integer `iat` and `exp`.
+/// characters, the tenant against the sandbox ID, a port exactly on an `ingress` and a `port`
+/// ticket, and integer `iat` and `exp`.
 pub(crate) fn parse(payload: &[u8]) -> Result<Ticket, TicketError> {
     let raw = Raw::parse(payload).context(MalformedSnafu {
         reason: Malformation::Json,
@@ -222,21 +222,19 @@ impl Raw {
                 == Some(sandbox_id.tenant().as_ascii().as_slice()),
             malformed(Malformation::Tenant)
         );
+        let port = || {
+            (self.port.as_ref().and_then(Value::int))
+                .and_then(|port| u16::try_from(port).ok())
+                .and_then(NonZeroU16::new)
+                .context(malformed(Malformation::Port))
+        };
         let kind = match self.profile.as_ref().and_then(Value::text) {
             Some(b"connect") => {
                 ensure!(self.port.is_none(), malformed(Malformation::Port));
                 TicketKind::Connect
             }
-            Some(b"ingress") => {
-                let port = self
-                    .port
-                    .as_ref()
-                    .and_then(Value::int)
-                    .and_then(|port| u16::try_from(port).ok())
-                    .and_then(NonZeroU16::new)
-                    .context(malformed(Malformation::Port))?;
-                TicketKind::Ingress { port }
-            }
+            Some(b"ingress") => TicketKind::Ingress { port: port()? },
+            Some(b"port") => TicketKind::Port { port: port()? },
             _ => return malformed(Malformation::Profile).fail(),
         };
         let iat = self.iat.as_ref().and_then(Value::int);
