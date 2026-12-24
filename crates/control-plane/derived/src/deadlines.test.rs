@@ -1,7 +1,11 @@
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
+
+use proptest::prelude::*;
 
 use super::*;
-use crate::backend::MemoryBackend;
+use crate::backend::{MemoryBackend, QuotaAnswer, QuotaAsk, QuotaRound};
+use crate::directory::{Answer, Change, Entry};
 
 fn entry(tenancy: u64, expiry: i64) -> DeadlineEntry {
     DeadlineEntry {
@@ -324,4 +328,136 @@ async fn the_rows_of_ended_sandboxes_leave_the_hash_and_the_next_sync_knows() {
     let back = map(&[("s2", entry(0, 1)), ("s3", entry(0, 1))]);
     let synced = m.sync("n", "i", 2, &back).await.unwrap();
     assert_eq!((synced.applied, synced.set, synced.removed), (true, 1, 0));
+}
+
+/// What becomes of a write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fate {
+    Answered,
+    /// It fails before it arrives.
+    Failed,
+    /// It arrives, and its answer is an error.
+    Lost,
+    /// It arrives, and its caller goes away before the answer: the round's time was over.
+    Left,
+}
+
+/// A store in memory whose writes meet the next fate.
+#[derive(Debug)]
+struct Unsteady {
+    store: MemoryBackend,
+    fate: Mutex<Fate>,
+}
+
+impl DerivedBackend for Unsteady {
+    async fn write_deadlines(&self, key: &str, write: &DeadlineWrite) -> Result<DeadlineAnswer> {
+        let fate = *self.fate.lock();
+        if fate == Fate::Failed {
+            self.store.fail_next(1);
+        }
+        let answer = self.store.write_deadlines(key, write).await;
+        match fate {
+            Fate::Answered | Fate::Failed => answer,
+            Fate::Lost => {
+                self.store.fail_next(1);
+                self.store.write_deadlines(key, write).await
+            }
+            Fate::Left => std::future::pending().await,
+        }
+    }
+
+    async fn read_deadlines(&self, key: &str) -> Result<Vec<(String, String)>> {
+        self.store.read_deadlines(key).await
+    }
+
+    async fn deadline_rows(&self, keys: &[String]) -> Result<Vec<u64>> {
+        self.store.deadline_rows(keys).await
+    }
+
+    async fn drop_deadlines(&self, key: &str, fence: u64) -> Result<bool> {
+        self.store.drop_deadlines(key, fence).await
+    }
+
+    async fn write_directory(&self, _: &[(String, Change)], _: u64) -> Result<Vec<Result<Answer>>> {
+        unreachable!("a deadline mirror writes no directory")
+    }
+
+    async fn read(&self, _: &str, _: &str) -> Result<Option<Entry>> {
+        unreachable!("a deadline mirror reads no directory")
+    }
+
+    async fn quota_acquire(&self, _: &str, _: QuotaAsk) -> Result<QuotaAnswer> {
+        unreachable!("a deadline mirror counts nothing")
+    }
+
+    async fn quota_return(&self, _: &str, _: u64) -> Result<u64> {
+        unreachable!("a deadline mirror counts nothing")
+    }
+
+    async fn quota_overwrite(&self, _: &[(String, u64)], _: QuotaRound) -> Result<bool> {
+        unreachable!("a deadline mirror counts nothing")
+    }
+
+    async fn beat(&self, _: &str, _: &str, _: bool, _: i64) -> Result<u32> {
+        unreachable!("a deadline mirror has no replicas")
+    }
+
+    async fn now_ms(&self) -> Result<i64> {
+        self.store.now_ms().await
+    }
+}
+
+/// What `call` answers at once; one that waits is given up.
+fn at_once<F: Future>(call: F) -> Option<F::Output> {
+    let mut call = std::pin::pin!(call);
+    match call.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(answer) => Some(answer),
+        Poll::Pending => None,
+    }
+}
+
+fn a_roster() -> impl Strategy<Value = Vec<Option<i64>>> {
+    // Four sandboxes, each absent or with one of three deadlines: rows that change while their
+    // number stays are frequent.
+    proptest::collection::vec(proptest::option::of(1..4_i64), 4)
+}
+
+fn a_fate() -> impl Strategy<Value = Fate> {
+    prop_oneof![
+        3 => Just(Fate::Answered),
+        1 => Just(Fate::Failed),
+        1 => Just(Fate::Lost),
+        1 => Just(Fate::Left),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(10_000))]
+
+    /// Whatever became of the writes before it, a sync that is answered leaves exactly the roster.
+    #[test]
+    fn after_an_answered_sync_the_store_holds_the_roster(
+        steps in proptest::collection::vec((a_roster(), a_fate()), 1..12),
+    ) {
+        let backend = Arc::new(Unsteady {
+            store: MemoryBackend::new(0),
+            fate: Mutex::new(Fate::Answered),
+        });
+        let m = DeadlineMirror::new(Arc::clone(&backend), DerivedConfig::admin_worker("cp"));
+        for (roster, fate) in steps {
+            *backend.fate.lock() = fate;
+            let rows: AHashMap<String, DeadlineEntry> = (roster.iter().enumerate())
+                .filter_map(|(n, at)| Some((format!("s{n}"), entry(0, (*at)?))))
+                .collect();
+            let synced = at_once(m.sync("n", "i", 1, &rows));
+            if !matches!(synced, Some(Ok(_))) {
+                continue;
+            }
+            let found = match at_once(m.read("n", "i")) {
+                Some(DeadlineView::Known { entries, .. }) => entries,
+                _ => AHashMap::new(),
+            };
+            prop_assert_eq!(found, rows);
+        }
+    }
 }

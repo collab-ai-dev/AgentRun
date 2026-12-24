@@ -185,20 +185,18 @@ impl<B: DerivedBackend> DeadlineMirror<B> {
         }
         write.set.sort();
         write.remove.sort();
-        match self.backend.write_deadlines(&key, &write).await {
-            Ok(DeadlineAnswer::Written) => {
+        // Until the answer is here nobody knows what the hash holds: the write may arrive and its
+        // answer not, or the caller goes away before it.
+        self.knows(&key, Known::Replace(ReplaceLabel::Unconfirmed));
+        match self.backend.write_deadlines(&key, &write).await? {
+            DeadlineAnswer::Written => {
                 self.knows(&key, Known::Rows(wanted));
                 Ok(done(true))
             }
-            Ok(DeadlineAnswer::Fenced) => Ok(done(false)),
-            Ok(DeadlineAnswer::NotAsKnown) => {
+            DeadlineAnswer::Fenced => Ok(done(false)),
+            DeadlineAnswer::NotAsKnown => {
                 self.replace(&key, fence, wanted, ReplaceLabel::Missing)
                     .await
-            }
-            Err(error) => {
-                // It may have arrived.
-                self.knows(&key, Known::Replace(ReplaceLabel::Unconfirmed));
-                Err(error)
             }
         }
     }
