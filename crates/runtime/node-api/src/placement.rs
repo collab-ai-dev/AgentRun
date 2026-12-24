@@ -589,7 +589,8 @@ fn failure_of(code: InternalCode) -> (wire::FailureClass, wire::NodeErrorCode) {
         | I::ChainFull
         | I::NodeRegistrationRequired
         | I::NodeTagConflict
-        | I::NodeTagTaken => (C::HostFault, N::VmmFailed),
+        | I::NodeTagTaken
+        | I::AuthEpochConflict => (C::HostFault, N::VmmFailed),
     }
 }
 

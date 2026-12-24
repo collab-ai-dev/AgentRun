@@ -118,6 +118,7 @@ fn internal_row(
         I::NodeRegistrationRequired => (W::NodeRegistrationRequired, 409, false),
         I::NodeTagConflict => (W::NodeTagConflict, 409, false),
         I::NodeTagTaken => (W::NodeTagTaken, 409, false),
+        I::AuthEpochConflict => (W::AuthEpochConflict, 409, false),
     }
 }
 

@@ -94,6 +94,7 @@ worker and nodes ([contracts/node-control.md](node-control.md), [contracts/place
 | `chain_full` | A disk chain reached its depth limit | `lifecycle_conflict` |
 | `archive_in_flight` | An archive or handoff of the run may have sent its commit | (the API server writes the tombstone) |
 | `node_registration_required`, `node_tag_conflict`, `node_tag_taken` | Registration answers | `internal` |
+| `auth_epoch_conflict` | The store holds a policy of a later revocation than the one an API server pushed | `internal` (the push alone meets it) |
 | `invalid_request` | The node refuses the request's fields | `invalid_request` |
 | `unsupported` | The node or the guest profile does not offer the operation | `unsupported_combination` |
 | `node_infeasible` | This node cannot serve the start (a subject is named) | `capacity_unavailable` after placement elsewhere |
