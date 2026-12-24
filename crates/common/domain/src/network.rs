@@ -111,8 +111,8 @@ impl GuestNetworkShape {
         })
     }
 
-    /// The shape a request asks for: of an adapter profile version there is. A record may name
-    /// another, which an earlier build took, and still reads ([`Self::new`]).
+    /// The shape a request asks for: of an adapter profile version there is. [`Self::new`] takes
+    /// any, for who compares shapes.
     pub fn requested(egress_mode: EgressMode, adapter_profile_version: u32) -> Result<Self> {
         if adapter_profile_version != ADAPTER_PROFILE_VERSION {
             return invalid("adapter_profile_version", "1 is the only one");

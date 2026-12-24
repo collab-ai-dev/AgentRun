@@ -2813,7 +2813,7 @@ mod restore {
         assert_eq!(fixture.asked(1), [1]);
     }
 
-    /// An earlier release took other adapter profiles, and a node may still hold stock of one.
+    /// A guest keeps the network it was made with, so its shape is a part of what stock serves.
     #[tokio::test]
     async fn stock_of_another_guest_network_serves_no_create() {
         for (adapter, from, takes) in [

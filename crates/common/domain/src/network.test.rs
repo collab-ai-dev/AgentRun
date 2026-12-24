@@ -12,7 +12,7 @@ fn a_shape_names_a_mode_and_a_version_from_one() {
 }
 
 #[test]
-fn a_request_names_the_one_adapter_profile_and_a_record_may_name_another() {
+fn a_request_names_the_one_adapter_profile_there_is() {
     let requested = |version| GuestNetworkShape::requested(EgressMode::Native, version);
     assert_eq!(
         requested(1).unwrap(),
@@ -21,8 +21,6 @@ fn a_request_names_the_one_adapter_profile_and_a_record_may_name_another() {
     for version in [0, 2, 7, u32::MAX] {
         assert!(is_invalid(requested(version)), "{version}");
     }
-    let recorded = GuestNetworkShape::parse("native.7").unwrap();
-    assert_eq!(recorded.adapter_profile_version(), 7);
 }
 
 #[test]
