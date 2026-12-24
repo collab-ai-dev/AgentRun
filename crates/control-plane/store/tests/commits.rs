@@ -120,6 +120,10 @@ async fn a_handoff_moves_its_sandbox_only_where_its_migration_says() {
             changed("/peers/holders", json!([node_json(&a), node_json(&a)])),
         ),
         ("one attempt", changed("/handoff/retry_attempts", json!(1))),
+        (
+            "holders without the source",
+            changed("/peers/holders", json!([node_json(&b)])),
+        ),
     ];
     let before = anchor(&h, &sb).await;
     for (what, body) in refused {
