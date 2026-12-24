@@ -382,11 +382,7 @@ fn serve_metrics(
     match agentrun_telemetry::MetricsListener::from_tcp(listener, registry) {
         Ok(listener) => {
             tracing::info!(address = %listener.local_address(), "the network process serves its metrics");
-            tokio::spawn(async move {
-                if let Err(error) = listener.serve(stop.cancelled_owned()).await {
-                    tracing::warn!(%error, "the metrics listener ended");
-                }
-            });
+            tokio::spawn(listener.serve(stop.cancelled_owned()));
         }
         Err(error) => tracing::warn!(%error, "the process serves no metrics"),
     }

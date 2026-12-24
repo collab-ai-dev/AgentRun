@@ -701,6 +701,7 @@ version = "0.1.0"
 dependencies = [
  "agentrun-allocator",
  "agentrun-error",
+ "agentrun-http-server",
  "agentrun-identity",
  "agentrun-internal-api",
  "agentrun-metrics",
@@ -825,6 +826,22 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "snafu",
+]
+
+[[package]]
+name = "agentrun-http-server"
+version = "0.1.0"
+dependencies = [
+ "agentrun-metrics",
+ "axum",
+ "http",
+ "hyper",
+ "hyper-util",
+ "ipnet",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "tracing",
 ]
 
 [[package]]
@@ -1587,6 +1604,7 @@ name = "agentrun-telemetry"
 version = "0.1.0"
 dependencies = [
  "agentrun-error",
+ "agentrun-http-server",
  "agentrun-identity",
  "agentrun-metrics",
  "axum",

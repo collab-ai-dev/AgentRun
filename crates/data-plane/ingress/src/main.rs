@@ -171,9 +171,7 @@ async fn run(flags: Flags, config: IngressConfig) -> Result<(), String> {
         let stopped = async move {
             let _ = metrics_stop.wait_for(|stop| *stop).await;
         };
-        if let Err(error) = metrics.serve(stopped).await {
-            tracing::error!(error = %error, "the metrics listener failed");
-        }
+        metrics.serve(stopped).await;
     });
     let counted = tokio::spawn(count_descriptors(drain.streams().clone()));
     let refresh = tokio::spawn(Arc::clone(&owners).run_refresh(stop_rx.clone()));

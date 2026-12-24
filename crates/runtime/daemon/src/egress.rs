@@ -137,15 +137,7 @@ async fn serve_metrics(path: &Path) -> Option<(CancellationToken, tokio::task::J
     match agentrun_telemetry::MetricsListener::bind(address, &REGISTRY).await {
         Ok(listener) => {
             let stop = CancellationToken::new();
-            let cancelled = stop.clone();
-            let served = tokio::spawn(async move {
-                if let Err(error) = listener
-                    .serve(async move { cancelled.cancelled().await })
-                    .await
-                {
-                    tracing::warn!(%error, "the metrics socket ended");
-                }
-            });
+            let served = tokio::spawn(listener.serve(stop.clone().cancelled_owned()));
             Some((stop, served))
         }
         Err(error) => {

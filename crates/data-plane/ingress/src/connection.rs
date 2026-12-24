@@ -58,6 +58,9 @@ pub(crate) struct Presence {
     stop: CancellationToken,
     /// The requests in hand and the bodies, either way, that have not ended.
     open: AtomicUsize,
+    /// Whether the client has yet to take bytes of an answer. The HTTP library drops a body when it
+    /// holds the last of it, which is before the client has it.
+    unsent: AtomicBool,
 }
 
 impl Presence {
@@ -65,6 +68,7 @@ impl Presence {
         Presence {
             stop,
             open: AtomicUsize::new(0),
+            unsent: AtomicBool::new(false),
         }
     }
 
@@ -72,9 +76,9 @@ impl Presence {
         &self.stop
     }
 
-    /// Whether no request is in hand; a part of a head is none.
+    /// Whether no request is in hand and no answer on its way; a part of a head is none.
     pub(crate) fn has_no_request(&self) -> bool {
-        self.open.load(Ordering::Relaxed) == 0
+        self.open.load(Ordering::Relaxed) == 0 && !self.unsent.load(Ordering::Relaxed)
     }
 
     pub(crate) fn opened(&self) {
@@ -165,6 +169,16 @@ impl ClientConnection {
     /// Whether no request, no body and no part of a head is open.
     pub(crate) fn is_idle(&self) -> bool {
         self.presence.has_no_request() && self.head.load(Ordering::Relaxed) == 0
+    }
+
+    fn wrote(&self, written: Poll<io::Result<usize>>) -> Poll<io::Result<usize>> {
+        self.presence
+            .unsent
+            .store(written.is_pending(), Ordering::Relaxed);
+        if matches!(written, Poll::Ready(Ok(_))) {
+            self.heard.mark();
+        }
+        written
     }
 
     fn read(&self) {
@@ -287,9 +301,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ClientSocket<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let written = ready!(Pin::new(&mut self.io).poll_write(cx, buf))?;
-        self.connection.heard.mark();
-        Poll::Ready(Ok(written))
+        let written = Pin::new(&mut self.io).poll_write(cx, buf);
+        self.connection.wrote(written)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -305,9 +318,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ClientSocket<S> {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        let written = ready!(Pin::new(&mut self.io).poll_write_vectored(cx, bufs))?;
-        self.connection.heard.mark();
-        Poll::Ready(Ok(written))
+        let written = Pin::new(&mut self.io).poll_write_vectored(cx, bufs);
+        self.connection.wrote(written)
     }
 
     fn is_write_vectored(&self) -> bool {

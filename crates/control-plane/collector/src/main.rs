@@ -184,9 +184,7 @@ async fn run(flags: Flags, config: CollectorConfig) -> Result<ExitCode, String> 
         let stopped = async move {
             let _ = metrics_stop.wait_for(|stop| *stop).await;
         };
-        if let Err(error) = listener.serve(stopped).await {
-            tracing::error!(error = %error, "the metrics listener failed");
-        }
+        listener.serve(stopped).await;
     });
 
     let holder = format!("{worker_id}/{}", ProcessEpoch::new_v7());

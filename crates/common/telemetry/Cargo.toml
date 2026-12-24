@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 agentrun-error.workspace = true
+agentrun-http-server.workspace = true
 agentrun-identity.workspace = true
 agentrun-metrics.workspace = true
 axum.workspace = true

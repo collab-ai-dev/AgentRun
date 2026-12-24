@@ -1,11 +1,14 @@
-//! The `/metrics` listener: a process's registry served on its own address.
+//! The `/metrics` listener: a process's registry served on its own address, with the health routes
+//! of a process that has no other place for them.
 
 use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
 #[cfg(unix)]
 use std::path::PathBuf;
+use std::time::Duration;
 
+use agentrun_http_server::{ServeBounds, Stop};
 use agentrun_metrics::{Registry, TextEncoder};
 use axum::Router;
 use axum::response::{IntoResponse, Response};
@@ -15,7 +18,19 @@ use http::header::CONTENT_TYPE;
 use snafu::ResultExt;
 use tokio::net::TcpListener;
 
-use crate::error::{BindSnafu, Error, ServeSnafu};
+use crate::error::{BindSnafu, Error};
+
+/// A scraper keeps its connection between two scrapes, a probe opens one each time.
+const BOUNDS: ServeBounds = ServeBounds {
+    connections: 64,
+    head: Duration::from_secs(10),
+    head_bytes: 16 * 1024,
+    idle: Duration::from_secs(120),
+    stuck: Duration::from_secs(30),
+};
+
+/// How long the scrapes in progress may take after the listener was told to stop.
+const STOP: Duration = Duration::from_secs(5);
 
 /// Where a process serves its metrics.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,11 +58,12 @@ enum Socket {
     Unix(tokio::net::UnixListener),
 }
 
-/// A listener that serves `GET /metrics` for one registry and nothing else.
+/// A listener that serves `GET /metrics` for one registry, and the routes that its process adds.
 pub struct MetricsListener {
     socket: Socket,
     address: MetricsAddress,
     registry: &'static Registry,
+    extra: Router,
 }
 
 impl MetricsListener {
@@ -66,6 +82,7 @@ impl MetricsListener {
                     socket: Socket::Tcp(listener),
                     address: MetricsAddress::Tcp(bound),
                     registry,
+                    extra: Router::new(),
                 })
             }
             #[cfg(unix)]
@@ -75,6 +92,7 @@ impl MetricsListener {
                     socket: Socket::Unix(listener),
                     address: MetricsAddress::Unix(path),
                     registry,
+                    extra: Router::new(),
                 })
             }
         }
@@ -99,7 +117,14 @@ impl MetricsListener {
             socket: Socket::Tcp(listener),
             address: MetricsAddress::Tcp(bound),
             registry,
+            extra: Router::new(),
         })
+    }
+
+    /// The listener with the routes of `extra` beside `/metrics`: the process's health.
+    pub fn with_routes(mut self, extra: Router) -> Self {
+        self.extra = extra;
+        self
     }
 
     /// The address bound, with the port the system chose where port 0 was asked for.
@@ -107,22 +132,38 @@ impl MetricsListener {
         &self.address
     }
 
-    /// Serves until `shutdown` completes, then lets the scrapes in progress finish.
-    pub async fn serve<F>(self, shutdown: F) -> Result<(), Error>
+    /// Serves until `shutdown` completes, then lets the scrapes in progress finish for a while.
+    pub async fn serve<F>(self, shutdown: F)
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        let router = metrics_router(self.registry);
-        match self.socket {
-            Socket::Tcp(listener) => axum::serve(listener, router)
-                .with_graceful_shutdown(shutdown)
-                .await
-                .context(ServeSnafu),
-            #[cfg(unix)]
-            Socket::Unix(listener) => axum::serve(listener, router)
-                .with_graceful_shutdown(shutdown)
-                .await
-                .context(ServeSnafu),
+        let router = metrics_router(self.registry).merge(self.extra);
+        let stop = Stop::default();
+        let stopping = {
+            let stop = stop.clone();
+            async move {
+                shutdown.await;
+                stop.finish.cancel();
+                tokio::time::sleep(STOP).await;
+                stop.cut.cancel();
+                // The server ends once its connections did.
+                std::future::pending::<()>().await;
+            }
+        };
+        let serving = async {
+            match self.socket {
+                Socket::Tcp(listener) => {
+                    agentrun_http_server::serve(listener, router, BOUNDS, stop, |_, _| {}).await;
+                }
+                #[cfg(unix)]
+                Socket::Unix(listener) => {
+                    agentrun_http_server::serve(listener, router, BOUNDS, stop, |_, _| {}).await;
+                }
+            }
+        };
+        tokio::select! {
+            () = serving => {}
+            () = stopping => {}
         }
     }
 }

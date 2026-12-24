@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use agentrun_http_server::TrustedProxies;
 use agentrun_relay::HeadBounds;
 use agentrun_secret_file::FileMarks;
 use agentrun_ticket::{ForwardingKey, OfflineVerifier};
@@ -18,7 +19,6 @@ use tokio::signal::unix::Signal;
 use tokio::sync::watch;
 
 use crate::api::ApiClient;
-use crate::client::TrustedProxies;
 use crate::config::IngressConfig;
 use crate::connection::ConnectionBounds;
 use crate::drain::{Drain, StopBounds};

@@ -75,3 +75,22 @@ async fn without_a_bound_on_silence_an_exchange_waits_for_ever() {
     drop(open);
     assert_eq!(due(&client, &bounds), Some((75, Due::Idle)));
 }
+
+/// The HTTP library drops the body of an answer when it holds the last bytes of it; the client may
+/// not have them for long after.
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_the_client_has_not_taken_is_still_open() {
+    let client = connection();
+    let (mut far, near) = duplex(8);
+    let mut socket = ClientSocket::new(near, Arc::clone(&client));
+    drop(client.open());
+    let mut writing = std::pin::pin!(socket.write_all(b"the end of an answer"));
+    let early = tokio::time::timeout(Duration::from_secs(100), &mut writing).await;
+    assert!(early.is_err());
+    assert!(!client.is_idle());
+    assert_eq!(due(&client, &BOUNDS), Some((520, Due::Silence)));
+    let mut taken = [0; 20];
+    let (read, written) = tokio::join!(far.read_exact(&mut taken), writing);
+    assert!(read.is_ok() && written.is_ok());
+    assert!(client.is_idle());
+}

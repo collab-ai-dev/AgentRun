@@ -40,7 +40,7 @@ async fn a_listener_bound_before_the_process_serves_the_registry() {
     assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
     assert!(answer.contains("agentrun_test_scrapes_total "), "{answer}");
     stop.send(()).unwrap();
-    server.await.unwrap().unwrap();
+    server.await.unwrap();
 }
 
 #[tokio::test]
@@ -98,8 +98,34 @@ async fn a_tcp_listener_serves_the_registry() {
     tokio::time::timeout(Duration::from_secs(20), server)
         .await
         .unwrap()
-        .unwrap()
         .unwrap();
+}
+
+/// The health of a process answers beside its metrics, and a slow scraper holds no stop.
+#[tokio::test]
+async fn a_process_adds_its_health_routes() {
+    let any = MetricsAddress::Tcp("127.0.0.1:0".parse().unwrap());
+    let listener = MetricsListener::bind(any, &REGISTRY)
+        .await
+        .unwrap()
+        .with_routes(Router::new().route("/livez", get(|| async { "ok" })));
+    let MetricsAddress::Tcp(address) = listener.local_address().clone() else {
+        panic!("bound a TCP address");
+    };
+    let (stop, stopped) = oneshot::channel::<()>();
+    let server = tokio::spawn(listener.serve(async {
+        let _ = stopped.await;
+    }));
+    let connect = || async { tokio::net::TcpStream::connect(address).await.unwrap() };
+    assert!(exchange(connect().await, "/livez").await.ends_with("ok"));
+    let metrics = exchange(connect().await, "/metrics").await;
+    assert!(metrics.starts_with("HTTP/1.1 200"), "{metrics}");
+    let mut half = connect().await;
+    half.write_all(b"GET /me").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    stop.send(()).unwrap();
+    let stopping = tokio::time::timeout(Duration::from_secs(9), server);
+    stopping.await.unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -143,7 +169,6 @@ async fn a_unix_listener_is_private_and_replaces_a_stale_socket() {
     stop.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(20), server)
         .await
-        .unwrap()
         .unwrap()
         .unwrap();
 

@@ -110,14 +110,6 @@ pub enum Error {
         #[snafu(implicit)]
         location: Location,
     },
-
-    #[snafu(display("the metrics listener stopped"))]
-    Serve {
-        #[snafu(source)]
-        error: std::io::Error,
-        #[snafu(implicit)]
-        location: Location,
-    },
 }
 
 impl ErrorExt for Error {
@@ -133,8 +125,7 @@ impl ErrorExt for Error {
             | Error::SpawnWriter { .. }
             | Error::Bind { .. }
             | Error::RemoveStaleSocket { .. }
-            | Error::SocketPermissions { .. }
-            | Error::Serve { .. } => StatusCode::Public(PublicCode::Internal.answer()),
+            | Error::SocketPermissions { .. } => StatusCode::Public(PublicCode::Internal.answer()),
             Error::ExportSettings { source, .. } => source.status_code(),
         }
     }
