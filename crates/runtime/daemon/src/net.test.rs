@@ -132,6 +132,16 @@ fn a_hangup_reads_the_ticket_keys_of_the_node_file_again() {
     let ingress = super::ingress(&configuration.net(), &settings).unwrap();
     let source = KeySource::new(&configuration, Some(&path));
     source.reload(&ingress).unwrap();
+    // One key above the other, as while a cell changes it, and then a file that says nothing.
+    let forwarding = dir.path().join("forwarding.key");
+    let old = std::fs::read_to_string(&forwarding).unwrap();
+    let new = "A".repeat(43);
+    std::fs::write(&forwarding, format!("{new}\n{old}")).unwrap();
+    source.reload(&ingress).unwrap();
+    std::fs::write(&forwarding, "\n").unwrap();
+    assert!(source.reload(&ingress).is_err());
+    std::fs::write(&forwarding, &old).unwrap();
+    source.reload(&ingress).unwrap();
     // A key file that no longer reads leaves the keys as they were, and says so.
     std::fs::write(dir.path().join("ticket-k1.pub"), "not a key").unwrap();
     assert!(source.reload(&ingress).is_err());

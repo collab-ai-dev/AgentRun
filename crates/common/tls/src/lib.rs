@@ -3,8 +3,9 @@
 //! - **One identity per process** ([`HopIdentity`]): a certificate, its key (a secret file:
 //!   regular, at most 16 KiB, no group or other permission, opened without following a symbolic
 //!   link) and the CA its peers' certificates chain to. Every listener and connector of the
-//!   process shares it; a reload on `SIGHUP` installs the new configurations whole, so rotation
-//!   needs no restart. Every connection is TLS 1.3, with ring as the only provider.
+//!   process shares it; a reload installs the new configurations whole. [`keep_identities`] reloads
+//!   at `SIGHUP` and when a file changed, so a renewed certificate needs no restart. Every
+//!   connection is TLS 1.3, with ring as the only provider.
 //! - **Listeners** ([`HopListener`]) serve one [`ListenerMode`]: `loopback-cleartext` (refused at
 //!   start on another address), `trusted-proxy`, `permissive` (TLS or cleartext, told apart by
 //!   the first byte) or `tls`. A peer certificate is required or checked where presented
@@ -27,11 +28,13 @@ mod dial;
 mod error;
 mod identity;
 mod listener;
+mod renew;
 mod role;
 mod shared;
 #[cfg(test)]
 #[path = "support.test.rs"]
 mod support;
+mod validity;
 
 pub use connector::{
     BoxError, ConnectorSettings, GrpcChannel, HopClientStream, HopConnector, PooledConnector,
@@ -39,11 +42,14 @@ pub use connector::{
 pub use dial::DialMode;
 pub use error::Error;
 pub use identity::{
-    CLIENT_ALPN, HopIdentity, IdentityFiles, PeerCertificates, SERVER_ALPN, read_secret_file,
+    CLIENT_ALPN, HopIdentity, IdentityFiles, PeerCertificates, Reloaded, SERVER_ALPN,
+    read_secret_file,
 };
 pub use listener::{HopConnection, HopListener, HopStream, ListenerMode, ListenerSettings};
+pub use renew::{LOOK_EVERY, Renewal, RenewalResult, keep_identities, register_metrics};
 pub use role::{CallerRole, HopPeer, Transport};
 pub use shared::{
     CONNECTION_WINDOW, HEAD_BYTES, HEAD_HEADERS, HOP_HEAD_BYTES, HOP_HEADERS, MAX_PENDING_RESETS,
     MAX_STREAMS, SEND_BUFFER, STREAM_WINDOW, SharedEnd, header_bytes,
 };
+pub use validity::Validity;

@@ -4,7 +4,7 @@
 
 use agentrun_ticket::{
     FORWARDED_AT_HEADER, FORWARDED_FOR_HEADER, FORWARDED_PROTO_HEADER, FORWARDED_SIGNATURE_HEADER,
-    ForwardedMetadata, ForwardedScheme, ForwardingKey,
+    ForwardedMetadata, ForwardedScheme, ForwardingKeys,
 };
 use http::{HeaderMap, Uri};
 
@@ -38,7 +38,7 @@ pub(crate) fn open(
     port: u16,
     path_and_query: &str,
     ticket: &str,
-    key: &ForwardingKey,
+    keys: &ForwardingKeys,
     now: i64,
     max_age_secs: u32,
 ) -> Result<OpenedForwarded, Refusal> {
@@ -60,7 +60,7 @@ pub(crate) fn open(
         host: &host,
         ticket,
     };
-    verify_forwarded(&metadata, key, signature, now, max_age_secs)?;
+    verify_forwarded(&metadata, keys, signature, now, max_age_secs)?;
     Ok(OpenedForwarded {
         client: client.to_owned(),
         scheme,

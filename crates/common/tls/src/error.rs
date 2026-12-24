@@ -3,6 +3,7 @@
 
 use std::any::Any;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use agentrun_error::{ErrorExt, PublicCode, StatusCode};
@@ -60,6 +61,19 @@ pub enum Error {
     Verifier {
         #[snafu(source)]
         error: rustls::server::VerifierBuilderError,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "the certificate {} is valid from {not_before} to {not_after} (Unix seconds), and now is {now}",
+        path.display()
+    ))]
+    NotInDate {
+        path: PathBuf,
+        not_before: i64,
+        not_after: i64,
+        now: i64,
         #[snafu(implicit)]
         location: Location,
     },
@@ -198,6 +212,7 @@ impl ErrorExt for Error {
             | Error::CaCertificate { .. }
             | Error::Config { .. }
             | Error::Verifier { .. }
+            | Error::NotInDate { .. }
             | Error::NotReloadable { .. }
             | Error::InvalidMode { .. }
             | Error::InvalidDial { .. }

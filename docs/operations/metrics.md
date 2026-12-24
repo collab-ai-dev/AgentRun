@@ -76,6 +76,7 @@ Further control process families, gauges (g), counters (c) and histograms (h):
 | `agentrun_net_routes`, `agentrun_net_control_connected` | Routes the process holds, and 1 while the control process's channel is attached |
 | `agentrun_net_session_refusals_total{reason}` (`held`, `state`; and `limit`, `request`, `route`, `guest` for the refusals of the other checks) | New sessions refused by the route ([node/network/ingress.md](../node/network/ingress.md#the-route-table)) |
 | `agentrun_net_session_route_waits_total{outcome}` (`moved`, `timed_out`) | New sessions that met a route on its way to running and waited ([node/network/ingress.md](../node/network/ingress.md#routes-on-their-way-to-running)) |
+| `agentrun_net_forwarded_total{key}` (`first`, `second`) | Requests of the public ingress, by which key of the node's file had sealed their metadata. `second` grows as long as a proxy holds the older key ([security/keys-and-credentials.md](../security/keys-and-credentials.md#forwarded-metadata-key)) |
 | `agentrun_net_sessions_open`, `agentrun_net_relay_bytes_total{direction}` (`up`, `down`) | Sessions open now, and the bytes relayed between clients and guests |
 | `agentrun_net_connection_errors_total{reason}` (`no_error`, `enhance_your_calm`, `protocol`, `other`, `broken`) | Data-plane connections that ended with an error; each cut every stream on it |
 | `agentrun_net_stalled_streams_total`, `agentrun_net_silent_exchanges_total` | Streams ended because too many of them stood still, and exchanges with a guest that ended because no byte moved for their bound |
@@ -119,7 +120,6 @@ caches (`cache_*{cache}`, `sparse` or `hydration`) and the replica rounds.
 | `agentrun_node_table_age_seconds` | Age of the node table a replica routes by: how long ago its newest read of the whole registry was sent ([control-plane/api-servers.md](../control-plane/api-servers.md#the-node-table)) |
 | `agentrun_nodes_unadmitted` | Registered nodes whose incarnation this replica's configuration does not admit. Above 0 for 10 minutes, a reload is missing or was refused: alert on it |
 | `agentrun_api_node_feed_rows_total`, `agentrun_api_node_registry_reads_total{why}` (`first`, `periodic`, `refused`) | Rows the node watch answered, and reads of the whole registry |
-| `agentrun_api_owner_unavailable_total{reason}` (`table_unread`, `table_behind`, `not_admitted`, `birth_node_silent`, `owner_not_in_table`, `owner_silent`, `anchor_unread`) | Requests answered that their sandbox's owner is unavailable, by why |
 | `agentrun_api_unknown_tags_total{answer}` (`absent`, `found`, `behind`) | Sandbox IDs whose tag no node of the table bears, by what came of them |
 | `agentrun_directory_entries`, `agentrun_directory_owners` | Sandboxes the replica's own view of the directory holds, and the node incarnations they name ([control-plane/anchors.md](../control-plane/anchors.md#local-view)). The first follows the live sandboxes of the cell; one that only rises is a defect |
 | `agentrun_fact_streams{state}` (`open`, `closed`) | The replica's fact streams, by whether the node has stated its roster on them. `closed` above 0 for a minute: the node refuses the stream or cannot be reached |
@@ -156,6 +156,15 @@ caches (`cache_*{cache}`, `sparse` or `hydration`) and the replica rounds.
 
 The API server also counts its node watch (batches, events, failures, recoveries, snapshot reloads) and its policy refresh
 (successes, failures, recoveries) as log event counters.
+
+## Transport identity
+
+Each process with a certificate ([security/keys-and-credentials.md](../security/keys-and-credentials.md#transport)) exports these.
+
+| Family | Meaning |
+|---|---|
+| `agentrun_tls_certificate_not_after_timestamp_seconds` | The end of the certificate in use, in Unix seconds, the soonest where a process has more than one; 0 for none. After it no peer accepts the process: alert at a quarter of the certificate's life |
+| `agentrun_tls_renewals_total{result}` (`renewed`, `unchanged`, `refused`) | Reads of the certificate's files after a change or a `SIGHUP`. `refused` left the old certificate in use, and a log line says why |
 
 ## Memory
 

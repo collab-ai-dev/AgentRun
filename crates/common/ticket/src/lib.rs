@@ -10,7 +10,8 @@
 //!   in a fixed order, and remembers the tickets that passed in a bounded table, so a repeated
 //!   token costs a digest and a lookup instead of a signature check.
 //! - [`ForwardedMetadata`] is what the public ingress seals for owner ingress: an HMAC-SHA256
-//!   over ten length-prefixed fields under a shared [`ForwardingKey`].
+//!   over ten length-prefixed fields under a shared [`ForwardingKey`]. The owner opens it with
+//!   [`ForwardingKeys`], one or, while the cell changes its key, two.
 //!
 //! Every refusal carries the data-plane code an ingress answers with
 //! ([`TicketError::data_plane_code`], [`ForwardedError::data_plane_code`]). No function here
@@ -34,7 +35,8 @@ pub use error::{IssueError, KeyError, Malformation, ScopeMismatch, TicketError};
 pub use forwarded::{
     DEFAULT_FORWARDED_MAX_AGE_SECS, FORWARDED_AT_HEADER, FORWARDED_FOR_HEADER,
     FORWARDED_PROTO_HEADER, FORWARDED_SIGNATURE_HEADER, FORWARDED_VERSION_TAG, ForwardedError,
-    ForwardedMetadata, ForwardedScheme, ForwardedSignature, ForwardingKey,
+    ForwardedMetadata, ForwardedScheme, ForwardedSignature, ForwardingKey, ForwardingKeys,
+    SealedBy,
 };
 pub use issuer::{
     CONNECT_TTL_DEFAULT_SECS, INGRESS_TTL_DEFAULT_SECS, IssuedTicket, TTL_MAX_SECS, TicketIssuer,

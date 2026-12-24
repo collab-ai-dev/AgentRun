@@ -168,12 +168,10 @@ fn forwarding_key(item: &Value) -> ForwardingKey {
 
 fn open(item: &Value) -> Result<(), ForwardedError> {
     let max_age = u32::try_from(item["max_age_secs"].as_u64().unwrap()).unwrap();
-    forwarded(&item["fields"]).verify(
-        &forwarding_key(item),
-        s(item, "signature"),
-        i(item, "now"),
-        max_age,
-    )
+    let keys = forwarding_key(item).into();
+    forwarded(&item["fields"])
+        .verify(&keys, s(item, "signature"), i(item, "now"), max_age)
+        .map(|_| ())
 }
 
 #[test]

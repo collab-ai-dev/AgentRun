@@ -220,7 +220,7 @@ async fn owner(
         Arc::new(RouteTable::new()),
         Arc::new(ControlLink::new()),
         keys()?,
-        ForwardingKey::new(&FORWARDING_KEY),
+        ForwardingKey::new(&FORWARDING_KEY).into(),
         GuestPorts(guest),
     ));
     let (mut control, net) = UnixStream::pair()?;

@@ -192,7 +192,7 @@ pub(crate) fn harness_with(config: IngressConfig, guest: FakeGuest) -> Harness {
         table,
         link,
         keys,
-        ForwardingKey::new(&FORWARDING_KEY),
+        ForwardingKey::new(&FORWARDING_KEY).into(),
         guest,
     ));
     Harness {
@@ -227,6 +227,17 @@ pub(crate) fn forwarded_request(
     path: &str,
     method: Method,
 ) -> Request<Full<Bytes>> {
+    sealed_request(token, port, path, method, &FORWARDING_KEY)
+}
+
+/// The same, sealed with a key of its own.
+fn sealed_request(
+    token: &str,
+    port: u16,
+    path: &str,
+    method: Method,
+    key: &[u8; 32],
+) -> Request<Full<Bytes>> {
     let now = crate::clock::unix_secs();
     let id = sandbox(1).to_string();
     let metadata = ForwardedMetadata {
@@ -240,7 +251,7 @@ pub(crate) fn forwarded_request(
         host: "app.example.com",
         ticket: token,
     };
-    let signature = metadata.sign(&ForwardingKey::new(&FORWARDING_KEY));
+    let signature = metadata.sign(&ForwardingKey::new(key));
     Request::builder()
         .method(method)
         .uri(format!("/internal/v1/ingress/{id}/{port}{path}"))
@@ -777,14 +788,58 @@ async fn an_answer_that_is_read_slowly_lives() {
     }
 }
 
+/// The four steps in which a cell changes the key of the forwarded metadata. No request is refused
+/// as long as an owner holds the key of every proxy, and the counters tell when the old one may go.
+#[tokio::test]
+async fn a_change_of_the_forwarding_key_refuses_no_request() {
+    use base64::Engine as _;
+    const NEW: [u8; 32] = [77; 32];
+    let h = harness();
+    state(&h, vec![running(sandbox(1), run(1, 1))]);
+    let token = ingress_ticket(&h.issuer, sandbox(1), 8080);
+    let send = |key: &'static [u8; 32]| {
+        let request = sealed_request(&token, 8080, "/", Method::GET, key);
+        let ingress = Arc::clone(&h.ingress);
+        async move { code_of(ingress.handle(request).await).await }
+    };
+    let line = |key: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key);
+    let reload = |text: String| {
+        let keys = agentrun_ticket::KeySet::new([h.issuer.issuer_key()]).unwrap();
+        let forwarding = agentrun_ticket::ForwardingKeys::from_key_text(&text).unwrap();
+        h.ingress.reload_keys(keys, forwarding);
+    };
+    let sealed = |key| METRICS.forwarded_total.get(key);
+
+    assert_eq!(send(&FORWARDING_KEY).await.0, StatusCode::OK);
+    let (status, code, _) = send(&NEW).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(code.as_deref(), Some("invalid_ingress_request"));
+
+    // The nodes hold both, whichever a proxy has.
+    reload(format!("{}\n{}\n", line(&NEW), line(&FORWARDING_KEY)));
+    let before = (sealed(ForwardedKey::First), sealed(ForwardedKey::Second));
+    assert_eq!(send(&FORWARDING_KEY).await.0, StatusCode::OK);
+    assert_eq!(send(&NEW).await.0, StatusCode::OK);
+    // Other tests of this binary count too.
+    assert!(sealed(ForwardedKey::First) > before.0);
+    assert!(sealed(ForwardedKey::Second) > before.1);
+
+    // Every proxy has the new one.
+    reload(line(&NEW));
+    assert_eq!(send(&NEW).await.0, StatusCode::OK);
+    assert_eq!(send(&FORWARDING_KEY).await.0, StatusCode::BAD_REQUEST);
+}
+
 #[tokio::test]
 async fn reloading_other_keys_refuses_tickets_of_the_removed_key() {
     let h = harness();
     state(&h, vec![running(sandbox(1), run(1, 1))]);
     let token = ingress_ticket(&h.issuer, sandbox(1), 8080);
     let other = TicketIssuer::new(agentrun_ticket::KeyId::parse("other").unwrap(), &[8; 32]);
-    h.ingress
-        .reload_keys(agentrun_ticket::KeySet::new([other.issuer_key()]).unwrap());
+    h.ingress.reload_keys(
+        agentrun_ticket::KeySet::new([other.issuer_key()]).unwrap(),
+        ForwardingKey::new(&FORWARDING_KEY).into(),
+    );
     let (status, code, _) = code_of(
         Arc::clone(&h.ingress)
             .handle(forwarded_request(&token, 8080, "/", Method::GET))

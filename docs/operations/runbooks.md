@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Status | Normative. Proposed target design; no implementation exists. |
-| Scope | Step-by-step operator procedures: drain a node, warm up a node, enable collection on an origin, replace a lost host, restore the control store, rotate a credential, stage and activate a tools release |
+| Scope | Step-by-step operator procedures: drain a node, warm up a node, enable collection on an origin, replace a lost host, restore the control store, rotate a credential or the forwarded metadata key, stage and activate a tools release |
 | Owner area | operations |
 | Depends on | [operations/README.md](README.md), [lifecycle/migration.md](../lifecycle/migration.md), [artifacts/collection.md](../artifacts/collection.md) |
 
@@ -56,6 +56,19 @@ evacuate or end its sandboxes, and reopen admission only once every node's roste
 
 Add the new secret beside the old, reload every holder (`SIGHUP`), move every presenter to it, remove the old one, reload again. For ticket keys, add the public half to every verifier first, sign
 with the new key, and remove the old public half once the longest ticket lifetime has passed.
+
+### Rotate the forwarded metadata key
+
+Nodes take the new key before any proxy uses it, and give up the old one after the last proxy did.
+
+1. On every node write the new key above the old one into `network.ingress.forwarded_metadata_key_file` (mode 0400) and send the network process `SIGHUP`. A log line names the file it refused, and
+the old keys stay then.
+
+2. Give every public ingress the new key alone (`metadata_key_file`), and `SIGHUP`, or a rollout for pods.
+
+3. Wait until `agentrun_net_forwarded_total{key="second"}` stands still on every node for `forwarded_metadata_max_age_secs`. A proxy that was missed keeps it growing.
+
+4. On every node leave the new key alone in the file, and `SIGHUP`.
 
 ## Stage and activate a tools release
 

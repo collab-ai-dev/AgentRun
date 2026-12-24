@@ -1,4 +1,5 @@
 use agentrun_error::DataPlaneCode;
+use agentrun_ticket::ForwardingKey;
 use http::{HeaderValue, Method};
 
 use super::*;
@@ -63,7 +64,7 @@ fn opened(headers: &HeaderMap, now: i64) -> Result<OpenedForwarded, Refusal> {
         8080,
         "/api?x=1",
         "atk1.t.s",
-        &ForwardingKey::new(&KEY),
+        &ForwardingKey::new(&KEY).into(),
         now,
         30,
     )

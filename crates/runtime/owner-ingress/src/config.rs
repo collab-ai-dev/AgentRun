@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use agentrun_node_config::{IngressSettings, NetSection};
-use agentrun_ticket::{ForwardingKey, IssuerKey, KeySet};
+use agentrun_ticket::{ForwardingKeys, IssuerKey, KeySet};
 use snafu::ResultExt;
 
 use crate::error::{KeyFileSnafu, Result, TicketKeysSnafu};
@@ -106,8 +106,9 @@ pub fn load_ticket_keys(section: &NetSection<'_>) -> Result<KeySet> {
     KeySet::new(keys).context(TicketKeysSnafu)
 }
 
-/// Reads the forwarded metadata key: a secret file of 32 bytes as unpadded base64url.
-pub fn load_forwarding_key(path: &Path) -> Result<ForwardingKey> {
+/// Reads the forwarded metadata keys: a secret file of one or two lines, the newer key first, each
+/// 32 bytes as unpadded base64url.
+pub fn load_forwarding_keys(path: &Path) -> Result<ForwardingKeys> {
     let bytes = agentrun_tls::read_secret_file(path).map_err(|error| {
         crate::error::IngressError::KeyFile {
             path: path.to_path_buf(),
@@ -116,5 +117,5 @@ pub fn load_forwarding_key(path: &Path) -> Result<ForwardingKey> {
         }
     })?;
     let text = String::from_utf8_lossy(&bytes);
-    ForwardingKey::from_key_text(&text).context(TicketKeysSnafu)
+    ForwardingKeys::from_key_text(&text).context(TicketKeysSnafu)
 }

@@ -58,7 +58,8 @@ fn an_identity_loads_from_its_files_and_reloads_whole() {
     let shared = identity.clone();
 
     install(&pki, "second", &files);
-    identity.reload().unwrap();
+    assert_eq!(identity.reload().unwrap(), Reloaded::New);
+    assert_eq!(identity.reload().unwrap(), Reloaded::Same);
     let second = shared.certificate();
     assert_ne!(first, second, "a clone sees the reload");
 
@@ -69,6 +70,76 @@ fn an_identity_loads_from_its_files_and_reloads_whole() {
     write(&files.key, &pki.leaf("third").key, 0o644);
     assert!(matches!(identity.reload(), Err(Error::File { .. })));
     assert_eq!(identity.certificate(), second);
+}
+
+/// The two halves of a pair are written one after the other, and a manager may write a certificate
+/// before its time.
+#[test]
+fn a_half_written_pair_or_one_out_of_its_time_keeps_the_old_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = files(dir.path());
+    let pki = Pki::new("test ca");
+    install(&pki, "first", &files);
+    let identity = HopIdentity::load(&files).unwrap();
+    let first = identity.certificate();
+    let next = pki.leaf("second");
+    write(&files.certificate, &next.certificate, 0o644);
+    assert!(matches!(identity.reload(), Err(Error::Config { .. })));
+    assert_eq!(identity.certificate(), first);
+    write(&files.key, &next.key, 0o600);
+    assert_eq!(identity.reload().unwrap(), Reloaded::New);
+    let second = identity.certificate();
+
+    for (from, to) in [((2001, 1, 1), (2002, 1, 1)), ((2090, 1, 1), (2091, 1, 1))] {
+        let leaf = pki.leaf_between("other time", from, to);
+        write(&files.certificate, &leaf.certificate, 0o644);
+        write(&files.key, &leaf.key, 0o600);
+        assert!(matches!(identity.reload(), Err(Error::NotInDate { .. })));
+        assert_eq!(identity.certificate(), second);
+    }
+}
+
+/// One handshake in memory; whether it resumed a session.
+fn handshake(client: &HopIdentity, server: &HopIdentity) -> Result<bool, rustls::Error> {
+    let name = "localhost".try_into().unwrap();
+    let mut client = rustls::ClientConnection::new(client.client_config(), name).unwrap();
+    let served = server.server_config(PeerCertificates::Required);
+    let mut server = rustls::ServerConnection::new(served).unwrap();
+    let mut pipe = Vec::new();
+    // The last round carries the session's tickets.
+    for _ in 0..4 {
+        client.write_tls(&mut pipe).unwrap();
+        server.read_tls(&mut pipe.as_slice()).unwrap();
+        server.process_new_packets()?;
+        pipe.clear();
+        server.write_tls(&mut pipe).unwrap();
+        client.read_tls(&mut pipe.as_slice()).unwrap();
+        client.process_new_packets()?;
+        pipe.clear();
+    }
+    assert!(!client.is_handshaking() && !server.is_handshaking());
+    Ok(client.handshake_kind() == Some(rustls::HandshakeKind::Resumed))
+}
+
+#[test]
+fn sessions_outlive_a_new_certificate_and_not_their_ca() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = files(dir.path());
+    let (pki, other) = (Pki::new("test ca"), Pki::new("the next ca"));
+    install(&pki, "server", &files);
+    let server = HopIdentity::load(&files).unwrap();
+    let client = pki.identity("client");
+    assert_eq!(handshake(&client, &server), Ok(false));
+    assert_eq!(handshake(&client, &server), Ok(true));
+
+    install(&pki, "server, renewed", &files);
+    assert_eq!(server.reload().unwrap(), Reloaded::New);
+    assert_eq!(handshake(&client, &server), Ok(true), "the same CA");
+
+    // The old CA leaked. Its client still trusts this server, holds a ticket of it, and is refused.
+    write(&files.ca, &other.ca_pem, 0o644);
+    assert_eq!(server.reload().unwrap(), Reloaded::New);
+    assert!(handshake(&client, &server).is_err());
 }
 
 #[test]

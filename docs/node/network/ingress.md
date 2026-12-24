@@ -215,7 +215,7 @@ run only at an upgrade failure or a stream's end: the relay loop adds no logging
 | `network.ingress.response_header_timeout_ms` | 30,000, from the end of the request's body to the guest's response head |
 | `network.ingress.stream_idle_timeout_secs` | 610, for a port stream or an answer with no byte either way, and between two frames of a request's body |
 | `network.ingress.agent_silence_secs` | 45 (at least twice the keepalive interval) |
-| `network.ingress.forwarded_metadata_key_file`, `forwarded_metadata_max_age_secs` | `/etc/agentrun/ingress-forwarding.key`, 30 |
+| `network.ingress.forwarded_metadata_key_file`, `forwarded_metadata_max_age_secs` | `/etc/agentrun/ingress-forwarding.key`, 30; the file holds one key, or two while the cell changes it |
 
 A port stream reaches the guest through the vsock relay and the agent's forwarder, not through its NIC. Evidence
 (sandbox-lab): 980 MiB/s up and 661 MiB/s down at 2.1 and 2.6 vCPU seconds a GiB on a shared host, bounds

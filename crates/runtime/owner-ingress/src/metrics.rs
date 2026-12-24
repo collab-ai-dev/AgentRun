@@ -45,6 +45,16 @@ pub enum WakeLabel {
     Unanswered,
 }
 
+/// Which key of the node's file a request's forwarded metadata was sealed with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "key")]
+pub enum ForwardedKey {
+    /// The first line, or the only one.
+    First,
+    /// The second line. While it grows a proxy still seals with the old key, so the old one stays.
+    Second,
+}
+
 /// The direction of relayed bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
 pub enum Direction {
@@ -60,6 +70,8 @@ pub enum Direction {
 pub struct IngressMetrics {
     /// Sessions refused, by reason.
     pub session_refusals_total: Counter<RefusalLabel, { RefusalLabel::CARDINALITY }>,
+    /// Requests of the public ingress whose forwarded metadata verified, by the key that sealed it.
+    pub forwarded_total: Counter<ForwardedKey, { ForwardedKey::CARDINALITY }>,
     /// Requests that met a route on its way to running, by how the wait ended.
     pub session_route_waits_total: Counter<WaitOutcome, { WaitOutcome::CARDINALITY }>,
     /// Sessions open.
@@ -119,10 +131,12 @@ pub static EVENTS: EventSeries<NetEvent, { NetEvent::CARDINALITY }> =
 pub static REQUESTS: RequestSeries = RequestSeries::new();
 
 /// Registers every family of the process in `registry`: owner ingress's own, the event and
-/// request series of its listener, and the count of dropped log events every process exports.
+/// request series of its listener, the count of dropped log events every process exports, and the
+/// certificate's.
 pub fn register(registry: &Registry) {
     registry.register_collection(&METRICS);
     registry.register(&EVENTS);
     registry.register_collection(&REQUESTS);
     registry.register(&LOG_EVENTS_DROPPED);
+    agentrun_tls::register_metrics(registry);
 }

@@ -69,8 +69,23 @@ API servers sign tickets with an Ed25519 seed; every verifier (the public ingres
 `auth.ticket_seed_file` and refuses to start unless its own public half is listed. A key rotates by adding its public half everywhere, signing with it, and removing the old half once the
 longest ticket lifetime has passed. The network process never reads a seed.
 
+## Forwarded metadata key
+
+The public ingress seals the forwarded metadata with one key and owner ingress holds one or two: its file has one key a line, the newer one first, and either one opens a request. So the key of a
+cell changes with no refused request, nodes before proxies ([operations/runbooks.md](../operations/runbooks.md#rotate-the-forwarded-metadata-key)). `agentrun_net_forwarded_total{key}` counts the
+requests by the line that opened them, and the old key stays as long as `second` grows. A file that holds no key, more than two, or one key twice is refused at the start and at a reload, and a
+reload installs the ticket keys and these together or neither.
+
+A request's metadata is good for `forwarded_metadata_max_age_secs`, under whichever key. **Who holds the key may claim any client address and scheme** towards every node of the cell, and still
+needs a ticket for each sandbox: the key is a statement about the path, not a grant.
+
 ## Transport
 
 Each process that serves or dials TLS has an identity of its own: a certificate, its key, and the CA its peers' certificates chain to (`tls` in each configuration; `--tls-*` for the
 store). The public ingress's identity serves its dials to API servers and owners, never the public listener. A node's data-plane listener has its own identity, not the control
 process's. Peer reads use the node's range identity (`<system_dir>/range-identity.key`), an Ed25519 key shown as a raw public key.
+
+**A renewed certificate needs no restart and no signal.** A process looks at its three files each 60 s, and at `SIGHUP`, and takes them when one changed. It takes a certificate and a key that belong
+together and that are valid now, or none: a pair that is half written is refused, the old one stays in use, and the next change is tried again. New connections present the new certificate; an open
+one keeps its own. Session tickets stay good under a new certificate and end with the CA: a resumed session shows no certificate again, so a client of a CA that was taken away would otherwise go on
+by resuming for hours. A certificate with less than a fifth of its life left is reported once an hour.

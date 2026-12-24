@@ -21,7 +21,7 @@ use agentrun_owner_ingress::process::{
 };
 use agentrun_owner_ingress::server::ListenerTransport;
 use agentrun_owner_ingress::{
-    ControlLink, Ingress, IngressConfig, RouteTable, load_forwarding_key, load_ticket_keys,
+    ControlLink, Ingress, IngressConfig, RouteTable, load_forwarding_keys, load_ticket_keys,
 };
 use agentrun_tls::{HopIdentity, IdentityFiles};
 use tokio_util::sync::CancellationToken;
@@ -125,8 +125,8 @@ pub fn upgrade_command() -> (PathBuf, Vec<OsString>) {
 
 fn ingress(section: &NetSection<'_>, settings: &NetSettings) -> Result<Ingress<VsockDial>> {
     let keys = load_ticket_keys(section).map_err(boxed("read the ticket keys"))?;
-    let forwarding = load_forwarding_key(&section.network.ingress.forwarded_metadata_key_file)
-        .map_err(boxed("read the forwarded metadata key"))?;
+    let forwarding = load_forwarding_keys(&section.network.ingress.forwarded_metadata_key_file)
+        .map_err(boxed("read the forwarded metadata keys"))?;
     Ok(Ingress::new(
         settings.ingress,
         Arc::new(RouteTable::new()),
@@ -150,7 +150,7 @@ pub fn net_metrics() -> &'static agentrun_metrics::Registry {
 }
 
 /// Runs the network process until `stop`, a stop signal or a hot upgrade's handoff; a `SIGHUP`
-/// reads the ticket keys of `node_file` again.
+/// reads the ticket keys and the forwarded metadata keys of `node_file` again.
 pub fn run(
     configuration: &NodeConfiguration,
     node_file: Option<&Path>,
@@ -181,6 +181,7 @@ pub fn run(
         .map(HopIdentity::load)
         .transpose()
         .map_err(boxed("load the network process's TLS identity"))?;
+    let kept: Vec<HopIdentity> = identity.iter().cloned().collect();
     let transport = ListenerTransport {
         transport: settings.transport,
         identity,
@@ -248,6 +249,13 @@ pub fn run(
             mode.signals,
         ));
 
+        if mode.signals && !kept.is_empty() {
+            let stop = serving.clone();
+            tokio::spawn(agentrun_tls::keep_identities(kept, async move {
+                stop.cancelled().await;
+            }));
+        }
+
         progress.enter("send READY=1");
         // A candidate tells the service manager itself once its predecessor hands off.
         if !candidate {
@@ -276,8 +284,8 @@ pub fn run(
     })
 }
 
-/// Where a `SIGHUP` reads the ticket keys again: the node file, read anew, or else the keys the
-/// start read.
+/// Where a `SIGHUP` reads the ticket keys and the forwarded metadata keys again: the files that the
+/// node file names, read anew, or else those that the start read.
 #[derive(Clone, Debug)]
 pub struct KeySource {
     node_file: Option<PathBuf>,
@@ -293,13 +301,20 @@ impl KeySource {
             .ticket_keys
             .clone_from(&configuration.auth.ticket_keys);
         started.auth.ticket_clock_skew_secs = configuration.auth.ticket_clock_skew_secs;
+        let forwarding = &configuration.network.ingress.forwarded_metadata_key_file;
+        started
+            .network
+            .ingress
+            .forwarded_metadata_key_file
+            .clone_from(forwarding);
         KeySource {
             node_file: node_file.map(Path::to_path_buf),
             started,
         }
     }
 
-    /// Reads the keys and gives them to `ingress`; a failure leaves the keys it holds.
+    /// Reads all the keys and gives them to `ingress`; where one file fails it keeps every key it
+    /// holds.
     pub fn reload<D: agentrun_owner_ingress::guest::GuestDial>(
         &self,
         ingress: &Ingress<D>,
@@ -312,8 +327,11 @@ impl KeySource {
             }
             None => &self.started,
         };
-        let keys = load_ticket_keys(&configuration.net()).map_err(boxed("read the ticket keys"))?;
-        ingress.reload_keys(keys);
+        let section = configuration.net();
+        let keys = load_ticket_keys(&section).map_err(boxed("read the ticket keys"))?;
+        let forwarding = load_forwarding_keys(&section.network.ingress.forwarded_metadata_key_file)
+            .map_err(boxed("read the forwarded metadata keys"))?;
+        ingress.reload_keys(keys, forwarding);
         Ok(())
     }
 }
@@ -325,8 +343,8 @@ fn make_private_dir(dir: &Path) -> Result<()> {
         .map_err(|error| DaemonError::io("restrict", dir, error))
 }
 
-/// Follows the process's signals: `SIGHUP` reloads the ticket keys, `SIGUSR2` asks for a hot
-/// upgrade, and `SIGTERM`, `SIGINT` or `stop` start the stop.
+/// Follows the process's signals: `SIGHUP` reloads the ticket keys and the forwarded metadata keys,
+/// `SIGUSR2` asks for a hot upgrade, and `SIGTERM`, `SIGINT` or `stop` start the stop.
 async fn follow(
     manager: Arc<Manager>,
     keys: KeySource,
@@ -359,8 +377,8 @@ async fn follow(
             _ = terminate.recv() => break,
             _ = interrupt.recv() => break,
             _ = hangup.recv() => match keys.reload(&ingress) {
-                Ok(()) => tracing::info!("the ticket keys are reloaded"),
-                Err(error) => tracing::warn!(%error, "the ticket keys stay as they were"),
+                Ok(()) => tracing::info!("the ticket and forwarded metadata keys are reloaded"),
+                Err(error) => tracing::warn!(%error, "the keys stay as they were"),
             },
             _ = upgrade.recv() => {
                 if upgrades.try_send(()).is_err() {

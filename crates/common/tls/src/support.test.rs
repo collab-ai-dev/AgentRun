@@ -2,10 +2,13 @@
 
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose, SanType,
+    KeyUsagePurpose, SanType, date_time_ymd,
 };
 
 use crate::HopIdentity;
+
+/// A year, a month and a day.
+pub(crate) type Day = (i32, u8, u8);
 
 /// A test CA.
 pub(crate) struct Pki {
@@ -39,10 +42,17 @@ impl Pki {
 
     /// A certificate for `localhost` and 127.0.0.1, good for serving and for dialing.
     pub(crate) fn leaf(&self, name: &str) -> Leaf {
+        self.leaf_between(name, (1975, 1, 1), (4096, 1, 1))
+    }
+
+    /// The same, valid from one day to another.
+    pub(crate) fn leaf_between(&self, name: &str, from: Day, to: Day) -> Leaf {
         let mut params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
         params
             .subject_alt_names
             .push(SanType::IpAddress("127.0.0.1".parse().unwrap()));
+        params.not_before = date_time_ymd(from.0, from.1, from.2);
+        params.not_after = date_time_ymd(to.0, to.1, to.2);
         params.distinguished_name.push(DnType::CommonName, name);
         params.extended_key_usages = vec![
             ExtendedKeyUsagePurpose::ServerAuth,

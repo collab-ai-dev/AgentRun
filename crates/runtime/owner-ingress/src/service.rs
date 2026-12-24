@@ -17,7 +17,7 @@ use agentrun_identity::SandboxId;
 use agentrun_relay::{StallBounds, StallTable};
 use agentrun_telemetry::{InboundId, REQUEST_ID_HEADER, request_id_from_header};
 use agentrun_ticket::{
-    ForwardedMetadata, ForwardedScheme, ForwardingKey, KeySet, OfflineVerifier, now_secs,
+    ForwardedMetadata, ForwardedScheme, ForwardingKeys, KeySet, OfflineVerifier, SealedBy, now_secs,
 };
 use arc_swap::ArcSwap;
 use bytes::Bytes;
@@ -31,7 +31,7 @@ use crate::body::{Body, BodyError, empty};
 use crate::config::IngressConfig;
 use crate::control::ControlLink;
 use crate::guest::{AGENT_PORT, FORWARD_PORT, Forwarded, GuestDial, forward};
-use crate::metrics::{METRICS, RefusalLabel};
+use crate::metrics::{ForwardedKey, METRICS, RefusalLabel};
 use crate::refusal::{Refusal, RefusalReason};
 use crate::relay::{Ends, Liveness};
 use crate::request::{Parsed, Target};
@@ -51,14 +51,20 @@ pub struct Stops {
     pub sessions: CancellationToken,
 }
 
+/// What a request is checked with. A reload replaces it whole, so one request never sees the ticket
+/// keys of one file and the forwarded metadata's of another time.
+struct Checks {
+    verifier: OfflineVerifier,
+    forwarding: ForwardingKeys,
+}
+
 /// The network process's owner ingress: its route table, bounds, keys and the way to its guests.
 pub struct Ingress<D> {
     pub(crate) table: Arc<RouteTable>,
     pub(crate) limits: Arc<SessionLimits>,
     pub(crate) wakes: Wakes,
     pub(crate) link: Arc<ControlLink>,
-    verifier: ArcSwap<OfflineVerifier>,
-    forwarding: ForwardingKey,
+    checks: ArcSwap<Checks>,
     pub(crate) dial: D,
     pub(crate) config: IngressConfig,
     pub(crate) stops: Stops,
@@ -83,7 +89,7 @@ impl<D: GuestDial> Ingress<D> {
         table: Arc<RouteTable>,
         link: Arc<ControlLink>,
         keys: KeySet,
-        forwarding: ForwardingKey,
+        forwarding: ForwardingKeys,
         dial: D,
     ) -> Self {
         let stops = Stops {
@@ -96,10 +102,12 @@ impl<D: GuestDial> Ingress<D> {
                 config.max_sandbox_connections,
             )),
             wakes: Wakes::new(config.wake_timeout),
-            verifier: ArcSwap::from_pointee(OfflineVerifier::new(keys, config.clock_skew_secs)),
+            checks: ArcSwap::from_pointee(Checks {
+                verifier: OfflineVerifier::new(keys, config.clock_skew_secs),
+                forwarding,
+            }),
             table,
             link,
-            forwarding,
             dial,
             config,
             stops,
@@ -132,14 +140,14 @@ impl<D: GuestDial> Ingress<D> {
         &self.stops
     }
 
-    /// Reloads the ticket keys (`SIGHUP`) without cutting a connection: the same keys keep the
-    /// verifier's table, another set starts an empty one.
-    pub fn reload_keys(&self, keys: KeySet) {
-        let next = self
-            .verifier
-            .load()
-            .reload(keys, self.config.clock_skew_secs);
-        self.verifier.store(Arc::new(next));
+    /// Reloads the ticket keys and the forwarded metadata's (`SIGHUP`) without cutting a connection:
+    /// the same ticket keys keep the verifier's table, another set starts an empty one.
+    pub fn reload_keys(&self, keys: KeySet, forwarding: ForwardingKeys) {
+        let held = self.checks.load();
+        self.checks.store(Arc::new(Checks {
+            verifier: held.verifier.reload(keys, self.config.clock_skew_secs),
+            forwarding,
+        }));
     }
 
     /// Answers one request: the guest's answer, or the refusal of the first check that fails.
@@ -179,8 +187,9 @@ impl<D: GuestDial> Ingress<D> {
         // 1. The ticket.
         let token = request::ticket(request.headers(), &parsed.target)?.to_owned();
         let now = now_secs();
-        self.verifier
-            .load()
+        let checks = self.checks.load_full();
+        checks
+            .verifier
             .authorize(&token, now, &parsed.sandbox_id, parsed.target.access())
             .map_err(|error| {
                 Refusal::code(
@@ -207,7 +216,7 @@ impl<D: GuestDial> Ingress<D> {
                 *port,
                 path_and_query,
                 &token,
-                &self.forwarding,
+                &checks.forwarding,
                 now,
                 self.config.forwarded_max_age_secs,
             )?),
@@ -548,20 +557,26 @@ pub struct OpenedForwarded {
 /// Checks forwarded metadata, used by [`crate::forward::open`].
 pub(crate) fn verify_forwarded(
     metadata: &ForwardedMetadata<'_>,
-    key: &ForwardingKey,
+    keys: &ForwardingKeys,
     signature: &str,
     now: i64,
     max_age_secs: u32,
 ) -> Result<(), Refusal> {
-    metadata
-        .verify(key, signature, now, max_age_secs)
+    let sealed_by = metadata
+        .verify(keys, signature, now, max_age_secs)
         .map_err(|error| {
             Refusal::code(
                 error.data_plane_code(),
                 RefusalReason::Request,
                 error.to_string(),
             )
-        })
+        })?;
+    let key = match sealed_by {
+        SealedBy::First => ForwardedKey::First,
+        SealedBy::Second => ForwardedKey::Second,
+    };
+    METRICS.forwarded_total.with(key).inc();
+    Ok(())
 }
 
 #[cfg(test)]

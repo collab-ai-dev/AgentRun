@@ -224,6 +224,15 @@ pub enum KeyError {
         location: Location,
     },
 
+    #[snafu(display(
+        "a forwarded metadata key file holds one key, or the new one and below it the old one: {found}"
+    ))]
+    ForwardingKeys {
+        found: &'static str,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("two ticket keys have the key ID {kid}"))]
     DuplicateKeyId {
         kid: KeyId,

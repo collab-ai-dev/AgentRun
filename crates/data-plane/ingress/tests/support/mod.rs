@@ -228,7 +228,7 @@ pub fn sealed(method: &str, target: &str, headers: &HeaderMap) -> bool {
     };
     metadata
         .verify(
-            &ForwardingKey::new(&FORWARDING_KEY),
+            &ForwardingKey::new(&FORWARDING_KEY).into(),
             &header(headers, FORWARDED_SIGNATURE_HEADER),
             now(),
             30,
