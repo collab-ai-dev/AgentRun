@@ -21,6 +21,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import tomllib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -239,9 +240,25 @@ def graph():
 # ---------------------------------------------------------------- gates
 
 
+def linked_modules(root):
+    """Where `node_modules` under `root` is a link: `npm ci` empties what is behind it."""
+    path = os.path.join(root, "node_modules")
+    if not os.path.islink(path):
+        return ""
+    return (
+        f"{path} is a symbolic link to {os.readlink(path)}: `npm ci` empties the directory behind "
+        "it, which belongs to another checkout. Remove the link; the gate installs the packages here"
+    )
+
+
 def gate_contracts():
     if not os.path.exists(os.path.join(ROOT, "package.json")):
         raise GateFailure("package.json is missing: the code generation toolchain is not set up")
+    with tempfile.TemporaryDirectory() as tmp:
+        os.symlink(os.path.join(tmp, "elsewhere"), os.path.join(tmp, "node_modules"))
+        prove(linked_modules, (tmp,), "linked node_modules")
+    if refusal := linked_modules(ROOT):
+        raise GateFailure(refusal)
     if not have("npm"):
         raise GateFailure("npm is not installed")
     run(["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"])
@@ -896,8 +913,6 @@ def sourced_env(env_file, environment):
 
 
 def env_default_problems(env_file):
-    import tempfile
-
     problems = []
     with tempfile.TemporaryDirectory() as tmp:
         kit = os.path.join(tmp, "kit")
@@ -926,8 +941,6 @@ def env_default_problems(env_file):
 
 def planted_env_default():
     """acceptance-env.sh with a default for a running node's file: the check must report it."""
-    import tempfile
-
     text = read(ACCEPTANCE_ENV)
     anchor = "unset -f _acc_env_profile\n"
     if anchor not in text:
@@ -1215,7 +1228,6 @@ def cached_musl(arch, cross):
     (`$XDG_CACHE_HOME/agentrun/musl`); answers its prefix, whose `bin/musl-gcc` wraps the cross
     compiler with musl's headers, start files and library."""
     import tarfile
-    import tempfile
 
     cache = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "agentrun", "musl")
     prefix = os.path.join(cache, f"{MUSL_RELEASE}-{arch}")
@@ -1358,8 +1370,6 @@ def filesystem_type(path):
 def scratch_filesystem():
     """Where the tests' scratch files go and its filesystem: a tmpfs one maps no extents, and the
     tests that need them make their scratch directories elsewhere."""
-    import tempfile
-
     scratch = tempfile.gettempdir()
     return f"TMPDIR {scratch} is on {filesystem_type(scratch)}"
 
@@ -1476,7 +1486,6 @@ def store_postgres_problems(output):
 
 def gate_store_postgres():
     import shutil
-    import tempfile
 
     prove(store_postgres_problems, ("test result: ok. 0 passed; 0 failed\n",), "store on PostgreSQL")
     prove(store_postgres_problems, (f"x: not run: AGENTRUN_TEST_POSTGRES_URL {STORE_NOT_RUN}\ntest result: ok. 1 passed\n",), "store on PostgreSQL")
