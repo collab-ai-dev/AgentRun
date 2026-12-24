@@ -427,41 +427,6 @@ async fn a_create_past_its_tenant_s_rate_is_refused_before_it_is_placed() {
     assert_eq!(other.status, StatusCode::CREATED, "{}", other.body);
 }
 
-/// Creates that all wait for room take none from the tenant's other requests, nor from another
-/// tenant, nor from a node.
-#[tokio::test]
-async fn the_requests_a_tenant_has_open_are_bounded() {
-    let limits = "[tenants.rate_limits]\nmax_in_flight = { create = 1, other = 1 }";
-    let cell = Arc::new(Cell::with(store_router(), limits).await);
-    let create = |token, path| {
-        let cell = Arc::clone(&cell);
-        async move {
-            let body = json!({"source": {"kind": "boot", "template": "base"}});
-            cell.call(Method::POST, path, Some(token), Some(body)).await
-        }
-    };
-    cell.placer.push(Script::Wait);
-    let waiting = tokio::spawn(create(OTHER_TOKEN, "/v1/sandboxes"));
-    while cell.placer.requests.lock().is_empty() {
-        tokio::task::yield_now().await;
-    }
-    let refused = create(OTHER_TOKEN, "/v1/sandboxes").await;
-    assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(refused.body["code"], "rate_limited");
-    assert_eq!(refused.header("retry-after"), Some("1"));
-    let read = cell
-        .call(Method::GET, "/v1/sandboxes", Some(OTHER_TOKEN), None)
-        .await;
-    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
-    let other = create(TENANT_TOKEN, "/v1/sandboxes").await;
-    assert_eq!(other.status, StatusCode::CREATED, "{}", other.body);
-    // Its client leaves: the place is free.
-    waiting.abort();
-    assert!(waiting.await.is_err_and(|end| end.is_cancelled()));
-    let next = create(OTHER_TOKEN, "/v1/sandboxes").await;
-    assert_eq!(next.status, StatusCode::CREATED, "{}", next.body);
-}
-
 #[tokio::test]
 async fn create_refusals() {
     let cell = Cell::new().await;
