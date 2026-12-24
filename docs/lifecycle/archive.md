@@ -37,8 +37,14 @@ A commit carries at most 4096 object digests. A larger closure is indexed first 
 
 ### Archive stages on the node
 
-The node's `archives` table holds one archive per paused sandbox. Each archive's calls run in a
-task of its own, with one call out at a time; no archive waits for another.
+The node's `archives` table holds one archive per paused sandbox. Each archive is stepped on a
+thread of its own, with one call out at a time; no archive waits for another. Handoffs have 16 threads that nothing else
+takes, since the guest is stopped for every wait; the other archives share 4, so a control store that hangs holds no more.
+
+One loop hands the archives out. It sleeps until the next one is due, at most 60 s, and is woken with the sandbox's name by
+a seal, the end of a publication, an archive brought forward and the end of the sandbox. A turn goes on while the stage
+changes, at most 4 steps, so an answer leads to the next call with no pause. A restart names every archive once. The 60 s are
+a fallback: an archive that finds its publication ended at its own look counts as `archive_wakes_total{by="missed"}`.
 
 | Stage | Meaning | Next |
 |---|---|---|

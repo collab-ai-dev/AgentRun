@@ -4948,6 +4948,9 @@ pub struct FakeArchives {
     pub replica_answers: Mutex<Vec<Option<crate::subsystems::ReplicaAnswer>>>,
     /// Every release sent.
     pub releases: Mutex<Vec<(SandboxId, u64)>>,
+    /// Called with each commit and each handoff's commit before it answers, on the thread that
+    /// sent it.
+    pub on_commit: Mutex<Option<OnCommit>>,
     /// Each commit takes this long by this clock before it answers, as a call that runs to its
     /// timeout does.
     pub slow: Mutex<Option<(ManualClock, i64)>>,
@@ -4959,7 +4962,25 @@ pub struct FakeArchives {
     pub round_refusals: std::sync::atomic::AtomicU32,
 }
 
+/// What a [`FakeArchives`] calls with each commit.
+#[derive(Clone)]
+pub struct OnCommit(pub Arc<dyn Fn(&crate::subsystems::ArchiveAttempt) + Send + Sync>);
+
+impl std::fmt::Debug for OnCommit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnCommit")
+    }
+}
+
 impl FakeArchives {
+    fn call_on_commit(&self, attempt: &crate::subsystems::ArchiveAttempt) {
+        // Called with the lock let go: a call may wait while others arrive.
+        let call = self.on_commit.lock().clone();
+        if let Some(call) = call {
+            (call.0)(attempt);
+        }
+    }
+
     fn answer(&self) -> Result<crate::subsystems::ArchiveAnswer, BoxError> {
         let mut answers = self.answers.lock();
         if answers.is_empty() {
@@ -4986,6 +5007,7 @@ impl crate::subsystems::ArchiveAuthority for FakeArchives {
         attempt: &crate::subsystems::ArchiveAttempt,
     ) -> Result<crate::subsystems::ArchiveAnswer, BoxError> {
         self.commits.lock().push(attempt.clone());
+        self.call_on_commit(attempt);
         if let Some((clock, ms)) = self.slow.lock().as_ref() {
             clock.advance(*ms);
         }
@@ -5016,6 +5038,7 @@ impl crate::subsystems::ArchiveAuthority for FakeArchives {
         attempt: &crate::subsystems::ArchiveAttempt,
     ) -> Result<crate::subsystems::ArchiveAnswer, BoxError> {
         self.commits.lock().push(attempt.clone());
+        self.call_on_commit(attempt);
         self.answer()
     }
 

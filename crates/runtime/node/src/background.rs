@@ -14,7 +14,7 @@ use agentrun_vmm_driver::Driver;
 use parking_lot::{Condvar, Mutex};
 use snafu::ResultExt;
 
-use crate::engine::{Engine, GateState};
+use crate::engine::{Engine, GateState, Wake};
 use crate::error::{IoSnafu, Result, StoreSnafu};
 
 /// The host memory sampler's period.
@@ -29,13 +29,26 @@ const HYDRATION_SLICE: Duration = Duration::from_millis(250);
 /// The asks of the diagnostics drain that wait for a thread.
 pub const DRAIN_QUEUE: usize = 512;
 
-/// The tick of the publication schedule: each tick turns the due jobs while turns are free.
+/// The tick of the publication schedule, which turns the due jobs while turns are free; a job
+/// just recorded does not wait for it.
 pub const PUBLICATION_TICK: Duration = Duration::from_secs(1);
+
+/// A wake-up a loop sleeps on instead of the stopper.
+trait Sleeping: std::fmt::Debug + Send + Sync {
+    fn close(&self);
+}
+
+impl<K: Eq + std::hash::Hash + std::fmt::Debug + Send> Sleeping for Wake<K> {
+    fn close(&self) {
+        Wake::close(self);
+    }
+}
 
 #[derive(Debug, Default)]
 struct Stopper {
     stopped: Mutex<bool>,
     woken: Condvar,
+    sleeping: Vec<Arc<dyn Sleeping>>,
 }
 
 impl Stopper {
@@ -58,6 +71,9 @@ impl Stopper {
     fn stop(&self) {
         *self.stopped.lock() = true;
         self.woken.notify_all();
+        for wake in &self.sleeping {
+            wake.close();
+        }
     }
 }
 
@@ -111,7 +127,13 @@ pub fn parse_meminfo(text: &str) -> Option<MemoryReading> {
 impl<D: Driver + 'static> Engine<D> {
     /// Starts the background loops.
     pub fn start_background(&self) -> Result<Background> {
-        let stopper = Arc::new(Stopper::default());
+        let (jobs, archives) = (&self.core.jobs.wake, &self.core.archive_tasks.wake);
+        jobs.open();
+        archives.open();
+        let stopper = Arc::new(Stopper {
+            sleeping: vec![Arc::clone(jobs) as _, Arc::clone(archives) as _],
+            ..Stopper::default()
+        });
         let mut threads = Vec::new();
         let settings = &self.core.settings;
 
@@ -157,17 +179,19 @@ impl<D: Driver + 'static> Engine<D> {
             }
         })?);
 
-        threads.push(self.spawn("engine-publish", &stopper, |engine, stopper| {
-            while !stopper.wait(PUBLICATION_TICK) {
+        // A job is turned as it is recorded; the tick is for the jobs that wait out a failure.
+        threads.push(self.spawn("engine-publish", &stopper, |engine, _| {
+            let mut wait = Duration::ZERO;
+            while engine.core.jobs.wake.wait(wait).is_some() {
                 let turned = engine.publish_due();
                 if turned > 0 {
                     tracing::debug!(turned, "publication jobs turned");
                 }
-                let archives = engine.run_archives();
-                if archives != crate::entry::ArchiveReport::default() {
-                    tracing::debug!(?archives, "an archive pass ended");
-                }
+                wait = PUBLICATION_TICK;
             }
+        })?);
+        threads.push(self.spawn("engine-archives", &stopper, |engine, _| {
+            engine.serve_archives();
         })?);
 
         threads.push(

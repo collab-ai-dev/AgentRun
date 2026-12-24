@@ -3,6 +3,7 @@
 
 pub(crate) mod admit;
 pub(crate) mod archive;
+pub(crate) mod archive_tasks;
 mod cancel;
 pub(crate) mod capture;
 pub(crate) mod capture_mounts;

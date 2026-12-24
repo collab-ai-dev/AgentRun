@@ -41,6 +41,34 @@ pub struct NodeIdentityRow {
     pub accepted: bool,
 }
 
+/// Who waits for an archive: its due rows are read and bounded by class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ArchiveClass {
+    /// A handoff: its guest is stopped until the commit is decided.
+    Handoff,
+    /// Any other archive: nobody waits for it.
+    Archive,
+}
+
+impl ArchiveClass {
+    /// Both, the one somebody waits for first.
+    pub const ALL: [ArchiveClass; 2] = [ArchiveClass::Handoff, ArchiveClass::Archive];
+
+    pub(crate) const fn number(self) -> i64 {
+        match self {
+            ArchiveClass::Handoff => 0,
+            ArchiveClass::Archive => 1,
+        }
+    }
+
+    pub(crate) const fn of_number(number: i64) -> ArchiveClass {
+        match number {
+            0 => ArchiveClass::Handoff,
+            _ => ArchiveClass::Archive,
+        }
+    }
+}
+
 /// A paused sandbox's archive.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArchiveRow {
@@ -56,6 +84,8 @@ pub struct ArchiveRow {
     pub next_at_ms: i64,
     /// The archive's record.
     pub body: JsonBody,
+    /// Who waits for the archive.
+    pub class: ArchiveClass,
 }
 
 text_enum! {

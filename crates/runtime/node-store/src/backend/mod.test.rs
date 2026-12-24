@@ -13,13 +13,13 @@ use crate::layout::{NODE_LAYOUT, SHARD_LAYOUT};
 /// The schema each layout number stands for. A change of a table or an index changes the
 /// digest: move the database's layout number and pin the new digest beside it.
 const PINNED_NODE: (u32, &str) = (
-    1,
-    "a1a9919a84153dda2f2e738b32d3151abad970ab36a42ae44ea78143cd713263",
+    2,
+    "e6af34d6a06e8fce5f842063e34758fdc3abeb34ab10a47172eb4b3528723b2f",
 );
 /// The shard's digest also covers the body dictionary: a new dictionary moves the number too.
 const PINNED_SHARD: (u32, &str) = (
-    1,
-    "72527e0b7f2082ba231c45682bf627967a72591ef663534a12cfc8ff5b45cde4",
+    2,
+    "e4f333cea3d721d8ae332fd36779e1eab87a08d438a1dad4245418f02baf4c84",
 );
 
 fn writer(path: &std::path::Path, kind: DatabaseKind) -> rusqlite::Connection {

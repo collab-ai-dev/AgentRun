@@ -121,6 +121,10 @@ impl<D: Driver + 'static> Engine<D> {
                 if prior == NodeState::Paused {
                     crate::entry::encode::end_pause_encode(core, sandbox);
                 }
+                // Its archive ends with it, whenever it was due.
+                if matches!(prior, NodeState::Paused | NodeState::Archiving) {
+                    core.archive_tasks.wake.notify(sandbox);
+                }
                 Ok(KillOutcome::Ended(self.view(ended)))
             }
             Err(error) => {

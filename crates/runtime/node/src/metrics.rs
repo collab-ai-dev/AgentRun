@@ -237,6 +237,39 @@ pub enum PolicyReadSource {
     Catalog,
 }
 
+/// What woke the archives' loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "by")]
+pub enum ArchiveWake {
+    /// A seal, the end of a publication, of a step or of a sandbox, or an archive brought
+    /// forward.
+    Event,
+    /// The time an archive was due, or the end of the loop's longest sleep.
+    Timer,
+    /// An archive found at its own look that its publication had ended: the event that tells it
+    /// was missed, or the process restarted meanwhile.
+    Missed,
+}
+
+/// A phase of a handoff at its source, while the guest is stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "phase")]
+pub enum HandoffPhase {
+    /// From the guest's stop to the order of its publication.
+    Seal,
+    /// The encode of what the last round left.
+    Encode,
+    /// The closure laid out for the target, or sent to the origin.
+    Layout,
+    /// The commit's call, the target's import within it.
+    Commit,
+}
+
+/// 12 edges from 1 ms to 60 s.
+pub const HANDOFF_PHASE_EDGES: [f64; 12] = [
+    0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0, 20.0, 60.0,
+];
+
 /// 14 edges from 10 µs to 10 s.
 pub const LANE_WAIT_EDGES: [f64; 14] = [
     0.000_01, 0.000_025, 0.000_05, 0.000_1, 0.000_25, 0.000_5, 0.001, 0.002_5, 0.01, 0.05, 0.25,
@@ -283,6 +316,11 @@ pub struct EngineMetrics {
     pub own_pause_failures_total: Counter,
     /// Own pauses waiting for their retry.
     pub own_pause_waiting: Gauge,
+    /// Wakes of the archives' loop, by what woke it.
+    pub archive_wakes_total: Counter<ArchiveWake, { ArchiveWake::CARDINALITY }>,
+    /// The phases of a handoff at its source, each while the guest is stopped.
+    #[metric(buckets = HANDOFF_PHASE_EDGES)]
+    pub handoff_phase_seconds: Histogram<12, HandoffPhase, { HandoffPhase::CARDINALITY }>,
     /// Replica rounds, by how each ended.
     pub replica_rounds_total: Counter<ReplicaOutcome, { ReplicaOutcome::CARDINALITY }>,
     /// Launches waiting for their VMM's exit before they are released.

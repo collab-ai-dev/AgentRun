@@ -13,9 +13,10 @@ use crate::error::{ConflictSnafu, Result, SqliteSnafu};
 use crate::metrics::WriterUse;
 use crate::readers::ReaderPool;
 use crate::record::{
-    ArchiveRow, ArtifactRow, CondemnationRow, CustodyCheckpointRow, CustodyRow, KeptCopyRow,
-    MemoryEncodeRow, MountAttachmentRow, MountPinRow, MountSessionRow, NodeIdentityRow,
-    PublicationIntentRow, ReplicaRow, RootfsCutRow, RootfsHeadRow, RootfsObjectRow, TemplateRow,
+    ArchiveClass, ArchiveRow, ArtifactRow, CondemnationRow, CustodyCheckpointRow, CustodyRow,
+    KeptCopyRow, MemoryEncodeRow, MountAttachmentRow, MountPinRow, MountSessionRow,
+    NodeIdentityRow, PublicationIntentRow, ReplicaRow, RootfsCutRow, RootfsHeadRow,
+    RootfsObjectRow, TemplateRow,
 };
 use crate::writer::StoreWriter;
 
@@ -156,8 +157,10 @@ impl NodeView<'_> {
         identities() -> Vec<NodeIdentityRow> = node_sql::identities;
         /// A paused sandbox's archive.
         archive(sandbox: &SandboxId) -> Option<ArchiveRow> = node_sql::get_archive;
-        /// Up to `limit` archives due at `now_ms`, earliest first.
-        archives_due(now_ms: i64, limit: usize) -> Vec<ArchiveRow> = node_sql::archives_due;
+        /// Up to `limit` archives of `class` due at `now_ms`, earliest first.
+        archives_due(class: ArchiveClass, now_ms: i64, limit: usize) -> Vec<ArchiveRow> = node_sql::archives_due;
+        /// When the next archive after `now_ms` is due: none where every archive is due already.
+        next_archive_due(now_ms: i64) -> Option<i64> = node_sql::next_archive_due;
         /// The archives of a checkpoint.
         archives_of_artifact(id: &ArtifactId) -> Vec<ArchiveRow> = node_sql::archives_of_artifact;
         /// Every archive.

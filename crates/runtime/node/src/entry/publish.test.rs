@@ -431,20 +431,33 @@ fn a_restart_resumes_an_owed_job_and_the_schedule_turns_it() {
 
 #[test]
 fn no_more_jobs_than_turns_run_at_once() {
+    const BACKGROUND: StepClass = StepClass::Background;
     let turns = super::JobTurns::new();
     let tenant = crate::testing::tenant();
     let artifacts: Vec<ArtifactId> = (0..6).map(|_| ArtifactId::new_v7(false, tenant)).collect();
     let held: Vec<_> = artifacts
         .iter()
-        .filter_map(|artifact| turns.claim(*artifact, 4))
+        .filter_map(|artifact| turns.claim(*artifact, BACKGROUND, 4))
         .collect();
     assert_eq!(held.len(), 4);
     assert_eq!(turns.running(), 4);
     // A job turns once at a time.
-    assert!(turns.claim(artifacts[0], 8).is_none());
+    assert!(turns.claim(artifacts[0], BACKGROUND, 8).is_none());
+    assert!(turns.claim(artifacts[4], BACKGROUND, 4).is_none());
+    // A handoff's guest is stopped: its job waits for no background job.
+    let handoff = turns.claim(artifacts[5], StepClass::Handoff, 4);
+    assert!(handoff.is_some());
+    // The job that found no turn is told of the first one given back.
+    drop(handoff);
+    let woken = turns.wake.wait(Duration::ZERO).unwrap();
+    assert!(woken.by_event);
     drop(held);
     assert_eq!(turns.running(), 0);
-    assert!(turns.claim(artifacts[5], 4).is_some());
+    assert!(turns.claim(artifacts[5], BACKGROUND, 4).is_some());
+    assert!(
+        !turns.wake.wait(Duration::ZERO).unwrap().by_event,
+        "nothing waited"
+    );
 }
 
 #[test]

@@ -474,6 +474,7 @@ fn archive(sandbox: SandboxId, artifact: ArtifactId) -> ArchiveRow {
         attempt: 0,
         next_at_ms: 0,
         body: BodyCodec::json("archives", &serde_json::json!({})).unwrap(),
+        class: crate::ArchiveClass::Archive,
     }
 }
 

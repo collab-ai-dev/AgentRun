@@ -115,6 +115,7 @@ fn pause(store: &NodeStore, sandbox: SandboxId, leave: bool) -> ArtifactId {
                     attempt: 0,
                     next_at_ms: 0,
                     body: agentrun_node_store::JsonBody::empty(),
+                    class: agentrun_node_store::ArchiveClass::Archive,
                 })?;
                 txn.put_memory_encode(&MemoryEncodeRow {
                     artifact_id: checkpoint,

@@ -172,6 +172,7 @@ impl<D: Driver + 'static> Engine<D> {
                     .node()
                     .write(WriterUse::StepRecords, |txn| txn.put_archive(&row))
                     .context(crate::error::StoreSnafu)?;
+                core.archive_tasks.sealed(&row, core.now_ms());
             }
             return Ok(self.view(entry));
         }
@@ -711,6 +712,9 @@ pub(crate) fn seal_pause<D: Driver + 'static>(
     drop(sealing);
     let paused = committed?.ok_or_else(|| EngineError::invalid("a seal wrote no row"))?;
     kp::kp_p5(&operation);
+    if let Some(archive) = &archive {
+        core.archive_tasks.sealed(archive, core.now_ms());
+    }
     core.probes.lock().remove(&sandbox);
     core.own_pauses.lock().remove(&sandbox);
     Ok(paused)

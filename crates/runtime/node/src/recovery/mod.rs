@@ -146,6 +146,7 @@ impl<D: Driver + 'static> Engine<D> {
         for work in deferred {
             self.run_deferred(work, &mut report);
         }
+        self.name_archives();
         // A guest a frozen cut left paused or frozen answers no settling ask.
         self.mend_cuts();
         self.rebuild_stock();

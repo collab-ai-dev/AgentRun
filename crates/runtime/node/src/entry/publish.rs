@@ -13,6 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use agentrun_identity::{ArtifactId, OperationId, SandboxId};
 use agentrun_node_store::{BodyCodec, NodeTxn, PublicationIntentRow, WriterUse};
@@ -22,15 +23,16 @@ use agentrun_publication::{
     PublicationStep, SendOrder, SentCopy, StepClass, StepKind,
 };
 use agentrun_vmm_driver::Driver;
-use ahash::AHashSet;
+use ahash::AHashMap;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 
-use crate::engine::{Core, Engine};
+use crate::engine::{Core, Engine, Wake};
 use crate::entry::create::load_checkpoint;
 use crate::error::{EngineError, RecordSnafu, Result, StoreSnafu};
 use crate::kp;
+use crate::metrics::{HandoffPhase, METRICS};
 
 /// The table a job's record is encoded for.
 const TABLE: &str = "publication_intents";
@@ -297,35 +299,57 @@ impl Job {
     }
 }
 
+/// The turns of the handoffs' jobs: the moves of an evacuation.
+const HANDOFF_PUBLICATIONS: usize = 16;
+
 /// The turns of the jobs that run, and the jitter of their retries.
 #[derive(Debug)]
 pub(crate) struct JobTurns {
-    turning: Arc<Mutex<AHashSet<ArtifactId>>>,
+    turning: Arc<Mutex<AHashMap<ArtifactId, StepClass>>>,
+    /// Whether a due job found no turn since the last one was given back.
+    waiting: Arc<AtomicBool>,
+    /// The schedule's wake-up: a job is due.
+    pub(crate) wake: Arc<Wake<ArtifactId>>,
     jitter: Mutex<Jitter>,
 }
 
 impl JobTurns {
     pub(crate) fn new() -> Self {
         JobTurns {
-            turning: Arc::new(Mutex::new(AHashSet::new())),
+            turning: Arc::new(Mutex::new(AHashMap::new())),
+            waiting: Arc::new(AtomicBool::new(false)),
+            wake: Arc::new(Wake::new()),
             jitter: Mutex::new(Jitter::new()),
         }
     }
 
-    /// Takes a turn of `artifact`'s job: none where it turns already or every turn is taken.
-    fn claim(&self, artifact: ArtifactId, turns: usize) -> Option<Turn> {
+    /// Takes a turn of `artifact`'s job of `class`: none where it turns already or every turn of
+    /// its class is taken. The background jobs share `turns`; a handoff takes one of
+    /// [`HANDOFF_PUBLICATIONS`] nothing else takes, since its guest is stopped while it waits.
+    fn claim(&self, artifact: ArtifactId, class: StepClass, turns: usize) -> Option<Turn> {
+        let most = match class {
+            StepClass::Handoff => HANDOFF_PUBLICATIONS,
+            StepClass::Background => turns.max(1),
+        };
         let mut turning = self.turning.lock();
-        if turning.contains(&artifact) || turning.len() >= turns.max(1) {
+        if turning.contains_key(&artifact) {
             return None;
         }
-        turning.insert(artifact);
+        if turning.values().filter(|of| **of == class).count() >= most {
+            self.waiting.store(true, Ordering::SeqCst);
+            return None;
+        }
+        turning.insert(artifact, class);
         Some(Turn {
             artifact,
             turning: Arc::clone(&self.turning),
+            waiting: Arc::clone(&self.waiting),
+            wake: Arc::clone(&self.wake),
         })
     }
 
     /// The jobs that hold a turn now.
+    #[cfg(test)]
     pub(crate) fn running(&self) -> usize {
         self.turning.lock().len()
     }
@@ -339,12 +363,18 @@ impl JobTurns {
 #[derive(Debug)]
 struct Turn {
     artifact: ArtifactId,
-    turning: Arc<Mutex<AHashSet<ArtifactId>>>,
+    turning: Arc<Mutex<AHashMap<ArtifactId, StepClass>>>,
+    waiting: Arc<AtomicBool>,
+    wake: Arc<Wake<ArtifactId>>,
 }
 
 impl Drop for Turn {
     fn drop(&mut self) {
         self.turning.lock().remove(&self.artifact);
+        // A job that found no turn takes this one now, not at the schedule's next tick.
+        if self.waiting.swap(false, Ordering::SeqCst) {
+            self.wake.nudge();
+        }
     }
 }
 
@@ -385,9 +415,18 @@ fn write_job<D: Driver + 'static, R>(
 /// Moves the job from `from` to what `job` holds now; false where its stored phase moved on.
 fn swap<D: Driver + 'static>(core: &Core<D>, from: JobPhase, job: &Job) -> Result<bool> {
     let row = job.row(core.now_ms())?;
-    write_job(core, &job.record.operation_id, |txn| {
+    let moved = write_job(core, &job.record.operation_id, |txn| {
         txn.swap_publication_intent(from.as_str(), &row)
-    })
+    })?;
+    if moved && job.phase != from {
+        if job.record.kind == PublicationKind::Archive {
+            core.archive_tasks.wake.notify(job.record.sandbox_id);
+        }
+        if from.is_ended() {
+            core.jobs.wake.nudge();
+        }
+    }
+    Ok(moved)
 }
 
 fn outcome_of(value: serde_json::Value) -> Next {
@@ -1195,7 +1234,10 @@ impl<D: Driver + 'static> Engine<D> {
         })?;
         match found {
             Some(row) => Ok(Job::of(&row)?.status()),
-            None => Ok(job.status()),
+            None => {
+                core.jobs.wake.nudge();
+                Ok(job.status())
+            }
         }
     }
 
@@ -1218,16 +1260,20 @@ impl<D: Driver + 'static> Engine<D> {
     pub fn turn_publication(&self, artifact: ArtifactId) -> Result<PublicationStatus> {
         let core = &self.core;
         core.check_alive()?;
-        let Some(turn) = core.jobs.claim(artifact, core.settings.publication_jobs) else {
-            return read_job(core, &artifact)?
-                .map(|job| job.status())
-                .ok_or_else(|| no_job(artifact));
+        let job = read_job(core, &artifact)?.ok_or_else(|| no_job(artifact))?;
+        let class = job.record.encode.class;
+        let Some(turn) = core
+            .jobs
+            .claim(artifact, class, core.settings.publication_jobs)
+        else {
+            return Ok(job.status());
         };
         self.run_turn(&turn)
     }
 
-    /// The schedule: takes a turn for each due job, oldest owed first, while turns are free, and
-    /// runs each on a thread of its own. Answers the jobs turned.
+    /// The schedule: takes a turn for each due job, a handoff's first and then the oldest owed,
+    /// while turns of its class are free, and runs each on a thread of its own. Answers the jobs
+    /// turned.
     pub fn publish_due(&self) -> usize {
         let core = &self.core;
         if core.check_alive().is_err() || core.gate.in_inventory() {
@@ -1246,13 +1292,11 @@ impl<D: Driver + 'static> Engine<D> {
             if !job.due(now, core.started_ms) {
                 continue;
             }
-            let Some(turn) = core
-                .jobs
-                .claim(job.artifact_id, core.settings.publication_jobs)
+            let class = job.record.encode.class;
+            let Some(turn) =
+                core.jobs
+                    .claim(job.artifact_id, class, core.settings.publication_jobs)
             else {
-                if core.jobs.running() >= core.settings.publication_jobs {
-                    break;
-                }
                 continue;
             };
             let engine = self.clone();
@@ -1436,6 +1480,7 @@ impl<D: Driver + 'static> Engine<D> {
         })?;
         let fence = job.record.fence;
         kp::kp_pj1(&operation);
+        let ordered = std::time::Instant::now();
         let answered = core
             .publication
             .publish(job.record.sandbox_id, artifact, fence, &value);
@@ -1451,6 +1496,14 @@ impl<D: Driver + 'static> Engine<D> {
             }
         };
         let from = job.phase;
+        if job.record.encode.class == StepClass::Handoff {
+            let phase = match from {
+                JobPhase::Encoding => HandoffPhase::Encode,
+                _ => HandoffPhase::Layout,
+            };
+            let phases = METRICS.handoff_phase_seconds.with(phase);
+            phases.observe_duration(ordered.elapsed());
+        }
         let moved = self.settle_step(job, next);
         let recorded = swap(core, from, &moved)?;
         kp::kp_pj3(&operation);
@@ -1967,7 +2020,7 @@ pub(crate) fn learn_published<D: Driver + 'static>(core: &Core<D>) -> usize {
     learned
 }
 
-/// The jobs the node owes work, oldest change first.
+/// The jobs the node owes work: the handoffs', then the others', oldest change first.
 fn owed<D: Driver + 'static>(core: &Core<D>) -> Result<Vec<(i64, Job)>> {
     let rows = core
         .store
@@ -1984,7 +2037,10 @@ fn owed<D: Driver + 'static>(core: &Core<D>) -> Result<Vec<(i64, Job)>> {
         .iter()
         .map(|row| Ok((row.updated_at_ms, Job::of(row)?)))
         .collect::<Result<Vec<_>>>()?;
-    jobs.sort_by_key(|(updated, job)| (*updated, job.artifact_id.to_string()));
+    jobs.sort_by_cached_key(|(updated, job)| {
+        let background = job.record.encode.class != StepClass::Handoff;
+        (background, *updated, job.artifact_id.to_string())
+    });
     Ok(jobs)
 }
 

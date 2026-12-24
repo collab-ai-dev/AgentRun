@@ -6,8 +6,8 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use crate::backend::{SqlResult, enum_col, opt_text_col, schema, text_col, u64_col, u64_param};
 use crate::body::JsonBody;
 use crate::record::{
-    ArchiveRow, ArtifactRow, CondemnationRow, CustodyCheckpointRow, CustodyRow, EncodeOwner,
-    KeptCopyRow, MemoryEncodeRow, MountAttachmentRow, MountPinRow, MountSessionRow,
+    ArchiveClass, ArchiveRow, ArtifactRow, CondemnationRow, CustodyCheckpointRow, CustodyRow,
+    EncodeOwner, KeptCopyRow, MemoryEncodeRow, MountAttachmentRow, MountPinRow, MountSessionRow,
     NodeIdentityRow, PublicationIntentRow, ReplicaRow, RootfsCutRow, RootfsHeadRow,
     RootfsObjectRow, TemplateRow,
 };
@@ -161,7 +161,8 @@ pub(crate) fn identities(conn: &Connection) -> SqlResult<Vec<NodeIdentityRow>> {
 
 // ---------------------------------------------------------------- archives
 
-const ARCHIVE: &str = "SELECT sandbox_id, artifact_id, stage, attempt, next_at, body FROM archives";
+const ARCHIVE: &str =
+    "SELECT sandbox_id, artifact_id, stage, attempt, next_at, body, class FROM archives";
 
 fn archive(row: &Row<'_>) -> SqlResult<ArchiveRow> {
     Ok(ArchiveRow {
@@ -171,16 +172,18 @@ fn archive(row: &Row<'_>) -> SqlResult<ArchiveRow> {
         attempt: row.get(3)?,
         next_at_ms: row.get(4)?,
         body: body(row, 5)?,
+        class: ArchiveClass::of_number(row.get(6)?),
     })
 }
 
 pub(crate) fn put_archive(conn: &Connection, row: &ArchiveRow) -> SqlResult<()> {
     conn.prepare_cached(
-        "INSERT INTO archives (sandbox_id, artifact_id, stage, attempt, next_at, body)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        "INSERT INTO archives (sandbox_id, artifact_id, stage, attempt, next_at, body, class)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT (sandbox_id) DO UPDATE SET
              artifact_id = excluded.artifact_id, stage = excluded.stage,
-             attempt = excluded.attempt, next_at = excluded.next_at, body = excluded.body",
+             attempt = excluded.attempt, next_at = excluded.next_at, body = excluded.body,
+             class = excluded.class",
     )?
     .execute(params![
         row.sandbox_id.to_string(),
@@ -188,7 +191,8 @@ pub(crate) fn put_archive(conn: &Connection, row: &ArchiveRow) -> SqlResult<()> 
         row.stage,
         row.attempt,
         row.next_at_ms,
-        row.body.as_bytes()
+        row.body.as_bytes(),
+        row.class.number()
     ])?;
     Ok(())
 }
@@ -201,15 +205,31 @@ pub(crate) fn get_archive(conn: &Connection, id: &SandboxId) -> SqlResult<Option
 
 pub(crate) fn archives_due(
     conn: &Connection,
+    class: ArchiveClass,
     now_ms: i64,
     limit: usize,
 ) -> SqlResult<Vec<ArchiveRow>> {
     collect(
         conn,
-        &format!("{ARCHIVE} WHERE next_at <= ?1 ORDER BY next_at LIMIT ?2"),
-        params![now_ms, limit as i64],
+        &format!("{ARCHIVE} WHERE class = ?1 AND next_at <= ?2 ORDER BY next_at LIMIT ?3"),
+        params![class.number(), now_ms, limit as i64],
         archive,
     )
+}
+
+pub(crate) fn next_archive_due(conn: &Connection, now_ms: i64) -> SqlResult<Option<i64>> {
+    let mut next = None;
+    for class in ArchiveClass::ALL {
+        // One seek of the index a class.
+        let due: Option<i64> = conn
+            .prepare_cached("SELECT MIN(next_at) FROM archives WHERE class = ?1 AND next_at > ?2")?
+            .query_row(params![class.number(), now_ms], |row| row.get(0))?;
+        next = match (next, due) {
+            (Some(next), Some(due)) => Some(std::cmp::min::<i64>(next, due)),
+            (next, due) => next.or(due),
+        };
+    }
+    Ok(next)
 }
 
 pub(crate) fn archives_of_artifact(

@@ -267,7 +267,7 @@ answers from the record. Survives: a process restart.
 | `templates` | Registered templates as the node holds them, with the document they carried; a registered template's name is its artifact ID | `name` | template pulls | Until evicted |
 | `metadata` | `sequence_floor`, the write probe, `operator_drain` while held | `key` | — | Forever |
 | `node_identity` | The node tag for each node ID, and whether the control plane accepted it | `node_id` | registration | Forever |
-| `archives` | Each paused sandbox's archive: stage, attempt, `next_at` | `sandbox_id`; indexes on `next_at` and `artifact_id` | step records | Until the archive ends |
+| `archives` | Each paused sandbox's archive: stage, attempt, `next_at`, and its class (0 a handoff, 1 any other), by which the due ones are read | `sandbox_id`; indexes on (`class`, `next_at`) and `artifact_id` | step records | Until the archive ends |
 | `memory_encodes` | The encodes of sealed memory still owed, each owned by a pause or a fork source; the **selected result** once an encode finished ([artifacts/encode.md](../artifacts/encode.md#the-selected-result)) | `artifact_id`; unique per pausing `sandbox_id` | step records | Until every projection is installed |
 | `kept_copies` | Checkpoints of committed archives kept as refetchable copies | `artifact_id` (deleted with its artifact row); index on `kept_at` | step records | [lifecycle/archive.md](../lifecycle/archive.md#kept-copy) |
 | `publication_intents` | Publications the node owes, with a phase changed by compare-and-set | `artifact_id`; index on `phase` | publications | Until the publication ends, then `terminal_retention_secs` |

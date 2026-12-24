@@ -14,8 +14,8 @@ mod state;
 pub(crate) mod text;
 
 pub use node_rows::{
-    ArchiveRow, ArtifactRow, CondemnationRow, CustodyCheckpointRow, CustodyRow, EncodeOwner,
-    KeptCopyRow, MemoryEncodeRow, MountAttachmentRow, MountPinRow, MountSessionRow,
+    ArchiveClass, ArchiveRow, ArtifactRow, CondemnationRow, CustodyCheckpointRow, CustodyRow,
+    EncodeOwner, KeptCopyRow, MemoryEncodeRow, MountAttachmentRow, MountPinRow, MountSessionRow,
     NodeIdentityRow, PublicationIntentRow, ReplicaRow, RootfsCutRow, RootfsHeadRow,
     RootfsObjectRow, TemplateRow,
 };

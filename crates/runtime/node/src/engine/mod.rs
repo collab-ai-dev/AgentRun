@@ -17,6 +17,7 @@ mod moves;
 mod revisions;
 mod stock;
 mod unrecorded;
+mod wake;
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -64,6 +65,7 @@ pub(crate) use book::demand_of;
 pub(crate) use journal::{
     advance, applied, begin, decode, failed, in_doubt, next_generation, replay, section,
 };
+pub(crate) use wake::Wake;
 
 use crate::clock::{Clock, SystemClock};
 use crate::error::{EngineError, HaltedSnafu, IoSnafu, Result, StoreSnafu, SubsystemSnafu};
@@ -267,6 +269,8 @@ pub(crate) struct Core<D: Driver> {
     /// The templates whose startup build runs.
     pub(crate) startup_builds: Mutex<AHashSet<String>>,
     pub(crate) jobs: crate::entry::publish::JobTurns,
+    /// The archives' loop.
+    pub(crate) archive_tasks: crate::entry::archive_tasks::ArchiveTasks,
     pub(crate) pulls: crate::entry::pull::Pulls,
     pub(crate) marks: crate::entry::admit::Marks,
     /// The diagnostics store and the offers its writer confirmed; none where it did not open.
@@ -479,6 +483,7 @@ impl<D: Driver + 'static> Engine<D> {
             warm_profiles: Mutex::new(Vec::new()),
             startup_builds: Mutex::new(AHashSet::new()),
             jobs: crate::entry::publish::JobTurns::new(),
+            archive_tasks: crate::entry::archive_tasks::ArchiveTasks::new(),
             pulls: crate::entry::pull::Pulls::new(),
             marks: crate::entry::admit::Marks::new(
                 settings.native_marks.0,
@@ -1111,6 +1116,11 @@ impl<D: Driver + 'static> Core<D> {
         let ended = row
             .as_ref()
             .is_some_and(|row| row.draft().state == NodeState::Ended);
+        // A paused sandbox may have an archive under way, which ends with it.
+        let archived = ended
+            && self.store.row(&sandbox).is_some_and(|entry| {
+                matches!(entry.state, NodeState::Paused | NodeState::Archiving)
+            });
         kp::before_commit(operation);
         let written = self.store.shard_for(&sandbox).write(use_, |txn| {
             if let Some(intent) = intent {
@@ -1130,6 +1140,9 @@ impl<D: Driver + 'static> Core<D> {
         match written {
             Ok(entry) => {
                 kp::after_commit(operation);
+                if archived {
+                    self.archive_tasks.wake.notify(sandbox);
+                }
                 Ok(entry)
             }
             Err(error) => {

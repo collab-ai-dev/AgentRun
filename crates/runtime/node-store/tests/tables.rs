@@ -7,7 +7,7 @@ mod common;
 use agentrun_error::{ErrorExt, InternalCode, StatusCode};
 use agentrun_identity::{ExecutionId, NodeId, NodeTag, Tenancy, Uuid};
 use agentrun_node_store::{
-    ArchiveRow, ArtifactRow, BodyCodec, CancelEnd, CancelRecord, CondemnationRow,
+    ArchiveClass, ArchiveRow, ArtifactRow, BodyCodec, CancelEnd, CancelRecord, CondemnationRow,
     CustodyCheckpointRow, CustodyRow, EncodeOwner, JsonBody, KeptCopyRow, MemoryEncodeRow,
     MountAttachmentRow, MountPinRow, MountSessionRow, NativeAdmission, NativeMarks,
     NetworkResource, NetworkState, NodeIdentityRow, NodeState, OperationKind, PreparedRow,
@@ -292,6 +292,7 @@ fn every_node_table_round_trips() {
         attempt: 2,
         next_at_ms: 100,
         body: body(json!({"attempt_id": "a"})),
+        class: ArchiveClass::Archive,
     };
     let encode = MemoryEncodeRow {
         artifact_id: checkpoint,
@@ -416,8 +417,12 @@ fn every_node_table_round_trips() {
             assert_eq!(view.identity(&node_id)?, Some(node_identity.clone()));
             assert_eq!(view.identities()?, vec![node_identity.clone()]);
             assert_eq!(view.archive(&sandbox)?, Some(archive.clone()));
-            assert_eq!(view.archives_due(100, 10)?, vec![archive.clone()]);
-            assert!(view.archives_due(99, 10)?.is_empty());
+            let due = |class, now| view.archives_due(class, now, 10);
+            assert_eq!(due(ArchiveClass::Archive, 100)?, vec![archive.clone()]);
+            assert!(due(ArchiveClass::Archive, 99)?.is_empty());
+            assert!(due(ArchiveClass::Handoff, 100)?.is_empty(), "its class");
+            assert_eq!(view.next_archive_due(99)?, Some(100));
+            assert_eq!(view.next_archive_due(100)?, None);
             assert_eq!(
                 view.archives_of_artifact(&checkpoint)?,
                 vec![archive.clone()]
@@ -625,6 +630,7 @@ fn a_host_reboot_forgets_every_sandbox_record_and_keeps_what_the_node_owns() {
                     attempt: 0,
                     next_at_ms: 0,
                     body: JsonBody::empty(),
+                    class: ArchiveClass::Archive,
                 })?;
                 txn.put_memory_encode(&MemoryEncodeRow {
                     artifact_id: checkpoint,

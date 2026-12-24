@@ -321,6 +321,7 @@ impl<D: Driver + 'static> Engine<D> {
             .write(WriterUse::StepRecords, |txn| txn.put_archive(&row))
             .context(StoreSnafu)?;
         kp::after_commit(&mutation.operation_id);
+        core.archive_tasks.sealed(&row, core.now_ms());
         Ok(self.view(entry))
     }
 

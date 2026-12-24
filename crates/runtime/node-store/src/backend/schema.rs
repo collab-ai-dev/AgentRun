@@ -116,9 +116,10 @@ CREATE TABLE archives (
     stage TEXT NOT NULL,
     attempt INTEGER NOT NULL,
     next_at INTEGER NOT NULL,
-    body BLOB NOT NULL
+    body BLOB NOT NULL,
+    class INTEGER NOT NULL
 );
-CREATE INDEX archives_next_at ON archives (next_at);
+CREATE INDEX archives_class_next_at ON archives (class, next_at);
 CREATE INDEX archives_artifact ON archives (artifact_id);
 
 CREATE TABLE memory_encodes (
