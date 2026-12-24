@@ -19,6 +19,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use agentrun_domain::{SourceUrl, fetch_host};
 use agentrun_internal_api::models as internal;
 use agentrun_node::subsystems::RemoteChannel;
 use agentrun_node_api::toolkits::{BuiltToolkit, ToolkitBuilder};
@@ -143,67 +144,6 @@ pub fn directory_tar(
     builder
         .into_inner()
         .map_err(|error| format!("the source's stream: {error}"))
-}
-
-/// The source's URL as a build reads it: its scheme, host, port and path.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SourceUrl {
-    /// `http`, `https` or `s3`.
-    pub scheme: String,
-    /// The host (for `s3`, the bucket).
-    pub host: String,
-    /// The port named, if any.
-    pub port: Option<u16>,
-    /// The path, `/` first.
-    pub path: String,
-}
-
-impl SourceUrl {
-    /// Parses `url`; a query or a fragment is dropped (no record keeps either).
-    pub fn parse(url: &str) -> Result<SourceUrl, String> {
-        let (scheme, rest) = url
-            .split_once("://")
-            .ok_or_else(|| "the source is no absolute URL".to_owned())?;
-        let scheme = scheme.to_ascii_lowercase();
-        if !matches!(scheme.as_str(), "http" | "https" | "s3") {
-            return Err(format!("a source of scheme {scheme} is not fetched"));
-        }
-        let rest = rest.split(['?', '#']).next().unwrap_or_default();
-        let (authority, path) = match rest.find('/') {
-            Some(at) => (&rest[..at], &rest[at..]),
-            None => (rest, "/"),
-        };
-        if authority.contains('@') {
-            return Err("a source URL names no user".to_owned());
-        }
-        let (host, port) = match authority.rsplit_once(':') {
-            Some((host, port)) if !host.ends_with(']') || authority.starts_with('[') => {
-                let port = port
-                    .parse::<u16>()
-                    .map_err(|_| format!("{port:?} is no port"))?;
-                (host, Some(port))
-            }
-            _ => (authority, None),
-        };
-        let host = host.trim_start_matches('[').trim_end_matches(']');
-        if host.is_empty() {
-            return Err("the source names no host".to_owned());
-        }
-        Ok(SourceUrl {
-            scheme,
-            host: host.to_ascii_lowercase(),
-            port,
-            path: path.to_owned(),
-        })
-    }
-
-    /// The last segment of the path: the name a single file takes in the image.
-    pub fn file_name(&self) -> Option<&str> {
-        self.path
-            .rsplit('/')
-            .next()
-            .filter(|name| !name.is_empty() && *name != "." && *name != "..")
-    }
 }
 
 /// Whether the build's allow list names `host` (a name or an address, case aside).
@@ -388,24 +328,16 @@ impl ToolkitBuilder for DaemonToolkitBuilder {
         request: &internal::NodeToolkitBuildRequest,
         deadline: Instant,
     ) -> Result<BuiltToolkit, String> {
-        let url = SourceUrl::parse(&request.source.url)?;
-        if !host_allowed(&url.host, &request.allowed_hosts) {
-            return Err(format!("the source's host {} is not allowed", url.host));
-        }
-        if let Some(endpoint) = &request.source.endpoint {
-            let endpoint = SourceUrl::parse(endpoint)?;
-            if !host_allowed(&endpoint.host, &request.allowed_hosts) {
-                return Err(format!(
-                    "the source's endpoint {} is not allowed",
-                    endpoint.host
-                ));
-            }
+        let server = server_of(&request.source)?;
+        if !host_allowed(&server.host, &request.allowed_hosts) {
+            return Err(format!("the source's host {} is not allowed", server.host));
         }
         let bytes = if request.format == internal::NodeToolkitFormat::Directory {
             self.fetch.fetch_directory(&request.source, deadline)?
         } else {
             self.fetch.fetch(&request.source, deadline)?
         };
+        let url = SourceUrl::parse(&request.source.url).map_err(|error| error.to_string())?;
         let name = url.file_name().unwrap_or("toolkit");
         let stream = tar_of(bytes, request.format, request.extract, name)?;
         let work = self
@@ -478,10 +410,7 @@ pub struct HttpSourceFetch;
 
 /// Checks that `host` resolves only to addresses a build reaches.
 fn check_reachable(url: &SourceUrl) -> Result<(), String> {
-    let port = url
-        .port
-        .unwrap_or(if url.scheme == "http" { 80 } else { 443 });
-    let addresses: Vec<_> = (url.host.as_str(), port)
+    let addresses: Vec<_> = (url.host.as_str(), url.port.unwrap_or(443))
         .to_socket_addrs()
         .map_err(|error| format!("{} does not resolve: {error}", url.host))?
         .collect();
@@ -498,11 +427,13 @@ fn check_reachable(url: &SourceUrl) -> Result<(), String> {
     Ok(())
 }
 
+/// The server a source is read from.
+fn server_of(source: &internal::NodeToolkitSource) -> Result<SourceUrl, String> {
+    fetch_host(&source.url, source.endpoint.as_deref()).map_err(|error| error.to_string())
+}
+
 /// The signer of a source that carries a key.
-fn signer_of(
-    source: &internal::NodeToolkitSource,
-    https: bool,
-) -> Option<agentrun_origin::SigV4Authorizer> {
+fn signer_of(source: &internal::NodeToolkitSource) -> Option<agentrun_origin::SigV4Authorizer> {
     source.access_key_id.as_ref().map(|key| {
         agentrun_origin::SigV4Authorizer::new(
             Arc::new(agentrun_origin::Credentials::new(
@@ -512,7 +443,7 @@ fn signer_of(
                 None,
             )),
             source.region.as_deref().unwrap_or("us-east-1"),
-            https,
+            true,
         )
     })
 }
@@ -577,30 +508,19 @@ impl SourceFetch for HttpSourceFetch {
         source: &internal::NodeToolkitSource,
         deadline: Instant,
     ) -> Result<Vec<u8>, String> {
-        let url = SourceUrl::parse(&source.url)?;
-        let target = match url.scheme.as_str() {
-            "s3" => {
-                let endpoint = source
-                    .endpoint
-                    .as_deref()
-                    .ok_or_else(|| "an s3 source names its endpoint".to_owned())?;
-                format!(
-                    "{}/{}{}",
-                    endpoint.trim_end_matches('/'),
-                    url.host,
-                    url.path
-                )
-            }
-            _ => source
-                .url
-                .split(['?', '#'])
-                .next()
-                .unwrap_or_default()
-                .to_owned(),
+        check_reachable(&server_of(source)?)?;
+        let url = SourceUrl::parse(&source.url).map_err(|error| error.to_string())?;
+        let target = match &source.endpoint {
+            Some(endpoint) => format!(
+                "{}/{}{}",
+                endpoint.trim_end_matches('/'),
+                url.host,
+                url.path
+            ),
+            // With its query: the key of a presigned URL is in it.
+            None => source.url.split('#').next().unwrap_or_default().to_owned(),
         };
-        let reached = SourceUrl::parse(&target)?;
-        check_reachable(&reached)?;
-        let signer = signer_of(source, reached.scheme == "https");
+        let signer = signer_of(source);
         let (runtime, client) = client()?;
         runtime.block_on(get(
             &client,
@@ -616,19 +536,13 @@ impl SourceFetch for HttpSourceFetch {
         source: &internal::NodeToolkitSource,
         deadline: Instant,
     ) -> Result<Vec<u8>, String> {
-        let url = SourceUrl::parse(&source.url)?;
-        if url.scheme != "s3" {
-            return Err("a directory source is an s3:// prefix".to_owned());
-        }
-        let endpoint = source
-            .endpoint
-            .as_deref()
-            .ok_or_else(|| "an s3 source names its endpoint".to_owned())?
-            .trim_end_matches('/')
-            .to_owned();
-        let reached = SourceUrl::parse(&endpoint)?;
-        check_reachable(&reached)?;
-        let signer = signer_of(source, reached.scheme == "https");
+        check_reachable(&server_of(source)?)?;
+        let url = SourceUrl::parse(&source.url).map_err(|error| error.to_string())?;
+        let Some(endpoint) = &source.endpoint else {
+            return Err("a directory source is a prefix of a bucket".to_owned());
+        };
+        let endpoint = endpoint.trim_end_matches('/').to_owned();
+        let signer = signer_of(source);
         let prefix = url.path.trim_start_matches('/').to_owned();
         let bucket = agentrun_origin::sigv4::uri_encode(&url.host, true);
         let (runtime, client) = client()?;

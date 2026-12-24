@@ -2401,18 +2401,6 @@ pub fn worker_resends(error: &ApiError) -> bool {
         )
 }
 
-/// The host of a source URL (`scheme://[user@]host[:port]/...`), lowercase.
-pub fn source_host(url: &str) -> Option<String> {
-    let (_, rest) = url.split_once("://")?;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let host = match host_port.strip_prefix('[') {
-        Some(v6) => v6.split_once(']')?.0,
-        None => host_port.split(':').next()?,
-    };
-    (!host.is_empty()).then(|| host.to_ascii_lowercase())
-}
-
 impl ApiService {
     /// `POST /v1/toolkits`: takes the source's key out of the request first, checks the
     /// source's hosts against the cell's allow list, records the build operation with the
@@ -2441,17 +2429,23 @@ impl ApiService {
         let kept = keyless(&request);
         let invalid = |m: String| ApiError::refused(PublicCode::InvalidRequest, m);
         let catalog = crate::resources::toolkit_catalog(&self.store).await?;
-        for (what, url) in std::iter::once(("url", Some(&secret.url)))
-            .chain(std::iter::once(("endpoint", secret.endpoint.as_ref())))
+        let server = agentrun_domain::fetch_host(&secret.url, secret.endpoint.as_deref())
+            .map_err(|error| invalid(error.to_string()))?;
+        if !catalog
+            .hosts
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(&server.host))
         {
-            let Some(url) = url else { continue };
-            let host = source_host(url)
-                .ok_or_else(|| invalid(format!("the source's {what} names no host")))?;
-            if !catalog.hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
-                return Err(invalid(format!(
-                    "the source's host {host} is not on the cell's allow list"
-                )));
-            }
+            return Err(invalid(format!(
+                "the source's host {} is not on the cell's allow list",
+                server.host
+            )));
+        }
+        if request.format == public::ToolkitFormat::Directory && secret.endpoint.is_none() {
+            return Err(invalid(
+                "a directory source is a prefix of a bucket: an s3 URL with its endpoint"
+                    .to_owned(),
+            ));
         }
         let operation = OperationId::mutation(caller.tenant, "toolkits", key.as_str());
         let digest = digest_of(DigestRoute::ToolkitsCreate, &kept)?;

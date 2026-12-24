@@ -7,26 +7,6 @@ use agentrun_internal_api::models as internal;
 use super::*;
 
 #[test]
-fn a_source_url_names_its_scheme_host_port_and_path_and_no_query() {
-    let url = SourceUrl::parse("HTTPS://Tools.Example:8443/kits/tool.tar.gz?X-Amz-Signature=s#f")
-        .unwrap();
-    assert_eq!(url.scheme, "https");
-    assert_eq!(url.host, "tools.example");
-    assert_eq!(url.port, Some(8443));
-    assert_eq!(url.path, "/kits/tool.tar.gz");
-    assert_eq!(url.file_name(), Some("tool.tar.gz"));
-    let bucket = SourceUrl::parse("s3://bucket/a/b.tar").unwrap();
-    assert_eq!(
-        (bucket.host.as_str(), bucket.path.as_str()),
-        ("bucket", "/a/b.tar")
-    );
-    assert!(SourceUrl::parse("ftp://x/y").is_err());
-    assert!(SourceUrl::parse("https://user@host/x").is_err());
-    assert!(SourceUrl::parse("no-scheme").is_err());
-    assert!(SourceUrl::parse("https://[::1]:443/x").unwrap().host == "::1");
-}
-
-#[test]
 fn only_allowed_hosts_and_reachable_addresses_are_fetched() {
     let allowed = vec!["tools.example".to_owned()];
     assert!(host_allowed("TOOLS.example", &allowed));
@@ -173,11 +153,21 @@ fn a_build_runs_the_child_over_the_stream_and_keeps_the_image() {
         store: None,
     };
     let deadline = Instant::now() + Duration::from_secs(30);
-    // A host off the allow list is refused before any fetch.
-    let refused = builder
-        .build(&request("https://elsewhere.example/kit.tar"), deadline)
-        .unwrap_err();
-    assert!(refused.contains("not allowed"), "{refused}");
+    // A host off the allow list is refused before any fetch, and so is an allowed one without
+    // TLS and a bucket whose name is on the list.
+    let mut bucket = request("s3://tools.example/kit.tar");
+    bucket.source.endpoint = Some("https://s3.example".to_owned());
+    for (asked, why) in [
+        (request("https://elsewhere.example/kit.tar"), "not allowed"),
+        (
+            request("http://tools.example/kit.tar"),
+            "neither https nor s3",
+        ),
+        (bucket, "s3.example is not allowed"),
+    ] {
+        let refused = builder.build(&asked, deadline).unwrap_err();
+        assert!(refused.contains(why), "{refused}");
+    }
     // The image is built and kept; this node has no durable origin to store it in.
     let failed = builder
         .build(&request("https://tools.example/kit.tar"), deadline)

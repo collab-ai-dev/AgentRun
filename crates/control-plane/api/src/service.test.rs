@@ -141,21 +141,6 @@ fn a_toolkit_request_s_identity_holds_no_key_and_no_query() {
     }
 }
 
-#[test]
-fn a_source_s_host_is_its_authority_without_user_or_port() {
-    assert_eq!(
-        source_host("https://u:p@Tools.Example.com:8443/a?b").as_deref(),
-        Some("tools.example.com")
-    );
-    assert_eq!(source_host("s3://bucket/key").as_deref(), Some("bucket"));
-    assert_eq!(
-        source_host("http://[2001:db8::1]:80/x").as_deref(),
-        Some("2001:db8::1")
-    );
-    assert_eq!(source_host("no-scheme/x"), None);
-    assert_eq!(source_host("https:///x"), None);
-}
-
 fn code_of<T: std::fmt::Debug>(result: Result<T>) -> agentrun_error::PublicCode {
     result
         .unwrap_err()

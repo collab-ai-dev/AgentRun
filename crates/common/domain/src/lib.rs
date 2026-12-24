@@ -21,6 +21,7 @@ mod placement;
 mod shape;
 mod template;
 mod text;
+mod toolkit;
 mod warm;
 
 #[cfg(test)]
@@ -51,6 +52,7 @@ pub use template::{
     LOCAL_TEMPLATE_NAME_MAX_BYTES, LocalTemplateName, RegisteredPin, TEMPLATE_REF_MAX_BYTES,
     TemplatePin,
 };
+pub use toolkit::{SourceScheme, SourceUrl, fetch_host};
 pub use warm::{
     RunningWarmKey, StartDigest, WARM_KEY_MAX_BYTES, WARM_PROFILE_ID_MAX_BYTES, WarmKey,
     WarmKeyForm, WarmProfileId, WarmScope, WarmSource,

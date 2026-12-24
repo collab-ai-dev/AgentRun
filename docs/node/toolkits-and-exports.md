@@ -40,7 +40,7 @@ which the store erases when the operation ends), sends the build with the key to
 the plan keeps the sealed source, a send that gets no answer or a retryable refusal is answered `202` too: the
 settlement worker sends the build again.
 
-2. The node's control process fetches the source into a sealed memory file, at most 64 MiB, resolving the host
+2. The node's control process finds the source's one host by the function the API used, refuses it unless the build's allow list names it, and fetches the source into a sealed memory file, at most 64 MiB, resolving the host
 through a resolver that answers no denied address, refusing a denied address literal, following no redirect,
 and signing an S3 request with SigV4. An S3 prefix is listed and written as a tar stream, each object mode 0644.
 

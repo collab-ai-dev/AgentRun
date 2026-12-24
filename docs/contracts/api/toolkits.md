@@ -17,4 +17,12 @@
 
 **The source key is taken out of the request before anything else reads it**, reaches the building node, and no record keeps it or the
 URL's query in the clear: where the cell holds toolkit seal keys, the build's operation keeps the whole source sealed, for the admin worker
-to send the build again, until the operation ends. The source's host must be on the operator's allow list. A tenant holds at most 5 toolkits; an image is at most 20 MiB.
+to send the build again, until the operation ends. The source is read over TLS from one host, which must be on the operator's allow list:
+
+| Source | Host | Refused with `400` |
+|---|---|---|
+| `https://host[:port]/path?query` | `host` | A user in the address; an `endpoint` beside it |
+| `s3://bucket/key` or, for the format `directory`, `s3://bucket/prefix/` | The host of `endpoint`, an `https://` URL | No endpoint; an endpoint with a user, a path or a query |
+| Anything else, `http://` too | | Always |
+
+The name of a bucket is no host, so it is never put on the list. A tenant holds at most 5 toolkits; an image is at most 20 MiB.
