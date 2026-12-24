@@ -50,8 +50,8 @@ pub trait Placer: Send + Sync + std::fmt::Debug + 'static {
     /// Whether the engine can run a round: it turned lately and one admitted node is live.
     fn is_ready(&self) -> bool;
 
-    /// Installs a tenant's fairness terms.
-    fn set_terms(&self, tenant: TenantId, terms: TenantTerms) -> Result<()>;
+    /// Installs the fairness terms of tenants: all of them, or none where one is refused.
+    fn set_terms(&self, terms: &[(TenantId, TenantTerms)]) -> Result<()>;
 
     /// Reserves one idle sandbox of `key` for the take of `operation`, at the best node that
     /// holds one and is not among `asked`; none where the step reads no facts. No other take is
@@ -221,13 +221,23 @@ impl<D: NodeDialer> Placer for WorkerPlacer<D> {
         self.worker.range_inventories()
     }
 
-    fn set_terms(&self, tenant: TenantId, terms: TenantTerms) -> Result<()> {
-        self.worker
-            .set_terms(tenant, terms)
-            .map_err(|source| ApiError::Placement {
-                source,
-                location: snafu::location!(),
-            })
+    fn set_terms(&self, terms: &[(TenantId, TenantTerms)]) -> Result<()> {
+        // The worker refuses terms that do not validate and nothing else: checked first, none is
+        // refused halfway.
+        for (tenant, terms) in terms {
+            terms
+                .validate()
+                .map_err(|error| ApiError::config(format!("the terms of {tenant}: {error}")))?;
+        }
+        for (tenant, terms) in terms {
+            self.worker
+                .set_terms(*tenant, *terms)
+                .map_err(|source| ApiError::Placement {
+                    source,
+                    location: snafu::location!(),
+                })?;
+        }
+        Ok(())
     }
 }
 
@@ -249,7 +259,7 @@ impl Placer for NoPlacement {
         false
     }
 
-    fn set_terms(&self, _tenant: TenantId, _terms: TenantTerms) -> Result<()> {
+    fn set_terms(&self, _terms: &[(TenantId, TenantTerms)]) -> Result<()> {
         Ok(())
     }
 }

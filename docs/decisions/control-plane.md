@@ -69,7 +69,7 @@ that the record names as its home; this page holds the reasons only.
 | Field | Record |
 |---|---|
 | Problem | A cell must keep creating while its store or Redis is away, including across a replica restart. |
-| Baseline | A replica takes the store's answers when they arrive within 10 s (design goal, not measured); otherwise it starts from its own boot snapshot file (tenants, policies, node registry), which it refreshes every 60 s. Redis connects in the background. A policy snapshot is replaced only by a strictly higher revision and never expires. A reload installs all of a new configuration or none of it. Home: [control-plane/api-servers.md](../control-plane/api-servers.md#boot). |
+| Baseline | A replica takes the store's answers when they arrive within 10 s (design goal, not measured); otherwise it starts from its own boot snapshot file (tenants, policies, node registry), which it refreshes every 60 s. Redis connects in the background. A policy snapshot is replaced only by a strictly higher revision and never expires; a boot file older than a day admits reads and kills only. A reload installs all of a new configuration or none of it, and what it changes of the policies is sent to the store in the background until the store has taken it. Home: [control-plane/api-servers.md](../control-plane/api-servers.md#boot). |
 | Alternatives | Failing the start on the first dependency error: a store outage would then stop every restarted replica. One replica reading another's file: shared state between replicas. |
 | Cost | One file and two conditional reads every 60 s. |
 | Failure | A replica that starts from its file serves the last policy it saw. A revoked token is honored until the next snapshot. |

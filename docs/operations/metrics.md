@@ -111,6 +111,8 @@ caches (`cache_*{cache}`, `sparse` or `hydration`) and the replica rounds.
 |---|---|
 | `agentrun_list_nodes_unreached_total`, `agentrun_list_anchors_unread_total` | Nodes a list did not reach and anchors it did not read: the only sign that a list (an E2B one included) was partial |
 | `agentrun_policy_snapshot_age_seconds` | Age of the tenant policy snapshot a replica serves from: how long ago the store last answered it or said that nothing is newer; a replica that booted from its boot snapshot starts at the file's age |
+| `agentrun_policies_unpushed` | Configured tenants whose policy the store has neither taken nor refused yet |
+| `agentrun_policies_stale` | Configured tenants whose file states an older credential epoch than the store holds; their tokens are refused on this replica |
 | `agentrun_template_reads_total{source}` (`catalog`, `store`), `agentrun_warm_refill_total` | Template versions read for creates, by where the read was answered; refills a take started |
 | `agentrun_api_rate_limit_requests_total{group,mode,decision}` | Rate limiter checks (`allowed`, `limited`) ([contracts/api/README.md](../contracts/api/README.md#rate-limits)) |
 | `agentrun_placement_node_evidence_total{kind}` (`fault`, `busy`, `success`), `agentrun_placement_degraded_nodes`, `agentrun_placement_tripped_nodes`, `agentrun_placement_fault_subjects` | The fault board; its census walks the shards only while the board is not empty ([control-plane/scheduling.md](../control-plane/scheduling.md#fault-scores-and-refusal-memory)) |

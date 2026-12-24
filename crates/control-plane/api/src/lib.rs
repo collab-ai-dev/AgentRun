@@ -14,12 +14,15 @@
 //! - Every native operation, shared by the native routes and the E2B facade, is in [`service`];
 //!   the store-backed tenant resources in [`resources`].
 //! - The routers are [`routes`]; the facade's backend is [`facade`].
-//! - `ApiServer` (boot, tasks, readiness and `Reload`) is [`server`].
+//! - `ApiServer` (boot, readiness and `Reload`) is [`server`] and its background tasks [`tasks`];
+//!   the file it starts from while the store is away is [`boot`], and what it owes the store of its
+//!   configuration [`push`].
 
 #![forbid(unsafe_code)]
 
 pub mod answer;
 pub mod auth;
+pub mod boot;
 pub mod catalog;
 pub mod clock;
 pub mod config;
@@ -38,6 +41,7 @@ pub mod nodes;
 pub mod owner;
 pub mod placement;
 pub mod policy;
+pub mod push;
 pub mod quota;
 pub mod rate;
 pub mod resources;
@@ -46,6 +50,7 @@ pub mod server;
 pub mod service;
 pub mod store;
 pub mod targets;
+pub mod tasks;
 pub mod tickets;
 pub mod tools;
 pub mod transport;

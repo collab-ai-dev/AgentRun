@@ -702,6 +702,7 @@ pub struct FakePlacer {
     script: Mutex<VecDeque<Script>>,
     pub requests: Mutex<Vec<PlaceRequest>>,
     pub terms: Mutex<Vec<(TenantId, TenantTerms)>>,
+    pub refuse_terms: AtomicBool,
     /// What each node's live stream states of its operator's drain.
     pub drains: Mutex<BTreeMap<NodeKey, bool>>,
     /// What the placement step states of each node; every node, with room, unless a test says
@@ -834,8 +835,11 @@ impl Placer for FakePlacer {
         self.ready.load(Ordering::SeqCst)
     }
 
-    fn set_terms(&self, tenant: TenantId, terms: TenantTerms) -> agentrun_cp_api::Result<()> {
-        self.terms.lock().push((tenant, terms));
+    fn set_terms(&self, terms: &[(TenantId, TenantTerms)]) -> agentrun_cp_api::Result<()> {
+        if self.refuse_terms.load(Ordering::SeqCst) {
+            return Err(agentrun_cp_api::ApiError::config("the terms are refused"));
+        }
+        self.terms.lock().extend_from_slice(terms);
         Ok(())
     }
 
@@ -1011,6 +1015,15 @@ impl Cell {
     }
 
     pub async fn with(store: Router, extra_tenant: &str) -> Cell {
+        Self::with_secrets(store, extra_tenant, |_| {}).await
+    }
+
+    /// A cell with more tenants, whose secrets `more` puts.
+    pub async fn with_secrets(
+        store: Router,
+        extra_tenant: &str,
+        more: impl FnOnce(&MapSecrets),
+    ) -> Cell {
         let dir = tempfile::tempdir().unwrap();
         stage_tools(&store).await;
         let nodes = vec![
@@ -1047,12 +1060,14 @@ impl Cell {
                 node.control_token.clone(),
             );
         }
+        more(&secrets);
         let placer = Arc::new(FakePlacer {
             ready: AtomicBool::new(true),
             nodes: nodes.clone(),
             script: Mutex::new(VecDeque::new()),
             requests: Mutex::new(Vec::new()),
             terms: Mutex::new(Vec::new()),
+            refuse_terms: AtomicBool::new(false),
             drains: Mutex::new(BTreeMap::new()),
             facts: Mutex::new(nodes.iter().map(|node| stated(node, 1 << 20)).collect()),
             board: FaultBoard::new(),

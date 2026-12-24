@@ -1,17 +1,19 @@
 //! `ApiServer`: one replica, composed from its configuration.
 //!
-//! **Boot.** Read every secret; within `boot_store_deadline_ms` register each configured tenant
-//! with the store, upsert its policy, read the policy snapshot and the node registry back, and write
-//! those answers to the boot snapshot file. When the store does not answer in time, read the same
-//! answers from the file; a configured tenant the file does not name waits for the store. With no
-//! file the replica does not start.
+//! **Boot.** Read every secret; within `boot_store_deadline_ms` read the policy snapshot, the node
+//! registry and the tools releases from the store, register each configured tenant, and send the
+//! policies that differ from the ones it holds. When the store does not answer in time, take the
+//! same answers from the boot snapshot file; a configured tenant the file does not name waits for
+//! the store. With no file the replica does not start.
 //!
 //! **Reload.** On `SIGHUP` the replica reads its configuration and secrets again and installs all
 //! of it or none of it: added tenants (registered first), new fairness terms, new credential
-//! tables, rate limits, node admissions, the store token and the toolkit seal keys. A reload that changes another
-//! setting, removes a tenant, names a secret it cannot read, adds a tenant the store does not
-//! register, or carries terms the engine refuses is refused whole and the running tables stay. A
-//! tenant that waits for the store never fails a reload.
+//! tables, rate limits, node admissions, the store token and the toolkit seal keys. Only a tenant
+//! the file adds makes a reload wait for the store: a revocation acts at once, and the changed
+//! policies follow in the background. A reload that changes another setting, removes a tenant,
+//! names a secret it cannot read, adds a tenant the store does not register, or states a tenant's
+//! authority older than the store's is refused whole and the running tables stay. A tenant that
+//! waits for the store never fails a reload.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -29,9 +31,9 @@ use agentrun_scheduling::{Share, TenantTerms, Weight};
 use ahash::{AHashMap, AHashSet};
 use axum::Router;
 use parking_lot::Mutex;
-use serde_json::{Value, json};
 
 use crate::auth::{Auth, Tables};
+use crate::boot::{BootSnapshot, KeptSnapshot};
 use crate::catalog::Catalog;
 use crate::clock::Clock;
 use crate::config::{MigrationSection, ServerConfig, TenantSection};
@@ -45,12 +47,14 @@ use crate::nodes::{NodeAdmissions, NodeClient, NodeTable};
 use crate::owner::OwnerResolution;
 use crate::placement::Placer;
 use crate::policy::PolicyHolder;
+use crate::push::{AT_ONCE, PolicyPush, Wanted, each, goes_back};
 use crate::quota::QuotaGate;
 use crate::rate::TenantRate;
 use crate::resources::Resources;
 use crate::routes::{Shared, State};
 use crate::service::{ApiService, ListSettings};
 use crate::store::StoreClient;
+use crate::tasks::Tasks;
 use crate::tickets::TicketIssue;
 use crate::tools::ToolsCatalog;
 use crate::transport::PeerTransport;
@@ -60,6 +64,13 @@ pub const POLICY_REFRESH: Duration = Duration::from_secs(5);
 
 /// How often the node registry is read.
 pub const NODES_REFRESH: Duration = Duration::from_secs(1);
+
+/// How often the tools releases are read.
+pub const TOOLS_REFRESH: Duration = Duration::from_secs(5);
+
+/// The pauses between tries to register the tenants that wait for the store: the first and the
+/// longest.
+const REGISTER_PAUSES: (Duration, Duration) = (Duration::from_secs(5), Duration::from_secs(60));
 
 /// Placement uses a node's facts for at most this long.
 pub const PLACEMENT_MAX_STALENESS_SECS: u64 = 15;
@@ -351,7 +362,7 @@ pub fn policy_of(section: &TenantSection, tenant: TenantId, now_ms: u64) -> inte
         rootfs: section.rootfs.clone(),
         virt: section.virt.0,
         replica_period_secs: section.replica_period_secs,
-        config_revision: None,
+        config_revision: section.config_revision,
         updated_at: i64::try_from(now_ms).unwrap_or(i64::MAX),
     }
 }
@@ -373,93 +384,82 @@ pub fn terms_of(section: &TenantSection) -> Result<TenantTerms> {
     .map_err(refused)
 }
 
-/// What a boot snapshot file holds: the store's answers at its last refresh.
-#[derive(Clone, Debug, PartialEq)]
-pub struct BootSnapshot {
-    /// The registered tenants.
-    pub tenants: Vec<internal::TenantRecord>,
-    /// The policy snapshot.
-    pub policies: internal::TenantPolicySnapshot,
-    /// The node registry.
-    pub nodes: internal::NodeRegistrySnapshot,
+/// The policies a configuration states for its registered tenants.
+fn wanted_of(
+    config: &ServerConfig,
+    ids: &BTreeMap<String, TenantId>,
+) -> BTreeMap<TenantId, Wanted> {
+    config
+        .tenants
+        .iter()
+        .filter_map(|section| {
+            let tenant = *ids.get(&section.name)?;
+            let wanted = Wanted {
+                name: section.name.clone(),
+                policy: policy_of(section, tenant, 0),
+            };
+            Some((tenant, wanted))
+        })
+        .collect()
 }
 
-impl BootSnapshot {
-    /// Writes the snapshot to `path` by one rename.
-    pub fn write(&self, path: &Path) -> Result<()> {
-        let body = json!({
-            "tenants": self.tenants,
-            "policies": self.policies,
-            "nodes": self.nodes,
-        });
-        let file_error = |error| ApiError::File {
-            what: path.display().to_string(),
-            error,
-            location: snafu::location!(),
-        };
-        let bytes = serde_json::to_vec(&body).map_err(|error| ApiError::Encode {
-            what: "boot snapshot",
-            error,
-            location: snafu::location!(),
-        })?;
-        let temporary = path.with_extension("tmp");
-        std::fs::write(&temporary, bytes).map_err(file_error)?;
-        std::fs::rename(&temporary, path).map_err(file_error)
-    }
+/// Each registered tenant's fairness terms, checked.
+fn all_terms(
+    config: &ServerConfig,
+    ids: &BTreeMap<String, TenantId>,
+) -> Result<Vec<(TenantId, TenantTerms)>> {
+    config
+        .tenants
+        .iter()
+        .filter_map(|section| Some((*ids.get(&section.name)?, section)))
+        .map(|(tenant, section)| Ok((tenant, terms_of(section)?)))
+        .collect()
+}
 
-    /// How long ago the snapshot at `path` was written; zero where the file system does not say,
-    /// or says it is yet to come.
-    fn age(path: &Path) -> Duration {
-        std::fs::metadata(path)
-            .and_then(|file| file.modified())
-            .ok()
-            .and_then(|written| written.elapsed().ok())
-            .unwrap_or_default()
-    }
+/// Registers the tenants `names`, [`AT_ONCE`] at a time.
+async fn register_all(
+    store: &Arc<StoreClient>,
+    names: Vec<String>,
+) -> Vec<(String, Result<TenantId>)> {
+    each(names, AT_ONCE, |name| {
+        let store = Arc::clone(store);
+        async move {
+            let id = store.register_tenant(&name).await.and_then(|record| {
+                TenantId::parse(&record.tenant_id)
+                    .map_err(|e| ApiError::config(format!("the store drew a bad tenant ID: {e}")))
+            });
+            (name, id)
+        }
+    })
+    .await
+}
 
-    /// Reads the snapshot at `path`; `None` when there is no file.
-    pub fn read(path: &Path) -> Result<Option<Self>> {
-        let bytes = match std::fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(ApiError::File {
-                    what: path.display().to_string(),
-                    error,
-                    location: snafu::location!(),
-                });
-            }
-        };
-        let refuse =
-            |why: String| ApiError::config(format!("the boot snapshot {}: {why}", path.display()));
-        let mut value: Value = serde_json::from_slice(&bytes).map_err(|e| refuse(e.to_string()))?;
-        let mut take = |name: &str| value.get_mut(name).map(Value::take).unwrap_or(Value::Null);
-        let tenants = match take("tenants") {
-            Value::Array(items) => items
-                .into_iter()
-                .map(agentrun_internal_api::boundary::from_value::<internal::TenantRecord>)
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|e| refuse(e.to_string()))?,
-            _ => return Err(refuse("no tenants".to_owned())),
-        };
-        let policies = agentrun_internal_api::boundary::from_value(take("policies"))
-            .map_err(|e| refuse(e.to_string()))?;
-        let nodes = agentrun_internal_api::boundary::from_value(take("nodes"))
-            .map_err(|e| refuse(e.to_string()))?;
-        Ok(Some(BootSnapshot {
-            tenants,
-            policies,
-            nodes,
-        }))
-    }
+/// What a replica runs from: one configuration, its secrets, and the IDs of its tenants.
+struct Installed {
+    config: ServerConfig,
+    secrets: Secrets,
+    ids: BTreeMap<String, TenantId>,
+    /// How many configurations were installed before this one: a call to the store that began
+    /// under another one is not applied.
+    generation: u64,
+}
+
+/// What the boot snapshot file was last written from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct KeptFrom {
+    policies: u64,
+    nodes: u64,
+    tenants: usize,
+    tools: u64,
 }
 
 /// The running replica.
 pub struct ApiServer {
-    config: Mutex<ServerConfig>,
+    installed: Mutex<Installed>,
     secrets: Arc<dyn SecretSource>,
     clock: Arc<dyn Clock>,
-    ids: Mutex<BTreeMap<String, TenantId>>,
+    kept_from: Mutex<Option<KeptFrom>>,
+    push: Arc<PolicyPush>,
     reloading: tokio::sync::Mutex<()>,
     state: State,
     auth: Arc<Auth>,
@@ -489,38 +489,37 @@ impl ApiServer {
             config.store.url.clone(),
             Arc::clone(&secrets.store_token),
         ));
-        let deadline = Duration::from_millis(config.api_server.boot_store_deadline_ms);
-        let answers = tokio::time::timeout(
-            deadline,
+        let policies = Arc::new(PolicyHolder::new());
+        let push = Arc::new(PolicyPush::new(
+            Arc::clone(&store),
+            Arc::clone(&policies),
+            Arc::clone(&parts.clock),
+        ));
+        let until = tokio::time::Instant::now()
+            + Duration::from_millis(config.api_server.boot_store_deadline_ms);
+        let answers = tokio::time::timeout_at(
+            until,
             Self::ask_store(&config, &store, parts.clock.as_ref()),
         )
         .await;
-        // How old the boot snapshot file is, where the replica boots from it.
-        let mut file_age = None;
-        let snapshot = match answers {
+        let (snapshot, from_store) = match answers {
             Ok(Ok(snapshot)) => {
-                if let Err(error) = snapshot.write(&config.api_server.boot_snapshot_file) {
-                    tracing::warn!(error = ?error, "the boot snapshot was not written");
-                }
-                snapshot
+                policies.install(snapshot.policies.clone());
+                (snapshot, true)
             }
             outcome => {
                 match outcome {
                     Ok(Err(error)) => tracing::warn!(error = ?error, "the store refused the boot"),
                     _ => tracing::warn!("the store did not answer the boot in time"),
                 }
-                let Some(snapshot) = BootSnapshot::read(&config.api_server.boot_snapshot_file)?
-                else {
-                    return Err(ApiError::config(
-                        "the store did not answer and there is no boot snapshot",
-                    ));
-                };
-                file_age = Some(BootSnapshot::age(&config.api_server.boot_snapshot_file));
-                API_EVENTS.record(ApiEvent::BootFromSnapshot);
-                tracing::warn!("the replica boots from its boot snapshot");
-                snapshot
+                let kept = Self::kept_snapshot(&config, &policies, now_ms(parts.clock.as_ref()))?;
+                (kept, false)
             }
         };
+        let tools = Arc::new(ToolsCatalog::new());
+        if let Some(releases) = &snapshot.tools {
+            tools.install(releases);
+        }
         let ids: BTreeMap<String, TenantId> = snapshot
             .tenants
             .iter()
@@ -531,12 +530,17 @@ impl ApiServer {
             })
             .filter(|(name, _)| config.tenants.iter().any(|t| t.name == *name))
             .collect();
-        let (tables, admissions) = tables(&config, &secrets, &ids)?;
-        let policies = Arc::new(PolicyHolder::new());
-        policies.install(snapshot.policies.clone());
-        if let Some(ago) = file_age {
-            policies.vouched_ago(ago);
+        push.want(wanted_of(&config, &ids));
+        if from_store {
+            // What the store does not take in the time that is left follows in the background.
+            match tokio::time::timeout_at(until, push.round()).await {
+                Ok(Ok(0)) => {}
+                Ok(Ok(left)) => tracing::warn!(left, "policies wait for the store"),
+                Ok(Err(error)) => tracing::warn!(error = ?error, "the policies wait for the store"),
+                Err(_) => tracing::warn!("the store did not take the policies in time"),
+            }
         }
+        let (tables, admissions) = tables(&config, &secrets, &ids)?;
         let rate = Arc::new(TenantRate::new(Arc::clone(&parts.clock)));
         rate.install(config.placement.replicas, rate_limits(&config, &ids));
         let auth = Arc::new(Auth::new(tables, Arc::clone(&policies), Arc::clone(&rate)));
@@ -575,11 +579,7 @@ impl ApiServer {
             Duration::from_millis(config.api_server.tag_question_timeout_ms),
         ));
         let placer = (parts.placer)(&nodes, &client)?;
-        for section in &config.tenants {
-            if let Some(tenant) = ids.get(&section.name) {
-                placer.set_terms(*tenant, terms_of(section)?)?;
-            }
-        }
+        placer.set_terms(&all_terms(&config, &ids)?)?;
         let tickets = Arc::new(TicketIssue::new(
             &config.ticket.signing_key_id,
             &secrets.ticket_seed,
@@ -588,10 +588,6 @@ impl ApiServer {
             Arc::clone(&parts.clock),
         )?);
         let catalog = Arc::new(Catalog::new(Arc::clone(&store), Arc::clone(&parts.clock)));
-        let tools = Arc::new(ToolsCatalog::new());
-        if let Err(error) = tools.refresh(&store).await {
-            tracing::info!(error = %error, "the tools catalog waits for the store");
-        }
         let create = Arc::new(
             CreateBoundary::new(
                 create_settings(&config)?,
@@ -632,7 +628,8 @@ impl ApiServer {
                 Some(section) => section.settings()?,
                 None => None,
             })
-            .with_toolkit_seal(secrets.toolkit_seal.clone()),
+            .with_toolkit_seal(secrets.toolkit_seal.clone())
+            .with_policies(Arc::clone(&policies)),
         );
         let state = Arc::new(Shared {
             resources: Arc::new(
@@ -662,11 +659,17 @@ impl ApiServer {
             }
             None => None,
         };
-        Ok(Arc::new(ApiServer {
-            config: Mutex::new(config),
+        let server = Arc::new(ApiServer {
+            installed: Mutex::new(Installed {
+                config,
+                secrets,
+                ids,
+                generation: 0,
+            }),
             secrets: parts.secrets,
             clock: parts.clock,
-            ids: Mutex::new(ids),
+            kept_from: Mutex::new(None),
+            push,
             reloading: tokio::sync::Mutex::new(()),
             state,
             auth,
@@ -674,34 +677,86 @@ impl ApiServer {
             catalog,
             tools,
             facade,
-        }))
+        });
+        if from_store && let Err(error) = server.write_boot_snapshot(&snapshot) {
+            tracing::warn!(error = ?error, "the boot snapshot was not written");
+        }
+        Ok(server)
     }
 
-    /// Registers every configured tenant, upserts each policy, and reads the snapshots back.
+    /// The boot snapshot a replica starts from while the store is away, its policies installed.
+    fn kept_snapshot(
+        config: &ServerConfig,
+        policies: &PolicyHolder,
+        now_ms: u64,
+    ) -> Result<BootSnapshot> {
+        let section = &config.api_server;
+        let kept: KeptSnapshot =
+            BootSnapshot::read(&section.boot_snapshot_file)?.ok_or_else(|| {
+                ApiError::config("the store did not answer and there is no boot snapshot")
+            })?;
+        let age = kept.age(now_ms);
+        API_EVENTS.record(ApiEvent::BootFromSnapshot);
+        tracing::warn!(
+            age_secs = age.as_secs(),
+            policy_revision = kept.snapshot.policies.revision,
+            node_revision = kept.snapshot.nodes.revision,
+            "the replica boots from its boot snapshot"
+        );
+        policies.install(kept.snapshot.policies.clone());
+        policies.vouched_ago(age);
+        if age > Duration::from_secs(section.boot_snapshot_max_age_secs) {
+            policies.expire();
+            tracing::error!(
+                age_secs = age.as_secs(),
+                limit_secs = section.boot_snapshot_max_age_secs,
+                "the boot snapshot is too old to create a sandbox or sign a ticket by: the \
+                 replica answers reads and kills until the store answers"
+            );
+        }
+        Ok(kept.snapshot)
+    }
+
+    /// Reads what a replica starts from, and registers every configured tenant.
     async fn ask_store(
         config: &ServerConfig,
-        store: &StoreClient,
+        store: &Arc<StoreClient>,
         clock: &dyn Clock,
     ) -> Result<BootSnapshot> {
+        let nodes_read_at_ms = now_ms(clock);
+        let (policies, nodes, tools) = tokio::join!(
+            store.policy_snapshot(None),
+            store.nodes_snapshot(),
+            ToolsCatalog::read(store),
+        );
+        let policies =
+            policies?.ok_or_else(|| ApiError::config("the store answered no policy snapshot"))?;
+        let nodes = nodes?;
+        let names = config.tenants.iter().map(|t| t.name.clone()).collect();
         let mut tenants = Vec::with_capacity(config.tenants.len());
-        for section in &config.tenants {
-            let record = store.register_tenant(&section.name).await?;
-            let tenant = TenantId::parse(&record.tenant_id)
-                .map_err(|e| ApiError::config(format!("the store drew a bad tenant ID: {e}")))?;
-            store
-                .put_policy(&policy_of(section, tenant, now_ms(clock)))
-                .await?;
-            tenants.push(record);
+        for (name, registered) in register_all(store, names).await {
+            match registered {
+                Ok(tenant) => tenants.push(internal::TenantRecord {
+                    tenant_id: tenant.to_string(),
+                    name,
+                    created_at: 0,
+                }),
+                // The file may know the tenant's ID.
+                Err(error) if error.is_unreachable() => return Err(error),
+                Err(error) => {
+                    tracing::error!(tenant = %name, error = %error, "the tenant is not registered and waits");
+                }
+            }
         }
-        let policies = store
-            .policy_snapshot(None)
-            .await?
-            .ok_or_else(|| ApiError::config("the store answered no policy snapshot"))?;
-        let nodes = store.nodes_snapshot().await?;
+        if let Err(error) = &tools {
+            tracing::info!(error = %error, "the tools catalog waits for the store");
+        }
         Ok(BootSnapshot {
             tenants,
             policies,
             nodes,
+            nodes_read_at_ms,
+            tools: tools.ok(),
         })
     }
 
@@ -712,7 +767,7 @@ impl ApiServer {
 
     /// The registered tenants, by name.
     pub fn tenants(&self) -> BTreeMap<String, TenantId> {
-        self.ids.lock().clone()
+        self.installed.lock().ids.clone()
     }
 
     /// The whole router: every route, the request edge, and the facade under its prefix.
@@ -739,79 +794,100 @@ impl ApiServer {
             ))
     }
 
-    /// Polls the policy snapshot with the held revision; registers tenants that wait for the
-    /// store. Whether a newer snapshot was installed.
+    /// Polls the policy snapshot with the held revision. Whether a newer one was installed.
     pub async fn refresh_policies(&self) -> Result<bool> {
-        self.register_waiting().await;
-        if let Err(error) = self.tools.refresh(&self.state.store).await {
-            tracing::debug!(error = %error, "the tools catalog was not refreshed");
-        }
-        let held = self.auth.policies().revision();
-        match self.state.store.policy_snapshot(held).await? {
-            Some(snapshot) => Ok(self.auth.policies().install(snapshot)),
-            None => {
-                self.auth.policies().vouched_ago(Duration::ZERO);
-                Ok(false)
-            }
-        }
+        self.push.refresh().await
     }
 
-    /// Registers each configured tenant that waits for the store, and installs its credentials.
-    async fn register_waiting(&self) {
-        let _guard = self.reloading.lock().await;
-        let config = self.config.lock().clone();
-        let waiting: Vec<TenantSection> = {
-            let ids = self.ids.lock();
-            config
+    /// Sends the store each policy it has not taken yet, once; how many are left.
+    pub async fn push_policies(&self) -> Result<usize> {
+        self.push.round().await
+    }
+
+    /// Reads the tools releases.
+    pub async fn refresh_tools(&self) -> Result<()> {
+        self.tools.refresh(&self.state.store).await
+    }
+
+    /// Registers each configured tenant that waits for the store and installs its credentials;
+    /// how many still wait. A reload meanwhile goes first, and its own tenants are asked for at
+    /// the next call.
+    pub async fn register_waiting(&self) -> usize {
+        let (generation, waiting) = {
+            let installed = self.installed.lock();
+            let waiting: Vec<String> = installed
+                .config
                 .tenants
                 .iter()
-                .filter(|t| !ids.contains_key(&t.name))
-                .cloned()
-                .collect()
+                .filter(|t| !installed.ids.contains_key(&t.name))
+                .map(|t| t.name.clone())
+                .collect();
+            (installed.generation, waiting)
         };
         if waiting.is_empty() {
-            return;
+            return 0;
         }
-        let mut registered = false;
-        for section in waiting {
-            let Ok(record) = self.state.store.register_tenant(&section.name).await else {
-                continue;
-            };
-            let Ok(tenant) = TenantId::parse(&record.tenant_id) else {
-                continue;
-            };
-            if self
-                .state
-                .store
-                .put_policy(&policy_of(&section, tenant, now_ms(self.clock.as_ref())))
-                .await
-                .is_err()
-            {
-                continue;
+        let mut left = 0;
+        let mut found = Vec::new();
+        for (name, registered) in register_all(&self.state.store, waiting).await {
+            match registered {
+                Ok(tenant) => found.push((name, tenant)),
+                Err(error) => {
+                    tracing::info!(tenant = %name, error = %error, "a tenant waits for the store");
+                    left += 1;
+                }
             }
-            if let Ok(terms) = terms_of(&section) {
-                let _ = self.state.placer.set_terms(tenant, terms);
-            }
-            self.ids.lock().insert(section.name.clone(), tenant);
-            registered = true;
         }
-        if registered && let Err(error) = self.install(&config).await {
+        if found.is_empty() {
+            return left;
+        }
+        let _guard = self.reloading.lock().await;
+        let (config, secrets, mut ids) = {
+            let installed = self.installed.lock();
+            if installed.generation != generation {
+                return left + found.len();
+            }
+            (
+                installed.config.clone(),
+                installed.secrets.clone(),
+                installed.ids.clone(),
+            )
+        };
+        ids.extend(found);
+        if let Err(error) = self.install(config, secrets, ids) {
             tracing::warn!(error = ?error, "the tables of newly registered tenants were refused");
         }
+        left
     }
 
-    /// Reads the secrets of `config` and installs its tables, limits and admissions.
-    async fn install(&self, config: &ServerConfig) -> Result<()> {
-        let secrets = read_secrets(config, self.secrets.as_ref())?;
-        let ids = self.ids.lock().clone();
-        let (tables, admissions) = tables(config, &secrets, &ids)?;
+    /// Installs a configuration whole, or refuses it with nothing changed. It asks nobody.
+    fn install(
+        &self,
+        config: ServerConfig,
+        secrets: Secrets,
+        ids: BTreeMap<String, TenantId>,
+    ) -> Result<()> {
+        let (tables, admissions) = tables(&config, &secrets, &ids)?;
+        self.state.placer.set_terms(&all_terms(&config, &ids)?)?;
+        // Nothing below this line can fail.
         self.auth
             .rate()
-            .install(config.placement.replicas, rate_limits(config, &ids));
+            .install(config.placement.replicas, rate_limits(&config, &ids));
         self.auth.install(tables);
         self.state.client.set_admissions(admissions);
-        self.state.store.set_token(secrets.store_token);
-        self.state.service.set_toolkit_seal(secrets.toolkit_seal);
+        self.state.store.set_token(Arc::clone(&secrets.store_token));
+        self.state
+            .service
+            .set_toolkit_seal(secrets.toolkit_seal.clone());
+        self.push.want(wanted_of(&config, &ids));
+        let mut installed = self.installed.lock();
+        let generation = installed.generation + 1;
+        *installed = Installed {
+            config,
+            secrets,
+            ids,
+            generation,
+        };
         Ok(())
     }
 
@@ -831,12 +907,16 @@ impl ApiServer {
             })
     }
 
-    /// Writes the boot snapshot from what the replica holds now.
+    /// Writes the boot snapshot from what the replica holds now, where that changed since the
+    /// last write.
     pub async fn keep_boot_snapshot(&self) -> Result<()> {
-        let config = self.config.lock().clone();
+        let Some(policies) = self.auth.policies().view() else {
+            return Ok(());
+        };
         let tenants: Vec<internal::TenantRecord> = self
-            .ids
+            .installed
             .lock()
+            .ids
             .iter()
             .map(|(name, id)| internal::TenantRecord {
                 tenant_id: id.to_string(),
@@ -844,16 +924,38 @@ impl ApiServer {
                 created_at: 0,
             })
             .collect();
-        let Some(policies) = self.auth.policies().view() else {
-            return Ok(());
-        };
+        let nodes_read_at_ms = now_ms(self.clock.as_ref());
         let nodes = self.state.store.nodes_snapshot().await?;
-        BootSnapshot {
+        self.write_boot_snapshot(&BootSnapshot {
             tenants,
             policies: policies.snapshot().clone(),
             nodes,
+            nodes_read_at_ms,
+            tools: self.tools.releases(),
+        })
+    }
+
+    fn write_boot_snapshot(&self, snapshot: &BootSnapshot) -> Result<()> {
+        let from = KeptFrom {
+            policies: snapshot.policies.revision,
+            nodes: snapshot.nodes.revision,
+            tenants: snapshot.tenants.len(),
+            tools: self.tools.changes(),
+        };
+        let (path, replica) = {
+            let installed = self.installed.lock();
+            let section = &installed.config.api_server;
+            (
+                section.boot_snapshot_file.clone(),
+                section.replica_id.clone(),
+            )
+        };
+        if self.kept_from.lock().as_ref() == Some(&from) {
+            return Ok(());
         }
-        .write(&config.api_server.boot_snapshot_file)
+        snapshot.write(&path, &replica, now_ms(self.clock.as_ref()))?;
+        *self.kept_from.lock() = Some(from);
+        Ok(())
     }
 
     /// Reloads `config`: all of it or none of it.
@@ -867,77 +969,65 @@ impl ApiServer {
     }
 
     async fn reload_inner(&self, config: ServerConfig) -> Result<()> {
-        let _guard = self.reloading.lock().await;
+        let started = std::time::Instant::now();
+        let guard = self.reloading.lock().await;
         config.check()?;
-        let running = self.config.lock().clone();
+        let (running, mut ids) = {
+            let installed = self.installed.lock();
+            (installed.config.clone(), installed.ids.clone())
+        };
         config.reloadable_from(&running)?;
         let secrets = read_secrets(&config, self.secrets.as_ref())?;
-        let mut ids = self.ids.lock().clone();
-        let mut terms = Vec::new();
-        for section in &config.tenants {
-            let before = running.tenants.iter().find(|t| t.name == section.name);
-            if before.is_none() {
-                let record = self.state.store.register_tenant(&section.name).await?;
-                let tenant = TenantId::parse(&record.tenant_id).map_err(|e| {
-                    ApiError::config(format!("the store drew a bad tenant ID: {e}"))
-                })?;
-                ids.insert(section.name.clone(), tenant);
-            }
-            if let Some(tenant) = ids.get(&section.name) {
-                let changed = before.is_none_or(|b| {
-                    (
-                        b.scheduling_weight,
-                        b.max_queued_operations,
-                        b.max_admitted_operations,
-                        b.max_running_sandboxes,
-                    ) != (
-                        section.scheduling_weight,
-                        section.max_queued_operations,
-                        section.max_admitted_operations,
-                        section.max_running_sandboxes,
-                    )
-                });
-                if changed {
-                    terms.push((*tenant, terms_of(section)?));
+        if let Some(view) = self.auth.policies().view() {
+            for (tenant, wanted) in wanted_of(&config, &ids) {
+                if let Some(why) = view
+                    .get(tenant)
+                    .and_then(|held| goes_back(held, &wanted.policy))
+                {
+                    return Err(ApiError::config(format!("tenant {}: {why}", wanted.name)));
                 }
             }
         }
-        let (tables, admissions) = tables(&config, &secrets, &ids)?;
-        for (tenant, terms) in terms {
-            self.state.placer.set_terms(tenant, terms)?;
-        }
-        for section in &config.tenants {
-            if let Some(tenant) = ids.get(&section.name)
-                && let Err(error) = self
-                    .state
-                    .store
-                    .put_policy(&policy_of(section, *tenant, now_ms(self.clock.as_ref())))
+        let added: Vec<String> = config
+            .tenants
+            .iter()
+            .filter(|t| !running.tenants.iter().any(|held| held.name == t.name))
+            .map(|t| t.name.clone())
+            .collect();
+        if !added.is_empty() {
+            let limit = Duration::from_millis(config.api_server.boot_store_deadline_ms);
+            let registered =
+                tokio::time::timeout(limit, register_all(&self.state.store, added.clone()))
                     .await
-            {
-                tracing::warn!(tenant = %section.name, error = ?error, "a policy waits for the store");
+                    .map_err(|_| {
+                        ApiError::config(format!(
+                            "the store did not register the added tenants {} in time",
+                            added.join(", ")
+                        ))
+                    })?;
+            for (name, tenant) in registered {
+                ids.insert(name, tenant?);
             }
         }
-        self.auth
-            .rate()
-            .install(config.placement.replicas, rate_limits(&config, &ids));
-        self.auth.install(tables);
-        self.state.client.set_admissions(admissions);
-        self.state.store.set_token(secrets.store_token);
-        self.state.service.set_toolkit_seal(secrets.toolkit_seal);
-        *self.ids.lock() = ids;
-        *self.config.lock() = config;
+        self.install(config, secrets, ids)?;
+        drop(guard);
+        tracing::info!(
+            took_ms = started.elapsed().as_millis() as u64,
+            added = added.len(),
+            "the reload is installed"
+        );
         if let Err(error) = self.refresh_nodes().await {
             tracing::info!(error = ?error, "the node table waits for the store after a reload");
         }
         Ok(())
     }
 
-    /// Starts the replica's tasks: the policy refresh, the node registry watch, the directory
-    /// writer and the boot snapshot keeper. Dropping a handle does not stop its task.
-    pub fn spawn_tasks(self: &Arc<Self>) -> Vec<tokio::task::JoinHandle<()>> {
-        let mut tasks = Vec::new();
+    /// Starts the replica's tasks. The policy refresh, the node registry watch and the directory
+    /// writer are vital: the replica is of no use once one of them has ended.
+    pub fn spawn_tasks(self: &Arc<Self>) -> Tasks {
+        let mut tasks = Tasks::new();
         let this = Arc::clone(self);
-        tasks.push(tokio::spawn(async move {
+        tasks.vital("policy refresh", async move {
             let mut tick = tokio::time::interval(POLICY_REFRESH);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -948,9 +1038,9 @@ impl ApiServer {
                 // A scrape states the age itself; a file of the metrics reads this one.
                 this.auth.policies().note_age();
             }
-        }));
+        });
         let this = Arc::clone(self);
-        tasks.push(tokio::spawn(async move {
+        tasks.vital("node registry watch", async move {
             let mut tick = tokio::time::interval(NODES_REFRESH);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -959,22 +1049,55 @@ impl ApiServer {
                     tracing::debug!(error = %error, "the node registry was not read");
                 }
             }
-        }));
+        });
         let writer = Arc::clone(self.derived.writer());
-        tasks.push(tokio::spawn(writer.run(std::future::pending::<()>())));
+        tasks.vital("directory writer", writer.run(std::future::pending::<()>()));
+        let push = Arc::clone(&self.push);
+        tasks.restarted("policy push", move || Arc::clone(&push).run());
         let this = Arc::clone(self);
-        let every = Duration::from_secs(self.config.lock().api_server.boot_snapshot_interval_secs);
-        tasks.push(tokio::spawn(async move {
-            let mut tick = tokio::time::interval(every);
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            tick.tick().await;
-            loop {
-                tick.tick().await;
-                if let Err(error) = this.keep_boot_snapshot().await {
-                    tracing::info!(error = %error, "the boot snapshot was not kept");
+        tasks.restarted("tenant registration", move || {
+            let this = Arc::clone(&this);
+            async move {
+                let mut pause = REGISTER_PAUSES.0;
+                loop {
+                    tokio::time::sleep(pause).await;
+                    pause = match this.register_waiting().await {
+                        0 => REGISTER_PAUSES.0,
+                        _ => (pause * 2).min(REGISTER_PAUSES.1),
+                    };
                 }
             }
-        }));
+        });
+        let this = Arc::clone(self);
+        tasks.restarted("tools catalog", move || {
+            let this = Arc::clone(&this);
+            async move {
+                loop {
+                    tokio::time::sleep(TOOLS_REFRESH).await;
+                    if let Err(error) = this.refresh_tools().await {
+                        tracing::debug!(error = %error, "the tools catalog was not refreshed");
+                    }
+                }
+            }
+        });
+        let this = Arc::clone(self);
+        let every = self
+            .installed
+            .lock()
+            .config
+            .api_server
+            .boot_snapshot_interval_secs;
+        tasks.restarted("boot snapshot keeper", move || {
+            let this = Arc::clone(&this);
+            async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(every)).await;
+                    if let Err(error) = this.keep_boot_snapshot().await {
+                        tracing::info!(error = %error, "the boot snapshot was not kept");
+                    }
+                }
+            }
+        });
         tasks
     }
 }

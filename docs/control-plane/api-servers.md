@@ -39,7 +39,10 @@ the query.
 | Node registry watch | Reads the admitted node identities from the store every second; registrations and fencing only. A registration this replica accepts is in its table before the node is answered, unless that read fails |
 | Fact plane | Dials every admitted node's fact stream ([control-plane/facts.md](facts.md)) |
 | Placement supervisor | Dials every admitted node's placement channel once a second and sets readiness |
-| Policy refresh | Polls the tenant policy snapshot every 5 s with the held revision as `If-None-Match` |
+| Policy refresh | Polls the tenant policy snapshot every 5 s with the held revision as `If-None-Match`, and does nothing else: no other store call delays a revocation |
+| Policy push | Sends the store each configured policy that differs from the one it holds ([the policy push](#the-policy-push)) |
+| Tenant registration | Registers the tenants that wait for the store, 5 s to 60 s apart |
+| Tools catalog | Reads the tools releases every 5 s |
 | Directory writer | Sends directory changes to the derived state in batches, from a bounded queue that never blocks a request |
 | Stray reaper | Ends create attempts and takes whose caller went away |
 | Refill worker | Builds one warm sandbox for each successful take |
@@ -47,33 +50,59 @@ the query.
 | Network catalog | Keeps the network-policy metadata of the tenants this replica serves, every second and when a request hints a change |
 | Generation announcements | Subscribes to template generations other replicas announce through Redis |
 | Redis connector | Connects in the background when the replica started without Redis |
-| Boot snapshot keeper | Brings the boot snapshot up to date every `boot_snapshot_interval_secs` (60) |
+| Boot snapshot keeper | Writes the boot snapshot again every `boot_snapshot_interval_secs` (60) where a policy, a node, a tenant or a tools release changed |
 | Reloader | Reloads tenants, credentials and the node table on `SIGHUP` |
+
+The replica watches its tasks. When the policy refresh, the node registry watch or the directory writer ends, the replica stops
+with an error and its supervisor starts it again: a replica that misses every later revocation is of no use. Every other task
+starts again in place after 1 s. Each end counts `agentrun_events_total{event="task_ended"}`.
 
 ## Boot
 
 1. Read the configuration file and every secret it names; install the tokens presented to the store and to each node.
 
-2. Within `boot_store_deadline_ms` (10,000): register each configured tenant with the store, upsert each policy, read the policy snapshot and the node
-registry back, and write these answers to `boot_snapshot_file`.
+2. Within `boot_store_deadline_ms` (10,000): read the policy snapshot, the node registry and the tools releases, register each configured tenant,
+and send the policies that differ from the store's, 16 calls at a time. Write these answers to `boot_snapshot_file`. A replica that
+starts with the file its cell runs writes no policy and moves no revision. A policy the store does not take in time follows in the
+background.
 
-3. When the store does not answer in time, read the same answers from the boot snapshot file and log it; a configured tenant the file does not name
+3. When the store does not answer in time, read the same answers from the boot snapshot file and log its age and revisions; a configured tenant the file does not name
 waits for the store. **With no file, the replica does not start.**
 
 4. Install each caller's credential table; connect to Redis in the background (degrading by each tenant's policy until it answers); build the placement
 catalog, the fairness policy and the engine; install the admitted nodes; start the tasks; bind the listener.
+
+**The boot snapshot file** is one line of JSON (format, time, replica, revisions, SHA-256 of the body) and the body. The replica writes
+a new file with mode 0600 and renames it over the old one. It refuses a file of another format, one whose digest does not match, one
+that another user owns or may write, and one above 64 MiB. By a file older than `boot_snapshot_max_age_secs` (86,400) it
+answers reads and kills, and refuses each create, fork and ticket (`503`, retryable) until the store answers.
+
+The replica takes `SIGHUP`, `SIGTERM` and `SIGINT` before it boots: a reload asked for during the boot runs after it, and a stop ends the boot.
 
 A replica started from its boot snapshot serves as a running replica serves through a store outage, and takes the store's newer answers when it returns.
 
 ## Reload
 
 On `SIGHUP` a replica reads its configuration and secrets again and installs, **all of it or none of it**: added tenants (registered first), a new placement
-policy where a tenant's weight, queue or running limits changed (the engine takes it first), new keyring tables (tenant bearers, E2B keys, epochs; node
+policy where a tenant's weight, queue or running limits changed (checked whole before the engine takes it), new keyring tables (tenant bearers, E2B keys, epochs; node
 identity and control tokens, a joining node and a node's new incarnation; the store token; service tokens), and each tenant's rate limits. A reload is refused
 whole, and the running tables stay, when it changes another setting, removes a tenant, names a secret it cannot read, adds a tenant the store does not
-register, or carries a policy the engine refuses. A tenant that waits for the store never fails a reload, so a reload during a store outage still rotates
-credentials. **Every secret file has no group or other permission, is at most 16 KiB, is a regular file, and is opened without following a symlink**; a
+register within `boot_store_deadline_ms`, states a tenant's authority older than the store's policy, or carries a policy the engine refuses. **Only an added
+tenant makes a reload wait for the store**: a revocation or a rotation acts at once on this replica, and the changed policies follow by the policy push. A tenant that waits for
+the store never fails a reload. **Every secret file has no group or other permission, is at most 16 KiB, is a regular file, and is opened without following a symlink**; a
 replica refuses a start or reload that finds two identities holding one secret.
+
+### The policy push
+
+A replica owes the store the policies of its file until the store has taken them. The push task compares them with the policy
+snapshot, sends the ones that differ, 16 at a time, and reads the snapshot again. A push the store does not answer is sent
+again after 1 s, doubling to 30 s. A refusal that a retry cannot change (`auth_epoch_conflict`, `invalid_request`) is logged as an
+error, counted as `policy_refused` and dropped. A newer reload replaces what is left of the older one.
+
+**A token of an epoch above the store's is served**: the operator rotated the tenant's tokens and the store has not taken the new
+policy. The older tokens are gone from this replica's table. The settings are the store's until it takes the push. A token of an
+epoch below the store's is refused. `agentrun_policies_unpushed` and `agentrun_policies_stale` (tenants whose file is older than the
+store) stand above 0 while an operator has something to look at.
 
 ## Hot-path concurrency
 
@@ -151,7 +180,7 @@ the pod name). `public_endpoint` and `ingress_endpoint`: HTTP origins.
 
 - Timing and queues: `list_concurrency` 64 (1 to 1,024) and `list_deadline_ms` 2,000 (1 to 60,000), so a list answers in about a
 slow node's time and never waits out a hung one; `warm_refill_max_in_flight` 64 (1 to 65,536); `warm_refill_timeout_secs` 120
-(1 to 3,600); `boot_snapshot_interval_secs` 60 (1 to 86,400); `boot_store_deadline_ms` (1 to 600,000); `publication_deadline_secs`
+(1 to 3,600); `boot_snapshot_interval_secs` 60 (1 to 86,400); `boot_store_deadline_ms` (1 to 600,000); `boot_snapshot_max_age_secs` 86,400 (60 to 31,536,000); `publication_deadline_secs`
 6 hours and `pause_operation_ttl_secs` (each 1 to 86,400); `restore_lease_secs` (1 to 3,600) with `restore_fence_after_ms` below
 it; `archived_resume_timeout_secs` (1 to 3,600); `tag_question_timeout_ms` (1 to below the 15 s fast deadline);
 `directory_batch_max` (1 to 65,536) and `directory_pending_max` (1 to 1,048,576); `ticket_ttl_secs` 300; `resizable_vcpus_max`
@@ -183,7 +212,8 @@ unlimited) and `burst_secs` 30; the tenant's largest sandbox must still fit.
 
 - A tenant's defaults: `quota_mode` `off`, `quota_limit` and `quota_margin` 0, `redis_degrade` `local_rate_limit`, `archive_target`
 `object_storage`, `archive_after_secs` 0, `default_class` and `max_class` `latency_sensitive`, `revoked` false. At least one
-tenant; names unique; `auth_epoch` above 0; an `approx` quota needs a `quota_limit` above 0 and `[redis]`; `e2b_key_file` only
+tenant; names unique; `auth_epoch` above 0; `config_revision` (absent, else above 0) the operator's version of the tenant's settings: the store
+refuses a lower one, and other settings under the same one; an `approx` quota needs a `quota_limit` above 0 and `[redis]`; `e2b_key_file` only
 with `[e2b]`; the accepted memory backends and roots not empty, each named once.
 
 - An https store needs `[tls]`; `api.transport` must suit `api.listen`.

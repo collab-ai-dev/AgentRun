@@ -116,6 +116,11 @@ pub struct ReplicaMetrics {
     /// How long ago the store last vouched for the tenant policy snapshot this replica serves
     /// from.
     pub policy_snapshot_age_seconds: Gauge,
+    /// Configured tenants whose policy the store has neither taken nor refused yet.
+    pub policies_unpushed: Gauge,
+    /// Configured tenants whose file states an older credential epoch than the store holds: their
+    /// tokens are refused here until the file is brought up to date.
+    pub policies_stale: Gauge,
     /// Template versions read for a create, by where the read was answered.
     pub template_reads_total: Counter<TemplateReadSource, { TemplateReadSource::CARDINALITY }>,
     /// Refills of warm stock a take of this replica started.
@@ -141,6 +146,10 @@ pub enum ApiEvent {
     ReloadRefused,
     /// The replica booted from its boot snapshot.
     BootFromSnapshot,
+    /// The store refused a configured tenant's policy, which a retry cannot change.
+    PolicyRefused,
+    /// A background task ended, and was started again or ended the process.
+    TaskEnded,
 }
 
 impl agentrun_telemetry::EdgeEvent for ApiEvent {

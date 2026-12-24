@@ -66,13 +66,6 @@ fn a_tenant_is_authorized_against_its_policy() {
         ),
         (
             Credential::Tenant {
-                tenant: tenant(),
-                epoch: 3,
-            },
-            PublicCode::Forbidden,
-        ),
-        (
-            Credential::Tenant {
                 tenant: TenantId::parse("tenant02").unwrap(),
                 epoch: 2,
             },
@@ -122,4 +115,39 @@ fn a_revoked_tenant_is_forbidden_by_its_policy_or_its_configuration() {
         refused.public_code(OperationKind::Other),
         PublicCode::Forbidden
     );
+}
+
+#[test]
+fn a_file_ahead_of_the_store_serves_its_token_until_the_store_catches_up() {
+    let holder = PolicyHolder::new();
+    holder.install(snapshot(1, vec![policy("tenant01", 2, false)]));
+    let none = AHashSet::new();
+    let at = |epoch| Credential::Tenant {
+        tenant: tenant(),
+        epoch,
+    };
+    let caller = authorize_tenant(&at(3), &holder, &none).unwrap();
+    assert_eq!(
+        caller.policy.auth_epoch, 2,
+        "the settings are still the store's"
+    );
+    holder.install(snapshot(2, vec![policy("tenant01", 3, false)]));
+    authorize_tenant(&at(3), &holder, &none).unwrap();
+    authorize_tenant(&at(2), &holder, &none).unwrap_err();
+}
+
+#[test]
+fn an_old_boot_file_stops_creates_until_the_store_vouches() {
+    let holder = PolicyHolder::new();
+    holder.install(snapshot(4, Vec::new()));
+    holder.vouched_ago(Duration::from_secs(90_000));
+    holder.expire();
+    assert!(holder.is_expired());
+    assert!(!holder.install(snapshot(3, Vec::new())), "an older word");
+    assert!(holder.is_expired());
+    assert!(
+        !holder.install(snapshot(4, Vec::new())),
+        "the same, vouched for"
+    );
+    assert!(!holder.is_expired());
 }

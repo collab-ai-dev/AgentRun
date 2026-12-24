@@ -169,6 +169,10 @@ pub struct ApiServerSection {
     /// How long a boot waits for the store before it reads the boot snapshot.
     #[serde(default = "d_boot_store_deadline_ms")]
     pub boot_store_deadline_ms: u64,
+    /// How old a boot snapshot file may be for the replica to create sandboxes and sign tickets
+    /// by it. From an older one it answers reads and kills until the store answers.
+    #[serde(default = "d_boot_snapshot_max_age_secs")]
+    pub boot_snapshot_max_age_secs: u64,
     /// How long owner resolution waits for the node a tag names.
     #[serde(default = "d_tag_question_timeout_ms")]
     pub tag_question_timeout_ms: u64,
@@ -222,6 +226,9 @@ fn d_list_deadline_ms() -> u64 {
 }
 fn d_boot_snapshot_interval_secs() -> u64 {
     60
+}
+fn d_boot_snapshot_max_age_secs() -> u64 {
+    86_400
 }
 fn d_boot_store_deadline_ms() -> u64 {
     10_000
@@ -606,6 +613,10 @@ pub struct TenantSection {
     pub token_file: PathBuf,
     /// The credential epoch the tokens belong to; above 0.
     pub auth_epoch: u64,
+    /// The operator's version of the tenant's settings: the store refuses a lower one, and other
+    /// settings under the same one. Absent, the last write wins within one epoch.
+    #[serde(default)]
+    pub config_revision: Option<u64>,
     /// A revoked tenant is refused at once.
     #[serde(default)]
     pub revoked: bool,
@@ -871,6 +882,12 @@ impl ServerConfig {
             600_000,
         )?;
         bounded(
+            "api_server.boot_snapshot_max_age_secs",
+            s.boot_snapshot_max_age_secs,
+            60,
+            31_536_000,
+        )?;
+        bounded(
             "api_server.tag_question_timeout_ms",
             s.tag_question_timeout_ms,
             1,
@@ -1006,6 +1023,9 @@ impl ServerConfig {
             }
             if t.auth_epoch == 0 {
                 return Err(ApiError::config(format!("{what}: auth_epoch is 0")));
+            }
+            if t.config_revision == Some(0) {
+                return Err(ApiError::config(format!("{what}: config_revision is 0")));
             }
             if t.quota_mode.0 == QuotaMode::Approx && (t.quota_limit == 0 || self.redis.is_none()) {
                 return Err(ApiError::config(format!(

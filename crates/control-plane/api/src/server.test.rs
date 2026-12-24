@@ -1,9 +1,6 @@
 use std::collections::BTreeMap;
 
-use agentrun_internal_api::models as internal;
-
 use super::*;
-use crate::testkit::{node_record, snapshot};
 
 const CONFIG: &str = r#"
 [api]
@@ -208,34 +205,6 @@ fn a_tenant_s_policy_and_terms_come_from_its_section() {
     let terms = terms_of(section).unwrap();
     assert_eq!(terms.max_queued_operations, 1_000);
     assert_eq!(terms.max_running_sandboxes, 10_000);
-}
-
-#[test]
-fn the_boot_snapshot_round_trips() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("boot.json");
-    assert!(BootSnapshot::read(&path).unwrap().is_none());
-    let boot = BootSnapshot {
-        tenants: vec![internal::TenantRecord {
-            tenant_id: "tenant01".into(),
-            name: "acme".into(),
-            created_at: 1,
-        }],
-        policies: snapshot(3, vec![crate::testkit::policy("tenant01", 2, false)]),
-        nodes: internal::NodeRegistrySnapshot {
-            revision: 2,
-            nodes: vec![node_record(
-                "nodea",
-                agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1)),
-                "node0001",
-                "http://nodea",
-            )],
-        },
-    };
-    boot.write(&path).unwrap();
-    assert_eq!(BootSnapshot::read(&path).unwrap().unwrap(), boot);
-    std::fs::write(&path, b"{\"tenants\": 1}").unwrap();
-    assert!(BootSnapshot::read(&path).is_err());
 }
 
 #[test]

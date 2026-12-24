@@ -133,7 +133,7 @@ impl Placer for Ends {
         true
     }
 
-    fn set_terms(&self, _: TenantId, _: agentrun_scheduling::TenantTerms) -> Result<()> {
+    fn set_terms(&self, _: &[(TenantId, agentrun_scheduling::TenantTerms)]) -> Result<()> {
         Ok(())
     }
 }

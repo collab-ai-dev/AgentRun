@@ -63,7 +63,8 @@ async fn a_replica_boots_from_its_snapshot_when_the_store_is_away() {
         "a tenant the snapshot does not name waits for the store"
     );
     away.serve(STORE, cell.store.clone());
-    server.refresh_policies().await.unwrap();
+    assert_eq!(server.register_waiting().await, 0);
+    assert_eq!(server.push_policies().await.unwrap(), 0);
     assert_eq!(
         call(INITECH_TOKEN, "/v1/sandboxes".into()).await,
         StatusCode::OK,
@@ -88,7 +89,7 @@ async fn a_reload_installs_all_of_it_or_none_of_it() {
     cell.secrets.put("/s/initech", INITECH_TOKEN);
     let added = ServerConfig::parse(&config_text(cell.dir.path(), INITECH)).unwrap();
     cell.server.reload(added).await.unwrap();
-    cell.server.refresh_policies().await.unwrap();
+    assert_eq!(cell.server.push_policies().await.unwrap(), 0);
     let reply = cell
         .call(Method::GET, "/v1/sandboxes", Some(INITECH_TOKEN), None)
         .await;
@@ -161,38 +162,357 @@ async fn a_reload_installs_all_of_it_or_none_of_it() {
     );
 }
 
-#[tokio::test]
-async fn a_raised_epoch_rotates_the_tenant_s_credentials() {
+const ROTATED: &str = "acme-token-epoch2-0123456789";
+
+/// The configuration of the cell with acme at `epoch`, and `more` settings of it.
+fn acme_at(cell: &Cell, epoch: u64, more: &str) -> ServerConfig {
+    let text = config_text(cell.dir.path(), "").replacen(
+        "auth_epoch = 1",
+        &format!("auth_epoch = {epoch}\n{more}"),
+        1,
+    );
+    ServerConfig::parse(&text).unwrap()
+}
+
+async fn list_as(router: &axum::Router, token: &str) -> StatusCode {
+    let request = Request::builder()
+        // The running ones: only the archived ones are the store's.
+        .uri("/v1/sandboxes?state=running")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    router.clone().oneshot(request).await.unwrap().status()
+}
+
+/// A store that takes every call and answers none.
+fn black_hole() -> axum::Router {
+    axum::Router::new().fallback(std::future::pending::<StatusCode>)
+}
+
+/// The store's own record of acme's policy.
+async fn stored_policy(cell: &Cell) -> serde_json::Value {
+    let request = Request::builder()
+        .uri("/internal/v1/tenants/policies/snapshot")
+        .header(header::AUTHORIZATION, format!("Bearer {STORE_TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    let answer = cell.store.clone().oneshot(request).await.unwrap();
+    let bytes = answer.into_body().collect().await.unwrap().to_bytes();
+    let snapshot: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let acme = cell.tenant().to_string();
+    snapshot["policies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|policy| policy["tenant_id"] == acme.as_str())
+        .unwrap()
+        .clone()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rotation_during_a_store_outage_serves_the_new_token_and_settles_on_its_own() {
     let cell = Cell::new().await;
-    cell.secrets.put("/s/acme", "acme-token-epoch2-0123456789");
-    let raised = config_text(cell.dir.path(), "").replacen("auth_epoch = 1", "auth_epoch = 2", 1);
-    cell.server
-        .reload(ServerConfig::parse(&raised).unwrap())
+    cell.transport.serve(STORE, black_hole());
+    cell.secrets.put("/s/acme", ROTATED);
+    let before = tokio::time::Instant::now();
+    let reload = cell.server.reload(acme_at(&cell, 2, "quota_margin = 3"));
+    tokio::pin!(reload);
+    // The tables are in before the reload asks anybody anything.
+    tokio::select! {
+        biased;
+        _ = &mut reload => {}
+        () = tokio::task::yield_now() => {}
+    }
+    assert_eq!(list_as(&cell.router, ROTATED).await, StatusCode::OK);
+    assert_eq!(
+        list_as(&cell.router, TENANT_TOKEN).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(before.elapsed(), std::time::Duration::ZERO);
+    reload.await.unwrap();
+
+    let tasks = cell.server.spawn_tasks();
+    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    assert_eq!(list_as(&cell.router, ROTATED).await, StatusCode::OK);
+    assert_eq!(stored_policy(&cell).await["auth_epoch"], 1);
+    // The store is back: no operator acts.
+    cell.transport.serve(STORE, cell.store.clone());
+    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    let stored = stored_policy(&cell).await;
+    assert_eq!(
+        (&stored["auth_epoch"], &stored["quota_margin"]),
+        (&json!(2), &json!(3))
+    );
+    assert_eq!(cell.server.push_policies().await.unwrap(), 0);
+    drop(tasks);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_revocation_waits_for_no_store() {
+    let mut many = String::new();
+    let store = store_router();
+    let cell = {
+        for n in 0..100 {
+            many.push_str(&format!(
+                "[[tenants]]\nname = \"many{n}\"\ntoken_file = \"/s/many{n}\"\nauth_epoch = 1\n"
+            ));
+        }
+        Cell::with_secrets(store, &many, |secrets| {
+            for n in 0..100 {
+                secrets.put(
+                    format!("/s/many{n}"),
+                    format!("many-token-{n:04}-0123456789"),
+                );
+            }
+        })
+        .await
+    };
+    assert_eq!(
+        list_as(&cell.router, "many-token-0042-0123456789").await,
+        StatusCode::OK
+    );
+    cell.transport.serve(STORE, black_hole());
+    let revoked = config_text(cell.dir.path(), &many).replacen(
+        "name = \"many42\"\ntoken_file = \"/s/many42\"\nauth_epoch = 1",
+        "name = \"many42\"\ntoken_file = \"/s/many42\"\nauth_epoch = 2\nrevoked = true",
+        1,
+    );
+    let config = ServerConfig::parse(&revoked).unwrap();
+    let before = tokio::time::Instant::now();
+    let reload = cell.server.reload(config);
+    tokio::pin!(reload);
+    tokio::select! {
+        biased;
+        _ = &mut reload => {}
+        () = tokio::task::yield_now() => {}
+    }
+    assert_eq!(
+        list_as(&cell.router, "many-token-0042-0123456789").await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(before.elapsed(), std::time::Duration::ZERO);
+    reload.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_boot_from_the_file_settles_what_the_configuration_changed() {
+    let cell = Cell::new().await;
+    cell.server.keep_boot_snapshot().await.unwrap();
+    let away = RouterTransport::new();
+    let server = Cell::boot(
+        acme_at(&cell, 1, "quota_margin = 9"),
+        &away,
+        &cell.secrets,
+        &cell.placer,
+    )
+    .await
+    .unwrap();
+    assert!(server.push_policies().await.is_err(), "the store is away");
+    away.serve(STORE, cell.store.clone());
+    assert_eq!(server.push_policies().await.unwrap(), 0);
+    assert_eq!(stored_policy(&cell).await["quota_margin"], 9);
+}
+
+#[tokio::test]
+async fn an_older_file_takes_nothing_back() {
+    let cell = Cell::new().await;
+    cell.secrets.put("/s/acme", ROTATED);
+    cell.server.reload(acme_at(&cell, 2, "")).await.unwrap();
+    assert_eq!(cell.server.push_policies().await.unwrap(), 0);
+
+    // A reload with the older file is refused whole, and names the tenant.
+    let error = cell.server.reload(acme_at(&cell, 1, "")).await.unwrap_err();
+    assert!(error.to_string().contains("tenant acme"), "{error}");
+    assert_eq!(list_as(&cell.router, ROTATED).await, StatusCode::OK);
+    // So is a revocation that keeps its epoch: another replica could take it back.
+    let error = cell
+        .server
+        .reload(acme_at(&cell, 2, "revoked = true"))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("revoked"), "{error}");
+
+    // A replica that starts with the older file serves the others, refuses acme's older token,
+    // and leaves the store's policy as it is.
+    cell.secrets.put("/s/acme", TENANT_TOKEN);
+    let dir = tempfile::tempdir().unwrap();
+    let old = ServerConfig::parse(&config_text(dir.path(), "")).unwrap();
+    let stale = Cell::boot(old, &cell.transport, &cell.secrets, &cell.placer)
         .await
         .unwrap();
-    let early = cell
-        .call(
-            Method::GET,
-            "/v1/sandboxes",
-            Some("acme-token-epoch2-0123456789"),
-            None,
-        )
-        .await;
     assert_eq!(
-        early.status,
-        StatusCode::FORBIDDEN,
-        "a newer epoch until its policy arrives"
+        list_as(&stale.router(), TENANT_TOKEN).await,
+        StatusCode::FORBIDDEN
     );
+    assert_eq!(list_as(&stale.router(), OTHER_TOKEN).await, StatusCode::OK);
+    assert_eq!(stored_policy(&cell).await["auth_epoch"], 2);
     cell.server.refresh_policies().await.unwrap();
-    let ok = cell
-        .call(
-            Method::GET,
-            "/v1/sandboxes",
-            Some("acme-token-epoch2-0123456789"),
-            None,
-        )
-        .await;
-    assert_eq!(ok.status, StatusCode::OK, "{}", ok.body);
+    assert_eq!(list_as(&cell.router, ROTATED).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_restart_with_the_same_file_moves_no_revision() {
+    let cell = Cell::new().await;
+    let revision = cell.server.state().auth.policies().revision();
+    for _ in 0..3 {
+        let config = ServerConfig::parse(&config_text(cell.dir.path(), "")).unwrap();
+        let again = Cell::boot(config, &cell.transport, &cell.secrets, &cell.placer)
+            .await
+            .unwrap();
+        assert_eq!(again.state().auth.policies().revision(), revision);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tenant_the_store_does_not_register_refuses_the_reload_in_time() {
+    let cell = Cell::new().await;
+    cell.transport.serve(STORE, black_hole());
+    cell.secrets.put("/s/initech", INITECH_TOKEN);
+    cell.secrets.put("/s/acme", ROTATED);
+    let before = tokio::time::Instant::now();
+    let added = ServerConfig::parse(&config_text(cell.dir.path(), INITECH)).unwrap();
+    let error = cell.server.reload(added).await.unwrap_err();
+    assert!(error.to_string().contains("initech"), "{error}");
+    assert_eq!(before.elapsed(), std::time::Duration::from_secs(2));
+    assert_eq!(list_as(&cell.router, TENANT_TOKEN).await, StatusCode::OK);
+    assert_eq!(
+        list_as(&cell.router, ROTATED).await,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn refused_terms_change_no_token_and_no_other_tenant_s_terms() {
+    let cell = Cell::new().await;
+    let terms = cell.placer.terms.lock().len();
+    cell.placer
+        .refuse_terms
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    cell.secrets.put("/s/acme", ROTATED);
+    cell.server.reload(acme_at(&cell, 2, "")).await.unwrap_err();
+    assert_eq!(cell.placer.terms.lock().len(), terms);
+    assert_eq!(list_as(&cell.router, TENANT_TOKEN).await, StatusCode::OK);
+    assert_eq!(
+        list_as(&cell.router, ROTATED).await,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dead_store_costs_a_boot_its_deadline_and_no_more() {
+    let cell = Cell::new().await;
+    cell.server.keep_boot_snapshot().await.unwrap();
+    let dead = RouterTransport::new();
+    dead.serve(STORE, black_hole());
+    let config = ServerConfig::parse(&config_text(cell.dir.path(), "")).unwrap();
+    let before = tokio::time::Instant::now();
+    let server = Cell::boot(config, &dead, &cell.secrets, &cell.placer)
+        .await
+        .unwrap();
+    assert_eq!(before.elapsed(), std::time::Duration::from_secs(2));
+    assert_eq!(
+        list_as(&server.router(), TENANT_TOKEN).await,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn an_old_boot_file_answers_reads_and_kills_and_creates_nothing() {
+    let cell = Cell::new().await;
+    let id = cell.create().await;
+    cell.server.keep_boot_snapshot().await.unwrap();
+    let config = ServerConfig::parse(&config_text(cell.dir.path(), "")).unwrap();
+    let file = config.api_server.boot_snapshot_file.clone();
+    let kept = agentrun_cp_api::boot::BootSnapshot::read(&file)
+        .unwrap()
+        .unwrap();
+    kept.snapshot
+        .write(&file, "api-0", kept.written_at_ms - 2 * 86_400_000)
+        .unwrap();
+    let away = RouterTransport::new();
+    for node in &cell.nodes {
+        away.serve(node.origin.clone(), node.router());
+    }
+    let server = Cell::boot(config, &away, &cell.secrets, &cell.placer)
+        .await
+        .unwrap();
+    let call = |method: Method, path: String, body: serde_json::Value| {
+        let router = server.router();
+        async move {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::AUTHORIZATION, format!("Bearer {TENANT_TOKEN}"))
+                .header("idempotency-key", "k1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            router.oneshot(request).await.unwrap().status()
+        }
+    };
+    let create = json!({"source": {"kind": "boot", "template": "base"}});
+    let connect = format!("/v1/sandboxes/{id}/connect");
+    let read = call(Method::GET, format!("/v1/sandboxes/{id}"), json!(null)).await;
+    assert_eq!(read, StatusCode::OK);
+    for (path, body) in [("/v1/sandboxes", &create), (connect.as_str(), &json!({}))] {
+        assert_eq!(
+            call(Method::POST, path.to_owned(), body.clone()).await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{path}"
+        );
+    }
+    away.serve(STORE, cell.store.clone());
+    server.refresh_policies().await.unwrap();
+    assert_eq!(
+        call(Method::POST, connect, json!({})).await,
+        StatusCode::OK,
+        "the store has vouched for the policies"
+    );
+}
+
+/// A store that answers everything but one route, which hangs.
+fn hangs_at(store: axum::Router, path: &'static str) -> axum::Router {
+    axum::Router::new().fallback(move |request: Request<Body>| {
+        let store = store.clone();
+        async move {
+            if request.uri().path() == path {
+                std::future::pending::<()>().await;
+            }
+            store.oneshot(request).await.unwrap()
+        }
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hung_tools_read_delays_no_revocation() {
+    let cell = Cell::new().await;
+    cell.transport.serve(
+        STORE,
+        hangs_at(cell.store.clone(), "/internal/v1/tools-releases"),
+    );
+    let tasks = cell.server.spawn_tasks();
+    tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+    // Another replica revokes the tenant.
+    let mut policy = stored_policy(&cell).await;
+    policy["auth_epoch"] = json!(2);
+    policy["revoked"] = json!(true);
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/internal/v1/tenants/policies")
+        .header(header::AUTHORIZATION, format!("Bearer {STORE_TOKEN}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(policy.to_string()))
+        .unwrap();
+    assert_eq!(
+        cell.store.clone().oneshot(request).await.unwrap().status(),
+        StatusCode::OK
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(5_100)).await;
+    assert_eq!(
+        list_as(&cell.router, TENANT_TOKEN).await,
+        StatusCode::FORBIDDEN
+    );
+    drop(tasks);
 }
 
 #[tokio::test]

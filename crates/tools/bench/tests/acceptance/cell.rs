@@ -177,7 +177,7 @@ pub struct Replica {
     config_text: String,
     pub server: Option<Arc<ApiServer>>,
     stop: Option<CancellationToken>,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
+    tasks: agentrun_cp_api::tasks::Tasks,
 }
 
 /// The cell.
@@ -442,7 +442,7 @@ impl Cell {
                 config_text: replica_text(&root, index, port, store.address, setup),
                 server: None,
                 stop: None,
-                tasks: Vec::new(),
+                tasks: agentrun_cp_api::tasks::Tasks::new(),
             });
         }
         let mut cell = Cell {
@@ -931,9 +931,8 @@ impl Cell {
         if let Some(stop) = replica.stop.take() {
             stop.cancel();
         }
-        for task in replica.tasks.drain(..) {
-            task.abort();
-        }
+        // Dropping the set stops each of them.
+        drop(std::mem::take(&mut replica.tasks));
         replica.server = None;
     }
 

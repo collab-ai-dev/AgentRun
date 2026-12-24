@@ -35,6 +35,7 @@ use agentrun_tls::{
     PooledConnector,
 };
 use clap::Parser;
+use tokio::signal::unix::{Signal, SignalKind};
 
 /// One API server replica.
 #[derive(Debug, Parser)]
@@ -109,22 +110,42 @@ fn main() -> ExitCode {
     }
 }
 
-async fn stop_signal() {
-    let interrupt = tokio::signal::ctrl_c();
-    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-        Ok(mut term) => {
-            tokio::select! {
-                _ = interrupt => {}
-                _ = term.recv() => {}
-            }
-        }
-        Err(_) => {
-            let _ = interrupt.await;
-        }
+/// The signals a replica acts on. They are taken before the boot: until a process takes them,
+/// each ends it, and a tool that writes the configuration and sends `SIGHUP` right after a start
+/// would kill the replica.
+struct Signals {
+    hangup: Signal,
+    terminate: Signal,
+    interrupt: Signal,
+}
+
+impl Signals {
+    fn take() -> Result<Self, String> {
+        let take = |kind: SignalKind| {
+            tokio::signal::unix::signal(kind).map_err(|e| format!("cannot watch the signals: {e}"))
+        };
+        Ok(Signals {
+            hangup: take(SignalKind::hangup())?,
+            terminate: take(SignalKind::terminate())?,
+            interrupt: take(SignalKind::interrupt())?,
+        })
+    }
+}
+
+/// Resolves when the process is told to stop.
+async fn stop_signal(terminate: &mut Signal, interrupt: &mut Signal) {
+    tokio::select! {
+        _ = terminate.recv() => {}
+        _ = interrupt.recv() => {}
     }
 }
 
 async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
+    let Signals {
+        mut hangup,
+        mut terminate,
+        mut interrupt,
+    } = Signals::take()?;
     REGISTRY.register_collection(&API_METRICS);
     REGISTRY.register_collection(&REPLICA_METRICS);
     REGISTRY.register(&API_EVENTS);
@@ -226,7 +247,7 @@ async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
     });
     let listen = config.api.listen;
     let mode = config.transport().map_err(|e| e.to_string())?;
-    let server = ApiServer::boot(
+    let boot = ApiServer::boot(
         config,
         Parts {
             transport,
@@ -236,17 +257,18 @@ async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
             derived,
             placer,
         },
-    )
-    .await
-    .map_err(|e| format!("boot: {e:?}"))?;
-    let _tasks = server.spawn_tasks();
+    );
+    let server = tokio::select! {
+        booted = boot => booted.map_err(|e| format!("boot: {e:?}"))?,
+        () = stop_signal(&mut terminate, &mut interrupt) => {
+            tracing::info!("stopped during the boot");
+            return Ok(());
+        }
+    };
+    let mut tasks = server.spawn_tasks();
     let reloader = Arc::clone(&server);
+    // A `SIGHUP` that came during the boot is waiting here.
     tokio::spawn(async move {
-        let Ok(mut hangup) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
-        else {
-            tracing::warn!("SIGHUP cannot be watched: reloads are off");
-            return;
-        };
         while hangup.recv().await.is_some() {
             match ServerConfig::load(&path) {
                 Ok(config) => {
@@ -273,19 +295,36 @@ async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
     let serving = axum::serve(listener, server.router())
         .with_graceful_shutdown(async move { stopped.notified().await });
     let mut serving = std::pin::pin!(serving.into_future());
+    let mut lost = None;
     let served = tokio::select! {
         ended = &mut serving => ended,
-        () = stop_signal() => {
+        () = stop_signal(&mut terminate, &mut interrupt) => {
             tracing::info!(drain_secs = STOP_DRAIN.as_secs(), "stopping: no connection is accepted");
             stop.notify_one();
-            tokio::time::timeout(STOP_DRAIN, serving)
-                .await
-                .unwrap_or_else(|_| {
-                    tracing::warn!("requests still ran at the end of the drain");
-                    Ok(())
-                })
+            drained(serving).await
+        }
+        ended = tasks.ended() => {
+            tracing::error!(task = ended.task, why = %ended.why, "the replica cannot serve on: stopping");
+            lost = Some(ended);
+            stop.notify_one();
+            drained(serving).await
         }
     };
     agentrun_telemetry::finish_export(exporter);
-    served.map_err(|e| format!("the listener failed: {e}"))
+    served.map_err(|e| format!("the listener failed: {e}"))?;
+    match lost {
+        // Its supervisor starts the process again, with every task running.
+        Some(ended) => Err(ended.to_string()),
+        None => Ok(()),
+    }
+}
+
+/// Waits for the requests in flight, for the drain at most.
+async fn drained(serving: impl Future<Output = std::io::Result<()>>) -> std::io::Result<()> {
+    tokio::time::timeout(STOP_DRAIN, serving)
+        .await
+        .unwrap_or_else(|_| {
+            tracing::warn!("requests still ran at the end of the drain");
+            Ok(())
+        })
 }

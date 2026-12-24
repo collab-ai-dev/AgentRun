@@ -13,7 +13,7 @@ use std::time::Duration;
 use agentrun_api::models as public;
 use agentrun_cp_placement::planner::Children;
 use agentrun_domain::{IdempotencyKey, PageLimit};
-use agentrun_error::PublicCode;
+use agentrun_error::{Condition, PublicCode};
 use agentrun_identity::{DigestRoute, NodeId, OperationId, SandboxId, TenantId};
 use agentrun_internal_api::models as internal;
 use agentrun_internal_api::path::InternalPath;
@@ -33,7 +33,7 @@ use crate::create::CreateBoundary;
 use crate::error::{ApiError, Result};
 use crate::nodes::{self, NodeAnswer, NodeClient, NodeEntry, NodeTable};
 use crate::owner::{OwnerResolution, Resolved};
-use crate::policy::TenantCaller;
+use crate::policy::{PolicyHolder, TenantCaller};
 use crate::store::{StoreClient, encode};
 use crate::targets::{self, Memory, Restore, Room};
 use crate::tickets::TicketIssue;
@@ -193,6 +193,7 @@ pub struct ApiService {
     store: Arc<StoreClient>,
     create: Arc<CreateBoundary>,
     tickets: Arc<TicketIssue>,
+    policies: Option<Arc<PolicyHolder>>,
     clock: Arc<dyn Clock>,
     list: ListSettings,
     migration: Option<crate::config::MigrationSettings>,
@@ -431,10 +432,30 @@ impl ApiService {
             store,
             create,
             tickets,
+            policies: None,
             clock,
             list,
             migration: None,
             toolkit_seal: ArcSwap::from_pointee(SealKeys::default()),
+        }
+    }
+
+    /// Refuses creates and tickets once `policies` are too old to go by.
+    pub fn with_policies(mut self, policies: Arc<PolicyHolder>) -> Self {
+        self.policies = Some(policies);
+        self
+    }
+
+    /// Refuses to start a sandbox or to sign a ticket by policies nobody vouched for since a boot
+    /// from a file that is too old: a revoked tenant would gain by it.
+    fn vouched_for(&self) -> Result<()> {
+        match &self.policies {
+            Some(policies) if policies.is_expired() => Err(ApiError::refused_when(
+                PublicCode::Internal,
+                Condition::RetryableDependency,
+                "the replica started from an old boot snapshot and waits for the control store",
+            )),
+            _ => Ok(()),
         }
     }
 
@@ -501,6 +522,7 @@ impl ApiService {
         caller: &TenantCaller,
         request: public::CreateSandboxRequest,
     ) -> Result<public::Sandbox> {
+        self.vouched_for()?;
         self.create.create(caller, request).await
     }
 
@@ -1079,6 +1101,7 @@ impl ApiService {
         request: ForkPlan,
         key: &IdempotencyKey,
     ) -> Result<Reply<public::Operation>> {
+        self.vouched_for()?;
         let policy = &caller.policy;
         let (operation, mutation) =
             mutation(caller.tenant, &sandbox, request.route, &request.body, key)?;
@@ -1972,6 +1995,7 @@ impl ApiService {
         caller: &TenantCaller,
         sandbox: SandboxId,
     ) -> Result<public::ConnectTicket> {
+        self.vouched_for()?;
         self.tickets.connect(caller.tenant, sandbox)
     }
 
@@ -1982,6 +2006,7 @@ impl ApiService {
         sandbox: SandboxId,
         request: &public::IngressTicketRequest,
     ) -> Result<public::IngressTicket> {
+        self.vouched_for()?;
         self.tickets.ingress(caller.tenant, sandbox, request)
     }
 

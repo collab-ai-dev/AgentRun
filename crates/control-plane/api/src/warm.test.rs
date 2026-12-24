@@ -734,7 +734,7 @@ mod restore {
             true
         }
 
-        fn set_terms(&self, _tenant: TenantId, _terms: TenantTerms) -> crate::error::Result<()> {
+        fn set_terms(&self, _terms: &[(TenantId, TenantTerms)]) -> crate::error::Result<()> {
             Ok(())
         }
 

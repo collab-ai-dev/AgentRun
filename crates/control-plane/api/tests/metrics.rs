@@ -5,8 +5,9 @@
 
 mod support;
 
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
+use agentrun_cp_api::boot::BootSnapshot;
 use agentrun_cp_api::config::ServerConfig;
 use agentrun_cp_api::metrics::REPLICA_METRICS;
 use agentrun_cp_api::transport::RouterTransport;
@@ -51,12 +52,13 @@ async fn a_scrape_states_how_old_the_replica_s_policy_snapshot_is() {
     // old as the file; the store's next answer makes it new, though nothing changed.
     cell.server.keep_boot_snapshot().await.unwrap();
     let config = ServerConfig::parse(&config_text(cell.dir.path(), "")).unwrap();
-    std::fs::File::options()
-        .write(true)
-        .open(&config.api_server.boot_snapshot_file)
+    let file = &config.api_server.boot_snapshot_file;
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap()
-        .set_modified(SystemTime::now() - Duration::from_secs(3_600))
-        .unwrap();
+        .as_millis() as u64;
+    let kept = BootSnapshot::read(file).unwrap().unwrap();
+    kept.snapshot.write(file, "api-0", now - 3_600_000).unwrap();
     let away = RouterTransport::new();
     let server = Cell::boot(config, &away, &cell.secrets, &cell.placer)
         .await

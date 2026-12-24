@@ -6,6 +6,7 @@
 //! a credential whose policy has not arrived each answer `403 forbidden`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use agentrun_error::{Condition, PublicCode};
@@ -67,6 +68,9 @@ pub struct PolicyHolder {
     /// When the store last vouched for the held snapshot: an instant, and how old its word was
     /// then. No request reads it.
     vouched: Mutex<Option<(Instant, Duration)>>,
+    /// Whether the held snapshot came from a boot file too old to create or to sign by, and the
+    /// store has not vouched for a snapshot since.
+    expired: AtomicBool,
 }
 
 /// The kind of node a tenant's policy asks for.
@@ -105,7 +109,21 @@ impl PolicyHolder {
     /// Notes that the store vouched for the held snapshot `ago`: its answer that nothing is newer,
     /// or the age of the file a boot took the snapshot from.
     pub fn vouched_ago(&self, ago: Duration) {
+        if ago.is_zero() {
+            self.expired.store(false, Ordering::Release);
+        }
         *self.vouched.lock() = Some((Instant::now(), ago));
+    }
+
+    /// Notes that the held snapshot is too old to create a sandbox or sign a ticket by, until the
+    /// store vouches for one: a revocation of all that time may not have reached it.
+    pub fn expire(&self) {
+        self.expired.store(true, Ordering::Release);
+    }
+
+    /// Whether the held snapshot is too old to create or to sign by.
+    pub fn is_expired(&self) -> bool {
+        self.expired.load(Ordering::Acquire)
     }
 
     /// How long ago, at `now`, the store last vouched for the held snapshot; none before the
@@ -178,7 +196,10 @@ pub fn authorize_tenant(
                     "the tenant is revoked",
                 ));
             }
-            if policy.auth_epoch != *epoch {
+            // The file's epoch ran ahead of the store's: an operator rotated the tenant's
+            // tokens, and the store has not taken the new policy yet. The older tokens are gone
+            // from this replica's table already. Below the store's epoch a token is revoked.
+            if *epoch < policy.auth_epoch {
                 return Err(ApiError::refused(
                     PublicCode::Forbidden,
                     "the credential belongs to another epoch",
