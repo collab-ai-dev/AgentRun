@@ -544,6 +544,7 @@ pub fn handoff_fail(
         "source_failed" => internal::ArchiveFailure::PublicationFailed,
         "not_converging" => internal::ArchiveFailure::NotConverging,
         "aborted" => internal::ArchiveFailure::Resumed,
+        "sandbox_ended" => internal::ArchiveFailure::SandboxEnded,
         _ => internal::ArchiveFailure::TargetFailed,
     };
     Some(internal::ArchiveFailRequest {
@@ -602,10 +603,24 @@ pub fn archive_fail(
     Some(internal::ArchiveFailRequest {
         operation_id: operation.uuid(),
         sandbox_id: attempt.sandbox.to_string(),
-        failure: internal::ArchiveFailure::PublicationFailed,
+        failure: match reason {
+            "resumed" => internal::ArchiveFailure::Resumed,
+            "sandbox_ended" => internal::ArchiveFailure::SandboxEnded,
+            _ => internal::ArchiveFailure::PublicationFailed,
+        },
         outcome: None,
         message: reason.to_owned(),
     })
+}
+
+/// `runs:ended` of `run`.
+pub fn ended_run(run: &agentrun_node::subsystems::EndedRun) -> internal::EndedRunReport {
+    internal::EndedRunReport {
+        sandbox_id: run.sandbox.to_string(),
+        tenancy: run.tenancy.to_string(),
+        kill_operation_id: run.kill.map(|kill| kill.uuid()),
+        commit_may_land: run.commit_may_land,
+    }
 }
 
 /// The objects `names` states; none where one is no object's name.

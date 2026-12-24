@@ -1521,6 +1521,28 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/ReplicaReleaseAnswer"}
         default: {$ref: "#/components/responses/Error"}
+  /internal/v1/runs:ended:
+    post:
+      operationId: postInternalRunsEnded
+      summary: See the anchor of an ended run ended
+      description: >-
+        A node tells of a run that ended there and that may have an anchor. The anchor that names
+        the run, or its archive where a kill ended the run, becomes a tombstone. One of a later
+        run, or of another node, stays.
+      security:
+        - {nodeIdentity: []}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/EndedRunReport"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/EndedRunAnswer"}
+        default: {$ref: "#/components/responses/Error"}
   /internal/v1/archives:abandon:
     post:
       operationId: postInternalArchivesAbandon
@@ -3587,7 +3609,7 @@ components:
             - {$ref: "#/components/schemas/HandoffOutcome"}
             - {type: "null"}
         message: {type: string, maxLength: 4096}
-    ArchiveFailure: {type: string, enum: [publication_failed, resumed, expired, not_converging, target_failed]}
+    ArchiveFailure: {type: string, enum: [publication_failed, resumed, sandbox_ended, expired, not_converging, target_failed]}
     ArchiveTarget: {type: string, enum: [object_storage, none]}
     ArchivedAnchor:
       type: object
@@ -4054,6 +4076,35 @@ components:
         operation_id: {type: string, format: uuid, pattern: "^[0-9a-f]{32}$"}
         failure: {type: string, maxLength: 4096}
         reader_gid: {type: integer, format: int64, minimum: 0, maximum: 4294967294}
+    EndedRunAnswer:
+      type: object
+      additionalProperties: false
+      required: [outcome]
+      properties:
+        outcome: {$ref: "#/components/schemas/EndedRunOutcome"}
+    EndedRunOutcome:
+      type: string
+      enum: [settled, pending]
+      description: >-
+        `settled`: no anchor names the run any more. `pending`: a restore of the sandbox is
+        assigned and decides first; the node asks again.
+    EndedRunReport:
+      type: object
+      additionalProperties: false
+      required: [sandbox_id, tenancy, kill_operation_id, commit_may_land]
+      properties:
+        sandbox_id: {$ref: "#/components/schemas/SandboxId"}
+        tenancy: {$ref: "#/components/schemas/Tenancy"}
+        kill_operation_id:
+          description: The kill that ended the run; null where the node ended it on its own.
+          oneOf:
+            - {$ref: "#/components/schemas/OperationId"}
+            - {type: "null"}
+        commit_may_land:
+          type: boolean
+          description: >-
+            A commit of the run's archive, its handoff or a replica may have been sent although
+            the run never moved.
     EnvironmentUpdateMode: {type: string, enum: [replace, patch]}
     Evacuation:
       type: object
@@ -6286,7 +6337,12 @@ components:
         warm_key: {$ref: "#/components/schemas/WarmKey"}
         end_reason: {$ref: "#/components/schemas/SandboxEndReason"}
         ended_here: {type: boolean}
-        archive_in_flight: {type: boolean}
+        archive_in_flight:
+          type: boolean
+          description: >-
+            The run ended, and the control store may hold an anchor of it, or may come to hold one,
+            although its tenancy is 0: a commit of its archive, its handoff or a replica may have
+            been sent.
         mounts:
           type: array
           maxItems: 64

@@ -511,6 +511,52 @@ fn an_abandoned_operations_archive_ends_and_the_nodes_own_arms_a_fresh_attempt()
 }
 
 #[test]
+fn a_kill_says_whether_the_store_may_hold_an_archive_of_the_run() {
+    // A run that was never archived, and one whose publication had begun: no commit was sent.
+    let node = FakeNode::new();
+    let plain = node.create();
+    let publishing = node.create();
+    node.engine().pause(publishing, archived()).unwrap();
+    node.engine().run_archives();
+    // One whose commit was sent and not answered.
+    let sent = node.create();
+    node.engine().pause(sent, archived()).unwrap();
+    node.archives.answers.lock().push(None);
+    for status in node.engine().owed_publications().unwrap() {
+        node.engine().turn_publication(status.artifact_id).unwrap();
+    }
+    for (id, may_land) in [(plain, false), (publishing, false), (sent, true)] {
+        if may_land {
+            node.archives.answers.lock().push(None);
+            settle(&node);
+        }
+        let ask = mutation();
+        node.engine().kill(id, ask).unwrap();
+        // The row says it, and so does the replay of the kill.
+        for _ in 0..2 {
+            let view = node.engine().get(id).unwrap();
+            assert_eq!(view.entry().record.ended_here, Some(true));
+            assert_eq!(view.entry().record.commit_may_land, may_land, "{id}");
+            node.engine().kill(id, ask).unwrap();
+        }
+        let other = node.engine().kill(id, mutation()).unwrap_err();
+        assert!(matches!(other, EngineError::Ended { .. }), "{other}");
+    }
+}
+
+#[test]
+fn the_operation_of_an_ended_sandbox_s_archive_is_told() {
+    let node = FakeNode::new();
+    let id = node.create();
+    node.engine().pause(id, archived()).unwrap();
+    node.engine().kill(id, mutation()).unwrap();
+    node.engine().run_archives();
+    let told = node.archives.failures.lock().clone();
+    assert_eq!(told, [(id, "sandbox_ended".to_owned())]);
+    assert_eq!(stage(&node, id), None);
+}
+
+#[test]
 fn a_deleted_answer_kills_the_sandbox() {
     let node = FakeNode::new();
     let id = node.create();

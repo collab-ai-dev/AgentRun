@@ -120,7 +120,7 @@ pub(crate) enum Sent {
     /// The node did it, and answered this.
     Node(Arc<NodeEntry>, PeerReply),
     /// No node runs the sandbox: it is archived.
-    Archived(Arc<internal::ArchivedAnchor>),
+    Archived,
 }
 
 /// One verb to an owner node.
@@ -487,6 +487,11 @@ impl ApiService {
         &self.owner
     }
 
+    /// The quota's counters.
+    pub(crate) fn quota(&self) -> &Arc<QuotaGate> {
+        &self.quota
+    }
+
     /// The clock.
     pub fn clock(&self) -> &Arc<dyn Clock> {
         &self.clock
@@ -572,7 +577,7 @@ impl ApiService {
                 let reply = send(&node).await?;
                 Ok(Sent::Node(node, reply))
             }
-            Resolved::Archived(anchor) => Ok(Sent::Archived(anchor)),
+            Resolved::Archived(_) => Ok(Sent::Archived),
             Resolved::Restoring(_) => Err(restoring()),
         }
     }
@@ -590,7 +595,7 @@ impl ApiService {
                 let answer = nodes::answer_of(&node, &reply)?;
                 Ok((node, answer))
             }
-            Sent::Archived(_) => Err(explicit_resume()),
+            Sent::Archived => Err(explicit_resume()),
         }
     }
 
@@ -724,127 +729,6 @@ impl ApiService {
             status: StatusCode::OK,
             body: convert::record(&answer.body, Some(&node.data_plane_address))?,
             replayed: answer.replayed,
-        })
-    }
-
-    /// Kills a running sandbox or deletes a paused one, and answers the final record. A repeat
-    /// answers the final record: the node replays it from its journal, the store from the
-    /// tombstone.
-    pub async fn kill(
-        &self,
-        caller: &TenantCaller,
-        sandbox: SandboxId,
-        key: &IdempotencyKey,
-    ) -> Result<Reply<public::Sandbox>> {
-        let empty = serde_json::Map::new();
-        let (operation, mutation) = mutation(
-            caller.tenant,
-            &sandbox,
-            DigestRoute::SandboxesKill,
-            &empty,
-            key,
-        )?;
-        let body = encode(
-            "kill",
-            &internal::NodeKillRequest {
-                mutation,
-                run: None,
-            },
-        )?;
-        let path = InternalPath::new("/internal/v1/sandboxes")
-            .segment(sandbox)
-            .verb("kill");
-        let call = || OwnerCall {
-            method: Method::POST,
-            path: &path,
-            deadline: nodes::VM_WORK,
-        };
-        let sent = self
-            .send_owner(caller, sandbox, call(), Some(body.clone()))
-            .await;
-        let (node, answer) = match sent {
-            Ok(Sent::Archived(anchor)) => {
-                let reply = self.delete_archived(&anchor, operation).await?;
-                if !reply.replayed {
-                    self.quota.ended(sandbox, &caller.policy);
-                }
-                return Ok(reply);
-            }
-            Ok(Sent::Node(node, reply)) => {
-                let answer: NodeAnswer<internal::NodeSandboxRecord> =
-                    nodes::answer_of(&node, &reply)?;
-                (node, answer)
-            }
-            Err(error)
-                if error.public_code(agentrun_error::OperationKind::Other) == PublicCode::Gone =>
-            {
-                // A repeat of a kill: the node that ended the run answers its final record.
-                let Some(node) = self.nodes.view().by_tag(&sandbox.tag()).cloned() else {
-                    return Err(error);
-                };
-                let call = call();
-                let answer = self
-                    .client
-                    .verb(&node, call.method, call.path, Some(body), call.deadline)
-                    .await?;
-                (node, answer)
-            }
-            Err(error) => return Err(error),
-        };
-        let mut record = answer.body;
-        // The final record of a kill: the run ended.
-        if record.state == internal::NodeSandboxLifecycle::TerminalLocal {
-            record.state = internal::NodeSandboxLifecycle::Killing;
-        }
-        if let Some(entry) = crate::owner::entry_of(&node, &record) {
-            self.owner.forget(&sandbox, entry.version);
-        }
-        if !answer.replayed {
-            self.quota.ended(sandbox, &caller.policy);
-        }
-        Ok(Reply {
-            status: StatusCode::OK,
-            body: convert::record(&record, None)?,
-            replayed: answer.replayed,
-        })
-    }
-
-    async fn delete_archived(
-        &self,
-        anchor: &internal::ArchivedAnchor,
-        operation: OperationId,
-    ) -> Result<Reply<public::Sandbox>> {
-        let command = internal::AnchorCommand::DeleteAnchorCommand(internal::DeleteAnchorCommand {
-            command: internal::delete_anchor_command::Command::Delete,
-            expect: internal::AnchorExpectation::ArchivedAnchorExpectation(
-                internal::ArchivedAnchorExpectation {
-                    kind: internal::archived_anchor_expectation::Kind::Archived,
-                    artifact_id: anchor.artifact_id.clone(),
-                    tenancy: anchor.tenancy.clone(),
-                },
-            ),
-            reason: internal::DeletedReason::Killed,
-            operation_id: Some(uuid_of(operation)),
-            source: Some(anchor.source.clone()),
-            restore_spec: Some(anchor.restore_spec.clone()),
-            expires_at: anchor.expires_at,
-            node_fence: None,
-        });
-        let body = encode("anchor command", &command)?;
-        let (_, write): (_, internal::AnchorWrite) = self
-            .store
-            .call(
-                Method::PUT,
-                &InternalPath::new("/internal/v1/anchors").segment(&anchor.sandbox_id),
-                Some(body),
-            )
-            .await?;
-        let mut record = convert::archived(anchor)?;
-        record.state = public::SandboxState::Killing;
-        Ok(Reply {
-            status: StatusCode::OK,
-            body: record,
-            replayed: write.replaced.is_none(),
         })
     }
 

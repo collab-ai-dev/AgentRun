@@ -263,7 +263,13 @@ fn a_discard_ends_exactly_the_superseded_run_and_refuses_its_tenancy() {
             .unwrap(),
         crate::DiscardOutcome::Discarded
     );
-    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Ended);
+    // Its row does not say that the sandbox is over: it runs elsewhere.
+    let row = node.engine().get(id).unwrap();
+    assert_eq!(row.state(), NodeState::Ended);
+    assert_eq!(row.entry().record.ended_here, Some(false));
+    assert_eq!(row.end_reason(), Some("superseded"));
+    let killed = node.engine().kill(id, mutation()).unwrap_err();
+    assert!(matches!(killed, EngineError::NotHeld { .. }), "{killed}");
     assert!(node.host.live().is_empty());
     // A repeat answers as the first did.
     assert_eq!(

@@ -61,7 +61,7 @@ pub use net::{
     SlotFacts, TABLET, digest_bytes, export_entry, route_of,
 };
 pub use planes::{
-    ArchiveAnswer, ArchiveAttempt, ArchiveAuthority, CaptureUnmounts, EgressAdmission,
+    ArchiveAnswer, ArchiveAttempt, ArchiveAuthority, CaptureUnmounts, EgressAdmission, EndedRun,
     ExportTableEntry, ExportTree, HeldSlot, LentNetwork, LiveMounts, MountPlane, MountRefusal,
     MountedLive, NET_BEAT_BOUND, NET_GRACE, NativeGuest, NetworkPlane, NetworkTraffic, NoArchives,
     NoMounts, NoNetwork, NoPublication, NoSessions, PolicyEvidence, PolicyStep, PolicyTransfer,

@@ -27,7 +27,7 @@ use snafu::ResultExt;
 pub use crate::engine::{ArchiveOwner, ArchivePlan};
 use crate::engine::{Core, Engine, HandoffRecord};
 use crate::entry::archive_tasks::LOOK;
-use crate::entry::handoff::{HandoffFailure, Owed};
+use crate::entry::handoff::{HandoffFailure, HandoffOutcome, Owed};
 use crate::entry::publish::{JobPhase, PublicationKind, PublicationOrder};
 use crate::entry::{end_run, ended_draft};
 use crate::error::{EngineError, Result, StoreSnafu};
@@ -327,6 +327,30 @@ pub(crate) fn bring_forward<D: Driver + 'static>(
     Ok(true)
 }
 
+/// Whether a commit of `sandbox`'s run may have been sent to the control store: of its archive or
+/// its handoff, whose outcome nobody has decoded, or of a replica.
+pub(crate) fn commit_may_land<D: Driver + 'static>(core: &Core<D>, sandbox: &SandboxId) -> bool {
+    let read = core
+        .store
+        .node()
+        .read(|view| Ok((view.archive(sandbox)?, view.replica(sandbox)?)));
+    let (archive, replica) = match read {
+        Ok(rows) => rows,
+        Err(error) => {
+            // A question too many to the control store is better than an anchor left behind.
+            tracing::warn!(%sandbox, %error, "an ended run's commits do not read");
+            return true;
+        }
+    };
+    let undecided = archive.is_some_and(|row| {
+        matches!(
+            ArchiveStage::read(&row.stage),
+            ArchiveStage::Committing | ArchiveStage::Abandoning
+        )
+    });
+    undecided || replica.is_some_and(|row| crate::entry::replica::may_have_committed(&row))
+}
+
 /// Whether `sandbox` has an archive already, which the pause `operation` then waits for.
 ///
 /// An archived pause of a sandbox whose node owes its own archive takes that one over: the
@@ -594,6 +618,17 @@ impl<D: Driver + 'static> Engine<D> {
             }
             if archive.record.handoff.is_some() {
                 self.end_held(&archive.sandbox, archive.record.operation_id);
+                // Its migration would wait for a commit that cannot come. Where the commit came
+                // all the same, the store has ended the migration with the sandbox.
+                let failure = HandoffFailure {
+                    reason: "sandbox_ended",
+                    outcome: HandoffOutcome::Ended,
+                };
+                self.tell_handoff(&archive.attempt(self), failure);
+            } else if archive.record.owner == ArchiveOwner::Operation
+                && let Err(error) = core.archives.fail(&archive.attempt(self), "sandbox_ended")
+            {
+                tracing::info!(sandbox = %archive.sandbox, %error, "an ended sandbox's archive operation was not told");
             }
             self.cancel_archive_publication(&archive);
             delete_archive(core, &archive)?;

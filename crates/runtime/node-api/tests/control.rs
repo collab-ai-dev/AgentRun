@@ -424,11 +424,8 @@ async fn kill_ends_the_run_its_replay_answers_the_end_and_a_stale_fence_is_refus
         Some(fresh),
     )
     .await;
-    assert_eq!(
-        ended.status,
-        StatusCode::NOT_FOUND,
-        "a kill of an ended row holds no run"
-    );
+    assert_eq!(ended.status, StatusCode::GONE, "{:#}", ended.body);
+    assert_eq!(ended.body["code"], "gone");
 }
 
 #[tokio::test(flavor = "multi_thread")]

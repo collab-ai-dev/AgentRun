@@ -76,6 +76,57 @@ pub enum Doubt {
     OwnerSilent,
     /// The store did not answer its anchor.
     AnchorUnread,
+    /// It moved each time a request came to where it had been.
+    Moving,
+}
+
+/// The anchor that the tombstone of a kill replaced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "found")]
+pub enum Tombstone {
+    /// Of a run at a node.
+    Run,
+    /// Of a restore that was not confirmed.
+    Pending,
+    /// Of an archive.
+    Archive,
+}
+
+impl Tombstone {
+    /// The label of the anchor `replaced`.
+    pub fn over(replaced: &agentrun_internal_api::models::SandboxAnchor) -> Self {
+        match replaced {
+            agentrun_internal_api::models::SandboxAnchor::ActiveAnchor(active)
+                if active.pending.is_some() =>
+            {
+                Tombstone::Pending
+            }
+            agentrun_internal_api::models::SandboxAnchor::ArchivedAnchor(_) => Tombstone::Archive,
+            _ => Tombstone::Run,
+        }
+    }
+}
+
+/// How many anchors a kill that wrote a tombstone acted on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "rounds")]
+pub enum KillRounds {
+    One,
+    Two,
+    Three,
+    /// The anchor moved each time: the caller asks again.
+    Spent,
+}
+
+impl KillRounds {
+    /// The label of a kill done in its `round`th round.
+    pub fn of(round: usize) -> Self {
+        match round {
+            0 | 1 => KillRounds::One,
+            2 => KillRounds::Two,
+            _ => KillRounds::Three,
+        }
+    }
 }
 
 /// Why a node's answer to a create or a take was not used.
@@ -139,6 +190,10 @@ pub struct ApiMetrics {
     pub not_here_disagreements_total: Counter,
     /// Requests answered that their sandbox's owner is unavailable, by why.
     pub owner_unavailable_total: Counter<Doubt, { Doubt::CARDINALITY }>,
+    /// Tombstones that kills wrote over an anchor, by the anchor.
+    pub kill_tombstones_total: Counter<Tombstone, { Tombstone::CARDINALITY }>,
+    /// Kills of sandboxes with an anchor, by the anchors they had to act on.
+    pub kill_rounds_total: Counter<KillRounds, { KillRounds::CARDINALITY }>,
     /// Nodes' answers to a create or a take that were not used, by why.
     pub node_answers_refused_total: Counter<NodeAnswerLabel, { NodeAnswerLabel::CARDINALITY }>,
     /// Stray sandboxes this replica was to kill, by how that ended.

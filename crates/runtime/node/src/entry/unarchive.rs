@@ -31,6 +31,7 @@ use agentrun_vmm_driver::Driver;
 use snafu::ResultExt;
 
 use crate::engine::{Access, AttemptGuard, Engine, Entered, ErrorRecord};
+use crate::entry::kill::KillCause;
 use crate::entry::remote::RemoteDisk;
 use crate::entry::{
     ArchivedLease, CreateOutcome, CreateRequest, RemoteCheckpoint, StartOptions, StartSource,
@@ -100,7 +101,11 @@ enum Accept {
 /// Whether an ended row says that the run at its tenancy is over for good. The row of a start
 /// that never ran here does not: such a start may be asked again.
 fn run_is_over(row: &SandboxEntry) -> bool {
-    row.record.ended_here != Some(false) || row.record.end_reason.as_deref() == Some("archived")
+    row.record.ended_here != Some(false)
+        || matches!(
+            row.record.end_reason.as_deref(),
+            Some("archived" | crate::entry::kill::SUPERSEDED)
+        )
 }
 
 /// What the records of a sandbox's shard say of its restore at `tenancy`: the row of that
@@ -666,12 +671,14 @@ impl<D: Driver + 'static> Engine<D> {
             digest: kill.request_digest(sandbox),
             run: Some(execution),
         };
-        match self.kill(sandbox, mutation) {
+        match self.kill_as(sandbox, mutation, KillCause::Superseded) {
             Ok(_) => Ok(DiscardOutcome::Discarded),
             Err(EngineError::StaleRun { .. }) => Ok(DiscardOutcome::Stale),
-            Err(EngineError::NotHeld { .. } | EngineError::NotFound { .. }) => {
-                Ok(DiscardOutcome::AlreadyEnded)
-            }
+            Err(
+                EngineError::NotHeld { .. }
+                | EngineError::Ended { .. }
+                | EngineError::NotFound { .. },
+            ) => Ok(DiscardOutcome::AlreadyEnded),
             Err(error) => Err(error),
         }
     }

@@ -909,6 +909,18 @@
    }
   },
   {
+   "path": "/internal/v1/runs:ended",
+   "method": "POST",
+   "summary": "See the anchor of an ended run ended",
+   "credential": [
+    "nodeIdentity"
+   ],
+   "request": "EndedRunReport",
+   "answers": {
+    "200": "EndedRunAnswer"
+   }
+  },
+  {
    "path": "/internal/v1/archives:abandon",
    "method": "POST",
    "summary": "Settle an archive attempt whose commit is in doubt, before a local resume",
@@ -2673,6 +2685,7 @@
    "enum": [
     "publication_failed",
     "resumed",
+    "sandbox_ended",
     "expired",
     "not_converging",
     "target_failed"
@@ -4043,6 +4056,56 @@
      "format": "int64",
      "minimum": 0,
      "maximum": 4294967294
+    }
+   }
+  },
+  "EndedRunAnswer": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "outcome"
+   ],
+   "properties": {
+    "outcome": {
+     "$ref": "#/$defs/EndedRunOutcome"
+    }
+   }
+  },
+  "EndedRunOutcome": {
+   "type": "string",
+   "enum": [
+    "settled",
+    "pending"
+   ]
+  },
+  "EndedRunReport": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "sandbox_id",
+    "tenancy",
+    "kill_operation_id",
+    "commit_may_land"
+   ],
+   "properties": {
+    "sandbox_id": {
+     "$ref": "#/$defs/SandboxId"
+    },
+    "tenancy": {
+     "$ref": "#/$defs/Tenancy"
+    },
+    "kill_operation_id": {
+     "oneOf": [
+      {
+       "$ref": "#/$defs/OperationId"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "commit_may_land": {
+     "type": "boolean"
     }
    }
   },

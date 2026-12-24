@@ -108,6 +108,17 @@ pub struct SnapshotRecord {
     pub memory_chain: Option<Section>,
 }
 
+/// The end of a run that the control plane has yet to hear of.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EndOwed {
+    /// The kill that ended the run; none where the node ended it on its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<OperationId>,
+    /// When the control plane is told next, in Unix milliseconds.
+    pub due_ms: i64,
+}
+
 /// The sandbox record a row's body holds. The row's columns (its ID, operations, state, time
 /// and roster sequence) are not part of it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,6 +199,13 @@ pub struct SandboxRecord {
     /// Whether the node ended the run here; unset for an end by which the sandbox left.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_here: Option<bool>,
+    /// The control store may hold an anchor of the ended run, or may come to hold one, although
+    /// the run never moved: a commit of its archive, its handoff or a replica may have been sent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub commit_may_land: bool,
+    /// The run may have an anchor, and the node has not heard yet that it ended with the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_owed: Option<EndOwed>,
     /// How the create was served.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub served_from: Option<ServedFrom>,

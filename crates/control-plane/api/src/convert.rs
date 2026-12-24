@@ -211,14 +211,53 @@ pub fn ready_record(
 /// The public record of an archived sandbox, from its anchor: paused, archived, no owner node
 /// and no data plane.
 pub fn archived(anchor: &internal::ArchivedAnchor) -> Result<public::Sandbox> {
-    let spec = &anchor.restore_spec;
     Ok(public::Sandbox {
-        sandbox_id: anchor.sandbox_id.clone(),
-        tenant_id: anchor.tenant_id.clone(),
-        template: spec.template_ref.clone(),
-        tools_image: spec.tools_image.clone(),
         state: public::SandboxState::Paused,
         archived: true,
+        resume_mode: Some(same_shape("resume mode", &anchor.resume_mode)?),
+        checkpoint_artifact_id: Some(anchor.artifact_id.clone()),
+        survives_node_failure: true,
+        ..without_a_run(
+            &anchor.sandbox_id,
+            &anchor.tenant_id,
+            &anchor.restore_spec,
+            anchor.updated_at,
+        )?
+    })
+}
+
+/// The answer of a kill, from the tombstone it wrote; none where the tombstone's writer knew
+/// nothing of the sandbox but its ID.
+pub fn deleted(anchor: &internal::DeletedAnchor) -> Result<Option<public::Sandbox>> {
+    anchor
+        .restore_spec
+        .as_ref()
+        .map(|spec| {
+            without_a_run(
+                &anchor.sandbox_id,
+                &anchor.tenant_id,
+                spec,
+                anchor.updated_at,
+            )
+        })
+        .transpose()
+}
+
+/// A sandbox that no node runs, as its anchor's restore spec tells it: one that is over, unless
+/// the caller knows more.
+fn without_a_run(
+    sandbox_id: &str,
+    tenant_id: &str,
+    spec: &internal::SandboxRestoreSpec,
+    updated_at: i64,
+) -> Result<public::Sandbox> {
+    Ok(public::Sandbox {
+        sandbox_id: sandbox_id.to_owned(),
+        tenant_id: tenant_id.to_owned(),
+        template: spec.template_ref.clone(),
+        tools_image: spec.tools_image.clone(),
+        state: public::SandboxState::Killing,
+        archived: false,
         execution_id: None,
         backend: backend(spec.backend),
         cpu_template: (!spec.cpu_template.is_empty()).then(|| spec.cpu_template.clone()),
@@ -237,16 +276,16 @@ pub fn archived(anchor: &internal::ArchivedAnchor) -> Result<public::Sandbox> {
         effective_lifecycle: same_shape("lifecycle", &spec.effective_lifecycle)?,
         effective_network: effective_network(&spec.effective_network)?,
         pause_kind: None,
-        resume_mode: Some(same_shape("resume mode", &anchor.resume_mode)?),
-        checkpoint_artifact_id: Some(anchor.artifact_id.clone()),
-        survives_node_failure: true,
+        resume_mode: None,
+        checkpoint_artifact_id: None,
+        survives_node_failure: false,
         served_from: None,
         connect_ticket: None,
         ticket_expires_at: None,
         application_start: None,
         data_plane: None,
         created_at_ms: millis(spec.created_at),
-        updated_at_ms: millis(anchor.updated_at),
+        updated_at_ms: millis(updated_at),
         expires_at_ms: None,
     })
 }

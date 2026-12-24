@@ -72,6 +72,13 @@ pub enum EngineError {
         location: Location,
     },
 
+    #[snafu(display("the run of sandbox {sandbox} ended here"))]
+    Ended {
+        sandbox: SandboxId,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("sandbox {sandbox} runs another run than the request names"))]
     StaleRun {
         sandbox: SandboxId,
@@ -474,6 +481,9 @@ impl ErrorExt for EngineError {
             EngineError::Unsupported { .. } => I::Unsupported,
             EngineError::NotFound { .. } => {
                 return StatusCode::Public(PublicCode::NotFound.answer());
+            }
+            EngineError::Ended { .. } => {
+                return StatusCode::Public(PublicCode::Gone.answer());
             }
             EngineError::Conflict { .. } => I::Conflict,
             EngineError::NotHeld { .. } => I::NotHeld,

@@ -4,8 +4,8 @@
 /// The shard schema. Every shard holds every table; only shard 0 holds the mark epoch's row.
 ///
 /// A sandbox row is indexed only by its key, its creating and its taking operation, and an
-/// ended row by age (a partial index), so a step of a live row writes its row's page and no
-/// index page.
+/// ended row by age and by the time its end is reported (partial indexes), so a step of a live
+/// row writes its row's page and no index page.
 pub(crate) const SHARD_SCHEMA: &str = "
 CREATE TABLE sandboxes (
     sandbox_id TEXT PRIMARY KEY NOT NULL,
@@ -14,9 +14,11 @@ CREATE TABLE sandboxes (
     state TEXT NOT NULL,
     updated_at INTEGER NOT NULL,
     seq TEXT NOT NULL,
+    owed_at INTEGER,
     body BLOB NOT NULL
 );
 CREATE INDEX sandboxes_ended ON sandboxes (updated_at) WHERE state = 'terminal_local';
+CREATE INDEX sandboxes_owed ON sandboxes (owed_at) WHERE owed_at IS NOT NULL;
 
 CREATE TABLE operations (
     operation_id TEXT PRIMARY KEY NOT NULL,

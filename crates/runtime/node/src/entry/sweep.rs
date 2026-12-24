@@ -57,6 +57,8 @@ pub struct SweepReport {
     pub disk: crate::flat::DiskGuardReport,
     /// The disk's relief: kept copies evicted, archives brought forward, pauses deleted.
     pub relief: crate::entry::ReliefReport,
+    /// Ended runs whose anchors the control plane said are gone.
+    pub ends_settled: usize,
     /// The reconciliation of the custody of peer imports.
     pub custody: crate::entry::custody::CustodyReport,
     /// Handoff exports reclaimed whose artifact has no row.
@@ -145,6 +147,7 @@ impl<D: Driver + 'static> Engine<D> {
         report.holds_released = self.release_orphan_holds();
         report.kept_copies_removed = self.remove_kept_copies();
         if core.store.degraded().is_none() {
+            report.ends_settled = self.report_ends();
             report.custody = self.reconcile_custody();
             report.exports_reclaimed = self.reclaim_orphan_exports();
             report.retired = self.sweep_publication_store();
@@ -202,7 +205,8 @@ impl<D: Driver + 'static> Engine<D> {
                     let operation =
                         begin(kill.operation_id, sandbox, &OperationRequest::Kill, None)?;
                     let now = core.now_ms();
-                    let draft = ended_draft(&entry, None, true, now)?;
+                    let mut draft = ended_draft(&entry, None, true, now)?;
+                    crate::entry::ended::state_end(core, &mut draft, Some(kill.operation_id));
                     let done = applied(&operation, None, now);
                     if core.operation(&sandbox, &kill.operation_id)?.is_none() {
                         core.commit(

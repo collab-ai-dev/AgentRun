@@ -511,7 +511,9 @@ async fn delete<D: Driver + 'static>(
                 Ok(KillOutcome::Ended(view)) => Ok(view),
                 Ok(KillOutcome::Unrecorded(_)) => Ok(engine.get(sandbox)?),
                 // A repeat under another key of an ended sandbox answers its final record.
-                Err(EngineError::NotHeld { .. }) => Ok(engine.get(sandbox)?),
+                Err(EngineError::NotHeld { .. } | EngineError::Ended { .. }) => {
+                    Ok(engine.get(sandbox)?)
+                }
                 Err(error) => Err(error.into()),
             },
         )

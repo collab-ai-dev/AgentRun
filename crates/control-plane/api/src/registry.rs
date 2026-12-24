@@ -15,7 +15,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_identity::{NodeId, NodeTag, SandboxId, Uuid};
-use agentrun_internal_api::models::{NodeRecord, NodeRegistrySnapshot, NodeWatchBatch};
+use agentrun_internal_api::models::{
+    NodeInstanceKey, NodeRecord, NodeRegistrySnapshot, NodeWatchBatch,
+};
 use agentrun_singleflight::{Flight, FlightGroup};
 use ahash::{AHashMap, AHashSet};
 use arc_swap::ArcSwap;
@@ -138,6 +140,19 @@ pub enum TagNode {
     Unknown,
     /// The table may be older than the node.
     Behind,
+}
+
+/// What the registry says of an incarnation that an anchor names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Incarnation {
+    /// It is registered, and this replica may call it.
+    Callable(Arc<NodeEntry>),
+    /// It is registered, and this replica's configuration does not admit it.
+    NotCallable,
+    /// It is gone: a later one of its node replaced it, or its node has left. No VM of it runs.
+    Withdrawn,
+    /// The registry was not read.
+    Unknown,
 }
 
 /// What became of a page of the feed.
@@ -396,6 +411,25 @@ impl NodeTable {
         self.view.store(Arc::new(view));
     }
 
+    /// What the table holds of `owner`; none where it holds neither that incarnation of the node
+    /// nor a later one, which may be news that the table lacks.
+    fn of_owner(&self, owner: &NodeInstanceKey) -> Option<Incarnation> {
+        let held = self.held.lock();
+        let row = held.rows.get(&owner.node_id)?;
+        match row.record.instance.instance_uid.cmp(&owner.instance_uid) {
+            std::cmp::Ordering::Less => None,
+            std::cmp::Ordering::Greater => Some(Incarnation::Withdrawn),
+            std::cmp::Ordering::Equal => {
+                let admitted = row.entry.as_ref().filter(|entry| {
+                    held.admissions.instance(&entry.node_id) == Some(entry.instance)
+                });
+                Some(admitted.map_or(Incarnation::NotCallable, |entry| {
+                    Incarnation::Callable(Arc::clone(entry))
+                }))
+            }
+        }
+    }
+
     /// The node `tag` names in the table; `None` where it names none.
     fn tagged(&self, tag: &NodeTag) -> Option<TagNode> {
         let view = self.view.load();
@@ -567,6 +601,20 @@ impl NodeRegistry {
         };
         API_METRICS.unknown_tags_total.with(label).inc();
         node
+    }
+
+    /// What became of the incarnation `owner`, which an anchor names. A node registers before an
+    /// anchor can name it, so a read of the registry begun after the anchor's own that does not
+    /// show it proves that it is gone; a table that is merely older proves nothing.
+    pub async fn incarnation(&self, owner: &NodeInstanceKey) -> Incarnation {
+        if let Some(known) = self.table.of_owner(owner) {
+            return known;
+        }
+        if let Err(error) = self.refresh().await {
+            tracing::debug!(node = %owner.node_id, error, "the registry was not read");
+            return Incarnation::Unknown;
+        }
+        self.table.of_owner(owner).unwrap_or(Incarnation::Withdrawn)
     }
 
     /// Whether a read sent at `read` saw the node that minted `sandbox`, where it is registered

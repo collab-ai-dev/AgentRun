@@ -120,3 +120,60 @@ fn a_fence_that_found_a_run_sends_the_kill_there() {
         assert_eq!(on_fence(outcome), want);
     }
 }
+
+#[test]
+fn a_report_ends_the_anchor_of_its_own_run_only() {
+    let (here, there) = (node("here", 1), node("there", 2));
+    let settled = |owner: &NodeInstanceKey, tenancy| Some(active_anchor(owner, tenancy, None));
+    let bury = |tenancy: &str| EndStep::Bury(active(&here, tenancy));
+    let SandboxAnchor::ArchivedAnchor(archive_here) = archived(1, None) else {
+        panic!()
+    };
+    let source = archive_here.source.clone();
+    let mine = ended(&here, 1, false);
+    let paused = ended(&source, 1, true);
+    let first = ended(&here, 0, true);
+    for (run, killed, anchor, want) in [
+        // The run is over, however it ended.
+        (&mine, true, settled(&here, 1), bury("1")),
+        (&mine, false, settled(&here, 1), bury("1")),
+        (&first, false, settled(&here, 0), bury("0")),
+        // Another run of the sandbox, here or elsewhere.
+        (&mine, true, settled(&here, 2), EndStep::Over),
+        (&mine, true, settled(&there, 1), EndStep::Over),
+        // A restore decides first.
+        (
+            &mine,
+            true,
+            Some(active_anchor(&here, 1, Some(uuid(9)))),
+            EndStep::Wait,
+        ),
+        // Its archive: a kill ends it, and nothing else does.
+        (
+            &paused,
+            true,
+            Some(archived(1, None)),
+            EndStep::Bury(archive(&archive_here)),
+        ),
+        (&paused, false, Some(archived(1, None)), EndStep::Over),
+        (&paused, true, Some(archived(2, None)), EndStep::Over),
+        (&mine, true, Some(archived(1, None)), EndStep::Over),
+        (
+            &paused,
+            true,
+            Some(archived(1, Some(&there))),
+            EndStep::Over,
+        ),
+        // Its commit may still come.
+        (&first, true, None, EndStep::Bury(absent())),
+        (&first, false, None, EndStep::Over),
+        (&mine, true, None, EndStep::Over),
+        (&mine, true, Some(deleted(1, None)), EndStep::Over),
+    ] {
+        assert_eq!(
+            on_report(run, killed, anchor.as_ref()),
+            want,
+            "{run:?} {killed} {anchor:?}"
+        );
+    }
+}

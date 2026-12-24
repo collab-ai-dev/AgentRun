@@ -446,6 +446,18 @@ fn delete(current: Option<&SandboxAnchor>, c: &Delete, ctx: &Context) -> Result<
         return Err(Refused::Superseded);
     }
     let tenancy = current.map_or(0, tenancy_of);
+    // What the writer does not know the anchor does: the tombstone answers a repeat of the kill.
+    let (source, restore_spec, expires_at) = match current {
+        Some(SandboxAnchor::ActiveAnchor(a)) => (
+            Some(a.pending.as_ref().map_or(&a.owner, |p| &p.source)),
+            Some(&a.restore_spec),
+            Some(a.expires_at),
+        ),
+        Some(SandboxAnchor::ArchivedAnchor(a)) => {
+            (Some(&a.source), Some(&a.restore_spec), Some(a.expires_at))
+        }
+        Some(SandboxAnchor::DeletedAnchor(_)) | None => (None, None, None),
+    };
     Ok(Decision::Write(Some(SandboxAnchor::DeletedAnchor(
         DeletedAnchor {
             state: models::deleted_anchor::State::Deleted,
@@ -454,9 +466,12 @@ fn delete(current: Option<&SandboxAnchor>, c: &Delete, ctx: &Context) -> Result<
             tenancy: tenancy_text(tenancy),
             reason: c.reason,
             operation_id: c.operation_id,
-            source: c.source.clone(),
-            restore_spec: c.restore_spec.clone(),
-            expires_at: c.expires_at,
+            source: c.source.clone().or_else(|| source.cloned()),
+            restore_spec: c.restore_spec.clone().or_else(|| restore_spec.cloned()),
+            expires_at: match (&c.restore_spec, expires_at) {
+                (None, Some(held)) => held,
+                _ => c.expires_at,
+            },
             updated_at: ctx.now,
         },
     ))))

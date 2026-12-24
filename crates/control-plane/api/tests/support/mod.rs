@@ -7,6 +7,7 @@
 
 pub mod contract;
 pub mod life;
+pub mod restores;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
@@ -97,6 +98,8 @@ pub struct FakeNode {
     pub recovering: AtomicBool,
     /// Every verb of a sandbox the node was sent, with its body.
     pub verbs: Mutex<Vec<(String, Value)>>,
+    /// The restores the node has taken on, refused and fenced.
+    pub restores: restores::Restores,
 }
 
 impl FakeNode {
@@ -120,6 +123,7 @@ impl FakeNode {
             inbound_asked: AtomicUsize::new(0),
             recovering: AtomicBool::new(false),
             verbs: Mutex::default(),
+            restores: restores::Restores::default(),
         })
     }
 
@@ -645,6 +649,9 @@ async fn node_verb(
             Box::new(|r| r.expires_at += 1_000),
         ),
         "kill" => {
+            if node.restores.end_accepted(id) {
+                return refusal(StatusCode::NOT_FOUND, "not_found");
+            }
             let request: internal::NodeKillRequest = serde_json::from_slice(&body).unwrap();
             (
                 request.mutation,
@@ -699,7 +706,7 @@ async fn node_verb(
                 }),
             )
         }
-        _ => return refusal(StatusCode::NOT_FOUND, "not_found"),
+        other => return restores::verb(&node, id, other, &body),
     };
     node.journaled(&mutation, || {
         let mut records = node.records.lock();

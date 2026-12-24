@@ -9,7 +9,6 @@ fn only_a_newer_place_a_tombstone_or_a_revert_ends_a_run() {
     let run = Run {
         owner: here.clone(),
         tenancy: 2,
-        execution_id: uuid(7),
     };
     let obsolete = Verdict::Obsolete;
     for (anchor, want) in [

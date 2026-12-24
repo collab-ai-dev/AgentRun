@@ -2,7 +2,7 @@
 //! with a type that does nothing for a node that runs no such plane.
 
 use agentrun_error::BoxError;
-use agentrun_identity::{ArtifactId, BackendId, OperationId, SandboxId};
+use agentrun_identity::{ArtifactId, BackendId, OperationId, SandboxId, Tenancy};
 use agentrun_mounts::live::GuestLiveMount;
 use agentrun_mounts::{Declaration, LiveFsCapture};
 
@@ -893,6 +893,19 @@ pub enum ArchiveAnswer {
     StaleCopies(Vec<agentrun_artifact_format::ObjectName>),
 }
 
+/// A run that ended at its node and may have an anchor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EndedRun {
+    /// The sandbox.
+    pub sandbox: SandboxId,
+    /// The run's tenancy.
+    pub tenancy: Tenancy,
+    /// The kill that ended it; none where the node ended it on its own.
+    pub kill: Option<OperationId>,
+    /// A commit of the run may have been sent although it never moved.
+    pub commit_may_land: bool,
+}
+
 /// A replica round's commit, as the owner node sends it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReplicaRound {
@@ -971,6 +984,12 @@ pub trait ArchiveAuthority: Send + Sync {
     /// `replicas:commit`: the round's replica on the anchor.
     fn replica_commit(&self, round: &ReplicaRound) -> Result<ReplicaAnswer, BoxError> {
         let _ = round;
+        Err(no_archives())
+    }
+    /// `runs:ended`: the run is over at its node; answers whether no anchor names it any more
+    /// (`false`: a restore of the sandbox is pending, and decides first).
+    fn run_ended(&self, run: &EndedRun) -> Result<bool, BoxError> {
+        let _ = run;
         Err(no_archives())
     }
     /// `replicas:release`: the owner ended the run on its own; answers whether the anchor let

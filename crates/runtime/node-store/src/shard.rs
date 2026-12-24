@@ -615,6 +615,7 @@ impl ShardTxn<'_> {
                     state: draft.state,
                     updated_at_ms: draft.updated_at_ms,
                     seq: Some(seq),
+                    owed_at_ms: draft.record.end_owed.as_ref().map(|owed| owed.due_ms),
                     body: body.as_bytes(),
                 },
             )

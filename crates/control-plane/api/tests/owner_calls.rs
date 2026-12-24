@@ -119,7 +119,6 @@ async fn a_node_that_disowns_the_run_is_not_asked_again() {
 #[tokio::test]
 async fn a_verb_follows_a_run_that_moved_once() {
     for (what, sent) in [
-        ("kill", vec!["nodeb POST kill"]),
         ("pause", vec!["nodeb POST pause"]),
         ("resume", vec!["nodeb GET sandboxes"]),
     ] {
@@ -133,7 +132,6 @@ async fn a_verb_follows_a_run_that_moved_once() {
             (call == "store GET anchors").then(|| axum::Json(anchor.clone()).into_response())
         });
         let reply = match what {
-            "kill" => verb(&cell, &id, Method::DELETE, "", Value::Null).await,
             "pause" => {
                 verb(
                     &cell,
@@ -153,10 +151,8 @@ async fn a_verb_follows_a_run_that_moved_once() {
         assert_eq!(calls.take(), want, "{what}");
         // The next one finds it at once.
         let touched = verb(&cell, &id, Method::POST, ":touch", Value::Null).await;
-        if what != "kill" {
-            assert_eq!(touched.status, StatusCode::OK, "{}", touched.body);
-            assert_eq!(calls.take(), ["nodea POST touch"]);
-        }
+        assert_eq!(touched.status, StatusCode::OK, "{}", touched.body);
+        assert_eq!(calls.take(), ["nodea POST touch"]);
     }
 }
 

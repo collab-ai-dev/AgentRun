@@ -16,6 +16,7 @@ pub(crate) mod diagnostics;
 pub(crate) mod disk_pause;
 pub(crate) mod disk_settle;
 pub(crate) mod encode;
+pub(crate) mod ended;
 pub(crate) mod environment;
 pub(crate) mod epoch;
 mod exports;

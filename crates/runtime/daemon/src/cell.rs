@@ -28,8 +28,8 @@ use agentrun_node::subsystems::{
     ArchiveAnswer, ArchiveAttempt, ArchiveAuthority, ReplicaAnswer, ReplicaRound,
 };
 use agentrun_node_api::cell::{
-    NodeAddresses, abandon_answer, archive_abandon, archive_fail, commit_answer, handoff_fail,
-    replica_answer,
+    NodeAddresses, abandon_answer, archive_abandon, archive_fail, commit_answer, ended_run,
+    handoff_fail, replica_answer,
 };
 use agentrun_node_api::{
     NodeApi, NodeApiSettings, PeerKey, PolicyMiss, PolicyRead, TemplateHoldings, WeakNodeApi,
@@ -491,6 +491,15 @@ impl<B: agentrun_vmm_driver::Driver + 'static> ArchiveAuthority for CellArchives
         let answer: internal::ReplicaCommitAnswer =
             self.call("/internal/v1/replicas:commit", &request)?;
         Ok(replica_answer(&answer))
+    }
+
+    fn run_ended(
+        &self,
+        run: &agentrun_node::subsystems::EndedRun,
+    ) -> std::result::Result<bool, BoxError> {
+        let answer: internal::EndedRunAnswer =
+            self.call("/internal/v1/runs:ended", &ended_run(run))?;
+        Ok(answer.outcome == internal::EndedRunOutcome::Settled)
     }
 
     fn replica_release(

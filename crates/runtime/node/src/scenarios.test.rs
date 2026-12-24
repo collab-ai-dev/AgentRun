@@ -331,7 +331,7 @@ fn a_kill_that_cannot_stop_the_vm_leaves_a_healthy_run_running() {
     engine.kill(id, mutation()).unwrap();
     assert_eq!(engine.get(id).unwrap().state(), NodeState::Ended);
     let again = engine.kill(id, mutation()).unwrap_err();
-    assert!(matches!(again, EngineError::NotHeld { .. }));
+    assert!(matches!(again, EngineError::Ended { .. }));
 }
 
 #[test]

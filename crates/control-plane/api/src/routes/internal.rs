@@ -44,6 +44,7 @@ pub fn internal_router(state: &State) -> Router<State> {
         )
         .route("/internal/v1/replicas:commit", post(replica_commit))
         .route("/internal/v1/replicas:release", post(replica_release))
+        .route("/internal/v1/runs:ended", post(run_ended))
         .route(
             "/internal/v1/artifacts/ranges:discover",
             post(ranges_discover),
@@ -386,6 +387,9 @@ async fn archive_fail(
                         internal::MigrationReason::NotConverging
                     }
                     internal::ArchiveFailure::Resumed => internal::MigrationReason::Aborted,
+                    internal::ArchiveFailure::SandboxEnded => {
+                        internal::MigrationReason::SandboxEnded
+                    }
                     internal::ArchiveFailure::TargetFailed => {
                         internal::MigrationReason::TargetFailed
                     }
@@ -444,6 +448,7 @@ fn archive_failure_error(request: &internal::ArchiveFailRequest) -> internal::In
         internal::ArchiveFailure::Resumed => {
             (internal::InternalErrorCode::LifecycleConflict, false)
         }
+        internal::ArchiveFailure::SandboxEnded => (internal::InternalErrorCode::Gone, false),
         internal::ArchiveFailure::NotConverging | internal::ArchiveFailure::TargetFailed => {
             (internal::InternalErrorCode::CapacityUnavailable, true)
         }
@@ -504,6 +509,25 @@ async fn replica_release(
                 Some(encode("replica release", &wrapped)?),
             )
             .await
+        }
+        .await,
+    )
+}
+
+async fn run_ended(
+    Axum(s): Axum<State>,
+    Extension(node): Extension<NodeId>,
+    body: Received,
+) -> Response {
+    internal_respond(
+        async {
+            let report: internal::EndedRunReport = decode_internal("ended run", body)?;
+            let sandbox = SandboxId::parse(&report.sandbox_id).map_err(|error| {
+                ApiError::refused(PublicCode::InvalidRequest, error.to_string())
+            })?;
+            let node = caller_of(&s, &node)?;
+            let outcome = s.service.end_reported(node, sandbox, &report).await?;
+            Answer::json(StatusCode::OK, &internal::EndedRunAnswer { outcome })
         }
         .await,
     )

@@ -323,7 +323,7 @@ pub(crate) fn node_record(
         warm_key: view.warm_key(),
         end_reason: record.end_reason.as_deref().and_then(spelled),
         ended_here: record.ended_here,
-        archive_in_flight: None,
+        archive_in_flight: record.commit_may_land.then_some(true),
         mounts: None,
         live_fs: None,
         toolkit_mounts: None,

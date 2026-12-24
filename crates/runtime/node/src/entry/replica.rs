@@ -115,6 +115,12 @@ fn record_of(row: &ReplicaRow) -> Result<ReplicaRecord> {
     row.body.decode(TABLE).context(StoreSnafu)
 }
 
+/// Whether the control store may hold a replica of the run that `row` protects.
+pub(crate) fn may_have_committed(row: &ReplicaRow) -> bool {
+    row.committed_at_ms.is_some()
+        || record_of(row).map_or(true, |record| record.stage == ReplicaStage::Committing)
+}
+
 impl ReplicaRecord {
     /// The record of a run whose rounds begin.
     pub(crate) fn of_period(period_secs: u64) -> Self {

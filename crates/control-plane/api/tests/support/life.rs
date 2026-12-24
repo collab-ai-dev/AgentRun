@@ -24,7 +24,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use super::{Cell, FakeNode, REGISTRY, STORE_TOKEN, config_text};
+use super::{Cell, FakeNode, REGISTRY, STORE_TOKEN, config_text, store_admin};
 
 /// What the call `METHOD path` asks for: a verb, the kind of thing it names, or its last word.
 fn what(path: &str) -> &str {
@@ -249,6 +249,49 @@ impl Cell {
         held
     }
 
+    /// Writes `command` over the anchor of `id`, as an API server does.
+    pub async fn command(&self, id: &SandboxId, command: Value) -> Value {
+        let path = format!("/internal/v1/anchors/{id}");
+        let (status, answer) = self.store_call(Method::PUT, &path, command).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        answer["anchor"].clone()
+    }
+
+    /// Assigns the restore of the archived `id` to `target` under `operation`: its anchor is
+    /// `Active` and pending. Answers the anchor.
+    pub async fn assign(&self, id: &SandboxId, target: &FakeNode, operation: OperationId) -> Value {
+        let anchor = self.anchor(id).await;
+        let command = json!({
+            "command": "resume", "expect_artifact_id": anchor["artifact_id"],
+            "expect_tenancy": anchor["tenancy"],
+            "target": {"node_id": target.node_id, "instance_uid": target.instance},
+            "operation_id": operation.uuid(), "lease_until": now_ms() + 900_000
+        });
+        self.command(id, command).await
+    }
+
+    /// The host of node `index` is gone: the store has retired its incarnation, and the replica
+    /// has heard of it.
+    pub async fn host_gone(&self, index: usize) {
+        let node = &self.nodes[index];
+        self.transport.remove(&node.origin);
+        let (id, instance) = (&node.node_id, node.instance);
+        let path = format!("/internal/v1/registry/nodes/{id}/incarnations/{instance}");
+        store_admin(&self.store, Method::DELETE, &path, Value::Null).await;
+        let registry = self.server.state().service.owner().registry();
+        registry.refresh().await.unwrap();
+    }
+
+    /// Confirms the pending restore of `id`.
+    pub async fn confirm(&self, id: &SandboxId) -> Value {
+        let anchor = self.anchor(id).await;
+        let command = json!({
+            "command": "confirm", "owner": anchor["owner"], "tenancy": anchor["tenancy"],
+            "operation_id": anchor["pending"]["operation_id"]
+        });
+        self.command(id, command).await
+    }
+
     /// Commits the archive of `id`, which `node` holds paused, as its node does: the anchor is
     /// `Archived`, `operation` is completed, and the node's row moved away.
     pub async fn archive(
@@ -270,6 +313,22 @@ impl Cell {
 }
 
 impl FakeNode {
+    /// The run that a restore of `anchor`'s attempt left on this node.
+    pub fn restored(&self, id: &SandboxId, anchor: &Value) {
+        let mut record = self.record(id);
+        record.tenancy = anchor["tenancy"].as_str().unwrap().to_owned();
+        self.hold(record);
+    }
+
+    /// Whether the node runs `id`, or will. A row whose archive's commit awaits its answer does
+    /// not: the store's answer ends it, whichever that is.
+    pub fn runs(&self, id: &SandboxId) -> bool {
+        use internal::NodeSandboxLifecycle::{Archiving, TerminalLocal};
+        let row = self.records.lock().get(&id.to_string()).cloned();
+        row.is_some_and(|row| !matches!(row.state, TerminalLocal | Archiving))
+            || self.restores.restoring(&id.to_string())
+    }
+
     /// The row of a run that left the node: it did not end here.
     pub fn moved_away(&self, id: &SandboxId) {
         if let Some(record) = self.records.lock().get_mut(&id.to_string()) {
@@ -304,6 +363,12 @@ fn digest(seed: &str) -> String {
     ContentDigest::of_bytes(seed.as_bytes()).to_string()
 }
 
+/// The time as the wire has it.
+pub fn now_ms() -> i64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    i64::try_from(since.unwrap().as_millis()).unwrap()
+}
+
 /// The commit of an archive of `id` that `node` sends.
 pub fn archive_commit(
     node: &FakeNode,
@@ -327,13 +392,7 @@ pub fn archive_commit(
     let manifest_digest = agentrun_cp_store::logic::artifacts::manifest_digest(&model).unwrap();
     let objects = [digest(&seed), digest(&format!("object-{seed}"))];
     let root = digest(&format!("root-{seed}"));
-    let now = i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis(),
-    )
-    .unwrap();
+    let now = now_ms();
     json!({
         "caller": {"node_id": node.node_id, "instance_uid": node.instance},
         "commit": {

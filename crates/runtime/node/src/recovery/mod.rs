@@ -207,7 +207,8 @@ impl<D: Driver + 'static> Engine<D> {
                 }
             }
             if let Some(entry) = core.row(&sandbox) {
-                let draft = ended_draft(&entry, None, true, core.now_ms())?;
+                let mut draft = ended_draft(&entry, None, true, core.now_ms())?;
+                crate::entry::ended::state_end(core, &mut draft, Some(kill.operation_id));
                 if core
                     .commit(
                         &kill.operation_id,

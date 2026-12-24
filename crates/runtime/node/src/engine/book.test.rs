@@ -52,6 +52,8 @@ fn record() -> SandboxRecord {
         backend_id: None,
         end_reason: None,
         ended_here: None,
+        commit_may_land: false,
+        end_owed: None,
         served_from: None,
         timing: None,
         template_identity: None,

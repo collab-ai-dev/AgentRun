@@ -191,6 +191,7 @@ survives. "Shard" tables live in every shard; "node" tables in the node database
 | `state` | TEXT | Each step | The node state ([lifecycle/README.md](../lifecycle/README.md#node-states)) |
 | `updated_at` | INTEGER ms | Each step | Indexed only for `ended` rows |
 | `seq` | TEXT NOT NULL | Each committed change | The roster sequence of the row, as a decimal string; empty while unstamped |
+| `owed_at` | INTEGER ms NULL | At the end; cleared by the cell's answer | When the cell is told of the ended run, where the run may have an anchor ([lifecycle/delete-expiry.md](../lifecycle/delete-expiry.md#the-nodes-report)); indexed where set |
 | `body` | BLOB | Each step | The encoded sandbox record below |
 
 The sandbox record in `body`:
@@ -210,7 +211,8 @@ The sandbox record in `body`:
 | `warm` | The warm key, `ready_at`, frozen or running |
 | `hooks`, `application`, `environment` | The hooks the guest holds, the application start, the environment epoch and revision with delivery acknowledgements |
 | `backend_id` | The VMM's ID while a VM may exist; kept on a quarantined row |
-| `end_reason`, `ended_here` | Set by the end. `ended_here` is true when the node ended the run by a kill, or at its deadline with no archive commit sent; it is unset for an end by which the sandbox left the node (an archive commit, a handoff), and for an archived restore whose run failed before it ran here (the sandbox stays archived on the checkpoint it restored from), so owner resolution follows the anchor ([control-plane/anchors.md](../control-plane/anchors.md#owner-resolution)) |
+| `end_reason`, `ended_here` | Set by the end. `ended_here` is true when the node ended the run by a kill, or at its deadline with no archive commit sent; it is false for an end by which the sandbox left the node (an archive commit, a handoff, a run that its node discarded because the sandbox runs elsewhere), and for an archived restore whose run failed before it ran here (the sandbox stays archived on the checkpoint it restored from), so owner resolution follows the anchor ([control-plane/anchors.md](../control-plane/anchors.md#owner-resolution)) |
+| `commit_may_land`, `end_owed` | Set by the end: whether the control store may come to hold an anchor of the run, and the end the cell has yet to hear of, with the kill's operation ([lifecycle/delete-expiry.md](../lifecycle/delete-expiry.md#kill)) |
 | `served_from`, `timing` | The create's answer fields |
 | `template_identity` | The template's content identity, frozen at the create, since a name can be registered again |
 | `agent_wire` | The agent's wire version: the node's own at a create or a disk boot, the checkpoint's at a memory restore; every later checkpoint records it |
@@ -226,7 +228,7 @@ The sandbox record in `body`:
 | `role` | `build` for a startup build's sandbox and recorder, which a restart's inventory ends ([control-plane/templates.md](../control-plane/templates.md#startup-checkpoints)); absent for a tenant's sandbox |
 
 Retention: an `ended` row stays `lifecycle.terminal_retention_secs` (86,400), then history retention deletes
-it. Survives: a process restart; not a host reboot.
+it, once the cell has heard of an end it is owed. Survives: a process restart; not a host reboot.
 
 ### `operations` (shard)
 

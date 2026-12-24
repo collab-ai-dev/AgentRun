@@ -14,9 +14,9 @@ use agentrun_identity::{
 use serde_json::json;
 
 use crate::record::{
-    ExpiryAction, LifecycleRecord, NodeState, OperationDraft, OperationKind, OperationPhase,
-    OperationRecord, QuiesceRecord, RowDraft, SandboxRecord, SecretSection, Section, ServedFrom,
-    SnapshotRecord, StartKind, StartRecord,
+    EndOwed, ExpiryAction, LifecycleRecord, NodeState, OperationDraft, OperationKind,
+    OperationPhase, OperationRecord, QuiesceRecord, RowDraft, SandboxRecord, SecretSection,
+    Section, ServedFrom, SnapshotRecord, StartKind, StartRecord,
 };
 
 /// The rows the dictionary is trained on.
@@ -264,6 +264,11 @@ pub(crate) fn record(draw: &mut Draw, tenant: TenantId, state: NodeState) -> San
         }).flatten(),
         end_reason: ended.then(|| (*draw.pick(END_REASONS)).to_owned()),
         ended_here: ended.then(|| draw.chance(70)),
+        commit_may_land: ended && draw.chance(5),
+        end_owed: (ended && draw.chance(10)).then(|| EndOwed {
+            operation: draw.chance(70).then(|| OperationId::from_uuid(draw.uuid())),
+            due_ms: now_ms + 60_000,
+        }),
         served_from: Some(if restored {
             ServedFrom::Snapshot
         } else if draw.chance(40) {

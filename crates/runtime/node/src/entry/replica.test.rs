@@ -136,6 +136,15 @@ fn an_ended_run_releases_its_replica_after_its_sent_commit_is_settled() {
         engine.kill(id, mutation()).unwrap(),
         KillOutcome::Ended(_)
     ));
+    // The control store may start the sandbox again from the replica: the kill says so.
+    assert!(
+        node.engine()
+            .get(id)
+            .unwrap()
+            .entry()
+            .record
+            .commit_may_land
+    );
     for _ in 0..6 {
         node.clock.advance(5_000);
         engine.run_replicas();

@@ -42,6 +42,7 @@ use crate::error::{ApiError, Result};
 use crate::nodes::{self, NodeEntry};
 use crate::owner::Resolved;
 use crate::policy::TenantCaller;
+use crate::restores::RestoreAt;
 use crate::service::ApiService;
 use crate::store::encode;
 use crate::targets::{self, Memory, Restore, Room};
@@ -984,9 +985,8 @@ impl ApiService {
                     self.revert(sandbox, &attempt).await?;
                     return Ok(Step::Next);
                 };
-                let status = self
-                    .restore_status(&target, sandbox, &attempt.tenancy, attempt.operation_id)
-                    .await;
+                let status = self.restore_of(&target, sandbox, &attempt).status().await;
+                let status = status.map(|status| status.state);
                 match status {
                     Ok(internal::NodeRestoreState::Running) => {
                         self.confirm(sandbox, recovery, &attempt).await?;
@@ -1003,7 +1003,11 @@ impl ApiService {
                             // A target that knows no restore past its lease is fenced first,
                             // so a late restore cannot run after the revert; the fence's
                             // answer decides.
-                            return match self.fence_restore(&target, sandbox, &attempt).await {
+                            return match self
+                                .restore_of(&target, sandbox, &attempt)
+                                .fence(attempt.lease_until)
+                                .await
+                            {
                                 Ok(internal::NodeRestoreFenceOutcome::Running) => {
                                     self.confirm(sandbox, recovery, &attempt).await?;
                                     Ok(Step::Settled)
@@ -1111,47 +1115,20 @@ impl ApiService {
         }
     }
 
-    async fn restore_status(
-        &self,
-        target: &NodeEntry,
+    /// The restore of `attempt`, as its target is asked about it.
+    fn restore_of<'a>(
+        &'a self,
+        target: &'a NodeEntry,
         sandbox: SandboxId,
-        tenancy: &str,
-        operation_id: agentrun_identity::Uuid,
-    ) -> Result<internal::NodeRestoreState> {
-        let body = internal::NodeRestoreAttempt {
-            tenancy: tenancy.to_owned(),
-            operation_id,
-        };
-        let reply = self
-            .client()
-            .send(
-                target,
-                Method::POST,
-                &InternalPath::new("/internal/v1/sandboxes")
-                    .segment(sandbox)
-                    .verb("restore-status"),
-                Some(encode("restore status", &body)?),
-                NODE_CALL,
-            )
-            .await?;
-        if !reply.status.is_success() {
-            return Err(crate::store::refusal_of(target.peer(), &reply));
+        attempt: &'a internal::HandoffAttempt,
+    ) -> RestoreAt<'a> {
+        RestoreAt {
+            client: self.client(),
+            target,
+            sandbox,
+            tenancy: &attempt.tenancy,
+            operation_id: attempt.operation_id,
         }
-        // The state alone decides the step: the run's record is read by the confirm.
-        let value: serde_json::Value =
-            serde_json::from_slice(&reply.body).map_err(|error| ApiError::Encode {
-                what: "restore status",
-                error,
-                location: snafu::location!(),
-            })?;
-        serde_json::from_value(value.get("state").cloned().unwrap_or_default()).map_err(|error| {
-            tracing::info!(body = %String::from_utf8_lossy(&reply.body), "a restore status");
-            ApiError::Encode {
-                what: "restore status",
-                error,
-                location: snafu::location!(),
-            }
-        })
     }
 
     async fn restore_handoff(
@@ -1282,43 +1259,6 @@ impl ApiService {
         Ok(())
     }
 
-    /// Fences the restore of `attempt` on its target: every restore of the sandbox at the
-    /// attempt's tenancy or below is refused there, unless the restore ran.
-    async fn fence_restore(
-        &self,
-        target: &NodeEntry,
-        sandbox: SandboxId,
-        attempt: &internal::HandoffAttempt,
-    ) -> Result<internal::NodeRestoreFenceOutcome> {
-        let body = internal::NodeRestoreFence {
-            tenancy: attempt.tenancy.clone(),
-            operation_id: attempt.operation_id,
-            lease_until: attempt.lease_until,
-        };
-        let reply = self
-            .client()
-            .send(
-                target,
-                Method::POST,
-                &InternalPath::new("/internal/v1/sandboxes")
-                    .segment(sandbox)
-                    .verb("fence-restore"),
-                Some(encode("restore fence", &body)?),
-                NODE_CALL,
-            )
-            .await?;
-        if !reply.status.is_success() {
-            return Err(crate::store::refusal_of(target.peer(), &reply));
-        }
-        let answer: internal::NodeRestoreFenceAnswer = serde_json::from_slice(&reply.body)
-            .map_err(|error| ApiError::Encode {
-                what: "restore fence",
-                error,
-                location: snafu::location!(),
-            })?;
-        Ok(answer.outcome)
-    }
-
     /// Reverts `attempt` on its admitted target, then asks the target to discard the run of
     /// that attempt where it holds one: the reverted owner is the evidence that the run is
     /// superseded. The discard is best effort; the target's own fence and the obsolete-run
@@ -1330,41 +1270,7 @@ impl ApiService {
         attempt: &internal::HandoffAttempt,
     ) -> Result<()> {
         self.revert(sandbox, attempt).await?;
-        let body = internal::NodeDiscardRunRequest {
-            instance_uid: attempt.owner.instance_uid,
-            tenancy: attempt.tenancy.clone(),
-            execution_id: ExecutionId::resume_execution(OperationId::from_uuid(
-                attempt.operation_id,
-            ))
-            .uuid(),
-        };
-        let discarded = match encode("run discard", &body) {
-            Ok(encoded) => {
-                self.client()
-                    .send(
-                        target,
-                        Method::POST,
-                        &InternalPath::new("/internal/v1/sandboxes")
-                            .segment(sandbox)
-                            .verb("discard-superseded-run"),
-                        Some(encoded),
-                        NODE_CALL,
-                    )
-                    .await
-            }
-            Err(error) => Err(error),
-        };
-        match discarded {
-            Ok(reply) if reply.status.is_success() => {
-                tracing::debug!(%sandbox, body = %String::from_utf8_lossy(&reply.body), "a reverted target's run discarded");
-            }
-            Ok(reply) => {
-                tracing::info!(%sandbox, status = %reply.status, "a reverted target refused its run's discard");
-            }
-            Err(error) => {
-                tracing::info!(%sandbox, error = %error, "a reverted target's run was not discarded");
-            }
-        }
+        self.restore_of(target, sandbox, attempt).discard().await;
         Ok(())
     }
 

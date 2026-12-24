@@ -7,16 +7,16 @@
 //!
 //! | A crash, or a lost answer, after | Leaves | Who ends it |
 //! |---|---|---|
-//! | the node ended the run | an ended row; an anchor that still names the run, where it has one | the caller's repeat: the node replays, and the tombstone follows; else the node reports the end itself |
+//! | the node ended the run | an ended row; an anchor that still names the run, where it has one | the caller's repeat: the node replays, and the tombstone follows; else the node reports the end itself ([`on_report`]) |
 //! | the target of a pending restore was fenced | a pending anchor whose target says `failed` | the repeat; else the settling round reverts it |
 //! | the tombstone was written | nothing open | the repeat finds the tombstone of its own operation |
 
 use agentrun_identity::Uuid;
 use agentrun_internal_api::models::{
     AbsentAnchorExpectation, ActiveAnchor, ActiveAnchorExpectation, AnchorExpectation,
-    ArchivedAnchorExpectation, DeletedAnchor, NodeInstanceKey, NodeRestoreFenceOutcome,
-    NodeSandboxLifecycle, NodeSandboxRecord, PendingAnchorExpectation, PendingRestore,
-    SandboxAnchor, absent_anchor_expectation, active_anchor_expectation,
+    ArchivedAnchor, ArchivedAnchorExpectation, DeletedAnchor, NodeInstanceKey,
+    NodeRestoreFenceOutcome, NodeSandboxLifecycle, NodeSandboxRecord, PendingAnchorExpectation,
+    PendingRestore, SandboxAnchor, absent_anchor_expectation, active_anchor_expectation,
     archived_anchor_expectation, pending_anchor_expectation,
 };
 
@@ -41,9 +41,16 @@ impl Ended {
             record.state,
             NodeSandboxLifecycle::TerminalLocal | NodeSandboxLifecycle::Killing
         );
-        if !over || record.ended_here == Some(false) {
-            return None;
+        if over && record.ended_here != Some(false) {
+            Ended::said_by(record)
+        } else {
+            None
         }
+    }
+
+    /// The run of a node's success answer to a kill, whatever the row states: a node that could
+    /// not record a kill yet has ended the run all the same. None where the tenancy is no number.
+    pub fn said_by(record: &NodeSandboxRecord) -> Option<Self> {
         Some(Ended {
             owner: record.owner.clone(),
             tenancy: record.tenancy.parse().ok()?,
@@ -134,13 +141,7 @@ pub fn on_anchor(
             KillStep::Replay(Box::new(tombstone.clone()))
         }
         Some(SandboxAnchor::DeletedAnchor(_)) => KillStep::Gone,
-        Some(SandboxAnchor::ArchivedAnchor(archived)) => KillStep::Bury(
-            AnchorExpectation::ArchivedAnchorExpectation(ArchivedAnchorExpectation {
-                kind: archived_anchor_expectation::Kind::Archived,
-                artifact_id: archived.artifact_id.clone(),
-                tenancy: archived.tenancy.clone(),
-            }),
-        ),
+        Some(SandboxAnchor::ArchivedAnchor(archived)) => KillStep::Bury(archive(archived)),
         Some(SandboxAnchor::ActiveAnchor(anchor)) => match &anchor.pending {
             Some(pending) => KillStep::Fence(Assignment::of(anchor, pending)),
             None => {
@@ -176,6 +177,52 @@ pub fn on_fence(outcome: NodeRestoreFenceOutcome) -> FenceStep {
         NodeRestoreFenceOutcome::Running | NodeRestoreFenceOutcome::Restoring => FenceStep::End,
         NodeRestoreFenceOutcome::Failed | NodeRestoreFenceOutcome::Fenced => FenceStep::Bury,
     }
+}
+
+/// What a node's word that a run ended there does to the sandbox's anchor.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EndStep {
+    /// Write the tombstone.
+    Bury(AnchorExpectation),
+    /// A restore is pending, and is settled first.
+    Wait,
+    /// No anchor names the run, and none will.
+    Over,
+}
+
+/// What the end of the run `ended`, which a caller's kill asked for or not, does to `anchor`. It
+/// repairs what a kill that was cut off left, and ends the anchor of a run that ended on its own.
+///
+/// An archive of the run stays where nobody killed the sandbox: a paused one has no deadline.
+pub fn on_report(ended: &Ended, killed: bool, anchor: Option<&SandboxAnchor>) -> EndStep {
+    let tenancy = ended.tenancy.to_string();
+    match anchor {
+        None if killed && ended.archive_in_flight => EndStep::Bury(absent()),
+        Some(SandboxAnchor::ActiveAnchor(anchor)) if anchor.pending.is_some() => EndStep::Wait,
+        Some(SandboxAnchor::ActiveAnchor(anchor))
+            if anchor.owner == ended.owner && anchor.tenancy == tenancy =>
+        {
+            EndStep::Bury(active(&anchor.owner, &anchor.tenancy))
+        }
+        // An archive that a restore was reverted to is of a later attempt than the run.
+        Some(SandboxAnchor::ArchivedAnchor(archived))
+            if killed
+                && archived.source == ended.owner
+                && archived.tenancy == tenancy
+                && archived.reverted_owner.is_none() =>
+        {
+            EndStep::Bury(archive(archived))
+        }
+        Some(_) | None => EndStep::Over,
+    }
+}
+
+fn archive(anchor: &ArchivedAnchor) -> AnchorExpectation {
+    AnchorExpectation::ArchivedAnchorExpectation(ArchivedAnchorExpectation {
+        kind: archived_anchor_expectation::Kind::Archived,
+        artifact_id: anchor.artifact_id.clone(),
+        tenancy: anchor.tenancy.clone(),
+    })
 }
 
 fn absent() -> AnchorExpectation {

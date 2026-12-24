@@ -33,6 +33,8 @@ pub(crate) struct RowColumns<'a> {
     pub(crate) state: NodeState,
     pub(crate) updated_at_ms: i64,
     pub(crate) seq: Option<RosterSequence>,
+    /// When the control plane is told of the ended run; none where it need not be.
+    pub(crate) owed_at_ms: Option<i64>,
     pub(crate) body: &'a [u8],
 }
 
@@ -54,14 +56,15 @@ fn stored_row(row: &Row<'_>) -> SqlResult<StoredRow> {
 /// Writes a sandbox row, replacing the row of its sandbox.
 pub(crate) fn put_row(conn: &Connection, row: &RowColumns<'_>) -> SqlResult<()> {
     conn.prepare_cached(&format!(
-        "INSERT INTO sandboxes ({ROW_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        "INSERT INTO sandboxes ({ROW_COLUMNS}, owed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT (sandbox_id) DO UPDATE SET
              placement_operation_id = excluded.placement_operation_id,
              take_operation_id = excluded.take_operation_id,
              state = excluded.state,
              updated_at = excluded.updated_at,
              seq = excluded.seq,
-             body = excluded.body"
+             body = excluded.body,
+             owed_at = excluded.owed_at"
     ))?
     .execute(params![
         row.sandbox_id.to_string(),
@@ -71,8 +74,28 @@ pub(crate) fn put_row(conn: &Connection, row: &RowColumns<'_>) -> SqlResult<()> 
         row.updated_at_ms,
         seq_text(row.seq),
         row.body,
+        row.owed_at_ms,
     ])?;
     Ok(())
+}
+
+/// Up to `limit` ended runs that the control plane is told of by `now_ms`, longest due first.
+pub(crate) fn owed_ends(
+    conn: &Connection,
+    now_ms: i64,
+    limit: usize,
+) -> SqlResult<Vec<(i64, SandboxId)>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT owed_at, sandbox_id FROM sandboxes
+         WHERE owed_at IS NOT NULL AND owed_at <= ?1 ORDER BY owed_at, sandbox_id LIMIT ?2",
+    )?;
+    let rows = statement.query_map(params![now_ms, limit as i64], |row| {
+        Ok((
+            row.get(0)?,
+            text_col(row, 1, "sandbox_id", SandboxId::parse)?,
+        ))
+    })?;
+    rows.collect()
 }
 
 /// Removes a sandbox row.
@@ -131,7 +154,8 @@ pub(crate) fn count_rows(conn: &Connection) -> SqlResult<i64> {
 }
 
 /// Up to `limit` ended rows last changed before `cutoff_ms`, oldest first, after the page
-/// cursor `after` (a row's time and ID).
+/// cursor `after` (a row's time and ID). A row whose end the control plane has yet to hear of is
+/// not among them.
 pub(crate) fn ended_rows_page(
     conn: &Connection,
     cutoff_ms: i64,
@@ -144,7 +168,7 @@ pub(crate) fn ended_rows_page(
     };
     let mut statement = conn.prepare_cached(
         "SELECT updated_at, sandbox_id FROM sandboxes
-         WHERE state = 'terminal_local' AND updated_at < ?1
+         WHERE state = 'terminal_local' AND updated_at < ?1 AND owed_at IS NULL
            AND (updated_at > ?2 OR (updated_at = ?2 AND sandbox_id > ?3))
          ORDER BY updated_at, sandbox_id LIMIT ?4",
     )?;
@@ -169,7 +193,8 @@ pub(crate) fn delete_ended_row(
     Ok(conn
         .prepare_cached(
             "DELETE FROM sandboxes
-             WHERE sandbox_id = ?1 AND state = 'terminal_local' AND updated_at < ?2",
+             WHERE sandbox_id = ?1 AND state = 'terminal_local' AND updated_at < ?2
+               AND owed_at IS NULL",
         )?
         .execute(params![sandbox.to_string(), cutoff_ms])?
         > 0)

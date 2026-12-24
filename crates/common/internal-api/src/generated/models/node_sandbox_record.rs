@@ -67,6 +67,7 @@ pub struct NodeSandboxRecord {
     pub end_reason: Option<models::SandboxEndReason>,
     #[serde(rename = "ended_here", skip_serializing_if = "Option::is_none")]
     pub ended_here: Option<bool>,
+    /// The run ended, and the control store may hold an anchor of it, or may come to hold one, although its tenancy is 0: a commit of its archive, its handoff or a replica may have been sent.
     #[serde(rename = "archive_in_flight", skip_serializing_if = "Option::is_none")]
     pub archive_in_flight: Option<bool>,
     #[serde(rename = "mounts", skip_serializing_if = "Option::is_none")]

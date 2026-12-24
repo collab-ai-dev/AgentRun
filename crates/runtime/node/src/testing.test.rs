@@ -4953,6 +4953,10 @@ pub struct FakeArchives {
     pub replica_answers: Mutex<Vec<Option<crate::subsystems::ReplicaAnswer>>>,
     /// Every release sent.
     pub releases: Mutex<Vec<(SandboxId, u64)>>,
+    /// Every ended run told of.
+    pub ends: Mutex<Vec<crate::subsystems::EndedRun>>,
+    /// The next answers to those; `None` is no answer, and `true` follows the last one.
+    pub end_answers: Mutex<Vec<Option<bool>>>,
     /// Called with each commit and each handoff's commit before it answers, on the thread that
     /// sent it.
     pub on_commit: Mutex<Option<OnCommit>>,
@@ -5096,6 +5100,22 @@ impl crate::subsystems::ArchiveAuthority for FakeArchives {
             .lock()
             .push((attempt.sandbox, failure));
         Ok(())
+    }
+
+    fn run_ended(&self, run: &crate::subsystems::EndedRun) -> Result<bool, BoxError> {
+        self.ends.lock().push(run.clone());
+        let mut answers = self.end_answers.lock();
+        if answers.is_empty() {
+            return Ok(true);
+        }
+        answers.remove(0).ok_or_else(|| {
+            BoxError::new(crate::EngineError::RemoteRefused {
+                what: "an ended run".to_owned(),
+                reason: "the control plane did not answer".to_owned(),
+                retryable: true,
+                location: snafu::location!(),
+            })
+        })
     }
 
     fn replica_commit(

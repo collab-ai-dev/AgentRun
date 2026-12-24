@@ -2,7 +2,6 @@
 //! has left. Only the anchor can say so, and only positive evidence ends a run: that an anchor
 //! says nothing of it, or cannot be read, proves nothing.
 
-use agentrun_identity::Uuid;
 use agentrun_internal_api::models::{NodeInstanceKey, SandboxAnchor};
 
 /// One run at one node.
@@ -10,7 +9,6 @@ use agentrun_internal_api::models::{NodeInstanceKey, SandboxAnchor};
 pub struct Run {
     pub owner: NodeInstanceKey,
     pub tenancy: u64,
-    pub execution_id: Uuid,
 }
 
 /// Why a run is obsolete.
