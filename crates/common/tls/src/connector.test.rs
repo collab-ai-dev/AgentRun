@@ -77,3 +77,33 @@ async fn a_grpc_channel_takes_an_https_origin_only() {
     assert_eq!(pool.settings(), ConnectorSettings::default());
     assert!(format!("{channel:?}").contains("node-7.cell"));
 }
+
+#[tokio::test]
+async fn one_bound_covers_the_connect_and_the_handshake() {
+    // A process that hangs: the kernel completes its connections, nobody answers a handshake.
+    let hung = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = hung.local_addr().unwrap().port();
+    let connector = HopConnector::new(
+        Pki::new("test ca").identity("api"),
+        ConnectorSettings {
+            dial_timeout: Duration::from_millis(200),
+            ..ConnectorSettings::default()
+        },
+    );
+    let started = std::time::Instant::now();
+    let refused = connector
+        .dial(&format!("https://127.0.0.1:{port}/").parse().unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            Error::TimedOut {
+                step: "TLS handshake",
+                ..
+            }
+        ),
+        "{refused:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+}

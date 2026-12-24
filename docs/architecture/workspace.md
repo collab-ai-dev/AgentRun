@@ -9,7 +9,7 @@
 
 ## Crates
 
-All first-party code is Rust in one cargo workspace of 85 crates. Crates live at `crates/<domain>/<component>`, the Rust SDK at
+All first-party code is Rust in one cargo workspace of 86 crates. Crates live at `crates/<domain>/<component>`, the Rust SDK at
 `sdks/rust`; crate names are `agentrun-<component>` with domain prefixes `agentrun-vmm-`, `agentrun-cp-`, `agentrun-dp-`. Each
 crate, its scope, its dependencies, its core types and its milestone are in [crates.md](crates.md), with the layering rules and the
 checks that enforce them.

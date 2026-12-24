@@ -23,9 +23,10 @@ pub struct IngressConfig {
     /// The handshake bound; it also bounds a wait for a route on its way to running and a
     /// guest's dial.
     pub handshake_timeout: Duration,
-    /// The bound of a guest's response head.
+    /// The bound of a guest's response head, from the end of the request's body.
     pub response_header_timeout: Duration,
-    /// A port stream's bound with no byte either way.
+    /// A port stream's bound with no byte either way, and the bound between two frames of a
+    /// request's body.
     pub stream_idle_timeout: Duration,
     /// How long a silent agent stream peer is trusted.
     pub agent_silence: Duration,
@@ -59,6 +60,14 @@ impl IngressConfig {
             stop_drain: Duration::from_secs(stop_drain_secs),
             wake_timeout: WAKE_TIMEOUT,
         }
+    }
+
+    /// The longest a request without a body waits for its answer's head: the wait for a route on
+    /// its way, the wake, the wait for the route after it, the guest's dial, its forwarder's
+    /// answer, and the guest's own head. The public ingress waits longer than this, or it would
+    /// answer for a guest that still works.
+    pub fn longest_head_wait(&self) -> Duration {
+        self.handshake_timeout * 4 + self.wake_timeout + self.response_header_timeout
     }
 
     /// The settings of the network process's view of the node file.

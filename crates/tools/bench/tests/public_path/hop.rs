@@ -218,6 +218,14 @@ async fn owner(guest: Guest, identity: Option<HopIdentity>) -> (SocketAddr, Unix
     (address, control)
 }
 
+/// The public ingress's shipped example, with a key that verifies this test's tickets.
+pub fn ingress_example() -> agentrun_dp_ingress::IngressConfig {
+    let text = include_str!("../../../../../deploy/ingress.example.toml");
+    let placeholder = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let text = text.replace(placeholder, &issuer().issuer_key().public_key_text());
+    agentrun_dp_ingress::IngressConfig::parse(&text, Path::new("ingress.example.toml")).unwrap()
+}
+
 /// Both hops for a sandbox whose guest port is `guest`, over TLS or in clear.
 pub async fn public_path(guest: Guest, tls: bool) -> PublicPath {
     let pki = tls.then(Pki::new);
@@ -240,14 +248,17 @@ pub async fn public_path(guest: Guest, tls: bool) -> PublicPath {
         IngressSettings {
             scheme: ForwardedScheme::Https,
             sdk_domain: None,
-            handshake_timeout: Duration::from_secs(5),
+            head_bounds: ingress_example().head_bounds(),
             max_connections: 1024,
         },
         OfflineVerifier::new(keys(), 30),
         ForwardingKey::new(&FORWARDING_KEY),
         TrustedProxies::default(),
         owners,
-        OwnerClients::new(identity("ingress"), Duration::from_secs(1)),
+        OwnerClients::new(
+            identity("ingress"),
+            ingress_example().owner_connect_timeout(),
+        ),
         Drain::new(),
     ));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

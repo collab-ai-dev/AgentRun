@@ -549,6 +549,9 @@ advertise = "node-a-01.example.net:8443"
 transport = "tls"
 max_node_connections = 65536
 max_sandbox_connections = 1024
+# The public ingress must wait longer than this node: its `response_header_timeout_ms` is above
+# four times `handshake_timeout_ms` plus 60 s for a wake plus `response_header_timeout_ms`, and its
+# `request_idle_timeout_ms` is above `stream_idle_timeout_secs`.
 handshake_timeout_ms = 5000
 response_header_timeout_ms = 30000
 stream_idle_timeout_secs = 610

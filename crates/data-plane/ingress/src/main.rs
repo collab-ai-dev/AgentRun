@@ -150,7 +150,7 @@ async fn run(flags: Flags, config: IngressConfig) -> Result<(), String> {
         IngressSettings {
             scheme: config.scheme().map_err(|e| e.to_string())?,
             sdk_domain: config.sdk_domain.clone(),
-            handshake_timeout: config.handshake_timeout(),
+            head_bounds: config.head_bounds(),
             max_connections: config.max_connections,
         },
         verifier,

@@ -35,8 +35,9 @@ fn the_defaults_hold() {
     let config = parse(&text("", "")).unwrap();
     assert_eq!(config.scheme().unwrap(), ForwardedScheme::Https);
     assert_eq!(config.max_connections, 16_384);
-    assert_eq!(config.handshake_timeout().as_millis(), 5_000);
-    assert_eq!(config.owner_connect_timeout().as_millis(), 1_000);
+    assert_eq!(config.owner_connect_timeout().as_millis(), 300);
+    assert_eq!(config.head_bounds().body_idle.as_secs(), 620);
+    assert_eq!(config.head_bounds().head.as_secs(), 120);
     assert_eq!(config.drain().as_secs(), 10);
     assert_eq!(config.clock_skew_secs, 30);
     assert_eq!(config.sdk_domain, None);
@@ -54,8 +55,9 @@ fn every_setting_is_read() {
         r#"public_scheme = "http"
 trusted_proxy_cidrs = ["10.0.0.0/8", "::1/128"]
 max_connections = 4
-handshake_timeout_ms = 2000
 owner_connect_timeout_ms = 500
+request_idle_timeout_ms = 3000
+response_header_timeout_ms = 2000
 drain_secs = 3
 clock_skew_secs = 5
 metrics = { exit_file = "/run/agentrun-ingress/exit.prom" }
@@ -83,9 +85,14 @@ fn unknown_keys_and_bad_values_are_refused() {
         "public_scheme = \"ftp\"",
         "trusted_proxy_cidrs = [\"10.0.0.0/33\"]",
         "max_connections = 0",
-        "handshake_timeout_ms = 0",
-        "owner_connect_timeout_ms = 5000",
+        "handshake_timeout_ms = 5000",
         "owner_connect_timeout_ms = 0",
+        "owner_connect_timeout_ms = 5001",
+        "request_idle_timeout_ms = 99",
+        "request_idle_timeout_ms = 3600001",
+        "response_header_timeout_ms = 99",
+        "response_header_timeout_ms = 3600001",
+        "owner_connect_timeout_ms = 400\nresponse_header_timeout_ms = 400",
         "clock_skew_secs = 3601",
         "sdk_domain = \"SDK.Example.com\"",
         "sdk_domain = \"bad..domain\"",

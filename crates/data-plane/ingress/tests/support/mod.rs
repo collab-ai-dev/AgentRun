@@ -13,6 +13,7 @@ use agentrun_dp_ingress::{
 };
 use agentrun_identity::{NodeTag, SandboxId};
 use agentrun_internal_api::models::{DataPlaneNode, DataPlaneNodeTable, DataPlaneOwner};
+use agentrun_relay::HeadBounds;
 use agentrun_ticket::{
     FORWARDED_AT_HEADER, FORWARDED_FOR_HEADER, FORWARDED_PROTO_HEADER, FORWARDED_SIGNATURE_HEADER,
     ForwardedMetadata, ForwardedScheme, ForwardingKey, KeyId, KeySet, OfflineVerifier,
@@ -97,6 +98,8 @@ pub enum Behavior {
     Slow(Duration),
     /// Waits for the notify, then echoes.
     Held(Arc<Notify>),
+    /// Reads the whole body, then never answers.
+    Never,
     /// Closes the connection without an answer.
     Hangup,
     /// Switches protocols and echoes the stream.
@@ -288,6 +291,7 @@ async fn owner_answer(
                     tokio::time::sleep(wait).await;
                     Ok(respond(200, body))
                 }
+                Behavior::Never => std::future::pending().await,
                 Behavior::Held(release) => {
                     release.notified().await;
                     Ok(respond(200, body))
@@ -386,7 +390,8 @@ impl ControlPlane for FakeControl {
 #[derive(Clone, Debug)]
 pub struct Options {
     pub max_connections: usize,
-    pub handshake_timeout: Duration,
+    pub head_bounds: HeadBounds,
+    pub connect_timeout: Duration,
     pub trusted: Vec<ipnet::IpNet>,
     pub identity: Option<agentrun_tls::HopIdentity>,
 }
@@ -395,7 +400,11 @@ impl Default for Options {
     fn default() -> Self {
         Options {
             max_connections: 64,
-            handshake_timeout: Duration::from_secs(5),
+            head_bounds: HeadBounds {
+                body_idle: Duration::from_secs(10),
+                head: Duration::from_secs(10),
+            },
+            connect_timeout: Duration::from_millis(500),
             trusted: Vec::new(),
             identity: None,
         }
@@ -427,14 +436,14 @@ pub async fn start(control: FakeControl, options: Options) -> Harness {
         IngressSettings {
             scheme: ForwardedScheme::Https,
             sdk_domain: Some(SDK_DOMAIN.to_owned()),
-            handshake_timeout: options.handshake_timeout,
+            head_bounds: options.head_bounds,
             max_connections: options.max_connections,
         },
         OfflineVerifier::new(keys, 30),
         ForwardingKey::new(&FORWARDING_KEY),
         TrustedProxies::new(options.trusted),
         owners,
-        OwnerClients::new(options.identity, Duration::from_millis(500)),
+        OwnerClients::new(options.identity, options.connect_timeout),
         Arc::clone(&drain),
     ));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -527,6 +536,11 @@ fn dechunk(mut data: &[u8]) -> Vec<u8> {
 pub async fn send_raw(address: SocketAddr, request: &[u8]) -> Raw {
     let mut stream = TcpStream::connect(address).await.unwrap();
     stream.write_all(request).await.unwrap();
+    read_raw(&mut stream).await
+}
+
+/// Reads an answer to the end of its connection.
+pub async fn read_raw(stream: &mut TcpStream) -> Raw {
     let mut data = Vec::new();
     tokio::time::timeout(Duration::from_secs(20), stream.read_to_end(&mut data))
         .await

@@ -24,6 +24,15 @@ pub const IDLE_PER_OWNER: usize = 64;
 /// How long an idle connection to a cleartext owner is kept.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a connection to a cleartext owner is quiet before the kernel probes it.
+pub const KEEPALIVE_IDLE: Duration = Duration::from_secs(15);
+
+/// The time between two probes of a quiet connection.
+pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// The probes without an answer that end a connection.
+pub const KEEPALIVE_PROBES: u32 = 3;
+
 /// How one send ended.
 #[derive(Debug)]
 pub enum Sent {
@@ -59,6 +68,11 @@ impl OwnerClients {
                 let mut connector = HttpConnector::new();
                 connector.set_nodelay(true);
                 connector.set_connect_timeout(Some(connect_timeout));
+                // Finds a dead node under a silent tunnel. No bound on unacknowledged data
+                // (`TCP_USER_TIMEOUT`): it would also end an upload to a living guest that pauses.
+                connector.set_keepalive(Some(KEEPALIVE_IDLE));
+                connector.set_keepalive_interval(Some(KEEPALIVE_INTERVAL));
+                connector.set_keepalive_retries(Some(KEEPALIVE_PROBES));
                 Client::builder(TokioExecutor::new())
                     .timer(TokioTimer::new())
                     .pool_timer(TokioTimer::new())
@@ -74,6 +88,7 @@ impl OwnerClients {
                         identity.clone(),
                         ConnectorSettings {
                             connect_timeout,
+                            dial_timeout: connect_timeout,
                             ..ConnectorSettings::default()
                         },
                     )

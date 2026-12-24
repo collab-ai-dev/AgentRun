@@ -16,6 +16,7 @@ agentrun-identity.workspace = true
 agentrun-metrics.workspace = true
 agentrun-node-channel.workspace = true
 agentrun-node-config.workspace = true
+agentrun-relay.workspace = true
 agentrun-telemetry.workspace = true
 agentrun-ticket.workspace = true
 agentrun-tls.workspace = true
@@ -39,6 +40,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+http-body-util = { workspace = true, features = ["channel"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use agentrun_relay::{BodyProgress, HeadBounds, Unanswered, WatchedBody, await_head};
 use base64::Engine as _;
 use bytes::Bytes;
 use http::header::{
@@ -56,7 +57,7 @@ where
     let client_upgrade = upgrade.then(|| hyper::upgrade::on(&mut request));
 
     let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
-        .handshake::<_, B>(TokioIo::new(guest))
+        .handshake::<_, WatchedBody<B, Arc<BodyProgress>>>(TokioIo::new(guest))
         .await
         .map_err(|_| Refusal::unavailable(RefusalReason::Guest, "the guest port's HTTP failed"))?;
     let ended = permit.ended();
@@ -119,24 +120,32 @@ where
         .parse::<Uri>()
         .map_err(|_| Refusal::invalid("the forwarded path is not a URI path"))?;
     head.extensions = http::Extensions::new();
-    let outbound = Request::from_parts(head, body);
+    let progress = Arc::new(BodyProgress::new(body.is_end_stream()));
+    let outbound = Request::from_parts(head, WatchedBody::new(body, Arc::clone(&progress)));
+    let bounds = HeadBounds {
+        body_idle: ingress.config.stream_idle_timeout,
+        head: ingress.config.response_header_timeout,
+    };
 
     // Once the request went, the guest may have acted on it: only a request that comes back whole
     // was never sent.
     let method = &exchange.parsed.method;
-    let mut response = tokio::time::timeout(
-        ingress.config.response_header_timeout,
-        sender.try_send_request(outbound),
-    )
-    .await
-    .map_err(|_| Refusal::outcome_unknown(method, "the guest's response head timed out"))?
-    .map_err(|failed| {
-        if failed.message().is_some() {
-            Refusal::unavailable(RefusalReason::Guest, "the guest port closed the connection")
-        } else {
-            Refusal::outcome_unknown(method, "the guest port's HTTP failed")
-        }
-    })?;
+    let mut response = await_head(sender.try_send_request(outbound), &progress, bounds)
+        .await
+        .map_err(|unanswered| {
+            let message = match unanswered {
+                Unanswered::Head => "the guest's response head timed out",
+                Unanswered::BodyIdle => "the request's body stood still",
+            };
+            Refusal::outcome_unknown(method, message)
+        })?
+        .map_err(|failed| {
+            if failed.message().is_some() {
+                Refusal::unavailable(RefusalReason::Guest, "the guest port closed the connection")
+            } else {
+                Refusal::outcome_unknown(method, "the guest port's HTTP failed")
+            }
+        })?;
 
     let sdk = exchange.sdk.is_some();
     if let Some(client_upgrade) = client_upgrade

@@ -342,6 +342,7 @@ dependencies = [
  "http-body-util",
  "hyper-util",
  "parking_lot",
+ "proptest",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -682,6 +683,7 @@ dependencies = [
  "agentrun-identity",
  "agentrun-internal-api",
  "agentrun-metrics",
+ "agentrun-relay",
  "agentrun-singleflight",
  "agentrun-telemetry",
  "agentrun-ticket",
@@ -1236,6 +1238,7 @@ dependencies = [
  "agentrun-metrics",
  "agentrun-node-channel",
  "agentrun-node-config",
+ "agentrun-relay",
  "agentrun-telemetry",
  "agentrun-ticket",
  "agentrun-tls",
@@ -1324,6 +1327,16 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "agentrun-relay"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http-body-util",
+ "hyper",
+ "tokio",
 ]
 
 [[package]]
@@ -3029,6 +3042,7 @@ dependencies = [
  "http",
  "http-body",
  "pin-project-lite",
+ "tokio",
 ]
 
 [[package]]

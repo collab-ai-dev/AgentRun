@@ -56,17 +56,38 @@ up to three candidates.
 without `Sec-WebSocket-Accept` is refused and logged: the client would refuse that handshake, and the proxy never computes the
 value for a guest that may serve no WebSocket.
 
-The handshake timeout bounds the wait for the owner's response head and restarts whenever the request body makes progress. For a cleartext owner the proxy picks one
+### Waits
+
+Three bounds cover one attempt, each for its own phase:
+
+| Phase | Setting | Past it |
+|---|---|---|
+| The connection to the owner: TCP and TLS handshake together | `owner_connect_timeout_ms` (300) | Nothing was sent; the next candidate |
+| Between two frames of a request's body that has not ended | `request_idle_timeout_ms` (620,000) | `504 outcome_unknown` |
+| From the end of the request's body to the owner's response head | `response_header_timeout_ms` (120,000) | `504 outcome_unknown` |
+
+There is one deadline, the last frame of the body plus the bound of its phase; the owner waits for its guest by the same rule with bounds of
+its own ([node/network/ingress.md](../node/network/ingress.md#settings)). **The proxy's bounds are above the owner's**, so that the owner,
+which knows what happened to the request, answers first: `request_idle_timeout_ms` is above the node's `stream_idle_timeout_secs`, and
+`response_header_timeout_ms` above the sum of the node's waits: four times its `handshake_timeout_ms` (the route before and after a wake, the
+guest's dial, the forwarder's answer), 60 s for the wake, and its `response_header_timeout_ms`: 110 s with the shipped values. No message
+carries one side's bounds to the other; a test compares the example files that ship.
+
+### Connections to owners
+
+For a cleartext owner the proxy picks one
 of 8 client pools by the owner's address (at most 64 idle connections to an owner, each at most 30 s); for a TLS owner one of 8 HTTP/2 clients by owner and sandbox,
-an upgrade being an extended CONNECT stream whose `200` it answers the client as `101`.
+an upgrade being an extended CONNECT stream whose `200` it answers the client as `101`. A dead node under a silent stream is found by TCP
+keepalive on a cleartext connection (15 s idle, 5 s between 3 probes) and by HTTP/2 pings on a TLS one. `TCP_USER_TIMEOUT` is not set: it
+would also end an upload to a living guest that pauses.
 
 ### Retry rules
 
 | Outcome at a candidate | Next |
 |---|---|
-| No connection within `owner_connect_timeout_ms` | Nothing was sent; take the body back; try the next |
-| Marked `not_here` before the body was read | Take the body back; try the next |
-| Marked `not_here` after the body was read | Find the owner for the client's retry, then answer `503 owner_unavailable` |
+| No connection, TLS handshake included, within `owner_connect_timeout_ms` | Nothing was sent; take the body back; try the next |
+| Marked `not_here` before any of the body went | Take the body back; try the next. A body that was polled and gave no frame yet did not go |
+| Marked `not_here` after some of the body went | Find the owner for the client's retry, then answer `503 owner_unavailable` |
 | Any failure or timeout after the request went | `504 outcome_unknown`; **never sent again**, because the owner may have acted on it. Its `retryable` is true only for a method with no effect by contract |
 
 ## Owner resolution
@@ -164,7 +185,8 @@ replicas stand in for each other. Metrics are served on a second listener (`--me
 | `listen`, `public_scheme`, `trusted_proxy_cidrs` | Listener, the scheme sealed into metadata, peers trusted for `X-Forwarded-For` |
 | `ticket_keys` | `kid` and Ed25519 public key of every ticket key; at least one |
 | `metadata_key_file` | 32 bytes, unpadded base64url, a regular file of at most 16 KiB with no group or other permission, not a symlink |
-| `max_connections`, `handshake_timeout_ms`, `owner_connect_timeout_ms`, `drain_secs`, `clock_skew_secs` | Bounds; the connect timeout below the handshake timeout |
+| `owner_connect_timeout_ms`, `request_idle_timeout_ms`, `response_header_timeout_ms` | 300 (1 to 5,000), 620,000 and 120,000 (100 to 3,600,000); [Waits](#waits). The first is below the third |
+| `max_connections`, `drain_secs`, `clock_skew_secs` | Bounds |
 | `sdk_domain` | Serve the E2B SDK origin under this domain |
 | `control_plane.endpoints`, `service_token_file` | API server origins and the one service token |
 | `control_plane.node_table_file`, `node_table_refresh_secs`, `unknown_tag_refresh_ms`, `route_cache_entries`, `lookup_timeout_ms` | Owner finding |

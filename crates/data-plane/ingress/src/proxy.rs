@@ -23,9 +23,10 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use agentrun_identity::RequestId;
+use agentrun_relay::{HeadBounds, Unanswered, await_head};
 use agentrun_telemetry::{InboundId, REQUEST_ID_HEADER, request_id_from_header};
 use agentrun_ticket::{
     Access, FORWARDED_AT_HEADER, FORWARDED_FOR_HEADER, FORWARDED_PROTO_HEADER,
@@ -109,8 +110,8 @@ pub struct IngressSettings {
     pub scheme: ForwardedScheme,
     /// The SDK origin's domain, if served.
     pub sdk_domain: Option<String>,
-    /// The bound of an owner's response head, restarted by body progress.
-    pub handshake_timeout: Duration,
+    /// The bounds of an owner's response head, restarted by body progress.
+    pub head_bounds: HeadBounds,
     /// Relays at once.
     pub max_connections: usize,
 }
@@ -491,28 +492,15 @@ impl<C: ControlPlane> PublicIngress<C> {
         Ok(request)
     }
 
-    /// Waits for an owner's answer head; the wait restarts whenever the request body progresses.
+    /// Waits for an owner's answer head: the wait restarts with each frame of the request's body.
     async fn send(
         &self,
         origin: &str,
         forward: &Forward,
         request: Request<crate::body::LentBody>,
-    ) -> Option<Sent> {
+    ) -> Result<Sent, Unanswered> {
         let sent = self.clients.send(origin, &forward.route.sandbox, request);
-        tokio::pin!(sent);
-        let mut seen = forward.slot.progress();
-        loop {
-            tokio::select! {
-                sent = &mut sent => return Some(sent),
-                _ = tokio::time::sleep(self.settings.handshake_timeout) => {
-                    let now = forward.slot.progress();
-                    if now == seen {
-                        return None;
-                    }
-                    seen = now;
-                }
-            }
-        }
+        await_head(sent, forward.slot.progress(), self.settings.head_bounds).await
     }
 
     async fn forward(&self, mut forward: Forward) -> Result<Response<ProxyBody>, RequestError> {
@@ -530,11 +518,11 @@ impl<C: ControlPlane> PublicIngress<C> {
             }
             let request = self.owner_request(&origin, &forward)?;
             match self.send(&origin, &forward, request).await {
-                Some(Sent::Answered(response)) if is_not_here(&response) => {
+                Ok(Sent::Answered(response)) if is_not_here(&response) => {
                     METRICS.forwards_total.with(ForwardOutcome::NotHere).inc();
                     self.owners.passed(&sandbox, &origin);
                     attempts.not_here(&origin);
-                    if forward.slot.was_read() {
+                    if forward.slot.was_sent() {
                         // Find the owner for the client's retry; this request is not sent again.
                         let _ = self.owners.resolve(&sandbox, &attempts).await;
                         return Err(RequestError::owner_unavailable(
@@ -542,8 +530,8 @@ impl<C: ControlPlane> PublicIngress<C> {
                         ));
                     }
                 }
-                Some(Sent::Answered(response)) => return self.answer(response, &mut forward),
-                Some(Sent::NeverConnected(reason)) => {
+                Ok(Sent::Answered(response)) => return self.answer(response, &mut forward),
+                Ok(Sent::NeverConnected(reason)) => {
                     METRICS
                         .forwards_total
                         .with(ForwardOutcome::Unreachable)
@@ -552,7 +540,7 @@ impl<C: ControlPlane> PublicIngress<C> {
                     self.owners.passed(&sandbox, &origin);
                     attempts.unreachable(&origin);
                 }
-                Some(Sent::Failed(reason)) => {
+                Ok(Sent::Failed(reason)) => {
                     METRICS.forwards_total.with(ForwardOutcome::Failed).inc();
                     tracing::debug!(owner = %origin, reason = %reason, "an owner did not answer");
                     return Err(RequestError::outcome_unknown(
@@ -560,12 +548,13 @@ impl<C: ControlPlane> PublicIngress<C> {
                         &forward.method,
                     ));
                 }
-                None => {
+                Err(unanswered) => {
                     METRICS.forwards_total.with(ForwardOutcome::TimedOut).inc();
-                    return Err(RequestError::outcome_unknown(
-                        "the owner did not answer in time",
-                        &forward.method,
-                    ));
+                    let reason = match unanswered {
+                        Unanswered::Head => "the owner did not answer in time",
+                        Unanswered::BodyIdle => "the request's body stood still",
+                    };
+                    return Err(RequestError::outcome_unknown(reason, &forward.method));
                 }
             }
         }

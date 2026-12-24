@@ -36,8 +36,9 @@ pub type BoxError = Box<dyn StdError + Send + Sync>;
 pub struct ConnectorSettings {
     /// The longest a TCP connect waits.
     pub connect_timeout: Duration,
-    /// The longest a TLS handshake waits.
-    pub handshake_timeout: Duration,
+    /// The longest a dial takes in all: the TCP connect and the TLS handshake together. A process
+    /// that hangs still completes the first from its listen backlog, so only this finds it.
+    pub dial_timeout: Duration,
     /// Idle connections kept to one peer.
     pub idle_per_peer: usize,
     /// A connection unused this long is closed.
@@ -52,7 +53,7 @@ impl Default for ConnectorSettings {
     fn default() -> Self {
         Self {
             connect_timeout: Duration::from_secs(1),
-            handshake_timeout: Duration::from_secs(10),
+            dial_timeout: Duration::from_secs(10),
             idle_per_peer: 32,
             idle_timeout: Duration::from_secs(600),
             ping_interval: Duration::from_secs(20),
@@ -97,28 +98,27 @@ impl HopConnector {
             .ok()
             .context(ServerNameSnafu { host: host.clone() })?;
         let settings = self.settings;
-        let tcp = tokio::time::timeout(
-            settings.connect_timeout,
-            TcpStream::connect((host.as_str(), port)),
-        )
-        .await
-        .ok()
-        .context(TimedOutSnafu {
-            step: "connect",
-            host: host.clone(),
-            port,
-            waited: settings.connect_timeout,
-        })?
-        .context(ConnectSnafu {
-            host: host.clone(),
-            port,
-        })?;
+        let started = tokio::time::Instant::now();
+        let connect_timeout = settings.connect_timeout.min(settings.dial_timeout);
+        let tcp = tokio::time::timeout(connect_timeout, TcpStream::connect((host.as_str(), port)))
+            .await
+            .ok()
+            .context(TimedOutSnafu {
+                step: "connect",
+                host: host.clone(),
+                port,
+                waited: connect_timeout,
+            })?
+            .context(ConnectSnafu {
+                host: host.clone(),
+                port,
+            })?;
         if let Err(error) = tcp.set_nodelay(true) {
             tracing::warn!(host = %host, port, error = %error, "cannot set TCP_NODELAY; keeping the connection");
         }
         let connector = TlsConnector::from(self.identity.client_config());
-        let tls = tokio::time::timeout(
-            settings.handshake_timeout,
+        let tls = tokio::time::timeout_at(
+            started + settings.dial_timeout,
             connector.connect(server_name, tcp),
         )
         .await
@@ -127,7 +127,7 @@ impl HopConnector {
             step: "TLS handshake",
             host: host.clone(),
             port,
-            waited: settings.handshake_timeout,
+            waited: settings.dial_timeout,
         })?
         .context(HandshakeSnafu { host, port })?;
         Ok(HopClientStream { inner: tls })

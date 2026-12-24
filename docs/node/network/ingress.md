@@ -189,8 +189,9 @@ run only at an upgrade failure or a stream's end: the relay loop adds no logging
 | `network.ingress.listen`, `advertise` | `127.0.0.1:8443` |
 | `network.ingress.transport` | `loopback-cleartext` |
 | `network.ingress.max_node_connections`, `max_sandbox_connections` | 65,536, 1,024 |
-| `network.ingress.handshake_timeout_ms`, `response_header_timeout_ms` | 5,000, 30,000; the handshake bound also bounds a wait for a route on its way to running |
-| `network.ingress.stream_idle_timeout_secs` | 610 |
+| `network.ingress.handshake_timeout_ms` | 5,000; it also bounds a wait for a route on its way to running, the dial of the guest and its forwarder's answer |
+| `network.ingress.response_header_timeout_ms` | 30,000, from the end of the request's body to the guest's response head |
+| `network.ingress.stream_idle_timeout_secs` | 610, for a port stream with no byte either way and between two frames of a request's body |
 | `network.ingress.agent_silence_secs` | 45 (at least twice the keepalive interval) |
 | `network.ingress.forwarded_metadata_key_file`, `forwarded_metadata_max_age_secs` | `/etc/agentrun/ingress-forwarding.key`, 30 |
 

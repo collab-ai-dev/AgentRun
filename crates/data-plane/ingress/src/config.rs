@@ -8,6 +8,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use agentrun_relay::HeadBounds;
 use agentrun_telemetry::ExportSection;
 use agentrun_ticket::{ForwardedScheme, IssuerKey, KeySet};
 use agentrun_tls::IdentityFiles;
@@ -36,12 +37,17 @@ pub struct IngressConfig {
     /// Relays (requests to owners and bridged upgrades) at once.
     #[serde(default = "default_max_connections")]
     pub max_connections: usize,
-    /// The wait for an owner's response head, restarted by request body progress.
-    #[serde(default = "default_handshake_timeout_ms")]
-    pub handshake_timeout_ms: u64,
-    /// The wait for a connection to an owner.
+    /// The wait for a connection to an owner, its TLS handshake included: past it nothing was
+    /// sent, and the next candidate is tried.
     #[serde(default = "default_owner_connect_timeout_ms")]
     pub owner_connect_timeout_ms: u64,
+    /// The longest time between two frames of a request's body that has not ended.
+    #[serde(default = "default_request_idle_timeout_ms")]
+    pub request_idle_timeout_ms: u64,
+    /// The longest time from the end of a request's body to the owner's response head. It is above
+    /// the sum of the owner's own waits, so that the owner's answer reaches the client.
+    #[serde(default = "default_response_header_timeout_ms")]
+    pub response_header_timeout_ms: u64,
     /// How long a stop lets relays finish.
     #[serde(default = "default_drain_secs")]
     pub drain_secs: u64,
@@ -125,11 +131,16 @@ fn default_scheme() -> String {
 fn default_max_connections() -> usize {
     16_384
 }
-fn default_handshake_timeout_ms() -> u64 {
-    5_000
-}
 fn default_owner_connect_timeout_ms() -> u64 {
-    1_000
+    // Inside one data centre a connection opens within 5 ms; the time left over is the next
+    // candidate's.
+    300
+}
+fn default_request_idle_timeout_ms() -> u64 {
+    620_000
+}
+fn default_response_header_timeout_ms() -> u64 {
+    120_000
 }
 fn default_drain_secs() -> u64 {
     10
@@ -152,6 +163,21 @@ fn default_lookup_timeout_ms() -> u64 {
 
 fn refuse<T>(reason: String) -> Result<T, IngressError> {
     InvalidConfigSnafu { reason }.fail()
+}
+
+fn in_range(
+    key: &str,
+    value: u64,
+    range: std::ops::RangeInclusive<u64>,
+) -> Result<(), IngressError> {
+    if range.contains(&value) {
+        return Ok(());
+    }
+    refuse(format!(
+        "{key} is {} to {}, not {value}",
+        range.start(),
+        range.end()
+    ))
 }
 
 /// Checks an origin URL: `http://` or `https://`, an authority, and no path beyond `/`.
@@ -194,15 +220,25 @@ impl IngressConfig {
         if self.max_connections == 0 {
             return refuse("max_connections is above 0".to_owned());
         }
-        if self.handshake_timeout_ms == 0 {
-            return refuse("handshake_timeout_ms is above 0".to_owned());
-        }
-        if self.owner_connect_timeout_ms == 0
-            || self.owner_connect_timeout_ms >= self.handshake_timeout_ms
-        {
+        in_range(
+            "owner_connect_timeout_ms",
+            self.owner_connect_timeout_ms,
+            1..=5_000,
+        )?;
+        in_range(
+            "request_idle_timeout_ms",
+            self.request_idle_timeout_ms,
+            100..=3_600_000,
+        )?;
+        in_range(
+            "response_header_timeout_ms",
+            self.response_header_timeout_ms,
+            100..=3_600_000,
+        )?;
+        if self.owner_connect_timeout_ms >= self.response_header_timeout_ms {
             return refuse(format!(
-                "owner_connect_timeout_ms is above 0 and below the handshake timeout ({} ms), not {}",
-                self.handshake_timeout_ms, self.owner_connect_timeout_ms
+                "owner_connect_timeout_ms ({}) is below response_header_timeout_ms ({})",
+                self.owner_connect_timeout_ms, self.response_header_timeout_ms
             ));
         }
         if self.clock_skew_secs > 3_600 {
@@ -299,9 +335,12 @@ impl IngressConfig {
         KeySet::new(keys).context(KeySnafu)
     }
 
-    /// The bound of an owner's response head.
-    pub fn handshake_timeout(&self) -> Duration {
-        Duration::from_millis(self.handshake_timeout_ms)
+    /// The bounds of the wait for an owner's response head.
+    pub fn head_bounds(&self) -> HeadBounds {
+        HeadBounds {
+            body_idle: Duration::from_millis(self.request_idle_timeout_ms),
+            head: Duration::from_millis(self.response_header_timeout_ms),
+        }
     }
 
     /// The bound of a connection to an owner.

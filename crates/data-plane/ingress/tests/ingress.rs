@@ -28,6 +28,13 @@ async fn one_owner(options: Options) -> (Harness, FakeOwner) {
     (start(control, options).await, owner)
 }
 
+fn bounds(body_idle: u64, head: u64) -> agentrun_relay::HeadBounds {
+    agentrun_relay::HeadBounds {
+        body_idle: Duration::from_millis(body_idle),
+        head: Duration::from_millis(head),
+    }
+}
+
 fn assert_refusal(raw: &Raw, status: u16, code: &str) {
     let retryable = matches!(
         code,
@@ -508,7 +515,7 @@ async fn a_failure_after_the_request_went_is_an_unknown_outcome_and_not_repeated
 #[tokio::test]
 async fn a_late_owner_answer_times_out() {
     let (h, owner) = one_owner(Options {
-        handshake_timeout: Duration::from_millis(200),
+        head_bounds: bounds(1_000, 200),
         ..Options::default()
     })
     .await;
@@ -518,6 +525,95 @@ async fn a_late_owner_answer_times_out() {
     assert_refused(&raw, 504, "outcome_unknown", true);
     let raw = post(h.address, HOST, &target, &[], "an order").await;
     assert_refused(&raw, 504, "outcome_unknown", false);
+}
+
+/// Sends a request head and a body of `frames` pieces, one each `every`, of `declared` bytes.
+async fn slow_upload(
+    address: std::net::SocketAddr,
+    declared: usize,
+    frames: usize,
+    every: Duration,
+) -> (Raw, Duration) {
+    let started = std::time::Instant::now();
+    let target = path_target(8080, "/upload", &ticket(ID, 8080));
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let head = format!(
+        "POST {target} HTTP/1.1\r\nHost: {HOST}\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    for _ in 0..frames {
+        tokio::time::sleep(every).await;
+        stream.write_all(b"0123456789").await.unwrap();
+    }
+    let raw = read_raw(&mut stream).await;
+    (raw, started.elapsed())
+}
+
+#[tokio::test]
+async fn an_upload_longer_than_every_bound_gets_its_answer() {
+    let (h, owner) = one_owner(Options {
+        head_bounds: bounds(1_000, 300),
+        connect_timeout: Duration::from_millis(100),
+        ..Options::default()
+    })
+    .await;
+    owner.set(Behavior::Slow(Duration::from_millis(100)));
+    let (raw, _) = slow_upload(h.address, 100, 10, Duration::from_millis(200)).await;
+    assert_eq!(raw.status, 200, "{raw:?}");
+    assert_eq!(raw.body.len(), 100);
+}
+
+#[tokio::test]
+async fn an_upload_that_stands_still_ends_one_idle_bound_after_its_last_piece() {
+    let (h, _owner) = one_owner(Options {
+        head_bounds: bounds(500, 5_000),
+        ..Options::default()
+    })
+    .await;
+    let (raw, elapsed) = slow_upload(h.address, 100, 3, Duration::from_millis(100)).await;
+    assert_refused(&raw, 504, "outcome_unknown", false);
+    assert!(
+        raw.json()["message"]
+            .as_str()
+            .unwrap()
+            .contains("stood still")
+    );
+    assert!(elapsed >= Duration::from_millis(800), "{elapsed:?}");
+    assert!(elapsed < Duration::from_millis(1_500), "{elapsed:?}");
+}
+
+#[tokio::test]
+async fn an_owner_that_never_answers_ends_at_the_head_bound() {
+    let (h, owner) = one_owner(Options {
+        head_bounds: bounds(5_000, 300),
+        connect_timeout: Duration::from_millis(100),
+        ..Options::default()
+    })
+    .await;
+    owner.set(Behavior::Never);
+    let started = std::time::Instant::now();
+    let target = path_target(8080, "/", &ticket(ID, 8080));
+    let raw = get(h.address, HOST, &target, &[]).await;
+    assert_refused(&raw, 504, "outcome_unknown", true);
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
+    assert!(elapsed < Duration::from_millis(900), "{elapsed:?}");
+    assert_eq!(owner.count(), 1);
+}
+
+#[tokio::test]
+async fn a_not_here_before_the_first_piece_of_a_slow_body_passes_the_whole_body_on() {
+    let birth = fake_owner().await;
+    let current = fake_owner().await;
+    birth.set(Behavior::NotHere);
+    let control = FakeControl::default();
+    control.route_tag_to(&birth.origin());
+    control.answer_owner(&current.origin());
+    let h = start(control, Options::default()).await;
+    let (raw, _) = slow_upload(h.address, 10, 1, Duration::from_millis(200)).await;
+    assert_eq!(raw.status, 200, "{raw:?}");
+    assert_eq!((birth.count(), current.count()), (1, 1));
+    assert_eq!(current.last().body, "0123456789");
 }
 
 #[tokio::test]

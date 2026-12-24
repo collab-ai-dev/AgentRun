@@ -1,0 +1,20 @@
+[package]
+name = "agentrun-relay"
+description = "The waits and copies both hops of a guest's traffic share: the public ingress and owner ingress"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+hyper.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+http-body-util = { workspace = true, features = ["channel"] }
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

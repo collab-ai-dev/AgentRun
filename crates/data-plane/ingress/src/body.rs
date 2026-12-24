@@ -1,16 +1,17 @@
 //! A client's request body, lent to one owner at a time.
 //!
-//! A request goes to a next candidate only while none of its body went: the body is lent to each
-//! attempt, and the first frame an attempt reads takes it for good. An attempt that ends before it
-//! read anything gives the body back for the next one; a body still lent to an earlier attempt
-//! then reads as ended there. Every frame read counts as progress, which restarts the wait for
-//! the owner's answer.
+//! A request goes to a next candidate only while none of its body went. The body stays in its slot
+//! and each attempt polls it there through a handle of its own: the first frame an attempt gets
+//! takes the body for good, and a poll that finds no frame yet sends nothing. The HTTP client
+//! polls the body in the step that writes the head, long before a client on a slow line, or one
+//! that waits for `100 Continue`, gave a byte. A handle left over from an earlier attempt reads an
+//! ended body. Every frame counts as progress, which restarts the wait for the owner's answer.
 
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
+use agentrun_relay::BodyProgress;
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
@@ -26,57 +27,60 @@ pub fn client_body(body: Incoming) -> ClientBody {
 
 #[derive(Debug)]
 struct Slot {
-    body: Option<ClientBody>,
+    body: ClientBody,
+    /// The attempt that may poll the body.
     generation: u64,
-    read: bool,
+    /// Whether an attempt got a frame, or the error the body ended with.
+    sent: bool,
 }
 
-/// The body of one client request.
+/// The body of one client request. Its lock has no contention: one attempt polls at a time, and
+/// the body is taken back only after an attempt ended.
 #[derive(Debug)]
 pub struct BodySlot {
     slot: Mutex<Slot>,
-    progress: AtomicU64,
+    progress: BodyProgress,
 }
 
 impl BodySlot {
     /// The slot of `body`.
     pub fn new(body: ClientBody) -> Arc<Self> {
         Arc::new(BodySlot {
+            progress: BodyProgress::new(body.is_end_stream()),
             slot: Mutex::new(Slot {
-                body: Some(body),
+                body,
                 generation: 0,
-                read: false,
+                sent: false,
             }),
-            progress: AtomicU64::new(0),
         })
     }
 
     /// Lends the body to the next attempt.
     pub fn lend(self: &Arc<Self>) -> LentBody {
-        let generation = self.slot.lock().generation;
+        let slot = self.slot.lock();
+        self.progress.restart(slot.body.is_end_stream());
         LentBody {
             slot: Arc::clone(self),
-            generation,
-            body: None,
+            generation: slot.generation,
         }
     }
 
     /// Takes the body back from the attempt it was lent to. Answers whether it is whole: no attempt
-    /// read any of it.
+    /// got any of it.
     pub fn take_back(&self) -> bool {
         let mut slot = self.slot.lock();
         slot.generation += 1;
-        !slot.read
+        !slot.sent
     }
 
-    /// Whether an attempt read any of the body.
-    pub fn was_read(&self) -> bool {
-        self.slot.lock().read
+    /// Whether an attempt got any of the body.
+    pub fn was_sent(&self) -> bool {
+        self.slot.lock().sent
     }
 
-    /// The frames read so far.
-    pub fn progress(&self) -> u64 {
-        self.progress.load(Ordering::Relaxed)
+    /// How far the present attempt's body came.
+    pub fn progress(&self) -> &BodyProgress {
+        &self.progress
     }
 }
 
@@ -85,7 +89,6 @@ impl BodySlot {
 pub struct LentBody {
     slot: Arc<BodySlot>,
     generation: u64,
-    body: Option<ClientBody>,
 }
 
 impl Body for LentBody {
@@ -93,49 +96,57 @@ impl Body for LentBody {
     type Error = hyper::Error;
 
     fn poll_frame(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
-        let this = &mut *self;
-        if this.body.is_none() {
-            let mut slot = this.slot.slot.lock();
-            if slot.generation != this.generation {
-                return Poll::Ready(None);
-            }
-            match slot.body.take() {
-                Some(body) => {
-                    slot.read = true;
-                    this.body = Some(body);
-                }
-                None => return Poll::Ready(None),
-            }
-        }
-        let Some(body) = this.body.as_mut() else {
+        let mut slot = self.slot.slot.lock();
+        if slot.generation != self.generation {
             return Poll::Ready(None);
-        };
-        let polled = Pin::new(body).poll_frame(cx);
-        if let Poll::Ready(Some(Ok(_))) = &polled {
-            this.slot.progress.fetch_add(1, Ordering::Relaxed);
+        }
+        let polled = Pin::new(&mut slot.body).poll_frame(cx);
+        let progress = &self.slot.progress;
+        match &polled {
+            Poll::Ready(Some(Ok(_))) => {
+                slot.sent = true;
+                if slot.body.is_end_stream() {
+                    progress.end();
+                } else {
+                    progress.moved();
+                }
+            }
+            // The owner saw a broken body: the request cannot be sent again as it was meant.
+            Poll::Ready(Some(Err(_))) => {
+                slot.sent = true;
+                progress.end();
+            }
+            Poll::Ready(None) => progress.end(),
+            Poll::Pending => {}
         }
         polled
     }
 
     fn is_end_stream(&self) -> bool {
-        if let Some(body) = &self.body {
-            return body.is_end_stream();
-        }
         let slot = self.slot.slot.lock();
-        slot.generation != self.generation || slot.body.as_ref().is_none_or(Body::is_end_stream)
+        slot.generation != self.generation || slot.body.is_end_stream()
     }
 
     fn size_hint(&self) -> SizeHint {
-        if let Some(body) = &self.body {
-            return body.size_hint();
-        }
         let slot = self.slot.slot.lock();
-        match &slot.body {
-            Some(body) if slot.generation == self.generation => body.size_hint(),
-            _ => SizeHint::with_exact(0),
+        if slot.generation == self.generation {
+            slot.body.size_hint()
+        } else {
+            SizeHint::with_exact(0)
+        }
+    }
+}
+
+impl Drop for LentBody {
+    fn drop(&mut self) {
+        // The HTTP client sends no more of it, whatever is left. A handle of an earlier attempt
+        // says nothing about the present one.
+        let slot = self.slot.slot.lock();
+        if slot.generation == self.generation {
+            self.slot.progress.end();
         }
     }
 }

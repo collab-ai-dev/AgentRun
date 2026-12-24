@@ -44,6 +44,7 @@ agentrun-ticket = { path = "crates/common/ticket" }
 agentrun-telemetry = { path = "crates/common/telemetry" }
 agentrun-capability = { path = "crates/common/capability" }
 agentrun-tls = { path = "crates/common/tls" }
+agentrun-relay = { path = "crates/common/relay" }
 agentrun-singleflight = { path = "crates/common/singleflight" }
 agentrun-origin = { path = "crates/common/origin" }
 agentrun-vmm-ir = { path = "crates/vmm/ir" }

@@ -7,7 +7,7 @@
 mod hop;
 
 use futures_util::{FutureExt, SinkExt, StreamExt};
-use hop::{public_path, target};
+use hop::{ingress_example, public_path, target};
 use tokio::io::DuplexStream;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -78,4 +78,61 @@ async fn a_websocket_opens_through_a_tls_owner() {
 #[tokio::test]
 async fn a_websocket_opens_through_a_cleartext_owner() {
     a_websocket_opens_and_keeps_its_order(false).await;
+}
+
+/// The public ingress must never cut a request before the node does: the node knows what happened
+/// to it. No message carries one hop's bounds to the other, so the files that ship are compared.
+#[test]
+fn the_shipped_ingress_waits_longer_than_the_shipped_node() {
+    let node = agentrun_node_config::NodeConfiguration::parse(include_str!(
+        "../../../../../deploy/agentrund.example.toml"
+    ))
+    .unwrap();
+    let node = agentrun_owner_ingress::IngressConfig::from_settings(&node.network.ingress, 10, 30);
+    assert_eq!(node, {
+        let mut shipped = agentrun_owner_ingress::IngressConfig::default();
+        shipped.stop_drain = node.stop_drain;
+        shipped.clock_skew_secs = node.clock_skew_secs;
+        shipped
+    });
+    let ingress = ingress_example().head_bounds();
+    assert!(
+        ingress.head > node.longest_head_wait(),
+        "{ingress:?} against {:?}",
+        node.longest_head_wait()
+    );
+    assert!(ingress.body_idle > node.stream_idle_timeout);
+}
+
+/// A guest that answers `/slow` 8 s after the request, longer than a guest had for its first
+/// byte when one bound covered the connection and the answer.
+fn slow_http(stream: DuplexStream) -> futures_util::future::BoxFuture<'static, ()> {
+    async move {
+        let service = hyper::service::service_fn(|_request| async {
+            tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+            Ok::<_, std::convert::Infallible>(hyper::Response::new(http_body_util::Full::new(
+                bytes::Bytes::from_static(b"worth the wait"),
+            )))
+        });
+        let _ = hyper::server::conn::http1::Builder::new()
+            .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+            .await;
+    }
+    .boxed()
+}
+
+#[tokio::test]
+async fn a_guest_that_needs_eight_seconds_to_its_first_byte_is_waited_for() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let path = public_path(slow_http, true).await;
+    let mut client = TcpStream::connect(path.address).await.unwrap();
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: app\r\nConnection: close\r\n\r\n",
+        target("/slow")
+    );
+    client.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    client.read_to_string(&mut answer).await.unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(answer.ends_with("worth the wait"), "{answer}");
 }
