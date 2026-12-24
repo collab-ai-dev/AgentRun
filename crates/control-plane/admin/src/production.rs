@@ -5,12 +5,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agentrun_cp_derived::backend::DeadlineWrite;
 use agentrun_cp_derived::redis::RedisBackend;
-use agentrun_cp_derived::{
-    Answer, DeadlineMirror, DerivedBackend, DerivedConfig, Entry, MemoryBackend, QuotaAnswer,
-    QuotaAsk, QuotaCounter, QuotaRound, Version,
-};
+use agentrun_cp_derived::{AnyBackend, DeadlineMirror, DerivedConfig, MemoryBackend, QuotaCounter};
 use agentrun_identity::ProcessEpoch;
 use agentrun_tls::{ConnectorSettings, HopIdentity, IdentityFiles, PooledConnector};
 
@@ -27,104 +23,6 @@ use crate::store::HttpStore;
 use crate::tenure::Tenure;
 use snafu::IntoError;
 
-/// The derived state's backend: Redis, or this process's memory.
-#[derive(Clone, Debug)]
-pub enum Backend {
-    /// Redis, connected in the background.
-    Redis(Arc<RedisBackend>),
-    /// This process's memory.
-    Memory(MemoryBackend),
-}
-
-impl DerivedBackend for Backend {
-    async fn publish(
-        &self,
-        key: &str,
-        entry: &Entry,
-        ttl_secs: u64,
-    ) -> agentrun_cp_derived::Result<Answer> {
-        match self {
-            Backend::Redis(r) => r.publish(key, entry, ttl_secs).await,
-            Backend::Memory(m) => m.publish(key, entry, ttl_secs).await,
-        }
-    }
-
-    async fn remove(&self, key: &str, version: &Version) -> agentrun_cp_derived::Result<Answer> {
-        match self {
-            Backend::Redis(r) => r.remove(key, version).await,
-            Backend::Memory(m) => m.remove(key, version).await,
-        }
-    }
-
-    async fn read(
-        &self,
-        key: &str,
-        sandbox_id: &str,
-    ) -> agentrun_cp_derived::Result<Option<Entry>> {
-        match self {
-            Backend::Redis(r) => r.read(key, sandbox_id).await,
-            Backend::Memory(m) => m.read(key, sandbox_id).await,
-        }
-    }
-
-    async fn write_deadlines(
-        &self,
-        key: &str,
-        write: &DeadlineWrite,
-    ) -> agentrun_cp_derived::Result<bool> {
-        match self {
-            Backend::Redis(r) => r.write_deadlines(key, write).await,
-            Backend::Memory(m) => m.write_deadlines(key, write).await,
-        }
-    }
-
-    async fn read_deadlines(
-        &self,
-        key: &str,
-    ) -> agentrun_cp_derived::Result<Vec<(String, String)>> {
-        match self {
-            Backend::Redis(r) => r.read_deadlines(key).await,
-            Backend::Memory(m) => m.read_deadlines(key).await,
-        }
-    }
-
-    async fn quota_acquire(
-        &self,
-        key: &str,
-        ask: QuotaAsk,
-    ) -> agentrun_cp_derived::Result<QuotaAnswer> {
-        match self {
-            Backend::Redis(r) => r.quota_acquire(key, ask).await,
-            Backend::Memory(m) => m.quota_acquire(key, ask).await,
-        }
-    }
-
-    async fn quota_return(&self, key: &str, charges: u64) -> agentrun_cp_derived::Result<u64> {
-        match self {
-            Backend::Redis(r) => r.quota_return(key, charges).await,
-            Backend::Memory(m) => m.quota_return(key, charges).await,
-        }
-    }
-
-    async fn quota_overwrite(
-        &self,
-        counts: &[(String, u64)],
-        round: QuotaRound,
-    ) -> agentrun_cp_derived::Result<bool> {
-        match self {
-            Backend::Redis(r) => r.quota_overwrite(counts, round).await,
-            Backend::Memory(m) => m.quota_overwrite(counts, round).await,
-        }
-    }
-
-    async fn now_ms(&self) -> agentrun_cp_derived::Result<i64> {
-        match self {
-            Backend::Redis(r) => r.now_ms().await,
-            Backend::Memory(m) => m.now_ms().await,
-        }
-    }
-}
-
 /// The production clients.
 #[derive(Debug)]
 pub struct Production;
@@ -135,8 +33,8 @@ impl Ports for Production {
     type Warm = HttpApiServers;
     type Migrator = HttpApiServers;
     type Facts = StreamFacts;
-    type Quota = QuotaCounter<Backend>;
-    type Derived = Backend;
+    type Quota = QuotaCounter<AnyBackend>;
+    type Derived = AnyBackend;
 }
 
 fn identity(flags: &Flags) -> Result<Option<HopIdentity>> {
@@ -266,11 +164,11 @@ pub fn build(
     let mut derived = DerivedConfig::admin_worker(flags.redis_key_prefix.clone());
     derived.deadline_ms = flags.redis_deadline_ms;
     let backend = match &flags.redis_url {
-        Some(url) => Backend::Redis(
+        Some(url) => AnyBackend::Redis(
             RedisBackend::connect_in_background(url, &derived)
                 .map_err(|source| DerivedSnafu.into_error(source))?,
         ),
-        None => Backend::Memory(MemoryBackend::new(clock.now_ms())),
+        None => AnyBackend::Memory(MemoryBackend::new(clock.now_ms())),
     };
     let backend = Arc::new(backend);
     let quota = QuotaCounter::new(Arc::clone(&backend), derived.clone())

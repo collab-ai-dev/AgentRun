@@ -9,11 +9,18 @@ use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use ahash::AHashMap;
 use parking_lot::Mutex;
 
-use crate::directory::{Answer, Entry, Version, decide_publish, decide_remove};
-use crate::error::{Result, UnavailableSnafu};
+use crate::directory::{Answer, Change, Entry, decide_publish, decide_remove};
+use crate::error::{CorruptSnafu, Result, UnavailableSnafu};
 
 /// The field of a deadline hash that holds its writer's fence.
 pub const FENCE_FIELD: &str = "__fence";
+
+/// The directory changes one round trip carries.
+pub const DIRECTORY_ROUND: usize = 256;
+
+/// How long a deadline hash lives after its last write, in seconds. A hash that is gone means "do
+/// not reap", so this is far above the time a lost node keeps its sandboxes and their longest life.
+pub const DEADLINE_KEY_TTL_SECS: i64 = 30 * 86_400;
 
 /// One write of a deadline hash: the difference from what the writer wrote before, or (on a
 /// roster reset) the whole hash.
@@ -21,12 +28,25 @@ pub const FENCE_FIELD: &str = "__fence";
 pub struct DeadlineWrite {
     /// The reap tenure's fence; a write with a lower fence than the hash holds changes nothing.
     pub fence: u64,
-    /// Replace the whole hash.
-    pub replace: bool,
+    /// The rows the hash holds before this write, as its writer knows it; `None` replaces the whole
+    /// hash.
+    pub over: Option<u64>,
     /// Fields to set.
     pub set: Vec<(String, String)>,
     /// Fields to remove.
     pub remove: Vec<String>,
+}
+
+/// What a deadline hash answers a write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeadlineAnswer {
+    /// It holds what its writer means it to hold.
+    Written,
+    /// It holds a newer fence: nothing changed.
+    Fenced,
+    /// It did not hold the rows the difference was made against, and nothing changed: the store
+    /// lost it, or an earlier write never arrived.
+    NotAsKnown,
 }
 
 /// One tenant's approximate quota counter: what it holds now, and the fence of the reconcile that
@@ -83,7 +103,8 @@ pub struct QuotaRound {
     pub trusted_ms: i64,
 }
 
-/// What the derived state asks of its store.
+/// What the derived state asks of its store. Every call ends in a bounded time: a store that does
+/// not answer is an error.
 pub trait DerivedBackend: Send + Sync + 'static {
     /// Whether other processes read this store. Where none does, a replica's own view is the
     /// whole directory, and nothing is kept a second time.
@@ -91,16 +112,14 @@ pub trait DerivedBackend: Send + Sync + 'static {
         true
     }
 
-    /// Publishes a directory entry under `key`, renewing the key's life for `ttl_secs`.
-    fn publish(
+    /// Applies at most [`DIRECTORY_ROUND`] directory changes, each under its key, in one round
+    /// trip; a publish renews its key's life for `ttl_secs`. The answers are in the changes' order.
+    /// An error of one key is its own; the outer error says that nobody knows what arrived.
+    fn write_directory(
         &self,
-        key: &str,
-        entry: &Entry,
+        changes: &[(String, Change)],
         ttl_secs: u64,
-    ) -> impl Future<Output = Result<Answer>> + Send;
-
-    /// Removes the directory entry under `key` by version.
-    fn remove(&self, key: &str, version: &Version) -> impl Future<Output = Result<Answer>> + Send;
+    ) -> impl Future<Output = Result<Vec<Result<Answer>>>> + Send;
 
     /// Reads the directory entry under `key`.
     fn read(
@@ -109,12 +128,18 @@ pub trait DerivedBackend: Send + Sync + 'static {
         sandbox_id: &str,
     ) -> impl Future<Output = Result<Option<Entry>>> + Send;
 
-    /// Writes a deadline hash by compare-and-set on its fence; whether it applied.
+    /// Writes a deadline hash by compare-and-set on its fence and on the rows it holds.
     fn write_deadlines(
         &self,
         key: &str,
         write: &DeadlineWrite,
-    ) -> impl Future<Output = Result<bool>> + Send;
+    ) -> impl Future<Output = Result<DeadlineAnswer>> + Send;
+
+    /// The rows each deadline hash of `keys` holds, its fence not counted; 0 for one that is gone.
+    fn deadline_rows(&self, keys: &[String]) -> impl Future<Output = Result<Vec<u64>>> + Send;
+
+    /// Deletes a deadline hash, unless it holds a newer fence than `fence`; whether it is gone.
+    fn drop_deadlines(&self, key: &str, fence: u64) -> impl Future<Output = Result<bool>> + Send;
 
     /// Reads a whole deadline hash, its fence included, from the primary.
     fn read_deadlines(
@@ -163,6 +188,30 @@ struct Counter {
 }
 
 impl Stored {
+    fn write(&mut self, key: &str, change: &Change, now: i64, until: i64) -> Answer {
+        let current = MemoryBackend::live(self, key, now).map(|e| e.version.clone());
+        match change {
+            Change::Publish(entry) => {
+                let decision = decide_publish(&entry.version, current.as_ref());
+                if decision.answer == Answer::Written {
+                    self.entries.insert(key.to_owned(), (entry.clone(), until));
+                } else if decision.refresh
+                    && let Some(slot) = self.entries.get_mut(key)
+                {
+                    slot.1 = until;
+                }
+                decision.answer
+            }
+            Change::Remove { version, .. } => {
+                let answer = decide_remove(version, current.as_ref());
+                if answer == Answer::Written {
+                    self.entries.remove(key);
+                }
+                answer
+            }
+        }
+    }
+
     /// The counter under `key`; one that is absent or past its life starts at zero, believed for
     /// the first while.
     fn counter(&mut self, key: &str, now: i64) -> &mut Counter {
@@ -197,19 +246,27 @@ impl DerivedBackend for NoBackend {
         false
     }
 
-    async fn publish(&self, _: &str, _: &Entry, _: u64) -> Result<Answer> {
-        Ok(Answer::Unchanged)
-    }
-
-    async fn remove(&self, _: &str, _: &Version) -> Result<Answer> {
-        Ok(Answer::Unchanged)
+    async fn write_directory(
+        &self,
+        changes: &[(String, Change)],
+        _: u64,
+    ) -> Result<Vec<Result<Answer>>> {
+        Ok(changes.iter().map(|_| Ok(Answer::Unchanged)).collect())
     }
 
     async fn read(&self, _: &str, _: &str) -> Result<Option<Entry>> {
         Ok(None)
     }
 
-    async fn write_deadlines(&self, _: &str, _: &DeadlineWrite) -> Result<bool> {
+    async fn write_deadlines(&self, _: &str, _: &DeadlineWrite) -> Result<DeadlineAnswer> {
+        no_store()
+    }
+
+    async fn deadline_rows(&self, _: &[String]) -> Result<Vec<u64>> {
+        no_store()
+    }
+
+    async fn drop_deadlines(&self, _: &str, _: u64) -> Result<bool> {
         no_store()
     }
 
@@ -234,6 +291,13 @@ impl DerivedBackend for NoBackend {
     }
 }
 
+/// The fence of a deadline hash, and the rows beside it.
+fn fence_and_rows(hash: &AHashMap<String, String>) -> (u64, u64) {
+    let fence = hash.get(FENCE_FIELD);
+    let rows = hash.len() - usize::from(fence.is_some());
+    (fence.and_then(|f| f.parse().ok()).unwrap_or(0), rows as u64)
+}
+
 /// The derived state in one process's memory, for tests: the same rules as the Redis scripts, and
 /// a clock that only [`MemoryBackend::advance`] moves.
 #[derive(Clone, Debug)]
@@ -241,6 +305,8 @@ pub struct MemoryBackend {
     stored: Arc<Mutex<Stored>>,
     clock: Arc<AtomicI64>,
     failures: Arc<AtomicUsize>,
+    /// Keys whose writes are refused, as one that holds another type is.
+    refused: Arc<Mutex<Vec<String>>>,
 }
 
 impl MemoryBackend {
@@ -250,6 +316,7 @@ impl MemoryBackend {
             stored: Arc::new(Mutex::new(Stored::default())),
             clock: Arc::new(AtomicI64::new(now_ms)),
             failures: Arc::new(AtomicUsize::new(0)),
+            refused: Arc::default(),
         }
     }
 
@@ -261,6 +328,17 @@ impl MemoryBackend {
     /// Makes the next `n` calls fail as unavailable.
     pub fn fail_next(&self, n: usize) {
         self.failures.store(n, Ordering::SeqCst);
+    }
+
+    /// Refuses every directory change under `key`, as a store does where the key holds another
+    /// type.
+    pub fn refuse(&self, key: String) {
+        self.refused.lock().push(key);
+    }
+
+    /// Loses everything, as a store that restarts without its data does.
+    pub fn flush(&self) {
+        *self.stored.lock() = Stored::default();
     }
 
     /// The live directory keys.
@@ -311,43 +389,31 @@ impl MemoryBackend {
 }
 
 impl DerivedBackend for MemoryBackend {
-    async fn publish(&self, key: &str, entry: &Entry, ttl_secs: u64) -> Result<Answer> {
+    async fn write_directory(
+        &self,
+        changes: &[(String, Change)],
+        ttl_secs: u64,
+    ) -> Result<Vec<Result<Answer>>> {
         self.gate()?;
         let now = self.clock.load(Ordering::SeqCst);
-        let until = now.saturating_add(
-            i64::try_from(ttl_secs)
-                .unwrap_or(i64::MAX)
-                .saturating_mul(1000),
-        );
+        let ttl_ms = i64::try_from(ttl_secs)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(1000);
         let mut stored = self.stored.lock();
-        let current = Self::live(&stored, key, now).map(|e| e.version.clone());
-        let decision = decide_publish(&entry.version, current.as_ref());
-        match (decision.answer, decision.refresh) {
-            (Answer::Written, _) => {
-                stored
-                    .entries
-                    .insert(key.to_owned(), (entry.clone(), until));
-            }
-            (_, true) => {
-                if let Some(slot) = stored.entries.get_mut(key) {
-                    slot.1 = until;
+        let refused = self.refused.lock();
+        Ok(changes
+            .iter()
+            .map(|(key, change)| {
+                if refused.contains(key) {
+                    return CorruptSnafu {
+                        what: "directory entry",
+                        detail: "the key holds another type",
+                    }
+                    .fail();
                 }
-            }
-            _ => {}
-        }
-        Ok(decision.answer)
-    }
-
-    async fn remove(&self, key: &str, version: &Version) -> Result<Answer> {
-        self.gate()?;
-        let now = self.clock.load(Ordering::SeqCst);
-        let mut stored = self.stored.lock();
-        let current = Self::live(&stored, key, now).map(|e| e.version.clone());
-        let answer = decide_remove(version, current.as_ref());
-        if answer == Answer::Written {
-            stored.entries.remove(key);
-        }
-        Ok(answer)
+                Ok(stored.write(key, change, now, now.saturating_add(ttl_ms)))
+            })
+            .collect())
     }
 
     async fn read(&self, key: &str, _sandbox_id: &str) -> Result<Option<Entry>> {
@@ -356,18 +422,18 @@ impl DerivedBackend for MemoryBackend {
         Ok(Self::live(&self.stored.lock(), key, now).cloned())
     }
 
-    async fn write_deadlines(&self, key: &str, write: &DeadlineWrite) -> Result<bool> {
+    async fn write_deadlines(&self, key: &str, write: &DeadlineWrite) -> Result<DeadlineAnswer> {
         self.gate()?;
         let mut stored = self.stored.lock();
-        let hash = stored.deadlines.entry(key.to_owned()).or_default();
-        let held = hash
-            .get(FENCE_FIELD)
-            .and_then(|f| f.parse::<u64>().ok())
-            .unwrap_or(0);
+        let (held, rows) = stored.deadlines.get(key).map_or((0, 0), fence_and_rows);
         if write.fence < held {
-            return Ok(false);
+            return Ok(DeadlineAnswer::Fenced);
         }
-        if write.replace {
+        if write.over.is_some_and(|over| over != rows) {
+            return Ok(DeadlineAnswer::NotAsKnown);
+        }
+        let hash = stored.deadlines.entry(key.to_owned()).or_default();
+        if write.over.is_none() {
             hash.clear();
         }
         for (k, v) in &write.set {
@@ -377,6 +443,29 @@ impl DerivedBackend for MemoryBackend {
             hash.remove(k);
         }
         hash.insert(FENCE_FIELD.to_owned(), write.fence.to_string());
+        Ok(DeadlineAnswer::Written)
+    }
+
+    async fn deadline_rows(&self, keys: &[String]) -> Result<Vec<u64>> {
+        self.gate()?;
+        let stored = self.stored.lock();
+        Ok(keys
+            .iter()
+            .map(|key| stored.deadlines.get(key).map_or(0, |h| fence_and_rows(h).1))
+            .collect())
+    }
+
+    async fn drop_deadlines(&self, key: &str, fence: u64) -> Result<bool> {
+        self.gate()?;
+        let mut stored = self.stored.lock();
+        if stored
+            .deadlines
+            .get(key)
+            .is_some_and(|h| fence_and_rows(h).0 > fence)
+        {
+            return Ok(false);
+        }
+        stored.deadlines.remove(key);
         Ok(true)
     }
 

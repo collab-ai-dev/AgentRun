@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::*;
-use crate::directory::{HintState, Owner};
-use crate::{DeadlineEntry, DeadlineMirror, DeadlineView};
+use crate::directory::{HintState, Owner, Version};
+use crate::link::local_now_ms;
+use crate::{DeadlineEntry, DeadlineMirror, DeadlineView, DirectoryWriter};
 
 const URL_VARIABLE: &str = "AGENTRUN_TEST_REDIS_URL";
 const SANDBOX: &str = "ar1-tenant01-0000000000000000000000001-tagaaaaa";
@@ -68,22 +69,66 @@ async fn the_scripts_order_copies_as_the_memory_backend_does() {
         (false, version(3, "b", 1)),
     ];
     for (publish, v) in steps {
-        let (r, m) = if publish {
-            (
-                redis.publish(&key, &entry(v.clone()), 60).await.unwrap(),
-                memory.publish(&key, &entry(v.clone()), 60).await.unwrap(),
-            )
+        let change = if publish {
+            Change::Publish(entry(v.clone()))
         } else {
-            (
-                redis.remove(&key, &v).await.unwrap(),
-                memory.remove(&key, &v).await.unwrap(),
-            )
+            Change::Remove {
+                sandbox_id: SANDBOX.to_owned(),
+                version: v.clone(),
+            }
         };
+        let round = [(key.clone(), change)];
+        let one = |mut answers: Vec<Result<Answer>>| answers.remove(0).unwrap();
+        let r = one(redis.write_directory(&round, 60).await.unwrap());
+        let m = one(memory.write_directory(&round, 60).await.unwrap());
         assert_eq!(r, m, "{publish} {v:?}");
         assert_eq!(
             redis.read(&key, SANDBOX).await.unwrap(),
             memory.read(&key, SANDBOX).await.unwrap()
         );
+    }
+}
+
+/// A connection beside the backend's, to do to the server what an operator may.
+async fn raw() -> redis::aio::MultiplexedConnection {
+    let url = std::env::var(URL_VARIABLE).unwrap();
+    let client = redis::Client::open(url).unwrap();
+    client.get_multiplexed_async_connection().await.unwrap()
+}
+
+#[tokio::test]
+async fn a_round_survives_a_key_of_another_type_and_a_lost_script_cache() {
+    let Some((redis, config)) = backend("round").await else {
+        return;
+    };
+    let mut raw = raw().await;
+    let writer = DirectoryWriter::new(Arc::clone(&redis), config.clone());
+    let id = |n: u32| format!("ar1-tenant01-{n:026}-tagaaaaa");
+    let publish = |n| {
+        Change::Publish(Entry {
+            sandbox_id: id(n),
+            ..entry(version(1, "a", 1))
+        })
+    };
+    let _: () = redis::cmd("SET")
+        .arg(config.sandbox_key(&id(7)))
+        .arg(1)
+        .query_async(&mut raw)
+        .await
+        .unwrap();
+    for round in 0..2 {
+        let _: () = redis::cmd("SCRIPT")
+            .arg("FLUSH")
+            .query_async(&mut raw)
+            .await
+            .unwrap();
+        writer.enqueue_all((0..100).map(|n| publish(round * 100 + n)));
+        assert_eq!(writer.flush_once().await.unwrap(), 100);
+    }
+    for n in 0..200 {
+        let key = config.sandbox_key(&id(n));
+        let read = redis.read(&key, &id(n)).await;
+        assert_eq!(matches!(read, Ok(Some(_))), n != 7, "{n}: {read:?}");
     }
 }
 
@@ -93,7 +138,7 @@ async fn a_deadline_hash_is_fenced_on_redis() {
         return;
     };
     let mirror = DeadlineMirror::new(redis.clone(), config.clone());
-    let older = DeadlineMirror::new(redis.clone(), config);
+    let older = DeadlineMirror::new(redis.clone(), config.clone());
     let mut entries = ahash::AHashMap::new();
     entries.insert(
         "s1".to_owned(),
@@ -120,6 +165,40 @@ async fn a_deadline_hash_is_fenced_on_redis() {
         }
         DeadlineView::Unknown => panic!("the hash was written"),
     }
+    // A difference against rows the server lost changes nothing and is followed by the whole hash.
+    let key = config.deadline_key("n", "i");
+    assert_eq!(
+        redis
+            .deadline_rows(std::slice::from_ref(&key))
+            .await
+            .unwrap(),
+        [1]
+    );
+    let _: () = redis::cmd("DEL")
+        .arg(&key)
+        .query_async(&mut raw().await)
+        .await
+        .unwrap();
+    assert_eq!(
+        redis
+            .deadline_rows(std::slice::from_ref(&key))
+            .await
+            .unwrap(),
+        [0]
+    );
+    let mut two = entries.clone();
+    two.insert("s2".to_owned(), entries["s1"].clone());
+    mirror.sync("n", "i", 7, &two).await.unwrap();
+    assert_eq!(
+        redis
+            .deadline_rows(std::slice::from_ref(&key))
+            .await
+            .unwrap(),
+        [2]
+    );
+    assert!(!redis.drop_deadlines(&key, 6).await.unwrap());
+    assert!(redis.drop_deadlines(&key, 7).await.unwrap());
+    assert_eq!(redis.deadline_rows(&[key]).await.unwrap(), [0]);
     let now = redis.now_ms().await.unwrap();
     assert!((now - local_now_ms()).abs() < 2_000);
 }

@@ -102,7 +102,7 @@ it undoes. Sequences of two nodes are never compared.
 | Writer | What it writes |
 |---|---|
 | The replica that served a request | Its local view at once, then the directory writer |
-| The directory writer | Redis, from a queue that keeps the newest change per sandbox; it sends a batch as soon as one waits (at most `directory_batch_max`, 512), and drops the oldest change past `directory_pending_max` (16384). No request waits for it. |
+| The directory writer | Redis, from a queue that keeps the newest change per sandbox ([below](#the-directory-writer)). No request waits for it. |
 | Each replica's fact plane | Roster changes of every node it follows, removals first: its local view in one batch, then the directory writer |
 | Each replica's directory keeper | The renewal of what the rosters hold, and the removal of what they do not |
 
@@ -134,6 +134,22 @@ over the walk.
 After a roster reset every entry above tenancy 0 is a run to check: it is queued (coalesced by node and sandbox, at most 4,096; a full queue marks
 the node for a rescan, backing off from 1 s to 60 s), and a pass every second checks at most 8 at once and 2 per node, each by **one read of its
 anchor** (no batch, no cache), gathering answers for 500 ms. Only evidence that the anchor supersedes the run discards it.
+
+### The directory writer
+
+The writer sends what waits as soon as something waits: at most `directory_batch_max` (512) changes,
+oldest first, in rounds of 256. A round is one round trip, and each change in it has its own answer.
+
+- A change that Redis refuses, for example because its key holds another type, is counted and given
+  up. It holds up no other change.
+- Where Redis does not answer, the rounds without an answer wait again at the age they had, and the
+  writer tries again after 10 ms, doubling to 1 s. A change that came meanwhile for the same sandbox
+  stays, unless the returned one is newer.
+- Past `directory_pending_max` (16384) the oldest change is dropped.
+- A process that stops goes on sending for at most 2 s.
+
+`agentrun_directory_changes_total` counts what came of each change, and `agentrun_directory_pending`
+says how many wait.
 
 ### Redis form
 
@@ -167,10 +183,11 @@ An API server turns a sandbox ID into an owner in this order:
 
 1. Check the tenant in the ID against the caller. A mismatch answers `404`.
 
-2. Look in the local view. A routable entry whose node is in the fact view is the candidate.
+2. Look in the local view. A routable entry whose node is in the node table is the candidate. An
+entry whose node is not leaves the local view, and only that, because this replica may be behind.
 
-3. Look in the Redis directory. A routable entry whose node is in the view is the candidate and
-enters the local view. A Redis error falls through.
+3. Look in the Redis directory. A routable entry whose node is in the node table is the candidate and
+enters the local view. One whose node is not is not kept. A Redis error falls through.
 
 The candidate of step 2 or 3 is a hint, and it is not checked first: its node gets the verb itself,
 with the verb's own deadline, and judges whether it holds the run. A verb with a good hint is one

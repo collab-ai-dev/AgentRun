@@ -1127,7 +1127,9 @@ impl ApiServer {
             }
         });
         let writer = Arc::clone(self.derived.writer());
-        tasks.vital("directory writer", writer.run(std::future::pending::<()>()));
+        tasks.finishing("directory writer", move |stopping| {
+            writer.run(async move { stopping.cancelled().await })
+        });
         let facts = Arc::clone(&self.facts);
         tasks.restarted("fact streams", move || Arc::clone(&facts).supervise());
         let facts = Arc::clone(&self.facts);

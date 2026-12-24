@@ -2,17 +2,19 @@
 //! state and bucketed expiry, and a fence. Every write is a single-key compare-and-set on the
 //! fence, so an old reap owner waking from a pause cannot lower a deadline. A sync writes only the
 //! difference between the current view and what it wrote before; a roster reset replaces the whole
-//! hash. A hash that cannot be read, or reads empty, means: do not reap.
+//! hash. The difference states how many rows it was made against, and a hash that holds other rows
+//! (the store lost it, or a write whose answer was lost) is replaced whole. A hash that cannot be
+//! read, or reads empty, means: do not reap.
 
 use std::sync::Arc;
-use std::time::Duration;
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use parking_lot::Mutex;
 
-use crate::backend::{DeadlineWrite, DerivedBackend, FENCE_FIELD};
+use crate::backend::{DeadlineAnswer, DeadlineWrite, DerivedBackend, FENCE_FIELD};
 use crate::config::DerivedConfig;
-use crate::error::{CorruptSnafu, InvalidSnafu, Result, TimedOutSnafu};
+use crate::error::{CorruptSnafu, InvalidSnafu, Result};
+use crate::metrics::{DERIVED_METRICS, ReplaceLabel};
 
 /// One sandbox's deadline as the reap owner mirrors it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,12 +96,24 @@ pub struct Synced {
     pub removed: usize,
 }
 
+/// The hashes one round trip asks for their rows.
+const CHECK_BATCH: usize = 256;
+
+/// What the mirror knows of one hash.
+#[derive(Debug)]
+enum Known {
+    /// It holds these rows.
+    Rows(AHashMap<String, String>),
+    /// It is written whole at the next sync, for this reason.
+    Replace(ReplaceLabel),
+}
+
 /// The reap owner's mirror of every node incarnation's deadlines.
 #[derive(Debug)]
 pub struct DeadlineMirror<B: DerivedBackend> {
     backend: Arc<B>,
     config: DerivedConfig,
-    written: Mutex<AHashMap<String, AHashMap<String, String>>>,
+    known: Mutex<AHashMap<String, Known>>,
 }
 
 impl<B: DerivedBackend> DeadlineMirror<B> {
@@ -108,18 +122,7 @@ impl<B: DerivedBackend> DeadlineMirror<B> {
         DeadlineMirror {
             backend,
             config,
-            written: Mutex::new(AHashMap::new()),
-        }
-    }
-
-    async fn write(&self, key: &str, write: &DeadlineWrite) -> Result<bool> {
-        let deadline = Duration::from_millis(self.config.deadline_ms);
-        match tokio::time::timeout(deadline, self.backend.write_deadlines(key, write)).await {
-            Ok(result) => result,
-            Err(_) => TimedOutSnafu {
-                deadline_ms: self.config.deadline_ms,
-            }
-            .fail(),
+            known: Mutex::new(AHashMap::new()),
         }
     }
 
@@ -130,7 +133,13 @@ impl<B: DerivedBackend> DeadlineMirror<B> {
             .collect()
     }
 
-    /// Writes the difference between `current` and what this mirror wrote before.
+    fn knows(&self, key: &str, known: Known) {
+        self.known.lock().insert(key.to_owned(), known);
+    }
+
+    /// Writes the difference between `current` and what this mirror wrote before; the whole hash
+    /// where it wrote nothing, does not know what became of its last write, or finds that the
+    /// store lost it.
     pub async fn sync(
         &self,
         node_id: &str,
@@ -140,42 +149,58 @@ impl<B: DerivedBackend> DeadlineMirror<B> {
     ) -> Result<Synced> {
         let key = self.config.deadline_key(node_id, instance);
         let wanted = Self::encode_all(current)?;
-        let before = self.written.lock().get(&key).cloned();
-        let Some(before) = before else {
-            return self.replace(&key, fence, wanted).await;
-        };
         let mut write = DeadlineWrite {
             fence,
             ..DeadlineWrite::default()
         };
-        for (k, v) in &wanted {
-            if before.get(k) != Some(v) {
-                write.set.push((k.clone(), v.clone()));
+        let replace = match self.known.lock().get(&key) {
+            None => Some(ReplaceLabel::First),
+            Some(Known::Replace(why)) => Some(*why),
+            Some(Known::Rows(before)) => {
+                write.over = Some(before.len() as u64);
+                for (k, v) in &wanted {
+                    if before.get(k) != Some(v) {
+                        write.set.push((k.clone(), v.clone()));
+                    }
+                }
+                for k in before.keys() {
+                    if !wanted.contains_key(k) {
+                        write.remove.push(k.clone());
+                    }
+                }
+                None
             }
+        };
+        if let Some(why) = replace {
+            return self.replace(&key, fence, wanted, why).await;
         }
-        for k in before.keys() {
-            if !wanted.contains_key(k) {
-                write.remove.push(k.clone());
-            }
+        let (set, removed) = (write.set.len(), write.remove.len());
+        let done = |applied| Synced {
+            applied,
+            set,
+            removed,
+        };
+        if write.set.is_empty() && write.remove.is_empty() {
+            return Ok(done(true));
         }
         write.set.sort();
         write.remove.sort();
-        if write.set.is_empty() && write.remove.is_empty() {
-            return Ok(Synced {
-                applied: true,
-                set: 0,
-                removed: 0,
-            });
+        match self.backend.write_deadlines(&key, &write).await {
+            Ok(DeadlineAnswer::Written) => {
+                self.knows(&key, Known::Rows(wanted));
+                Ok(done(true))
+            }
+            Ok(DeadlineAnswer::Fenced) => Ok(done(false)),
+            Ok(DeadlineAnswer::NotAsKnown) => {
+                self.replace(&key, fence, wanted, ReplaceLabel::Missing)
+                    .await
+            }
+            Err(error) => {
+                // It may have arrived.
+                self.knows(&key, Known::Replace(ReplaceLabel::Unconfirmed));
+                Err(error)
+            }
         }
-        let applied = self.write(&key, &write).await?;
-        if applied {
-            self.written.lock().insert(key, wanted);
-        }
-        Ok(Synced {
-            applied,
-            set: write.set.len(),
-            removed: write.remove.len(),
-        })
     }
 
     /// Replaces one incarnation's whole hash, as after a roster reset.
@@ -188,7 +213,7 @@ impl<B: DerivedBackend> DeadlineMirror<B> {
     ) -> Result<Synced> {
         let key = self.config.deadline_key(node_id, instance);
         let wanted = Self::encode_all(entries)?;
-        self.replace(&key, fence, wanted).await
+        self.replace(&key, fence, wanted, ReplaceLabel::First).await
     }
 
     async fn replace(
@@ -196,47 +221,98 @@ impl<B: DerivedBackend> DeadlineMirror<B> {
         key: &str,
         fence: u64,
         wanted: AHashMap<String, String>,
+        why: ReplaceLabel,
     ) -> Result<Synced> {
         let mut set: Vec<(String, String)> =
             wanted.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         set.sort();
         let write = DeadlineWrite {
             fence,
-            replace: true,
+            over: None,
             set,
             remove: Vec::new(),
         };
-        let applied = self.write(key, &write).await?;
-        let count = write.set.len();
+        // Until the answer is here nobody knows what the hash holds.
+        self.knows(key, Known::Replace(why));
+        let answer = self.backend.write_deadlines(key, &write).await?;
+        let applied = answer == DeadlineAnswer::Written;
         if applied {
-            self.written.lock().insert(key.to_owned(), wanted);
-        } else {
-            self.written.lock().remove(key);
+            DERIVED_METRICS.deadline_replaces_total.with(why).inc();
+            self.knows(key, Known::Rows(wanted));
         }
         Ok(Synced {
             applied,
-            set: count,
+            set: write.set.len(),
             removed: 0,
         })
     }
 
+    /// Asks the store how many rows each hash holds, and renews its life. One that does not hold
+    /// what this mirror wrote is written whole at its next sync; answers how many those are.
+    pub async fn check(&self) -> Result<usize> {
+        let written: Vec<(String, u64)> = self
+            .known
+            .lock()
+            .iter()
+            .filter_map(|(key, known)| match known {
+                Known::Rows(rows) => Some((key.clone(), rows.len() as u64)),
+                Known::Replace(_) => None,
+            })
+            .collect();
+        let mut lost = 0;
+        for batch in written.chunks(CHECK_BATCH) {
+            let keys: Vec<String> = batch.iter().map(|(key, _)| key.clone()).collect();
+            let held = self.backend.deadline_rows(&keys).await?;
+            for ((key, rows), held) in batch.iter().zip(held) {
+                if held != *rows {
+                    self.knows(key, Known::Replace(ReplaceLabel::Missing));
+                    lost += 1;
+                }
+            }
+        }
+        Ok(lost)
+    }
+
+    /// Deletes the hashes this mirror wrote of incarnations that `keep` no longer names, under
+    /// `fence`. One that the store does not answer for is tried again at the next call.
+    pub async fn retire(
+        &self,
+        fence: u64,
+        keep: impl IntoIterator<Item = (&str, String)>,
+    ) -> Result<usize> {
+        let keep: AHashSet<String> = keep
+            .into_iter()
+            .map(|(node_id, instance)| self.config.deadline_key(node_id, &instance))
+            .collect();
+        let gone: Vec<String> = self
+            .known
+            .lock()
+            .keys()
+            .filter(|key| !keep.contains(*key))
+            .cloned()
+            .collect();
+        for key in &gone {
+            self.backend.drop_deadlines(key, fence).await?;
+            self.known.lock().remove(key);
+        }
+        Ok(gone.len())
+    }
+
     /// Forgets what this mirror wrote, so the next sync replaces each hash whole (a new tenure).
     pub fn forget(&self) {
-        self.written.lock().clear();
+        self.known.lock().clear();
     }
 
     /// Reads one incarnation's deadlines from the primary. Fails closed: an error, a timeout, an
     /// empty hash or an entry that does not decode is no authority to reap.
     pub async fn read(&self, node_id: &str, instance: &str) -> DeadlineView {
         let key = self.config.deadline_key(node_id, instance);
-        let deadline = Duration::from_millis(self.config.deadline_ms);
-        let fields = match tokio::time::timeout(deadline, self.backend.read_deadlines(&key)).await {
-            Ok(Ok(fields)) => fields,
-            Ok(Err(error)) => {
+        let fields = match self.backend.read_deadlines(&key).await {
+            Ok(fields) => fields,
+            Err(error) => {
                 tracing::debug!(error = ?error, key, "a deadline hash cannot be read: no reap");
                 return DeadlineView::Unknown;
             }
-            Err(_) => return DeadlineView::Unknown,
         };
         let mut fence = None;
         let mut entries = AHashMap::new();

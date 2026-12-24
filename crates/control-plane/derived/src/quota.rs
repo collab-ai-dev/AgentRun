@@ -11,18 +11,16 @@
 //!   under the tenure's fence, refused where a newer fence wrote or the tenure is within
 //!   [`RECONCILE_MARGIN_MS`] of its end by the store's clock.
 //!
-//! A counter nobody writes for an hour leaves the store. Every call is bounded by the configured
+//! A counter nobody writes for an hour leaves the store. Every call is bounded by the store's
 //! deadline; a call that fails or runs out costs availability by the tenant's degradation rule,
 //! never a grant beyond the margin.
 
 use std::collections::BTreeMap;
-use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
 
 use crate::backend::{DerivedBackend, QuotaAnswer, QuotaAsk, QuotaRound};
 use crate::config::DerivedConfig;
-use crate::error::{Result, TimedOutSnafu};
+use crate::error::Result;
 
 /// The margin before the tenure's end inside which a reconcile is refused.
 pub const RECONCILE_MARGIN_MS: i64 = 5_000;
@@ -72,17 +70,6 @@ impl<B: DerivedBackend> QuotaCounter<B> {
         self.config.quota_key(tenant)
     }
 
-    async fn bounded<T>(&self, call: impl Future<Output = Result<T>>) -> Result<T> {
-        let deadline = Duration::from_millis(self.config.deadline_ms);
-        match tokio::time::timeout(deadline, call).await {
-            Ok(answer) => answer,
-            Err(_) => TimedOutSnafu {
-                deadline_ms: self.config.deadline_ms,
-            }
-            .fail(),
-        }
-    }
-
     /// Takes `charges` of `tenant`, all or none, while it then holds at most `limit` plus `margin`;
     /// `returned` charges the caller still owes the counter are given back first.
     pub async fn acquire(
@@ -99,7 +86,7 @@ impl<B: DerivedBackend> QuotaCounter<B> {
             charges,
             returned,
         };
-        let answer = self.bounded(self.backend.quota_acquire(&key, ask)).await?;
+        let answer = self.backend.quota_acquire(&key, ask).await?;
         Ok(match answer {
             QuotaAnswer::Charged(used) => Acquire::Granted { used },
             QuotaAnswer::Full => Acquire::Full,
@@ -110,7 +97,7 @@ impl<B: DerivedBackend> QuotaCounter<B> {
     /// Gives `charges` of `tenant` back; answers the count after.
     pub async fn give_back(&self, tenant: &str, charges: u64) -> Result<u64> {
         let key = self.key(tenant);
-        self.bounded(self.backend.quota_return(&key, charges)).await
+        self.backend.quota_return(&key, charges).await
     }
 
     /// Overwrites each tenant's count under `fence`, the tenure's fence that holds until
@@ -135,15 +122,9 @@ impl<B: DerivedBackend> QuotaCounter<B> {
             .map(|(tenant, used)| (self.key(tenant), *used))
             .collect();
         for batch in counts.chunks(RECONCILE_BATCH) {
-            let applied = match self
-                .bounded(self.backend.quota_overwrite(batch, round))
-                .await
-            {
+            let applied = match self.backend.quota_overwrite(batch, round).await {
                 Ok(applied) => applied,
-                Err(_) => {
-                    self.bounded(self.backend.quota_overwrite(batch, round))
-                        .await?
-                }
+                Err(_) => self.backend.quota_overwrite(batch, round).await?,
             };
             if !applied {
                 return Ok(false);

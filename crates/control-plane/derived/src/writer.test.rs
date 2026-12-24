@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use super::*;
 use crate::backend::MemoryBackend;
@@ -37,7 +36,20 @@ fn writer(batch: usize, pending: usize) -> (Arc<MemoryBackend>, DirectoryWriter<
         directory_pending_max: pending,
         ..DerivedConfig::api_server("cp")
     };
-    (backend.clone(), DirectoryWriter::new(backend, config))
+    let writer = DirectoryWriter {
+        // Its own families: the process's are shared by every test.
+        metrics: Box::leak(Box::new(DerivedMetrics::new())),
+        ..DirectoryWriter::new(backend.clone(), config)
+    };
+    (backend, writer)
+}
+
+fn counted(w: &DirectoryWriter<MemoryBackend>, result: ChangeLabel) -> u64 {
+    w.metrics.directory_changes_total.get(result)
+}
+
+fn key(n: u32) -> String {
+    format!("cp:sandbox:{}", sandbox(n))
 }
 
 #[tokio::test]
@@ -63,7 +75,8 @@ async fn a_batch_is_bounded_and_the_oldest_is_dropped_past_the_queue() {
         w.enqueue(publish(n, 1));
     }
     assert_eq!(w.pending(), 3);
-    assert_eq!(w.counts().dropped.load(Ordering::Relaxed), 2);
+    assert_eq!(counted(&w, ChangeLabel::Dropped), 2);
+    assert_eq!(w.metrics.directory_pending.value(), 3);
     assert_eq!(w.flush_once().await.unwrap(), 2);
     assert_eq!(w.flush_once().await.unwrap(), 1);
     assert_eq!(backend.keys().len(), 3);
@@ -72,7 +85,8 @@ async fn a_batch_is_bounded_and_the_oldest_is_dropped_past_the_queue() {
             .keys()
             .contains(&format!("cp:sandbox:{}", sandbox(0)))
     );
-    assert_eq!(w.counts().written.load(Ordering::Relaxed), 3);
+    assert_eq!(counted(&w, ChangeLabel::Written), 3);
+    assert_eq!(w.metrics.directory_pending.value(), 0);
 }
 
 #[tokio::test]
@@ -94,7 +108,7 @@ async fn a_failed_change_is_kept_and_merged_with_the_next_batch() {
         stored.version.seq, 2,
         "the newer change merged into the retry"
     );
-    assert_eq!(w.counts().failures.load(Ordering::Relaxed), 1);
+    assert_eq!(counted(&w, ChangeLabel::Failed), 2);
 }
 
 #[tokio::test]
@@ -118,7 +132,79 @@ async fn the_loop_sends_at_once_and_retries_after_a_failure() {
         1,
         "the change landed after its retries"
     );
-    assert_eq!(w.counts().failures.load(Ordering::Relaxed), 3);
+    assert_eq!(counted(&w, ChangeLabel::Failed), 3);
     let _ = stop_tx.send(());
     task.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_key_the_store_refuses_holds_nothing_up() {
+    let (backend, w) = writer(512, 1_024);
+    backend.refuse(key(3));
+    for n in 0..100 {
+        w.enqueue(publish(n, 1));
+    }
+    assert_eq!(w.flush_once().await.unwrap(), 100);
+    assert_eq!((backend.keys().len(), w.pending()), (99, 0));
+    assert_eq!(counted(&w, ChangeLabel::Refused), 1);
+    assert_eq!(counted(&w, ChangeLabel::Written), 99);
+}
+
+#[tokio::test]
+async fn an_outage_keeps_the_changes_and_their_age() {
+    let (backend, w) = writer(512, 4);
+    for n in 0..3 {
+        w.enqueue(publish(n, 1));
+    }
+    backend.fail_next(1);
+    assert!(w.flush_once().await.is_err());
+    // The oldest is still the first to go.
+    w.enqueue_all([publish(3, 1), publish(4, 1)]);
+    w.flush_once().await.unwrap();
+    let kept: Vec<String> = (1..5).map(key).collect();
+    assert_eq!(backend.keys(), kept);
+}
+
+#[tokio::test]
+async fn a_change_that_comes_back_replaces_no_newer_one() {
+    // What waits by the time the round comes back, and what is sent then.
+    let other_owner = |seq| {
+        let mut change = publish(1, seq);
+        if let Change::Publish(entry) = &mut change {
+            entry.version.owner.node_id = "b".to_owned();
+        }
+        change
+    };
+    let removal = Change::Remove {
+        sandbox_id: sandbox(1),
+        version: version(5),
+    };
+    for (sent, meanwhile, kept) in [
+        (publish(1, 5), publish(1, 6), publish(1, 6)),
+        (publish(1, 5), removal.clone(), removal.clone()),
+        (removal.clone(), publish(1, 6), publish(1, 6)),
+        (removal.clone(), publish(1, 5), removal),
+        (publish(1, 5), other_owner(1), other_owner(1)),
+    ] {
+        let (_, w) = writer(512, 16);
+        w.queue.lock().keep(meanwhile, 9);
+        w.queue.lock().keep(sent, 2);
+        let waiting = w.queue.lock().pop_oldest().unwrap();
+        assert_eq!(waiting.change, kept);
+        assert!(w.queue.lock().by_age.is_empty(), "one place a change");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_sends_what_waits_and_waits_for_no_store() {
+    for (failures, left) in [(0, 0), (usize::MAX, 600)] {
+        let (backend, w) = writer(512, 1_024);
+        let w = Arc::new(w);
+        backend.fail_next(failures);
+        w.enqueue_all((0..600).map(|n| publish(n, 1)));
+        let began = Instant::now();
+        Arc::clone(&w).run(std::future::ready(())).await;
+        assert!(began.elapsed() <= STOP_FLUSH + RETRY_MAX);
+        assert_eq!(w.pending(), left);
+    }
 }

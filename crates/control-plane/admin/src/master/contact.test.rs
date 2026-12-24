@@ -95,3 +95,56 @@ async fn an_old_holder_s_contact_is_refused_and_its_deadlines_unwritten() {
         .await;
     assert_eq!(read, DeadlineView::Unknown);
 }
+
+#[tokio::test]
+async fn an_emptied_store_is_filled_again_and_a_node_that_left_has_no_hash() {
+    let rig = Rig::new();
+    let mut registry =
+        Registry::from_records(vec![node_record("n1", 1, true), node_record("n2", 2, true)]);
+    let mut memory = ContactMemory::default();
+    let expires = rig.clock.now_ms() + 3_600_000;
+    let pass = async |registry: &Registry, memory: &mut ContactMemory| {
+        // The tenure is renewed in time, as the master does between its steps.
+        let held = rig.hold().await;
+        let now = rig.clock.now_ms();
+        let views = [("n1", 1), ("n2", 2)].map(|(node, n)| {
+            let mut v = view(node, n, now);
+            v.roster = Some(vec![sandbox(
+                &format!("s{n}"),
+                "t1",
+                RosterState::Running,
+                Some(expires),
+            )]);
+            v
+        });
+        rig.facts.state.lock().views = views.to_vec();
+        run(&rig.ctx, registry, memory, held).await.unwrap();
+        rig.clock.advance(30_000);
+    };
+    let hashes = async || {
+        let mut found = Vec::new();
+        for (node, n) in [("n1", 1_u128), ("n2", 2)] {
+            let instance = agentrun_identity::Uuid::from_bytes(n.to_be_bytes()).to_string();
+            let read = rig.ctx.deadlines.read(node, &instance).await;
+            found.push(matches!(read, DeadlineView::Known { .. }));
+        }
+        found
+    };
+    pass(&registry, &mut memory).await;
+    assert_eq!(hashes().await, [true, true]);
+    rig.backend.flush();
+    assert_eq!(hashes().await, [false, false]);
+    for _ in 0..TEND_EVERY {
+        pass(&registry, &mut memory).await;
+    }
+    assert_eq!(hashes().await, [true, true], "no roster changed");
+
+    registry = Registry::from_records(vec![
+        node_record("n1", 1, true),
+        node_record("n2", 2, false),
+    ]);
+    for _ in 0..TEND_EVERY {
+        pass(&registry, &mut memory).await;
+    }
+    assert_eq!(hashes().await, [true, false]);
+}

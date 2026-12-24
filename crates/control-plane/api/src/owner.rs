@@ -356,7 +356,11 @@ impl OwnerResolution {
         if !view.is_loaded() {
             return Err(Unresolved::OwnerUnavailable(Doubt::TableUnread));
         }
-        let (entry, step) = match self.derived.lookup(sandbox).await {
+        let known = |owner: &Owner| {
+            agentrun_identity::Uuid::parse(&owner.instance)
+                .is_ok_and(|instance| view.incarnation(&owner.node_id, &instance).is_some())
+        };
+        let (entry, step) = match self.derived.lookup(sandbox, known).await {
             Hint::Local(entry) => (entry, ResolutionStep::LocalView),
             Hint::Shared(entry) => (entry, ResolutionStep::Directory),
             Hint::None => return Ok(None),

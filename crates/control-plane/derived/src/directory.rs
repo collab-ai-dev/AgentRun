@@ -344,11 +344,12 @@ impl Change {
     }
 
     /// Whether this change supersedes `other`, a change of the same sandbox: the newer version
-    /// wins, a removal wins a tie, and at a conflict the later change is kept.
+    /// wins, a removal wins a tie, and at a conflict the one that waits stays, as the stored copy
+    /// does.
     pub fn supersedes(&self, other: &Change) -> bool {
         match order(self.version(), other.version()) {
-            Order::Newer | Order::Conflict => true,
-            Order::Older => false,
+            Order::Newer => true,
+            Order::Older | Order::Conflict => false,
             Order::Same => {
                 matches!(self, Change::Remove { .. }) || matches!(other, Change::Publish(_))
             }

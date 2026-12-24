@@ -83,9 +83,9 @@ async fn a_sync_writes_only_the_difference() {
         Synced {
             applied: true,
             set: 2,
-            removed: 1
+            removed: 0
         },
-        "a failed write is written again"
+        "a write without an answer may have arrived: the next one is whole"
     );
     match m.read("n", "i").await {
         DeadlineView::Known { fence, entries } => {
@@ -183,7 +183,7 @@ async fn a_read_fails_closed() {
             "cp:ttl:n:i",
             &DeadlineWrite {
                 fence: 1,
-                replace: false,
+                over: Some(1),
                 set: vec![("s2".to_owned(), "garbage".to_owned())],
                 remove: vec![],
             },
@@ -208,4 +208,80 @@ fn an_entry_round_trips_and_refuses_the_separator() {
     assert!(bad.encode().is_err());
     assert!(DeadlineEntry::decode("1|x|y").is_err());
     assert!(DeadlineEntry::decode("x|x|y|1").is_err());
+}
+
+/// The sandboxes a read finds.
+async fn held(m: &DeadlineMirror<MemoryBackend>, node: &str) -> Vec<String> {
+    match m.read(node, "i").await {
+        DeadlineView::Known { entries, .. } => {
+            let mut ids: Vec<String> = entries.into_keys().collect();
+            ids.sort();
+            ids
+        }
+        DeadlineView::Unknown => Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn a_store_that_lost_its_data_is_filled_again() {
+    let (backend, m) = mirror();
+    let rows = map(&[("s1", entry(0, 1)), ("s2", entry(0, 2))]);
+    for node in ["n1", "n2", "n3"] {
+        m.sync(node, "i", 1, &rows).await.unwrap();
+    }
+    assert_eq!(m.check().await.unwrap(), 0);
+    backend.flush();
+    // A changed row alone would leave a hash of one row that reads as the whole truth.
+    let changed = map(&[("s1", entry(0, 9)), ("s2", entry(0, 2))]);
+    m.sync("n1", "i", 1, &changed).await.unwrap();
+    assert_eq!(held(&m, "n1").await, ["s1", "s2"]);
+    // Nothing changed on the others: the check finds them.
+    m.sync("n2", "i", 1, &rows).await.unwrap();
+    assert!(held(&m, "n2").await.is_empty());
+    assert_eq!(m.check().await.unwrap(), 2);
+    for node in ["n2", "n3"] {
+        m.sync(node, "i", 1, &rows).await.unwrap();
+        assert_eq!(held(&m, node).await, ["s1", "s2"]);
+    }
+}
+
+#[tokio::test]
+async fn a_write_nobody_confirmed_is_followed_by_a_whole_one() {
+    let (backend, m) = mirror();
+    let rows = map(&[("s1", entry(0, 1)), ("s2", entry(0, 2))]);
+    m.sync("n", "i", 1, &rows).await.unwrap();
+    // The write of s3 arrived although its answer did not.
+    backend.fail_next(1);
+    let three = map(&[
+        ("s1", entry(0, 1)),
+        ("s2", entry(0, 2)),
+        ("s3", entry(0, 3)),
+    ]);
+    assert!(m.sync("n", "i", 1, &three).await.is_err());
+    let write = DeadlineWrite {
+        fence: 1,
+        over: Some(2),
+        set: vec![("s3".to_owned(), entry(0, 3).encode().unwrap())],
+        remove: Vec::new(),
+    };
+    backend.write_deadlines("cp:ttl:n:i", &write).await.unwrap();
+    m.sync("n", "i", 1, &rows).await.unwrap();
+    assert_eq!(held(&m, "n").await, ["s1", "s2"], "s3 ended: no row stays");
+}
+
+#[tokio::test]
+async fn a_retired_incarnation_leaves_no_hash() {
+    let (backend, m) = mirror();
+    let rows = map(&[("s1", entry(0, 1))]);
+    m.sync("n1", "i", 3, &rows).await.unwrap();
+    m.sync("n2", "i", 3, &rows).await.unwrap();
+    let keep = || [("n2", "i".to_owned())];
+    backend.fail_next(1);
+    assert!(m.retire(3, keep()).await.is_err());
+    assert_eq!(m.retire(3, keep()).await.unwrap(), 1, "tried again");
+    assert!(held(&m, "n1").await.is_empty());
+    assert_eq!(held(&m, "n2").await, ["s1"]);
+    assert_eq!(m.retire(3, keep()).await.unwrap(), 0);
+    // An older tenure deletes nothing of a newer one's.
+    assert!(!backend.drop_deadlines("cp:ttl:n2:i", 2).await.unwrap());
 }

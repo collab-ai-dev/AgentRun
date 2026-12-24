@@ -54,3 +54,27 @@ async fn dropping_the_set_stops_its_tasks() {
     tasks.stop().await;
     assert_eq!(Arc::strong_count(&held), 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_task_with_work_left_finishes_it_at_a_stop() {
+    let finished = Arc::new(AtomicUsize::new(0));
+    let mut tasks = Tasks::new();
+    let count = Arc::clone(&finished);
+    tasks.finishing("sends what waits", |stopping| async move {
+        stopping.cancelled().await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        count.fetch_add(1, Ordering::Relaxed);
+    });
+    tasks.finishing("hangs", |_| std::future::pending());
+    let began = tokio::time::Instant::now();
+    tasks.stop().await;
+    assert_eq!(finished.load(Ordering::Relaxed), 1);
+    assert_eq!(began.elapsed(), FINISH_MAX, "and one that hangs is cut");
+}
+
+#[tokio::test]
+async fn a_task_that_should_finish_at_a_stop_and_ends_before_is_lost() {
+    let mut tasks = Tasks::new();
+    tasks.finishing("ends early", |_| async {});
+    assert_eq!(tasks.ended().await.task, "ends early");
+}

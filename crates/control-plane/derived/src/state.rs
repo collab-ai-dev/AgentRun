@@ -3,17 +3,16 @@
 //! never decides ownership, termination or authorization.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 use agentrun_identity::SandboxId;
 
 use crate::backend::DerivedBackend;
 use crate::config::DerivedConfig;
 use crate::deadlines::DeadlineMirror;
-use crate::directory::{Answer, Change, Entry, Version};
+use crate::directory::{Answer, Change, Entry, Owner, Version};
 use crate::error::Result;
 use crate::local_view::{LocalView, Write};
+use crate::metrics::{DERIVED_METRICS, HintSourceLabel};
 use crate::writer::DirectoryWriter;
 
 /// Where a directory lookup found its hint.
@@ -35,7 +34,6 @@ pub struct DerivedState<B: DerivedBackend> {
     view: LocalView,
     writer: Arc<DirectoryWriter<B>>,
     deadlines: DeadlineMirror<B>,
-    read_failures: AtomicU64,
 }
 
 impl<B: DerivedBackend> DerivedState<B> {
@@ -48,7 +46,6 @@ impl<B: DerivedBackend> DerivedState<B> {
             view: LocalView::new(),
             config,
             backend,
-            read_failures: AtomicU64::new(0),
         })
     }
 
@@ -70,11 +67,6 @@ impl<B: DerivedBackend> DerivedState<B> {
     /// The deadline mirror.
     pub fn deadlines(&self) -> &DeadlineMirror<B> {
         &self.deadlines
-    }
-
-    /// Directory reads that failed and were skipped.
-    pub fn read_failures(&self) -> u64 {
-        self.read_failures.load(Ordering::Relaxed)
     }
 
     /// Publishes a hint: the local view at once, then the shared directory through the writer.
@@ -129,34 +121,56 @@ impl<B: DerivedBackend> DerivedState<B> {
         answer
     }
 
-    /// Looks a sandbox up: the local view, then the shared directory. A shared read that fails is
-    /// skipped (counted), and resolution goes on to the tag node; only a routable entry is a hint.
-    pub async fn lookup(&self, sandbox: &SandboxId) -> Hint {
-        if let Some(held) = self.view.snapshot().find(sandbox) {
-            if held.routable() {
-                return Hint::Local(held.entry());
+    /// Looks a sandbox up: the local view, then the shared directory. `known` says whether an owner
+    /// is a node the caller may ask. A local row of one that is not hides no newer shared one: it
+    /// leaves the local view, and only that, because the caller may merely be behind. A shared
+    /// entry of one that is not is no hint and is not kept. A shared read that fails is skipped,
+    /// and resolution goes on to the tag node. Only a routable entry is a hint.
+    pub async fn lookup(&self, sandbox: &SandboxId, known: impl Fn(&Owner) -> bool) -> Hint {
+        let snapshot = self.view.snapshot();
+        if let Some(held) = snapshot.find(sandbox) {
+            if known(held.owner()) {
+                return if held.routable() {
+                    Hint::Local(held.entry())
+                } else {
+                    Hint::None
+                };
             }
-            return Hint::None;
+            unusable(HintSourceLabel::Local);
+            self.view.write(&[Write {
+                sandbox: *sandbox,
+                owner: held.owner(),
+                tenancy: held.tenancy(),
+                seq: held.seq(),
+                put: None,
+            }]);
         }
+        drop(snapshot);
         if !self.backend.is_shared() {
             return Hint::None;
         }
         let sandbox_id = &sandbox.to_string();
         let key = self.config.sandbox_key(sandbox_id);
-        let deadline = Duration::from_millis(self.config.deadline_ms);
-        match tokio::time::timeout(deadline, self.backend.read(&key, sandbox_id)).await {
-            Ok(Ok(Some(entry))) if entry.routable() => {
+        match self.backend.read(&key, sandbox_id).await {
+            Ok(Some(entry)) if !known(&entry.version.owner) => {
+                unusable(HintSourceLabel::Shared);
+                Hint::None
+            }
+            Ok(Some(entry)) if entry.routable() => {
                 self.view
                     .apply(std::slice::from_ref(&Change::Publish(entry.clone())));
                 Hint::Shared(entry)
             }
-            Ok(Ok(_)) => Hint::None,
-            Ok(Err(_)) | Err(_) => {
-                self.read_failures.fetch_add(1, Ordering::Relaxed);
-                Hint::None
-            }
+            _ => Hint::None,
         }
     }
+}
+
+fn unusable(source: HintSourceLabel) {
+    DERIVED_METRICS
+        .directory_hints_unusable_total
+        .with(source)
+        .inc();
 }
 
 #[cfg(test)]

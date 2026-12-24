@@ -246,7 +246,7 @@ async fn a_sandbox_that_ends_on_its_node_leaves_the_directory() {
     let (a, b) = (sandbox(1, 1), sandbox(1, 2));
     f.change(1, &[row(a, 0, 1), row(b, 0, 2)], &[]).await;
     assert_eq!(f.owner(&a).as_deref(), Some("node1"));
-    let Hint::Local(entry) = f.derived.lookup(&a).await else {
+    let Hint::Local(entry) = f.derived.lookup(&a, |_| true).await else {
         panic!("a hint");
     };
     assert_eq!(entry.state, HintState::Running);

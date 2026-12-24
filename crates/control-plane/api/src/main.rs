@@ -149,6 +149,7 @@ async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
     } = Signals::take()?;
     REGISTRY.register_collection(&API_METRICS);
     REGISTRY.register_collection(&REPLICA_METRICS);
+    REGISTRY.register_collection(&agentrun_cp_derived::metrics::DERIVED_METRICS);
     REGISTRY.register(&API_EVENTS);
     REGISTRY.register_collection(&API_REQUESTS);
     REGISTRY.register_collection(&agentrun_cp_placement::metrics::PLACEMENT_METRICS);
@@ -316,6 +317,8 @@ async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
             drained(serving).await
         }
     };
+    // The other replicas learn of the last requests from what this one still has to send.
+    tasks.stop().await;
     agentrun_telemetry::finish_export(exporter);
     served.map_err(|e| format!("the listener failed: {e}"))?;
     match lost {

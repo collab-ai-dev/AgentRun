@@ -273,25 +273,46 @@ freshness and **never decides ownership, termination or authorization**.
 |---|---|---|
 | `{prefix}:sandbox:{id}` | A directory entry ([control-plane/anchors.md](anchors.md#redis-form)) | The directory writer |
 | `{prefix}:quota:{tenant}` | `used` and the reconcile fence | API servers (acquire, adjust); reap owner (reconcile) |
-| `{prefix}:ttl:{node}:{instance}` | Sandbox deadlines of one node and a fence: one hash per node incarnation, no global index; each field a sandbox's tenancy, execution, state and bucketed expiry. Every write is a single-key compare-and-set on its `__fence` field (a lease cannot stop an old holder waking from a pause and lowering a deadline). A batch writes the difference between the current view and what it wrote before, so a sandbox that lives within one 30 s window is never written; a roster reset replaces the whole hash. The fenced `last_contact_at` write goes to the control store before the deadline write. **Reads go to the Redis primary, never a replica**: a lagging replica answers a lower deadline, which reaps early. A hash that cannot be read, or reads empty, means do not reap | Reap owner |
+| `{prefix}:ttl:{node}:{instance}` | Sandbox deadlines of one node and a fence: one hash per node incarnation, no global index; each field a sandbox's tenancy, execution, state and bucketed expiry. Every write is a single-key compare-and-set on its `__fence` field (a lease cannot stop an old holder waking from a pause and lowering a deadline). A batch writes the difference between the current view and what it wrote before, so a sandbox that lives within one 30 s window is never written; it states how many rows it was made against ([below](#the-deadline-mirror)). The fenced `last_contact_at` write goes to the control store before the deadline write. **Reads go to the Redis primary, never a replica**: a lagging replica answers a lower deadline, which reaps early. A hash that cannot be read, or reads empty, means do not reap | Reap owner |
 | `{prefix}:template:{generation}:{reader}:{owner}:{name}:{selector}` | One tenant's template read, kept 1 hour | API servers |
 | `{prefix}:template-generation` | The highest generation announced; also a publish channel | API servers |
 
 Connection rules: a deadline outside 1 ms to 1 s, a prefix that is not 1 to 128 safe ASCII bytes,
 and a Redis clock more than 2 s from the process clock refuse the connection. Processes connect in
-the background, 100 ms doubling to 30 s; until then every call fails as unavailable, so no process
-needs Redis to start. Every call has the deadline `redis.deadline_ms`: 50 ms for an API server, 500 ms for the
+the background, 100 ms doubling to 30 s, a fifth to either side; until then every call fails as
+unavailable, so no process needs Redis to start. Every call has the deadline `redis.deadline_ms`: 50 ms for an API server, 500 ms for the
 admin worker, whose calls read whole deadline hashes and reconcile quota. **Every deployable uses the one
 `redis.key_prefix`**, and a process refuses to start without it: the quota key an API server acquires is the key the
 admin worker reconciles (the source's code defaults gave the two processes different prefixes). Directory and quota
 changes run as Lua scripts on one key each.
+
+**A silent Redis costs little.** After 5 calls in a row without an answer every call fails at once,
+except one in each 500 ms that asks whether Redis is back. The process also makes a new connection
+beside the old one, with the pauses above, and changes to it when it answers. So a connection whose
+peer vanished without a word, as after a failover behind one address, does not have to time out in
+the kernel first. An error that Redis itself answers counts as an answer. `agentrun_derived_connected`
+and `agentrun_derived_calls_total` say which state a process is in.
+
+### The deadline mirror
+
+The reap owner remembers the rows it wrote and writes differences only. Redis may lose them, so:
+
+- a write names the number of rows it was made against. A hash with another number changes nothing,
+  and the whole hash is written instead;
+- a write without an answer may have arrived, so the next one is whole;
+- every tenth pass (5 minutes) asks how many rows each hash holds, and one that does not hold what
+  was written is written whole at that pass.
+
+The same pass deletes the hashes of incarnations that the registry no longer admits. A hash that no
+one writes or checks for 30 days expires. `agentrun_deadline_replaces_total` counts the whole writes
+by their reason.
 
 ### Degradation per call
 
 | Call | On failure |
 |---|---|
 | Directory read | Resolution skips it and asks the tag node |
-| Directory write | Kept, merged with the next batch, retried 10 ms doubling to 1 s; the oldest dropped past `directory_pending_max`; counted |
+| Directory write | Kept at its age, retried 10 ms doubling to 1 s; the oldest dropped past `directory_pending_max`; counted. One that Redis refuses is given up and counted |
 | Quota acquire | The tenant's `redis_degrade`: `fail_closed` refuses `503`; `local_rate_limit` admits from a token bucket in the replica |
 | Quota adjust | Logged; the next reconcile corrects it |
 | Quota reconcile | Refused by Redis when the tenure is within 5 s of its end or the fence is older |

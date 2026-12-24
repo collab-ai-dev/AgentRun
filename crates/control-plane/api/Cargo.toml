@@ -49,6 +49,8 @@ sha2.workspace = true
 snafu.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
+# The token that tells a task of the stop.
+tokio-util.workspace = true
 tonic.workspace = true
 toml.workspace = true
 tower = { workspace = true, features = ["util"] }

@@ -1,23 +1,20 @@
 //! The Redis backend: one Lua script per directory or quota change on one key, a compare-and-set
-//! script per deadline write, and reads from the primary. A process connects in the background, 100 ms
-//! doubling to 30 s; until then every call fails as unavailable, so no process needs Redis to
-//! start. A Redis clock more than 2 s from the process clock refuses the connection.
+//! script per deadline write, and reads from the primary, over the process's one [`Link`].
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use arc_swap::ArcSwapOption;
-use redis::aio::ConnectionManager;
-use redis::{Client, Script};
-use snafu::ResultExt;
+use redis::Script;
 
 use crate::backend::{
-    DeadlineWrite, DerivedBackend, QUOTA_FIRST_TRUST_MS, QUOTA_KEY_TTL_SECS, QuotaAnswer, QuotaAsk,
-    QuotaRound,
+    DEADLINE_KEY_TTL_SECS, DeadlineAnswer, DeadlineWrite, DerivedBackend, QUOTA_FIRST_TRUST_MS,
+    QUOTA_KEY_TTL_SECS, QuotaAnswer, QuotaAsk, QuotaRound,
 };
-use crate::config::{DerivedConfig, check_clock};
-use crate::directory::{Answer, Entry, Version, padded};
-use crate::error::{ClientSnafu, Result, UnavailableSnafu};
+use crate::config::DerivedConfig;
+use crate::directory::{Answer, Change, Entry, padded};
+use crate::error::Result;
+use crate::link::{Link, client_error};
+use crate::metrics::CallLabel;
 
 /// Publishes an entry: `1` for a write, `0` for none, `-1` for another owner at the same tenancy.
 /// Tenancy and sequence compare as 20-digit zero-padded strings. A publish that matches the
@@ -54,15 +51,20 @@ redis.call('DEL', KEYS[1])
 return 1
 ";
 
-/// Writes a deadline hash by compare-and-set on its `__fence` field: a lower fence changes
-/// nothing. ARGV: the fence (20 digits), whether to replace the hash, the count of fields to set,
-/// the field and value pairs, then the fields to remove.
+/// Writes a deadline hash by compare-and-set on its `__fence` field and on the rows it holds: a
+/// lower fence changes nothing (`0`), nor do other rows than expected (`2`). ARGV: the fence (20
+/// digits), the rows expected (`-1` replaces the hash), the key's life in seconds, the count of
+/// fields to set, the field and value pairs, then the fields to remove.
 pub const DEADLINE_SCRIPT: &str = r"
 local held = redis.call('HGET', KEYS[1], '__fence')
 if held and ARGV[1] < held then return 0 end
-if ARGV[2] == '1' then redis.call('DEL', KEYS[1]) end
-local n = tonumber(ARGV[3])
-local i = 4
+if ARGV[2] == '-1' then
+  redis.call('DEL', KEYS[1])
+elseif redis.call('HLEN', KEYS[1]) - (held and 1 or 0) ~= tonumber(ARGV[2]) then
+  return 2
+end
+local n = tonumber(ARGV[4])
+local i = 5
 for k = 1, n do
   redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1])
   i = i + 2
@@ -72,6 +74,15 @@ while i <= #ARGV do
   i = i + 1
 end
 redis.call('HSET', KEYS[1], '__fence', ARGV[1])
+redis.call('EXPIRE', KEYS[1], ARGV[3])
+return 1
+";
+
+/// Deletes a deadline hash unless it holds a newer fence than ARGV[1].
+pub const DEADLINE_DROP_SCRIPT: &str = r"
+local held = redis.call('HGET', KEYS[1], '__fence')
+if held and ARGV[1] < held then return 0 end
+redis.call('DEL', KEYS[1])
 return 1
 ";
 
@@ -126,170 +137,125 @@ redis.call('EXPIRE', KEYS[1], ARGV[6])
 return 1
 ";
 
-/// The first wait between two connection attempts.
-pub const CONNECT_FIRST: Duration = Duration::from_millis(100);
-/// The longest wait between two connection attempts.
-pub const CONNECT_MAX: Duration = Duration::from_secs(30);
-
 /// The derived state in Redis.
+#[derive(Debug)]
 pub struct RedisBackend {
-    manager: ArcSwapOption<ConnectionManager>,
+    link: Link,
+    scripts: Scripts,
+}
+
+struct Scripts {
     publish: Script,
     remove: Script,
     deadline: Script,
+    deadline_drop: Script,
     quota_acquire: Script,
     quota_return: Script,
     quota_overwrite: Script,
 }
 
-impl std::fmt::Debug for RedisBackend {
+impl std::fmt::Debug for Scripts {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RedisBackend")
-            .field("connected", &self.manager.load().is_some())
-            .finish_non_exhaustive()
+        f.write_str("Scripts")
     }
 }
 
-fn boxed(error: redis::RedisError) -> Box<dyn std::error::Error + Send + Sync> {
-    Box::new(error)
-}
-
-/// A pipeline whose first command makes sure the server knows `script`: the calls that follow name
-/// it by its hash.
-fn loading(script: &str) -> redis::Pipeline {
+/// A pipeline whose first commands make sure that the server knows `scripts`: the calls that
+/// follow name them by their hashes.
+fn loading(scripts: &[&str]) -> redis::Pipeline {
     let mut pipe = redis::pipe();
-    pipe.cmd("SCRIPT").arg("LOAD").arg(script).ignore();
+    for script in scripts {
+        pipe.cmd("SCRIPT").arg("LOAD").arg(script).ignore();
+    }
     pipe
-}
-
-fn local_now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
 }
 
 impl RedisBackend {
     /// A backend that connects to `url` in the background on the caller's runtime.
     pub fn connect_in_background(url: &str, config: &DerivedConfig) -> Result<Arc<Self>> {
         config.validate()?;
-        let client = Client::open(url).map_err(boxed).context(ClientSnafu)?;
-        let backend = Arc::new(RedisBackend {
-            manager: ArcSwapOption::empty(),
-            publish: Script::new(PUBLISH_SCRIPT),
-            remove: Script::new(REMOVE_SCRIPT),
-            deadline: Script::new(DEADLINE_SCRIPT),
-            quota_acquire: Script::new(QUOTA_ACQUIRE_SCRIPT),
-            quota_return: Script::new(QUOTA_RETURN_SCRIPT),
-            quota_overwrite: Script::new(QUOTA_OVERWRITE_SCRIPT),
-        });
-        let weak = Arc::downgrade(&backend);
-        tokio::spawn(async move {
-            let mut wait = CONNECT_FIRST;
-            loop {
-                let Some(this) = weak.upgrade() else { return };
-                match this.connect(&client).await {
-                    Ok(()) => return,
-                    Err(error) => {
-                        tracing::warn!(error = ?error, "Redis is not reachable yet");
-                    }
-                }
-                drop(this);
-                tokio::time::sleep(wait).await;
-                wait = (wait * 2).min(CONNECT_MAX);
-            }
-        });
-        Ok(backend)
+        Ok(Arc::new(RedisBackend {
+            link: Link::open(url, Duration::from_millis(config.deadline_ms))?,
+            scripts: Scripts {
+                publish: Script::new(PUBLISH_SCRIPT),
+                remove: Script::new(REMOVE_SCRIPT),
+                deadline: Script::new(DEADLINE_SCRIPT),
+                deadline_drop: Script::new(DEADLINE_DROP_SCRIPT),
+                quota_acquire: Script::new(QUOTA_ACQUIRE_SCRIPT),
+                quota_return: Script::new(QUOTA_RETURN_SCRIPT),
+                quota_overwrite: Script::new(QUOTA_OVERWRITE_SCRIPT),
+            },
+        }))
     }
 
-    /// Whether the background connection has been made.
+    /// Whether a connection stands and Redis answers on it.
     pub fn connected(&self) -> bool {
-        self.manager.load().is_some()
-    }
-
-    async fn connect(&self, client: &Client) -> Result<()> {
-        let mut manager = client
-            .get_connection_manager()
-            .await
-            .map_err(boxed)
-            .context(ClientSnafu)?;
-        let (secs, micros): (i64, i64) = redis::cmd("TIME")
-            .query_async(&mut manager)
-            .await
-            .map_err(boxed)
-            .context(ClientSnafu)?;
-        check_clock(secs * 1000 + micros / 1000, local_now_ms())?;
-        self.manager.store(Some(Arc::new(manager)));
-        Ok(())
-    }
-
-    fn connection(&self) -> Result<ConnectionManager> {
-        match self.manager.load_full() {
-            Some(manager) => Ok(ConnectionManager::clone(&manager)),
-            None => UnavailableSnafu {
-                reason: "Redis is not connected yet",
-            }
-            .fail(),
-        }
+        self.link.connected()
     }
 }
 
 impl DerivedBackend for RedisBackend {
-    async fn publish(&self, key: &str, entry: &Entry, ttl_secs: u64) -> Result<Answer> {
-        let mut conn = self.connection()?;
-        let fields = entry.fields();
-        let mut invocation = self.publish.key(key);
-        invocation
-            .arg(padded(entry.version.tenancy))
-            .arg(entry.version.owner.text())
-            .arg(padded(entry.version.seq))
-            .arg(ttl_secs);
-        for (name, value) in fields.iter().skip(3) {
-            invocation.arg(*name).arg(value);
+    async fn write_directory(
+        &self,
+        changes: &[(String, Change)],
+        ttl_secs: u64,
+    ) -> Result<Vec<Result<Answer>>> {
+        let mut conn = self.link.connection(CallLabel::DirectoryWrite)?;
+        let mut calls = loading(&[PUBLISH_SCRIPT, REMOVE_SCRIPT]);
+        for (key, change) in changes {
+            let script = match change {
+                Change::Publish(_) => &self.scripts.publish,
+                Change::Remove { .. } => &self.scripts.remove,
+            };
+            let version = change.version();
+            calls
+                .cmd("EVALSHA")
+                .arg(script.get_hash())
+                .arg(1)
+                .arg(key)
+                .arg(padded(version.tenancy))
+                .arg(version.owner.text())
+                .arg(padded(version.seq));
+            if let Change::Publish(entry) = change {
+                calls.arg(ttl_secs);
+                for (name, value) in entry.fields().iter().skip(3) {
+                    calls.arg(*name).arg(value);
+                }
+            }
         }
-        let code: i64 = invocation
-            .invoke_async(&mut conn)
-            .await
-            .map_err(boxed)
-            .context(ClientSnafu)?;
-        Answer::of_code(code)
-    }
-
-    async fn remove(&self, key: &str, version: &Version) -> Result<Answer> {
-        let mut conn = self.connection()?;
-        let code: i64 = self
-            .remove
-            .key(key)
-            .arg(padded(version.tenancy))
-            .arg(version.owner.text())
-            .arg(padded(version.seq))
-            .invoke_async(&mut conn)
-            .await
-            .map_err(boxed)
-            .context(ClientSnafu)?;
-        Answer::of_code(code)
+        // One key that holds another type is that key's error alone.
+        calls.ignore_errors();
+        let answers: Vec<redis::RedisResult<i64>> = self
+            .link
+            .ask(CallLabel::DirectoryWrite, calls.query_async(&mut conn))
+            .await?;
+        Ok(answers
+            .into_iter()
+            .map(|answer| Answer::of_code(answer.map_err(client_error)?))
+            .collect())
     }
 
     async fn read(&self, key: &str, sandbox_id: &str) -> Result<Option<Entry>> {
-        let mut conn = self.connection()?;
-        let fields: Vec<(String, String)> = redis::cmd("HGETALL")
-            .arg(key)
-            .query_async(&mut conn)
-            .await
-            .map_err(boxed)
-            .context(ClientSnafu)?;
+        let mut conn = self.link.connection(CallLabel::DirectoryRead)?;
+        let mut call = redis::cmd("HGETALL");
+        call.arg(key);
+        let fields: Vec<(String, String)> = self
+            .link
+            .ask(CallLabel::DirectoryRead, call.query_async(&mut conn))
+            .await?;
         if fields.is_empty() {
             return Ok(None);
         }
         Entry::of_fields(sandbox_id, &fields).map(Some)
     }
 
-    async fn write_deadlines(&self, key: &str, write: &DeadlineWrite) -> Result<bool> {
-        let mut conn = self.connection()?;
-        let mut invocation = self.deadline.key(key);
+    async fn write_deadlines(&self, key: &str, write: &DeadlineWrite) -> Result<DeadlineAnswer> {
+        let mut conn = self.link.connection(CallLabel::Deadlines)?;
+        let mut invocation = self.scripts.deadline.key(key);
         invocation
             .arg(padded(write.fence))
-            .arg(if write.replace { "1" } else { "0" })
+            .arg(write.over.map_or("-1".to_owned(), |rows| rows.to_string()))
+            .arg(DEADLINE_KEY_TTL_SECS)
             .arg(write.set.len());
         for (k, v) in &write.set {
             invocation.arg(k).arg(v);
@@ -297,22 +263,55 @@ impl DerivedBackend for RedisBackend {
         for k in &write.remove {
             invocation.arg(k);
         }
-        let code: i64 = invocation
-            .invoke_async(&mut conn)
-            .await
-            .map_err(boxed)
-            .context(ClientSnafu)?;
+        let code: i64 = self
+            .link
+            .ask(CallLabel::Deadlines, invocation.invoke_async(&mut conn))
+            .await?;
+        Ok(match code {
+            0 => DeadlineAnswer::Fenced,
+            1 => DeadlineAnswer::Written,
+            _ => DeadlineAnswer::NotAsKnown,
+        })
+    }
+
+    async fn deadline_rows(&self, keys: &[String]) -> Result<Vec<u64>> {
+        let mut conn = self.link.connection(CallLabel::Deadlines)?;
+        let mut calls = redis::pipe();
+        for key in keys {
+            calls
+                .cmd("EXPIRE")
+                .arg(key)
+                .arg(DEADLINE_KEY_TTL_SECS)
+                .ignore();
+            calls.cmd("HLEN").arg(key);
+        }
+        let fields: Vec<u64> = self
+            .link
+            .ask(CallLabel::Deadlines, calls.query_async(&mut conn))
+            .await?;
+        // A hash that is there holds its fence beside its rows.
+        Ok(fields.into_iter().map(|n| n.saturating_sub(1)).collect())
+    }
+
+    async fn drop_deadlines(&self, key: &str, fence: u64) -> Result<bool> {
+        let mut conn = self.link.connection(CallLabel::Deadlines)?;
+        let mut invocation = self.scripts.deadline_drop.key(key);
+        invocation.arg(padded(fence));
+        let code: i64 = self
+            .link
+            .ask(CallLabel::Deadlines, invocation.invoke_async(&mut conn))
+            .await?;
         Ok(code == 1)
     }
 
     async fn read_deadlines(&self, key: &str) -> Result<Vec<(String, String)>> {
-        let mut conn = self.connection()?;
-        let mut fields: Vec<(String, String)> = redis::cmd("HGETALL")
-            .arg(key)
-            .query_async(&mut conn)
-            .await
-            .map_err(boxed)
-            .context(ClientSnafu)?;
+        let mut conn = self.link.connection(CallLabel::Deadlines)?;
+        let mut call = redis::cmd("HGETALL");
+        call.arg(key);
+        let mut fields: Vec<(String, String)> = self
+            .link
+            .ask(CallLabel::Deadlines, call.query_async(&mut conn))
+            .await?;
         // The fence is stored padded; answer it as a number.
         for (k, v) in fields.iter_mut() {
             if k == crate::backend::FENCE_FIELD {
@@ -327,19 +326,18 @@ impl DerivedBackend for RedisBackend {
     }
 
     async fn quota_acquire(&self, key: &str, ask: QuotaAsk) -> Result<QuotaAnswer> {
-        let mut conn = self.connection()?;
-        let code: i64 = self
-            .quota_acquire
-            .key(key)
+        let mut conn = self.link.connection(CallLabel::Quota)?;
+        let mut invocation = self.scripts.quota_acquire.key(key);
+        invocation
             .arg(ask.ceiling)
             .arg(ask.charges)
             .arg(ask.returned)
             .arg(QUOTA_FIRST_TRUST_MS)
-            .arg(QUOTA_KEY_TTL_SECS)
-            .invoke_async(&mut conn)
-            .await
-            .map_err(boxed)
-            .context(ClientSnafu)?;
+            .arg(QUOTA_KEY_TTL_SECS);
+        let code: i64 = self
+            .link
+            .ask(CallLabel::Quota, invocation.invoke_async(&mut conn))
+            .await?;
         Ok(match u64::try_from(code) {
             Ok(used) => QuotaAnswer::Charged(used),
             Err(_) if code == -2 => QuotaAnswer::Uncounted,
@@ -348,25 +346,23 @@ impl DerivedBackend for RedisBackend {
     }
 
     async fn quota_return(&self, key: &str, charges: u64) -> Result<u64> {
-        let mut conn = self.connection()?;
+        let mut conn = self.link.connection(CallLabel::Quota)?;
+        let mut invocation = self.scripts.quota_return.key(key);
+        invocation.arg(charges);
         let used: i64 = self
-            .quota_return
-            .key(key)
-            .arg(charges)
-            .invoke_async(&mut conn)
-            .await
-            .map_err(boxed)
-            .context(ClientSnafu)?;
+            .link
+            .ask(CallLabel::Quota, invocation.invoke_async(&mut conn))
+            .await?;
         Ok(u64::try_from(used).unwrap_or(0))
     }
 
     async fn quota_overwrite(&self, counts: &[(String, u64)], round: QuotaRound) -> Result<bool> {
-        let mut conn = self.connection()?;
-        let mut calls = loading(QUOTA_OVERWRITE_SCRIPT);
+        let mut conn = self.link.connection(CallLabel::Quota)?;
+        let mut calls = loading(&[QUOTA_OVERWRITE_SCRIPT]);
         for (key, used) in counts {
             calls
                 .cmd("EVALSHA")
-                .arg(self.quota_overwrite.get_hash())
+                .arg(self.scripts.quota_overwrite.get_hash())
                 .arg(1)
                 .arg(key)
                 .arg(padded(round.fence))
@@ -376,21 +372,20 @@ impl DerivedBackend for RedisBackend {
                 .arg(round.trusted_ms)
                 .arg(QUOTA_KEY_TTL_SECS);
         }
-        let answers: Vec<i64> = calls
-            .query_async(&mut conn)
-            .await
-            .map_err(boxed)
-            .context(ClientSnafu)?;
+        let answers: Vec<i64> = self
+            .link
+            .ask(CallLabel::Quota, calls.query_async(&mut conn))
+            .await?;
         Ok(answers.iter().all(|code| *code == 1))
     }
 
     async fn now_ms(&self) -> Result<i64> {
-        let mut conn = self.connection()?;
-        let (secs, micros): (i64, i64) = redis::cmd("TIME")
-            .query_async(&mut conn)
-            .await
-            .map_err(boxed)
-            .context(ClientSnafu)?;
+        let mut conn = self.link.connection(CallLabel::Clock)?;
+        let call = redis::cmd("TIME");
+        let (secs, micros): (i64, i64) = self
+            .link
+            .ask(CallLabel::Clock, call.query_async(&mut conn))
+            .await?;
         Ok(secs * 1000 + micros / 1000)
     }
 }

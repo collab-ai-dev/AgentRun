@@ -14,6 +14,7 @@ redis = ["dep:redis"]
 [dependencies]
 agentrun-error.workspace = true
 agentrun-identity.workspace = true
+agentrun-metrics.workspace = true
 ahash.workspace = true
 arc-swap.workspace = true
 parking_lot.workspace = true
@@ -24,6 +25,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

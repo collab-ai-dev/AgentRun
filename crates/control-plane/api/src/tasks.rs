@@ -2,22 +2,30 @@
 //!
 //! A task the replica cannot serve without (the policy refresh, the node table, the directory
 //! writer) ends the process when it ends: a replica that missed every later revocation would go on
-//! saying that it is ready. A task whose loss costs only freshness is started again in place.
+//! saying that it is ready. A task whose loss costs only freshness is started again in place. A
+//! vital task may also have work left when the replica stops: it is told, and finishes by itself.
 
 use std::collections::HashMap;
 use std::time::Duration;
 
 use tokio::task::{Id, JoinError, JoinSet};
+use tokio_util::sync::CancellationToken;
 
 use crate::metrics::{API_EVENTS, ApiEvent};
 
 /// How long a task started again in place waits.
 const RESTART: Duration = Duration::from_secs(1);
 
+/// The longest a stop waits for the tasks that finish by themselves.
+const FINISH_MAX: Duration = Duration::from_secs(5);
+
 /// The background tasks of one replica. Dropping it stops them.
 #[derive(Debug, Default)]
 pub struct Tasks {
     vital: JoinSet<()>,
+    /// Vital tasks that finish by themselves once `stopping` is told.
+    finishing: JoinSet<()>,
+    stopping: CancellationToken,
     names: HashMap<Id, &'static str>,
     others: JoinSet<()>,
 }
@@ -56,6 +64,15 @@ impl Tasks {
         self.names.insert(id, name);
     }
 
+    /// Runs a vital task that is told of the replica's stop and then finishes by itself.
+    pub fn finishing<F>(&mut self, name: &'static str, task: impl FnOnce(CancellationToken) -> F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let id = self.finishing.spawn(task(self.stopping.clone())).id();
+        self.names.insert(id, name);
+    }
+
     /// Runs a task that is started again 1 s after it ends.
     pub fn restarted<F>(&mut self, name: &'static str, start: impl Fn() -> F + Send + 'static)
     where
@@ -76,10 +93,14 @@ impl Tasks {
 
     /// Waits for a vital task to end. Without a vital task it never answers.
     pub async fn ended(&mut self) -> Ended {
-        let (id, why) = match self.vital.join_next_with_id().await {
-            Some(Ok((id, ()))) => (id, "it returned".to_owned()),
-            Some(Err(error)) => (error.id(), error.to_string()),
-            None => std::future::pending().await,
+        let ended = tokio::select! {
+            Some(ended) = self.vital.join_next_with_id() => ended,
+            Some(ended) = self.finishing.join_next_with_id() => ended,
+            else => std::future::pending().await,
+        };
+        let (id, why) = match ended {
+            Ok((id, ())) => (id, "it returned".to_owned()),
+            Err(error) => (error.id(), error.to_string()),
         };
         API_EVENTS.record(ApiEvent::TaskEnded);
         Ended {
@@ -88,10 +109,16 @@ impl Tasks {
         }
     }
 
-    /// Stops every task and waits for their ends.
+    /// Stops every task and waits for their ends: first those that only make work for others.
     pub async fn stop(&mut self) {
-        self.vital.shutdown().await;
         self.others.shutdown().await;
+        self.vital.shutdown().await;
+        self.stopping.cancel();
+        let finished = async { while self.finishing.join_next().await.is_some() {} };
+        if tokio::time::timeout(FINISH_MAX, finished).await.is_err() {
+            tracing::warn!("a background task did not finish in time");
+        }
+        self.finishing.shutdown().await;
     }
 }
 

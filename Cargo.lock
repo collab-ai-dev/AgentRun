@@ -353,6 +353,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-stream",
+ "tokio-util",
  "toml",
  "tonic",
  "tower",
@@ -394,6 +395,7 @@ version = "0.1.0"
 dependencies = [
  "agentrun-error",
  "agentrun-identity",
+ "agentrun-metrics",
  "ahash",
  "arc-swap",
  "parking_lot",

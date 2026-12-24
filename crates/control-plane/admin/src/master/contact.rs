@@ -18,10 +18,14 @@ use crate::registry::Registry;
 use crate::store::StoreApi;
 use crate::tenure::Held;
 
+/// The passes of which one also looks after the mirror's hashes.
+const TEND_EVERY: u32 = 10;
+
 /// What the step remembers between rounds.
 #[derive(Debug, Default)]
 pub struct ContactMemory {
     last_run: Option<Duration>,
+    passes: u32,
     written: BTreeMap<NodeIdentity, i64>,
 }
 
@@ -68,6 +72,10 @@ pub async fn run<P: Ports>(
         return Ok(());
     }
     memory.last_run = Some(now);
+    memory.passes = memory.passes.wrapping_add(1);
+    if memory.passes.is_multiple_of(TEND_EVERY) {
+        tend_mirror(ctx, registry, held).await;
+    }
     let now_ms = ctx.now_ms();
     let bucket_ms = i64::try_from(interval.as_millis()).unwrap_or(30_000);
     for view in ctx.facts.views() {
@@ -119,6 +127,35 @@ pub async fn run<P: Ports>(
         .written
         .retain(|node, _| registry.get_identity(node).is_some_and(|r| r.admitted));
     Ok(())
+}
+
+/// Finds the hashes that the store lost, which this pass then writes again, and deletes those of
+/// incarnations the registry no longer admits: the reap reads the deadlines of admitted ones only.
+async fn tend_mirror<P: Ports>(ctx: &Context<P>, registry: &Registry, held: Held) {
+    let tended = async {
+        let lost = ctx.deadlines.check().await?;
+        let admitted = registry.admitted_records();
+        let keep = admitted.iter().map(|record| {
+            let instance = &record.instance;
+            (instance.node_id.as_str(), instance.instance_uid.to_string())
+        });
+        let retired = ctx.deadlines.retire(held.fence, keep).await?;
+        Ok::<_, agentrun_cp_derived::DerivedError>((lost, retired))
+    };
+    match tended.await {
+        Ok((0, 0)) => {}
+        Ok((lost, retired)) => {
+            tracing::info!(
+                lost,
+                retired,
+                "deadline hashes are written again or deleted"
+            );
+        }
+        Err(error) => {
+            ctx.metrics.call_failures_total.with(Target::Redis).inc();
+            tracing::debug!(%error, "the deadline hashes were not checked");
+        }
+    }
 }
 
 #[cfg(test)]
