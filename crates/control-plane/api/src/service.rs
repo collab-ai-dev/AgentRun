@@ -14,7 +14,7 @@ use agentrun_cp_placement::planner::Children;
 use agentrun_domain::IdempotencyKey;
 use agentrun_error::PublicCode;
 use agentrun_fact_wire::follow::spread;
-use agentrun_identity::{DigestRoute, NodeTag, OperationId, SandboxId, TenantId};
+use agentrun_identity::{DigestRoute, InstanceId, NodeTag, OperationId, SandboxId, TenantId};
 use agentrun_internal_api::models::{self as internal, SandboxAnchor};
 use agentrun_internal_api::path::InternalPath;
 use agentrun_internal_api::seal::SealKeys;
@@ -360,6 +360,9 @@ const POLICY_UPDATE_BUDGET_MS: u32 = 30_000;
 const PUBLICATION_LIFETIME_MS: i64 = 1_800_000;
 /// How long a fork stays open: its children's 600 s, then a publication.
 const FORK_LIFETIME_MS: i64 = 600_000 + PUBLICATION_LIFETIME_MS;
+/// How long the capture that is asked for ahead of the worker is waited for: its answer is that the
+/// node took it.
+const CAPTURE_AHEAD: Duration = Duration::from_secs(10);
 /// How long a template publication stays open.
 const TEMPLATE_PUBLISH_LIFETIME_MS: i64 = PUBLICATION_LIFETIME_MS;
 /// How long a startup build stays open: its start's 120 s, then a publication.
@@ -373,6 +376,16 @@ pub(crate) fn operation_deadline(service: &ApiService, lifetime_ms: i64) -> i64 
     i64::try_from(service.clock.unix_ms())
         .unwrap_or(i64::MAX)
         .saturating_add(lifetime_ms)
+}
+
+/// Names `parent` last to each child that has a node and does not name it: the checkpoint lies
+/// there, so the child can still start where it cannot be published.
+fn last_at(children: &mut [Vec<NodeKey>], parent: &NodeKey) {
+    for nodes in children {
+        if !nodes.is_empty() && !nodes.contains(parent) {
+            nodes.push(parent.clone());
+        }
+    }
 }
 
 fn run_fence(record: &internal::NodeSandboxRecord) -> Result<internal::NodeRunFence> {
@@ -1050,7 +1063,18 @@ impl ApiService {
                     spread.when_unsatisfiable == public::fork_spread::WhenUnsatisfiable::Relax
                 }),
             };
-            self.create.placer().plan_children(&start, children, &among)
+            let mut laid = self.create.placer().plan_children(&start, children, &among);
+            let is_strict = request.spread.as_ref().is_some_and(|spread| {
+                spread.when_unsatisfiable == public::fork_spread::WhenUnsatisfiable::Reject
+            });
+            if !is_strict {
+                let incarnation = InstanceId::from_uuid(parent.instance);
+                last_at(
+                    &mut laid,
+                    &NodeKey::new(parent.node_id.clone(), incarnation),
+                );
+            }
+            laid
         };
         // A retry of a fork that was accepted replays it, whatever room there is now.
         if request.count > 0
@@ -1115,6 +1139,7 @@ impl ApiService {
             hook_timeout_ms,
             drop_page_cache: request.drop_page_cache,
         };
+        let capture = serde_json::to_vec(&fork_source).unwrap_or_default();
         let now = i64::try_from(self.clock.unix_ms()).unwrap_or(i64::MAX);
         let authority = self
             .create
@@ -1168,11 +1193,36 @@ impl ApiService {
             self.quota.release(charge);
         }
         let (view, created) = asked?;
+        if created {
+            self.capture_ahead(parent, sandbox, capture);
+        }
         Ok(Reply {
             status: StatusCode::ACCEPTED,
             body: convert::operation(&view)?,
             replayed: !created,
         })
+    }
+
+    /// Has the parent's node capture a fork's source now, and not when the worker comes to the
+    /// operation. The worker asks for the same capture under the same operation, so one that
+    /// fails here, or that this replica dies before, costs the time saved and nothing else.
+    fn capture_ahead(&self, node: Arc<NodeEntry>, sandbox: SandboxId, request: Vec<u8>) {
+        let client = Arc::clone(&self.client);
+        tokio::spawn(async move {
+            let path = InternalPath::new("/internal/v1/sandboxes")
+                .segment(sandbox)
+                .verb("fork-source");
+            let asked = client.verb::<internal::NodeOperationAccepted>(
+                &node,
+                Method::POST,
+                &path,
+                Some(request),
+                CAPTURE_AHEAD,
+            );
+            if let Err(error) = asked.await {
+                tracing::debug!(%sandbox, node = %node.node_id, %error, "a capture is left to the worker");
+            }
+        });
     }
 
     /// Takes a charge of the tenant's quota for each of `children` that has a node to start on. A

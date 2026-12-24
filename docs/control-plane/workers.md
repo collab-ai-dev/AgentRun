@@ -85,11 +85,15 @@ passed**: each node call is idempotent under the operation's ID or fence.
 
 ### Fork coordinator
 
+The API server that accepts a fork asks the parent's node for the capture as soon as the store holds the operation, so the guest's checkpoint does not wait for a worker's round. The worker asks for
+the same capture under the same operation, which is what stands when the API server's call was lost.
+
 The pass that asks the parent's node for the capture looks again for its seal for about two seconds. It then sends the children still owed, at most `fork_child_concurrency` (32) at once and
 at most 8 of them to one node, and the next one as soon as one ends. The first ones are named in the store in one write before any is sent; after that one write runs at a time and
 takes along what settled while the last one ran, so the writes of a fork follow its duration and not its children. A store that does not answer is asked again, and no running call is dropped for it.
 
-A child carries the nodes the placement owner ranked for it, best first; candidates that left the cell are dropped before it is sent. **The code of a refusal says what follows**, not its `retryable` flag:
+A child carries the nodes the placement owner ranked for it, best first; candidates that left the cell are dropped before it is sent. The parent's
+node is last on every list that lacks it, for the checkpoint lies there and the child can start from it unpublished; a `spread` that says `reject` keeps to the planned nodes. **The code of a refusal says what follows**, not its `retryable` flag:
 
 | The refusal | The child |
 |---|---|

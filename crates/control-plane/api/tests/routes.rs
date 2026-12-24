@@ -969,6 +969,53 @@ async fn a_fork_is_an_operation_after_its_checks() {
     assert_eq!(unknown.status, StatusCode::NOT_FOUND);
 }
 
+/// The captures that the cell's first node was asked for: the operation of each.
+fn captures(cell: &Cell) -> Vec<String> {
+    let verbs = cell.nodes[0].verbs.lock();
+    let captures = verbs.iter().filter(|(verb, _)| verb == "fork-source");
+    let operation = |body: &Value| {
+        body["mutation"]["operation_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    captures
+        .map(|(_, body)| operation(body).replace('-', ""))
+        .collect()
+}
+
+/// The parent's node captures while the worker has not seen the operation yet.
+#[tokio::test]
+async fn an_accepted_fork_has_its_parent_captured_at_once_and_once() {
+    let cell = Cell::new().await;
+    let id = cell.create().await;
+    let fork = async |name: &str| {
+        cell.call_with(
+            Method::POST,
+            &format!("/v1/sandboxes/{id}:fork"),
+            Some(TENANT_TOKEN),
+            Some(json!({"count": 2})),
+            &key(name),
+        )
+        .await
+    };
+    // The node refuses it: the fork stands, and the worker asks again.
+    let accepted = fork("f-1").await;
+    assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.body);
+    let asked = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while captures(&cell).is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    });
+    asked.await.expect("the capture is asked for");
+    let operation = accepted.body["operation_id"].as_str().unwrap();
+    assert_eq!(captures(&cell), [operation]);
+    // The same request again is the same fork: nothing is asked twice.
+    assert_eq!(fork("f-1").await.status, StatusCode::ACCEPTED);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(captures(&cell).len(), 1);
+}
+
 /// The children of the operation `id` in the store: each one's nodes and its state.
 async fn planned(cell: &Cell, id: &Value) -> Vec<(Vec<String>, String)> {
     let path = format!("/internal/v1/operations/{}", id.as_str().unwrap());
@@ -1015,7 +1062,17 @@ async fn a_fork_s_children_go_where_there_is_room_for_them() {
     assert_eq!(published.status, StatusCode::ACCEPTED, "{}", published.body);
     assert_eq!(
         planned(&cell, &published.body["operation_id"]).await,
-        [pending(&["nodea", "nodeb"]), pending(&["nodeb"])]
+        [pending(&["nodea", "nodeb"]), pending(&["nodeb", "nodea"])],
+        "each can go to the parent's node, where the checkpoint lies"
+    );
+    let strict = json!({"count": 1, "publish": true,
+        "spread": {"max_per_node": 1, "when_unsatisfiable": "reject"}});
+    let strict = fork(strict, "f-0").await;
+    assert_eq!(strict.status, StatusCode::ACCEPTED, "{}", strict.body);
+    assert_eq!(
+        planned(&cell, &strict.body["operation_id"]).await.len(),
+        1,
+        "a strict spread names what the plan names"
     );
     // Unpublished only the parent's node reads it: the second is told at once.
     let local = fork(json!({"count": 2}), "f-2").await;
