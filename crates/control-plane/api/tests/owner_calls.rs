@@ -133,7 +133,12 @@ async fn a_node_that_is_far_away_serves_every_verb() {
         (Method::DELETE, "", Value::Null),
     ] {
         let reply = verb(&cell, &id, method, what, body.clone()).await;
-        assert_eq!(reply.status, StatusCode::OK, "{what} {body}: {}", reply.body);
+        assert_eq!(
+            reply.status,
+            StatusCode::OK,
+            "{what} {body}: {}",
+            reply.body
+        );
     }
 }
 
