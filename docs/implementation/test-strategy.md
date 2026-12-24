@@ -46,6 +46,12 @@ The list can only shrink. A listed step that passes fails its drill until its li
 no drill names, fails `scripts/verify.py`. The steps that fail in a run and did not fail in the report of its base (`--base`) are the
 regression; the counts are not.
 
+`scripts/regression.sh` runs every drill of its list in lanes, the longest first where `--base` has their times, else those with the most nodes;
+what measures the host (the single-node populations and the cell's burst) runs alone. Its test fails for a mode of the cell drill that no entry of the list uses
+and no line gives a reason for. The two drills over PostgreSQL need `--store-postgres` with a database of the caller's, and are skipped without it.
+`--changed COMMIT` runs only the drills that the changed files can break, by a table in the script, and every drill for a file the table does not
+name: it serves while one works on a part. Before a branch lands, and before a release, the whole list runs.
+
 ## Rules
 
 1. **A test may not assert a defect**: a test that pins wrong behavior is a bug, and a fix starts with a failing test of the right behavior.

@@ -10,11 +10,22 @@
 #          [--kernel-source-dir DIR] [--report-dir DIR] [--scratch-dir DIR] [--images DIR[,DIR...]]
 #          [--mount-root DIR] [--oci-cache DIR] [--ci-tmpdir DIR] [--exec-samples N]
 #          [--transfer-bytes N] [--handoff-stops SPEC]
+#          [--store-postgres FILE [--postgres-stop CMD --postgres-start CMD]] [--changed COMMIT]
 #          [--strict] [--base REPORT_DIR] [--no-build] [--prepare-host]
+#        scripts/regression.sh --list | --changed COMMIT --list
 #
 #   --tree DIR            the checkout whose binaries and drills are tested (default this one)
 #   --drills all|NAME,... the drills to run (default all); `ci` and `suites` name those items
-#   --lanes N             drills at once (default 3)
+#   --changed COMMIT      only the drills that the files changed since COMMIT can break, by the table
+#                         in reg_drills_of; a file the table does not know selects every drill. Before a
+#                         release the whole list runs
+#   --list                name the selected drills with the nodes each takes, and end
+#   --lanes N             drills at once (default 3); the drills with the most nodes start first, or
+#                         those that took longest in --base
+#   --store-postgres FILE a file with the URL of a PostgreSQL that cell-postgres and cell-store put a
+#                         schema of their own into; without it both are skipped
+#   --postgres-stop CMD, --postgres-start CMD
+#                         stop and start that database; without them cell-store is skipped
 #   --kvm-slot 0|auto     the native plane linux-kvm's node takes: auto (the default), the first
 #                         free one, or a number to insist on that plane and stop where it is held
 #   --envd BIN            the e2b daemon (with BIN.manifest beside it) the e2b drills' tools drive
@@ -113,7 +124,7 @@ cd "${self_tree}" || exit 2
 # shellcheck source=acceptance-lib.sh
 source scripts/acceptance-lib.sh
 
-# The 36 drills, in the order they are queued.
+# The drills, in the order of the report.
 REG_DRILLS=(
   linux-kvm cell-warm cell-join overlay-template
   managed-template paged-device paged-flat hydration-device
@@ -124,8 +135,15 @@ REG_DRILLS=(
   capture-trim-served cloudhv cloudhv-served cloudhv-driver
   cell-cloudhv cell-e2b-cloudhv cell-migration-cloudhv
   linux-kvm-cloudhv paged-device-cloudhv paged-flat-cloudhv sentry-cloudhv
-  aio
+  aio cell-host-loss cell-lifecycle cell-fault cell-replicas cell-postgres cell-store cell-burst
 )
+# The options of the cell drill that no entry above uses, each with the reason.
+# --live-mounts --rclone: needs a prepared rclone; the mounts have a privileged suite
+# --join-cold --toolkit-measure --memory-burst --placement: measurements, no verdict
+# --paused-relief: disk-pressure covers the relief on one node
+# --tls: every hop's TLS has its tests against real listeners
+# --postgres-failover: needs a second database host
+# --keep --size --scratch-fs --port-base: how a run is set up
 # The OCI layouts the template drills read, each saved once per host from the host's docker.
 REG_OCI_IMAGES=(ubuntu=ubuntu:24.04 debian=debian:bookworm-slim alpine=alpine:3.20 python=python:3.12-alpine)
 
@@ -133,7 +151,8 @@ REG_OCI_IMAGES=(ubuntu=ubuntu:24.04 debian=debian:bookworm-slim alpine=alpine:3.
 drill_planes() {
   case "$1" in
     cell-warm | cell-join | cell-migration | cell-migration-s3 | cell-migration-held | cell-migration-cloudhv) echo 3 ;;
-    managed-template) echo 2 ;;
+    cell-host-loss) echo 3 ;;
+    managed-template | cell-lifecycle | cell-fault | cell-postgres | cell-store) echo 2 ;;
     cloudhv-driver) echo 0 ;;
     *) echo 1 ;;
   esac
@@ -157,6 +176,8 @@ reg_tag() {
     cell-migration) echo cm ;; cell-migration-s3) echo cms ;; cell-migration-held) echo cmh ;;
     cell-e2b) echo ce ;; cell-cloudhv) echo cch ;; cell-e2b-cloudhv) echo cec ;;
     cell-migration-cloudhv) echo cmc ;;
+    cell-host-loss) echo chl ;; cell-lifecycle) echo clc ;; cell-fault) echo cft ;; cell-replicas) echo crp ;;
+    cell-postgres) echo cpg ;; cell-store) echo cst ;; cell-burst) echo cbu ;;
     *) echo "$1" ;;
   esac
 }
@@ -176,6 +197,72 @@ reg_script() {
     suites) echo scripts/linux-suites.sh ;;
     *) echo "scripts/$1-acceptance.sh" ;;
   esac
+}
+
+# reg_drills_of <file>: the drills that a change of a file can break: names, `none`, or `all` for a
+# file that is not here. Whatever every drill runs is not here on purpose.
+reg_drills_of() {
+  case "$1" in
+    *.md | docs/* | skills/* | fixtures/* | .github/* | crates/*/*/tests/* | *.test.rs | *.test.py) echo none ;;
+    crates/control-plane/sim/* | crates/control-plane/operator/* | crates/tools/* | crates/data-plane/desktop-gateway/*) echo none ;;
+    crates/control-plane/store/*) echo cell cell-collection cell-lifecycle cell-postgres cell-store ;;
+    crates/control-plane/collector/*) echo cell-collection ;;
+    crates/control-plane/derived/*) echo cell cell-warm cell-replicas ;;
+    crates/control-plane/e2b/*) echo cell-e2b cell-e2b-cloudhv ;;
+    crates/control-plane/admin/*) echo cell-warm cell-join cell-migration cell-host-loss cell-lifecycle ;;
+    crates/control-plane/placement/* | crates/control-plane/placement-actor/*) echo cell cell-warm cell-fault cell-burst ;;
+    crates/control-plane/*) echo cell cell-lifecycle cell-replicas cell-fault cell-migration cell-warm cell-e2b ;;
+    crates/data-plane/ingress/*) echo cell cell-e2b ;;
+    crates/sentry/*) echo sentry sentry-cloudhv ;;
+    scripts/acceptance-lib.sh | scripts/acceptance-env.sh | scripts/regression.sh) echo all ;;
+    scripts/managed-cell-warm-acceptance.sh) echo cell-warm cell-join ;;
+    scripts/managed-cell-e2b-acceptance.sh) echo cell-e2b cell-e2b-cloudhv ;;
+    scripts/managed-cell-burst-acceptance.sh) echo cell-burst ;;
+    scripts/managed-cell-fault-acceptance.sh) echo cell-fault ;;
+    scripts/replica-acceptance.sh | scripts/replica-writer.py) echo cell-host-loss ;;
+    scripts/*-acceptance.sh)
+      local name found=""
+      for name in "${REG_DRILLS[@]}"; do
+        [[ "$(reg_script "${name}")" == "$1" ]] && found+=" ${name}"
+      done
+      echo "${found:- none}" ;;
+    scripts/sentry* | scripts/bench-compare.py | scripts/verify.py | scripts/coverage.py) echo none ;;
+    *) echo all ;;
+  esac
+}
+
+# reg_changed <tree> <commit>: the drills to run for what changed since a commit, by the list's
+# order; fails where git does not know the commit.
+reg_changed() {
+  local files file name picked=" "
+  files="$(git -C "$1" diff --name-only "$2" -- && git -C "$1" ls-files --others --exclude-standard)" || return 1
+  while IFS= read -r file; do
+    [[ -n "${file}" ]] || continue
+    picked+="$(reg_drills_of "${file}") "
+  done <<< "${files}"
+  for name in "${REG_DRILLS[@]}"; do
+    [[ "${picked}" == *" all "* || "${picked}" == *" ${name} "* ]] && echo "${name}"
+  done
+  return 0
+}
+
+# reg_alone <item>: whether an item runs with nothing beside it, before the lanes: what it measures
+# is the host's.
+reg_alone() {
+  case "$1" in linux-kvm | linux-kvm-cloudhv | cell-burst) return 0 ;; *) return 1 ;; esac
+}
+
+# reg_by_weight <base report or empty>: the drills on standard input, the longest first: by the
+# seconds they took in the base, else by their nodes, else in the order given. A long drill that
+# starts last keeps the host for itself while every other lane is idle.
+reg_by_weight() {
+  local item secs place=0
+  while IFS= read -r item; do
+    secs=0
+    [[ -z "$1" || ! -f "$1/regression.tsv" ]] \
+      || secs="$(awk -F'\t' -v item="${item}" '$1 == item && $3 ~ /^[0-9]+$/ { print $3; exit }' "$1/regression.tsv")"
+    printf '%s\t%s\t%s\t%s\n' "${secs:-0}" "$(drill_planes "${item}")" "$(( place++ ))" "${item}"
+  done | sort -k1,1nr -k2,2nr -k3,3n | cut -f4
 }
 
 reg_known() {
@@ -204,6 +291,11 @@ e2b_python="${AGENTRUN_E2B_PYTHON:-}"
 suites=0
 strict=0
 base_report=""
+changed=""
+list=0
+store_postgres="${AGENTRUN_STORE_POSTGRES_URL_FILE:-}"
+postgres_stop=""
+postgres_start=""
 probe_v4="${AGENTRUN_PROBE_V4:-}"
 probe_v6="${AGENTRUN_PROBE_V6:-}"
 dns_resolver="${AGENTRUN_DNS_RESOLVER:-}"
@@ -241,6 +333,11 @@ while (( $# > 0 )); do
     --suites) suites=1; shift ;;
     --strict) strict=1; shift ;;
     --base) base_report="${2:-}"; shift 2 || usage ;;
+    --changed) changed="${2:-}"; [[ -n "${changed}" ]] || usage; shift 2 || usage ;;
+    --list) list=1; shift ;;
+    --store-postgres) store_postgres="${2:-}"; shift 2 || usage ;;
+    --postgres-stop) postgres_stop="${2:-}"; shift 2 || usage ;;
+    --postgres-start) postgres_start="${2:-}"; shift 2 || usage ;;
     --probe-v4) probe_v4="${2:-}"; shift 2 || usage ;;
     --probe-v6) probe_v6="${2:-}"; shift 2 || usage ;;
     --dns-resolver) dns_resolver="${2:-}"; shift 2 || usage ;;
@@ -277,7 +374,14 @@ tree="$(cd "${tree}" && pwd)"
 
 # The items, in the order they run.
 selected=()
-if [[ "${drills}" == all ]]; then
+if [[ -n "${changed}" ]]; then
+  [[ "${drills}" == all ]] || usage_error "--changed picks the drills: --drills cannot"
+  picked="$(reg_changed "${tree}" "${changed}")" || usage_error "--changed ${changed} is no commit of ${tree}"
+  while IFS= read -r item; do
+    [[ -z "${item}" ]] || selected+=("${item}")
+  done <<< "${picked}"
+  selected+=(ci)
+elif [[ "${drills}" == all ]]; then
   selected=("${REG_DRILLS[@]}" ci)
 else
   IFS=, read -r -a named <<< "${drills}"
@@ -294,6 +398,13 @@ if (( suites )); then
   [[ " ${selected[*]} " == *" suites "* ]] || selected+=(suites)
 fi
 (( ${#selected[@]} > 0 )) || usage
+if (( list )); then
+  for item in "${selected[@]}"; do
+    case "${item}" in ci | suites) continue ;; esac
+    printf '%s\t%s\n' "${item}" "$(drill_planes "${item}")"
+  done
+  exit 0
+fi
 for value in firecracker kernel rootfs probe_v4 probe_v6 dns_resolver; do
   [[ -n "${!value}" ]] || { echo "regression.sh: --${value//_/-} is required (or its AGENTRUN_ variable)" >&2; usage; }
 done
@@ -314,6 +425,11 @@ if [[ -n "${source_file}" ]]; then
   grep -qE '^[[:space:]]*(export[[:space:]]+)?AGENTRUN_[A-Z0-9_]*=' "${source_file}" \
     || usage_error "--source ${source_file} is no profile: it holds no AGENTRUN_ KEY=value line"
 fi
+if [[ -n "${postgres_stop}${postgres_start}" ]]; then
+  [[ -n "${store_postgres}" && -n "${postgres_stop}" && -n "${postgres_start}" ]] \
+    || usage_error "--postgres-stop and --postgres-start go together, and with --store-postgres"
+fi
+[[ -z "${store_postgres}" || -f "${store_postgres}" ]] || usage_error "--store-postgres ${store_postgres} is not a file"
 [[ -z "${exec_samples}" || "${exec_samples}" =~ ^[1-9][0-9]*$ ]] || usage_error "--exec-samples takes a positive number"
 [[ -z "${transfer_bytes}" || "${transfer_bytes}" =~ ^[1-9][0-9]*$ ]] || usage_error "--transfer-bytes takes a positive number"
 if [[ -n "${kernel_source_dir}" ]]; then
@@ -684,6 +800,15 @@ reg_argv() {
     cell-migration-held) REG_ARGV=(env ACC_MIGRATION_ROUNDS=0 bash "${script}" "${base[@]}" --migration) ;;
     cell-e2b) REG_ARGV+=("${base[@]}" --tools-envd "${tools_envd}" --e2b) ;;
     cell-cloudhv) REG_ARGV+=("${base[@]}" "${ch[@]}") ;;
+    cell-host-loss) REG_ARGV+=("${base[@]}" --nodes 3 --host-loss) ;;
+    cell-lifecycle) REG_ARGV+=("${base[@]}" --nodes 2 --lifecycle-drills) ;;
+    cell-fault) REG_ARGV+=("${base[@]}" --nodes 2 --fault) ;;
+    cell-replicas) REG_ARGV+=("${base[@]}" --replicas) ;;
+    cell-burst) REG_ARGV+=("${base[@]}" --burst) ;;
+    cell-postgres) REG_ARGV+=("${base[@]}" --nodes 2 --store-postgres "${store_postgres}" --store-replicas) ;;
+    cell-store)
+      REG_ARGV+=("${base[@]}" --nodes 2 --store-postgres "${store_postgres}" --store-replicas --store-drill
+        --postgres-stop "${postgres_stop}" --postgres-start "${postgres_start}") ;;
     cell-migration-cloudhv) REG_ARGV+=("${base[@]}" --migration --deepest-chain --pushed-template "${ch[@]}") ;;
     cell-e2b-cloudhv) REG_ARGV+=("${base[@]}" --tools-envd "${tools_envd}" --e2b "${ch[@]}") ;;
     *) REG_ARGV+=("${base[@]}") ;;
@@ -698,6 +823,14 @@ reg_missing() {
   if [[ "${name}" == *e2b* ]]; then
     [[ -n "${e2b_missing}" ]] && { echo "FAIL missing: ${e2b_missing}"; return 0; }
     [[ -n "${e2b_skip}" ]] && { echo "SKIP ${e2b_skip}"; return 0; }
+  fi
+  case "${name}" in
+    cell-postgres | cell-store)
+      [[ -n "${store_postgres}" ]] || { echo "SKIP --store-postgres was not given (a file with the URL of a PostgreSQL)"; return 0; } ;;
+  esac
+  if [[ "${name}" == cell-store && -z "${postgres_stop}" ]]; then
+    echo "SKIP --postgres-stop and --postgres-start were not given"
+    return 0
   fi
   local layout
   case "${name}" in
@@ -937,20 +1070,22 @@ reg_wait() { # <pid...>: waits for each, through signals
 # ----------------------------------------------------------------------------------------------
 # The phases.
 
-# First, alone: the authoritative single-node populations.
+# First, alone: the authoritative single-node populations, and the burst.
 for item in "${selected[@]}"; do
-  [[ "${item}" == linux-kvm || "${item}" == linux-kvm-cloudhv ]] || continue
+  reg_alone "${item}" || continue
   [[ -f "${run}/terminated" ]] && break
-  acc_note "running ${item} alone (slot ${kvm_slot})"
-  reg_run_item "${item}" "${kvm_slot}"
+  alone_slot=auto
+  [[ "${item}" == linux-kvm* ]] && alone_slot="${kvm_slot}"
+  (( slots )) || alone_slot=0
+  acc_note "running ${item} alone (slot ${alone_slot})"
+  reg_run_item "${item}" "${alone_slot}"
 done
 
 # Then every other drill in lanes, with ci.sh beside them.
-: > "${run}/queue"
 for item in "${selected[@]}"; do
-  case "${item}" in linux-kvm | linux-kvm-cloudhv | ci | suites) continue ;; esac
-  printf '%s\n' "${item}" >> "${run}/queue"
-done
+  case "${item}" in ci | suites) continue ;; esac
+  reg_alone "${item}" || printf '%s\n' "${item}"
+done | reg_by_weight "${base_report}" > "${run}/queue"
 workers=()
 if [[ ! -f "${run}/terminated" ]]; then
   if [[ " ${selected[*]} " == *" ci "* ]]; then
