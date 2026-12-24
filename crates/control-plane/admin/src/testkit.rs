@@ -176,6 +176,8 @@ pub struct StoreState {
     pub readies: Vec<(String, ArtifactReadyRequest)>,
     /// Where set, every ready is refused `409 lifecycle_conflict` with this message.
     pub ready_conflict: Option<String>,
+    /// Each ready answers the last of these as the objects whose copy was taken.
+    pub ready_stale: Vec<Vec<String>>,
     pub ready_record: InternalArtifactRecord,
     pub distributed: Vec<RegisteredTemplateRef>,
     pub distributed_reads: usize,
@@ -589,19 +591,11 @@ impl StoreApi for FakeStore {
         Ok(InternalArtifactRecord::default())
     }
 
-    async fn index_objects(
-        &self,
-        _artifact_id: &str,
-        _request: &StoreArtifactIndex,
-    ) -> CallResult<()> {
-        Ok(())
-    }
-
     async fn ready_artifact(
         &self,
         artifact_id: &str,
         request: &ArtifactReadyRequest,
-    ) -> CallResult<InternalArtifactRecord> {
+    ) -> CallResult<ArtifactReadyAnswer> {
         let mut s = self.state.lock();
         s.readies.push((artifact_id.to_owned(), request.clone()));
         if let Some(message) = &s.ready_conflict {
@@ -612,7 +606,18 @@ impl StoreApi for FakeStore {
                 message,
             ));
         }
-        Ok(s.ready_record.clone())
+        if let Some(stale) = s.ready_stale.pop() {
+            return Ok(ArtifactReadyAnswer {
+                outcome: ArtifactReadyOutcome::StaleCopies,
+                record: None,
+                stale: Some(stale),
+            });
+        }
+        let record = Some(s.ready_record.clone());
+        Ok(ArtifactReadyAnswer::new(
+            ArtifactReadyOutcome::Ready,
+            record,
+        ))
     }
 
     async fn distributed_templates(&self) -> CallResult<StoreDistributedTemplates> {

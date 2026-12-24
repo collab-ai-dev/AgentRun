@@ -697,6 +697,7 @@ impl ApiService {
             })
             .cloned();
         let refused = || internal::ArchiveCommitAnswer {
+            stale: None,
             outcome: internal::ArchiveCommitOutcome::Refused,
         };
         let Some(target) = target else {

@@ -139,6 +139,22 @@ pub(crate) fn digest(seed: &str) -> String {
     format!("sha256:{}", hash(seed))
 }
 
+/// The copy of the origin object `name`: one ID a name, so that two runs of one seed bind the same.
+pub(crate) fn copy_of(name: &str) -> String {
+    let hash = hash(name);
+    format!("{}7{}8{}", &hash[..12], &hash[12..15], &hash[15..30])
+}
+
+/// The new copy of `name` as a transition names it.
+pub(crate) fn new_copy(name: &str) -> Value {
+    json!({"name": name, "copy": copy_of(name), "new": true})
+}
+
+/// The location of a new copy of the root `name` on `origin`.
+pub(crate) fn root_location(origin: &str, name: &str) -> String {
+    format!("origin://{origin}/roots/{name}.{}", copy_of(name))
+}
+
 pub(crate) fn key_json(key: &NodeInstanceKey) -> Value {
     json!({"node_id": key.node_id, "instance_uid": key.instance_uid.to_string()})
 }
@@ -243,10 +259,11 @@ pub(crate) fn artifact(artifact_id: &str, pause: Uuid, seed: &str) -> Result<Val
         "vcpus": 1,
         "mem_mib": 512,
         "disk_mib": 1024,
-        "durable_locations": [format!("origin://o1/roots/{}", digest(&format!("root-{seed}")))],
+        "durable_locations": [root_location("o1", &digest(&format!("root-{seed}")))],
         "memory_chain": null,
         "rootfs_chain": null,
-        "object_digests": [digest(&format!("object-{seed}"))],
+        "copies": [new_copy(&digest(seed))],
+        "object_digests": [digest(seed)],
         "object_count": 1
     }))
 }
@@ -435,7 +452,11 @@ impl Run {
             })?;
         let pause = self.fresh();
         let attempt = self.fresh();
-        let commit = self.commit_body(sandbox, tenancy, pause, attempt)?;
+        let mut commit = self.commit_body(sandbox, tenancy, pause, attempt)?;
+        // The source holds the checkpoint for its target: no origin has any of it.
+        commit["artifact"]["durable_locations"] = json!([]);
+        commit["artifact"]["object_digests"] = json!([]);
+        commit["artifact"]["copies"] = json!([]);
         let restore_operation = self.fresh();
         let body: StoreHandoffCommit = decode(json!({
             "caller": key_json(&self.nodes[source]),

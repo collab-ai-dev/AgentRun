@@ -72,6 +72,7 @@ fn a_build_answers_building_then_its_result_and_a_repeat_answers_the_same_build(
     *builder.answer.lock() = Some(Ok(BuiltToolkit {
         digest: format!("sha256:{}", "ab".repeat(32)),
         size_bytes: 8_192,
+        origin_id: "o1".to_owned(),
         origin: "objects/sha256:ab.0190f000aaaa7bbb8ccc000000000001".to_owned(),
     }));
     let ended = wait_ended(&builds, operation);

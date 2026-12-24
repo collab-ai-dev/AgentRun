@@ -158,6 +158,15 @@ pub enum StoreError {
         location: Location,
     },
 
+    /// A transition names copies a condemnation took: it wrote nothing. The caller stores a new
+    /// copy of each object and asks again; asking the same again never succeeds.
+    #[snafu(display("a collection took the named copy of {}", listed(objects)))]
+    StaleCopies {
+        objects: Vec<String>,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     /// A request body broke its model.
     #[snafu(display("the request body is invalid"))]
     Decode {
@@ -255,6 +264,16 @@ pub enum StoreError {
     },
 }
 
+/// The first of a list of names, and how many more there are.
+fn listed(names: &[String]) -> String {
+    const SHOWN: usize = 64;
+    let shown = names.get(..SHOWN).unwrap_or(names).join(", ");
+    match names.len().saturating_sub(SHOWN) {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
+    }
+}
+
 /// The result of a store call.
 pub type Result<T, E = StoreError> = std::result::Result<T, E>;
 
@@ -271,6 +290,7 @@ impl StoreError {
     pub fn refusal(&self) -> Option<Refusal> {
         match self {
             StoreError::Refused { refusal, .. } => Some(*refusal),
+            StoreError::StaleCopies { .. } => Some(Refusal::LifecycleConflict),
             StoreError::Decode { .. } => Some(Refusal::InvalidRequest),
             _ => None,
         }

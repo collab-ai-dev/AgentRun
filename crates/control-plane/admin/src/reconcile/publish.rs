@@ -94,7 +94,7 @@ pub fn registration(
         origin: plan.request.origin.clone(),
         durable_location: published.durable_location.clone(),
         object_digests,
-        copies: Some(published.copies.clone()),
+        copies: published.copies.clone(),
         lower_manifests: Some(published.lower_manifests.clone()),
         virtual_size: published.virtual_size,
         grants: (!plan.grants.is_empty()).then(|| plan.grants.clone()),

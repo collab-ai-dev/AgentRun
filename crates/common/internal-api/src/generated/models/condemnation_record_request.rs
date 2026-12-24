@@ -14,10 +14,9 @@ pub struct CondemnationRecordRequest {
     pub mode: models::CondemnationMode,
     #[serde(rename = "listed_at")]
     pub listed_at: i64,
-    #[serde(rename = "deleted_before")]
-    pub deleted_before: i64,
+    /// Each object once, in the order of its key.
     #[serde(rename = "candidates")]
-    pub candidates: Vec<String>,
+    pub candidates: Vec<models::CondemnedObject>,
 }
 
 impl CondemnationRecordRequest {
@@ -26,15 +25,13 @@ impl CondemnationRecordRequest {
         fence: u64,
         mode: models::CondemnationMode,
         listed_at: i64,
-        deleted_before: i64,
-        candidates: Vec<String>,
+        candidates: Vec<models::CondemnedObject>,
     ) -> CondemnationRecordRequest {
         CondemnationRecordRequest {
             holder,
             fence,
             mode,
             listed_at,
-            deleted_before,
             candidates,
         }
     }

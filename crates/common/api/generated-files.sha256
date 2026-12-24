@@ -1,5 +1,5 @@
 a61eb692c17929a1d3810ef90f4a985d636aec28f4891cca701e16968104cce4  ../../../package-lock.json
-80bd5b7cad3d8aa0503354103b25b4a5d2916aca9bdf522b4f5bd887cc80d418  ../../../specs/openapi/public.yaml
+2b279ec51883d0d8e78ff3447a53907f8d71ee08f30c13e8f64e3b32cca9a55c  ../../../specs/openapi/public.yaml
 3e7645b00a5b332a5832e224e33ad55cf9993974dbe14cdcbf9c631249de841c  ../../../tools/codegen/lib/checks.mjs
 5e32db1fb48fc6580435c7a412026852a71e8f57cadbb29a78bfc955761b164b  ../../../tools/codegen/lib/document.mjs
 c565ecbf7b93a3a1db75f36c9c5e187fcfed6e349f39e2f2af2446ff5b4995b8  ../../../tools/codegen/lib/generate.mjs
@@ -166,7 +166,7 @@ dfb6ce7cce59e2fce71c89b2b58f39d24657ff7cd9c83d30d3673207d95d2b50  src/generated/
 5d75eb61f1adbc3c4823c5d7f379527d149a2b0cea44dbb5cceb50448f0d6a83  src/generated/models/template_liveness_probe.rs
 ae9d17b3da7f63a3d5cabbf38a0a5718174cc991004b6c8e7a86b7a1d2d56518  src/generated/models/template_mount_slot.rs
 8b121ee41e7e59a70f6198551b94f196d3cccc235ace982ce279eb86060bf9c9  src/generated/models/template_readiness.rs
-2b2a3c4047202d2dca15c20091129e7d52b9d0a85e9c9a3951091cf2038f4dc8  src/generated/models/template_registration.rs
+5a9e049d059b7fba4427099ef31a2a6d1e8ca44203208c800f3de044affaaedd  src/generated/models/template_registration.rs
 56ccee5e06ed09b5278820e82cb3fde9d0ca11d5e02bd9b0cade191cbb11bb56  src/generated/models/template_restart.rs
 4e3dfb0b770956d5fed70107103cb08f69fe468934f6aae1844c28047de7b1d2  src/generated/models/template_sentry_options.rs
 9f3b951a884560034657a99175a6257611f9e1ea4be70f782a066bad8f7ac896  src/generated/models/template_start.rs

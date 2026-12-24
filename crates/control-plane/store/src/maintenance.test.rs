@@ -24,6 +24,8 @@ fn artifact(id: &str, parent: Option<&str>) -> Row {
             Value::Null,
             Value::Null,
             Value::Null,
+            Value::Null,
+            Value::Null,
             Value::Int(7),
             text("{}"),
         ],

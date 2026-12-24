@@ -11,6 +11,9 @@ pub struct ToolkitReadyRequest {
     pub digest: String,
     #[serde(rename = "size_bytes")]
     pub size_bytes: u64,
+    #[serde(rename = "origin_id")]
+    pub origin_id: String,
+    /// The key of the copy the build stored (`objects/<digest>.<copy>`).
     #[serde(rename = "origin")]
     pub origin: String,
 }
@@ -20,12 +23,14 @@ impl ToolkitReadyRequest {
         operation_id: agentrun_identity::Uuid,
         digest: String,
         size_bytes: u64,
+        origin_id: String,
         origin: String,
     ) -> ToolkitReadyRequest {
         ToolkitReadyRequest {
             operation_id,
             digest,
             size_bytes,
+            origin_id,
             origin,
         }
     }

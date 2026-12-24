@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use agentrun_internal_api::models::{
     CondemnationDecisionRequest, CondemnationMode, CondemnationPurgeRequest,
-    CondemnationRecordRequest, NodeCondemnation, NodeInstanceKey, ObjectReachQuery, ReapLeaseClaim,
+    CondemnationRecordRequest, CondemnedObject, NodeCondemnation, NodeInstanceKey,
+    ObjectReachQuery, ReapLeaseClaim,
 };
 use axum::Router;
 use axum::body::Bytes;
@@ -20,6 +21,7 @@ use crate::keyring::NodeTokens;
 use crate::nodes::{HttpNodes, NodeFleet};
 
 const UID: &str = "0190d0d0000070008000000000000001";
+const COPY: &str = "0190f000aaaa7bbb8ccc000000000001";
 
 #[derive(Default)]
 struct Log {
@@ -29,10 +31,15 @@ struct Log {
 fn condemnation(state: &str) -> Value {
     json!({
         "origin_id": "o1", "condemnation_id": 4, "fence": 2, "holder": "c1", "mode": "enforce",
-        "state": state, "listed_at": 1000, "candidates": [blob(1)], "doomed": [],
-        "acknowledged": [], "artifacts": [], "deleted": false, "created_at": 1000,
+        "state": state, "listed_at": 1000, "deleted_before": 1000,
+        "candidates": [{"key": blob(1), "copies": [COPY]}], "candidate_count": 1,
+        "doomed": [], "doomed_count": 0, "acknowledged": [], "artifacts": [], "deleted": false, "created_at": 1000,
         "decided_at": null, "purged_at": null
     })
+}
+
+fn condemned(n: u8) -> CondemnedObject {
+    CondemnedObject::new(blob(n), vec![COPY.to_owned()])
 }
 
 fn blob(n: u8) -> String {
@@ -73,7 +80,7 @@ fn answer(method: &str, path: &str) -> Response {
             "lease_until": 61000, "observer_resumed_at": 1000
         }),
         ("GET", "/internal/v1/origins/o1/condemnations") => {
-            json!({"condemnations": [condemnation("recorded")]})
+            json!({"condemnations": [condemnation("recorded")], "released": 3})
         }
         ("POST", "/internal/v1/origins/o1/reached") => json!({"reached": [blob(1)]}),
         ("POST", "/internal/v1/origins/o1/condemnations") => condemnation("recorded"),
@@ -146,7 +153,7 @@ async fn every_store_call_takes_its_route_and_model() {
         .unwrap();
     assert_eq!((lease.holder.as_str(), lease.fence), ("c1", 2));
     let list = store.condemnations("o1").await.unwrap();
-    assert_eq!(list.condemnations.len(), 1);
+    assert_eq!((list.condemnations.len(), list.released), (1, 3));
     let reached = store
         .reached("o1", ObjectReachQuery::new(vec![blob(1), blob(2)]))
         .await
@@ -160,8 +167,7 @@ async fn every_store_call_takes_its_route_and_model() {
                 2,
                 CondemnationMode::Enforce,
                 1000,
-                1000,
-                vec![blob(2)],
+                vec![condemned(2)],
             ),
         )
         .await
@@ -223,7 +229,10 @@ async fn every_store_call_takes_its_route_and_model() {
         log.calls[0].2,
         json!({"holder": "c1", "lease_ttl_secs": 60})
     );
-    assert_eq!(log.calls[3].2["deleted_before"], json!(1000));
+    assert_eq!(
+        log.calls[3].2["candidates"],
+        json!([{"key": blob(2), "copies": [COPY]}])
+    );
     assert_eq!(
         log.calls[5].2,
         json!({"holder": "c1", "fence": 2, "deleted": true})
@@ -252,7 +261,7 @@ async fn a_node_is_asked_to_hold_and_to_forget_at_its_control_address() {
             &node,
             "o1",
             4,
-            &NodeCondemnation::new(CondemnationMode::Observe, vec![blob(1)]),
+            &NodeCondemnation::new(CondemnationMode::Observe, vec![condemned(1)]),
         )
         .await
         .unwrap();
@@ -267,7 +276,7 @@ async fn a_node_is_asked_to_hold_and_to_forget_at_its_control_address() {
     );
     assert_eq!(
         log.calls[0].2,
-        json!({"mode": "observe", "candidates": [blob(1)]})
+        json!({"mode": "observe", "candidates": [{"key": blob(1), "copies": [COPY]}]})
     );
     // The node's own token, and no other node's.
     assert_eq!(
@@ -299,7 +308,7 @@ async fn a_node_the_collector_holds_no_token_for_is_not_called() {
             &node,
             "o1",
             4,
-            &NodeCondemnation::new(CondemnationMode::Observe, vec![blob(1)]),
+            &NodeCondemnation::new(CondemnationMode::Observe, vec![condemned(1)]),
         )
         .await;
     assert!(matches!(held, Err(CallError::NoToken { .. })), "{held:?}");

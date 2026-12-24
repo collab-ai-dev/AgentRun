@@ -38,8 +38,8 @@ use serde_json::{Value, json};
 
 use crate::error::{Result, SimError};
 use crate::mobility::{
-    START_MS, TENANT, artifact, decode, digest, hash, instance, key_json, node_record,
-    restore_spec, uuid,
+    START_MS, TENANT, artifact, copy_of, decode, digest, hash, instance, key_json, new_copy,
+    node_record, restore_spec, root_location, uuid,
 };
 use crate::rng::SimRng;
 use crate::store::SimStore;
@@ -683,10 +683,12 @@ fn snapshot_rollback(cell: &mut Cell, rounds: usize) -> Result<()> {
             "operation_id": operation.to_string(),
             "manifest": manifest,
             "manifest_digest": manifest_digest,
-            "durable_locations": [format!("origin://o1/roots/{}", digest(&id))],
+            "durable_locations": [root_location("o1", &digest(&id))],
             "memory_chain": null,
             "rootfs_chain": null,
-            "object_digests": [digest(&format!("obj-{id}"))],
+            "copies": [new_copy(&digest(&format!("snap-{round}")))],
+            "object_digests": [digest(&format!("snap-{round}"))],
+            "object_count": 1,
             "vcpus": 1,
             "mem_mib": 512,
             "disk_mib": 1024
@@ -772,6 +774,7 @@ fn registration(
     id: &str,
     origin: &str,
 ) -> Result<StoreTemplateRegistration> {
+    let layer = digest(&format!("layer-{id}"));
     decode(json!({
         "runtime": {"system": "linux", "architecture": "x86_64"},
         "artifact_id": id,
@@ -781,8 +784,9 @@ fn registration(
         "backend": "simulated",
         "manifest_digest": digest(&format!("m-{id}")),
         "origin": origin,
-        "durable_location": format!("origin://{origin}/roots/{}", digest(id)),
-        "object_digests": [digest(&format!("layer-{id}"))],
+        "durable_location": format!("origin://{origin}/objects/{layer}.{}", copy_of(&layer)),
+        "copies": [new_copy(&layer)],
+        "object_digests": [layer],
         "virtual_size": 1024
     }))
 }
@@ -1072,7 +1076,7 @@ fn copies_present(cell: &mut Cell, rounds: usize) -> Result<()> {
                 }
             }
             let refs: Vec<ObjectCopyRef> = decode(Value::Array(refs.clone()))?;
-            match cell.write(&|tx| copies::bind(tx, origin, &refs, &artifact_id)) {
+            match cell.write(&|tx| copies::bind(tx, origin, &refs, None, &artifact_id)) {
                 Ok(()) => {
                     for r in &refs {
                         let r = view(r);
@@ -1098,7 +1102,7 @@ fn copies_present(cell: &mut Cell, rounds: usize) -> Result<()> {
         let reuse: Vec<ObjectCopyRef> =
             decode(json!([{"name": picked[0], "copy": never, "new": false}]))?;
         if cell
-            .write(&|tx| copies::bind(tx, origin, &reuse, "art-stray"))
+            .write(&|tx| copies::bind(tx, origin, &reuse, None, "art-stray"))
             .is_ok()
         {
             cell.violate(format!(

@@ -335,7 +335,7 @@ contents. Each cycle the node publishes its state snapshot on the fact streams t
 dialed ([contracts/fact-plane.md](../contracts/fact-plane.md)). The cycle writes nothing to the
 store. A transport failure never drops a registered node back to registering; only a typed
 `node_registration_required` answer does. The same client is the archive authority: archive commit,
-handoff commit, abandon, artifact index batches, archive failure reports, handoff rounds, replica
+handoff commit, abandon, archive failure reports, handoff rounds, replica
 commits and releases.
 
 ## Invariants

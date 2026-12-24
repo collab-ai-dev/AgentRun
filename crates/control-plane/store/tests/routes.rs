@@ -879,41 +879,6 @@ async fn an_abandon_excludes_its_commit() {
 }
 
 #[tokio::test]
-async fn index_batches_join_the_commit_that_names_them() {
-    let h = Harness::new();
-    let a = node("node-a", 1);
-    register(&h, &a, "tagaaaaa").await;
-    let sb = sandbox("tagaaaaa", 1);
-    let commit = Commit::new(&sb, 0, 1);
-    let path = format!("/internal/v1/artifacts/{}/objects", commit.artifact_id());
-    let batch = json!({"caller": node_json(&a), "index": {"sandbox_id": sb, "object_digests": [digest("o1"), digest("o2")]}});
-    let reply = h.post(&path, API, batch.clone()).await;
-    assert_eq!(reply.status.as_u16(), 204);
-    assert_eq!(h.post(&path, API, batch.clone()).await.status.as_u16(), 204);
-    h.post("/internal/v1/archives/commits", API, commit.body(&a))
-        .await
-        .expect(200);
-    let artifact = h
-        .get(
-            &format!("/internal/v1/artifacts/{}", commit.artifact_id()),
-            ADMIN,
-        )
-        .await;
-    let objects = artifact.expect(200)["object_digests"]
-        .as_array()
-        .unwrap()
-        .clone();
-    assert_eq!(objects.len(), 3);
-    assert!(objects.contains(&json!(digest("o1"))));
-    // After the commit the batch writes nothing and answers OK.
-    assert_eq!(h.post(&path, API, batch).await.status.as_u16(), 204);
-    let other = json!({"caller": node_json(&a), "index": {"sandbox_id": sandbox("tagaaaaa", 9), "object_digests": [digest("o3")]}});
-    h.post(&path, API, other)
-        .await
-        .refused(409, "lifecycle_conflict");
-}
-
-#[tokio::test]
 async fn an_archived_resume_confirm_and_delete_run_through_the_anchor_route() {
     let h = Harness::new();
     let a = node("node-a", 1);
@@ -1264,7 +1229,7 @@ async fn a_handoff_commits_assigns_and_confirms_its_target() {
         )
         .await;
     let artifact = artifact.expect(200);
-    assert_eq!(artifact["state"], "deleting");
+    assert_eq!(artifact["state"], "purged");
     assert_eq!(artifact["held"]["holders"].as_array().unwrap().len(), 2);
     let notices = h.get("/internal/v1/node-notices", ADMIN).await;
     let mut nodes: Vec<String> = notices.expect(200)["notices"]
@@ -1508,14 +1473,17 @@ fn seal(operation: agentrun_identity::Uuid, origin: &NodeInstanceKey) -> Value {
 
 fn ready(id: &str, operation: agentrun_identity::Uuid, seed: &str) -> Value {
     let (manifest, manifest_digest) = manifest(id, "snapshot", seed);
+    let objects = [digest(seed), digest(&format!("obj-{seed}"))];
     json!({
         "operation_id": operation.to_string(),
         "manifest": manifest,
         "manifest_digest": manifest_digest,
-        "durable_locations": [format!("origin://o1/roots/{}", digest(seed))],
+        "durable_locations": [location("o1", &format!("root-{seed}"))],
         "memory_chain": null,
         "rootfs_chain": null,
-        "object_digests": [digest(&format!("obj-{seed}"))],
+        "copies": copies(&objects),
+        "object_digests": objects,
+        "object_count": 2,
         "vcpus": 1,
         "mem_mib": 512,
         "disk_mib": 1024
@@ -1658,7 +1626,8 @@ async fn an_artifact_is_staged_sealed_made_ready_read_and_deleted() {
             ready(&id, operation, "s"),
         )
         .await;
-    let record = readied.expect(200).clone();
+    assert_eq!(readied.expect(200)["outcome"], "ready");
+    let record = readied.expect(200)["record"].clone();
     assert_eq!(record["state"], "ready");
     assert!(record["ready_revision"].as_u64().unwrap() > 0);
     assert_eq!(
@@ -1668,7 +1637,7 @@ async fn an_artifact_is_staged_sealed_made_ready_read_and_deleted() {
             ready(&id, operation, "s")
         )
         .await
-        .expect(200)["ready_revision"],
+        .expect(200)["record"]["ready_revision"],
         record["ready_revision"]
     );
     h.post(
@@ -1775,196 +1744,7 @@ async fn a_referenced_artifact_is_not_deleted() {
     .refused(409, "lifecycle_conflict");
 }
 
-// ---- collection
-
-#[tokio::test]
-async fn a_condemnation_is_recorded_decided_and_purged_under_the_origin_tenure() {
-    let h = Harness::new();
-    let a = node("node-a", 1);
-    register(&h, &a, "tagaaaaa").await;
-    // One live record and one released one.
-    let live = artifact_id(1);
-    let gone = artifact_id(2);
-    for (id, n) in [(&live, 1u128), (&gone, 2u128)] {
-        h.post(
-            "/internal/v1/artifacts",
-            ADMIN,
-            stage(id, op(n), "snapshot"),
-        )
-        .await
-        .expect(201);
-        h.post(
-            &format!("/internal/v1/artifacts/{id}:seal"),
-            ADMIN,
-            seal(op(n), &a),
-        )
-        .await
-        .expect(200);
-        h.post(
-            &format!("/internal/v1/artifacts/{id}:ready"),
-            ADMIN,
-            ready(id, op(n), &format!("s{n}")),
-        )
-        .await
-        .expect(200);
-    }
-    h.delete(
-        &format!("/internal/v1/artifacts/{gone}?tenant_id={TENANT}"),
-        API,
-    )
-    .await
-    .expect(200);
-    let live_key = format!("blobs/{}", digest("obj-s1"));
-    let gone_key = format!("blobs/{}", digest("obj-s2"));
-    let stray_key = format!("blobs/{}", digest("stray"));
-    let reached = h
-        .post(
-            "/internal/v1/origins/o1/reached",
-            COLLECTOR,
-            json!({"keys": [live_key, gone_key, stray_key]}),
-        )
-        .await;
-    assert_eq!(reached.expect(200)["reached"], json!([live_key]));
-    let lease = h
-        .put(
-            "/internal/v1/reap-leases/collector:o1",
-            COLLECTOR,
-            json!({"holder": "c1", "lease_ttl_secs": 60}),
-        )
-        .await;
-    assert_eq!(lease.expect(200)["fence"], 1);
-    h.clock.advance(1_000);
-    let record = json!({
-        "holder": "c1", "fence": 1, "mode": "enforce", "listed_at": START_MS,
-        "deleted_before": START_MS + 1_000, "candidates": [live_key, gone_key, stray_key]
-    });
-    h.post("/internal/v1/origins/o1/condemnations", COLLECTOR, json!({"holder": "c1", "fence": 2, "mode": "enforce", "listed_at": 1, "deleted_before": 1, "candidates": []}))
-        .await
-        .refused(409, "lifecycle_conflict");
-    let condemned = h
-        .post(
-            "/internal/v1/origins/o1/condemnations",
-            COLLECTOR,
-            record.clone(),
-        )
-        .await;
-    let c = condemned.expect(200).clone();
-    assert_eq!(c["condemnation_id"], 1);
-    assert_eq!(
-        c["candidates"],
-        json!([gone_key, stray_key]),
-        "what a record reaches is dropped"
-    );
-    assert_eq!(c["artifacts"], json!([gone]));
-    assert_eq!(
-        h.post("/internal/v1/origins/o1/condemnations", COLLECTOR, record)
-            .await
-            .expect(200),
-        &c
-    );
-    let gone_record = h
-        .get(&format!("/internal/v1/artifacts/{gone}"), ADMIN)
-        .await;
-    assert_eq!(gone_record.expect(200)["state"], "purging");
-    let list = h
-        .get("/internal/v1/origins/o1/condemnations", COLLECTOR)
-        .await;
-    assert_eq!(
-        list.expect(200)["condemnations"].as_array().unwrap().len(),
-        1
-    );
-    // The decision needs exactly the admitted incarnations.
-    let path = "/internal/v1/origins/o1/condemnations/1";
-    h.put(
-        &format!("{path}/decision"),
-        COLLECTOR,
-        json!({"holder": "c1", "fence": 1, "acknowledged": [], "claimed": []}),
-    )
-    .await
-    .refused(409, "lifecycle_conflict");
-    let decided = h
-        .put(&format!("{path}/decision"), COLLECTOR, json!({"holder": "c1", "fence": 1, "acknowledged": [node_json(&a)], "claimed": [stray_key]}))
-        .await;
-    let decided = decided.expect(200).clone();
-    assert_eq!(decided["state"], "decided");
-    assert_eq!(decided["doomed"], json!([gone_key]));
-    let nodes_hold = h.get("/internal/v1/decided-condemnations", API).await;
-    assert_eq!(
-        nodes_hold.expect(200)["condemnations"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    let purged = h
-        .put(
-            &format!("{path}/purge"),
-            COLLECTOR,
-            json!({"holder": "c1", "fence": 1, "deleted": true}),
-        )
-        .await;
-    assert_eq!(purged.expect(200)["state"], "purged");
-    assert_eq!(
-        h.put(
-            &format!("{path}/purge"),
-            COLLECTOR,
-            json!({"holder": "c1", "fence": 1, "deleted": true})
-        )
-        .await
-        .expect(200)["deleted"],
-        true
-    );
-    let gone_record = h
-        .get(&format!("/internal/v1/artifacts/{gone}"), ADMIN)
-        .await;
-    let gone_record = gone_record.expect(200);
-    assert_eq!(gone_record["state"], "purged");
-    assert_eq!(gone_record["purges"][0]["purged"], true);
-    let none = h.get("/internal/v1/decided-condemnations", API).await;
-    assert!(
-        none.expect(200)["condemnations"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
-    h.put(
-        "/internal/v1/origins/o1/condemnations/x/purge",
-        COLLECTOR,
-        json!({"holder": "c1", "fence": 1, "deleted": true}),
-    )
-    .await
-    .refused(400, "invalid_request");
-    h.get("/internal/v1/origins/o1/condemnations", API)
-        .await
-        .refused(403, "forbidden");
-}
-
 // ---- templates
-
-fn registration(owner: &str, name: &str, id: &str, origin: &str) -> Value {
-    json!({
-        "runtime": {"system": "linux", "architecture": "x86_64"},
-        "artifact_id": id,
-        "owner": owner,
-        "name": name,
-        "created_by": "operator",
-        "backend": "simulated",
-        "manifest_digest": digest(&format!("m-{id}")),
-        "origin": origin,
-        "durable_location": format!("origin://{origin}/roots/{}", digest(id)),
-        "object_digests": [digest(&format!("layer-{id}"))],
-        "virtual_size": 1024
-    })
-}
-
-fn template_artifact(owner: &str, n: u128) -> String {
-    format!(
-        "art1-{owner}-{}",
-        agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(
-            0x0190_0000_0000_7000_8000_0000_0000_0000 + n
-        ))
-    )
-}
 
 #[tokio::test]
 async fn templates_are_registered_read_distributed_and_deleted_by_version() {
@@ -2550,7 +2330,7 @@ async fn a_pushed_toolkit_names_the_copy_its_build_stored() {
         .post(
             &format!("/internal/v1/toolkits/{id}:ready"),
             ADMIN,
-            json!({"operation_id": op(33).to_string(), "digest": digest("kit"), "size_bytes": 8192, "origin": key}),
+            json!({"operation_id": op(33).to_string(), "digest": digest("kit"), "size_bytes": 8192, "origin_id": "o1", "origin": key}),
         )
         .await;
     assert_eq!(settled.expect(200)["copy"], copy);
@@ -2563,21 +2343,20 @@ async fn a_pushed_toolkit_names_the_copy_its_build_stored() {
     );
     let catalog = h.get("/internal/v1/toolkits", API).await;
     assert_eq!(catalog.expect(200)["toolkits"][0]["copy"], copy);
-    // A key that is no copy of the image names none.
+    // A key that is no copy of the image settles nothing.
     let other = artifact_id(34);
     let mut body = stage(&other, op(34), "toolkit");
     body["toolkit"] = json!({"owner": {"uid": 0, "gid": 0}, "pushed": false});
     h.post("/internal/v1/artifacts", API, body)
         .await
         .expect(201);
-    let settled = h
-        .post(
-            &format!("/internal/v1/toolkits/{other}:ready"),
-            ADMIN,
-            json!({"operation_id": op(34).to_string(), "digest": digest("other"), "size_bytes": 1, "origin": key}),
-        )
-        .await;
-    assert!(settled.expect(200).get("copy").is_none());
+    h.post(
+        &format!("/internal/v1/toolkits/{other}:ready"),
+        ADMIN,
+        json!({"operation_id": op(34).to_string(), "digest": digest("other"), "size_bytes": 1, "origin_id": "o1", "origin": key}),
+    )
+    .await
+    .refused(400, "invalid_request");
 }
 
 #[tokio::test]
@@ -2599,7 +2378,9 @@ async fn a_toolkit_builds_settles_is_pushed_and_deleted() {
     )
     .await
     .refused(409, "lifecycle_conflict");
-    let ready_body = json!({"operation_id": op(30).to_string(), "digest": digest("image"), "size_bytes": 4096, "origin": "o1"});
+    let image = digest("image");
+    let key = format!("objects/{image}.{}", copy(&image));
+    let ready_body = json!({"operation_id": op(30).to_string(), "digest": image, "size_bytes": 4096, "origin_id": "o1", "origin": key});
     let settled = h
         .post(
             &format!("/internal/v1/toolkits/{id}:ready"),
@@ -2636,7 +2417,7 @@ async fn a_toolkit_builds_settles_is_pushed_and_deleted() {
     let images = h.get("/internal/v1/toolkits/pushed", ADMIN).await;
     assert_eq!(
         images.expect(200)["toolkits"],
-        json!([{"digest": digest("image"), "size_bytes": 4096}])
+        json!([{"digest": image, "size_bytes": 4096, "copy": copy(&image)}])
     );
     let reached = h
         .post(
@@ -2938,7 +2719,7 @@ async fn a_retryable_answer_carries_retry_after() {
 // ---- bounded collection and retention
 
 #[tokio::test]
-async fn settled_attempts_and_stale_batches_are_collected_in_bounded_steps() {
+async fn settled_attempts_are_collected_past_their_deadline() {
     let h = Harness::new();
     let a = node("node-a", 1);
     register(&h, &a, "tagaaaaa").await;
@@ -2947,34 +2728,19 @@ async fn settled_attempts_and_stale_batches_are_collected_in_bounded_steps() {
     h.post("/internal/v1/archives/abandonments", API, first.abandon(&a))
         .await
         .expect(200);
-    // A batch of an archive that never commits.
-    let stray = Commit::new(&sandbox("tagaaaaa", 2), 0, 2);
-    let batch = json!({"caller": node_json(&a), "index": {"sandbox_id": sandbox("tagaaaaa", 2), "object_digests": [digest("never")]}});
-    h.post(
-        &format!("/internal/v1/artifacts/{}/objects", stray.artifact_id()),
-        API,
-        batch,
-    )
-    .await;
     let counts = |h: &Harness| {
-        h.read(|tx| {
-            Ok((
-                tx.count(agentrun_cp_store::schema::Table::ArchiveAttempts, &[])?,
-                tx.count(agentrun_cp_store::schema::Table::ArchiveObjects, &[])?,
-            ))
-        })
-        .unwrap()
+        h.read(|tx| tx.count(agentrun_cp_store::schema::Table::ArchiveAttempts, &[]))
+            .unwrap()
     };
-    assert_eq!(counts(&h), (1, 1));
-    // Past the attempt's deadline and the clock allowance, and a day past the batch, the next
-    // settlement collects both.
+    assert_eq!(counts(&h), 1);
+    // Past the attempt's deadline and the clock allowance, the next settlement collects it.
     h.clock.advance(86_400_000 + 1);
     let mut second = Commit::new(&sb, 0, 3);
     second.commit_not_after = START_MS + 86_400_000 + 600_000;
     h.post("/internal/v1/archives/commits", API, second.body(&a))
         .await
         .expect(200);
-    assert_eq!(counts(&h), (1, 0), "only the new attempt's row stays");
+    assert_eq!(counts(&h), 1, "only the new attempt's row stays");
     // A late commit of the collected attempt finds its artifact absent and its deadline passed.
     let late = h
         .post("/internal/v1/archives/commits", API, first.body(&a))
@@ -3040,12 +2806,15 @@ async fn a_large_body_within_the_bound_is_read() {
         )
         .await;
     lease.expect(200);
-    let candidates: Vec<String> = (0..40_000)
-        .map(|i| format!("blobs/{}", digest(&format!("c{i}"))))
+    let candidates: Vec<Value> = (0..40_000)
+        .map(|i| {
+            let name = digest(&format!("c{i}"));
+            json!({"key": format!("blobs/{name}"), "copies": [copy(&name)]})
+        })
         .collect();
     let record = json!({
         "holder": "c1", "fence": 1, "mode": "dry_run", "listed_at": START_MS,
-        "deleted_before": START_MS, "candidates": candidates
+        "candidates": candidates
     });
     let reply = h
         .post("/internal/v1/origins/o1/condemnations", COLLECTOR, record)

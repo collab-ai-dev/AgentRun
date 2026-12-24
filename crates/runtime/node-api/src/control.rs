@@ -2803,6 +2803,7 @@ fn publication_wire(
         copies: crate::cell::copy_list(&status.copies, |c| {
             (c.name.to_string(), c.copy.to_string(), c.new)
         }),
+        object_count: content.map(|content| content.objects),
         failure,
         holder: None,
     }
@@ -2966,7 +2967,8 @@ async fn condemnation<D: Driver + 'static>(
         };
         let claimed = shared
             .run(LaneKind::Mutations, move |engine| {
-                Ok(engine.hold_condemnation(&origin, id, mode, request.candidates)?)
+                let candidates = request.candidates.into_iter().map(|c| c.key).collect();
+                Ok(engine.hold_condemnation(&origin, id, mode, candidates)?)
             })
             .await?;
         let identity = shared.engine.identity();

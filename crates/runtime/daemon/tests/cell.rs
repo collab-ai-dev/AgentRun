@@ -52,7 +52,12 @@ fn condemnation() -> internal::Condemnation {
         mode: internal::CondemnationMode::Enforce,
         state: internal::CondemnationState::Decided,
         listed_at: 1,
-        candidates: vec!["blobs/aa".into(), "blobs/bb".into()],
+        deleted_before: 1,
+        candidates: ["blobs/aa", "blobs/bb"]
+            .map(|key| internal::CondemnedObject::new(key.into(), vec!["c1".into()]))
+            .to_vec(),
+        candidate_count: 2,
+        doomed_count: 1,
         doomed: vec!["blobs/bb".into()],
         acknowledged: Vec::new(),
         artifacts: Vec::new(),

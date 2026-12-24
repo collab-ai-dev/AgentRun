@@ -153,6 +153,8 @@ async fn a_build_runs_through_seal_publication_and_record() {
         manifest: Some(ArtifactManifest::default()),
         manifest_digest: Some("sha256:00".to_owned()),
         durable_location: Some("origin://o/roots/x".to_owned()),
+        copies: Some(Vec::new()),
+        object_count: Some(0),
         ..NodePublicationStatus::default()
     });
     {

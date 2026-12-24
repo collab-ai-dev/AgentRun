@@ -39,7 +39,7 @@ fn every_setting_is_read() {
         r#"
 store_url = "https://store.cell:2671"
 [collector]
-mode = "enforce"
+mode = "observe"
 interval_secs = 30
 lease_ttl_secs = 90
 min_object_age_secs = 3600
@@ -56,7 +56,7 @@ ca = "/etc/agentrun-cp/tls/ca.pem"
 {ORIGIN}"#
     );
     let config = parse(&text).unwrap();
-    assert_eq!(config.collector.mode, CondemnationMode::Enforce);
+    assert_eq!(config.collector.mode, CondemnationMode::Observe);
     assert_eq!(config.collector.lease_ttl().as_secs(), 90);
     assert_eq!(config.collector.min_object_age().as_secs(), 3600);
     assert_eq!(config.collector.call_timeout().as_secs(), 5);
@@ -75,6 +75,14 @@ fn an_unknown_key_is_refused() {
     ));
     let text = format!("colour = 1\n{ORIGIN}");
     assert!(parse(&text).is_err());
+}
+
+#[test]
+fn a_collector_that_deletes_is_refused() {
+    let text = format!("[collector]\nmode = \"enforce\"\n{ORIGIN}");
+    let refused = parse(&text).unwrap_err();
+    assert!(matches!(refused, CollectorError::InvalidConfig { .. }));
+    assert!(refused.to_string().contains("enforce"), "{refused}");
 }
 
 #[test]

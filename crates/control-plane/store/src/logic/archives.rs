@@ -1,15 +1,15 @@
-//! Node-driven commits: the archive commit and its abandon, object index batches, the handoff
-//! commit, and the replica commit and release. Each runs in one transaction and is replayable by
-//! its key: an archive commit by its artifact, an abandon by its attempt, a handoff commit by its
-//! migration and attempt, a replica commit by its recovery checkpoint's artifact.
+//! Node-driven commits: the archive commit and its abandon, the handoff commit, and the replica
+//! commit and release. Each runs in one transaction and is replayable by its key: an archive
+//! commit by its artifact, an abandon by its attempt, a handoff commit by its migration and
+//! attempt, a replica commit by its recovery checkpoint's artifact.
 
 use agentrun_identity::{ArtifactId, OperationId, SandboxId};
 use agentrun_internal_api::models::{
     ArchiveAbandonOutcome, ArchiveCommitOutcome, ArchiveCommitRequest, HandoffAttempt,
     InternalOperationView, NodeInstanceKey, OperationKind, OperationStatus, RecoveryBinding,
     ReplicaCommitOutcome, ReplicaReleaseOutcome, SandboxAnchor, SandboxProgress,
-    StoreArchiveAbandon, StoreArchiveCommit, StoreArtifactIndex, StoreHandoffCommit,
-    StoreReplicaCommit, StoreReplicaRelease,
+    StoreArchiveAbandon, StoreArchiveCommit, StoreHandoffCommit, StoreReplicaCommit,
+    StoreReplicaRelease,
 };
 
 use super::{
@@ -24,9 +24,7 @@ use crate::schema::Table;
 pub const CLOCK_ALLOWANCE_MS: i64 = 600_000;
 /// How far ahead an attempt's `commit_not_after` may lie.
 pub const COMMIT_HORIZON_MS: i64 = 86_400_000 + CLOCK_ALLOWANCE_MS;
-/// How long an index batch row waits for its commit.
-pub const BATCH_TTL_MS: i64 = 86_400_000;
-/// Rows of each kind one commit or abandon collects at most.
+/// Attempts one commit or abandon collects at most.
 pub const COLLECT_MAX: i64 = 256;
 
 const COMMITTED: &str = "committed";
@@ -140,8 +138,8 @@ fn check_repeat(
     Ok(())
 }
 
-/// Collects at most 256 attempts past their deadline and allowance, and 256 index batch rows
-/// indexed over a day ago, skipping rows another transaction holds.
+/// Collects at most 256 attempts past their deadline and allowance, skipping rows another
+/// transaction holds.
 fn collect(tx: &mut dyn Tx) -> Result<()> {
     let now = tx.now_ms()?;
     let attempts = tx.select(
@@ -156,37 +154,7 @@ fn collect(tx: &mut dyn Tx) -> Result<()> {
     for row in attempts {
         tx.delete(Table::ArchiveAttempts, &row.key())?;
     }
-    let batches = tx.select(
-        &Select::from(Table::ArchiveObjects)
-            .when(Cond::Lt(
-                "indexed_at",
-                Value::Int(now.saturating_sub(BATCH_TTL_MS)),
-            ))
-            .limit(COLLECT_MAX)
-            .lock(Lock::UpdateSkipLocked),
-    )?;
-    for row in batches {
-        tx.delete(Table::ArchiveObjects, &row.key())?;
-    }
     Ok(())
-}
-
-/// Reads an artifact's index batch into a list and deletes the batch.
-fn take_batch(tx: &mut dyn Tx, artifact_id: &str) -> Result<Vec<String>> {
-    let rows = tx.select(
-        &Select::from(Table::ArchiveObjects)
-            .when(Cond::Eq("artifact_id", Value::text(artifact_id)))
-            .asc("object_digest"),
-    )?;
-    let objects = rows
-        .iter()
-        .map(|r| r.text("object_digest").map(str::to_owned))
-        .collect::<Result<Vec<_>>>()?;
-    tx.delete_where(
-        Table::ArchiveObjects,
-        &[Cond::Eq("artifact_id", Value::text(artifact_id))],
-    )?;
-    Ok(objects)
 }
 
 /// The replay a commit's key finds before anything is judged.
@@ -335,7 +303,6 @@ pub fn commit(tx: &mut dyn Tx, request: &StoreArchiveCommit) -> Result<ArchiveCo
         Ok(d) => d,
         Err(refused) => return Ok(archive_refusal(refused)),
     };
-    let batch = take_batch(tx, &commit.artifact.artifact_id)?;
     artifacts::commit_checkpoint(
         tx,
         &commit.artifact,
@@ -343,7 +310,6 @@ pub fn commit(tx: &mut dyn Tx, request: &StoreArchiveCommit) -> Result<ArchiveCo
         binding_of(&commit.sandbox_id, t, commit.artifact.pause_operation_id),
         caller,
         None,
-        batch,
     )?;
     anchors::commit(tx, &commit.sandbox_id, current, decided, &command)?;
     settle_attempt(
@@ -419,57 +385,6 @@ pub fn abandon(tx: &mut dyn Tx, request: &StoreArchiveAbandon) -> Result<Archive
     )?;
     collect(tx)?;
     Ok(outcome)
-}
-
-/// Records a batch of an uncommitted archive's objects. Nothing is written where the artifact is
-/// already bound to this sandbox; a duplicate is skipped, so a node resends its batches freely.
-pub fn index(tx: &mut dyn Tx, artifact_id: &str, request: &StoreArtifactIndex) -> Result<()> {
-    let sandbox_id = &request.index.sandbox_id;
-    let (tenant, _) = sandbox_parts(sandbox_id)?;
-    if !artifact_id.starts_with(&format!("art1-{tenant}-")) {
-        return refuse(
-            Refusal::InvalidRequest,
-            "the artifact is not the sandbox tenant's",
-        );
-    }
-    if let Some(existing) = artifacts::load(tx, artifact_id, Lock::Share, false)? {
-        let bound = existing
-            .record
-            .recovery
-            .as_ref()
-            .is_some_and(|b| &b.sandbox_id == sandbox_id);
-        if bound {
-            return Ok(());
-        }
-        return refuse(
-            Refusal::LifecycleConflict,
-            format!("artifact {artifact_id} is bound to another sandbox"),
-        );
-    }
-    let now = tx.now_ms()?;
-    for digest in &request.index.object_digests {
-        let key = [Value::text(artifact_id), Value::text(digest)];
-        if let Some(row) = tx.get(Table::ArchiveObjects, &key, Lock::Update)? {
-            if row.text("sandbox_id")? != sandbox_id {
-                return refuse(
-                    Refusal::LifecycleConflict,
-                    format!("artifact {artifact_id} is indexed for another sandbox"),
-                );
-            }
-            continue;
-        }
-        tx.insert(&Row::new(
-            Table::ArchiveObjects,
-            vec![
-                key[0].clone(),
-                key[1].clone(),
-                Value::text(sandbox_id),
-                Value::text(&request.caller.node_id),
-                Value::Int(now),
-            ],
-        )?)?;
-    }
-    Ok(())
 }
 
 /// Checks a handoff's plan against the migration it carries out, and its bounds against each
@@ -567,7 +482,6 @@ pub fn handoff(tx: &mut dyn Tx, request: &StoreHandoffCommit) -> Result<ArchiveC
         Ok(Decision::Write(Some(a))) => a,
         Ok(_) | Err(_) => return Ok(ArchiveCommitOutcome::Superseded),
     };
-    let batch = take_batch(tx, &commit.artifact.artifact_id)?;
     artifacts::commit_checkpoint(
         tx,
         &commit.artifact,
@@ -575,7 +489,6 @@ pub fn handoff(tx: &mut dyn Tx, request: &StoreHandoffCommit) -> Result<ArchiveC
         binding_of(&commit.sandbox_id, t, commit.artifact.pause_operation_id),
         caller,
         Some(request.request.peers.clone()),
-        batch,
     )?;
     anchors::write(
         tx,
@@ -709,7 +622,6 @@ pub fn replica_commit(
         binding_of(&commit.sandbox_id, t, round_uuid),
         caller,
         None,
-        Vec::new(),
     )?;
     anchors::commit(tx, &commit.sandbox_id, current, decided, &command)?;
     if let Some(document) = &commit.network_policy_content {

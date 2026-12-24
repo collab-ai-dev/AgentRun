@@ -130,6 +130,12 @@ impl Harness {
         })
     }
 
+    /// Whether the store runs one write call at a time, so that no two of a race are ever open
+    /// together.
+    pub fn race_is_serial(&self) -> bool {
+        self._dir.is_some()
+    }
+
     fn blocking<T: Send>(
         &self,
         access: Access,
@@ -283,6 +289,27 @@ pub fn digest(seed: &str) -> String {
     format!("sha256:{}", hash(seed))
 }
 
+/// The copy the publication of an object (or of a root) of this name wrote: a UUIDv7 as one
+/// spells it in a key.
+pub fn copy(name: &str) -> String {
+    let hex = sha2_like::hash(name);
+    format!("01900000{}7{}8{}", &hex[..4], &hex[4..7], &hex[7..22])
+}
+
+/// `names`, each with the one copy its publication wrote.
+pub fn copies(names: &[String]) -> Value {
+    names
+        .iter()
+        .map(|name| json!({"name": name, "copy": copy(name), "new": true}))
+        .collect()
+}
+
+/// The durable location a publication's root of this seed has at `origin`.
+pub fn location(origin: &str, seed: &str) -> String {
+    let root = digest(seed);
+    format!("origin://{origin}/roots/{root}.{}", copy(&root))
+}
+
 /// Hex of a stable 32-byte value per seed.
 pub mod sha2_like {
     pub fn hash(seed: &str) -> String {
@@ -409,6 +436,7 @@ pub fn round_operation(sandbox_id: &str, tenancy: u64, round: u64) -> agentrun_i
 
 pub fn archive_artifact(artifact_id: &str, pause: agentrun_identity::Uuid, seed: &str) -> Value {
     let (manifest, manifest_digest) = manifest(artifact_id, "snapshot", seed);
+    let objects = [digest(seed), digest(&format!("object-{seed}"))];
     json!({
         "artifact_id": artifact_id,
         "pause_operation_id": pause.to_string(),
@@ -423,11 +451,12 @@ pub fn archive_artifact(artifact_id: &str, pause: agentrun_identity::Uuid, seed:
         "vcpus": 1,
         "mem_mib": 512,
         "disk_mib": 1024,
-        "durable_locations": [format!("origin://o1/roots/{}", digest(&format!("root-{seed}")))],
+        "durable_locations": [location("o1", &format!("root-{seed}"))],
         "memory_chain": null,
         "rootfs_chain": null,
-        "object_digests": [digest(&format!("object-{seed}"))],
-        "object_count": 1
+        "copies": copies(&objects),
+        "object_digests": objects,
+        "object_count": 2
     })
 }
 
@@ -571,10 +600,15 @@ pub fn handoff_body(
     target: &NodeInstanceKey,
     migration: agentrun_identity::Uuid,
 ) -> Value {
+    // The peers hold the checkpoint, and no origin does.
+    let mut held = commit.request();
+    held["artifact"]["durable_locations"] = json!([]);
+    held["artifact"]["object_digests"] = json!([]);
+    held["artifact"]["copies"] = json!([]);
     json!({
         "caller": node_json(caller),
         "request": {
-            "commit": commit.request(),
+            "commit": held,
             "handoff": {
                 "migration_id": migration.to_string(),
                 "target": node_json(target),
@@ -618,4 +652,34 @@ pub fn create_migration(
 
 pub fn policy_document(cidr: &str) -> Value {
     json!({"allow": {"mode": "rules", "rules": [{"transport": "tcp", "cidrs": [cidr], "ports": [{"first": 443, "last": 443}]}]}, "deny": []})
+}
+
+/// A registration of `owner`/`name` whose one image is a manifest and a layer named after `id`.
+pub fn registration(owner: &str, name: &str, id: &str, origin: &str) -> Value {
+    let root = digest(&format!("chain-{id}"));
+    let objects = [root.clone(), digest(&format!("layer-{id}"))];
+    json!({
+        "runtime": {"system": "linux", "architecture": "x86_64"},
+        "artifact_id": id,
+        "owner": owner,
+        "name": name,
+        "created_by": "operator",
+        "backend": "simulated",
+        "manifest_digest": digest(&format!("m-{id}")),
+        "origin": origin,
+        "durable_location": format!("origin://{origin}/objects/{root}.{}", copy(&root)),
+        "copies": copies(&objects),
+        "object_digests": objects,
+        "virtual_size": 1024
+    })
+}
+
+/// A template artifact of `owner`.
+pub fn template_artifact(owner: &str, n: u128) -> String {
+    format!(
+        "art1-{owner}-{}",
+        agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(
+            0x0190_0000_0000_7000_8000_0000_0000_0000 + n
+        ))
+    )
 }

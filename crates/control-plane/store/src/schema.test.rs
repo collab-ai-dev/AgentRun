@@ -17,6 +17,10 @@ const LAYOUTS: &[(i64, &str)] = &[
         3,
         "33e6ce9db57caf2ad2045308b6b9332c38a75afc604b3c7210dbe9d2ae0181bc",
     ),
+    (
+        4,
+        "1b38fc0b2ecb2ca8acdace305ac9eb4bc0ffc66541f9b36709dbd789855d4fd5",
+    ),
 ];
 
 fn digest() -> String {
@@ -187,7 +191,6 @@ fn the_store_holds_every_table_of_its_schema() {
         "operations",
         "anchors",
         "archive_attempts",
-        "archive_objects",
         "handoffs",
         "evacuations",
         "node_notices",

@@ -38,11 +38,12 @@ pub struct ArchiveArtifact {
     pub memory_chain: Option<models::MemoryChainRef>,
     #[serde(rename = "rootfs_chain", deserialize_with = "Option::deserialize")]
     pub rootfs_chain: Option<models::RootfsChainRef>,
-    /// The copy of each object the publication stored or reused, as its root binds it; the store binds each, inserting a `present` row for a new one and refusing a reused one that is not `present`. Absent binds no copy.
+    /// The copy of each object the publication stored or reused, as its root binds it, exactly the objects of `object_digests`. The store binds each; a new one gets its row, and one that is not `present` refuses the transition. Absent only where peers hold the checkpoint.
     #[serde(rename = "copies", skip_serializing_if = "Option::is_none")]
     pub copies: Option<Vec<models::ObjectCopyRef>>,
     #[serde(rename = "object_digests")]
     pub object_digests: Vec<String>,
+    /// The objects the publication encoded; a list that names another number is refused. Where peers hold the checkpoint, the number they hold.
     #[serde(rename = "object_count")]
     pub object_count: u64,
 }

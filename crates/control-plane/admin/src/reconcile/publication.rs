@@ -32,13 +32,23 @@ pub fn judge(
 ) -> Option<std::result::Result<ArtifactReadyRequest, String>> {
     match status.phase {
         NodePublicationPhase::Published => {
-            let (Some(manifest), Some(manifest_digest), Some(location)) = (
+            let (
+                Some(manifest),
+                Some(manifest_digest),
+                Some(location),
+                Some(copies),
+                Some(object_count),
+            ) = (
                 status.manifest.clone(),
                 status.manifest_digest.clone(),
                 status.durable_location.clone(),
-            ) else {
+                status.copies.clone(),
+                status.object_count,
+            )
+            else {
                 return Some(Err(
-                    "the node answered a publication without its manifest or location".to_owned(),
+                    "the node answered a publication without its manifest, location or copies"
+                        .to_owned(),
                 ));
             };
             Some(Ok(ArtifactReadyRequest {
@@ -49,7 +59,8 @@ pub fn judge(
                 memory_chain: status.memory_chain.clone(),
                 rootfs_chain: status.rootfs_chain.clone(),
                 object_digests: status.object_digests.clone(),
-                copies: status.copies.clone(),
+                object_count,
+                copies,
                 vcpus: status.vcpus,
                 mem_mib: status.mem_mib,
                 disk_mib: status.disk_mib,
@@ -82,7 +93,8 @@ pub fn seal_request(sealed: &SealedArtifactDescriptor) -> ArtifactSealRequest {
 }
 
 /// Starts or joins the publication of `artifact_id` at `node` and, once published, readies the
-/// artifact on the store.
+/// artifact on the store. Where a collection took a copy the publication names, the node is told
+/// at once which objects need a new one, and publishes the artifact again.
 pub async fn drive<P: Ports>(
     ctx: &Context<P>,
     lease: &Lease,
@@ -90,9 +102,10 @@ pub async fn drive<P: Ports>(
     artifact_id: &str,
 ) -> Result<Published> {
     lease.check()?;
-    let request = NodePublicationRequest {
+    let mut request = NodePublicationRequest {
         operation_id: lease.operation_id(),
         fence: lease.fence(),
+        stale: None,
     };
     let status = ctx
         .nodes
@@ -104,8 +117,8 @@ pub async fn drive<P: Ports>(
         Some(Err(reason)) => Ok(Published::Failed(reason)),
         Some(Ok(ready)) => {
             lease.check()?;
-            let record = match ctx.store.ready_artifact(artifact_id, &ready).await {
-                Ok(record) => record,
+            let answer = match ctx.store.ready_artifact(artifact_id, &ready).await {
+                Ok(answer) => answer,
                 // The same ready is refused again on every pass: the publication ends here
                 // rather than asking forever.
                 Err(e) if e.is_final() => {
@@ -117,6 +130,22 @@ pub async fn drive<P: Ports>(
                     )));
                 }
                 Err(e) => return Err(call("ready an artifact")(e)),
+            };
+            let Some(record) = answer.record else {
+                lease.check()?;
+                let stale = answer.stale.unwrap_or_default();
+                tracing::info!(
+                    artifact_id,
+                    objects = stale.len(),
+                    "a collection took copies a publication names; the node stores new ones"
+                );
+                request.stale = Some(stale);
+                let again = ctx.nodes.start_publication(node, artifact_id, &request);
+                let status = again.await.map_err(call("repeat a publication"))?;
+                return Ok(match judge(&status) {
+                    Some(Err(reason)) => Published::Failed(reason),
+                    _ => Published::Waiting(status.phase),
+                });
             };
             Ok(Published::Ready(Box::new(record), status.holder.clone()))
         }

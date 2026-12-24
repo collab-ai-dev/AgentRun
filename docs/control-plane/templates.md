@@ -47,8 +47,8 @@ version, or answer the version that already holds the same manifest, backend, or
 manifest that names objects the owner may not read, and an audience the owner's sharing policy does not allow. It binds the
 content's copies as a ready transition does ([artifacts/publication.md](../artifacts/publication.md#readiness)): the list must name a
 copy for every blob the manifests name; it inserts a `present` row for each new copy, refuses a copy whose row is `condemned` or
-`deleted`, and records the durable location `origin://<origin>/<root key>`. An operator's tool registers within
-`collector.min_object_age_secs` of its uploads; a later registration whose copies were condemned is refused, and the tool uploads
+`deleted`, and records the durable location `origin://<origin>/<root key>`, which is one of the copies. An operator's tool registers within
+`collector.min_object_age_secs` of its uploads; a later registration whose copies were condemned is refused `409`, names the objects, and the tool uploads
 them again under new copies.
 
 8. Read the change back before answering ([Read-back](#read-back-of-a-write)).

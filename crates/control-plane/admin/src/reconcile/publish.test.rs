@@ -106,6 +106,8 @@ fn published_status() -> NodePublicationStatus {
         manifest: Some(ArtifactManifest::default()),
         manifest_digest: Some("sha256:00".to_owned()),
         durable_location: Some("origin://o/roots/x".to_owned()),
+        copies: Some(Vec::new()),
+        object_count: Some(0),
         ..NodePublicationStatus::default()
     }
 }
@@ -158,7 +160,7 @@ fn the_registration_binds_the_published_images_and_the_startup_checkpoint() {
     assert_eq!(r.owner, "tenant01");
     assert_eq!(r.durable_location, "origin://o/objects/sha256:02.c2");
     assert_eq!(r.object_digests, ["sha256:01", "sha256:02"]);
-    assert_eq!(r.copies.as_ref().map(Vec::len), Some(2));
+    assert_eq!(r.copies.len(), 2);
     assert_eq!(r.virtual_size, 1 << 30);
     assert_eq!(r.tools_release.as_deref(), Some("2026.11"));
     let startup = r.startup.unwrap();
@@ -428,4 +430,40 @@ async fn a_ready_the_store_refuses_for_good_fails_the_publication() {
         "the failure names the store's refusal"
     );
     assert!(rig.store.state.lock().registrations.is_empty());
+}
+
+#[tokio::test]
+async fn a_copy_a_collection_took_is_published_again() {
+    let rig = Rig::new();
+    let view = publish_op(&rig);
+    let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
+    let l = lease(&rig, &view).await;
+    rig.nodes.state.lock().dispositions.insert(
+        view.operation_id,
+        disposition(Disposition::Applied, NodeOperationPhase::Applied, true),
+    );
+    rig.nodes.state.lock().publication = Some(published_status());
+    let stale = vec!["sha256:01".to_owned()];
+    {
+        let mut s = rig.store.state.lock();
+        s.ready_stale = vec![stale.clone()];
+        s.ready_record.restore_format = Some(sealed().restore_format);
+        s.ready_record.cpu_template = Some("intel-v1".to_owned());
+    }
+    pass(&rig.ctx, &registry, &l, view.clone()).await.unwrap();
+    let v = rig.store.operation_view(view.operation_id);
+    assert_eq!(v.status, OperationStatus::Running);
+    assert_eq!(v.phase, OperationPhase::Distributing);
+    {
+        let nodes = rig.nodes.state.lock();
+        let told: Vec<_> = nodes.publications.iter().map(|p| &p.1.stale).collect();
+        assert_eq!(told, vec![&None, &Some(stale)]);
+        assert_eq!(nodes.publications[1].1.fence, l.fence());
+    }
+
+    // The node stored a new copy of it: the next pass readies the artifact.
+    pass(&rig.ctx, &registry, &l, v).await.unwrap();
+    let v = rig.store.operation_view(view.operation_id);
+    assert_eq!(v.status, OperationStatus::Completed);
+    assert_eq!(rig.store.state.lock().readies.len(), 2);
 }

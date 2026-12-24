@@ -1539,7 +1539,13 @@ impl<B: Backend> ControlProcess<B> {
                         confinement: vec!["--heap-mib".to_owned(), "512".to_owned()],
                     },
                     toolkits,
-                    remote: Some(RemoteChannel::new(node.run_dir.join("remote.sock"))),
+                    store: crate::cell::origins_of(&configuration)
+                        .into_iter()
+                        .next()
+                        .map(|origin_id| crate::toolkit_builds::ImageStore {
+                            origin_id,
+                            remote: RemoteChannel::new(node.run_dir.join("remote.sock")),
+                        }),
                 }),
             ));
         }

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 pub struct ObjectCopyRef {
     #[serde(rename = "name")]
     pub name: String,
+    /// One upload of an object: the suffix of its key on the origin.
     #[serde(rename = "copy")]
     pub copy: String,
     #[serde(rename = "new", skip_serializing_if = "Option::is_none")]

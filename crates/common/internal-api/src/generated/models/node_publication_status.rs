@@ -30,11 +30,14 @@ pub struct NodePublicationStatus {
     pub memory_chain: Option<models::MemoryChainRef>,
     #[serde(rename = "rootfs_chain", deserialize_with = "Option::deserialize")]
     pub rootfs_chain: Option<models::RootfsChainRef>,
-    /// The copy of each object the publication stored or reused, as its root binds it; the store binds each, inserting a `present` row for a new one and refusing a reused one that is not `present`. Absent binds no copy.
+    /// The copy of each object the publication stored or reused, as its root binds it. Absent where the root is not stored yet.
     #[serde(rename = "copies", skip_serializing_if = "Option::is_none")]
     pub copies: Option<Vec<models::ObjectCopyRef>>,
     #[serde(rename = "object_digests")]
     pub object_digests: Vec<String>,
+    /// The objects the publication encoded; null until it has.
+    #[serde(rename = "object_count", deserialize_with = "Option::deserialize")]
+    pub object_count: Option<u64>,
     #[serde(rename = "failure", deserialize_with = "Option::deserialize")]
     pub failure: Option<models::NodePublicationFailure>,
     #[serde(rename = "holder", skip_serializing_if = "Option::is_none")]
@@ -56,6 +59,7 @@ impl NodePublicationStatus {
         memory_chain: Option<models::MemoryChainRef>,
         rootfs_chain: Option<models::RootfsChainRef>,
         object_digests: Vec<String>,
+        object_count: Option<u64>,
         failure: Option<models::NodePublicationFailure>,
     ) -> NodePublicationStatus {
         NodePublicationStatus {
@@ -73,6 +77,7 @@ impl NodePublicationStatus {
             rootfs_chain,
             copies: None,
             object_digests,
+            object_count,
             failure,
             holder: None,
         }

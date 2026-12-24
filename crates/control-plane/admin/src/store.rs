@@ -6,15 +6,15 @@ use std::time::Duration;
 
 use agentrun_internal_api::models::{
     AnchorCommand, AnchorPruneAnswer, AnchorPruneRequest, AnchorStateQuery, AnchorStates,
-    AnchorWrite, ArchivedAnchorCounts, ArtifactReadyRequest, ArtifactSealRequest, Evacuation,
-    EvacuationPage, EvacuationProgress, ExpiredOperationPage, HandoffRecoveryPage,
-    InternalArtifactRecord, InternalOperationView, NodeContactRecord, NodeNotice, NodeNoticeBatch,
-    NodeNoticePage, NodeRegistrySnapshot, OperationEventBatch, OperationFailureRequest,
-    OperationKind, OperationLease, OperationLeaseRequest, OperationUpdateRequest, PushedToolkits,
-    ReapLease, ReapLeaseClaim, SandboxAnchor, SandboxAnchorSnapshot, StoreArtifactIndex,
-    StoreDistributedTemplates, StoreTemplateRecord, StoreTemplateRegistration,
-    StoreTemplateStartupRecord, StoreToolkit, StoreWarmFailureRecord, StoreWarmProfile,
-    TenantPolicySnapshot, ToolkitFailRequest, ToolkitReadyRequest, ToolsReleases,
+    AnchorWrite, ArchivedAnchorCounts, ArtifactReadyAnswer, ArtifactReadyRequest,
+    ArtifactSealRequest, Evacuation, EvacuationPage, EvacuationProgress, ExpiredOperationPage,
+    HandoffRecoveryPage, InternalArtifactRecord, InternalOperationView, NodeContactRecord,
+    NodeNotice, NodeNoticeBatch, NodeNoticePage, NodeRegistrySnapshot, OperationEventBatch,
+    OperationFailureRequest, OperationKind, OperationLease, OperationLeaseRequest,
+    OperationUpdateRequest, PushedToolkits, ReapLease, ReapLeaseClaim, SandboxAnchor,
+    SandboxAnchorSnapshot, StoreDistributedTemplates, StoreTemplateRecord,
+    StoreTemplateRegistration, StoreTemplateStartupRecord, StoreToolkit, StoreWarmFailureRecord,
+    StoreWarmProfile, TenantPolicySnapshot, ToolkitFailRequest, ToolkitReadyRequest, ToolsReleases,
 };
 use agentrun_internal_api::path::InternalPath;
 use http::Method;
@@ -189,20 +189,12 @@ pub trait StoreApi: Send + Sync + 'static {
         request: &ArtifactSealRequest,
     ) -> impl Future<Output = CallResult<InternalArtifactRecord>> + Send;
 
-    /// Indexes a batch of an artifact's objects. No pass calls it yet, and the store grants its
-    /// route to the API server alone: a pass that comes to call it needs the grant first.
-    fn index_objects(
-        &self,
-        artifact_id: &str,
-        request: &StoreArtifactIndex,
-    ) -> impl Future<Output = CallResult<()>> + Send;
-
-    /// Readies a sealed artifact.
+    /// Readies a sealed artifact, or answers the objects whose named copy a collection took.
     fn ready_artifact(
         &self,
         artifact_id: &str,
         request: &ArtifactReadyRequest,
-    ) -> impl Future<Output = CallResult<InternalArtifactRecord>> + Send;
+    ) -> impl Future<Output = CallResult<ArtifactReadyAnswer>> + Send;
 
     /// The distributed template set.
     fn distributed_templates(
@@ -578,28 +570,11 @@ impl StoreApi for HttpStore {
             .await
     }
 
-    async fn index_objects(
-        &self,
-        artifact_id: &str,
-        request: &StoreArtifactIndex,
-    ) -> CallResult<()> {
-        let path = InternalPath::new("/internal/v1/artifacts")
-            .segment(artifact_id)
-            .fixed("objects");
-        self.empty(
-            "index an artifact's objects",
-            Method::POST,
-            path,
-            Some(request),
-        )
-        .await
-    }
-
     async fn ready_artifact(
         &self,
         artifact_id: &str,
         request: &ArtifactReadyRequest,
-    ) -> CallResult<InternalArtifactRecord> {
+    ) -> CallResult<ArtifactReadyAnswer> {
         let path = InternalPath::new("/internal/v1/artifacts")
             .segment(artifact_id)
             .verb("ready");

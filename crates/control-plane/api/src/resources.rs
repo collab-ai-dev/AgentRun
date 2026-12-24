@@ -1075,7 +1075,7 @@ impl Resources {
             origin: request.origin.clone(),
             durable_location: location,
             object_digests,
-            copies: Some(copies),
+            copies,
             lower_manifests: (!lower_manifests.is_empty()).then_some(lower_manifests),
             virtual_size: request.virtual_size.unwrap_or_else(|| {
                 request

@@ -44,7 +44,7 @@ fn an_abandon_names_the_attempt_and_a_fail_only_an_operation_s_archive() {
 
 #[test]
 fn every_decided_answer_moves_the_archive_and_a_refusal_does_not() {
-    let answer = |outcome| commit_answer(&internal::ArchiveCommitAnswer { outcome });
+    let answer = |outcome| commit_answer(&internal::ArchiveCommitAnswer::new(outcome));
     assert_eq!(
         answer(internal::ArchiveCommitOutcome::Committed),
         Some(ArchiveAnswer::Committed)
@@ -62,6 +62,7 @@ fn every_decided_answer_moves_the_archive_and_a_refusal_does_not() {
         Some(ArchiveAnswer::Expired)
     );
     assert_eq!(answer(internal::ArchiveCommitOutcome::Refused), None);
+    assert_eq!(answer(internal::ArchiveCommitOutcome::StaleCopies), None);
     assert_eq!(
         abandon_answer(&internal::ArchiveAbandonAnswer {
             outcome: internal::ArchiveAbandonOutcome::Committed

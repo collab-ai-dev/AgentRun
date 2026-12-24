@@ -32,7 +32,7 @@ holds every image and level (or reports what it could not). Then start the units
 3. Check that no node counts a touch of a condemned copy (`agentrun_condemned_object_touches_total` stays 0) and that every
 admitted node answered every round.
 
-4. Set `enforce` ([artifacts/collection.md](../artifacts/collection.md#modes-and-rollout)).
+4. Set `enforce` ([artifacts/collection.md](../artifacts/collection.md#modes-and-rollout)). A collector refuses the mode at start for now, and says why.
 
 ## Replace a lost host
 

@@ -292,6 +292,15 @@ struct ChildReport {
     size_bytes: u64,
 }
 
+/// The durable origin the images are stored in.
+#[derive(Clone, Debug)]
+pub struct ImageStore {
+    /// The origin's configured ID.
+    pub origin_id: String,
+    /// The remote process, which writes to it.
+    pub remote: RemoteChannel,
+}
+
 /// Builds with the daemon's own parts.
 pub struct DaemonToolkitBuilder {
     /// The fetch of the source.
@@ -300,8 +309,8 @@ pub struct DaemonToolkitBuilder {
     pub child: ChildCommand,
     /// Where the images are kept: the artifact root's `toolkits/`.
     pub toolkits: PathBuf,
-    /// The remote process, which stores the image in the durable origin.
-    pub remote: Option<RemoteChannel>,
+    /// Where an image is stored for the other nodes; none where this node has no origin.
+    pub store: Option<ImageStore>,
 }
 
 impl std::fmt::Debug for DaemonToolkitBuilder {
@@ -433,18 +442,20 @@ impl ToolkitBuilder for DaemonToolkitBuilder {
             .map_err(|error| format!("the image's name: {error}"))?;
         let copy = agentrun_origin::PhysicalCopy::mint(name);
         let key = copy.key();
-        let remote = self
-            .remote
+        let store = self
+            .store
             .as_ref()
-            .ok_or_else(|| "this node runs no remote process: no image is stored".to_owned())?;
+            .ok_or_else(|| "this node has no durable origin: no image is stored".to_owned())?;
         let bound = deadline.saturating_duration_since(Instant::now());
-        remote
+        store
+            .remote
             .store_file(&key, &kept, size, &digest, bound)
             .map_err(|error| format!("store the image: {error}"))?;
         drop(cleanup);
         Ok(BuiltToolkit {
             digest,
             size_bytes: size,
+            origin_id: store.origin_id.clone(),
             origin: key,
         })
     }

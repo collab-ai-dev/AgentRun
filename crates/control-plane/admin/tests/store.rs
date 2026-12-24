@@ -322,6 +322,9 @@ fn artifact_id(tenant: &str, n: u128) -> String {
 }
 
 /// The version a publication of `tenant`'s registers, with `startup` as its startup checkpoint.
+/// The ID of every copy these requests name.
+const COPY: &str = "0190f000aaaa7bbb8ccc000000000001";
+
 fn registration(tenant: &str, startup: Option<&str>) -> Value {
     let mut registration = json!({
         "runtime": {"system": "linux", "architecture": "x86_64"},
@@ -332,7 +335,8 @@ fn registration(tenant: &str, startup: Option<&str>) -> Value {
         "backend": "simulated",
         "manifest_digest": digest(1),
         "origin": "o1",
-        "durable_location": format!("origin://o1/roots/{}", digest(2)),
+        "durable_location": format!("origin://o1/objects/{}.{COPY}", digest(3)),
+        "copies": [{"name": digest(3), "copy": COPY, "new": true}],
         "object_digests": [digest(3)],
         "virtual_size": 1024
     });
@@ -389,10 +393,12 @@ fn ready(tenant: &str, artifact: &str, operation: agentrun_identity::Uuid) -> Va
         "operation_id": operation.to_string(),
         "manifest": manifest,
         "manifest_digest": manifest_digest,
-        "durable_locations": [format!("origin://o1/roots/{}", digest(6))],
+        "durable_locations": [format!("origin://o1/roots/{}.{COPY}", digest(6))],
         "memory_chain": null,
         "rootfs_chain": null,
-        "object_digests": [digest(7)],
+        "copies": [{"name": digest(5), "copy": COPY, "new": true}],
+        "object_digests": [digest(5)],
+        "object_count": 1,
         "vcpus": 1,
         "mem_mib": 512,
         "disk_mib": 1024
@@ -579,7 +585,8 @@ async fn every_call_of_the_admin_worker_reaches_a_route_of_its_role() {
             .await,
     );
     reached("pushed_toolkits", store.pushed_toolkits().await);
-    let settled = ToolkitReadyRequest::new(operation, digest(8), 1, "o1".to_owned());
+    let key = format!("objects/{}.{COPY}", digest(8));
+    let settled = ToolkitReadyRequest::new(operation, digest(8), 1, "o1".to_owned(), key);
     reached(
         "toolkit_ready",
         store.toolkit_ready(&artifact, &settled).await,
@@ -594,12 +601,4 @@ async fn every_call_of_the_admin_worker_reaches_a_route_of_its_role() {
             .put_warm_failure(&tenant, "p1", &StoreWarmFailureRecord::new(None))
             .await,
     );
-
-    // No pass of the worker indexes an archive's objects: that route stays the API server's.
-    let index = model(json!({
-        "caller": {"node_id": "node-a", "instance_uid": uid.to_string()},
-        "index": {"sandbox_id": sandbox, "object_digests": [digest(9)]}
-    }));
-    let refused = store.index_objects(&artifact, &index).await.unwrap_err();
-    assert_eq!(refused.status(), Some(403));
 }

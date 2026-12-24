@@ -33,6 +33,7 @@ pub enum Verdict {
     Ready {
         digest: String,
         size_bytes: u64,
+        origin_id: String,
         origin: String,
     },
     /// The build failed.
@@ -76,10 +77,12 @@ pub fn judge(
                     .unwrap_or_else(|| "the build failed".to_owned()),
             ),
             NodeToolkitBuildState::Ready => {
-                match (&build.digest, build.size_bytes, &build.origin) {
-                    (Some(digest), Some(size_bytes), Some(origin)) => Verdict::Ready {
+                let origin = build.origin_id.as_ref().zip(build.origin.as_ref());
+                match (&build.digest, build.size_bytes, origin) {
+                    (Some(digest), Some(size_bytes), Some((origin_id, origin))) => Verdict::Ready {
                         digest: digest.clone(),
                         size_bytes,
+                        origin_id: origin_id.clone(),
                         origin: origin.clone(),
                     },
                     _ => Verdict::Failed(
@@ -188,12 +191,14 @@ pub async fn pass<P: Ports>(
         Verdict::Ready {
             digest,
             size_bytes,
+            origin_id,
             origin,
         } => {
             let request = ToolkitReadyRequest {
                 operation_id: view.operation_id,
                 digest: digest.clone(),
                 size_bytes,
+                origin_id,
                 origin,
             };
             ctx.store

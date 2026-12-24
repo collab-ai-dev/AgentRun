@@ -15,13 +15,14 @@ the copy rows in the control store.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `collector.mode` | `dry_run` | `dry_run`, `observe` or `enforce` ([Modes](#modes-and-rollout)) |
+| `collector.mode` | `dry_run` | `dry_run`, `observe` or `enforce` ([Modes](#modes-and-rollout)); the configuration file refuses `enforce` for now |
 | `collector.interval_secs` | 600 | The round period |
 | `collector.lease_ttl_secs` | 60 | The origin tenure's lease; renewed every third of it |
 | `collector.min_object_age_secs` | 86400 | A backstop: a copy whose upload (the origin's last-modified time) is younger than this is never a candidate. The release of a record does not restart it: a copy older than this whose last record was released is a candidate in the next round |
-| `collector.max_candidates` | 10000 | Copies a round condemns at most |
+| `collector.max_candidates` | 10000 | Objects a round condemns at most, each with at most 256 of its copies, the oldest first |
 | `collector.call_timeout_secs` | 10 | Every store and node call |
 | `collector.delete_concurrency` | 16 | Deletes in flight |
+| `collector.node_concurrency` | 16 | Nodes asked at once |
 
 ## Physical copies
 
@@ -34,14 +35,18 @@ artifact's record names are exactly the `copies` of its root, so a reader that h
 | Copy state | Meaning | Who moves it |
 |---|---|---|
 | `present` | Uploaded and named by a record | The ready transition, which inserts a `present` row for each copy its request names as new |
-| `condemned` | No record reaches it; a condemnation took it (a key the origin lists and the store has no row for, an upload never made ready, is recorded `condemned` by the condemnation that takes it) | The collector's condemnation, in a store transaction |
-| `deleted` | Its delete landed | The collector, after the delete |
+| `condemned` | No record reaches it; an `enforce` condemnation took it (a key the origin lists and the store has no row for, an upload never made ready, gets its row from the condemnation that takes it) | The collector's condemnation, in a store transaction |
+| `deleted` | A decision doomed it. Its delete is sent, or is about to be | The decision, in the store transaction that commits it and before the first delete |
 
 A publication of an object the origin already holds reuses a `present` copy: the ready transition,
 in the store transaction that writes the record, checks that the copy is still `present` and adds the
-reference. **A reference is never added to a `condemned` or `deleted` copy**: the transaction refuses,
-and the publishing node uploads a new copy under a new key. Condemnation and reference are serialized
-per copy by the copy row's lock.
+reference. **A reference is never added to a `condemned` or `deleted` copy**: the transaction is undone and answers
+`stale_copies` with the objects concerned, and the publishing node uploads a new copy of each under a new key and asks again.
+
+**Rows first, the question last.** A transition that names copies, those it calls new included, writes and locks their
+rows in key order; so does a condemnation, and only then does it ask, in a new statement, what a record reaches. For each
+copy one of the two is first. Either the condemnation sees the committed record and puts the copy back, or the transition
+finds the copy condemned and is refused. No third order loses an object, whatever the isolation level.
 
 ## Roots and claims
 
@@ -49,7 +54,8 @@ A copy is reached when any of these names it:
 
 | Referrer | Where the claim lives |
 |---|---|
-| A record in `ready`, `sealed` or `held` | The control store |
+| A record in `staging`, `sealed`, `ready` or `held`, by the objects bound to it | The control store |
+| A record released less than an hour ago: an API server may still answer a start from it | The control store |
 | A template version's layers and startup checkpoints | The control store |
 | Every image of every tools release, a retired release's too | The control store |
 | A replica on an anchor; an archive | The control store |
@@ -73,21 +79,26 @@ remaining time at the claim's send differs from the asked TTL by more than 2 s, 
 answer took: that round collects nothing. The held lease ends no later than the TTL after the send.
 
 2. **Condemn.** Finish the origin's unfinished condemnation, or record a new one: list the origin's
-copies, keep those older than `min_object_age_secs` (measured from each copy's upload to the time the round lists the origin), drop what a store record reaches, take at most
-`max_candidates`, and move them to `condemned` in one store transaction under the tenure fence.
+copies, keep those older than `min_object_age_secs` (measured from each copy's upload to the time the round lists the origin), drop what a store record reaches, and take at most
+`max_candidates` objects, each with the copies taken. The store records them in one transaction under the tenure fence. In `enforce` it moves the copies to `condemned`,
+drops every object a record reaches by then, and moves the origin's released records (at most 2,000, released more than an hour ago) to `purging`.
+In the other modes it writes the condemnation alone: a rehearsal refuses no publication.
 
 3. **Deliver.** Send the condemnation to every admitted node incarnation, at most `node_concurrency` (16) at once; an answer
-from another incarnation than the one asked counts as none. Each node **records it before
+from another incarnation than the one asked counts as none, and an answer is kept for the rounds that follow, so nodes that are never all reachable at once still end a condemnation. Each node **records it before
 it answers**, with the candidates it may still read ([On the node](#on-the-node)). From the record on, a node reads no condemned
 copy from the origin: a restore that would read one asks the control plane for the artifact's
 current copy.
 
 4. **Decide.** Ask the store to decide, with answers from **exactly** the admitted incarnations: the
-doomed copies are the candidates that no node may still read. A copy a node may still read goes back
+doomed objects are the candidates that no node may still read. Their copies go `deleted` in the decision, and what a node may still read goes back
 to `present`.
 
-5. **Delete** (in `enforce`): delete the doomed copies ([Fenced delete](#fenced-delete)), then mark the
-condemnation purged.
+5. **Delete** (in `enforce`): read the admitted incarnations once more and ask each that the decision did not hear; what it
+claims is left out. A node that registers later has the condemnation with its registration. Then delete exactly the copies the
+condemnation names ([Fenced delete](#fenced-delete)) and mark the condemnation purged, which moves its records to `purged`. A delete that failed holds up nothing: the copy
+stays `deleted`, and the next round that lists it condemns it again. A round that lost its tenure or its lease on the way purges
+nothing, and the next one sends the same deletes again.
 
 6. **Tell.** At the end of every round, tell every admitted node the latest purged condemnation, so it
 forgets its record of that one and of every earlier one of the origin: the store records a condemnation
@@ -95,9 +106,10 @@ only once the ones before it are purged, so a node that missed a telling is caug
 
 A node that does not answer delays its origin's collection and nothing else. **No elapsed time
 authorizes a delete**; the minimum age is a backstop. A switch to a lower mode gives up an unfinished
-condemnation of a higher mode without deleting. The state of the artifact records follows: a released
-record goes `deleting`; a condemnation that takes its copies moves it `purging`; a purge that deleted
-them moves it `purged`; a collector that gives up a condemnation moves `purging` back to `deleting`.
+condemnation of a higher mode without deleting: its `condemned` copies go back to `present`, or lose the row the
+condemnation wrote, and its records back to `deleting`. A copy that a decision doomed stays `deleted`, since nothing says how many of its deletes were sent.
+The state of the artifact records follows: a released record goes `deleting`, an `enforce` condemnation of its origin moves it `purging`, and the purge moves it `purged`,
+whether its objects went or other records share them. A record that named no origin goes to `purged` when it is released.
 
 ### On the node
 
@@ -151,16 +163,16 @@ A delete is fenced **where it lands**:
 | A stale collector stops | Before each batch of at most `delete_concurrency` deletes, the collector reads its tenure; it sends no batch once its lease has less than a third of its TTL left, or once another holder's fence is higher |
 | A delete of an absent key | Answers success: the copy is gone either way |
 
-Where the origin supports a conditional delete (an entity tag or version), the collector also sends the
-copy's recorded tag; a mismatch answers "not deleted" and the copy stays `condemned` for the next round.
+Where the origin supports a conditional delete (an entity tag or version), the collector may also send the
+copy's tag; a mismatch answers "not deleted" and the copy stays `deleted` for the next round.
 
 ### The delayed old collector
 
 | Step | What happens | Why no data is lost |
 |---|---|---|
-| 1 | Collector C1 condemns copies, including `K.c1`, and starts deleting | `K.c1` is `condemned`: no record reaches it, and no new reference can be added to it |
+| 1 | Collector C1 condemns copies, including `K.c1`, decides and starts deleting | `K.c1` is `deleted` in the store: no record reaches it, and no new reference can be added to it |
 | 2 | C1 stalls past its 60 s lease | — |
-| 3 | C2 takes the tenure with a higher fence, deletes, purges and releases the nodes | `K.c1` is `deleted` |
+| 3 | C2 takes the tenure with a higher fence, sends every delete of the condemnation again, purges it and tells the nodes | `K.c1` is gone from the origin |
 | 4 | A node publishes `K` again; the store refuses to reference `K.c1`, so the node uploads `K.c2`; its record becomes ready | `K.c2` is a new key |
 | 5 | C1's late delete of `K.c1` lands | It deletes nothing (the key is already gone), and it cannot reach `K.c2` |
 
@@ -171,8 +183,8 @@ The ready record names `K.c2`, which exists. An acceptance scenario drives this 
 
 | Mode | Effect |
 |---|---|
-| `dry_run` (default) | Records a ledger of what a round would condemn; tells no node; deletes nothing |
-| `observe` | Runs the whole protocol (condemn, deliver, decide); deletes nothing; every node counts what touches a condemned copy (`agentrun_condemned_object_touches_total`) |
+| `dry_run` (default) | Records a ledger of what a round would condemn, a list that repeats an earlier one kept once; moves no copy and no record; tells no node; deletes nothing |
+| `observe` | Runs the whole protocol (condemn, deliver, decide) over its own row; moves no copy and no record; deletes nothing; every node counts what touches a condemned copy (`agentrun_condemned_object_touches_total`) |
 | `enforce` | Deletes doomed copies |
 
 A new origin is rolled out to destructive collection in three steps
@@ -184,7 +196,8 @@ A new origin is rolled out to destructive collection in three steps
 every admitted node answered every round.
 
 3. Switch to `enforce`. The mode is the operator's to set; the collector keeps no count of observe rounds and refuses nothing
-for the lack of one.
+for the lack of one. **The configuration file refuses `enforce` for now**: a node's claims leave out what its running sandboxes read from
+the origin through a device, and a delete would take those bytes from under the guest.
 
 Every shipped configuration runs `dry_run`, as sandbox-lab's does: destructive collection is an operator's step for each
 origin, never a default.

@@ -15,23 +15,24 @@ use agentrun_cp_admin::store::{PolicyRead, StoreApi};
 use agentrun_cp_store::backend::sqlite::SqliteDatabase;
 use agentrun_cp_store::backend::{Access, Database, Lock, Row, Tx, Value};
 use agentrun_cp_store::logic::{
-    anchors, archives, artifacts, evacuations, handoffs, nodes, notices, operations, page,
-    templates, tenants, tenures, toolkits,
+    anchors, artifacts, evacuations, handoffs, nodes, notices, operations, page, templates,
+    tenants, tenures, toolkits,
 };
 use agentrun_cp_store::schema::Table;
 use agentrun_cp_store::{CallBounds, Store, StoreError};
 use agentrun_identity::TenantId;
 use agentrun_internal_api::models::{
     AnchorCommand, AnchorPruneAnswer, AnchorPruneRequest, AnchorStateQuery, AnchorStates,
-    AnchorWrite, ArchivedAnchorCounts, ArtifactReadyRequest, ArtifactSealRequest, Evacuation,
-    EvacuationPage, EvacuationProgress, ExpiredOperationPage, HandoffRecoveryPage,
-    InternalArtifactRecord, InternalOperationView, NodeContactRecord, NodeNotice, NodeNoticeBatch,
-    NodeNoticePage, NodeRecord, NodeRegistrySnapshot, OperationEventBatch, OperationFailureRequest,
-    OperationKind, OperationLease, OperationLeaseRequest, OperationUpdateRequest, PushedToolkits,
-    ReapLease, ReapLeaseClaim, SandboxAnchor, SandboxAnchorSnapshot, StoreArtifactIndex,
-    StoreDistributedTemplates, StoreTemplateRecord, StoreTemplateStartupRecord, StoreToolkit,
-    StoreWarmFailureRecord, StoreWarmProfile, StoreWarmProfileSet, TenantPolicy,
-    TenantPolicySnapshot, TenantRecord, ToolkitFailRequest, ToolkitReadyRequest, ToolsReleases,
+    AnchorWrite, ArchivedAnchorCounts, ArtifactReadyAnswer, ArtifactReadyOutcome,
+    ArtifactReadyRequest, ArtifactSealRequest, Evacuation, EvacuationPage, EvacuationProgress,
+    ExpiredOperationPage, HandoffRecoveryPage, InternalArtifactRecord, InternalOperationView,
+    NodeContactRecord, NodeNotice, NodeNoticeBatch, NodeNoticePage, NodeRecord,
+    NodeRegistrySnapshot, OperationEventBatch, OperationFailureRequest, OperationKind,
+    OperationLease, OperationLeaseRequest, OperationUpdateRequest, PushedToolkits, ReapLease,
+    ReapLeaseClaim, SandboxAnchor, SandboxAnchorSnapshot, StoreDistributedTemplates,
+    StoreTemplateRecord, StoreTemplateStartupRecord, StoreToolkit, StoreWarmFailureRecord,
+    StoreWarmProfile, StoreWarmProfileSet, TenantPolicy, TenantPolicySnapshot, TenantRecord,
+    ToolkitFailRequest, ToolkitReadyRequest, ToolsReleases,
 };
 use agentrun_scheduling::NodeKey;
 use parking_lot::Mutex;
@@ -520,23 +521,17 @@ impl StoreApi for SimStore {
         })
     }
 
-    async fn index_objects(
-        &self,
-        artifact_id: &str,
-        request: &StoreArtifactIndex,
-    ) -> CallResult<()> {
-        self.call("index an artifact's objects", Access::Write, &|tx| {
-            archives::index(tx, artifact_id, request)
-        })
-    }
-
     async fn ready_artifact(
         &self,
         artifact_id: &str,
         request: &ArtifactReadyRequest,
-    ) -> CallResult<InternalArtifactRecord> {
+    ) -> CallResult<ArtifactReadyAnswer> {
         self.call("ready an artifact", Access::Write, &|tx| {
-            artifacts::ready(tx, artifact_id, request)
+            let record = artifacts::ready(tx, artifact_id, request)?;
+            Ok(ArtifactReadyAnswer::new(
+                ArtifactReadyOutcome::Ready,
+                Some(record),
+            ))
         })
     }
 

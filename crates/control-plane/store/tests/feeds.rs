@@ -69,6 +69,10 @@ fn a_snapshot_answers_the_cursor_a_watch_starts_from() {
     assert!(stamps.iter().all(|s| *s <= all.current_revision));
 }
 
+fn registration_of(owner: &str, name: &str, n: u128) -> serde_json::Value {
+    registration(owner, name, &template_artifact(owner, n), "o1")
+}
+
 #[tokio::test]
 async fn the_policy_revision_follows_the_templates_its_profiles_name() {
     let h = Harness::new();
@@ -85,12 +89,7 @@ async fn the_policy_revision_follows_the_templates_its_profiles_name() {
     let (with_profile, generation) = h.read(tenants::revision).unwrap();
     assert!(with_profile > idle.0);
     assert_eq!(generation, 0);
-    let registration = json!({
-        "runtime": {}, "artifact_id": format!("art1-{t}-{}", agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(0x0190_0000_0000_7000_8000_0000_0000_0001))),
-        "owner": t, "name": "base", "created_by": "op", "backend": "simulated",
-        "manifest_digest": digest("m"), "origin": "o1", "durable_location": "origin://o1/roots/x",
-        "object_digests": [], "virtual_size": 1
-    });
+    let registration = registration_of(&t, "base", 1);
     h.post("/internal/v1/templates", API, registration)
         .await
         .expect(201);
@@ -108,12 +107,7 @@ async fn the_policy_revision_follows_the_templates_its_profiles_name() {
         1
     );
     // A template no profile names moves the generation, not the revision.
-    let other = json!({
-        "runtime": {}, "artifact_id": format!("art1-{t}-{}", agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(0x0190_0000_0000_7000_8000_0000_0000_0002))),
-        "owner": t, "name": "other", "created_by": "op", "backend": "simulated",
-        "manifest_digest": digest("m2"), "origin": "o1", "durable_location": "origin://o1/roots/y",
-        "object_digests": [], "virtual_size": 1
-    });
+    let other = registration_of(&t, "other", 2);
     h.post("/internal/v1/templates", API, other)
         .await
         .expect(201);
@@ -128,12 +122,7 @@ async fn catalog_changes_answer_the_names_marked_after_a_generation() {
     let t = tenant(&h, "acme").await;
     let mut generations = Vec::new();
     for i in 0..3u128 {
-        let body = json!({
-            "runtime": {}, "artifact_id": format!("art1-{t}-{}", agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(0x0190_0000_0000_7000_8000_0000_0000_0010 + i))),
-            "owner": t, "name": format!("n{i}"), "created_by": "op", "backend": "simulated",
-            "manifest_digest": digest(&format!("m{i}")), "origin": "o1", "durable_location": "origin://o1/roots/z",
-            "object_digests": [], "virtual_size": 1
-        });
+        let body = registration_of(&t, &format!("n{i}"), 16 + i);
         h.post("/internal/v1/templates", API, body)
             .await
             .expect(201);

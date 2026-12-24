@@ -18,7 +18,7 @@ use serde::Deserialize;
 
 use super::{
     AccessRole as R, Answer, AppState, TEMPLATE_GENERATION_HEADER, admit, bad_request, decode,
-    error, json, not_found, respond, respond_empty,
+    error, json, not_found, respond, respond_commit, respond_empty,
 };
 use crate::backend::Access;
 use crate::logic::{
@@ -116,7 +116,6 @@ pub(super) fn router() -> Router<AppState> {
                 .delete(delete_artifact)
                 .post(post_artifact_verb),
         )
-        .route("/internal/v1/artifacts/{artifact_id}/objects", post(post_artifact_objects))
         // Collection.
         .route("/internal/v1/origins/{origin_id}/reached", post(post_reached))
         .route(
@@ -797,6 +796,28 @@ async fn put_anchor(
 
 // ---- node-driven commits
 
+fn stale_archive(objects: Vec<String>) -> models::ArchiveCommitAnswer {
+    models::ArchiveCommitAnswer {
+        outcome: models::ArchiveCommitOutcome::StaleCopies,
+        stale: Some(objects),
+    }
+}
+
+fn stale_replica(objects: Vec<String>) -> models::ReplicaCommitAnswer {
+    models::ReplicaCommitAnswer {
+        outcome: models::ReplicaCommitOutcome::StaleCopies,
+        stale: Some(objects),
+    }
+}
+
+fn stale_ready(objects: Vec<String>) -> models::ArtifactReadyAnswer {
+    models::ArtifactReadyAnswer {
+        outcome: models::ArtifactReadyOutcome::StaleCopies,
+        record: None,
+        stale: Some(objects),
+    }
+}
+
 async fn post_archive_commit(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -804,9 +825,9 @@ async fn post_archive_commit(
 ) -> Response {
     admit_or_return!(s, headers, &[A]);
     let request = decode_or_return!(models::StoreArchiveCommit, body);
-    respond(&s, Access::Write, move |tx| {
+    respond_commit(&s, stale_archive, move |tx| {
         let outcome = archives::commit(tx, &request)?;
-        Ok(Answer::ok(models::ArchiveCommitAnswer { outcome }))
+        Ok(models::ArchiveCommitAnswer::new(outcome))
     })
     .await
 }
@@ -834,7 +855,7 @@ async fn post_handoff_commit(
     let request = decode_or_return!(models::StoreHandoffCommit, body);
     respond(&s, Access::Write, move |tx| {
         let outcome = archives::handoff(tx, &request)?;
-        Ok(Answer::ok(models::ArchiveCommitAnswer { outcome }))
+        Ok(Answer::ok(models::ArchiveCommitAnswer::new(outcome)))
     })
     .await
 }
@@ -846,9 +867,9 @@ async fn post_replica_commit(
 ) -> Response {
     admit_or_return!(s, headers, &[A]);
     let request = decode_or_return!(models::StoreReplicaCommit, body);
-    respond(&s, Access::Write, move |tx| {
+    respond_commit(&s, stale_replica, move |tx| {
         let outcome = archives::replica_commit(tx, &request)?;
-        Ok(Answer::ok(models::ReplicaCommitAnswer { outcome }))
+        Ok(models::ReplicaCommitAnswer::new(outcome))
     })
     .await
 }
@@ -1121,27 +1142,15 @@ async fn post_artifact_verb(
         }
         "ready" => {
             let request = decode_or_return!(models::ArtifactReadyRequest, body);
-            respond(&s, Access::Write, move |tx| {
-                artifacts::ready(tx, &artifact_id, &request).map(Answer::ok)
+            respond_commit(&s, stale_ready, move |tx| {
+                let record = artifacts::ready(tx, &artifact_id, &request)?;
+                let outcome = models::ArtifactReadyOutcome::Ready;
+                Ok(models::ArtifactReadyAnswer::new(outcome, Some(record)))
             })
             .await
         }
         _ => not_found(),
     }
-}
-
-async fn post_artifact_objects(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Path(artifact_id): Path<String>,
-    body: Bytes,
-) -> Response {
-    admit_or_return!(s, headers, &[A]);
-    let request = decode_or_return!(models::StoreArtifactIndex, body);
-    respond_empty(&s, Access::Write, move |tx| {
-        archives::index(tx, &artifact_id, &request)
-    })
-    .await
 }
 
 // ---- collection

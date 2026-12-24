@@ -66,7 +66,7 @@ toolkit build and `checkpoint-rootfs` answer `202` and run on; their operation i
 | `PUT /internal/v1/template-targets` | The pushed set of templates, toolkits and tools images, with a fence and a revision |
 | `POST /internal/v1/toolkits:build`, `GET /internal/v1/toolkits/builds/{operation_id}` | A toolkit build and its result |
 | `GET /internal/v1/operations/{operation_id}/disposition` | Whether an operation's side effect happened: one disposition of [contracts/errors.md](errors.md#side-effect-dispositions), or `running` while it is in flight |
-| `PUT /internal/v1/condemnations/{origin_id}/{condemnation_id}` | Hold a collector's condemnation and acknowledge it with the candidates the node still claims (may still read); forget it once purged ([artifacts/collection.md](../artifacts/collection.md#the-condemnation-protocol)) |
+| `PUT /internal/v1/condemnations/{origin_id}/{condemnation_id}` | Hold a collector's condemnation, which names each object with the copies taken, and acknowledge it with the candidates the node still claims (may still read); forget it once purged ([artifacts/collection.md](../artifacts/collection.md#the-condemnation-protocol)) |
 
 ## Bodies
 
@@ -162,12 +162,13 @@ registration):
 | `POST /internal/v1/archives:commit` | Commit an archived pause: the artifact's ready transition, the anchor's `Archived` write and the operation's end in one transaction ([artifacts/publication.md](../artifacts/publication.md#readiness)) |
 | `POST /internal/v1/archives:handoff`, `:handoff-round`, `:abandon`, `:fail` | A migration's commit, its round, and an archive the node gives up or failed |
 | `POST /internal/v1/replicas:commit`, `replicas:release` | A protection round's replica on the anchor, and its release |
-| `POST /internal/v1/artifacts/{artifact_id}:index` | Index a long object list in batches (at most 4,096 digests a call) before a node-driven commit names it |
 | `POST /internal/v1/origins/{origin_id}/copies:present` | `{names}` (at most 4,096): answers each name's `present` copy on the origin, or none; read-only ([artifacts/publication.md](../artifacts/publication.md#object-keys-and-copies)) |
 | `POST /internal/v1/artifacts/ranges:discover` | Peer discovery ([control-plane/facts.md](../control-plane/facts.md#peer-discovery)) |
 | `POST /internal/v1/nodes/network-policy-catalog:sync`, `POST /internal/v1/nodes/network-policy-content:read` | The tenant policy catalogs and content a node needs (`NetworkPolicySyncRequest` answered `NodeNetworkPolicySyncResponse`, up to 18 MiB; `NetworkPolicyContentRequest` answered the document or `404`; every other node call answers at most 4 MiB). The API servers send `network-policies:prepare {tenant_id, required}` (at most 16, unique) to 8 nodes, those holding the tenant first, then by the SHA-256 of `"{tenant}:{node_id}"`, within 2 s; a node answers `202`, or `network_unavailable` with no policy source or with 1,024 tenants queued and this one not among them; a newer hint replaces an older one, and each maintenance pass takes 4 hints, 5 s each, a failed one queued again unless a newer one came |
 
-Each is idempotent by its operation or artifact: a lost answer is asked again and answered the same.
+Each is idempotent by its operation or artifact: a lost answer is asked again and answered the same. An `archives:commit` or
+`replicas:commit` that names a copy a collector took answers `stale_copies` with the objects: nothing was committed, and the node stores a new copy of each
+before it asks again ([artifacts/publication.md](../artifacts/publication.md#readiness)).
 
 ## Node admin
 

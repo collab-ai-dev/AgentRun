@@ -14,6 +14,8 @@ pub enum ReplicaCommitOutcome {
     Superseded,
     #[serde(rename = "deleted")]
     Deleted,
+    #[serde(rename = "stale_copies")]
+    StaleCopies,
 }
 
 impl std::fmt::Display for ReplicaCommitOutcome {
@@ -24,6 +26,7 @@ impl std::fmt::Display for ReplicaCommitOutcome {
             Self::Pending => write!(f, "pending"),
             Self::Superseded => write!(f, "superseded"),
             Self::Deleted => write!(f, "deleted"),
+            Self::StaleCopies => write!(f, "stale_copies"),
         }
     }
 }

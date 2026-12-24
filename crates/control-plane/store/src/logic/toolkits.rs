@@ -2,12 +2,12 @@
 //! toolkit build may fetch from, the images pushed to every node, and tools releases.
 
 use agentrun_internal_api::models::{
-    PushedToolkit, PushedToolkits, StoreToolkit, StoreToolkitCatalog, StoreToolkitState,
-    ToolkitFailRequest, ToolkitHosts, ToolkitPushRequest, ToolkitReadyRequest, ToolsRelease,
-    ToolsReleaseStage, ToolsReleaseState, ToolsReleases,
+    ObjectCopyRef, PushedToolkit, PushedToolkits, StoreToolkit, StoreToolkitCatalog,
+    StoreToolkitState, ToolkitFailRequest, ToolkitHosts, ToolkitPushRequest, ToolkitReadyRequest,
+    ToolsRelease, ToolsReleaseStage, ToolsReleaseState, ToolsReleases,
 };
 
-use super::{artifacts, from_json, to_json};
+use super::{artifacts, copies, from_json, to_json};
 use crate::backend::{Cond, Lock, Row, Select, Tx, Value};
 use crate::error::{Refusal, Result, refuse};
 use crate::schema::Table;
@@ -24,6 +24,15 @@ fn copy_of(origin: Option<&str>, digest: Option<&str>) -> Option<String> {
         .strip_prefix('.')?;
     (copy.len() == 32 && copy.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
         .then(|| copy.to_owned())
+}
+
+/// A copy its build or its upload stored, as a transition binds it.
+fn stored(digest: &str, copy: String) -> ObjectCopyRef {
+    ObjectCopyRef {
+        name: digest.to_owned(),
+        copy,
+        new: Some(true),
+    }
 }
 
 fn toolkit_of(a: &artifacts::Artifact) -> Result<StoreToolkit> {
@@ -153,6 +162,15 @@ pub fn ready(tx: &mut dyn Tx, id: &str, request: &ToolkitReadyRequest) -> Result
             );
         }
     }
+    let Some(copy) = copy_of(Some(&request.origin), Some(&request.digest)) else {
+        return refuse(
+            Refusal::InvalidRequest,
+            format!(
+                "{:?} is not the key of a copy of {}",
+                request.origin, request.digest
+            ),
+        );
+    };
     if let Some(body) = a.record.toolkit.as_mut() {
         body.digest = Some(request.digest.clone());
         body.size_bytes = Some(request.size_bytes);
@@ -162,11 +180,18 @@ pub fn ready(tx: &mut dyn Tx, id: &str, request: &ToolkitReadyRequest) -> Result
     let stamp = tx.stamp()?;
     a.toolkit_state = Some(StoreToolkitState::Ready);
     a.state = "ready".to_owned();
-    a.record.durable_locations = vec![request.origin.clone()];
+    a.record.durable_locations = vec![format!("origin://{}/{}", request.origin_id, request.origin)];
     a.record.object_digests = vec![request.digest.clone()];
     a.record.ready_revision = u64::try_from(stamp).ok();
     artifacts::save(tx, &mut a, true)?;
-    artifacts::index_reach(tx, id, &request.digest)?;
+    copies::bind(
+        tx,
+        &request.origin_id,
+        &[stored(&request.digest, copy)],
+        None,
+        id,
+    )?;
+    artifacts::index_reach(tx, id, [request.digest.clone()])?;
     toolkit_of(&a)
 }
 
@@ -209,16 +234,15 @@ pub fn delete(tx: &mut dyn Tx, id: &str, tenant: &str) -> Result<StoreToolkit> {
         Some(StoreToolkitState::Ready | StoreToolkitState::Failed) => {}
         _ => return refuse(Refusal::LifecycleConflict, "the toolkit is still building"),
     }
-    let now = tx.now_ms()?;
     if let Some(body) = a.record.toolkit.as_mut() {
         body.pushed = false;
     }
     a.toolkit_state = Some(StoreToolkitState::Deleted);
     if matches!(a.state.as_str(), "staging" | "sealed" | "ready") {
-        a.state = "deleting".to_owned();
-        a.record.deleted_at = Some(now);
+        artifacts::release(tx, &mut a)?;
+    } else {
+        artifacts::save(tx, &mut a, false)?;
     }
-    artifacts::save(tx, &mut a, false)?;
     toolkit_of(&a)
 }
 
@@ -356,6 +380,23 @@ pub fn stage(tx: &mut dyn Tx, name: &str, request: &ToolsReleaseStage) -> Result
             Refusal::LifecycleConflict,
             format!("tools release {name} is staged with other images or kernels"),
         );
+    }
+    // The release reaches its images and kernels by their digests; the copies it names are bound
+    // like any record's.
+    let images = request.images.iter().map(|i| (&i.digest, &i.copy));
+    let named: std::collections::BTreeMap<&String, ObjectCopyRef> = images
+        .chain(kernels.iter().map(|k| (&k.digest, &k.copy)))
+        .filter_map(|(digest, copy)| Some((digest, stored(digest, copy.clone()?))))
+        .collect();
+    if !named.is_empty() {
+        let Some(origin) = &request.origin_id else {
+            return refuse(
+                Refusal::InvalidRequest,
+                "a release that names a copy names the origin that holds it",
+            );
+        };
+        let copies: Vec<_> = named.into_values().collect();
+        copies::bind(tx, origin, &copies, None, &format!("tools:{name}"))?;
     }
     let release = ToolsRelease {
         name: name.to_owned(),

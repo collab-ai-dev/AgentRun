@@ -20,6 +20,7 @@ fn copy(key: &str, state: &str) -> Row {
             object.into(),
             Value::Null,
             state.into(),
+            Value::Null,
         ],
     )
     .unwrap()

@@ -14,6 +14,9 @@ pub struct NodeToolkitBuild {
     pub digest: Option<String>,
     #[serde(rename = "size_bytes", skip_serializing_if = "Option::is_none")]
     pub size_bytes: Option<u64>,
+    #[serde(rename = "origin_id", skip_serializing_if = "Option::is_none")]
+    pub origin_id: Option<String>,
+    /// The key of the copy the build stored (`objects/<digest>.<copy>`), beside the origin that holds it.
     #[serde(rename = "origin", skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
     #[serde(rename = "error", skip_serializing_if = "Option::is_none")]
@@ -30,6 +33,7 @@ impl NodeToolkitBuild {
             state,
             digest: None,
             size_bytes: None,
+            origin_id: None,
             origin: None,
             error: None,
         }

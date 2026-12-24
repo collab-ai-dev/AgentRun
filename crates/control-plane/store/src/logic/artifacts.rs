@@ -2,20 +2,26 @@
 //! release of a recovery checkpoint an anchor lets go.
 //!
 //! State moves forward: `staging` → `sealed` → `ready` (or `held`), then `deleting` → `purging` →
-//! `purged`; the one step back is `purging` → `deleting`. `refcount` moves in place, never from a
-//! read record.
+//! `purged`; the one step back is `purging` → `deleting`. A record no origin holds anything of
+//! goes `purged` at its release. `refcount` moves in place, never from a read record.
+//!
+//! A ready record names every object its restore reads, or it does not become ready: the
+//! collector takes for garbage what no record names.
+
+use std::collections::BTreeSet;
 
 use agentrun_artifact_format::{ArtifactKind as FormatKind, Blob, Manifest};
-use agentrun_identity::{ArtifactId, ContentDigest, ObjectDigest};
+use agentrun_identity::{ArtifactId, ContentDigest, CopyId, ObjectDigest};
 use agentrun_internal_api::models::{
     ArtifactKind, ArtifactManifest, ArtifactQueryRequest, ArtifactReadyRequest,
     ArtifactSealRequest, ArtifactStageRequest, ArtifactState, InternalArtifactListResponse,
-    InternalArtifactRecord, NodeInstanceKey, StoreToolkitBody, StoreToolkitState,
+    InternalArtifactRecord, MemoryChainRef, NodeInstanceKey, ObjectCopyRef, RootfsChainRef,
+    StoreToolkitBody, StoreToolkitState,
 };
 use serde::{Deserialize, Serialize};
 
-use super::{from_json, to_json};
-use crate::backend::{Cond, Lock, Row, Select, Tx, Value};
+use super::{copies, from_json, to_json};
+use crate::backend::{Cond, Lock, Of, Row, Select, Tx, Value};
 use crate::error::{Refusal, Result, refuse};
 use crate::schema::Table;
 
@@ -66,6 +72,27 @@ pub struct Artifact {
     pub state: String,
     /// A toolkit's state.
     pub toolkit_state: Option<StoreToolkitState>,
+    /// The origin whose collection purges a released record.
+    pub releasing_origin: Option<String>,
+    /// When the record was purged.
+    pub purged_at: Option<i64>,
+}
+
+impl Artifact {
+    /// A record as a transition writes it first.
+    pub fn new(
+        record: InternalArtifactRecord,
+        state: &str,
+        toolkit_state: Option<StoreToolkitState>,
+    ) -> Self {
+        Artifact {
+            record,
+            state: state.to_owned(),
+            toolkit_state,
+            releasing_origin: None,
+            purged_at: None,
+        }
+    }
 }
 
 /// The wire text of a state.
@@ -116,6 +143,8 @@ fn of_row(row: &Row) -> Result<Artifact> {
         record,
         state,
         toolkit_state: body.toolkit_state,
+        releasing_origin: row.opt_text("releasing_origin")?.map(str::to_owned),
+        purged_at: row.opt_int("purged_at")?,
     })
 }
 
@@ -142,6 +171,8 @@ fn row_of(artifact: &Artifact) -> Result<Row> {
             Value::opt_text(r.operation_id.map(|o| o.to_string())),
             Value::opt_int(r.ready_revision.and_then(|v| i64::try_from(v).ok())),
             Value::opt_int(r.deleted_at),
+            Value::opt_text(artifact.releasing_origin.clone()),
+            Value::opt_int(artifact.purged_at),
             Value::Int(r.updated_at),
             Value::text(to_json("artifact", &body)?),
         ],
@@ -292,8 +323,67 @@ pub fn drop_ref(tx: &mut dyn Tx, artifact_id: &str, holder: &str) -> Result<Opti
     )
 }
 
-/// Releases an artifact nothing references any more: it goes `deleting` and reaches no durable
-/// object from then on. The record stays, so a late copy of a commit finds it.
+/// Releases a record: it goes `deleting`, and still reaches its objects for the release grace; a
+/// condemnation of its origin purges it. One no origin holds anything of is `purged` at once. The
+/// record stays, so a late copy of a commit finds it.
+pub fn release(tx: &mut dyn Tx, artifact: &mut Artifact) -> Result<()> {
+    let now = tx.now_ms()?;
+    let id = artifact.record.artifact_id.clone();
+    artifact.record.deleted_at = Some(now);
+    artifact.releasing_origin = artifact
+        .record
+        .durable_locations
+        .first()
+        .and_then(|l| origin_and_key(l))
+        .map(|(origin, _)| origin.to_owned());
+    if artifact.releasing_origin.is_some() {
+        artifact.state = "deleting".to_owned();
+    } else {
+        artifact.state = "purged".to_owned();
+        artifact.purged_at = Some(now);
+        tx.delete_where(
+            Table::ArtifactBlobs,
+            &[Cond::Eq("artifact_id", Value::text(&id))],
+        )?;
+    }
+    save(tx, artifact, false)?;
+    if let Some(parent) = artifact.record.parent_id.clone() {
+        drop_ref(tx, &parent, &format!("artifact:{id}"))?;
+    }
+    Ok(())
+}
+
+/// Purges the records `ids` a condemnation of `origin` held: they reach nothing from now on.
+pub fn purge(tx: &mut dyn Tx, origin: &str, ids: &[String]) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let now = tx.now_ms()?;
+    let ids: Vec<Value> = ids.iter().map(Value::text).collect();
+    let held = [
+        Cond::In("artifact_id", ids),
+        Cond::Eq("state", Value::text("purging")),
+        Cond::Eq("releasing_origin", Value::text(origin)),
+    ];
+    let mut select = Select::from(Table::Artifacts)
+        .asc("artifact_id")
+        .lock(Lock::Update);
+    select.filter = held.to_vec();
+    let purged = tx.pluck(&select, "artifact_id")?;
+    tx.delete_where(Table::ArtifactBlobs, &[Cond::In("artifact_id", purged)])?;
+    tx.update_where(
+        Table::Artifacts,
+        &held,
+        &[
+            ("state", Value::text("purged")),
+            ("purged_at", Value::Int(now)),
+            ("updated_at", Value::Int(now)),
+        ],
+    )
+    .map(drop)
+}
+
+/// Releases an artifact nothing references any more.
 pub fn release_if_unreferenced(tx: &mut dyn Tx, artifact_id: &str) -> Result<bool> {
     let Some(mut artifact) = load(tx, artifact_id, Lock::Update, false)? else {
         return Ok(false);
@@ -307,14 +397,7 @@ pub fn release_if_unreferenced(tx: &mut dyn Tx, artifact_id: &str) -> Result<boo
     ) {
         return Ok(false);
     }
-    let now = tx.now_ms()?;
-    artifact.state = "deleting".to_owned();
-    artifact.record.deleted_at = Some(now);
-    save(tx, &mut artifact, false)?;
-    if let Some(parent) = artifact.record.parent_id.clone() {
-        let holder = format!("artifact:{artifact_id}");
-        drop_ref(tx, &parent, &holder)?;
-    }
+    release(tx, &mut artifact)?;
     Ok(true)
 }
 
@@ -386,7 +469,6 @@ fn staging_record(request: &ArtifactStageRequest, now: i64) -> InternalArtifactR
         recovery: None,
         ready_revision: None,
         deleted_at: None,
-        purges: Vec::new(),
         created_at: now,
         updated_at: now,
     }
@@ -457,11 +539,7 @@ pub fn stage(tx: &mut dyn Tx, request: &ArtifactStageRequest) -> Result<Internal
         None
     };
     let now = tx.now_ms()?;
-    let artifact = Artifact {
-        record: staging_record(request, now),
-        state: "staging".to_owned(),
-        toolkit_state,
-    };
+    let artifact = Artifact::new(staging_record(request, now), "staging", toolkit_state);
     insert(tx, &artifact)?;
     add_ref(
         tx,
@@ -609,94 +687,222 @@ pub fn check_manifest(
     Ok(())
 }
 
-/// Refuses a closure that names a blob belonging only to artifacts `tenant` may not read, so a
-/// tenant cannot claim another tenant's object by naming its digest.
+/// The name a manifest's blob has at an origin.
+fn blob_name(digest: &str) -> String {
+    format!("sha256:{digest}")
+}
+
+/// The origin and the key a durable location `origin://<origin>/<key>` names.
+pub fn origin_and_key(location: &str) -> Option<(&str, &str)> {
+    location
+        .strip_prefix("origin://")?
+        .split_once('/')
+        .filter(|(origin, key)| !origin.is_empty() && !key.is_empty())
+}
+
+/// The first of these names that belong only to artifacts `tenant` may not read, so that a
+/// tenant cannot claim another tenant's object by naming it. A name nobody holds is anyone's.
+pub fn first_unreadable(
+    tx: &mut dyn Tx,
+    names: &BTreeSet<String>,
+    tenant: &str,
+) -> Result<Option<String>> {
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let named = Cond::In("digest", names.iter().map(Value::text).collect());
+    let mut held = |more: Vec<Cond>| -> Result<BTreeSet<String>> {
+        let filter: Vec<Cond> = std::iter::once(named.clone()).chain(more).collect();
+        let found = tx.distinct(Table::ArtifactBlobs, "digest", &filter)?;
+        Ok(found
+            .into_iter()
+            .filter_map(|digest| match digest {
+                Value::Text(digest) => Some(digest),
+                _ => None,
+            })
+            .collect())
+    };
+    let mut unreadable = held(Vec::new())?;
+    let within = |table, filter| {
+        Cond::Within(
+            "artifact_id",
+            Of {
+                table,
+                column: "artifact_id",
+                filter,
+            },
+        )
+    };
+    for readable in [
+        vec![within(
+            Table::Artifacts,
+            vec![Cond::Eq("tenant_id", Value::text(tenant))],
+        )],
+        // Every published artifact: the IDs between the prefix and the text after it.
+        vec![
+            Cond::Ge("artifact_id", Value::text("art1-pub-")),
+            Cond::Lt("artifact_id", Value::text("art1-pub.")),
+        ],
+        vec![within(
+            Table::ArtifactGrants,
+            vec![Cond::Eq("grantee", Value::text(tenant))],
+        )],
+    ] {
+        if unreadable.is_empty() {
+            return Ok(None);
+        }
+        for name in held(readable)? {
+            unreadable.remove(&name);
+        }
+    }
+    Ok(unreadable.pop_first())
+}
+
+/// Refuses a closure that names a blob belonging only to artifacts `tenant` may not read.
 pub fn check_blobs(tx: &mut dyn Tx, manifest: &ArtifactManifest, tenant: &str) -> Result<()> {
-    let digests: Vec<Value> = manifest
+    let names = manifest
         .blobs
         .iter()
-        .map(|b| Value::text(&b.digest))
+        .map(|b| blob_name(&b.digest))
         .collect();
-    if digests.is_empty() {
-        return Ok(());
+    match first_unreadable(tx, &names, tenant)? {
+        Some(name) => refuse(
+            Refusal::Forbidden,
+            format!("blob {name} belongs only to artifacts the tenant may not read"),
+        ),
+        None => Ok(()),
     }
-    let rows = tx.select(&Select::from(Table::ArtifactBlobs).when(Cond::In("digest", digests)))?;
-    let mut owners: ahash::AHashMap<String, Vec<String>> = ahash::AHashMap::new();
-    for row in &rows {
-        owners
-            .entry(row.text("digest")?.to_owned())
-            .or_default()
-            .push(row.text("artifact_id")?.to_owned());
-    }
-    for (digest, artifact_ids) in owners {
-        let mut any_readable = false;
-        for id in &artifact_ids {
-            if id.starts_with("art1-pub-") {
-                any_readable = true;
-                break;
-            }
-            if let Some(a) = load(tx, id, Lock::None, false)? {
-                let grants = grants_of(tx, id)?;
-                if readable_by(&a.record, &grants, tenant) {
-                    any_readable = true;
-                    break;
-                }
-            }
-        }
-        if !any_readable {
-            return refuse(
-                Refusal::Forbidden,
-                format!("blob {digest} belongs only to artifacts the tenant may not read"),
-            );
-        }
-    }
-    Ok(())
 }
 
-/// Records the blobs a ready closure names, and indexes the origin objects and roots it reaches
-/// (object names and `roots/...` keys never collide with a blob's bare digest).
-pub fn record_blobs(tx: &mut dyn Tx, artifact_id: &str, manifest: &ArtifactManifest) -> Result<()> {
-    for blob in &manifest.blobs {
-        index_reach(tx, artifact_id, &blob.digest)?;
-    }
-    Ok(())
-}
-
-/// Indexes one name an artifact reaches.
-pub fn index_reach(tx: &mut dyn Tx, artifact_id: &str, name: &str) -> Result<()> {
-    let key = [Value::text(name), Value::text(artifact_id)];
-    if tx.get(Table::ArtifactBlobs, &key, Lock::None)?.is_none() {
-        tx.insert(&Row::new(Table::ArtifactBlobs, key.to_vec())?)?;
-    }
-    Ok(())
-}
-
-/// Indexes the origin objects and the publication roots a ready record reaches.
-pub fn index_objects(
+/// Indexes the names an artifact reaches: its objects', and `roots/sha256:<hex>` for a root.
+pub fn index_reach(
     tx: &mut dyn Tx,
     artifact_id: &str,
-    objects: &[String],
-    locations: &[String],
-    held_root: Option<&str>,
+    names: impl IntoIterator<Item = String>,
 ) -> Result<()> {
-    for object in objects {
-        index_reach(tx, artifact_id, object)?;
+    let names: BTreeSet<String> = names.into_iter().collect();
+    let rows = names
+        .into_iter()
+        .map(|name| {
+            Row::new(
+                Table::ArtifactBlobs,
+                vec![Value::text(name), Value::text(artifact_id)],
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    tx.insert_all(Table::ArtifactBlobs, &rows).map(drop)
+}
+
+/// What a commit says its publication stored at an origin.
+struct Stored<'a> {
+    manifest: &'a ArtifactManifest,
+    memory_chain: Option<&'a MemoryChainRef>,
+    rootfs_chain: Option<&'a RootfsChainRef>,
+    locations: &'a [String],
+    objects: &'a [String],
+    object_count: u64,
+    copies: Option<&'a [ObjectCopyRef]>,
+}
+
+/// The one copy of a root a durable location names.
+struct RootAt<'a> {
+    origin: &'a str,
+    root: &'a str,
+    copy: &'a str,
+}
+
+impl<'a> Stored<'a> {
+    fn root(&self) -> Option<RootAt<'a>> {
+        let [location] = self.locations else {
+            return None;
+        };
+        let (origin, key) = origin_and_key(location)?;
+        let (root, copy) = key.rsplit_once('.')?;
+        ObjectDigest::parse(root.strip_prefix("roots/")?).ok()?;
+        CopyId::parse(copy).ok()?;
+        Some(RootAt { origin, root, copy })
     }
-    for location in locations {
-        if let Some(i) = location.find("roots/sha256:") {
-            let root = &location[i..];
-            let end = root
-                .char_indices()
-                .skip("roots/sha256:".len())
-                .find(|(_, c)| !c.is_ascii_hexdigit())
-                .map_or(root.len(), |(i, _)| i);
-            index_reach(tx, artifact_id, &root[..end])?;
+
+    /// Checks that the list is complete, as far as the store can tell: it holds as many objects
+    /// as the publication encoded, every blob of the manifest and the document of every chain,
+    /// each with its copy.
+    fn check(&self) -> Result<RootAt<'a>> {
+        let names: BTreeSet<&str> = self.objects.iter().map(String::as_str).collect();
+        let bad = |what: String| refuse::<()>(Refusal::InvalidRequest, what);
+        if names.is_empty() {
+            bad("the commit names no object".to_owned())?;
+        }
+        if names.len() as u64 != self.object_count {
+            bad(format!(
+                "the commit names {} objects, and its publication encoded {}",
+                names.len(),
+                self.object_count
+            ))?;
+        }
+        for blob in &self.manifest.blobs {
+            if !names.contains(blob_name(&blob.digest).as_str()) {
+                bad(format!(
+                    "the commit's objects leave out the manifest's blob {:?}",
+                    blob.name
+                ))?;
+            }
+        }
+        for (what, document) in [
+            ("memory", self.memory_chain.map(|c| &c.document_digest)),
+            ("rootfs", self.rootfs_chain.map(|c| &c.document_digest)),
+        ] {
+            if let Some(document) = document
+                && !names.contains(document.as_str())
+            {
+                bad(format!(
+                    "the commit's objects leave out the document of its {what} chain"
+                ))?;
+            }
+        }
+        check_copies(&names, self.copies)?;
+        match self.root() {
+            Some(root) => Ok(root),
+            None => refuse(
+                Refusal::InvalidRequest,
+                "the commit names no single copy of a root as its durable location",
+            ),
         }
     }
-    if let Some(root) = held_root {
-        index_reach(tx, artifact_id, &format!("roots/{root}"))?;
+
+    /// Checks what the commit names, binds each copy with the root's, and indexes what the
+    /// record reaches.
+    fn bind(&self, tx: &mut dyn Tx, artifact_id: &str) -> Result<()> {
+        let at = self.check()?;
+        copies::bind(
+            tx,
+            at.origin,
+            self.copies.unwrap_or_default(),
+            Some((at.root, at.copy)),
+            artifact_id,
+        )?;
+        let names = self.objects.iter().cloned();
+        index_reach(tx, artifact_id, names.chain([at.root.to_owned()]))
     }
-    Ok(())
+}
+
+/// Refuses copies that are not exactly those of `names`.
+pub fn check_copies(names: &BTreeSet<&str>, copies: Option<&[ObjectCopyRef]>) -> Result<()> {
+    let copied: BTreeSet<&str> = copies
+        .unwrap_or_default()
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    if &copied == names {
+        return Ok(());
+    }
+    let first = copied.symmetric_difference(names).next();
+    refuse(
+        Refusal::InvalidRequest,
+        format!(
+            "the copies are not those of the objects named: {}",
+            first.copied().unwrap_or_default()
+        ),
+    )
 }
 
 /// Moves a sealed artifact to ready, once the durable origin holds every object.
@@ -761,20 +967,16 @@ pub fn ready(
     r.ready_revision = u64::try_from(stamp).ok();
     artifact.state = "ready".to_owned();
     save(tx, &mut artifact, true)?;
-    record_blobs(tx, artifact_id, &request.manifest)?;
-    index_objects(
-        tx,
-        artifact_id,
-        &request.object_digests,
-        &request.durable_locations,
-        None,
-    )?;
-    bind_copies(
-        tx,
-        artifact_id,
-        &request.durable_locations,
-        request.copies.as_deref(),
-    )?;
+    Stored {
+        manifest: &request.manifest,
+        memory_chain: request.memory_chain.as_ref(),
+        rootfs_chain: request.rootfs_chain.as_ref(),
+        locations: &request.durable_locations,
+        objects: &request.object_digests,
+        object_count: request.object_count,
+        copies: Some(&request.copies),
+    }
+    .bind(tx, artifact_id)?;
     if let Some(parent) = artifact.record.parent_id.clone() {
         add_ref(
             tx,
@@ -836,13 +1038,7 @@ pub fn delete(tx: &mut dyn Tx, artifact_id: &str, tenant: &str) -> Result<Intern
             );
         }
     }
-    let now = tx.now_ms()?;
-    artifact.state = "deleting".to_owned();
-    artifact.record.deleted_at = Some(now);
-    save(tx, &mut artifact, false)?;
-    if let Some(parent) = artifact.record.parent_id.clone() {
-        drop_ref(tx, &parent, &format!("artifact:{artifact_id}"))?;
-    }
+    release(tx, &mut artifact)?;
     fill_contents(tx, &mut artifact)?;
     Ok(artifact.record)
 }
@@ -896,7 +1092,6 @@ pub fn commit_checkpoint(
     binding: agentrun_internal_api::models::RecoveryBinding,
     origin: &NodeInstanceKey,
     held: Option<agentrun_internal_api::models::PeerHeld>,
-    extra_objects: Vec<String>,
 ) -> Result<()> {
     check_manifest(
         &artifact.manifest,
@@ -908,12 +1103,6 @@ pub fn commit_checkpoint(
     check_blobs(tx, &artifact.manifest, tenant_id)?;
     let now = tx.now_ms()?;
     let stamp = tx.stamp()?;
-    let mut objects = artifact.object_digests.clone();
-    for o in extra_objects {
-        if !objects.contains(&o) {
-            objects.push(o);
-        }
-    }
     let state = if held.is_some() { HELD } else { "ready" };
     let held_root = held.as_ref().map(|h| h.root.clone());
     let record = InternalArtifactRecord {
@@ -940,66 +1129,41 @@ pub fn commit_checkpoint(
         toolkit: None,
         memory_chain: artifact.memory_chain.clone(),
         rootfs_chain: artifact.rootfs_chain.clone(),
-        object_digests: objects,
+        object_digests: artifact.object_digests.clone(),
         grants: Vec::new(),
         operation_id: Some(artifact.pause_operation_id),
         origin: Some(origin.clone()),
         recovery: Some(binding),
         ready_revision: u64::try_from(stamp).ok(),
         deleted_at: None,
-        purges: Vec::new(),
         created_at: now,
         updated_at: now,
     };
-    insert(
-        tx,
-        &Artifact {
-            record,
-            state: state.to_owned(),
-            toolkit_state: None,
-        },
-    )?;
-    record_blobs(tx, &artifact.artifact_id, &artifact.manifest)?;
-    let objects = objects_of(tx, &artifact.artifact_id)?;
-    index_objects(
-        tx,
-        &artifact.artifact_id,
-        &objects,
-        &artifact.durable_locations,
-        held_root.as_deref(),
-    )?;
-    bind_copies(
-        tx,
-        &artifact.artifact_id,
-        &artifact.durable_locations,
-        artifact.copies.as_deref(),
-    )
-}
-
-/// The origin a durable location `origin://<origin>/<key>` names.
-fn origin_of(location: &str) -> Option<&str> {
-    location
-        .strip_prefix("origin://")?
-        .split_once('/')
-        .map(|(origin, _)| origin)
-}
-
-/// Binds a transition's copies on the origin its first durable location names; a transition
-/// that names copies but no location is refused.
-fn bind_copies(
-    tx: &mut dyn Tx,
-    artifact_id: &str,
-    locations: &[String],
-    copies: Option<&[agentrun_internal_api::models::ObjectCopyRef]>,
-) -> Result<()> {
-    let Some(copies) = copies.filter(|c| !c.is_empty()) else {
-        return Ok(());
+    insert(tx, &Artifact::new(record, state, None))?;
+    let id = &artifact.artifact_id;
+    let Some(root) = held_root else {
+        return Stored {
+            manifest: &artifact.manifest,
+            memory_chain: artifact.memory_chain.as_ref(),
+            rootfs_chain: artifact.rootfs_chain.as_ref(),
+            locations: &artifact.durable_locations,
+            objects: &artifact.object_digests,
+            object_count: artifact.object_count,
+            copies: artifact.copies.as_deref(),
+        }
+        .bind(tx, id);
     };
-    let Some(origin) = locations.first().and_then(|l| origin_of(l)) else {
+    // Peers hold it, and no origin does: it names the root they serve and no copy.
+    if !artifact.object_digests.is_empty()
+        || !artifact.durable_locations.is_empty()
+        || artifact.copies.as_ref().is_some_and(|c| !c.is_empty())
+    {
         return refuse(
             Refusal::InvalidRequest,
-            "a transition that binds copies names no durable location",
+            "a checkpoint its peers hold names no object, copy or location of an origin",
         );
-    };
-    super::copies::bind(tx, origin, copies, artifact_id)
+    }
+    let blobs = artifact.manifest.blobs.iter();
+    let names = blobs.map(|b| blob_name(&b.digest));
+    index_reach(tx, id, names.chain([format!("roots/{root}")]))
 }

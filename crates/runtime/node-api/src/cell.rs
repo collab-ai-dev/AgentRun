@@ -126,14 +126,13 @@ pub(crate) fn sealed_descriptor<D: Driver + 'static>(
     })
 }
 
-/// The copies a publication's root binds, as a transition names them for the store to bind: none
-/// where the root binds none or more than one call carries (the store then binds none, and a
-/// later publication stores new copies, which is always correct).
+/// The copies a publication's root binds, as a transition names them for the store to bind; none
+/// where no origin holds the publication.
 pub(crate) fn copy_list<T>(
     copies: &[T],
     parts: impl Fn(&T) -> (String, String, bool),
 ) -> Option<Vec<internal::ObjectCopyRef>> {
-    (!copies.is_empty() && copies.len() <= COPIES_PER_CALL).then(|| {
+    (!copies.is_empty()).then(|| {
         copies
             .iter()
             .map(|copy| {
@@ -147,9 +146,6 @@ pub(crate) fn copy_list<T>(
             .collect()
     })
 }
-
-/// The most copies one transition binds.
-const COPIES_PER_CALL: usize = 4096;
 
 /// The archived checkpoint as the commit names it.
 fn archive_artifact<D: Driver + 'static>(
@@ -322,7 +318,7 @@ impl<D: Driver + 'static> NodeApi<D> {
                 let candidates = if held.state == internal::CondemnationState::Decided {
                     held.doomed.clone()
                 } else {
-                    held.candidates.clone()
+                    held.candidates.iter().map(|c| c.key.clone()).collect()
                 };
                 (
                     held.origin_id.clone(),
@@ -537,6 +533,8 @@ pub fn replica_answer(
         internal::ReplicaCommitOutcome::Pending => A::Pending,
         internal::ReplicaCommitOutcome::Superseded => A::Superseded,
         internal::ReplicaCommitOutcome::Deleted => A::Deleted,
+        // The round ends without a replica, and the next one stores what this one could not name.
+        internal::ReplicaCommitOutcome::StaleCopies => A::Stale,
     }
 }
 
@@ -580,9 +578,11 @@ pub fn commit_answer(
         internal::ArchiveCommitOutcome::Deleted => A::Deleted,
         internal::ArchiveCommitOutcome::Abandoned => A::Abandoned,
         internal::ArchiveCommitOutcome::Expired => A::Expired,
-        // A refusal is no answer an archive moves on (the node asks again); a handoff reads
-        // it as the target's refusal to hold.
-        internal::ArchiveCommitOutcome::Refused => return None,
+        // Neither is an answer an archive moves on (the node asks again); a handoff reads a
+        // refusal as the target's refusal to hold.
+        internal::ArchiveCommitOutcome::Refused | internal::ArchiveCommitOutcome::StaleCopies => {
+            return None;
+        }
     })
 }
 

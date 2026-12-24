@@ -119,9 +119,9 @@ The control store holds one state per artifact:
 | `sealed` | The closure is complete on the producing node | Only under the matching operation |
 | `ready` | The durable origin holds every object and the root that names them | Yes, by the access rule |
 | `held` | Only peer nodes hold the closure (a handoff's checkpoint); the record names the root and the holders | Only by the handoff's restore |
-| `deleting` | Released; reaches no durable object | No |
+| `deleting` | Released; an hour later it reaches no durable object | No |
 | `purging` | A collector's condemnation has taken the record on an origin | No |
-| `purged` | No origin holds anything for the record | No |
+| `purged` | A collector ended the record, or no origin ever held anything for it | No |
 
 State moves forward: `staging` → `sealed` → `ready` (or `held`), then `deleting` → `purging` →
 `purged`. The one step back is `purging` → `deleting`, when a collector gives up a condemnation and no

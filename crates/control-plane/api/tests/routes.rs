@@ -1352,21 +1352,24 @@ async fn a_node_asks_which_names_have_a_present_copy_on_its_origin() {
     };
     let (absent, condemned, present) = (name(1), name(2), name(3));
     let held = copy(4);
-    let (doomed_name, doomed_key) = (condemned.clone(), copies::copy_key(&condemned, &copy(5)));
-    let held_name = present.clone();
+    let rows = [
+        (&present, held, "present"),
+        (&condemned, copy(5), "condemned"),
+    ]
+    .map(|(name, copy, state)| {
+        let row = vec![
+            Value::text("o1"),
+            Value::text(copies::copy_key(name, &copy)),
+            Value::text(name),
+            Value::Null,
+            Value::text(state),
+            Value::Null,
+        ];
+        Row::new(Table::ArtifactCopies, row).unwrap()
+    });
     store
         .call_blocking(Access::Write, &|tx| {
-            copies::record_present(tx, "o1", &held_name, &held, "art")?;
-            tx.insert(&Row::new(
-                Table::ArtifactCopies,
-                vec![
-                    Value::text("o1"),
-                    Value::text(&doomed_key),
-                    Value::text(&doomed_name),
-                    Value::Null,
-                    Value::text("condemned"),
-                ],
-            )?)
+            tx.insert_all(Table::ArtifactCopies, &rows)
         })
         .unwrap();
     let path = "/internal/v1/origins/o1/copies:present";
@@ -1706,7 +1709,8 @@ async fn a_toolkit_build_keeps_no_key_and_its_toolkit_mounts_and_exports() {
             "operation_id": operation,
             "digest": format!("sha256:{}", "b".repeat(64)),
             "size_bytes": 4096,
-            "origin": "toolkits/b"
+            "origin_id": "o1",
+            "origin": format!("objects/sha256:{}.0190f000aaaa7bbb8ccc000000000007", "b".repeat(64))
         }),
     )
     .await;

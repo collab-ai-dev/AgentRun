@@ -6,7 +6,7 @@
 //! text for every layout number ever used, so the change fails until [`LAYOUT`] moves to a new number.
 
 /// The layout number this build declares. A number is never used twice.
-pub const LAYOUT: i64 = 3;
+pub const LAYOUT: i64 = 4;
 
 /// A column's type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -390,21 +390,6 @@ tables! {
         checks: &[],
         sqlite_only: false,
     };
-    ArchiveObjects => TableDef {
-        name: "archive_objects",
-        columns: &[
-            text("artifact_id"),
-            text("object_digest"),
-            text("sandbox_id"),
-            text("node_id"),
-            int("indexed_at"),
-        ],
-        key: &["artifact_id", "object_digest"],
-        indexes: &[index("archive_objects_indexed", &["indexed_at"])],
-        foreign_keys: &[],
-        checks: &[],
-        sqlite_only: false,
-    };
     Handoffs => TableDef {
         name: "handoffs",
         columns: &[text("sandbox_id"), text("operation_id"), int("assigned_at"), text("body")],
@@ -462,6 +447,8 @@ tables! {
             text_null("operation_id"),
             int_null("ready_revision"),
             int_null("deleted_at"),
+            text_null("releasing_origin"),
+            int_null("purged_at"),
             int("updated_at"),
             text("body"),
         ],
@@ -469,7 +456,16 @@ tables! {
         indexes: &[
             index("artifacts_tenant", &["tenant_id", "state", "kind"]),
             index("artifacts_parent", &["parent_id"]),
-            index("artifacts_state", &["state", "deleted_at"]),
+            partial(
+                "artifacts_releasing",
+                &["releasing_origin", "deleted_at", "artifact_id"],
+                Partial::EqualsText("state", "deleting"),
+            ),
+            partial(
+                "artifacts_purged",
+                &["purged_at"],
+                Partial::EqualsText("state", "purged"),
+            ),
         ],
         foreign_keys: &[ForeignKey { columns: &["parent_id"], table: Table::Artifacts }],
         checks: &[],
@@ -519,9 +515,17 @@ tables! {
             text("object"),
             text_null("artifact_id"),
             text("state"),
+            int_null("decided_at"),
         ],
         key: &["origin", "copy_key"],
-        indexes: &[index("artifact_copies_object", &["object"])],
+        indexes: &[
+            index("artifact_copies_object", &["object"]),
+            partial(
+                "artifact_copies_decided",
+                &["decided_at"],
+                Partial::EqualsText("state", "deleted"),
+            ),
+        ],
         foreign_keys: &[],
         checks: &[],
         sqlite_only: false,
@@ -531,12 +535,25 @@ tables! {
         columns: &[
             text("origin"),
             int("condemnation_id"),
-            int("fence"),
             text("state"),
+            text_null("digest"),
+            int_null("purged_at"),
             text("body"),
         ],
         key: &["origin", "condemnation_id"],
-        indexes: &[index("condemnations_state", &["state", "origin"])],
+        indexes: &[
+            Index {
+                name: "condemnations_unfinished",
+                columns: &["origin"],
+                unique: true,
+                partial: Some(Partial::DiffersText("state", "purged")),
+            },
+            partial(
+                "condemnations_purged",
+                &["purged_at"],
+                Partial::EqualsText("state", "purged"),
+            ),
+        ],
         foreign_keys: &[],
         checks: &[],
         sqlite_only: false,

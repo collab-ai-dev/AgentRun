@@ -20,7 +20,7 @@ pub struct TemplateRegistration {
     pub origin: String,
     #[serde(rename = "root")]
     pub root: models::ObjectCopy,
-    /// The copy of every object the manifests name; a longer list is indexed first.
+    /// The copy of every object the manifests name.
     #[serde(rename = "copies")]
     pub copies: Vec<models::ObjectCopy>,
     /// The root disk's size in bytes, as its disk chain document states it: what each start of the version is charged at least. The publishing tool reports it.

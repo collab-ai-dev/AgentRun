@@ -4,7 +4,7 @@
 //! Every write that can change a name's catalog entry marks the name with its transaction's stamp,
 //! in the same transaction.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use agentrun_internal_api::models::{
     ArtifactKind, ArtifactState, DistributionLevel, InternalArtifactRecord, NodeBackend, NodeClass,
@@ -17,7 +17,7 @@ use agentrun_internal_api::models::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{artifacts, from_json, to_json};
+use super::{artifacts, copies, from_json, to_json};
 use crate::backend::{Cond, Lock, Row, Select, Tx, Value};
 use crate::error::{Refusal, Result, refuse};
 use crate::schema::Table;
@@ -412,6 +412,27 @@ pub struct Registered {
     pub created: bool,
 }
 
+/// Refuses a registration whose copies are not those of its objects, or whose root is not one of
+/// them: the version would be ready without something its starts read.
+fn check_objects(request: &StoreTemplateRegistration) -> Result<()> {
+    let names = request.object_digests.iter().map(String::as_str).collect();
+    artifacts::check_copies(&names, Some(&request.copies))?;
+    let root = artifacts::origin_and_key(&request.durable_location)
+        .filter(|(origin, _)| *origin == request.origin)
+        .map(|(_, key)| key);
+    if !request
+        .copies
+        .iter()
+        .any(|c| root == Some(format!("objects/{}.{}", c.name, c.copy).as_str()))
+    {
+        return refuse(
+            Refusal::InvalidRequest,
+            "the durable location is not one of the registration's copies",
+        );
+    }
+    Ok(())
+}
+
 /// Registers a template's next version, or answers the version that already holds the same
 /// content (manifest, backend, origin, start, slots, audience and tools pin).
 pub fn register(tx: &mut dyn Tx, request: &StoreTemplateRegistration) -> Result<Registered> {
@@ -487,31 +508,13 @@ pub fn register(tx: &mut dyn Tx, request: &StoreTemplateRegistration) -> Result<
             });
         }
     }
-    // The objects the version names must be readable by the owner.
-    for object in &request.object_digests {
-        let owners = tx.select(
-            &Select::from(Table::ArtifactBlobs).when(Cond::Eq("digest", Value::text(object))),
-        )?;
-        if owners.is_empty() {
-            continue;
-        }
-        let mut any = false;
-        for row in owners {
-            let id = row.text("artifact_id")?.to_owned();
-            if let Some(mut a) = artifacts::load(tx, &id, Lock::None, false)? {
-                artifacts::fill_contents(tx, &mut a)?;
-                if artifacts::readable_by(&a.record, &a.record.grants, owner) {
-                    any = true;
-                    break;
-                }
-            }
-        }
-        if !any {
-            return refuse(
-                Refusal::Forbidden,
-                format!("object {object} belongs only to artifacts the owner may not read"),
-            );
-        }
+    let names: BTreeSet<String> = request.object_digests.iter().cloned().collect();
+    check_objects(request)?;
+    if let Some(name) = artifacts::first_unreadable(tx, &names, owner)? {
+        return refuse(
+            Refusal::Forbidden,
+            format!("object {name} belongs only to artifacts the owner may not read"),
+        );
     }
     let version = versions.last().map_or(1, |v| v.version + 1);
     if version > i64::from(u32::MAX) {
@@ -563,28 +566,18 @@ pub fn register(tx: &mut dyn Tx, request: &StoreTemplateRegistration) -> Result<
         recovery: None,
         ready_revision: u64::try_from(stamp).ok(),
         deleted_at: None,
-        purges: Vec::new(),
         created_at: now,
         updated_at: now,
     };
-    artifacts::insert(
+    artifacts::insert(tx, &artifacts::Artifact::new(artifact, "ready", None))?;
+    copies::bind(
         tx,
-        &artifacts::Artifact {
-            record: artifact,
-            state: "ready".to_owned(),
-            toolkit_state: None,
-        },
-    )?;
-    artifacts::index_objects(
-        tx,
-        &request.artifact_id,
-        &request.object_digests,
-        std::slice::from_ref(&request.durable_location),
+        &request.origin,
+        &request.copies,
         None,
+        &request.artifact_id,
     )?;
-    if let Some(copies) = &request.copies {
-        super::copies::bind(tx, &request.origin, copies, &request.artifact_id)?;
-    }
+    artifacts::index_reach(tx, &request.artifact_id, names)?;
     artifacts::add_ref(
         tx,
         &request.artifact_id,
@@ -601,7 +594,7 @@ pub fn register(tx: &mut dyn Tx, request: &StoreTemplateRegistration) -> Result<
         manifest_digest: request.manifest_digest.clone(),
         origin: request.origin.clone(),
         durable_location: Some(request.durable_location.clone()),
-        copies: request.copies.clone(),
+        copies: Some(request.copies.clone()),
         lower_manifests: request.lower_manifests.clone(),
         virtual_size: request.virtual_size,
         distribution: None,

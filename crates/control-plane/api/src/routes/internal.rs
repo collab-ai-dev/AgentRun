@@ -47,7 +47,6 @@ pub fn internal_router(state: &State) -> Router<State> {
             "/internal/v1/artifacts/ranges:discover",
             post(ranges_discover),
         )
-        .route("/internal/v1/artifacts/{segment}", post(artifact_verb))
         .route(
             "/internal/v1/origins/{origin_id}/copies:present",
             post(copies_present),
@@ -483,46 +482,6 @@ async fn replica_release(
                 Some(encode("replica release", &wrapped)?),
             )
             .await
-        }
-        .await,
-    )
-}
-
-async fn artifact_verb(
-    Axum(s): Axum<State>,
-    Extension(node): Extension<NodeId>,
-    Path(segment): Path<String>,
-    body: Received,
-) -> Response {
-    internal_respond(
-        async {
-            let (artifact, verb) = split_verb(&segment)
-                .ok_or_else(|| ApiError::refused(PublicCode::NotFound, "no such route"))?;
-            if verb != "index" {
-                return Err(ApiError::refused(PublicCode::NotFound, "no such route"));
-            }
-            agentrun_identity::ArtifactId::parse(artifact)
-                .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))?;
-            let index: internal::ArtifactIndexRequest = decode_internal("artifact index", body)?;
-            let wrapped = internal::StoreArtifactIndex {
-                caller: caller_of(&s, &node)?,
-                index,
-            };
-            let reply = s
-                .store
-                .send(
-                    Method::POST,
-                    &InternalPath::new("/internal/v1/artifacts")
-                        .segment(artifact)
-                        .fixed("objects"),
-                    Some(encode("artifact index", &wrapped)?),
-                )
-                .await?;
-            if !reply.status.is_success() {
-                return Err(refusal_of(crate::Peer::Store, &reply));
-            }
-            let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap_or_default();
-            Answer::json(reply.status, &body)
         }
         .await,
     )

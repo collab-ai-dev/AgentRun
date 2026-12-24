@@ -72,7 +72,10 @@ async fn a_scrape_states_the_rows_the_condemnations_and_the_refused_creates() {
     let condemnation = "/internal/v1/condemnations/drill/7";
     let candidates = json!({
         "mode": "observe",
-        "candidates": [format!("blobs/sha256:{}", "ab".repeat(32))],
+        "candidates": [{
+            "key": format!("blobs/sha256:{}", "ab".repeat(32)),
+            "copies": ["0190f000aaaa7bbb8ccc000000000001"],
+        }],
     });
     for _ in 0..2 {
         // Delivered twice, held once.

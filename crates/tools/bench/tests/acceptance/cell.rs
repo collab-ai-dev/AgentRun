@@ -123,9 +123,36 @@ pub struct StoreProcess {
     path: PathBuf,
     pub address: SocketAddr,
     stop: Option<CancellationToken>,
+    store: Option<agentrun_cp_store::Store>,
 }
 
 impl StoreProcess {
+    /// Moves every release `by` into the past, as if the time a released artifact still reaches
+    /// its objects had gone by.
+    pub fn age_releases(&self, by: Duration) -> Outcome {
+        use agentrun_cp_store::backend::{Access, Cond, Lock, Select, Tx, Value};
+        use agentrun_cp_store::schema::Table;
+
+        let store = self.store.as_ref().ok_or("the store does not serve")?;
+        let by = i64::try_from(by.as_millis()).map_err(|e| e.to_string())?;
+        let age = |tx: &mut dyn Tx| {
+            let released = Select::from(Table::Artifacts)
+                .when(Cond::Eq("state", Value::text("deleting")))
+                .lock(Lock::Update);
+            for row in tx.select(&released)? {
+                let id = Value::text(row.text("artifact_id")?);
+                let at = row.opt_int("deleted_at")?.unwrap_or_default() - by;
+                tx.update_where(
+                    Table::Artifacts,
+                    &[Cond::Eq("artifact_id", id)],
+                    &[("deleted_at", Value::Int(at))],
+                )?;
+            }
+            Ok(())
+        };
+        store.call_blocking(Access::Write, &age).ctx("age the releases")
+    }
+
     /// Opens the database and serves the store API.
     pub fn start(&mut self, runtime: &tokio::runtime::Runtime) -> Outcome {
         let settings = agentrun_cp_store::config::BackendSettings::Sqlite {
@@ -143,8 +170,10 @@ impl StoreProcess {
             STORE_SCRAPER_TOKEN.to_owned(),
         )
         .map_err(|e| format!("the store's tokens: {e:?}"))?;
+        let store = agentrun_cp_store::Store::new(db, agentrun_cp_store::CallBounds::default());
+        self.store = Some(store.clone());
         let state = agentrun_cp_store::http::AppState {
-            store: agentrun_cp_store::Store::new(db, agentrun_cp_store::CallBounds::default()),
+            store,
             tokens: Arc::new(tokens),
             registry: &REGISTRY,
         };
@@ -431,6 +460,7 @@ impl Cell {
             path: root.join("store.db"),
             address: SocketAddr::from(([127, 0, 0, 1], free_port()?)),
             stop: None,
+            store: None,
         };
         store.start(&runtime)?;
         let mut replicas = Vec::new();

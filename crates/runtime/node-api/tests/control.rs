@@ -1081,8 +1081,14 @@ async fn a_condemnation_is_recorded_answered_with_its_claims_and_forgotten() {
     let body = json!({
         "mode": "enforce",
         "candidates": [
-            format!("blobs/sha256:{}", "ab".repeat(32)),
-            format!("roots/sha256:{}", "00".repeat(32)),
+            {
+                "key": format!("blobs/sha256:{}", "ab".repeat(32)),
+                "copies": ["0190f000aaaa7bbb8ccc000000000001"],
+            },
+            {
+                "key": format!("roots/sha256:{}", "00".repeat(32)),
+                "copies": ["0190f000aaaa7bbb8ccc000000000002"],
+            },
         ],
     });
     let held = call(&router, "PUT", path, Some(CONTROL), &[], Some(body.clone())).await;

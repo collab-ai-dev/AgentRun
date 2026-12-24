@@ -129,6 +129,15 @@ impl CollectionSettings {
                 self.max_candidates
             ));
         }
+        if self.mode == CondemnationMode::Enforce {
+            // A device a guest reads from the origin is no claim yet: its node answers for the
+            // files it holds only, and the delete would take the bytes from under the guest.
+            return refuse(
+                "collector.mode is \"dry_run\" or \"observe\": \"enforce\" is refused while a \
+                 node's claims leave out what its running sandboxes read from the origin"
+                    .to_owned(),
+            );
+        }
         if !(1..=1024).contains(&self.delete_concurrency) {
             return refuse(format!(
                 "collector.delete_concurrency is 1 to 1024, not {}",

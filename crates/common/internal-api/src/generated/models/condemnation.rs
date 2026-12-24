@@ -20,10 +20,18 @@ pub struct Condemnation {
     pub state: models::CondemnationState,
     #[serde(rename = "listed_at")]
     pub listed_at: i64,
+    /// A record released at or after this time still reaches its objects, on the store's clock.
+    #[serde(rename = "deleted_before")]
+    pub deleted_before: i64,
+    /// What the condemnation takes, in the order of its keys. One that ended with nothing deleted may name none; its count stays.
     #[serde(rename = "candidates")]
-    pub candidates: Vec<String>,
+    pub candidates: Vec<models::CondemnedObject>,
+    #[serde(rename = "candidate_count")]
+    pub candidate_count: u64,
     #[serde(rename = "doomed")]
     pub doomed: Vec<String>,
+    #[serde(rename = "doomed_count")]
+    pub doomed_count: u64,
     #[serde(rename = "acknowledged")]
     pub acknowledged: Vec<models::NodeInstanceKey>,
     #[serde(rename = "artifacts")]
@@ -47,8 +55,11 @@ impl Condemnation {
         mode: models::CondemnationMode,
         state: models::CondemnationState,
         listed_at: i64,
-        candidates: Vec<String>,
+        deleted_before: i64,
+        candidates: Vec<models::CondemnedObject>,
+        candidate_count: u64,
         doomed: Vec<String>,
+        doomed_count: u64,
         acknowledged: Vec<models::NodeInstanceKey>,
         artifacts: Vec<String>,
         deleted: bool,
@@ -64,8 +75,11 @@ impl Condemnation {
             mode,
             state,
             listed_at,
+            deleted_before,
             candidates,
+            candidate_count,
             doomed,
+            doomed_count,
             acknowledged,
             artifacts,
             deleted,

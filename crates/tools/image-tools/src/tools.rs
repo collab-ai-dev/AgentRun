@@ -379,6 +379,7 @@ pub async fn publish_tools(request: &PublishTools) -> Result<ToolsReleaseStage> 
         kernel.copy = copy_of(&kernel.digest);
     }
     let mut stage = ToolsReleaseStage::new(images);
+    stage.origin_id = Some(origin.id().to_owned());
     if !kernels.is_empty() {
         stage.kernels = Some(kernels);
     }

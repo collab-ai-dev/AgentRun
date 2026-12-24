@@ -8,10 +8,16 @@ use serde::{Deserialize, Serialize};
 pub struct ArchiveCommitAnswer {
     #[serde(rename = "outcome")]
     pub outcome: models::ArchiveCommitOutcome,
+    /// With `stale_copies` only, the objects whose named copy a condemnation took. Nothing was written; the publication stores a new copy of each and of its root, and commits again. Empty where only the root's copy was taken.
+    #[serde(rename = "stale", skip_serializing_if = "Option::is_none")]
+    pub stale: Option<Vec<String>>,
 }
 
 impl ArchiveCommitAnswer {
     pub fn new(outcome: models::ArchiveCommitOutcome) -> ArchiveCommitAnswer {
-        ArchiveCommitAnswer { outcome }
+        ArchiveCommitAnswer {
+            outcome,
+            stale: None,
+        }
     }
 }

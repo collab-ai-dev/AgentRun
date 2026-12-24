@@ -170,7 +170,7 @@ fn a_build_runs_the_child_over_the_stream_and_keeps_the_image() {
             confinement: Vec::new(),
         },
         toolkits: toolkits.clone(),
-        remote: None,
+        store: None,
     };
     let deadline = Instant::now() + Duration::from_secs(30);
     // A host off the allow list is refused before any fetch.
@@ -178,11 +178,11 @@ fn a_build_runs_the_child_over_the_stream_and_keeps_the_image() {
         .build(&request("https://elsewhere.example/kit.tar"), deadline)
         .unwrap_err();
     assert!(refused.contains("not allowed"), "{refused}");
-    // The image is built and kept; this node has no remote process to store it.
+    // The image is built and kept; this node has no durable origin to store it in.
     let failed = builder
         .build(&request("https://tools.example/kit.tar"), deadline)
         .unwrap_err();
-    assert!(failed.contains("no remote process"), "{failed}");
+    assert!(failed.contains("no durable origin"), "{failed}");
     let digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest(&source)));
     let kept = agentrun_node::toolkits::toolkit_path(&toolkits, &digest).unwrap();
     assert_eq!(std::fs::read(kept).unwrap(), source);
@@ -209,15 +209,15 @@ fn a_build_makes_the_spill_directory_its_child_writes_in() {
             confinement: Vec::new(),
         },
         toolkits,
-        remote: None,
+        store: None,
     };
     let deadline = Instant::now() + Duration::from_secs(30);
-    // The child ran to its end: the build stops only where this node has no remote process.
+    // The child ran to its end: the build stops only where this node has no durable origin.
     let failed = builder
         .build(&request("https://tools.example/kit.tar"), deadline)
         .unwrap_err();
     assert!(!failed.contains("the build's child failed"), "{failed}");
-    assert!(failed.contains("no remote process"), "{failed}");
+    assert!(failed.contains("no durable origin"), "{failed}");
 }
 
 #[test]

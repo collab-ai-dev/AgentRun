@@ -167,6 +167,28 @@ where
     }
 }
 
+/// Runs one commit that binds copies. One a condemnation took is a decision of the commit, not
+/// an error: `stale` makes its answer of the objects' names, and nothing was written.
+pub(crate) async fn respond_commit<T, F>(
+    state: &AppState,
+    stale: fn(Vec<String>) -> T,
+    body: F,
+) -> Response
+where
+    T: Serialize + Send + 'static,
+    F: Fn(&mut dyn Tx) -> Result<T> + Send + Sync + 'static,
+{
+    match state.store.call(Access::Write, body).await {
+        Ok(answer) => json(StatusCode::OK, &answer),
+        Err(StoreError::StaleCopies { mut objects, .. }) => {
+            // A root has no object name: the publication writes it again with any new copy.
+            objects.retain(|object| !object.starts_with("roots/"));
+            json(StatusCode::OK, &stale(objects))
+        }
+        Err(e) => error(&e),
+    }
+}
+
 /// Runs one store call that answers no body.
 pub(crate) async fn respond_empty<F>(state: &AppState, access: Access, body: F) -> Response
 where

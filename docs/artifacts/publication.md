@@ -177,11 +177,14 @@ under, checks that the list is complete (it names every blob of the manifest and
 chain the record names; an empty or short list is refused), binds each object to its copy (it inserts a `present` row for a copy the request names as new, and refuses a reused
 copy whose row is not `present`), records the content digest, and moves the artifact `sealed` → `ready`.
 
-- A copy that was condemned between the lookup and the ready transition refuses the transaction for
-that object: the node uploads a new copy and asks again.
+- A copy that a collector took between the lookup and the ready transition undoes the transaction, and the answer is `stale_copies` with
+the objects concerned: a decision of the store, not an error, so the same request is never sent again. The node uploads a new copy of
+each and asks again. For a publication the admin worker drives, the worker starts the node's publication again with those names.
 
-- One call carries at most 4,096 objects; a longer list is indexed first, in batches, under the
-artifact, and the ready call names the index.
+- The request states how many objects the publication encoded (`object_count`). A list of another length is refused, so a list cut
+short never makes a record that reaches less than its bytes. A list holds at most 4,096 objects: an object is a whole file of a chain, so an artifact has tens.
+
+- The objects, the copies and the root's own copy are bound together. The record reaches the objects of the list; the copies' rows say which bytes they are.
 
 - An archive commit is a ready transition plus the anchor's `Archived` write and the operation's end,
 in the same transaction ([lifecycle/archive.md](../lifecycle/archive.md#archived-pause)).

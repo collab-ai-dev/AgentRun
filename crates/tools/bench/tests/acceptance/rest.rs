@@ -1451,6 +1451,8 @@ fn delayed_collector_delete() -> Outcome {
     );
     cell.block_on(client.delete_snapshot(&first))
         .ctx("delete the snapshot")?;
+    // An API server may still answer a start from a record released a moment ago.
+    cell.store.age_releases(Duration::from_secs(2 * 3_600))?;
 
     // C1 condemns and deletes one copy a batch; it stalls before its second batch.
     let stalled = Arc::new(StalledStore {

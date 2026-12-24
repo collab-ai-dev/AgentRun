@@ -27,13 +27,13 @@ publishes the checkpoint through its remote process ([artifacts/publication.md](
 and calls `archives:commit` under its node credential.
 
 4. The control store applies **one transaction**: the artifact `ready` with its recovery binding,
-its objects indexed, the anchor `Archived`, and the operation completed.
+its objects and copies bound, the anchor `Archived`, and the operation completed. Where a collector took a copy the commit names, it applies
+none of it and answers `stale_copies` with the objects ([artifacts/publication.md](../artifacts/publication.md#readiness)).
 
 5. On a decoded `committed` only, the node commits locally: the row becomes `ended` and the
 checkpoint stays as a kept copy.
 
-A commit carries at most 4096 object digests. A larger closure is indexed first by
-`artifacts/{id}:index` batches.
+A commit carries at most 4,096 objects, all of them: a checkpoint has tens.
 
 ### Archive stages on the node
 

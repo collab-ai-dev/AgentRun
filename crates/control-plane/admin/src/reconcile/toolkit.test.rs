@@ -16,7 +16,8 @@ fn build(state: NodeToolkitBuildState) -> NodeToolkitBuild {
         state,
         digest: Some("sha256:aa".to_owned()),
         size_bytes: Some(10),
-        origin: Some("origin://o/k".to_owned()),
+        origin_id: Some("o".to_owned()),
+        origin: Some("k".to_owned()),
         error: Some("boom".to_owned()),
     }
 }
@@ -29,7 +30,8 @@ fn a_ready_build_settles_ready() {
         Verdict::Ready {
             digest: "sha256:aa".to_owned(),
             size_bytes: 10,
-            origin: "origin://o/k".to_owned()
+            origin_id: "o".to_owned(),
+            origin: "k".to_owned()
         }
     );
 }

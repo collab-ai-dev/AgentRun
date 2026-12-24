@@ -60,6 +60,8 @@ async fn ready_snapshot(store: &Router, tenant: &str, n: u128) -> String {
     );
     let operation = format!("{:032x}", 0x0190_f0e8_7c1a_7000_8000_0000_0000_0000 + n);
     let digest = format!("sha256:{}", "1".repeat(64));
+    let object = format!("sha256:{}", "2".repeat(64));
+    let copy = format!("{:032x}", 0x0190_f000_aaaa_7bbb_8ccc_0000_0000_0000 + n);
     let artifact = format!("/internal/v1/artifacts/{id}");
     store_admin(
         store,
@@ -98,13 +100,14 @@ async fn ready_snapshot(store: &Router, tenant: &str, n: u128) -> String {
         json!({
             "operation_id": operation, "manifest": manifest,
             "manifest_digest": manifest_digest(&model).unwrap(),
-            "durable_locations": [format!("origin://o1/roots/{digest}")],
-            "memory_chain": null, "rootfs_chain": null, "object_digests": [digest],
+            "durable_locations": [format!("origin://o1/roots/{digest}.{copy}")],
+            "memory_chain": null, "rootfs_chain": null, "object_digests": [object],
+            "copies": [{"name": object, "copy": copy, "new": true}], "object_count": 1,
             "vcpus": 1, "mem_mib": 512, "disk_mib": 1024
         }),
     )
     .await;
-    assert_eq!(ready["state"], "ready");
+    assert_eq!(ready["outcome"], "ready");
     id
 }
 

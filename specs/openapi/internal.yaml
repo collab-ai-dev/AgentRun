@@ -1524,25 +1524,6 @@ paths:
       responses:
         "204": {description: Done; no body.}
         default: {$ref: "#/components/responses/Error"}
-  /internal/v1/artifacts/{artifact_id}:index:
-    post:
-      operationId: postInternalArtifactsArtifactIdIndex
-      summary: Index a batch of an uncommitted archive's objects ahead of its commit
-      security:
-        - {nodeIdentity: []}
-      parameters:
-        - name: artifact_id
-          in: path
-          required: true
-          schema: {$ref: "#/components/schemas/ArtifactId"}
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: "#/components/schemas/ArtifactIndexRequest"}
-      responses:
-        "204": {description: Done; no body.}
-        default: {$ref: "#/components/responses/Error"}
   /internal/v1/archives/commits:
     post:
       operationId: postInternalArchivesCommits
@@ -1879,25 +1860,6 @@ paths:
           content:
             application/json:
               schema: {$ref: "#/components/schemas/ArchiveAbandonAnswer"}
-        default: {$ref: "#/components/responses/Error"}
-  /internal/v1/artifacts/{artifact_id}/objects:
-    post:
-      operationId: postInternalArtifactsArtifactIdObjects
-      summary: Record a batch of an uncommitted archive's objects
-      security:
-        - {internalBearer: []}
-      parameters:
-        - name: artifact_id
-          in: path
-          required: true
-          schema: {$ref: "#/components/schemas/ArtifactId"}
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: "#/components/schemas/StoreArtifactIndex"}
-      responses:
-        "204": {description: Done; no body.}
         default: {$ref: "#/components/responses/Error"}
   /internal/v1/tenants:
     post:
@@ -2694,7 +2656,7 @@ paths:
   /internal/v1/artifacts/{artifact_id}:ready:
     post:
       operationId: postInternalArtifactsArtifactIdReady
-      summary: CAS sealed to durable ready after full object verification
+      summary: Move a sealed artifact to ready once its origin holds every object
       security:
         - {internalBearer: []}
       parameters:
@@ -2712,7 +2674,7 @@ paths:
           description: Success.
           content:
             application/json:
-              schema: {$ref: "#/components/schemas/InternalArtifactRecord"}
+              schema: {$ref: "#/components/schemas/ArtifactReadyAnswer"}
         default: {$ref: "#/components/responses/Error"}
   /internal/v1/artifacts/{artifact_id}:release:
     post:
@@ -3509,21 +3471,30 @@ components:
         copies:
           type: array
           maxItems: 4096
-          description: The copy of each object the publication stored or reused, as its root binds it; the store binds each, inserting a `present` row for a new one and refusing a reused one that is not `present`. Absent binds no copy.
+          description: The copy of each object the publication stored or reused, as its root binds it, exactly the objects of `object_digests`. The store binds each; a new one gets its row, and one that is not `present` refuses the transition. Absent only where peers hold the checkpoint.
           items: {$ref: "#/components/schemas/ObjectCopyRef"}
         object_digests:
           type: array
           maxItems: 4096
           uniqueItems: true
           items: {$ref: "#/components/schemas/OriginObjectName"}
-        object_count: {type: integer, format: int64, minimum: 0}
+        object_count:
+          description: The objects the publication encoded; a list that names another number is refused. Where peers hold the checkpoint, the number they hold.
+          type: integer
+          format: int64
+          minimum: 0
     ArchiveCommitAnswer:
       type: object
       additionalProperties: false
       required: [outcome]
       properties:
         outcome: {$ref: "#/components/schemas/ArchiveCommitOutcome"}
-    ArchiveCommitOutcome: {type: string, enum: [committed, superseded, deleted, abandoned, expired, refused]}
+        stale:
+          type: array
+          maxItems: 4096
+          description: With `stale_copies` only, the objects whose named copy a condemnation took. Nothing was written; the publication stores a new copy of each and of its root, and commits again. Empty where only the root's copy was taken.
+          items: {$ref: "#/components/schemas/OriginObjectName"}
+    ArchiveCommitOutcome: {type: string, enum: [committed, superseded, deleted, abandoned, expired, refused, stale_copies]}
     ArchiveCommitRequest:
       type: object
       additionalProperties: false
@@ -3603,18 +3574,6 @@ components:
         size: {type: integer, format: int64, minimum: 0}
         media_type: {type: string, minLength: 1, maxLength: 256}
     ArtifactId: {type: string, pattern: "^art1-(pub-)?[a-z0-9]{8}-[0-9a-f]{32}$"}
-    ArtifactIndexRequest:
-      type: object
-      additionalProperties: false
-      required: [sandbox_id, object_digests]
-      properties:
-        sandbox_id: {$ref: "#/components/schemas/SandboxId"}
-        object_digests:
-          type: array
-          minItems: 1
-          maxItems: 4096
-          uniqueItems: true
-          items: {$ref: "#/components/schemas/OriginObjectName"}
     ArtifactKind: {type: string, enum: [rootfs, snapshot, toolkit]}
     ArtifactManifest:
       type: object
@@ -3651,14 +3610,6 @@ components:
       properties:
         node_instance_key: {type: string, minLength: 1, maxLength: 256}
         endpoint_id: {type: string, minLength: 1, maxLength: 256}
-    ArtifactPurge:
-      type: object
-      additionalProperties: false
-      required: [origin_id, condemnation_id, purged]
-      properties:
-        origin_id: {$ref: "#/components/schemas/OriginId"}
-        condemnation_id: {type: integer, format: int64, minimum: 1}
-        purged: {type: boolean}
     ArtifactQueryRequest:
       type: object
       additionalProperties: false
@@ -3669,10 +3620,27 @@ components:
           oneOf:
             - {$ref: "#/components/schemas/ArtifactKind"}
             - {type: "null"}
+    ArtifactReadyAnswer:
+      type: object
+      additionalProperties: false
+      required: [outcome, record]
+      properties:
+        outcome: {$ref: "#/components/schemas/ArtifactReadyOutcome"}
+        record:
+          description: The ready record; null with `stale_copies`.
+          oneOf:
+            - {$ref: "#/components/schemas/InternalArtifactRecord"}
+            - {type: "null"}
+        stale:
+          type: array
+          maxItems: 4096
+          description: With `stale_copies` only, the objects whose named copy a condemnation took. Nothing was written; the publication stores a new copy of each and of its root, and commits again. Empty where only the root's copy was taken.
+          items: {$ref: "#/components/schemas/OriginObjectName"}
+    ArtifactReadyOutcome: {type: string, enum: [ready, stale_copies]}
     ArtifactReadyRequest:
       type: object
       additionalProperties: false
-      required: [operation_id, manifest, manifest_digest, durable_locations, memory_chain, rootfs_chain, object_digests, vcpus, mem_mib, disk_mib]
+      required: [operation_id, manifest, manifest_digest, durable_locations, memory_chain, rootfs_chain, copies, object_digests, object_count, vcpus, mem_mib, disk_mib]
       properties:
         operation_id: {$ref: "#/components/schemas/OperationId"}
         manifest: {$ref: "#/components/schemas/ArtifactManifest"}
@@ -3693,12 +3661,18 @@ components:
         copies:
           type: array
           maxItems: 4096
-          description: The copy of each object the publication stored or reused, as its root binds it; the store binds each, inserting a `present` row for a new one and refusing a reused one that is not `present`. Absent binds no copy.
+          description: The copy of each object the publication stored or reused, as its root binds it, exactly the objects of `object_digests`. The store binds each; a new one gets its row, and one that is not `present` refuses the transition.
           items: {$ref: "#/components/schemas/ObjectCopyRef"}
         object_digests:
           type: array
+          maxItems: 4096
           uniqueItems: true
           items: {$ref: "#/components/schemas/OriginObjectName"}
+        object_count:
+          description: The objects the publication encoded; a list that names another number is refused.
+          type: integer
+          format: int64
+          minimum: 1
         vcpus: {type: [integer, "null"], format: int32, minimum: 1}
         mem_mib: {type: [integer, "null"], format: int64, minimum: 1}
         disk_mib: {type: [integer, "null"], format: int64, minimum: 1}
@@ -3789,7 +3763,7 @@ components:
     Condemnation:
       type: object
       additionalProperties: false
-      required: [origin_id, condemnation_id, fence, holder, mode, state, listed_at, candidates, doomed, acknowledged, artifacts, deleted, created_at, decided_at, purged_at]
+      required: [origin_id, condemnation_id, fence, holder, mode, state, listed_at, deleted_before, candidates, candidate_count, doomed, doomed_count, acknowledged, artifacts, deleted, created_at, decided_at, purged_at]
       properties:
         origin_id: {$ref: "#/components/schemas/OriginId"}
         condemnation_id: {type: integer, format: int64, minimum: 1}
@@ -3798,14 +3772,20 @@ components:
         mode: {$ref: "#/components/schemas/CondemnationMode"}
         state: {$ref: "#/components/schemas/CondemnationState"}
         listed_at: {type: integer, format: int64}
+        deleted_before:
+          description: A record released at or after this time still reaches its objects, on the store's clock.
+          type: integer
+          format: int64
         candidates:
           type: array
-          uniqueItems: true
-          items: {$ref: "#/components/schemas/OriginObjectKey"}
+          description: What the condemnation takes, in the order of its keys. One that ended with nothing deleted may name none; its count stays.
+          items: {$ref: "#/components/schemas/CondemnedObject"}
+        candidate_count: {type: integer, format: int64, minimum: 0}
         doomed:
           type: array
           uniqueItems: true
           items: {$ref: "#/components/schemas/OriginObjectKey"}
+        doomed_count: {type: integer, format: int64, minimum: 0}
         acknowledged:
           type: array
           items: {$ref: "#/components/schemas/NodeInstanceKey"}
@@ -3834,11 +3814,30 @@ components:
     CondemnationList:
       type: object
       additionalProperties: false
-      required: [condemnations]
+      required: [condemnations, released]
       properties:
         condemnations:
           type: array
           items: {$ref: "#/components/schemas/Condemnation"}
+        released:
+          description: The released records of the origin that a condemnation recorded now would take, counted up to the most one takes.
+          type: integer
+          format: int64
+          minimum: 0
+    CondemnedObject:
+      type: object
+      additionalProperties: false
+      description: An object and the physical copies of it that a listing took. A delete takes no other copy.
+      required: [key, copies]
+      properties:
+        key: {$ref: "#/components/schemas/OriginObjectKey"}
+        copies:
+          type: array
+          minItems: 1
+          maxItems: 256
+          uniqueItems: true
+          items: {$ref: "#/components/schemas/CopyId"}
+    CopyId: {type: string, pattern: "^[0-9a-f]{32}$", description: "One upload of an object: the suffix of its key on the origin."}
     CondemnationMode: {type: string, enum: [dry_run, observe, enforce]}
     CondemnationPurgeRequest:
       type: object
@@ -3851,18 +3850,17 @@ components:
     CondemnationRecordRequest:
       type: object
       additionalProperties: false
-      required: [holder, fence, mode, listed_at, deleted_before, candidates]
+      required: [holder, fence, mode, listed_at, candidates]
       properties:
         holder: {type: string}
         fence: {type: integer, format: int64, minimum: 1}
         mode: {$ref: "#/components/schemas/CondemnationMode"}
         listed_at: {type: integer, format: int64}
-        deleted_before: {type: integer, format: int64}
         candidates:
           type: array
-          uniqueItems: true
           maxItems: 50000
-          items: {$ref: "#/components/schemas/OriginObjectKey"}
+          description: Each object once, in the order of its key.
+          items: {$ref: "#/components/schemas/CondemnedObject"}
     CondemnationState: {type: string, enum: [recorded, decided, purged]}
     ConfirmAnchorCommand:
       type: object
@@ -4489,7 +4487,7 @@ components:
     InternalArtifactRecord:
       type: object
       additionalProperties: false
-      required: [artifact_id, tenant_id, created_by, kind, state, manifest, manifest_digest, compatibility_fingerprint, cpu_template, restore_format, agent_wire, memory_base, boot_fingerprint, vcpus, mem_mib, disk_mib, parent_id, refcount, durable_locations, memory_chain, rootfs_chain, object_digests, grants, operation_id, origin, recovery, ready_revision, deleted_at, purges, created_at, updated_at]
+      required: [artifact_id, tenant_id, created_by, kind, state, manifest, manifest_digest, compatibility_fingerprint, cpu_template, restore_format, agent_wire, memory_base, boot_fingerprint, vcpus, mem_mib, disk_mib, parent_id, refcount, durable_locations, memory_chain, rootfs_chain, object_digests, grants, operation_id, origin, recovery, ready_revision, deleted_at, created_at, updated_at]
       properties:
         artifact_id: {$ref: "#/components/schemas/ArtifactId"}
         tenant_id: {$ref: "#/components/schemas/TenantId"}
@@ -4567,9 +4565,6 @@ components:
             - {type: "null"}
         ready_revision: {type: [integer, "null"], format: int64, minimum: 1}
         deleted_at: {type: [integer, "null"], format: int64}
-        purges:
-          type: array
-          items: {$ref: "#/components/schemas/ArtifactPurge"}
         created_at: {type: integer, format: int64}
         updated_at: {type: integer, format: int64}
     InternalError:
@@ -5149,9 +5144,8 @@ components:
         mode: {$ref: "#/components/schemas/CondemnationMode"}
         candidates:
           type: array
-          uniqueItems: true
           maxItems: 50000
-          items: {$ref: "#/components/schemas/OriginObjectKey"}
+          items: {$ref: "#/components/schemas/CondemnedObject"}
     NodeCondemnationAck:
       type: object
       additionalProperties: false
@@ -5671,10 +5665,15 @@ components:
       properties:
         operation_id: {$ref: "#/components/schemas/OperationId"}
         fence: {type: integer, format: int64, minimum: 0}
+        stale:
+          type: array
+          maxItems: 4096
+          description: Objects of the published artifact whose copy the store refused as condemned; the node stores a new copy of each and publishes the artifact again.
+          items: {$ref: "#/components/schemas/OriginObjectName"}
     NodePublicationStatus:
       type: object
       additionalProperties: false
-      required: [artifact_id, operation_id, manifest, manifest_digest, fence, phase, vcpus, mem_mib, disk_mib, durable_location, memory_chain, rootfs_chain, object_digests, failure]
+      required: [artifact_id, operation_id, manifest, manifest_digest, fence, phase, vcpus, mem_mib, disk_mib, durable_location, memory_chain, rootfs_chain, object_digests, object_count, failure]
       properties:
         artifact_id: {$ref: "#/components/schemas/ArtifactId"}
         operation_id: {$ref: "#/components/schemas/OperationId"}
@@ -5703,12 +5702,17 @@ components:
         copies:
           type: array
           maxItems: 4096
-          description: The copy of each object the publication stored or reused, as its root binds it; the store binds each, inserting a `present` row for a new one and refusing a reused one that is not `present`. Absent binds no copy.
+          description: The copy of each object the publication stored or reused, as its root binds it. Absent where the root is not stored yet.
           items: {$ref: "#/components/schemas/ObjectCopyRef"}
         object_digests:
           type: array
           uniqueItems: true
           items: {$ref: "#/components/schemas/OriginObjectName"}
+        object_count:
+          description: The objects the publication encoded; null until it has.
+          type: [integer, "null"]
+          format: int64
+          minimum: 1
         failure:
           oneOf:
             - {$ref: "#/components/schemas/NodePublicationFailure"}
@@ -6311,7 +6315,12 @@ components:
         state: {$ref: "#/components/schemas/NodeToolkitBuildState"}
         digest: {$ref: "#/components/schemas/NodeImageDigest"}
         size_bytes: {type: integer, format: int64, minimum: 1}
-        origin: {type: string, minLength: 1, maxLength: 256}
+        origin_id: {$ref: "#/components/schemas/OriginId"}
+        origin:
+          description: The key of the copy the build stored (`objects/<digest>.<copy>`), beside the origin that holds it.
+          type: string
+          minLength: 1
+          maxLength: 256
         error: {type: string, maxLength: 4096}
     NodeToolkitBuildRequest:
       type: object
@@ -6620,7 +6629,7 @@ components:
       required: [name, copy]
       properties:
         name: {$ref: "#/components/schemas/OriginObjectName"}
-        copy: {type: string, pattern: "^[0-9a-f]{32}$"}
+        copy: {$ref: "#/components/schemas/CopyId"}
         new: {type: boolean}
     ParentContinuation: {type: string, enum: [continued, replaced]}
     PauseKind: {type: string, enum: [memory, filesystem_only]}
@@ -6958,7 +6967,12 @@ components:
       required: [outcome]
       properties:
         outcome: {$ref: "#/components/schemas/ReplicaCommitOutcome"}
-    ReplicaCommitOutcome: {type: string, enum: [committed, stale, pending, superseded, deleted]}
+        stale:
+          type: array
+          maxItems: 4096
+          description: With `stale_copies` only, the objects whose named copy a condemnation took. Nothing was written; the publication stores a new copy of each and of its root, and commits again. Empty where only the root's copy was taken.
+          items: {$ref: "#/components/schemas/OriginObjectName"}
+    ReplicaCommitOutcome: {type: string, enum: [committed, stale, pending, superseded, deleted, stale_copies]}
     ReplicaCommitRequest:
       type: object
       additionalProperties: false
@@ -7411,13 +7425,6 @@ components:
       properties:
         caller: {$ref: "#/components/schemas/NodeInstanceKey"}
         commit: {$ref: "#/components/schemas/ArchiveCommitRequest"}
-    StoreArtifactIndex:
-      type: object
-      additionalProperties: false
-      required: [caller, index]
-      properties:
-        caller: {$ref: "#/components/schemas/NodeInstanceKey"}
-        index: {$ref: "#/components/schemas/ArtifactIndexRequest"}
     StoreDistributedTemplates:
       type: object
       additionalProperties: false
@@ -7525,7 +7532,7 @@ components:
     StoreTemplateRegistration:
       type: object
       additionalProperties: false
-      required: [artifact_id, owner, name, created_by, backend, manifest_digest, origin, durable_location, object_digests, virtual_size, runtime]
+      required: [artifact_id, owner, name, created_by, backend, manifest_digest, origin, durable_location, object_digests, copies, virtual_size, runtime]
       properties:
         runtime: {type: object, additionalProperties: true}
         artifact_id: {$ref: "#/components/schemas/ArtifactId"}
@@ -7544,7 +7551,7 @@ components:
         copies:
           type: array
           maxItems: 4096
-          description: The copy of each object the manifests name, as the operator's tool uploaded it; the store binds each, inserting a `present` row for a new one and refusing a reused one that is not `present`. Absent binds no copy.
+          description: The copy of each object the manifests name, as the operator's tool uploaded it, exactly the objects of `object_digests`. The store binds each; a new one gets its row, and one that is not `present` refuses the registration.
           items: {$ref: "#/components/schemas/ObjectCopyRef"}
         lower_manifests:
           type: array
@@ -8002,12 +8009,17 @@ components:
     ToolkitReadyRequest:
       type: object
       additionalProperties: false
-      required: [operation_id, digest, size_bytes, origin]
+      required: [operation_id, digest, size_bytes, origin_id, origin]
       properties:
         operation_id: {$ref: "#/components/schemas/OperationId"}
         digest: {$ref: "#/components/schemas/NodeImageDigest"}
         size_bytes: {type: integer, format: int64, minimum: 1}
-        origin: {type: string, minLength: 1, maxLength: 256}
+        origin_id: {$ref: "#/components/schemas/OriginId"}
+        origin:
+          description: The key of the copy the build stored (`objects/<digest>.<copy>`).
+          type: string
+          minLength: 1
+          maxLength: 256
     ToolkitStage:
       type: object
       additionalProperties: false
@@ -8068,6 +8080,7 @@ components:
       additionalProperties: false
       required: [images]
       properties:
+        origin_id: {$ref: "#/components/schemas/OriginId"}
         images:
           type: array
           minItems: 1
