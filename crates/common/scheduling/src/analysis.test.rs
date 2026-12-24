@@ -191,7 +191,19 @@ fn each_static_check_takes_a_node_out() {
     let context = Context::new();
     let cases: Vec<(Change, Infeasibility)> = vec![
         (
+            Box::new(|node, _| (node.live, node.placeable) = (false, false)),
+            Infeasibility::NotPlaceable,
+        ),
+        // One that drains takes creates again, and only those it could take.
+        (
             Box::new(|node, _| node.placeable = false),
+            Infeasibility::Draining,
+        ),
+        (
+            Box::new(|node, demand| {
+                node.placeable = false;
+                demand.request = vector(&[("vcpu", 200_000)]);
+            }),
             Infeasibility::NotPlaceable,
         ),
         (
@@ -686,16 +698,18 @@ fn a_walk_with_no_candidate_decides_what_the_create_does() {
         ),
         Selection::Unsupported
     );
-    assert_eq!(
-        finish(
-            vec![
-                Assessment::Infeasible(Infeasibility::Constraint),
-                Assessment::Infeasible(Infeasibility::WithdrawnBackend)
-            ],
-            AttemptSummary::default()
-        ),
-        Selection::Requeue
-    );
+    for returns in [Infeasibility::WithdrawnBackend, Infeasibility::Draining] {
+        assert_eq!(
+            finish(
+                vec![
+                    Assessment::Infeasible(Infeasibility::Constraint),
+                    Assessment::Infeasible(returns)
+                ],
+                AttemptSummary::default()
+            ),
+            Selection::Requeue
+        );
+    }
     assert_eq!(
         finish(
             vec![

@@ -398,8 +398,10 @@ pub struct NodeContext<'a> {
 /// Why a node cannot take a create.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Infeasibility {
-    /// Not live, opened, fresh and open.
+    /// Not live, opened, fresh and open, and no node that would take it again.
     NotPlaceable,
+    /// It drains and would take the create if it did not: drains end.
+    Draining,
     /// Another domain.
     OtherDomain,
     /// The create is pinned elsewhere.
@@ -653,6 +655,32 @@ fn bucket_of(use_ppm: u64) -> u32 {
     u32::try_from(bucket.min(FILL_BUCKETS)).unwrap_or(FILL_BUCKETS as u32)
 }
 
+/// Why a node could not take a create if it were open and empty; `None` where it could.
+fn unfit(
+    node: &NodeSnapshot,
+    context: &NodeContext<'_>,
+    demand: &CreateDemand<'_>,
+) -> Option<Infeasibility> {
+    if node.traits.domain != *demand.domain {
+        return Some(Infeasibility::OtherDomain);
+    }
+    if let Some(unmet) = unmet_constraint(node, demand.constraints, demand.template_key) {
+        return Some(unmet.into());
+    }
+    let mut query = demand.refusal;
+    query.holds_image = node.holds_image(demand.constraints.memory_image.as_ref());
+    if context
+        .refusals
+        .excludes(&query, &node.revisions(), context.now)
+    {
+        return Some(Infeasibility::Refused);
+    }
+    if !catalog_agrees(&node.traits.catalog, demand.meanings) {
+        return Some(Infeasibility::Catalog);
+    }
+    (!demand.request.fits_in(&node.allocatable)).then_some(Infeasibility::TooSmall)
+}
+
 /// Assesses one node for one create.
 pub fn assess(
     node: &NodeSnapshot,
@@ -661,26 +689,17 @@ pub fn assess(
     settings: &PlacementSettings,
 ) -> Assessment {
     if !node.placeable {
-        return Assessment::Infeasible(Infeasibility::NotPlaceable);
+        let returns = node.live && unfit(node, context, demand).is_none();
+        return Assessment::Infeasible(if returns {
+            Infeasibility::Draining
+        } else {
+            Infeasibility::NotPlaceable
+        });
     }
-    if node.traits.domain != *demand.domain {
-        return Assessment::Infeasible(Infeasibility::OtherDomain);
-    }
-    if let Some(unmet) = unmet_constraint(node, demand.constraints, demand.template_key) {
-        return Assessment::Infeasible(unmet.into());
+    if let Some(why) = unfit(node, context, demand) {
+        return Assessment::Infeasible(why);
     }
     let revisions = node.revisions();
-    let mut query = demand.refusal;
-    query.holds_image = node.holds_image(demand.constraints.memory_image.as_ref());
-    if context.refusals.excludes(&query, &revisions, context.now) {
-        return Assessment::Infeasible(Infeasibility::Refused);
-    }
-    if !catalog_agrees(&node.traits.catalog, demand.meanings) {
-        return Assessment::Infeasible(Infeasibility::Catalog);
-    }
-    if !demand.request.fits_in(&node.allocatable) {
-        return Assessment::Infeasible(Infeasibility::TooSmall);
-    }
     let room_now = demand.request.fits_in_less(&node.free, context.claims);
     let standing = if context.tried {
         Standing::Tried
@@ -808,7 +827,7 @@ pub struct Selector {
     feasible_seen: usize,
     shut_seen: usize,
     placeable_seen: usize,
-    withdrawn_seen: usize,
+    returning_seen: usize,
 }
 
 /// What a create does after its walk.
@@ -824,8 +843,8 @@ pub enum Selection {
     },
     /// No node can ever take it: it ends `unsupported`.
     Unsupported,
-    /// No active node is in view, or a node withdrew a backend it needs: it returns to the
-    /// queue.
+    /// No active node is in view, or a node that could take it drains or withdrew a backend it
+    /// needs: it returns to the queue.
     Requeue,
     /// Every feasible node is tripped with its trial out: it waits for a trial to end.
     AwaitingTrial,
@@ -846,8 +865,11 @@ impl Selector {
                 if why != Infeasibility::NotPlaceable {
                     self.placeable_seen += 1;
                 }
-                if why == Infeasibility::WithdrawnBackend {
-                    self.withdrawn_seen += 1;
+                if matches!(
+                    why,
+                    Infeasibility::Draining | Infeasibility::WithdrawnBackend
+                ) {
+                    self.returning_seen += 1;
                 }
             }
             Assessment::Feasible(standing, score) => {
@@ -891,7 +913,7 @@ impl Selector {
             };
         }
         if self.feasible_seen == 0 {
-            return if self.placeable_seen == 0 || self.withdrawn_seen > 0 {
+            return if self.placeable_seen == 0 || self.returning_seen > 0 {
                 Selection::Requeue
             } else {
                 Selection::Unsupported

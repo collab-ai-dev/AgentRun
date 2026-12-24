@@ -197,13 +197,14 @@ memory or a held memory image, root realization, agent wire major, required capa
 the operation carries; its catalog agrees with the operation's meanings; its allocatable holds the request and it has not refused the shape as infeasible; the operation
 has not tried it (a tried node counts as feasible but is no candidate); and it is not taking trials only, or its trial is free. A feasible node is **immediate** when its
 free room, less this replica's in-flight claims, holds the request, each provider's limit holds the start's mounts, and it is not **quiet**. The selector keeps the best eight of each set. Where no node
-is feasible the create ends `unsupported_combination`, unless one only withdrew the memory backend, the root realization or the mount provider it needs while that process is down: then it waits.
+is feasible the create ends `unsupported_combination`, unless a live one that could take it drains, or one only withdrew the memory backend, the root realization or the mount provider it needs while that
+process is down: then it waits.
 
 A live node is quiet once its beat is half a beat overdue (7.5 s after its last frame at the default), until it speaks. It may be late or gone, and a create sent to a node that is gone stays in doubt until the node is
 judged lost, 15 s after its last frame. So a quiet node gets no direct create and serves no take: it is a candidate for wait tickets, which leave no doubt, and ranks behind the nodes that speak. It still counts in
 fairness, quota and headroom. Without this, creates that a lost node had left went to the next lost node: with 20 % of 500 nodes silent at once, 21 of 150,000 creates ended `outcome_ambiguous`, and none with it.
 
-With no feasible node the operation ends `unsupported`, or is requeued when no active node is in view or a node withdrew the needed backend while its remote process is down;
+With no feasible node the operation ends `unsupported`, or is requeued when no active node is in view, a node that could take it drains, or one withdrew the needed backend while its remote process is down;
 with a feasible node whose trial is out it waits as `awaiting_trial`; when every feasible node was tried it ends unplaced: `outcome_ambiguous` when an attempt may be
 unanswered, `host_faults` when an admitted attempt failed, else by the **heaviest refusal** it met: an ordinary one (no room, busy, draining, unfit) makes it `no_capacity`, a fault `host_faults`,
 a snapshot that is not ready `snapshot_not_ready`, and one that read the create as another sender's or another request's `internal`. So one full node among nodes that lack the snapshot leaves the

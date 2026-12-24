@@ -475,6 +475,23 @@ async fn a_node_that_leaves_the_membership_is_detached() {
 }
 
 #[tokio::test]
+async fn a_node_that_is_reached_elsewhere_now_is_dialled_there() {
+    let cell = cell(&[("node-a", 0)], settings()).await;
+    let node = &cell.nodes[0];
+    let hellos = || node.seen(|seen| seen.hellos.len());
+    // The same address again changes nothing.
+    cell.membership.set(&[node.key()]);
+    cell.worker.supervise_now();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(hellos(), 1);
+    let elsewhere = "elsewhere:7443".to_owned();
+    cell.membership.set_addressed(&[(node.key(), elsewhere)]);
+    cell.worker.supervise_now();
+    eventually(|| hellos() == 2 && cell.worker.is_ready()).await;
+    assert!(cell.worker.place(request(1, 64)).await.is_ok());
+}
+
+#[tokio::test]
 async fn a_replica_that_starts_dials_a_bounded_number_at_once_and_the_unreachable_seldom() {
     let dialer = FakeDialer::default();
     let membership = Arc::new(FakeMembership::default());

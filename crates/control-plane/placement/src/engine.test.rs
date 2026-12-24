@@ -4172,7 +4172,72 @@ fn a_round_reads_no_create_that_ended() {
         assert!(harness.round(now).is_empty());
     }));
     assert!(
-        round < once,
+        round * 5 < once,
         "a round took {round:?}, reading them {once:?}"
     );
+}
+
+/// The drain ends: a create told that no node can ever hold it would not come back for that.
+#[test]
+fn a_create_only_a_draining_node_can_hold_waits_for_the_drain_to_end() {
+    // The others hold it together and none of them alone.
+    let mut harness = Harness::direct(6);
+    let nodes: Vec<NodeKey> = harness.view.attached().cloned().collect();
+    let mut large = testkit::inventory(nodes[0].node_id.as_str(), 1);
+    large.inventory_revision = 2;
+    for entry in &mut large.allocatable.as_mut().unwrap().entries {
+        if entry.name == "memory" {
+            entry.quantity = 1_024;
+        }
+    }
+    let drains = |harness: &mut Harness, seq, draining, now| {
+        let mut report = testkit::committed_report(seq, seq, 0);
+        report.host = Some(testkit::host(draining));
+        let state = FactPayload::state(report);
+        harness.view.apply(&nodes[0], &state, UnixMs(now)).unwrap();
+    };
+    harness
+        .view
+        .apply(&nodes[0], &FactPayload::inventory(large), UnixMs(1))
+        .unwrap();
+    drains(&mut harness, 2, true, 1);
+    harness.engine.submit(request(1, 1_000), UnixMs(5)).unwrap();
+    for now in [10, 200, 1_000] {
+        let effects = harness.round(now);
+        assert!(effects.is_empty(), "{effects:?}");
+    }
+    drains(&mut harness, 3, false, 1_100);
+    assert_eq!(try_create(&harness.round(1_110)).2, nodes[0]);
+}
+
+/// A create that waits for the one trial of a node goes on as the trial ends, not at the next tick.
+#[test]
+fn the_end_of_a_trial_wakes_a_round() {
+    let mut harness = Harness::direct(1);
+    let node = testkit::key("node-0", 1);
+    for _ in 0..2 {
+        harness
+            .board
+            .weigh(&node, Answer::NoAnswer, &[], 0, UnixMs(1));
+    }
+    let (op, dispatch, _) = harness.sends(1, 10);
+    harness.engine.submit(request(2, 64), UnixMs(11)).unwrap();
+    assert!(sends_nothing(&harness.round(20)));
+    harness.engine.take_wake();
+    let ready = accepted(op, true, 1);
+    harness.result(answered(op, dispatch, node.clone(), ready), 30);
+    assert!(harness.engine.take_wake());
+    assert_eq!(try_create(&harness.round(31)).0, operation(2));
+}
+
+/// The time in the queue is told of each stay there: a node that is slow to refuse would look like
+/// a queue that is slow to grant.
+#[test]
+fn a_create_s_time_in_the_queue_starts_anew_when_it_returns() {
+    let mut harness = Harness::direct(2);
+    let (op, dispatch, node) = harness.sends(1, 10);
+    assert_eq!(harness.engine.operations[&op].queued_at, UnixMs(10));
+    let refusal = rejected(op, RejectionCode::CapacityUnavailable);
+    harness.result(answered(op, dispatch, node, refusal), 4_000);
+    assert_eq!(harness.engine.operations[&op].queued_at, UnixMs(4_000));
 }
