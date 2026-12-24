@@ -395,7 +395,9 @@ fn sizes_now(cell: &Cell, plan: &Plan) -> Result<BTreeMap<String, (Rule, f64)>, 
         let open = open.count() as f64;
         sizes.insert("open descriptors".to_owned(), (Rule::Share(0.10), open));
     }
-    sizes.insert("VMMs".to_owned(), (slack, cell.live_vmms() as f64));
+    // A sandbox whose caller left lives on for its `LEFT_TTL_SECS`, and a fork has four children:
+    // the VMMs of a short run breathe by as many. None may be left at the end.
+    sizes.insert("VMMs".to_owned(), (of_a_node, cell.live_vmms() as f64));
     Ok(sizes)
 }
 

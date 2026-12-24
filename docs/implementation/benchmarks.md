@@ -425,7 +425,7 @@ store in one process, so it runs without KVM.
 Every gauge that counts something, the rows of every table, open descriptors, VMMs and resident memory are sampled, and a line through
 the samples after the warm-up judges each (the median of the slopes between them, so that one late sample moves nothing). Memory may
 end at most 2 % above where its line starts, and descriptors 10 %. No count may grow; one of a node may move by half the population, since the
-scheduler divides that anew all the time. A table that keeps a sandbox after its end until the
+scheduler divides that anew all the time, and so may the VMMs, since a fork adds four and a sandbox whose caller left lives on for 15 s. A table that keeps a sandbox after its end until the
 collector prunes it is reported and not judged. Then the load ends, and within 120 s nothing may be left of it.
 
 `agentrun-bench --level churn` is the same for one node with guests that are real: `--population` slots, each guest kept 10 to 15 s, 600 s for its
