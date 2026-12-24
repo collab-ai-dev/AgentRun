@@ -569,3 +569,91 @@ async fn an_object_of_another_tenant_is_named_by_who_shows_its_bytes() {
     let made = h.post(TEMPLATES, API, next).await;
     assert_eq!(made.expect(201)["version"], 2);
 }
+
+/// The properties called `name` in both contracts, each with the lines that follow it.
+fn properties(name: &str) -> Vec<Vec<&'static str>> {
+    let mut found = Vec::new();
+    for contract in [
+        include_str!("../../../../specs/openapi/internal.yaml"),
+        include_str!("../../../../specs/openapi/public.yaml"),
+    ] {
+        let lines: Vec<&str> = contract.lines().collect();
+        let of = |at: usize| lines[at..].iter().take(4).copied().collect();
+        let named = |at: &usize| lines[*at].trim_end() == format!("        {name}:");
+        found.extend((0..lines.len()).filter(named).map(of));
+    }
+    found
+}
+
+/// A list that a contract cuts shorter than the store keeps it is an answer nobody can read.
+#[test]
+fn every_list_of_startup_checkpoints_has_the_store_s_bound() {
+    let bound = format!("          maxItems: {}", templates::STARTUPS_MAX);
+    for (name, places) in [("startups", 3), ("startup_artifacts", 1)] {
+        let lists = properties(name);
+        assert_eq!(lists.len(), places, "{name}");
+        for list in lists {
+            assert!(list.contains(&bound.as_str()), "{list:?}");
+        }
+    }
+}
+
+/// The policy snapshot answers each profile with what its tenant may read, or with nothing.
+#[tokio::test]
+async fn a_profile_s_row_has_a_whole_record_or_none() {
+    let h = Harness::new();
+    let t = tenant(&h, "acme").await;
+    let other = tenant(&h, "other").await;
+    let first = template_artifact(&t, 1);
+    registered(&h, registration(&t, "base", &first, "o1")).await;
+    registered(
+        &h,
+        registration(&t, "base", &template_artifact(&t, 2), "o2"),
+    )
+    .await;
+    let checkpoint = prepared(&h, &t, &first, 71).await;
+    let theirs = template_artifact(&other, 3);
+    registered(&h, registration(&other, "hidden", &theirs, "o3")).await;
+    prepared(&h, &other, &theirs, 72).await;
+    for (id, source) in [
+        (
+            "a",
+            json!({"kind": "boot", "template": format!("{t}/base@2")}),
+        ),
+        (
+            "b",
+            json!({"kind": "restore", "template": format!("{t}/base")}),
+        ),
+        (
+            "c",
+            json!({"kind": "restore", "template": format!("{other}/hidden")}),
+        ),
+    ] {
+        let body = json!({"source": source, "count": 1, "budget": 1_000});
+        h.put(
+            &format!("/internal/v1/tenants/{t}/warm-profiles/{id}"),
+            API,
+            body,
+        )
+        .await
+        .expect(200);
+    }
+    let snapshot = h.get("/internal/v1/tenants/policies/snapshot", API).await;
+    let rows = snapshot.expect(200)["warm_templates"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    let row = |template: String| rows.iter().find(|r| r["template"] == template).unwrap();
+
+    let boot = row(format!("{t}/base@2"));
+    assert_eq!(boot["kind"], "latest");
+    assert_eq!(boot["record"]["version"], 2);
+    let restore = row(format!("{t}/base"));
+    assert_eq!(restore["kind"], "ready_snapshot");
+    assert_eq!(restore["record"]["version"], 1);
+    let startups = restore["record"]["startups"].as_array().unwrap();
+    let artifacts = restore["record"]["startup_artifacts"].as_array().unwrap();
+    assert_eq!((startups.len(), artifacts.len()), (1, 1));
+    assert_eq!(startups[0]["artifact_id"], checkpoint);
+    assert_eq!(artifacts[0]["artifact_id"], checkpoint);
+    let hidden = row(format!("{other}/hidden"));
+    assert!(hidden["record"].is_null(), "{hidden}");
+}

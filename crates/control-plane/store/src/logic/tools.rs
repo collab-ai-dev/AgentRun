@@ -8,6 +8,7 @@ use agentrun_internal_api::models::{
 };
 
 use super::from_json;
+use super::toolkits::text_of;
 use crate::backend::{Cond, Lock, Select, Tx, Value};
 use crate::error::{Refusal, Result, refuse, tell};
 use crate::schema::Table;
@@ -243,8 +244,10 @@ fn kernel(
         None => refuse(
             Refusal::LifecycleConflict,
             format!(
-                "tools release {} has no kernel for the backend and the guest's architecture",
-                release.name
+                "tools release {} has no kernel for the backend {} on {}",
+                release.name,
+                text_of(&backend),
+                text_of(&architecture)
             ),
         ),
     }

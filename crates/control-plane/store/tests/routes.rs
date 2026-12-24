@@ -2190,6 +2190,11 @@ async fn a_template_audience_follows_the_owner_sharing_policy() {
     h.post("/internal/v1/templates", API, granted.clone())
         .await
         .refused(403, "forbidden");
+    let published_id = template_artifact(&t, 9).replacen("art1-", "art1-pub-", 1);
+    let public = registration(&t, "public", &published_id, "o1");
+    h.post("/internal/v1/templates", API, public.clone())
+        .await
+        .refused(403, "forbidden");
     h.post(
         "/internal/v1/tenants/policies",
         API,
@@ -2207,19 +2212,20 @@ async fn a_template_audience_follows_the_owner_sharing_policy() {
         )
         .await;
     assert_eq!(read.expect(200)["version"], 1);
-    let published_id = format!(
-        "art1-pub-{t}-{}",
-        agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(
-            0x0190_0000_0000_7000_8000_0000_0000_0009
-        ))
-    );
-    h.post(
-        "/internal/v1/templates",
-        API,
-        registration(&t, "public", &published_id, "o1"),
-    )
-    .await
-    .refused(403, "forbidden");
+    // A tenant that it does not name is told what it would be of a name that nobody holds.
+    let stranger = tenant(&h, "stranger").await;
+    let read = async |name: &str| {
+        let path = format!("/internal/v1/templates/{t}/{name}?reader={stranger}");
+        h.get(&path, API).await
+    };
+    let (theirs, none) = (read("shared").await, read("unheard").await);
+    theirs.refused(404, "not_found");
+    none.refused(404, "not_found");
+    let said = |reply: &Reply| reply.body["message"].as_str().unwrap().to_owned();
+    assert_eq!(said(&theirs).replace("shared", "unheard"), said(&none));
+    h.post("/internal/v1/templates", API, public.clone())
+        .await
+        .refused(403, "forbidden");
     h.post(
         "/internal/v1/tenants/policies",
         API,
@@ -2227,21 +2233,16 @@ async fn a_template_audience_follows_the_owner_sharing_policy() {
     )
     .await
     .expect(200);
-    h.post(
-        "/internal/v1/templates",
-        API,
-        registration(&t, "public", &published_id, "o1"),
-    )
-    .await
-    .expect(201);
-    let stranger = tenant(&h, "stranger").await;
-    let read = h
-        .get(
-            &format!("/internal/v1/templates/{t}/public?reader={stranger}"),
-            API,
-        )
-        .await;
-    assert_eq!(read.expect(200)["name"], "public");
+    h.post("/internal/v1/templates", API, public)
+        .await
+        .expect(201);
+    assert_eq!(read("public").await.expect(200)["name"], "public");
+    // Who may publish may also name its readers.
+    let mut named = registration(&t, "named", &template_artifact(&t, 2), "o1");
+    named["grants"] = json!([reader]);
+    h.post("/internal/v1/templates", API, named)
+        .await
+        .expect(201);
     let mut both = registration(
         &t,
         "both",

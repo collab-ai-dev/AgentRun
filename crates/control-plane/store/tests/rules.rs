@@ -1180,3 +1180,45 @@ async fn a_cell_s_tenure_and_an_origin_s_are_told_apart_by_their_names() {
         claim(name, ADMIN).await.refused(403, "forbidden");
     }
 }
+
+// ---- a recovery checkpoint's binding
+
+#[tokio::test]
+async fn a_commit_names_the_checkpoint_that_its_binding_derives() {
+    let h = Harness::new();
+    let a = node("node-a", 1);
+    register(&h, &a, "tagaaaaa").await;
+    let id = sandbox("tagaaaaa", 1);
+    let commit = Commit::new(&id, 0, 1);
+    let changed = |change: &dyn Fn(&mut Value)| {
+        let mut body = commit.body(&a);
+        change(&mut body["commit"]);
+        body
+    };
+    // Its own ID says "of the nil operation": only that the operation is nil is wrong with it.
+    let mut nil = Commit::new(&id, 0, 1);
+    nil.pause = agentrun_identity::Uuid::from_bytes([0; 16]);
+    let other = Commit::new(&id, 1, 1).artifact_id();
+    for (what, body) in [
+        (
+            "another ID",
+            changed(&|c| c["artifact"]["artifact_id"] = json!(other)),
+        ),
+        (
+            "no sandbox ID",
+            changed(&|c| c["sandbox_id"] = json!("ar1-x")),
+        ),
+        ("a leading zero", changed(&|c| c["tenancy"] = json!("00"))),
+        ("a sign", changed(&|c| c["tenancy"] = json!("-1"))),
+        ("no tenancy", changed(&|c| c["tenancy"] = json!(""))),
+        ("the nil operation", nil.body(&a)),
+    ] {
+        let reply = h.post("/internal/v1/archives/commits", API, body).await;
+        assert_eq!(reply.status.as_u16(), 400, "{what}: {}", reply.body);
+        assert_eq!(reply.body["code"], "invalid_request", "{what}");
+    }
+    let good = h
+        .post("/internal/v1/archives/commits", API, commit.body(&a))
+        .await;
+    assert_eq!(good.expect(200)["outcome"], "committed");
+}

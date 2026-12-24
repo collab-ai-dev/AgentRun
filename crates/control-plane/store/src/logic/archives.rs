@@ -40,6 +40,13 @@ fn binding_artifact(
         Ok(s) => s,
         Err(e) => return refuse(Refusal::InvalidRequest, format!("sandbox ID: {e}")),
     };
+    // Whoever sends the default value would give all its pauses one checkpoint.
+    if pause == agentrun_identity::Uuid::from_bytes([0; 16]) {
+        return refuse(
+            Refusal::InvalidRequest,
+            "the pause operation is the nil UUID",
+        );
+    }
     let op = OperationId::from_uuid(pause);
     Ok(ArtifactId::archive(sandbox, u64::try_from(tenancy).unwrap_or(0), op).to_string())
 }

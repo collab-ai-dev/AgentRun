@@ -395,7 +395,8 @@ pub fn releases(tx: &mut dyn Tx) -> Result<ToolsReleases> {
     })
 }
 
-fn text_of<T: serde::Serialize>(value: &T) -> String {
+/// The text a value of an enumeration has in the contract.
+pub(super) fn text_of<T: serde::Serialize>(value: &T) -> String {
     serde_json::to_value(value)
         .ok()
         .and_then(|v| v.as_str().map(str::to_owned))
@@ -444,9 +445,13 @@ pub fn stage(tx: &mut dyn Tx, name: &str, request: &ToolsReleaseStage) -> Result
                 && text_of(&image.architecture) == text_of(&k.architecture)
                 && k.switcher_revision != Some(sentry)
             {
+                let switcher = (k.switcher_revision)
+                    .map_or_else(|| "none".to_owned(), |revision| revision.to_string());
                 return refuse(
                     Refusal::InvalidRequest,
-                    "a kernel's switcher revision is not its architecture's sentry revision",
+                    format!(
+                        "a kernel's switcher revision ({switcher}) is not its architecture's sentry revision ({sentry})"
+                    ),
                 );
             }
         }

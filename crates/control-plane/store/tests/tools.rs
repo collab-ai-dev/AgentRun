@@ -189,14 +189,48 @@ async fn a_sentry_start_takes_a_drive_with_a_sentry_and_its_kernel() {
         .refused(409, "lifecycle_conflict");
     // A release whose kernel switches for another sentry is not staged at all.
     let images = [sentried];
-    stage(&h, "r2", &images, &[kernel("x86_64", Some(23))])
-        .await
-        .refused(400, "invalid_request");
+    let unlike = stage(&h, "r2", &images, &[kernel("x86_64", Some(23))]).await;
+    unlike.refused(400, "invalid_request");
+    let said = unlike.body["message"].as_str().unwrap();
+    assert!(said.contains("(23)") && said.contains("(24)"), "{said}");
     active(&h, "r2", &images, &[kernel("x86_64", Some(24))]).await;
     let made = h.post(TEMPLATES, API, asked(1)).await;
     let pin = &made.expect(201)["tools"];
     assert_eq!(pin["image"]["sentry_revision"], 24);
     assert_eq!(pin["kernel"]["switcher_revision"], 24);
+    // A start that asks for no sentry takes the same release.
+    let mut plain = version(&t, 2, linux("x86_64"));
+    plain["start"] = start(false, false);
+    let made = h.post(TEMPLATES, API, plain).await;
+    assert_eq!(made.expect(201)["tools"]["release"], "r2");
+}
+
+#[tokio::test]
+async fn a_linux_version_pins_the_kernel_of_its_own_backend_or_is_refused() {
+    let h = Harness::new();
+    let t = tenant(&h, "acme").await;
+    let images = [image("linux", "x86_64", "plain")];
+    let firecracker = kernel("x86_64", None);
+    let mut cloud = kernel("x86_64", None);
+    cloud["backend"] = json!("cloud-hv");
+    cloud["digest"] = json!(digest("kernel-cloud-hv"));
+    let of = |n, backend: &str| {
+        let mut body = version(&t, n, linux("x86_64"));
+        body["backend"] = json!(backend);
+        body
+    };
+    active(&h, "r1", &images, std::slice::from_ref(&firecracker)).await;
+    let refused = h.post(TEMPLATES, API, of(1, "cloud-hv")).await;
+    refused.refused(409, "lifecycle_conflict");
+    let said = refused.body["message"].as_str().unwrap();
+    assert!(said.contains("r1") && said.contains("cloud-hv"), "{said}");
+    active(&h, "r2", &images, &[firecracker.clone(), cloud.clone()]).await;
+    for (n, backend, kernel) in [(2, "cloud-hv", &cloud), (3, "firecracker", &firecracker)] {
+        let made = h.post(TEMPLATES, API, of(n, backend)).await;
+        let pin = &made.expect(201)["tools"]["kernel"];
+        assert_eq!(pin["digest"], kernel["digest"], "{backend}");
+        assert_eq!(pin["backend"], backend);
+    }
 }
 
 #[tokio::test]
