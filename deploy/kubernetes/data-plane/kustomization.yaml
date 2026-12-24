@@ -1,5 +1,5 @@
-# The data plane: the public ingress (two replicas and a disruption budget), its configuration and
-# a Secret of its own.
+# The data plane: the public ingress and the desktop gateway, each with two replicas, a disruption
+# budget and its configuration.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 labels:
@@ -8,3 +8,4 @@ labels:
       app.kubernetes.io/component: data-plane
 resources:
   - ingress.yaml
+  - desktop-gateway.yaml

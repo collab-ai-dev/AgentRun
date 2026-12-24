@@ -2,6 +2,8 @@
 //! It is kept in a file with no durability barrier, so a restart routes by it before the first
 //! refresh; a file that cannot be read is passed over.
 
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -140,6 +142,8 @@ impl NodeTableFile {
         staging.push(".next");
         let staging = PathBuf::from(staging);
         std::fs::write(&staging, bytes)?;
+        // Addresses are no secret, and the desktop gateway of the host takes them from here.
+        std::fs::set_permissions(&staging, Permissions::from_mode(0o640))?;
         std::fs::rename(&staging, &self.path)
     }
 }

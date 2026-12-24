@@ -364,6 +364,7 @@ max_sandbox_connections = 1024
 handshake_timeout_ms = 5000
 response_header_timeout_ms = 30000
 stream_idle_timeout_secs = 610
+port_stream_idle_max_secs = 86400
 agent_silence_secs = 45
 forwarded_metadata_key_file = "/etc/agentrun/ingress-forwarding.key"
 forwarded_metadata_max_age_secs = 30

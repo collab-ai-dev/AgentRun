@@ -378,6 +378,8 @@ pub struct IngressSettings {
     pub response_header_timeout_ms: u64,
     /// An idle stream's bound, in seconds.
     pub stream_idle_timeout_secs: u64,
+    /// The most that the caller of a port stream may ask for instead, in seconds.
+    pub port_stream_idle_max_secs: u64,
     /// How long a silent agent is trusted, in seconds; at least twice the keepalive.
     pub agent_silence_secs: u64,
     /// The key of forwarded metadata.
@@ -401,6 +403,7 @@ impl Default for IngressSettings {
             handshake_timeout_ms: 5_000,
             response_header_timeout_ms: 30_000,
             stream_idle_timeout_secs: 610,
+            port_stream_idle_max_secs: 86_400,
             agent_silence_secs: 45,
             forwarded_metadata_key_file: PathBuf::from("/etc/agentrun/ingress-forwarding.key"),
             forwarded_metadata_max_age_secs: 30,
@@ -461,6 +464,11 @@ impl IngressSettings {
             "network.ingress.stream_idle_timeout_secs",
             self.stream_idle_timeout_secs,
             1,
+        );
+        check.at_least(
+            "network.ingress.port_stream_idle_max_secs",
+            self.port_stream_idle_max_secs,
+            self.stream_idle_timeout_secs,
         );
         check.at_least(
             "network.ingress.agent_silence_secs",

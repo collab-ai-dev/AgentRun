@@ -12,7 +12,7 @@ use crate::error::{Result, SettingSnafu};
 use crate::refusal::Refusal;
 
 /// The owner endpoints the operator configured: the only data-plane endpoints a browser may name.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct OwnerEndpoints(HashSet<Endpoint>);
 
 impl OwnerEndpoints {
@@ -45,11 +45,6 @@ impl OwnerEndpoints {
         self.0.get(&endpoint)
     }
 
-    /// Any one of the endpoints.
-    pub fn first(&self) -> Option<&Endpoint> {
-        self.0.iter().next()
-    }
-
     /// How many endpoints there are.
     pub fn len(&self) -> usize {
         self.0.len()
@@ -58,6 +53,12 @@ impl OwnerEndpoints {
     /// Whether there are none.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+}
+
+impl FromIterator<Endpoint> for OwnerEndpoints {
+    fn from_iter<I: IntoIterator<Item = Endpoint>>(endpoints: I) -> Self {
+        OwnerEndpoints(endpoints.into_iter().collect())
     }
 }
 

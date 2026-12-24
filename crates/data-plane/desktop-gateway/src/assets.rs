@@ -1,5 +1,10 @@
 //! The page's assets: loaded whole from one directory before the gateway serves, immutable after,
 //! served from the gateway's own origin with headers that keep the page to itself.
+//!
+//! The build of the page compresses its files: `client.wasm.br` and `client.wasm.gz` beside
+//! `client.wasm` are other forms of the one file, each with an entity tag of its own. A file whose
+//! name holds a part of its own digest (`client-0123456789ab.wasm`) never changes under that name,
+//! so a browser that has it asks for it no more.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -7,10 +12,10 @@ use std::path::{Path, PathBuf};
 use axum::body::{Body, Bytes};
 use axum::response::Response;
 use http::header::{
-    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, IF_NONE_MATCH, REFERRER_POLICY,
-    X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+    ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG,
+    IF_NONE_MATCH, REFERRER_POLICY, VARY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
-use http::{HeaderMap, HeaderValue, Method, StatusCode};
+use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use sha2::{Digest, Sha256};
 
 use crate::error::{AssetsSnafu, Result};
@@ -30,10 +35,49 @@ const INDEX: &str = "/index.html";
 /// The permissions the page never uses: no clipboard, camera, microphone or screen capture.
 const PERMISSIONS_POLICY: &str = "camera=(), microphone=(), clipboard-read=(), clipboard-write=(), display-capture=(), geolocation=(), usb=(), serial=(), hid=(), bluetooth=(), payment=()";
 
-struct Asset {
+/// The least digits of a digest that a file's name may hold.
+const MIN_DIGEST_DIGITS: usize = 12;
+
+/// The compressed forms, the one served first in front.
+const ENCODINGS: [(&str, &str); 2] = [("br", ".br"), ("gzip", ".gz")];
+
+/// One form of a file.
+struct Form {
     body: Bytes,
-    content_type: HeaderValue,
     etag: HeaderValue,
+}
+
+impl Form {
+    fn new(body: Vec<u8>, suffix: &str) -> Result<Self> {
+        let digest = hex(&Sha256::digest(&body)[..16]);
+        Ok(Form {
+            body: Bytes::from(body),
+            etag: header(&format!("\"{digest}{suffix}\""))?,
+        })
+    }
+}
+
+struct Asset {
+    content_type: HeaderValue,
+    /// Whether the name holds the digest of the bytes.
+    is_named_by_digest: bool,
+    plain: Form,
+    /// By the place in [`ENCODINGS`].
+    compressed: [Option<Form>; 2],
+}
+
+impl Asset {
+    /// The form for a client that takes `accepted`, and its encoding.
+    fn form(&self, accepted: &HeaderMap) -> (&Form, Option<&'static str>) {
+        for (form, (name, _)) in self.compressed.iter().zip(ENCODINGS) {
+            if let Some(form) = form
+                && takes(accepted, name)
+            {
+                return (form, Some(name));
+            }
+        }
+        (&self.plain, None)
+    }
 }
 
 /// The page's assets by path (`/index.html`), and the headers every answer carries.
@@ -67,6 +111,46 @@ fn content_type(name: &str) -> Option<&'static str> {
     })
 }
 
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The values of a header that lists them, over every line of it.
+fn listed(headers: &HeaderMap, name: HeaderName) -> impl Iterator<Item = &str> {
+    (headers.get_all(name).iter())
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+}
+
+/// Whether the client takes the encoding `name`: it names it, with no weight of zero.
+fn takes(headers: &HeaderMap, name: &str) -> bool {
+    listed(headers, ACCEPT_ENCODING).any(|item| {
+        let mut parts = item.split(';').map(str::trim);
+        let is_named = parts
+            .next()
+            .is_some_and(|coding| coding.eq_ignore_ascii_case(name));
+        let weight = parts.find_map(|part| part.strip_prefix("q=").or(part.strip_prefix("Q=")));
+        let is_refused =
+            weight.is_some_and(|weight| !weight.parse::<f32>().is_ok_and(|weight| weight > 0.0));
+        is_named && !is_refused
+    })
+}
+
+/// Whether the client has the form with `etag`. The comparison is the weak one: a proxy that
+/// compresses an answer on its way marks its tag as weak.
+fn has(headers: &HeaderMap, etag: &HeaderValue) -> bool {
+    listed(headers, IF_NONE_MATCH).any(|tag| {
+        tag == "*" || tag.strip_prefix("W/").unwrap_or(tag).as_bytes() == etag.as_bytes()
+    })
+}
+
+/// Whether a part of the name of 12 digits or more is the beginning of `digest`.
+fn holds_digest(path: &str, digest: &str) -> bool {
+    path.split(['/', '-', '.', '_'])
+        .any(|part| part.len() >= MIN_DIGEST_DIGITS && digest.starts_with(part))
+}
+
 fn safe_segment(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('.')
@@ -82,7 +166,7 @@ impl Assets {
     /// connect to.
     pub fn load(dir: &Path, socket_origin: &str) -> Result<Self> {
         let refuse = |reason: String| AssetsSnafu { dir, reason }.fail();
-        let mut files = HashMap::new();
+        let mut files: HashMap<String, Vec<u8>> = HashMap::new();
         let mut total = 0u64;
         let mut pending: Vec<(PathBuf, String, usize)> =
             vec![(dir.to_path_buf(), String::new(), 0)];
@@ -117,9 +201,6 @@ impl Assets {
                 if !metadata.is_file() {
                     return refuse(format!("{file} is not a regular file"));
                 }
-                let Some(kind) = content_type(name) else {
-                    return refuse(format!("{file} has no known type"));
-                };
                 total += metadata.len();
                 if total > MAX_ASSET_BYTES || files.len() >= MAX_ASSET_FILES {
                     return refuse(format!(
@@ -130,24 +211,42 @@ impl Assets {
                     Ok(body) => body,
                     Err(error) => return refuse(format!("cannot read {file}: {error}")),
                 };
-                let digest = Sha256::digest(&body);
-                let tag = digest[..16]
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>();
-                let asset = Asset {
-                    body: Bytes::from(body),
-                    content_type: HeaderValue::from_static(kind),
-                    etag: header(&format!("\"{tag}\""))?,
-                };
-                files.insert(file, asset);
+                files.insert(file, body);
             }
         }
+        let mut compressed = [HashMap::new(), HashMap::new()];
+        for (forms, (_, suffix)) in compressed.iter_mut().zip(ENCODINGS) {
+            *forms = files.extract_if(|name, _| name.ends_with(suffix)).collect();
+        }
+        let mut assets = HashMap::with_capacity(files.len());
+        for (name, body) in files {
+            let Some(kind) = content_type(&name) else {
+                return refuse(format!("{name} has no known type"));
+            };
+            let [br, gzip] = &mut compressed;
+            let form = |forms: &mut HashMap<String, Vec<u8>>, suffix: &str, tag: &str| {
+                let body = forms.remove(&format!("{name}{suffix}"));
+                body.map(|body| Form::new(body, tag)).transpose()
+            };
+            let asset = Asset {
+                content_type: HeaderValue::from_static(kind),
+                is_named_by_digest: holds_digest(&name, &hex(&Sha256::digest(&body))),
+                compressed: [form(br, ".br", "-br")?, form(gzip, ".gz", "-gz")?],
+                plain: Form::new(body, "")?,
+            };
+            assets.insert(name, asset);
+        }
+        if let Some(orphan) = compressed.iter().flat_map(HashMap::keys).next() {
+            return refuse(format!("{orphan} has no file that it is a form of"));
+        }
+        let files = assets;
         if !files.contains_key(INDEX) {
             return refuse("there is no index.html".to_string());
         }
+        // The page's RDP component writes its styles into the page. An inline style runs no code;
+        // an inline script would, and stays refused.
         let content_security_policy = header(&format!(
-            "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' {socket_origin}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+            "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' {socket_origin}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
         ))?;
         Ok(Assets {
             files,
@@ -165,36 +264,44 @@ impl Assets {
         self.files.is_empty()
     }
 
-    /// The answer to a `GET` or `HEAD` of `path`: the file, `304` where `If-None-Match` names
-    /// it, `404` where there is none.
-    pub fn serve(&self, method: &Method, path: &str, headers: &HeaderMap) -> Response {
+    /// The answer to a `GET` of `path`: the file in the best form that the client takes, `304`
+    /// where it has that already, `404` where there is no file.
+    pub fn serve(&self, path: &str, asked: &HeaderMap) -> Response {
         let path = if path == "/" { INDEX } else { path };
-        let Some(asset) = self.files.get(path) else {
-            return self.answer(StatusCode::NOT_FOUND, None, Body::empty());
-        };
-        let unchanged = headers
-            .get(IF_NONE_MATCH)
-            .is_some_and(|tags| tags.as_bytes() == asset.etag.as_bytes());
-        if unchanged {
-            return self.answer(StatusCode::NOT_MODIFIED, Some(asset), Body::empty());
+        let mut response = Response::new(Body::empty());
+        match self.files.get(path) {
+            None => *response.status_mut() = StatusCode::NOT_FOUND,
+            Some(asset) => {
+                let (form, encoding) = asset.form(asked);
+                let has = has(asked, &form.etag);
+                match has {
+                    true => *response.status_mut() = StatusCode::NOT_MODIFIED,
+                    false => *response.body_mut() = Body::from(form.body.clone()),
+                }
+                let headers = response.headers_mut();
+                headers.insert(ETAG, form.etag.clone());
+                headers.insert(VARY, HeaderValue::from_static("accept-encoding"));
+                if !has {
+                    headers.insert(CONTENT_TYPE, asset.content_type.clone());
+                    if let Some(encoding) = encoding {
+                        headers.insert(CONTENT_ENCODING, HeaderValue::from_static(encoding));
+                    }
+                }
+                if asset.is_named_by_digest {
+                    let forever = HeaderValue::from_static("public, max-age=31536000, immutable");
+                    headers.insert(CACHE_CONTROL, forever);
+                }
+            }
         }
-        let body = if method == Method::HEAD {
-            Body::empty()
-        } else {
-            Body::from(asset.body.clone())
-        };
-        self.answer(StatusCode::OK, Some(asset), body)
+        self.guard(response.headers_mut());
+        response
     }
 
-    fn answer(&self, status: StatusCode, asset: Option<&Asset>, body: Body) -> Response {
-        let mut response = Response::new(body);
-        *response.status_mut() = status;
-        let headers = response.headers_mut();
-        if let Some(asset) = asset {
-            headers.insert(CONTENT_TYPE, asset.content_type.clone());
-            headers.insert(ETAG, asset.etag.clone());
-        }
-        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    /// What every answer says beside its file.
+    fn guard(&self, headers: &mut HeaderMap) {
+        headers
+            .entry(CACHE_CONTROL)
+            .or_insert(HeaderValue::from_static("no-cache"));
         headers.insert(
             CONTENT_SECURITY_POLICY,
             self.content_security_policy.clone(),
@@ -214,7 +321,6 @@ impl Assets {
             "cross-origin-resource-policy",
             HeaderValue::from_static("same-origin"),
         );
-        response
     }
 }
 

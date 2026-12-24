@@ -23,7 +23,8 @@ LimitNOFILE=1048576
 TasksMax=infinity
 # The last node table, by which a start routes while no API server answers.
 StateDirectory=agentrun-ingress
-StateDirectoryMode=0700
+# The desktop gateway of the same host reads it, as a member of this group.
+StateDirectoryMode=0750
 # The metrics it writes when it stops, which are read afterwards.
 RuntimeDirectory=agentrun-ingress
 RuntimeDirectoryPreserve=yes

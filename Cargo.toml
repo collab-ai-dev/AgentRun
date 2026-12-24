@@ -255,6 +255,8 @@ tempfile = "3"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 # Tests only: the browser's WebSocket client of the desktop gateway's tests (the version axum's `ws` uses).
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
+# The error of a WebSocket that axum hands over, by its type: the version is the one axum uses.
+tungstenite = { version = "0.29", default-features = false }
 
 [profile.release]
 codegen-units = 1

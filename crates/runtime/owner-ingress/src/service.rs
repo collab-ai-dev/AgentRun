@@ -11,10 +11,11 @@
 //! 8. Bytes are relayed.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use agentrun_error::DataPlaneCode;
 use agentrun_identity::SandboxId;
-use agentrun_relay::{StallBounds, StallTable};
+use agentrun_relay::{STREAM_IDLE_HEADER, STREAM_IDLE_SECS, StallBounds, StallTable};
 use agentrun_telemetry::{InboundId, REQUEST_ID_HEADER, request_id_from_header};
 use agentrun_ticket::{
     ForwardedMetadata, ForwardedScheme, ForwardingKeys, KeySet, OfflineVerifier, SealedBy, now_secs,
@@ -256,6 +257,11 @@ impl<D: GuestDial> Ingress<D> {
             _ => None,
         };
 
+        let port_idle = match parsed.target {
+            Target::Port(_) => self.port_idle(request.headers())?,
+            _ => self.config.stream_idle_timeout,
+        };
+
         // Desktop routes reach the VM's devices with no session.
         if parsed.target.is_desktop() {
             return crate::desktop::serve(request, &parsed, &slot.route).await;
@@ -316,7 +322,7 @@ impl<D: GuestDial> Ingress<D> {
             }
             Target::Port(port) => {
                 let guest = self.dial_forward(&route, port).await?;
-                let liveness = Liveness::Idle(self.config.stream_idle_timeout);
+                let liveness = Liveness::Idle(port_idle);
                 let ends = Ends {
                     run: permit.ended(),
                     stop: self.stops.sessions.clone(),
@@ -379,6 +385,23 @@ impl<D: GuestDial> Ingress<D> {
             )),
             Lookup::Found(slot) if slot.route.meets() != Meets::Ended => Ok(slot),
             Lookup::Absent | Lookup::Found(_) => Err(not_here(&parsed.target)),
+        }
+    }
+
+    /// How long a port stream may be silent: what its caller asked for, within the node's most.
+    fn port_idle(&self, headers: &HeaderMap) -> Result<Duration, Refusal> {
+        let mut asked = headers.get_all(STREAM_IDLE_HEADER).iter();
+        let Some(value) = asked.next() else {
+            return Ok(self.config.stream_idle_timeout);
+        };
+        let secs = value.to_str().ok().and_then(|text| text.parse().ok());
+        match secs.filter(|secs| STREAM_IDLE_SECS.contains(secs)) {
+            Some(secs) if asked.next().is_none() => {
+                Ok(Duration::from_secs(secs).min(self.config.port_stream_idle_max))
+            }
+            _ => Err(Refusal::invalid(
+                "x-agentrun-stream-idle-secs is one number from 60 to 86400",
+            )),
         }
     }
 

@@ -11,17 +11,21 @@ use agentrun_metrics::LabelSet;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "reason")]
 pub enum Refusal {
-    /// Every connection the gateway admits at once is taken.
+    /// Every place of the replica is taken, or it is stopping.
     Admission,
+    /// The sandbox has as many sessions here as one may have.
+    SandboxSessions,
     /// The request's `Origin` is not the configured browser origin.
     Origin,
     /// No first frame, or one that is not a valid RDCleanPath request.
     FirstFrame,
+    /// The browser left before its session was ready.
+    BrowserLeft,
     /// The first frame names another destination than the desktop's RDP port.
     Destination,
     /// The access is not valid: its JSON, its sandbox ID or its ticket's shape.
     Access,
-    /// The access names an owner endpoint the gateway was not configured with.
+    /// The access names an owner endpoint that the operator did not allow.
     OwnerEndpoint,
     /// The owner refused to open the guest port: the ticket, the sandbox or its state.
     Owner,
@@ -48,8 +52,10 @@ impl Refusal {
     pub const fn as_str(self) -> &'static str {
         match self {
             Refusal::Admission => "admission",
+            Refusal::SandboxSessions => "sandbox_sessions",
             Refusal::Origin => "origin",
             Refusal::FirstFrame => "first_frame",
+            Refusal::BrowserLeft => "browser_left",
             Refusal::Destination => "destination",
             Refusal::Access => "access",
             Refusal::OwnerEndpoint => "owner_endpoint",
@@ -73,8 +79,9 @@ impl Refusal {
     pub const fn answer(self, owner_status: Option<u16>) -> CleanPathError {
         match self {
             Refusal::Admission => CleanPathError::http(503),
+            Refusal::SandboxSessions => CleanPathError::http(429),
             Refusal::Origin | Refusal::OwnerEndpoint => CleanPathError::http(403),
-            Refusal::FirstFrame | Refusal::Destination | Refusal::Access => {
+            Refusal::FirstFrame | Refusal::BrowserLeft | Refusal::Destination | Refusal::Access => {
                 CleanPathError::http(400)
             }
             Refusal::Owner => match owner_status {

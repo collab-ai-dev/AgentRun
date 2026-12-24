@@ -15,9 +15,12 @@ use agentrun_desktop_protocol::{
     RDP_DESTINATION, Secret, TARGET_UNREACHABLE_ERROR, TLS_ALERT_BAD_CERTIFICATE,
     TLS_HANDSHAKE_FAILED_ERROR,
 };
+use agentrun_dp_desktop_gateway::metrics::{METRICS, Step};
 use agentrun_dp_desktop_gateway::{
-    Assets, FileSettings, GUEST_ADDRESS, Gateway, SdkPortConnector, Settings,
+    Assets, FileSettings, GUEST_ADDRESS, Gateway, OwnerEndpoints, OwnerSource, Owners, Peer, Phase,
+    RelayEnd, SdkPortConnector, Settings,
 };
+use agentrun_http_server::{ServeBounds, Stop, TrustedProxies};
 use futures_util::{SinkExt, StreamExt};
 use rcgen::{CertificateParams, KeyPair};
 use rustls::ServerConfig;
@@ -103,6 +106,10 @@ struct Guest {
     identity: Mutex<Arc<Identity>>,
     negotiation: Mutex<Negotiation>,
     revoke: Notify,
+    /// The stream ends without a word of the guest.
+    cut: Notify,
+    /// Before the X.224 confirm, and before TLS.
+    pace: Mutex<[Duration; 2]>,
     connections: AtomicUsize,
     live: AtomicUsize,
     requests: Mutex<Vec<Vec<u8>>>,
@@ -114,6 +121,8 @@ impl Guest {
             identity: Mutex::new(Identity::new()),
             negotiation: Mutex::new(Negotiation::Nla),
             revoke: Notify::new(),
+            cut: Notify::new(),
+            pace: Mutex::new([Duration::ZERO; 2]),
             connections: AtomicUsize::new(0),
             live: AtomicUsize::new(0),
             requests: Mutex::new(Vec::new()),
@@ -153,9 +162,12 @@ impl Guest {
                 pdu
             }
         };
+        let [before_confirm, before_tls] = *self.pace.lock().await;
+        tokio::time::sleep(before_confirm).await;
         if stream.write_all(&answer).await.is_err() || negotiation != Negotiation::Nla {
             return;
         }
+        tokio::time::sleep(before_tls).await;
         let acceptor = self.identity.lock().await.acceptor();
         let Ok(mut tls) = acceptor.accept(stream).await else {
             return;
@@ -177,6 +189,7 @@ impl Guest {
                     let _ = tls.shutdown().await;
                     break;
                 }
+                () = self.cut.notified() => break,
             }
         }
         self.live.fetch_sub(1, Ordering::SeqCst);
@@ -190,6 +203,11 @@ struct Owner {
     guest: Arc<Guest>,
     requests: AtomicUsize,
     bearers: Mutex<Vec<String>>,
+    heads: Mutex<Vec<String>>,
+    /// Before the answer: the wake of a paused sandbox.
+    wake: Mutex<Duration>,
+    /// Requests whose client left before the answer.
+    left: AtomicUsize,
 }
 
 impl Owner {
@@ -200,6 +218,9 @@ impl Owner {
             guest,
             requests: AtomicUsize::new(0),
             bearers: Mutex::new(Vec::new()),
+            heads: Mutex::new(Vec::new()),
+            wake: Mutex::new(Duration::ZERO),
+            left: AtomicUsize::new(0),
         });
         let serving = Arc::clone(&owner);
         tokio::spawn(async move {
@@ -226,6 +247,14 @@ impl Owner {
         }
         self.requests.fetch_add(1, Ordering::SeqCst);
         let head = String::from_utf8(head).unwrap();
+        self.heads.lock().await.push(head.clone());
+        let wake = *self.wake.lock().await;
+        let mut byte = [0u8; 1];
+        if let Ok(read) = tokio::time::timeout(wake, stream.read(&mut byte)).await {
+            assert_eq!(read.unwrap_or(0), 0, "bytes before the answer");
+            self.left.fetch_add(1, Ordering::SeqCst);
+            return;
+        }
         let mut lines = head.split("\r\n");
         let request_line = lines.next().unwrap().to_string();
         let mut bearer = String::new();
@@ -282,6 +311,7 @@ struct Harness {
     address: SocketAddr,
     owner: Arc<Owner>,
     guest: Arc<Guest>,
+    stop: Stop,
     _assets: tempfile::TempDir,
 }
 
@@ -312,24 +342,35 @@ impl Harness {
             settings.browser_origin.socket_origin(),
         )
         .unwrap();
-        let connector = SdkPortConnector::new(
-            &endpoint,
-            Some(owner_ca_pem().as_bytes()),
-            settings.limits.io_timeout,
-        )
-        .unwrap();
-        let gateway = Gateway::new(settings, connector, loaded);
+        let connector =
+            SdkPortConnector::new(Some(owner_ca_pem().as_bytes()), settings.limits.owner).unwrap();
+        let owners = Owners::new(settings.owners.read().unwrap().unwrap());
+        let gateway = Gateway::new(settings, owners, connector, loaded);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let router = gateway.router();
-        tokio::spawn(async move {
-            axum::serve(listener, router).await.unwrap();
-        });
+        let bounds = ServeBounds {
+            connections: 512,
+            head: Duration::from_secs(10),
+            head_bytes: 16 << 10,
+            idle: Duration::from_secs(75),
+            stuck: Duration::from_secs(60),
+        };
+        let stop = Stop::default();
+        tokio::spawn(agentrun_http_server::serve(
+            listener,
+            gateway.router(),
+            bounds,
+            stop.clone(),
+            |peer: &SocketAddr, extensions: &mut http::Extensions| {
+                extensions.insert(Peer(peer.ip()));
+            },
+        ));
         Harness {
             gateway,
             address,
             owner,
             guest,
+            stop,
             _assets: assets,
         }
     }
@@ -344,14 +385,34 @@ impl Harness {
     }
 
     async fn browser(&self, origin: Option<&str>) -> Result<Browser, tungstenite::Error> {
+        self.browser_with("/connect", origin, &[]).await
+    }
+
+    /// The status of an upgrade that is refused.
+    async fn refused_upgrade(&self, path: &str, headers: &[(&'static str, &str)]) -> u16 {
+        match self.browser_with(path, Some(ORIGIN), headers).await {
+            Err(tungstenite::Error::Http(response)) => response.status().as_u16(),
+            other => panic!("not an HTTP refusal: {other:?}"),
+        }
+    }
+
+    async fn browser_with(
+        &self,
+        path: &str,
+        origin: Option<&str>,
+        headers: &[(&'static str, &str)],
+    ) -> Result<Browser, tungstenite::Error> {
         let stream = TcpStream::connect(self.address).await.unwrap();
-        let mut request = format!("ws://{}/connect", self.address)
+        let mut request = format!("ws://{}{path}", self.address)
             .into_client_request()
             .unwrap();
         if let Some(origin) = origin {
             request
                 .headers_mut()
                 .insert("origin", origin.parse().unwrap());
+        }
+        for (name, value) in headers {
+            request.headers_mut().append(*name, value.parse().unwrap());
         }
         tokio_tungstenite::client_async(request, stream)
             .await
@@ -361,12 +422,17 @@ impl Harness {
     /// A browser whose session is negotiated, and the gateway's response.
     async fn session(&self) -> (Browser, CleanPathResponse) {
         let mut browser = self.browser(Some(ORIGIN)).await.unwrap();
-        let first = CleanPathRequest::new(&self.access().await, X224_REQUEST.to_vec()).unwrap();
-        send(&mut browser, first.encode()).await;
+        send(&mut browser, self.first().await).await;
         match answer(&mut browser).await {
             CleanPathAnswer::Response(response) => (browser, response),
             refused => panic!("refused: {refused:?}"),
         }
+    }
+
+    /// The first frame of a correct browser.
+    async fn first(&self) -> Vec<u8> {
+        let request = CleanPathRequest::new(&self.access().await, X224_REQUEST.to_vec());
+        request.unwrap().encode()
     }
 
     /// Sends `frame` as the first frame and answers the gateway's RDCleanPath refusal.
@@ -554,18 +620,327 @@ async fn only_the_configured_origin_opens_a_socket() {
     assert_eq!(harness.owner.requests.load(Ordering::SeqCst), 0);
 }
 
+/// A page has one origin, and a proxy that adds a second would let either count.
 #[tokio::test]
-async fn admission_is_bounded_and_released_when_a_session_ends() {
+async fn a_socket_has_one_origin_and_no_query() {
+    let harness = Harness::start(|_| {}).await;
+    let evil = "https://evil.example.com";
+    assert_eq!(
+        harness
+            .refused_upgrade("/connect", &[("origin", evil)])
+            .await,
+        403
+    );
+    let refused = harness
+        .browser_with("/connect", Some(evil), &[("origin", ORIGIN)])
+        .await;
+    assert!(matches!(refused, Err(tungstenite::Error::Http(response)) if response.status() == 403));
+    assert_eq!(harness.refused_upgrade("/connect?ticket=x", &[]).await, 400);
+}
+
+#[tokio::test]
+async fn sessions_are_bounded_and_their_places_come_back() {
     let harness = Harness::start(|settings| settings.limits.max_connections = 1).await;
     let (browser, _) = harness.session().await;
-    let refused = harness.browser(Some(ORIGIN)).await.unwrap_err();
-    let tungstenite::Error::Http(response) = refused else {
-        panic!("not an HTTP refusal: {refused:?}");
-    };
-    assert_eq!(response.status(), 503);
-    assert_eq!(response.headers()["retry-after"], "1");
+    // The owner is asked first: only an accepted ticket is worth a place.
+    let refused = harness.refused(harness.first().await).await;
+    assert_eq!(refused, CleanPathError::http(503));
+    assert_eq!(harness.owner.requests.load(Ordering::SeqCst), 2);
     harness.idle_after(browser).await;
     let (browser, _) = harness.session().await;
+    harness.idle_after(browser).await;
+
+    let harness = Harness::start(|settings| settings.limits.max_sessions_per_sandbox = 1).await;
+    let (browser, _) = harness.session().await;
+    let refused = harness.refused(harness.first().await).await;
+    assert_eq!(refused, CleanPathError::http(429));
+    harness.idle_after(browser).await;
+}
+
+/// Sockets that say nothing take nothing from the sessions, and each is gone after the time of a
+/// first frame.
+#[tokio::test]
+async fn silent_sockets_hold_no_session_and_not_for_long() {
+    let harness = Harness::start(|settings| {
+        settings.limits.max_negotiating = 8;
+        settings.limits.first_frame = Duration::from_millis(600);
+    })
+    .await;
+    let mut silent = Vec::new();
+    for _ in 0..8 {
+        silent.push(harness.browser(Some(ORIGIN)).await.unwrap());
+    }
+    assert_eq!(harness.gateway.sessions(), 0);
+    assert_eq!(harness.refused_upgrade("/connect", &[]).await, 503);
+    for mut browser in silent {
+        let CleanPathAnswer::Error(error) = answer(&mut browser).await else {
+            panic!("not refused");
+        };
+        assert_eq!(error, CleanPathError::http(504));
+    }
+    let (browser, _) = harness.session().await;
+    harness.idle_after(browser).await;
+}
+
+/// Behind a proxy that names its clients one of them has a share of the places.
+#[tokio::test]
+async fn one_client_holds_a_share_of_the_negotiations() {
+    let harness = Harness::start(|settings| {
+        settings.trusted_proxies = TrustedProxies::new(vec!["127.0.0.0/8".parse().unwrap()]);
+    })
+    .await;
+    let one = [("x-forwarded-for", "192.0.2.1")];
+    let mut silent = Vec::new();
+    for _ in 0..4 {
+        silent.push(
+            harness
+                .browser_with("/connect", Some(ORIGIN), &one)
+                .await
+                .unwrap(),
+        );
+    }
+    assert_eq!(harness.refused_upgrade("/connect", &one).await, 503);
+    let other = [("x-forwarded-for", "192.0.2.2")];
+    harness
+        .browser_with("/connect", Some(ORIGIN), &other)
+        .await
+        .unwrap();
+}
+
+/// The time of a negotiation is one for all its steps, beside the owner's.
+#[tokio::test]
+async fn a_guest_that_is_slow_at_each_step_ends_the_negotiation_in_time() {
+    let harness = Harness::start(|settings| {
+        settings.limits.negotiation = Duration::from_millis(900);
+    })
+    .await;
+    // A wake takes its time and does not count.
+    *harness.owner.wake.lock().await = Duration::from_millis(1_200);
+    *harness.guest.pace.lock().await = [Duration::from_millis(600); 2];
+    let began = std::time::Instant::now();
+    let error = harness.refused(harness.first().await).await;
+    assert_eq!(error, CleanPathError::http(504));
+    let took = began.elapsed();
+    assert!(took >= Duration::from_millis(2_000), "{took:?}");
+    assert!(took < Duration::from_millis(2_350), "{took:?}");
+    harness.idle().await;
+}
+
+/// A browser that leaves while its sandbox wakes: the owner learns it at once.
+#[tokio::test]
+async fn a_browser_that_leaves_early_takes_its_request_with_it() {
+    let harness = Harness::start(|_| {}).await;
+    *harness.owner.wake.lock().await = Duration::from_secs(30);
+    let mut browser = harness.browser(Some(ORIGIN)).await.unwrap();
+    send(&mut browser, harness.first().await).await;
+    while harness.owner.requests.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let left = std::time::Instant::now();
+    drop(browser);
+    harness.idle().await;
+    while harness.owner.left.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(left.elapsed() < Duration::from_millis(500));
+    assert_eq!(harness.guest.connections.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_browser_waits_for_the_answer_before_it_sends_more() {
+    let harness = Harness::start(|_| {}).await;
+    *harness.owner.wake.lock().await = Duration::from_millis(400);
+    // A ping is no message.
+    let mut browser = harness.browser(Some(ORIGIN)).await.unwrap();
+    send(&mut browser, harness.first().await).await;
+    browser
+        .send(Message::Ping("still here".into()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        answer(&mut browser).await,
+        CleanPathAnswer::Response(_)
+    ));
+    harness.idle_after(browser).await;
+
+    *harness.owner.wake.lock().await = Duration::from_secs(30);
+    let mut browser = harness.browser(Some(ORIGIN)).await.unwrap();
+    send(&mut browser, harness.first().await).await;
+    send(&mut browser, b"too early".to_vec()).await;
+    let CleanPathAnswer::Error(error) = answer(&mut browser).await else {
+        panic!("not refused");
+    };
+    assert_eq!(error, CleanPathError::http(400));
+    assert_eq!(
+        closed(&mut browser).await,
+        Some(GatewayClose::Refused.code())
+    );
+    harness.idle().await;
+}
+
+/// A still picture sends nothing for hours: the owner is asked for a bound of a day, and its log
+/// can name the session.
+#[tokio::test]
+async fn the_owner_learns_the_streams_bound_and_the_sessions_name() {
+    let harness = Harness::start(|_| {}).await;
+    let (browser, _) = harness.session().await;
+    let heads = harness.owner.heads.lock().await.clone();
+    let header = |name: &str| {
+        let lines = heads[0]
+            .split("\r\n")
+            .filter_map(|line| line.split_once(": "));
+        let found = lines.filter(|(key, _)| key.eq_ignore_ascii_case(name));
+        found.map(|(_, value)| value.to_owned()).collect::<Vec<_>>()
+    };
+    assert_eq!(header("x-agentrun-stream-idle-secs"), ["86400"]);
+    let ids = header("x-agentrun-request-id");
+    assert_eq!(ids.len(), 1);
+    agentrun_identity::RequestId::parse(&ids[0]).unwrap();
+    harness.idle_after(browser).await;
+}
+
+/// The node ended the stream, or the sandbox was paused: the desktop is still there.
+#[tokio::test]
+async fn a_cut_transport_is_not_the_guests_end() {
+    let harness = Harness::start(|_| {}).await;
+    let (mut browser, _) = harness.session().await;
+    let before = METRICS.relay_ends_total.get(RelayEnd::TransportEnded);
+    harness.guest.cut.notify_one();
+    assert_eq!(
+        closed(&mut browser).await,
+        Some(GatewayClose::TransportEnded.code())
+    );
+    assert!(METRICS.relay_ends_total.get(RelayEnd::TransportEnded) > before);
+    harness.idle().await;
+}
+
+/// A desktop has one connection: the guest ends the older one when another gets through.
+#[tokio::test]
+async fn a_session_that_another_replaced_says_so() {
+    let harness = Harness::start(|_| {}).await;
+    let (mut old, _) = harness.session().await;
+    let (mut new, _) = harness.session().await;
+    // The older connection waits for the word the longest, so it hears it.
+    harness.guest.revoke.notify_one();
+    assert_eq!(closed(&mut old).await, Some(GatewayClose::Replaced.code()));
+    echo(&mut new, b"mine now").await;
+    harness.guest.revoke.notify_one();
+    assert_eq!(
+        closed(&mut new).await,
+        Some(GatewayClose::GuestClosed.code())
+    );
+    harness.idle().await;
+}
+
+/// An operator's change of the owners ends no session.
+#[tokio::test]
+async fn owners_change_while_sessions_run() {
+    let harness = Harness::start(|_| {}).await;
+    let (mut browser, _) = harness.session().await;
+    let own = harness.owner.endpoint();
+    let other = OwnerEndpoints::parse(&["http://192.0.2.1:8443".to_owned()]).unwrap();
+    assert!(harness.gateway.owners().replace(other));
+    let error = harness.refused(harness.first().await).await;
+    assert_eq!(error, CleanPathError::http(403));
+    echo(&mut browser, b"still here").await;
+    let source = OwnerSource::List(OwnerEndpoints::parse(&[own]).unwrap());
+    harness
+        .gateway
+        .owners()
+        .replace(source.read().unwrap().unwrap());
+    let (second, _) = harness.session().await;
+    drop(second);
+    harness.idle_after(browser).await;
+}
+
+/// Everything logged from now on, as text.
+#[derive(Clone, Default)]
+struct Log(Arc<std::sync::RwLock<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.write().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// An operator finds a session by its ID in both logs, and no secret in either.
+#[tokio::test]
+async fn the_log_names_a_session_and_none_of_its_secrets() {
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter("debug")
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _capture = tracing::subscriber::set_default(subscriber);
+    let harness = Harness::start(|settings| {
+        settings.trusted_proxies = TrustedProxies::new(vec!["127.0.0.0/8".parse().unwrap()]);
+    })
+    .await;
+    let named = [("x-forwarded-for", "192.0.2.7")];
+    let mut browser = harness
+        .browser_with("/connect", Some(ORIGIN), &named)
+        .await
+        .unwrap();
+    send(&mut browser, harness.first().await).await;
+    assert!(matches!(
+        answer(&mut browser).await,
+        CleanPathAnswer::Response(_)
+    ));
+    harness.idle_after(browser).await;
+    let pin = harness.guest.pin().await.to_hex();
+    harness.guest.rotate().await;
+    let stale = DesktopProxyAccess {
+        certificate_sha256: CertificatePin::parse(&pin).unwrap(),
+        ..harness.access().await
+    };
+    harness.refused(request_pdu(&stale).encode()).await;
+    let forged = DesktopProxyAccess {
+        connect_ticket: Secret::new("atk1.forged.ticket"),
+        ..stale.clone()
+    };
+    harness.refused(request_pdu(&forged).encode()).await;
+    harness.refused(b"not der".to_vec()).await;
+    harness.idle().await;
+
+    let text = String::from_utf8(log.0.read().unwrap().clone()).unwrap();
+    let ended = text
+        .lines()
+        .find(|line| line.contains("desktop session ended"))
+        .unwrap();
+    let heads = harness.owner.heads.lock().await;
+    let id = heads[0].split("x-agentrun-request-id: ").nth(1).unwrap();
+    let id = id.split("\r\n").next().unwrap();
+    for part in [id, SANDBOX, "192.0.2.7", "duration_ms", "browser_closed"] {
+        assert!(ended.contains(part), "{part} in {ended}");
+    }
+    for refused in ["certificate_pin", "owner", "first_frame"] {
+        assert!(
+            text.contains(&format!("reason=\"{refused}\"")),
+            "{refused} in {text}"
+        );
+    }
+    for secret in [TICKET, "atk1.", pin.as_str(), "connect_ticket"] {
+        assert!(!text.contains(secret), "{secret} in {text}");
+    }
+}
+
+#[tokio::test]
+async fn a_step_that_takes_long_is_seen() {
+    let harness = Harness::start(|_| {}).await;
+    let of = |step| METRICS.negotiation_seconds.count_of(step);
+    let before = [Step::FirstFrame, Step::Owner, Step::X224, Step::Tls].map(of);
+    let (browser, _) = harness.session().await;
+    let after = [Step::FirstFrame, Step::Owner, Step::X224, Step::Tls].map(of);
+    for (before, after) in before.iter().zip(after) {
+        assert!(after > *before);
+    }
     harness.idle_after(browser).await;
 }
 
@@ -712,12 +1087,19 @@ async fn the_guest_must_select_nla_within_the_handshake_bound() {
 }
 
 #[tokio::test]
-async fn a_silent_browser_is_released_by_the_heartbeat() {
-    let harness =
-        Harness::start(|settings| settings.limits.heartbeat = Duration::from_millis(200)).await;
+async fn a_silent_browser_is_released_after_its_silence() {
+    let harness = Harness::start(|settings| {
+        settings.limits.heartbeat = Duration::from_millis(100);
+        settings.limits.silence = Duration::from_millis(800);
+    })
+    .await;
     let (mut browser, _) = harness.session().await;
+    let began = std::time::Instant::now();
     // The browser reads nothing, so it answers no ping.
     harness.idle().await;
+    let took = began.elapsed();
+    assert!(took >= Duration::from_millis(700), "{took:?}");
+    assert!(took < Duration::from_millis(1_300), "{took:?}");
     assert_eq!(
         closed(&mut browser).await,
         Some(GatewayClose::BrowserSilent.code())
@@ -726,10 +1108,13 @@ async fn a_silent_browser_is_released_by_the_heartbeat() {
 
 #[tokio::test]
 async fn a_browser_that_answers_pings_stays_connected() {
-    let harness =
-        Harness::start(|settings| settings.limits.heartbeat = Duration::from_millis(100)).await;
+    let harness = Harness::start(|settings| {
+        settings.limits.heartbeat = Duration::from_millis(50);
+        settings.limits.silence = Duration::from_millis(200);
+    })
+    .await;
     let (mut browser, _) = harness.session().await;
-    for _ in 0..10 {
+    for _ in 0..20 {
         // Reading answers the pings that arrived.
         let _ = tokio::time::timeout(Duration::from_millis(60), browser.next()).await;
     }
@@ -737,12 +1122,91 @@ async fn a_browser_that_answers_pings_stays_connected() {
     harness.idle_after(browser).await;
 }
 
+/// The queue in front of a ping can be longer than the time between two pings: a slow viewer
+/// answers late, and is there.
+#[tokio::test]
+async fn a_slow_viewer_is_not_a_silent_one() {
+    let harness = Harness::start(|settings| {
+        settings.limits.heartbeat = Duration::from_millis(100);
+        settings.limits.silence = Duration::from_millis(1_500);
+    })
+    .await;
+    let (mut browser, _) = harness.session().await;
+    let payload = vec![7u8; 512 << 10];
+    for _ in 0..4 {
+        send(&mut browser, payload.clone()).await;
+    }
+    let mut received = 0;
+    let began = std::time::Instant::now();
+    while received < 4 * payload.len() {
+        received += binary(&mut browser).await.len();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(began.elapsed() > Duration::from_millis(1_500));
+    echo(&mut browser, b"still here").await;
+    harness.idle_after(browser).await;
+}
+
+/// The buffer that a socket is read into is small, and bounds no message.
+#[tokio::test]
+async fn small_messages_come_in_order_and_a_large_one_whole() {
+    let harness = Harness::start(|_| {}).await;
+    let (browser, _) = harness.session().await;
+    let whole: Vec<u8> = (0..1u32 << 20).map(|i| (i % 253) as u8).collect();
+    let (mut sink, mut stream) = browser.split();
+    let sending = async {
+        sink.send(Message::Binary(whole.clone().into()))
+            .await
+            .unwrap();
+        for event in 0..10_000u32 {
+            let message = Message::Binary(event.to_be_bytes().repeat(5).into());
+            sink.feed(message).await.unwrap();
+        }
+        sink.flush().await.unwrap();
+    };
+    let reading = async {
+        let mut received = Vec::new();
+        while received.len() < (1 << 20) + 200_000 {
+            if let Message::Binary(bytes) = stream.next().await.unwrap().unwrap() {
+                received.extend_from_slice(&bytes);
+            }
+        }
+        received
+    };
+    let ((), received) = tokio::join!(sending, reading);
+    assert!(received.starts_with(&whole));
+    for (event, bytes) in received[1 << 20..].chunks_exact(20).enumerate() {
+        let event = u32::try_from(event).unwrap();
+        assert_eq!(bytes, event.to_be_bytes().repeat(5));
+    }
+    drop((sink, stream));
+    harness.idle().await;
+}
+
+/// A frame that no WebSocket peer may send.
+#[tokio::test]
+async fn a_frame_with_a_reserved_bit_is_a_protocol_error() {
+    let harness = Harness::start(|_| {}).await;
+    let (mut browser, _) = harness.session().await;
+    let stream = browser.get_mut();
+    stream
+        .write_all(&[0xc2, 0x81, 0, 0, 0, 0, 1])
+        .await
+        .unwrap();
+    assert_eq!(
+        closed(&mut browser).await,
+        Some(GatewayClose::BrowserProtocol.code())
+    );
+    harness.idle().await;
+}
+
 #[tokio::test]
 async fn a_message_over_the_bound_closes_the_relay() {
     let harness = Harness::start(|settings| settings.limits.message_bytes = 64 << 10).await;
     let (mut browser, _) = harness.session().await;
+    echo(&mut browser, &[1u8; 64 << 10]).await;
     let _ = browser
-        .send(Message::Binary(vec![0u8; 100 << 10].into()))
+        .send(Message::Binary(vec![0u8; (64 << 10) + 1].into()))
         .await;
     assert_eq!(
         closed(&mut browser).await,
@@ -763,18 +1227,74 @@ async fn a_text_message_in_the_relay_is_refused() {
     harness.idle().await;
 }
 
+/// Ready, then not and still serving, then closing: a balancer has the time to look elsewhere.
 #[tokio::test]
-async fn a_stopping_gateway_closes_every_session() {
+async fn a_stop_goes_through_its_phases() {
+    use agentrun_dp_desktop_gateway::StopPhases;
+    let harness = Harness::start(|settings| {
+        settings.stop = StopPhases {
+            lame_duck: Duration::from_millis(500),
+            drain: Duration::from_millis(1_000),
+            spread: Duration::from_millis(400),
+            close: Duration::from_secs(5),
+        };
+    })
+    .await;
+    let mut running = Vec::new();
+    for _ in 0..4 {
+        running.push(harness.session().await.0);
+    }
+    let gateway = Arc::clone(&harness.gateway);
+    let finish = harness.stop.finish.clone();
+    let began = std::time::Instant::now();
+    let stopping = tokio::spawn(async move { gateway.stop(|| finish.cancel()).await });
+    while harness.gateway.phase() == Phase::Serving {
+        tokio::task::yield_now().await;
+    }
+    // Not ready, and serving.
+    let (late, _) = {
+        let mut browser = harness.browser(Some(ORIGIN)).await.unwrap();
+        browser.close(None).await.unwrap();
+        (browser, ())
+    };
+    drop(late);
+    while harness.gateway.phase() == Phase::LameDuck {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(harness.gateway.phase(), Phase::Draining);
+    assert_eq!(harness.refused_upgrade("/connect", &[]).await, 503);
+    for browser in &mut running {
+        echo(browser, b"drains").await;
+    }
+    for browser in &mut running {
+        assert_eq!(
+            closed(browser).await,
+            Some(GatewayClose::GatewayStopping.code())
+        );
+    }
+    assert_eq!(stopping.await.unwrap(), 0);
+    let took = began.elapsed();
+    assert!(took >= Duration::from_millis(1_500), "{took:?}");
+    assert!(took < Duration::from_millis(2_600), "{took:?}");
+    assert!(TcpStream::connect(harness.address).await.is_err());
+}
+
+/// A socket that negotiates is told at once: it holds no desktop.
+#[tokio::test]
+async fn a_stop_ends_a_negotiation_with_the_same_word() {
     let harness = Harness::start(|_| {}).await;
-    let (mut browser, _) = harness.session().await;
-    harness.gateway.stop();
+    *harness.owner.wake.lock().await = Duration::from_secs(30);
+    let mut browser = harness.browser(Some(ORIGIN)).await.unwrap();
+    send(&mut browser, harness.first().await).await;
+    while harness.owner.requests.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    harness.gateway.close();
     assert_eq!(
         closed(&mut browser).await,
         Some(GatewayClose::GatewayStopping.code())
     );
     harness.idle().await;
-    let refused = harness.browser(Some(ORIGIN)).await.unwrap_err();
-    assert!(matches!(refused, tungstenite::Error::Http(response) if response.status() == 503));
 }
 
 #[tokio::test]

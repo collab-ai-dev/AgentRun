@@ -15,10 +15,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agentrun_api::models::Sandbox;
 use agentrun_error::{BodyCode, DataPlaneCode, ErrorExt, PublicCode};
-use agentrun_identity::SandboxId;
+use agentrun_identity::{RequestId, SandboxId};
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONNECTION, HOST, UPGRADE, USER_AGENT};
-use http::{HeaderValue, Request, StatusCode};
+use http::{HeaderMap, HeaderValue, Request, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
@@ -37,13 +37,16 @@ pub use wire::{
     UploadOptions,
 };
 
-use crate::client::{Client, answer_error, random};
+use crate::client::{Client, REQUEST_ID_HEADER, answer_error, random};
 use crate::endpoint::Endpoint;
 use crate::error::{ConnectSnafu, Error, InvalidArgumentSnafu, Result};
 use crate::retry::{Failure, Replay, Verdict, judge};
 
 /// The protocol a data-plane stream upgrades to.
 pub const UPGRADE_PROTOCOL: &str = "agentrun-vsock";
+
+/// The header of [`PortOptions::idle`].
+const STREAM_IDLE_HEADER: &str = "x-agentrun-stream-idle-secs";
 
 /// A ticket is renewed once less than this is left of it.
 const RENEW_MARGIN: Duration = Duration::from_secs(30);
@@ -150,6 +153,32 @@ fn refresh_for(error: &Error) -> Refresh {
     }
 }
 
+/// What a caller asks of a port stream beside its port.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PortOptions {
+    /// How long the owner lets the stream live without a byte either way, 60 s to a day; the
+    /// node's own bound where it is `None`. It is for a caller that knows by other means whether
+    /// its peer is there.
+    pub idle: Option<Duration>,
+    /// The request's ID, which the owner's log names too.
+    pub request_id: Option<RequestId>,
+}
+
+impl PortOptions {
+    fn headers(&self) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        if let Some(idle) = self.idle {
+            headers.insert(STREAM_IDLE_HEADER, HeaderValue::from(idle.as_secs()));
+        }
+        if let Some(id) = self.request_id
+            && let Ok(id) = HeaderValue::try_from(id.to_string())
+        {
+            headers.insert(REQUEST_ID_HEADER, id);
+        }
+        headers
+    }
+}
+
 impl Client {
     /// Resolves a sandbox's data plane: its owner's address from a fresh read of its record,
     /// and a renewed connect ticket.
@@ -170,7 +199,7 @@ impl Client {
     /// ticket renewed, and an unreachable owner looked up again.
     pub async fn connect_agent(&self, target: &mut DataPlaneTarget) -> Result<AgentConnection> {
         let path = format!("/v1/sandboxes/{}/agent", target.sandbox_id);
-        let io = self.upgrade(target, &path).await?;
+        let io = self.upgrade(target, &path, &HeaderMap::new()).await?;
         AgentConnection::handshake(io).await
     }
 
@@ -180,6 +209,17 @@ impl Client {
         target: &mut DataPlaneTarget,
         port: u16,
     ) -> Result<PortStream> {
+        self.connect_port_with(target, port, &PortOptions::default())
+            .await
+    }
+
+    /// [`connect_port`](Self::connect_port), with what `options` ask of the stream.
+    pub async fn connect_port_with(
+        &self,
+        target: &mut DataPlaneTarget,
+        port: u16,
+        options: &PortOptions,
+    ) -> Result<PortStream> {
         if port == 0 {
             return InvalidArgumentSnafu {
                 what: "port",
@@ -188,7 +228,7 @@ impl Client {
             .fail();
         }
         let path = format!("/v1/sandboxes/{}/ports/{port}", target.sandbox_id);
-        let io = self.upgrade(target, &path).await?;
+        let io = self.upgrade(target, &path, &options.headers()).await?;
         Ok(PortStream::new(io))
     }
 
@@ -198,7 +238,12 @@ impl Client {
         self.connect_agent(&mut target).await
     }
 
-    async fn upgrade(&self, target: &mut DataPlaneTarget, path: &str) -> Result<TokioIo<Upgraded>> {
+    async fn upgrade(
+        &self,
+        target: &mut DataPlaneTarget,
+        path: &str,
+        headers: &HeaderMap,
+    ) -> Result<TokioIo<Upgraded>> {
         let policy = self.inner.retry;
         let mut attempt = 0u32;
         loop {
@@ -208,7 +253,7 @@ impl Client {
                 target.ticket = ticket.ticket;
                 target.expires_at_ms = ticket.expires_at_ms;
             }
-            let error = match self.upgrade_once(target, path).await {
+            let error = match self.upgrade_once(target, path, headers).await {
                 Ok(io) => return Ok(io),
                 Err(error) => error,
             };
@@ -260,6 +305,7 @@ impl Client {
         &self,
         target: &DataPlaneTarget,
         path: &str,
+        headers: &HeaderMap,
     ) -> Result<TokioIo<Upgraded>> {
         let uri = target.endpoint.uri(path, "")?;
         let authority = target.endpoint.authority().to_string();
@@ -284,7 +330,7 @@ impl Client {
                     .build()
                 })?;
             bearer.set_sensitive(true);
-            let request = Request::get(path)
+            let mut request = Request::get(path)
                 .header(HOST, authority.as_str())
                 .header(CONNECTION, "upgrade")
                 .header(UPGRADE, UPGRADE_PROTOCOL)
@@ -298,6 +344,7 @@ impl Client {
                     }
                     .build()
                 })?;
+            request.headers_mut().extend(headers.clone());
             let mut response = sender.send_request(request).await.context(ConnectSnafu {
                 endpoint: authority.clone(),
             })?;

@@ -555,6 +555,9 @@ max_sandbox_connections = 1024
 handshake_timeout_ms = 5000
 response_header_timeout_ms = 30000
 stream_idle_timeout_secs = 610
+# The most that a caller of a port stream may ask for instead: the desktop gateway asks for a day,
+# because it knows by its own pings whether its browser is there.
+port_stream_idle_max_secs = 86400
 agent_silence_secs = 45
 # One key a line, or two while the cell changes it, the newer first.
 forwarded_metadata_key_file = "/etc/agentrun/ingress-forwarding.key"

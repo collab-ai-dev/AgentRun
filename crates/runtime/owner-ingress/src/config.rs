@@ -33,6 +33,8 @@ pub struct IngressConfig {
     /// A port stream's bound with no byte either way, and the bound between two frames of a
     /// request's body.
     pub stream_idle_timeout: Duration,
+    /// The longest silence that the caller of a port stream may ask for.
+    pub port_stream_idle_max: Duration,
     /// How long a silent agent stream peer is trusted.
     pub agent_silence: Duration,
     /// How far forwarded metadata's time may be from this node's clock.
@@ -59,6 +61,7 @@ impl IngressConfig {
             handshake_timeout: Duration::from_millis(settings.handshake_timeout_ms),
             response_header_timeout: Duration::from_millis(settings.response_header_timeout_ms),
             stream_idle_timeout: Duration::from_secs(settings.stream_idle_timeout_secs),
+            port_stream_idle_max: Duration::from_secs(settings.port_stream_idle_max_secs),
             agent_silence: Duration::from_secs(settings.agent_silence_secs),
             forwarded_max_age_secs: u32::try_from(settings.forwarded_metadata_max_age_secs)
                 .unwrap_or(u32::MAX),

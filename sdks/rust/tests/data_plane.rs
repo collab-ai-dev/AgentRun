@@ -8,7 +8,7 @@ mod support;
 use std::time::Duration;
 
 use agentrun_sdk::data_plane::{
-    DataPlaneTarget, ExecRequest, SessionEvent, SessionRequest, UploadOptions,
+    DataPlaneTarget, ExecRequest, PortOptions, SessionEvent, SessionRequest, UploadOptions,
 };
 use agentrun_sdk::{BodyCode, Client, DataPlaneCode, Endpoint, Error, RetryPolicy, SandboxId};
 use serde_json::json;
@@ -174,6 +174,28 @@ async fn a_port_stream_carries_bytes_both_ways() {
     );
     let error = client.connect_port(&mut target, 0).await.unwrap_err();
     assert!(matches!(error, Error::InvalidArgument { .. }));
+}
+
+#[tokio::test]
+async fn a_port_streams_caller_names_its_bound_and_its_request() {
+    let mock = Mock::start(|_| Reply::Echo).await;
+    let client = client("http://127.0.0.1:1".to_string());
+    let mut target = DataPlaneTarget::new(
+        id(),
+        Endpoint::parse(&mock.endpoint()).unwrap(),
+        "atk1.t.t",
+        u64::MAX,
+    );
+    let request_id = agentrun_identity::RequestId::new_v7();
+    let options = PortOptions {
+        idle: Some(Duration::from_secs(3_600)),
+        request_id: Some(request_id),
+    };
+    (client.connect_port_with(&mut target, 8080, &options).await).unwrap();
+    let request = mock.only();
+    assert_eq!(request.header("x-agentrun-stream-idle-secs"), Some("3600"));
+    let sent = request.header("x-agentrun-request-id").map(str::to_owned);
+    assert_eq!(sent, Some(request_id.to_string()));
 }
 
 #[tokio::test]

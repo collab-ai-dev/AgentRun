@@ -5,13 +5,20 @@
 //! it, a relay end closes the WebSocket with a fixed reason and sends no further RDP byte. The
 //! gateway decodes no RDP frame past the X.224 negotiation, and logs only at an end, with a fixed
 //! category and never a credential.
+//!
+//! While the guest is opened the browser's socket is watched: a browser that leaves wakes no
+//! sandbox for nobody.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::future::Future;
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use agentrun_desktop_protocol::{
     CleanPathAnswer, CleanPathRequest, CleanPathResponse, GatewayClose, RDP_DESTINATION,
 };
+use agentrun_identity::RequestId;
 use agentrun_metrics::LabelSet;
 use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
@@ -20,22 +27,23 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::{Instant, MissedTickBehavior, timeout, timeout_at};
 use tokio_rustls::client::TlsStream;
-use tokio_util::sync::CancellationToken;
 
-use crate::capability::{OwnerEndpoints, PortCapability};
+use crate::admission::{Negotiating, Session};
+use crate::capability::PortCapability;
 use crate::config::Limits;
 use crate::connector::{OwnerRefusal, PortConnector};
-use crate::metrics::{Direction, METRICS};
+use crate::metrics::{Direction, METRICS, Step};
 use crate::refusal::Refusal;
+use crate::server::Gateway;
 use crate::tls::{HandshakeBudget, PinnedRdpTls};
-use crate::x224::{self, X224Refusal};
+use crate::x224::{self, ConnectionRequest, X224Refusal};
 
 /// The address the RDCleanPath response names: the guest's RDP listener on its loopback, which
 /// the owner's port forwarder reaches.
 pub const GUEST_ADDRESS: &str = "127.0.0.1:3389";
 
-/// The most bytes one read of the guest relays as one message.
-const RELAY_CHUNK: usize = 64 << 10;
+/// The most bytes one read of the guest relays as one message: a TLS record.
+const RELAY_CHUNK: usize = 16 << 10;
 
 /// How a relay ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
@@ -45,6 +53,10 @@ pub enum RelayEnd {
     BrowserClosed,
     /// The guest ended its transport: a close, a logoff, or a fork's revocation.
     GuestClosed,
+    /// The guest's stream was cut without a word of the guest: the desktop is still there.
+    TransportEnded,
+    /// The guest's stream ended just after the same desktop was opened again.
+    Replaced,
     /// The gateway is stopping.
     GatewayStopping,
     /// The browser broke the WebSocket protocol.
@@ -68,6 +80,8 @@ impl RelayEnd {
         match self {
             RelayEnd::BrowserClosed => None,
             RelayEnd::GuestClosed => Some(GatewayClose::GuestClosed),
+            RelayEnd::TransportEnded => Some(GatewayClose::TransportEnded),
+            RelayEnd::Replaced => Some(GatewayClose::Replaced),
             RelayEnd::GatewayStopping => Some(GatewayClose::GatewayStopping),
             RelayEnd::BrowserProtocol => Some(GatewayClose::BrowserProtocol),
             RelayEnd::UnsupportedMessage => Some(GatewayClose::UnsupportedMessage),
@@ -85,12 +99,25 @@ impl RelayEnd {
     }
 }
 
-/// What a session needs of its gateway.
-pub(crate) struct Context<'a, C> {
-    pub connector: &'a C,
-    pub owners: &'a OwnerEndpoints,
-    pub limits: Limits,
-    pub stopping: &'a CancellationToken,
+/// Who a session is for.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Visit {
+    /// The session's ID in this process's log and in the owner's.
+    pub request_id: RequestId,
+    /// The browser's address, where a trusted proxy named it.
+    pub client: Option<IpAddr>,
+    /// When the socket was upgraded.
+    pub began: Instant,
+}
+
+impl Visit {
+    /// A part of `whole` that differs from session to session.
+    fn share_of(&self, whole: Duration) -> Duration {
+        let bytes = self.request_id.as_bytes();
+        // The last bytes of an ID are random.
+        let [.., high, low] = *bytes;
+        whole.mul_f64(f64::from(u16::from_be_bytes([high, low])) / f64::from(u16::MAX))
+    }
 }
 
 type Sink = SplitSink<WebSocket, Message>;
@@ -105,6 +132,8 @@ struct Failure {
     confirm: Option<Vec<u8>>,
     /// Whether the browser can still read an answer.
     answer: bool,
+    /// The sandbox, once a first frame named it.
+    sandbox: Option<String>,
 }
 
 impl From<Refusal> for Failure {
@@ -114,6 +143,7 @@ impl From<Refusal> for Failure {
             owner_status: None,
             confirm: None,
             answer: true,
+            sandbox: None,
         }
     }
 }
@@ -134,25 +164,43 @@ impl Failure {
 /// The negotiated session, ready to relay.
 struct Established<S> {
     sandbox: String,
+    session: Session,
     guest: TlsStream<HandshakeBudget<S>>,
     answer: Vec<u8>,
 }
 
-/// Runs one browser session to its end.
-pub(crate) async fn run<C: PortConnector>(socket: WebSocket, context: Context<'_, C>) {
+/// Runs one browser session to its end. `place` is the socket's among those that negotiate.
+pub(crate) async fn run<C: PortConnector>(
+    socket: WebSocket,
+    gateway: Arc<Gateway<C>>,
+    visit: Visit,
+    place: Negotiating,
+) {
     let (mut sink, mut stream) = socket.split();
-    let limits = context.limits;
+    let limits = gateway.limits();
+    let request_id = visit.request_id;
     let negotiated = tokio::select! {
-        outcome = negotiate(&context, &mut stream) => Some(outcome),
-        () = context.stopping.cancelled() => None,
+        outcome = negotiate(&gateway, &mut stream, visit) => Some(outcome),
+        () = gateway.closing().cancelled() => None,
     };
+    METRICS
+        .negotiation_seconds
+        .with(Step::Total)
+        .observe_duration(visit.began.elapsed());
+    // Whoever stops the process waits for the places: this socket's goes when it was closed.
     match negotiated {
         None => {
             close(&mut sink, GatewayClose::GatewayStopping, limits.io_timeout).await;
         }
         Some(Err(failure)) => {
             METRICS.refusals_total.with(failure.refusal).inc();
-            tracing::info!(reason = failure.refusal.as_str(), "desktop session refused");
+            tracing::info!(
+                %request_id,
+                reason = failure.refusal.as_str(),
+                sandbox_id = failure.sandbox.as_deref(),
+                client = visit.client.map(tracing::field::display),
+                "desktop session refused"
+            );
             if failure.answer {
                 let answer = failure.into_answer().encode();
                 let sent = timeout(
@@ -166,19 +214,32 @@ pub(crate) async fn run<C: PortConnector>(socket: WebSocket, context: Context<'_
             }
         }
         Some(Ok(established)) => {
-            let sandbox = established.sandbox.clone();
-            let (end, up, down) = relay(
-                &mut sink,
-                &mut stream,
-                established,
+            drop(place);
+            let Established {
+                sandbox,
+                session,
+                guest,
+                answer,
+            } = established;
+            let stop = async {
+                gateway.closing().cancelled().await;
+                // All of them at one moment would come back to the other replicas as one crowd.
+                tokio::time::sleep(visit.share_of(gateway.stop_phases().spread)).await;
+            };
+            let began = Instant::now();
+            let ends = Ends {
                 limits,
-                context.stopping,
-            )
-            .await;
+                session: &session,
+                stop,
+            };
+            let (end, up, down) = relay(&mut sink, &mut stream, guest, answer, ends).await;
             METRICS.relay_ends_total.with(end).inc();
             tracing::info!(
+                %request_id,
                 sandbox_id = %sandbox,
                 cause = end.as_str(),
+                client = visit.client.map(tracing::field::display),
+                duration_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX),
                 bytes_to_guest = up,
                 bytes_to_browser = down,
                 "desktop session ended"
@@ -222,24 +283,75 @@ async fn first_frame(stream: &mut Stream, deadline: Duration) -> Result<Bytes, F
     }
 }
 
-/// Checks the first frame, opens the guest's port, relays the X.224 negotiation and runs the
-/// pinned TLS handshake.
+/// Checks the first frame, then opens the guest while the browser stays.
 async fn negotiate<C: PortConnector>(
-    context: &Context<'_, C>,
+    gateway: &Gateway<C>,
     stream: &mut Stream,
+    visit: Visit,
 ) -> Result<Established<C::Stream>, Failure> {
-    let limits = context.limits;
-    let frame = first_frame(stream, limits.io_timeout).await?;
+    let limits = gateway.limits();
+    let frame = first_frame(stream, limits.first_frame).await?;
+    observe(Step::FirstFrame, visit.began);
     let request = CleanPathRequest::decode(&frame).map_err(|_| Refusal::FirstFrame)?;
     if request.destination != RDP_DESTINATION {
         return Err(Refusal::Destination.into());
     }
     let access = request.access().map_err(|_| Refusal::Access)?;
-    let capability = PortCapability::admit(access, context.owners)?;
-    let asked =
-        x224::check_request(&request.x224_connection_request).map_err(|_| Refusal::X224Request)?;
+    let sandbox = access.sandbox_id.clone();
+    let named = |refusal: Failure| Failure {
+        sandbox: Some(sandbox.clone()),
+        ..refusal
+    };
+    let capability =
+        PortCapability::admit(access, &gateway.owners().now()).map_err(|r| named(r.into()))?;
+    let asked = x224::check_request(&request.x224_connection_request)
+        .map_err(|_| named(Refusal::X224Request.into()))?;
+    let spent = visit.began.elapsed();
+    let opened = tokio::select! {
+        opened = open_guest(gateway, &capability, &request, asked, visit, spent) => opened,
+        left = watch(stream) => Err(left),
+    };
+    opened.map_err(named)
+}
 
-    let port = match timeout(limits.io_timeout, context.connector.connect(&capability)).await {
+/// Waits while a correct browser does: it sends nothing until it has the answer.
+async fn watch(stream: &mut Stream) -> Failure {
+    loop {
+        match stream.next().await {
+            None | Some(Err(_)) | Some(Ok(Message::Close(_))) => {
+                return Failure {
+                    answer: false,
+                    ..Refusal::BrowserLeft.into()
+                };
+            }
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+            Some(Ok(Message::Binary(_) | Message::Text(_))) => return Refusal::FirstFrame.into(),
+        }
+    }
+}
+
+fn observe(step: Step, began: Instant) {
+    METRICS
+        .negotiation_seconds
+        .with(step)
+        .observe_duration(began.elapsed());
+}
+
+/// Opens the guest's port, relays the X.224 negotiation and runs the pinned TLS handshake. The
+/// owner has a time of its own, for its answer may come after a wake; `spent` is what the
+/// negotiation took so far.
+async fn open_guest<C: PortConnector>(
+    gateway: &Gateway<C>,
+    capability: &PortCapability,
+    request: &CleanPathRequest,
+    asked: ConnectionRequest,
+    visit: Visit,
+    spent: Duration,
+) -> Result<Established<C::Stream>, Failure> {
+    let limits = gateway.limits();
+    let began = Instant::now();
+    let connected = gateway.connector().connect(capability, visit.request_id);
+    let port = match timeout(limits.owner, connected).await {
         Err(_) | Ok(Err(OwnerRefusal::Timeout)) => return Err(Refusal::Timeout.into()),
         Ok(Err(OwnerRefusal::Unreachable)) => return Err(Refusal::OwnerUnreachable.into()),
         Ok(Err(OwnerRefusal::Status(status))) => {
@@ -250,20 +362,19 @@ async fn negotiate<C: PortConnector>(
         }
         Ok(Ok(port)) => port,
     };
+    observe(Step::Owner, began);
+    // The owner accepted the ticket: from here on this is a session.
+    let session = gateway.admit(capability.sandbox_id, capability.pin)?;
+
+    let deadline = Instant::now() + limits.negotiation.saturating_sub(spent);
+    let began = Instant::now();
     let mut guest = HandshakeBudget::new(port, limits.handshake_bytes);
-    let sent = timeout(limits.io_timeout, async {
+    let exchanged = timeout_at(deadline, async {
         guest.write_all(&request.x224_connection_request).await?;
-        guest.flush().await
-    })
-    .await;
-    step(sent)?;
-    let confirm = step(
-        timeout(
-            limits.io_timeout,
-            x224::read_tpkt(&mut guest, limits.handshake_bytes),
-        )
-        .await,
-    )?;
+        guest.flush().await?;
+        x224::read_tpkt(&mut guest, limits.handshake_bytes).await
+    });
+    let confirm = step(exchanged.await)?;
     if let Err(refused) = x224::check_confirm(&confirm, asked) {
         // A well-formed confirm that refused goes back to the browser's RDP client, which reads
         // the reason in it; a malformed one does not.
@@ -273,13 +384,16 @@ async fn negotiate<C: PortConnector>(
             ..Refusal::X224Response.into()
         });
     }
+    observe(Step::X224, began);
 
+    let began = Instant::now();
     let tls = PinnedRdpTls::new(capability.pin)?;
-    let mut guest = match timeout(limits.io_timeout, tls.connect(guest)).await {
+    let mut guest = match timeout_at(deadline, tls.connect(guest)).await {
         Err(_) => return Err(Refusal::Timeout.into()),
         Ok(Err(refusal)) => return Err(refusal.into()),
         Ok(Ok(guest)) => guest,
     };
+    observe(Step::Tls, began);
     guest.get_mut().0.lift();
     let chain: Vec<Vec<u8>> = guest
         .get_ref()
@@ -298,6 +412,7 @@ async fn negotiate<C: PortConnector>(
     .encode();
     Ok(Established {
         sandbox: capability.sandbox_id.to_string(),
+        session,
         guest,
         answer,
     })
@@ -312,13 +427,28 @@ fn step<T>(outcome: Result<std::io::Result<T>, tokio::time::error::Elapsed>) -> 
     }
 }
 
-fn browser_error(error: &axum::Error) -> RelayEnd {
-    // The WebSocket's own words for a message or frame over its bound.
-    if error.to_string().contains("Space limit exceeded") {
-        RelayEnd::MessageTooLarge
-    } else {
-        RelayEnd::BrowserProtocol
+/// What an error of the browser's socket means, by the type of the WebSocket library's error.
+fn browser_error(error: axum::Error) -> RelayEnd {
+    match error.into_inner().downcast_ref::<tungstenite::Error>() {
+        Some(tungstenite::Error::Capacity(_)) => RelayEnd::MessageTooLarge,
+        // The connection broke, or ended without a close.
+        Some(
+            tungstenite::Error::Io(_)
+            | tungstenite::Error::ConnectionClosed
+            | tungstenite::Error::AlreadyClosed
+            | tungstenite::Error::Protocol(
+                tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+            ),
+        ) => RelayEnd::BrowserClosed,
+        _ => RelayEnd::BrowserProtocol,
     }
+}
+
+/// What ends a relay beside its two sides.
+struct Ends<'a, F> {
+    limits: Limits,
+    session: &'a Session,
+    stop: F,
 }
 
 /// Sends the RDCleanPath response, then relays both ways until one side ends. Answers how it
@@ -326,11 +456,15 @@ fn browser_error(error: &axum::Error) -> RelayEnd {
 async fn relay<S: AsyncRead + AsyncWrite + Unpin>(
     sink: &mut Sink,
     stream: &mut Stream,
-    established: Established<S>,
-    limits: Limits,
-    stopping: &CancellationToken,
+    guest: TlsStream<HandshakeBudget<S>>,
+    answer: Vec<u8>,
+    ends: Ends<'_, impl Future<Output = ()>>,
 ) -> (RelayEnd, u64, u64) {
-    let Established { guest, answer, .. } = established;
+    let Ends {
+        limits,
+        session,
+        stop,
+    } = ends;
     match timeout(
         limits.io_timeout,
         sink.send(Message::Binary(Bytes::from(answer))),
@@ -342,7 +476,11 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin>(
         Ok(Ok(())) => {}
     }
     let (mut guest_read, mut guest_write) = tokio::io::split(guest);
-    let heard = AtomicBool::new(true);
+    session.relays();
+    let began = Instant::now();
+    // The browser's last word, a pong included, in milliseconds since then.
+    let heard = AtomicU64::new(0);
+    let now = || u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
     let mut to_guest = 0u64;
     let mut to_browser = 0u64;
 
@@ -350,10 +488,10 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin>(
         loop {
             let message = match stream.next().await {
                 None | Some(Ok(Message::Close(_))) => return RelayEnd::BrowserClosed,
-                Some(Err(error)) => return browser_error(&error),
+                Some(Err(error)) => return browser_error(error),
                 Some(Ok(message)) => message,
             };
-            heard.store(true, Ordering::Relaxed);
+            heard.store(now(), Ordering::Relaxed);
             match message {
                 Message::Binary(bytes) => {
                     let written = timeout(limits.io_timeout, async {
@@ -387,9 +525,10 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin>(
                 read = guest_read.read(&mut buffer) => {
                     let read = match read {
                         Ok(0) => return RelayEnd::GuestClosed,
-                        // A transport the guest cut without a TLS close is still its end.
+                        // The guest closes its TLS when it ends a session. A stream that ends
+                        // without was cut on its way: by the node's bound on silence, by a pause.
                         Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
-                            return RelayEnd::GuestClosed;
+                            return RelayEnd::TransportEnded;
                         }
                         Err(_) => return RelayEnd::GuestFailed,
                         Ok(read) => read,
@@ -406,7 +545,8 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                 }
                 _ = heartbeat.tick() => {
-                    if !heard.swap(false, Ordering::Relaxed) {
+                    let silent = now().saturating_sub(heard.load(Ordering::Relaxed));
+                    if Duration::from_millis(silent) > limits.silence {
                         return RelayEnd::BrowserSilent;
                     }
                     match timeout(limits.io_timeout, sink.send(Message::Ping(Bytes::new()))).await {
@@ -422,7 +562,15 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin>(
     let end = tokio::select! {
         end = up => end,
         end = down => end,
-        () = stopping.cancelled() => RelayEnd::GatewayStopping,
+        () = stop => RelayEnd::GatewayStopping,
+    };
+    let is_guests = matches!(
+        end,
+        RelayEnd::GuestClosed | RelayEnd::TransportEnded | RelayEnd::GuestFailed
+    );
+    let end = match is_guests && session.is_replaced() {
+        true => RelayEnd::Replaced,
+        false => end,
     };
     // End the guest's TLS with its close; the transport closes with it.
     let mut guest = guest_read.unsplit(guest_write);

@@ -64,7 +64,7 @@ A node that needs more threads or descriptors than the host allows refuses to st
 | Admin worker | `agentrun-admin.service`, or the Deployment | 2 (one holds the tenure) |
 | Collector | `agentrun-collector.service`, or the Deployment | 2 (one holds each origin's tenure) |
 | Public ingress | `agentrun-ingress.service` ([below](#the-ingresss-unit)), or the Deployment | 2 or more; a disruption budget |
-| Desktop gateway | `agentrun-desktop-gateway.service` | Any number |
+| Desktop gateway | `agentrun-desktop-gateway.service` ([below](#the-desktop-gateways-unit)), or the Deployment | Any number; the proxy that ends HTTPS is on the same host or in the same pod |
 | Operator | The Deployment | 1, `Recreate` |
 
 ### The ingress's unit
@@ -73,6 +73,14 @@ A node that needs more threads or descriptors than the host allows refuses to st
 failure, and waits 30 s for a stop. It keeps the node table in `/var/lib/agentrun-ingress` and its last metrics in `/run/agentrun-ingress`, may open 1,048,576 descriptors, and has no
 capability, no writable system path, no namespace of its own and the system calls of a service. Its secret files under `/etc/agentrun-ingress` belong to
 `agentrun-dp` with mode 0400. It listens above port 1023 in cleartext; the proxy in front ends TLS.
+
+### The desktop gateway's unit
+
+`agentrun-desktop-gateway.service` runs under a dynamic account, for the gateway holds no secret and no state; its file is `/etc/agentrun-desktop-gateway/gateway.toml`, the page
+is in `/usr/share/agentrun-desktop`. Where it takes the nodes from the [ingress's](#the-ingresss-unit) table it is also a member of the group `agentrun-dp`, which may read that
+table and none of the ingress's secrets. The proxy in front ends HTTPS and forwards to the loopback address with HTTP/1.1, the upgrade of `/connect`, the browser's `Origin` as it
+came and an `X-Forwarded-For` of its own; it buffers nothing of `/connect`, waits longer than `silence_secs` for its next byte, and closes a kept connection before 75 s. The
+manifest holds such a configuration for nginx.
 
 ## Kubernetes manifests
 

@@ -53,6 +53,7 @@ fn the_defaults_are_the_documented_ones_and_valid() {
         (5_000, 30_000)
     );
     assert_eq!(i.stream_idle_timeout_secs, 610);
+    assert_eq!(i.port_stream_idle_max_secs, 86_400);
     assert_eq!(i.agent_silence_secs, 45);
     assert_eq!(
         i.forwarded_metadata_key_file,

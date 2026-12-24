@@ -957,3 +957,32 @@ async fn an_upload_longer_than_the_head_bound_gets_the_guests_answer() {
     assert_eq!(code.as_deref(), Some("outcome_unknown"));
     assert!(started.elapsed() >= Duration::from_millis(1_200));
 }
+
+/// The caller of a port stream names its bound, within the node's most; without a word of it the
+/// node's own holds.
+#[tokio::test]
+async fn a_port_stream_lives_as_its_caller_asks_within_the_nodes_most() {
+    let h = harness_with(
+        IngressConfig {
+            port_stream_idle_max: Duration::from_secs(3_600),
+            ..IngressConfig::default()
+        },
+        FakeGuest::default(),
+    );
+    let idle = |values: &[&str]| {
+        let headers = values
+            .iter()
+            .map(|value| (STREAM_IDLE_HEADER.parse().unwrap(), value.parse().unwrap()));
+        h.ingress
+            .port_idle(&HeaderMap::from_iter(headers))
+            .map(|idle| idle.as_secs())
+    };
+    assert_eq!(idle(&[]).unwrap(), 610);
+    assert_eq!(idle(&["60"]).unwrap(), 60);
+    assert_eq!(idle(&["1200"]).unwrap(), 1_200);
+    assert_eq!(idle(&["86400"]).unwrap(), 3_600);
+    for wrong in [&["59"][..], &["86401"], &["60s"], &["-1"], &["60", "60"]] {
+        let refusal = idle(wrong).unwrap_err();
+        assert_eq!(refusal.status(), StatusCode::BAD_REQUEST, "{wrong:?}");
+    }
+}

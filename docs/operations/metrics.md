@@ -20,6 +20,7 @@
 | API server | `/internal/v1/metrics` (metrics scraper token) |
 | Admin worker, collector, store | Their own metrics listeners |
 | Public ingress | `--metrics-listen` (`127.0.0.1:2681`), never the public listener |
+| Desktop gateway | `metrics_listen` (`127.0.0.1:2684`), with `/livez` and `/readyz` |
 
 Families are named `agentrun_<area>_<name>` and owned by the page of their area; a family's labels are bounded sets, never a sandbox ID or a tenant ID, with two exceptions: the five usage families of the control process (`agentrun_sandbox_cpu_seconds_total`, `agentrun_sandbox_memory_bytes`, `agentrun_sandbox_memory_peak_bytes`, `agentrun_sandbox_io_read_bytes_total`, `agentrun_sandbox_io_write_bytes_total`) carry `sandbox_id` and `tenant_id` and read each VMM's cgroup at a scrape, which is why a scrape renders on a blocking thread in the reads lane; and the warm controller's series carry `tenant` and `profile`.
 
@@ -217,6 +218,26 @@ What to ask when requests fail, in the order of the [failures](../control-plane/
 The ingress writes one line for each request at its answer's head: status, code, method, the form of its route, sandbox, port,
 milliseconds and request ID, never the path or the query. Its own 5xx and `429` are warnings, at most ten a second for each code
 and then one line with the count of the others; every other line is `debug`.
+
+## Desktop gateway
+
+| Family | Meaning |
+|---|---|
+| `agentrun_desktop_gateway_negotiations`, `agentrun_desktop_gateway_sessions`, `agentrun_desktop_gateway_sessions_limit` | Sockets without an accepted ticket; sessions, and the most there may be |
+| `agentrun_desktop_gateway_negotiation_seconds{step}` (`first_frame`, `owner`, `x224`, `tls`, `total`) | What a desktop's start waits for; `owner` holds the wake of a paused sandbox |
+| `agentrun_desktop_gateway_session_seconds` | How long sessions lasted |
+| `agentrun_desktop_gateway_refusals_total{reason}`, `agentrun_desktop_gateway_relay_ends_total{cause}` | Sockets refused and sessions ended, by the [reason](../control-plane/desktop-gateway.md#refusals) and the [cause](../control-plane/desktop-gateway.md#close-codes) |
+| `agentrun_desktop_gateway_relayed_bytes_total{direction}` | Bytes of the desktop's stream |
+| `agentrun_desktop_gateway_reloads_total{result}` (`ok`, `refused`) | Reads of the owner endpoints after a change or a `SIGHUP` |
+
+## Small listeners
+
+The metrics listener of each process and the listener of the desktop gateway have one server, with bounds.
+
+| Family | Meaning |
+|---|---|
+| `agentrun_http_connections`, `agentrun_http_connection_waits_total` | Open connections, and those that waited for a place |
+| `agentrun_http_connections_cut_total{reason}` (`head`, `idle`, `stuck`) | Connections ended by the server: a request head that did not end, no request, nothing moving in an open one |
 
 ## Transport identity
 

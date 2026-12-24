@@ -75,7 +75,9 @@ The agent, port, internal and desktop routes all wait here.
 
 8. Relay bytes. An agent stream ends when either peer is silent for `agent_silence_secs` (45; both ends send a
 keepalive after 15 s of quiet, so this judges liveness, never whether a command prints). A port stream
-ends after `stream_idle_timeout_secs` (610) with no byte either way. So does an answer to a plain request
+ends after `stream_idle_timeout_secs` (610) with no byte either way. Its caller may name another bound in `x-agentrun-stream-idle-secs`, 60 to
+86,400, of which the node grants at most `port_stream_idle_max_secs` (86,400): the desktop gateway does, for a desktop with a still picture sends
+nothing, and the gateway's own pings tell whether its browser is there. So does an answer to a plain request
 (`agentrun_net_silent_exchanges_total`): a guest that says nothing more, or a client that stopped reading, holds no session for ever,
 and the sandbox may pause for idleness. **An event stream must send something at least every 10 minutes**; a comment line is enough.
 
@@ -217,6 +219,7 @@ run only at an upgrade failure or a stream's end: the relay loop adds no logging
 | `network.ingress.handshake_timeout_ms` | 5,000; it also bounds a wait for a route on its way to running, the dial of the guest and its forwarder's answer |
 | `network.ingress.response_header_timeout_ms` | 30,000, from the end of the request's body to the guest's response head |
 | `network.ingress.stream_idle_timeout_secs` | 610, for a port stream or an answer with no byte either way, and between two frames of a request's body |
+| `network.ingress.port_stream_idle_max_secs` | 86,400, the most that a caller may name in `x-agentrun-stream-idle-secs` |
 | `network.ingress.agent_silence_secs` | 45 (at least twice the keepalive interval) |
 | `network.ingress.forwarded_metadata_key_file`, `forwarded_metadata_max_age_secs` | `/etc/agentrun/ingress-forwarding.key`, 30; the file holds one key, or two while the cell changes it |
 

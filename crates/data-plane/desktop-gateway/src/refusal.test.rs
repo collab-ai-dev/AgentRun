@@ -6,10 +6,12 @@ use agentrun_desktop_protocol::{
 
 use super::*;
 
-const ALL: [Refusal; 15] = [
+const ALL: [Refusal; 17] = [
     Refusal::Admission,
+    Refusal::SandboxSessions,
     Refusal::Origin,
     Refusal::FirstFrame,
+    Refusal::BrowserLeft,
     Refusal::Destination,
     Refusal::Access,
     Refusal::OwnerEndpoint,

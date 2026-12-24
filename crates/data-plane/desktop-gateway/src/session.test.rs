@@ -2,9 +2,11 @@ use std::collections::HashSet;
 
 use super::*;
 
-const ALL: [RelayEnd; 9] = [
+const ALL: [RelayEnd; 11] = [
     RelayEnd::BrowserClosed,
     RelayEnd::GuestClosed,
+    RelayEnd::TransportEnded,
+    RelayEnd::Replaced,
     RelayEnd::GatewayStopping,
     RelayEnd::BrowserProtocol,
     RelayEnd::UnsupportedMessage,

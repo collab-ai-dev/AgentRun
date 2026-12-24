@@ -22,7 +22,9 @@ mod stall_body;
 
 pub use copy::{Copied, CopyEnd, Direction, PIECE_BYTES, Silence, copy_both};
 pub use heard::{Heard, HeardIo};
-pub use names::{NOT_HERE_HEADER, NOT_SWITCHED_HEADER, ORIGIN_CLAIMS};
+pub use names::{
+    NOT_HERE_HEADER, NOT_SWITCHED_HEADER, ORIGIN_CLAIMS, STREAM_IDLE_HEADER, STREAM_IDLE_SECS,
+};
 pub use progress::{BodyProgress, HeadBounds, Unanswered, WatchedBody, await_head};
 pub use stall::{SWEEP_PERIOD, StallBounds, StallTable, StallWatch};
 pub use stall_body::StallBody;

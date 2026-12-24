@@ -1,0 +1,247 @@
+# The desktop gateway, with the proxy that ends HTTPS in the same pod: what the gateway sends to a
+# browser is the picture of a desktop, which must not cross the pod network in cleartext, so the
+# gateway listens on the pod's loopback only.
+#
+# Before it starts, replace `browser_origin` and `owner_endpoints` in the ConfigMap
+# `agentrun-desktop-gateway`, which the gateway refuses by name, and create:
+#
+#   Secret `agentrun-desktop-tls` (kubernetes.io/tls)   the certificate of the browser origin
+#   ConfigMap `agentrun-owner-ca`, key `ca.pem`         the authority of the nodes' certificates
+#
+# A changed node list or authority is taken within a minute. Any other change, a renewed
+# certificate included, needs a rollout: put a digest of both into the pod template's annotation
+# `agentrun.io/configuration`.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agentrun-desktop-gateway
+data:
+  gateway.toml: |
+    # Every setting and its reason: desktop-gateway.example.toml.
+    browser_origin = "REPLACE: https://desktop.example.net"
+    owner_endpoints = ["REPLACE: https://node-a-01.example.net:8443"]
+    owner_ca_file = "/etc/agentrun-owner-ca/ca.pem"
+    assets_dir = "/usr/share/agentrun-desktop"
+    listen = "127.0.0.1:2683"
+    # The kubelet's probes come from outside of the pod.
+    metrics_listen = "0.0.0.0:2684"
+    trusted_proxy_cidrs = ["127.0.0.0/8"]
+    lame_duck_secs = 5
+    session_drain_secs = 0
+  # The sample for a proxy on a host, too. What the gateway needs of any proxy: HTTP/1.1 with the
+  # upgrade, the browser's `Origin` as it came, the browser's address written anew, no buffering of
+  # /connect, reads and writes that may rest for longer than `silence_secs`, and kept connections
+  # that close before the gateway's 75 s.
+  nginx.conf: |
+    worker_processes 1;
+    pid /tmp/nginx.pid;
+    error_log /dev/stderr warn;
+    events { worker_connections 2048; }
+    http {
+      access_log off;
+      server_tokens off;
+      client_body_temp_path /tmp/body;
+      proxy_temp_path /tmp/proxy;
+      fastcgi_temp_path /tmp/fastcgi;
+      uwsgi_temp_path /tmp/uwsgi;
+      scgi_temp_path /tmp/scgi;
+      upstream gateway {
+        server 127.0.0.1:2683;
+        keepalive 16;
+        keepalive_timeout 60s;
+      }
+      server {
+        listen 8443 ssl;
+        http2 on;
+        ssl_certificate /run/desktop-tls/tls.crt;
+        ssl_certificate_key /run/desktop-tls/tls.key;
+        ssl_protocols TLSv1.2 TLSv1.3;
+        client_max_body_size 1k;
+        proxy_http_version 1.1;
+        location / {
+          proxy_set_header Connection "";
+          proxy_set_header Host $host;
+          proxy_set_header X-Forwarded-For $remote_addr;
+          proxy_pass http://gateway;
+        }
+        location = /connect {
+          proxy_set_header Upgrade $http_upgrade;
+          proxy_set_header Connection "upgrade";
+          proxy_set_header Host $host;
+          proxy_set_header X-Forwarded-For $remote_addr;
+          proxy_buffering off;
+          proxy_read_timeout 180s;
+          proxy_send_timeout 180s;
+          proxy_pass http://gateway;
+        }
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agentrun-desktop-gateway
+spec:
+  replicas: 2
+  strategy:
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: agentrun-desktop-gateway
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: agentrun-desktop-gateway
+    spec:
+      automountServiceAccountToken: false
+      # Longer than a whole stop: lame_duck_secs + session_drain_secs + 10 s.
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: agentrun-desktop-gateway
+      containers:
+        - name: gateway
+          image: agentrun/agentrun-desktop-gateway:latest
+          args:
+            - --config=/etc/agentrun-desktop-gateway/gateway.toml
+          ports:
+            - name: metrics
+              containerPort: 2684
+          # Not ready from the first moment of a stop, in which it serves on for lame_duck_secs.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            periodSeconds: 2
+            timeoutSeconds: 1
+            failureThreshold: 2
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: metrics
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 250m
+              memory: 128Mi
+            limits:
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: configuration
+              mountPath: /etc/agentrun-desktop-gateway
+              readOnly: true
+            - name: owner-ca
+              mountPath: /etc/agentrun-owner-ca
+              readOnly: true
+        - name: proxy
+          image: nginxinc/nginx-unprivileged:1.29-alpine
+          command: ["nginx", "-c", "/etc/agentrun-desktop-gateway/nginx.conf", "-g", "daemon off;"]
+          ports:
+            - name: https
+              containerPort: 8443
+          # It must outlive the sessions behind it: it ends when they did, or with the pod.
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "17"]
+          resources:
+            requests:
+              cpu: 250m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: configuration
+              mountPath: /etc/agentrun-desktop-gateway
+              readOnly: true
+            - name: tls
+              mountPath: /run/desktop-tls
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: configuration
+          configMap:
+            name: agentrun-desktop-gateway
+        - name: owner-ca
+          configMap:
+            name: agentrun-owner-ca
+        - name: tls
+          secret:
+            secretName: agentrun-desktop-tls
+            defaultMode: 0440
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+---
+# Any replica takes any browser: a reconnect opens another way to the same desktop.
+apiVersion: v1
+kind: Service
+metadata:
+  name: agentrun-desktop-gateway
+spec:
+  type: LoadBalancer
+  # The proxy sees the browser's address, not a node's.
+  externalTrafficPolicy: Local
+  selector:
+    app.kubernetes.io/name: agentrun-desktop-gateway
+  ports:
+    - name: https
+      port: 443
+      targetPort: https
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: agentrun-desktop-gateway
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: agentrun-desktop-gateway
+---
+# Metrics and health are for the monitoring namespace and the kubelet, which policies let in.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agentrun-desktop-gateway
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: agentrun-desktop-gateway
+  policyTypes: ["Ingress"]
+  ingress:
+    - ports:
+        - port: https
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - port: metrics

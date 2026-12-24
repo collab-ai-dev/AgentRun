@@ -361,6 +361,30 @@ def check_source(pages, source, report):
 FORBIDDEN_IN_SCHEMAS = re.compile(r"sandbox-lab|sandboxlet|\b(?:CP-)?DR-\d+\b|crates/|specs/")
 
 
+def check_gateway_tables(docs, report):
+    """The desktop gateway's page names every close code with its reason and every refusal that the
+    code beside these pages has."""
+    root = os.path.dirname(docs)
+    close = os.path.join(root, "crates/common/desktop-protocol/src/close.rs")
+    refusal = os.path.join(root, "crates/data-plane/desktop-gateway/src/refusal.rs")
+    if not (os.path.exists(close) and os.path.exists(refusal)):
+        return
+    page = os.path.join(docs, "control-plane/desktop-gateway.md")
+    with open(page) as f, open(close) as c, open(refusal) as r:
+        text, close, refusal = f.read(), c.read(), r.read()
+    codes = dict(re.findall(r"GatewayClose::(\w+) => (\d+)", close))
+    words = dict(re.findall(r'GatewayClose::(\w+) => "([^"]+)"', close))
+    reconnects = close.split("fn reconnectable")[1].split("\n    }\n")[0]
+    for name, code in codes.items():
+        rows = [row for row in text.splitlines() if row.startswith(f"| {code} | `{words[name]}` |")]
+        says = "Yes" if re.search(rf"GatewayClose::{name}\b", reconnects) else "No"
+        if len(rows) != 1 or not rows[0].endswith(f"| {says} |"):
+            report.error("control-plane/desktop-gateway.md", f"no row of the close code {code} `{words[name]}`, reconnect {says}")
+    for reason in re.findall(r'Refusal::\w+ => "(\w+)"', refusal):
+        if not any(row.startswith("| `") and f"`{reason}`" in row.split("|")[1] for row in text.splitlines()):
+            report.error("control-plane/desktop-gateway.md", f"no row of the refusal `{reason}`")
+
+
 def check_schemas(docs, report):
     """The executable contracts: JSON Schemas parse and every $ref resolves; protobuf files have unique message names,
     unique field numbers within a message and imports that exist; no file names the source's records or paths."""
@@ -421,6 +445,7 @@ def main():
     check_mandatory(pages, report)
     check_glossary(pages, report)
     check_schemas(args.docs, report)
+    check_gateway_tables(args.docs, report)
     if args.source:
         check_source(pages, args.source, report)
     report.print()
