@@ -87,8 +87,9 @@ current one.
 | A size the boot shape does not hold: another vCPU count or memory of a fixed boot, a memory change of a boot that declared no `mem_resize`, vCPUs or memory above the declared maximum, memory below the boot memory, memory between two 128 MiB steps | `400 unsupported_combination` | No sandbox of this boot shape runs at it, now or later |
 | A grow of one dimension and a shrink of the other | `400 invalid_request` | Sent as two requests |
 
-A resume that names a size answers `409` where a resize answers `400` for a size outside the boot shape
-([below](#a-resume-that-names-a-size)): the paused sandbox is what the size conflicts with, and its checkpoint keeps the shape.
+A resume that names a size answers `409` where a resize answers `400` for a dimension the boot does not change or a value above
+its maximum ([below](#a-resume-that-names-a-size)): the paused sandbox is what the size conflicts with, and its checkpoint keeps
+the shape. A memory between two steps is `400` in both.
 
 ### The node's order, by direction
 
@@ -143,7 +144,8 @@ refusal after the operation is prepared writes the row back `paused` at the new 
 row keeps that size.
 
 - **A memory restore**: a memory shrink without `grow_and_shrink` is `409` (pause with kind `filesystem_only`); a mixed grow and
-shrink is `400`; the row is unchanged and the guest is restored at its paused size, and the API server resizes it after.
+shrink is `400`, and so is a size the boot cannot run at (a memory below its boot memory, or between two steps of 128 MiB), which
+the resize after the restore would refuse; the row is unchanged and the guest is restored at its paused size, and the API server resizes it after.
 
 **Recovery.** A `resuming` resume with no VM adopted restores again at the row's size (for a cold boot, the target written at the
 first commit); the stored request is read only for its kind. A memory restore whose VM is adopted is finalized. **A cold boot

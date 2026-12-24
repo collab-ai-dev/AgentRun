@@ -71,8 +71,10 @@ impl ResumeRequest {
 /// nothing: answers the size the caller resizes to after the restore, where it differs from the
 /// paused one. A vCPU change needs a resizable boot and a count in `1..=vcpus_max`, a memory
 /// change a memory resize and at most its maximum (each `409` otherwise); a memory shrink needs
-/// `grow_and_shrink` (`409`: a filesystem-only pause resizes down); a grow of one and a shrink of
-/// the other is `400`.
+/// `grow_and_shrink` (`409`: a filesystem-only pause resizes down). A grow of one and a shrink of
+/// the other is `400`, and so is a size the boot cannot run at (a memory below the one it booted
+/// with, or between two steps): the resize after the restore would refuse it with the sandbox
+/// running.
 pub fn resume_size(
     entry: &SandboxEntry,
     vcpus: Option<u32>,
@@ -117,9 +119,10 @@ pub fn resume_size(
             "a resume grows one resource and shrinks the other: send them apart",
         ));
     }
-    Size::new(target_vcpus, target_mem)
-        .map(Some)
-        .map_err(|error| EngineError::invalid(error.to_string()))
+    let size = Size::new(target_vcpus, target_mem)
+        .and_then(|size| boot.check(size).map(|()| size))
+        .map_err(|error| EngineError::invalid(error.to_string()))?;
+    Ok(Some(size))
 }
 
 impl<D: Driver + 'static> Engine<D> {

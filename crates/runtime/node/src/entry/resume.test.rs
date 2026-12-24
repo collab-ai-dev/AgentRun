@@ -79,6 +79,23 @@ fn a_resume_s_size_is_checked_against_its_boot_before_anything_is_written() {
         resume_size(row.entry(), Some(2), Some(1_024)),
         Err(EngineError::InvalidRequest { .. })
     ));
+    // A size no boot of its shape runs at would be refused by the resize after the restore: below
+    // the memory it booted with, or between two steps.
+    for mem_mib in [1_920, 2_112, 4_095] {
+        let refused = engine.resume_with(
+            resizable,
+            ResumeRequest {
+                mem_mib: Some(mem_mib),
+                ..ResumeRequest::plain(mutation())
+            },
+        );
+        let refused = refused.unwrap_err();
+        assert!(
+            matches!(refused, EngineError::InvalidRequest { .. }),
+            "{refused}"
+        );
+        assert_eq!(engine.get(resizable).unwrap().state(), NodeState::Paused);
+    }
     // A memory restore runs at its paused size: the caller resizes after.
     let resumed = engine
         .resume_with(
