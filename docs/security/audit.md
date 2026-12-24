@@ -38,6 +38,7 @@ what result.
 | `actor` | `kind` (`tenant`, `node`, a service's role, `replica`, `unknown`), `id`, and `credential`: the place of the token in its configured list, from 0. A rotation is over when no line names the old place |
 | `action` | The contract's name of a public operation (`e2b_` before one of the facade); the method and the path of an internal route |
 | `object`, `made` | What the path names, and the path of what the call made |
+| `tickets` | Each ticket that the call issued, a create's first one included: `sandbox`, `profile` (`connect`, `ingress`, `port`), `port` where it opens one port, and `expires_at_ms`. Never the ticket |
 | `outcome`, `status`, `ms` | `ok` or the public error code, the HTTP status, the duration |
 | `peer` | The client's address. Behind a proxy of `audit.trusted_proxies` it is the last hop of `X-Forwarded-For` that is not one |
 

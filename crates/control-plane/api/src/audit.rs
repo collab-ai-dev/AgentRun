@@ -100,6 +100,42 @@ impl Object {
     }
 }
 
+/// A ticket that a call issued: what it opens and until when. The ticket itself is written nowhere.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Issued {
+    /// The sandbox it opens.
+    pub sandbox: String,
+    /// Its profile: `connect`, `ingress` or `port`.
+    pub profile: &'static str,
+    /// The one port it opens; none where it opens each.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// Its end, Unix milliseconds.
+    pub expires_at_ms: u64,
+}
+
+/// The tickets of one call.
+type Tickets = Arc<Mutex<Vec<Issued>>>;
+
+tokio::task_local! {
+    /// Where the call that runs notes the tickets it issues.
+    static TICKETS: Tickets;
+}
+
+/// Notes `ticket` on the line of the call that issues it, where that call leaves one.
+pub fn issued(ticket: impl FnOnce() -> Issued) {
+    // Outside a call that is audited nobody asks.
+    let _ = TICKETS.try_with(|tickets| tickets.lock().push(ticket()));
+}
+
+/// Runs `work`, whose tickets stand on the line of `call`.
+pub async fn noting<T>(call: Option<&Call>, work: impl Future<Output = T>) -> T {
+    match call {
+        Some(call) => TICKETS.scope(Arc::clone(&call.tickets), work).await,
+        None => work.await,
+    }
+}
+
 /// One line.
 #[derive(Debug, Serialize)]
 struct Event<'a> {
@@ -120,6 +156,9 @@ struct Event<'a> {
     /// The path of what it made.
     #[serde(skip_serializing_if = "Option::is_none")]
     made: Option<&'a str>,
+    /// The tickets it issued.
+    #[serde(skip_serializing_if = "<[Issued]>::is_empty")]
+    tickets: &'a [Issued],
     /// `ok`, the public code of the refusal, or `client_left`.
     outcome: &'a str,
     /// The status of the answer.
@@ -242,6 +281,7 @@ impl Audit {
             action: "reload",
             object: Some(&object),
             made: None,
+            tickets: &[],
             outcome: refused.map_or("ok", PublicCode::as_str),
             status: None,
             peer: None,
@@ -273,6 +313,7 @@ pub struct Call {
     pub actor: Actor,
     object: Option<Object>,
     peer: Option<IpAddr>,
+    tickets: Tickets,
     changes: bool,
     is_answered: bool,
 }
@@ -294,6 +335,7 @@ impl Call {
             actor: Actor::UNKNOWN,
             object,
             peer: audit.client(request),
+            tickets: Tickets::default(),
             changes,
             is_answered: false,
         }
@@ -344,6 +386,7 @@ impl Call {
             action: &self.action,
             object: self.object.as_ref(),
             made,
+            tickets: &self.tickets.lock(),
             outcome,
             status: status.map(|status| status.as_u16()),
             peer: self.peer,

@@ -305,7 +305,7 @@ async fn let_through(
         shape: Shape::Public,
     });
     request.extensions_mut().insert(caller);
-    let mut response = next.run(request).await;
+    let mut response = told.noting(next.run(request)).await;
     insert_rate_headers(&mut response, decision.headers);
     match place {
         // A client that takes its answer slowly is still being served.

@@ -33,6 +33,7 @@ use agentrun_scheduling::{Share, TenantTerms, Weight};
 use ahash::{AHashMap, AHashSet};
 use axum::Router;
 use parking_lot::Mutex;
+use tokio::signal::unix::Signal;
 use tokio_util::sync::CancellationToken;
 
 use crate::audit::Audit;
@@ -1230,6 +1231,24 @@ impl ApiServer {
             tracing::warn!(error = ?error, "the reload is refused; the running tables stay");
         }
         result
+    }
+
+    /// Reloads the file at `path` at each `hangup`, one reload after another. The file is read when
+    /// its turn comes: signals that came during a reload ask for one more, of the file as it is
+    /// then.
+    pub async fn reload_at(self: Arc<Self>, mut hangup: Signal, path: PathBuf) {
+        while hangup.recv().await.is_some() {
+            match ServerConfig::load(&path) {
+                Ok(config) => {
+                    if self.reload(config).await.is_ok() {
+                        tracing::info!("reloaded");
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, "the reload's configuration is refused");
+                }
+            }
+        }
     }
 
     async fn reload_inner(&self, config: ServerConfig) -> Result<()> {

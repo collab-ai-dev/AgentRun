@@ -226,7 +226,7 @@ async fn stop_signal(terminate: &mut Signal, interrupt: &mut Signal) {
 
 async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
     let Signals {
-        mut hangup,
+        hangup,
         mut terminate,
         mut interrupt,
     } = Signals::take()?;
@@ -374,22 +374,8 @@ async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
     };
     tokio::spawn(agentrun_tls::keep_identities(std::future::pending()));
     let mut tasks = server.spawn_tasks();
-    let reloader = Arc::clone(&server);
     // A `SIGHUP` that came during the boot is waiting here.
-    tokio::spawn(async move {
-        while hangup.recv().await.is_some() {
-            match ServerConfig::load(&path) {
-                Ok(config) => {
-                    if reloader.reload(config).await.is_ok() {
-                        tracing::info!("reloaded");
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(error = %error, "the reload's configuration is refused")
-                }
-            }
-        }
-    });
+    tokio::spawn(Arc::clone(&server).reload_at(hangup, path));
     let bind = async |listen, mode, certificates| {
         let settings = ListenerSettings::new(mode, certificates);
         HopListener::bind(listen, settings, identity.clone())

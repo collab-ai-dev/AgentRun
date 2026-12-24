@@ -217,11 +217,24 @@ impl PolicyPush {
     }
 
     /// Reads the policy snapshot where the store has a newer one than the replica holds, and
-    /// installs it.
+    /// installs it. What another feed epoch answers is another history of the store: a backup of
+    /// it, or another database. What the one before took says nothing of this one, so every policy
+    /// is owed again.
     pub async fn refresh(&self) -> Result<bool> {
         let held = self.policies.mark();
         match self.store.policy_snapshot(held.as_ref()).await? {
-            Some(snapshot) => Ok(self.policies.install(snapshot)),
+            Some(snapshot) => {
+                let other = held.is_some_and(|held| held.epoch != snapshot.epoch);
+                let installed = self.policies.install(snapshot);
+                if other && installed {
+                    tracing::warn!(
+                        "the store answers from another history: every policy is compared again"
+                    );
+                    self.duty.lock().settled.clear();
+                    self.changed.notify_one();
+                }
+                Ok(installed)
+            }
             None => {
                 self.policies.vouched_ago(Duration::ZERO);
                 Ok(false)

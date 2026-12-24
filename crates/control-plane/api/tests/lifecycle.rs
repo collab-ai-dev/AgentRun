@@ -8,6 +8,7 @@ mod support;
 use std::sync::Arc;
 
 use agentrun_cp_api::config::ServerConfig;
+use agentrun_cp_api::metrics::{API_EVENTS, ApiEvent};
 use agentrun_cp_api::transport::RouterTransport;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
@@ -293,6 +294,35 @@ async fn a_revocation_waits_for_no_store() {
     );
     assert_eq!(before.elapsed(), std::time::Duration::ZERO);
     reload.await.unwrap();
+}
+
+/// A store of another history draws other IDs. Each sandbox ID says whose it is, so this replica
+/// never takes the other tenant of a name for the one it knows: it refuses the tenant, counts what
+/// it logs as an error, and one that starts afterwards serves the new one.
+#[tokio::test]
+async fn a_store_that_knows_a_tenant_by_another_id_does_not_serve_it() {
+    let cell = Cell::new().await;
+    let known = cell.server.tenants();
+    let refused = || API_EVENTS.count(ApiEvent::PolicyRefused);
+    let before = refused();
+    let other = store_router();
+    cell.transport.serve(STORE, other.clone());
+    assert!(cell.server.refresh_policies().await.unwrap());
+    assert_eq!(cell.server.push_policies().await.unwrap(), 0);
+    assert!(refused() >= before + 2, "both tenants");
+    for token in [TENANT_TOKEN, OTHER_TOKEN] {
+        assert_eq!(list_as(&cell.router, token).await, StatusCode::FORBIDDEN);
+    }
+    assert_eq!(cell.server.tenants(), known);
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = ServerConfig::parse(&config_text(dir.path(), "")).unwrap();
+    let next = Cell::boot(config, &cell.transport, &cell.secrets, &cell.placer)
+        .await
+        .unwrap();
+    assert_ne!(next.tenants()["acme"], known["acme"]);
+    assert_eq!(next.push_policies().await.unwrap(), 0);
+    assert_eq!(list_as(&next.router(), TENANT_TOKEN).await, StatusCode::OK);
 }
 
 #[tokio::test]

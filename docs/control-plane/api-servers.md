@@ -160,7 +160,7 @@ A replica started from its boot snapshot serves as a running replica serves thro
 
 ## Reload
 
-On `SIGHUP` a replica reads its configuration and secrets again and installs, **all of it or none of it**: added tenants (registered first), a new placement
+On `SIGHUP` a replica reads its configuration and secrets again (signals that come during a reload ask for one more, of the file as it is then) and installs, **all of it or none of it**: added tenants (registered first), a new placement
 policy where a tenant's weight, queue or running limits changed (checked whole before the engine takes it), new keyring tables (tenant bearers, E2B keys, epochs; node
 identity and control tokens, a joining node and a node's new incarnation; the store token; service tokens), each tenant's rate limits, `placement.replicas`, and the
 [ticket key](../security/keys-and-credentials.md#ticket-keys). A reload is refused
@@ -176,7 +176,9 @@ replica refuses a start or reload that finds two identities holding one secret.
 A replica owes the store the policies of its file until the store has taken them. The push task compares them with the policy
 snapshot, sends the ones that differ, 16 at a time, and reads the snapshot again. A push the store does not answer is sent
 again after 1 s, doubling to 30 s. A refusal that a retry cannot change (`auth_epoch_conflict`, `invalid_request`) is logged as an
-error, counted as `policy_refused` and dropped. A newer reload replaces what is left of the older one.
+error, counted as `policy_refused` and dropped. A newer reload replaces what is left of the older one. A store that answers from another
+[feed epoch](store.md#feeds-after-a-restore) (a backup, or another database) is compared with the whole file again. Where it knows a tenant's name by another ID, that is
+another tenant to a replica that runs: it refuses the tenant (`403`), logs the error, and serves the new one after a restart.
 
 **A token of an epoch above the store's is served**: the operator rotated the tenant's tokens and the store has not taken the new
 policy. The older tokens are gone from this replica's table. The settings are the store's until it takes the push. A token of an

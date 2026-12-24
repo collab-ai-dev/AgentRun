@@ -191,6 +191,36 @@ async fn a_store_that_lost_a_tenant_registers_it_again_under_its_own_id_only() {
     }
 }
 
+/// A store that was restored from a backup holds the settings of that day.
+#[tokio::test]
+async fn a_store_of_another_history_is_compared_with_the_file_again() {
+    let p = pushing();
+    let mut raised = policy("tenant01", 1, false);
+    raised.quota_limit = 5;
+    let answer = |epoch: &str, revision, held: &TenantPolicy| {
+        let mut answer = snapshot(revision, vec![held.clone()]);
+        answer.epoch = epoch.to_owned();
+        let answer = serde_json::to_value(answer).unwrap();
+        p.transport.answer(STORE, "GET", SNAPSHOT, 200, answer);
+    };
+    answer("e1", 9, &raised);
+    p.push.want(wanted(vec![raised.clone()]));
+    assert_eq!(p.push.round().await.unwrap(), 0);
+
+    answer("e2", 3, &policy("tenant01", 1, false));
+    let taken = serde_json::to_value(&raised).unwrap();
+    p.transport.answer(STORE, "POST", PUT, 200, taken);
+    assert!(p.push.refresh().await.unwrap());
+    assert_eq!(p.push.unpushed(), ["name of tenant01"]);
+    assert_eq!(p.push.round().await.unwrap(), 0);
+    assert_eq!(p.transport.bodies(STORE, "POST", PUT)[0]["quota_limit"], 5);
+
+    // A newer revision of the same history owes nothing.
+    answer("e2", 4, &raised);
+    assert!(p.push.refresh().await.unwrap());
+    assert_eq!(p.push.unpushed(), [""; 0]);
+}
+
 #[test]
 fn a_policy_goes_back_by_epoch_authority_and_revision() {
     let held = |change: fn(&mut TenantPolicy)| {

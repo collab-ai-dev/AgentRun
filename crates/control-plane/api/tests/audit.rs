@@ -48,7 +48,9 @@ impl Audited {
             "[audit]\nfile = {:?}\ntrusted_proxies = [\"10.0.0.0/8\"]\n\n[data_plane]",
             cell.dir.path().join("audit.log")
         );
-        config_text(cell.dir.path(), extra_tenant).replacen("[data_plane]", &audit, 1)
+        config_text(cell.dir.path(), extra_tenant)
+            .replacen("[data_plane]", &audit, 1)
+            .replacen("rate = 1, burst = 2", "rate = 9, burst = 9", 1)
     }
 
     async fn call(
@@ -156,6 +158,10 @@ async fn a_kill_is_found_by_its_sandbox() {
     };
     assert_eq!(created["action"], "createSandbox");
     assert_eq!(created["made"], path);
+    let ticket = json!([{
+        "sandbox": id, "profile": "connect", "expires_at_ms": made.body["ticket_expires_at"]
+    }]);
+    assert_eq!(created["tickets"], ticket, "{created}");
     assert_eq!(kill["action"], "e2b_killSandbox");
     assert_eq!(kill["object"], json!({"kind": "sandboxes", "id": id}));
     assert_eq!(kill["status"], killed.status.as_u16());
@@ -163,6 +169,85 @@ async fn a_kill_is_found_by_its_sandbox() {
     let text = std::fs::read_to_string(&audited.file).unwrap();
     for secret in [MARKER, TENANT_TOKEN, E2B_KEY] {
         assert!(!text.contains(secret), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_ticket_is_told_of_by_what_it_opens_and_never_shown() {
+    let cell = Cell::new().await;
+    let id = cell.create().await;
+    let audited = Audited::new(&cell).await;
+    let asked = [
+        ("connect", None, json!({})),
+        ("ingress", Some(8080), json!({"port": 8080, "ttl_secs": 60})),
+        ("ports/3389/ticket", Some(3389), json!({})),
+        // One that is refused opens nothing.
+        ("ports/49983/ticket", None, json!({})),
+    ];
+    let mut issued = Vec::new();
+    for (route, port, body) in asked {
+        let path = format!("/v1/sandboxes/{id}/{route}");
+        let body = (route != "connect").then_some(body);
+        let answer = audited
+            .call(Method::POST, &path, Some(TENANT_TOKEN), body)
+            .await;
+        issued.push((port, answer));
+    }
+    let lines = audited.lines();
+    assert_eq!(lines.len(), issued.len(), "{lines:?}");
+    let profiles = ["connect", "ingress", "port"];
+    for ((line, (port, answer)), profile) in lines.iter().zip(&issued).zip(profiles) {
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+        let expires = &answer.body["expires_at_ms"];
+        let mut ticket =
+            json!({"sandbox": id.to_string(), "profile": profile, "expires_at_ms": expires});
+        if let Some(port) = port {
+            ticket["port"] = json!(port);
+        }
+        assert_eq!(line["tickets"], json!([ticket]), "{line}");
+        let token = answer.body["ticket"].as_str().unwrap();
+        assert!(!line.to_string().contains(token), "{line}");
+    }
+    assert_eq!(lines[3]["outcome"], "invalid_request", "{}", lines[3]);
+    assert_eq!(lines[3]["tickets"], Value::Null);
+}
+
+/// While a tenant changes its key both open the facade, and the lines tell which one is still used.
+#[tokio::test]
+async fn a_line_names_the_place_of_the_key_that_asked() {
+    let cell = Cell::new().await;
+    let probe = json!({"kind": "exec", "argv": ["true"]});
+    let envd = json!({"start": {
+        "argv": ["/bin/serve"], "env": {}, "envd": true,
+        "readiness": {"probe": probe, "period_ms": 100, "timeout_secs": 30}
+    }});
+    register_template_of(&cell.store, cell.tenant(), "python", 1, envd).await;
+    let next = format!("e2b_{}", "7".repeat(64));
+    let keys = [E2B_KEY, &next];
+    cell.secrets.put("/s/acme-e2b", keys.join("\n"));
+    let audited = Audited::new(&cell).await;
+    let mut made = Vec::new();
+    for key in keys {
+        let body = Some(json!({"templateID": "python", "timeout": 300}));
+        let headers = [("x-api-key", key)];
+        let path = "/e2b/sandboxes";
+        let answer = call_at(&audited.router, Method::POST, path, None, body, &headers).await;
+        assert_eq!(answer.status, StatusCode::CREATED, "{}", answer.body);
+        made.push(answer.body["sandboxID"].clone());
+    }
+    let lines = audited.lines();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    for (place, (line, sandbox)) in lines.iter().zip(&made).enumerate() {
+        assert_eq!(line["action"], "e2b_createSandbox");
+        assert_eq!(line["actor"]["credential"], place, "{line}");
+        // The one it answers opens the daemon's port.
+        let tickets = line["tickets"].as_array().unwrap();
+        let last = tickets.last().unwrap();
+        assert_eq!(
+            (&last["sandbox"], &last["profile"]),
+            (sandbox, &json!("ingress"))
+        );
+        assert_eq!(last["port"], 49_983);
     }
 }
 
@@ -249,6 +334,74 @@ async fn the_platform_s_callers_and_reloads_leave_lines() {
     assert_eq!(lines[2]["outcome"], "forbidden");
     assert_eq!(lines[4]["outcome"], "ok");
     assert_ne!(lines[5]["outcome"], "ok");
+}
+
+/// Two signals during a reload ask for one more, of the file as it is then: what stood in it
+/// between the two was never installed.
+#[tokio::test]
+async fn signals_during_a_reload_are_one_more_with_the_last_file() {
+    let cell = Cell::new().await;
+    let audited = Audited::new(&cell).await;
+    // The store answers a registration once it is let.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let asked = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let hold = {
+        let (gate, asked) = (Arc::clone(&gate), Arc::clone(&asked));
+        axum::middleware::map_request(move |request: axum::extract::Request| {
+            let (gate, asked) = (Arc::clone(&gate), Arc::clone(&asked));
+            async move {
+                if request.uri().path() == "/internal/v1/tenants" {
+                    asked.lock().push(());
+                    gate.acquire().await.unwrap().forget();
+                }
+                request
+            }
+        })
+    };
+    cell.transport.serve(STORE, cell.store.clone().layer(hold));
+    let tenant = |name: &str| {
+        cell.secrets
+            .put(format!("/s/{name}"), format!("{name}-token-0123456789"));
+        format!("[[tenants]]\nname = \"{name}\"\ntoken_file = \"/s/{name}\"\nauth_epoch = 1\n")
+    };
+    let path = cell.dir.path().join("api-server.toml");
+    let write = |more: &str| std::fs::write(&path, Audited::config(&cell, more)).unwrap();
+    let hangup = tokio::signal::unix::SignalKind::hangup();
+    let hangup = tokio::signal::unix::signal(hangup).unwrap();
+    let signal = || {
+        rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::HUP)
+            .unwrap();
+    };
+    let reloader = tokio::spawn(Arc::clone(&audited.server).reload_at(hangup, path.clone()));
+    let until = async |done: &dyn Fn() -> bool| {
+        for _ in 0..1_000 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("it did not come");
+    };
+
+    let (first, between, last) = (tenant("first"), tenant("between"), tenant("last"));
+    write(&first);
+    signal();
+    until(&|| asked.lock().len() == 1).await;
+    write(&format!("{first}{between}"));
+    signal();
+    write(&format!("{first}{last}"));
+    signal();
+    gate.add_permits(9);
+    until(&|| audited.server.tenants().contains_key("last")).await;
+    // Another one, were there one, would have begun by now.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    reloader.abort();
+    let tenants: Vec<String> = audited.server.tenants().into_keys().collect();
+    assert_eq!(tenants, ["acme", "first", "globex", "last"]);
+    assert_eq!(asked.lock().len(), 2);
+    let reloads = audited.lines();
+    assert_eq!(reloads.len(), 2, "{reloads:?}");
+    assert!(reloads.iter().all(|line| line["outcome"] == "ok"));
 }
 
 #[tokio::test]

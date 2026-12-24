@@ -26,7 +26,7 @@ use parking_lot::Mutex;
 use tokio::time::Instant;
 use tracing::Level;
 
-use crate::audit::{Actor, Audit, Call, Object};
+use crate::audit::{self, Actor, Audit, Call, Object};
 use crate::auth::Auth;
 use crate::metrics::API_METRICS;
 use crate::routes::gate::{Group, PUBLIC};
@@ -329,6 +329,11 @@ impl Told {
         self.call = Some(call);
     }
 
+    /// Runs `work`, which answers it: the tickets it issues stand on the line.
+    pub async fn noting<T>(&self, work: impl Future<Output = T>) -> T {
+        audit::noting(self.call.as_ref(), work).await
+    }
+
     /// Its answer's head is ready.
     pub fn answered(mut self, response: &Response) {
         self.is_answered = true;
@@ -427,7 +432,7 @@ pub async fn facade(facade: Facade, request: Request, next: Next) -> Response {
     let mut told = Told::begin(route);
     let object = path.and_then(|path| Object::of(path, request.uri().path()));
     told.audit(facade.audit.as_ref(), &facade.auth, &request, object);
-    let response = next.run(request).await;
+    let response = told.noting(next.run(request)).await;
     told.tenant = response.extensions().get::<Caller>().map(|c| c.tenant);
     told.answered(&response);
     response

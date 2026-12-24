@@ -11,6 +11,7 @@ use agentrun_identity::{SandboxId, TenantId};
 use agentrun_ticket::{IssuedTicket, IssuerKey, KeyId, KeySet, TTL_MAX_SECS, TicketIssuer};
 use arc_swap::ArcSwap;
 
+use crate::audit;
 use crate::clock::Clock;
 use crate::error::{ApiError, Result};
 
@@ -57,6 +58,23 @@ pub struct FirstTicket {
     pub token: String,
     /// Its end, Unix milliseconds.
     pub expires_at_ms: u64,
+}
+
+/// Notes `ticket`, which opens `port` or each port of `sandbox`, for the audit: when it ends.
+fn noted(
+    sandbox: SandboxId,
+    profile: &'static str,
+    port: Option<u16>,
+    ticket: &IssuedTicket,
+) -> u64 {
+    let expires_at_ms = expires_ms(ticket);
+    audit::issued(|| audit::Issued {
+        sandbox: sandbox.to_string(),
+        profile,
+        port,
+        expires_at_ms,
+    });
+    expires_at_ms
 }
 
 fn expires_ms(ticket: &IssuedTicket) -> u64 {
@@ -172,7 +190,7 @@ impl TicketIssue {
         check_tenant(caller, &sandbox)?;
         let ticket = self.issuer.load().issue_connect(sandbox, self.now_secs());
         Ok(FirstTicket {
-            expires_at_ms: expires_ms(&ticket),
+            expires_at_ms: noted(sandbox, "connect", None, &ticket),
             token: ticket.into_token(),
         })
     }
@@ -183,7 +201,7 @@ impl TicketIssue {
         let ticket = self.issuer.load().issue_connect(sandbox, self.now_secs());
         Ok(ConnectTicket {
             sandbox_id: sandbox.to_string(),
-            expires_at_ms: expires_ms(&ticket),
+            expires_at_ms: noted(sandbox, "connect", None, &ticket),
             ticket: ticket.into_token(),
         })
     }
@@ -219,7 +237,7 @@ impl TicketIssue {
             .load()
             .issue_ingress(sandbox, port, ttl, self.now_secs())
             .map_err(|error| ApiError::refused(PublicCode::InvalidRequest, error.to_string()))?;
-        let expires_at_ms = expires_ms(&ticket);
+        let expires_at_ms = noted(sandbox, "ingress", Some(port), &ticket);
         let token = ticket.into_token();
         let url = match &self.browser {
             Some(BrowserOrigin { scheme, after }) => {
@@ -263,7 +281,7 @@ impl TicketIssue {
         Ok(PortTicket {
             sandbox_id: sandbox.to_string(),
             port: u32::from(port),
-            expires_at_ms: expires_ms(&ticket),
+            expires_at_ms: noted(sandbox, "port", Some(port), &ticket),
             ticket: ticket.into_token(),
         })
     }
