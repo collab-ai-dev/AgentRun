@@ -8,18 +8,22 @@ mod support;
 use std::sync::Arc;
 use std::time::Duration;
 
+use agentrun_cp_placement::board::FaultBoard;
 use agentrun_cp_placement::engine::{CreateKind, PlaceRequest};
 use agentrun_cp_placement::metrics::{
-    AttemptLabels, AttemptResult, Charge, Evidence, Mechanism, OperationsIn, PLACEMENT_METRICS,
-    PassedOver, Requeue, StrayReason, WaitEnd,
+    AttemptLabels, AttemptResult, ChannelEnd, Charge, Evidence, Mechanism, OperationsIn,
+    PLACEMENT_METRICS, PassedOver, Requeue, ShapeState, Step, StrayReason, Take, TurnPart, WaitEnd,
 };
+use agentrun_cp_placement::takes::{StockView, TakeAnswer, TakeBoard};
+use agentrun_cp_placement::view::Pulse;
 use agentrun_cp_placement::worker::{
     Membership, PlacementWorker, Strays, WorkerConfig, WorkerParts,
 };
 use agentrun_identity::{OperationId, SchedulerInstanceId, Uuid};
 use agentrun_placement_wire::placement::v1 as wire;
 use agentrun_scheduling::{
-    DomainId, PlacementConstraints, PlacementSettings, ResourceVector, UnixMs,
+    DomainId, PlacementConstraints, PlacementSettings, PressureLevel, ResourceVector, UnixMs,
+    WarmKeyText, WarmStock,
 };
 
 use support::{
@@ -108,6 +112,11 @@ async fn what_becomes_of_creates_is_counted() {
     assert_eq!(m.grants_total.get(()), 1);
     assert_eq!(attempts(Mechanism::Direct, AttemptResult::Accepted), 1);
     assert_eq!(evidence(Evidence::Success), 1);
+    for step in [Step::Queued, Step::Sent, Step::Accepted] {
+        assert_eq!(m.step_seconds.count_of(step), 1, "{step:?}");
+    }
+    assert!(m.turn_seconds.count_of(TurnPart::Admission) > 0);
+    assert_eq!(m.nodes_assessed_total.get(()), 1);
     // It is over, and no report of its node shows it yet.
     eventually(|| {
         m.operations.get(OperationsIn::Sent) == 0 && m.charges.get(Charge::Creating) == 1
@@ -138,6 +147,8 @@ async fn what_becomes_of_creates_is_counted() {
     assert_eq!(attempts(Mechanism::Direct, AttemptResult::Fault), 2);
     assert_eq!(m.requeues_total.get(Requeue::HostFault), 1);
     assert_eq!(evidence(Evidence::Fault), 2);
+    eventually(|| m.degraded_nodes.get(()) == 2).await;
+    assert_eq!(m.tripped_nodes.get(()), 0, "one fault each");
     drop(failing);
 
     // No node has room now: the create waits at three, and one offer is redeemed.
@@ -162,6 +173,14 @@ async fn what_becomes_of_creates_is_counted() {
             == 3
     })
     .await;
+    eventually(|| m.pressure_shapes.get(ShapeState::High) == 1).await;
+    // Room is scarce: stock is not built from it.
+    let mut build = request(6);
+    build.kind = CreateKind::Build {
+        key: WarmKeyText::parse("k1").unwrap(),
+    };
+    assert!(full.worker.place(build).await.is_err());
+    assert_eq!(m.stock_builds_declined_total.get(()), 1);
     drop(full);
 
     // The node that took a create leaves the cell.
@@ -175,4 +194,58 @@ async fn what_becomes_of_creates_is_counted() {
     leaving.worker.supervise_now();
     eventually(|| m.attempts_passed_over_total.get(PassedOver::NodeLeft) == 1).await;
     placed.abort();
+    drop(leaving);
+
+    // A node ends its channel, and one that is admitted takes no dial.
+    let reached = cell(&["node-a"], 0).await;
+    let closed = m.channels_ended_total.get(ChannelEnd::Closed);
+    reached.nodes[0].end_channel();
+    eventually(|| m.channels_ended_total.get(ChannelEnd::Closed) == closed + 1).await;
+    assert_eq!(m.dials_failed_total.get(()), 0);
+    reached.membership.set(&[support::key("node-z")]);
+    reached.worker.supervise_now();
+    eventually(|| m.dials_failed_total.get(()) > 0).await;
+
+    takes_are_counted();
+}
+
+/// Each answer to a take of idle stock, by what became of the take.
+fn takes_are_counted() {
+    let (board, faults) = (TakeBoard::new(), FaultBoard::default());
+    let (node, pulse) = (support::key("node-a"), Pulse::new(UnixMs(0)));
+    let key = (tenant(), WarmKeyText::parse("k1").unwrap());
+    let stock = WarmStock {
+        ready: 8,
+        creating: 0,
+        oldest_ready_age_secs: None,
+    };
+    board.open(node.clone(), pulse.clone());
+    let view = StockView {
+        pulse,
+        quiet_after_ms: 7_500,
+        silent_after_ms: 15_000,
+        stock: [(key.clone(), stock)].into_iter().collect(),
+        draining: false,
+        pressure: PressureLevel::Normal,
+        traffic_degraded: false,
+    };
+    board.publish(&node, view);
+    let kinds = [Take::Taken, Take::Refused, Take::Unanswered, Take::Refunded];
+    for (answer, counted) in [
+        (TakeAnswer::Taken, Take::Taken),
+        (TakeAnswer::Refused, Take::Refused),
+        (TakeAnswer::NotSent, Take::Refunded),
+        (TakeAnswer::Unanswered, Take::Unanswered),
+    ] {
+        let read = || kinds.map(|kind| PLACEMENT_METRICS.takes_total.get(kind));
+        let before = read();
+        let operation = OperationId::new_create();
+        let reservation = board
+            .reserve(&faults, &key, &operation, &[], UnixMs(0))
+            .unwrap();
+        board.answered(&faults, reservation, answer, UnixMs(0));
+        let mut expected = before;
+        expected[kinds.iter().position(|kind| *kind == counted).unwrap()] += 1;
+        assert_eq!(read(), expected, "{answer:?}");
+    }
 }
