@@ -1021,10 +1021,9 @@ impl ApiService {
                     deadline,
                 },
                 |owner| {
-                    // A vCPU count takes the limits its class gives it.
                     let mut body = body.clone();
                     if let Some(vcpus) = request.vcpus {
-                        body.limits = Some(self.create.class_limits(&owner.class, vcpus)?);
+                        body.limits = Some(self.limits_at(owner, vcpus)?);
                     }
                     encode("resume", &body).map(Some)
                 },
@@ -1039,6 +1038,36 @@ impl ApiService {
             status: StatusCode::OK,
             body: convert::record(&record, Some(&answer.body.data_plane.endpoint))?,
             replayed: answer.replayed,
+        })
+    }
+
+    /// The limits of `owner`'s sandbox at `vcpus`: its own as they are where that changes nothing.
+    fn limits_at(
+        &self,
+        owner: &internal::NodeSandboxRecord,
+        vcpus: u32,
+    ) -> Result<internal::SandboxLimits> {
+        if vcpus == owner.resources.vcpus {
+            return Ok(owner.limits.clone());
+        }
+        self.create
+            .resized_limits(&owner.class, &owner.limits, owner.resources.vcpus, vcpus)
+    }
+
+    /// The resize of `owner`'s sandbox to `target`, sent to its node. Its rates follow its vCPUs; a
+    /// memory change moves none.
+    fn resize_request(
+        &self,
+        mutation: &internal::NodeMutationRequest,
+        owner: &internal::NodeSandboxRecord,
+        target: &public::ResizeRequest,
+    ) -> Result<internal::NodeResizeRequest> {
+        Ok(internal::NodeResizeRequest {
+            mutation: mutation.clone(),
+            budget_ms: u64::try_from(nodes::RESIZE_BUDGET.as_millis()).unwrap_or(u64::MAX),
+            vcpus: target.vcpus,
+            mem_mib: target.mem_mib,
+            limits: self.limits_at(owner, target.vcpus.unwrap_or(owner.resources.vcpus))?,
         })
     }
 
@@ -1073,24 +1102,10 @@ impl ApiService {
                 OwnerCall {
                     method: Method::POST,
                     path: &path,
-                    deadline: nodes::VM_WORK,
+                    deadline: nodes::RESIZE_BUDGET + nodes::FAST,
                 },
                 |owner| {
-                    // A vCPU count the resume named takes the limits its class gives it.
-                    let limits = match request.vcpus {
-                        Some(vcpus) if vcpus != owner.resources.vcpus => {
-                            self.create.class_limits(&owner.class, vcpus)?
-                        }
-                        _ => owner.limits.clone(),
-                    };
-                    let body = internal::NodeResizeRequest {
-                        mutation: mutation.clone(),
-                        budget_ms: u64::try_from(nodes::VM_WORK.as_millis()).unwrap_or(u64::MAX),
-                        vcpus: target.vcpus,
-                        mem_mib: target.mem_mib,
-                        limits,
-                    };
-                    encode("resize", &body).map(Some)
+                    encode("resize", &self.resize_request(&mutation, owner, &target)?).map(Some)
                 },
             )
             .await?;
@@ -1435,8 +1450,13 @@ impl ApiService {
         )?;
         if sized && anchor.resume_mode == internal::ResumeMode::ColdBoot {
             if let Some(vcpus) = request.vcpus {
+                restore_spec.limits = self.create.resized_limits(
+                    &restore_spec.class,
+                    &restore_spec.limits,
+                    restore_spec.resources.vcpus,
+                    vcpus,
+                )?;
                 restore_spec.resources.vcpus = vcpus;
-                restore_spec.limits = self.create.class_limits(&restore_spec.class, vcpus)?;
             }
             if let Some(mem_mib) = request.mem_mib {
                 restore_spec.resources.mem_mib = mem_mib;
@@ -1721,17 +1741,20 @@ impl ApiService {
                 OwnerCall {
                     method: Method::POST,
                     path: &path,
-                    deadline: nodes::VM_WORK,
+                    deadline: nodes::RESIZE_BUDGET + nodes::FAST,
                 },
                 |record| {
-                    let body = internal::NodeResizeRequest {
-                        mutation: mutation.clone(),
-                        budget_ms: u64::try_from(nodes::VM_WORK.as_millis()).unwrap_or(u64::MAX),
-                        vcpus: request.vcpus,
-                        mem_mib: request.mem_mib,
-                        limits: record.limits.clone(),
-                    };
-                    encode("resize", &body).map(Some)
+                    check_size_ceiling(
+                        caller.policy.sandbox_vcpus_max,
+                        caller.policy.sandbox_mem_mib_max,
+                        request
+                            .vcpus
+                            .filter(|asked| *asked > record.resources.vcpus),
+                        request
+                            .mem_mib
+                            .filter(|asked| *asked > record.resources.mem_mib),
+                    )?;
+                    encode("resize", &self.resize_request(&mutation, record, &request)?).map(Some)
                 },
             )
             .await?;

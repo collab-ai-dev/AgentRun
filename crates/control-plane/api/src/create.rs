@@ -36,7 +36,7 @@ use crate::answer::same_shape;
 use crate::auth::Auth;
 use crate::catalog::Catalog;
 use crate::clock::Clock;
-use crate::config::{ClassLimits, class_rank};
+use crate::config::{ClassLimits, ClassRate, class_rank};
 use crate::convert;
 use crate::error::{ApiError, Result};
 use crate::fence::{self, Asked};
@@ -308,6 +308,29 @@ pub struct CreateSettings {
     /// How far a node's clock may be from this replica's: how long past its budget a create may
     /// still start at a node.
     pub clock_skew_allowance: Duration,
+}
+
+/// The rate of a resized sandbox, part by part, from what it has `now` and what its class gives
+/// before and after.
+fn resized_rate(
+    now: Option<&internal::TokenRate>,
+    was: Option<&internal::TokenRate>,
+    will: Option<&internal::TokenRate>,
+) -> Option<internal::TokenRate> {
+    let part = |of: fn(&internal::TokenRate) -> Option<u64>| {
+        let (now, will) = (now.and_then(of), will.and_then(of));
+        match now {
+            Some(own) if now != was.and_then(of) => Some(will.map_or(own, |will| own.min(will))),
+            _ => will,
+        }
+    };
+    let bytes = part(|rate| rate.bytes_per_sec);
+    let operations = part(|rate| rate.operations_per_sec);
+    (bytes.is_some() || operations.is_some()).then(|| internal::TokenRate {
+        bytes_per_sec: bytes,
+        operations_per_sec: operations,
+        burst_secs: now.or(will).map_or(1, |rate| rate.burst_secs),
+    })
 }
 
 /// The deployment's default network: native egress, adapter profile 1, `http_tls_sni`
@@ -963,6 +986,7 @@ impl CreateBoundary {
     }
 
     async fn boot(&self, caller: &TenantCaller, boot: &public::BootSource) -> Result<Start> {
+        let policy = &caller.policy;
         let pin =
             TemplatePin::parse(&boot.template).map_err(|e| invalid(format!("template: {e}")))?;
         let vcpus = boot.vcpus.unwrap_or(self.settings.default_vcpus);
@@ -979,6 +1003,12 @@ impl CreateBoundary {
                         self.settings.resizable_vcpus_max
                     )));
                 }
+                if resize.max_vcpus > policy.sandbox_vcpus_max {
+                    return Err(invalid(format!(
+                        "vcpus_resize.max_vcpus is above the tenant's {} vCPUs",
+                        policy.sandbox_vcpus_max
+                    )));
+                }
                 Some(resize.max_vcpus)
             }
             None => None,
@@ -987,6 +1017,12 @@ impl CreateBoundary {
             Some(resize) => {
                 if resize.max_mib < mem_mib {
                     return Err(invalid("mem_resize.max_mib is below mem_mib"));
+                }
+                if resize.max_mib > policy.sandbox_mem_mib_max {
+                    return Err(invalid(format!(
+                        "mem_resize.max_mib is above the tenant's {} MiB",
+                        policy.sandbox_mem_mib_max
+                    )));
                 }
                 Some(same_shape("memory resize", resize)?)
             }
@@ -1181,15 +1217,27 @@ impl CreateBoundary {
         Ok(class)
     }
 
-    /// The limits `class` gives a sandbox of `vcpus` vCPUs that asks none: each ceiling of the
-    /// class per vCPU.
-    pub(crate) fn class_limits(
+    /// The limits of a sandbox of `class` that goes from `from` to `to` vCPUs with the limits
+    /// `now`. A rate at the class's ceiling for `from` is the class's: it becomes the ceiling for
+    /// `to`. A lower one is the sandbox's own: it stays, and never above the new ceiling.
+    pub(crate) fn resized_limits(
         &self,
         class: &internal::SandboxClass,
-        vcpus: u32,
+        now: &internal::SandboxLimits,
+        from: u32,
+        to: u32,
     ) -> Result<internal::SandboxLimits> {
         let class: public::SandboxClass = same_shape("class", class)?;
-        self.limits(&class, vcpus, None)
+        let was = self.limits(&class, from, None)?;
+        let will = self.limits(&class, to, None)?;
+        Ok(internal::SandboxLimits {
+            disk: resized_rate(now.disk.as_ref(), was.disk.as_ref(), will.disk.as_ref()),
+            egress: resized_rate(
+                now.egress.as_ref(),
+                was.egress.as_ref(),
+                will.egress.as_ref(),
+            ),
+        })
     }
 
     fn limits(
@@ -1208,21 +1256,15 @@ impl CreateBoundary {
             .get(&class_name)
             .cloned()
             .unwrap_or_default();
-        let per = u64::from(vcpus);
-        let disk_ceiling = (
-            ceiling
-                .disk_mib_per_sec
-                .map(|v| v.saturating_mul(MIB).saturating_mul(per)),
-            ceiling.disk_iops.map(|v| v.saturating_mul(per)),
-        );
-        let egress_ceiling = (
-            ceiling
-                .egress_mbit_per_sec
-                .map(|v| v.saturating_mul(125_000).saturating_mul(per)),
-            ceiling
-                .egress_packets_per_sec
-                .map(|v| v.saturating_mul(per)),
-        );
+        let of = |part: ClassRate| {
+            ceiling.for_vcpus(part, vcpus).ok_or_else(|| {
+                ApiError::config(format!(
+                    "classes.{class_name}.limits overflow at {vcpus} vCPUs"
+                ))
+            })
+        };
+        let disk_ceiling = (of(ClassRate::DiskBytes)?, of(ClassRate::DiskOperations)?);
+        let egress_ceiling = (of(ClassRate::EgressBytes)?, of(ClassRate::EgressPackets)?);
         let rate = |what: &str,
                     asked: Option<&public::RateRequest>,
                     (bytes, ops): (Option<u64>, Option<u64>)|
@@ -1233,6 +1275,11 @@ impl CreateBoundary {
             };
             let asked_bytes = asked.and_then(|a| a.bytes_per_sec);
             let asked_ops = asked.and_then(|a| a.operations_per_sec);
+            if asked.is_some() && asked_bytes.is_none() && asked_ops.is_none() {
+                return Err(invalid(format!(
+                    "limits.{what} names neither bytes_per_sec nor operations_per_sec"
+                )));
+            }
             if !fits(asked_bytes, bytes) || !fits(asked_ops, ops) {
                 return Err(invalid(format!(
                     "limits.{what} is above the class's ceiling for {vcpus} vCPUs"
@@ -1240,6 +1287,15 @@ impl CreateBoundary {
             }
             let bytes = asked_bytes.or(bytes);
             let ops = asked_ops.or(ops);
+            let held = |rate: Option<u64>| {
+                rate.is_none_or(|rate| rate.checked_mul(u64::from(ceiling.burst_secs)).is_some())
+            };
+            if !held(bytes) || !held(ops) {
+                return Err(invalid(format!(
+                    "limits.{what} is too large for a burst of {} s",
+                    ceiling.burst_secs
+                )));
+            }
             Ok(
                 (bytes.is_some() || ops.is_some()).then_some(internal::TokenRate {
                     bytes_per_sec: bytes,

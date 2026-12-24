@@ -33,6 +33,10 @@ pub const GUEST_READ: Duration = Duration::from_secs(45);
 /// Resize, kill, touch and the other mutations of a VM.
 pub const VM_WORK: Duration = Duration::from_secs(180);
 
+/// The time a node has for a resize. A guest that gives memory back slowly has it end here, so the
+/// node answers the size reached while the caller still waits.
+pub const RESIZE_BUDGET: Duration = Duration::from_secs(30);
+
 /// The longest application restart a resume may wait for.
 pub const APPLICATION_RESTART_MAX: Duration = Duration::from_millis(1_860_000);
 

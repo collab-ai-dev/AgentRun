@@ -16,15 +16,33 @@ fn a_class_has_one_spelling() {
 #[test]
 fn a_rate_is_positive_with_a_burst_of_one_to_3600_seconds() {
     assert!(TokenRate::new(Some(1), Some(1), 1).is_ok());
-    assert!(TokenRate::new(None, None, 3_600).is_ok());
+    assert!(TokenRate::new(None, Some(1), 3_600).is_ok());
     assert!(is_invalid(TokenRate::new(Some(0), None, 30)));
     assert!(is_invalid(TokenRate::new(None, Some(0), 30)));
-    assert!(is_invalid(TokenRate::new(None, None, 0)));
-    assert!(is_invalid(TokenRate::new(None, None, 3_601)));
-    let rate = TokenRate::new(Some(u64::MAX), None, 30).unwrap();
+    assert!(is_invalid(TokenRate::new(Some(1), None, 0)));
+    assert!(is_invalid(TokenRate::new(Some(1), None, 3_601)));
+    // A rate limits something, and its bucket fits 64 bits.
+    assert!(is_invalid(TokenRate::new(None, None, 30)));
+    assert!(is_invalid(TokenRate::new(Some(u64::MAX), None, 2)));
+    assert!(is_invalid(TokenRate::new(Some(1), Some(u64::MAX), 2)));
+    let rate = TokenRate::new(Some(u64::MAX), None, 1).unwrap();
     assert_eq!(rate.bytes_per_sec(), Some(u64::MAX));
+    let rate = TokenRate::new(Some(u64::MAX / 30), None, 30).unwrap();
     assert_eq!(rate.operations_per_sec(), None);
     assert_eq!(rate.burst_secs(), 30);
+}
+
+#[test]
+fn a_record_from_before_a_rate_had_to_limit_something_still_reads() {
+    for text in [
+        r#"{"disk":{"bytes_per_sec":null,"operations_per_sec":null,"burst_secs":30},"egress":null}"#,
+        r#"{"disk":{"bytes_per_sec":18446744073709551615,"operations_per_sec":null,"burst_secs":30},"egress":null}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<SandboxLimits>(text).is_ok(),
+            "{text}"
+        );
+    }
 }
 
 #[test]

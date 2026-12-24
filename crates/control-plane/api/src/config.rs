@@ -138,6 +138,84 @@ fn default_burst_secs() -> u32 {
     30
 }
 
+/// One of a class's rates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClassRate {
+    /// `disk_mib_per_sec`, in bytes.
+    DiskBytes,
+    /// `disk_iops`.
+    DiskOperations,
+    /// `egress_mbit_per_sec`, in bytes.
+    EgressBytes,
+    /// `egress_packets_per_sec`.
+    EgressPackets,
+}
+
+impl ClassLimits {
+    /// The class's ceiling of `rate` for a sandbox of `vcpus`, a second; `None` where it does not
+    /// fit 64 bits.
+    #[allow(clippy::option_option)]
+    pub fn for_vcpus(&self, rate: ClassRate, vcpus: u32) -> Option<Option<u64>> {
+        let (per_vcpu, unit) = match rate {
+            ClassRate::DiskBytes => (self.disk_mib_per_sec, 1 << 20),
+            ClassRate::DiskOperations => (self.disk_iops, 1),
+            // Bytes a second of one Mbit/s.
+            ClassRate::EgressBytes => (self.egress_mbit_per_sec, 125_000),
+            ClassRate::EgressPackets => (self.egress_packets_per_sec, 1),
+        };
+        match per_vcpu {
+            None => Some(None),
+            Some(rate) => rate
+                .checked_mul(unit)?
+                .checked_mul(u64::from(vcpus))
+                .map(Some),
+        }
+    }
+
+    /// Refuses a ceiling of nothing, and one whose bucket does not fit 64 bits for the largest
+    /// sandbox: saturated it would read as no limit.
+    fn check(&self, class: &str, vcpus_max: u32) -> Result<()> {
+        if !(1..=3_600).contains(&self.burst_secs) {
+            return Err(ApiError::config(format!(
+                "classes.{class}.limits.burst_secs is not 1 to 3600"
+            )));
+        }
+        for (name, given, rate) in [
+            (
+                "disk_mib_per_sec",
+                self.disk_mib_per_sec,
+                ClassRate::DiskBytes,
+            ),
+            ("disk_iops", self.disk_iops, ClassRate::DiskOperations),
+            (
+                "egress_mbit_per_sec",
+                self.egress_mbit_per_sec,
+                ClassRate::EgressBytes,
+            ),
+            (
+                "egress_packets_per_sec",
+                self.egress_packets_per_sec,
+                ClassRate::EgressPackets,
+            ),
+        ] {
+            if given == Some(0) {
+                return Err(ApiError::config(format!(
+                    "classes.{class}.limits.{name} is 0; leave it out for no limit"
+                )));
+            }
+            let bucket = self
+                .for_vcpus(rate, vcpus_max)
+                .and_then(|ceiling| ceiling.unwrap_or(0).checked_mul(u64::from(self.burst_secs)));
+            if bucket.is_none() {
+                return Err(ApiError::config(format!(
+                    "classes.{class}.limits.{name} is too large for {vcpus_max} vCPUs and its burst"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// `[api_server]`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1015,10 +1093,16 @@ impl ServerConfig {
         self.metrics
             .settings()
             .map_err(|error| ApiError::config(format!("[metrics]: {error:?}")))?;
-        for class in self.classes.keys() {
+        let vcpus_max = self
+            .tenants
+            .iter()
+            .map(|tenant| tenant.sandbox_vcpus_max)
+            .fold(s.resizable_vcpus_max, u32::max);
+        for (class, section) in &self.classes {
             if class != "latency_sensitive" && class != "best_effort" {
                 return refuse(format!("classes.{class} names no class"));
             }
+            section.limits.check(class, vcpus_max)?;
         }
         self.check_tenants()?;
         self.check_nodes()

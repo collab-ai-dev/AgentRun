@@ -89,6 +89,8 @@ pub struct FakeNode {
     pub inbound_asked: AtomicUsize,
     /// Whether the node recovers: it refuses every verb of a sandbox, retryably.
     pub recovering: AtomicBool,
+    /// Every verb of a sandbox the node was sent, with its body.
+    pub verbs: Mutex<Vec<(String, Value)>>,
 }
 
 impl FakeNode {
@@ -109,6 +111,7 @@ impl FakeNode {
             inbound: Mutex::new(BTreeSet::new()),
             inbound_asked: AtomicUsize::new(0),
             recovering: AtomicBool::new(false),
+            verbs: Mutex::default(),
         })
     }
 
@@ -574,6 +577,9 @@ async fn node_verb(
     let Some((id, verb)) = segment.rsplit_once(':') else {
         return refusal(StatusCode::NOT_FOUND, "not_found");
     };
+    node.verbs
+        .lock()
+        .push((verb.to_owned(), serde_json::from_slice(&body).unwrap()));
     let (mutation, change): (internal::NodeMutationRequest, Change) = match verb {
         "hold-inbound" => {
             let request: internal::NodeInboundHoldRequest = serde_json::from_slice(&body).unwrap();
@@ -626,9 +632,14 @@ async fn node_verb(
                     operation_digest: request.operation_digest,
                     tenant_id: request.tenant_id,
                 },
-                Box::new(|r| {
+                Box::new(move |r| {
                     r.state = internal::NodeSandboxLifecycle::Running;
                     r.pause_kind = None;
+                    r.resources.vcpus = request.vcpus.unwrap_or(r.resources.vcpus);
+                    r.resources.mem_mib = request.mem_mib.unwrap_or(r.resources.mem_mib);
+                    if let Some(limits) = request.limits {
+                        r.limits = limits;
+                    }
                     r.execution_id =
                         Some(agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(78)));
                 }),
@@ -636,13 +647,12 @@ async fn node_verb(
         }
         "resize" => {
             let request: internal::NodeResizeRequest = serde_json::from_slice(&body).unwrap();
-            let vcpus = request.vcpus;
             (
                 request.mutation,
                 Box::new(move |r| {
-                    if let Some(v) = vcpus {
-                        r.resources.vcpus = v;
-                    }
+                    r.resources.vcpus = request.vcpus.unwrap_or(r.resources.vcpus);
+                    r.resources.mem_mib = request.mem_mib.unwrap_or(r.resources.mem_mib);
+                    r.limits = request.limits;
                 }),
             )
         }

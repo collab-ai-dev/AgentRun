@@ -108,6 +108,12 @@ fn the_rules_of_a_start_refuse() {
         ),
         (with("[[nodes]]\nnode_id = \"node-a\"\ninstance_uid = \"0190f0e87c1a70008000000000000002\"\nidentity_token_file = \"/a\"\ncontrol_token_file = \"/b\"\n"), "incarnations"),
         (MINIMAL.replace("0190f0e87c1a70008000000000000001", "nope"), "UUID"),
+        (with("[classes.gold.limits]\ndisk_iops = 1\n"), "names no class"),
+        (with("[classes.best_effort.limits]\ndisk_iops = 0\n"), "classes.best_effort.limits.disk_iops"),
+        (with("[classes.best_effort.limits]\nburst_secs = 0\n"), "burst_secs"),
+        // Saturated it would read as no limit: the largest sandbox and its burst must fit.
+        (with("[classes.latency_sensitive.limits]\ndisk_mib_per_sec = 1152921504606846976\n"), "classes.latency_sensitive.limits.disk_mib_per_sec"),
+        (with("[classes.latency_sensitive.limits]\negress_packets_per_sec = 576460752303423488\nburst_secs = 1\n"), "egress_packets_per_sec"),
         (
             MINIMAL.replace(
                 "0190f0e87c1a70008000000000000001",

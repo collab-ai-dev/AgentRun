@@ -56,8 +56,8 @@ impl FromStr for SandboxClass {
     }
 }
 
-/// A token-bucket rate: bytes and operations a second, each optional and at least 1, with a
-/// burst of 1 to 3,600 seconds.
+/// A token-bucket rate: bytes or operations a second, or both, each at least 1, with a burst of 1
+/// to 3,600 seconds. A bucket holds the rate times the burst, which fits 64 bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "RawTokenRate", into = "RawTokenRate")]
 pub struct TokenRate {
@@ -75,8 +75,30 @@ struct RawTokenRate {
 }
 
 impl TokenRate {
-    /// A rate of these fields.
+    /// A rate of these fields: at least one of the two, with a bucket that fits 64 bits.
     pub fn new(
+        bytes_per_sec: Option<u64>,
+        operations_per_sec: Option<u64>,
+        burst_secs: u32,
+    ) -> Result<Self> {
+        let rate = TokenRate::stored(bytes_per_sec, operations_per_sec, burst_secs)?;
+        if bytes_per_sec.is_none() && operations_per_sec.is_none() {
+            return invalid("a rate", "bytes_per_sec, operations_per_sec, or both");
+        }
+        for (what, rate) in [
+            ("bytes_per_sec", bytes_per_sec),
+            ("operations_per_sec", operations_per_sec),
+        ] {
+            if rate.is_some_and(|rate| rate.checked_mul(u64::from(burst_secs)).is_none()) {
+                return invalid(what, "a rate whose burst fits 64 bits");
+            }
+        }
+        Ok(rate)
+    }
+
+    /// A rate as a record holds it. A record outlives the version that wrote it, so a rate that
+    /// limits nothing or whose bucket is too large still reads.
+    fn stored(
         bytes_per_sec: Option<u64>,
         operations_per_sec: Option<u64>,
         burst_secs: u32,
@@ -137,7 +159,7 @@ impl TryFrom<RawTokenRate> for TokenRate {
     type Error = DomainError;
 
     fn try_from(raw: RawTokenRate) -> Result<Self> {
-        TokenRate::new(raw.bytes_per_sec, raw.operations_per_sec, raw.burst_secs)
+        TokenRate::stored(raw.bytes_per_sec, raw.operations_per_sec, raw.burst_secs)
     }
 }
 

@@ -149,7 +149,8 @@ nodes, and one core places 40,000 to 50,000 a second; the view and each channel'
 |---|---|---|
 | Fast | 15 s | Every store call; node reads (get, query, environment, application, network binding, usage, diagnostics, restore status, fence restore); patch, seal of a fork source, release of an artifact, toolkit build, export reads, migration hold and release, warm listing |
 | Guest read | 45 s | Sentry dumps |
-| VM work | 180 s | Resize; kill, touch and the other mutations; a peer-held artifact's hold; a handoff's prefetch; toolkit export; rollback; discard of a superseded run; cancel of a create attempt; kill of idle warm stock |
+| Resize | 45 s | A resize; the node has 30 s of it ([lifecycle/resize.md](../lifecycle/resize.md#what-a-resize-does)) |
+| VM work | 180 s | Kill, touch and the other mutations; a peer-held artifact's hold; a handoff's prefetch; toolkit export; rollback; discard of a superseded run; cancel of a create attempt; kill of idle warm stock |
 | Pause | 180 s plus the hook wait | The request's `hook_timeout_ms`, else 600,000 ms, plus 10 s |
 | Resume restarting the application | 180 s plus the longest application restart (1,860,000 ms) | — |
 
@@ -221,7 +222,8 @@ first; the admin worker holds the same keys. Each toolkit build's operation keep
 retry sends a build whose send failed. A reload reads the keys again but neither adds nor removes the section.
 
 - `classes.<class>.limits`: `disk_mib_per_sec`, `disk_iops`, `egress_mbit_per_sec`, `egress_packets_per_sec` (each a vCPU; absent is
-unlimited) and `burst_secs` 30; the tenant's largest sandbox must still fit.
+unlimited) and `burst_secs` 30. A rate of 0 refuses the start. So does a rate whose bucket (rate × vCPUs × burst) does not fit
+64 bits for the largest sandbox that a tenant may run: saturated, it would read as no limit.
 
 - `nodes`: each `node_id`, `instance_uid`, `identity_token_file`, `control_token_file`; at least one node, one incarnation a node ID.
 

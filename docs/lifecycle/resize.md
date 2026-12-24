@@ -31,7 +31,18 @@ The charge is the size, not the boot shape: a resizable sandbox is charged what 
 
 A resize request names a target vCPU count, a target memory, or both. A grow and a shrink in one
 request are refused: they are sent as two. A grow is held to the tenant's `sandbox_vcpus_max` and
-`sandbox_mem_mib_max`; a shrink never is. Quota is not changed: it counts sandboxes.
+`sandbox_mem_mib_max`; a shrink never is. A create whose `vcpus_resize.max_vcpus` or
+`mem_resize.max_mib` is above that ceiling is refused, since no resize could reach it. Quota is not
+changed: it counts sandboxes.
+
+The disk and egress rates follow the vCPUs, each of the four parts by itself. A rate at the class's
+ceiling for the old count is the class's: it becomes the ceiling for the new count. A lower rate is
+the sandbox's own: it stays, and it is lowered where the new ceiling is below it. A resume that names
+`vcpus` does the same. A change of memory alone moves no rate. A caller that asked for exactly the
+ceiling is therefore treated as one that asked for nothing.
+
+The API server gives the node 30 s and waits 15 s longer, so the caller hears what size a slow
+guest reached.
 
 Under the VM's own lock, the driver does these steps in order:
 
@@ -112,12 +123,12 @@ A resume may name `vcpus` and `mem_mib`.
 
 **The API server** refuses, before anything else, a size above the tenant's `sandbox_vcpus_max` or `sandbox_mem_mib_max`
 (`400 invalid_request`): a boot has no later resize to hold the ceilings. Its node request carries the size and, where `vcpus`
-is named, the limits re-derived for the class from the owner's record (none where the owner does not answer). Once the local
+is named, the limits that the owner's record gives [at that count](#what-a-resize-does). Once the local
 resume answers ready it reads the owner's record; where the record already has the target (always after a cold boot), nothing
 more happens, otherwise it resizes through the ordinary path under the operation `v8(resume operation ‖ "resume-resize")`, so a
 retried resume resizes once. An archived resume applies the size only to an archived start (a resume that joins a pending
-restore runs at that restore's size and is resized after): a cold boot takes the size as the restore's resources and re-derives
-its limits; a memory restore checks the bounds below, places with room for the larger of each dimension, and is resized after
+restore runs at that restore's size and is resized after): a cold boot takes the size as the restore's resources and the limits
+at its vCPUs; a memory restore checks the bounds below, places with room for the larger of each dimension, and is resized after
 the restore.
 
 **The node**, after the network is resolved and before it plans, checks the size; a refusal writes nothing and records no
