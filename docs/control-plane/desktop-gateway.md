@@ -149,8 +149,8 @@ A page reconnects only while its ticket is valid.
 
 ## Page delivery
 
-`node build.mjs --out <new directory>` in `crates/tools/desktop-web/page` writes the directory that `assets_dir` names. It takes the RDP client from the npm registry at the
-version and the digest of the lock file, runs no script of a package, and gives the same bytes for the same inputs and the same Node. `SOURCE.txt` lists the packages, their
+`node build.mjs --out <new directory>` in the page's directory, beside the sources of `agentrun-desktop-web`, writes the directory that `assets_dir` names. It takes the RDP
+client from the npm registry at the version and the digest of the lock file, runs no script of a package, and gives the same bytes for the same inputs and the same Node. `SOURCE.txt` lists the packages, their
 digests and the digest of each file. With `--gateway <agentrun-desktop-gateway>` the gateway's own `--check` loads the result.
 
 The build writes compressed forms (`name.br`, `name.gz`) beside each file. The gateway serves the best one that a browser takes, compresses nothing itself, and refuses to
