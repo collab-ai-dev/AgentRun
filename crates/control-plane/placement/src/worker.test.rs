@@ -474,21 +474,30 @@ async fn a_round_waits_while_too_many_answers_do_also_those_still_in_the_channel
         }));
         assert!(shared.results.send(answer).is_ok());
     }
-    let mut turned = |left: usize| {
-        let mut last = UnixMs(0);
+    // Only the first turn is woken by an arrival, and no tick comes: what wakes the engine then is
+    // what the turn before left behind.
+    let began = SystemClock.now().plus(3_600_000);
+    let mut last;
+    shared.door.arrival.notify_one();
+    // More than the bound still wait after each of three turns; after the fourth only one does.
+    for (left, admits) in [
+        (4 * SHARE + 1, false),
+        (3 * SHARE + 1, false),
+        (2 * SHARE + 1, false),
+        (SHARE + 1, true),
+        (1, true),
+    ] {
         answers.hear();
         assert_eq!(answers.waiting(), left);
+        let arrival = shared.door.arrival.notified();
+        let woken = tokio::time::timeout(Duration::from_secs(5), arrival).await;
+        assert!(woken.is_ok(), "the engine sleeps on {left} answers");
         let wake = Wake {
-            tick: true,
-            arrival: false,
+            tick: false,
+            arrival: true,
         };
+        last = began;
         turn(&shared, &mut engine, &mut answers, &mut last, wake);
-        last > UnixMs(0)
-    };
-    // More than the bound still wait after each of three turns; after the fourth only one does.
-    assert!(!turned(4 * SHARE + 1));
-    assert!(!turned(3 * SHARE + 1));
-    assert!(!turned(2 * SHARE + 1));
-    assert!(turned(SHARE + 1));
-    assert!(turned(1));
+        assert_eq!(last != began, admits, "{left} answers wait");
+    }
 }

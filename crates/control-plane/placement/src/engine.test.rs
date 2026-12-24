@@ -4017,3 +4017,162 @@ fn a_node_that_cannot_be_reached_keeps_the_charge_of_a_caller_that_left() {
         assert_eq!(harness.engine.state(op), Some(OperationState::Cancelled));
     }
 }
+
+/// Whoever leaves while a node has not answered yet would otherwise pay for a start nobody wants: the
+/// node hears of it in the next round, and its answer meets what is known.
+#[test]
+fn a_create_whose_call_is_out_is_cancelled_as_its_caller_leaves() {
+    let mut harness = Harness::new(2);
+    let (op, dispatch, node) = harness.sends(1, 10);
+    harness.engine.cancel(op, UnixMs(11));
+    let sent: Vec<_> = harness
+        .round(12)
+        .into_iter()
+        .filter(|effect| matches!(effect, Effect::Cancel { .. }))
+        .collect();
+    assert!(
+        matches!(&sent[..], [Effect::Cancel { node: at, operation, .. }] if *at == node && *operation == op),
+        "{sent:?}"
+    );
+    assert!(!cancels(&harness.round(100), &node), "not every round");
+    assert!(
+        cancels(&harness.round(212), &node),
+        "the node did not answer"
+    );
+    // It had started the sandbox meanwhile: that is killed, once.
+    let effects = harness.result(
+        answered(op, dispatch, node.clone(), accepted(op, true, 2)),
+        220,
+    );
+    assert_eq!(strays(&effects), 1);
+    let event = NodeEvent::Cancelled {
+        node: node.clone(),
+        operation: op,
+        answer: Ok(CancelAnswer::Ready),
+    };
+    assert_eq!(strays(&harness.event(event, 230)), 0);
+    assert!(!cancels(&harness.round(3_000), &node));
+}
+
+/// Two tenants may build under one key text, of a source both may read. What the one holds, sends or
+/// takes is no stock of the other's.
+#[test]
+fn the_stock_of_a_tenant_does_not_move_the_builds_of_another() {
+    let other = tenant(1);
+    let build = |n| PlaceRequest {
+        tenant: other,
+        ..stock_build(n, "k1")
+    };
+    let mut harness = half_full(2, true);
+    let nodes: Vec<NodeKey> = harness.view.attached().cloned().collect();
+    let report = testkit::stock_report(2, 128, "k1", 5);
+    harness.view.apply(&nodes[0], &report, UnixMs(1)).unwrap();
+    for n in 1..=2 {
+        harness.engine.submit(build(n), UnixMs(2)).unwrap();
+    }
+    let sent: BTreeSet<NodeKey> = picked(&harness.round(10)).into_iter().collect();
+    assert_eq!(sent, nodes.iter().cloned().collect(), "one on each");
+
+    // Whichever node the first tenant took stock from, the second's build goes where it would.
+    let mut went = BTreeSet::new();
+    for short in 0..3 {
+        let mut harness = half_full(3, true);
+        let nodes: Vec<NodeKey> = harness.view.attached().cloned().collect();
+        for node in &nodes {
+            let report = testkit::stock_report(2, 128, "k1", 1);
+            harness.view.apply(node, &report, UnixMs(1)).unwrap();
+            let stock = harness.view.stock_view(node).unwrap();
+            harness.takes.open(node.clone(), stock.pulse.clone());
+            harness.takes.publish(node, stock);
+        }
+        let mut others = nodes.clone();
+        others.remove(short);
+        let (board, key) = (&harness.board, stock_key("k1"));
+        let taken = harness
+            .takes
+            .reserve(board, &key, &operation(9), &others, UnixMs(5));
+        assert_eq!(taken.unwrap().node(), &nodes[short]);
+        harness.engine.submit(build(1), UnixMs(5)).unwrap();
+        went.extend(picked(&harness.round(10)));
+    }
+    assert_eq!(went.len(), 1, "{went:?}");
+}
+
+/// A census may read every node of a full cell, so a shape is observed once in a round, however many
+/// of its creates the round grants.
+#[test]
+fn a_round_observes_a_shape_once() {
+    let mut harness = Harness::new(3);
+    let small = |n| request(n, 1);
+    let shape = small(1).request;
+    for n in 1..=5 {
+        harness.engine.submit(small(n), UnixMs(0)).unwrap();
+    }
+    assert_eq!(picked(&harness.round(0)).len(), 5);
+    // The second look at the shape starts the second in which it must stay recovered.
+    harness.engine.submit(small(6), UnixMs(1_000)).unwrap();
+    harness.round(1_000);
+    assert_eq!(
+        harness.engine.acquisition.pressure(&shape),
+        Pressure::Suspect
+    );
+    harness.engine.submit(small(7), UnixMs(2_000)).unwrap();
+    harness.round(2_000);
+    assert_eq!(harness.engine.acquisition.pressure(&shape), Pressure::Low);
+
+    // Creates that are each of a shape of their own have a bounded number of them counted.
+    let mut harness = Harness::new(5);
+    for n in 1..=40 {
+        harness
+            .engine
+            .submit(request(n, u64::from(n)), UnixMs(0))
+            .unwrap();
+    }
+    assert_eq!(picked(&harness.round(0)).len(), 40);
+    assert_eq!(harness.engine.acquisition.len(), CENSUSES_PER_ROUND);
+}
+
+/// An ended create is kept for ten minutes, and a busy replica keeps hundreds of thousands: a round
+/// that read each of them would grow longer for as long as creates come.
+#[test]
+fn a_round_reads_no_create_that_ended() {
+    let mut harness = Harness::new(1);
+    for n in 0u32..30_000 {
+        let mut bytes = [9; 16];
+        bytes[..4].copy_from_slice(&n.to_be_bytes());
+        let operation = OperationId::from_uuid(Uuid::from_bytes(bytes));
+        let create = PlaceRequest {
+            operation,
+            ..request(1, 1)
+        };
+        harness.engine.submit(create, UnixMs(0)).unwrap();
+        harness.engine.cancel(operation, UnixMs(0));
+    }
+    harness.engine.take_effects();
+    assert_eq!(harness.engine.track.ended(), 30_000);
+    // Against the time of reading them once, on this host as it is now.
+    let least = |mut run: Box<dyn FnMut() + '_>| {
+        (0..20)
+            .map(|_| {
+                let began = std::time::Instant::now();
+                run();
+                began.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    let once = least(Box::new(|| {
+        let answered = harness.engine.operations.values();
+        let answered = answered.filter(|op| op.caller_answered()).count();
+        assert_eq!(std::hint::black_box(answered), 30_000);
+    }));
+    let mut now = 10;
+    let round = least(Box::new(|| {
+        now += 1;
+        assert!(harness.round(now).is_empty());
+    }));
+    assert!(
+        round < once,
+        "a round took {round:?}, reading them {once:?}"
+    );
+}

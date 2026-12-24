@@ -217,6 +217,22 @@ fn a_create_that_leaves_tickets_does_not_read_a_full_cell_whole() {
     assert_eq!((sample.looked, sample.end), (5_000, WalkEnd::Exhausted));
 }
 
+/// Room on half of a large cell is found among its first nodes, whichever create asks.
+#[test]
+fn room_on_every_other_node_is_found_among_a_few() {
+    let mut fixture = Fixture::new(5_000, 256);
+    for place in (0..5_000).step_by(2) {
+        fixture.nodes[place].free = memory(0);
+    }
+    let list = fixture.list();
+    for op in 0..1_000 {
+        let sample = fixture.run_on(&list, op);
+        assert_eq!(sample.end, WalkEnd::Found);
+        assert!(sample.looked <= 40, "{op}: {}", sample.looked);
+        assert_eq!(immediate(&sample).len(), SAMPLE_IMMEDIATE);
+    }
+}
+
 #[test]
 fn a_large_create_looks_for_room_and_leaves_tickets_where_a_few_nodes_have_none() {
     let mut fixture = Fixture::new(5_000, 0);

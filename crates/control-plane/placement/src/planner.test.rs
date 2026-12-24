@@ -645,6 +645,41 @@ fn the_caller_admits_the_nodes_and_three_are_kept() {
     assert_eq!(Rig::new([no_disk, elsewhere]).targets(&one), ["node-a"]);
 }
 
+/// Three are kept while the nodes are read once: the same three that a sort of all of them begins
+/// with.
+#[test]
+fn the_targets_kept_are_the_first_of_all_nodes_in_order() {
+    let mut draw = 7u64;
+    let mut below = |bound: u64| {
+        draw = draw.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (draw >> 33) % bound
+    };
+    for round in 0..50 {
+        let rig = Rig::new((0..40).map(|n| NodeSnapshot {
+            traffic_degraded: below(4) == 0,
+            pressure: [PressureLevel::Normal, PressureLevel::Elevated][below(2) as usize],
+            starting: below(20) as u32,
+            ..node(&format!("node-{n:02}"), 512 * below(6))
+        }));
+        let start = start_of(round, 1, 1_024, anything());
+        let mut ranks = Vec::new();
+        let (kept, first) = rig.planner(|planner| {
+            planner.each(&start, |place, node, room| {
+                if planner.starting(node) < planner.settings.max_starting_per_node {
+                    ranks.push(planner.rank(&start, place, node, room));
+                }
+            });
+            ranks.sort();
+            let first: Vec<_> = ranks[..TARGETS]
+                .iter()
+                .map(|rank| planner.nodes[rank.place].key.clone())
+                .collect();
+            (planner.targets(&start, &|_| true), first)
+        });
+        assert_eq!(names(&kept), names(&first), "round {round}");
+    }
+}
+
 /// A fork of `count` children of 1 vCPU and `mem_mib` whose parent runs on `node-a`.
 fn fork(mem_mib: u64) -> Start {
     start(mem_mib, anything()).from_holder(NodeId::parse("node-a").unwrap())

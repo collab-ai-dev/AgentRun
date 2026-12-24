@@ -277,6 +277,34 @@ fn an_offer_nobody_redeems_ends_with_its_ticket_and_its_room_goes_to_the_next() 
     assert_eq!(node.left(), 0);
 }
 
+/// A replica that died with the oldest tickets would keep room from the replicas that live for as
+/// long as its tickets last.
+#[test]
+fn room_goes_past_the_tickets_of_a_replica_that_left() {
+    let node = Node::with(1);
+    let actor = actor(&node);
+    actor.subscribe("two");
+    let now = Instant::now();
+    for n in 1..=3 {
+        actor.enqueue(ticket(n, 1, None), now, 10).unwrap();
+    }
+    for n in 4..=5 {
+        let of_another = TicketRequest {
+            scheduler: "two".to_owned(),
+            ..ticket(n, 1, None)
+        };
+        assert!(offered(&actor.enqueue(of_another, now, 10).unwrap()).is_empty());
+    }
+    actor.unsubscribe(SCHEDULER, now);
+    assert_eq!(offered(&actor.run(now)), [(op(4), None)]);
+    // Nor does room that frees later wait for it.
+    node.0.lock().places = 2;
+    assert_eq!(offered(&actor.run(now)), [(op(5), None)]);
+    let gone = actor.run(now + ActorSettings::default().offer_ttl);
+    let expired: Vec<_> = ends(&gone).into_iter().take(3).collect();
+    assert_eq!(expired, [1, 2, 3].map(|n| (op(n), TicketEnd::Expired)));
+}
+
 #[test]
 fn what_ends_in_one_turn_is_told_in_the_order_it_arrived() {
     let node = Node::with(1);
