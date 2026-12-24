@@ -44,6 +44,26 @@ fn one_major_talks_at_the_lower_minor() {
 }
 
 #[test]
+fn the_contract_takes_the_spellings_the_parser_takes() {
+    let taken = |text: &str| {
+        let schema = crate::operations::validate::validate("AgentWire", &text.into());
+        [
+            schema.unwrap().is_ok(),
+            text.parse::<GuestWireVersion>().is_ok(),
+        ]
+    };
+    for one in ["1.4", "0.0", "10.20", "99999.99999"] {
+        assert_eq!(taken(one), [true, true], "{one:?}");
+    }
+    let others = [
+        "", "1", "1.", ".4", "01.0", "1.00", "1.04", "100000.0", "1.4.0", "1,4", "1.4 ",
+    ];
+    for other in others {
+        assert_eq!(taken(other), [false, false], "{other:?}");
+    }
+}
+
+#[test]
 fn an_operation_needs_its_minor_and_the_major() {
     let spoken = GuestWireVersion { major: 1, minor: 2 };
     let needs = GuestWireVersion { major: 1, minor: 3 };
