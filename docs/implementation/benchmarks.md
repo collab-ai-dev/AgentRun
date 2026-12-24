@@ -218,6 +218,7 @@ source's runs, and AgentRun's own where a row names its commit.
 | Admission (`agentrun-bench-admission`) | A relay's place in a replica, taken and given back: the replica's bound alone, many tenants, one tenant, one sandbox; 1 to 64 threads | A count for each tenant and sandbox in padded shards: 0.15 µs a request |
 | Head limit (`agentrun-bench-head-limit`) | The HTTP/1.1 server alone, without a socket: the library's own bound of headers and bounds of 128 to 512 | The bound of 256 headers on every hop: 0.2 µs a request, whatever the bound |
 | Control store load (`agentrun-bench-control store-load`) | The store's logic in the bench's process, over a store that is filled first: time, statements and reruns of each call, by callers ([below](#control-store)) | M-1, M-22, tombstone retention |
+| Registrations (`agentrun-bench-control registrations`) | A cell after a power cut: 200 nodes register at once, 30 times, 16 at a time, while 3 API servers follow the registry in pages of 1,024; SQLite and PostgreSQL: the time of a registration and of a page. Each follower must hold the last registration of every node at the end | How many nodes one store takes |
 | View (`agentrun-bench-control view`) | A replica's view of where every sandbox runs, at 10,000, 100,000 and 1,000,000 of them: its bytes for one, and the time to take in a change, to renew, find and remove one, and to walk over one | The view's memory (M-100) |
 | Metrics (`agentrun-bench-control metrics`) | An increment of a counter, of a family by thread, of a sharded counter and of a histogram; 1 to 64 threads | The metrics layout |
 | Stock replay (`agentrun-bench-control stock`) | Patterns of takes against the product's rule, which keeps a count, and a rule that follows the arrival rate: misses and idle unit-seconds. The patterns are generated from a seed, or read from a file of recorded takes; nothing else is random, so the figures are the same on every host | The stock rule stays |
@@ -372,6 +373,22 @@ would look faster. Every round sends the same calls, so both databases must acce
 1 when an answer is not the one its call must get. `--tombstones 0,100000` measures the same calls in stores that remember so many
 ended sandboxes. `--planted-us` holds each call in the store, which shows that the timed interval contains it.
 
+The first numbers (M-360), in microseconds at the median, are of a laptop that also ran other work, so they decide nothing about a
+server and set no budget. Each is the middle of three runs, with their lowest and highest:
+
+| Call | SQLite, 1 caller | SQLite, 16 callers | PostgreSQL, 1 caller | PostgreSQL, 16 callers |
+|---|---|---|---|---|
+| Read of an anchor | 71 (51-75) | 570 (352-616) | 448 (259-464) | 595 (489-637) |
+| Poll of a registry at rest | 65 (44-79) | 717 (358-727) | 364 (341-438) | 702 (563-707) |
+| Resume | 186 (147-219) | 3,132 (2,927-3,177) | 599 (590-908) | 1,130 (984-1,136) |
+| Confirm | 327 (244-361) | 3,193 (3,007-3,368) | 1,176 (1,136-1,844) | 2,177 (1,961-2,358) |
+| Archive | 545 (385-612) | 3,722 (3,382-3,877) | 2,089 (1,929-2,921) | 3,466 (3,383-3,565) |
+| Kill | 191 (151-218) | 3,218 (2,901-3,356) | 562 (542-875) | 1,100 (959-1,112) |
+
+One caller is served faster by SQLite, since its call crosses no second process. Of 16 callers PostgreSQL serves a resume, a confirm and
+a kill in less time, since SQLite has one writer at a time. With 100,000 tombstones in the store no call was slower
+by more than the spread between equal runs. Both databases accepted and refused the same calls in every run.
+
 `agentrun-bench-control store-load` takes the same databases and drives the store's logic in its own process, so a call is one
 transaction and nothing of HTTP. `--tombstones`, `--active`, `--archived`, `--objects`, `--templates` and `--nodes` fill the store
 first; the size to report for a cell is 1,000,000 tombstones, 200,000 active and 50,000 archived anchors, 10,000 templates and 5,000
@@ -389,6 +406,12 @@ fails makes the run unsound.
 | `polls` | What API servers and workers ask all the time while nothing changes: the place of the policies, the node watch, the open operations |
 | `collection` | One caller: the tenure, a condemnation of `--candidates` objects (1,000), its decision after the nodes claimed half, the purge |
 | `mixed` | 4 callers of `life`, 16 readers, 10 pollers and a collector at once |
+
+On the same laptop, under load (M-361), 16 callers ended 893 (857 to 948) lives a second on PostgreSQL and 122 (61 to 131) on SQLite, where
+one caller ended 135: SQLite's one writer is the ceiling. SQLite's archive grows with the objects it names, 209 ms for 1,000 of them
+against 38 ms on PostgreSQL, and holds every other writer for that time. The view, the metrics and the stock replay have their first
+numbers in M-362 to M-364. One store took 10,200 registrations of nodes a second on PostgreSQL and 14,300 on SQLite with three followers
+(M-365): at such a rate 5,000 nodes that all come back at once take half a second, which nobody has measured with so many.
 
 ## The head of a report
 
