@@ -142,6 +142,24 @@ async fn a_peer_that_refuses_the_server_s_credential_is_no_fault_of_the_tenant()
     }
 }
 
+/// What a node asks of the store passes through this server: a refusal of it is the node's.
+#[tokio::test]
+async fn a_store_that_refuses_a_node_s_own_request_tells_the_node() {
+    let (cell, refusal) = refusing_cell().await;
+    let node = &cell.nodes[0];
+    let detail = Some("the anchor names another owner");
+    let body = body_of("forbidden", detail, false);
+    *refusal.lock() = Some(("/replicas/releases", StatusCode::FORBIDDEN, body));
+    let sandbox = format!("ar1-{}-0000000000000000000000009-node0001", cell.tenant());
+    let body = json!({"sandbox_id": sandbox, "tenancy": "0"});
+    let path = "/internal/v1/replicas:release";
+    let answer = cell
+        .call(Method::POST, path, Some(&node.identity_token), Some(body))
+        .await;
+    assert_eq!(answer.status, StatusCode::FORBIDDEN, "{}", answer.body);
+    assert_eq!(answer.body["code"], "forbidden", "{}", answer.body);
+}
+
 #[tokio::test]
 async fn a_tenant_reads_what_a_peer_wrote_for_it() {
     let (cell, refusal) = refusing_cell().await;

@@ -132,6 +132,29 @@ async fn a_node_that_a_reload_adds_registers_and_is_called() {
     assert_eq!(calls.take().len(), 1, "the list asked the node");
 }
 
+/// A caller's token is changed at one replica after the other, so both are known for a while.
+#[tokio::test]
+async fn both_tokens_of_a_rotation_open_the_routes_of_their_caller() {
+    let cell = Cell::new().await;
+    let next = "data-plane-next-0123456789";
+    cell.secrets.put("/s/dp", format!("{next}\n{DP_TOKEN}\n"));
+    let same = ServerConfig::parse(&config_text(cell.dir.path(), "")).unwrap();
+    cell.server.reload(same).await.unwrap();
+    let table = "/internal/v1/data-plane/nodes";
+    for (token, status) in [
+        (next, StatusCode::OK),
+        (DP_TOKEN, StatusCode::OK),
+        ("data-plane-other-0123456789", StatusCode::UNAUTHORIZED),
+    ] {
+        let reply = cell.call(Method::GET, table, Some(token), None).await;
+        assert_eq!(reply.status, status, "{token}: {}", reply.body);
+        if status == StatusCode::OK {
+            let nodes = reply.body["nodes"].as_array().unwrap();
+            assert_eq!(nodes.len(), cell.nodes.len());
+        }
+    }
+}
+
 /// The configuration of the cell with acme's budget of lists at `rate` a minute.
 fn lists_at(cell: &Cell, rate: u32) -> ServerConfig {
     let text = config_text(cell.dir.path(), "").replace(
