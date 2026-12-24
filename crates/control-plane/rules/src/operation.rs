@@ -7,9 +7,9 @@ use std::collections::BTreeSet;
 
 use agentrun_error::PublicCode;
 use agentrun_internal_api::models::{
-    ArtifactProgress, ArtifactProgressState, CoordinatorPlan, InternalOperationChild,
-    InternalOperationView, OperationChildState, OperationCreateRequest, OperationKind,
-    OperationPhase, OperationStatus, OperationUpdateRequest, RequestedCompletion,
+    ArtifactProgress, ArtifactProgressState, CoordinatorPlan, InternalErrorCode,
+    InternalOperationChild, InternalOperationView, OperationChildState, OperationCreateRequest,
+    OperationKind, OperationPhase, OperationStatus, OperationUpdateRequest, RequestedCompletion,
 };
 
 use crate::error::{RefusedSnafu, Result};
@@ -117,6 +117,9 @@ fn check_children(children: &[InternalOperationChild]) -> Result<()> {
         if usize::try_from(child.slot) != Ok(at) {
             return malformed("a fork's children are not numbered from 0 without a gap");
         }
+        if child.state == OperationChildState::Pending && child.nodes.is_empty() {
+            return malformed("a child waits for a node, and the plan names none that may take it");
+        }
         let operation = child.node_operation_id;
         if operation.is_some_and(|operation| !operations.insert(operation)) {
             return malformed("two children of a fork share an operation");
@@ -150,6 +153,14 @@ fn settled(state: OperationChildState) -> bool {
         state,
         OperationChildState::Ready | OperationChildState::Rejected
     )
+}
+
+/// Whether a child nobody can tell the outcome of was given up, its cancel owed to its node: that
+/// node may admit it still, and no one else would end it.
+fn cancelled(child: &InternalOperationChild) -> bool {
+    let error = child.error.as_ref();
+    child.state == OperationChildState::Indeterminate
+        && error.is_some_and(|error| error.code == InternalErrorCode::AttemptCancelled)
 }
 
 /// Checks that a coordinator's step goes forward: a client that polls the operation never sees it
@@ -201,7 +212,7 @@ fn check_completed(view: &InternalOperationView, step: &OperationUpdateRequest) 
     let children = step
         .children
         .iter()
-        .all(|c| c.state != OperationChildState::Pending);
+        .all(|c| settled(c.state) || cancelled(c));
     let reached = match view.requested_completion {
         RequestedCompletion::ChildrenTerminal => children,
         RequestedCompletion::ChildrenTerminalAndArtifactReady => children && ready,

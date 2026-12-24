@@ -215,10 +215,10 @@ The store checks each write of an operation itself, whoever asks: a coordinator 
 
 | Rule | A write that breaks it |
 |---|---|
-| A create carries what its kind needs to be carried out: a coordinated kind its plan and source node, a `fork` and a `toolkit_build` the artifact they stage | `400` |
+| A create carries what its kind needs to be carried out: a coordinated kind its plan and source node, a `fork` and a `toolkit_build` the artifact they stage, and each child that waits at least one node that may take it | `400` |
 | The phase goes forward, and the status never leaves an end | `409 lifecycle_conflict` |
 | Children keep their number, their order and what each was asked to be; a child that has ended stays as it ended | `409 lifecycle_conflict` |
-| An operation completes only when its work is there: an artifact that it says is ready is `ready` in the registry, and every child has ended | `409 lifecycle_conflict` |
+| An operation completes only when its work is there: an artifact that it says is ready is `ready` in the registry, and every child has ended, or its outcome is unknown and its cancel is owed to its node | `409 lifecycle_conflict` |
 | A failure says why | `400` |
 | An operation that fails leaves no staged artifact: the record is released, but for a toolkit's, which stays in its tenant's list with the error. The call that makes a toolkit ready completes its operation, so the two never disagree | |
 

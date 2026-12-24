@@ -1,8 +1,8 @@
 use agentrun_internal_api::models::{
     ArtifactProgress, ArtifactProgressState, ArtifactStageRequest, CoordinatorPlan, InternalError,
-    InternalOperationChild, InternalOperationView, NodeForkSourceRequest, OperationChildState,
-    OperationCreateRequest, OperationKind, OperationPhase, OperationStatus, OperationUpdateRequest,
-    RequestedCompletion, SandboxProgress,
+    InternalErrorCode, InternalOperationChild, InternalOperationView, NodeForkSourceRequest,
+    OperationChildState, OperationCreateRequest, OperationKind, OperationPhase, OperationStatus,
+    OperationUpdateRequest, RequestedCompletion, SandboxProgress,
 };
 
 use super::{check_create, check_step};
@@ -24,6 +24,7 @@ fn child(slot: u32, state: OperationChildState) -> InternalOperationChild {
         state,
         sandbox_id: Some(format!("sandbox-{slot}")),
         node_operation_id: Some(uuid(100 + u128::from(slot))),
+        nodes: vec![node("b", 2)],
         ..InternalOperationChild::default()
     }
 }
@@ -85,7 +86,7 @@ fn progress(state: ArtifactProgressState) -> Option<ArtifactProgress> {
 #[test]
 fn an_operation_carries_what_its_kind_needs_and_nothing_else() {
     assert!(check_create(&fork()).is_ok());
-    let breaks: [(&str, Break<OperationCreateRequest>); 9] = [
+    let breaks: [(&str, Break<OperationCreateRequest>); 11] = [
         ("no sandbox", |r| r.sandbox_id = None),
         ("another milestone", |r| {
             r.requested_completion = RequestedCompletion::ArtifactReady;
@@ -102,6 +103,8 @@ fn an_operation_carries_what_its_kind_needs_and_nothing_else() {
             r.artifact_stage.as_mut().unwrap().operation_id = uuid(2);
         }),
         ("a gap", |r| r.children[1].slot = 2),
+        ("one slot twice", |r| r.children[1].slot = 0),
+        ("a child nobody may take", |r| r.children[1].nodes.clear()),
         ("one operation twice", |r| {
             r.children[1].node_operation_id = r.children[0].node_operation_id;
         }),
@@ -116,6 +119,7 @@ fn an_operation_carries_what_its_kind_needs_and_nothing_else() {
     request.children[1].state = OperationChildState::Rejected;
     request.children[1].node_operation_id = None;
     request.children[1].sandbox_id = None;
+    request.children[1].nodes.clear();
     assert!(check_create(&request).is_ok());
 
     // Another kind takes none of it: the node of an archived pause does all the work.
@@ -205,6 +209,14 @@ fn an_operation_ends_at_its_milestone_or_says_why_not() {
     for child in &mut step.children {
         child.state = OperationChildState::Ready;
     }
+    assert!(check_step(&view, &step).is_ok());
+    // Its node may still admit a child that nobody heard of, until it was told not to.
+    step.children[1].state = OperationChildState::Indeterminate;
+    assert!(check_step(&view, &step).is_err());
+    step.children[1].error = Some(InternalError {
+        code: InternalErrorCode::AttemptCancelled,
+        ..InternalError::default()
+    });
     assert!(check_step(&view, &step).is_ok());
     view.requested_completion = RequestedCompletion::ChildrenTerminalAndArtifactReady;
     assert!(check_step(&view, &step).is_err());
