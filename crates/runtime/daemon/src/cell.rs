@@ -357,6 +357,15 @@ impl<B: agentrun_vmm_driver::Driver + 'static> CellArchives<B> {
     }
 }
 
+/// Whether an answer to a commit leaves its attempt open: the attempt's name goes into the
+/// abandon, or into the next commit.
+fn undecided(answer: &ArchiveAnswer) -> bool {
+    matches!(
+        answer,
+        ArchiveAnswer::Expired | ArchiveAnswer::Refused | ArchiveAnswer::StaleCopies(_)
+    )
+}
+
 /// The least time a handoff's commit is given for its answer.
 const LEAST_COMMIT: Duration = Duration::from_secs(1);
 
@@ -395,7 +404,7 @@ impl<B: agentrun_vmm_driver::Driver + 'static> ArchiveAuthority for CellArchives
             self.call("/internal/v1/archives:commit", &request)?;
         let decided = commit_answer(&answer)
             .ok_or_else(|| unanswered("the cell refused the commit for now"))?;
-        if decided != ArchiveAnswer::Expired {
+        if !undecided(&decided) {
             self.names.forget(attempt);
         }
         Ok(decided)
@@ -424,7 +433,7 @@ impl<B: agentrun_vmm_driver::Driver + 'static> ArchiveAuthority for CellArchives
         // A refusal of a handoff is the target's refusal to hold: the node settles it by an
         // abandon under the same attempt.
         let decided = commit_answer(&answer).unwrap_or(ArchiveAnswer::Refused);
-        if !matches!(decided, ArchiveAnswer::Expired | ArchiveAnswer::Refused) {
+        if !undecided(&decided) {
             self.names.forget(attempt);
         }
         Ok(decided)

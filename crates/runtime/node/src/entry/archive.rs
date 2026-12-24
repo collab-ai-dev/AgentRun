@@ -98,6 +98,11 @@ struct ArchiveRecord {
     /// the archive succeeds.
     #[serde(default)]
     backoff_ms: u64,
+    /// The commit was refused for copies a condemnation took, and the publication stores new
+    /// ones. The archive stays `committing`: an earlier copy of the commit may still land, so
+    /// only the store's word ends the attempt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    recopying: bool,
     /// The handoff the archive commits, where it commits one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     handoff: Option<HandoffRecord>,
@@ -220,6 +225,7 @@ pub(crate) fn archive_row(
             commit_not_after_ms: 0,
             publication: None,
             backoff_ms: 0,
+            recopying: false,
             handoff,
         },
     }
@@ -557,7 +563,7 @@ impl<D: Driver + 'static> Engine<D> {
         // Named by an event, not by its time: only the end of its publication, and of its
         // sandbox above, are events to it. A delay and a wait after a failure run out first.
         let early = archive.next_at_ms > now;
-        if early && archive.stage != ArchiveStage::Publishing {
+        if early && archive.stage != ArchiveStage::Publishing && !archive.record.recopying {
             return Ok(None);
         }
         if archive.record.handoff.is_some() {
@@ -630,6 +636,9 @@ impl<D: Driver + 'static> Engine<D> {
                 }
             }
             ArchiveStage::Committing | ArchiveStage::Abandoning => {
+                if !self.copies_stored(&mut archive, early)? {
+                    return Ok(None);
+                }
                 let call = archive.attempt(self);
                 let answered = if archive.stage == ArchiveStage::Committing {
                     core.archives.commit(&call)
@@ -650,6 +659,59 @@ impl<D: Driver + 'static> Engine<D> {
             }
         }
         Ok(None)
+    }
+
+    /// A commit was refused for copies a condemnation took of the objects `stale`: the archive
+    /// waits, under the same attempt, for the publication to store new ones. Where nothing can
+    /// store them the attempt is abandoned.
+    fn await_new_copies(
+        &self,
+        mut archive: Archive,
+        stale: &[agentrun_artifact_format::ObjectName],
+    ) -> Result<()> {
+        let core = &self.core;
+        let now = core.now_ms();
+        // The archive waits before the send is owed: a stop between the two finds a publication
+        // that stands published, and its commit is refused, and repaired, once more.
+        archive.record.recopying = true;
+        archive.next_at_ms = archive.look_at(now);
+        write_archive(core, &archive)?;
+        if self.publication_stale(archive.artifact, stale)? {
+            return Ok(());
+        }
+        archive.record.recopying = false;
+        archive.stage = ArchiveStage::Abandoning;
+        archive.next_at_ms = now;
+        write_archive(core, &archive)
+    }
+
+    /// Whether the archive's next call may be sent: at once, but after a commit that was
+    /// refused for copies a condemnation took. That one waits for the publication to store new
+    /// ones, and the attempt is abandoned where it ends without, or past its deadline.
+    fn copies_stored(&self, archive: &mut Archive, early: bool) -> Result<bool> {
+        if !archive.record.recopying {
+            return Ok(true);
+        }
+        let core = &self.core;
+        let now = core.now_ms();
+        let phase = self.publication_status(archive.artifact)?.map(|s| s.phase);
+        let expired = now > archive.record.commit_not_after_ms;
+        match phase {
+            Some(JobPhase::Published) if !expired => missed_wake(early),
+            Some(JobPhase::Encoding | JobPhase::Sending | JobPhase::Blocked) if !expired => {
+                // The end of the job wakes the archive.
+                if !early {
+                    archive.next_at_ms = archive.look_at(now);
+                    write_archive(core, archive)?;
+                }
+                return Ok(false);
+            }
+            _ => archive.stage = ArchiveStage::Abandoning,
+        }
+        archive.record.recopying = false;
+        archive.next_at_ms = now;
+        write_archive(core, archive)?;
+        Ok(archive.stage == ArchiveStage::Committing)
     }
 
     /// Acts on a decoded answer of a commit or an abandon.
@@ -689,7 +751,10 @@ impl<D: Driver + 'static> Engine<D> {
             ArchiveAnswer::Abandoned => {
                 self.attempt_failed(entry, archive, "publication_failed", report)?;
             }
-            ArchiveAnswer::Expired | ArchiveAnswer::Refused => {
+            ArchiveAnswer::StaleCopies(stale) if archive.stage == ArchiveStage::Committing => {
+                self.await_new_copies(archive, &stale)?;
+            }
+            ArchiveAnswer::Expired | ArchiveAnswer::Refused | ArchiveAnswer::StaleCopies(_) => {
                 if archive.stage == ArchiveStage::Abandoning {
                     // The abandon itself did not settle the attempt: it is sent again later.
                     archive.record.backoff_ms = waited;
@@ -788,6 +853,9 @@ impl<D: Driver + 'static> Engine<D> {
                 }
             }
             ArchiveStage::Committing => {
+                if !self.copies_stored(&mut archive, early)? {
+                    return Ok(None);
+                }
                 let sent = Instant::now();
                 let answered = core.archives.handoff(&archive.attempt(self));
                 observe(HandoffPhase::Commit, sent.elapsed());
@@ -803,6 +871,10 @@ impl<D: Driver + 'static> Engine<D> {
                         archive.stage = ArchiveStage::Abandoning;
                         archive.next_at_ms = now;
                         write_archive(core, &archive)?;
+                        Ok(None)
+                    }
+                    Ok(ArchiveAnswer::StaleCopies(stale)) => {
+                        self.await_new_copies(archive, &stale)?;
                         Ok(None)
                     }
                     Ok(ArchiveAnswer::Superseded) => {
@@ -1099,13 +1171,15 @@ impl<D: Driver + 'static> Engine<D> {
                             location: snafu::location!(),
                         })
                     }
-                    Ok(ArchiveAnswer::Expired | ArchiveAnswer::Refused) => {
-                        Err(EngineError::ArchiveSettling {
-                            sandbox,
-                            reason: "the attempt expired and its abandon is owed".to_owned(),
-                            location: snafu::location!(),
-                        })
-                    }
+                    Ok(
+                        ArchiveAnswer::Expired
+                        | ArchiveAnswer::Refused
+                        | ArchiveAnswer::StaleCopies(_),
+                    ) => Err(EngineError::ArchiveSettling {
+                        sandbox,
+                        reason: "the attempt expired and its abandon is owed".to_owned(),
+                        location: snafu::location!(),
+                    }),
                     Err(error) => Err(EngineError::ArchiveSettling {
                         sandbox,
                         reason: error.to_string(),

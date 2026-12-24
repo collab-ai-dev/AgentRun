@@ -387,7 +387,7 @@ fn inbound_holds_charge_the_ledger_until_released_or_their_ceiling() {
 fn handoff_points(answers: &[Option<ArchiveAnswer>]) -> Vec<Point> {
     let node = FakeNode::new();
     let id = node.create();
-    node.archives.answers.lock().extend(answers.iter().copied());
+    node.archives.answers.lock().extend(answers.iter().cloned());
     let mut points = Vec::new();
     let seen = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
     let sink = std::sync::Arc::clone(&seen);
@@ -419,7 +419,7 @@ fn crash_handoff(answers: &[Option<ArchiveAnswer>], committed_ends: bool) {
         let label = format!("crashed at point {index} ({point:?})");
         let mut node = FakeNode::new();
         let id = node.create();
-        node.archives.answers.lock().extend(answers.iter().copied());
+        node.archives.answers.lock().extend(answers.iter().cloned());
         let mut seen = 0;
         hook::arm(move |_, _| {
             seen += 1;
@@ -449,7 +449,7 @@ fn crash_handoff(answers: &[Option<ArchiveAnswer>], committed_ends: bool) {
         node.archives
             .answers
             .lock()
-            .extend(answers.iter().copied().filter(Option::is_some));
+            .extend(answers.iter().filter(|answer| answer.is_some()).cloned());
         for _ in 0..4 {
             settle(&node);
             node.clock.advance(1_100);
@@ -485,6 +485,18 @@ fn crash_handoff(answers: &[Option<ArchiveAnswer>], committed_ends: bool) {
 #[test]
 fn a_crash_at_every_point_of_a_committed_handoff() {
     crash_handoff(&[Some(ArchiveAnswer::Committed)], true);
+}
+
+/// The store finds a copy a condemnation took at the first commit.
+#[test]
+fn a_crash_at_every_point_of_a_handoff_whose_copies_are_stored_again() {
+    crash_handoff(
+        &[
+            Some(ArchiveAnswer::StaleCopies(Vec::new())),
+            Some(ArchiveAnswer::Committed),
+        ],
+        true,
+    );
 }
 
 #[test]

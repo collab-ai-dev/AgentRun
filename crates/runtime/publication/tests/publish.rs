@@ -1,5 +1,5 @@
 //! A publication end to end: `encode` and `send` through the remote process's publisher into a
-//! directory origin, the ready transition, then a reader that holds only the durable location
+//! directory origin, then a reader that holds only the durable location
 //! reads the root, the chains and the blobs back from the origin and reassembles the disk and
 //! the memory through the layer codec.
 
@@ -16,17 +16,14 @@ use std::time::Duration;
 use agentrun_artifact_format::{
     DiskChainDocument, Manifest, MemoryChainDocument, ObjectName, PublicationRoot,
 };
-use agentrun_error::BoxError;
-use agentrun_identity::{ArtifactId, ObjectDigest};
+use agentrun_identity::ObjectDigest;
 use agentrun_origin::{DirectoryOrigin, DurableLocation, Origin, PhysicalCopy, ReadBounds};
-use agentrun_publication::ready::{Readiness, ReadyAnswer, ReadyRequest, commit_ready};
 use agentrun_publication::runner::Publisher;
 use agentrun_publication::target::OriginTarget;
 use agentrun_publication::{
     Compression, CutDisk, DiskBase, DiskPlan, LocalDisk, PublicationOutcome, PublicationStep,
     SendOrder, SentCopy, StepRecord,
 };
-use parking_lot::Mutex;
 use testkit::{Checkpoint, Registry, read_disk, read_memory};
 
 struct Bed {
@@ -57,27 +54,6 @@ fn bed() -> Bed {
     }
 }
 
-/// The control store's ready transition, in memory: it checks the list, inserts `present` rows
-/// for the new copies and moves the artifact to `ready`.
-#[derive(Default)]
-struct ControlStore {
-    ready: Mutex<BTreeMap<ArtifactId, (String, Vec<SentCopy>)>>,
-}
-
-impl Readiness for ControlStore {
-    async fn index(&self, _artifact: ArtifactId, _batch: &[SentCopy]) -> Result<(), BoxError> {
-        Ok(())
-    }
-
-    async fn ready(&self, request: &ReadyRequest, _indexed: bool) -> Result<ReadyAnswer, BoxError> {
-        self.ready.lock().insert(
-            request.artifact_id,
-            (request.location.to_string(), request.copies.clone()),
-        );
-        Ok(ReadyAnswer::Ready)
-    }
-}
-
 async fn fetch(origin: &Origin, key: &str) -> Vec<u8> {
     let meta = origin.head(key).await.unwrap().expect(key);
     let bounds = ReadBounds {
@@ -105,6 +81,7 @@ async fn publish(bed: &Bed, step: PublicationStep) -> (StepRecord, StepRecord) {
         uploads: BTreeMap::new(),
         peers_only: false,
         granted: Vec::new(),
+        repair: None,
     });
     let sent = bed.publisher.publish(2, send).await.unwrap();
     (encoded, sent)
@@ -202,15 +179,18 @@ async fn a_checkpoint_publishes_and_reads_back_from_its_root_alone() {
         assert!(*sent_bytes > 0);
         assert_eq!(objects.len() as u64, content.objects);
 
-        // The ready transition takes the manifest, its digest and every copy.
-        let control = ControlStore::default();
-        let request =
-            ReadyRequest::new(checkpoint.artifact, content, location, objects.clone()).unwrap();
-        let answer = commit_ready(&control, &request, 3, Duration::from_millis(1))
-            .await
-            .unwrap();
-        assert_eq!(answer, ReadyAnswer::Ready);
-        assert!(control.ready.lock().contains_key(&checkpoint.artifact));
+        // The commit names every blob of the manifest and both chain documents.
+        let manifest = Manifest::decode(content.manifest.as_bytes()).unwrap();
+        assert_eq!(manifest.digest(), content.manifest_digest);
+        let chains = [content.memory_chain, content.rootfs_chain];
+        let documents = chains
+            .iter()
+            .flatten()
+            .map(|chain| ObjectDigest::from_bytes(*chain.as_bytes()));
+        for digest in manifest.blobs.iter().map(|b| b.digest).chain(documents) {
+            let name = ObjectName::Content(digest);
+            assert!(objects.iter().any(|copy| copy.name == name), "{name}");
+        }
         bed.publisher.acknowledge(checkpoint.artifact, 2).unwrap();
         bed.publisher.release(checkpoint.artifact).unwrap();
 

@@ -871,7 +871,7 @@ pub struct ArchiveAttempt {
 }
 
 /// A decoded answer of the control store to an archive's commit or abandon.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ArchiveAnswer {
     /// The archive committed: the sandbox is archived.
     Committed,
@@ -887,6 +887,10 @@ pub enum ArchiveAnswer {
     /// hold the closure): settled through an abandon, since an earlier copy of the commit may
     /// have applied.
     Refused,
+    /// A condemnation took the copies the commit names of these objects, or the root's own where
+    /// none is named. Nothing was written: the publication stores new ones, and the same attempt
+    /// commits again.
+    StaleCopies(Vec<agentrun_artifact_format::ObjectName>),
 }
 
 /// A replica round's commit, as the owner node sends it.

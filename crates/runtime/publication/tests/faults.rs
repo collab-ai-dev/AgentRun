@@ -199,6 +199,7 @@ fn send_of(
         uploads,
         peers_only: false,
         granted: Vec::new(),
+        repair: None,
     })
 }
 

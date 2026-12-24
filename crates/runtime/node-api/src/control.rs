@@ -2825,9 +2825,20 @@ async fn publication_start<D: Driver + 'static>(
             OperationId::from_uuid(request.operation_id),
             PublicationKind::Snapshot,
         );
+        let stale = request.stale.as_deref().map(|names| {
+            crate::cell::object_names(names)
+                .ok_or_else(|| NodeApiError::invalid("a stale object's name does not parse"))
+        });
+        let stale = stale.transpose()?;
         let (status, shape) = shared
             .run(LaneKind::Mutations, move |engine| {
-                let status = engine.ensure_publication(order)?;
+                let mut status = engine.ensure_publication(order)?;
+                // A commit of the published root was refused: its send is owed again.
+                if let Some(stale) = stale
+                    && engine.publication_stale(artifact, &stale)?
+                {
+                    status = engine.publication_status(artifact)?.unwrap_or(status);
+                }
                 Ok((status, captured_shape(engine, &artifact)))
             })
             .await?;
@@ -2965,9 +2976,9 @@ async fn condemnation<D: Driver + 'static>(
             internal::CondemnationMode::Observe => CondemnationMode::Observe,
             internal::CondemnationMode::Enforce => CondemnationMode::Enforce,
         };
+        let candidates = crate::cell::condemned(&request.candidates)?;
         let claimed = shared
             .run(LaneKind::Mutations, move |engine| {
-                let candidates = request.candidates.into_iter().map(|c| c.key).collect();
                 Ok(engine.hold_condemnation(&origin, id, mode, candidates)?)
             })
             .await?;

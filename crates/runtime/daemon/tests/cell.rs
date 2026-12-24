@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use agentrun_daemon::control::ControlProcess;
 use agentrun_daemon::systemd::Manager;
-use agentrun_identity::Uuid;
+use agentrun_identity::{CopyId, Uuid};
 use agentrun_internal_api::models as internal;
 use agentrun_node::FenceReason;
 use agentrun_node_config::NodeConfiguration;
@@ -54,7 +54,9 @@ fn condemnation() -> internal::Condemnation {
         listed_at: 1,
         deleted_before: 1,
         candidates: ["blobs/aa", "blobs/bb"]
-            .map(|key| internal::CondemnedObject::new(key.into(), vec!["c1".into()]))
+            .map(|key| {
+                internal::CondemnedObject::new(key.into(), vec![CopyId::new_v7().to_string()])
+            })
             .to_vec(),
         candidate_count: 2,
         doomed_count: 1,

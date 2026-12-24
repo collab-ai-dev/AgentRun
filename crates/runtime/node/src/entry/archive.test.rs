@@ -3,6 +3,7 @@
 use agentrun_node_store::NodeState;
 
 use super::{ArchiveOwner, ArchivePlan, ArchiveStage};
+use crate::entry::publish::tests::{repairs, sent_copies};
 use crate::subsystems::ArchiveAnswer;
 use crate::testing::{FakeNode, mutation};
 use crate::{Clock, EngineError, PauseRequest};
@@ -252,6 +253,99 @@ fn a_commit_that_runs_to_its_timeout_waits_from_its_failure() {
     node.clock.advance(2_000);
     settle(&node);
     assert_eq!(next(&node), 4_000, "the wait doubles from the failure");
+}
+
+/// The first commit finds a copy a condemnation took, and the publication stores another: the
+/// same attempt commits it, and until then nothing else of the archive runs.
+#[test]
+fn a_commit_refused_for_taken_copies_commits_again_once_new_ones_are_stored() {
+    let node = FakeNode::new();
+    let id = node.create();
+    node.engine().pause(id, archived()).unwrap();
+    let name = sent_copies(&[b"taken"])[0].name;
+    let stale = ArchiveAnswer::StaleCopies(vec![name]);
+    let engine = node.engine();
+    let turn = || {
+        for status in engine.owed_publications().unwrap() {
+            engine.turn_publication(status.artifact_id).unwrap();
+        }
+    };
+    engine.run_archives();
+    turn();
+    node.archives.answers.lock().push(Some(stale));
+    engine.run_archives();
+    assert_eq!(node.archives.commits.lock().len(), 1);
+    assert_eq!(stage(&node, id), Some(ArchiveStage::Committing));
+    // The copies are not stored yet: no commit names the refused root again.
+    engine.run_archives();
+    assert_eq!(node.archives.commits.lock().len(), 1);
+    assert!(node.archives.abandons.lock().is_empty());
+    turn();
+    assert_eq!(
+        repairs(&node).last().unwrap().as_ref().unwrap().stale,
+        [name]
+    );
+    // The end of the send wakes the archive: it waits for no look of its own.
+    let report = engine.run_archives();
+    assert_eq!(report.committed, 1);
+    let commits = node.archives.commits.lock().clone();
+    assert_eq!(commits.len(), 2);
+    assert_eq!(commits[0].attempt, commits[1].attempt);
+    assert_eq!(engine.get(id).unwrap().end_reason(), Some("archived"));
+}
+
+/// An earlier copy of the refused commit may still land, so an archive whose publication can
+/// store no new copies ends by the store's word alone.
+#[test]
+fn a_refused_commit_whose_copies_are_never_stored_is_abandoned() {
+    for expires in [false, true] {
+        let node = FakeNode::new();
+        let id = node.create();
+        let engine = node.engine();
+        engine.pause(id, archived()).unwrap();
+        node.archives.answers.lock().extend([
+            Some(ArchiveAnswer::StaleCopies(Vec::new())),
+            Some(ArchiveAnswer::Abandoned),
+        ]);
+        engine.run_archives();
+        let artifact = row_of(&node, id).artifact_id;
+        engine.turn_publication(artifact).unwrap();
+        engine.run_archives();
+        assert_eq!(stage(&node, id), Some(ArchiveStage::Committing));
+        if expires {
+            let deadline = engine.core.settings.publication_deadline;
+            node.clock
+                .advance(i64::try_from(deadline.as_millis()).unwrap() + 1);
+        } else {
+            engine.cancel_publication(artifact).unwrap();
+        }
+        engine.run_archives();
+        assert_eq!(node.archives.commits.lock().len(), 1);
+        assert_eq!(node.archives.abandons.lock().len(), 1);
+        assert_eq!(engine.get(id).unwrap().state(), NodeState::Paused);
+        assert_eq!(stage(&node, id), None, "expires: {expires}");
+    }
+}
+
+#[test]
+fn a_resume_while_new_copies_are_stored_abandons_the_attempt_first() {
+    let node = FakeNode::new();
+    let id = node.create();
+    let engine = node.engine();
+    engine.pause(id, archived()).unwrap();
+    node.archives.answers.lock().extend([
+        Some(ArchiveAnswer::StaleCopies(Vec::new())),
+        Some(ArchiveAnswer::Abandoned),
+    ]);
+    engine.run_archives();
+    let artifact = row_of(&node, id).artifact_id;
+    engine.turn_publication(artifact).unwrap();
+    engine.run_archives();
+    let resumed = engine.resume(id, mutation()).unwrap();
+    assert_eq!(resumed.state(), NodeState::Running);
+    assert_eq!(node.archives.abandons.lock().len(), 1);
+    let job = engine.publication_status(artifact).unwrap().unwrap();
+    assert_eq!(job.phase, crate::JobPhase::Cancelled);
 }
 
 #[test]

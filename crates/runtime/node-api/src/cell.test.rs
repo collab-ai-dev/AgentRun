@@ -1,10 +1,13 @@
-use agentrun_identity::{ArtifactId, OperationId, SandboxId, TenantId, Uuid};
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use agentrun_artifact_format::ObjectName;
+use agentrun_identity::{ArtifactId, CopyId, OperationId, SandboxId, TenantId, Uuid};
 use agentrun_internal_api::models as internal;
 use agentrun_node::subsystems::{ArchiveAnswer, ArchiveAttempt};
 
 use super::{
-    abandon_answer, archive_abandon, archive_fail, commit_answer, committed_expiry, handoff_root,
-    restore_spec,
+    Held, abandon_answer, archive_abandon, archive_fail, commit_answer, committed_expiry,
+    handoff_root, restore_spec,
 };
 
 fn attempt(operation: Option<OperationId>) -> ArchiveAttempt {
@@ -62,13 +65,73 @@ fn every_decided_answer_moves_the_archive_and_a_refusal_does_not() {
         Some(ArchiveAnswer::Expired)
     );
     assert_eq!(answer(internal::ArchiveCommitOutcome::Refused), None);
-    assert_eq!(answer(internal::ArchiveCommitOutcome::StaleCopies), None);
+    let name = ObjectName::parse(&format!("sha256:{}", "ab".repeat(32))).unwrap();
+    let mut stale = internal::ArchiveCommitAnswer::new(internal::ArchiveCommitOutcome::StaleCopies);
+    assert_eq!(
+        commit_answer(&stale),
+        Some(ArchiveAnswer::StaleCopies(Vec::new())),
+        "only the root's own copy was taken"
+    );
+    stale.stale = Some(vec![name.to_string()]);
+    assert_eq!(
+        commit_answer(&stale),
+        Some(ArchiveAnswer::StaleCopies(vec![name]))
+    );
+    stale.stale = Some(vec!["no object".to_owned()]);
+    assert_eq!(commit_answer(&stale), None, "asked again");
     assert_eq!(
         abandon_answer(&internal::ArchiveAbandonAnswer {
             outcome: internal::ArchiveAbandonOutcome::Committed
         }),
         ArchiveAnswer::Committed
     );
+}
+
+/// A condemnation this incarnation was admitted after: a decided one takes the doomed objects
+/// alone, at their copies, and asks for no claim; an open one names every candidate.
+#[test]
+fn a_registration_s_condemnation_is_held_by_the_copies_it_takes() {
+    let object = |byte: &str| internal::CondemnedObject {
+        key: format!("blobs/sha256:{}", byte.repeat(32)),
+        copies: vec![CopyId::new_v7().to_string()],
+    };
+    let candidates = vec![object("aa"), object("bb")];
+    let mut condemnation = internal::Condemnation {
+        origin_id: "origin-a".to_owned(),
+        condemnation_id: 7,
+        fence: 1,
+        holder: "collector".to_owned(),
+        mode: internal::CondemnationMode::Enforce,
+        state: internal::CondemnationState::Decided,
+        listed_at: 1,
+        deleted_before: 1,
+        candidates: candidates.clone(),
+        candidate_count: 2,
+        doomed: vec![candidates[1].key.clone()],
+        doomed_count: 1,
+        acknowledged: Vec::new(),
+        artifacts: Vec::new(),
+        deleted: false,
+        created_at: 1,
+        decided_at: Some(2),
+        purged_at: None,
+    };
+    let held = Held::of(&condemnation).unwrap();
+    assert!(held.decided);
+    assert_eq!(held.objects.len(), 1);
+    assert_eq!(held.objects[0].key, candidates[1].key);
+    assert_eq!(
+        held.objects[0].copies[0].to_string(),
+        candidates[1].copies[0]
+    );
+
+    condemnation.state = internal::CondemnationState::Recorded;
+    let held = Held::of(&condemnation).unwrap();
+    assert!(!held.decided);
+    assert_eq!(held.objects.len(), 2);
+
+    condemnation.candidates[0].copies = vec!["no copy".to_owned()];
+    assert!(Held::of(&condemnation).is_err());
 }
 
 #[test]

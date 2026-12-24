@@ -41,7 +41,8 @@ artifact's record names are exactly the `copies` of its root, so a reader that h
 A publication of an object the origin already holds reuses a `present` copy: the ready transition,
 in the store transaction that writes the record, checks that the copy is still `present` and adds the
 reference. **A reference is never added to a `condemned` or `deleted` copy**: the transaction is undone and answers
-`stale_copies` with the objects concerned, and the publishing node uploads a new copy of each under a new key and asks again.
+`stale_copies` with the objects concerned, and the publishing node uploads a new copy of each under a new key and asks again
+(tests `a_commit_that_names_a_taken_copy_is_told_which_and_writes_nothing`, `a_bind_waits_for_the_condemnation_that_takes_its_copy`).
 
 **Rows first, the question last.** A transition that names copies, those it calls new included, writes and locks their
 rows in key order; so does a condemnation, and only then does it ask, in a new statement, what a record reaches. For each
@@ -129,7 +130,7 @@ claims and every reclaim of the node's own stores ([Node-side collection](#node-
 | `file` | An object, a root or a decoded image among the files of the node's own stores |
 
 `agentrun_condemnation_claims_total{holder}` counts the claims by the first holder that names each. A case in the node's tests gives
-the node one of each and nothing else.
+the node one of each and nothing else (test `every_holder_s_objects_are_claimed`).
 
 The node gathers the claims **without holding its gate or a sandbox's lock**, so a large node does not stall its restores while it
 walks. The condemnation is *pending* for the whole walk: the reads under way when it began and every read admitted since are
@@ -146,7 +147,8 @@ runs. Candidates of an `enforce` condemnation are refused; those of an `observe`
 lock and one insert, and the restore of a checkpoint the node holds reads no document for it.
 
 A condemnation that was **decided before the node had it**, which a registration's answer carries, is held with no claims: the copies
-are being deleted, and a claim would only make the node trust one. A condemnation the node holds that does not read trusts no copy at
+are being deleted, and a claim would only make the node trust one
+(tests `a_decision_taken_without_the_node_is_claimed_by_nothing_it_holds`, `a_registration_s_condemnation_is_held_by_the_copies_it_takes`). A condemnation the node holds that does not read trusts no copy at
 all until it is purged.
 
 The node reports condemnations held, condemned reads refused and condemned copies touched; enforcement waits for the last to stay at

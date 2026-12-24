@@ -181,8 +181,19 @@ copy whose row is not `present`), records the content digest, and moves the arti
 the objects concerned: a decision of the store, not an error, so the same request is never sent again. The node uploads a new copy of
 each and asks again. For a publication the admin worker drives, the worker starts the node's publication again with those names.
 
+**The repair after `stale_copies`** is one more `send` of the same job, under the next fence. Its order carries the refused root's
+location, every copy that root bound, and the names the store answered. The remote process plans from them: a new copy of each object
+named and of the root, whatever it had chosen for them; every other copy stays, and a copy it had reused is asked for again. Nothing is
+encoded again, and an object an earlier send stored is found there by a stat. An empty list says that only the root's own copy was
+taken. A plan of the repair that is kept already is finished, not replaced, so an order sent twice stores nothing twice. An
+attempt has at most three repairs, since a new copy is too young to be condemned: refused once more, the publication ends `failed`
+with the names in its reason
+(tests `a_refused_commit_stores_a_new_copy_of_each_object_named_and_of_the_root`, `a_refused_commit_owes_one_send_that_names_what_was_taken`).
+`agentrun_publication_stale_copies_total` counts the refusals. A handoff's closure held for the node's peers has no copy in
+an origin, so it has no repair.
+
 - The request states how many objects the publication encoded (`object_count`). A list of another length is refused, so a list cut
-short never makes a record that reaches less than its bytes. A list holds at most 4,096 objects: an object is a whole file of a chain, so an artifact has tens.
+short never makes a record that reaches less than its bytes (test `a_commit_that_does_not_name_every_object_is_refused`). A list holds at most 4,096 objects: an object is a whole file of a chain, so an artifact has tens.
 
 - The objects, the copies and the root's own copy are bound together. The record reaches the objects of the list; the copies' rows say which bytes they are.
 

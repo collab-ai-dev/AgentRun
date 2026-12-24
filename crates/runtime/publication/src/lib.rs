@@ -12,7 +12,6 @@ mod error;
 pub mod journal;
 pub mod memory;
 mod metrics;
-pub mod ready;
 mod record;
 pub mod retry;
 pub mod rounds;
@@ -26,7 +25,7 @@ pub mod target;
 pub use error::{FailureClass, PublicationError, Result, SourceError};
 pub use metrics::{ENCODE_METRICS, EncodeMetrics, METRICS, PublicationMetrics};
 pub use record::{
-    AnyCompressor, ArtifactRow, Compression, CutDisk, DiskBase, DiskPlan, EncodeOrder,
+    AnyCompressor, ArtifactRow, Compression, CopyRepair, CutDisk, DiskBase, DiskPlan, EncodeOrder,
     EncodedContent, FlatDisk, GrantedCopy, LayoutEntry, LocalDisk, MemoryImage, MemoryPlan,
     PublicationOutcome, PublicationStep, RoundOrder, SendOrder, SentCopy, StepClass, StepKind,
     StepRecord, StopOrder, ToolsDrive,

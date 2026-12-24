@@ -154,6 +154,117 @@ fn a_job_encodes_then_sends_and_waits_for_its_readiness() {
     assert!(engine.owed_publications().unwrap().is_empty());
 }
 
+/// The copies a send answers for the objects `names`, new ones.
+pub(crate) fn sent_copies(names: &[&[u8]]) -> Vec<agentrun_publication::SentCopy> {
+    names
+        .iter()
+        .map(|name| agentrun_publication::SentCopy {
+            name: agentrun_artifact_format::ObjectName::Content(
+                agentrun_identity::ObjectDigest::of_bytes(name),
+            ),
+            copy: agentrun_identity::CopyId::new_v7(),
+            size: 1,
+            new: true,
+        })
+        .collect()
+}
+
+/// A send that stored `objects` under the root named `root`.
+pub(crate) fn sent(root: &str, objects: &[agentrun_publication::SentCopy]) -> PublicationOutcome {
+    PublicationOutcome::Sent {
+        location: format!("origin://test/roots/{root}"),
+        objects: objects.to_vec(),
+        sent_bytes: 1,
+        present_bytes: 0,
+    }
+}
+
+/// The repair each send ordered so far named.
+pub(crate) fn repairs(node: &FakeNode) -> Vec<Option<agentrun_publication::CopyRepair>> {
+    let state = node.publisher.state.lock();
+    let steps = state
+        .steps
+        .iter()
+        .map(|step| serde_json::from_value(step.clone()).unwrap());
+    steps
+        .filter_map(|step| match step {
+            agentrun_publication::PublicationStep::Send(order) => Some(order.repair),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The control store refused the commit of a published root for copies a condemnation took: the
+/// job sends once more, told what was refused, and nothing is encoded again.
+#[test]
+fn a_refused_commit_owes_one_send_that_names_what_was_taken() {
+    let node = FakeNode::new();
+    let artifact = snapshot(&node);
+    let engine = node.engine();
+    let first = sent_copies(&[b"a", b"b"]);
+    let mut second = first.clone();
+    second[1].copy = agentrun_identity::CopyId::new_v7();
+    let taken = [first[1].name];
+    engine
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap();
+    let encoded = PublicationOutcome::Encoded {
+        content: agentrun_publication::EncodedContent {
+            manifest_digest: agentrun_identity::ContentDigest::of_bytes(b"m"),
+            manifest: "{}".to_owned(),
+            memory_chain: None,
+            rootfs_chain: None,
+            objects: 2,
+            bytes: 2,
+        },
+    };
+    node.publisher.state.lock().outcomes = vec![encoded, sent("one", &first), sent("two", &second)];
+    let published = engine.turn_publication(artifact).unwrap();
+    assert_eq!(
+        published.location.as_deref(),
+        Some("origin://test/roots/one")
+    );
+
+    assert!(engine.publication_stale(artifact, &taken).unwrap());
+    let owed = engine.publication_status(artifact).unwrap().unwrap();
+    assert_eq!((owed.phase, owed.next_at_ms), (JobPhase::Sending, 0));
+    assert_eq!(
+        owed.location, None,
+        "the refused root is committed by no one"
+    );
+    // The same refusal, told again while the send is owed, starts no other.
+    assert!(engine.publication_stale(artifact, &taken).unwrap());
+    let repaired = engine.turn_publication(artifact).unwrap();
+    assert_eq!(repaired.phase, JobPhase::Published);
+    assert_eq!(
+        repaired.location.as_deref(),
+        Some("origin://test/roots/two")
+    );
+    assert_eq!(repaired.copies, second);
+    assert_eq!(node.publisher.ran(artifact, StepKind::Encode), 1);
+    let ordered = repairs(&node);
+    assert_eq!(ordered.len(), 2);
+    assert!(ordered[0].is_none());
+    let repair = ordered[1].as_ref().unwrap();
+    assert_eq!(repair.location, "origin://test/roots/one");
+    assert_eq!((&repair.copies, &repair.stale[..]), (&first, &taken[..]));
+
+    // The attempt repairs its root three times. A store that refuses that one too ends it, and
+    // the reason names what was taken.
+    for _ in 0..2 {
+        assert!(engine.publication_stale(artifact, &taken).unwrap());
+        let again = engine.turn_publication(artifact).unwrap();
+        assert_eq!(again.phase, JobPhase::Published);
+    }
+    assert!(!engine.publication_stale(artifact, &taken).unwrap());
+    let ended = engine.publication_status(artifact).unwrap().unwrap();
+    assert_eq!(ended.phase, JobPhase::Failed);
+    assert!(ended.reason.unwrap().contains(&taken[0].to_string()));
+    assert_eq!(repairs(&node).len(), 4);
+    // An ended publication sends nothing.
+    assert!(!engine.publication_stale(artifact, &taken).unwrap());
+}
+
 #[test]
 fn an_ensure_of_a_checkpoint_the_node_does_not_hold_is_refused() {
     let node = FakeNode::new();

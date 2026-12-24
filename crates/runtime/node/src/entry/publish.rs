@@ -19,8 +19,8 @@ use agentrun_identity::{ArtifactId, OperationId, SandboxId};
 use agentrun_node_store::{BodyCodec, NodeTxn, PublicationIntentRow, WriterUse};
 use agentrun_publication::retry::{Jitter, RetryPolicy};
 use agentrun_publication::{
-    ArtifactRow, EncodeOrder, EncodedContent, FailureClass, LayoutEntry, PublicationOutcome,
-    PublicationStep, SendOrder, SentCopy, StepClass, StepKind,
+    ArtifactRow, CopyRepair, EncodeOrder, EncodedContent, FailureClass, LayoutEntry,
+    PublicationOutcome, PublicationStep, SendOrder, SentCopy, StepClass, StepKind,
 };
 use agentrun_vmm_driver::Driver;
 use ahash::AHashMap;
@@ -223,10 +223,20 @@ struct JobRecord {
     /// the node holds, and its manifest is not held.
     #[serde(default, skip_serializing_if = "is_false")]
     reclaimed: bool,
+    /// What the last commit of the sent root was refused for: the send owed stores new copies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repair: Option<CopyRepair>,
+    /// How many commits of this attempt were refused so.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    repairs: u32,
 }
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 /// A job read from its row.
@@ -298,6 +308,10 @@ impl Job {
         }
     }
 }
+
+/// The repairs of one attempt. Each answers a condemnation of its own, and a new copy is too
+/// young to be condemned: a second one says already that something else is wrong.
+const MAX_REPAIRS: u32 = 3;
 
 /// The turns of the handoffs' jobs: the moves of an evacuation.
 const HANDOFF_PUBLICATIONS: usize = 16;
@@ -1226,6 +1240,8 @@ impl<D: Driver + 'static> Engine<D> {
                 reason: None,
                 blocked_at_ms: None,
                 reclaimed: false,
+                repair: None,
+                repairs: 0,
             },
         };
         let row = job.row(core.now_ms())?;
@@ -1378,7 +1394,65 @@ impl<D: Driver + 'static> Engine<D> {
         record.copies.clear();
         record.reason = None;
         record.blocked_at_ms = None;
+        record.repair = None;
+        record.repairs = 0;
         swap(core, from, &job)
+    }
+
+    /// The commit of a published root was refused: a condemnation took the copies it names of
+    /// the objects `stale`, or the root's own where none is named. The job owes its send again,
+    /// which stores a new copy of each and of the root, and no other object goes up. Answers
+    /// whether a send is owed, by this refusal or an earlier one: a root no origin holds has no
+    /// copy to replace, an ended job sends nothing, and one refused after its last repair ends
+    /// failed.
+    pub fn publication_stale(
+        &self,
+        artifact: ArtifactId,
+        stale: &[agentrun_artifact_format::ObjectName],
+    ) -> Result<bool> {
+        let core = &self.core;
+        core.check_alive()?;
+        let mut job = read_job(core, &artifact)?.ok_or_else(|| no_job(artifact))?;
+        if job.phase != JobPhase::Published {
+            return Ok(!job.phase.is_ended());
+        }
+        let record = &mut job.record;
+        if record.held_root.is_some() {
+            return Ok(false);
+        }
+        let Some(location) = record.location.take() else {
+            return Ok(false);
+        };
+        METRICS.publication_stale_copies_total.inc();
+        if record.repairs >= MAX_REPAIRS {
+            let named: Vec<String> = stale.iter().map(ToString::to_string).collect();
+            let reason = format!(
+                "condemnations took copies of its root {MAX_REPAIRS} times and once more, of: [{}]",
+                named.join(", ")
+            );
+            tracing::warn!(%artifact, %reason, "a publication is given up");
+            record.reason = Some(reason);
+            job.phase = JobPhase::Failed;
+            job.ended_at_ms = Some(core.now_ms());
+            swap(core, JobPhase::Published, &job)?;
+            return Ok(false);
+        }
+        tracing::info!(%artifact, objects = stale.len(), "a condemnation took copies a root names: the send stores new ones");
+        record.repair = Some(CopyRepair {
+            location,
+            copies: record.copies.clone(),
+            stale: stale.to_vec(),
+        });
+        record.step = StepKind::Send;
+        record.repairs = record.repairs.saturating_add(1);
+        record.next_at_ms = 0;
+        job.phase = JobPhase::Sending;
+        if swap(core, JobPhase::Published, &job)? {
+            core.jobs.wake.nudge();
+            return Ok(true);
+        }
+        let moved = read_job(core, &artifact)?;
+        Ok(moved.is_some_and(|job| !job.phase.is_ended()))
     }
 
     /// The artifact is `ready` and its readiness acknowledged: the job ends, kept for the
@@ -1476,6 +1550,7 @@ impl<D: Driver + 'static> Engine<D> {
                     } else {
                         Vec::new()
                     },
+                    repair: job.record.repair.clone(),
                 })
             }
         };
@@ -1598,6 +1673,7 @@ impl<D: Driver + 'static> Engine<D> {
                 let record = &mut moved.record;
                 record.location = Some(location);
                 record.copies = objects;
+                record.repair = None;
                 record.uploads.clear();
                 record.attempt = 0;
                 record.next_at_ms = 0;

@@ -216,6 +216,7 @@ UUIDv7-layout identifier carries ([glossary.md](../glossary.md)).
 10. **Fixtures**: every contract fixture is named by a crate, a script, a schema or an SDK.
 
 11. **Doc references**: no citation of a design document in code, scripts, schemas, fixtures, images or deployment files.
+    The other way, a page may name the test that pins a rule, in brackets after the word `test`, and a name no crate has fails the gate.
 
 12. **Upstream series**: each subtree is its last import plus its patch series, and no patch re-wraps an upstream line; the
 guest kernel patches name the pinned tag and commit.

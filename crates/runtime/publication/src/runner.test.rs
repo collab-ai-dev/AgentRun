@@ -34,6 +34,7 @@ fn send_step(checkpoint: &Checkpoint, record: &StepRecord) -> PublicationStep {
         uploads: BTreeMap::new(),
         peers_only: false,
         granted: Vec::new(),
+        repair: None,
     })
 }
 

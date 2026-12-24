@@ -371,6 +371,8 @@ pub struct EngineMetrics {
     pub own_pause_waiting: Gauge,
     /// Wakes of the archives' loop, by what woke it.
     pub archive_wakes_total: Counter<ArchiveWake, { ArchiveWake::CARDINALITY }>,
+    /// Commits of a published root refused for copies a condemnation took.
+    pub publication_stale_copies_total: Counter,
     /// The phases of a handoff at its source, each while the guest is stopped.
     #[metric(buckets = HANDOFF_PHASE_EDGES)]
     pub handoff_phase_seconds: Histogram<12, HandoffPhase, { HandoffPhase::CARDINALITY }>,

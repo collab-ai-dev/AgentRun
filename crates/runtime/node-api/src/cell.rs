@@ -4,8 +4,8 @@
 //! - Registration (`nodes/register`): the node's identity, addresses, tag, catalog, what it
 //!   sells and its capabilities, nothing that changes per beat ([`NodeApi::registration`]). An
 //!   accepted answer is adopted in order: the node marks its tag accepted, clears a tag
-//!   conflict, then records every decided condemnation the answer carries, so an incarnation
-//!   admitted after a decision still honors it ([`NodeApi::adopt_registration`]). A tag bound
+//!   conflict, then holds every condemnation the answer carries that is not purged: a decided one
+//!   claims nothing, and the copies it dooms are read no more ([`NodeApi::adopt_registration`]). A tag bound
 //!   to another node is drawn again before acceptance ([`NodeApi::redraw_tag`]); a node ID
 //!   bound to another tag closes the admission fence ([`NodeApi::tag_conflict`]).
 //! - Archives (`archives:commit`, `archives:abandon`, `archives:fail`): from the paused row, the
@@ -17,11 +17,14 @@
 
 use std::collections::HashMap;
 
-use agentrun_identity::{NodeTag, Uuid};
+use agentrun_artifact_format::ObjectName;
+use agentrun_identity::{CopyId, NodeTag, Uuid};
 use agentrun_internal_api::models as internal;
 use agentrun_node::policies::PolicyCatalog;
 use agentrun_node::subsystems::ArchiveAttempt;
-use agentrun_node::{CondemnationMode, Engine, FenceReason, LaneKind, PublicationStatus};
+use agentrun_node::{
+    CondemnationMode, CondemnedObject, Engine, FenceReason, LaneKind, PublicationStatus,
+};
 use agentrun_vmm_driver::Driver;
 use snafu::ResultExt;
 
@@ -308,34 +311,23 @@ impl<D: Driver + 'static> NodeApi<D> {
         &self,
         answer: &internal::NodeRegistrationAccepted,
     ) -> Result<usize> {
-        let condemnations: Vec<(String, u64, CondemnationMode, Vec<String>)> = answer
+        let condemnations = answer
             .condemnations
             .iter()
             .filter(|held| {
                 held.state != internal::CondemnationState::Purged && held.purged_at.is_none()
             })
-            .map(|held| {
-                let candidates = if held.state == internal::CondemnationState::Decided {
-                    held.doomed.clone()
-                } else {
-                    held.candidates.iter().map(|c| c.key.clone()).collect()
-                };
-                (
-                    held.origin_id.clone(),
-                    held.condemnation_id,
-                    condemnation_mode(held.mode),
-                    candidates,
-                )
-            })
-            .collect();
+            .map(Held::of)
+            .collect::<Result<Vec<Held>>>()?;
         self.shared()
             .run(LaneKind::Mutations, move |engine| {
                 engine.identity().accept_tag(engine.store())?;
                 engine.fence().clear(FenceReason::TagConflict);
-                for (origin, id, mode, candidates) in &condemnations {
-                    engine.hold_condemnation(origin, *id, *mode, candidates.clone())?;
+                let held = condemnations.len();
+                for condemnation in condemnations {
+                    condemnation.hold(engine)?;
                 }
-                Ok(condemnations.len())
+                Ok(held)
             })
             .await
     }
@@ -391,6 +383,62 @@ impl<D: Driver + 'static> NodeApi<D> {
             expires_at: committed_expiry(attempt.handoff.as_ref(), record.expires_at),
         })
     }
+}
+
+/// A condemnation a registration's answer carries, as the node holds it.
+struct Held {
+    origin: String,
+    id: u64,
+    mode: CondemnationMode,
+    /// It was decided without this node: what it names is being deleted, and no claim is asked.
+    decided: bool,
+    objects: Vec<CondemnedObject>,
+}
+
+impl Held {
+    fn of(held: &internal::Condemnation) -> Result<Self> {
+        let decided = held.state == internal::CondemnationState::Decided;
+        let doomed: ahash::AHashSet<&String> = held.doomed.iter().collect();
+        let taken = held
+            .candidates
+            .iter()
+            .filter(|candidate| !decided || doomed.contains(&candidate.key));
+        Ok(Held {
+            origin: held.origin_id.clone(),
+            id: held.condemnation_id,
+            mode: condemnation_mode(held.mode),
+            decided,
+            objects: condemned(taken)?,
+        })
+    }
+
+    fn hold<D: Driver + 'static>(self, engine: &Engine<D>) -> Result<()> {
+        if self.decided {
+            engine.hold_decision(&self.origin, self.id, self.mode, self.objects)?;
+        } else {
+            engine.hold_condemnation(&self.origin, self.id, self.mode, self.objects)?;
+        }
+        Ok(())
+    }
+}
+
+/// The objects of a condemnation at the copies it takes.
+pub(crate) fn condemned<'a>(
+    objects: impl IntoIterator<Item = &'a internal::CondemnedObject>,
+) -> Result<Vec<CondemnedObject>> {
+    objects
+        .into_iter()
+        .map(|object| {
+            let copies = object.copies.iter().map(|copy| {
+                CopyId::parse(copy)
+                    .map_err(|_| NodeApiError::invalid(format!("{copy:?} is no copy's ID")))
+            });
+            Ok(CondemnedObject {
+                key: object.key.clone(),
+                copies: copies.collect::<Result<_>>()?,
+            })
+        })
+        .collect()
 }
 
 /// The canonical root a handoff's peers read: the one its publication kept for them, else (a
@@ -567,6 +615,14 @@ pub fn archive_fail(
     })
 }
 
+/// The objects `names` states; none where one is no object's name.
+pub(crate) fn object_names(names: &[String]) -> Option<Vec<ObjectName>> {
+    names
+        .iter()
+        .map(|name| ObjectName::parse(name).ok())
+        .collect()
+}
+
 /// The engine's reading of an `archives:commit` answer.
 pub fn commit_answer(
     answer: &internal::ArchiveCommitAnswer,
@@ -578,11 +634,12 @@ pub fn commit_answer(
         internal::ArchiveCommitOutcome::Deleted => A::Deleted,
         internal::ArchiveCommitOutcome::Abandoned => A::Abandoned,
         internal::ArchiveCommitOutcome::Expired => A::Expired,
-        // Neither is an answer an archive moves on (the node asks again); a handoff reads a
-        // refusal as the target's refusal to hold.
-        internal::ArchiveCommitOutcome::Refused | internal::ArchiveCommitOutcome::StaleCopies => {
-            return None;
+        internal::ArchiveCommitOutcome::StaleCopies => {
+            A::StaleCopies(object_names(answer.stale.as_deref().unwrap_or_default())?)
         }
+        // Not an answer an archive moves on (the node asks again); a handoff reads a refusal as
+        // the target's refusal to hold.
+        internal::ArchiveCommitOutcome::Refused => return None,
     })
 }
 

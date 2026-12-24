@@ -60,6 +60,7 @@ a fallback: an archive that finds its publication ended at its own look counts a
 | `deleted` | The node kills the sandbox |
 | `abandoned` | By the archive's owner (below): an archived pause's archive ends; the node's own archive arms a fresh attempt |
 | `expired` | The attempt passed its `commit_not_after`; settled through abandon |
+| `stale_copies` | Nothing was written: a collector took copies the commit names. The row stays `committing` under the same attempt, since an earlier copy of the commit may still land. The publication stores new copies ([artifacts/publication.md](../artifacts/publication.md#readiness)), its end wakes the archive, and the same attempt commits again (test `a_commit_refused_for_taken_copies_commits_again_once_new_ones_are_stored`). Where the publication ends without them, or `commit_not_after` passes, the attempt is settled through abandon |
 | `refused` (a handoff only) | The target could not hold the checkpoint. Settled through abandon: `committed` ends it as committed; `abandoned` ends the handoff `target_failed`: a running handoff's held VM runs again, a paused handoff's sandbox stays paused |
 
 A transport error is never an answer. The call is sent again with a backoff of 2 s doubling to
