@@ -221,3 +221,56 @@ fn an_inventory_that_leaves_out_its_cpu_or_contradicts_itself_is_refused_with_th
         assert!(error.contains(reason), "{reason}: {error}");
     }
 }
+
+#[test]
+fn a_malformed_identity_of_the_node_is_refused_by_the_name_of_its_field() {
+    type Edit = fn(&mut facts::NodeInventory);
+    let cases: [(&str, Edit); 6] = [
+        ("inventory incarnation", |wire| {
+            wire.instance_uid = "0190f1e2d3c44a5b8c6d7e8f90a1b2c3".to_owned();
+        }),
+        ("inventory incarnation", |wire| wire.instance_uid.clear()),
+        ("inventory node", |wire| wire.node_id = "Node-A".to_owned()),
+        ("node tag", |wire| wire.node_tag.clear()),
+        ("node tag", |wire| wire.node_tag = "N0DE0001".to_owned()),
+        ("node tag", |wire| wire.node_tag = "n0de001".to_owned()),
+    ];
+    for (field, edit) in cases {
+        let mut wire = test_support::inventory("node-a", 1);
+        edit(&mut wire);
+        let error = Inventory::decode(&wire, None).unwrap_err();
+        assert!(format!("{error:?}").contains(field), "{field}: {error:?}");
+    }
+}
+
+#[test]
+fn memory_backends_and_roots_are_read_as_sets_of_known_names() {
+    let read = |backends: &[i32], roots: &[i32]| {
+        let mut wire = test_support::inventory("node-a", 1);
+        wire.memory_backends = backends.to_vec();
+        wire.root_realizations = roots.to_vec();
+        Inventory::decode(&wire, None).map(|inventory| {
+            let traits = &inventory.traits;
+            (
+                traits.memory_backends.clone(),
+                traits.root_realizations.clone(),
+            )
+        })
+    };
+    let backend = |name: &str| crate::convert::wire_memory_backend(name).unwrap();
+    let root = |name: &str| crate::convert::wire_root_realization(name).unwrap();
+    assert_eq!(read(&[], &[]).unwrap(), (vec![], vec![]));
+    assert_eq!(
+        read(&[backend("device")], &[root("served")]).unwrap(),
+        (vec!["device".to_owned()], vec!["served".to_owned()])
+    );
+    let both = [root("served"), root("assembled")];
+    let names = vec!["assembled".to_owned(), "served".to_owned()];
+    assert_eq!(read(&[], &both).unwrap().1, names);
+    // A name twice is one member of a set.
+    assert_eq!(read(&[], &[both, both].concat()).unwrap().1, names);
+    for unknown in [0, 9, -1] {
+        assert!(read(&[unknown], &[]).is_err(), "{unknown}");
+        assert!(read(&[], &[unknown]).is_err(), "{unknown}");
+    }
+}

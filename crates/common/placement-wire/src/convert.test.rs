@@ -434,3 +434,205 @@ fn a_refusal_is_read_without_what_contradicts_its_code() {
         assert!(read.subject().is_some() && read.repairs().is_empty());
     }
 }
+
+/// Every field at once, with a registered template and a memory base: none is left behind.
+#[test]
+fn a_restore_of_a_registered_template_states_all_its_constraints() {
+    let artifact = |last: &str| {
+        ArtifactId::parse(&format!(
+            "art1-aaaaaaaa-0190f5a87c3e7d4a9b2c1234567890{last}"
+        ))
+        .unwrap()
+    };
+    let expected = PlacementConstraints {
+        required_capabilities: vec!["net.v6".to_owned()],
+        pinned_node: Some(NodeId::parse("node-a").unwrap()),
+        cpu_template: Some("t2".to_owned()),
+        restore_format: Some(RestoreFormat {
+            family: "firecracker".to_owned(),
+            revision: 3,
+        }),
+        template: None,
+        origin: Some("s3-main".to_owned()),
+        memory_backends: vec!["device".to_owned()],
+        root_realizations: vec!["served".to_owned()],
+        memory_image: Some(artifact("ab")),
+        agent_wire_major: Some(1),
+        virt: VirtRequirement::Hardware,
+        mounts: vec![MountDemand {
+            provider: "fuse".to_owned(),
+            count: 2,
+        }],
+        registered_template: Some(artifact("ac")),
+        memory_base: Some(artifact("ad")),
+    };
+    let bytes = wire_constraints(&expected).unwrap().encode_to_vec();
+    let wire = wire::PlacementConstraints::decode(bytes.as_slice()).unwrap();
+    assert_eq!(constraints(Some(&wire)).unwrap(), expected);
+    // Nothing set is no constraint, and not a node with an empty value.
+    let nothing = wire_constraints(&PlacementConstraints::default()).unwrap();
+    let read = constraints(Some(&nothing)).unwrap();
+    assert_eq!(read, PlacementConstraints::default());
+    assert!(read.pinned_node.is_none() && read.origin.is_none() && read.cpu_template.is_none());
+    assert!(read.restore_format.is_none() && read.registered_template.is_none());
+}
+
+#[test]
+fn a_constraint_named_twice_or_by_no_known_name_is_refused() {
+    type Edit = fn(&mut wire::PlacementConstraints);
+    let mount = |provider: &str, count| wire::MountDemand {
+        provider: provider.to_owned(),
+        count,
+    };
+    let good = wire::PlacementConstraints {
+        required_capabilities: vec!["net.v6".to_owned(), "virt.hardware".to_owned()],
+        memory_backends: vec![wire_memory_backend("device").unwrap()],
+        root_realizations: vec![
+            wire_root_realization("served").unwrap(),
+            wire_root_realization("assembled").unwrap(),
+        ],
+        mounts: vec![mount("fuse", 1), mount("s3", 2)],
+        ..wire::PlacementConstraints::default()
+    };
+    assert!(constraints(Some(&good)).is_ok());
+    let cases: [(&str, Edit); 11] = [
+        ("a capability twice", |wire| {
+            wire.required_capabilities.push("net.v6".to_owned());
+        }),
+        ("a capability without a name", |wire| {
+            wire.required_capabilities.push(String::new());
+        }),
+        ("a backend twice", |wire| {
+            wire.memory_backends.push(wire.memory_backends[0]);
+        }),
+        ("no backend", |wire| wire.memory_backends.push(0)),
+        ("an unknown backend", |wire| wire.memory_backends.push(99)),
+        ("a realization twice", |wire| {
+            wire.root_realizations.push(wire.root_realizations[0]);
+        }),
+        ("no realization", |wire| wire.root_realizations.push(0)),
+        ("an unknown realization", |wire| {
+            wire.root_realizations.push(99);
+        }),
+        ("a provider twice", |wire| {
+            wire.mounts[1].provider = "fuse".to_owned()
+        }),
+        ("a provider with no mount", |wire| wire.mounts[1].count = 0),
+        ("a provider without a name", |wire| {
+            wire.mounts[1].provider.clear();
+        }),
+    ];
+    for (what, edit) in cases {
+        let mut wire = good.clone();
+        edit(&mut wire);
+        assert!(constraints(Some(&wire)).is_err(), "{what}");
+    }
+}
+
+#[test]
+fn a_refusal_arrives_with_what_is_busy_and_until_when() {
+    use wire::rejection_subject::Kind;
+    let read = |code, phase, wait, kind: Option<Kind>, revision| {
+        let wire = wire::Rejection {
+            code: wire_rejection_code(code),
+            phase: wire_phase(phase),
+            retry_after_ms: wait,
+            subject: kind.map(|kind| wire::RejectionSubject { kind: Some(kind) }),
+            holdings_revision: revision,
+            ..wire::Rejection::default()
+        };
+        let bytes = wire.encode_to_vec();
+        let wire = wire::Rejection::decode(bytes.as_slice()).unwrap();
+        let read = rejection(&wire, phase);
+        assert!(read.repairs().is_empty());
+        (
+            read.code(),
+            read.phase(),
+            read.retry_after_ms(),
+            read.subject().cloned(),
+            read.holdings_revision(),
+        )
+    };
+    use RejectionCode as Code;
+    use RejectionPhase as Phase;
+    let origin = "origin-a".to_owned();
+    assert_eq!(
+        read(
+            Code::NodeBusy,
+            Phase::DirectCreate,
+            1_000,
+            Some(Kind::Origin(origin.clone())),
+            3
+        ),
+        (
+            Code::NodeBusy,
+            Phase::DirectCreate,
+            1_000,
+            Some(Subject::Origin(origin)),
+            3
+        )
+    );
+    assert_eq!(
+        read(Code::NodeFault, Phase::CreateWithOffer, 0, None, 0),
+        (Code::NodeFault, Phase::CreateWithOffer, 0, None, 0)
+    );
+    let provider = "s3".to_owned();
+    assert_eq!(
+        read(
+            Code::NodeInfeasible,
+            Phase::DirectCreate,
+            0,
+            Some(Kind::MountProvider(provider.clone())),
+            0
+        ),
+        (
+            Code::NodeInfeasible,
+            Phase::DirectCreate,
+            0,
+            Some(Subject::MountProvider(provider)),
+            0
+        )
+    );
+}
+
+/// A node and a scheduler of two builds exchange these numbers.
+#[test]
+fn each_refusal_code_keeps_its_number() {
+    use RejectionCode as Code;
+    let numbers = [
+        (Code::CapacityUnavailable, 1),
+        (Code::NodeBusy, 2),
+        (Code::NodeDraining, 3),
+        (Code::StaticInfeasible, 4),
+        (Code::StaleGeneration, 5),
+        (Code::SenderMismatch, 6),
+        (Code::CatalogIncompatible, 7),
+        (Code::InvalidRequest, 8),
+        (Code::OfferInvalidOrExpired, 9),
+        (Code::DuplicateConflict, 10),
+        (Code::NodeIncarnationMismatch, 11),
+        (Code::NodeInfeasible, 12),
+        (Code::RequestDeadlineExceeded, 13),
+        (Code::CreateCancelled, 14),
+        (Code::WarmCeiling, 15),
+        (Code::SnapshotNotReady, 16),
+        (Code::NodeFault, 17),
+    ];
+    assert_eq!(numbers.len(), Code::ALL.len());
+    for (code, number) in numbers {
+        assert_eq!(wire_rejection_code(code), number, "{code}");
+    }
+    // A create that came too late says nothing of the room of its node.
+    let late = wire::Rejection {
+        code: wire_rejection_code(Code::RequestDeadlineExceeded),
+        ..wire::Rejection::default()
+    };
+    let bytes = late.encode_to_vec();
+    let back = wire::Rejection::decode(bytes.as_slice()).unwrap();
+    let read = rejection(&back, RejectionPhase::DirectCreate);
+    assert_eq!(read.code(), Code::RequestDeadlineExceeded);
+    assert!(
+        read.code().remembered().is_none(),
+        "a late create is no full node"
+    );
+}

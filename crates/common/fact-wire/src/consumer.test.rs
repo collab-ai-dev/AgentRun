@@ -250,3 +250,56 @@ fn a_full_report_in_time_ends_the_wait_and_the_next_gap_is_asked_for_again() {
     assert!(matches!(event, FactEvent::State(changes) if changes.full));
     assert_eq!(after_a_gap(&mut consumer, [5, 7]), ["asks", "waits"]);
 }
+
+/// One stream with every payload as it is, and one with every payload that can be compressed
+/// compressed: both tell the same.
+#[test]
+fn an_inventory_and_a_roster_that_travel_compressed_say_what_the_plain_ones_say() {
+    let tag = agentrun_identity::NodeTag::parse("node0001").unwrap();
+    let row = |n: u128| test_support::Row {
+        sandbox: agentrun_identity::SandboxId::new(test_support::tenant(0), n, tag),
+        state: 3,
+        tenancy: 1,
+        seq: 1,
+    };
+    let mut roster = test_support::Roster::new(tag);
+    roster.change(&(0..40).map(row).collect::<Vec<_>>(), &[]);
+    let mut inventory = test_support::inventory("node-a", 1);
+    inventory.origins = (0..200).map(|n| format!("origin-{n:04}")).collect();
+    inventory.origins.truncate(crate::limits::ORIGINS);
+    let deflated = |kind: facts::FactKind, bytes: Vec<u8>| {
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::new(6));
+        encoder.write_all(&bytes).unwrap();
+        facts::node_fact::Payload::Compressed(facts::CompressedFact {
+            kind: kind as i32,
+            uncompressed_bytes: u32::try_from(bytes.len()).unwrap(),
+            data: encoder.finish().unwrap(),
+        })
+    };
+    let facts::node_fact::Payload::Roster(reset) = roster.reset() else {
+        panic!("not a roster");
+    };
+    let state = full_report(1, 1, &[], &[]);
+    let compressed = [
+        deflated(facts::FactKind::Inventory, inventory.encode_to_vec()),
+        deflated(facts::FactKind::State, state.encode_to_vec()),
+        deflated(facts::FactKind::Roster, reset.encode_to_vec()),
+    ];
+    let plain = [
+        facts::node_fact::Payload::Inventory(inventory),
+        facts::node_fact::Payload::State(state),
+        facts::node_fact::Payload::Roster(reset),
+    ];
+    let mut one = FactConsumer::new(key("node-a", 1), true);
+    let mut two = FactConsumer::new(key("node-a", 1), true);
+    for (n, (plain, compressed)) in plain.into_iter().zip(compressed).enumerate() {
+        let sequence = 1 + n as u64;
+        let a = one.accept(&fact(sequence, plain)).unwrap();
+        let b = two.accept(&fact(sequence, compressed)).unwrap();
+        assert_eq!(format!("{a:?}"), format!("{b:?}"));
+    }
+    assert!(one.is_open() && two.is_open());
+    assert_eq!(one.roster().unwrap().len(), 40);
+    assert_eq!(one.roster(), two.roster());
+    assert_eq!(one.state(), two.state());
+}

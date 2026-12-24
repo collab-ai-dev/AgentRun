@@ -618,3 +618,132 @@ fn a_view_follows_a_plain_map_through_random_changes() {
         }
     }
 }
+
+#[test]
+fn the_removal_of_an_absent_sandbox_copies_nothing() {
+    let (mut view, mut tenants) = reset_view();
+    let before = view.snapshot();
+    let outcome = view
+        .apply(
+            &delta(4, 5, false, Vec::new(), vec![9], view.digest()),
+            &mut tenants,
+        )
+        .unwrap();
+    assert_eq!(
+        outcome,
+        RosterOutcome::Applied {
+            upserted: Vec::new(),
+            removed: Vec::new()
+        }
+    );
+    let after = view.snapshot();
+    assert!(
+        before
+            .shards
+            .iter()
+            .zip(&after.shards)
+            .all(|(before, after)| Arc::ptr_eq(before, after))
+    );
+    assert!(Arc::ptr_eq(&before.tenants, &after.tenants));
+}
+
+#[test]
+fn a_wrong_count_applies_nothing_whatever_the_sum() {
+    let (mut view, mut tenants) = reset_view();
+    let before = view.clone();
+    let c = wire_entry(3, 0, 5);
+    let mut right = view.digest();
+    right.insert(hash_of(&c, tenant(0)));
+    let alone = digest_of(&[&c]);
+    for (reset, digest) in [(false, right), (true, alone)] {
+        let sum_only = SetDigest {
+            count: digest.count + 1,
+            ..digest
+        };
+        let count_only = SetDigest {
+            sum: digest.sum.wrapping_sub(1),
+            ..digest
+        };
+        for wrong in [sum_only, count_only] {
+            let from = if reset { 0 } else { 4 };
+            let change = delta(from, 5, reset, vec![c.clone()], Vec::new(), wrong);
+            assert_eq!(
+                view.apply(&change, &mut tenants).unwrap(),
+                RosterOutcome::DigestMismatch
+            );
+            assert_eq!(view, before, "the roster and its cursor stand");
+        }
+    }
+}
+
+#[test]
+fn a_digest_of_another_length_is_no_digest_of_zero() {
+    let mut view = RosterView::new(tag());
+    for length in [0, 8, 15, 17] {
+        let mut reset = delta(0, 1, true, Vec::new(), Vec::new(), SetDigest::default());
+        reset.digest = vec![0; length];
+        let error = view
+            .apply(&reset, &mut TenantDictionary::tenants())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("a digest that is not 16 bytes"), "{error}");
+        assert!(!view.is_initialized());
+    }
+}
+
+#[test]
+fn a_sandbox_born_here_travels_without_a_tag_and_one_that_came_with_its_own() {
+    let other = NodeTag::parse("node0002").unwrap();
+    let own = wire_entry(1, 0, 1);
+    let came = facts::RosterEntry {
+        node_tag: other.to_string(),
+        ..wire_entry(2, 0, 1)
+    };
+    let mut digest = digest_of(&[&own]);
+    digest.insert(
+        CanonicalRosterEntry {
+            sandbox_key: key(2),
+            tenant: tenant(0),
+            execution: [2; 16],
+            tenancy: 1,
+            roster_seq: 1,
+            state: 3,
+            expiry_bucket: 1_767_226_200,
+            birth_tag: other,
+        }
+        .hash(),
+    );
+    let mut view = RosterView::new(tag());
+    let reset = delta(0, 1, true, vec![own, came], Vec::new(), digest);
+    let outcome = view.apply(&reset, &mut TenantDictionary::tenants());
+    assert!(matches!(outcome, Ok(RosterOutcome::Reset { .. })));
+    let mut held: Vec<SandboxId> = view.entries().map(RosterEntry::sandbox).collect();
+    held.sort_unstable();
+    assert_eq!(
+        held,
+        [
+            SandboxId::new(tenant(0), key(1), tag()),
+            SandboxId::new(tenant(0), key(2), other)
+        ]
+    );
+}
+
+/// The number of each state is a part of the contract between two versions of a node and its
+/// readers: 12 is reserved and 14 the last.
+#[test]
+fn a_state_with_no_number_of_the_contract_ends_the_stream() {
+    let (view, tenants) = reset_view();
+    for state in -1..=99 {
+        let wire = facts::RosterEntry {
+            state,
+            ..wire_entry(5, 0, 5)
+        };
+        let known = matches!(state, 1..=11 | 13 | 14);
+        let read = entry(&wire, tag(), &tenants);
+        assert_eq!(read.is_ok(), known, "{state}");
+        if let Ok(read) = read {
+            assert_eq!(i32::from(read.canonical.state), state);
+        }
+    }
+    assert_eq!(view.len(), 2);
+}

@@ -98,12 +98,27 @@ fn every_live_state_has_its_roster_number_and_an_ended_row_none() {
             "{state}"
         );
     }
-    assert_eq!(state_number(S::Running), Some(3));
-    assert_eq!(state_number(S::Paused), Some(6));
-    assert_eq!(state_number(S::Quarantined), Some(13));
-    assert_eq!(state_number(S::Warm), Some(14));
+    // The whole table: a number that changes is another contract, and 12 is reserved.
+    let table = [
+        (S::Creating, 1),
+        (S::Restoring, 2),
+        (S::Running, 3),
+        (S::Snapshotting, 4),
+        (S::Pausing, 5),
+        (S::Paused, 6),
+        (S::Resuming, 7),
+        (S::Forking, 8),
+        (S::RollingBack, 9),
+        (S::Killing, 10),
+        (S::Archiving, 11),
+        (S::Quarantined, 13),
+        (S::Warm, 14),
+    ];
+    for (state, number) in table {
+        assert_eq!(state_number(state), Some(number), "{state}");
+    }
     assert_eq!(state_number(S::Ended), None);
-    assert!(!numbers.contains(&Some(12)), "12 is reserved");
+    assert_eq!(numbers.len(), table.len() + 1, "a state without a row here");
 }
 
 #[test]
@@ -131,6 +146,15 @@ fn the_expiry_bucket_rounds_up_to_600_seconds() {
     assert_eq!(bucket_of(1_800_000_000_001, false), 1_800_000_600);
     assert_eq!(bucket_of(1_799_999_999_000, false), 1_800_000_000);
     assert_eq!(bucket_of(0, false), 0);
+    assert_eq!(bucket_of(1_200_000, false), 1_200);
+    assert_eq!(bucket_of(1_201_000, false), 1_800);
+    // The largest deadlines there are never wrap into the past.
+    for below in 1..=3_600_000 {
+        let deadline = i64::MAX - below;
+        if below % 599_999 == 1 {
+            assert!(bucket_of(deadline, false) >= deadline / 1_000, "{below}");
+        }
+    }
 }
 
 #[test]
@@ -411,4 +435,30 @@ fn a_change_after_hidden_writes_is_one_entry_and_a_new_stream_agrees() {
         assert!(view.follow(&feed).is_none());
     }
     assert_eq!(feed.digest().0, ended);
+}
+
+#[test]
+fn the_removal_of_a_sandbox_that_is_not_there_sends_nothing() {
+    let (feed, mut view, last) = followed(300);
+    let published = feed.digest();
+    let next = last.canonical.roster_seq + 1;
+    feed.record(next, 9, None, None);
+    assert!(!feed.has_pending());
+    feed.advance(next);
+    assert_eq!(feed.digest(), published, "the cursor and the digest stand");
+    assert!(view.follow(&feed).is_none());
+}
+
+#[test]
+fn a_sandbox_made_and_ended_between_two_deltas_is_only_removed() {
+    let (feed, mut view, _) = followed(300);
+    feed.record(5, 2, None, Some(row(2, 5, 3, 300)));
+    feed.record(6, 2, Some(row(2, 5, 3, 300)), None);
+    feed.advance(6);
+    let delta = feed
+        .delta(view.cursor, tag(), &mut view.ordinals)
+        .unwrap()
+        .unwrap();
+    assert!(!delta.reset && delta.upserts.is_empty());
+    assert_eq!(delta.removed, [2u128.to_be_bytes().to_vec()]);
 }

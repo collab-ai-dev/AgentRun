@@ -77,7 +77,9 @@ impl Harness {
 
     /// `reply` as the node at `node` gives it: [`sandbox`] stands for the one it was asked for.
     fn own(&self, node: &NodeKey, reply: &mut wire::CreateReply) {
-        let operation = convert::reply_operation(reply).unwrap();
+        let Ok(operation) = convert::reply_operation(reply) else {
+            return;
+        };
         let Some(
             wire::create_reply::Outcome::Ready(accepted)
             | wire::create_reply::Outcome::Creating(accepted),
@@ -2065,6 +2067,51 @@ fn an_attempt_first_unknown_then_admitted_spends_one_retry() {
     let (_, dispatch, second, _) = try_create(&harness.round(60));
     assert_ne!(node, second);
     let effects = harness.result(answered(op, dispatch, second, accepted(op, true, 1)), 70);
+    assert!(matches!(settled(&effects), Some(Ok(_))));
+}
+
+/// What a node pushes is taken as the end of a create only where it states one: anything less must
+/// not take the create out of the table while its sandbox may start.
+#[test]
+fn a_push_that_states_no_end_leaves_the_create_open() {
+    let mut harness = Harness::new(1);
+    let (op, dispatch, node) = harness.sends(1, 10);
+    let creating = accepted(op, false, 3);
+    harness.result(answered(op, dispatch, node.clone(), creating.clone()), 20);
+    let silent = wire::CreateReply {
+        outcome: None,
+        ..creating.clone()
+    };
+    let nameless = wire::CreateReply {
+        operation_id: String::new(),
+        ..accepted(op, true, 3)
+    };
+    let push = |harness: &mut Harness, reply, now| {
+        let node = node.clone();
+        harness.event(NodeEvent::Settled { node, reply }, now)
+    };
+    for (now, reply) in [(30, creating), (31, silent), (32, nameless)] {
+        let effects = push(&mut harness, reply, now);
+        assert!(settled(&effects).is_none(), "{effects:?}");
+        assert_eq!(harness.engine.state(op), Some(OperationState::Committing));
+    }
+    // The node does not know what became of it: it is asked until it does.
+    let unknown = wire::CreateReply {
+        operation_id: op.to_string(),
+        outcome: Some(wire::create_reply::Outcome::Indeterminate(
+            wire::CreateIndeterminate::default(),
+        )),
+    };
+    let effects = push(&mut harness, unknown, 40);
+    assert!(settled(&effects).is_none());
+    assert!(harness.engine.state(op).is_some());
+    let mut asked = asks(&effects, &node, op);
+    for now in (1_000..=10_000).step_by(1_000) {
+        harness.beat(now);
+        asked |= asks(&harness.round(now), &node, op);
+    }
+    assert!(asked);
+    let effects = push(&mut harness, accepted(op, true, 3), 10_001);
     assert!(matches!(settled(&effects), Some(Ok(_))));
 }
 
