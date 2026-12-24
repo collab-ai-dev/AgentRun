@@ -157,6 +157,46 @@ fn each_state_has_one_rule() {
     assert_eq!(failures[0].state, NodeSandboxLifecycle::Quarantined);
 }
 
+/// Every reason has its word here, so that a new one cannot come without a decision.
+#[test]
+fn a_reason_is_final_where_another_try_would_fail_the_same() {
+    use MigrationReason as Reason;
+
+    let is_final = |reason| match reason {
+        Reason::Unmovable | Reason::SandboxEnded | Reason::Aborted | Reason::Deadline => true,
+        Reason::OperationInFlight
+        | Reason::NotRunning
+        | Reason::NoTarget
+        | Reason::StopTimeout
+        | Reason::StoreUnavailable
+        | Reason::TargetFailed
+        | Reason::SourceFailed
+        | Reason::NotConverging => false,
+    };
+    let every = [
+        Reason::Unmovable,
+        Reason::SandboxEnded,
+        Reason::Aborted,
+        Reason::Deadline,
+        Reason::OperationInFlight,
+        Reason::NotRunning,
+        Reason::NoTarget,
+        Reason::StopTimeout,
+        Reason::StoreUnavailable,
+        Reason::TargetFailed,
+        Reason::SourceFailed,
+        Reason::NotConverging,
+    ];
+    for reason in every {
+        let forced = final_reason(reason, HandoffOnTimeout::ForceComplete);
+        assert_eq!(forced, is_final(reason), "{reason:?}");
+        // One that is given up rather than stopped converges no better the next time.
+        let aborts = final_reason(reason, HandoffOnTimeout::Abort);
+        let expected = is_final(reason) || reason == Reason::NotConverging;
+        assert_eq!(aborts, expected, "{reason:?}");
+    }
+}
+
 #[test]
 fn final_failures_are_not_tried_again_and_others_wait_longer_each_time() {
     let mut r = row(NOW + 1);

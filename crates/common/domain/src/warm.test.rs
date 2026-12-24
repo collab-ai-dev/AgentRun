@@ -252,14 +252,17 @@ fn keys_hash_and_order_by_text() {
 
 #[test]
 fn a_profile_id_is_one_short_lowercase_name() {
-    for good in ["a", "9", "web-1", "a.b_c-d", &"a".repeat(63)] {
+    for good in ["a", "0", "web-1", "python3.12", "a_b-c.d", &"a".repeat(63)] {
         assert_eq!(WarmProfileId::parse(good).unwrap().as_str(), good);
     }
     for bad in [
         "",
         "-a",
         ".a",
+        "_a",
         "A",
+        "\u{e9}a",
+        "a\u{e9}",
         "a/failure",
         "a?x=1",
         "a%2Fb",

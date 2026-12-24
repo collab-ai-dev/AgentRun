@@ -8,15 +8,16 @@ mod support;
 use agentrun_cp_store::anchor::{self, Command};
 use agentrun_cp_store::backend::{Cond, Lock, Value as Cell};
 use agentrun_cp_store::logic::{
-    anchors, artifacts, network, nodes, notices, operations, retention,
+    anchors, artifacts, evacuations, network, nodes, notices, operations, retention,
 };
 use agentrun_cp_store::schema::Table;
 use agentrun_cp_store::{Refusal, StoreError, logic};
 use agentrun_identity::ArtifactPurpose;
 use agentrun_internal_api::boundary;
 use agentrun_internal_api::models::{
-    AnchorCommand, AnchorPruneRequest, NodeInstanceKey, NodeNoticeKind, NodeNoticeRequest,
-    OperationCreateRequest, OperationKind, RequestedCompletion, ResumeMode, TemplatePublishPlan,
+    AnchorCommand, AnchorPruneRequest, EvacuationProgress, NodeInstanceKey, NodeNoticeKind,
+    NodeNoticeRequest, OperationCreateRequest, OperationKind, RequestedCompletion, ResumeMode,
+    TemplatePublishPlan,
 };
 use serde_json::{Value, json};
 use support::*;
@@ -971,4 +972,209 @@ async fn a_handoff_of_a_sandbox_that_was_killed_ends_its_migration() {
         assert_eq!(view["result"]["outcome"], "ended");
     }
     assert_eq!(h.read(|tx| tx.count(Table::Handoffs, &[])).unwrap(), 0);
+}
+
+// ---- an evacuation
+
+const EVACUATIONS: &str = "/internal/v1/node-evacuations";
+
+fn evacuate(node: &NodeInstanceKey, deadline_at: i64) -> Value {
+    json!({
+        "node_id": node.node_id, "instance_uid": node.instance_uid.to_string(),
+        "deadline_at": deadline_at, "on_timeout": "abort"
+    })
+}
+
+fn sweep(node: &NodeInstanceKey, state: &str, started: u64, observed_at: i64) -> Value {
+    json!({
+        "instance_uid": node.instance_uid.to_string(), "state": state, "started": started,
+        "remaining": 2, "observed_at": observed_at, "failures": [], "failures_dropped": 0,
+        "admission_open_since": null
+    })
+}
+
+#[tokio::test]
+async fn an_evacuation_started_twice_goes_on_and_only_gets_longer() {
+    let h = Harness::new();
+    let first = node("node-a", 1);
+    register(&h, &first, "tagaaaaa").await;
+    let begin = async |node: &NodeInstanceKey, deadline_at| {
+        let reply = h.post(EVACUATIONS, API, evacuate(node, deadline_at)).await;
+        reply.expect(200).clone()
+    };
+    let progress = format!("{EVACUATIONS}/node-a:progress");
+    let fresh = begin(&first, START_MS + 500_000).await;
+    assert_eq!(fresh["state"], "running");
+    assert_eq!(fresh["started_at"], START_MS);
+    assert_eq!(fresh["started"], 0);
+    assert!(fresh["remaining"].is_null() && fresh["observed_at"].is_null());
+    h.post(&progress, ADMIN, sweep(&first, "running", 7, START_MS))
+        .await
+        .expect(200);
+    h.clock.advance(1_000);
+    for (asked, kept) in [(900_000, 900_000), (300_000, 900_000)] {
+        let row = begin(&first, START_MS + asked).await;
+        assert_eq!(row["deadline_at"], START_MS + kept);
+        assert_eq!(row["started_at"], START_MS);
+        assert_eq!((&row["started"], &row["remaining"]), (&json!(7), &json!(2)));
+    }
+    // One that ended is over, and so is one of an incarnation before.
+    for state in ["completed", "incomplete", "cancelled"] {
+        let end = sweep(&first, state, 9, h.clock_ms());
+        let ended = h.post(&progress, ADMIN, end).await;
+        assert_eq!(ended.expect(200)["state"], state);
+        let row = begin(&first, h.clock_ms() + 60_000).await;
+        assert_eq!(
+            (&row["state"], &row["started"]),
+            (&json!("running"), &json!(0))
+        );
+        assert_eq!(row["started_at"], h.clock_ms(), "{state}");
+        assert!(row["observed_at"].is_null(), "{state}");
+        h.clock.advance(1_000);
+    }
+    let second = node("node-a", 2);
+    register(&h, &second, "tagaaaaa").await;
+    let row = begin(&second, h.clock_ms() + 60_000).await;
+    assert_eq!(row["instance_uid"], second.instance_uid.to_string());
+    assert_eq!(row["started_at"], h.clock_ms());
+    // The sweep of the incarnation before is told, and changes nothing.
+    h.post(
+        &progress,
+        ADMIN,
+        sweep(&first, "completed", 9, h.clock_ms()),
+    )
+    .await
+    .refused(409, "lifecycle_conflict");
+    let read = h.get(&format!("{EVACUATIONS}/node-a"), API).await;
+    assert_eq!(*read.expect(200), row);
+}
+
+#[tokio::test]
+async fn a_cancel_ends_a_running_evacuation_and_no_other() {
+    let h = Harness::new();
+    let a = node("node-a", 1);
+    register(&h, &a, "tagaaaaa").await;
+    h.post(EVACUATIONS, API, evacuate(&a, START_MS + 60_000))
+        .await
+        .expect(200);
+    h.clock.advance(1_000);
+    let cancel = format!("{EVACUATIONS}/node-a:cancel");
+    let cancelled = h.post(&cancel, API, json!(null)).await.expect(200).clone();
+    assert_eq!(cancelled["state"], "cancelled");
+    assert_eq!(cancelled["updated_at"], START_MS + 1_000);
+    h.clock.advance(1_000);
+    let again = h.post(&cancel, API, json!(null)).await;
+    assert_eq!(*again.expect(200), cancelled);
+    // The sweep that still runs learns that it is to stop.
+    let progress = format!("{EVACUATIONS}/node-a:progress");
+    h.post(&progress, ADMIN, sweep(&a, "running", 5, START_MS + 2_000))
+        .await
+        .refused(409, "lifecycle_conflict");
+}
+
+#[tokio::test]
+async fn an_evacuation_keeps_a_bounded_list_of_failures_in_order_and_each_look_names_it_whole() {
+    let h = Harness::new();
+    let a = node("node-a", 1);
+    register(&h, &a, "tagaaaaa").await;
+    h.post(EVACUATIONS, API, evacuate(&a, START_MS + 60_000))
+        .await
+        .expect(200);
+    let ids: Vec<String> = (1..=1_027).map(|n| sandbox("tagaaaaa", n)).collect();
+    let failure = |id: &String| {
+        json!({
+            "sandbox_id": id, "state": "running", "reason": "no_target", "migration_id": null,
+            "outcome": null, "at": START_MS
+        })
+    };
+    let progress = format!("{EVACUATIONS}/node-a:progress");
+    let look = |failures: &[String]| {
+        let mut look = sweep(&a, "running", 5, START_MS);
+        look["failures"] = failures.iter().rev().map(failure).collect();
+        look["failures_dropped"] = json!(2);
+        look
+    };
+    // No sweep names more than a row holds; were one to, the first by ID stay and the rest count.
+    h.post(&progress, ADMIN, look(&ids))
+        .await
+        .refused(400, "invalid_request");
+    let most = h.post(&progress, ADMIN, look(&ids[..1_024])).await;
+    assert_eq!(most.expect(200)["failures_dropped"], 2);
+    let whole: EvacuationProgress = serde_json::from_value(look(&ids)).unwrap();
+    let row = h.write(|tx| evacuations::progress(tx, "node-a", &whole));
+    let row = row.unwrap();
+    for (failures, dropped) in [
+        (&most.body["failures"], 2),
+        (&serde_json::to_value(&row.failures).unwrap(), 5),
+    ] {
+        let kept = failures.as_array().unwrap().iter();
+        let kept: Vec<_> = kept.map(|f| f["sandbox_id"].as_str().unwrap()).collect();
+        assert_eq!(kept, ids[..1_024], "{dropped} dropped");
+    }
+    assert_eq!(row.failures_dropped, 5);
+    let none = sweep(&a, "running", 5, START_MS + 1);
+    let row = h.post(&progress, ADMIN, none).await;
+    let row = row.expect(200);
+    assert_eq!(row["failures"], json!([]));
+    assert_eq!(row["failures_dropped"], 0);
+}
+
+// ---- a warm profile
+
+#[tokio::test]
+async fn two_profiles_of_one_tenant_never_name_one_source() {
+    let h = Harness::new();
+    let t = tenant(&h, "acme").await;
+    let app = format!("{t}/app");
+    let set = async |id: &str, source: &Value| {
+        let body = json!({"source": source, "count": 1, "budget": 100});
+        h.put(
+            &format!("/internal/v1/tenants/{t}/warm-profiles/{id}"),
+            API,
+            body,
+        )
+        .await
+    };
+    let sources = [
+        json!({"kind": "boot", "template": app}),
+        json!({"kind": "boot", "template": format!("{app}@2")}),
+        json!({"kind": "boot", "template": app, "vcpus": 2}),
+        json!({"kind": "boot", "template": app, "vcpus": 2, "mem_mib": 1_024}),
+        json!({"kind": "boot", "template": format!("{t}/app2")}),
+    ];
+    for (n, source) in sources.iter().enumerate() {
+        set(&format!("p{n}"), source).await.expect(200);
+    }
+    for (n, source) in sources.iter().enumerate() {
+        set("other", source)
+            .await
+            .refused(409, "lifecycle_conflict");
+        // Its own profile may name it again.
+        set(&format!("p{n}"), source).await.expect(200);
+    }
+}
+
+// ---- a tenure
+
+#[tokio::test]
+async fn a_cell_s_tenure_and_an_origin_s_are_told_apart_by_their_names() {
+    let h = Harness::new();
+    let claim = async |name: &str, token: &str| {
+        let body = json!({"holder": "w", "lease_ttl_secs": 60});
+        h.put(&format!("/internal/v1/reap-leases/{name}"), token, body)
+            .await
+    };
+    claim("collector:origin-1", COLLECTOR).await.expect(200);
+    claim("cell-1", ADMIN).await.expect(200);
+    for name in [
+        "cell-1",
+        "Collector:origin-1",
+        "xcollector:origin-1",
+        "collector",
+    ] {
+        claim(name, COLLECTOR).await.refused(403, "forbidden");
+    }
+    for name in ["collector:origin-1", "collector:"] {
+        claim(name, ADMIN).await.refused(403, "forbidden");
+    }
 }

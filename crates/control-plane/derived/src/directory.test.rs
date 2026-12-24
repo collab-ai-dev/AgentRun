@@ -197,3 +197,29 @@ fn the_newest_change_supersedes_and_a_removal_wins_a_tie() {
     assert!(publish(3).supersedes(&remove(2)));
     assert_eq!(remove(1).sandbox_id(), SANDBOX);
 }
+
+#[test]
+fn a_node_that_started_again_is_another_owner() {
+    let (mut before, mut since) = (version(3, "a", 10), version(3, "a", 11));
+    before.owner.instance = "first".to_owned();
+    since.owner.instance = "second".to_owned();
+    assert_eq!(order(&since, &before), Order::Conflict);
+    assert_eq!(order(&before, &since), Order::Conflict);
+    let kept = decide_publish(&since, Some(&before));
+    assert_eq!((kept.answer, kept.refresh), (Answer::Conflict, false));
+    assert_eq!(decide_remove(&since, Some(&before)), Answer::Conflict);
+}
+
+/// Neighbours that a number of 53 bits does not tell apart.
+#[test]
+fn versions_are_compared_over_all_64_bits() {
+    for low in [1 << 53, u64::MAX - 1] {
+        let high = low + 1;
+        let tenancies = (version(high, "a", 0), version(low, "b", 9));
+        let sequences = (version(1, "a", high), version(1, "a", low));
+        for (newer, older) in [tenancies, sequences] {
+            assert_eq!(order(&newer, &older), Order::Newer, "{low}");
+            assert_eq!(order(&older, &newer), Order::Older, "{low}");
+        }
+    }
+}
