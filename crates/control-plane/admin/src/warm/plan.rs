@@ -444,6 +444,12 @@ impl Backoff {
         self.delay_ms > 0
     }
 
+    /// How long no create is allowed from `now_ms` on.
+    pub fn left(&self, now_ms: i64) -> std::time::Duration {
+        let left = self.until_ms.saturating_sub(now_ms);
+        std::time::Duration::from_millis(u64::try_from(left).unwrap_or(0))
+    }
+
     /// The creates allowed at `now_ms` out of `wanted`: all with no backoff, one probe once the
     /// window passed, none inside it.
     pub fn allow(&self, wanted: u64, now_ms: i64) -> u64 {

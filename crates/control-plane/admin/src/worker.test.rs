@@ -14,6 +14,38 @@ async fn a_claim_that_finds_another_holder_releases_what_was_held() {
     assert_eq!(rig.facts.state.lock().released, 1);
 }
 
+/// A sum over the replicas counts the holder alone.
+#[tokio::test]
+async fn the_warm_profiles_have_series_at_the_holder_alone() {
+    use agentrun_internal_api::models::StoreWarmProfile;
+    use agentrun_metrics::MetricFamily;
+
+    let rig = Rig::new();
+    rig.store.state.lock().policy.revision = 1;
+    rig.store.state.lock().policy.warm_profiles = vec![StoreWarmProfile {
+        tenant_id: "tenant01".to_owned(),
+        id: "p1".to_owned(),
+        count: 1,
+        ..StoreWarmProfile::default()
+    }];
+    let targets = || {
+        let mut series = 0;
+        let family: &dyn MetricFamily = &rig.ctx.metrics.warm_target;
+        family.visit(&mut |_, _| series += 1);
+        series
+    };
+    let worker = Worker::new(Arc::clone(&rig.ctx), ProcessEpoch::new_v7());
+    worker.warm().await;
+    assert_eq!(targets(), 0, "no tenure yet");
+    worker.claim().await;
+    worker.warm().await;
+    assert_eq!(targets(), 1);
+    rig.clock.advance(16_000);
+    rig.take_over();
+    assert_eq!(worker.claim().await, Claim::Elsewhere);
+    assert_eq!(targets(), 0);
+}
+
 #[tokio::test]
 async fn the_holder_loops_run_only_while_the_tenure_is_held() {
     let rig = Rig::new();

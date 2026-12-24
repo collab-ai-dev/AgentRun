@@ -36,15 +36,17 @@ use crate::error::{CallResult, Result};
 use crate::facts::{Drain, FactView, NodeIdentity, NodeView};
 use crate::join::{Running, each};
 use crate::master::{Policies, Remembered};
-use crate::metrics::WarmAction;
+use crate::metrics::{WarmAction, WarmCreateFailure};
 use crate::registry::Registry;
 use crate::store::{PolicyRead, StoreApi};
 
+pub mod gauges;
 pub mod learn;
 pub mod plan;
 pub mod queue;
 pub mod resolve;
 
+use gauges::Rows;
 use learn::{Failures, Lesson, lesson, source_failure};
 use plan::{Backoff, Judging, KeyInputs, Rules, StockTable, Trim, choose_kills, plan_key};
 use queue::{Queue, Stage, Turns};
@@ -485,6 +487,8 @@ impl<P: Ports> Acting<'_, P> {
         };
         self.report.failures += 1;
         actions.with(WarmAction::CreateFailure).inc();
+        let failures = &self.ctx.metrics.warm_create_failures_total;
+        failures.with(WarmCreateFailure::of(reason)).inc();
         if !create.renewal && !self.made.contains(&id) {
             let text = error.body().map(|body| body.message.clone());
             let text = text.unwrap_or_else(|| error.to_string());
@@ -593,12 +597,14 @@ impl<P: Ports> WarmController<P> {
         let registry = ctx.registry.known().await;
         let mut views = self.views();
         if self.is_blind(state, &views, &registry, report) {
+            self.show(fence, &profiles, &tenants, None, state);
             return;
         }
         if self.resolve(warm, &tenants, &views, state, report).await {
             // The questions took their time: the stock is looked at again.
             views = self.views();
             if self.is_blind(state, &views, &registry, report) {
+                self.show(fence, &profiles, &tenants, None, state);
                 return;
             }
         }
@@ -608,6 +614,8 @@ impl<P: Ports> WarmController<P> {
             .await;
 
         let queue = self.plan(fence, &profiles, &tenants, &views, state);
+        // Before the calls, which may take their time, and once more with what they did.
+        self.show(fence, &profiles, &tenants, Some(&views), state);
         let mut acting = Acting {
             ctx,
             state,
@@ -625,10 +633,42 @@ impl<P: Ports> WarmController<P> {
             failed: BTreeSet::new(),
         };
         acting.run(warm).await;
+        self.show(fence, &profiles, &tenants, Some(&views), state);
         state
             .failures
             .write(&ctx.store, settings.max_in_flight)
             .await;
+    }
+
+    /// States what each profile asks for and has, by what `views` said and the controller did since;
+    /// the targets alone without them. A replica that lost the tenure meanwhile states nothing.
+    fn show(
+        &self,
+        fence: u64,
+        profiles: &[&StoreWarmProfile],
+        tenants: &Tenants<'_>,
+        views: Option<&[NodeView]>,
+        state: &mut WarmState,
+    ) {
+        let now_ms = self.ctx.now_ms();
+        let mut rows = Rows::of(profiles);
+        if let Some(views) = views {
+            let table = state.look(views, now_ms, self.window_ms());
+            for (tenant, own) in tenants {
+                let memory = state.keys.get(*tenant);
+                for (key, want) in &state.sources.wants(own).keys {
+                    let stock = table.get(tenant, key);
+                    let (ready, building) = stock.map_or((0, 0), |s| (s.ready, s.creating));
+                    let creating = building + state.pending(tenant, key);
+                    let of_key = memory.and_then(|keys| keys.get(*key));
+                    let backoff = of_key.map(|of_key| of_key.backoff.left(now_ms));
+                    rows.share(want, ready, creating, backoff.unwrap_or_default());
+                }
+            }
+        }
+        let series = rows.series();
+        let show = || self.ctx.metrics.show_warm(series);
+        self.ctx.tenure.if_held(fence, show);
     }
 
     /// What the streams say now, in the order of the nodes.

@@ -1984,3 +1984,128 @@ async fn a_round_ends_with_its_tenure_and_does_not_wait_for_its_calls() {
         start.elapsed()
     );
 }
+
+/// The series of the warm profiles, each as `tenant/profile/state value`, the waits in seconds.
+fn shown(rig: &Rig) -> [Vec<String>; 3] {
+    use agentrun_metrics::{MetricFamily, Sample};
+
+    let metrics = rig.ctx.metrics;
+    let read = |family: &dyn MetricFamily| {
+        let mut series = Vec::new();
+        family.visit_labelled(&mut |labels, sample| {
+            let Sample::Gauge(raw) = sample else {
+                panic!("a gauge")
+            };
+            let scale = i64::try_from(family.descriptor().scale()).unwrap();
+            series.push(format!("{} {}", labels.join("/"), raw / scale));
+        });
+        series
+    };
+    [
+        read(&metrics.warm_target),
+        read(&metrics.warm_stock),
+        read(&metrics.warm_backoff_seconds),
+    ]
+}
+
+const NOTHING: [Vec<String>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+
+#[tokio::test]
+async fn each_profile_shows_what_it_asks_for_and_has_until_it_is_removed() {
+    let both = vec![profile("p1", "tpl", 2), profile("p2", "tpl2", 3)];
+    let (rig, c) = rig_with(both).await;
+    set_resolution(&rig, "tpl2", ready("k2"));
+    let mut cell = Cell::of(&rig, &["n1"]).await;
+    cell.put("n1", "s0", TENANT, "k2", rig.clock.now_ms());
+    assert_eq!(shown(&rig), NOTHING);
+    cell.round(&rig, &c).await;
+    let targets = ["tenant01/p1 2", "tenant01/p2 3"];
+    let [target, stock, backoff] = shown(&rig);
+    assert_eq!(target, targets);
+    let first = [
+        "tenant01/p1/ready 0",
+        "tenant01/p1/creating 0",
+        "tenant01/p2/ready 1",
+        "tenant01/p2/creating 0",
+    ];
+    assert_eq!(stock, first);
+    assert_eq!(backoff, ["tenant01/p1 0", "tenant01/p2 0"]);
+    // What a round made shows as soon as it ends, and as ready once its node says so.
+    cell.round(&rig, &c).await;
+    let made = [
+        "tenant01/p1/ready 0",
+        "tenant01/p1/creating 2",
+        "tenant01/p2/ready 1",
+        "tenant01/p2/creating 2",
+    ];
+    assert_eq!(shown(&rig)[1], made);
+    cell.round(&rig, &c).await;
+    let full = [
+        "tenant01/p1/ready 2",
+        "tenant01/p1/creating 0",
+        "tenant01/p2/ready 3",
+        "tenant01/p2/creating 0",
+    ];
+    assert_eq!(shown(&rig)[1], full);
+    set_profiles(&rig, &c, vec![profile("p2", "tpl2", 3)]);
+    cell.round(&rig, &c).await;
+    let [target, stock, backoff] = shown(&rig);
+    assert_eq!(target, targets[1..]);
+    assert_eq!(stock, full[2..]);
+    assert_eq!(backoff, ["tenant01/p2 0"]);
+}
+
+#[tokio::test]
+async fn a_create_that_fails_shows_its_reason_and_the_wait_after_it() {
+    let (rig, c) = rig_with(vec![profile("p1", "tpl", 1)]).await;
+    stock_on_node(&rig, "k1", 0);
+    rig.api.state.lock().create_error = Some((InternalErrorCode::SnapshotNotReady, 409));
+    c.round().await.unwrap();
+    c.round().await.unwrap();
+    assert_eq!(shown(&rig)[2], ["tenant01/p1 10"]);
+    let failures = |reason| rig.ctx.metrics.warm_create_failures_total.get(reason);
+    assert_eq!(failures(WarmCreateFailure::SnapshotNotReady), 1);
+    assert_eq!(failures(WarmCreateFailure::CreateFailed), 0);
+    let failed = WarmAction::CreateFailure;
+    assert_eq!(rig.ctx.metrics.warm_actions_total.get(failed), 1);
+}
+
+/// Stock that nobody can see is neither there nor missing: its series end, and the targets stay.
+#[tokio::test]
+async fn stock_that_is_not_known_has_no_series() {
+    let both = vec![profile("p1", "tpl", 1), profile("p2", "tpl2", 1)];
+    let (rig, c) = rig_with(both).await;
+    set_resolution(&rig, "tpl2", not_ready());
+    let mut cell = Cell::of(&rig, &["n1"]).await;
+    cell.round(&rig, &c).await;
+    let targets = ["tenant01/p1 1", "tenant01/p2 1"];
+    let [target, stock, _] = shown(&rig);
+    assert_eq!(target, targets);
+    assert_eq!(stock, ["tenant01/p1/ready 0", "tenant01/p1/creating 0"]);
+    rig.facts.state.lock().views = Vec::new();
+    assert!(c.round().await.unwrap().blind);
+    assert_eq!(
+        shown(&rig),
+        [targets.map(str::to_owned).to_vec(), vec![], vec![]]
+    );
+}
+
+/// The round that was planning as the tenure went says nothing after the loss was seen.
+#[tokio::test]
+async fn a_replica_that_lost_the_tenure_shows_no_profile() {
+    let (rig, c) = rig_with(vec![profile("p1", "tpl", 1)]).await;
+    stock_on_node(&rig, "k1", 1);
+    c.round().await.unwrap();
+    assert_ne!(shown(&rig), NOTHING);
+    let held = rig.ctx.tenure.current().unwrap();
+    rig.ctx.tenure.drop_held();
+    rig.ctx.metrics.forget_cell();
+    assert_eq!(shown(&rig), NOTHING);
+    let snapshot = c.snapshot().await.unwrap();
+    let profiles = profiles_of(&snapshot);
+    let mut state = WarmState::default();
+    c.show(held.fence, &profiles, &Tenants::new(), None, &mut state);
+    assert_eq!(shown(&rig), NOTHING);
+    c.round().await.unwrap();
+    assert_eq!(shown(&rig), NOTHING);
+}

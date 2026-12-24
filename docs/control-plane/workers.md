@@ -318,6 +318,10 @@ refused renewal writes none: the profile's stock is full.
 (`agentrun_admin_warm_blind`). A worker with no TLS identity hears no node, so it builds no warm stock. The routes carry no fence, so no call goes out in the last 2 s of the lease as it was renewed
 last; what a round did not reach, the next plans again.
 
+**What it shows.** Before its calls and after them, a round states each profile's target, the stock that serves it and its key's backoff as
+`agentrun_admin_warm_target`, `agentrun_admin_warm_stock` and `agentrun_admin_warm_backoff_seconds` ([operations/metrics.md](../operations/metrics.md)). The series of a profile that was removed end with
+the next round, and all of them with the tenure. Where profiles share a key, its stock is dealt out among them in the order of their IDs, each up to its count: the profiles' stock adds up to the cell's.
+
 **Order and shares.** At most `warm_max_in_flight` calls run, `warm_max_lists_in_flight` of them lists. A tenant's kills and creates do not wait for each other, and a tenant's slow call holds its
 own place alone. Deficit round robin with quantum 1 and cost 1 shares the places among the tenants with work, evenly, and goes on behind the tenant served last. A call that one API server does not
 answer goes to the next, within the call's own time.

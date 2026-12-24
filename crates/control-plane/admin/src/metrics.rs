@@ -2,7 +2,10 @@
 
 use agentrun_fact_wire::Gap;
 use agentrun_fact_wire::follow::StreamEnd;
+use agentrun_internal_api::models::warm_failure::Reason;
 use agentrun_metrics::{Collection, Counter, Gauge, Histogram, LabelSet};
+
+use crate::warm::gauges::{ProfileGauge, WarmSeries};
 
 /// A loop of the worker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
@@ -139,6 +142,33 @@ pub enum WarmAction {
     Renewal,
     SourceMove,
     Trim,
+}
+
+/// Why the warm controller's create made nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "reason")]
+pub enum WarmCreateFailure {
+    SnapshotNotReady,
+    SnapshotNotRestorable,
+    QuotaExhausted,
+    CapacityUnavailable,
+    TemplateUnavailable,
+    NotReady,
+    CreateFailed,
+}
+
+impl WarmCreateFailure {
+    pub(crate) fn of(reason: Reason) -> Self {
+        match reason {
+            Reason::SnapshotNotReady => WarmCreateFailure::SnapshotNotReady,
+            Reason::SnapshotNotRestorable => WarmCreateFailure::SnapshotNotRestorable,
+            Reason::QuotaExhausted => WarmCreateFailure::QuotaExhausted,
+            Reason::CapacityUnavailable => WarmCreateFailure::CapacityUnavailable,
+            Reason::TemplateUnavailable => WarmCreateFailure::TemplateUnavailable,
+            Reason::NotReady => WarmCreateFailure::NotReady,
+            Reason::CreateFailed => WarmCreateFailure::CreateFailed,
+        }
+    }
 }
 
 /// Who a failed call went to.
@@ -290,6 +320,16 @@ pub struct AdminMetrics {
     pub quota_rounds_failed_total: Counter<QuotaFailure, { QuotaFailure::CARDINALITY }>,
     /// What the warm controller did.
     pub warm_actions_total: Counter<WarmAction, { WarmAction::CARDINALITY }>,
+    /// Creates of the warm controller that made nothing, by why.
+    pub warm_create_failures_total: Counter<WarmCreateFailure, { WarmCreateFailure::CARDINALITY }>,
+    /// The sandboxes each warm profile asks for.
+    pub warm_target: ProfileGauge<false>,
+    /// The stock that serves each warm profile, ready or being built; no series where that is not
+    /// known.
+    pub warm_stock: ProfileGauge<true>,
+    /// The time until the warm controller tries a create of a profile again after one failed; 0
+    /// where none did.
+    pub warm_backoff_seconds: ProfileGauge<false>,
     /// Lists of warm stock that did not name all of a key's: a node did not answer, or there is
     /// more than one list names.
     pub warm_lists_truncated_total: Counter<(), 1>,
@@ -306,9 +346,10 @@ pub struct AdminMetrics {
 }
 
 impl AdminMetrics {
-    /// Sets what only the tenure's holder states about the cell to zero: the tenure ended, and a
-    /// sum over the replicas counts the holder alone.
+    /// Sets what only the tenure's holder states about the cell to zero, and ends the series of the
+    /// warm profiles: the tenure ended, and a sum over the replicas counts the holder alone.
     pub fn forget_cell(&self) {
+        self.show_warm(WarmSeries::default());
         for gauge in [
             &self.retired_unsettled,
             &self.open_notices,
@@ -323,6 +364,13 @@ impl AdminMetrics {
         ] {
             gauge.set(0);
         }
+    }
+
+    /// The warm profiles are these now, with these series.
+    pub(crate) fn show_warm(&self, series: WarmSeries) {
+        self.warm_stock.replace(series.stock);
+        self.warm_target.replace(series.target);
+        self.warm_backoff_seconds.replace(series.backoff);
     }
 }
 
