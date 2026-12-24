@@ -397,19 +397,21 @@ async fn a_rate_the_class_leaves_open_is_the_caller_s() {
     assert!(workload["limits"]["egress"].is_null(), "{workload}");
 }
 
-/// Records the checkpoint `of` as one of `template`'s, captured from a running source.
-async fn published_with_memory(cell: &Cell, template: &str, of: Checkpoint) {
+/// Registers a version of the template `name` that was published with the memory `of` its running
+/// source: the registration itself names the checkpoint.
+async fn published_with_memory(cell: &Cell, name: &str, of: Checkpoint) {
     let owner = cell.tenant();
     let id = ready_checkpoint(&cell.store, owner, of).await;
-    let body = json!({"owner": owner, "template": template, "startup": {
+    let startup = json!({
         "artifact_id": id, "vcpus": of.vcpus, "mem_mib": of.mem_mib,
         "network": {"egress_mode": "native", "adapter_profile_version": 1},
         "class": {"restore_format": {"family": "simulated", "revision": of.revision},
             "cpu_template": "t2"},
+        // The guest that ran had the plain image of the cell's tools release.
+        "tools_drive_digest": format!("sha256:{}", "e".repeat(64)),
         "built_at": 1, "producer": "source",
-    }});
-    let path = "/internal/v1/templates:startup";
-    store_admin(&cell.store, Method::POST, path, body).await;
+    });
+    register_template_of(&cell.store, owner, name, 1, json!({"startup": startup})).await;
 }
 
 /// The processes of such a version live in its memory alone: a boot would start a guest without
@@ -418,8 +420,7 @@ async fn published_with_memory(cell: &Cell, template: &str, of: Checkpoint) {
 async fn a_version_published_with_its_source_s_memory_is_restored_and_never_booted() {
     let cell = Cell::new().await;
     let owner = cell.tenant();
-    let version = register_template(&cell.store, owner, "python", 1).await;
-    published_with_memory(&cell, &version, SMALL).await;
+    published_with_memory(&cell, "python", SMALL).await;
     let name = format!("{owner}/python");
     let asked = from(boot(&name), &json!({}));
     let no = refused(&cell, TENANT_TOKEN, asked, StatusCode::BAD_REQUEST).await;
