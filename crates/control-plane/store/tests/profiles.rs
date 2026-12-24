@@ -273,6 +273,26 @@ async fn the_revision_moves_with_each_write_of_a_template_that_a_profile_names()
     moved("another template", false).await;
 }
 
+#[tokio::test]
+async fn a_restart_moves_no_revision_and_hides_no_write_that_nobody_had_read() {
+    let mut s = Setting::new().await;
+    let one = s.version("base", 1).await;
+    s.prepare(&one, 11).await;
+    let web = s.put(&s.a, "web", s.restore("base"), 1, 100).await;
+    web.expect(200);
+    let before = s.snapshot().await;
+    assert_eq!(views(&before)[0].3, Some(1));
+    s.h = s.h.restarted();
+    assert_eq!(s.snapshot().await, before);
+
+    let two = s.version("base", 2).await;
+    s.prepare(&two, 12).await;
+    s.h = s.h.restarted();
+    let after = s.snapshot().await;
+    assert!(after["revision"].as_u64() > before["revision"].as_u64());
+    assert_eq!(views(&after)[0].3, Some(2));
+}
+
 // ---- what a tenant may keep
 
 #[tokio::test]

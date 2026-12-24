@@ -68,6 +68,16 @@ impl Move {
         Move::committed(json!({"kind": "running", "stop_timeout_secs": 30})).await
     }
 
+    /// The store is closed, and opened again on what it wrote.
+    fn restarted(self) -> Self {
+        let Cell { h, a, b, c } = self.cell;
+        let h = h.restarted();
+        Move {
+            cell: Cell { h, a, b, c },
+            ..self
+        }
+    }
+
     fn body(&self, mode: Value) -> Value {
         let mut body = handoff_body(&self.commit, &self.a, &self.b, self.migration);
         body["request"]["handoff"]["mode"] = mode;
@@ -411,6 +421,37 @@ async fn a_paused_sandbox_moves_paused_and_nobody_waited_for_its_stop() {
         result["stop"],
         json!({"source_ms": null, "after_commit_ms": null})
     );
+}
+
+#[tokio::test]
+async fn a_handoff_goes_on_after_a_restart_of_the_store() {
+    // Its target took the sandbox: the confirm finds what it names.
+    let moved = Move::of_a_running_one().await;
+    let before = moved.everything().await;
+    let recovery = moved.recovery().await.expect(200).clone();
+    assert_eq!(recovery["anchor"], before[0]);
+    let moved = moved.restarted();
+    assert_eq!(moved.everything().await, before);
+    assert_eq!(moved.recovery().await.expect(200), &recovery);
+    assert_eq!(moved.listed().await, std::slice::from_ref(&moved.sb));
+    let settled = confirm(&moved.b, 1, 50, "running");
+    let confirmed = moved.step("confirm", settled).await;
+    assert_eq!(confirmed.expect(200)["anchor"]["pending"], Value::Null);
+    assert_eq!(moved.migration_now().await["status"], "completed");
+    moved.recovery().await.refused(404, "not_found");
+
+    // Its target failed: the next one is assigned.
+    let moved = Move::of_a_running_one().await;
+    moved.revert(&moved.b, 1, 50).await;
+    let before = moved.everything().await;
+    let moved = moved.restarted();
+    assert_eq!(moved.everything().await, before);
+    let assigned = moved.assign(&moved.c, 1, 51).await;
+    let assigned = &assigned.expect(200)["anchor"];
+    assert_eq!(assigned["tenancy"], "2");
+    assert_eq!(assigned["owner"], node_json(&moved.c));
+    let attempts = moved.recovery().await.expect(200)["attempts"].clone();
+    assert_eq!(attempts.as_array().unwrap().len(), 2, "{attempts}");
 }
 
 #[tokio::test]
