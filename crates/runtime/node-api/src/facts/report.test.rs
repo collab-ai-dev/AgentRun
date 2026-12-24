@@ -329,6 +329,7 @@ fn a_stream_s_dictionary_names_a_tenant_once_and_refuses_what_it_has_no_number_f
 
 fn holdings(revision: u64, templates: &[(&str, u8)]) -> Option<Arc<Holdings>> {
     Some(Arc::new(Holdings {
+        cut: false,
         revision,
         templates: templates
             .iter()
@@ -672,4 +673,155 @@ fn more_live_tenants_than_a_fresh_dictionary_holds_is_an_error_and_never_a_part_
         .report(&published, true, &mut TenantOrdinals::default())
         .unwrap();
     assert_eq!(report.tenants.unwrap().upserts.len(), 65_536);
+}
+
+/// A name of the longest length, another for each `n`, that deflates to nothing smaller in
+/// practice: what a tenant may choose.
+fn longest(n: u64) -> String {
+    use sha2::{Digest, Sha256};
+    let mut name = String::new();
+    for part in 0u8.. {
+        let digest = Sha256::digest([&n.to_be_bytes()[..], &[part]].concat());
+        name.extend(digest.iter().map(|byte| format!("{byte:02x}")));
+        if name.len() >= 240 {
+            break;
+        }
+    }
+    name.truncate(240);
+    name
+}
+
+fn digest(n: u64) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(n.to_be_bytes()).to_vec()
+}
+
+/// The state of a node that holds as much of everything as it may state, with as many tenants
+/// and warm keys as it runs sandboxes.
+fn fullest(catalog: &CatalogIndex, keys_from: u64) -> StateSnapshot {
+    use agentrun_fact_wire::limits;
+    const SANDBOXES: u64 = 4_096;
+    let tenants: Vec<(TenantId, Charge)> = (0..SANDBOXES)
+        .map(|n| (tenant(n), Charge::new(1, 1_000, 1 << 20, 1 << 20, 1)))
+        .collect();
+    let list = |from: u64| -> Vec<Vec<u8>> {
+        (0..limits::PROVIDER_DIGESTS as u64)
+            .map(|n| digest(from + n))
+            .collect()
+    };
+    let provider = facts::RangeProviderInventory {
+        endpoint_id: longest(0),
+        node_instance: longest(1),
+        direct_addresses: (0..limits::PROVIDER_ADDRESSES as u64)
+            .map(longest)
+            .collect(),
+        generation: u64::MAX,
+        sequence: u64::MAX,
+        manifest_digests: list(0),
+        root_manifests: list(10_000),
+        document_digests: list(20_000),
+        artifact_bindings: (0..limits::PROVIDER_DIGESTS as u64)
+            .map(|n| {
+                let hex = digest(n).iter().map(|byte| format!("{byte:02x}")).collect();
+                (artifact(n), hex)
+            })
+            .collect(),
+        available_read_permits: u32::MAX,
+        available_buffer_bytes: u64::MAX,
+        sampled_at_ms: i64::MAX,
+        valid_for_secs: 120,
+        ..facts::RangeProviderInventory::default()
+    };
+    let holdings = Holdings {
+        revision: u64::MAX,
+        templates: (0..limits::TEMPLATES as u64)
+            .map(|n| {
+                let holding = crate::facts::holdings::Holding {
+                    identity_digest: format!("sha256:{}", &longest(n)[..64]),
+                    readiness: 63,
+                };
+                (longest(n), holding)
+            })
+            .collect(),
+        cut: true,
+    };
+    let images = (0..limits::IMAGES as u64)
+        .map(|n| (artifact(n), true))
+        .collect();
+    let mounts = vec![u32::MAX; limits::MOUNT_PROVIDERS];
+    let stock = (0..SANDBOXES)
+        .map(|n| {
+            let count = WarmCount {
+                ready: 1,
+                creating: 1,
+                oldest_ready_age_secs: Some(u64::from(u32::MAX)),
+            };
+            ((tenant(n), longest(keys_from + n)), count)
+        })
+        .collect();
+    StateSnapshot {
+        warm: Arc::new(Warm::of(stock)),
+        vitals: Arc::new(Vitals::of(
+            Some(Arc::new(holdings)),
+            images,
+            mounts,
+            Some(provider),
+        )),
+        ..snapshot(catalog, &tenants)
+    }
+}
+
+fn artifact(n: u64) -> String {
+    format!("art1-tenant01-{}", &longest(n)[..32])
+}
+
+/// A report the frame does not take ends every stream of the node, and the next one the same: so
+/// the largest there can be is measured, as it is before it is deflated.
+#[test]
+fn the_largest_report_of_a_node_fits_a_frame() {
+    let catalog = catalog();
+    let mut publisher = States::default();
+    let sections = ALL
+        .iter()
+        .chain([&facts::StateSection::RangeProvider])
+        .map(|section| *section as i32);
+    let mut encoder = StateEncoder::new(sections);
+    let mut ordinals = TenantOrdinals::default();
+    let mut reader = Reader::new(&catalog);
+    let full = encoder
+        .report(
+            &publisher.publish(fullest(&catalog, 0)),
+            true,
+            &mut ordinals,
+        )
+        .unwrap();
+    let bytes = prost::Message::encoded_len(&full);
+    assert!(bytes > 2 << 20, "the test states too little: {bytes}");
+    assert!(
+        bytes <= agentrun_fact_wire::MAX_FRAME_BYTES * 7 / 8,
+        "the largest full report is {bytes} bytes"
+    );
+    reader.apply(&full);
+    assert_eq!(reader.state.tenants().count(), 4_096);
+    assert_eq!(reader.state.warm().len(), 4_096);
+    assert_eq!(reader.state.images().unwrap().len(), 4_096);
+    let holdings = reader.state.holdings().unwrap();
+    assert!(holdings.templates.len() == 4_096 && holdings.cut);
+    assert_eq!(
+        reader.state.range_provider().unwrap().manifests.len(),
+        1_024
+    );
+
+    // And a change of every warm key at once.
+    let change = encoder
+        .report(
+            &publisher.publish(fullest(&catalog, 1_000_000)),
+            false,
+            &mut ordinals,
+        )
+        .unwrap();
+    assert!(change.base_seq > 0);
+    assert!(prost::Message::encoded_len(&change) <= 2 << 20);
+    reader.apply(&change);
+    assert_eq!(reader.state.warm().len(), 4_096);
 }

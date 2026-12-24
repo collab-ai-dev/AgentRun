@@ -748,11 +748,8 @@ struct Reader<'a> {
 impl Reader<'_> {
     /// Gives the index what the node states that it can serve its peers, where that is new.
     fn index(&mut self, consumer: &FactConsumer) {
-        let stated = consumer
-            .state()
-            .range_provider()
-            .and_then(|section| section.inventory.as_ref());
-        let number = stated.map(|inventory| (inventory.generation, inventory.sequence));
+        let stated = consumer.state().range_provider();
+        let number = stated.map(|stated| (stated.generation, stated.sequence));
         if number != self.stated {
             self.stated = number;
             let now = i64::try_from(self.plane.clock.unix_ms()).unwrap_or(i64::MAX);

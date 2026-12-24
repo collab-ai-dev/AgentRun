@@ -14,6 +14,8 @@ use agentrun_scheduling::{
     ChargePhase, FailureClass, Pressure, RejectionCode, TicketTerminalReason,
 };
 
+use crate::error::PlacementError;
+
 /// A step of a placement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
 pub enum Step {
@@ -294,6 +296,33 @@ pub enum Resync {
     UnknownEntry,
 }
 
+/// Why a node's placement channel ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "reason")]
+pub enum ChannelEnd {
+    /// The node, or this replica, was done with it.
+    Closed,
+    /// The connection broke.
+    Transport,
+    /// A frame broke the contract.
+    Refused,
+    /// No full report came within three beats of a gap in the state.
+    NoFullReport,
+}
+
+impl ChannelEnd {
+    pub(crate) fn of(error: &PlacementError) -> Self {
+        use agentrun_fact_wire::Error as FactError;
+        match error {
+            PlacementError::Facts {
+                source: FactError::NoFullReport { .. },
+                ..
+            } => ChannelEnd::NoFullReport,
+            _ => ChannelEnd::Refused,
+        }
+    }
+}
+
 /// How a take of warm stock ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
 pub enum Take {
@@ -444,6 +473,11 @@ pub struct PlacementMetrics {
     pub undelivered_total: Counter,
     /// Answers of nodes that named a sandbox they were not asked for.
     pub foreign_answers_total: Counter,
+    /// Creates a node refused because their deadline had passed while this replica's clock left them
+    /// more than clocks may differ by: a node's clock runs ahead.
+    pub clock_skew_refusals_total: Counter,
+    /// Ticket waits asked anew because their queue of events was full.
+    pub wait_events_lost_total: Counter,
     /// Refusals that contradicted themselves, by what was read without; zero for nodes of this
     /// build.
     pub wire_repaired_total: Counter<WireRepair, { WireRepair::CARDINALITY }>,
@@ -463,6 +497,10 @@ pub struct PlacementMetrics {
     pub fault_subjects: Gauge,
     /// Full reports asked for, by why.
     pub state_resyncs_total: Counter<Resync, { Resync::CARDINALITY }>,
+    /// Dials that opened no placement channel.
+    pub dials_failed_total: Counter,
+    /// Placement channels that ended, by why.
+    pub channels_ended_total: Counter<ChannelEnd, { ChannelEnd::CARDINALITY }>,
     /// Takes of warm stock, by how they ended.
     pub takes_total: Counter<Take, { Take::CARDINALITY }>,
 }

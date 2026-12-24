@@ -11,6 +11,7 @@ use agentrun_placement_wire::convert::{NodeRejection, Offer};
 use agentrun_placement_wire::placement::v1 as wire;
 use agentrun_scheduling::{AdmissionGeneration, NodeKey, TicketTerminalReason, UnixMs, WaitTicket};
 
+use crate::board::Trial;
 use crate::client::CallOutcome;
 use crate::engine::TicketsOutcome;
 use crate::metrics::{PLACEMENT_METRICS, WaitEnd};
@@ -24,6 +25,11 @@ pub enum WaitEvent {
         offer: Box<Offer>,
         /// When it was received.
         at: UnixMs,
+    },
+    /// A node queued a ticket.
+    Queued {
+        /// The ticket.
+        ticket: WaitTicketId,
     },
     /// A node refused a ticket.
     Rejected {
@@ -93,6 +99,8 @@ struct Held {
     /// It names the key of idle stock its operation takes.
     takes_stock: bool,
     standing: Standing,
+    /// The trial of its node, until the node answers the ticket.
+    trial: Option<Trial>,
 }
 
 /// The wait on one dispatch's tickets.
@@ -103,8 +111,8 @@ pub struct OfferWait {
 }
 
 impl OfferWait {
-    /// A wait on `tickets`, all of them out.
-    pub fn new(tickets: &[WaitTicket]) -> Self {
+    /// A wait on `tickets`, all of them out, of which `trials` are trials of tripped nodes.
+    pub fn new(tickets: &[WaitTicket], trials: &[Trial]) -> Self {
         OfferWait {
             tickets: tickets
                 .iter()
@@ -114,6 +122,10 @@ impl OfferWait {
                     generation: ticket.parts().generation,
                     takes_stock: ticket.parts().warm_key.is_some(),
                     standing: Standing::Out,
+                    trial: trials
+                        .iter()
+                        .find(|trial| trial.node == ticket.parts().node)
+                        .cloned(),
                 })
                 .collect(),
             refusals: Vec::new(),
@@ -142,6 +154,29 @@ impl OfferWait {
         }
     }
 
+    /// The trial `event` ends, once: its node answered the ticket, whatever it said. A ticket asks a
+    /// node nothing but whether it answers, so its trial does not wait for the room it waits for.
+    pub fn trial_ended(&mut self, event: &WaitEvent) -> Option<Trial> {
+        let answers = |held: &Held| match event {
+            WaitEvent::Queued { ticket } | WaitEvent::Terminated { ticket, .. } => {
+                held.ticket == *ticket
+            }
+            WaitEvent::Rejected { node, ticket, .. } => {
+                held.node == *node && ticket.is_none_or(|ticket| held.ticket == ticket)
+            }
+            WaitEvent::Offer { offer, .. } => {
+                held.node == offer.node && held.generation == offer.generation
+            }
+            WaitEvent::Committed { node, .. } => held.node == *node,
+            // What is held against a node goes with its channel, and its trial with that.
+            WaitEvent::ChannelEnded { .. } => false,
+        };
+        self.tickets
+            .iter_mut()
+            .find(|held| answers(held))
+            .and_then(|held| held.trial.take())
+    }
+
     /// Goes on while a node with a live channel holds a ticket; else ends.
     fn go_on(&mut self) -> WaitStep {
         if self
@@ -160,6 +195,7 @@ impl OfferWait {
     /// The step after `event`, at `now`.
     pub fn on(&mut self, event: WaitEvent, now: UnixMs) -> WaitStep {
         match event {
+            WaitEvent::Queued { .. } => WaitStep::Wait,
             WaitEvent::Offer { offer, at } => {
                 let offers = &PLACEMENT_METRICS.offers_total;
                 let mine = |held: &Held| {

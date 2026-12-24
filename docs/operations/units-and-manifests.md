@@ -33,6 +33,10 @@ The account `agentrun-net` comes from a sysusers file; the network process refus
 | Install the udev rule, reload udev, apply it to `/dev/userfaultfd` (the VMMs' group) | For the uplink's root end and each ublk disk, make udev's program list final (no device unit, no NetworkManager, no storage probe or watch) |
 | Set KVM's `nx_huge_pages=never` as a module option, **only where the CPU reports that iTLB multihit cannot occur** | Stops KVM building a recovery thread for each VM; on a CPU the erratum reaches it would let a guest take the host down, so it is never shipped as a file |
 
+**Clocks.** The hosts of a cell, nodes and control plane, keep their clocks within 1 s of each other (any NTP client does): a create's deadline is an instant, and `placement.clock_skew_allowance_ms` allows that
+much between the clock that set it and the one that reads it. Of a node whose clock runs further ahead every create is refused; the scheduler then places elsewhere, trips the node and counts it
+(`agentrun_placement_clock_skew_refusals_total`).
+
 A node that needs more threads or descriptors than the host allows refuses to start and names the limit; host setup does not raise them.
 
 ## Host files

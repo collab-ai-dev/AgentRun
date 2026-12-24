@@ -226,6 +226,15 @@ pub enum NodeOut {
         /// The offer.
         offer: wire::ReadyOffer,
     },
+    /// Queues a ticket.
+    TicketQueued {
+        /// The replica.
+        scheduler: SchedulerInstanceId,
+        /// The operation.
+        operation: OperationId,
+        /// The ticket.
+        ticket: WaitTicketId,
+    },
     /// Refuses a ticket.
     TicketRejected {
         /// The replica.
@@ -783,17 +792,15 @@ impl SimNode {
             out.push(refuse(RejectionCode::StaticInfeasible, 0));
             return out;
         }
-        let of_scheduler = self
-            .tickets
-            .iter()
+        // A ticket with a live offer waits no longer.
+        let waiting = || self.tickets.iter().filter(|t| t.offered.is_none());
+        let of_scheduler = waiting()
             .filter(|t| t.ticket.parts().scheduler == parts.scheduler)
             .count();
-        let of_tenant = self
-            .tickets
-            .iter()
+        let of_tenant = waiting()
             .filter(|t| t.ticket.parts().tenant == parts.tenant)
             .count();
-        if self.tickets.len() >= BOUNDS.tickets as usize
+        if waiting().count() >= BOUNDS.tickets as usize
             || of_scheduler >= BOUNDS.tickets_per_scheduler as usize
             || of_tenant >= BOUNDS.tickets_per_tenant as usize
         {
@@ -809,6 +816,11 @@ impl SimNode {
         out.push(NodeOut::Timer {
             at: parts.not_after,
             timer: NodeTimer::TicketExpire(parts.ticket_id),
+        });
+        out.push(NodeOut::TicketQueued {
+            scheduler: parts.scheduler,
+            operation: parts.operation,
+            ticket: parts.ticket_id,
         });
         self.tickets.push_back(Ticket {
             ticket,

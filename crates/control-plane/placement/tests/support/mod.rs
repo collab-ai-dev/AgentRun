@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use agentrun_cp_placement::client::{Keyring, NodeDialer, NodeTarget};
@@ -315,6 +315,10 @@ pub fn inventory(key: &NodeKey) -> facts::NodeInventory {
             ],
         }),
         capabilities: vec!["virt.hardware".to_owned()],
+        cpu: Some(facts::NodeCpu {
+            current_template: "t2".to_owned(),
+            qualified_templates: Vec::new(),
+        }),
         beat_interval_secs: 5,
         ..facts::NodeInventory::default()
     }
@@ -678,6 +682,11 @@ impl NodePlacement for FakeNode {
 #[derive(Clone, Default)]
 pub struct FakeDialer {
     nodes: Arc<Mutex<BTreeMap<NodeKey, FakeNode>>>,
+    open: Arc<AtomicUsize>,
+    /// The most dials that were open at once.
+    pub most_open: Arc<AtomicUsize>,
+    /// Every dial.
+    pub dials: Arc<Mutex<Vec<NodeKey>>>,
 }
 
 impl FakeDialer {
@@ -694,7 +703,13 @@ impl NodeDialer for FakeDialer {
         target: &NodeTarget,
     ) -> impl std::future::Future<Output = Result<Self::Service, BoxError>> + Send {
         let node = self.nodes.lock().get(&target.key).cloned();
+        self.dials.lock().push(target.key.clone());
+        let open = Arc::clone(&self.open);
+        self.most_open
+            .fetch_max(open.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         async move {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            open.fetch_sub(1, Ordering::Relaxed);
             match node {
                 Some(node) => Ok(NodePlacementServer::new(node)),
                 // Any typed error stands for a node that cannot be reached.

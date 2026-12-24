@@ -24,8 +24,8 @@ use agentrun_fact_wire::{TENANT_ORDINALS, WARM_KEY_ORDINALS};
 use agentrun_identity::TenantId;
 use agentrun_launch::{Charge, PressureLevel};
 use agentrun_node::{
-    CHECKPOINT_KIND, DrainProgress, Engine, HostStanding, PlacementActor, RoomStanding,
-    SNAPSHOT_KIND,
+    CHECKPOINT_KIND, DrainProgress, Engine, HostStanding, METRICS, PlacementActor, ReportKind,
+    RoomStanding, SNAPSHOT_KIND,
 };
 use agentrun_scheduling::{SharedMap, standard_catalog};
 use agentrun_vmm_driver::Driver;
@@ -673,13 +673,26 @@ impl StateEncoder {
         full: bool,
         ordinals: &mut TenantOrdinals,
     ) -> Result<facts::StateReport> {
-        if let Ok(report) = self.encode(published, full, ordinals) {
-            return Ok(report);
-        }
-        ordinals.clear();
-        self.warm_keys.clear();
-        let mut report = self.encode(published, true, ordinals)?;
-        report.tenants_reset = true;
+        let report = match self.encode(published, full, ordinals) {
+            Ok(report) => report,
+            Err(_) => {
+                ordinals.clear();
+                self.warm_keys.clear();
+                facts::StateReport {
+                    tenants_reset: true,
+                    ..self.encode(published, true, ordinals)?
+                }
+            }
+        };
+        let kind = if report.base_seq == 0 {
+            ReportKind::Full
+        } else {
+            ReportKind::Change
+        };
+        METRICS
+            .stream_report_bytes
+            .with(kind)
+            .observe(prost::Message::encoded_len(&report) as u64);
         Ok(report)
     }
 
@@ -860,6 +873,7 @@ fn holdings_section(old: Option<&Vitals>, vitals: &Vitals) -> Option<facts::Hold
     let mut section = facts::HoldingsSection {
         revision: now.revision,
         digest: vitals.holdings_digest,
+        cut: now.cut,
         ..facts::HoldingsSection::default()
     };
     for (template, holding) in &now.templates {

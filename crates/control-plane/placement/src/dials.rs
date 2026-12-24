@@ -1,3 +1,14 @@
+<<<<<<< mine
+//! Which missing node is dialled when: a bounded number at once, in an order of this replica's
+//! own, and a node that cannot be reached at a pause that grows.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{BuildHasher, RandomState};
+use std::time::Duration;
+
+use agentrun_fact_wire::follow::Redial;
+use agentrun_scheduling::NodeKey;
+=======
 //! When a member without a placement channel is dialled.
 //!
 //! A node that takes no channel is dialled after a pause that doubles from the first to 15 s, a
@@ -14,10 +25,90 @@ use agentrun_fact_wire::follow::{Redial, spread};
 use agentrun_scheduling::NodeKey;
 use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+>>>>>>> theirs
 use tokio::time::Instant;
 
 use crate::client::NodeTarget;
 
+<<<<<<< mine
+/// The most dials open at once: the TLS handshakes of a replica that starts in a large cell come
+/// one after another, not all in one moment.
+pub const DIALS_AT_ONCE: usize = 64;
+
+/// The pause after the first failed dial of a node, which doubles to the longest.
+const FIRST_PAUSE: Duration = Duration::from_secs(1);
+/// The longest pause between two dials of a node.
+const LONGEST_PAUSE: Duration = Duration::from_secs(30);
+
+#[derive(Debug)]
+struct Failed {
+    address: String,
+    pause: Redial,
+    next: Instant,
+    why: String,
+}
+
+/// The dials under way and those that failed.
+#[derive(Debug, Default)]
+pub struct Dials {
+    under_way: BTreeSet<NodeKey>,
+    failed: BTreeMap<NodeKey, Failed>,
+    /// Replicas that start together meet the nodes in different orders.
+    order: RandomState,
+}
+
+impl Dials {
+    /// Takes those of `missing` that are dialled at `now`, in their order: first the nodes that no
+    /// dial failed for. What is kept of a node ends with its membership and with its address.
+    pub fn take(&mut self, missing: Vec<NodeTarget>, now: Instant) -> Vec<NodeTarget> {
+        let listed: BTreeMap<&NodeKey, &str> = missing
+            .iter()
+            .map(|target| (&target.key, target.address.as_str()))
+            .collect();
+        self.failed
+            .retain(|key, failed| listed.get(key) == Some(&failed.address.as_str()));
+        let mut due: Vec<(bool, u64, NodeTarget)> = missing
+            .into_iter()
+            .filter(|target| !self.under_way.contains(&target.key))
+            .filter_map(|target| {
+                let failed = self.failed.get(&target.key);
+                if failed.is_some_and(|failed| now < failed.next) {
+                    return None;
+                }
+                Some((failed.is_some(), self.order.hash_one(&target.key), target))
+            })
+            .collect();
+        due.sort_by_key(|(failed, place, _)| (*failed, *place));
+        self.under_way
+            .extend(due.iter().map(|(_, _, target)| target.key.clone()));
+        due.into_iter().map(|(_, _, target)| target).collect()
+    }
+
+    /// The dial of `target` opened its channel, or was not needed any more.
+    pub fn opened(&mut self, target: &NodeTarget) {
+        self.under_way.remove(&target.key);
+        self.failed.remove(&target.key);
+    }
+
+    /// The dial of `target` failed at `now` for `why`. Answers whether that is news: the first
+    /// failure, or another reason than the last one's.
+    pub fn failed(&mut self, target: &NodeTarget, why: String, now: Instant) -> bool {
+        self.under_way.remove(&target.key);
+        let known = self.failed.remove(&target.key);
+        let news = known.as_ref().is_none_or(|known| known.why != why);
+        let mut pause = known.map_or(Redial::new(FIRST_PAUSE, LONGEST_PAUSE), |known| known.pause);
+        let next = now + pause.pause(false);
+        self.failed.insert(
+            target.key.clone(),
+            Failed {
+                address: target.address.clone(),
+                pause,
+                next,
+                why,
+            },
+        );
+        news
+=======
 /// The longest pause between two dials of one node.
 pub(crate) const LONGEST: Duration = Duration::from_secs(15);
 
@@ -140,6 +231,7 @@ impl Drop for Dialling {
             member.under_way = false;
             member.due = Instant::now() + member.redial.pause(self.opened);
         }
+>>>>>>> theirs
     }
 }
 

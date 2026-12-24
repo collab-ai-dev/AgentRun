@@ -1273,7 +1273,7 @@ fn a_caller_that_leaves_cancels_and_a_late_sandbox_is_a_stray() {
     harness.engine.cancel(op, UnixMs(11));
     assert_eq!(
         refused(&harness.engine.take_effects()),
-        Some(Err(&Reason::Cancelled))
+        Some(Err(&UNANSWERED))
     );
     let effects = harness.result(
         answered(op, dispatch, node.clone(), accepted(op, true, 2)),
@@ -1591,7 +1591,7 @@ fn a_charge_left_on_an_incarnation_that_was_replaced_leaves() {
     harness.engine.cancel(left, UnixMs(60));
     assert_eq!(
         refused(&harness.engine.take_effects()),
-        Some(Err(&Reason::Cancelled))
+        Some(Err(&UNANSWERED))
     );
     assert!(cancels(&harness.round(70), &node));
     for op in [placed, left] {
@@ -1708,7 +1708,7 @@ fn a_caller_that_leaves_during_a_redeem_is_answered_with_the_redeems_node() {
         },
         20,
     );
-    assert_eq!(refused(&effects), Some(Err(&Reason::Cancelled)));
+    assert_eq!(refused(&effects), Some(Err(&UNANSWERED)));
     assert_eq!(ledger(&effects), vec![node.clone()]);
     assert!(cancels(&harness.round(30), &node));
 }
@@ -1817,8 +1817,8 @@ fn only_a_create_that_left_no_sandbox_gives_its_quota_charge_back() {
         (Reason::Unplaced(Unplaced::NoCapacity), true, true),
         (Reason::DeadlineExceeded, true, true),
         (Reason::Cancelled, false, true),
-        // An attempt may still hold a sandbox: the charge waits for the reconcile.
-        (Reason::Cancelled, true, false),
+        // Its attempts ended: one that may still hold a sandbox makes the end ambiguous.
+        (Reason::Cancelled, true, true),
         (ambiguous.clone(), true, false),
         (failed, true, false),
         // The engine stopped before it could say what it sent.
@@ -2094,7 +2094,8 @@ fn a_certain_refusal_removes_the_doubt_of_an_unknown_attempt() {
 #[test]
 fn what_the_nodes_refused_decides_how_an_unplaced_create_ends() {
     use RejectionCode::{
-        CapacityUnavailable as Capacity, DuplicateConflict, SenderMismatch, SnapshotNotReady,
+        CapacityUnavailable as Capacity, DuplicateConflict, NodeFault, SenderMismatch,
+        SnapshotNotReady,
     };
     for (codes, ends) in [
         ([SenderMismatch, DuplicateConflict], Unplaced::Internal),
@@ -2104,6 +2105,12 @@ fn what_the_nodes_refused_decides_how_an_unplaced_create_ends() {
             Unplaced::SnapshotNotReady,
         ),
         ([SnapshotNotReady, Capacity], Unplaced::NoCapacity),
+        ([Capacity, SnapshotNotReady], Unplaced::NoCapacity),
+        ([NodeFault, SnapshotNotReady], Unplaced::HostFaults),
+        (
+            [SenderMismatch, SnapshotNotReady],
+            Unplaced::SnapshotNotReady,
+        ),
     ] {
         let mut harness = Harness::new(2);
         harness.engine.submit(request(1, 64), UnixMs(0)).unwrap();
@@ -2140,7 +2147,7 @@ fn a_cancelled_unknown_create_is_not_retried_and_what_it_left_is_killed() {
         harness.engine.cancel(op, UnixMs(25));
         assert_eq!(
             refused(&harness.engine.take_effects()),
-            Some(Err(&Reason::Cancelled))
+            Some(Err(&UNANSWERED))
         );
         let last = if lapses { 40_000 } else { 5_000 };
         let mut cancelled = Vec::new();
@@ -2278,7 +2285,7 @@ fn a_create_on_a_node_that_left_goes_on_and_leaves_no_charge() {
             assert_eq!(placed, BTreeSet::from([operation(2), operation(3)]));
         }
     }
-    assert!(told <= 2, "{told}");
+    assert_eq!(told, 2);
     assert_eq!(harness.charges(), 0);
     assert_eq!(harness.engine.operations(), 0);
     harness.check_files();
@@ -2437,6 +2444,89 @@ fn a_silent_node_that_answers_nothing_is_lost_with_what_it_took() {
 }
 
 #[test]
+fn one_question_without_an_answer_tells_of_every_attempt_at_a_silent_node() {
+    // More attempts than a round has questions, all at one node.
+    const OPEN: u8 = 200;
+    let mut harness = Harness::new(1);
+    for n in 1..=OPEN {
+        let (op, dispatch, node) = harness.sends_shape(n, 1, 10);
+        harness.result(answered(op, dispatch, node, accepted(op, false, 1)), 20);
+    }
+    let node = testkit::key("node-0", 1);
+    // It speaks last at 10 s, and one question sent after that gets no answer.
+    harness.beat(10_000);
+    let first = operation(1);
+    let mut asked = false;
+    for now in (10_500..25_000).step_by(500) {
+        let effects = harness.round(now);
+        assert!(!cancels(&effects, &node), "at {now}");
+        if !asked && asks(&effects, &node, first) {
+            harness.event(no_word(&node, first), now + 1);
+            asked = true;
+        }
+    }
+    assert!(asked);
+    // One look at the node ends them all.
+    let mut effects = harness.round(25_000);
+    effects.extend(harness.round(25_100));
+    let told: BTreeSet<OperationId> = effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Cancel { operation, .. } => Some(*operation),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(told.len(), usize::from(OPEN));
+    harness.check_files();
+}
+
+#[test]
+fn a_node_that_takes_channels_and_drops_them_is_lost_like_one_that_takes_none() {
+    let mut harness = Harness::direct(2);
+    let (op, dispatch, node) = harness.sends(1, 1);
+    harness.result(timed_out(op, dispatch, node.clone()), 2);
+    harness.detaches(&node, 3);
+    let other = harness.view.attached().next().unwrap().clone();
+    let mut moved = None;
+    for now in (1_000..30_000).step_by(1_000) {
+        harness.view.heard(&other, UnixMs(now));
+        // A channel opens, carries nothing, and ends.
+        harness.view.attach(node.clone(), UnixMs(now));
+        harness.event(NodeEvent::Attached { node: node.clone() }, now);
+        let mut effects = harness.round(now + 100);
+        if asks(&effects, &node, op) {
+            harness.event(no_word(&node, op), now + 200);
+        }
+        effects.extend(harness.detaches(&node, now + 300));
+        effects.extend(harness.round(now + 400));
+        if !sends_nothing(&effects) {
+            assert_eq!(try_create(&effects).2, other);
+            moved = Some(now);
+            break;
+        }
+    }
+    assert_eq!(moved, Some(15_000));
+    harness.check_files();
+}
+
+#[test]
+fn a_create_its_node_took_as_it_left_goes_on_elsewhere_at_once() {
+    let mut harness = Harness::direct(2);
+    let (op, dispatch, node) = harness.sends(1, 1);
+    harness.leaves(&node, 2);
+    harness.round(3);
+    // Its answer was on the way.
+    harness.result(
+        answered(op, dispatch, node.clone(), accepted(op, false, 3)),
+        4,
+    );
+    let effects = harness.round(5);
+    assert_ne!(try_create(&effects).2, node);
+    assert!(cancels(&effects, &node), "{effects:?}");
+    harness.check_files();
+}
+
+#[test]
 fn an_attempt_that_ended_while_its_channel_was_away_is_heard_of_when_it_is_back() {
     for (class, retried) in [
         (wire::FailureClass::HostFault, true),
@@ -2467,6 +2557,155 @@ fn an_attempt_that_ended_while_its_channel_was_away_is_heard_of_when_it_is_back(
             assert!(sends_nothing(&next));
         }
     }
+}
+
+/// Create 1 of `harness` was passed over at a node that has no record of it, and is at another:
+/// the first node, then the present dispatch and its node.
+fn passed_over(harness: &mut Harness) -> (OperationId, NodeKey, u64, NodeKey) {
+    let (op, dispatch, first) = harness.sends(1, 10);
+    harness.result(timed_out(op, dispatch, first.clone()), 20);
+    harness.round(30);
+    harness.event(says(&first, op, None), 40);
+    let effects = harness.round(50);
+    assert!(cancels(&effects, &first));
+    let (_, dispatch, second, _) = try_create(&effects);
+    (op, first, dispatch, second)
+}
+
+#[test]
+fn a_create_that_ends_for_another_reason_tells_of_an_attempt_that_may_still_start() {
+    let guest = |op| failed(op, wire::FailureClass::GuestFault);
+    let invalid = |op| rejected(op, RejectionCode::InvalidRequest);
+    for ends in [guest, invalid] {
+        // The first node answered its cancel, or did not.
+        for known in [false, true] {
+            let mut harness = Harness::new(3);
+            let (op, first, dispatch, second) = passed_over(&mut harness);
+            if known {
+                harness.event(
+                    NodeEvent::Cancelled {
+                        node: first.clone(),
+                        operation: op,
+                        answer: Ok(CancelAnswer::Ended),
+                    },
+                    55,
+                );
+            }
+            let effects = harness.result(answered(op, dispatch, second.clone(), ends(op)), 60);
+            let Some(Err(why)) = settled(&effects) else {
+                panic!("not refused: {effects:?}");
+            };
+            assert_eq!(why.reason != UNANSWERED, known, "{why:?}");
+            assert_eq!(why.leaves_no_sandbox(), known);
+            assert_eq!(why.attempts, [first, second]);
+        }
+    }
+}
+
+#[test]
+fn a_node_whose_clock_runs_ahead_costs_a_create_nothing_and_is_tripped() {
+    // The node says that the deadline passed, or that it holds a cancel: neither ends a create
+    // whose own replica has time left and heard no cancel.
+    for code in [
+        RejectionCode::RequestDeadlineExceeded,
+        RejectionCode::CreateCancelled,
+    ] {
+        let mut harness = Harness::new(2);
+        let (op, dispatch, ahead) = harness.sends(1, 10);
+        let before = PLACEMENT_METRICS.clock_skew_refusals_total.get(());
+        let effects = harness.result(
+            answered(op, dispatch, ahead.clone(), rejected(op, code)),
+            20,
+        );
+        assert!(settled(&effects).is_none(), "{effects:?}");
+        let (_, dispatch, other, _) = try_create(&harness.round(30));
+        assert_ne!(other, ahead);
+        let effects = harness.result(answered(op, dispatch, other, accepted(op, true, 1)), 40);
+        assert!(matches!(settled(&effects), Some(Ok(_))));
+        let skewed = code == RejectionCode::RequestDeadlineExceeded;
+        assert_eq!(harness.board.is_empty(), !skewed);
+        let counted = PLACEMENT_METRICS.clock_skew_refusals_total.get(()) - before;
+        assert!(counted >= u64::from(skewed));
+    }
+    // Clocks may differ by a second: a refusal that close to the deadline tells nothing.
+    let mut harness = Harness::new(2);
+    let (op, dispatch, node) = harness.sends(1, 10);
+    let late = rejected(op, RejectionCode::RequestDeadlineExceeded);
+    harness.result(answered(op, dispatch, node, late), 59_000);
+    assert!(harness.board.is_empty());
+}
+
+#[test]
+fn a_node_that_refuses_tickets_as_busy_stays_open_and_one_that_refuses_creates_so_is_tripped() {
+    let busy = |phase| NodeRejection::new(RejectionCode::NodeBusy, phase, "every place is taken");
+    // Four waits of one tenant, each refused at the node: its places are taken.
+    let mut harness = Harness::new(4);
+    let (mut dispatch, node, _) = ticketed(&mut harness);
+    let op = operation(1);
+    for n in 1..=4u64 {
+        let refusals = vec![(node.clone(), busy(RejectionPhase::TicketAdmission))];
+        harness.result(
+            DispatchResult::Tickets {
+                operation: op,
+                dispatch,
+                outcome: TicketsOutcome::Reprobe { refusals },
+            },
+            n * 100,
+        );
+        assert_eq!(harness.engine.state(op), Some(OperationState::Queued));
+        if n < 4 {
+            (dispatch, _) = tickets_for(&harness.round(n * 100 + 50), op).expect("it waits again");
+        }
+    }
+    assert!(harness.board.is_empty());
+    // What the node can never do is remembered all the same.
+    let never = NodeRejection::new(
+        RejectionCode::StaticInfeasible,
+        RejectionPhase::TicketAdmission,
+        "larger than the node",
+    );
+    (dispatch, _) = tickets_for(&harness.round(500), op).expect("it waits again");
+    harness.result(
+        DispatchResult::Tickets {
+            operation: op,
+            dispatch,
+            outcome: TicketsOutcome::Reprobe {
+                refusals: vec![(node.clone(), never)],
+            },
+        },
+        510,
+    );
+    assert_eq!(harness.remembered(&node), 1);
+    assert!(harness.board.is_empty());
+
+    // The same answer to a create says that the node starts nothing now.
+    let mut harness = Harness::direct(1);
+    let node = testkit::key("node-0", 1);
+    for n in 1..=4u8 {
+        let now = u64::from(n) * 10;
+        let (op, dispatch, _) = harness.sends(n, now);
+        let refusal = rejected(op, RejectionCode::NodeBusy);
+        harness.result(answered(op, dispatch, node.clone(), refusal), now + 1);
+    }
+    assert_eq!(harness.board.census(UnixMs(50)).tripped, 1);
+}
+
+#[test]
+fn the_late_word_of_a_channel_s_end_takes_nothing_of_the_next_channel() {
+    let mut harness = Harness::new(1);
+    let node = testkit::key("node-0", 1);
+    // The channel ended and came back before the engine turned; what was sent since is of the new
+    // one, and so is what the node did wrong since.
+    let request = Arc::new(ResourceVector::of(&[("memory", 64)]).unwrap());
+    harness
+        .claims
+        .claim(&node, operation(9), request, None, UnixMs(10));
+    harness
+        .board
+        .weigh(&node, Answer::NoAnswer, &[], 0, UnixMs(10));
+    harness.event(NodeEvent::Detached { node: node.clone() }, 20);
+    assert_eq!(harness.claims.count(&node), 1);
+    assert!(!harness.board.is_empty());
 }
 
 #[test]
@@ -2870,8 +3109,12 @@ proptest::proptest! {
                     }
                     Effect::Query { node, operation } => questions.push((node, operation)),
                     Effect::Cancel { node, operation, .. } => cancelled.push((node, operation)),
-                    Effect::Settle { operation, .. } => {
+                    Effect::Settle { operation, outcome, ended } => {
                         *answers.entry(operation).or_default() += 1;
+                        // While an attempt may have left a sandbox no other end is told.
+                        if let (Err(why), false) = (&outcome, ended) {
+                            proptest::prop_assert_eq!(&why.reason, &UNANSWERED);
+                        }
                     }
                     _ => {}
                 }
@@ -3460,7 +3703,7 @@ fn an_attempt_is_on_record_before_its_call_leaves() {
 
     harness.engine.cancel(op, UnixMs(11));
     let effects = harness.engine.take_effects();
-    assert_eq!(refused(&effects), Some(Err(&Reason::Cancelled)));
+    assert_eq!(refused(&effects), Some(Err(&UNANSWERED)));
     assert_eq!(ledger(&effects), vec![node.clone()]);
     assert!(cancels(&harness.round(20), &node));
     assert!(harness.engine.fairness().holds(op));

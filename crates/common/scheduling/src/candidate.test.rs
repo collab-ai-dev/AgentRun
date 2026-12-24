@@ -124,41 +124,74 @@ fn the_stable_tie_is_fnv_with_a_mixer() {
 }
 
 #[test]
-fn an_unplaced_create_names_the_first_reason_that_holds() {
-    let all = AttemptSummary {
-        unanswered: true,
-        admitted_failed: true,
-        all_refusals_faults: true,
-        snapshot_not_ready: true,
-        internal: true,
+fn an_unplaced_create_ends_by_its_doubt_then_its_faults_then_its_heaviest_refusal() {
+    use RefusalWeight::{Fault, Ordinary, SenderDefect, SnapshotNotReady};
+    let of = |unanswered, admitted_failed, store_failed, refused| {
+        Unplaced::of(AttemptSummary {
+            unanswered,
+            admitted_failed,
+            store_failed,
+            refused,
+        })
     };
-    assert_eq!(Unplaced::of(all), Unplaced::OutcomeAmbiguous);
-    let no_unanswered = AttemptSummary {
-        unanswered: false,
-        ..all
-    };
-    assert_eq!(Unplaced::of(no_unanswered), Unplaced::HostFaults);
-    let faults_only = AttemptSummary {
-        all_refusals_faults: true,
-        ..AttemptSummary::default()
-    };
-    assert_eq!(Unplaced::of(faults_only), Unplaced::HostFaults);
-    let snapshot = AttemptSummary {
-        snapshot_not_ready: true,
-        internal: true,
-        ..AttemptSummary::default()
-    };
-    assert_eq!(Unplaced::of(snapshot), Unplaced::SnapshotNotReady);
-    let internal = AttemptSummary {
-        internal: true,
-        ..AttemptSummary::default()
-    };
-    assert_eq!(Unplaced::of(internal), Unplaced::Internal);
-    assert_eq!(
-        Unplaced::of(AttemptSummary::default()),
-        Unplaced::NoCapacity
-    );
+    for refused in [
+        None,
+        Some(SenderDefect),
+        Some(SnapshotNotReady),
+        Some(Fault),
+        Some(Ordinary),
+    ] {
+        for flag in [false, true] {
+            assert_eq!(of(true, flag, flag, refused), Unplaced::OutcomeAmbiguous);
+            assert_eq!(of(false, true, flag, refused), Unplaced::HostFaults);
+        }
+    }
+    for (store_failed, refused, ends) in [
+        (false, None, Unplaced::NoCapacity),
+        (false, Some(Ordinary), Unplaced::NoCapacity),
+        (false, Some(Fault), Unplaced::HostFaults),
+        (false, Some(SnapshotNotReady), Unplaced::SnapshotNotReady),
+        (false, Some(SenderDefect), Unplaced::Internal),
+        (true, None, Unplaced::Internal),
+        (true, Some(Ordinary), Unplaced::Internal),
+        (true, Some(Fault), Unplaced::HostFaults),
+        (true, Some(SnapshotNotReady), Unplaced::SnapshotNotReady),
+    ] {
+        assert_eq!(
+            of(false, false, store_failed, refused),
+            ends,
+            "{store_failed} {refused:?}"
+        );
+    }
     assert_eq!(Unplaced::NoCapacity.to_string(), "no_capacity");
+}
+
+#[test]
+fn a_refusal_for_want_of_room_outweighs_a_fault_and_a_fault_a_snapshot_not_ready() {
+    let heaviest = |codes: &[RejectionCode]| codes.iter().map(|c| RefusalWeight::of(*c)).max();
+    use RejectionCode as C;
+    for (codes, weight) in [
+        (
+            &[C::SenderMismatch, C::DuplicateConflict][..],
+            RefusalWeight::SenderDefect,
+        ),
+        (
+            &[C::DuplicateConflict, C::SnapshotNotReady],
+            RefusalWeight::SnapshotNotReady,
+        ),
+        (&[C::NodeFault, C::SnapshotNotReady], RefusalWeight::Fault),
+        (&[C::NodeFault, C::NodeBusy], RefusalWeight::Ordinary),
+        (
+            &[C::SnapshotNotReady, C::CapacityUnavailable],
+            RefusalWeight::Ordinary,
+        ),
+        (
+            &[C::SenderMismatch, C::NodeInfeasible],
+            RefusalWeight::Ordinary,
+        ),
+    ] {
+        assert_eq!(heaviest(codes), Some(weight), "{codes:?}");
+    }
 }
 
 #[test]

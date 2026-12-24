@@ -5,6 +5,7 @@
 
 use agentrun_fact_wire::FACT_PLANE;
 use agentrun_fact_wire::convert::wire_resource_vector;
+use agentrun_fact_wire::limits;
 use agentrun_fact_wire::node::v1 as facts;
 use agentrun_internal_api::models as internal;
 use agentrun_node::Engine;
@@ -33,13 +34,13 @@ pub(crate) fn capabilities<D: Driver + 'static>(
 }
 
 /// The CPU templates the node's guests run under: the configured one or the pinned template as
-/// the current, and every template the driver qualified at the engine's start. The driver is
-/// not asked again: it qualifies the node's catalog once, and asking it with none would put
+/// the current, and the templates the driver qualified at the engine's start, as many as a node
+/// may state. The driver is not asked again: it qualifies the node's catalog once, and asking it with none would put
 /// the node back on its derived template.
 pub(crate) fn cpu_templates<D: Driver + 'static>(
     engine: &Engine<D>,
     settings: &NodeApiSettings,
-) -> Option<(String, Vec<String>)> {
+) -> (String, Vec<String>) {
     let set = engine.cpu_templates();
     let current = if settings.cpu_template.is_empty() {
         set.pinned.to_string()
@@ -54,7 +55,8 @@ pub(crate) fn cpu_templates<D: Driver + 'static>(
         .collect();
     qualified.sort();
     qualified.dedup();
-    Some((current, qualified))
+    qualified.truncate(limits::CPU_TEMPLATES);
+    (current, qualified)
 }
 
 /// The restore format the node writes and reads, as its family and revision.
@@ -210,6 +212,7 @@ pub(crate) fn inventory<D: Driver + 'static>(
         u32::try_from(settings.beat_interval.as_secs().max(1)).unwrap_or(u32::MAX);
     let format = restore_format(engine);
     let sources = sources(settings, serves);
+    let (current_template, qualified_templates) = cpu_templates(engine, settings);
     Ok(facts::NodeInventory {
         version: Some(FACT_PLANE),
         node_id: identity.node_id().to_string(),
@@ -221,11 +224,9 @@ pub(crate) fn inventory<D: Driver + 'static>(
         allocatable: Some(wire_resource_vector(&allocatable)),
         capabilities: capabilities(engine, settings),
         beat_interval_secs,
-        cpu: cpu_templates(engine, settings).map(|(current_template, qualified_templates)| {
-            facts::NodeCpu {
-                current_template,
-                qualified_templates,
-            }
+        cpu: Some(facts::NodeCpu {
+            current_template,
+            qualified_templates,
         }),
         restore_formats: vec![facts::RestoreFormat {
             family: format.family,

@@ -7,6 +7,9 @@ use agentrun_identity::IdentityError;
 use agentrun_scheduling::SchedulingError;
 use snafu::{Location, Snafu};
 
+use crate::consumer::GAP_BEATS;
+use crate::state::Gap;
+
 /// Why a peer's message is refused.
 #[stack_trace_debug]
 #[derive(Snafu)]
@@ -66,6 +69,13 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("the node sent no full report within {GAP_BEATS} beats of a gap ({why})"))]
+    NoFullReport {
+        why: Gap,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("the {what} belongs to another node or incarnation"))]
     Fenced {
         what: &'static str,
@@ -80,7 +90,8 @@ impl ErrorExt for Error {
             Error::NoVersion { .. }
             | Error::Malformed { .. }
             | Error::Decode { .. }
-            | Error::Inflate { .. } => StatusCode::Internal(InternalCode::InvalidRequest),
+            | Error::Inflate { .. }
+            | Error::NoFullReport { .. } => StatusCode::Internal(InternalCode::InvalidRequest),
             Error::OtherMajor { .. } => StatusCode::Internal(InternalCode::WireMismatch),
             Error::Identity { source, .. } => source.status_code(),
             Error::Scheduling { source, .. } => source.status_code(),

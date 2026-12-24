@@ -91,7 +91,7 @@ async fn cell(nodes: &[(&str, u64)], settings: PlacementSettings) -> Cell {
         },
     )
     .unwrap();
-    worker.supervise_now().await;
+    worker.supervise_now();
     let expected = nodes.len();
     eventually(|| worker.connected().len() == expected && worker.is_ready()).await;
     Cell {
@@ -468,10 +468,63 @@ async fn callers_that_leave_at_any_moment_leave_no_sandbox_nobody_ends() {
 async fn a_node_that_leaves_the_membership_is_detached() {
     let cell = cell(&[("node-a", 0), ("node-b", 0)], settings()).await;
     cell.membership.set(&[cell.nodes[1].key()]);
-    cell.worker.supervise_now().await;
+    cell.worker.supervise_now();
     eventually(|| cell.worker.connected() == vec![cell.nodes[1].key()]).await;
     let placed = cell.worker.place(request(1, 64)).await.unwrap();
     assert_eq!(placed.node, cell.nodes[1].key());
+}
+
+#[tokio::test]
+async fn a_replica_that_starts_dials_a_bounded_number_at_once_and_the_unreachable_seldom() {
+    let dialer = FakeDialer::default();
+    let membership = Arc::new(FakeMembership::default());
+    let nodes: Vec<FakeNode> = (0..200)
+        .map(|n| FakeNode::new(&format!("node-{n}"), 0))
+        .collect();
+    // Half of them are there.
+    let (there, away) = nodes.split_at(100);
+    for node in there {
+        dialer.add(node);
+    }
+    membership.set(&nodes.iter().map(FakeNode::key).collect::<Vec<_>>());
+    let mut config = WorkerConfig::new(scheduler(), DomainId::default_domain());
+    config.supervise_every = Duration::from_millis(20);
+    let (dials, most_open) = (Arc::clone(&dialer.dials), Arc::clone(&dialer.most_open));
+    let worker = PlacementWorker::start(
+        config,
+        WorkerParts {
+            dialer,
+            keyring: Arc::new(NodeTokens),
+            membership,
+            clock: clock(),
+            strays: None,
+        },
+    )
+    .unwrap();
+    eventually(|| worker.connected().len() == there.len()).await;
+    // The supervisor looks many times more within the first pause of a node that is away.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let dials = dials.lock();
+    let of = |node: &FakeNode| dials.iter().filter(|key| **key == node.key()).count();
+    assert!(there.iter().all(|node| of(node) == 1));
+    assert!(away.iter().all(|node| (1..=2).contains(&of(node))));
+    let most = most_open.load(std::sync::atomic::Ordering::Relaxed);
+    assert!((2..=64).contains(&most), "{most} dials at once");
+}
+
+#[tokio::test]
+async fn a_node_that_leaves_hears_that_the_create_it_took_goes_on_elsewhere() {
+    let cell = Arc::new(cell(&[("node-a", 0)], settings()).await);
+    cell.nodes[0].on_create(OnCreate::CreatingThenReady(Duration::from_secs(60)));
+    let placing = Arc::clone(&cell);
+    let placed = tokio::spawn(async move { placing.worker.place(request(1, 64)).await });
+    eventually(|| cell.nodes[0].seen(|seen| !seen.try_creates.is_empty())).await;
+    cell.membership.set(&[]);
+    cell.worker.supervise_now();
+    // Its channel is closed by the time the engine gives the attempt up.
+    eventually(|| cell.worker.connected().is_empty()).await;
+    eventually(|| cell.nodes[0].seen(|seen| !seen.cancels.is_empty())).await;
+    placed.abort();
 }
 
 #[tokio::test]

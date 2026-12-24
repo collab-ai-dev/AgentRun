@@ -441,6 +441,11 @@ impl Simulation {
                 NodeOut::Offer { scheduler, offer } => {
                     self.push_to(n, scheduler, NodePush::Offer(Box::new(offer)));
                 }
+                NodeOut::TicketQueued {
+                    scheduler,
+                    operation,
+                    ticket,
+                } => self.push_to(n, scheduler, NodePush::TicketQueued(operation, ticket)),
                 NodeOut::TicketRejected {
                     scheduler,
                     operation,
@@ -1161,6 +1166,9 @@ impl Simulation {
                     self.channel_send(r, key, ChannelMsg::Decline(operation, offer_id));
                 }
             }
+            NodePush::TicketQueued(operation, ticket) => {
+                self.wait_hears(r, operation, WaitEvent::Queued { ticket });
+            }
             NodePush::TicketRejected(operation, rejection) => {
                 self.wait_hears(
                     r,
@@ -1187,13 +1195,14 @@ impl Simulation {
             operation,
             dispatch,
             tickets,
+            trials,
             redeem,
             reprobe_ms,
         } = effect
         else {
             return;
         };
-        let mut wait = OfferWait::new(&tickets);
+        let mut wait = OfferWait::new(&tickets, &trials);
         for ticket in &tickets {
             let node = &ticket.parts().node;
             if !self.channel_send(r, node, ChannelMsg::Ticket(Box::new(ticket.clone()))) {
@@ -1239,14 +1248,20 @@ impl Simulation {
     /// dispatch task does; answers whether anything waits.
     fn wait_hears(&mut self, r: usize, operation: OperationId, event: WaitEvent) -> bool {
         let now = self.clock.now();
-        let Some(c) = self.replicas[r]
+        let replica = &mut self.replicas[r];
+        let Some(c) = replica
             .collections
             .get_mut(&operation)
             .filter(|c| c.redeeming.is_none())
         else {
             return false;
         };
-        match c.wait.on(event, now) {
+        let trial = c.wait.trial_ended(&event);
+        let step = c.wait.on(event, now);
+        if trial.is_some_and(|trial| replica.end_trial(&trial, now)) {
+            self.wake(r);
+        }
+        match step {
             WaitStep::Wait => {}
             WaitStep::Decline { offer, end } => {
                 self.channel_send(

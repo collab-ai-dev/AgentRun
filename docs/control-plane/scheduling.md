@@ -33,8 +33,15 @@ A pause to the disk alone resumes by a boot, which reads no VMM state, so it run
 
 Every replica runs one placement engine with its fairness and one scheduler worker for its domain. Once a second the supervisor reads the admitted nodes
 from the view, hands that exact `(node_id, incarnation)` set to the engine as membership, detaches a node that left or changed its address, dials a
+<<<<<<< mine
+placement channel to each admitted node not attached (with a rising stream epoch and the node's control token), and sets readiness (one admitted node
+with a fresh report). At most 64 dials are open at once, in an order of each replica's own, the nodes no dial failed for first; a node that cannot be reached is dialled again after 1 s,
+doubled to 30 s, a quarter to either side, and at once when its incarnation or address changes. Its first failure and each change of the reason are logged, the others counted. The channel and its
+frames are [contracts/placement.md](../contracts/placement.md). **A node is live for three promised beats after
+=======
 placement channel to each admitted node not attached whose pause has passed ([facts.md](facts.md#who-dials-whom); with a rising stream epoch and the node's control
 token), and sets readiness (one admitted node with a fresh report). The channel and its frames are [contracts/placement.md](../contracts/placement.md). **A node is live for three promised beats after
+>>>>>>> theirs
 its channel last delivered a frame of any kind**, whatever the engine has applied.
 
 ## Create flow
@@ -69,15 +76,20 @@ against the loads the engine last told and what came in since, under a lock held
 
 The channel's reader, one a node, checks each report and folds it into the node's one **slot**, which holds the newest whole state; it stamps the node as heard without any lock, so a round of any
 length loses no node that spoke meanwhile. A **fact applier** moves the slots into the node view, which it shares with the engine under a lock taken for one node at a time: an idle replica applies a state at
-once; a busy one rests after each batch of 128 for as long as the batch took, at most 10 ms. Per slot it puts the facts into the view, ends the in-flight claims the report reached (after the view
-holds the report, so a reader counts a create twice for a moment and never misses one) and puts warm stock on the take board. A create its node settled goes to the engine at once and waits for no state.
+once; a busy one rests after each batch of 128 for as long as the batch took, at most 10 ms. Per slot it puts the facts into the view and puts warm stock on the take board. The next round ends the in-flight claims the report reached: after the view
+holds the report, so a reader counts a create twice for a moment and never misses one. A create its node settled goes to the engine at once and waits for no state.
 
 The engine runs one turn at a time, a plain function that waits for nothing: apply answers and dispatch results (bounded), take what came in at the door, then,
 where a tick or an arrival woke it, one admission round. Answers come first so a replica learns what its own earlier work did before it admits. A round waits
 while too many results wait for the engine (only the engine drains them, so no node can hold the gate closed). Readiness closes when the engine has not turned
-for 50 round intervals or the applier ended. Bounds per turn: 8,192 answers and dispatch results; a round waits while more than
+for 50 round intervals. It closes as well when the engine, the supervisor or the applier ended, by a panic or not: the replica's process then stops, because none of them can start again in place.
+Bounds per turn: 8,192 answers and dispatch results; a round waits while more than
 8,192 results wait for the engine; the fairness pass examines at most 4,096 newly queued operations
-(`queue_load_limit`); each node's connection mailbox holds 1,024 messages.
+(`queue_load_limit`).
+
+**A node that reads slowly costs tickets, and no channel.** Two queues lie before each channel, of 1,024 places each: the tickets, and before them the cancels of tickets and the declines of offers, which give room back. A frame is
+made and numbered as it leaves, so one that finds no place leaves no gap. A replica has at most 128 tickets out at one node, as many as a node queues for it at the default. A ticket past either bound is not sent:
+the create waits at its other nodes, or returns to the queue. A lost decline costs the node the rest of the offer's time.
 
 **An operation's states.** `queued`, `admitted`, `dispatching`, `waiting_node`, `offered`, `committing`, `indeterminate`,
 `ready`, `released`, `cancelled`, `failed`. The legal moves, which every compare-and-set checks:
@@ -198,7 +210,9 @@ fairness, quota and headroom. Without this, creates that a lost node had left we
 
 With no feasible node the operation ends `unsupported`, or is requeued when no active node is in view or a node withdrew the needed backend while its remote process is down;
 with a feasible node whose trial is out it waits as `awaiting_trial`; when every feasible node was tried it ends unplaced: `outcome_ambiguous` when an attempt may be
-unanswered, `host_faults` when an admitted attempt failed or every refusal was a fault, `snapshot_not_ready` or `internal` when the refusals say so, else `no_capacity`.
+unanswered, `host_faults` when an admitted attempt failed, else by the **heaviest refusal** it met: an ordinary one (no room, busy, draining, unfit) makes it `no_capacity`, a fault `host_faults`,
+a snapshot that is not ready `snapshot_not_ready`, and one that read the create as another sender's or another request's `internal`. So one full node among nodes that lack the snapshot leaves the
+create to be tried again.
 
 ### The sample
 
@@ -279,6 +293,11 @@ at least 2 while a busy hold lasts.
 | A take: taken | Success | The node |
 | A take: outcome unknown, destroyed, or `node_fault` | Fault | The node |
 | A take: `node_busy` | Busy, retry-after 1,000 ms | The node |
+| A create refused `request_deadline_exceeded` while more than `clock_skew_allowance_ms` is left by the replica's clock | Fault | The node |
+| A refused ticket, with any code | Nothing | — |
+
+A ticket starts nothing, so its refusal says nothing of how starts go at the node. A node refuses the tickets of a tenant that holds its share of the ticket places there, and weighing that would
+close the node to the tenants the bound protects. What a refused ticket says of the create and its shape is kept all the same (**Refusal memory**).
 
 **The board.** One a replica, shared by its scheduler, takes and artifact planner: 64 cache-padded shards by a hash of the node
 ID, and an atomic count of entries, so a healthy cell answers every band, gate and trial query with one load. An entry holds the
@@ -298,7 +317,7 @@ last and its busy hold is over, and **shut** otherwise: a shut node counts as fe
 whose feasible nodes are all shut waits (`awaiting_trial`) for a trial to end. A direct attempt walks the immediate nodes best
 first and takes the first not tripped, or the trial of a tripped one (skipping a node whose trial another create holds);
 tickets do the same up to their fan-out. A trial is held until its create's answer is weighed (a ticket's, until the node
-answers the enqueue), and dropping it wakes the operations awaiting a trial. A subject score never trips or gates.
+answers the enqueue: what it asks is whether the node answers, not whether it has room), and dropping it wakes the operations awaiting a trial. A subject score never trips or gates.
 
 **Refusal memory.** Each node in the view keeps three maps, cleared whole by every inventory the view applies for the node (a
 new channel's included): refusals of a shape digest (`capacity_unavailable`, `static_infeasible`, `catalog_incompatible`),
@@ -373,17 +392,20 @@ An operation keeps a ledger of attempts (node, `not_after`, admission knowledge:
 
 A refusal `invalid_request` is final: it fails the create with `400 invalid_request`, whose message names the refusal's code and detail. `duplicate_conflict` and `sender_mismatch`
 say that the node read the create as another request or another sender's, which is a defect of the replica and not of the caller: the create leaves the node out and queues again, and
-ends `internal` when every refusal it met was one of these. A create's later settlement and a query's answer are read in the phase its attempt was sent in. Each create's end is logged
+ends `internal` when every refusal it met was one of these. A node that refuses a create `request_deadline_exceeded` or `create_cancelled` ends nothing either:
+this replica's clock and this create's caller decide when it is over, so the node is left out like any other that refused. A create's later settlement and a query's answer are read in the phase its attempt was sent in. Each create's end is logged
 at `debug` where the cell runs: the operation, its node or why none took it, and its attempt count; the counters of
 [operations/metrics.md](../operations/metrics.md#control-plane) carry the rates.
 
 An attempt is **open** from its call's lost answer, or from the node's `creating`, until its end is known. An open attempt ends by its node's word, by the loss of its node, or at the
 request deadline plus `clock_skew_allowance_ms` (1,000), where the create ends `outcome_ambiguous` with a cancel queued at its node.
 
-**A node is lost for an attempt** when it was silent for `node_silent_beats` (3) beats since its last frame and the direct way to it failed too: its channel ended and no dial brought it back, or a
-`QueryOperation` sent since that frame got no answer. Neither alone is a loss: silence may be a late beat, and a channel that ended is dialled again within a second. The rule covers an
+**A node is lost** when it was silent for `node_silent_beats` (3) beats since its last frame and the direct way to it failed too: its channel ended and no dial brought it back, or a create or
+a `QueryOperation` sent since that frame got no answer. Neither alone is a loss: silence may be a late beat, and a channel that ended is dialled again within a second. A channel that opens is no
+frame: a node that takes channels and drops them stays as silent as it was. The rule covers an
 attempt its node accepted as well as one with no answer. A beat is the period the node states in its inventory (`node.heartbeat_interval_secs`, 5 s), so a node is silent after 15 s at the
-default. Loss is judged once per node and round, not once per attempt.
+default. Loss is judged once per node and round, not once per attempt: one question
+without an answer tells of every attempt there.
 
 | The attempt's node | The create |
 |---|---|
@@ -399,7 +421,8 @@ without is a stray sandbox to kill, and its kill ends the attempt. A replica kil
 
 An operation that ended keeps its tenant, deadline, request and attempts for ten minutes, and not its start: a workload of up to 64 KiB is dropped with the create's end.
 
-**A create that ends for want of a node or of time while an attempt of it may have left a sandbox ends `outcome_ambiguous`,** whatever ended it, so the caller looks before it creates again.
+**A create that ends while an attempt of it may have left a sandbox ends `outcome_ambiguous`,** whatever ended it (a guest that failed at the next node, the tenant's limit, a request no node runs, the
+deadline, the caller), so the caller looks before it creates again and its quota charge stays.
 An attempt leaves that doubt when its node refuses, fails or cancels it for certain. The engine ends every operation by its own deadline, also where its caller's word was lost, and a caller
 whose time ended is answered by the engine, with the attempts that may have left something.
 

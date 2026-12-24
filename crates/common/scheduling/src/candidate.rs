@@ -8,6 +8,7 @@ use agentrun_identity::{NodeId, OperationId};
 
 use crate::fault::FaultBand;
 use crate::node::PressureLevel;
+use crate::refusal::RejectionCode;
 use crate::value::NodeKey;
 
 /// How many nodes the sample walks to that can host the create now before it stops.
@@ -182,27 +183,58 @@ pub struct AttemptSummary {
     pub unanswered: bool,
     /// An admitted attempt failed.
     pub admitted_failed: bool,
-    /// Every refusal was a fault.
-    pub all_refusals_faults: bool,
-    /// A refusal said the snapshot is not ready.
-    pub snapshot_not_ready: bool,
-    /// A refusal said the node failed internally.
-    pub internal: bool,
+    /// A node failed to read its own store.
+    pub store_failed: bool,
+    /// What its refusals say together: the one that weighs most.
+    pub refused: Option<RefusalWeight>,
+}
+
+/// What a refusal says of the create it refused, lightest first. Of the refusals a create met the
+/// heaviest names its end: one node that was only full may take the create a second later, whatever
+/// the others said.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RefusalWeight {
+    /// The node read the request as another sender's or another request's: this replica's defect,
+    /// not the caller's and no want of room.
+    SenderDefect,
+    /// The snapshot it restores is not ready there.
+    SnapshotNotReady,
+    /// The node failed before it took the create.
+    Fault,
+    /// The node does not take it now, or never will: no room, too busy, draining, unfit.
+    Ordinary,
+}
+
+impl RefusalWeight {
+    /// What a refusal of `code` says. Only a fault is a fault: a node that is busy, with every
+    /// placement worker and queue place taken, refuses for want of room.
+    pub const fn of(code: RejectionCode) -> Self {
+        match code {
+            RejectionCode::DuplicateConflict | RejectionCode::SenderMismatch => {
+                RefusalWeight::SenderDefect
+            }
+            RejectionCode::SnapshotNotReady => RefusalWeight::SnapshotNotReady,
+            RejectionCode::NodeFault => RefusalWeight::Fault,
+            _ => RefusalWeight::Ordinary,
+        }
+    }
 }
 
 impl Unplaced {
     /// The reason a create ends unplaced after `summary`.
     pub const fn of(summary: AttemptSummary) -> Self {
         if summary.unanswered {
-            Unplaced::OutcomeAmbiguous
-        } else if summary.admitted_failed || summary.all_refusals_faults {
-            Unplaced::HostFaults
-        } else if summary.snapshot_not_ready {
-            Unplaced::SnapshotNotReady
-        } else if summary.internal {
-            Unplaced::Internal
-        } else {
-            Unplaced::NoCapacity
+            return Unplaced::OutcomeAmbiguous;
+        }
+        if summary.admitted_failed {
+            return Unplaced::HostFaults;
+        }
+        match summary.refused {
+            Some(RefusalWeight::Fault) => Unplaced::HostFaults,
+            Some(RefusalWeight::SnapshotNotReady) => Unplaced::SnapshotNotReady,
+            _ if summary.store_failed => Unplaced::Internal,
+            Some(RefusalWeight::SenderDefect) => Unplaced::Internal,
+            Some(RefusalWeight::Ordinary) | None => Unplaced::NoCapacity,
         }
     }
 

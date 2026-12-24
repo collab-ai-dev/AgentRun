@@ -197,6 +197,10 @@ fn traits(inventory: &facts::NodeInventory, vitals: &Vitals) -> Result<NodeSnaps
                 })
                 .collect()
         }),
+        holdings_cut: vitals
+            .holdings
+            .as_ref()
+            .is_some_and(|holdings| holdings.cut),
         holdings_revision: vitals
             .holdings
             .as_ref()

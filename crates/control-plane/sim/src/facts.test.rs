@@ -160,7 +160,7 @@ fn a_report_on_another_base_is_a_gap_and_a_full_report_heals_it() {
     let next = reporter.change(&report(&[(tenant(1), 1_024)], &[]), &catalog);
     assert!(matches!(
         consumer.apply(&FactPayload::state(next)).unwrap(),
-        FactEvent::Gap(_)
+        FactEvent::Gap { .. }
     ));
     assert_eq!(
         consumer.state().tenant(&tenant(1)).unwrap(),

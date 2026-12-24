@@ -587,6 +587,7 @@ fn run(view: &mut FedView, model: &mut Model, now: &mut u64, step: &Step) {
                     upserts,
                     removed,
                     digest,
+                    cut: false,
                 }),
                 ..facts::StateReport::default()
             };

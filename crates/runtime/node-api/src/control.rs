@@ -2600,13 +2600,11 @@ async fn template_targets<D: Driver + 'static>(
 /// The class the node lays out pushed startup checkpoints of, and the planes it serves them by.
 fn node_class<D: Driver + 'static>(shared: &Shared<D>) -> crate::startups::NodeClass {
     let settings = &shared.settings;
+    let (current, mut cpu_templates) =
+        crate::facts::inventory::cpu_templates(&shared.engine, settings);
+    cpu_templates.push(current);
     crate::startups::NodeClass {
-        cpu_templates: crate::facts::inventory::cpu_templates(&shared.engine, settings).map(
-            |(current, mut qualified)| {
-                qualified.push(current);
-                qualified
-            },
-        ),
+        cpu_templates: Some(cpu_templates),
         restore_format: crate::facts::inventory::restore_format(&shared.engine),
         agent_wires: settings.agent_wires.clone(),
         origins: settings.origins.clone(),

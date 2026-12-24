@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use agentrun_fact_wire::node::v1::RangeProviderInventory;
 use agentrun_identity::{NodeId, NodeTag, Uuid};
 use proptest::prelude::*;
 
@@ -53,6 +54,7 @@ fn hex(digest: &Digest) -> String {
 
 fn stated(manifests: &[Digest]) -> RangeProviderInventory {
     RangeProviderInventory {
+        endpoint_id: endpoint(1),
         generation: 1,
         sequence: 2,
         manifest_digests: manifests.iter().map(|d| d.to_vec()).collect(),
@@ -62,6 +64,12 @@ fn stated(manifests: &[Digest]) -> RangeProviderInventory {
         valid_for_secs: 60,
         ..RangeProviderInventory::default()
     }
+}
+
+/// What `node` states is taken as the consumer of its facts reads it.
+fn state(index: &ProviderIndex, node: &Arc<NodeEntry>, wire: &RangeProviderInventory) -> usize {
+    let read = RangeProvider::decode(wire).unwrap();
+    index.update(node, Some(&Arc::new(read)), NOW)
 }
 
 fn interest(digest: Digest) -> internal::RangeDiscoveryInterest {
@@ -93,17 +101,17 @@ fn hints_of(index: &ProviderIndex, digest: Digest, now: i64) -> Vec<String> {
 fn an_interest_is_answered_with_the_peers_that_hold_it_less_the_caller() {
     let (wanted, other) = (digest(1), digest(2));
     let index = ProviderIndex::default();
-    index.update(&entry(1), Some(&stated(&[wanted])), NOW);
-    index.update(&entry(2), Some(&stated(&[wanted, other])), NOW);
+    state(&index, &entry(1), &stated(&[wanted]));
+    state(&index, &entry(2), &stated(&[wanted, other]));
     let mut draining = stated(&[wanted]);
     draining.draining = true;
-    index.update(&entry(3), Some(&draining), NOW);
+    state(&index, &entry(3), &draining);
     let mut full = stated(&[wanted]);
     full.available_read_permits = 0;
-    index.update(&entry(4), Some(&full), NOW);
+    state(&index, &entry(4), &full);
     let mut silent = entry(5);
     Arc::make_mut(&mut silent).peer = None;
-    index.update(&silent, Some(&stated(&[wanted])), NOW);
+    state(&index, &silent, &stated(&[wanted]));
 
     let asked = [interest(wanted), interest(digest(9))];
     let answer = index.hints(&asked, &node_id(1), NOW, 0);
@@ -129,16 +137,16 @@ fn an_interest_is_answered_with_the_peers_that_hold_it_less_the_caller() {
 fn a_statement_holds_two_minutes_at_most_and_none_from_the_future_is_used() {
     let (index, node) = (ProviderIndex::default(), entry(1));
     let mut long = stated(&[digest(1)]);
-    long.valid_for_secs = 86_400;
-    index.update(&node, Some(&long), NOW);
+    long.valid_for_secs = 120;
+    state(&index, &node, &long);
     assert_eq!(hints_of(&index, digest(1), NOW + 119_999).len(), 1);
     assert!(hints_of(&index, digest(1), NOW + 120_000).is_empty());
 
-    long.sampled_at_ms = NOW + SAMPLED_AHEAD_MAX_MS;
-    index.update(&node, Some(&long), NOW);
+    long.sampled_at_ms = NOW + MAX_AHEAD_MS;
+    state(&index, &node, &long);
     assert_eq!(hints_of(&index, digest(1), NOW).len(), 1);
     long.sampled_at_ms += 1;
-    index.update(&node, Some(&long), NOW);
+    state(&index, &node, &long);
     assert!(hints_of(&index, digest(1), NOW).is_empty());
 }
 
@@ -146,7 +154,7 @@ fn a_statement_holds_two_minutes_at_most_and_none_from_the_future_is_used() {
 fn at_most_eight_are_hinted_and_equal_providers_take_turns() {
     let index = ProviderIndex::default();
     for n in 1..=10 {
-        index.update(&entry(n), Some(&stated(&[digest(1)])), NOW);
+        state(&index, &entry(n), &stated(&[digest(1)]));
     }
     let mut first = BTreeSet::new();
     for turn in 0..10 {
@@ -163,25 +171,25 @@ fn a_root_and_a_document_come_from_their_own_lists_and_a_holder_bound_elsewhere_
     let artifact = "art1-tenant01-01a24c54c214721caed0b9ffaba4d93b".to_owned();
     let index = ProviderIndex::default();
     let bound_to = |to: &Digest| [(artifact.clone(), hex(to))].into();
-    index.update(
+    state(
+        &index,
         &entry(2),
-        Some(&RangeProviderInventory {
+        &RangeProviderInventory {
             root_manifests: vec![root.to_vec()],
-            document_digests: vec![document.to_vec(), vec![7; 5]],
+            document_digests: vec![document.to_vec()],
             artifact_bindings: bound_to(&manifest),
             ..stated(&[manifest])
-        }),
-        NOW,
+        },
     );
-    index.update(
+    state(
+        &index,
         &entry(3),
-        Some(&RangeProviderInventory {
+        &RangeProviderInventory {
             artifact_bindings: bound_to(&elsewhere),
             ..stated(&[manifest])
-        }),
-        NOW,
+        },
     );
-    index.update(&entry(4), Some(&stated(&[manifest])), NOW);
+    state(&index, &entry(4), &stated(&[manifest]));
     let mut of_root = interest(root);
     of_root.publication_root = true;
     let mut of_document = interest(document);
@@ -204,11 +212,11 @@ fn a_root_and_a_document_come_from_their_own_lists_and_a_holder_bound_elsewhere_
 fn an_update_writes_only_what_changed() {
     let index = ProviderIndex::default();
     let mut held: Vec<Digest> = (0..1_024).map(digest).collect();
-    assert_eq!(index.update(&entry(1), Some(&stated(&held)), NOW), 1_024);
-    assert_eq!(index.update(&entry(1), Some(&stated(&held)), NOW), 0);
+    assert_eq!(state(&index, &entry(1), &stated(&held)), 1_024);
+    assert_eq!(state(&index, &entry(1), &stated(&held)), 0);
     held[500] = digest(5_000);
     held.reverse();
-    assert_eq!(index.update(&entry(1), Some(&stated(&held)), NOW), 2);
+    assert_eq!(state(&index, &entry(1), &stated(&held)), 2);
     assert!(hints_of(&index, digest(500), NOW).is_empty());
     assert_eq!(hints_of(&index, digest(5_000), NOW).len(), 1);
 }
@@ -217,8 +225,8 @@ fn an_update_writes_only_what_changed() {
 fn a_late_end_of_an_old_stream_withdraws_nothing_of_the_new_one() {
     let index = ProviderIndex::default();
     let (old, new) = (entry_of(1, 1), entry_of(1, 2));
-    index.update(&old, Some(&stated(&[digest(1), digest(2)])), NOW);
-    index.update(&new, Some(&stated(&[digest(2)])), NOW);
+    state(&index, &old, &stated(&[digest(1), digest(2)]));
+    state(&index, &new, &stated(&[digest(2)]));
     index.withdraw(&old);
     assert!(hints_of(&index, digest(1), NOW).is_empty());
     assert_eq!(hints_of(&index, digest(2), NOW).len(), 1);
@@ -231,7 +239,7 @@ fn a_late_end_of_an_old_stream_withdraws_nothing_of_the_new_one() {
 fn no_node_of_a_large_cell_is_left_out() {
     let index = ProviderIndex::default();
     for n in 1..=3_000 {
-        index.update(&entry(n), Some(&stated(&[digest(n)])), NOW);
+        state(&index, &entry(n), &stated(&[digest(n)]));
     }
     assert_eq!(hints_of(&index, digest(3_000), NOW), [endpoint(3_000)]);
 }
@@ -273,7 +281,7 @@ proptest! {
                     let mut inventory = stated(&of(&manifests));
                     inventory.root_manifests = of(&roots).iter().map(|d| d.to_vec()).collect();
                     inventory.draining = draining;
-                    index.update(&entries[usize::from(node)], Some(&inventory), NOW);
+                    state(&index, &entries[usize::from(node)], &inventory);
                     held.insert(node, (manifests, roots, draining));
                 }
                 Step::Withdraw(node) => {

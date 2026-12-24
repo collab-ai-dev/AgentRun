@@ -91,6 +91,16 @@ pub enum FactPlane {
     Placement,
 }
 
+/// What a state report holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "kind")]
+pub enum ReportKind {
+    /// The whole state.
+    Full,
+    /// What changed since the report before.
+    Change,
+}
+
 /// Whether a write of a sandbox's row changed what the roster shows of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "visible")]
@@ -318,6 +328,19 @@ pub const HANDOFF_PHASE_EDGES: [f64; 12] = [
     0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0, 20.0, 60.0,
 ];
 
+/// 9 edges from 256 bytes to the frame bound of 4 MiB.
+pub const REPORT_BYTES_EDGES: [f64; 9] = [
+    256.0,
+    1_024.0,
+    4_096.0,
+    16_384.0,
+    65_536.0,
+    262_144.0,
+    1_048_576.0,
+    2_097_152.0,
+    4_194_304.0,
+];
+
 /// 14 edges from 10 µs to 10 s.
 pub const LANE_WAIT_EDGES: [f64; 14] = [
     0.000_01, 0.000_025, 0.000_05, 0.000_1, 0.000_25, 0.000_5, 0.001, 0.002_5, 0.01, 0.05, 0.25,
@@ -344,6 +367,9 @@ pub struct EngineMetrics {
     /// Times a stream had given every tenant or warm key number it has and began its
     /// dictionaries again with a full message.
     pub stream_dictionary_restarts_total: Counter<FactPlane, { FactPlane::CARDINALITY }>,
+    /// The size of each state report before it is deflated.
+    #[metric(buckets = REPORT_BYTES_EDGES)]
+    pub stream_report_bytes: Histogram<9, ReportKind, { ReportKind::CARDINALITY }>,
     /// Creates the node refused, by code: placed ones, and those of its own routes.
     pub create_refusals_total: Counter<CreateRefusal, { CreateRefusal::CARDINALITY }>,
     /// The restore gate's bound.

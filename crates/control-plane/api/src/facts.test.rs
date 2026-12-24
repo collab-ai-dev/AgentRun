@@ -313,6 +313,7 @@ async fn what_a_node_serves_its_peers_is_known_while_its_stream_is_open() {
     let mut report = test_support::full_report(1, 2, &[], &[]);
     report.range_provider = Some(agentrun_fact_wire::node::v1::RangeProviderSection {
         inventory: Some(agentrun_fact_wire::node::v1::RangeProviderInventory {
+            endpoint_id: "e".repeat(64),
             generation: 1,
             sequence: 1,
             manifest_digests: vec![vec![7; 32]],

@@ -461,6 +461,7 @@ dependencies = [
 name = "agentrun-cp-placement"
 version = "0.1.0"
 dependencies = [
+ "agentrun-domain",
  "agentrun-error",
  "agentrun-fact-wire",
  "agentrun-identity",

@@ -194,6 +194,8 @@ pub struct NodeSnapshot {
     pub mounts_held: Vec<u32>,
     /// The templates it holds, by reference; `None` until it publishes its holdings.
     pub holdings: Option<SharedMap<Arc<str>, Holding>>,
+    /// It holds more templates than it may name: one it does not name may be held.
+    pub holdings_cut: bool,
     /// Its holdings revision.
     pub holdings_revision: u64,
     /// The memory images it holds decoded, and whether each is mapped.
@@ -232,6 +234,7 @@ impl NodeSnapshot {
             free_disk_mib: None,
             mounts_held: Vec::new(),
             holdings: None,
+            holdings_cut: false,
             holdings_revision: 0,
             images: Arc::default(),
             capacity_revision: 0,
@@ -548,8 +551,9 @@ fn unmet<'a>(
         return Some(Unmet::RestoreFormat(saved));
     }
     if constraints.template.is_some()
-        && let (Some(holdings), Some(key)) =
-            (node.and_then(|node| node.holdings.as_ref()), template_key)
+        && let (Some(node), Some(key)) = (node, template_key)
+        && let Some(holdings) = &node.holdings
+        && !node.holdings_cut
         && !holdings.contains_key(key)
     {
         return Some(Unmet::Template(key));

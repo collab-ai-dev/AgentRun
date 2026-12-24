@@ -1,3 +1,15 @@
+<<<<<<< mine
+use super::*;
+use crate::testkit;
+
+fn targets(names: impl IntoIterator<Item = usize>) -> Vec<NodeTarget> {
+    names.into_iter().map(|n| target(n, 1, "a")).collect()
+}
+
+fn target(n: usize, incarnation: u8, address: &str) -> NodeTarget {
+    NodeTarget {
+        key: testkit::key(&format!("node-{n}"), incarnation),
+=======
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -9,10 +21,96 @@ const TICK: Duration = Duration::from_secs(1);
 fn target(n: usize, address: &str) -> NodeTarget {
     NodeTarget {
         key: testkit::key(&format!("node-{n}"), 1),
+>>>>>>> theirs
         address: address.to_owned(),
     }
 }
 
+<<<<<<< mine
+fn names(targets: &[NodeTarget]) -> BTreeSet<NodeKey> {
+    targets.iter().map(|target| target.key.clone()).collect()
+}
+
+#[test]
+fn a_node_that_cannot_be_reached_is_dialled_at_a_pause_that_grows() {
+    let mut dials = Dials::default();
+    let start = Instant::now();
+    // The supervisor looks once a second for five minutes; the node never answers.
+    let mut dialled = Vec::new();
+    for second in 0..300 {
+        let now = start + Duration::from_secs(second);
+        for due in dials.take(targets([1]), now) {
+            dialled.push(second);
+            dials.failed(&due, "refused".to_owned(), now);
+        }
+    }
+    let pauses: Vec<u64> = dialled.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    assert!((1..=2).contains(&pauses[0]), "{pauses:?}");
+    // Thirty seconds, a quarter to either side.
+    assert!(
+        pauses[6..].iter().all(|pause| (22..=39).contains(pause)),
+        "{pauses:?}"
+    );
+    assert!(dialled.len() < 20, "{dialled:?}");
+}
+
+#[test]
+fn another_address_and_another_incarnation_are_dialled_at_once() {
+    let now = Instant::now();
+    for moved in [target(1, 1, "b"), target(1, 2, "a")] {
+        let mut dials = Dials::default();
+        for _ in 0..8 {
+            dials.failed(&target(1, 1, "a"), "refused".to_owned(), now);
+        }
+        assert!(dials.take(targets([1]), now).is_empty());
+        assert_eq!(dials.take(vec![moved.clone()], now), [moved]);
+        assert!(dials.failed.is_empty(), "nothing is kept of what is gone");
+    }
+}
+
+#[test]
+fn a_dial_under_way_is_not_begun_again_and_one_that_ended_is() {
+    let mut dials = Dials::default();
+    let now = Instant::now();
+    let due = dials.take(targets(0..3), now);
+    assert_eq!(names(&due), names(&targets(0..3)));
+    assert!(dials.take(targets(0..3), now).is_empty());
+    // Its channel opened and ended since.
+    dials.opened(&due[0]);
+    assert_eq!(dials.take(targets(0..3), now), [due[0].clone()]);
+}
+
+#[test]
+fn a_failure_is_news_once_for_each_reason() {
+    let mut dials = Dials::default();
+    let (node, now) = (target(1, 1, "a"), Instant::now());
+    let mut told = |why: &str| dials.failed(&node, why.to_owned(), now);
+    assert!(told("refused"));
+    assert!(!told("refused"));
+    assert!(told("no answer"));
+    assert!(!told("no answer"));
+    dials.opened(&node);
+    assert!(dials.failed(&node, "no answer".to_owned(), now));
+}
+
+#[test]
+fn replicas_meet_the_nodes_in_their_own_orders_and_the_failed_ones_last() {
+    let now = Instant::now();
+    let (mut one, mut other) = (Dials::default(), Dials::default());
+    let (first, second) = (
+        one.take(targets(0..100), now),
+        other.take(targets(0..100), now),
+    );
+    assert_eq!(names(&first), names(&second));
+    assert_ne!(first, second);
+
+    let mut dials = Dials::default();
+    for n in 0..50 {
+        dials.failed(&target(n, 1, "a"), "refused".to_owned(), now);
+    }
+    let later = dials.take(targets(0..100), now + Duration::from_secs(2));
+    assert_eq!(names(&later[..50]), names(&targets(50..100)));
+=======
 fn targets(count: usize) -> Vec<NodeTarget> {
     (0..count).map(|n| target(n, "a:1")).collect()
 }
@@ -109,4 +207,5 @@ async fn a_replica_that_starts_dials_64_nodes_at_a_time_over_a_second() {
         task.await.unwrap();
     }
     assert_eq!(most.load(Ordering::SeqCst), AT_ONCE);
+>>>>>>> theirs
 }

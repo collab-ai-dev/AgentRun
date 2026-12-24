@@ -334,18 +334,18 @@ fn a_tripped_node_takes_one_trial_a_second_and_a_create_waits_for_it() {
             told => panic!("{told:?}"),
         }
     };
-    assert_eq!(trial(1, NOW), Some(true));
+    let first = trial(1, NOW).flatten().expect("the node's trial");
     assert_eq!(trial(2, NOW), None);
     // The trial ended and told nothing: the next is due a second after it was taken.
-    rig.board.end_trial(&at, NOW.plus(10));
+    rig.board.end_trial(&first, NOW.plus(10));
     assert_eq!(trial(2, NOW.plus(999)), None);
-    assert_eq!(trial(2, NOW.plus(1_000)), Some(true));
+    let second = trial(2, NOW.plus(1_000)).flatten().expect("the next one");
     // It served: the node is open to all.
     rig.board
         .weigh(&at, Answer::Accepted, &[], 0, NOW.plus(1_020));
-    rig.board.end_trial(&at, NOW.plus(1_020));
-    assert_eq!(trial(3, NOW.plus(1_021)), Some(false));
-    assert_eq!(trial(4, NOW.plus(1_021)), Some(false));
+    rig.board.end_trial(&second, NOW.plus(1_020));
+    assert_eq!(trial(3, NOW.plus(1_021)), Some(None));
+    assert_eq!(trial(4, NOW.plus(1_021)), Some(None));
 }
 
 #[test]
@@ -363,7 +363,13 @@ fn a_choice_taken_back_leaves_its_room_and_its_trial_free() {
         panic!("{told:?}");
     };
     assert_eq!(why, Unsent::Requeue(Requeue::NoRoom));
-    assert_eq!(trials, [at]);
+    assert_eq!(
+        trials,
+        [Trial {
+            node: at,
+            taken_at: NOW
+        }]
+    );
 }
 
 /// The node each of 16 creates goes to: one name, whatever the order the tie gives.

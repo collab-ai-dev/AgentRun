@@ -300,6 +300,10 @@ fn a_named_template_filters_only_a_node_that_published_holdings() {
         why(&assess_with(&node, &Context::new(), &demand)),
         Some(Infeasibility::Constraint)
     );
+    // One that holds more than it may name: the template may be among the rest.
+    node.holdings_cut = true;
+    assert!(standing(&assess_with(&node, &Context::new(), &demand)).is_some());
+    node.holdings_cut = false;
     node.holdings.as_mut().unwrap().insert(
         "aaaaaaaa/base@1".into(),
         Holding {

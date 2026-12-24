@@ -29,6 +29,7 @@ pub mod follow;
 mod held;
 pub mod inventory;
 pub mod limits;
+pub mod provider;
 pub mod roster;
 pub mod state;
 #[cfg(any(test, feature = "test-support"))]
@@ -36,7 +37,7 @@ pub mod test_support;
 mod version;
 
 pub use codec::{FactPayload, MAX_FRAME_BYTES, MAX_INFLATED_BYTES, compress, inflate};
-pub use consumer::{FactConsumer, FactEvent, Facts};
+pub use consumer::{FactConsumer, FactEvent, Facts, GAP_BEATS};
 pub use dictionary::{
     Dictionary, TENANT_ORDINALS, TenantDictionary, WARM_KEY_ORDINALS, WarmKeyDictionary,
 };
@@ -44,6 +45,7 @@ pub use digest::{CanonicalRosterEntry, SetDigest};
 pub use error::{Error, Result};
 pub use held::Held;
 pub use inventory::{Catalog, Inventory};
+pub use provider::{RangeProvider, fresh};
 pub use roster::{
     RosterEntry, RosterOutcome, RosterSnapshot, RosterView, STOCK_STATE, gone,
     shows_finished_restore,

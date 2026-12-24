@@ -33,6 +33,8 @@ pub enum NodePush {
     Settled(Box<wire::CreateReply>),
     /// Room offered for a ticket.
     Offer(Box<wire::ReadyOffer>),
+    /// A ticket queued.
+    TicketQueued(OperationId, WaitTicketId),
     /// A ticket refused.
     TicketRejected(OperationId, Box<wire::Rejection>),
     /// A ticket ended.

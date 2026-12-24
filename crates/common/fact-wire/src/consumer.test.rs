@@ -171,9 +171,52 @@ fn a_gap_keeps_the_last_state() {
     let event = consumer
         .accept(&fact(3, facts::node_fact::Payload::State(wrong_base)))
         .unwrap();
-    assert!(matches!(event, FactEvent::Gap(_)));
+    assert!(matches!(event, FactEvent::Gap { first: true, .. }));
     assert!(consumer.is_open());
     assert_eq!(consumer.state().state_seq(), 1);
-    consumer.drop_state();
-    assert!(!consumer.is_open());
+}
+
+/// The reports of a consumer that lost one, as changes at `beats`: what each made of it.
+fn after_a_gap(consumer: &mut FactConsumer, beats: impl IntoIterator<Item = u64>) -> Vec<String> {
+    let events = beats.into_iter().enumerate().map(|(index, beat)| {
+        let seq = consumer.last_sequence.unwrap() + 1;
+        let report = facts::StateReport {
+            state_seq: 10 + index as u64,
+            base_seq: 9 + index as u64,
+            beat_seq: beat,
+            ..facts::StateReport::default()
+        };
+        match consumer.accept(&fact(seq, facts::node_fact::Payload::State(report))) {
+            Ok(FactEvent::Gap { first, .. }) => if first { "asks" } else { "waits" }.to_owned(),
+            Ok(other) => format!("{other:?}"),
+            Err(error) => error.to_string(),
+        }
+    });
+    events.collect()
+}
+
+#[test]
+fn a_node_that_never_sends_the_full_report_is_refused_at_its_third_beat() {
+    let mut consumer = opened(false);
+    let seen = after_a_gap(&mut consumer, [2, 2, 3, 4, 4, 5]);
+    assert_eq!(seen[..5], ["asks", "waits", "waits", "waits", "waits"]);
+    assert_eq!(
+        seen[5],
+        "the node sent no full report within 3 beats of a gap (the base is not the state held)"
+    );
+}
+
+#[test]
+fn a_full_report_in_time_ends_the_wait_and_the_next_gap_is_asked_for_again() {
+    let mut consumer = opened(false);
+    assert_eq!(after_a_gap(&mut consumer, [2, 4]), ["asks", "waits"]);
+    let late = full_report(20, 4, &[], &[]);
+    let event = consumer
+        .accept(&fact(
+            consumer.last_sequence.unwrap() + 1,
+            facts::node_fact::Payload::State(late),
+        ))
+        .unwrap();
+    assert!(matches!(event, FactEvent::State(changes) if changes.full));
+    assert_eq!(after_a_gap(&mut consumer, [5, 7]), ["asks", "waits"]);
 }

@@ -4,9 +4,8 @@
 //!   names; else the stream ends and nothing it said is used. A node leaves its own tag out of its
 //!   roster, so one with a wrong tag would name sandboxes that nobody made.
 //! - No roster comes before the first state report.
-//! - A gap in the state is asked for once, on the same stream. Every report before a full one is
-//!   ignored, and a stream that brings none within three beats ends: its beats arrive, and nothing
-//!   it says is of use.
+//! - A gap in the state is asked for once, on the same stream, and one that no full report closes
+//!   within three beats ends it: its beats arrive, and nothing it says is of use.
 //! - A gap or another digest in the roster ends the stream: a whole roster comes on a new one only.
 //!
 //! The caller dials: it gives the channel, the token and the pause before it calls again.
@@ -21,6 +20,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::FACT_PLANE;
 use crate::consumer::{FactConsumer, FactEvent};
+use crate::error::Error;
 use crate::node::v1 as facts;
 use crate::node::v1::node_facts_client::NodeFactsClient;
 use crate::roster::RosterOutcome;
@@ -187,23 +187,15 @@ where
     let mut consumer = FactConsumer::new(ask.node.clone(), true);
     let mut patience = ask.beat * BEATS;
     let mut heard = Instant::now();
-    let mut behind: Option<Instant> = None;
     let mut reported = false;
     loop {
-        let silent = ask
-            .ends_silent
-            .then(|| (heard + patience, StreamEnd::Silent));
-        let late = behind.map(|since| (since + patience, StreamEnd::Behind));
-        let next = match [silent, late]
-            .into_iter()
-            .flatten()
-            .min_by_key(|(at, _)| *at)
-        {
-            Some((at, end)) => match tokio::time::timeout_at(at, frames.message()).await {
+        let next = if ask.ends_silent {
+            match tokio::time::timeout_at(heard + patience, frames.message()).await {
                 Ok(next) => next,
-                Err(_) => return end,
-            },
-            None => frames.message().await,
+                Err(_) => return StreamEnd::Silent,
+            }
+        } else {
+            frames.message().await
         };
         let fact = match next {
             Ok(Some(fact)) => fact,
@@ -213,6 +205,7 @@ where
         heard = Instant::now();
         let event = match consumer.accept(&fact) {
             Ok(event) => event,
+            Err(Error::NoFullReport { .. }) => return StreamEnd::Behind,
             Err(error) => return StreamEnd::Refused(error.to_string()),
         };
         match &event {
@@ -227,16 +220,10 @@ where
                     patience = Duration::from_millis(inventory.beat_ms) * BEATS;
                 }
             }
-            FactEvent::State(_) => {
-                reported = true;
-                behind = None;
-            }
-            FactEvent::Gap(_) => {
-                if behind.is_none() {
-                    behind = Some(heard);
-                    if !outbound.resync() {
-                        return StreamEnd::Ended;
-                    }
+            FactEvent::State(_) => reported = true,
+            FactEvent::Gap { first, .. } => {
+                if *first && !outbound.resync() {
+                    return StreamEnd::Ended;
                 }
             }
             FactEvent::Roster(_) if !reported => {

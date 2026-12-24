@@ -220,7 +220,7 @@ message TenantOccupancy {
   OccupancyVector held = 2;
 }
 
-message TenantDictEntry { uint32 ordinal = 1; string tenant_id = 2; } // ordinals 0..1023 per connection
+message TenantDictEntry { uint32 ordinal = 1; string tenant_id = 2; } // ordinals 0..65535 per connection
 
 message HostState {
   Pressure pressure = 1;
@@ -261,6 +261,7 @@ message HoldingsSection {
   repeated TemplateHolding upserts = 2;
   repeated string removed = 3; // template references
   uint64 digest = 4;
+  bool cut = 5;                // the node holds more templates than it may state: one it does not name may be held
 }
 
 message TemplateHolding {
@@ -295,7 +296,7 @@ message WarmStockEntry {
 }
 
 message WarmStockRef { uint32 tenant_ordinal = 1; uint32 key_ordinal = 2; }
-message WarmKeyDictEntry { uint32 ordinal = 1; string key = 2; } // ordinals 0..4095 per connection
+message WarmKeyDictEntry { uint32 ordinal = 1; string key = 2; } // ordinals 0..65535 per connection
 
 message DiskState {
   uint64 free_sandbox_bytes = 1;

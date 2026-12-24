@@ -39,6 +39,15 @@ async fn health_and_readiness() {
         cell.call(Method::GET, "/readyz", None, None).await.status,
         StatusCode::SERVICE_UNAVAILABLE
     );
+    // A replica that stops says so whatever its placement step does, and serves on.
+    let cell = Cell::new().await;
+    cell.server.stops();
+    let probe = |path| cell.call(Method::GET, path, None, None);
+    assert_eq!(
+        probe("/readyz").await.status,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(probe("/healthz").await.status, StatusCode::OK);
     let unknown = cell
         .call(Method::GET, "/v1/nothing", Some(TENANT_TOKEN), None)
         .await;
@@ -1663,6 +1672,36 @@ async fn a_toolkit_build_keeps_no_key_and_its_toolkit_mounts_and_exports() {
         json!({"hosts": ["tools.example.com"]}),
     )
     .await;
+    // The allow list names the servers a build reads from; a bucket is none, and nothing is read
+    // without TLS.
+    for (n, (url, endpoint, format)) in [
+        ("http://tools.example.com/kit.tar", None, "tar"),
+        ("https://tools.example.com/kits/", None, "directory"),
+        ("s3://tools.example.com/kit.tar", None, "tar"),
+        (
+            "s3://tools.example.com/kit.tar",
+            Some("https://s3.example.com"),
+            "tar",
+        ),
+        (
+            "https://tools.example.com/kit.tar",
+            Some("https://tools.example.com"),
+            "tar",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut body = source("s3cr3t");
+        body["source"]["url"] = json!(url);
+        body["source"]["endpoint"] = json!(endpoint);
+        body["format"] = json!(format);
+        if endpoint.is_none() {
+            body["source"].as_object_mut().unwrap().remove("endpoint");
+        }
+        let refused = build(body, ["tk-r0", "tk-r1", "tk-r2", "tk-r3", "tk-r4"][n]).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+    }
     let accepted = build(source("s3cr3t"), "tk-1").await;
     assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.body);
     assert_eq!(accepted.body["toolkit"]["state"], "building");

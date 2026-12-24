@@ -15,7 +15,8 @@
 use std::cmp::Ordering;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use agentrun_fact_wire::node::v1::RangeProviderInventory;
+use agentrun_fact_wire::RangeProvider;
+use agentrun_fact_wire::provider::{Digests, MAX_AHEAD_MS};
 use agentrun_identity::NodeId;
 use agentrun_internal_api::models as internal;
 use ahash::AHashMap;
@@ -29,13 +30,6 @@ pub const MAX_HINTS: usize = 8;
 /// The furthest ahead a hint expires.
 pub const MAX_HINT_AHEAD_SECS: i64 = 125;
 
-/// How long a statement is valid at most, whatever it says.
-const VALID_SECS_MAX: u32 = 120;
-
-/// How far ahead of this replica's clock a statement may be sampled: a node whose clock runs ahead
-/// of it by more would be hinted long after it went.
-const SAMPLED_AHEAD_MAX_MS: i64 = 5_000;
-
 type Digest = [u8; 32];
 
 /// What a digest names; each kind has its own list in a statement.
@@ -48,39 +42,36 @@ enum Kind {
 
 const KINDS: [Kind; 3] = [Kind::Manifest, Kind::Root, Kind::Document];
 
-/// What one node states that it holds, each list in order.
-type Lists = [Arc<[Digest]>; 3];
+/// What one node states that it holds.
+type Lists = [Digests; 3];
+
+fn lists(stated: &RangeProvider) -> Lists {
+    [&stated.manifests, &stated.roots, &stated.documents].map(Arc::clone)
+}
 
 /// One node's last statement.
 #[derive(Debug)]
 struct Provider {
     /// The table's entry of the incarnation that stated it.
     entry: Arc<NodeEntry>,
-    lists: Lists,
-    /// The manifest each root it holds binds its artifact to, by artifact.
-    bindings: AHashMap<String, Digest>,
-    read_permits: u32,
-    buffer_bytes: u64,
-    draining: bool,
-    generation: u64,
-    sequence: u64,
-    valid_until_ms: i64,
+    stated: Arc<RangeProvider>,
 }
 
 impl Provider {
     fn serves(&self, caller: &NodeId, now_ms: i64) -> bool {
         self.entry.node_id != *caller
             && self.entry.peer.is_some()
-            && !self.draining
-            && self.read_permits > 0
-            && self.buffer_bytes > 0
-            && self.valid_until_ms > now_ms
+            && !self.stated.draining
+            && self.stated.read_permits > 0
+            && self.stated.buffer_bytes > 0
+            && self.stated.valid_until_ms() > now_ms
     }
 
     /// Whether its root binds `artifact` to another manifest than `digest`: it holds another
     /// publication of it.
     fn bound_elsewhere(&self, artifact: &str, digest: &Digest) -> bool {
-        self.bindings
+        self.stated
+            .bindings
             .get(artifact)
             .is_some_and(|bound| bound != digest)
     }
@@ -88,7 +79,8 @@ impl Provider {
     fn hint(&self, now_ms: i64) -> Option<internal::RangeProviderHint> {
         let peer = self.entry.peer.as_ref()?;
         let expires_ms = self
-            .valid_until_ms
+            .stated
+            .valid_until_ms()
             .min(now_ms.saturating_add(MAX_HINT_AHEAD_SECS * 1000));
         Some(internal::RangeProviderHint {
             identity: internal::ArtifactProviderIdentity {
@@ -96,10 +88,10 @@ impl Provider {
                 endpoint_id: peer.endpoint_id.clone(),
             },
             direct_addresses: peer.direct_addresses.clone(),
-            generation: self.generation.max(1).to_string(),
-            sequence: self.sequence.max(1).to_string(),
-            available_read_permits: u64::from(self.read_permits),
-            available_buffer_bytes: self.buffer_bytes,
+            generation: self.stated.generation.to_string(),
+            sequence: self.stated.sequence.to_string(),
+            available_read_permits: u64::from(self.stated.read_permits),
+            available_buffer_bytes: self.stated.buffer_bytes,
             expires_at_unix_seconds: u64::try_from(expires_ms / 1000).unwrap_or(0),
         })
     }
@@ -148,7 +140,10 @@ impl Index {
         else {
             return;
         };
-        self.post(place, &Change::between(&provider.lists, &Lists::default()));
+        self.post(
+            place,
+            &Change::between(&lists(&provider.stated), &Lists::default()),
+        );
         self.free.push(place);
     }
 }
@@ -190,17 +185,6 @@ impl Change {
     }
 }
 
-/// The digests of `list` in order; one of another length is left out.
-fn digests(list: &[Vec<u8>]) -> Arc<[Digest]> {
-    let mut digests: Vec<Digest> = list
-        .iter()
-        .filter_map(|digest| Digest::try_from(digest.as_slice()).ok())
-        .collect();
-    digests.sort_unstable();
-    digests.dedup();
-    digests.into()
-}
-
 /// Which nodes hold which digests, as the replica's fact streams last heard it.
 #[derive(Debug, Default)]
 pub struct ProviderIndex {
@@ -221,45 +205,29 @@ impl ProviderIndex {
     pub fn update(
         &self,
         entry: &Arc<NodeEntry>,
-        stated: Option<&RangeProviderInventory>,
+        stated: Option<&Arc<RangeProvider>>,
         now_ms: i64,
     ) -> usize {
-        let stated = stated.filter(|inventory| {
-            let ahead = inventory.sampled_at_ms.saturating_sub(now_ms);
-            if ahead > SAMPLED_AHEAD_MAX_MS {
+        // A node whose clock runs ahead by more would be hinted long after it went.
+        let stated = stated.filter(|stated| {
+            let ahead = stated.sampled_at_ms.saturating_sub(now_ms);
+            if ahead > MAX_AHEAD_MS {
                 tracing::warn!(
                     node = %entry.node_id,
                     ahead_ms = ahead,
                     "a node's clock is ahead: no peer is sent to it"
                 );
             }
-            ahead <= SAMPLED_AHEAD_MAX_MS
+            ahead <= MAX_AHEAD_MS
         });
-        let Some(inventory) = stated else {
+        let Some(stated) = stated else {
             self.withdraw(entry);
             return 0;
         };
-        let lists: Lists = [
-            digests(&inventory.manifest_digests),
-            digests(&inventory.root_manifests),
-            digests(&inventory.document_digests),
-        ];
+        let after = lists(stated);
         let provider = Provider {
             entry: Arc::clone(entry),
-            lists: lists.clone(),
-            bindings: inventory
-                .artifact_bindings
-                .iter()
-                .filter_map(|(artifact, manifest)| Some((artifact.clone(), hex32(manifest)?)))
-                .collect(),
-            read_permits: inventory.available_read_permits,
-            buffer_bytes: inventory.available_buffer_bytes,
-            draining: inventory.draining,
-            generation: inventory.generation,
-            sequence: inventory.sequence,
-            valid_until_ms: inventory
-                .sampled_at_ms
-                .saturating_add(i64::from(inventory.valid_for_secs.min(VALID_SECS_MAX)) * 1000),
+            stated: Arc::clone(stated),
         };
         // One stream feeds a node's place, so the lists compared here are those still held below.
         let before: Lists = {
@@ -268,10 +236,10 @@ impl ProviderIndex {
                 .by_node
                 .get(&entry.node_id)
                 .and_then(|place| index.at(*place))
-                .map(|provider| provider.lists.clone())
+                .map(|provider| lists(&provider.stated))
                 .unwrap_or_default()
         };
-        let mut change = Change::between(&before, &lists);
+        let mut change = Change::between(&before, &after);
         let mut index = self.write();
         let place = match index.by_node.get(&entry.node_id) {
             Some(place) => *place,
@@ -287,10 +255,12 @@ impl ProviderIndex {
         let Some(held) = index.providers.get_mut(place as usize) else {
             return 0;
         };
-        let replaced = held.replace(provider).map(|provider| provider.lists);
+        let replaced = held
+            .replace(provider)
+            .map(|provider| lists(&provider.stated));
         let replaced = replaced.unwrap_or_default();
         if !replaced.iter().zip(&before).all(|(a, b)| Arc::ptr_eq(a, b)) {
-            change = Change::between(&replaced, &lists);
+            change = Change::between(&replaced, &after);
         }
         index.post(place, &change);
         change.came.len() + change.left.len()

@@ -26,6 +26,7 @@ use crate::facts::{
     Drain, FactView, NodeIdentity, NodeView, Probe, RosterSandbox, RosterState, WarmHolding,
 };
 use crate::keyring::NodeTokens;
+use crate::metrics::{FactGap, FactStreamEnd, METRICS};
 
 /// How long a stream that ended waits before it is dialled again.
 pub const REDIAL_DELAY: Duration = Duration::from_secs(2);
@@ -122,6 +123,9 @@ impl FactSink for Sink<'_> {
 
     fn frame(&mut self, consumer: &FactConsumer, event: FactEvent, sequence: u64) {
         let now = self.clock.now_ms();
+        if let FactEvent::Gap { why, first: true } = &event {
+            METRICS.fact_stream_gaps_total.with(FactGap::of(*why)).inc();
+        }
         let facts = consumer.facts();
         let roster = matches!(event, FactEvent::Roster(_))
             .then(|| consumer.roster())
@@ -388,7 +392,16 @@ async fn run(dial: Dial, shared: Arc<Mutex<Shared>>, notify: Arc<Notify>) {
             clock: &*dial.clock,
         };
         let end = dial.subscribe(&mut sink).await;
-        tracing::debug!(node = %dial.address, reason = %end, "a fact stream ended");
+        METRICS
+            .fact_stream_ended_total
+            .with(FactStreamEnd::of(&end))
+            .inc();
+        // A frame that is refused is a fault of the node, and every stream of it ends the same.
+        if let StreamEnd::Refused(reason) = &end {
+            tracing::warn!(node = %dial.key, %reason, "a node's fact stream is refused");
+        } else {
+            tracing::debug!(node = %dial.key, reason = %end, "a fact stream ended");
+        }
         {
             // A lost stream drops every fact about the node's condition.
             let mut s = shared.lock();

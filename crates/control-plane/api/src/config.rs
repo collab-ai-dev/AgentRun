@@ -91,6 +91,14 @@ pub struct ApiSection {
     /// quarter of it, and so have the nodes together.
     #[serde(default = "d_body_memory_mib")]
     pub body_memory_mib: usize,
+    /// How long a replica that stops answers `/readyz` with 503 and serves on, before it accepts no
+    /// more connections: longer than its balancer takes to see it.
+    #[serde(default = "d_lame_duck_secs")]
+    pub lame_duck_secs: u64,
+}
+
+fn d_lame_duck_secs() -> u64 {
+    5
 }
 
 fn d_body_memory_mib() -> usize {
@@ -1006,6 +1014,7 @@ impl ServerConfig {
             32,
             65_536,
         )?;
+        bounded("api.lame_duck_secs", self.api.lame_duck_secs, 0, 60)?;
         bounded("api_server.list_deadline_ms", s.list_deadline_ms, 1, 60_000)?;
         bounded(
             "api_server.boot_snapshot_interval_secs",

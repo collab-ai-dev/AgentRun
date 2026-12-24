@@ -688,6 +688,7 @@ impl ApiServer {
             client,
             store,
             placer,
+            stopping: std::sync::atomic::AtomicBool::new(false),
             bodies: Arc::new(BodyMemory::new(config.api.body_memory_mib << 20)),
             registry: parts.registry,
             placement_max_staleness_secs: PLACEMENT_MAX_STALENESS_SECS,
@@ -817,6 +818,14 @@ impl ApiServer {
     /// The registered tenants, by name.
     pub fn tenants(&self) -> BTreeMap<String, TenantId> {
         self.installed.lock().ids.clone()
+    }
+
+    /// The replica stops: `/readyz` says so from here on, and every other request is served as
+    /// before.
+    pub fn stops(&self) {
+        self.state
+            .stopping
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// The whole router: every route, the request edge, and the facade under its prefix.
@@ -1125,6 +1134,11 @@ impl ApiServer {
                 }
                 tokio::time::sleep(pause).await;
             }
+        });
+        let ended = self.state.placer.task_ended();
+        tasks.vital("placement step", async move {
+            let task = ended.await;
+            tracing::error!(task, "the placement step cannot go on");
         });
         let writer = Arc::clone(self.derived.writer());
         tasks.finishing("directory writer", move |stopping| {

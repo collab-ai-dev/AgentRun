@@ -482,7 +482,7 @@ fn tried_and_shut_nodes_end_or_hold_the_create() {
             .board
             .weigh(&shut, Answer::NoAnswer, &[], 0, UnixMs(0));
     }
-    assert!(fixture.board.take_trial(&shut, UnixMs(0)));
+    assert!(fixture.board.take_trial(&shut, UnixMs(0)).is_some());
     assert_eq!(fixture.run(1).selection, Selection::AwaitingTrial);
 }
 

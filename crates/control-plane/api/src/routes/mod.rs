@@ -3,6 +3,7 @@
 //! its prefix.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use agentrun_cp_e2b::{RateDecision, RateHeaders, RateVerdict};
@@ -57,6 +58,8 @@ pub struct Shared {
     pub store: Arc<StoreClient>,
     /// The placement step, for readiness.
     pub placer: Arc<dyn Placer>,
+    /// The replica stops: it is not ready, whatever its placement step says.
+    pub stopping: AtomicBool,
     /// The memory request bodies are read into.
     pub bodies: Arc<BodyMemory>,
     /// The registry the metrics route encodes.
@@ -86,15 +89,14 @@ async fn healthz() -> Response {
 }
 
 async fn readyz(axum::extract::State(state): axum::extract::State<State>) -> Response {
-    if state.placer.is_ready() {
-        (StatusCode::OK, "ready").into_response()
+    let not_ready = if state.stopping.load(Ordering::Acquire) {
+        "the replica stops"
+    } else if state.placer.is_ready() {
+        return (StatusCode::OK, "ready").into_response();
     } else {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "the placement engine cannot run a round",
-        )
-            .into_response()
-    }
+        "the placement engine cannot run a round"
+    };
+    (StatusCode::SERVICE_UNAVAILABLE, not_ready).into_response()
 }
 
 async fn fallback() -> Response {

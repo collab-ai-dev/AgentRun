@@ -198,6 +198,23 @@ impl Simulation {
         for detail in leaks {
             self.violate(ViolationKind::Fairness, detail);
         }
+        // A claim is of an attempt on its way: with none on its way nothing is claimed.
+        let at_rest = self.creates.values().all(|c| {
+            c.answered_at
+                .is_some_and(|at| now.since(at) >= CHARGE_GRACE_MS)
+        });
+        let claimed: Vec<usize> = self
+            .replicas
+            .iter()
+            .filter(|r| r.up && at_rest && !r.claims().is_empty())
+            .map(|r| r.index)
+            .collect();
+        for replica in claimed {
+            self.violate(
+                ViolationKind::Fairness,
+                format!("replica {replica} still holds claims, and no create is on its way"),
+            );
+        }
         // An engine forgets every operation, whatever became of the nodes it asked.
         let mut kept = Vec::new();
         for replica in self.replicas.iter().filter(|r| r.up) {

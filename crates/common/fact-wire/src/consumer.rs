@@ -4,6 +4,11 @@
 //! A consumer decodes nothing before the opening inventory; an inventory of another node or
 //! incarnation is refused, and so is an inventory older than the one held. `sequence` rises
 //! strictly on a fact stream; a frame that does not advance it is refused.
+//!
+//! A gap in the state is asked for once. The state applied last stands meanwhile, and every
+//! report before a full one is ignored; a stream that brings none within [`GAP_BEATS`] of the
+//! node's beats is refused, so no reader decides for long on what a node once was. Beats and not
+//! a clock count: a node that sends none is silent, which its reader watches for by itself.
 
 use std::sync::Arc;
 
@@ -12,10 +17,13 @@ use agentrun_scheduling::NodeKey;
 use snafu::ensure;
 
 use crate::codec::{FactPayload, inflate};
-use crate::error::{FencedSnafu, Result, malformed};
+use crate::error::{FencedSnafu, NoFullReportSnafu, Result, malformed};
 use crate::inventory::Inventory;
 use crate::roster::{RosterOutcome, RosterView};
 use crate::state::{Changes, Dictionaries, Gap, NodeState, ReportOutcome};
+
+/// The beats a node may take to answer a gap with a full report.
+pub const GAP_BEATS: u64 = 3;
 
 /// What a fact did to the consumer.
 #[derive(Clone, Debug, PartialEq)]
@@ -29,8 +37,13 @@ pub enum FactEvent {
     },
     /// A state report was applied.
     State(Changes),
-    /// A state report did not apply: the consumer asks for a full report.
-    Gap(Gap),
+    /// A state report did not apply.
+    Gap {
+        /// Why.
+        why: Gap,
+        /// The consumer asks for a full report now; it has asked already where not.
+        first: bool,
+    },
     /// A roster delta was read.
     Roster(RosterOutcome),
 }
@@ -61,6 +74,8 @@ pub struct FactConsumer {
     dictionaries: Dictionaries,
     roster: Option<RosterView>,
     reads_roster: bool,
+    /// The beat of the first report that did not apply since the last one that did.
+    gap_at: Option<u64>,
 }
 
 impl FactConsumer {
@@ -75,6 +90,7 @@ impl FactConsumer {
             dictionaries: Dictionaries::default(),
             roster: None,
             reads_roster,
+            gap_at: None,
         }
     }
 
@@ -145,8 +161,19 @@ impl FactConsumer {
                     .state
                     .apply(report, &inventory.catalog, &mut self.dictionaries)?
                 {
-                    ReportOutcome::Applied(changes) => Ok(FactEvent::State(changes)),
-                    ReportOutcome::Gap(why) => Ok(FactEvent::Gap(why)),
+                    ReportOutcome::Applied(changes) => {
+                        self.gap_at = None;
+                        Ok(FactEvent::State(changes))
+                    }
+                    ReportOutcome::Gap(why) => {
+                        let first = self.gap_at.is_none();
+                        let since = *self.gap_at.get_or_insert(report.beat_seq);
+                        ensure!(
+                            report.beat_seq.saturating_sub(since) < GAP_BEATS,
+                            NoFullReportSnafu { why }
+                        );
+                        Ok(FactEvent::Gap { why, first })
+                    }
                 }
             }
             FactPayload::Roster(delta) => {
@@ -184,11 +211,6 @@ impl FactConsumer {
         let inventory = Arc::new(inventory);
         self.inventory = Some(Arc::clone(&inventory));
         Ok(FactEvent::Inventory { inventory, opening })
-    }
-
-    /// Drops the state after a gap: the next report must be full.
-    pub fn drop_state(&mut self) {
-        self.state.reset();
     }
 }
 

@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+agentrun-domain.workspace = true
 agentrun-error.workspace = true
 agentrun-fact-wire.workspace = true
 agentrun-identity.workspace = true

@@ -342,6 +342,8 @@ struct Offer {
 struct Scheduler {
     channels: usize,
     tickets: usize,
+    /// Those of its tickets with no live offer.
+    waiting: usize,
     /// When its last channel ended, or its first ticket arrived with none.
     away_since: Option<Instant>,
 }
@@ -355,6 +357,7 @@ struct State {
     /// The host memory the live offers' starts will reserve.
     promised_bytes: u64,
     schedulers: AHashMap<String, Scheduler>,
+    /// The tickets with no live offer of each tenant.
     of_tenant: AHashMap<TenantId, usize>,
     fence: u64,
     revision: u64,
@@ -362,18 +365,38 @@ struct State {
 }
 
 impl State {
+    /// `ticket` waits: it has no live offer, and takes one of the places tickets may wait in.
     fn queue(&mut self, ticket: &Ticket) {
-        self.queues
-            .entry(ticket.request.class)
-            .or_default()
-            .insert(ticket.place());
+        let request = &ticket.request;
+        let queue = self.queues.entry(request.class).or_default();
+        if !queue.insert(ticket.place()) {
+            return;
+        }
+        if let Some(scheduler) = self.schedulers.get_mut(&request.scheduler) {
+            scheduler.waiting += 1;
+        }
+        *self.of_tenant.entry(request.tenant).or_default() += 1;
     }
 
+    /// `ticket` waits no longer: it ended, or has its offer.
     fn unqueue(&mut self, ticket: &Ticket) {
-        if let Some(queue) = self.queues.get_mut(&ticket.request.class) {
-            queue.remove(&ticket.place());
-            if queue.is_empty() {
-                self.queues.remove(&ticket.request.class);
+        let request = &ticket.request;
+        let Some(queue) = self.queues.get_mut(&request.class) else {
+            return;
+        };
+        if !queue.remove(&ticket.place()) {
+            return;
+        }
+        if queue.is_empty() {
+            self.queues.remove(&request.class);
+        }
+        if let Some(scheduler) = self.schedulers.get_mut(&request.scheduler) {
+            scheduler.waiting = scheduler.waiting.saturating_sub(1);
+        }
+        if let Some(held) = self.of_tenant.get_mut(&request.tenant) {
+            *held = held.saturating_sub(1);
+            if *held == 0 {
+                self.of_tenant.remove(&request.tenant);
             }
         }
     }
@@ -387,7 +410,6 @@ impl State {
         if scheduler.channels == 0 && scheduler.away_since.is_none() {
             scheduler.away_since = Some(now);
         }
-        *self.of_tenant.entry(ticket.request.tenant).or_default() += 1;
         self.queue(&ticket);
         self.tickets.insert(ticket.request.operation, ticket);
         self.revision += 1;
@@ -401,12 +423,6 @@ impl State {
             scheduler.tickets = scheduler.tickets.saturating_sub(1);
             if scheduler.tickets == 0 && scheduler.channels == 0 {
                 self.schedulers.remove(&ticket.request.scheduler);
-            }
-        }
-        if let Some(held) = self.of_tenant.get_mut(&ticket.request.tenant) {
-            *held = held.saturating_sub(1);
-            if *held == 0 {
-                self.of_tenant.remove(&ticket.request.tenant);
             }
         }
         self.revision += 1;
@@ -635,7 +651,8 @@ impl<R: PlacementRoom> PlacementActor<R> {
         }
     }
 
-    /// Refuses a ticket no place is left for, counting out the one it replaces.
+    /// Refuses a ticket no place is left for, counting out the one it replaces. A ticket with a
+    /// live offer waits no longer and takes no place: the bound of the live offers is its own.
     fn check_places(&self, state: &State, request: &TicketRequest) -> Result<(), Refusal> {
         let busy = |what: &str| {
             Err(Refusal::busy(
@@ -646,15 +663,17 @@ impl<R: PlacementRoom> PlacementActor<R> {
         let replaced = state
             .tickets
             .get(&request.operation)
+            .filter(|_| !state.offers.contains_key(&request.operation))
             .map(|held| &held.request);
         let less = |held: usize, same: bool| held.saturating_sub(usize::from(same));
-        if less(state.tickets.len(), replaced.is_some()) >= self.settings.tickets {
+        let waiting = state.tickets.len().saturating_sub(state.offers.len());
+        if less(waiting, replaced.is_some()) >= self.settings.tickets {
             return busy("the node");
         }
         let of_scheduler = state
             .schedulers
             .get(&request.scheduler)
-            .map_or(0, |scheduler| scheduler.tickets);
+            .map_or(0, |scheduler| scheduler.waiting);
         let same = replaced.is_some_and(|held| held.scheduler == request.scheduler);
         if less(of_scheduler, same) >= self.settings.tickets_per_scheduler {
             return busy("the scheduler");

@@ -24,7 +24,7 @@ impl FactSink for Seen {
         self.events.push(match event {
             FactEvent::Inventory { .. } => "inventory",
             FactEvent::State(_) => "state",
-            FactEvent::Gap(_) => "gap",
+            FactEvent::Gap { .. } => "gap",
             FactEvent::Roster(_) => "roster",
         });
         self.held = consumer.roster().map_or(0, crate::RosterView::len);
@@ -202,7 +202,7 @@ async fn a_stream_that_stays_behind_ends_though_its_beats_arrive() {
         open(&node, &mut roster).await;
         for n in 9.. {
             node.put(beat(n, n - 1)).await;
-            tokio::time::sleep(BEAT / 2).await;
+            tokio::time::sleep(BEAT).await;
         }
     })
     .await;

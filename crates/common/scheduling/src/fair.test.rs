@@ -183,7 +183,8 @@ fn limits_unfile_a_tenant_and_the_running_limit_ends_its_queue() {
         Some(EnqueueRefusal::RunningLimit)
     );
     let mut round = Round::new(1, UnixMs(0), &big_room(), &ResourceVector::new());
-    let out = fair.round(&mut round).unwrap();
+    let (out, ended) = fair.round(&mut round);
+    ended.unwrap();
     assert_eq!(out.quota_exceeded, vec![operation(2)]);
     assert!(out.grants.is_empty());
     assert_eq!(fair.queued(), 0);
@@ -246,7 +247,8 @@ fn a_round_admits_until_its_room_is_spent() {
     }
     let headroom = vector(&[("vcpu", 35), ("memory", 100)]);
     let mut round = Round::new(1, UnixMs(0), &headroom, &ResourceVector::new());
-    let out = fair.round(&mut round).unwrap();
+    let (out, ended) = fair.round(&mut round);
+    ended.unwrap();
     assert_eq!(out.grants.len(), 3);
     assert_eq!(round.admitted(), 3);
     assert_eq!(round.room().get("vcpu"), 5);
@@ -354,13 +356,10 @@ fn near_its_running_limit() -> FairScheduler {
 }
 
 fn round_of(fair: &mut FairScheduler) -> RoundGrants {
-    fair.round(&mut Round::new(
-        1,
-        UnixMs(0),
-        &big_room(),
-        &ResourceVector::new(),
-    ))
-    .unwrap()
+    let mut round = Round::new(1, UnixMs(0), &big_room(), &ResourceVector::new());
+    let (out, ended) = fair.round(&mut round);
+    ended.unwrap();
+    out
 }
 
 fn granted(out: &RoundGrants) -> Vec<OperationId> {
@@ -471,6 +470,41 @@ fn a_rebuild_makes_every_sum_again_from_the_charges() {
         fair.unreported_by_scan().unwrap()
     );
     assert_eq!(fair.usage(tenant(0)).unwrap().get("vcpu"), 2);
+}
+
+#[test]
+fn a_round_that_breaks_half_way_tells_what_it_granted() {
+    let mut fair = scheduler();
+    for n in 1..=3 {
+        fair.enqueue(create(n, 0, n, 10, 1)).unwrap();
+    }
+    // The second charge no longer adds up.
+    fair.unreported = vector(&[("vcpu", u64::MAX - 15)]);
+    let mut round = Round::new(1, UnixMs(0), &big_room(), &ResourceVector::new());
+    let (out, ended) = fair.round(&mut round);
+    assert!(ended.is_err());
+    // The first holds its charge and is told; the others wait where they were.
+    assert_eq!(granted(&out), [operation(1)]);
+    assert_eq!(fair.charges_in(ChargePhase::Admitted), 1);
+    assert_eq!(fair.queued(), 2);
+    fair.rebuild().unwrap();
+    assert_eq!(granted(&round_of(&mut fair)), [operation(2), operation(3)]);
+}
+
+#[test]
+fn a_tenant_whose_usage_adds_up_to_no_number_stops_no_other() {
+    let mut fair = scheduler();
+    fair.observe(tenant(0), vector(&[("vcpu", u64::MAX)]), 1)
+        .unwrap();
+    // Its guarantee has it go first whatever it holds.
+    let first = TenantTerms {
+        guaranteed_share: Some(Share::from_ppm(1_000_000).unwrap()),
+        ..TenantTerms::default()
+    };
+    fair.set_terms(tenant(0), first).unwrap();
+    fair.enqueue(create(1, 0, 1, 1, 1)).unwrap();
+    fair.enqueue(create(2, 1, 2, 1, 1)).unwrap();
+    assert_eq!(granted(&round_of(&mut fair)), [operation(2)]);
 }
 
 // ---- Property tests: the filed order against the reference decision, and determinism.
@@ -645,7 +679,8 @@ fn apply(
             let headroom = vector(&[("vcpu", *cpu), ("memory", *mem)]);
             let unreported = fair.unreported_charges().clone();
             let mut round = Round::new(0, UnixMs(0), &headroom, &unreported);
-            let out = fair.round(&mut round).unwrap();
+            let (out, ended) = fair.round(&mut round);
+            ended.unwrap();
             charged.extend(out.grants.iter().map(AdmissionGrant::operation));
             format!("{out:?}")
         }

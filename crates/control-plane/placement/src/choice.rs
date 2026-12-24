@@ -21,7 +21,7 @@ use agentrun_scheduling::{
 };
 use snafu::ResultExt;
 
-use crate::board::FaultBoard;
+use crate::board::{FaultBoard, Trial};
 use crate::claims::InFlightClaims;
 use crate::create::Create;
 use crate::engine::{DispatchResult, Effect, Reason, Unsent};
@@ -61,8 +61,8 @@ pub struct Choice {
     pub then: Option<Effect>,
 }
 
-/// A node picked for a dispatch, and whether as the trial of a tripped one.
-type Picked = (NodeKey, bool);
+/// A node picked for a dispatch, and its trial where it is tripped.
+type Picked = (NodeKey, Option<Trial>);
 
 impl Order {
     /// The operation.
@@ -127,16 +127,20 @@ impl Order {
             Mechanism::AwaitCapacity => return self.nothing(Unsent::Requeue(Requeue::NoRoom)),
             Mechanism::Tickets { fanout, room_first } => {
                 let order = ticket_order(&feasible, &immediate, room_first);
-                self.tickets(pick(order, fanout as usize, board, now), board, now)
+                self.tickets(pick(order, fanout as usize, board, now), now)
             }
-            Mechanism::Direct => match pick(immediate.iter(), 1, board, now).pop() {
-                Some(picked) => self.direct(picked, board, claims, now),
-                None if input.stock_build => return self.nothing(Unsent::Declined),
-                None if self.settings.offers_enabled => {
-                    self.tickets(pick(feasible.iter(), 1, board, now), board, now)
+            Mechanism::Direct => {
+                let picks = pick(immediate.iter(), 1, board, now);
+                if let Some(node) = picks.first() {
+                    self.direct(node, picks, claims, now)
+                } else if input.stock_build {
+                    return self.nothing(Unsent::Declined);
+                } else if self.settings.offers_enabled {
+                    self.tickets(pick(feasible.iter(), 1, board, now), now)
+                } else {
+                    return self.nothing(Unsent::Requeue(Requeue::Trial));
                 }
-                None => return self.nothing(Unsent::Requeue(Requeue::Trial)),
-            },
+            }
         };
         sent.unwrap_or_else(|error| {
             // It ends this create and no other of the round.
@@ -178,19 +182,13 @@ impl Order {
 
     fn direct(
         &self,
-        (node, trial): Picked,
-        board: &FaultBoard,
+        node: NodeKey,
+        picks: Picks<'_>,
         claims: &InFlightClaims,
         now: UnixMs,
     ) -> Result<Choice> {
         let (operation, dispatch) = (self.operation(), self.dispatch);
-        let constraints = match convert::wire_constraints(&self.create.constraints) {
-            Ok(constraints) => constraints,
-            Err(error) => {
-                give_back(&[(node, trial)], board, now);
-                return Err(error).context(WireSnafu);
-            }
-        };
+        let constraints = convert::wire_constraints(&self.create.constraints).context(WireSnafu)?;
         let request = wire::TryCreateRequest {
             version: None,
             operation_id: operation.to_string(),
@@ -213,6 +211,8 @@ impl Order {
             scheduler_instance_id: self.scheduler.to_string(),
             budget_ms: self.grant.budget_ms(now),
         };
+        let sandbox = self.sandbox_at(&node);
+        // The last step: whatever fails before it leaves no claim behind.
         claims.claim(
             &node,
             operation,
@@ -225,8 +225,8 @@ impl Order {
                 operation,
                 dispatch,
                 node: node.clone(),
-                sandbox: self.sandbox_at(&node),
-                trial,
+                sandbox,
+                trial: picks.into_trials().pop(),
             },
             then: Some(Effect::TryCreate {
                 operation,
@@ -247,38 +247,30 @@ impl Order {
         ))
     }
 
-    fn tickets(&self, picked: Vec<Picked>, board: &FaultBoard, now: UnixMs) -> Result<Choice> {
-        if picked.is_empty() {
+    fn tickets(&self, picks: Picks<'_>, now: UnixMs) -> Result<Choice> {
+        if picks.first().is_none() {
             return Ok(self.nothing(Unsent::Requeue(Requeue::Trial)));
         }
         // Everything that can fail is built before anything is told: a create that cannot be
         // sent holds no trial and no place among its shape's waits.
-        match self.ticket_parts(&picked, now) {
-            Ok((tickets, redeem)) => {
-                let (operation, dispatch) = (self.operation(), self.dispatch);
-                Ok(Choice {
-                    told: DispatchResult::Waiting {
-                        operation,
-                        dispatch,
-                        trials: picked
-                            .into_iter()
-                            .filter_map(|(node, trial)| trial.then_some(node))
-                            .collect(),
-                    },
-                    then: Some(Effect::Tickets {
-                        operation,
-                        dispatch,
-                        tickets,
-                        redeem: Arc::new(redeem),
-                        reprobe_ms: self.settings.ticket_reprobe_ms,
-                    }),
-                })
-            }
-            Err(error) => {
-                give_back(&picked, board, now);
-                Err(error)
-            }
-        }
+        let (tickets, redeem) = self.ticket_parts(&picks.picked, now)?;
+        let (operation, dispatch) = (self.operation(), self.dispatch);
+        let trials = picks.into_trials();
+        Ok(Choice {
+            told: DispatchResult::Waiting {
+                operation,
+                dispatch,
+                trials: trials.clone(),
+            },
+            then: Some(Effect::Tickets {
+                operation,
+                dispatch,
+                tickets,
+                trials,
+                redeem: Arc::new(redeem),
+                reprobe_ms: self.settings.ticket_reprobe_ms,
+            }),
+        })
     }
 
     fn ticket_parts(&self, picked: &[Picked], now: UnixMs) -> Result<(Vec<WaitTicket>, Redeem)> {
@@ -345,11 +337,7 @@ impl Choice {
                 ..
             } => {
                 claims.release(&node, operation);
-                unsent(
-                    operation,
-                    dispatch,
-                    trial.then_some(node).into_iter().collect(),
-                )
+                unsent(operation, dispatch, trial.into_iter().collect())
             }
             DispatchResult::Waiting {
                 operation,
@@ -382,35 +370,64 @@ fn ticket_order<'a>(
 
 /// The first `most` of `candidates` that are not tripped, or the trial of one that is: a node
 /// whose trial another create holds is skipped.
-fn pick<'a>(
+fn pick<'a, 'b>(
     candidates: impl Iterator<Item = &'a Candidate>,
     most: usize,
-    board: &FaultBoard,
+    board: &'b FaultBoard,
     now: UnixMs,
-) -> Vec<Picked> {
-    let mut picked: Vec<Picked> = Vec::with_capacity(most.min(8));
+) -> Picks<'b> {
+    let mut picks = Picks {
+        picked: Vec::with_capacity(most.min(8)),
+        board,
+        now,
+    };
     for candidate in candidates {
-        if picked.len() >= most {
+        if picks.picked.len() >= most {
             break;
         }
         let node = candidate.node();
-        if picked.iter().any(|(taken, _)| taken == node) {
+        if picks.picked.iter().any(|(taken, _)| taken == node) {
             continue;
         }
         match board.gate(node, now) {
-            Gate::Open => picked.push((node.clone(), false)),
-            Gate::Trial if board.take_trial(node, now) => picked.push((node.clone(), true)),
-            Gate::Trial | Gate::Shut => {}
+            Gate::Open => picks.picked.push((node.clone(), None)),
+            Gate::Trial => {
+                if let Some(trial) = board.take_trial(node, now) {
+                    picks.picked.push((node.clone(), Some(trial)));
+                }
+            }
+            Gate::Shut => {}
         }
     }
-    picked
+    picks
 }
 
-/// Ends the trials taken for a dispatch that cannot start.
-fn give_back(picked: &[Picked], board: &FaultBoard, now: UnixMs) {
-    for (node, trial) in picked {
-        if *trial {
-            board.end_trial(node, now);
+/// The nodes one dispatch goes to. The trials among them end with it, however it ends, unless the
+/// dispatch starts and takes them over: a trial nobody ends keeps its node shut.
+struct Picks<'a> {
+    picked: Vec<Picked>,
+    board: &'a FaultBoard,
+    now: UnixMs,
+}
+
+impl Picks<'_> {
+    fn first(&self) -> Option<NodeKey> {
+        self.picked.first().map(|(node, _)| node.clone())
+    }
+
+    /// The trials, whose ends are the taker's from here on.
+    fn into_trials(mut self) -> Vec<Trial> {
+        std::mem::take(&mut self.picked)
+            .into_iter()
+            .filter_map(|(_, trial)| trial)
+            .collect()
+    }
+}
+
+impl Drop for Picks<'_> {
+    fn drop(&mut self) {
+        for trial in self.picked.iter().filter_map(|(_, trial)| trial.as_ref()) {
+            self.board.end_trial(trial, self.now);
         }
     }
 }

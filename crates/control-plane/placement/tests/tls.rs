@@ -131,7 +131,7 @@ async fn a_create_is_placed_over_mutual_tls_on_a_local_socket() {
         },
     )
     .unwrap();
-    worker.supervise_now().await;
+    worker.supervise_now();
     eventually(|| worker.is_ready()).await;
     let arrival = now();
     let placed = worker

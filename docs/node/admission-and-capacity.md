@@ -263,7 +263,8 @@ already holds is answered with it (`ticket_committed`). Tickets queue by schedul
 reserves the room in the ledger (what the create will be charged: guest, overhead, disk, and the network slot when the
 ticket's resources ask for one) while the host's memory and disks would take the start, and sends the ticket's scheduler a
 **ready offer** with a fence and a TTL of 2 s ± 200 ms on the node's monotonic clock; the jitter follows from the operation.
-**An offer that lapses ends its ticket** (`ticket_expired`): its scheduler may queue the operation again. A scheduler with no
+A ticket with a live offer waits no longer: it counts among the live
+offers and not against the places of its scheduler and its tenant. **An offer that lapses ends its ticket** (`ticket_expired`): its scheduler may queue the operation again. A scheduler with no
 channel is offered nothing: its live offers go back when its channel ends, and its tickets when none came back within an
 offer's TTL. A rising drain fence evicts every ticket and offer; tickets expire at `min(not_after, now + 30 s)`. [contracts/placement.md](../contracts/placement.md) holds the messages.
 

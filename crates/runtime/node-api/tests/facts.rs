@@ -70,7 +70,7 @@ impl Stream {
         loop {
             match self.next().await {
                 FactEvent::State(changes) => return changes,
-                FactEvent::Gap(why) => panic!("a gap: {why:?}"),
+                FactEvent::Gap { why, .. } => panic!("a gap: {why:?}"),
                 _ => {}
             }
         }

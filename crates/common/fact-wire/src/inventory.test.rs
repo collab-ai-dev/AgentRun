@@ -194,3 +194,30 @@ fn mounts_are_counted_in_the_order_the_inventory_names_the_providers() {
     assert_eq!(inventory.mounts_held(&[1]), [0, 1, 0]);
     assert!(inventory.mounts_held(&[]).is_empty());
 }
+
+/// A node nothing is ever placed on, without a word why, is worse than one that is refused with
+/// its reason.
+#[test]
+fn an_inventory_that_leaves_out_its_cpu_or_contradicts_itself_is_refused_with_the_reason() {
+    type Edit = fn(&mut facts::NodeInventory);
+    let cases: [(&str, Edit); 5] = [
+        ("no CPU part", |wire| wire.cpu = None),
+        ("no current template", |wire| {
+            wire.cpu.as_mut().unwrap().current_template.clear();
+        }),
+        ("a memory backend both served and withdrawn", |wire| {
+            wire.withdrawn_memory_backends = wire.memory_backends.clone();
+        }),
+        ("a root realization both served and withdrawn", |wire| {
+            wire.withdrawn_root_realizations = wire.root_realizations.clone();
+        }),
+        ("node tag", |wire| wire.node_tag.clear()),
+    ];
+    for (reason, edit) in cases {
+        let mut wire = crate::test_support::inventory("node-a", 1);
+        assert!(Inventory::decode(&wire, None).is_ok());
+        edit(&mut wire);
+        let error = Inventory::decode(&wire, None).unwrap_err().to_string();
+        assert!(error.contains(reason), "{reason}: {error}");
+    }
+}

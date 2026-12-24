@@ -3346,6 +3346,7 @@ fn v12() -> Outcome {
         uploads: Default::default(),
         peers_only: false,
         granted: Vec::new(),
+        repair: None,
     });
     let answered = order_step(&cell, encoded.0, 1_000_000, &other)?;
     ensure!(

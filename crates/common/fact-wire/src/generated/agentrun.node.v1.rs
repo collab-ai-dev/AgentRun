@@ -325,6 +325,9 @@ pub struct HoldingsSection {
     pub removed: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(uint64, tag = "4")]
     pub digest: u64,
+    /// the node holds more templates than it may state: one it does not name may be held
+    #[prost(bool, tag = "5")]
+    pub cut: bool,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct TemplateHolding {

@@ -220,9 +220,6 @@ pub struct NodeAddresses {
 /// The longest beat a registration states, in seconds.
 const MAX_BEAT_SECS: u64 = 300;
 
-/// The CPU template a registration names where neither the node file nor the driver names one.
-const HOST_TEMPLATE: &str = "host";
-
 fn condemnation_mode(mode: internal::CondemnationMode) -> CondemnationMode {
     match mode {
         internal::CondemnationMode::DryRun => CondemnationMode::DryRun,
@@ -257,8 +254,7 @@ impl<D: Driver + 'static> NodeApi<D> {
             .collect();
         let wire = shared.catalog.wire();
         let (current_template, qualified_templates) =
-            crate::facts::inventory::cpu_templates(engine, settings)
-                .unwrap_or_else(|| (HOST_TEMPLATE.to_owned(), Vec::new()));
+            crate::facts::inventory::cpu_templates(engine, settings);
         let mut remote_memory = settings.memory_backends.clone();
         remote_memory.sort();
         remote_memory.dedup();
@@ -288,12 +284,8 @@ impl<D: Driver + 'static> NodeApi<D> {
             allocatable,
             network,
             cpu: internal::NodeCpuLabel {
-                current_template: if current_template.is_empty() {
-                    HOST_TEMPLATE.to_owned()
-                } else {
-                    current_template
-                },
-                qualified_templates: qualified_templates.into_iter().take(32).collect(),
+                current_template,
+                qualified_templates,
                 ..cpu
             },
             restore_format: Some(crate::facts::inventory::restore_format(engine)),

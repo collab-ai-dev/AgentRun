@@ -12,7 +12,7 @@ fn a_healthy_board_is_empty_and_open() {
     assert!(board.is_empty());
     assert_eq!(board.look(&node, &[], 0, UnixMs(0)).1, FaultBand::CLEAR);
     assert_eq!(board.gate(&node, UnixMs(0)), Gate::Open);
-    assert!(!board.take_trial(&node, UnixMs(0)));
+    assert!(board.take_trial(&node, UnixMs(0)).is_none());
 }
 
 #[test]
@@ -24,14 +24,30 @@ fn faults_trip_a_node_and_a_success_clears_its_entry() {
     assert_eq!(board.look(&node, &[], 0, UnixMs(0)).1.get(), 4);
     board.weigh(&node, Answer::NoAnswer, &[], 0, UnixMs(0));
     assert_eq!(board.gate(&node, UnixMs(0)), Gate::Trial);
-    assert!(board.take_trial(&node, UnixMs(0)));
+    let trial = board.take_trial(&node, UnixMs(0)).unwrap();
     assert_eq!(board.gate(&node, UnixMs(0)), Gate::Shut);
     board.weigh(&node, Answer::Accepted, &[], 0, UnixMs(10));
-    assert!(board.end_trial(&node, UnixMs(10)));
+    assert!(board.end_trial(&trial, UnixMs(10)));
     assert_eq!(board.gate(&node, UnixMs(10)), Gate::Open);
     // A success leaves a small level: the entry stays until it decays.
     board.weigh(&node, Answer::Accepted, &[], 0, UnixMs(200_000));
     assert!(board.is_empty());
+}
+
+#[test]
+fn the_end_of_an_earlier_trial_leaves_the_node_s_present_one_out() {
+    let board = FaultBoard::new();
+    let node = key("node-a", 1);
+    for _ in 0..2 {
+        board.weigh(&node, Answer::NoAnswer, &[], 0, UnixMs(0));
+    }
+    let first = board.take_trial(&node, UnixMs(0)).unwrap();
+    assert!(board.end_trial(&first, UnixMs(10)));
+    let second = board.take_trial(&node, UnixMs(1_000)).unwrap();
+    // The first is ended again when its wait ends: another create holds the node's trial now.
+    assert!(!board.end_trial(&first, UnixMs(1_010)));
+    assert_eq!(board.gate(&node, UnixMs(1_010)), Gate::Shut);
+    assert!(board.end_trial(&second, UnixMs(1_020)));
 }
 
 #[test]
@@ -72,7 +88,7 @@ fn the_board_is_shared_across_threads() {
                     let node = key(&format!("node-{t}-{n}"), 1);
                     board.weigh(&node, Answer::NoAnswer, &[], 0, UnixMs(0));
                     board.weigh(&node, Answer::NoAnswer, &[], 0, UnixMs(0));
-                    assert!(board.take_trial(&node, UnixMs(0)));
+                    assert!(board.take_trial(&node, UnixMs(0)).is_some());
                 }
             })
         })

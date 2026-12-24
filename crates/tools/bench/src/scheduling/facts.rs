@@ -88,6 +88,7 @@ fn holdings(count: usize) -> facts::HoldingsSection {
         upserts,
         removed: Vec::new(),
         digest,
+        cut: false,
     }
 }
 
@@ -102,7 +103,7 @@ impl Channel {
     fn feed(&mut self, view: &mut NodeView, payload: &FactPayload) -> Result<()> {
         let read = self
             .reader
-            .read(payload, NOW)
+            .read(payload)
             .map_err(failed("reading a report"))?;
         if let Read::Update(update) = read
             && view.put(&self.key, &self.pulse, update, NOW)
@@ -144,7 +145,7 @@ fn shape(nodes: usize, rounds: usize, tenants: usize, templates: usize) -> Resul
         let (mut source, opening) = opened(index, tenants, templates)?;
         let mut channel = Channel {
             key: source.key.clone(),
-            reader: FactReader::new(source.key.clone(), 3),
+            reader: FactReader::new(source.key.clone()),
             pulse: view.attach(source.key.clone(), NOW),
         };
         channel.feed(&mut view, &opening[0])?;

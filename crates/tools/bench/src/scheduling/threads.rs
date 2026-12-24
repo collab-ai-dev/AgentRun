@@ -280,9 +280,7 @@ fn reports(args: &ThreadsArgs, raced: &mut Vec<Raced>) -> Result<()> {
                         for (at, report) in share {
                             let began = Instant::now();
                             let mut channel = channels[at].lock();
-                            if let Ok(Read::Update(update)) =
-                                channel.source.reader.read(&report, NOW)
-                            {
+                            if let Ok(Read::Update(update)) = channel.source.reader.read(&report) {
                                 let older = channel.waiting.take();
                                 if older.is_none() {
                                     let _ = inbox.send(at);

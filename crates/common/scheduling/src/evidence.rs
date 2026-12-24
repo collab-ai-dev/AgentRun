@@ -247,9 +247,12 @@ impl FaultEntry {
         true
     }
 
-    /// Ends the trial out, once its create's answer is weighed.
-    pub fn end_trial(&mut self) {
-        self.trial_out = false;
+    /// Ends the trial taken at `taken_at`, once what it asked is answered; answers whether it was
+    /// out. A later trial of the node stays out.
+    pub fn end_trial(&mut self, taken_at: UnixMs) -> bool {
+        let ends = self.trial_out && self.last_trial == Some(taken_at);
+        self.trial_out &= !ends;
+        ends
     }
 }
 

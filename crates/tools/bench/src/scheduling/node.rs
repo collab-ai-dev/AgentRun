@@ -463,6 +463,10 @@ impl Node {
             allocatable: Some(wire_resource_vector(&sells)),
             capabilities: parts.capabilities,
             beat_interval_secs: u32::try_from(parts.profile.beat.as_secs()).unwrap_or(u32::MAX),
+            cpu: Some(facts::NodeCpu {
+                current_template: "t2".to_owned(),
+                qualified_templates: Vec::new(),
+            }),
             ..facts::NodeInventory::default()
         };
         // A node that oversells: its ledger has more room than it states.

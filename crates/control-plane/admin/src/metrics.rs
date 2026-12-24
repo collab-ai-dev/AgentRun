@@ -1,5 +1,7 @@
 //! The admin worker's metric families. The binary registers [`METRICS`] with its registry.
 
+use agentrun_fact_wire::Gap;
+use agentrun_fact_wire::follow::StreamEnd;
 use agentrun_metrics::{Collection, Counter, Gauge, LabelSet};
 
 /// A loop of the worker.
@@ -65,6 +67,62 @@ pub enum Target {
     Redis,
 }
 
+/// Why a node was asked for a full report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "reason")]
+pub enum FactGap {
+    /// The report builds on a state this worker does not hold.
+    Base,
+    /// The state after the report has another digest.
+    Digest,
+    /// The report names an entry this worker does not know.
+    UnknownEntry,
+}
+
+impl FactGap {
+    pub(crate) fn of(gap: Gap) -> Self {
+        match gap {
+            Gap::Base(_) => FactGap::Base,
+            Gap::Digest(_) => FactGap::Digest,
+            Gap::Entry(_) => FactGap::UnknownEntry,
+        }
+    }
+}
+
+/// Why a node's fact stream ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "reason")]
+pub enum FactStreamEnd {
+    /// The node did not take the call, or the connection broke.
+    Transport,
+    /// The node ended it.
+    Ended,
+    /// A frame broke the contract.
+    Refused,
+    /// The roster had a gap.
+    RosterGap,
+    /// The roster had another digest than the node declared.
+    RosterDigest,
+    /// No full report came within three beats of a gap in the state.
+    NoFullReport,
+    /// No frame came in time.
+    Silent,
+}
+
+impl FactStreamEnd {
+    pub(crate) fn of(end: &StreamEnd) -> Self {
+        match end {
+            StreamEnd::Transport(_) => FactStreamEnd::Transport,
+            StreamEnd::Ended => FactStreamEnd::Ended,
+            StreamEnd::Refused(_) => FactStreamEnd::Refused,
+            StreamEnd::RosterGap(_) => FactStreamEnd::RosterGap,
+            StreamEnd::DigestMismatch => FactStreamEnd::RosterDigest,
+            StreamEnd::Behind => FactStreamEnd::NoFullReport,
+            StreamEnd::Silent => FactStreamEnd::Silent,
+        }
+    }
+}
+
 /// The admin worker's families.
 #[derive(Collection)]
 #[metrics(prefix = "agentrun_admin_")]
@@ -101,6 +159,10 @@ pub struct AdminMetrics {
     pub quota_reconciles_total: Counter<(), 1>,
     /// What the warm controller did.
     pub warm_actions_total: Counter<WarmAction, { WarmAction::CARDINALITY }>,
+    /// Gaps in the state of a node's fact stream, by what did not fit.
+    pub fact_stream_gaps_total: Counter<FactGap, { FactGap::CARDINALITY }>,
+    /// Fact streams that ended, by why.
+    pub fact_stream_ended_total: Counter<FactStreamEnd, { FactStreamEnd::CARDINALITY }>,
     /// Calls that failed, by target.
     pub call_failures_total: Counter<Target, { Target::CARDINALITY }>,
 }

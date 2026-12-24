@@ -545,6 +545,45 @@ fn the_tenant_s_ticket_places_are_bounded() {
 }
 
 #[test]
+fn a_ticket_with_a_live_offer_takes_no_place_among_those_that_wait() {
+    let node = FakeNode::new();
+    let actor = PlacementActor::new(
+        node.engine().clone(),
+        ActorSettings {
+            tickets: 1,
+            tickets_per_scheduler: 1,
+            tickets_per_tenant: 1,
+            offers_per_turn: 1,
+            offer_jitter: Duration::ZERO,
+            ..ActorSettings::default()
+        },
+    );
+    actor.subscribe(SCHEDULER);
+    let now = Instant::now();
+    let queue = |request| actor.enqueue(request, now, 10);
+    for offered in 1..=3 {
+        let events = queue(ticket(&node, op(), 1)).unwrap();
+        assert_eq!(offers(&events).len(), 1);
+        assert_eq!(actor.held(), (offered, offered));
+    }
+    // Room for no other: the next one waits, in the one place there is.
+    let mut large = ticket(&node, op(), 1);
+    large.charge = node.engine().settings().ceiling;
+    assert!(offers(&queue(large).unwrap()).is_empty());
+    assert_eq!(
+        queue(ticket(&node, op(), 1)).unwrap_err().code(),
+        RefusalCode::NodeBusy
+    );
+    // The scheduler leaves: its offers go, and its tickets wait again.
+    actor.unsubscribe(SCHEDULER, now);
+    assert_eq!(actor.held(), (4, 0));
+    assert_eq!(
+        queue(ticket(&node, op(), 1)).unwrap_err().code(),
+        RefusalCode::NodeBusy
+    );
+}
+
+#[test]
 fn an_offer_s_ttl_differs_by_its_operation() {
     let settings = ActorSettings::default();
     let mut seen = std::collections::BTreeSet::new();

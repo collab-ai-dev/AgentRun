@@ -49,6 +49,12 @@ pub trait Placer: Send + Sync + std::fmt::Debug + 'static {
     /// Whether the engine can run a round: it turned lately and one admitted node is live.
     fn is_ready(&self) -> bool;
 
+    /// Waits for the end of a task this step cannot go on without, and names it. A step with no
+    /// task of its own never answers.
+    fn task_ended(&self) -> BoxFuture<'static, &'static str> {
+        Box::pin(std::future::pending())
+    }
+
     /// Installs the fairness terms of tenants: all of them, or none where one is refused.
     fn set_terms(&self, terms: &[(TenantId, TenantTerms)]) -> Result<()>;
 
@@ -164,6 +170,10 @@ impl<D: NodeDialer> Placer for WorkerPlacer<D> {
 
     fn is_ready(&self) -> bool {
         self.worker.is_ready()
+    }
+
+    fn task_ended(&self) -> BoxFuture<'static, &'static str> {
+        Box::pin(self.worker.task_ended())
     }
 
     fn reserve_stock(

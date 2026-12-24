@@ -172,7 +172,8 @@ fn past_the_limit_the_templates_with_no_bytes_here_are_left_out_first() {
         (0, ""),
     ] {
         let mut kept = all.clone();
-        keep_within(&mut kept, limit);
+        let cut = keep_within(&mut kept, limit);
+        assert_eq!(cut, kept.len() < all.len());
         assert_eq!(kept.keys().cloned().collect::<String>(), left, "{limit}");
     }
 }

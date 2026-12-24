@@ -71,8 +71,8 @@ pub use refusal::{
 };
 
 pub use candidate::{
-    AttemptSummary, Candidate, MemoryDistance, RANK_WHOLE_LIST_AT_MOST, RankKey, SAMPLE_IMMEDIATE,
-    SELECTOR_KEEP, Score, Standing, TemplateDistance, Unplaced, stable_tie,
+    AttemptSummary, Candidate, MemoryDistance, RANK_WHOLE_LIST_AT_MOST, RankKey, RefusalWeight,
+    SAMPLE_IMMEDIATE, SELECTOR_KEEP, Score, Standing, TemplateDistance, Unplaced, stable_tie,
 };
 pub use error::{Result, SchedulingError};
 pub use fair::{CancelOutcome, Decision, EnqueueRefusal, FairScheduler, QueuedCreate, RoundGrants};

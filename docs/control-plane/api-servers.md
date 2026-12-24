@@ -48,7 +48,10 @@ tenant, so a delete of another tenant's answers `404` without a store call. The 
 part by part, each value percent-encoded as one segment or one query value: a value never moves the caller's tenant out of
 the query.
 
-`/readyz` answers ready when the placement engine can run a round, which needs one live admitted node.
+`/readyz` answers ready when the placement engine can run a round, which needs one live admitted node. A replica that stops answers it with
+`503` and serves everything else on for `api.lame_duck_secs`; then it accepts no connection and finishes the requests in flight, for 10 s at most.
+A second signal ends the wait. Give the load balancer of the tenants a probe whose period is shorter than the wait, and the process 20 s to stop. The Kubernetes Service names no such probe:
+nodes register through it, and a cell with no live node has no ready replica.
 
 ## Tasks
 
@@ -58,7 +61,11 @@ the query.
 | Fact streams | Holds one fact stream to every node of the table ([control-plane/facts.md](facts.md)); without `[tls]` none is dialled |
 | Roster claims | Reads the anchors of restored sandboxes that a roster claims ([control-plane/anchors.md](anchors.md#writers)) |
 | Directory keeper | Renews and prunes the directory by the rosters ([control-plane/anchors.md](anchors.md#writers)) |
+<<<<<<< mine
+| Placement step | The engine, the supervisor of the placement channels and the applier of the nodes' reports ([control-plane/scheduling.md](scheduling.md#where-placement-runs)) |
+=======
 | Placement supervisor | Reads the node table once a second, dials the placement channels that are missing and due, and sets readiness |
+>>>>>>> theirs
 | Policy refresh | Polls the tenant policy snapshot every 5 s with the held revision as `If-None-Match`, and does nothing else: no other store call delays a revocation |
 | Policy push | Sends the store each configured policy that differs from the one it holds ([the policy push](#the-policy-push)) |
 | Tenant registration | Registers the tenants that wait for the store, 5 s to 60 s apart |
@@ -199,7 +206,7 @@ tenant's budget divided by `placement.replicas`; `agentrun_api_rate_limit_reques
 
 | Section | Holds |
 |---|---|
-| `api` | `listen`, `transport`, `body_memory_mib` |
+| `api` | `listen`, `transport`, `body_memory_mib`, `lame_duck_secs` |
 | `tls` | The replica's certificate, key and CA |
 | `classes` | Each class's disk and egress limits |
 | `api_server` | Replica ID, public and ingress endpoints, defaults for shape, lifecycle and network, timing bounds, boot snapshot settings |
@@ -221,6 +228,8 @@ the pod name). `public_endpoint` and `ingress_endpoint`: HTTP origins.
 port of each sandbox ([ingress.md](ingress.md#browsers)). Without it the URL is a path of `ingress_endpoint`, which a browser takes for one site.
 
 - `api.body_memory_mib` 256 (32 to 65,536): the memory of the request bodies a replica reads at once.
+
+- `api.lame_duck_secs` 5 (0 to 60): how long a stopping replica answers `/readyz` with `503` and serves on.
 
 - Defaults of a create: `default_vcpus` 2, `default_mem_mib` 2,048, `default_disk_mib` 4,096, `default_runtime_profile` `default`,
 `default_ttl_secs` 3,600, and `default_network` ([operations/configuration.md](../operations/configuration.md#retention-and-the-create-wait)).

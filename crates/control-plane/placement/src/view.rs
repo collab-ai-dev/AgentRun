@@ -29,6 +29,7 @@ use crate::nodes::HolderIndex;
 pub use crate::nodes::NodeList;
 use crate::slot::Update;
 use crate::takes::StockView;
+pub use agentrun_fact_wire::RangeProvider;
 use agentrun_fact_wire::{DrainProgress, Facts, Held, Inventory, NodeState};
 
 /// What admission reads of the view: taken once a round, and complete without it.
@@ -81,7 +82,7 @@ const fn quiet_after(beat_ms: u64) -> u64 {
 pub struct Pulse(Arc<AtomicU64>);
 
 impl Pulse {
-    /// Of a channel that opened at `at`.
+    /// Of a node last heard at `at`.
     pub fn new(at: UnixMs) -> Self {
         Pulse(Arc::new(AtomicU64::new(at.0)))
     }
@@ -319,11 +320,13 @@ impl NodeView {
     }
 
     /// Starts a node's facts over for a new channel: its last state stays out until the
-    /// channel's opening frames arrive. Answers the pulse the channel's reader stamps.
+    /// channel's opening frames arrive. Answers the pulse the channel's reader stamps. A channel
+    /// that opened is no word of the node: one that takes channels and drops them stays as silent
+    /// as it was, and its first frame is what counts.
     pub fn attach(&mut self, key: NodeKey, now: UnixMs) -> Pulse {
         self.detach(&key);
-        let pulse = Pulse::new(now);
         let departed = self.departed.remove(&key);
+        let pulse = Pulse::new(departed.map_or(now, |before| before.heard.at));
         let ordinal = self.holders.join();
         self.waiting.insert(key.clone());
         self.nodes.insert(
@@ -912,6 +915,7 @@ fn snapshot_of(entry: &NodeEntry) -> Option<NodeSnapshot> {
             .map(|disk| disk.free_sandbox_bytes.min(disk.free_artifact_bytes) >> 20),
         mounts_held: inventory.mounts_held(state.mounts().unwrap_or(&[])),
         holdings: templates(&entry.facts).cloned(),
+        holdings_cut: state.holdings().is_some_and(|holdings| holdings.cut),
         holdings_revision: state.holdings().map_or(0, |holdings| holdings.revision),
         images: state.images().cloned().unwrap_or_default(),
         capacity_revision: state.totals().map_or(0, |totals| totals.capacity_revision),

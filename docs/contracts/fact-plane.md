@@ -59,7 +59,7 @@ bytes framed). A reader applies a report only to the state named by `base_seq`:
 | Report | Outcome |
 |---|---|
 | Full | Replaces the state |
-| `base_seq` is not the state held; a digest differs after a section applies; a removal of an entry not held | Gap: the state is dropped and the reader sends `resync` |
+| `base_seq` is not the state held; a digest differs after a section applies; a removal of an entry not held | Gap: the reader sends `resync` once and keeps the state it applied last. It ignores every report before a full one, and ends a stream that brings none within three beats |
 | Malformed, or an unknown ordinal | The stream ends |
 | Otherwise | Applied in place |
 
@@ -76,7 +76,7 @@ those it holds no bytes of, and of too many checkpoints the oldest.
 | Capabilities | 64 |
 | Qualified CPU templates; restore formats; mount providers | 32 each |
 | Agent wires; origins | 8 each |
-| Templates in `holdings` (a node is asked for no template its holdings leave out, so the limit is far above what a node registers) | 16,384 |
+| Templates in `holdings`. A node with more states those it holds bytes of first and sets `cut`: one the list leaves out is then not known to be missing, and no create is kept from the node for it | 4,096 |
 | Checkpoints in `images` | 4,096 |
 
 ## Roster
@@ -130,6 +130,18 @@ entry's: the entry is then the older statement of the same facts, and the answer
 Tenants and keys that came and went keep their ordinals until a dictionary is cleared, so a long connection runs out of them however few are live: that
 costs one full report, never the connection (`agentrun_stream_dictionary_restarts_total{plane}` counts them). Ordinals are per connection and never rebound between two clears; a consumer refuses an ordinal it was not told about, an ordinal bound to two tenants, and one at
 or past the capacity.
+
+## Refusals
+
+A reader refuses these whole and ends the stream, so that a node on which nothing would ever be placed is a node with an error:
+
+| Statement | Refused when |
+|---|---|
+| Inventory | It has no CPU part or no current CPU template; a memory backend or a root realization is both served and withdrawn; a member of an enumeration is unspecified or unknown; the node tag is empty; two mount providers have one name; it sells a resource its catalog does not name; a list is past its bound |
+| Provider inventory | A digest is not 32 bytes, or is named twice in one list; more than 1,024 manifests, roots, documents or bindings; more than 32 addresses; a validity that is not 1 to 120 seconds |
+
+A provider inventory holds while its sample is at most 5 seconds ahead of the reader's clock and its validity has not run out. The node, the scheduler and
+the API server judge it by one function (test `a_statement_from_a_clock_that_runs_ahead_does_not_hold`).
 
 ## Compression and bounds
 

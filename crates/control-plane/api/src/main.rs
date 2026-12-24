@@ -252,6 +252,7 @@ async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
         Ok(Arc::new(WorkerPlacer::new(worker)) as Arc<dyn Placer>)
     });
     let listen = config.api.listen;
+    let lame_duck = Duration::from_secs(config.api.lame_duck_secs);
     let mode = config.transport().map_err(|e| e.to_string())?;
     let boot = ApiServer::boot(
         config,
@@ -306,15 +307,17 @@ async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
     let served = tokio::select! {
         ended = &mut serving => ended,
         () = stop_signal(&mut terminate, &mut interrupt) => {
-            tracing::info!(drain_secs = STOP_DRAIN.as_secs(), "stopping: no connection is accepted");
-            stop.notify_one();
-            drained(serving).await
+            tracing::info!(lame_duck_secs = lame_duck.as_secs(), "stopping: not ready any more");
+            server.stops();
+            let again = stop_signal(&mut terminate, &mut interrupt);
+            stops_after(serving, lame_duck, again, &stop).await
         }
         ended = tasks.ended() => {
             tracing::error!(task = ended.task, why = %ended.why, "the replica cannot serve on: stopping");
             lost = Some(ended);
-            stop.notify_one();
-            drained(serving).await
+            server.stops();
+            let signal = stop_signal(&mut terminate, &mut interrupt);
+            stops_after(serving, lame_duck, signal, &stop).await
         }
     };
     // The other replicas learn of the last requests from what this one still has to send.
@@ -326,6 +329,27 @@ async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
         Some(ended) => Err(ended.to_string()),
         None => Ok(()),
     }
+}
+
+/// Serves on for `lame_duck`, or until `now`: the balancers read that the replica is not ready and
+/// send no new connection by the time it accepts none. Then it finishes what is in flight.
+async fn stops_after(
+    mut serving: std::pin::Pin<&mut impl Future<Output = std::io::Result<()>>>,
+    lame_duck: Duration,
+    now: impl Future<Output = ()>,
+    stop: &tokio::sync::Notify,
+) -> std::io::Result<()> {
+    tokio::select! {
+        ended = &mut serving => return ended,
+        () = tokio::time::sleep(lame_duck) => {}
+        () = now => {}
+    }
+    tracing::info!(
+        drain_secs = STOP_DRAIN.as_secs(),
+        "stopping: no connection is accepted"
+    );
+    stop.notify_one();
+    drained(serving).await
 }
 
 /// Waits for the requests in flight, for the drain at most.
