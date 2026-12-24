@@ -63,6 +63,9 @@ pub struct Sandbox {
     /// Whether a replica or an archive protects it.
     #[serde(rename = "survives_node_failure")]
     pub survives_node_failure: bool,
+    /// Of a sandbox with `replica_period_secs`: when its last replica was committed, in Unix milliseconds. What it did since is lost with its host. An idle guest takes no replica, so an old time may be current. Absent before the first replica, without protection, and while it is archived.
+    #[serde(rename = "replicated_at_ms", skip_serializing_if = "Option::is_none")]
+    pub replicated_at_ms: Option<u64>,
     #[serde(rename = "served_from", skip_serializing_if = "Option::is_none")]
     pub served_from: Option<models::ServedFrom>,
     /// On a create's and a take's answer: the first connect ticket.
@@ -110,6 +113,7 @@ impl std::fmt::Debug for Sandbox {
             .field("resume_mode", &self.resume_mode)
             .field("checkpoint_artifact_id", &self.checkpoint_artifact_id)
             .field("survives_node_failure", &self.survives_node_failure)
+            .field("replicated_at_ms", &self.replicated_at_ms)
             .field("served_from", &self.served_from)
             .field(
                 "connect_ticket",
@@ -178,6 +182,7 @@ impl Sandbox {
             resume_mode,
             checkpoint_artifact_id,
             survives_node_failure,
+            replicated_at_ms: None,
             served_from: None,
             connect_ticket: None,
             ticket_expires_at: None,

@@ -109,6 +109,9 @@ pub enum Unresolved {
     HostLost,
     /// Nobody can say now where it is, or its owner does not answer.
     OwnerUnavailable(Doubt),
+    /// The node that its anchor names does not answer or is not in the table, and the anchor
+    /// holds a replica of it, committed at this time.
+    Replicated { doubt: Doubt, at_ms: i64 },
 }
 
 impl Unresolved {
@@ -121,16 +124,22 @@ impl Unresolved {
                 PublicCode::Gone,
                 "the sandbox ended: the machine that ran it was lost",
             ),
-            Unresolved::OwnerUnavailable(doubt) => {
-                tracing::info!(reason = ?doubt, "the owner is unavailable");
-                API_METRICS.owner_unavailable_total.with(*doubt).inc();
-                ApiError::refused(
-                    PublicCode::OwnerUnavailable,
-                    crate::error::generic_message(PublicCode::OwnerUnavailable),
-                )
+            Unresolved::OwnerUnavailable(doubt) => owner_unavailable(*doubt),
+            Unresolved::Replicated { doubt, at_ms } => {
+                owner_unavailable(*doubt).with_replicated_at(*at_ms)
             }
         }
     }
+}
+
+#[track_caller]
+fn owner_unavailable(doubt: Doubt) -> ApiError {
+    tracing::info!(reason = ?doubt, "the owner is unavailable");
+    API_METRICS.owner_unavailable_total.with(doubt).inc();
+    ApiError::refused(
+        PublicCode::OwnerUnavailable,
+        crate::error::generic_message(PublicCode::OwnerUnavailable),
+    )
 }
 
 /// What a node said of a sandbox.
@@ -649,7 +658,15 @@ impl OwnerResolution {
                 if active.pending.is_some() {
                     return Ok(Resolved::Restoring(Arc::new(active.clone())));
                 }
-                let doubt = |doubt| Err(Unresolved::OwnerUnavailable(doubt));
+                let doubt = |doubt| {
+                    Err(match &active.replica {
+                        Some(replica) => Unresolved::Replicated {
+                            doubt,
+                            at_ms: replica.committed_at,
+                        },
+                        None => Unresolved::OwnerUnavailable(doubt),
+                    })
+                };
                 let view = self.nodes().view();
                 let owner = view
                     .incarnation(&active.owner.node_id, &active.owner.instance_uid)

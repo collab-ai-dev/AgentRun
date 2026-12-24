@@ -48,7 +48,7 @@ use crate::error::{
 };
 use crate::facts::inventory::check_kind;
 use crate::record::{
-    Owner, created_record, disk_mib, node_record, node_state, parse_uuid, resume_ready,
+    Owner, beside, created_record, node_record, node_state, parse_uuid, resume_ready,
     served_from_of, spelled,
 };
 use crate::resolve::ArtifactResolver;
@@ -298,7 +298,7 @@ fn record_of<D: Driver + 'static>(
     view: &SandboxView,
     owner: &Owner,
 ) -> Result<internal::NodeSandboxRecord> {
-    node_record(view, owner, disk_mib(engine, view))
+    node_record(view, owner, beside(engine, view))
 }
 
 /// Runs a mutation of `sandbox` in `lane` and answers the record it leaves.
@@ -382,7 +382,7 @@ async fn create_inner<D: Driver + 'static>(shared: &Shared<D>, body: &[u8]) -> R
         .run(LaneKind::Starts, move |engine| {
             let outcome = start_workload(engine, resolver.as_deref(), start)?;
             let view = &outcome.sandbox;
-            let record = created_record(view, &owner, disk_mib(engine, view), restarted)?;
+            let record = created_record(view, &owner, beside(engine, view), restarted)?;
             Ok((
                 internal::NodeCreateResponse {
                     outcome: internal::NodeCreateOutcome::Ready,
@@ -1106,7 +1106,7 @@ where
         .run(LaneKind::Starts, move |engine| {
             let replayed = journaled(engine, &sandbox, &mutation.operation_id, &mutation.digest)?;
             let view = call(engine)?;
-            let ready = resume_ready(&view, &owner, disk_mib(engine, &view), restarted)?;
+            let ready = resume_ready(&view, &owner, beside(engine, &view), restarted)?;
             Ok((ready, replayed))
         })
         .await?;
@@ -1150,8 +1150,8 @@ async fn resume<D: Driver + 'static>(
             match archived_replay(&view, &mutation) {
                 // The replay answers as the restore it replays did.
                 Some(Ok(())) => {
-                    let disk = disk_mib(engine, &view);
-                    resume_ready(&view, &owner, disk, restart_application).map(Some)
+                    let known = beside(engine, &view);
+                    resume_ready(&view, &owner, known, restart_application).map(Some)
                 }
                 Some(Err(error)) => Err(error),
                 None => Ok(None),
@@ -1387,8 +1387,8 @@ async fn restore<D: Driver + 'static>(
             };
             let outcome = engine.restore_archived_from(create, lease, options, resolve)?;
             let view = outcome.sandbox;
-            let disk = disk_mib(engine, &view);
-            let ready = resume_ready(&view, &owner, disk, restart_application)?;
+            let known = beside(engine, &view);
+            let ready = resume_ready(&view, &owner, known, restart_application)?;
             Ok((ready, outcome.replayed))
         })
         .await?;
@@ -1409,7 +1409,7 @@ async fn restore_status<D: Driver + 'static>(
             let ready = match state {
                 RestoreStatus::Running => {
                     let view = engine.get(sandbox)?;
-                    Some(resume_ready(&view, &owner, disk_mib(engine, &view), false)?)
+                    Some(resume_ready(&view, &owner, beside(engine, &view), false)?)
                 }
                 _ => None,
             };
@@ -1443,7 +1443,7 @@ async fn fence_restore<D: Driver + 'static>(
                 FenceOutcome::Restoring => (internal::NodeRestoreFenceOutcome::Restoring, None),
                 FenceOutcome::Restored => {
                     let view = engine.get(sandbox)?;
-                    let ready = resume_ready(&view, &owner, disk_mib(engine, &view), false)?;
+                    let ready = resume_ready(&view, &owner, beside(engine, &view), false)?;
                     (internal::NodeRestoreFenceOutcome::Running, Some(ready))
                 }
             };

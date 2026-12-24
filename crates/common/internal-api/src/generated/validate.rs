@@ -16800,6 +16800,9 @@ fn check_node_sandbox_record(v: &Value, at: &At<'_>) -> R {
             "replica_period_secs" => {
                 check_replica_period_secs(x862, at863)?;
             }
+            "replicated_at" => {
+                refuse(!(is_integer(x862)), at863, "not integer")?;
+            }
             "created_at" => {
                 refuse(!(is_integer(x862)), at863, "not integer")?;
             }

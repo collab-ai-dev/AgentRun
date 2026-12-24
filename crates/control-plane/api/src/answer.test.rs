@@ -52,6 +52,19 @@ async fn a_retryable_429_or_503_carries_retry_after() {
     assert_eq!(response.headers()[header::RETRY_AFTER], "1");
 }
 
+#[tokio::test]
+async fn the_time_of_the_last_replica_is_in_the_body_where_it_is_known() {
+    let silent = || ApiError::refused(PublicCode::OwnerUnavailable, "later");
+    let known = silent().with_replicated_at(1_700_000_000_123);
+    // Another request that waited for the same question is told the same.
+    for error in [known.for_another(), known] {
+        let body = body(error_response(&error, OperationKind::Other)).await;
+        assert_eq!(body["replicated_at_ms"], 1_700_000_000_123_u64);
+    }
+    let body = body(error_response(&silent(), OperationKind::Other)).await;
+    assert!(body.get("replicated_at_ms").is_none(), "{body}");
+}
+
 /// Whatever the code: the header stands where a client is told to come back, and nowhere else, and
 /// the body says the same.
 #[tokio::test]

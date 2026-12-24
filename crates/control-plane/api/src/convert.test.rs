@@ -67,6 +67,21 @@ fn a_record_whose_node_counts_no_deadline_states_no_expiry() {
 }
 
 #[test]
+fn a_protected_record_says_when_its_last_replica_was_committed() {
+    let instance = agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1));
+    let mut node = record(ID, "node-a", instance);
+    let told = |node: &internal::NodeSandboxRecord| {
+        let sandbox = record_of(node);
+        (sandbox.survives_node_failure, sandbox.replicated_at_ms)
+    };
+    assert_eq!(told(&node), (false, None));
+    node.replica_period_secs = Some(300);
+    assert_eq!(told(&node), (true, None), "before its first replica");
+    node.replicated_at = Some(1_700_000_000_123);
+    assert_eq!(told(&node), (true, Some(1_700_000_000_123)));
+}
+
+#[test]
 fn a_paused_record_has_no_expiry_and_warm_stock_is_absent() {
     let mut node = record(
         ID,

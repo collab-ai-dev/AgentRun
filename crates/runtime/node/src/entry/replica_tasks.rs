@@ -16,13 +16,14 @@
 use std::time::Duration;
 
 use agentrun_identity::{ArtifactId, SandboxId};
-use agentrun_node_store::{BodyCodec, NodeState, ReplicaRow, WriterUse};
+use agentrun_node_store::{BodyCodec, NodeState, NodeStore, ReplicaRow, WriterUse};
 use agentrun_vmm_driver::Driver;
 use ahash::{AHashMap, AHashSet};
 use parking_lot::Mutex;
 use snafu::ResultExt;
 
 use crate::engine::{Claimed, Engine, Step, Tasks, Threads};
+use crate::entry::SandboxView;
 use crate::entry::publish::JobPhase;
 use crate::entry::replica::{Looked, ReplicaRecord, ReplicaReport, TABLE};
 use crate::error::{Result, StoreSnafu};
@@ -61,6 +62,8 @@ pub(crate) struct ReplicaTasks {
 struct State {
     /// The sandboxes known to have a row.
     known: AHashSet<SandboxId>,
+    /// The tenancy and the time of each committed replica.
+    committed: AHashMap<SandboxId, (u64, i64)>,
     /// The rounds that hold a place: from their capture until what it captured is encoded.
     rounds: AHashMap<SandboxId, Option<ArtifactId>>,
     /// The guests whose replica no longer holds what they did, by when their last one was
@@ -69,11 +72,36 @@ struct State {
 }
 
 impl ReplicaTasks {
-    pub(crate) fn new() -> Self {
-        ReplicaTasks {
+    /// Those of a node whose rows are in `store`.
+    pub(crate) fn of(store: &NodeStore) -> Result<Self> {
+        let rows = store
+            .node()
+            .read(|view| view.replicas_due(i64::MAX, usize::MAX / 2))
+            .context(StoreSnafu)?;
+        let committed = rows
+            .into_iter()
+            .filter_map(|row| Some((row.sandbox_id, (row.tenancy, row.committed_at_ms?))))
+            .collect();
+        Ok(ReplicaTasks {
             tasks: Tasks::new(),
-            state: Mutex::new(State::default()),
-        }
+            state: Mutex::new(State {
+                committed,
+                ..State::default()
+            }),
+        })
+    }
+
+    /// A replica of `sandbox` at `tenancy` was committed.
+    pub(crate) fn committed(&self, sandbox: SandboxId, tenancy: u64, at_ms: i64) {
+        self.state
+            .lock()
+            .committed
+            .insert(sandbox, (tenancy, at_ms));
+    }
+
+    /// The control store holds no replica of the run of `sandbox` that it would restore.
+    pub(crate) fn let_go(&self, sandbox: &SandboxId) {
+        self.state.lock().committed.remove(sandbox);
     }
 
     /// The round of `sandbox` captured `artifact`: its place is held until that is encoded.
@@ -99,6 +127,7 @@ impl ReplicaTasks {
         let mut state = self.state.lock();
         state.known.remove(sandbox);
         state.behind.remove(sandbox);
+        state.committed.remove(sandbox);
     }
 
     #[cfg(test)]
@@ -133,6 +162,16 @@ impl DueRound {
 }
 
 impl<D: Driver + 'static> Engine<D> {
+    /// When the last replica of the run that `view` shows was committed; none before its first.
+    /// It reads no store.
+    pub fn replicated_at_ms(&self, view: &SandboxView) -> Option<i64> {
+        let entry = view.entry();
+        entry.record.replica_period_secs?;
+        let state = self.core.replica_tasks.state.lock();
+        let (tenancy, at) = state.committed.get(&entry.sandbox_id)?;
+        (*tenancy == entry.record.tenancy.0).then_some(*at)
+    }
+
     /// The replicas' loop, until its wake-up is closed; every step under way ends first.
     pub(crate) fn serve_replicas(&self) {
         let mut threads = Threads::default();

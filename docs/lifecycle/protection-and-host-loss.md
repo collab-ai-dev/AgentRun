@@ -67,6 +67,12 @@ bound:
 So a store that answers slowly holds no round. Among the due rounds, the one whose replica is oldest measured in its own
 periods goes first. A due round waits at most `replica.start_deferral_secs` (30) while a create or a restore runs.
 
+**What the tenant sees.** The sandbox's record carries `replicated_at_ms`, the time of its last committed replica. The node
+holds these times in memory, reads them from its replica rows once at its start, and forgets one where the cell refuses a
+round because the anchor went on. While the node is silent nobody can answer a record: the `503 owner_unavailable` then
+carries the time that the anchor holds, from the read that looked for the owner. An idle guest takes no replica, so an old
+time alone does not say that something would be lost.
+
 **The limit.** Two rounds at once that each capture and encode for 5 s are 0.4 rounds a second: 120 busy sandboxes at a
 period of 300 s, or 24 at 60 s (arithmetic, not measured). A node with more falls behind: nothing refuses the protection of
 one more sandbox. `agentrun_replica_age_seconds` shows the oldest replica of a guest that did something since, and

@@ -43,6 +43,8 @@ pub enum ApiError {
         message: String,
         sandbox_ids: Vec<SandboxId>,
         retry_after: Option<Duration>,
+        /// When the last replica of a sandbox was committed whose owner does not answer.
+        replicated_at: Option<i64>,
         #[snafu(implicit)]
         location: Location,
     },
@@ -180,6 +182,7 @@ impl ApiError {
             message: message.into(),
             sandbox_ids: Vec::new(),
             retry_after: None,
+            replicated_at: None,
         }
         .build()
     }
@@ -197,6 +200,14 @@ impl ApiError {
     pub fn with_sandbox_ids(mut self, ids: Vec<SandboxId>) -> Self {
         if let ApiError::Refused { sandbox_ids, .. } = &mut self {
             *sandbox_ids = ids;
+        }
+        self
+    }
+
+    /// The refusal with the time of the last replica of the sandbox, in Unix milliseconds.
+    pub fn with_replicated_at(mut self, at_ms: i64) -> Self {
+        if let ApiError::Refused { replicated_at, .. } = &mut self {
+            *replicated_at = Some(at_ms);
         }
         self
     }
@@ -248,6 +259,7 @@ impl ApiError {
                 message: other.public_message(OperationKind::Other),
                 sandbox_ids: other.sandbox_ids().to_vec(),
                 retry_after: other.retry_after(),
+                replicated_at: other.replicated_at(),
                 location: snafu::location!(),
             },
         }
@@ -271,6 +283,15 @@ impl ApiError {
         match self {
             ApiError::Refused { sandbox_ids, .. } => sandbox_ids,
             _ => &[],
+        }
+    }
+
+    /// When the last replica was committed of a sandbox whose owner does not answer, in Unix
+    /// milliseconds.
+    pub fn replicated_at(&self) -> Option<i64> {
+        match self {
+            ApiError::Refused { replicated_at, .. } => *replicated_at,
+            _ => None,
         }
     }
 

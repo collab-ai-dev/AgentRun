@@ -2140,6 +2140,11 @@ components:
           description: "Only on a failed create: every attempt it dispatched. A delete of each is safe."
           items: {$ref: "#/components/schemas/SandboxId"}
         retry_after_ms: {type: integer, format: int64, minimum: 0, description: Present where `Retry-After` is sent.}
+        replicated_at_ms:
+          type: integer
+          format: int64
+          minimum: 0
+          description: "Only on `owner_unavailable` where the cell looked past the silent owner: when the last replica of the protected sandbox was committed. A sandbox whose host is lost restores from it."
     ErrorCode:
       type: string
       enum: [invalid_request, unsupported_combination, unauthenticated, forbidden, not_found, lifecycle_conflict, idempotency_conflict, operation_superseded, explicit_resume_required, revision_gap, snapshot_not_ready, not_capturable, gone, sandbox_not_ready, quota_exceeded, rate_limited, capacity_unavailable, owner_unavailable, restoring, artifact_unavailable, snapshot_not_restorable, publication_failed, create_outcome_ambiguous, operation_outcome_ambiguous, internal]
@@ -2996,6 +3001,11 @@ components:
             - {type: "null"}
           description: The checkpoint it resumes from, while paused.
         survives_node_failure: {type: boolean, description: Whether a replica or an archive protects it.}
+        replicated_at_ms:
+          type: integer
+          format: int64
+          minimum: 0
+          description: "Of a sandbox with `replica_period_secs`: when its last replica was committed, in Unix milliseconds. What it did since is lost with its host. An idle guest takes no replica, so an old time may be current. Absent before the first replica, without protection, and while it is archived."
         served_from: {$ref: "#/components/schemas/ServedFrom", description: "On a create's answer: how the create was served."}
         connect_ticket: {type: string, description: "On a create's and a take's answer: the first connect ticket.", x-agentrun-secret: true}
         ticket_expires_at:

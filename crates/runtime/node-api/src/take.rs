@@ -10,7 +10,7 @@ use agentrun_vmm_driver::Driver;
 use snafu::ResultExt;
 
 use crate::error::{IdentitySnafu, NodeApiError, Result};
-use crate::record::{created_record, disk_mib};
+use crate::record::{beside, created_record};
 use crate::server::Shared;
 
 /// How a take ended that no fault ended.
@@ -103,7 +103,7 @@ pub(crate) async fn run<D: Driver + 'static>(
                     record: Box::new(created_record(
                         &sandbox,
                         &owner,
-                        disk_mib(engine, &sandbox),
+                        beside(engine, &sandbox),
                         restarted,
                     )?),
                     capacity_revision: engine.capacity_revision(),

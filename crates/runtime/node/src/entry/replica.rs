@@ -485,6 +485,8 @@ impl<D: Driver + 'static> Engine<D> {
                 row.held_artifact = flight;
                 row.round = record.flight_round;
                 row.committed_at_ms = Some(now);
+                let tasks = &self.core.replica_tasks;
+                tasks.committed(row.sandbox_id, row.tenancy, now);
                 if let Some(artifact) = flight
                     && let Err(error) = self.publication_readied(artifact)
                 {
@@ -586,6 +588,7 @@ impl<D: Driver + 'static> Engine<D> {
         }
         if let Some(mut record) = live {
             self.core.replica_tasks.caught_up(&row.sandbox_id);
+            self.core.replica_tasks.let_go(&row.sandbox_id);
             record.stage = ReplicaStage::Stopped;
             row.next_at_ms = self.core.now_ms().saturating_add(record.period_ms());
             return self.write_replica(&row, &record);

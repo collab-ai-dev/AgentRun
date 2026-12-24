@@ -933,6 +933,7 @@ pub fn operation(state: OperationState, error: Option<(&str, bool)>) -> Operatio
         request_id: Default::default(),
         sandbox_ids: None,
         retry_after_ms: retryable.then_some(2_500),
+        replicated_at_ms: None,
     });
     op
 }

@@ -142,6 +142,7 @@ pub(crate) fn record(
         export_path: None,
         exports: None,
         replica_period_secs: None,
+        replicated_at: None,
         created_at: 1_000,
         updated_at: 2_000,
         expires_at: 3_000,

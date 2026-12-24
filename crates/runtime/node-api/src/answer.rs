@@ -189,6 +189,7 @@ pub fn public_answer(error: &dyn ErrorExt, kind: OperationKind) -> (http::Status
         request_id: request_id().to_string(),
         sandbox_ids: None,
         retry_after_ms: retry_after.map(|wait| u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)),
+        replicated_at_ms: None,
     };
     (status(answer.status.0), body)
 }

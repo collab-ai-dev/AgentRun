@@ -169,6 +169,7 @@ impl Refusal {
                     request_id: request_id.to_string(),
                     sandbox_ids: None,
                     retry_after_ms: self.retry_after_secs.map(|secs| u64::from(secs) * 1_000),
+                    replicated_at_ms: None,
                 };
                 serde_json::to_vec(&body)
                     .map(Bytes::from)

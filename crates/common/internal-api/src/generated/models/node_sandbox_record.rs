@@ -85,6 +85,9 @@ pub struct NodeSandboxRecord {
         skip_serializing_if = "Option::is_none"
     )]
     pub replica_period_secs: Option<u64>,
+    /// When the last replica of this tenancy was committed, by the node's clock; absent before it, and where the anchor moved on without this run.
+    #[serde(rename = "replicated_at", skip_serializing_if = "Option::is_none")]
+    pub replicated_at: Option<i64>,
     #[serde(rename = "created_at")]
     pub created_at: i64,
     #[serde(rename = "updated_at")]
@@ -155,6 +158,7 @@ impl NodeSandboxRecord {
             export_path: None,
             exports: None,
             replica_period_secs: None,
+            replicated_at: None,
             created_at,
             updated_at,
             expires_at,

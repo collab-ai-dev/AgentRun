@@ -466,6 +466,7 @@ impl<D: Driver + 'static> Engine<D> {
         // Each shard keeps the flat images of its own snapshots.
         let flat = crate::flat::FlatCatalog::open(&settings.shard_dirs())?;
         let parts = crate::flat::PartStore::open(&settings.data_dir)?;
+        let replica_tasks = crate::entry::replica_tasks::ReplicaTasks::of(&store)?;
         let core = Core {
             flat,
             checkpoint_chains: crate::flat::CheckpointChains::default(),
@@ -511,7 +512,7 @@ impl<D: Driver + 'static> Engine<D> {
             jobs: crate::entry::publish::JobTurns::new(),
             archive_tasks: crate::entry::archive_tasks::ArchiveTasks::new(),
             telling_failures: AtomicBool::new(false),
-            replica_tasks: crate::entry::replica_tasks::ReplicaTasks::new(),
+            replica_tasks,
             pulls: crate::entry::pull::Pulls::new(),
             marks: crate::entry::admit::Marks::new(
                 settings.native_marks.0,

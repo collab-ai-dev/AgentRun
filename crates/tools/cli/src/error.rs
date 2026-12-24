@@ -161,6 +161,9 @@ pub fn error_json(error: &CliError) -> serde_json::Value {
         if let Some(ids) = &body.sandbox_ids {
             value["sandbox_ids"] = serde_json::json!(ids);
         }
+        if let Some(at) = body.replicated_at_ms {
+            value["replicated_at_ms"] = serde_json::json!(at);
+        }
     }
     serde_json::json!({"error": value})
 }

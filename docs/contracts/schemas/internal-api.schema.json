@@ -11022,6 +11022,11 @@
     "replica_period_secs": {
      "$ref": "#/$defs/ReplicaPeriodSecs"
     },
+    "replicated_at": {
+     "type": "integer",
+     "format": "int64",
+     "description": "When the last replica of this tenancy was committed, by the node's clock; absent before it, and where the anchor moved on without this run."
+    },
     "created_at": {
      "type": "integer",
      "format": "int64"

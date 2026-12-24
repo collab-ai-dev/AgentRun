@@ -60,7 +60,7 @@ use tonic::{Request, Response, Status, Streaming};
 
 use crate::error::{NodeApiError, StoreSnafu};
 use crate::facts::{State, StateEncoder, TenantOrdinals, admit, sections, status_of};
-use crate::record::{Owner, created_record, disk_mib, served_from_of};
+use crate::record::{Owner, beside, created_record, served_from_of};
 use crate::server::Shared;
 use crate::settings::PlacementBounds;
 use crate::start::{Attempt, Bind, WorkloadStart, workload_start};
@@ -1203,7 +1203,7 @@ fn start_accepted<D: Driver + 'static>(
     let resolver = shared.settings.resolver.as_deref();
     let outcome = crate::control::start_workload(engine, resolver, start)?;
     let view = &outcome.sandbox;
-    let record = created_record(view, owner, disk_mib(engine, view), restarted)?;
+    let record = created_record(view, owner, beside(engine, view), restarted)?;
     Ok(Step::Done(Box::new(wire::CreateReply {
         operation_id: operation.to_owned(),
         outcome: Some(wire::create_reply::Outcome::Ready(wire::CreateAccepted {
@@ -1298,7 +1298,7 @@ fn row_reply<D: Driver + 'static>(
             ended_outcome(text, row.record.end_reason.as_deref(), restart_end)
         }
         _ => {
-            let record = created_record(&view, owner, disk_mib(engine, &view), restarted)?;
+            let record = created_record(&view, owner, beside(engine, &view), restarted)?;
             Outcome::Ready(wire::CreateAccepted {
                 record: serde_json::to_vec(&record)
                     .context(crate::error::EncodeSnafu { what: "a record" })?,

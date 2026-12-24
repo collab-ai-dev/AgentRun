@@ -30,7 +30,7 @@ use snafu::ResultExt;
 use crate::answer::json;
 use crate::boundary::internal as decode;
 use crate::error::{IdentitySnafu, NodeApiError, Result};
-use crate::record::{disk_mib, node_record};
+use crate::record::{beside, node_record};
 use crate::server::Shared;
 
 /// The most live mounts of one sandbox.
@@ -86,7 +86,7 @@ pub(crate) async fn handoff_pause<D: Driver + 'static>(
     let view = shared
         .run(LaneKind::Mutations, move |engine| {
             let view = engine.handoff_pause(sandbox, mutation, record)?;
-            node_record(&view, &owner, disk_mib(engine, &view))
+            node_record(&view, &owner, beside(engine, &view))
         })
         .await?;
     Ok(json(StatusCode::OK, &view))

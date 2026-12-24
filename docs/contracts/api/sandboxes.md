@@ -25,6 +25,7 @@
 | `pause_kind`, `resume_mode` | How it paused (`memory`, `filesystem_only`) and how it resumes (`memory_restore`, `cold_boot`); `null` while running |
 | `checkpoint_artifact_id` | The checkpoint it resumes from, while paused |
 | `survives_node_failure` | Whether a replica or an archive protects it |
+| `replicated_at_ms` | Of a sandbox with `replica_period_secs`: when its last replica was committed. Absent before the first one, without protection, and while the sandbox is archived or restoring. What the sandbox did since is lost with its host. A sandbox whose node is silent has no record to answer: its `503 owner_unavailable` carries the time |
 | `served_from` | On a create's answer: `warm`, `snapshot` or `template`. No other answer has it, a resume's neither: its `placement: local` is how a caller asks for no archive |
 | `connect_ticket`, `ticket_expires_at` | On a create's and a take's answer: the first connect ticket and its end ([Tickets](#tickets)) |
 | `application_start` | The outcome of the application's start on a create, a resume or a take: `started` for a boot of a template that declares an application and for a restore or take that asked for a restart, `restored` for a restore or a take of warm stock, `none` for a boot of a template that declares none; a replayed create answers what its source says (`restored` for a restore, whatever its restart) |

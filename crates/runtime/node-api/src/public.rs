@@ -42,7 +42,7 @@ use crate::control::{param, query_params, sandbox_id, split_action};
 use crate::error::{
     DomainSnafu, IdentitySnafu, NodeApiError, Result, TicketSnafu, UnknownActionSnafu,
 };
-use crate::record::{Owner, disk_mib, public_sandbox};
+use crate::record::{Owner, beside, disk_mib, public_sandbox};
 use crate::server::{Shared, journaled};
 use crate::start::{CREATE_WAIT, digest_of, public_start};
 
@@ -208,7 +208,7 @@ fn sandbox_answer<D: Driver + 'static>(
     view: &SandboxView,
     owner: &Owner,
 ) -> Result<public::Sandbox> {
-    public_sandbox(view, owner, disk_mib(engine, view))
+    public_sandbox(view, owner, beside(engine, view))
 }
 
 /// Runs a keyed mutation in `lane` and answers the public record it leaves.

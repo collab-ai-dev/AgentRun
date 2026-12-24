@@ -3008,6 +3008,10 @@ fn check_error_body(v: &Value, at: &At<'_>) -> R {
                 refuse(!(is_integer(x46)), at47, "not integer")?;
                 refuse(below(x46, 0), at47, "below 0")?;
             }
+            "replicated_at_ms" => {
+                refuse(!(is_integer(x46)), at47, "not integer")?;
+                refuse(below(x46, 0), at47, "below 0")?;
+            }
             _ => {}
         }
     }
@@ -6038,6 +6042,10 @@ fn check_sandbox(v: &Value, at: &At<'_>) -> R {
             }
             "survives_node_failure" => {
                 refuse(!(x275.is_boolean()), at276, "not boolean")?;
+            }
+            "replicated_at_ms" => {
+                refuse(!(is_integer(x275)), at276, "not integer")?;
+                refuse(below(x275, 0), at276, "below 0")?;
             }
             "served_from" => {
                 check_served_from(x275, at276)?;

@@ -29,7 +29,7 @@ use agentrun_vmm_driver::Driver;
 use snafu::ResultExt;
 
 use crate::error::{LaunchSnafu, NodeApiError, Result};
-use crate::record::{Owner, disk_mib, node_record};
+use crate::record::{Owner, beside, node_record};
 use crate::server::NodeApi;
 use crate::start::{digest_of, inline_content};
 
@@ -356,7 +356,7 @@ impl<D: Driver + 'static> NodeApi<D> {
         let shared = self.shared();
         let engine = &shared.engine;
         let view = engine.get(attempt.sandbox)?;
-        let record = node_record(&view, &shared.owner, disk_mib(engine, &view))?;
+        let record = node_record(&view, &shared.owner, beside(engine, &view))?;
         let status = engine.publication_status(attempt.artifact)?;
         let restore_spec = restore_spec(&record)?;
         Ok(internal::ArchiveCommitRequest {
@@ -499,7 +499,7 @@ impl<D: Driver + 'static> NodeApi<D> {
         let shared = self.shared();
         let engine = &shared.engine;
         let view = engine.get(round.sandbox)?;
-        let record = node_record(&view, &shared.owner, disk_mib(engine, &view))?;
+        let record = node_record(&view, &shared.owner, beside(engine, &view))?;
         let status = engine.publication_status(round.artifact)?;
         let attempt = ArchiveAttempt {
             sandbox: round.sandbox,

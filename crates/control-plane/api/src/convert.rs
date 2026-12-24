@@ -169,6 +169,7 @@ pub fn record(
         checkpoint_artifact_id: node.checkpoint_artifact_id.clone(),
         // A run whose start named a replica period survives the loss of its node.
         survives_node_failure: node.replica_period_secs.is_some(),
+        replicated_at_ms: node.replicated_at.map(millis),
         served_from: None,
         connect_ticket: None,
         ticket_expires_at: None,
@@ -256,6 +257,7 @@ fn without_a_run(
         resume_mode: None,
         checkpoint_artifact_id: None,
         survives_node_failure: false,
+        replicated_at_ms: None,
         served_from: None,
         connect_ticket: None,
         ticket_expires_at: None,
@@ -481,6 +483,7 @@ pub fn operation(view: &internal::InternalOperationView) -> Result<public::Opera
             request_id: error.request_id.to_string(),
             sandbox_ids: None,
             retry_after_ms: None,
+            replicated_at_ms: None,
         }
     });
     Ok(public::Operation {

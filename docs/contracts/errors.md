@@ -19,6 +19,7 @@ Every public error answers this body, on the cell's API servers and on a standal
 | `request_id` | UUID text | The request's ID ([contracts/api/README.md](api/README.md#headers)) |
 | `sandbox_ids` | array of sandbox IDs, optional | Only on a failed create: every attempt it dispatched. A delete of each is safe. |
 | `retry_after_ms` | integer, optional | Present where `Retry-After` is sent |
+| `replicated_at_ms` | integer, optional | Only on `owner_unavailable` of a protected sandbox whose node is silent: when its last replica was committed |
 
 `Retry-After` (whole seconds, at least 1) is sent on every retryable `429` and `503`.
 

@@ -795,6 +795,34 @@ async fn an_anchor_that_leads_nowhere_or_cannot_be_read_proves_nothing() {
     }
 }
 
+/// Whoever asks for a protected sandbox whose node is silent learns how old its replica is: from
+/// the anchor that was read for its owner, and by no other question to the store.
+#[tokio::test]
+async fn the_refusal_of_a_silent_owner_says_when_the_last_replica_was_committed() {
+    let f = fixture(true);
+    f.scripted
+        .answer(A, "GET", &read_path(), 404, error_body("not_found"));
+    let mut protected = active(false);
+    protected["replica"] = json!({
+        "artifact_id": ARTIFACT, "manifest_digest": format!("sha256:{}", "a".repeat(64)),
+        "resume_mode": "memory_restore", "round": 3, "committed_at": 1_700_000_000_123_i64,
+    });
+    let mut gone = protected.clone();
+    gone["owner"] = json!({"node_id": "nodez", "instance_uid": instance(7)});
+    let told = Some(1_700_000_000_123);
+    for (n, (anchor, at)) in [(protected, told), (gone, told), (active(false), None)]
+        .into_iter()
+        .enumerate()
+    {
+        f.scripted.answer(STORE, "GET", &anchor_path(), 200, anchor);
+        let error = f.owner.resolve(tenant(), sandbox(), PATIENCE).await;
+        let error = error.unwrap_err();
+        assert_eq!(error.replicated_at(), at);
+        assert_eq!(code(error), PublicCode::OwnerUnavailable);
+        assert_eq!(f.scripted.count(STORE, "GET", &anchor_path()), n + 1);
+    }
+}
+
 /// The entry of a run at the node `id`, `n` its incarnation.
 fn hint(id: &str, n: u128, tenancy: u64) -> Entry {
     Entry {

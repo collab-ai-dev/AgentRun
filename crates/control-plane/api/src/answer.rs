@@ -136,6 +136,9 @@ pub fn error_response(error: &ApiError, kind: OperationKind) -> Response {
         sandbox_ids: (!ids.is_empty()).then(|| ids.iter().map(ToString::to_string).collect()),
         retry_after_ms: retry_after_secs
             .map(|secs| u64::try_from(secs.saturating_mul(1000)).unwrap_or(u64::MAX)),
+        replicated_at_ms: error
+            .replicated_at()
+            .map(|at| u64::try_from(at).unwrap_or(0)),
     };
     let bytes = serde_json::to_vec(&body).unwrap_or_default();
     let mut response = Response::new(Body::from(bytes));
