@@ -423,7 +423,7 @@ fn resized_rate(
 pub fn default_network() -> public::NetworkInput {
     public::NetworkInput {
         egress_mode: public::EgressMode::Native,
-        adapter_profile_version: 1,
+        adapter_profile_version: agentrun_domain::ADAPTER_PROFILE_VERSION,
         inspection: public::NetworkInspectionProfile::HttpTlsSni,
         policy: public::NetworkPolicySelection {
             restrictions: Vec::new(),
@@ -513,7 +513,7 @@ pub fn check_network(network: &public::NetworkInput) -> Result<()> {
     let egress = agentrun_domain::parse_egress_mode(&network.egress_mode.to_string());
     egress
         .and_then(|mode| {
-            agentrun_domain::GuestNetworkShape::new(mode, network.adapter_profile_version)
+            agentrun_domain::GuestNetworkShape::requested(mode, network.adapter_profile_version)
         })
         .map_err(|e| invalid(format!("network: {e}")))?;
     network.dns.as_ref().map(checked_dns).transpose()?;

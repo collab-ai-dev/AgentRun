@@ -1,5 +1,5 @@
 a61eb692c17929a1d3810ef90f4a985d636aec28f4891cca701e16968104cce4  ../../../package-lock.json
-e2de48b039118e1258292ca6430ac9d57776ed9075abde0abaa4a566ae9dc997  ../../../specs/openapi/public.yaml
+a27fc3fda8793f5f8fe82114af43272f569605ce00c8538cba3190dcf6fe2db8  ../../../specs/openapi/public.yaml
 d6ec93bd1339b6babc867391ae50927ab4eac938264bd065853f75df6a9404aa  ../../../tools/codegen/lib/checks.mjs
 432aa99afb4734daf31c08bfd8cd73569530749e153c16141e61d3e52e71b1c0  ../../../tools/codegen/lib/document.mjs
 c565ecbf7b93a3a1db75f36c9c5e187fcfed6e349f39e2f2af2446ff5b4995b8  ../../../tools/codegen/lib/generate.mjs
@@ -81,7 +81,7 @@ ad9562358d4a62d34d14b119cde4ae1ac5f12ba3347e4253edaa807e6140e895  src/generated/
 79e423d8827dcdf0621881bb29390ca166e06012a7202ba54098916138d43fbc  src/generated/models/network_binding_status.rs
 24768ef298779b3efa0180d16416f2f79a62025c1cec170d313295fc81e56c4c  src/generated/models/network_dns.rs
 2cfe627dd005b3a3729238ec5d3ab39ab8a5e84f5445b4af0b0df0ec57fa9793  src/generated/models/network_dns_server.rs
-c748acc2841dd860ffa4428ec0ba48a92cccc04c4fda24093b4492731c979509  src/generated/models/network_input.rs
+0dd5ee171f6090d21599cff3856183b30d7a016b5213b2e211de3113dde553e5  src/generated/models/network_input.rs
 96149fc8b762c1b97f20b3b53413110d3e18703077822bb420fbf71c91e3e039  src/generated/models/network_inspection_profile.rs
 e9464daa2fb1e95faf54f08c5707f6ecc644c111329d48945493730ae66c2c26  src/generated/models/network_policy_allow.rs
 aaca7a9b543499c311062b5506b9cba7f3eba7175561d2dd81926d8ea8b4d3f9  src/generated/models/network_policy_allow_mode.rs

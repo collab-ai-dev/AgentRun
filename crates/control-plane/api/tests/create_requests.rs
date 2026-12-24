@@ -273,6 +273,26 @@ fn network(more: &Value) -> Value {
     boot(&json!({ "network": network }))
 }
 
+/// No node has another profile, and a guest that got the first one all the same would not be what
+/// its tenant asked for.
+#[tokio::test]
+async fn an_adapter_profile_that_does_not_exist_is_refused_before_any_node() {
+    let cell = Cell::new().await;
+    let of = |version: u32| network(&json!({ "adapter_profile_version": version }));
+    let before = placed(&cell);
+    for version in [2, 7] {
+        let no = create(&cell, TENANT_TOKEN, of(version)).await;
+        assert_eq!(no.status, StatusCode::BAD_REQUEST, "{}", no.body);
+        assert_eq!(no.body["code"], "invalid_request", "{}", no.body);
+        let message = no.body["message"].as_str().unwrap();
+        assert!(message.contains("adapter_profile_version"), "{message}");
+        assert!(message.contains("1 is the only one"), "{message}");
+    }
+    assert_eq!(placed(&cell), before);
+    let made = create(&cell, TENANT_TOKEN, of(1)).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+}
+
 #[tokio::test]
 async fn a_request_at_its_bounds_is_served_and_one_past_them_is_refused_before_any_node() {
     let cell = Cell::new().await;

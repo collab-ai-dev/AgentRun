@@ -437,6 +437,13 @@ fn the_default_network_is_a_creates_own_and_names_no_tenants_policy() {
     for (network, why) in [
         (
             format!(
+                "{}\npolicy = {{ restrictions = [] }}",
+                base.replace("version = 1", "version = 2")
+            ),
+            "1 is the only one",
+        ),
+        (
+            format!(
                 "{base}\npolicy = {{ restrictions = [{{ policy_id = \"p\", version = \"1\" }}] }}"
             ),
             "one tenant",

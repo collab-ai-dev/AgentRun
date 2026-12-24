@@ -2536,7 +2536,7 @@ components:
       required: [egress_mode, adapter_profile_version, inspection, policy]
       properties:
         egress_mode: {$ref: "#/components/schemas/EgressMode"}
-        adapter_profile_version: {type: integer, format: int32, minimum: 1}
+        adapter_profile_version: {type: integer, format: int32, minimum: 1, description: "1 is the only version there is, and a request that names another is refused. An answer may name another, which an earlier release took."}
         inspection: {$ref: "#/components/schemas/NetworkInspectionProfile"}
         policy: {$ref: "#/components/schemas/NetworkPolicySelection"}
         dns: {$ref: "#/components/schemas/NetworkDns"}

@@ -79,6 +79,9 @@ pub fn check_dns_servers<'a>(
     Ok(checked)
 }
 
+/// The adapter profile version there is: every guest network is made by it, with IPv4 and IPv6.
+pub const ADAPTER_PROFILE_VERSION: u32 = 1;
+
 /// An egress mode and an adapter profile version (from 1). A checkpoint restores only under the
 /// shape it was captured with, and warm stock serves only a create of its own shape. Its text is
 /// `{egress mode}.{adapter profile version}`, as a warm key spells it.
@@ -106,6 +109,15 @@ impl GuestNetworkShape {
             egress_mode,
             adapter_profile_version,
         })
+    }
+
+    /// The shape a request asks for: of an adapter profile version there is. A record may name
+    /// another, which an earlier build took, and still reads ([`Self::new`]).
+    pub fn requested(egress_mode: EgressMode, adapter_profile_version: u32) -> Result<Self> {
+        if adapter_profile_version != ADAPTER_PROFILE_VERSION {
+            return invalid("adapter_profile_version", "1 is the only one");
+        }
+        GuestNetworkShape::new(egress_mode, adapter_profile_version)
     }
 
     /// Parses `{egress mode}.{adapter profile version}`.

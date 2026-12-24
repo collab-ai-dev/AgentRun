@@ -2768,7 +2768,7 @@ mod restore {
     /// Policy, names and inspection are bound to the sandbox as it is taken, so one stock serves
     /// them all; what the guest sees of its network is in its memory.
     #[tokio::test]
-    async fn a_take_is_sent_for_any_policy_and_only_for_the_guest_network_of_the_stock() {
+    async fn a_take_is_sent_for_any_policy_and_for_the_source_of_the_stock_alone() {
         let fixture = fixture(vec![restore_profile(None)]);
         let both = version(&[(1, 1, class("t2"), true), (2, 2, class("t2"), true)]);
         fixture.has_latest(PREPARED, both);
@@ -2803,10 +2803,6 @@ mod restore {
         let mut never = startup_restore();
         never["delivery"] = json!({"warm": "never"});
         for (request, from) in [
-            (
-                under(|network| network.adapter_profile_version = 2),
-                public::ServedFrom::Snapshot,
-            ),
             (boot_of(BOOT_TEMPLATE), public::ServedFrom::Template),
             (boot_of("base"), public::ServedFrom::Template),
             (never, public::ServedFrom::Snapshot),
@@ -2815,6 +2811,24 @@ mod restore {
             assert_eq!(served.served_from, Some(from), "{request}");
         }
         assert_eq!(fixture.asked(1), [1]);
+    }
+
+    /// An earlier release took other adapter profiles, and a node may still hold stock of one.
+    #[tokio::test]
+    async fn stock_of_another_guest_network_serves_no_create() {
+        for (adapter, from, takes) in [
+            (2, public::ServedFrom::Snapshot, 0),
+            (1, public::ServedFrom::Warm, 1),
+        ] {
+            let fixture = fixture(vec![restore_profile(None)]);
+            fixture.has_latest(PREPARED, version(&[(1, 1, class("t2"), true)]));
+            let held = restore_key(&checkpoint(1), adapter, None);
+            fixture.placer.holds(node_key(), &[(&held, 9, 9)]);
+            fixture.hands_over(0);
+            let served = fixture.create().await.unwrap();
+            assert_eq!(served.served_from, Some(from), "{adapter}");
+            assert_eq!(fixture.asked(1), [takes], "{adapter}");
+        }
     }
 
     #[tokio::test]

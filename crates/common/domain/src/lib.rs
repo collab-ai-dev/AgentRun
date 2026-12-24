@@ -44,7 +44,10 @@ pub use mount::{
     MountSlots, ProviderName, RESERVED_GUEST_PATHS, SlotName, SlotRequest, VOLUME_MAX_BYTES,
     Volume, check_guest_paths,
 };
-pub use network::{DNS_SERVERS_MAX, GuestNetworkShape, check_dns_servers, parse_egress_mode};
+pub use network::{
+    ADAPTER_PROFILE_VERSION, DNS_SERVERS_MAX, GuestNetworkShape, check_dns_servers,
+    parse_egress_mode,
+};
 pub use placement::{BUSY_RETRY_AFTER_MS, NODE_BEAT, TicketBounds};
 pub use shape::{
     BootShape, MEMORY_STEP_MIB, MemResize, MemResizeMode, RESIZABLE_VCPUS_MAX, Size, VcpusResize,
