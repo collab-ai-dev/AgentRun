@@ -7,7 +7,9 @@ mod support;
 
 use std::sync::Arc;
 
-use agentrun_scheduling::{DISK, MEMORY, NodeSnapshot, NodeTraits, ResourceVector, SANDBOX, VCPU};
+use agentrun_scheduling::{
+    DISK, MEMORY, NATIVE_NETWORK_SLOTS, NodeSnapshot, NodeTraits, ResourceVector, SANDBOX, VCPU,
+};
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
 use support::life::Calls;
@@ -117,6 +119,7 @@ async fn a_build_goes_only_to_a_node_that_boots_the_guest_at_its_one_shape() {
             (VCPU, 9_000),
             (MEMORY, 9 << 30),
             (DISK, 9 << 40),
+            (NATIVE_NETWORK_SLOTS, 9),
         ])
         .unwrap();
         traits
