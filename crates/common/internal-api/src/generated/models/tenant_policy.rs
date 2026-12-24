@@ -53,6 +53,9 @@ pub struct TenantPolicy {
         skip_serializing_if = "Option::is_none"
     )]
     pub replica_period_secs: Option<u64>,
+    /// The operator's version of the tenant's settings. The store refuses a lower one, and other settings under the same one. Absent, the last write wins within one `auth_epoch`.
+    #[serde(rename = "config_revision", skip_serializing_if = "Option::is_none")]
+    pub config_revision: Option<u64>,
     #[serde(rename = "updated_at")]
     pub updated_at: i64,
 }
@@ -104,6 +107,7 @@ impl TenantPolicy {
             rootfs,
             virt,
             replica_period_secs: None,
+            config_revision: None,
             updated_at,
         }
     }

@@ -108,6 +108,28 @@ impl Harness {
         self.blocking(Access::Write, &body)
     }
 
+    /// Runs `body` once for each of `0..n` at the same time, each as its own write call, and
+    /// answers what each came to.
+    pub fn race<T: Send>(
+        &self,
+        n: usize,
+        body: impl Fn(usize, &mut dyn Tx) -> agentrun_cp_store::error::Result<T> + Sync,
+    ) -> Vec<agentrun_cp_store::error::Result<T>> {
+        let start = std::sync::Barrier::new(n);
+        std::thread::scope(|scope| {
+            let racers: Vec<_> = (0..n)
+                .map(|i| {
+                    let (start, body, store) = (&start, &body, &self.store);
+                    scope.spawn(move || {
+                        start.wait();
+                        store.call_blocking(Access::Write, &|tx| body(i, tx))
+                    })
+                })
+                .collect();
+            racers.into_iter().map(|r| r.join().unwrap()).collect()
+        })
+    }
+
     fn blocking<T: Send>(
         &self,
         access: Access,
@@ -520,4 +542,80 @@ pub fn op(n: u128) -> agentrun_identity::Uuid {
     agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(
         0x0000_0000_0000_8000_8000_0000_0000_0000 + n,
     ))
+}
+
+pub fn create_operation(
+    id: agentrun_identity::Uuid,
+    tenant: &str,
+    key: &str,
+    digest_seed: &str,
+) -> Value {
+    json!({
+        "operation_id": id.to_string(),
+        "tenant_id": tenant,
+        "idempotency_key": key,
+        "request_digest": digest(digest_seed),
+        "sandbox_id": null,
+        "kind": "fork",
+        "requested_completion": "children_terminal",
+        "coordinator_plan": null,
+        "artifact_stage": null,
+        "children": [],
+        "deadline": START_MS + 60_000
+    })
+}
+
+pub fn handoff_body(
+    commit: &Commit,
+    caller: &NodeInstanceKey,
+    target: &NodeInstanceKey,
+    migration: agentrun_identity::Uuid,
+) -> Value {
+    json!({
+        "caller": node_json(caller),
+        "request": {
+            "commit": commit.request(),
+            "handoff": {
+                "migration_id": migration.to_string(),
+                "target": node_json(target),
+                "restore_operation_id": op(50).to_string(),
+                "mode": {"kind": "paused"},
+                "restore_lease_secs": 120,
+                "retry_attempts": 3,
+                "retry_window_secs": 600,
+                "restore_plan": {
+                    "operation_digest": digest("plan"),
+                    "remote_memory": ["device"],
+                    "rootfs": ["served"],
+                    "network_authority": {"mandatory_epoch": 0},
+                    "archive_target": "object_storage"
+                }
+            },
+            "peers": {"root": digest("root"), "holders": [node_json(caller), node_json(target)]},
+            "source_ms": 40
+        }
+    })
+}
+
+/// A migration of `sandbox_id` that accepted `target`.
+pub fn create_migration(
+    id: agentrun_identity::Uuid,
+    sandbox_id: &str,
+    target: &NodeInstanceKey,
+) -> Value {
+    let mut create = create_operation(id, TENANT, &format!("migration-{id}"), "m");
+    create["kind"] = json!("migrate");
+    create["sandbox_id"] = json!(sandbox_id);
+    create["requested_completion"] = json!("migration_settled");
+    create["coordinator_plan"] = json!({
+        "source_node": null,
+        "target_node": node_json(target),
+        "fork_source_request": null,
+        "accepted_at": START_MS
+    });
+    create
+}
+
+pub fn policy_document(cidr: &str) -> Value {
+    json!({"allow": {"mode": "rules", "rules": [{"transport": "tcp", "cidrs": [cidr], "ports": [{"first": 443, "last": 443}]}]}, "deny": []})
 }

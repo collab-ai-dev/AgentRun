@@ -17,6 +17,7 @@ pub mod http;
 pub mod logic;
 pub mod maintenance;
 pub mod metrics;
+pub mod policy;
 pub mod schema;
 
 pub use call::{CallBounds, Store};

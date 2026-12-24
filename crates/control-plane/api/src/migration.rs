@@ -286,7 +286,7 @@ impl ApiService {
             }),
             artifact_stage: None,
             children: Vec::new(),
-            deadline: Some(deadline),
+            deadline,
         };
         let (created, fresh) = self.store().create_operation(&create).await?;
         if !fresh {

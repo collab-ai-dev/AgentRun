@@ -30,8 +30,10 @@ deadline mirror, so an old holder that wakes from a pause is refused by comparis
 
 ## Operation reconciliation
 
-Each round reads pending operations and the node registry, ends those past their deadline, and starts a pass (a task of its own) for each coordinated one with no
-pass running in this process, at most 32 at once.
+Each round first ends the operations past their deadline, read by their deadline (at most 4 pages of 256). It then reads the node registry and goes on with
+its sweep of the open operations of the four coordinated kinds, at most 16 pages of 1,024, and starts a pass (a task of its own) for each one with no
+pass running in this process, at most 32 at once. The next round goes on where this one stopped, so neither a crowd of node-driven operations nor one of
+operations that make no progress keeps a later one from its pass.
 
 | Kind | Driver | What a pass does |
 |---|---|---|
@@ -116,9 +118,9 @@ when the registry withdrew it or this round's probe found it unreachable. Confir
 
 ### Node notices
 
-What the store holds owed to nodes (the release of a kept copy; the cancel of a fork child): read 256 at a time in order; send 16 at a time (a release to the newest admitted
+What the store holds owed to nodes (the release of a kept copy; the cancel of a fork child): read 256 at a time in the order of their numbers, each round from the first (a notice may commit after one with a higher number); send 16 at a time (a release to the newest admitted
 incarnation of its node, a cancel to the exact incarnation it names); forget each one answered, and each cancel whose incarnation is no longer admitted; keep the rest for the
-next round. Both answers are idempotent on the node.
+next round. The worker forgets what it delivered, not only a number, so an answer that arrives late removes no other notice. Both answers are idempotent on the node.
 
 ### Replica restores
 

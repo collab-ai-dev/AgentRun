@@ -19,7 +19,8 @@ use std::collections::BTreeMap;
 
 use agentrun_cp_store::backend::{Access, Tx};
 use agentrun_cp_store::logic::{
-    anchors, archives, artifacts, copies, network, nodes, notices, operations, templates, tenants,
+    Limits, anchors, archives, artifacts, copies, network, nodes, notices, operations, templates,
+    tenants,
 };
 use agentrun_identity::{
     ArtifactId, ArtifactPurpose, CopyId, NodeTag, OperationId, SandboxId, TenantId, Uuid,
@@ -509,7 +510,9 @@ fn fork_across_nodes(cell: &mut Cell, rounds: usize) -> Result<()> {
             "children": children,
             "deadline": cell.now() + 600_000
         }))?;
-        if let Err(error) = cell.write(&|tx| operations::create(tx, &create)) {
+        if let Err(error) =
+            cell.write(&|tx| operations::create(tx, &create, Limits::default().max_open_operations))
+        {
             cell.violate(format!("a fork was not created: {error}"));
             continue;
         }
@@ -1419,7 +1422,9 @@ fn template_publication(cell: &mut Cell, rounds: usize) -> Result<()> {
         // The create, perhaps sent again: one operation, one artifact.
         let sends = if cell.chance(300_000) { 2 } else { 1 };
         for _ in 0..sends {
-            if let Err(error) = cell.write(&|tx| operations::create(tx, &create)) {
+            if let Err(error) = cell
+                .write(&|tx| operations::create(tx, &create, Limits::default().max_open_operations))
+            {
                 cell.violate(format!(
                     "publication {round}: a create was refused: {error}"
                 ));

@@ -13,6 +13,7 @@ use tokio::sync::Semaphore;
 
 use crate::backend::{Access, Database, Tx};
 use crate::error::{InvariantSnafu, OverloadedSnafu, PanickedSnafu, Result, StoreError};
+use crate::logic::Limits;
 use crate::metrics::{CallAccess, CallOutcome, METRICS, RerunCause};
 
 /// Reruns of one transaction inside its call.
@@ -42,6 +43,7 @@ impl Default for CallBounds {
 struct Inner {
     db: Database,
     bounds: CallBounds,
+    limits: Limits,
     permits: Arc<Semaphore>,
     admitted: AtomicUsize,
 }
@@ -118,8 +120,13 @@ pub fn run<T>(db: &Database, access: Access, body: &dyn Fn(&mut dyn Tx) -> Resul
 }
 
 impl Store {
-    /// A store over an open database.
+    /// A store over an open database, with the default limits of a tenant.
     pub fn new(db: Database, bounds: CallBounds) -> Self {
+        Self::with_limits(db, bounds, Limits::default())
+    }
+
+    /// A store over an open database whose tenants hold at most `limits`.
+    pub fn with_limits(db: Database, bounds: CallBounds, limits: Limits) -> Self {
         let threads = bounds.call_threads.max(1);
         Store {
             inner: Arc::new(Inner {
@@ -128,6 +135,7 @@ impl Store {
                     call_threads: threads,
                     call_queue: bounds.call_queue,
                 },
+                limits,
                 permits: Arc::new(Semaphore::new(threads)),
                 admitted: AtomicUsize::new(0),
             }),
@@ -137,6 +145,11 @@ impl Store {
     /// The database.
     pub fn database(&self) -> &Database {
         &self.inner.db
+    }
+
+    /// What one tenant may hold open at once.
+    pub fn limits(&self) -> Limits {
+        self.inner.limits
     }
 
     /// The call bounds.

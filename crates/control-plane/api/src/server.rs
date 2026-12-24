@@ -351,6 +351,7 @@ pub fn policy_of(section: &TenantSection, tenant: TenantId, now_ms: u64) -> inte
         rootfs: section.rootfs.clone(),
         virt: section.virt.0,
         replica_period_secs: section.replica_period_secs,
+        config_revision: None,
         updated_at: i64::try_from(now_ms).unwrap_or(i64::MAX),
     }
 }

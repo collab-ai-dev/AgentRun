@@ -15,12 +15,13 @@ use rusqlite::types::{ToSql, ToSqlOutput, ValueRef};
 use rusqlite::{Connection, ErrorCode, params_from_iter};
 use snafu::ResultExt;
 
-use super::{Access, Clock, Cond, Lock, Order, Row, Select, Tx, Value};
+use super::sql::{Dialect, Engine, Param, create_statements, inserted};
+use super::{Access, Clock, Row, Tx, Value};
 use crate::error::{
     BackendSnafu, CommitUnknownSnafu, ContendedSnafu, FileLockedSnafu, LayoutMismatchSnafu,
     ReadFileSnafu, Result, StoreError, UnavailableSnafu,
 };
-use crate::schema::{ColumnType, LAYOUT, Partial, Table, TableDef};
+use crate::schema::{ColumnType, LAYOUT, Table};
 
 /// The statements a connection keeps prepared.
 const STATEMENT_CACHE: usize = 1024;
@@ -63,6 +64,23 @@ fn classify(error: rusqlite::Error) -> StoreError {
     }
 }
 
+impl ToSql for Param {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        match self {
+            Param::One(value) => value.to_sql(),
+            Param::List(values) => {
+                let items = values.iter().map(|value| match value {
+                    Value::Null => serde_json::Value::Null,
+                    Value::Int(v) => (*v).into(),
+                    Value::Text(v) => v.as_str().into(),
+                });
+                let list = serde_json::Value::Array(items.collect());
+                Ok(ToSqlOutput::from(list.to_string()))
+            }
+        }
+    }
+}
+
 impl ToSql for Value {
     fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
         Ok(match self {
@@ -71,120 +89,6 @@ impl ToSql for Value {
             Value::Text(v) => ToSqlOutput::Borrowed(ValueRef::Text(v.as_bytes())),
         })
     }
-}
-
-fn sql_type(ty: ColumnType) -> &'static str {
-    match ty {
-        ColumnType::Int => "INTEGER",
-        ColumnType::Text => "TEXT",
-    }
-}
-
-/// The definitions of one table: the table, then each index.
-fn create_statements(def: &TableDef) -> Vec<String> {
-    let mut parts: Vec<String> = def
-        .columns
-        .iter()
-        .map(|c| {
-            format!(
-                "{} {}{}",
-                c.name,
-                sql_type(c.ty),
-                if c.nullable { "" } else { " NOT NULL" }
-            )
-        })
-        .collect();
-    parts.push(format!("PRIMARY KEY ({})", def.key.join(", ")));
-    for fk in def.foreign_keys {
-        let target = fk.table.def();
-        parts.push(format!(
-            "FOREIGN KEY ({}) REFERENCES {} ({})",
-            fk.columns.join(", "),
-            target.name,
-            target.key.join(", ")
-        ));
-    }
-    for check in def.checks {
-        parts.push(format!("CHECK ({})", check.condition()));
-    }
-    let mut out = vec![format!(
-        "CREATE TABLE {} ({}) STRICT",
-        def.name,
-        parts.join(", ")
-    )];
-    for index in def.indexes {
-        let partial = match &index.partial {
-            None => String::new(),
-            Some(Partial::Equals(c, v)) => format!(" WHERE {c} = {v}"),
-            Some(Partial::EqualsText(c, v)) => format!(" WHERE {c} = '{v}'"),
-            Some(Partial::NotNull(c)) => format!(" WHERE {c} IS NOT NULL"),
-        };
-        out.push(format!(
-            "CREATE {}INDEX {} ON {} ({}){}",
-            if index.unique { "UNIQUE " } else { "" },
-            index.name,
-            def.name,
-            index.columns.join(", "),
-            partial
-        ));
-    }
-    out
-}
-
-/// Renders a filter as `WHERE ...` with `?n` placeholders from `first`.
-fn render_filter(filter: &[Cond], params: &mut Vec<Value>) -> String {
-    if filter.is_empty() {
-        return String::new();
-    }
-    let mut parts = Vec::with_capacity(filter.len());
-    for cond in filter {
-        let bind = |v: &Value, params: &mut Vec<Value>| {
-            params.push(v.clone());
-            format!("?{}", params.len())
-        };
-        let part = match cond {
-            Cond::Eq(c, v) => format!("{c} = {}", bind(v, params)),
-            Cond::Ne(c, v) => format!("{c} <> {}", bind(v, params)),
-            Cond::Lt(c, v) => format!("{c} < {}", bind(v, params)),
-            Cond::Le(c, v) => format!("{c} <= {}", bind(v, params)),
-            Cond::Gt(c, v) => format!("{c} > {}", bind(v, params)),
-            Cond::Ge(c, v) => format!("{c} >= {}", bind(v, params)),
-            Cond::In(c, vs) if vs.is_empty() => format!("0 = 1 AND {c} IS NULL"),
-            Cond::In(c, vs) => {
-                let marks: Vec<String> = vs.iter().map(|v| bind(v, params)).collect();
-                format!("{c} IN ({})", marks.join(", "))
-            }
-            Cond::IsNull(c) => format!("{c} IS NULL"),
-            Cond::NotNull(c) => format!("{c} IS NOT NULL"),
-        };
-        parts.push(part);
-    }
-    format!(" WHERE {}", parts.join(" AND "))
-}
-
-fn key_filter(def: &TableDef, key: &[Value]) -> Vec<Cond> {
-    def.key
-        .iter()
-        .zip(key.iter())
-        .map(|(c, v)| Cond::Eq(c, v.clone()))
-        .collect()
-}
-
-fn read_row(def: &TableDef, table: Table, row: &rusqlite::Row<'_>) -> rusqlite::Result<Vec<Value>> {
-    let mut values = Vec::with_capacity(def.columns.len());
-    for (i, column) in def.columns.iter().enumerate() {
-        let value = match column.ty {
-            ColumnType::Int => row
-                .get::<_, Option<i64>>(i)?
-                .map_or(Value::Null, Value::Int),
-            ColumnType::Text => row
-                .get::<_, Option<String>>(i)?
-                .map_or(Value::Null, Value::Text),
-        };
-        values.push(value);
-    }
-    let _ = table;
-    Ok(values)
 }
 
 impl SqliteDatabase {
@@ -313,6 +217,7 @@ impl SqliteDatabase {
                 clock: self.clock.as_ref(),
                 now: None,
                 stamp: None,
+                statements: 0,
             };
             let mut loaded = 0;
             for row in rows {
@@ -367,6 +272,7 @@ impl SqliteDatabase {
                 clock: self.clock.as_ref(),
                 now: None,
                 stamp: None,
+                statements: 0,
             };
             body(&mut tx)
         };
@@ -461,7 +367,7 @@ fn declare_in(conn: &Connection) -> Result<()> {
         if existing.iter().any(|t| t == def.name) {
             continue;
         }
-        for statement in create_statements(def) {
+        for statement in create_statements(Dialect::Sqlite, def) {
             conn.execute_batch(&statement).map_err(classify)?;
         }
     }
@@ -480,38 +386,14 @@ struct SqliteTx<'c> {
     clock: &'c dyn Clock,
     now: Option<i64>,
     stamp: Option<i64>,
+    statements: u64,
 }
 
-impl SqliteTx<'_> {
-    fn query(&self, def: &TableDef, table: Table, sql: &str, params: &[Value]) -> Result<Vec<Row>> {
-        let mut stmt = self.conn.prepare_cached(sql).map_err(classify)?;
-        let mut rows = stmt
-            .query(params_from_iter(params.iter()))
-            .map_err(classify)?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next().map_err(classify)? {
-            let values = read_row(def, table, row).map_err(classify)?;
-            out.push(Row::new(table, values)?);
-        }
-        Ok(out)
+impl Engine for SqliteTx<'_> {
+    fn dialect(&self) -> Dialect {
+        Dialect::Sqlite
     }
 
-    fn execute(&self, sql: &str, params: &[Value]) -> Result<usize> {
-        let mut stmt = self.conn.prepare_cached(sql).map_err(classify)?;
-        stmt.execute(params_from_iter(params.iter()))
-            .map_err(classify)
-    }
-
-    fn columns(def: &TableDef) -> String {
-        def.columns
-            .iter()
-            .map(|c| c.name)
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
-}
-
-impl Tx for SqliteTx<'_> {
     fn access(&self) -> Access {
         self.access
     }
@@ -544,157 +426,61 @@ impl Tx for SqliteTx<'_> {
             .map_err(classify)
     }
 
-    fn get(&mut self, table: Table, key: &[Value], _lock: Lock) -> Result<Option<Row>> {
-        let def = table.def();
-        let mut params = Vec::new();
-        let filter = render_filter(&key_filter(def, key), &mut params);
-        let sql = format!("SELECT {} FROM {}{}", Self::columns(def), def.name, filter);
-        Ok(self.query(def, table, &sql, &params)?.into_iter().next())
+    fn statements(&self) -> u64 {
+        self.statements
     }
 
-    fn select(&mut self, select: &Select) -> Result<Vec<Row>> {
-        let def = select.table.def();
-        let mut params = Vec::new();
-        let filter = render_filter(&select.filter, &mut params);
-        let mut sql = format!("SELECT {} FROM {}{}", Self::columns(def), def.name, filter);
-        if !select.order.is_empty() {
-            let order: Vec<String> = select
-                .order
-                .iter()
-                .map(|(c, o)| match o {
-                    Order::Asc => format!("{c} ASC"),
-                    Order::Desc => format!("{c} DESC"),
-                })
-                .collect();
-            sql.push_str(&format!(" ORDER BY {}", order.join(", ")));
-        }
-        if let Some(limit) = select.limit {
-            sql.push_str(&format!(" LIMIT {}", limit.max(0)));
-        }
-        self.query(def, select.table, &sql, &params)
-    }
-
-    fn count(&mut self, table: Table, filter: &[Cond]) -> Result<i64> {
-        let def = table.def();
-        let mut params = Vec::new();
-        let filter = render_filter(filter, &mut params);
-        let sql = format!("SELECT count(*) FROM {}{}", def.name, filter);
-        let mut stmt = self.conn.prepare_cached(&sql).map_err(classify)?;
-        stmt.query_row(params_from_iter(params.iter()), |r| r.get(0))
-            .map_err(classify)
-    }
-
-    fn count_by(
-        &mut self,
-        table: Table,
-        column: &'static str,
-        filter: &[Cond],
-    ) -> Result<Vec<(Value, i64)>> {
-        let def = table.def();
-        let ty = super::column_def(def, column).map_or(ColumnType::Text, |c| c.ty);
-        let mut params = Vec::new();
-        let filter = render_filter(filter, &mut params);
-        let sql = format!(
-            "SELECT {column}, count(*) FROM {}{} GROUP BY {column} ORDER BY {column}",
-            def.name, filter
-        );
-        let mut stmt = self.conn.prepare_cached(&sql).map_err(classify)?;
-        let mut rows = stmt
-            .query(params_from_iter(params.iter()))
+    fn execute(&mut self, sql: &str, params: &[Param]) -> Result<u64> {
+        self.statements += 1;
+        let mut stmt = self.conn.prepare_cached(sql).map_err(classify)?;
+        let changed = stmt
+            .execute(params_from_iter(params.iter()))
             .map_err(classify)?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next().map_err(classify)? {
-            let key = match ty {
-                ColumnType::Int => row
-                    .get::<_, Option<i64>>(0)
-                    .map_err(classify)?
-                    .map_or(Value::Null, Value::Int),
-                ColumnType::Text => row
-                    .get::<_, Option<String>>(0)
-                    .map_err(classify)?
-                    .map_or(Value::Null, Value::Text),
-            };
-            out.push((key, row.get::<_, i64>(1).map_err(classify)?));
-        }
-        Ok(out)
+        Ok(changed as u64)
     }
 
-    fn max(&mut self, table: Table, column: &'static str, filter: &[Cond]) -> Result<Option<i64>> {
+    fn rows(
+        &mut self,
+        sql: &str,
+        params: &[Param],
+        types: &[ColumnType],
+    ) -> Result<Vec<Vec<Value>>> {
+        self.statements += 1;
+        let mut stmt = self.conn.prepare_cached(sql).map_err(classify)?;
+        let value = |row: &rusqlite::Row<'_>, i: usize, ty: ColumnType| match ty {
+            ColumnType::Int | ColumnType::Serial => row
+                .get::<_, Option<i64>>(i)
+                .map(|v| v.map_or(Value::Null, Value::Int)),
+            ColumnType::Text => row
+                .get::<_, Option<String>>(i)
+                .map(|v| v.map_or(Value::Null, Value::Text)),
+        };
+        stmt.query_map(params_from_iter(params.iter()), |row| {
+            let values = types.iter().enumerate().map(|(i, ty)| value(row, i, *ty));
+            values.collect()
+        })
+        .and_then(Iterator::collect)
+        .map_err(classify)
+    }
+
+    fn insert_rows(&mut self, table: Table, rows: &[Row]) -> Result<u64> {
+        self.statements += 1;
         let def = table.def();
-        let mut params = Vec::new();
-        let filter = render_filter(filter, &mut params);
-        let sql = format!("SELECT max({column}) FROM {}{}", def.name, filter);
-        let mut stmt = self.conn.prepare_cached(&sql).map_err(classify)?;
-        stmt.query_row(params_from_iter(params.iter()), |r| r.get(0))
-            .map_err(classify)
-    }
-
-    fn insert(&mut self, row: &Row) -> Result<()> {
-        let def = row.table().def();
-        let marks: Vec<String> = (1..=def.columns.len()).map(|i| format!("?{i}")).collect();
+        let (at, names): (Vec<usize>, Vec<&str>) = inserted(def).map(|(i, c)| (i, c.name)).unzip();
+        let marks: Vec<String> = (1..=names.len()).map(|i| format!("?{i}")).collect();
         let sql = format!(
-            "INSERT INTO {} ({}) VALUES ({})",
+            "INSERT INTO {} ({}) VALUES ({}) ON CONFLICT DO NOTHING",
             def.name,
-            Self::columns(def),
+            names.join(", "),
             marks.join(", ")
         );
-        self.execute(&sql, row.values()).map(drop)
-    }
-
-    fn update(&mut self, row: &Row) -> Result<bool> {
-        let def = row.table().def();
-        let mut params: Vec<Value> = Vec::new();
-        let mut sets = Vec::new();
-        for (column, value) in def.columns.iter().zip(row.values()) {
-            if def.key.contains(&column.name) {
-                continue;
-            }
-            params.push(value.clone());
-            sets.push(format!("{} = ?{}", column.name, params.len()));
-        }
-        let filter = render_filter(&key_filter(def, &row.key()), &mut params);
-        let sql = format!("UPDATE {} SET {}{}", def.name, sets.join(", "), filter);
-        Ok(self.execute(&sql, &params)? > 0)
-    }
-
-    fn delete(&mut self, table: Table, key: &[Value]) -> Result<bool> {
-        let def = table.def();
-        let mut params = Vec::new();
-        let filter = render_filter(&key_filter(def, key), &mut params);
-        let sql = format!("DELETE FROM {}{}", def.name, filter);
-        Ok(self.execute(&sql, &params)? > 0)
-    }
-
-    fn delete_where(&mut self, table: Table, filter: &[Cond]) -> Result<u64> {
-        let def = table.def();
-        let mut params = Vec::new();
-        let filter = render_filter(filter, &mut params);
-        let sql = format!("DELETE FROM {}{}", def.name, filter);
-        Ok(self.execute(&sql, &params)? as u64)
-    }
-
-    fn add(
-        &mut self,
-        table: Table,
-        key: &[Value],
-        column: &'static str,
-        delta: i64,
-    ) -> Result<Option<i64>> {
-        let def = table.def();
-        let mut params = vec![Value::Int(delta)];
-        let filter = render_filter(&key_filter(def, key), &mut params);
-        let sql = format!(
-            "UPDATE {} SET {column} = {column} + ?1{} RETURNING {column}",
-            def.name, filter
-        );
         let mut stmt = self.conn.prepare_cached(&sql).map_err(classify)?;
-        let mut rows = stmt
-            .query(params_from_iter(params.iter()))
-            .map_err(classify)?;
-        match rows.next().map_err(classify)? {
-            Some(row) => Ok(Some(row.get(0).map_err(classify)?)),
-            None => Ok(None),
+        let mut inserted = 0;
+        for row in rows {
+            let values = at.iter().filter_map(|i| row.values().get(*i));
+            inserted += stmt.execute(params_from_iter(values)).map_err(classify)? as u64;
         }
+        Ok(inserted)
     }
 }
 

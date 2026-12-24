@@ -52,6 +52,11 @@ fn refusals_answer_their_codes() {
             InternalErrorCode::AnchorSuperseded,
         ),
         (
+            Refusal::AuthEpochConflict,
+            409,
+            InternalErrorCode::AuthEpochConflict,
+        ),
+        (
             Refusal::IdempotencyConflict,
             409,
             InternalErrorCode::IdempotencyConflict,

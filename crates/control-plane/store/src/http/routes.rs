@@ -59,6 +59,7 @@ pub(super) fn router() -> Router<AppState> {
         // Operations.
         .route("/internal/v1/operations", post(post_operation))
         .route("/internal/v1/operations/pending", get(get_pending_operations))
+        .route("/internal/v1/operations/expired", get(get_expired_operations))
         .route(
             "/internal/v1/operations/{operation_id}",
             get(get_operation).patch(patch_operation),
@@ -295,9 +296,52 @@ struct NoticesQuery {
     limit: Option<i64>,
 }
 
+/// What the notice a node answered says.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForgetQuery {
+    kind: models::NodeNoticeKind,
+    subject: String,
+    node_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct VersionQuery {
     version: i64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingQuery {
+    after: Option<i64>,
+    limit: Option<i64>,
+    kind: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExpiredQuery {
+    before: i64,
+    after: Option<String>,
+    limit: Option<i64>,
+    kind: Option<String>,
+}
+
+/// The operation kinds a query names, separated by commas; none where it names none.
+fn kinds_of(text: Option<&str>) -> crate::error::Result<Vec<models::OperationKind>> {
+    let Some(text) = text else {
+        return Ok(Vec::new());
+    };
+    text.split(',')
+        .map(|kind| match operations::kind_named(kind)? {
+            Some(kind) => Ok(kind),
+            None => crate::error::refuse(
+                crate::error::Refusal::InvalidRequest,
+                format!("no operation kind {kind:?}"),
+            ),
+        })
+        .collect()
 }
 
 async fn healthz() -> Response {
@@ -514,8 +558,9 @@ async fn put_tenure(
 async fn post_operation(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     admit_or_return!(s, headers, &[A]);
     let request = decode_or_return!(models::OperationCreateRequest, body);
+    let limits = s.store.limits();
     respond(&s, Access::Write, move |tx| {
-        let c = operations::create(tx, &request)?;
+        let c = operations::create(tx, &request, limits.max_open_operations)?;
         Ok(Answer::created(c.view, c.created))
     })
     .await
@@ -524,13 +569,35 @@ async fn post_operation(State(s): State<AppState>, headers: HeaderMap, body: Byt
 async fn get_pending_operations(
     State(s): State<AppState>,
     headers: HeaderMap,
-    query: Result<Query<PageQuery>, QueryRejection>,
+    query: Result<Query<PendingQuery>, QueryRejection>,
+) -> Response {
+    admit_or_return!(s, headers, &[W]);
+    let q = query_or_return!(query);
+    let after = q.after.unwrap_or(0);
+    let limit = page(q.limit);
+    respond(&s, Access::Read, move |tx| {
+        let kinds = kinds_of(q.kind.as_deref())?;
+        operations::pending(tx, &kinds, after, limit).map(Answer::ok)
+    })
+    .await
+}
+
+async fn get_expired_operations(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    query: Result<Query<ExpiredQuery>, QueryRejection>,
 ) -> Response {
     admit_or_return!(s, headers, &[W]);
     let q = query_or_return!(query);
     let limit = page(q.limit);
     respond(&s, Access::Read, move |tx| {
-        operations::pending(tx, limit).map(Answer::ok)
+        let kinds = kinds_of(q.kind.as_deref())?;
+        let after = q
+            .after
+            .as_deref()
+            .map(operations::ExpiredAfter::parse)
+            .transpose()?;
+        operations::expired(tx, &kinds, q.before, after.as_ref(), limit).map(Answer::ok)
     })
     .await
 }
@@ -962,12 +1029,17 @@ async fn delete_notice(
     State(s): State<AppState>,
     headers: HeaderMap,
     Path(notice_id): Path<String>,
+    query: Result<Query<ForgetQuery>, QueryRejection>,
 ) -> Response {
     admit_or_return!(s, headers, &[W]);
+    let q = query_or_return!(query);
     let Ok(id) = notice_id.parse::<i64>() else {
         return bad_request("a notice ID is an integer");
     };
-    respond_empty(&s, Access::Write, move |tx| notices::forget(tx, id)).await
+    respond_empty(&s, Access::Write, move |tx| {
+        notices::forget(tx, id, q.kind, &q.subject, &q.node_id)
+    })
+    .await
 }
 
 // ---- artifacts

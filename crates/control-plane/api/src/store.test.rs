@@ -117,7 +117,7 @@ async fn a_created_operation_is_told_from_a_replay() {
         coordinator_plan: None,
         artifact_stage: None,
         children: Vec::new(),
-        deadline: None,
+        deadline: 1_800_000_000_000,
     };
     let refused = store.create_operation(&request).await.unwrap_err();
     assert_eq!(

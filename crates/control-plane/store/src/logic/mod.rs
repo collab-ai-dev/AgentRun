@@ -29,6 +29,21 @@ pub mod tenants;
 pub mod tenures;
 pub mod toolkits;
 
+/// What one tenant may hold open in the store at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// Open operations of the kinds a tenant asks for itself.
+    pub max_open_operations: i64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            max_open_operations: 256,
+        }
+    }
+}
+
 /// The largest page any listing answers.
 pub const PAGE_MAX: i64 = 1024;
 

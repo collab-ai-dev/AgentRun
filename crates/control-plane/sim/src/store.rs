@@ -24,14 +24,14 @@ use agentrun_identity::TenantId;
 use agentrun_internal_api::models::{
     AnchorCommand, AnchorPruneAnswer, AnchorPruneRequest, AnchorStateQuery, AnchorStates,
     AnchorWrite, ArchivedAnchorCounts, ArtifactReadyRequest, ArtifactSealRequest, Evacuation,
-    EvacuationPage, EvacuationProgress, HandoffRecoveryPage, InternalArtifactRecord,
-    InternalOperationView, NodeContactRecord, NodeNoticeBatch, NodeNoticePage, NodeRecord,
-    NodeRegistrySnapshot, OperationEventBatch, OperationFailureRequest, OperationLease,
-    OperationLeaseRequest, OperationUpdateRequest, PushedToolkits, ReapLease, ReapLeaseClaim,
-    SandboxAnchor, SandboxAnchorSnapshot, StoreArtifactIndex, StoreDistributedTemplates,
-    StoreTemplateRecord, StoreTemplateStartupRecord, StoreToolkit, StoreWarmFailureRecord,
-    StoreWarmProfile, StoreWarmProfileSet, TenantPolicy, TenantPolicySnapshot, TenantRecord,
-    ToolkitFailRequest, ToolkitReadyRequest, ToolsReleases,
+    EvacuationPage, EvacuationProgress, ExpiredOperationPage, HandoffRecoveryPage,
+    InternalArtifactRecord, InternalOperationView, NodeContactRecord, NodeNotice, NodeNoticeBatch,
+    NodeNoticePage, NodeRecord, NodeRegistrySnapshot, OperationEventBatch, OperationFailureRequest,
+    OperationKind, OperationLease, OperationLeaseRequest, OperationUpdateRequest, PushedToolkits,
+    ReapLease, ReapLeaseClaim, SandboxAnchor, SandboxAnchorSnapshot, StoreArtifactIndex,
+    StoreDistributedTemplates, StoreTemplateRecord, StoreTemplateStartupRecord, StoreToolkit,
+    StoreWarmFailureRecord, StoreWarmProfile, StoreWarmProfileSet, TenantPolicy,
+    TenantPolicySnapshot, TenantRecord, ToolkitFailRequest, ToolkitReadyRequest, ToolsReleases,
 };
 use agentrun_scheduling::NodeKey;
 use parking_lot::Mutex;
@@ -317,10 +317,28 @@ impl StoreApi for SimStore {
         })
     }
 
-    async fn pending_operations(&self, limit: u32) -> CallResult<OperationEventBatch> {
+    async fn pending_operations(
+        &self,
+        kinds: &[OperationKind],
+        after: i64,
+        limit: u32,
+    ) -> CallResult<OperationEventBatch> {
         let limit = page(Some(i64::from(limit)));
         self.call("read pending operations", Access::Read, &|tx| {
-            operations::pending(tx, limit)
+            operations::pending(tx, kinds, after, limit)
+        })
+    }
+
+    async fn expired_operations(
+        &self,
+        before: i64,
+        after: Option<&str>,
+        limit: u32,
+    ) -> CallResult<ExpiredOperationPage> {
+        let limit = page(Some(i64::from(limit)));
+        self.call("read expired operations", Access::Read, &|tx| {
+            let after = after.map(operations::ExpiredAfter::parse).transpose()?;
+            operations::expired(tx, &[], before, after.as_ref(), limit)
         })
     }
 
@@ -478,10 +496,11 @@ impl StoreApi for SimStore {
         })
     }
 
-    async fn forget_notice(&self, notice_id: u64) -> CallResult<()> {
-        let id = i64::try_from(notice_id).unwrap_or(i64::MAX);
+    async fn forget_notice(&self, notice: &NodeNotice) -> CallResult<()> {
+        let id = i64::try_from(notice.notice_id).unwrap_or(i64::MAX);
+        let said = &notice.notice;
         self.call("forget a node notice", Access::Write, &|tx| {
-            notices::forget(tx, id)
+            notices::forget(tx, id, said.kind, &said.subject, &said.node_id)
         })
     }
 

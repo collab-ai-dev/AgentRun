@@ -4,10 +4,10 @@
 use std::collections::HashMap;
 
 use agentrun_internal_api::models::{
-    HandoffOutcome, InternalError, InternalOperationView, MigrationFailureRequest,
-    OperationCreateRequest, OperationEvent, OperationEventBatch, OperationFailureRequest,
-    OperationKind, OperationLease, OperationLeaseRequest, OperationPhase, OperationStatus,
-    OperationUpdateRequest, SandboxProgress,
+    ExpiredOperationPage, HandoffOutcome, InternalError, InternalOperationView,
+    MigrationFailureRequest, OperationCreateRequest, OperationEvent, OperationEventBatch,
+    OperationFailureRequest, OperationKind, OperationLease, OperationLeaseRequest, OperationPhase,
+    OperationStatus, OperationUpdateRequest, SandboxProgress,
 };
 use serde_json::Value as Json;
 
@@ -31,6 +31,16 @@ pub fn terminal(status: OperationStatus) -> bool {
 fn kind_text(kind: OperationKind) -> Result<String> {
     let json = to_json("operation kind", &kind)?;
     Ok(json.trim_matches('"').to_owned())
+}
+
+/// The kind `text` spells on the wire, if any does.
+pub fn kind_named(text: &str) -> Result<Option<OperationKind>> {
+    for kind in KINDS {
+        if kind_text(kind)? == text {
+            return Ok(Some(kind));
+        }
+    }
+    Ok(None)
 }
 
 /// One stored operation: its view and its lease columns.
@@ -69,7 +79,7 @@ fn row_of(stored: &Stored, ended_at: Option<i64>) -> Result<Row> {
             Value::opt_text(v.sandbox_id.clone()),
             Value::Int(i64::try_from(v.revision).unwrap_or(i64::MAX)),
             Value::from(!terminal(v.status)),
-            Value::opt_int(v.deadline),
+            Value::Int(v.deadline.unwrap_or(i64::MAX)),
             Value::opt_text(stored.lease_holder.clone()),
             Value::Int(stored.lease_fence),
             Value::Int(stored.lease_until),
@@ -125,9 +135,58 @@ pub fn erase_sealed(view: &mut InternalOperationView) {
     }
 }
 
+/// Whether a tenant asks for operations of `kind` itself. A migration is the cell's own work (a
+/// drain moves a node's sandboxes), so no tenant's count may refuse it.
+fn asked_by_tenant(kind: OperationKind) -> bool {
+    match kind {
+        OperationKind::Pause
+        | OperationKind::Fork
+        | OperationKind::TemplatePrepare
+        | OperationKind::TemplatePublish
+        | OperationKind::ToolkitBuild => true,
+        OperationKind::Migrate => false,
+    }
+}
+
+/// Every kind of operation.
+pub const KINDS: [OperationKind; 6] = [
+    OperationKind::Pause,
+    OperationKind::Fork,
+    OperationKind::TemplatePrepare,
+    OperationKind::TemplatePublish,
+    OperationKind::Migrate,
+    OperationKind::ToolkitBuild,
+];
+
+/// Refuses a tenant that already holds `max_open` open operations it asked for: past it, one
+/// tenant's stuck work would fill the coordinators' reads. The count takes no lock, so two creates
+/// at once may pass it by one.
+fn check_open(tx: &mut dyn Tx, tenant_id: &str, max_open: i64) -> Result<()> {
+    let asked = KINDS
+        .into_iter()
+        .filter(|kind| asked_by_tenant(*kind))
+        .map(|kind| kind_text(kind).map(Value::Text))
+        .collect::<Result<Vec<_>>>()?;
+    let open = tx.count(
+        Table::Operations,
+        &[
+            Cond::Eq("open", Value::Int(1)),
+            Cond::Eq("tenant_id", Value::text(tenant_id)),
+            Cond::In("kind", asked),
+        ],
+    )?;
+    if open >= max_open {
+        return refuse(
+            Refusal::QuotaExceeded,
+            format!("the tenant has {open} operations that have not ended, of at most {max_open}"),
+        );
+    }
+    Ok(())
+}
+
 /// Creates an operation, or answers the one this key already made. A replay with another request
-/// digest is an idempotency conflict.
-pub fn create(tx: &mut dyn Tx, request: &OperationCreateRequest) -> Result<Created> {
+/// digest is an idempotency conflict; a new one past the tenant's `max_open` is refused.
+pub fn create(tx: &mut dyn Tx, request: &OperationCreateRequest, max_open: i64) -> Result<Created> {
     if let Some(stored) = load(tx, &request.operation_id, Lock::Update)? {
         let v = &stored.view;
         if v.tenant_id != request.tenant_id
@@ -150,6 +209,9 @@ pub fn create(tx: &mut dyn Tx, request: &OperationCreateRequest) -> Result<Creat
             created: false,
         });
     }
+    if asked_by_tenant(request.kind) {
+        check_open(tx, &request.tenant_id, max_open)?;
+    }
     let now = tx.now_ms()?;
     let stamp = tx.stamp()?;
     let view = InternalOperationView {
@@ -170,7 +232,7 @@ pub fn create(tx: &mut dyn Tx, request: &OperationCreateRequest) -> Result<Creat
         children: request.children.clone(),
         result: None,
         error: None,
-        deadline: request.deadline,
+        deadline: Some(request.deadline),
         created_at: now,
         updated_at: now,
     };
@@ -399,28 +461,203 @@ pub fn lease(
     })
 }
 
-/// Every open operation, oldest last write first, with the horizon.
-pub fn pending(tx: &mut dyn Tx, limit: i64) -> Result<OperationEventBatch> {
-    let horizon = tx.horizon()?;
-    let rows = tx.select(
-        &Select::from(Table::Operations)
-            .when(Cond::Eq("open", Value::Int(1)))
-            .asc("stamp")
-            .asc("operation_id")
-            .limit(limit),
-    )?;
-    let mut events = Vec::with_capacity(rows.len());
-    for row in &rows {
-        let stored = stored_of(row)?;
-        events.push(OperationEvent {
-            global_revision: u64::try_from(stored.stamp.max(1)).unwrap_or(1),
-            operation: stored.view,
-        });
+/// The conditions of an open operation of each of `kinds`, or of any kind where it names none.
+/// Each kind is its own read of the index by kind, so the operations of another kind cost nothing.
+fn open_of(kinds: &[OperationKind]) -> Result<Vec<Vec<Cond>>> {
+    let open = Cond::Eq("open", Value::Int(1));
+    if kinds.is_empty() {
+        return Ok(vec![vec![open]]);
     }
+    let mut kinds = kinds
+        .iter()
+        .map(|kind| kind_text(*kind))
+        .collect::<Result<Vec<_>>>()?;
+    kinds.sort_unstable();
+    kinds.dedup();
+    Ok(kinds
+        .into_iter()
+        .map(|kind| vec![Cond::Eq("kind", Value::Text(kind)), open.clone()])
+        .collect())
+}
+
+/// A page of the open operations of `kinds` (all kinds where it names none) written after the
+/// stamp `after`, oldest last write first. A page never ends inside a stamp, and it names the
+/// stamp the next one starts after, so operations nobody can finish hide no later one.
+pub fn pending(
+    tx: &mut dyn Tx,
+    kinds: &[OperationKind],
+    after: i64,
+    limit: i64,
+) -> Result<OperationEventBatch> {
+    let horizon = tx.horizon()?;
+    let scopes = open_of(kinds)?;
+    let mut found: Vec<Stored> = Vec::new();
+    for scope in &scopes {
+        let mut select = Select::from(Table::Operations)
+            .when(Cond::Gt("stamp", Value::Int(after)))
+            .asc("stamp")
+            .limit(limit + 1);
+        select.filter.extend(scope.iter().cloned());
+        for row in tx.select(&select)? {
+            found.push(stored_of(&row)?);
+        }
+    }
+    found.sort_by_key(|stored| stored.stamp);
+    let mut next = None;
+    if found.len() as i64 > limit {
+        let last = usize::try_from(limit - 1)
+            .ok()
+            .and_then(|i| found.get(i))
+            .map_or(after, |stored| stored.stamp);
+        found.retain(|stored| stored.stamp < last);
+        for scope in &scopes {
+            let mut select =
+                Select::from(Table::Operations).when(Cond::Eq("stamp", Value::Int(last)));
+            select.filter.extend(scope.iter().cloned());
+            for row in tx.select(&select)? {
+                found.push(stored_of(&row)?);
+            }
+        }
+        next = Some(last);
+    }
+    found.sort_by_key(|stored| (stored.stamp, stored.view.operation_id));
     Ok(OperationEventBatch {
         current_revision: u64::try_from(horizon).unwrap_or(0),
-        events,
+        events: found
+            .into_iter()
+            .map(|stored| OperationEvent {
+                global_revision: u64::try_from(stored.stamp.max(1)).unwrap_or(1),
+                operation: stored.view,
+            })
+            .collect(),
+        next,
     })
+}
+
+/// Where a page of expired operations goes on: after this deadline and operation.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ExpiredAfter {
+    deadline: i64,
+    operation_id: String,
+}
+
+impl ExpiredAfter {
+    /// The cursor `text` spells: `<deadline>,<operation ID>`.
+    pub fn parse(text: &str) -> Result<Self> {
+        let parts = text.split_once(',').and_then(|(deadline, id)| {
+            Some((
+                deadline.parse::<i64>().ok()?,
+                agentrun_identity::Uuid::parse(id).ok()?,
+            ))
+        });
+        match parts {
+            Some((deadline, id)) => Ok(ExpiredAfter {
+                deadline,
+                operation_id: id.to_string(),
+            }),
+            None => refuse(
+                Refusal::InvalidRequest,
+                format!("{text:?} is not a cursor of the expired operations"),
+            ),
+        }
+    }
+
+    fn text(&self) -> String {
+        format!("{},{}", self.deadline, self.operation_id)
+    }
+}
+
+/// A page of the open operations of `kinds` (all kinds where it names none) whose deadline is
+/// before `before`, earliest deadline first. It reads the index by deadline, so no amount of live
+/// work hides an operation whose time is over.
+pub fn expired(
+    tx: &mut dyn Tx,
+    kinds: &[OperationKind],
+    before: i64,
+    after: Option<&ExpiredAfter>,
+    limit: i64,
+) -> Result<ExpiredOperationPage> {
+    let kinds = if kinds.is_empty() { &KINDS[..] } else { kinds };
+    let kinds = Cond::In(
+        "kind",
+        kinds
+            .iter()
+            .map(|kind| kind_text(*kind).map(Value::Text))
+            .collect::<Result<Vec<_>>>()?,
+    );
+    let select = || {
+        Select::from(Table::Operations)
+            .when(Cond::Eq("open", Value::Int(1)))
+            .when(Cond::Lt("deadline_at", Value::Int(before)))
+            .when(kinds.clone())
+            .asc("deadline_at")
+            .asc("operation_id")
+    };
+    let mut rows = Vec::new();
+    if let Some(after) = after {
+        rows = tx.select(
+            &select()
+                .when(Cond::Eq("deadline_at", Value::Int(after.deadline)))
+                .when(Cond::Gt("operation_id", Value::text(&after.operation_id)))
+                .limit(limit + 1),
+        )?;
+    }
+    let left = limit + 1 - rows.len() as i64;
+    if left > 0 {
+        let from = after.map_or(i64::MIN, |after| after.deadline);
+        rows.extend(
+            tx.select(
+                &select()
+                    .when(Cond::Gt("deadline_at", Value::Int(from)))
+                    .limit(left),
+            )?,
+        );
+    }
+    let more = rows.len() as i64 > limit;
+    rows.truncate(usize::try_from(limit).unwrap_or(0));
+    let next = match rows.last() {
+        Some(row) if more => Some(
+            ExpiredAfter {
+                deadline: row.int("deadline_at")?,
+                operation_id: row.text("operation_id")?.to_owned(),
+            }
+            .text(),
+        ),
+        _ => None,
+    };
+    Ok(ExpiredOperationPage {
+        operations: rows
+            .iter()
+            .map(|row| stored_of(row).map(|stored| stored.view))
+            .collect::<Result<_>>()?,
+        next,
+    })
+}
+
+/// The operation a node's commit names, locked: the one it ends or moves on. A node names it, so
+/// it is held to what the commit is about: another kind, sandbox or tenant is refused, or a node
+/// could end any open operation of the cell. `None` where the operation is gone.
+pub fn observed(
+    tx: &mut dyn Tx,
+    operation_id: &agentrun_identity::Uuid,
+    kind: OperationKind,
+    sandbox_id: &str,
+    tenant: &str,
+) -> Result<Option<Stored>> {
+    let Some(stored) = load(tx, operation_id, Lock::Update)? else {
+        return Ok(None);
+    };
+    let view = &stored.view;
+    if view.kind != kind
+        || view.sandbox_id.as_deref() != Some(sandbox_id)
+        || view.tenant_id != tenant
+    {
+        return refuse(
+            Refusal::InvalidRequest,
+            "the commit names an operation that is not its own",
+        );
+    }
+    Ok(Some(stored))
 }
 
 /// Completes an operation a node-driven commit ends (an archived pause): `completed` with the

@@ -6,7 +6,7 @@
 //! text for every layout number ever used, so the change fails until [`LAYOUT`] moves to a new number.
 
 /// The layout number this build declares. A number is never used twice.
-pub const LAYOUT: i64 = 2;
+pub const LAYOUT: i64 = 3;
 
 /// A column's type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,6 +15,10 @@ pub enum ColumnType {
     Int,
     /// Text, ordered by bytes.
     Text,
+    /// A number the database draws for a new row, higher than every one it drew before: the whole
+    /// key of its table. Transactions that insert side by side draw apart and never wait for each
+    /// other, so numbers may be skipped and may commit out of order; none is drawn twice.
+    Serial,
 }
 
 /// One column.
@@ -32,6 +36,8 @@ pub enum Partial {
     Equals(&'static str, i64),
     /// Rows whose text column equals the value.
     EqualsText(&'static str, &'static str),
+    /// Rows whose text column holds another value.
+    DiffersText(&'static str, &'static str),
     /// Rows whose column is not null.
     NotNull(&'static str),
 }
@@ -124,6 +130,14 @@ const fn int_null(name: &'static str) -> Column {
         name,
         ty: ColumnType::Int,
         nullable: true,
+    }
+}
+
+const fn serial(name: &'static str) -> Column {
+    Column {
+        name,
+        ty: ColumnType::Serial,
+        nullable: false,
     }
 }
 
@@ -303,7 +317,7 @@ tables! {
             text_null("sandbox_id"),
             int("revision"),
             int("open"),
-            int_null("deadline_at"),
+            int("deadline_at"),
             text_null("lease_holder"),
             int("lease_fence"),
             int("lease_until"),
@@ -316,6 +330,13 @@ tables! {
         key: &["operation_id"],
         indexes: &[
             partial("operations_open", &["stamp"], Partial::Equals("open", 1)),
+            partial("operations_open_kind", &["kind", "stamp"], Partial::Equals("open", 1)),
+            partial("operations_open_tenant", &["tenant_id", "kind"], Partial::Equals("open", 1)),
+            partial(
+                "operations_deadline",
+                &["deadline_at", "operation_id"],
+                Partial::Equals("open", 1),
+            ),
             index("operations_ended", &["ended_at"]),
         ],
         foreign_keys: &[],
@@ -411,16 +432,19 @@ tables! {
     NodeNotices => TableDef {
         name: "node_notices",
         columns: &[
+            serial("notice_id"),
             text("kind"),
             text("subject"),
             text("node_id"),
-            int("notice_id"),
             text_null("instance_uid"),
             text("tenant_id"),
             int("owed_at"),
         ],
-        key: &["kind", "subject", "node_id"],
-        indexes: &[unique("node_notices_id", &["notice_id"])],
+        key: &["notice_id"],
+        indexes: &[unique(
+            "node_notices_owed",
+            &["kind", "subject", "node_id"],
+        )],
         foreign_keys: &[],
         checks: &[],
         sqlite_only: false,

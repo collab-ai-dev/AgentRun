@@ -13,6 +13,10 @@ const LAYOUTS: &[(i64, &str)] = &[
         2,
         "34de255290068b69616fb50c4431e30cd3917f1cfb6ab31a5de134d3058cbce8",
     ),
+    (
+        3,
+        "33e6ce9db57caf2ad2045308b6b9332c38a75afc604b3c7210dbe9d2ae0181bc",
+    ),
 ];
 
 fn digest() -> String {
@@ -57,7 +61,12 @@ fn every_key_index_and_reference_names_declared_columns() {
                 assert!(def.position(c).is_some(), "{}: index column {c}", def.name);
             }
             match &index.partial {
-                Some(Partial::Equals(c, _) | Partial::EqualsText(c, _) | Partial::NotNull(c)) => {
+                Some(
+                    Partial::Equals(c, _)
+                    | Partial::EqualsText(c, _)
+                    | Partial::DiffersText(c, _)
+                    | Partial::NotNull(c),
+                ) => {
                     assert!(
                         def.position(c).is_some(),
                         "{}: partial column {c}",
@@ -123,6 +132,20 @@ fn every_key_index_and_reference_names_declared_columns() {
     unique.sort_unstable();
     unique.dedup();
     assert_eq!(unique.len(), names.len(), "two tables share a name");
+}
+
+/// The database numbers a row only by a key that is the number alone.
+#[test]
+fn a_drawn_number_is_the_whole_key_of_its_table() {
+    let mut numbered = Vec::new();
+    for def in Table::ALL.iter().map(|t| t.def()) {
+        for c in def.columns.iter().filter(|c| c.ty == ColumnType::Serial) {
+            assert_eq!(def.key, [c.name], "{}", def.name);
+            assert!(!c.nullable, "{}", def.name);
+            numbered.push(def.name);
+        }
+    }
+    assert_eq!(numbered, ["node_notices"]);
 }
 
 /// A check's condition holds a flag of 0 everywhere, a flag of 1 only beside a named value, and

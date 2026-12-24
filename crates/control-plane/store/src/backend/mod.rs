@@ -1,14 +1,16 @@
 //! The one transaction interface both backends implement: typed rows of the declared tables, row
 //! locks, the clock, the stamp and the horizon. Every table, fence, validation and transition is
-//! written once over [`Tx`]; SQL lives only in [`sqlite`] and [`postgres`].
+//! written once over [`Tx`]; the text of every statement is rendered in one place, [`sql`], and run
+//! by [`sqlite`] and [`postgres`].
 
 use std::sync::Arc;
 
 use crate::error::{InvariantSnafu, Result};
-use crate::schema::{Table, TableDef};
+use crate::schema::{ColumnType, Table};
 
 pub mod postgres;
 mod postgres_tls;
+mod sql;
 pub mod sqlite;
 
 /// One value of a column.
@@ -191,6 +193,14 @@ pub enum Lock {
     UpdateSkipLocked,
 }
 
+/// The values of one column of the rows a filter matches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Of {
+    pub table: Table,
+    pub column: &'static str,
+    pub filter: Vec<Cond>,
+}
+
 /// A comparison of one column.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Cond {
@@ -200,26 +210,12 @@ pub enum Cond {
     Le(&'static str, Value),
     Gt(&'static str, Value),
     Ge(&'static str, Value),
+    /// One of a list, bound as one value: the statement is the same for every length.
     In(&'static str, Vec<Value>),
+    /// One of another table's values.
+    Within(&'static str, Of),
     IsNull(&'static str),
     NotNull(&'static str),
-}
-
-impl Cond {
-    /// The column the condition reads.
-    pub fn column(&self) -> &'static str {
-        match self {
-            Cond::Eq(c, _)
-            | Cond::Ne(c, _)
-            | Cond::Lt(c, _)
-            | Cond::Le(c, _)
-            | Cond::Gt(c, _)
-            | Cond::Ge(c, _)
-            | Cond::In(c, _)
-            | Cond::IsNull(c)
-            | Cond::NotNull(c) => c,
-        }
-    }
 }
 
 /// The order of one column.
@@ -297,6 +293,9 @@ pub trait Tx {
     /// What the transaction may do.
     fn access(&self) -> Access;
 
+    /// The statements this transaction has sent: each is a round trip to a networked database.
+    fn statements(&self) -> u64;
+
     /// The store's clock in Unix milliseconds, read once per transaction: the first call reads it
     /// (after the caller's locks are held), and later calls answer the same time.
     fn now_ms(&mut self) -> Result<i64>;
@@ -312,6 +311,17 @@ pub trait Tx {
 
     /// The rows a select names.
     fn select(&mut self, select: &Select) -> Result<Vec<Row>>;
+
+    /// One column of the rows a select names, a value for each row.
+    fn pluck(&mut self, select: &Select, column: &'static str) -> Result<Vec<Value>>;
+
+    /// The different values of one column among the matching rows.
+    fn distinct(
+        &mut self,
+        table: Table,
+        column: &'static str,
+        filter: &[Cond],
+    ) -> Result<Vec<Value>>;
 
     /// How many rows match.
     fn count(&mut self, table: Table, filter: &[Cond]) -> Result<i64>;
@@ -330,8 +340,24 @@ pub trait Tx {
     /// Inserts a row; a key inserted first by another transaction is `contended`.
     fn insert(&mut self, row: &Row) -> Result<()>;
 
+    /// Inserts a row unless one of its key or of a unique index is there; whether it was
+    /// inserted. A column the database numbers is left to it, whatever the row holds.
+    fn insert_new(&mut self, row: &Row) -> Result<bool>;
+
+    /// [`Tx::insert_new`] of many rows of one table; how many were inserted. The rows are inserted
+    /// in the order given: writers that meet on their keys sort them, and never wait in a circle.
+    fn insert_all(&mut self, table: Table, rows: &[Row]) -> Result<u64>;
+
     /// Replaces the row with the same key; whether one was there.
     fn update(&mut self, row: &Row) -> Result<bool>;
+
+    /// Sets columns of the matching rows; how many rows.
+    fn update_where(
+        &mut self,
+        table: Table,
+        filter: &[Cond],
+        sets: &[(&'static str, Value)],
+    ) -> Result<u64>;
 
     /// Deletes the row with this key; whether one was there.
     fn delete(&mut self, table: Table, key: &[Value]) -> Result<bool>;
@@ -451,7 +477,11 @@ impl Database {
 /// A shared database.
 pub type SharedDatabase = Arc<Database>;
 
-/// The SQL type of a declared column, shared by both renderers' tests.
-pub(crate) fn column_def<'a>(def: &'a TableDef, name: &str) -> Option<&'a crate::schema::Column> {
-    def.columns.iter().find(|c| c.name == name)
+/// The type of a declared column.
+fn column_type(table: Table, name: &str) -> ColumnType {
+    let columns = table.def().columns;
+    columns
+        .iter()
+        .find(|c| c.name == name)
+        .map_or(ColumnType::Text, |c| c.ty)
 }

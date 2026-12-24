@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use super::*;
-use crate::backend::{Database, ManualClock, Select};
+use crate::backend::{Cond, Database, Lock, ManualClock, Select};
 use crate::error::StoreError;
 
 fn clock() -> Arc<ManualClock> {

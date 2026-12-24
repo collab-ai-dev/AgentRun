@@ -41,7 +41,7 @@ store from the operating system's random source, again on a collision, at most 8
 | `virt` | The kind of node the tenant's sandboxes run on: `any` (default), `hardware` or `pvm` ([control-plane/scheduling.md](../../control-plane/scheduling.md)) |
 | `network_ceiling` | A policy version every selection is intersected with |
 | `revoked` | Every tenant route answers `403` from the next policy poll; issued tickets run to their expiry |
-| `auth_epoch` | Raising it rotates the tenant's credentials: a credential of any other epoch answers `403`, a newer one too until its policy arrives; a revoked tenant answers as an unknown one, `403` |
+| `auth_epoch` | Raising it rotates the tenant's credentials: a credential of any other epoch answers `403`, a newer one too until its policy arrives; a revoked tenant answers as an unknown one, `403`. It never goes back, and a change of `revoked` or `network_ceiling` needs a higher one ([control-plane/store.md](../../control-plane/store.md#which-policy-may-replace-another)) |
 | `artifact_sharing` | Whom the tenant may share artifacts with |
 
 ## Nodes

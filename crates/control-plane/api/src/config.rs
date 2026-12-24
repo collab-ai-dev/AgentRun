@@ -515,6 +515,9 @@ impl MigrationSection {
         if !(1..=86_400).contains(&settings.retry_window_secs) {
             return refuse("retry_window_secs is 1 to 86,400");
         }
+        if settings.retry_window_secs <= settings.restore_lease_secs {
+            return refuse("retry_window_secs is above restore_lease_secs");
+        }
         Ok(Some(settings))
     }
 }

@@ -25,7 +25,8 @@ facts a stream carries or a replica keeps in memory.
 
 One logic layer runs over both through one transaction interface: statements, typed rows, row
 locks, the clock, the stamp and the horizon. Every table, fence, validation and transition is
-written once over that interface.
+written once over that interface. A read, an insert and an update take a list of rows as one statement with one bound list, so a
+transition over many objects costs a fixed number of round trips, and a list is always sorted by key before it locks: two writers never wait in a circle.
 
 Opening a database:
 
@@ -129,8 +130,24 @@ constraint, so the database refuses a row that breaks it, whatever wrote the row
 | Table | Columns | Writer | Notes |
 |---|---|---|---|
 | `tenants` | `tenant_id` PK (8 base36), `name` UNIQUE, `created_at`, `policy_stamp` | API server at boot (registration by name) | `201` new, `200` existing |
-| `tenant_policies` | `tenant_id` PK FK, `body` (quota mode and limits, degradation, archive target and delay, replica period, ceilings, classes, `fork_max`, backend sets, network defaults, rate budgets) | API server from its configuration | A change moves `policy_stamp` |
+| `tenant_policies` | `tenant_id` PK FK, `body` (quota mode and limits, degradation, archive target and delay, replica period, ceilings, classes, `fork_max`, backend sets, network defaults, rate budgets) | API server from its configuration | A change moves `policy_stamp`; a policy equal to the stored one writes nothing. [Which policy may replace another](#which-policy-may-replace-another) |
 | `warm_profiles` | `tenant_id`, `source_text`, UNIQUE (`tenant_id`, `source_text`), `body` (count, shape, network), `last_failure` | API server (profiles), warm controller (failure) | The budget check of all profiles runs in the writing transaction |
+
+#### Which policy may replace another
+
+Every API server pushes the policies its own file names, at its start and at each reload, and one of them may have an older file.
+`auth_epoch` is therefore the version of the tenant's authority, and the store compares it under the tenant's row lock:
+
+| The pushed policy | The store |
+|---|---|
+| Equals the stored one but for `updated_at` | Answers the stored one, writes nothing, moves no stamp |
+| Has a lower `auth_epoch` | Refuses: `409`, `auth_epoch_conflict` |
+| Has the same `auth_epoch` and another `revoked` or `network_ceiling` | Refuses: `409`, `auth_epoch_conflict` |
+| Has the same `auth_epoch` and other settings | Writes it. Where the stored policy carries a `config_revision`, only under a higher one; otherwise the last write wins |
+| Has a higher `auth_epoch` | Writes it |
+
+A policy whose fields contradict each other answers `400`: an archive delay or a replica period with no archive target, a `default_class`
+above `max_class`, a quota limit and margin that do not add up to a 64-bit integer, or a new `network_ceiling` that names no active policy version of the tenant.
 
 ### Nodes
 
@@ -149,11 +166,19 @@ constraint, so the database refuses a row that breaks it, whatever wrote the row
 | `kind` | TEXT | `pause`, `fork`, `template_prepare`, `template_publish`, `migrate`, `toolkit_build`, `evacuate_step` |
 | `idempotency_key`, `request_digest` | TEXT | Replay comparison |
 | `revision` | INTEGER > 0 | Moves with each change; the event stream's event ID |
-| `open` | INTEGER 0 or 1 | Partial index on open operations |
-| `deadline_at` | INTEGER | The admin worker fails an open operation past it |
+| `open` | INTEGER 0 or 1 | Partial indexes on open operations: by stamp, by kind and stamp, by tenant and kind |
+| `deadline_at` | INTEGER | Every operation has one, set at its create; the admin worker fails an open operation past it. Partial index on the open operations with the operation ID |
 | `lease_holder`, `lease_fence`, `lease_until` |  | Each pass of a coordinated operation holds a lease; the store refuses a write after it |
 | `stamp` | INTEGER | Feed order |
 | `body` | TEXT | The plan with defaults resolved at acceptance, children, results, errors. A `fork` names its parent sandbox and stages one `snapshot` artifact; its children may be empty only for a snapshot. A `toolkit_build` keeps its build and may keep its source sealed; the transaction that ends the operation drops the sealed source |
+
+A tenant holds at most `--max-open-operations` open operations of the kinds it asks for itself (every kind but `migrate`); a create past
+that answers `429 quota_exceeded`, and a replay answers before the count. A migration is the cell's own work, so a drain is never refused by it.
+
+A node's commit names the operation it ends. The store holds that name to the commit, under the operation's lock: an archive commit ends
+only a `pause`, a handoff commit carries out only a `migrate`, each of the commit's own sandbox and tenant; anything else answers `400` and writes
+nothing. A handoff's target must be the one its migration accepted, its holders are its source and its target only, and its retry window is longer than
+its restore lease. An archive commit whose operation is gone still commits: the sandbox's data comes first.
 
 ### Anchors and lifecycle records
 
@@ -164,7 +189,7 @@ constraint, so the database refuses a row that breaks it, whatever wrote the row
 | `archive_objects` | `artifact_id`, `object_digest` (PK both), `sandbox_id`, `node_id`, `indexed_at` (indexed) | Index batches before a commit. An index call (at most 4,096 digests) answers OK and writes nothing where the artifact row already exists bound to this sandbox, is a conflict where it is bound to another, and otherwise inserts with nothing done on a duplicate, so a node resends its batches with each commit it tries; a commit reads the batch into the artifact's objects and deletes it. Each archive commit or abandon also collects at most 256 attempts whose `commit_not_after` passed 600 s ago and 256 batch rows indexed over a day ago (`FOR UPDATE SKIP LOCKED`, so two commits never wait on each other); an attempt's `commit_not_after` lies at most a day and 600 s ahead | At most 4,096 per batch; a day uncommitted |
 | `handoffs` | `sandbox_id` PK, `operation_id`, `body` (commit, attempts given, candidates, plan, stop), `assigned_at` | Handoff commit; assign, confirm, exhaust; revert; delete | Changes only with its anchor |
 | `evacuations` | `node_id` PK, `instance_uid`, `state`, `deadline_at`, `body` (migrations started, failures ≤ 1024 and a dropped count, held counts, `admission_open_since`) | Evacuation start, cancel, progress | No sandbox path reads it |
-| `node_notices` | PK (`kind`, `subject`, `node_id`), `instance_uid` (for a cancel), `owed_at` | The transaction that owes it; forgotten when the node answers | `kind`: `release_kept_copy`, `cancel_fork_child` |
+| `node_notices` | PK `notice_id`, drawn by the database and never twice; unique (`kind`, `subject`, `node_id`), `instance_uid` (for a cancel), `owed_at` | The transaction that owes it; forgotten when the node answers, by the number and what was delivered | `kind`: `release_kept_copy`, `cancel_fork_child` |
 
 ### Artifacts
 
@@ -211,7 +236,8 @@ below the `xmin` of its snapshot, on SQLite the counter.
 | Tenant-policy revision | The highest policy stamp at or below the horizon, or the highest catalog mark of a template a profile names, whichever is higher |
 | Template generation | The highest catalog mark at or below the horizon |
 | Template catalog changes | The names whose mark is after the reader's generation and at or below the horizon |
-| Pending operations | Every open operation, oldest last write first, with the horizon |
+| Pending operations | The open operations of the kinds the reader names, with a stamp after the cursor, oldest last write first, with the horizon. A page never ends inside a stamp and names the next cursor, null at the end of the sweep: operations nobody can finish hide no later one |
+| Expired operations | The open operations whose deadline is before a time, in deadline order, by the index on the deadline: no amount of live work hides one |
 | An artifact's `ready_revision` | The stamp of its ready transition: an equality check |
 
 **No row commits behind a cursor a reader passed**: every transaction with a stamp at or below the

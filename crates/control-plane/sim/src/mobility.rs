@@ -23,7 +23,7 @@
 //!   a restore of a silent owner's replica is refused, and one after its retirement applies.
 
 use agentrun_cp_store::backend::Access;
-use agentrun_cp_store::logic::{anchors, archives, handoffs, nodes, operations};
+use agentrun_cp_store::logic::{Limits, anchors, archives, handoffs, nodes, operations};
 use agentrun_identity::{ArtifactId, NodeTag, OperationId, SandboxId, TenantId, Uuid};
 use agentrun_internal_api::models::{
     AnchorCommand, ArchiveAbandonOutcome, ArchiveCommitOutcome, HandoffAssignRequest,
@@ -415,13 +415,20 @@ impl Run {
             "sandbox_id": sandbox,
             "kind": "migrate",
             "requested_completion": "migration_settled",
-            "coordinator_plan": null,
+            "coordinator_plan": {
+                "source_node": key_json(&self.nodes[source]),
+                "target_node": key_json(&self.nodes[target]),
+                "fork_source_request": null,
+                "accepted_at": self.now()
+            },
             "artifact_stage": null,
             "children": [],
             "deadline": self.now() + 600_000
         }))?;
         self.store
-            .direct(Access::Write, &|tx| operations::create(tx, &create))
+            .direct(Access::Write, &|tx| {
+                operations::create(tx, &create, Limits::default().max_open_operations)
+            })
             .map_err(|error| SimError::Config {
                 reason: format!("a migration: {error}"),
                 location: snafu::location!(),

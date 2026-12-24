@@ -14,6 +14,7 @@ use std::sync::Arc;
 use agentrun_cp_store::backend::SystemClock;
 use agentrun_cp_store::config::{self, BackendSettings, DatabaseFlags, MetricsFlags};
 use agentrun_cp_store::http::{self, AppState, Tokens};
+use agentrun_cp_store::logic::Limits;
 use agentrun_cp_store::metrics::METRICS;
 use agentrun_cp_store::{CallBounds, Store};
 use agentrun_metrics::{Exporter, Registry};
@@ -38,6 +39,10 @@ struct Flags {
     /// Calls that wait for a thread.
     #[arg(long, default_value_t = 4096)]
     call_queue: usize,
+    /// The open operations a tenant may hold of the kinds it asks for itself (pauses, forks,
+    /// publications, startup and toolkit builds).
+    #[arg(long, default_value_t = 256, value_parser = clap::value_parser!(i64).range(1..=1024))]
+    max_open_operations: i64,
     /// The API server role's token file.
     #[arg(long)]
     api_server_token_file: PathBuf,
@@ -158,6 +163,9 @@ async fn serve(flags: Flags) -> Result<(), String> {
         call_threads: flags.call_threads,
         call_queue: flags.call_queue,
     };
+    let limits = Limits {
+        max_open_operations: flags.max_open_operations,
+    };
     let db = tokio::task::spawn_blocking(move || config::open(&settings, Arc::new(SystemClock)))
         .await
         .map_err(|e| format!("the open of the database ended: {e}"))?
@@ -172,7 +180,7 @@ async fn serve(flags: Flags) -> Result<(), String> {
         .transpose()
         .map_err(|e| format!("the metrics export: {e:?}"))?;
     let state = AppState {
-        store: Store::new(db, bounds),
+        store: Store::with_limits(db, bounds, limits),
         tokens: Arc::new(tokens),
         registry: &REGISTRY,
     };

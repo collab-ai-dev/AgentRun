@@ -17,12 +17,13 @@ use postgres::types::{IsNull, ToSql, Type, to_sql_checked};
 use postgres::{Client, Config, NoTls, Statement};
 
 use super::postgres_tls::PostgresTls;
-use super::{Access, Clock, Cond, Lock, Order, Row, Select, Tx, Value};
+use super::sql::{Dialect, Engine, Param, create_statements, inserted};
+use super::{Access, Clock, Row, Tx, Value};
 use crate::error::{
     BackendSnafu, CommitUnknownSnafu, ConfigSnafu, ContendedSnafu, LayoutMismatchSnafu, Result,
     StoreError, TimedOutSnafu, TooFewConnectionsSnafu, UnavailableSnafu,
 };
-use crate::schema::{ColumnType, LAYOUT, Partial, Table, TableDef};
+use crate::schema::{ColumnType, LAYOUT, Table};
 
 /// Statements one connection keeps prepared.
 const STATEMENT_CACHE: usize = 1024;
@@ -153,6 +154,25 @@ fn classify(error: postgres::Error) -> StoreError {
     BackendSnafu { reason }.build()
 }
 
+impl ToSql for Param {
+    fn to_sql(
+        &self,
+        ty: &Type,
+        out: &mut bytes::BytesMut,
+    ) -> std::result::Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        match self {
+            Param::One(value) => value.to_sql(ty, out),
+            Param::List(values) => values.to_sql(ty, out),
+        }
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        <Value as ToSql>::accepts(ty) || <Vec<Value> as ToSql>::accepts(ty)
+    }
+
+    to_sql_checked!();
+}
+
 impl ToSql for Value {
     fn to_sql(
         &self,
@@ -171,114 +191,6 @@ impl ToSql for Value {
     }
 
     to_sql_checked!();
-}
-
-fn sql_type(ty: ColumnType) -> &'static str {
-    match ty {
-        ColumnType::Int => "BIGINT",
-        ColumnType::Text => "TEXT COLLATE \"C\"",
-    }
-}
-
-fn create_statements(def: &TableDef) -> Vec<String> {
-    let mut parts: Vec<String> = def
-        .columns
-        .iter()
-        .map(|c| {
-            format!(
-                "{} {}{}",
-                c.name,
-                sql_type(c.ty),
-                if c.nullable { "" } else { " NOT NULL" }
-            )
-        })
-        .collect();
-    parts.push(format!("PRIMARY KEY ({})", def.key.join(", ")));
-    for fk in def.foreign_keys {
-        let target = fk.table.def();
-        parts.push(format!(
-            "FOREIGN KEY ({}) REFERENCES {} ({})",
-            fk.columns.join(", "),
-            target.name,
-            target.key.join(", ")
-        ));
-    }
-    for check in def.checks {
-        parts.push(format!("CHECK ({})", check.condition()));
-    }
-    let mut out = vec![format!("CREATE TABLE {} ({})", def.name, parts.join(", "))];
-    for index in def.indexes {
-        let partial = match &index.partial {
-            None => String::new(),
-            Some(Partial::Equals(c, v)) => format!(" WHERE {c} = {v}"),
-            Some(Partial::EqualsText(c, v)) => format!(" WHERE {c} = '{v}'"),
-            Some(Partial::NotNull(c)) => format!(" WHERE {c} IS NOT NULL"),
-        };
-        out.push(format!(
-            "CREATE {}INDEX {} ON {} ({}){}",
-            if index.unique { "UNIQUE " } else { "" },
-            index.name,
-            def.name,
-            index.columns.join(", "),
-            partial
-        ));
-    }
-    out
-}
-
-fn render_filter(filter: &[Cond], params: &mut Vec<Value>) -> String {
-    if filter.is_empty() {
-        return String::new();
-    }
-    let mut parts = Vec::with_capacity(filter.len());
-    for cond in filter {
-        let bind = |v: &Value, params: &mut Vec<Value>| {
-            params.push(v.clone());
-            format!("${}", params.len())
-        };
-        let part = match cond {
-            Cond::Eq(c, v) => format!("{c} = {}", bind(v, params)),
-            Cond::Ne(c, v) => format!("{c} <> {}", bind(v, params)),
-            Cond::Lt(c, v) => format!("{c} < {}", bind(v, params)),
-            Cond::Le(c, v) => format!("{c} <= {}", bind(v, params)),
-            Cond::Gt(c, v) => format!("{c} > {}", bind(v, params)),
-            Cond::Ge(c, v) => format!("{c} >= {}", bind(v, params)),
-            Cond::In(_, vs) if vs.is_empty() => "FALSE".to_owned(),
-            Cond::In(c, vs) => {
-                let marks: Vec<String> = vs.iter().map(|v| bind(v, params)).collect();
-                format!("{c} IN ({})", marks.join(", "))
-            }
-            Cond::IsNull(c) => format!("{c} IS NULL"),
-            Cond::NotNull(c) => format!("{c} IS NOT NULL"),
-        };
-        parts.push(part);
-    }
-    format!(" WHERE {}", parts.join(" AND "))
-}
-
-fn key_filter(def: &TableDef, key: &[Value]) -> Vec<Cond> {
-    def.key
-        .iter()
-        .zip(key.iter())
-        .map(|(c, v)| Cond::Eq(c, v.clone()))
-        .collect()
-}
-
-fn lock_clause(access: Access, lock: Lock) -> &'static str {
-    match (access, lock) {
-        (Access::Read, _) | (_, Lock::None) => "",
-        (Access::Write, Lock::Share) => " FOR SHARE",
-        (Access::Write, Lock::Update) => " FOR NO KEY UPDATE",
-        (Access::Write, Lock::UpdateSkipLocked) => " FOR UPDATE SKIP LOCKED",
-    }
-}
-
-fn columns(def: &TableDef) -> String {
-    def.columns
-        .iter()
-        .map(|c| c.name)
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 fn is_loopback(host: &Host) -> bool {
@@ -480,7 +392,7 @@ impl PostgresDatabase {
             if def.sqlite_only || existing.iter().any(|t| t == def.name) {
                 continue;
             }
-            for statement in create_statements(def) {
+            for statement in create_statements(Dialect::Postgres, def) {
                 tx.batch_execute(&statement).map_err(classify)?;
             }
         }
@@ -526,6 +438,7 @@ impl PostgresDatabase {
                 clock: self.clock.as_deref(),
                 now: None,
                 stamp: None,
+                statements: 0,
             };
             body(&mut tx)
         };
@@ -561,6 +474,7 @@ struct PostgresTx<'c> {
     clock: Option<&'c dyn Clock>,
     now: Option<i64>,
     stamp: Option<i64>,
+    statements: u64,
 }
 
 impl PostgresTx<'_> {
@@ -578,57 +492,27 @@ impl PostgresTx<'_> {
         Ok(statement)
     }
 
-    fn rows(&mut self, sql: &str, params: &[Value]) -> Result<Vec<postgres::Row>> {
-        let statement = self.statement(sql)?;
-        let refs: Vec<&(dyn ToSql + Sync)> =
-            params.iter().map(|v| v as &(dyn ToSql + Sync)).collect();
-        self.conn.client.query(&statement, &refs).map_err(classify)
-    }
-
-    fn execute(&mut self, sql: &str, params: &[Value]) -> Result<u64> {
-        let statement = self.statement(sql)?;
-        let refs: Vec<&(dyn ToSql + Sync)> =
-            params.iter().map(|v| v as &(dyn ToSql + Sync)).collect();
-        self.conn
-            .client
-            .execute(&statement, &refs)
-            .map_err(classify)
-    }
-
-    fn query(&mut self, table: Table, sql: &str, params: &[Value]) -> Result<Vec<Row>> {
-        let def = table.def();
-        let rows = self.rows(sql, params)?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            let mut values = Vec::with_capacity(def.columns.len());
-            for (i, column) in def.columns.iter().enumerate() {
-                let value = match column.ty {
-                    ColumnType::Int => row
-                        .try_get::<_, Option<i64>>(i)
-                        .map_err(classify)?
-                        .map_or(Value::Null, Value::Int),
-                    ColumnType::Text => row
-                        .try_get::<_, Option<String>>(i)
-                        .map_err(classify)?
-                        .map_or(Value::Null, Value::Text),
-                };
-                values.push(value);
+    fn one(&mut self, sql: &str) -> Result<i64> {
+        let rows = self.rows(sql, &[], &[ColumnType::Int])?;
+        match rows.first().and_then(|row| row.first()) {
+            Some(Value::Int(v)) => Ok(*v),
+            _ => BackendSnafu {
+                reason: format!("{sql} answered no number"),
             }
-            out.push(Row::new(table, values)?);
-        }
-        Ok(out)
-    }
-
-    fn scalar(&mut self, sql: &str, params: &[Value]) -> Result<Option<i64>> {
-        let rows = self.rows(sql, params)?;
-        match rows.first() {
-            Some(row) => row.try_get::<_, Option<i64>>(0).map_err(classify),
-            None => Ok(None),
+            .fail(),
         }
     }
 }
 
-impl Tx for PostgresTx<'_> {
+fn bound(params: &[Param]) -> Vec<&(dyn ToSql + Sync)> {
+    params.iter().map(|p| p as &(dyn ToSql + Sync)).collect()
+}
+
+impl Engine for PostgresTx<'_> {
+    fn dialect(&self) -> Dialect {
+        Dialect::Postgres
+    }
+
     fn access(&self) -> Access {
         self.access
     }
@@ -637,17 +521,10 @@ impl Tx for PostgresTx<'_> {
         if let Some(now) = self.now {
             return Ok(now);
         }
-        if let Some(clock) = self.clock {
-            let now = clock.now_ms();
-            self.now = Some(now);
-            return Ok(now);
-        }
-        let now = self
-            .scalar(
-                "SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint",
-                &[],
-            )?
-            .unwrap_or(0);
+        let now = match self.clock {
+            Some(clock) => clock.now_ms(),
+            None => self.one("SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint")?,
+        };
         self.now = Some(now);
         Ok(now)
     }
@@ -656,165 +533,82 @@ impl Tx for PostgresTx<'_> {
         if let Some(stamp) = self.stamp {
             return Ok(stamp);
         }
-        let stamp = self
-            .scalar("SELECT pg_current_xact_id()::text::bigint", &[])?
-            .unwrap_or(0);
+        let stamp = self.one("SELECT pg_current_xact_id()::text::bigint")?;
         self.stamp = Some(stamp);
         Ok(stamp)
     }
 
     fn horizon(&mut self) -> Result<i64> {
-        Ok(self
-            .scalar(
-                "SELECT pg_snapshot_xmin(pg_current_snapshot())::text::bigint - 1",
-                &[],
-            )?
-            .unwrap_or(0))
+        self.one("SELECT pg_snapshot_xmin(pg_current_snapshot())::text::bigint - 1")
     }
 
-    fn get(&mut self, table: Table, key: &[Value], lock: Lock) -> Result<Option<Row>> {
-        let def = table.def();
-        let mut params = Vec::new();
-        let filter = render_filter(&key_filter(def, key), &mut params);
-        let sql = format!(
-            "SELECT {} FROM {}{}{}",
-            columns(def),
-            def.name,
-            filter,
-            lock_clause(self.access, lock)
-        );
-        Ok(self.query(table, &sql, &params)?.into_iter().next())
+    fn statements(&self) -> u64 {
+        self.statements
     }
 
-    fn select(&mut self, select: &Select) -> Result<Vec<Row>> {
-        let def = select.table.def();
-        let mut params = Vec::new();
-        let filter = render_filter(&select.filter, &mut params);
-        let mut sql = format!("SELECT {} FROM {}{}", columns(def), def.name, filter);
-        if !select.order.is_empty() {
-            let order: Vec<String> = select
-                .order
-                .iter()
-                .map(|(c, o)| match o {
-                    Order::Asc => format!("{c} ASC"),
-                    Order::Desc => format!("{c} DESC"),
-                })
-                .collect();
-            sql.push_str(&format!(" ORDER BY {}", order.join(", ")));
-        }
-        if let Some(limit) = select.limit {
-            sql.push_str(&format!(" LIMIT {}", limit.max(0)));
-        }
-        sql.push_str(lock_clause(self.access, select.lock));
-        self.query(select.table, &sql, &params)
+    fn execute(&mut self, sql: &str, params: &[Param]) -> Result<u64> {
+        let statement = self.statement(sql)?;
+        self.statements += 1;
+        self.conn
+            .client
+            .execute(&statement, &bound(params))
+            .map_err(classify)
     }
 
-    fn count(&mut self, table: Table, filter: &[Cond]) -> Result<i64> {
-        let def = table.def();
-        let mut params = Vec::new();
-        let filter = render_filter(filter, &mut params);
-        let sql = format!("SELECT count(*)::bigint FROM {}{}", def.name, filter);
-        Ok(self.scalar(&sql, &params)?.unwrap_or(0))
-    }
-
-    fn count_by(
+    fn rows(
         &mut self,
-        table: Table,
-        column: &'static str,
-        filter: &[Cond],
-    ) -> Result<Vec<(Value, i64)>> {
+        sql: &str,
+        params: &[Param],
+        types: &[ColumnType],
+    ) -> Result<Vec<Vec<Value>>> {
+        let statement = self.statement(sql)?;
+        self.statements += 1;
+        let rows = self
+            .conn
+            .client
+            .query(&statement, &bound(params))
+            .map_err(classify)?;
+        let value = |row: &postgres::Row, i: usize, ty: ColumnType| match ty {
+            ColumnType::Int | ColumnType::Serial => row
+                .try_get::<_, Option<i64>>(i)
+                .map(|v| v.map_or(Value::Null, Value::Int)),
+            ColumnType::Text => row
+                .try_get::<_, Option<String>>(i)
+                .map(|v| v.map_or(Value::Null, Value::Text)),
+        };
+        rows.iter()
+            .map(|row| {
+                let values = types.iter().enumerate().map(|(i, ty)| value(row, i, *ty));
+                values
+                    .collect::<std::result::Result<_, _>>()
+                    .map_err(classify)
+            })
+            .collect()
+    }
+
+    fn insert_rows(&mut self, table: Table, rows: &[Row]) -> Result<u64> {
         let def = table.def();
-        let ty = super::column_def(def, column).map_or(ColumnType::Text, |c| c.ty);
+        let mut names = Vec::new();
+        let mut arrays = Vec::new();
         let mut params = Vec::new();
-        let filter = render_filter(filter, &mut params);
-        let sql = format!(
-            "SELECT {column}, count(*)::bigint FROM {}{} GROUP BY {column} ORDER BY {column}",
-            def.name, filter
-        );
-        let rows = self.rows(&sql, &params)?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            let key = match ty {
-                ColumnType::Int => row
-                    .try_get::<_, Option<i64>>(0)
-                    .map_err(classify)?
-                    .map_or(Value::Null, Value::Int),
-                ColumnType::Text => row
-                    .try_get::<_, Option<String>>(0)
-                    .map_err(classify)?
-                    .map_or(Value::Null, Value::Text),
+        for (i, column) in inserted(def) {
+            let ty = match column.ty {
+                ColumnType::Text => "text",
+                ColumnType::Int | ColumnType::Serial => "bigint",
             };
-            out.push((key, row.try_get::<_, i64>(1).map_err(classify)?));
+            names.push(column.name);
+            arrays.push(format!("${}::{ty}[]", names.len()));
+            let values = rows.iter().map(|row| row.values().get(i).cloned());
+            params.push(Param::List(
+                values.map(|v| v.unwrap_or(Value::Null)).collect(),
+            ));
         }
-        Ok(out)
-    }
-
-    fn max(&mut self, table: Table, column: &'static str, filter: &[Cond]) -> Result<Option<i64>> {
-        let def = table.def();
-        let mut params = Vec::new();
-        let filter = render_filter(filter, &mut params);
-        let sql = format!("SELECT max({column})::bigint FROM {}{}", def.name, filter);
-        self.scalar(&sql, &params)
-    }
-
-    fn insert(&mut self, row: &Row) -> Result<()> {
-        let def = row.table().def();
-        let marks: Vec<String> = (1..=def.columns.len()).map(|i| format!("${i}")).collect();
         let sql = format!(
-            "INSERT INTO {} ({}) VALUES ({})",
+            "INSERT INTO {} ({}) SELECT * FROM unnest({}) ON CONFLICT DO NOTHING",
             def.name,
-            columns(def),
-            marks.join(", ")
+            names.join(", "),
+            arrays.join(", ")
         );
-        self.execute(&sql, row.values()).map(drop)
-    }
-
-    fn update(&mut self, row: &Row) -> Result<bool> {
-        let def = row.table().def();
-        let mut params: Vec<Value> = Vec::new();
-        let mut sets = Vec::new();
-        for (column, value) in def.columns.iter().zip(row.values()) {
-            if def.key.contains(&column.name) {
-                continue;
-            }
-            params.push(value.clone());
-            sets.push(format!("{} = ${}", column.name, params.len()));
-        }
-        let filter = render_filter(&key_filter(def, &row.key()), &mut params);
-        let sql = format!("UPDATE {} SET {}{}", def.name, sets.join(", "), filter);
-        Ok(self.execute(&sql, &params)? > 0)
-    }
-
-    fn delete(&mut self, table: Table, key: &[Value]) -> Result<bool> {
-        let def = table.def();
-        let mut params = Vec::new();
-        let filter = render_filter(&key_filter(def, key), &mut params);
-        let sql = format!("DELETE FROM {}{}", def.name, filter);
-        Ok(self.execute(&sql, &params)? > 0)
-    }
-
-    fn delete_where(&mut self, table: Table, filter: &[Cond]) -> Result<u64> {
-        let def = table.def();
-        let mut params = Vec::new();
-        let filter = render_filter(filter, &mut params);
-        let sql = format!("DELETE FROM {}{}", def.name, filter);
         self.execute(&sql, &params)
-    }
-
-    fn add(
-        &mut self,
-        table: Table,
-        key: &[Value],
-        column: &'static str,
-        delta: i64,
-    ) -> Result<Option<i64>> {
-        let def = table.def();
-        let mut params = vec![Value::Int(delta)];
-        let filter = render_filter(&key_filter(def, key), &mut params);
-        let sql = format!(
-            "UPDATE {} SET {column} = {column} + $1{} RETURNING {column}",
-            def.name, filter
-        );
-        self.scalar(&sql, &params)
     }
 }

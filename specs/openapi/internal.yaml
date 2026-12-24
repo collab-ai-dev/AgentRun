@@ -1802,9 +1802,19 @@ paths:
   /internal/v1/node-notices:
     get:
       operationId: getInternalNodeNotices
-      summary: Read the notices still owed to nodes, oldest first
+      summary: Read the notices still owed to nodes, in the order of their numbers
       security:
         - {internalBearer: []}
+      parameters:
+        - name: after
+          in: query
+          required: false
+          description: The number of the last notice the caller has read.
+          schema: {type: integer, format: int64}
+        - name: limit
+          in: query
+          required: false
+          schema: {type: integer, format: int64}
       responses:
         "200":
           description: Success.
@@ -1834,6 +1844,19 @@ paths:
       parameters:
         - name: notice_id
           in: path
+          required: true
+          schema: {type: string, minLength: 1, maxLength: 256}
+        - name: kind
+          in: query
+          required: true
+          description: What the delivered notice says. A notice that differs in any of these is kept.
+          schema: {$ref: "#/components/schemas/NodeNoticeKind"}
+        - name: subject
+          in: query
+          required: true
+          schema: {type: string, minLength: 1, maxLength: 256}
+        - name: node_id
+          in: query
           required: true
           schema: {type: string, minLength: 1, maxLength: 256}
       responses:
@@ -2141,15 +2164,63 @@ paths:
   /internal/v1/operations/pending:
     get:
       operationId: getInternalOperationsPending
-      summary: Read a bounded current snapshot of non-terminal operations for stateless coordinators
+      summary: Read a page of the non-terminal operations, oldest last write first, for stateless coordinators
       security:
         - {internalBearer: []}
+      parameters:
+        - name: after
+          in: query
+          required: false
+          description: The `next` of the page before; a sweep starts at 0.
+          schema: {type: integer, format: int64, minimum: 0}
+        - name: limit
+          in: query
+          required: false
+          schema: {type: integer, format: int32, minimum: 1, maximum: 1024}
+        - name: kind
+          in: query
+          required: false
+          description: The kinds to answer, separated by commas; every kind where absent.
+          schema: {type: string}
       responses:
         "200":
           description: Success.
           content:
             application/json:
               schema: {$ref: "#/components/schemas/OperationEventBatch"}
+        default: {$ref: "#/components/responses/Error"}
+  /internal/v1/operations/expired:
+    get:
+      operationId: getInternalOperationsExpired
+      summary: Read a page of the non-terminal operations whose deadline is before a time, earliest deadline first
+      security:
+        - {internalBearer: []}
+      parameters:
+        - name: before
+          in: query
+          required: true
+          description: Operations whose deadline is before this time, in Unix milliseconds.
+          schema: {type: integer, format: int64, minimum: 0}
+        - name: after
+          in: query
+          required: false
+          description: The `next` of the page before.
+          schema: {type: string, pattern: "^[0-9]{1,19},[0-9a-f]{32}$"}
+        - name: limit
+          in: query
+          required: false
+          schema: {type: integer, format: int32, minimum: 1, maximum: 1024}
+        - name: kind
+          in: query
+          required: false
+          description: The kinds to answer, separated by commas; every kind where absent.
+          schema: {type: string}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ExpiredOperationPage"}
         default: {$ref: "#/components/responses/Error"}
   /internal/v1/anchors/{sandbox_id}:
     get:
@@ -4036,6 +4107,17 @@ components:
           maxItems: 256
           items: {type: string, minLength: 1, maxLength: 4096}
     ExecutionId: {type: string, format: uuid, pattern: "^[0-9a-f]{32}$"}
+    ExpiredOperationPage:
+      type: object
+      additionalProperties: false
+      required: [operations, next]
+      properties:
+        operations:
+          type: array
+          items: {$ref: "#/components/schemas/InternalOperationView"}
+        next:
+          description: The `after` of the page that follows; null where this page is the last.
+          type: [string, "null"]
     ExpiryAction: {type: string, enum: [kill, pause]}
     GuestDiagnosticCpu:
       type: object
@@ -4501,8 +4583,8 @@ components:
         request_id: {type: string, format: uuid, pattern: "^[0-9a-f]{32}$"}
     InternalErrorCode:
       type: string
-      enum: [invalid_request, unsupported_combination, unauthenticated, forbidden, not_found, lifecycle_conflict, node_registration_required, idempotency_conflict, operation_superseded, anchor_superseded, explicit_resume_required, gone, quota_exceeded, capacity_unavailable, owner_unavailable, create_outcome_ambiguous, operation_outcome_ambiguous, artifact_unavailable, publication_failed, restoring, revision_gap, node_tag_conflict, node_tag_taken, not_here, attempt_cancelled, attempt_expired, snapshot_not_ready, snapshot_not_restorable, no_warm, stock_held, warm_ceiling, warm_not_ready, internal]
-      x-internal-only: [node_registration_required, anchor_superseded, node_tag_conflict, node_tag_taken, not_here, attempt_cancelled, attempt_expired, no_warm, stock_held, warm_ceiling, warm_not_ready]
+      enum: [invalid_request, unsupported_combination, unauthenticated, forbidden, not_found, lifecycle_conflict, node_registration_required, idempotency_conflict, operation_superseded, anchor_superseded, auth_epoch_conflict, explicit_resume_required, gone, quota_exceeded, capacity_unavailable, owner_unavailable, create_outcome_ambiguous, operation_outcome_ambiguous, artifact_unavailable, publication_failed, restoring, revision_gap, node_tag_conflict, node_tag_taken, not_here, attempt_cancelled, attempt_expired, snapshot_not_ready, snapshot_not_restorable, no_warm, stock_held, warm_ceiling, warm_not_ready, internal]
+      x-internal-only: [node_registration_required, anchor_superseded, auth_epoch_conflict, node_tag_conflict, node_tag_taken, not_here, attempt_cancelled, attempt_expired, no_warm, stock_held, warm_ceiling, warm_not_ready]
     InternalOperationChild:
       type: object
       additionalProperties: false
@@ -6450,7 +6532,10 @@ components:
         children:
           type: array
           items: {$ref: "#/components/schemas/InternalOperationChild"}
-        deadline: {type: [integer, "null"], format: int64}
+        deadline:
+          description: When the operation ends if nothing ended it before, in Unix milliseconds. Every operation has one.
+          type: integer
+          format: int64
     OperationEvent:
       type: object
       additionalProperties: false
@@ -6461,12 +6546,16 @@ components:
     OperationEventBatch:
       type: object
       additionalProperties: false
-      required: [current_revision, events]
+      required: [current_revision, events, next]
       properties:
         current_revision: {type: integer, format: int64, minimum: 0}
         events:
           type: array
           items: {$ref: "#/components/schemas/OperationEvent"}
+        next:
+          description: The `after` of the page that follows; null where this page is the last of the sweep.
+          type: [integer, "null"]
+          format: int64
     OperationFailureRequest:
       type: object
       additionalProperties: false
@@ -7844,6 +7933,11 @@ components:
         rootfs: {$ref: "#/components/schemas/RootfsRealizations"}
         virt: {$ref: "#/components/schemas/TenantVirt"}
         replica_period_secs: {$ref: "#/components/schemas/ReplicaPeriodSecs"}
+        config_revision:
+          description: The operator's version of the tenant's settings. The store refuses a lower one, and other settings under the same one. Absent, the last write wins within one `auth_epoch`.
+          type: integer
+          format: int64
+          minimum: 1
         updated_at: {type: integer, format: int64}
     TenantRecord:
       type: object

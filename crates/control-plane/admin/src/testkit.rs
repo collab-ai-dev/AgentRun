@@ -272,20 +272,68 @@ impl StoreApi for FakeStore {
         Ok(())
     }
 
-    async fn pending_operations(&self, _limit: u32) -> CallResult<OperationEventBatch> {
+    async fn pending_operations(
+        &self,
+        kinds: &[OperationKind],
+        after: i64,
+        limit: u32,
+    ) -> CallResult<OperationEventBatch> {
         self.gate("pending_operations")?;
         let s = self.state.lock();
+        // The kit's operations have no stamps: their place among the operations stands for one.
+        let mut events: Vec<(i64, OperationEvent)> = (1..)
+            .zip(s.operations.values())
+            .filter(|(stamp, v)| {
+                *stamp > after
+                    && !crate::reconcile::terminal(v.status)
+                    && (kinds.is_empty() || kinds.contains(&v.kind))
+            })
+            .map(|(stamp, v)| {
+                let event = OperationEvent {
+                    global_revision: stamp.unsigned_abs(),
+                    operation: v.clone(),
+                };
+                (stamp, event)
+            })
+            .collect();
+        let limit = limit as usize;
+        let more = events.len() > limit;
+        events.truncate(limit);
         Ok(OperationEventBatch {
             current_revision: 1,
-            events: s
-                .operations
-                .values()
-                .filter(|v| !crate::reconcile::terminal(v.status))
-                .map(|v| OperationEvent {
-                    global_revision: v.revision,
-                    operation: v.clone(),
-                })
-                .collect(),
+            next: events.last().filter(|_| more).map(|(stamp, _)| *stamp),
+            events: events.into_iter().map(|(_, event)| event).collect(),
+        })
+    }
+
+    async fn expired_operations(
+        &self,
+        before: i64,
+        after: Option<&str>,
+        limit: u32,
+    ) -> CallResult<ExpiredOperationPage> {
+        self.gate("expired_operations")?;
+        let s = self.state.lock();
+        let mut expired: Vec<(String, InternalOperationView)> = s
+            .operations
+            .values()
+            .filter(|v| !crate::reconcile::terminal(v.status))
+            .filter_map(|v| {
+                let deadline = v.deadline.filter(|d| *d < before)?;
+                Some((format!("{deadline:020},{}", v.operation_id), v.clone()))
+            })
+            .filter(|(cursor, _)| after.is_none_or(|after| cursor.as_str() > after))
+            .collect();
+        expired.sort_by(|a, b| a.0.cmp(&b.0));
+        let limit = limit as usize;
+        let more = expired.len() > limit;
+        expired.truncate(limit);
+        Ok(ExpiredOperationPage {
+            next: expired
+                .last()
+                .filter(|_| more)
+                .map(|(cursor, _)| cursor.clone()),
+            operations: expired.into_iter().map(|(_, view)| view).collect(),
         })
     }
 
@@ -514,8 +562,8 @@ impl StoreApi for FakeStore {
         Ok(())
     }
 
-    async fn forget_notice(&self, notice_id: u64) -> CallResult<()> {
-        self.state.lock().forgotten.push(notice_id);
+    async fn forget_notice(&self, notice: &NodeNotice) -> CallResult<()> {
+        self.state.lock().forgotten.push(notice.notice_id);
         Ok(())
     }
 

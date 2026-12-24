@@ -94,7 +94,7 @@ async fn deliver<P: Ports>(ctx: &Context<P>, registry: &Registry, notice: &NodeN
         ctx.metrics.call_failures_total.with(Target::Node).inc();
         return false;
     }
-    match ctx.store.forget_notice(notice.notice_id).await {
+    match ctx.store.forget_notice(notice).await {
         Ok(()) => {
             ctx.metrics.notices_total.inc();
             true

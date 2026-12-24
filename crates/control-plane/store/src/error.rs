@@ -21,6 +21,7 @@ pub enum Refusal {
     IdempotencyConflict,
     OperationSuperseded,
     AnchorSuperseded,
+    AuthEpochConflict,
     Gone,
     QuotaExceeded,
     NodeTagConflict,
@@ -40,6 +41,7 @@ impl Refusal {
             Refusal::IdempotencyConflict => InternalErrorCode::IdempotencyConflict,
             Refusal::OperationSuperseded => InternalErrorCode::OperationSuperseded,
             Refusal::AnchorSuperseded => InternalErrorCode::AnchorSuperseded,
+            Refusal::AuthEpochConflict => InternalErrorCode::AuthEpochConflict,
             Refusal::Gone => InternalErrorCode::Gone,
             Refusal::QuotaExceeded => InternalErrorCode::QuotaExceeded,
             Refusal::NodeTagConflict => InternalErrorCode::NodeTagConflict,
@@ -59,6 +61,7 @@ impl Refusal {
             | Refusal::IdempotencyConflict
             | Refusal::OperationSuperseded
             | Refusal::AnchorSuperseded
+            | Refusal::AuthEpochConflict
             | Refusal::NodeTagConflict
             | Refusal::NodeTagTaken
             | Refusal::RevisionGap => 409,
@@ -75,6 +78,7 @@ impl Refusal {
             Refusal::NotFound => PublicCode::NotFound,
             Refusal::LifecycleConflict
             | Refusal::AnchorSuperseded
+            | Refusal::AuthEpochConflict
             | Refusal::NodeTagConflict
             | Refusal::NodeTagTaken => PublicCode::LifecycleConflict,
             Refusal::IdempotencyConflict => PublicCode::IdempotencyConflict,

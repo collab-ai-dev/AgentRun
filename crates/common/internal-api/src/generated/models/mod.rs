@@ -161,6 +161,8 @@ pub mod evacuation_state;
 pub use self::evacuation_state::EvacuationState;
 pub mod exec_readiness;
 pub use self::exec_readiness::ExecReadiness;
+pub mod expired_operation_page;
+pub use self::expired_operation_page::ExpiredOperationPage;
 pub mod expiry_action;
 pub use self::expiry_action::ExpiryAction;
 pub mod guest_diagnostic_cpu;

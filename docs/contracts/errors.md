@@ -81,6 +81,7 @@ worker and nodes ([contracts/node-control.md](node-control.md), [contracts/place
 | `stale_instance` | The request names another incarnation of the node | `capacity_unavailable` (the scheduler places again) |
 | `stale_run` | A command names another run of the sandbox | `lifecycle_conflict` |
 | `anchor_superseded` | An anchor write met a newer anchor | `lifecycle_conflict` |
+| `auth_epoch_conflict` | A pushed tenant policy would take the decision of a later `auth_epoch` back, or change one without a higher epoch; a repeat cannot succeed | (the API server keeps the stored policy) |
 | `not_here` | Owner ingress: this node does not hold the sandbox (a hint) | `owner_unavailable` after resolution |
 | `attempt_expired`, `attempt_cancelled` | A create attempt passed its deadline or was cancelled | `capacity_unavailable`; `not_found` for a read of a cancelled attempt |
 | `request_deadline_exceeded` | Admission after `not_after` | `capacity_unavailable` |

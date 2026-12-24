@@ -1309,13 +1309,25 @@
   {
    "path": "/internal/v1/operations/pending",
    "method": "GET",
-   "summary": "Read a bounded current snapshot of non-terminal operations for stateless coordinators",
+   "summary": "Read a page of the non-terminal operations, oldest last write first, for stateless coordinators",
    "credential": [
     "internalBearer"
    ],
    "request": null,
    "answers": {
     "200": "OperationEventBatch"
+   }
+  },
+  {
+   "path": "/internal/v1/operations/expired",
+   "method": "GET",
+   "summary": "Read a page of the non-terminal operations whose deadline is before a time, earliest deadline first",
+   "credential": [
+    "internalBearer"
+   ],
+   "request": null,
+   "answers": {
+    "200": "ExpiredOperationPage"
    }
   },
   {
@@ -4273,6 +4285,29 @@
    "type": "string",
    "format": "uuid"
   },
+  "ExpiredOperationPage": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "operations",
+    "next"
+   ],
+   "properties": {
+    "operations": {
+     "type": "array",
+     "items": {
+      "$ref": "#/$defs/InternalOperationView"
+     }
+    },
+    "next": {
+     "description": "The `after` of the page that follows; null where this page is the last.",
+     "type": [
+      "string",
+      "null"
+     ]
+    }
+   }
+  },
   "ExpiryAction": {
    "type": "string",
    "enum": [
@@ -5838,6 +5873,7 @@
     "idempotency_conflict",
     "operation_superseded",
     "anchor_superseded",
+    "auth_epoch_conflict",
     "explicit_resume_required",
     "gone",
     "quota_exceeded",
@@ -5865,12 +5901,15 @@
    "x-internal-only": [
     "node_registration_required",
     "anchor_superseded",
+    "auth_epoch_conflict",
     "node_tag_conflict",
     "node_tag_taken",
     "not_here",
     "attempt_cancelled",
     "attempt_expired",
     "no_warm",
+    "stock_held",
+    "warm_ceiling",
     "warm_not_ready"
    ]
   },
@@ -11294,10 +11333,8 @@
      }
     },
     "deadline": {
-     "type": [
-      "integer",
-      "null"
-     ],
+     "description": "When the operation ends if nothing ended it before, in Unix milliseconds. Every operation has one.",
+     "type": "integer",
      "format": "int64"
     }
    }
@@ -11325,7 +11362,8 @@
    "additionalProperties": false,
    "required": [
     "current_revision",
-    "events"
+    "events",
+    "next"
    ],
    "properties": {
     "current_revision": {
@@ -11338,6 +11376,14 @@
      "items": {
       "$ref": "#/$defs/OperationEvent"
      }
+    },
+    "next": {
+     "description": "The `after` of the page that follows; null where this page is the last of the sweep.",
+     "type": [
+      "integer",
+      "null"
+     ],
+     "format": "int64"
     }
    }
   },
@@ -15177,6 +15223,12 @@
     },
     "replica_period_secs": {
      "$ref": "#/$defs/ReplicaPeriodSecs"
+    },
+    "config_revision": {
+     "description": "The operator's version of the tenant's settings. The store refuses a lower one, and other settings under the same one. Absent, the last write wins within one `auth_epoch`.",
+     "type": "integer",
+     "format": "int64",
+     "minimum": 1
     },
     "updated_at": {
      "type": "integer",

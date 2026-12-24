@@ -41,18 +41,30 @@ pub use lease::{Acquired, Lease};
 /// Passes running at once in one process.
 pub const PASSES_MAX: usize = 32;
 
-/// Open operations one round reads at most.
+/// Open operations one page of a round's sweep reads at most.
 pub const PENDING_PAGE: u32 = 1024;
+
+/// Pages of open operations one round reads at most; the next round goes on where it stopped.
+pub const PENDING_PAGES: usize = 16;
+
+/// Expired operations one page reads at most.
+pub const EXPIRED_PAGE: u32 = 256;
+
+/// Pages of expired operations one round reads at most.
+pub const EXPIRED_PAGES: usize = 4;
+
+/// The kinds of operation the worker coordinates: the only ones its sweep reads, so a crowd of
+/// open pauses or migrations, which nodes and API servers drive, never hides a fork.
+pub const COORDINATED: [OperationKind; 4] = [
+    OperationKind::Fork,
+    OperationKind::TemplatePrepare,
+    OperationKind::TemplatePublish,
+    OperationKind::ToolkitBuild,
+];
 
 /// Whether the worker coordinates operations of `kind`.
 pub fn coordinated(kind: OperationKind) -> bool {
-    matches!(
-        kind,
-        OperationKind::Fork
-            | OperationKind::TemplatePrepare
-            | OperationKind::TemplatePublish
-            | OperationKind::ToolkitBuild
-    )
+    COORDINATED.contains(&kind)
 }
 
 /// Whether an operation has ended.
@@ -174,11 +186,22 @@ pub struct RoundReport {
     pub started: Vec<agentrun_identity::Uuid>,
 }
 
+/// Where the next round goes on: an operation nobody can finish keeps its place at the front of
+/// every read that starts at the beginning, and would hide the ones behind it.
+#[derive(Debug, Default)]
+struct Places {
+    /// The stamp the next page of open operations starts after.
+    open: i64,
+    /// The cursor the next page of expired operations starts after.
+    expired: Option<String>,
+}
+
 /// The reconciliation loop of one process.
 pub struct Reconciler<P: Ports> {
     ctx: Arc<Context<P>>,
     holder: String,
     running: Arc<Mutex<BTreeSet<agentrun_identity::Uuid>>>,
+    places: Mutex<Places>,
 }
 
 impl<P: Ports> std::fmt::Debug for Reconciler<P> {
@@ -211,6 +234,7 @@ where
             ctx,
             holder,
             running: Arc::new(Mutex::new(BTreeSet::new())),
+            places: Mutex::new(Places::default()),
         }
     }
 
@@ -219,59 +243,112 @@ where
         self.running.lock().clone()
     }
 
-    /// One round.
+    /// One round: the operations past their deadline end, then the sweep of the coordinated ones
+    /// goes on and starts their passes.
     pub async fn round(&self) -> Result<RoundReport> {
-        let ctx = &self.ctx;
-        let batch = ctx
-            .store
-            .pending_operations(PENDING_PAGE)
-            .await
-            .map_err(call("read pending operations"))?;
+        let mut report = RoundReport::default();
+        self.end_expired(&mut report).await?;
         let registry = Arc::new(Registry::of(
-            ctx.store
+            self.ctx
+                .store
                 .node_snapshot()
                 .await
                 .map_err(call("read the node registry"))?,
         ));
-        let now = ctx.now_ms();
-        let mut report = RoundReport::default();
-        for event in batch.events {
-            let view = event.operation;
-            if let Some(code) = expiry(&view, now) {
-                self.expire(&view, code).await;
-                report.expired.push(view.operation_id);
-                continue;
-            }
-            if terminal(view.status) || !coordinated(view.kind) {
-                continue;
-            }
-            let guard = {
-                let mut running = self.running.lock();
-                if running.len() >= PASSES_MAX || !running.insert(view.operation_id) {
-                    continue;
+        let mut after = self.places.lock().open;
+        for _ in 0..PENDING_PAGES {
+            let page = self
+                .ctx
+                .store
+                .pending_operations(&COORDINATED, after, PENDING_PAGE)
+                .await
+                .map_err(call("read pending operations"))?;
+            for event in page.events {
+                if !self.start(event.operation, &registry, &mut report) {
+                    // Every pass the process may run runs: the next round goes on from here.
+                    self.places.lock().open = after;
+                    return Ok(report);
                 }
-                Running {
-                    id: view.operation_id,
-                    set: Arc::clone(&self.running),
-                }
-            };
-            if let Some(kind) = pass_kind(view.kind) {
-                ctx.metrics.passes_total.with(kind).inc();
+                after = i64::try_from(event.global_revision).unwrap_or(after);
             }
-            report.started.push(view.operation_id);
-            let ctx = Arc::clone(&self.ctx);
-            let registry = Arc::clone(&registry);
-            let holder = self.holder.clone();
-            tokio::spawn(async move {
-                let _guard = guard;
-                let id = view.operation_id;
-                if let Err(error) = run_pass(&ctx, &registry, view, &holder).await {
-                    // The whole chain: a call's context alone does not say what refused it.
-                    tracing::debug!(operation_id = %id, error = ?error, "a pass ended early");
-                }
-            });
+            after = page.next.unwrap_or(0);
+            if page.next.is_none() {
+                break;
+            }
         }
+        self.places.lock().open = after;
         Ok(report)
+    }
+
+    /// Ends the operations past their deadline, read by their deadline and not from the sweep: the
+    /// sweep does not read a pause or a migration, and live work must hide no expired one.
+    async fn end_expired(&self, report: &mut RoundReport) -> Result<()> {
+        let now = self.ctx.now_ms();
+        for _ in 0..EXPIRED_PAGES {
+            let after = self.places.lock().expired.clone();
+            let page = self
+                .ctx
+                .store
+                .expired_operations(now, after.as_deref(), EXPIRED_PAGE)
+                .await
+                .map_err(call("read expired operations"))?;
+            for view in &page.operations {
+                if let Some(code) = expiry(view, now) {
+                    self.expire(view, code).await;
+                    report.expired.push(view.operation_id);
+                }
+            }
+            let last = page.next.is_none();
+            self.places.lock().expired = page.next;
+            if last {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Starts the pass of one open operation, where none runs; `false` where the process already
+    /// runs every pass it may.
+    fn start(
+        &self,
+        view: InternalOperationView,
+        registry: &Arc<Registry>,
+        report: &mut RoundReport,
+    ) -> bool {
+        if terminal(view.status) || expiry(&view, self.ctx.now_ms()).is_some() {
+            return true;
+        }
+        let Some(kind) = pass_kind(view.kind) else {
+            return true;
+        };
+        let guard = {
+            let mut running = self.running.lock();
+            if running.contains(&view.operation_id) {
+                return true;
+            }
+            if running.len() >= PASSES_MAX {
+                return false;
+            }
+            running.insert(view.operation_id);
+            Running {
+                id: view.operation_id,
+                set: Arc::clone(&self.running),
+            }
+        };
+        self.ctx.metrics.passes_total.with(kind).inc();
+        report.started.push(view.operation_id);
+        let ctx = Arc::clone(&self.ctx);
+        let registry = Arc::clone(registry);
+        let holder = self.holder.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            let id = view.operation_id;
+            if let Err(error) = run_pass(&ctx, &registry, view, &holder).await {
+                // The whole chain: a call's context alone does not say what refused it.
+                tracing::debug!(operation_id = %id, error = ?error, "a pass ended early");
+            }
+        });
+        true
     }
 
     async fn expire(&self, view: &InternalOperationView, code: InternalErrorCode) {

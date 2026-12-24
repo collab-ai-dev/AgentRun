@@ -377,6 +377,27 @@ fn unsupported(message: &str) -> ApiError {
 /// The budget a node's live policy update is given: the most it takes.
 const POLICY_UPDATE_BUDGET_MS: u32 = 30_000;
 
+/// How long a publication may run past the step before it.
+const PUBLICATION_LIFETIME_MS: i64 = 1_800_000;
+/// How long an archived pause stays open: past it nothing says whether its node archived.
+const PAUSE_LIFETIME_MS: i64 = 3_600_000;
+/// How long a fork stays open: its children's 600 s, then a publication.
+const FORK_LIFETIME_MS: i64 = 600_000 + PUBLICATION_LIFETIME_MS;
+/// How long a template publication stays open.
+const TEMPLATE_PUBLISH_LIFETIME_MS: i64 = PUBLICATION_LIFETIME_MS;
+/// How long a startup build stays open: its start's 120 s, then a publication.
+const TEMPLATE_PREPARE_LIFETIME_MS: i64 = 120_000 + PUBLICATION_LIFETIME_MS;
+/// How long a toolkit build stays open: its own deadline, then a publication.
+const TOOLKIT_BUILD_LIFETIME_MS: i64 = TOOLKIT_BUILD_DEADLINE_MS + PUBLICATION_LIFETIME_MS;
+
+/// The deadline of an operation accepted now that may stay open for `lifetime_ms`. Every operation
+/// has one: an open operation nobody can finish would hold its place among the open ones for ever.
+fn operation_deadline(service: &ApiService, lifetime_ms: i64) -> i64 {
+    i64::try_from(service.clock.unix_ms())
+        .unwrap_or(i64::MAX)
+        .saturating_add(lifetime_ms)
+}
+
 fn run_fence(record: &internal::NodeSandboxRecord) -> Result<internal::NodeRunFence> {
     let execution = record.execution_id.ok_or_else(|| {
         ApiError::refused(
@@ -830,7 +851,7 @@ impl ApiService {
                     coordinator_plan: None,
                     artifact_stage: None,
                     children: Vec::new(),
-                    deadline: None,
+                    deadline: operation_deadline(self, PAUSE_LIFETIME_MS),
                 })
                 .await?;
             store_replayed = !created;
@@ -1229,7 +1250,7 @@ impl ApiService {
                     toolkit: None,
                 }),
                 children,
-                deadline: None,
+                deadline: operation_deadline(self, FORK_LIFETIME_MS),
             })
             .await?;
         Ok(Reply {
@@ -2407,7 +2428,7 @@ impl ApiService {
                     toolkit: None,
                 }),
                 children: Vec::new(),
-                deadline: None,
+                deadline: operation_deadline(self, TEMPLATE_PUBLISH_LIFETIME_MS),
             })
             .await?;
         Ok(Reply {
@@ -2493,7 +2514,7 @@ impl ApiService {
                     toolkit: None,
                 }),
                 children: Vec::new(),
-                deadline: None,
+                deadline: operation_deadline(self, TEMPLATE_PREPARE_LIFETIME_MS),
             })
             .await?;
         Ok(Reply {
@@ -2684,7 +2705,7 @@ impl ApiService {
                     }),
                 }),
                 children: Vec::new(),
-                deadline: None,
+                deadline: operation_deadline(self, TOOLKIT_BUILD_LIFETIME_MS),
             })
             .await?;
         // The build goes to the node the operation names, which a replay may not have picked, as

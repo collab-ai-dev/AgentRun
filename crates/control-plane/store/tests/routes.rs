@@ -466,27 +466,6 @@ async fn the_node_watch_answers_rows_after_its_cursor() {
 
 // ---- operations
 
-fn create_operation(
-    id: agentrun_identity::Uuid,
-    tenant: &str,
-    key: &str,
-    digest_seed: &str,
-) -> Value {
-    json!({
-        "operation_id": id.to_string(),
-        "tenant_id": tenant,
-        "idempotency_key": key,
-        "request_digest": digest(digest_seed),
-        "sandbox_id": null,
-        "kind": "fork",
-        "requested_completion": "children_terminal",
-        "coordinator_plan": null,
-        "artifact_stage": null,
-        "children": [],
-        "deadline": START_MS + 60_000
-    })
-}
-
 #[tokio::test]
 async fn an_operation_is_created_once_and_replayed_by_its_key() {
     let h = Harness::new();
@@ -1176,38 +1155,6 @@ async fn replica_commits_and_releases_follow_the_owner() {
 
 // ---- handoffs
 
-fn handoff_body(
-    commit: &Commit,
-    caller: &NodeInstanceKey,
-    target: &NodeInstanceKey,
-    migration: agentrun_identity::Uuid,
-) -> Value {
-    json!({
-        "caller": node_json(caller),
-        "request": {
-            "commit": commit.request(),
-            "handoff": {
-                "migration_id": migration.to_string(),
-                "target": node_json(target),
-                "restore_operation_id": op(50).to_string(),
-                "mode": {"kind": "paused"},
-                "restore_lease_secs": 120,
-                "retry_attempts": 3,
-                "retry_window_secs": 600,
-                "restore_plan": {
-                    "operation_digest": digest("plan"),
-                    "remote_memory": ["device"],
-                    "rootfs": ["served"],
-                    "network_authority": {"mandatory_epoch": 0},
-                    "archive_target": "object_storage"
-                }
-            },
-            "peers": {"root": digest("root"), "holders": [node_json(caller), node_json(target)]},
-            "source_ms": 40
-        }
-    })
-}
-
 #[tokio::test]
 async fn a_handoff_commits_assigns_and_confirms_its_target() {
     let h = Harness::new();
@@ -1219,10 +1166,7 @@ async fn a_handoff_commits_assigns_and_confirms_its_target() {
     register(&h, &c, "tagccccc").await;
     let sb = sandbox("tagaaaaa", 1);
     let migration = op(40);
-    let mut create = create_operation(migration, TENANT, "mig", "m");
-    create["kind"] = json!("migrate");
-    create["sandbox_id"] = json!(sb);
-    create["requested_completion"] = json!("migration_settled");
+    let create = create_migration(migration, &sb, &b);
     h.post("/internal/v1/operations", API, create)
         .await
         .expect(201);
@@ -1346,8 +1290,7 @@ async fn an_exhausted_handoff_leaves_its_checkpoint_archived() {
     register(&h, &b, "tagbbbbb").await;
     let sb = sandbox("tagaaaaa", 1);
     let migration = op(40);
-    let mut create = create_operation(migration, TENANT, "mig", "m");
-    create["kind"] = json!("migrate");
+    let create = create_migration(migration, &sb, &b);
     h.post("/internal/v1/operations", API, create)
         .await
         .expect(201);
@@ -1400,8 +1343,7 @@ async fn a_handoff_of_an_aborted_migration_is_superseded() {
     register(&h, &b, "tagbbbbb").await;
     let sb = sandbox("tagaaaaa", 1);
     let migration = op(40);
-    let mut create = create_operation(migration, TENANT, "mig", "m");
-    create["kind"] = json!("migrate");
+    let create = create_migration(migration, &sb, &b);
     h.post("/internal/v1/operations", API, create)
         .await
         .expect(201);
@@ -1516,20 +1458,11 @@ async fn notices_are_owed_once_and_forgotten_when_answered() {
         .get(&format!("/internal/v1/node-notices?after={first}"), ADMIN)
         .await;
     assert_eq!(after.expect(200)["notices"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        h.delete(&format!("/internal/v1/node-notices/{first}"), ADMIN)
-            .await
-            .status
-            .as_u16(),
-        204
+    let answered = format!(
+        "/internal/v1/node-notices/{first}?kind=cancel_fork_child&subject=s1&node_id=node-a"
     );
-    assert_eq!(
-        h.delete(&format!("/internal/v1/node-notices/{first}"), ADMIN)
-            .await
-            .status
-            .as_u16(),
-        204
-    );
+    assert_eq!(h.delete(&answered, ADMIN).await.status.as_u16(), 204);
+    assert_eq!(h.delete(&answered, ADMIN).await.status.as_u16(), 204);
     let page = h.get("/internal/v1/node-notices", ADMIN).await;
     assert_eq!(page.expect(200)["notices"].as_array().unwrap().len(), 1);
     let no_instance = json!({"notices": [{"kind": "cancel_fork_child", "subject": "s3", "node_id": "node-a", "instance_uid": null, "tenant_id": TENANT}]});
@@ -2787,7 +2720,6 @@ fn sealed_build(n: u128, key: &str) -> Value {
     let mut body = create_operation(id, TENANT, key, key);
     body["kind"] = json!("toolkit_build");
     body["requested_completion"] = json!("artifact_ready");
-    body["deadline"] = Value::Null;
     body["coordinator_plan"] = json!({
         "source_node": null,
         "target_node": {"node_id": "node-a", "instance_uid": op(900).to_string()},
@@ -2916,10 +2848,6 @@ async fn the_toolkit_hosts_are_replaced_whole() {
 }
 
 // ---- network policies
-
-fn policy_document(cidr: &str) -> Value {
-    json!({"allow": {"mode": "rules", "rules": [{"transport": "tcp", "cidrs": [cidr], "ports": [{"first": 443, "last": 443}]}]}, "deny": []})
-}
 
 #[tokio::test]
 async fn network_policy_versions_are_published_read_retired_revoked_and_synchronized() {

@@ -7,9 +7,10 @@ use agentrun_internal_api::models::{
     WarmTemplateView,
 };
 
-use super::{from_json, templates, to_json};
+use super::{from_json, network, templates, to_json};
 use crate::backend::{Cond, Lock, Row, Select, Tx, Value};
 use crate::error::{Refusal, Result, refuse};
+use crate::policy::{self, Change};
 use crate::schema::Table;
 
 /// Warm profiles one tenant holds at most.
@@ -110,27 +111,59 @@ fn move_policy_stamp(tx: &mut dyn Tx, mut tenant: Row) -> Result<()> {
     Ok(())
 }
 
-/// Sets a tenant's authoritative policy and moves the tenant's policy revision.
-pub fn put_policy(tx: &mut dyn Tx, policy: &TenantPolicy) -> Result<TenantPolicy> {
-    let tenant = lock_tenant(tx, &policy.tenant_id)?;
-    let now = tx.now_ms()?;
-    let mut stored = policy.clone();
-    stored.updated_at = now;
+/// Refuses a network ceiling that names no active policy version: every create of the tenant
+/// would be refused for it. The version's row is locked shared, so it is not revoked meanwhile.
+fn check_ceiling(tx: &mut dyn Tx, policy: &TenantPolicy) -> Result<()> {
+    let Some(ceiling) = &policy.network_ceiling else {
+        return Ok(());
+    };
+    if network::is_active(tx, &policy.tenant_id, ceiling)? {
+        return Ok(());
+    }
+    refuse(
+        Refusal::InvalidRequest,
+        format!(
+            "network_ceiling names {}@{}, which is not an active policy version of the tenant",
+            ceiling.policy_id, ceiling.version
+        ),
+    )
+}
+
+/// Sets a tenant's authoritative policy and moves the tenant's policy revision. A policy equal to
+/// the stored one writes nothing, and one that would take a later epoch's decision back is
+/// refused: every API server pushes what its own file names, and one of them may be behind.
+pub fn put_policy(tx: &mut dyn Tx, new: &TenantPolicy) -> Result<TenantPolicy> {
+    let tenant = lock_tenant(tx, &new.tenant_id)?;
+    let held: Option<TenantPolicy> = tx
+        .get(
+            Table::TenantPolicies,
+            &[Value::text(&new.tenant_id)],
+            Lock::Update,
+        )?
+        .map(|row| row.text("body").and_then(|b| from_json("tenant policy", b)))
+        .transpose()?;
+    if let Some(held) = &held
+        && policy::may_replace(held, new)? == Change::Nothing
+    {
+        return Ok(held.clone());
+    }
+    policy::check(new)?;
+    // A ceiling the stored policy names already is not judged again: its version may have been
+    // retired since, and that must not hold a revocation back.
+    if held.as_ref().and_then(|held| held.network_ceiling.as_ref()) != new.network_ceiling.as_ref()
+    {
+        check_ceiling(tx, new)?;
+    }
+    let mut stored = new.clone();
+    stored.updated_at = tx.now_ms()?;
     let row = Row::new(
         Table::TenantPolicies,
         vec![
-            Value::text(&policy.tenant_id),
+            Value::text(&stored.tenant_id),
             Value::text(to_json("tenant policy", &stored)?),
         ],
     )?;
-    let exists = tx
-        .get(
-            Table::TenantPolicies,
-            &[Value::text(&policy.tenant_id)],
-            Lock::Update,
-        )?
-        .is_some();
-    if exists {
+    if held.is_some() {
         tx.update(&row)?;
     } else {
         tx.insert(&row)?;

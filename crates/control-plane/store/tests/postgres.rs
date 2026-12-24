@@ -226,7 +226,7 @@ fn concurrent_creates_of_one_operation_make_it_once() {
         "operation_id": op(1).to_string(), "tenant_id": TENANT, "idempotency_key": "k",
         "request_digest": digest("a"), "sandbox_id": null, "kind": "fork",
         "requested_completion": "children_terminal", "coordinator_plan": null,
-        "artifact_stage": null, "children": [], "deadline": null
+        "artifact_stage": null, "children": [], "deadline": 1_800_000_060_000_i64
     }))
     .unwrap();
     let threads: Vec<_> = (0..4)
@@ -234,7 +234,7 @@ fn concurrent_creates_of_one_operation_make_it_once() {
             let store = store.clone();
             let request = request.clone();
             std::thread::spawn(move || {
-                write(&store, move |tx| operations::create(tx, &request)).map(|c| c.created)
+                write(&store, move |tx| operations::create(tx, &request, 256)).map(|c| c.created)
             })
         })
         .collect();
@@ -245,6 +245,7 @@ fn concurrent_creates_of_one_operation_make_it_once() {
     assert_eq!(created.iter().filter(|c| **c).count(), 1, "{created:?}");
     let mut other = request.clone();
     other.request_digest = digest("b");
-    let error: StoreError = write(&store, move |tx| operations::create(tx, &other)).unwrap_err();
+    let error: StoreError =
+        write(&store, move |tx| operations::create(tx, &other, 256)).unwrap_err();
     assert_eq!(error.refusal(), Some(Refusal::IdempotencyConflict));
 }

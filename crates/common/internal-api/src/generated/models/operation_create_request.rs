@@ -26,8 +26,9 @@ pub struct OperationCreateRequest {
     pub artifact_stage: Option<models::ArtifactStageRequest>,
     #[serde(rename = "children")]
     pub children: Vec<models::InternalOperationChild>,
-    #[serde(rename = "deadline", deserialize_with = "Option::deserialize")]
-    pub deadline: Option<i64>,
+    /// When the operation ends if nothing ended it before, in Unix milliseconds. Every operation has one.
+    #[serde(rename = "deadline")]
+    pub deadline: i64,
 }
 
 impl OperationCreateRequest {
@@ -42,7 +43,7 @@ impl OperationCreateRequest {
         coordinator_plan: Option<models::CoordinatorPlan>,
         artifact_stage: Option<models::ArtifactStageRequest>,
         children: Vec<models::InternalOperationChild>,
-        deadline: Option<i64>,
+        deadline: i64,
     ) -> OperationCreateRequest {
         OperationCreateRequest {
             operation_id,

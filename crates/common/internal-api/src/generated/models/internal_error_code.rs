@@ -24,6 +24,8 @@ pub enum InternalErrorCode {
     OperationSuperseded,
     #[serde(rename = "anchor_superseded")]
     AnchorSuperseded,
+    #[serde(rename = "auth_epoch_conflict")]
+    AuthEpochConflict,
     #[serde(rename = "explicit_resume_required")]
     ExplicitResumeRequired,
     #[serde(rename = "gone")]
@@ -85,6 +87,7 @@ impl std::fmt::Display for InternalErrorCode {
             Self::IdempotencyConflict => write!(f, "idempotency_conflict"),
             Self::OperationSuperseded => write!(f, "operation_superseded"),
             Self::AnchorSuperseded => write!(f, "anchor_superseded"),
+            Self::AuthEpochConflict => write!(f, "auth_epoch_conflict"),
             Self::ExplicitResumeRequired => write!(f, "explicit_resume_required"),
             Self::Gone => write!(f, "gone"),
             Self::QuotaExceeded => write!(f, "quota_exceeded"),

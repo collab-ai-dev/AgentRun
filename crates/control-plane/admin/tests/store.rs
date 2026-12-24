@@ -12,6 +12,7 @@ use std::time::Duration;
 use agentrun_cp_admin::CallResult;
 use agentrun_cp_admin::clock::{Clock, SystemClock};
 use agentrun_cp_admin::http::{Call, HttpClient, Raw, decode};
+use agentrun_cp_admin::reconcile::COORDINATED;
 use agentrun_cp_admin::store::{HttpStore, PolicyRead, StoreApi};
 use agentrun_cp_admin::tenure::{Claim, Tenure};
 use agentrun_cp_store::backend::sqlite::SqliteDatabase;
@@ -20,8 +21,8 @@ use agentrun_cp_store::http::{AppState, Tokens, router};
 use agentrun_cp_store::{CallBounds, Store};
 use agentrun_internal_api::models::{
     AnchorPruneRequest, AnchorStateQuery, ArtifactManifest, NodeContactRecord, NodeInstanceKey,
-    NodeNoticeBatch, OperationLeaseRequest, QuotaMode, ReapLeaseClaim, StoreWarmFailureRecord,
-    TenantRecord, ToolkitFailRequest, ToolkitReadyRequest,
+    NodeNotice, NodeNoticeBatch, NodeNoticeRequest, OperationLeaseRequest, QuotaMode,
+    ReapLeaseClaim, StoreWarmFailureRecord, TenantRecord, ToolkitFailRequest, ToolkitReadyRequest,
 };
 use agentrun_internal_api::path::InternalPath;
 use agentrun_metrics::Registry;
@@ -260,7 +261,8 @@ async fn the_admin_worker_reads_and_writes_the_store_under_its_role() {
     assert!(store.archived_counts().await.unwrap().tenants.is_empty());
 
     // The other reads of a round and of reconciliation.
-    store.pending_operations(32).await.unwrap();
+    store.pending_operations(&COORDINATED, 0, 32).await.unwrap();
+    store.expired_operations(1, None, 32).await.unwrap();
     store.pending_anchors(None, 32).await.unwrap();
     store.notices(0, 32).await.unwrap();
     store.evacuations(None, 32).await.unwrap();
@@ -477,7 +479,14 @@ async fn every_call_of_the_admin_worker_reaches_a_route_of_its_role() {
     reached("node_snapshot", store.node_snapshot().await);
     let contact = NodeContactRecord::new(node(), "cell-a".to_owned(), 1, 1);
     reached("record_contact", store.record_contact(&contact).await);
-    reached("pending_operations", store.pending_operations(8).await);
+    reached(
+        "pending_operations",
+        store.pending_operations(&COORDINATED, 0, 8).await,
+    );
+    reached(
+        "expired_operations",
+        store.expired_operations(1, None, 8).await,
+    );
     reached("operation", store.operation(operation).await);
     let update = model(json!({
         "expected_revision": 1, "holder": "admin-a", "lease_fence": 1,
@@ -532,15 +541,18 @@ async fn every_call_of_the_admin_worker_reaches_a_route_of_its_role() {
         store.evacuation_progress("node-a", &progress).await,
     );
     reached("notices", store.notices(0, 8).await);
-    let notice = model(json!({
+    let notice: NodeNoticeRequest = model(json!({
         "kind": "release_kept_copy", "subject": artifact, "node_id": "node-a",
         "instance_uid": uid.to_string(), "tenant_id": tenant
     }));
     reached(
         "owe_notices",
-        store.owe_notices(&NodeNoticeBatch::new(vec![notice])).await,
+        store
+            .owe_notices(&NodeNoticeBatch::new(vec![notice.clone()]))
+            .await,
     );
-    reached("forget_notice", store.forget_notice(1).await);
+    let owed = NodeNotice::new(1, notice, 1);
+    reached("forget_notice", store.forget_notice(&owed).await);
     reached("artifact", store.artifact(&artifact).await);
     reached(
         "seal_artifact",

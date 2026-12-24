@@ -185,6 +185,19 @@ fn version_key(tenant_id: &str, policy_id: &str, version: &str) -> [Value; 3] {
     ]
 }
 
+/// Whether `reference` names an active version of the tenant, its row locked shared.
+pub fn is_active(
+    tx: &mut dyn Tx,
+    tenant_id: &str,
+    reference: &NetworkPolicyReference,
+) -> Result<bool> {
+    let key = version_key(tenant_id, &reference.policy_id, &reference.version);
+    match tx.get(Table::NetworkPolicyVersions, &key, Lock::Share)? {
+        Some(row) => Ok(state_of(row.text("state")?)? == NetworkPolicyVersionState::Active),
+        None => Ok(false),
+    }
+}
+
 /// Moves the catalog's revision and logs the change of one version.
 fn log_change(
     tx: &mut dyn Tx,

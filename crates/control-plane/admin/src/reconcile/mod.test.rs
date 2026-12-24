@@ -9,6 +9,10 @@ use agentrun_internal_api::models::{
 use super::*;
 use crate::testkit::{Rig, T0, operation};
 
+fn uuid(id: u128) -> agentrun_identity::Uuid {
+    agentrun_identity::Uuid::from_bytes(id.to_be_bytes())
+}
+
 #[test]
 fn node_driven_operations_fail_ambiguous_at_their_deadline() {
     let mut pause = operation(OperationKind::Pause, 1);
@@ -101,6 +105,39 @@ async fn a_pass_running_here_is_not_started_again() {
         .lock()
         .insert(agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(3)));
     assert!(r.round().await.unwrap().started.is_empty());
+}
+
+#[tokio::test]
+async fn a_crowd_of_open_pauses_hides_no_build() {
+    let rig = Rig::new();
+    for id in 1..=2_000 {
+        rig.store.add_operation(operation(OperationKind::Pause, id));
+    }
+    rig.store
+        .add_operation(operation(OperationKind::ToolkitBuild, 5_000));
+    let r = Reconciler::new(Arc::clone(&rig.ctx), "w/1".to_owned());
+    let started = r.round().await.unwrap().started;
+    assert_eq!(started, vec![uuid(5_000)]);
+}
+
+#[tokio::test]
+async fn a_round_goes_on_after_the_last_pass_the_one_before_could_start() {
+    let rig = Rig::new();
+    let builds = PASSES_MAX as u128 + 8;
+    for id in 1..=builds {
+        rig.store
+            .add_operation(operation(OperationKind::ToolkitBuild, id));
+    }
+    let r = Reconciler::new(Arc::clone(&rig.ctx), "w/1".to_owned());
+    let all: Vec<_> = (1..=builds).map(uuid).collect();
+    let started = r.round().await.unwrap().started;
+    assert_eq!(started, all[..PASSES_MAX]);
+    while !r.running().is_empty() {
+        tokio::task::yield_now().await;
+    }
+    // The builds past the bound come next, however many before them could start again.
+    let started = r.round().await.unwrap().started;
+    assert_eq!(started, all[PASSES_MAX..]);
 }
 
 #[tokio::test]

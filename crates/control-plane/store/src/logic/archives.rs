@@ -6,9 +6,10 @@
 use agentrun_identity::{ArtifactId, OperationId, SandboxId};
 use agentrun_internal_api::models::{
     ArchiveAbandonOutcome, ArchiveCommitOutcome, ArchiveCommitRequest, HandoffAttempt,
-    OperationStatus, RecoveryBinding, ReplicaCommitOutcome, ReplicaReleaseOutcome, SandboxAnchor,
-    SandboxProgress, StoreArchiveAbandon, StoreArchiveCommit, StoreArtifactIndex,
-    StoreHandoffCommit, StoreReplicaCommit, StoreReplicaRelease,
+    InternalOperationView, NodeInstanceKey, OperationKind, OperationStatus, RecoveryBinding,
+    ReplicaCommitOutcome, ReplicaReleaseOutcome, SandboxAnchor, SandboxProgress,
+    StoreArchiveAbandon, StoreArchiveCommit, StoreArtifactIndex, StoreHandoffCommit,
+    StoreReplicaCommit, StoreReplicaRelease,
 };
 
 use super::{
@@ -303,8 +304,12 @@ pub fn commit(tx: &mut dyn Tx, request: &StoreArchiveCommit) -> Result<ArchiveCo
     let t = check_commit(commit, &tenant)?;
     // The anchor; then the operation it ends; then the artifact it binds.
     let current = anchors::load(tx, &commit.sandbox_id, Lock::Update)?;
-    if let Some(op) = &commit.operation_id {
-        operations::load(tx, op, Lock::Update)?;
+    if let Some(op) = &commit.operation_id
+        && operations::observed(tx, op, OperationKind::Pause, &commit.sandbox_id, &tenant)?
+            .is_none()
+    {
+        // The operation ended long ago and was dropped; the sandbox's data comes first.
+        tracing::warn!(operation_id = %op, sandbox_id = %commit.sandbox_id, "an archive commit names an operation that is gone");
     }
     if let Replayed::Answer(outcome) = replay_by_key(tx, &caller.node_id, commit, t)? {
         return Ok(outcome);
@@ -467,6 +472,32 @@ pub fn index(tx: &mut dyn Tx, artifact_id: &str, request: &StoreArtifactIndex) -
     Ok(())
 }
 
+/// Checks a handoff's plan against the migration it carries out, and its bounds against each
+/// other: the source node sends the plan, and it may move the sandbox only where the migration
+/// says.
+fn check_handoff(request: &StoreHandoffCommit, migration: &InternalOperationView) -> Result<()> {
+    let refused = |reason: &str| refuse(Refusal::InvalidRequest, reason);
+    let plan = &request.request.handoff;
+    if request.request.commit.operation_id.is_some() {
+        return refused("a handoff's operation is its migration, not its commit's");
+    }
+    let accepted = migration
+        .coordinator_plan
+        .as_ref()
+        .and_then(|plan| plan.target_node.as_ref());
+    if accepted != Some(&plan.target) {
+        return refused("the handoff's target is not the one the migration accepted");
+    }
+    if plan.retry_window_secs <= plan.restore_lease_secs {
+        return refused("the retry window ends before the first restore's lease");
+    }
+    let known = |holder: &NodeInstanceKey| *holder == request.caller || *holder == plan.target;
+    if !request.request.peers.holders.iter().all(known) {
+        return refused("a holder of the closure is neither the source nor the target");
+    }
+    Ok(())
+}
+
 /// Applies one node's handoff commit: the archive and the assignment of the target in one
 /// transaction (the anchor `Active` at the next tenancy with the restore pending), a handoff
 /// recovery row, and the artifact held by its peers with no durable location. The migration
@@ -478,7 +509,16 @@ pub fn handoff(tx: &mut dyn Tx, request: &StoreHandoffCommit) -> Result<ArchiveC
     let (tenant, _) = sandbox_parts(&commit.sandbox_id)?;
     let t = check_commit(commit, &tenant)?;
     let current = anchors::load(tx, &commit.sandbox_id, Lock::Update)?;
-    let migration = operations::load(tx, &plan.migration_id, Lock::Update)?;
+    let migration = operations::observed(
+        tx,
+        &plan.migration_id,
+        OperationKind::Migrate,
+        &commit.sandbox_id,
+        &tenant,
+    )?;
+    if let Some(migration) = &migration {
+        check_handoff(request, &migration.view)?;
+    }
     if let Replayed::Answer(outcome) = replay_by_key(tx, &caller.node_id, commit, t)? {
         return Ok(outcome);
     }

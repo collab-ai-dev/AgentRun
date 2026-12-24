@@ -7,14 +7,14 @@ use std::time::Duration;
 use agentrun_internal_api::models::{
     AnchorCommand, AnchorPruneAnswer, AnchorPruneRequest, AnchorStateQuery, AnchorStates,
     AnchorWrite, ArchivedAnchorCounts, ArtifactReadyRequest, ArtifactSealRequest, Evacuation,
-    EvacuationPage, EvacuationProgress, HandoffRecoveryPage, InternalArtifactRecord,
-    InternalOperationView, NodeContactRecord, NodeNoticeBatch, NodeNoticePage,
-    NodeRegistrySnapshot, OperationEventBatch, OperationFailureRequest, OperationLease,
-    OperationLeaseRequest, OperationUpdateRequest, PushedToolkits, ReapLease, ReapLeaseClaim,
-    SandboxAnchor, SandboxAnchorSnapshot, StoreArtifactIndex, StoreDistributedTemplates,
-    StoreTemplateRecord, StoreTemplateRegistration, StoreTemplateStartupRecord, StoreToolkit,
-    StoreWarmFailureRecord, StoreWarmProfile, TenantPolicySnapshot, ToolkitFailRequest,
-    ToolkitReadyRequest, ToolsReleases,
+    EvacuationPage, EvacuationProgress, ExpiredOperationPage, HandoffRecoveryPage,
+    InternalArtifactRecord, InternalOperationView, NodeContactRecord, NodeNotice, NodeNoticeBatch,
+    NodeNoticePage, NodeRegistrySnapshot, OperationEventBatch, OperationFailureRequest,
+    OperationKind, OperationLease, OperationLeaseRequest, OperationUpdateRequest, PushedToolkits,
+    ReapLease, ReapLeaseClaim, SandboxAnchor, SandboxAnchorSnapshot, StoreArtifactIndex,
+    StoreDistributedTemplates, StoreTemplateRecord, StoreTemplateRegistration,
+    StoreTemplateStartupRecord, StoreToolkit, StoreWarmFailureRecord, StoreWarmProfile,
+    TenantPolicySnapshot, ToolkitFailRequest, ToolkitReadyRequest, ToolsReleases,
 };
 use agentrun_internal_api::path::InternalPath;
 use http::Method;
@@ -56,11 +56,23 @@ pub trait StoreApi: Send + Sync + 'static {
         contact: &NodeContactRecord,
     ) -> impl Future<Output = CallResult<()>> + Send;
 
-    /// Open operations, oldest last write first.
+    /// A page of the open operations of `kinds` written after the stamp `after`, oldest last
+    /// write first; its `next` is where the page that follows starts.
     fn pending_operations(
         &self,
+        kinds: &[OperationKind],
+        after: i64,
         limit: u32,
     ) -> impl Future<Output = CallResult<OperationEventBatch>> + Send;
+
+    /// A page of the open operations whose deadline is before `before`, earliest deadline first,
+    /// after the `next` of the page before.
+    fn expired_operations(
+        &self,
+        before: i64,
+        after: Option<&str>,
+        limit: u32,
+    ) -> impl Future<Output = CallResult<ExpiredOperationPage>> + Send;
 
     /// One operation.
     fn operation(
@@ -161,8 +173,8 @@ pub trait StoreApi: Send + Sync + 'static {
     /// Owes notices.
     fn owe_notices(&self, batch: &NodeNoticeBatch) -> impl Future<Output = CallResult<()>> + Send;
 
-    /// Forgets an answered notice.
-    fn forget_notice(&self, notice_id: u64) -> impl Future<Output = CallResult<()>> + Send;
+    /// Forgets the notice a node answered.
+    fn forget_notice(&self, notice: &NodeNotice) -> impl Future<Output = CallResult<()>> + Send;
 
     /// One artifact.
     fn artifact(
@@ -355,9 +367,31 @@ impl StoreApi for HttpStore {
             .await
     }
 
-    async fn pending_operations(&self, limit: u32) -> CallResult<OperationEventBatch> {
-        let path = InternalPath::new("/internal/v1/operations/pending").query("limit", limit);
+    async fn pending_operations(
+        &self,
+        kinds: &[OperationKind],
+        after: i64,
+        limit: u32,
+    ) -> CallResult<OperationEventBatch> {
+        let kinds: Vec<String> = kinds.iter().map(ToString::to_string).collect();
+        let kinds = (!kinds.is_empty()).then(|| kinds.join(","));
+        let path = InternalPath::new("/internal/v1/operations/pending")
+            .query("after", after)
+            .query("limit", limit)
+            .query_opt("kind", kinds);
         self.json("read pending operations", Method::GET, path, NO_BODY)
+            .await
+    }
+
+    async fn expired_operations(
+        &self,
+        before: i64,
+        after: Option<&str>,
+        limit: u32,
+    ) -> CallResult<ExpiredOperationPage> {
+        let path = InternalPath::new("/internal/v1/operations/expired").query("before", before);
+        let path = page(path, after, limit);
+        self.json("read expired operations", Method::GET, path, NO_BODY)
             .await
     }
 
@@ -516,8 +550,12 @@ impl StoreApi for HttpStore {
             .await
     }
 
-    async fn forget_notice(&self, notice_id: u64) -> CallResult<()> {
-        let path = InternalPath::new("/internal/v1/node-notices").segment(notice_id);
+    async fn forget_notice(&self, notice: &NodeNotice) -> CallResult<()> {
+        let path = InternalPath::new("/internal/v1/node-notices")
+            .segment(notice.notice_id)
+            .query("kind", notice.notice.kind)
+            .query("subject", &notice.notice.subject)
+            .query("node_id", &notice.notice.node_id);
         self.empty("forget a node notice", Method::DELETE, path, NO_BODY)
             .await
     }
