@@ -348,6 +348,20 @@ fn holdings_and_warm_stock_move_by_their_digests() {
         }],
         digest: 0,
     });
+    // A digest that is not that of what is left applies nothing, and says which section it is.
+    let before = state.clone();
+    let mut wrong = [report.clone(), report.clone()];
+    wrong[0].holdings.as_mut().unwrap().digest = 1;
+    wrong[1].warm.as_mut().unwrap().digest = 1;
+    for (report, section) in wrong.iter().zip(["holdings", "warm stock"]) {
+        let ReportOutcome::Gap(Gap::Digest(why)) =
+            state.apply(report, &catalog, &mut dictionaries).unwrap()
+        else {
+            panic!("a wrong digest of the {section} was taken")
+        };
+        assert_eq!(why, format!("the {section} digest differs"));
+        assert_eq!(state, before);
+    }
     applied(state.apply(&report, &catalog, &mut dictionaries).unwrap());
     assert!(state.holdings().unwrap().templates.is_empty());
     assert_eq!(state.holdings().unwrap().revision, 4);
