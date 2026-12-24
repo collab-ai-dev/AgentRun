@@ -42,6 +42,7 @@ gained a field is a minor change; a line whose field left, moved or changed its 
 | `node-control/whole-bodies.valid.json` | [schemas/internal-api.schema.json](../contracts/schemas/internal-api.schema.json) | One body a line: each request, answer and stored record of the internal routes with every field, and each form of each choice. A nested type is whole in the first body that has it |
 | `fact-plane/`, `placement/`, `peer-transport/`, `node-channels/` `messages.valid.json`, `messages.invalid.json` | Each contract's schema in [contracts/schemas/](../contracts/schemas/) | Messages encoded with fields in field-number order (a decoder accepts any order and skips unknown fields), each value in its canonical decoded form; a truncated field, an 11-byte varint, a wrong wire type. The fact plane and placement also hold each message with every field, and each arm of each frame |
 | `errors/codes.valid.json` | [contracts/errors.md](../contracts/errors.md#public-codes) | Every public code, its status and retryability; checked against the page |
+| `lifecycle/pause-plan.valid.json` | [lifecycle/pause-resume.md](../lifecycle/pause-resume.md#the-pause-plan) | Every row of the pause plan, a cell a member; `any`, `absent`, `N` and `N > 0` stand as on the page; checked against the page |
 
 ## Owed at milestone M0
 

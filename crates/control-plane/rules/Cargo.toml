@@ -13,5 +13,8 @@ agentrun-identity.workspace = true
 agentrun-internal-api.workspace = true
 snafu.workspace = true
 
+[dev-dependencies]
+serde_json.workspace = true
+
 [lints]
 workspace = true

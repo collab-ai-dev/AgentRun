@@ -592,6 +592,34 @@ def error_codes():
             rows.append({"code": cells[0].strip("`"), "http": cells[1], "retryable": cells[2]})
     return rows
 
+# ---------------------------------------------------------------- pause plan
+
+def pause_plans():
+    """The rows of lifecycle/pause-resume.md, The pause plan."""
+    path = os.path.join(DOCS, "lifecycle", "pause-resume.md")
+    rows, inside = [], False
+    for line in open(path, encoding="utf-8"):
+        if line.startswith("## The pause plan"):
+            inside = True
+            continue
+        if inside and line.startswith("## "):
+            break
+        if not inside or not line.startswith("| ") or line.startswith("| `retention` |"):
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        words = cells.pop()
+        if words.startswith("Local pause; the node archives it N seconds"):
+            plan = "local_then_archive"
+        elif words == "Local pause, no archive":
+            plan = "local"
+        elif words.startswith("Archived pause"):
+            plan = "archived"
+        else:
+            plan = words.strip("`").split(" ")[1]
+        names = ("retention", "archive_after_secs", "target", "tenant_delay")
+        rows.append(dict(zip(names, (c.strip("`") for c in cells), strict=True), plan=plan))
+    return rows
+
 # ---------------------------------------------------------------- driver
 
 
@@ -2266,6 +2294,7 @@ def produce():
     files.update(image_reads_vectors())
     files.update(root_vectors())
     files["errors/codes.valid.json"] = error_codes()
+    files["lifecycle/pause-plan.valid.json"] = pause_plans()
     binary = {
         "disk/delta-header.valid.bin": delta_header(1 << 20, 1, 1, "base.delta", level=1),
         "disk/delta-header.invalid-crc.bin": delta_header(1 << 20, 1, 1, "base.delta", crc_ok=False),
@@ -2390,6 +2419,9 @@ def check():
             errors += 1
     if files["errors/codes.valid.json"] != error_codes():
         print("FAIL errors/codes.valid.json differs from contracts/errors.md")
+        errors += 1
+    if files["lifecycle/pause-plan.valid.json"] != pause_plans():
+        print("FAIL lifecycle/pause-plan.valid.json differs from lifecycle/pause-resume.md")
         errors += 1
     binary_checks = {
         "disk/delta-header": decode_delta_header,

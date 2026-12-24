@@ -16,20 +16,21 @@ the resume runs. The TTL stops while the sandbox is paused and starts again at t
 
 ## The pause plan
 
-The API server turns a pause request into a plan from the request's `retention` and the tenant's
-archive policy:
+The API server turns a pause request into a plan from the request's `retention` and
+`archive_after_secs` and the tenant's archive policy. One row holds for each request:
 
-| `retention` | Tenant archive target | Plan |
-|---|---|---|
-| `archived` | `object_storage` | Archived pause ([archive.md](archive.md#archived-pause)) |
-| `archived` | `none` | `409 lifecycle_conflict` |
-| `node_local` | any | Local pause, no archive |
-| absent | `none` | Local pause, no archive |
-| absent | `object_storage`, delay 0 | Archived pause |
-| absent | `object_storage`, delay N > 0 | Local pause; the node archives it N seconds after the seal |
-
-A request may name `archive_after_secs` in place of the tenant's delay. It needs an
-`object_storage` target and no `retention`; otherwise `409` or `unsupported_combination`.
+| `retention` | `archive_after_secs` | Tenant archive target | Tenant delay | Plan |
+|---|---|---|---|---|
+| `archived` | absent | `object_storage` | any | Archived pause ([archive.md](archive.md#archived-pause)) |
+| `archived` | absent | `none` | any | `409 lifecycle_conflict` |
+| `node_local` | absent | any | any | Local pause, no archive |
+| absent | absent | `none` | any | Local pause, no archive |
+| absent | absent | `object_storage` | 0 | Archived pause |
+| absent | absent | `object_storage` | N > 0 | Local pause; the node archives it N seconds after the seal |
+| absent | N | `object_storage` | any | Local pause; the node archives it N seconds after the seal |
+| absent | N | `none` | any | `409 lifecycle_conflict` |
+| `archived` | N | any | any | `400 unsupported_combination` |
+| `node_local` | N | any | any | `400 unsupported_combination` |
 
 An archived pause of a sandbox that is paused already archives its checkpoint. Where the node owes
 the sandbox an archive of its own (it waits for its delay, or publishes), the pause takes that one

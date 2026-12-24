@@ -5,43 +5,72 @@ const STORAGE: ArchiveTarget = ArchiveTarget::ObjectStorage;
 const NODE_LOCAL: Option<PauseRetention> = Some(PauseRetention::NodeLocal);
 const ARCHIVED: Option<PauseRetention> = Some(PauseRetention::Archived);
 
+/// The values that a cell of the plan's table stands for.
+fn values(cell: &str, any: &[Option<u64>]) -> Vec<Option<u64>> {
+    match cell {
+        "absent" => vec![None],
+        "0" => vec![Some(0)],
+        "N" => vec![Some(0), Some(5)],
+        "N > 0" => vec![Some(600)],
+        "any" => any.to_vec(),
+        other => panic!("no value for {other:?}"),
+    }
+}
+
+fn plan_of(ask: PauseAsk, policy: ArchivePolicy) -> Result<PausePlan, PublicCode> {
+    pause_plan(ask, policy).map_err(|refused| refused.code())
+}
+
+/// The documented table and the function say the same, and each request has one row.
 #[test]
 fn every_row_of_the_plan() {
-    use PausePlan::{Archived, Local, LocalThenArchive};
-    let after = |after_secs| Ok(LocalThenArchive { after_secs });
-    let conflict = Err(PublicCode::LifecycleConflict);
-    let unsupported = Err(PublicCode::UnsupportedCombination);
-    for (retention, asked, target, delay, want) in [
-        (None, None, NONE, 0, Ok(Local)),
-        (None, None, NONE, 600, Ok(Local)),
-        (None, None, STORAGE, 0, Ok(Archived)),
-        (None, None, STORAGE, 600, after(600)),
-        (NODE_LOCAL, None, NONE, 0, Ok(Local)),
-        (NODE_LOCAL, None, NONE, 600, Ok(Local)),
-        (NODE_LOCAL, None, STORAGE, 0, Ok(Local)),
-        (NODE_LOCAL, None, STORAGE, 600, Ok(Local)),
-        (ARCHIVED, None, NONE, 0, conflict),
-        (ARCHIVED, None, NONE, 600, conflict),
-        (ARCHIVED, None, STORAGE, 0, Ok(Archived)),
-        (ARCHIVED, None, STORAGE, 600, Ok(Archived)),
-        (None, Some(5), NONE, 0, conflict),
-        (None, Some(5), STORAGE, 0, after(5)),
-        (None, Some(0), STORAGE, 600, after(0)),
-        (NODE_LOCAL, Some(5), STORAGE, 0, unsupported),
-        (ARCHIVED, Some(5), STORAGE, 0, unsupported),
-        (ARCHIVED, Some(5), NONE, 0, unsupported),
-    ] {
-        let ask = PauseAsk {
-            retention,
-            archive_after_secs: asked,
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../fixtures/vectors/lifecycle/pause-plan.valid.json"
+    );
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let mut seen = Vec::new();
+    for row in &rows {
+        let cell = |name: &str| row[name].as_str().unwrap();
+        let retention = match cell("retention") {
+            "absent" => None,
+            "archived" => ARCHIVED,
+            "node_local" => NODE_LOCAL,
+            other => panic!("no retention {other:?}"),
         };
-        let policy = ArchivePolicy {
-            target,
-            after_secs: delay,
+        let targets = match cell("target") {
+            "any" => vec![NONE, STORAGE],
+            "none" => vec![NONE],
+            "object_storage" => vec![STORAGE],
+            other => panic!("no target {other:?}"),
         };
-        let plan = pause_plan(ask, policy).map_err(|refused| refused.code());
-        assert_eq!(plan, want, "{ask:?} under {policy:?}");
+        for target in targets {
+            for asked in values(cell("archive_after_secs"), &[]) {
+                for delay in values(cell("tenant_delay"), &[Some(0), Some(600)]) {
+                    let after_secs = delay.unwrap();
+                    let want = match cell("plan") {
+                        "local" => Ok(PausePlan::Local),
+                        "archived" => Ok(PausePlan::Archived),
+                        "local_then_archive" => Ok(PausePlan::LocalThenArchive {
+                            after_secs: asked.unwrap_or(after_secs),
+                        }),
+                        code => Err(code.parse().unwrap()),
+                    };
+                    let ask = PauseAsk {
+                        retention,
+                        archive_after_secs: asked,
+                    };
+                    let policy = ArchivePolicy { target, after_secs };
+                    assert_eq!(plan_of(ask, policy), want, "{ask:?} under {policy:?}");
+                    assert!(!seen.contains(&(ask, policy)), "two rows for {ask:?}");
+                    seen.push((ask, policy));
+                }
+            }
+        }
     }
+    // Three retentions, no delay asked for or one of two, two targets, two delays of a tenant.
+    assert_eq!(seen.len(), 3 * 3 * 2 * 2);
 }
 
 #[test]

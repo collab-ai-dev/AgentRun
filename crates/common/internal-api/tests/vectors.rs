@@ -337,7 +337,7 @@ fn every_vector_type_is_a_schema_of_the_document() {
 }
 
 /// The tests that read the vectors, by directory: each names its files, or their first words.
-const READERS: [(&str, &[&str]); 16] = [
+const READERS: [(&str, &[&str]); 17] = [
     (
         "artifacts",
         &[
@@ -351,6 +351,7 @@ const READERS: [(&str, &[&str]); 16] = [
     ("forwarded-metadata", &["common/ticket/tests/vectors.rs"]),
     ("guest-wire", &["common/guest-wire/tests/vectors.rs"]),
     ("identity", &["common/identity/tests/vectors.rs"]),
+    ("lifecycle", &["control-plane/rules/src/pause.test.rs"]),
     ("memory", &["runtime/cow/tests/vectors.rs"]),
     (
         "network-policy",

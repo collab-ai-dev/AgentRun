@@ -532,6 +532,7 @@ dependencies = [
  "agentrun-error",
  "agentrun-identity",
  "agentrun-internal-api",
+ "serde_json",
  "snafu",
 ]
 
