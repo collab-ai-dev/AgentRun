@@ -134,6 +134,9 @@ pub struct ApiMetrics {
     pub rate_limit_requests_total: Counter<RateLabels, { RateLabels::CARDINALITY }>,
     /// Owner resolutions, by the step that answered.
     pub owner_resolutions_total: Counter<ResolutionStep, { ResolutionStep::CARDINALITY }>,
+    /// Questions of a proxy whose answer would have been a node that had just told it that it does
+    /// not hold the sandbox.
+    pub not_here_disagreements_total: Counter,
     /// Requests answered that their sandbox's owner is unavailable, by why.
     pub owner_unavailable_total: Counter<Doubt, { Doubt::CARDINALITY }>,
     /// Nodes' answers to a create or a take that were not used, by why.

@@ -6,7 +6,9 @@
 mod support;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+use agentrun_cp_api::metrics::API_METRICS;
 use agentrun_cp_placement::engine::{Born, Placed, Reason, Unplaceable};
 use agentrun_identity::{InstanceId, NodeId, SandboxId, TenantId, Uuid};
 use agentrun_internal_api::models::{NodeSandboxLifecycle, NodeSandboxRecord};
@@ -423,6 +425,41 @@ async fn a_create_past_its_tenant_s_rate_is_refused_before_it_is_placed() {
     // The budget is this tenant's own.
     let other = create(TENANT_TOKEN).await;
     assert_eq!(other.status, StatusCode::CREATED, "{}", other.body);
+}
+
+/// Creates that all wait for room take none from the tenant's other requests, nor from another
+/// tenant, nor from a node.
+#[tokio::test]
+async fn the_requests_a_tenant_has_open_are_bounded() {
+    let limits = "[tenants.rate_limits]\nmax_in_flight = { create = 1, other = 1 }";
+    let cell = Arc::new(Cell::with(store_router(), limits).await);
+    let create = |token, path| {
+        let cell = Arc::clone(&cell);
+        async move {
+            let body = json!({"source": {"kind": "boot", "template": "base"}});
+            cell.call(Method::POST, path, Some(token), Some(body)).await
+        }
+    };
+    cell.placer.push(Script::Wait);
+    let waiting = tokio::spawn(create(OTHER_TOKEN, "/v1/sandboxes"));
+    while cell.placer.requests.lock().is_empty() {
+        tokio::task::yield_now().await;
+    }
+    let refused = create(OTHER_TOKEN, "/v1/sandboxes").await;
+    assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(refused.body["code"], "rate_limited");
+    assert_eq!(refused.header("retry-after"), Some("1"));
+    let read = cell
+        .call(Method::GET, "/v1/sandboxes", Some(OTHER_TOKEN), None)
+        .await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    let other = create(TENANT_TOKEN, "/v1/sandboxes").await;
+    assert_eq!(other.status, StatusCode::CREATED, "{}", other.body);
+    // Its client leaves: the place is free.
+    waiting.abort();
+    assert!(waiting.await.is_err_and(|end| end.is_cancelled()));
+    let next = create(OTHER_TOKEN, "/v1/sandboxes").await;
+    assert_eq!(next.status, StatusCode::CREATED, "{}", next.body);
 }
 
 #[tokio::test]
@@ -1067,6 +1104,71 @@ async fn tickets_are_issued_and_rate_limited() {
         StatusCode::OK,
         "another group is not limited"
     );
+}
+
+/// A node whose control process says that it holds a sandbox, and whose network process has just told
+/// a proxy that it does not.
+#[tokio::test]
+async fn a_node_that_a_proxy_asked_in_vain_is_not_named_again() {
+    let cell = Cell::new().await;
+    let id = cell.create().await;
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&reads);
+    cell.transport.serve(
+        STORE,
+        cell.store.clone().layer(axum::middleware::map_request(
+            move |request: axum::extract::Request| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                async move { request }
+            },
+        )),
+    );
+    let ask = async |query: &str| {
+        let path = format!("/internal/v1/data-plane/sandboxes/{id}/owner{query}");
+        cell.call(Method::GET, &path, Some(DP_TOKEN), None).await
+    };
+    let counted = || API_METRICS.not_here_disagreements_total.value();
+    let before = counted();
+
+    let refused = ask("?not_here=node0002&not_here=node0001").await;
+    assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        refused.body["code"], "owner_unavailable",
+        "{}",
+        refused.body
+    );
+    assert_eq!(refused.body["retryable"], true);
+    assert_eq!(refused.header("retry-after"), Some("1"));
+    assert_eq!(counted(), before + 1);
+
+    // What was known of the sandbox stands, and another node's name says nothing about this one.
+    for query in ["", "?not_here=node0002"] {
+        let owner = ask(query).await;
+        assert_eq!(owner.status, StatusCode::OK, "{}", owner.body);
+        assert_eq!(
+            owner.body["data_plane_address"],
+            "https://nodea.data.test:443"
+        );
+    }
+    assert_eq!(counted(), before + 1);
+    assert_eq!(reads.load(Ordering::SeqCst), 0, "the store was asked");
+
+    let nine = "&not_here=node0002".repeat(9).replacen('&', "?", 1);
+    for query in [
+        nine.as_str(),
+        "?not_here=NODE",
+        "?not_here=node0001,node0002",
+        "?nothere=node0001",
+    ] {
+        let refused = ask(query).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::BAD_REQUEST,
+            "{query}: {}",
+            refused.body
+        );
+        assert_eq!(refused.body["code"], "invalid_request");
+    }
 }
 
 #[tokio::test]

@@ -13,7 +13,7 @@ use agentrun_api::models as public;
 use agentrun_cp_placement::planner::Children;
 use agentrun_domain::IdempotencyKey;
 use agentrun_error::PublicCode;
-use agentrun_identity::{DigestRoute, NodeId, OperationId, SandboxId, TenantId};
+use agentrun_identity::{DigestRoute, NodeId, NodeTag, OperationId, SandboxId, TenantId};
 use agentrun_internal_api::models as internal;
 use agentrun_internal_api::path::InternalPath;
 use agentrun_internal_api::seal::SealKeys;
@@ -31,6 +31,7 @@ use crate::create::{CreateBoundary, narrowed};
 use crate::error::{ApiError, Result};
 pub use crate::list::ListQuery;
 use crate::list::Lister;
+use crate::metrics::API_METRICS;
 use crate::nodes::{self, NodeAnswer, NodeClient, NodeEntry, NodeTable};
 use crate::owner::{OwnerResolution, Resolved, Tried, restoring};
 use crate::policy::{PolicyHolder, TenantCaller};
@@ -2034,13 +2035,32 @@ impl ApiService {
     }
 
     /// Reads a node's answer for the data plane: the owner's address of a sandbox.
-    pub async fn data_plane_owner(&self, sandbox: SandboxId) -> Result<internal::DataPlaneOwner> {
+    pub async fn data_plane_owner(
+        &self,
+        sandbox: SandboxId,
+        not_here: &[NodeTag],
+    ) -> Result<internal::DataPlaneOwner> {
         let tenant = sandbox.tenant();
         match self
             .owner
             .resolve(tenant, sandbox, DATA_PLANE_PATIENCE)
             .await?
         {
+            Resolved::Node { node, .. } if not_here.contains(&node.tag) => {
+                // Its control process says that it holds the run, and its network process that it
+                // does not. The first is the authority, so nothing is forgotten here; naming the
+                // node again would only send the client back to it.
+                API_METRICS.not_here_disagreements_total.inc();
+                tracing::warn!(
+                    %sandbox, node = %node.node_id,
+                    "a node's network process does not hold a sandbox that its control process holds"
+                );
+                Err(ApiError::refused(
+                    PublicCode::OwnerUnavailable,
+                    "the sandbox's node does not serve it yet",
+                )
+                .with_retry_after(Duration::from_secs(1)))
+            }
             Resolved::Node { node, .. } => Ok(internal::DataPlaneOwner {
                 sandbox_id: sandbox.to_string(),
                 data_plane_address: node.data_plane_address.clone(),

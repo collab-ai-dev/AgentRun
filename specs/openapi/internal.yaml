@@ -3014,6 +3014,19 @@ paths:
           in: path
           required: true
           schema: {$ref: "#/components/schemas/SandboxId"}
+        - name: not_here
+          in: query
+          required: false
+          style: form
+          explode: true
+          description: >-
+            A node whose network process answered that it does not hold the sandbox; repeated. A hint: it
+            moves no owner and makes no sandbox absent. When the node resolved is among them the answer is
+            `owner_unavailable`.
+          schema:
+            type: array
+            maxItems: 8
+            items: {$ref: "#/components/schemas/NodeTag"}
       responses:
         "200":
           description: Success.

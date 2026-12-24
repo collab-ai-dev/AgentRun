@@ -10,13 +10,14 @@ use agentrun_metrics::TextEncoder;
 use agentrun_scheduling::NodeKey;
 use axum::Router;
 use axum::extract::{Extension, Path, State as Axum};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use super::gate::{node_gate, role_gate};
+use super::query::{only, pairs};
 use super::{State, internal_respond, split_verb};
 use crate::answer::{Answer, decode_internal};
 use crate::body::Received;
@@ -137,12 +138,33 @@ async fn data_plane_nodes(Axum(s): Axum<State>) -> Response {
     internal_respond(Answer::ok(&internal::DataPlaneNodeTable { nodes }))
 }
 
-async fn data_plane_owner(Axum(s): Axum<State>, Path(id): Path<String>) -> Response {
+/// The nodes that one owner question may name.
+const MAX_NOT_HERE: usize = 8;
+
+/// The nodes a proxy asked in vain, as its owner question names them.
+fn not_here(uri: &Uri) -> Result<Vec<NodeTag>> {
+    let pairs = pairs(uri.query())?;
+    only(&pairs, &["not_here"])?;
+    let refused = |why: &str| ApiError::refused(PublicCode::InvalidRequest, why);
+    if pairs.len() > MAX_NOT_HERE {
+        return Err(refused("the query names more than 8 nodes"));
+    }
+    pairs
+        .iter()
+        .map(|(_, tag)| NodeTag::parse(tag).map_err(|_| refused("not_here is not a node tag")))
+        .collect()
+}
+
+async fn data_plane_owner(
+    Axum(s): Axum<State>,
+    Path(id): Path<String>,
+    uri: Uri,
+) -> Response {
     internal_respond(
         async {
             let sandbox = SandboxId::parse(&id)
                 .map_err(|_| ApiError::refused(PublicCode::NotFound, "no such sandbox"))?;
-            Answer::ok(&s.service.data_plane_owner(sandbox).await?)
+            Answer::ok(&s.service.data_plane_owner(sandbox, &not_here(&uri)?).await?)
         }
         .await,
     )
