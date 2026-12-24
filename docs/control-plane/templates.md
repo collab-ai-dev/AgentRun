@@ -289,6 +289,11 @@ level holds no whole disk, or no whole memory, to settle it from. The admin work
 differs, when the template generation moves and at least every 30 s. `GET .../distribution` answers the owner alone how many nodes the
 distribution asks and how many hold each level and form, from the holdings they last reported; it names no node. **A start never waits for distribution.**
 
+A version's reference, in a push and in a start alike, says what the version's start makes of its VM (`start_vm`: the sentry and its options, the
+disks' access times, the size of `/dev/shm`, which hooks there are). A node keeps it with the template, so a boot of a version that a push
+brought is the boot of one that the create itself brought. The start is not in the push: its environment is a secret, and only a node that boots the version is
+told it.
+
 ## Tools releases
 
 A **tools release** is a row of the control store: `staged` → `active` → `retired`, with one image per system, architecture and flavor (`plain`,

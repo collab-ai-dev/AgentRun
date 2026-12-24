@@ -17,6 +17,7 @@ use agentrun_internal_api::models::{
     TemplateCatalogVersion, TemplatePublishPlan, TemplateStart, TemplateStartup,
     TemplateStartupProducer, WarmTemplateKind,
 };
+use agentrun_internal_api::start_vm::start_vm;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -1432,6 +1433,7 @@ pub fn distributed(tx: &mut dyn Tx) -> Result<StoreDistributedTemplates> {
             copies: record.copies.clone(),
             lower_manifests: record.lower_manifests.clone(),
             mount_slots: record.mount_slots.clone(),
+            start_vm: start_vm(record.start.as_ref()),
         });
     }
     Ok(StoreDistributedTemplates {

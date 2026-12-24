@@ -416,7 +416,6 @@ pub(crate) fn registered_pull<D: Driver + 'static>(
     template: &internal::RegisteredTemplateRef,
     reference: &str,
     budget: std::time::Duration,
-    start: Option<&serde_json::Value>,
 ) -> Result<Option<agentrun_node::TemplatePull>> {
     if engine.holds_template(reference) {
         return Ok(None);
@@ -426,10 +425,7 @@ pub(crate) fn registered_pull<D: Driver + 'static>(
         .context(crate::error::ResolveSnafu {
             what: "a registered template",
         })
-        .and_then(|mut root| {
-            root.template.start = start.cloned();
-            Ok(engine.registered_pull(root)?)
-        });
+        .and_then(|root| Ok(engine.registered_pull(root)?));
     if let Err(error) = &pulled {
         tracing::warn!(template = %reference, %error, "a registered template's pull is refused");
     }
@@ -445,12 +441,11 @@ fn boot_pull<D: Driver + 'static>(
     resolver: Option<&dyn ArtifactResolver>,
     template: &internal::RegisteredTemplateRef,
     create: &mut CreateRequest,
-    start: Option<&serde_json::Value>,
 ) -> Result<Option<agentrun_node::TemplatePull>> {
     let StartSource::Template { reference } = &create.source else {
         return Err(NodeApiError::invalid("a boot names its template"));
     };
-    let pull = registered_pull(engine, resolver, template, reference, create.budget, start)?;
+    let pull = registered_pull(engine, resolver, template, reference, create.budget)?;
     if pull.is_none() {
         let started = std::time::Instant::now();
         engine.hold_pinned_files(template, create.budget)?;
@@ -501,13 +496,9 @@ pub(crate) fn start_workload<D: Driver + 'static>(
     if let Some(build) = warm {
         let pull = match registered {
             None => None,
-            Some(Registered::Template(template)) => boot_pull(
-                engine,
-                resolver,
-                &template,
-                &mut create,
-                options.start.as_ref(),
-            )?,
+            Some(Registered::Template(template)) => {
+                boot_pull(engine, resolver, &template, &mut create)?
+            }
             // Stock restored from a registered template's startup checkpoint: the node that
             // holds it restores it as it lies, any other fetches it as a restore does.
             Some(Registered::Snapshot(source, template)) => {
@@ -542,13 +533,7 @@ pub(crate) fn start_workload<D: Driver + 'static>(
     match registered {
         None => Ok(engine.create_placed(create, options)?),
         Some(Registered::Template(template)) => {
-            let pulled = boot_pull(
-                engine,
-                resolver,
-                &template,
-                &mut create,
-                options.start.as_ref(),
-            )?;
+            let pulled = boot_pull(engine, resolver, &template, &mut create)?;
             match pulled {
                 Some(pull) => Ok(engine.create_pulling_with(create, pull, options)?),
                 None => Ok(engine.create_placed(create, options)?),
@@ -647,7 +632,7 @@ pub(crate) fn resolve_published<D: Driver + 'static>(
     let mut waits = None;
     if let Some(template) = template {
         let reference = template.artifact_id.clone();
-        if let Some(pull) = registered_pull(engine, resolver, template, &reference, left(), None)? {
+        if let Some(pull) = registered_pull(engine, resolver, template, &reference, left())? {
             if engine.serve_images_for_restore(&pull, remote.served.as_mut(), options, left())? {
                 engine.pull_in_background(pull, crate::distribution::PULL_BUDGET);
             } else {

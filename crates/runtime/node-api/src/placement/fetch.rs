@@ -230,15 +230,13 @@ async fn boot<D: Driver + 'static>(shared: &Arc<Shared<D>>, start: &WorkloadStar
         return Ok(());
     };
     let template = template.clone();
-    let command = start.options.start.clone();
     let (reference, origin) = (template.artifact_id.clone(), template.origin.clone());
     shared.engine.check_origin(&origin).map_err(engine_error)?;
     let task = Arc::clone(shared);
     let pull = move || {
         let resolver = task.settings.resolver.as_deref();
         let (engine, reference) = (&task.engine, &template.artifact_id);
-        let command = command.as_ref();
-        match registered_pull(engine, resolver, &template, reference, PULL_BUDGET, command)? {
+        match registered_pull(engine, resolver, &template, reference, PULL_BUDGET)? {
             Some(pull) => Ok(engine.pull_for_restore(&pull, PULL_BUDGET)?),
             None => Ok(()),
         }

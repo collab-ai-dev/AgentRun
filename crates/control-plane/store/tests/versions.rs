@@ -770,3 +770,32 @@ async fn a_changes_read_that_names_no_generation_answers_every_name() {
         assert_eq!(all["complete"], true);
     }
 }
+
+/// A push says what each version's start makes of its VM, and nothing of the application: its
+/// environment is a secret, and most nodes that hold the version never run it.
+#[tokio::test]
+async fn a_push_names_what_a_start_makes_of_the_vm_and_not_the_start() {
+    let owner = Owner::new().await;
+    let mut content = owner.content("base", 1);
+    content["start"] = json!({
+        "argv": ["srv"],
+        "env": {"TOKEN": "a-secret"},
+        "readiness": {"probe": {"kind": "tcp", "port": 80}, "period_ms": 1_000, "timeout_secs": 5},
+        "dev_shm_mib": 200,
+        "hooks": {"after_restore": {
+            "action": {"kind": "exec", "argv": ["srv", "--warm"]},
+            "mode": "sync",
+            "on_failure": "ignore",
+            "timeout_ms": 1_000,
+        }},
+    });
+    owner.post(content).await.expect(201);
+    owner.version("plain", 2).await;
+    let set = owner.distributed().await;
+    assert_eq!(
+        set[0]["start_vm"],
+        json!({"dev_shm_mib": 200, "before_checkpoint": false, "after_restore": true})
+    );
+    assert!(set[1].get("start_vm").is_none());
+    assert!(!json!(set).to_string().contains("a-secret"));
+}

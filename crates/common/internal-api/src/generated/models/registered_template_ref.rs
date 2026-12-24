@@ -40,6 +40,8 @@ pub struct RegisteredTemplateRef {
     /// The version's mount slots. A boot of the version holds a read-only placeholder at each fixed guest path; the create's own mounts arrive bound. Absent is none.
     #[serde(rename = "mount_slots", skip_serializing_if = "Option::is_none")]
     pub mount_slots: Option<Vec<models::TemplateMountSlot>>,
+    #[serde(rename = "start_vm", skip_serializing_if = "Option::is_none")]
+    pub start_vm: Option<models::TemplateStartVm>,
 }
 
 impl RegisteredTemplateRef {
@@ -69,6 +71,7 @@ impl RegisteredTemplateRef {
             tools: None,
             kernel: None,
             mount_slots: None,
+            start_vm: None,
         }
     }
 }

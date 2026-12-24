@@ -459,7 +459,6 @@ impl<D: Driver + 'static> Puller for EnginePuller<D> {
             template,
             &template.artifact_id,
             PULL_BUDGET,
-            None,
         )
         .and_then(|pull| match pull {
             None => Ok(()),

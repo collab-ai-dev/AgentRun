@@ -112,9 +112,8 @@ pub struct RegisteredTemplate {
     pub tools: Option<PinnedTools>,
     /// The kernel the version pins.
     pub kernel: Option<PoolPin>,
-    /// The version's start, in the template start's shape, where the start carries it: its
-    /// sentry, its hooks and its disks' access times shape the VM.
-    pub start: Option<serde_json::Value>,
+    /// What the version's start asks of the VM, whichever start or push the version is pulled for.
+    pub start_vm: Option<internal::TemplateStartVm>,
 }
 
 fn invalid(what: impl Into<String>) -> EngineError {
@@ -225,7 +224,7 @@ impl RegisteredTemplate {
             lower_manifests,
             tools,
             kernel,
-            start: None,
+            start_vm: reference.start_vm.clone(),
         })
     }
 
@@ -446,30 +445,14 @@ struct StartShape {
     dev_shm_mib: Option<u32>,
 }
 
-/// The largest `/dev/shm` a start asks for, in MiB.
-const DEV_SHM_MAX_MIB: u64 = 1 << 20;
-
-/// The size a start asks of `/dev/shm`, in MiB; none where it names none.
-fn dev_shm_of(start: &serde_json::Value) -> Result<Option<u32>> {
-    match start.get("dev_shm_mib") {
-        None | Some(serde_json::Value::Null) => Ok(None),
-        Some(size) => size
-            .as_u64()
-            .filter(|mib| (1..=DEV_SHM_MAX_MIB).contains(mib))
-            .and_then(|mib| u32::try_from(mib).ok())
-            .map(Some)
-            .ok_or_else(|| invalid(format!("a start's dev_shm_mib {size}"))),
-    }
-}
-
 impl StartShape {
-    /// The shape `start` asks of a VM of `runtime` over `base`; none keeps the base's.
+    /// The shape `asked` makes of a VM of `runtime` over `base`; none keeps the base's.
     fn of(
-        start: Option<&serde_json::Value>,
+        asked: Option<&internal::TemplateStartVm>,
         runtime: GuestRuntime,
         base: &crate::entry::GuestBase,
     ) -> Result<Self> {
-        let Some(start) = start else {
+        let Some(asked) = asked else {
             return Ok(StartShape {
                 boot_args: None,
                 hooks: TemplateHooks::default(),
@@ -477,23 +460,16 @@ impl StartShape {
                 dev_shm_mib: None,
             });
         };
-        crate::entry::register::application_of(start)?;
-        let hooks = crate::entry::register::declared_hooks(Some(start))?;
-        let disk_atime = match start.get("disk_atime").and_then(serde_json::Value::as_str) {
-            None => base.disk_atime,
-            Some("relatime") => agentrun_vmm_ir::DiskAtime::Relatime,
-            Some(other) => return Err(invalid(format!("a start's disk_atime {other}"))),
-        };
-        let dev_shm_mib = dev_shm_of(start)?;
-        let boot_args = match crate::entry::register::sentry_of(Some(start))? {
+        let boot_args = match &asked.sentry {
             None => None,
-            Some(sentry) => {
+            Some(options) => {
                 if runtime.os != GuestOs::Linux || runtime.architecture != GuestArch::X86_64 {
                     return Err(EngineError::refused(agentrun_launch::Refusal::new(
                         agentrun_launch::RefusalCode::NodeInfeasible,
                         "a sentry guest is an x86_64 Linux guest",
                     )));
                 }
+                let sentry = crate::entry::register::sentry_arguments(options)?;
                 Some(crate::entry::register::sentry_boot_line(
                     &base.boot_args,
                     &sentry,
@@ -502,9 +478,16 @@ impl StartShape {
         };
         Ok(StartShape {
             boot_args,
-            hooks,
-            disk_atime,
-            dev_shm_mib,
+            hooks: TemplateHooks {
+                before_checkpoint: asked.before_checkpoint,
+                after_restore: asked.after_restore,
+            },
+            disk_atime: match asked.disk_atime {
+                None => base.disk_atime,
+                Some(internal::DiskAtime::Noatime) => agentrun_vmm_ir::DiskAtime::Noatime,
+                Some(internal::DiskAtime::Relatime) => agentrun_vmm_ir::DiskAtime::Relatime,
+            },
+            dev_shm_mib: asked.dev_shm_mib,
         })
     }
 }
@@ -616,7 +599,7 @@ impl<D: Driver + 'static> Engine<D> {
                 "the pinned tools image serves another architecture than the root's",
             ));
         }
-        let shape = StartShape::of(template.start.as_ref(), runtime, base)?;
+        let shape = StartShape::of(template.start_vm.as_ref(), runtime, base)?;
         let size = base.default_size;
         let boot =
             BootShape::at_create(size, None, None).map_err(|error| invalid(error.to_string()))?;

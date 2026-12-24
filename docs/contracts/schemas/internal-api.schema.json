@@ -13382,6 +13382,9 @@
      "items": {
       "$ref": "#/$defs/TemplateMountSlot"
      }
+    },
+    "start_vm": {
+     "$ref": "#/$defs/TemplateStartVm"
     }
    }
   },
@@ -16160,6 +16163,37 @@
     },
     "hooks": {
      "$ref": "#/$defs/TemplateHooks"
+    }
+   }
+  },
+  "TemplateStartVm": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "What the version's start makes of its VM, which a node that holds the version keeps with it: `sentry` only where the start asks for the sentry. The start itself comes with each boot alone, since its environment is a secret. Absent where the start asks nothing of the VM.",
+   "required": [
+    "before_checkpoint",
+    "after_restore"
+   ],
+   "properties": {
+    "sentry": {
+     "$ref": "#/$defs/TemplateSentryOptions"
+    },
+    "disk_atime": {
+     "$ref": "#/$defs/DiskAtime"
+    },
+    "dev_shm_mib": {
+     "type": "integer",
+     "format": "int32",
+     "minimum": 1,
+     "maximum": 1048576
+    },
+    "before_checkpoint": {
+     "type": "boolean",
+     "description": "Whether the start declares this hook."
+    },
+    "after_restore": {
+     "type": "boolean",
+     "description": "Whether the start declares this hook."
     }
    }
   },

@@ -26,6 +26,7 @@ use agentrun_domain::{BootShape, Budget, MemResize, ReturnMargin, TemplatePin, V
 use agentrun_error::{Condition, PublicCode};
 use agentrun_identity::{ArtifactId, OperationId, SandboxId, TenantId};
 use agentrun_internal_api::models as internal;
+use agentrun_internal_api::start_vm::start_vm;
 use agentrun_scheduling::{
     DISK, FailureClass, MEMORY, NATIVE_NETWORK_SLOTS, PlacementConstraints, ResourceMeaning,
     ResourceVector, SANDBOX, TemplateDistance, UnixMs, Unmet, Unplaced, VCPU, VirtRequirement,
@@ -2487,6 +2488,7 @@ pub fn registered_ref(record: &internal::StoreTemplateRecord) -> internal::Regis
         copies: record.copies.clone(),
         lower_manifests: record.lower_manifests.clone(),
         mount_slots: record.mount_slots.clone(),
+        start_vm: start_vm(record.start.as_ref()),
     }
 }
 

@@ -396,7 +396,14 @@ pub fn sentry_of(start: Option<&serde_json::Value>) -> Result<Option<SentryArgum
         }
         return Ok(None);
     }
-    let options = options.unwrap_or_default();
+    sentry_arguments(&options.unwrap_or_default()).map(Some)
+}
+
+/// The sentry arguments of a guest whose start asks for the sentry with `options`. A branch
+/// barrier without mitigations is invalid.
+pub fn sentry_arguments(
+    options: &agentrun_internal_api::models::TemplateSentryOptions,
+) -> Result<SentryArguments> {
     let arguments = SentryArguments {
         cpu_mitigations: options.cpu_mitigations.unwrap_or(false),
         indirect_branch_barrier: options.indirect_branch_barrier.unwrap_or(false),
@@ -411,7 +418,7 @@ pub fn sentry_of(start: Option<&serde_json::Value>) -> Result<Option<SentryArgum
             "an indirect branch barrier needs cpu_mitigations: the kernel gives none without them",
         ));
     }
-    Ok(Some(arguments))
+    Ok(arguments)
 }
 
 /// The boot line of a sentry guest: the node's base line less every argument the sentry owns,

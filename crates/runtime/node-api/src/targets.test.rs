@@ -10,6 +10,7 @@ fn template(
     internal::RegisteredTemplateRef {
         runtime: None,
         mount_slots: None,
+        start_vm: None,
         artifact_id: artifact.to_owned(),
         manifest_digest: format!("sha256:{}", "ab".repeat(32)),
         origin: origin.to_owned(),

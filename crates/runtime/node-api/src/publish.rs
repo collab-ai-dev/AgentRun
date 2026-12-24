@@ -323,11 +323,7 @@ fn publish<D: Driver + 'static>(
     reference.durable_location = Some(published.durable_location.clone());
     reference.copies = Some(published.copies.clone());
     reference.lower_manifests = Some(published.lower_manifests.clone());
-    reference.startups = Vec::new();
-    if let Some(tools) = &startup.tools {
-        reference.tools = Some(tools.image.clone());
-        reference.kernel = tools.kernel.clone();
-    }
+    own_parts(&mut reference, startup);
     let identity = engine.identity();
     let build = SandboxId::create_attempt(
         sandbox.tenant(),
@@ -395,6 +391,20 @@ fn publish<D: Driver + 'static>(
     let descriptor = crate::cell::sealed_descriptor(engine, owner, &checkpoint)?;
     published.startup = Some(staged_under(descriptor, &mutation));
     Ok(published)
+}
+
+/// Puts into `reference`, a copy of the source's, what the new version does not take from its
+/// source: its start's shape of the VM, its tools, and no startup checkpoint yet.
+fn own_parts(
+    reference: &mut internal::RegisteredTemplateRef,
+    startup: &internal::NodePublishStartup,
+) {
+    reference.startups = Vec::new();
+    reference.start_vm = agentrun_internal_api::start_vm::start_vm(startup.start.as_ref());
+    if let Some(tools) = &startup.tools {
+        reference.tools = Some(tools.image.clone());
+        reference.kernel = tools.kernel.clone();
+    }
 }
 
 /// What the build of a version with `start` may take, of the `left` of its publication: the boot,

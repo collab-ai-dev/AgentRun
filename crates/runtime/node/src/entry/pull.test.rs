@@ -441,7 +441,7 @@ fn files_held_ahead_of_a_start_are_not_fetched_again_by_its_pull() {
             lower_manifests: Vec::new(),
             tools: None,
             kernel: None,
-            start: None,
+            start_vm: None,
         },
         root: disk.document.clone(),
         images: Vec::new(),

@@ -173,6 +173,7 @@ fn publish(node: &FakeNode, layers: usize) -> Published {
     let reference = internal::RegisteredTemplateRef {
         runtime: None,
         mount_slots: None,
+        start_vm: None,
         artifact_id: format!("art1-t0a1b2c3-{}", "0123456789abcdef".repeat(2)),
         manifest_digest: upper_digest(&manifest),
         origin: "origin-1".to_owned(),
@@ -509,49 +510,69 @@ fn a_restore_boots_the_tools_image_this_node_pools() {
 }
 
 #[test]
-fn a_version_s_start_shapes_its_vm() {
+fn a_version_s_reference_shapes_its_vm() {
     let node = node();
     let published = publish(&node, 1);
-    let mut template = RegisteredTemplate::from_reference(&published.reference).unwrap();
-    template.start = Some(serde_json::json!({
-        "argv": ["srv"],
-        "env": {},
-        "readiness": {"probe": {"kind": "tcp", "port": 80}, "period_ms": 100, "timeout_secs": 5},
-        "disk_atime": "relatime",
-        "dev_shm_mib": 200,
-        "hooks": {
-            "after_restore": {
-                "action": {"kind": "exec", "argv": ["srv", "--warm"]},
-                "mode": "sync",
-                "on_failure": "ignore",
-                "timeout_ms": 1_000,
-            },
-        },
-    }));
-    let root = read_registered(&reads(&node), template.clone(), u64::MAX).unwrap();
-    let pull = node.engine().registered_pull(root).unwrap();
+    let pull_of = |asked: internal::TemplateStartVm| {
+        let mut reference = published.reference.clone();
+        reference.start_vm = Some(asked);
+        let template = RegisteredTemplate::from_reference(&reference).unwrap();
+        let root = read_registered(&reads(&node), template, u64::MAX).unwrap();
+        node.engine().registered_pull(root)
+    };
+    let mut asked = internal::TemplateStartVm::new(false, true);
+    asked.disk_atime = Some(internal::DiskAtime::Relatime);
+    asked.dev_shm_mib = Some(200);
+    let pull = pull_of(asked.clone()).unwrap();
     assert!(pull.template.hooks.after_restore);
     assert!(!pull.template.hooks.before_checkpoint);
     assert_eq!(pull.template.spec.disk_atime, DiskAtime::Relatime);
     assert_eq!(pull.template.spec.dev_shm_mib, Some(200));
     assert!(!pull.template.spec.sentry);
     assert_eq!(pull.template.boot_args, "console=off");
+    // The other mode may be named too.
+    asked.disk_atime = Some(internal::DiskAtime::Noatime);
+    let pull = pull_of(asked).unwrap();
+    assert_eq!(pull.template.spec.disk_atime, DiskAtime::Noatime);
 
-    // A sentry start boots the sentry's line; a start that names no readiness is refused.
-    let mut sentry = template.clone();
-    sentry.start = Some(serde_json::json!({"argv": [], "env": {}, "sentry": true}));
-    let root = read_registered(&reads(&node), sentry, u64::MAX).unwrap();
-    match node.engine().registered_pull(root) {
+    // A sentry start boots the sentry's line.
+    let mut sentry = internal::TemplateStartVm::new(false, false);
+    sentry.sentry = Some(internal::TemplateSentryOptions::default());
+    match pull_of(sentry) {
         Ok(pull) => {
             assert!(pull.template.spec.sentry);
             assert_ne!(pull.template.boot_args, "console=off");
         }
         Err(error) => assert!(error.to_string().contains("sentry"), "{error}"),
     }
-    let mut unready = template;
-    unready.start = Some(serde_json::json!({"argv": ["srv"], "env": {}}));
-    let root = read_registered(&reads(&node), unready, u64::MAX).unwrap();
-    assert!(node.engine().registered_pull(root).is_err());
+}
+
+/// A version that a push brought, with no start at hand, is held as its start wants it: a boot of
+/// it, which pulls nothing more, runs its hooks.
+#[test]
+fn a_version_held_by_a_push_boots_with_its_start_s_shape() {
+    let node = node();
+    let mut published = publish(&node, 1);
+    let mut asked = internal::TemplateStartVm::new(true, true);
+    asked.disk_atime = Some(internal::DiskAtime::Relatime);
+    asked.dev_shm_mib = Some(200);
+    published.reference.start_vm = Some(asked);
+    let template = RegisteredTemplate::from_reference(&published.reference).unwrap();
+    let root = read_registered(&reads(&node), template.clone(), u64::MAX).unwrap();
+    let engine = node.engine();
+    let pull = engine.registered_pull(root).unwrap();
+    engine
+        .pull_for_restore(&pull, std::time::Duration::from_secs(30))
+        .unwrap();
+    assert!(engine.holds_template(&template.artifact));
+
+    let id = sandbox();
+    let created = engine
+        .create(node.template_request(id, &template.artifact))
+        .unwrap();
+    assert_eq!(created.sandbox.state(), NodeState::Running);
+    let row = engine.store().row(&id).unwrap();
+    assert!(row.record.before_checkpoint && row.record.after_restore);
 }
 
 #[test]

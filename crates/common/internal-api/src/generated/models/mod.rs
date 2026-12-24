@@ -933,6 +933,8 @@ pub mod template_sentry_options;
 pub use self::template_sentry_options::TemplateSentryOptions;
 pub mod template_start;
 pub use self::template_start::TemplateStart;
+pub mod template_start_vm;
+pub use self::template_start_vm::TemplateStartVm;
 pub mod template_startup;
 pub use self::template_startup::TemplateStartup;
 pub mod template_startup_producer;
