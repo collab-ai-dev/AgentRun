@@ -47,6 +47,7 @@ pub(crate) mod registered;
 pub(crate) mod relief;
 pub(crate) mod remote;
 pub(crate) mod replica;
+pub(crate) mod replica_tasks;
 mod resize;
 pub(crate) mod resume;
 mod rollback;

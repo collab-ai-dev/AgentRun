@@ -148,7 +148,7 @@ Migration settings have **no code defaults**: a node or an API server that enabl
 | `migration.retry_attempts`, `retry_window_secs` | 3, 600 | Retries of a failed move |
 | `migration.rounds`, `round_residual_mib`, `round_residual_ms`, `rounds_secs` | 8, 32, 200, 30 | Memory rounds of a running move |
 | `migration.hold_margin_secs` | 180 | The target's hold of room beyond the deadline |
-| `replica.rounds_at_once`, `busy_cpu_permille`, `start_deferral_secs` | 2, 10, 30 | Protection rounds |
+| `replica.rounds_at_once`, `busy_cpu_permille`, `start_deferral_secs` | 2, 10, 30 | Protection rounds, of the guest's CPU use and not the node's. A node names all three or none; with none its rounds run by these values |
 
 [lifecycle/migration.md](../lifecycle/migration.md) owns their semantics.
 

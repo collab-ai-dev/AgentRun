@@ -2,8 +2,8 @@
 //! a replica period.
 //!
 //! The node database's `replicas` table holds one row per protected run (its tenancy), written
-//! when the node first sees the run, with its first round one period later. At each period the
-//! loop reads the CPU time of the VMM: a guest that used less than `busy_cpu_permille`
+//! when the node first sees the run, with its first round one period later; the loop that steps
+//! the rows is [`crate::entry::replica_tasks`]. At each period it reads the CPU time of the VMM: a guest that used less than `busy_cpu_permille`
 //! thousandths of one CPU since its last capture costs no round, and the use adds up over
 //! skipped periods. A busy guest takes a round: an online snapshot with no hook under the round's
 //! operation, named by the recovery checkpoint the store derives the same way; its publication;
@@ -37,13 +37,15 @@ use crate::metrics::{METRICS, ReplicaOutcome};
 use crate::subsystems::{ReplicaAnswer, ReplicaRound};
 
 /// The table a replica's record is encoded for.
-const TABLE: &str = "replicas";
+pub(crate) const TABLE: &str = "replicas";
 
-/// Rounds that run at once on a node.
-pub const ROUNDS_AT_ONCE: usize = 2;
+/// How long a round waits for the end of its publication, which wakes it, before it looks for
+/// itself, in milliseconds.
+const LOOK_MS: i64 = 60_000;
 
-/// Thousandths of one CPU over one period below which a guest takes no round.
-pub const BUSY_CPU_PERMILLE: u64 = 10;
+/// The steps a replica takes in one turn: its publication's end, its commit and the release after
+/// it, each after the last with no pause.
+const STEPS: usize = 4;
 
 /// The first wait of a commit or release a transport error failed, in milliseconds.
 const RETRY_FIRST_MS: u64 = 1_000;
@@ -71,7 +73,7 @@ pub enum ReplicaStage {
 /// A replica's record beside its row's columns.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ReplicaRecord {
+pub(crate) struct ReplicaRecord {
     stage: ReplicaStage,
     /// The period, in seconds.
     period_secs: u64,
@@ -113,8 +115,34 @@ fn record_of(row: &ReplicaRow) -> Result<ReplicaRecord> {
     row.body.decode(TABLE).context(StoreSnafu)
 }
 
-fn period_ms(record: &ReplicaRecord) -> i64 {
-    i64::try_from(record.period_secs.saturating_mul(1_000)).unwrap_or(i64::MAX)
+impl ReplicaRecord {
+    /// The record of a run whose rounds begin.
+    pub(crate) fn of_period(period_secs: u64) -> Self {
+        ReplicaRecord {
+            period_secs,
+            ..ReplicaRecord::default()
+        }
+    }
+
+    pub(crate) fn period_ms(&self) -> i64 {
+        i64::try_from(self.period_secs.saturating_mul(1_000)).unwrap_or(i64::MAX)
+    }
+}
+
+/// What a look at a replica's row found it owes.
+#[derive(Debug)]
+pub(crate) enum Looked {
+    /// Nothing, and its next look stands.
+    Rests,
+    /// Nothing but its next look, which the row carries.
+    Next(ReplicaRow),
+    /// The guest was busy: a round is due.
+    Round {
+        /// The guest's period.
+        period_ms: i64,
+    },
+    /// A commit, a release, what the end of its publication leads to, or the end of its rounds.
+    Call,
 }
 
 fn backoff(record: &mut ReplicaRecord) -> u64 {
@@ -127,83 +155,172 @@ fn backoff(record: &mut ReplicaRecord) -> u64 {
 }
 
 impl<D: Driver + 'static> Engine<D> {
-    /// One pass of the replica rounds: protected runs the node has not seen get their row, and
-    /// at most [`ROUNDS_AT_ONCE`] due rows take their next step, each under its sandbox's lock.
-    pub fn run_replicas(&self) -> ReplicaReport {
-        let core = &self.core;
-        let mut report = ReplicaReport::default();
-        if core.check_alive().is_err() || core.gate.in_inventory() || !core.archives.available() {
-            return report;
-        }
-        let now = core.now_ms();
-        for entry in core.store.live_rows() {
-            let Some(period) = entry.record.replica_period_secs else {
-                continue;
-            };
-            if entry.state != NodeState::Running {
-                continue;
+    /// What `row` owes: a look costs a read of a counter, and writes nothing here.
+    pub(crate) fn look_at_replica(
+        &self,
+        row: &ReplicaRow,
+        report: &mut ReplicaReport,
+    ) -> Result<Looked> {
+        let now = self.core.now_ms();
+        let record = record_of(row)?;
+        let due = row.next_at_ms <= now;
+        let next_at = |wait: i64| {
+            let mut next = row.clone();
+            next.next_at_ms = now.saturating_add(wait);
+            Looked::Next(next)
+        };
+        let Some(entry) = self.protected_run(row)? else {
+            // The run ended. A call that failed waits its time out first.
+            return Ok(if due || record.backoff_ms == 0 {
+                Looked::Call
+            } else {
+                Looked::Rests
+            });
+        };
+        Ok(match record.stage {
+            ReplicaStage::Publishing => {
+                let phase = match row.flight_artifact {
+                    Some(artifact) => self.publication_status(artifact)?.map(|s| s.phase),
+                    None => None,
+                };
+                match phase {
+                    Some(JobPhase::Encoding | JobPhase::Sending | JobPhase::Blocked) if due => {
+                        next_at(LOOK_MS)
+                    }
+                    Some(JobPhase::Encoding | JobPhase::Sending | JobPhase::Blocked) => {
+                        Looked::Rests
+                    }
+                    _ => Looked::Call,
+                }
             }
-            let known = core
-                .store
-                .node()
-                .read(|view| view.replica(&entry.sandbox_id))
-                .ok()
-                .flatten();
-            if known
-                .as_ref()
-                .is_some_and(|row| row.tenancy == entry.record.tenancy.0)
-            {
-                continue;
+            _ if !due => Looked::Rests,
+            ReplicaStage::Stopped => next_at(record.period_ms()),
+            ReplicaStage::Committing | ReplicaStage::Releasing => Looked::Call,
+            ReplicaStage::Idle if entry.state != NodeState::Running => {
+                self.core.replica_tasks.caught_up(&row.sandbox_id);
+                if row.held_artifact.is_some() {
+                    Looked::Call
+                } else {
+                    next_at(record.period_ms())
+                }
             }
-            if known.is_some() {
-                // A row of an earlier tenancy is ended first by its own step.
-                continue;
+            ReplicaStage::Idle if self.busy(&entry, &record) => Looked::Round {
+                period_ms: record.period_ms(),
+            },
+            ReplicaStage::Idle => {
+                self.core.replica_tasks.caught_up(&row.sandbox_id);
+                report.skipped += 1;
+                count_round(ReplicaOutcome::Idle);
+                next_at(record.period_ms())
             }
-            let record = ReplicaRecord {
-                period_secs: period,
-                ..ReplicaRecord::default()
-            };
-            let row = ReplicaRow {
-                sandbox_id: entry.sandbox_id,
-                tenancy: entry.record.tenancy.0,
-                round: 0,
-                held_artifact: None,
-                flight_artifact: None,
-                next_at_ms: now.saturating_add(period_ms(&record)),
-                committed_at_ms: None,
-                body: match BodyCodec::json(TABLE, &record) {
-                    Ok(body) => body,
-                    Err(_) => continue,
-                },
-            };
-            if core
-                .store
-                .node()
-                .write(WriterUse::StepRecords, |txn| txn.put_replica(&row))
-                .is_ok()
-            {
-                report.begun += 1;
-            }
-        }
-        let due = match core
+        })
+    }
+
+    /// The live run `row` protects: none where it ended, or runs at another tenancy.
+    fn protected_run(&self, row: &ReplicaRow) -> Result<Option<Arc<SandboxEntry>>> {
+        Ok(self.core.row_any(&row.sandbox_id)?.filter(|entry| {
+            entry.record.tenancy.0 == row.tenancy
+                && !matches!(entry.state, NodeState::Ended | NodeState::Quarantined)
+        }))
+    }
+
+    fn replica_row(&self, sandbox: &SandboxId) -> Result<Option<ReplicaRow>> {
+        self.core
             .store
             .node()
-            .read(|view| view.replicas_due(now, ROUNDS_AT_ONCE))
-        {
-            Ok(due) => due,
-            Err(error) => {
-                tracing::warn!(%error, "the replicas do not read");
-                return report;
+            .read(|view| view.replica(sandbox))
+            .context(StoreSnafu)
+    }
+
+    /// Takes the calls of `sandbox`'s replica as far as they go without waiting.
+    pub(crate) fn drive_replica(
+        &self,
+        sandbox: &SandboxId,
+        report: &mut ReplicaReport,
+    ) -> Result<()> {
+        for _ in 0..STEPS {
+            let Some(row) = self.replica_row(sandbox)? else {
+                return Ok(());
+            };
+            let stage = record_of(&row)?.stage;
+            if !matches!(self.look_at_replica(&row, report)?, Looked::Call) {
+                return Ok(());
             }
-        };
-        // A round's capture takes the sandbox's lock itself; every other step changes only the
-        // replica's own row and checkpoints, which this loop alone writes.
-        for row in due {
-            if let Err(error) = self.step_replica(&row, &mut report) {
-                tracing::warn!(sandbox = %row.sandbox_id, %error, "a replica's step failed");
+            self.call_replica(&row, report)?;
+            let after = self.replica_row(sandbox)?;
+            if after
+                .map(|row| record_of(&row))
+                .transpose()?
+                .map(|r| r.stage)
+                == Some(stage)
+            {
+                return Ok(());
             }
         }
-        report
+        self.core.replica_tasks.tasks.wake.notify(*sandbox);
+        Ok(())
+    }
+
+    /// Captures the due round of `sandbox` and orders its publication.
+    pub(crate) fn take_round(&self, sandbox: &SandboxId, report: &mut ReplicaReport) -> Result<()> {
+        let core = &self.core;
+        let Some(mut row) = self.replica_row(sandbox)? else {
+            return Ok(());
+        };
+        let mut record = record_of(&row)?;
+        let running = self
+            .protected_run(&row)?
+            .is_some_and(|entry| entry.state == NodeState::Running);
+        if record.stage != ReplicaStage::Idle || !running {
+            // What it owes now is the next look's to say.
+            core.replica_tasks.tasks.wake.notify(*sandbox);
+            return Ok(());
+        }
+        let round = row.round.saturating_add(1);
+        let operation = OperationId::replica_round(row.sandbox_id, row.tenancy, round);
+        let artifact = ArtifactId::archive(row.sandbox_id, row.tenancy, operation);
+        // The round is counted in the row before its capture.
+        record.flight_round = round;
+        row.flight_artifact = Some(artifact);
+        self.write_replica(&row, &record)?;
+        let mutation = Mutation {
+            operation_id: operation,
+            digest: SemanticDigest::of_bytes(operation.to_string().as_bytes()),
+            run: None,
+        };
+        let captured = self.snapshot_inner(row.sandbox_id, mutation, artifact);
+        let now = core.now_ms();
+        if let Err(error) = captured {
+            tracing::info!(%sandbox, %error, "a replica round's capture failed; the last replica stays");
+            count_round(ReplicaOutcome::Failed);
+            row.flight_artifact = None;
+            row.next_at_ms = now.saturating_add(record.period_ms());
+            return self.write_replica(&row, &record);
+        }
+        record.cpu_mark_usec = self.cpu_usec(&row.sandbox_id);
+        report.captured += 1;
+        count_round(ReplicaOutcome::Captured);
+        let publication = OperationId::new_create();
+        record.publication = Some(publication);
+        record.stage = ReplicaStage::Publishing;
+        self.ensure_publication(PublicationOrder {
+            artifact_id: artifact,
+            operation_id: publication,
+            kind: PublicationKind::Replica,
+            encode: EncodeOrder {
+                artifact_id: artifact,
+                operation_id: publication,
+                artifact: None,
+                memory: None,
+                disk: None,
+                tools: None,
+                class: StepClass::Background,
+            },
+        })?;
+        core.replica_tasks.captured(*sandbox, artifact);
+        // The publication's end wakes the round.
+        row.next_at_ms = now.saturating_add(LOOK_MS);
+        self.write_replica(&row, &record)
     }
 
     fn write_replica(&self, row: &ReplicaRow, record: &ReplicaRecord) -> Result<()> {
@@ -217,91 +334,32 @@ impl<D: Driver + 'static> Engine<D> {
             .context(StoreSnafu)
     }
 
-    fn step_replica(&self, row: &ReplicaRow, report: &mut ReplicaReport) -> Result<()> {
-        let core = &self.core;
-        let now = core.now_ms();
+    /// One step of what a look found `row` owes beside a round.
+    fn call_replica(&self, row: &ReplicaRow, report: &mut ReplicaReport) -> Result<()> {
+        let now = self.core.now_ms();
         let mut row = row.clone();
         let mut record = record_of(&row)?;
-        let entry = core
-            .row_any(&row.sandbox_id)?
-            .filter(|entry| entry.record.tenancy.0 == row.tenancy);
-        let live = entry
-            .as_ref()
-            .filter(|entry| !matches!(entry.state, NodeState::Ended | NodeState::Quarantined));
-        let Some(entry) = live.cloned() else {
+        if self.protected_run(&row)?.is_none() {
             if record.stage == ReplicaStage::Stopped {
                 return self.stop_replica(row, None);
             }
             return self.end_replica(row, record, report);
-        };
+        }
         match record.stage {
-            ReplicaStage::Stopped => {
-                row.next_at_ms = now.saturating_add(period_ms(&record));
-                self.write_replica(&row, &record)
-            }
+            ReplicaStage::Stopped => Ok(()),
             ReplicaStage::Releasing => self.end_replica(row, record, report),
             ReplicaStage::Idle => {
-                if entry.state != NodeState::Running {
-                    // A paused guest lets its held checkpoint go; the anchor keeps the replica.
-                    if let Some(held) = row.held_artifact.take() {
-                        self.drop_replica_checkpoint(held);
-                    }
-                    row.next_at_ms = now.saturating_add(period_ms(&record));
-                    return self.write_replica(&row, &record);
+                // A paused guest lets its held checkpoint go; the anchor keeps the replica.
+                if let Some(held) = row.held_artifact.take() {
+                    self.drop_replica_checkpoint(held);
                 }
-                if !self.busy(&entry, &mut record) {
-                    report.skipped += 1;
-                    count_round(ReplicaOutcome::Idle);
-                    row.next_at_ms = now.saturating_add(period_ms(&record));
-                    return self.write_replica(&row, &record);
-                }
-                let round = row.round.saturating_add(1);
-                let operation = OperationId::replica_round(row.sandbox_id, row.tenancy, round);
-                let artifact = ArtifactId::archive(row.sandbox_id, row.tenancy, operation);
-                // The round is counted in the row before its capture.
-                record.flight_round = round;
-                row.flight_artifact = Some(artifact);
-                self.write_replica(&row, &record)?;
-                let mutation = Mutation {
-                    operation_id: operation,
-                    digest: SemanticDigest::of_bytes(operation.to_string().as_bytes()),
-                    run: None,
-                };
-                let captured = self.snapshot_inner(row.sandbox_id, mutation, artifact);
-                if let Err(error) = captured {
-                    tracing::info!(sandbox = %row.sandbox_id, %error, "a replica round's capture failed; the last replica stays");
-                    count_round(ReplicaOutcome::Failed);
-                    row.flight_artifact = None;
-                    row.next_at_ms = now.saturating_add(period_ms(&record));
-                    return self.write_replica(&row, &record);
-                }
-                record.cpu_mark_usec = self.cpu_usec(&row.sandbox_id);
-                report.captured += 1;
-                count_round(ReplicaOutcome::Captured);
-                let publication = OperationId::new_create();
-                record.publication = Some(publication);
-                record.stage = ReplicaStage::Publishing;
-                self.ensure_publication(PublicationOrder {
-                    artifact_id: artifact,
-                    operation_id: publication,
-                    kind: PublicationKind::Replica,
-                    encode: EncodeOrder {
-                        artifact_id: artifact,
-                        operation_id: publication,
-                        artifact: None,
-                        memory: None,
-                        disk: None,
-                        tools: None,
-                        class: StepClass::Background,
-                    },
-                })?;
-                row.next_at_ms = now.saturating_add(1_000);
+                row.next_at_ms = now.saturating_add(record.period_ms());
                 self.write_replica(&row, &record)
             }
             ReplicaStage::Publishing => {
                 let Some(artifact) = row.flight_artifact else {
                     record.stage = ReplicaStage::Idle;
-                    row.next_at_ms = now.saturating_add(period_ms(&record));
+                    row.next_at_ms = now.saturating_add(record.period_ms());
                     return self.write_replica(&row, &record);
                 };
                 match self
@@ -320,13 +378,10 @@ impl<D: Driver + 'static> Engine<D> {
                         self.drop_replica_checkpoint(artifact);
                         row.flight_artifact = None;
                         record.stage = ReplicaStage::Idle;
-                        row.next_at_ms = now.saturating_add(period_ms(&record));
+                        row.next_at_ms = now.saturating_add(record.period_ms());
                         self.write_replica(&row, &record)
                     }
-                    Some(JobPhase::Encoding | JobPhase::Sending | JobPhase::Blocked) => {
-                        row.next_at_ms = now.saturating_add(1_000);
-                        self.write_replica(&row, &record)
-                    }
+                    Some(JobPhase::Encoding | JobPhase::Sending | JobPhase::Blocked) => Ok(()),
                 }
             }
             ReplicaStage::Committing => {
@@ -412,11 +467,12 @@ impl<D: Driver + 'static> Engine<D> {
         let flight = row.flight_artifact.take();
         record.stage = ReplicaStage::Idle;
         record.backoff_ms = 0;
-        row.next_at_ms = now.saturating_add(period_ms(record));
+        row.next_at_ms = now.saturating_add(record.period_ms());
         count_round(outcome_of(answer));
         match answer {
             ReplicaAnswer::Committed => {
                 report.committed += 1;
+                self.core.replica_tasks.caught_up(&row.sandbox_id);
                 if let Some(before) = row.held_artifact.take() {
                     self.drop_replica_checkpoint(before);
                 }
@@ -523,8 +579,9 @@ impl<D: Driver + 'static> Engine<D> {
             self.drop_replica_checkpoint(artifact);
         }
         if let Some(mut record) = live {
+            self.core.replica_tasks.caught_up(&row.sandbox_id);
             record.stage = ReplicaStage::Stopped;
-            row.next_at_ms = self.core.now_ms().saturating_add(period_ms(&record));
+            row.next_at_ms = self.core.now_ms().saturating_add(record.period_ms());
             return self.write_replica(&row, &record);
         }
         self.core
@@ -533,8 +590,9 @@ impl<D: Driver + 'static> Engine<D> {
             .write(WriterUse::StepRecords, |txn| {
                 txn.delete_replica(&row.sandbox_id)
             })
-            .context(StoreSnafu)
-            .map(|_| ())
+            .context(StoreSnafu)?;
+        self.core.replica_tasks.forget(&row.sandbox_id);
+        Ok(())
     }
 
     /// Drops a replica round's local checkpoint: its files and its record. The anchor keeps a
@@ -570,7 +628,7 @@ impl<D: Driver + 'static> Engine<D> {
 
     /// Whether the guest used a period's budget of CPU since its last capture. A backend that
     /// reads no CPU time takes every round.
-    fn busy(&self, entry: &Arc<SandboxEntry>, record: &mut ReplicaRecord) -> bool {
+    fn busy(&self, entry: &SandboxEntry, record: &ReplicaRecord) -> bool {
         let Some(now) = self.cpu_usec(&entry.sandbox_id) else {
             return true;
         };
@@ -580,7 +638,7 @@ impl<D: Driver + 'static> Engine<D> {
         let budget = record
             .period_secs
             .saturating_mul(1_000_000)
-            .saturating_mul(BUSY_CPU_PERMILLE)
+            .saturating_mul(self.core.settings.replicas.busy_cpu_permille)
             / 1_000;
         // The mark stays where it was while the use adds up over skipped periods.
         now.saturating_sub(mark) >= budget

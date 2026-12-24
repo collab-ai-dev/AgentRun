@@ -552,15 +552,17 @@ impl MigrationSettings {
     }
 }
 
-/// The `[replica]` section: protection rounds. Like migration's, no code defaults.
+/// The `[replica]` section: protection rounds. A node names all three or none; with none the
+/// engine's design values stand.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ReplicaSettings {
-    /// Rounds at once.
+    /// Rounds at once; each holds its place until what it captured is encoded.
     pub rounds_at_once: Option<u32>,
-    /// The node's CPU use, in permille, above which rounds wait.
+    /// The guest's CPU use over one period, in thousandths of one CPU, below which it takes no
+    /// round.
     pub busy_cpu_permille: Option<u32>,
-    /// How long after its start a round waits, in seconds.
+    /// How long after it was due a round waits at most while starts run, in seconds.
     pub start_deferral_secs: Option<u64>,
 }
 

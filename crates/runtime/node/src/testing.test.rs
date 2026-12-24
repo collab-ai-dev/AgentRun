@@ -4951,6 +4951,8 @@ pub struct FakeArchives {
     /// Called with each commit and each handoff's commit before it answers, on the thread that
     /// sent it.
     pub on_commit: Mutex<Option<OnCommit>>,
+    /// Called with each replica commit's sandbox before it answers, on the thread that sent it.
+    pub on_replica_commit: Mutex<Option<OnReplicaCommit>>,
     /// Each commit takes this long by this clock before it answers, as a call that runs to its
     /// timeout does.
     pub slow: Mutex<Option<(ManualClock, i64)>>,
@@ -4969,6 +4971,16 @@ pub struct OnCommit(pub Arc<dyn Fn(&crate::subsystems::ArchiveAttempt) + Send + 
 impl std::fmt::Debug for OnCommit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("OnCommit")
+    }
+}
+
+/// What a [`FakeArchives`] calls with each replica commit.
+#[derive(Clone)]
+pub struct OnReplicaCommit(pub Arc<dyn Fn(SandboxId) + Send + Sync>);
+
+impl std::fmt::Debug for OnReplicaCommit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnReplicaCommit")
     }
 }
 
@@ -5086,6 +5098,10 @@ impl crate::subsystems::ArchiveAuthority for FakeArchives {
         round: &crate::subsystems::ReplicaRound,
     ) -> Result<crate::subsystems::ReplicaAnswer, BoxError> {
         self.rounds.lock().push(round.clone());
+        let call = self.on_replica_commit.lock().clone();
+        if let Some(call) = call {
+            (call.0)(round.sandbox);
+        }
         let mut answers = self.replica_answers.lock();
         if answers.is_empty() {
             return Ok(crate::subsystems::ReplicaAnswer::Committed);

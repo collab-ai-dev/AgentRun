@@ -373,6 +373,11 @@ impl Hydration {
         CreateRunning { hydration: self }
     }
 
+    /// Whether a create or a restore runs now.
+    pub(crate) fn starts_run(&self) -> bool {
+        self.creates.lock().0 > 0
+    }
+
     /// Whether starts are hot at `now`: a create runs, or the last ended less than 100 ms ago.
     fn starts_hot(&self, now: Instant) -> bool {
         let creates = self.creates.lock();

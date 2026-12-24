@@ -55,8 +55,25 @@ the node sends that commit again, the same request, until it has one; only then 
 `replicas:release`, until that is answered. A round whose commit was never sent is dropped with
 its publication ([D-53](../decisions/register.md#deviations-from-sandbox-lab)).
 
-Bounds: at most `replica.rounds_at_once` (2) rounds run at once on a node, and a due round waits at
-most `replica.start_deferral_secs` (30) while starts run. A failed snapshot or publication keeps
+Every due row is looked at once a second, and at once when its publication or its run ends. What the row owes decides its
+bound:
+
+| The row owes | At once |
+|---|---|
+| A look: an idle or paused guest, a publication under way | Any number; a pass records them in one transaction |
+| A round | `replica.rounds_at_once` (2); a round holds its place until what it captured is encoded, not while its objects are sent |
+| A commit or a release | 8 |
+
+So a store that answers slowly holds no round. Among the due rounds, the one whose replica is oldest measured in its own
+periods goes first. A due round waits at most `replica.start_deferral_secs` (30) while a create or a restore runs.
+
+**The limit.** Two rounds at once that each capture and encode for 5 s are 0.4 rounds a second: 120 busy sandboxes at a
+period of 300 s, or 24 at 60 s (arithmetic, not measured). A node with more falls behind: nothing refuses the protection of
+one more sandbox. `agentrun_replica_age_seconds` shows the oldest replica of a guest that did something since, and
+`agentrun_replica_rounds_late_total` counts the rounds that began more than a period after they were due. Alert on both, and
+raise `rounds_at_once` where they rise: each round stops its guest for a moment and writes its memory.
+
+A failed snapshot or publication keeps
 the last replica, and the sandbox runs on. A guest that is paused, or runs another execution, lets
 the held checkpoint go. A sandbox that comes back at another tenancy counts its rounds again.
 

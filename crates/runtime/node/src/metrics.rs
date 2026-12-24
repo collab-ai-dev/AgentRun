@@ -323,6 +323,11 @@ pub struct EngineMetrics {
     pub handoff_phase_seconds: Histogram<12, HandoffPhase, { HandoffPhase::CARDINALITY }>,
     /// Replica rounds, by how each ended.
     pub replica_rounds_total: Counter<ReplicaOutcome, { ReplicaOutcome::CARDINALITY }>,
+    /// Replica rounds that began more than one period after they were due.
+    pub replica_rounds_late_total: Counter,
+    /// The age of the oldest replica of a guest that did something since: 0 where every busy
+    /// guest's replica is current.
+    pub replica_age_seconds: Gauge,
     /// Launches waiting for their VMM's exit before they are released.
     pub launch_release_waiting: Gauge,
     /// Launches admitted on the launch ledger.

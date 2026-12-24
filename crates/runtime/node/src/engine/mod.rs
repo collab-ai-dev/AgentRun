@@ -16,6 +16,7 @@ mod locks;
 mod moves;
 mod revisions;
 mod stock;
+mod tasks;
 mod unrecorded;
 mod wake;
 
@@ -65,6 +66,7 @@ pub(crate) use book::demand_of;
 pub(crate) use journal::{
     advance, applied, begin, decode, failed, in_doubt, next_generation, replay, section,
 };
+pub(crate) use tasks::{Claimed, Step, Tasks, Threads};
 pub(crate) use wake::Wake;
 
 use crate::clock::{Clock, SystemClock};
@@ -271,6 +273,8 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) jobs: crate::entry::publish::JobTurns,
     /// The archives' loop.
     pub(crate) archive_tasks: crate::entry::archive_tasks::ArchiveTasks,
+    /// The replicas' loop.
+    pub(crate) replica_tasks: crate::entry::replica_tasks::ReplicaTasks,
     pub(crate) pulls: crate::entry::pull::Pulls,
     pub(crate) marks: crate::entry::admit::Marks,
     /// The diagnostics store and the offers its writer confirmed; none where it did not open.
@@ -484,6 +488,7 @@ impl<D: Driver + 'static> Engine<D> {
             startup_builds: Mutex::new(AHashSet::new()),
             jobs: crate::entry::publish::JobTurns::new(),
             archive_tasks: crate::entry::archive_tasks::ArchiveTasks::new(),
+            replica_tasks: crate::entry::replica_tasks::ReplicaTasks::new(),
             pulls: crate::entry::pull::Pulls::new(),
             marks: crate::entry::admit::Marks::new(
                 settings.native_marks.0,
@@ -1142,6 +1147,13 @@ impl<D: Driver + 'static> Core<D> {
                 kp::after_commit(operation);
                 if archived {
                     self.archive_tasks.wake.notify(sandbox);
+                }
+                if ended
+                    && entry
+                        .as_ref()
+                        .is_some_and(|entry| entry.record.replica_period_secs.is_some())
+                {
+                    self.replica_tasks.tasks.wake.notify(sandbox);
                 }
                 Ok(entry)
             }

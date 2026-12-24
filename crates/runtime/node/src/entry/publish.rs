@@ -419,8 +419,12 @@ fn swap<D: Driver + 'static>(core: &Core<D>, from: JobPhase, job: &Job) -> Resul
         txn.swap_publication_intent(from.as_str(), &row)
     })?;
     if moved && job.phase != from {
-        if job.record.kind == PublicationKind::Archive {
-            core.archive_tasks.wake.notify(job.record.sandbox_id);
+        match job.record.kind {
+            PublicationKind::Archive => core.archive_tasks.wake.notify(job.record.sandbox_id),
+            PublicationKind::Replica => {
+                core.replica_tasks.tasks.wake.notify(job.record.sandbox_id);
+            }
+            _ => {}
         }
         if from.is_ended() {
             core.jobs.wake.nudge();

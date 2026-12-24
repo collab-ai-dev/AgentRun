@@ -128,10 +128,16 @@ impl<D: Driver + 'static> Engine<D> {
     /// Starts the background loops.
     pub fn start_background(&self) -> Result<Background> {
         let (jobs, archives) = (&self.core.jobs.wake, &self.core.archive_tasks.wake);
+        let replicas = &self.core.replica_tasks.tasks.wake;
         jobs.open();
         archives.open();
+        replicas.open();
         let stopper = Arc::new(Stopper {
-            sleeping: vec![Arc::clone(jobs) as _, Arc::clone(archives) as _],
+            sleeping: vec![
+                Arc::clone(jobs) as _,
+                Arc::clone(archives) as _,
+                Arc::clone(replicas) as _,
+            ],
             ..Stopper::default()
         });
         let mut threads = Vec::new();
@@ -200,13 +206,8 @@ impl<D: Driver + 'static> Engine<D> {
             })?,
         );
 
-        threads.push(self.spawn("engine-replicas", &stopper, |engine, stopper| {
-            while !stopper.wait(PUBLICATION_TICK) {
-                let replicas = engine.run_replicas();
-                if replicas != crate::entry::ReplicaReport::default() {
-                    tracing::debug!(?replicas, "a replica pass ended");
-                }
-            }
+        threads.push(self.spawn("engine-replicas", &stopper, |engine, _| {
+            engine.serve_replicas();
         })?);
 
         // The maintenance loop: the export of due root-disk checkpoints, compaction, the

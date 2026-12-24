@@ -7,17 +7,14 @@
 //! no other; a handoff, whose guest is stopped for every wait, has threads nothing else takes.
 //! An idle node has none.
 
-use std::sync::Arc;
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use agentrun_identity::SandboxId;
 use agentrun_node_store::{ArchiveClass, ArchiveRow};
 use agentrun_vmm_driver::Driver;
-use ahash::{AHashMap, AHashSet};
-use parking_lot::Mutex;
+use ahash::AHashSet;
 
-use crate::engine::{Engine, Wake};
+use crate::engine::{Claimed, Engine, Step, Tasks, Threads};
 use crate::entry::archive::{ArchiveReport, Driven, PASS};
 use crate::entry::handoff::HandoffFailure;
 use crate::metrics::{ArchiveWake, METRICS};
@@ -42,42 +39,10 @@ const fn threads(class: ArchiveClass) -> usize {
     }
 }
 
-/// What the loop knows of an archive beside its row.
-#[derive(Clone, Copy, Debug)]
-enum Claim {
-    /// A thread steps it. `named` where it was named meanwhile: it is stepped once more.
-    Stepping { class: ArchiveClass, named: bool },
-    /// It could not be stepped: it is let be until then.
-    Resting { until: Instant },
-}
-
-/// What a claim of an archive found.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Claimed {
-    /// The archive is the caller's to step.
-    Taken,
-    /// A thread steps it already.
-    Stepping,
-    /// It rests, or no thread of its class is free.
-    Later,
-}
-
 /// The archives' loop: its wake-up, and which archives are being stepped.
-#[derive(Debug)]
-pub(crate) struct ArchiveTasks {
-    /// Names the sandboxes whose archive has work.
-    pub(crate) wake: Arc<Wake<SandboxId>>,
-    claims: Mutex<AHashMap<SandboxId, Claim>>,
-}
+pub(crate) type ArchiveTasks = Tasks<ArchiveClass>;
 
 impl ArchiveTasks {
-    pub(crate) fn new() -> Self {
-        ArchiveTasks {
-            wake: Arc::new(Wake::new()),
-            claims: Mutex::new(AHashMap::new()),
-        }
-    }
-
     /// Tells the loop of an archive row just written: its sandbox where it is due, and else
     /// only that the next due time may have come nearer.
     pub(crate) fn sealed(&self, row: &ArchiveRow, now_ms: i64) {
@@ -87,93 +52,13 @@ impl ArchiveTasks {
             self.wake.nudge();
         }
     }
-
-    fn claim(&self, sandbox: SandboxId, class: ArchiveClass, named: bool) -> Claimed {
-        let mut claims = self.claims.lock();
-        match claims.get_mut(&sandbox) {
-            Some(Claim::Stepping { named: again, .. }) => {
-                *again |= named;
-                return Claimed::Stepping;
-            }
-            Some(Claim::Resting { until }) if *until > Instant::now() => return Claimed::Later,
-            Some(Claim::Resting { .. }) | None => {}
-        }
-        let stepping = claims
-            .values()
-            .filter(|claim| matches!(claim, Claim::Stepping { class: of, .. } if *of == class))
-            .count();
-        if stepping >= threads(class) {
-            return Claimed::Later;
-        }
-        claims.insert(
-            sandbox,
-            Claim::Stepping {
-                class,
-                named: false,
-            },
-        );
-        Claimed::Taken
-    }
-
-    /// Ends the step of `sandbox`: named again where work came meanwhile or `again`, else left
-    /// to its row's time, or to rest for `rest`.
-    fn stepped(&self, sandbox: SandboxId, again: bool, rest: Option<Duration>) {
-        let named = {
-            let mut claims = self.claims.lock();
-            let claim = match rest {
-                Some(rest) => claims.insert(
-                    sandbox,
-                    Claim::Resting {
-                        until: Instant::now() + rest,
-                    },
-                ),
-                None => claims.remove(&sandbox),
-            };
-            matches!(claim, Some(Claim::Stepping { named: true, .. }))
-        };
-        if named || again {
-            self.wake.notify(sandbox);
-        } else {
-            self.wake.nudge();
-        }
-    }
-
-    /// The archives claimed, and the time until the first that rests is over with it; a rest
-    /// that is over is forgotten.
-    fn held(&self) -> (usize, Option<Duration>) {
-        let now = Instant::now();
-        let mut claims = self.claims.lock();
-        claims.retain(|_, claim| !matches!(claim, Claim::Resting { until } if *until <= now));
-        let rest = claims
-            .values()
-            .filter_map(|claim| match claim {
-                Claim::Resting { until } => Some(until.saturating_duration_since(now)),
-                Claim::Stepping { .. } => None,
-            })
-            .min();
-        (claims.len(), rest)
-    }
-}
-
-/// Gives a step's claim back, whatever ended the step.
-struct Step<'a> {
-    tasks: &'a ArchiveTasks,
-    sandbox: SandboxId,
-    again: bool,
-    rest: Option<Duration>,
-}
-
-impl Drop for Step<'_> {
-    fn drop(&mut self) {
-        self.tasks.stepped(self.sandbox, self.again, self.rest);
-    }
 }
 
 impl<D: Driver + 'static> Engine<D> {
     /// The archives' loop, until its wake-up is closed; every step under way ends first.
     pub(crate) fn serve_archives(&self) {
         let tasks = &self.core.archive_tasks;
-        let mut running: Vec<JoinHandle<()>> = Vec::new();
+        let mut running = Threads::default();
         let mut period = Duration::ZERO;
         while let Some(woken) = tasks.wake.wait(period) {
             let by = if woken.by_event {
@@ -182,23 +67,13 @@ impl<D: Driver + 'static> Engine<D> {
                 ArchiveWake::Timer
             };
             METRICS.archive_wakes_total.with(by).inc();
-            running.retain(|step| !step.is_finished());
             period = self.dispatch_archives(woken.names, &mut running);
-        }
-        for step in running {
-            if step.join().is_err() {
-                tracing::error!("an archive's step panicked");
-            }
         }
     }
 
     /// Hands each archive with work to a thread, handoffs first; answers how long the loop may
     /// sleep.
-    fn dispatch_archives(
-        &self,
-        names: AHashSet<SandboxId>,
-        running: &mut Vec<JoinHandle<()>>,
-    ) -> Duration {
+    fn dispatch_archives(&self, names: AHashSet<SandboxId>, running: &mut Threads) -> Duration {
         let core = &self.core;
         let tasks = &core.archive_tasks;
         let (held, _) = tasks.held();
@@ -235,7 +110,7 @@ impl<D: Driver + 'static> Engine<D> {
             .chain(due.into_iter().map(|row| (row, false)));
         for (row, is_named) in rows {
             let sandbox = row.sandbox_id;
-            match tasks.claim(sandbox, row.class, is_named) {
+            match tasks.claim(sandbox, row.class, threads(row.class), is_named) {
                 Claimed::Taken => {}
                 Claimed::Stepping => continue,
                 Claimed::Later => {
@@ -247,16 +122,9 @@ impl<D: Driver + 'static> Engine<D> {
                 }
             }
             let engine = self.clone();
-            let spawned = std::thread::Builder::new()
-                .name("engine-archive".to_owned())
-                .spawn(move || engine.step_one_archive(sandbox));
-            match spawned {
-                Ok(step) => running.push(step),
-                Err(error) => {
-                    tracing::warn!(%sandbox, %error, "an archive's step did not start");
-                    tasks.stepped(sandbox, false, Some(REST));
-                    break;
-                }
+            if !running.run("engine-archive", move || engine.step_one_archive(sandbox)) {
+                tasks.stepped(sandbox, false, Some(REST));
+                break;
             }
         }
         let until = next.map_or(LOOK, |next| {

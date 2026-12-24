@@ -5,10 +5,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use agentrun_identity::{SandboxId, Uuid};
-use agentrun_node_store::{ArchiveClass, NodeState};
+use agentrun_node_store::NodeState;
 use parking_lot::Mutex;
 
-use super::{ArchiveTasks, Claimed};
 use crate::engine::HandoffRecord;
 use crate::testing::{FakeNode, OnCommit, mutation};
 use crate::{ArchiveOwner, ArchivePlan, PauseRequest};
@@ -36,14 +35,6 @@ fn archived() -> PauseRequest {
         hook_timeout_ms: None,
         archived: true,
     }
-}
-
-fn sandbox(index: u128) -> SandboxId {
-    SandboxId::new(
-        crate::testing::tenant(),
-        index,
-        agentrun_identity::NodeTag::from_value(5).unwrap(),
-    )
 }
 
 /// A node whose other loops stay out of the way.
@@ -170,64 +161,6 @@ fn a_hanging_archive_does_not_hold_a_handoff() {
         archives.iter().all(|id| ended(&node, *id))
     });
     background.stop();
-}
-
-#[test]
-fn one_task_steps_a_sandbox_and_a_wake_meanwhile_steps_it_again() {
-    let tasks = ArchiveTasks::new();
-    let sandbox = sandbox(0);
-    assert_eq!(
-        tasks.claim(sandbox, ArchiveClass::Handoff, true),
-        Claimed::Taken
-    );
-    // The row stays due while it is stepped: that is no work of its own.
-    assert_eq!(
-        tasks.claim(sandbox, ArchiveClass::Handoff, false),
-        Claimed::Stepping
-    );
-    tasks.stepped(sandbox, false, None);
-    assert!(tasks.wake.take().is_empty());
-    tasks.claim(sandbox, ArchiveClass::Handoff, true);
-    assert_eq!(
-        tasks.claim(sandbox, ArchiveClass::Handoff, true),
-        Claimed::Stepping
-    );
-    tasks.stepped(sandbox, false, None);
-    assert_eq!(tasks.wake.take(), [sandbox].into_iter().collect());
-}
-
-#[test]
-fn an_archive_that_rests_is_let_be_and_its_class_s_threads_are_bounded() {
-    let tasks = ArchiveTasks::new();
-    let resting = sandbox(0);
-    tasks.claim(resting, ArchiveClass::Archive, false);
-    tasks.stepped(resting, false, Some(Duration::from_millis(30)));
-    assert_eq!(
-        tasks.claim(resting, ArchiveClass::Archive, true),
-        Claimed::Later
-    );
-    assert!(
-        tasks.held().1.is_some(),
-        "the loop wakes when its rest ends"
-    );
-    std::thread::sleep(Duration::from_millis(40));
-    assert_eq!(tasks.held(), (0, None));
-    for index in 1..5 {
-        let sandbox = sandbox(index);
-        assert_eq!(
-            tasks.claim(sandbox, ArchiveClass::Archive, false),
-            Claimed::Taken
-        );
-    }
-    assert_eq!(
-        tasks.claim(resting, ArchiveClass::Archive, false),
-        Claimed::Later
-    );
-    assert_eq!(
-        tasks.claim(resting, ArchiveClass::Handoff, false),
-        Claimed::Taken,
-        "a handoff has threads of its own"
-    );
 }
 
 #[test]

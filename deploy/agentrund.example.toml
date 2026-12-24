@@ -662,9 +662,9 @@ hold_margin_secs = 180
 # Protection rounds: the owner node snapshots a protected sandbox each period it was busy and
 # publishes the checkpoint, so a host loss resumes it from there. At most `rounds_at_once` rounds
 # run at once; a guest that used less than `busy_cpu_permille` thousandths of one CPU over a period
-# costs no round; a due round waits at most `start_deferral_secs` while starts run. Like
-# migration's, these settings have no defaults: a node that runs the rounds names all three. These
-# values are design goals, not measured.
+# costs no round; a due round waits at most `start_deferral_secs` while starts run. A node
+# names all three or none, and with none its rounds run by these values, which are design goals, not
+# measured.
 [replica]
 rounds_at_once = 2
 busy_cpu_permille = 10
