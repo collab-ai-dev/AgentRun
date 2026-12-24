@@ -4139,6 +4139,7 @@ components:
         state: {$ref: "#/components/schemas/EvacuationState"}
         started_at: {type: integer, format: int64}
         deadline_at: {type: integer, format: int64}
+        on_timeout: {$ref: "#/components/schemas/HandoffOnTimeout"}
         updated_at: {type: integer, format: int64}
         started: {type: integer, format: int64, minimum: 0}
         remaining:
@@ -4219,6 +4220,7 @@ components:
       properties:
         node_id: {$ref: "#/components/schemas/NodeId"}
         deadline_secs: {type: integer, format: int64, minimum: 1, maximum: 604800}
+        on_timeout: {$ref: "#/components/schemas/HandoffOnTimeout"}
     EvacuationStart:
       type: object
       additionalProperties: false
@@ -4227,6 +4229,7 @@ components:
         node_id: {$ref: "#/components/schemas/NodeId"}
         instance_uid: {$ref: "#/components/schemas/InstanceUid"}
         deadline_at: {type: integer, format: int64}
+        on_timeout: {$ref: "#/components/schemas/HandoffOnTimeout"}
     EvacuationState: {type: string, enum: [running, completed, incomplete, cancelled]}
     ExecReadiness:
       type: object

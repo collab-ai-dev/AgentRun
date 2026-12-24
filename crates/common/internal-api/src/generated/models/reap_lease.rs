@@ -7,9 +7,6 @@ use serde::{Deserialize, Serialize};
 pub struct ReapLease {
     #[serde(rename = "cell_id")]
     pub cell_id: String,
-    /// Whether the tenure is the caller's. The rest of the answer is of whoever holds it.
-    #[serde(rename = "granted")]
-    pub granted: bool,
     #[serde(rename = "holder")]
     pub holder: String,
     #[serde(rename = "fence")]
@@ -23,7 +20,6 @@ pub struct ReapLease {
 impl ReapLease {
     pub fn new(
         cell_id: String,
-        granted: bool,
         holder: String,
         fence: u64,
         lease_until: i64,
@@ -31,7 +27,6 @@ impl ReapLease {
     ) -> ReapLease {
         ReapLease {
             cell_id,
-            granted,
             holder,
             fence,
             lease_until,

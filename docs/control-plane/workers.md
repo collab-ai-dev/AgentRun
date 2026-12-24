@@ -143,22 +143,31 @@ is stopped everywhere.
 
 ### Evacuation sweep
 
-For each running evacuation, with the node's complete and fresh roster and its drain flag:
+What is on its way is read from the store (the open migrations, and the unfinished handoffs, every page of both) and from the
+node's roster, never from the memory of the process: a new tenure holder goes on where the last one stopped. For each running
+evacuation, eight nodes at a time, with the node's complete and fresh roster and its drain flag:
 
 1. A row whose incarnation is not the node's admitted one ends `cancelled`.
 
-2. With no complete, fresh look at the node, nothing starts; a row past its deadline ends `incomplete`.
+2. A draining node that holds nothing but idle warm stock ends the row `completed`, also as its deadline passes, unless an
+unfinished handoff left there: the node still serves its checkpoint. A page of handoffs that was not read counts as one.
 
-3. A node that shows open admission has nothing started.
+3. A row past its deadline ends `incomplete`, and names each sandbox that is left: with the reason its last move failed for, else `deadline`.
 
-4. A draining node that holds nothing but idle warm stock ends the row `completed`, unless a peer handoff sourced there is unfinished.
+4. With no complete, fresh look at the node, or with its open migrations unread, nothing starts.
 
-5. Each sandbox has one rule by state: running or paused is moved; pausing or archiving is in flight; another operation waits; quarantined is a failure with no call; idle stock
+5. A node that shows open admission has nothing started, and the row says since when, until the admission is closed again.
+
+6. Each sandbox has one rule by state: running or paused is moved; pausing or archiving is in flight; another operation waits; quarantined is a failure with no call; idle stock
 stays.
 
-6. A sandbox's last migration is read before it is asked again; a final reason (unmovable, ended, aborted, deadline) is not tried again.
+7. A move that failed for a final reason (unmovable, ended, aborted, deadline, and not converging where the evacuation asks for
+`abort`) is not tried again; another is tried again after a pause that doubles from 60 s to 600 s. The row keeps one failure for
+each sandbox, the last.
 
-7. At most 16 migrations of the node are in flight; the rest start in ID order, each request's idempotency key naming the incarnation, the sandbox and the 60 s window.
+8. At most 16 sandboxes of the node are on their way; the rest start in ID order, each request's idempotency key naming the incarnation, the sandbox and the 60 s window.
+
+The row is written when it changes, and else every 30 s as a sign of life.
 
 The row only goes forward: the store takes no look older than the one it holds, never lowers the count of migrations
 started, and refuses a write to a row that ended.

@@ -1000,6 +1000,7 @@ async fn start_evacuation(Axum(s): Axum<State>, body: Received) -> Response {
                 deadline_at: now.saturating_add(
                     i64::try_from(request.deadline_secs.saturating_mul(1_000)).unwrap_or(i64::MAX),
                 ),
+                on_timeout: request.on_timeout,
             };
             let (_, evacuation) = s
                 .store

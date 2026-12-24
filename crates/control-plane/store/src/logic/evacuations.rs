@@ -84,6 +84,7 @@ pub fn start(tx: &mut dyn Tx, request: &EvacuationStart) -> Result<Evacuation> {
         failures: Vec::new(),
         failures_dropped: 0,
         admission_open_since: None,
+        on_timeout: request.on_timeout,
     };
     if existing.is_some() {
         tx.update(&row_of(&e)?)?;

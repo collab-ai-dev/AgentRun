@@ -123,7 +123,7 @@ rounds end at `rounds` or `rounds_secs`.
 
 5. Rounds that do not converge: with `on_timeout: abort`, the source gives every round back before
 any stop and reports `not_converging`, `running_on_source`. With `force_complete`, the guest stops
-all the same. The evacuation sweep asks for `force_complete`.
+all the same. The evacuation sweep asks for `force_complete`, unless the evacuation's caller said `abort`.
 
 6. A round that fails gives every round back, so the stop captures every page.
 
@@ -292,7 +292,8 @@ paused plan on a sandbox that is neither `paused` nor `archiving`.
 ## Evacuation
 
 An evacuation moves every sandbox off one node instance. The operator closes the node's admission
-with the operator drain, then calls `POST /internal/v1/evacuations` with the node and a deadline.
+with the operator drain, then calls `POST /internal/v1/evacuations` with the node, a deadline and,
+where a guest that writes faster than it is copied shall rather stay than be stopped for longer, `on_timeout: abort`.
 
 1. The API server refuses the call unless it has migration settings, knows the node, and sees it
 drained by its operator. It writes the evacuation row for the instance it holds and answers `202`.
@@ -305,17 +306,20 @@ stream: its roster, which must be complete and fresh, and its drain progress (`o
 `pausing` or `archiving` is in flight; one in another operation waits; `quarantined` is a failure
 with no call; idle warm stock stays.
 
-4. It keeps at most 16 migrations of the node in flight and starts the rest in ID order, each with
+4. It keeps at most 16 sandboxes of the node on their way, counted from the store's open
+migrations and the roster, and starts the rest in ID order, each with
 `source_node_id` set and the idempotency key of [contracts/identity.md](../contracts/identity.md#operations) (the instance, the
 sandbox and a 60 s window).
 
-5. A failed migration goes into the row with its reason (at most 1,024, with a count of those
-dropped). A final reason (unmovable, ended, aborted, deadline) is not tried again; another is
-tried again after 60 s.
+5. A failed migration goes into the row with its reason: one entry for each sandbox, the last (at
+most 1,024, with a count of those dropped). A final reason (unmovable, ended, aborted, deadline, and
+not converging under `abort`) is not tried again; another is tried again after a pause that doubles
+from 60 s to 600 s.
 
 6. The row ends `completed` when the node holds only idle warm stock and reports its drain `empty`,
-which needs no live placement offer and no unfinished peer handoff sourced at the node;
-`incomplete` when every sandbox left failed for good, or at the deadline; `cancelled` when the
+which needs no live placement offer and no unfinished peer handoff sourced at the node, whatever the
+time; `incomplete` when every sandbox left failed for good, or at the deadline, when each sandbox
+left is named with its reason; `cancelled` when the
 node is no longer the instance the row names or the operator cancels it.
 
 ## Transition table

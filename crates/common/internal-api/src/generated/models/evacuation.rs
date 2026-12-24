@@ -16,6 +16,8 @@ pub struct Evacuation {
     pub started_at: i64,
     #[serde(rename = "deadline_at")]
     pub deadline_at: i64,
+    #[serde(rename = "on_timeout", skip_serializing_if = "Option::is_none")]
+    pub on_timeout: Option<models::HandoffOnTimeout>,
     #[serde(rename = "updated_at")]
     pub updated_at: i64,
     #[serde(rename = "started")]
@@ -56,6 +58,7 @@ impl Evacuation {
             state,
             started_at,
             deadline_at,
+            on_timeout: None,
             updated_at,
             started,
             remaining,

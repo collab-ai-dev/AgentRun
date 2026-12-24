@@ -1532,7 +1532,7 @@ async fn an_evacuation_runs_until_its_sweep_ends_it() {
     let h = Harness::new();
     let a = node("node-a", 1);
     register(&h, &a, "tagaaaaa").await;
-    let start = json!({"node_id": "node-a", "instance_uid": a.instance_uid.to_string(), "deadline_at": START_MS + 60_000});
+    let start = json!({"node_id": "node-a", "instance_uid": a.instance_uid.to_string(), "deadline_at": START_MS + 60_000, "on_timeout": "abort"});
     let started = h
         .post("/internal/v1/node-evacuations", API, start.clone())
         .await;
@@ -1556,7 +1556,12 @@ async fn an_evacuation_runs_until_its_sweep_ends_it() {
             progress.clone(),
         )
         .await;
-    assert_eq!(moved.expect(200)["started"], 3);
+    let moved = moved.expect(200);
+    assert_eq!(
+        (&moved["started"], &moved["on_timeout"]),
+        (&json!(3), &json!("abort")),
+        "the sweep's progress leaves what the operator asked for"
+    );
     h.post(
         "/internal/v1/node-evacuations/node-a:progress",
         API,

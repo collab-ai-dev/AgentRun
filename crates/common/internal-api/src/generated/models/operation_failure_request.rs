@@ -8,15 +8,10 @@ use serde::{Deserialize, Serialize};
 pub struct OperationFailureRequest {
     #[serde(rename = "error")]
     pub error: models::InternalError,
-    #[serde(rename = "caller", skip_serializing_if = "Option::is_none")]
-    pub caller: Option<models::NodeInstanceKey>,
 }
 
 impl OperationFailureRequest {
     pub fn new(error: models::InternalError) -> OperationFailureRequest {
-        OperationFailureRequest {
-            error,
-            caller: None,
-        }
+        OperationFailureRequest { error }
     }
 }

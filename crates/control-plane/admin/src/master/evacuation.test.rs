@@ -1,4 +1,7 @@
-use agentrun_internal_api::models::{MigrationError, MigrationView};
+use agentrun_internal_api::models::{
+    CoordinatorPlan, HandoffRecovery, InternalOperationView, MigrationError, MigrationView,
+    NodeInstanceKey,
+};
 
 use super::*;
 use crate::clock::Clock;
@@ -6,10 +9,14 @@ use crate::testkit::{Rig, node_record, sandbox, sid, view};
 
 const NOW: i64 = 1_000_000;
 
+fn uuid(n: u128) -> Uuid {
+    Uuid::from_bytes(n.to_be_bytes())
+}
+
 fn row(deadline_at: i64) -> Evacuation {
     Evacuation {
         node_id: "n1".to_owned(),
-        instance_uid: agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1)),
+        instance_uid: uuid(1),
         state: EvacuationState::Running,
         deadline_at,
         ..Evacuation::default()
@@ -23,95 +30,101 @@ fn node(drain: Drain, roster: Vec<RosterSandbox>) -> NodeView {
     v
 }
 
-fn me() -> Option<agentrun_identity::Uuid> {
-    Some(agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1)))
+fn held(id: &str, state: RosterState) -> RosterSandbox {
+    sandbox(id, "t", state, None)
+}
+
+fn failure(id: &str, reason: MigrationReason, at: i64) -> EvacuationFailure {
+    EvacuationFailure {
+        sandbox_id: id.to_owned(),
+        reason,
+        at,
+        ..EvacuationFailure::default()
+    }
+}
+
+/// Nothing is on its way, and everything was read.
+fn none() -> Moves {
+    Moves {
+        is_complete: true,
+        ..Moves::default()
+    }
+}
+
+fn decided(row: &Evacuation, view: Option<&NodeView>, moves: &Moves) -> Decision {
+    decide(Look {
+        row,
+        admitted: Some(uuid(1)),
+        view,
+        moves,
+        now_ms: NOW,
+    })
+}
+
+fn started(decision: Decision) -> Vec<String> {
+    match decision {
+        Decision::Observe { start, .. } => start,
+        other => panic!("not observed: {other:?}"),
+    }
 }
 
 #[test]
 fn another_incarnation_cancels_the_row() {
-    let d = decide(
-        &row(NOW + 1),
-        Some(agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(2))),
-        None,
-        &Migrations::default(),
-        false,
-        NOW,
-    );
-    assert_eq!(d, Decision::End(EvacuationState::Cancelled));
+    let decision = decide(Look {
+        row: &row(NOW + 1),
+        admitted: Some(uuid(2)),
+        view: None,
+        moves: &none(),
+        now_ms: NOW,
+    });
+    assert_eq!(decision, Decision::End(EvacuationState::Cancelled, vec![]));
 }
 
 #[test]
 fn no_fresh_look_starts_nothing_until_the_deadline() {
+    assert_eq!(decided(&row(NOW + 1), None, &none()), Decision::Nothing);
     assert_eq!(
-        decide(
-            &row(NOW + 1),
-            me(),
-            None,
-            &Migrations::default(),
-            false,
-            NOW
-        ),
-        Decision::Nothing
-    );
-    assert_eq!(
-        decide(&row(NOW), me(), None, &Migrations::default(), false, NOW),
-        Decision::End(EvacuationState::Incomplete)
+        decided(&row(NOW), None, &none()),
+        Decision::End(EvacuationState::Incomplete, vec![])
     );
 }
 
 #[test]
-fn open_admission_starts_nothing_and_is_recorded() {
-    let v = node(
-        Drain::Open,
-        vec![sandbox("a", "t", RosterState::Running, None)],
-    );
-    let Decision::Observe {
-        start,
-        admission_open_since,
-        ..
-    } = decide(
-        &row(NOW + 1),
-        me(),
-        Some(&v),
-        &Migrations::default(),
-        false,
-        NOW,
-    )
-    else {
-        panic!("observed");
+fn open_admission_starts_nothing_and_is_recorded_until_it_closes() {
+    let mut v = node(Drain::Open, vec![held("a", RosterState::Running)]);
+    let since = |row: &Evacuation, v: &NodeView| match decided(row, Some(v), &none()) {
+        Decision::Observe {
+            start,
+            admission_open_since,
+            ..
+        } => (start.len(), admission_open_since),
+        other => panic!("not observed: {other:?}"),
     };
-    assert!(start.is_empty());
-    assert_eq!(admission_open_since, Some(NOW));
+    let mut r = row(NOW + 1);
+    assert_eq!(since(&r, &v), (0, Some(NOW)));
+    r.admission_open_since = Some(NOW - 9);
+    assert_eq!(since(&r, &v), (0, Some(NOW - 9)));
+    v.drain = Drain::Draining;
+    assert_eq!(since(&r, &v), (1, None), "the operator drained it again");
 }
 
 #[test]
 fn a_drained_node_with_only_warm_stock_completes_unless_a_handoff_is_open() {
-    let v = node(
-        Drain::Empty,
-        vec![sandbox("w", "t", RosterState::Warm, None)],
-    );
+    let v = node(Drain::Empty, vec![held("w", RosterState::Warm)]);
+    let completed = Decision::End(EvacuationState::Completed, vec![]);
+    assert_eq!(decided(&row(NOW + 1), Some(&v), &none()), completed);
+    // Its last sandbox left as its time ran out: it is empty all the same.
+    assert_eq!(decided(&row(NOW), Some(&v), &none()), completed);
+    let serves = Moves {
+        handoff_open: true,
+        ..none()
+    };
+    assert!(started(decided(&row(NOW + 1), Some(&v), &serves)).is_empty());
     assert_eq!(
-        decide(
-            &row(NOW + 1),
-            me(),
-            Some(&v),
-            &Migrations::default(),
-            false,
-            NOW
-        ),
-        Decision::End(EvacuationState::Completed)
+        decided(&row(NOW), Some(&v), &serves),
+        Decision::End(EvacuationState::Incomplete, vec![]),
+        "its checkpoints are still read there"
     );
-    assert!(matches!(
-        decide(
-            &row(NOW + 1),
-            me(),
-            Some(&v),
-            &Migrations::default(),
-            true,
-            NOW
-        ),
-        Decision::Observe { .. }
-    ));
 }
 
 #[test]
@@ -119,12 +132,12 @@ fn each_state_has_one_rule() {
     let v = node(
         Drain::Draining,
         vec![
-            sandbox("b-run", "t", RosterState::Running, None),
-            sandbox("a-paused", "t", RosterState::Paused, None),
-            sandbox("c-pausing", "t", RosterState::Pausing, None),
-            sandbox("d-quarantined", "t", RosterState::Quarantined, None),
-            sandbox("e-forking", "t", RosterState::Forking, None),
-            sandbox("f-warm", "t", RosterState::Warm, None),
+            held("b-run", RosterState::Running),
+            held("a-paused", RosterState::Paused),
+            held("c-pausing", RosterState::Pausing),
+            held("d-quarantined", RosterState::Quarantined),
+            held("e-forking", RosterState::Forking),
+            held("f-warm", RosterState::Warm),
         ],
     );
     let Decision::Observe {
@@ -132,201 +145,352 @@ fn each_state_has_one_rule() {
         remaining,
         failures,
         ..
-    } = decide(
-        &row(NOW + 1),
-        me(),
-        Some(&v),
-        &Migrations::default(),
-        false,
-        NOW,
-    )
+    } = decided(&row(NOW + 1), Some(&v), &none())
     else {
         panic!("observed");
     };
-    assert_eq!(
-        start,
-        vec!["a-paused".to_owned(), "b-run".to_owned()],
-        "moved in ID order"
-    );
+    assert_eq!(start, ["a-paused", "b-run"], "moved in ID order");
     assert_eq!(remaining, 5);
     assert_eq!(failures.len(), 1);
     assert_eq!(failures[0].reason, MigrationReason::Unmovable);
+    assert_eq!(failures[0].state, NodeSandboxLifecycle::Quarantined);
 }
 
 #[test]
-fn final_failures_are_not_tried_again_and_others_wait_a_minute() {
+fn final_failures_are_not_tried_again_and_others_wait_longer_each_time() {
     let mut r = row(NOW + 1);
     r.failures = vec![
-        EvacuationFailure {
-            sandbox_id: "a".to_owned(),
-            reason: MigrationReason::Aborted,
-            at: NOW,
-            ..EvacuationFailure::default()
-        },
-        EvacuationFailure {
-            sandbox_id: "b".to_owned(),
-            reason: MigrationReason::NoTarget,
-            at: NOW - 1_000,
-            ..EvacuationFailure::default()
-        },
-        EvacuationFailure {
-            sandbox_id: "c".to_owned(),
-            reason: MigrationReason::NoTarget,
-            at: NOW - 61_000,
-            ..EvacuationFailure::default()
-        },
+        failure("a", MigrationReason::Aborted, NOW),
+        failure("b", MigrationReason::NoTarget, NOW - 59_000),
+        failure("c", MigrationReason::NoTarget, NOW - 61_000),
+        failure("d", MigrationReason::NoTarget, NOW - 61_000),
+        failure("e", MigrationReason::NoTarget, NOW - 601_000),
     ];
-    let m = Migrations::of_row(&r, NOW);
-    let v = node(
-        Drain::Draining,
-        vec![
-            sandbox("a", "t", RosterState::Running, None),
-            sandbox("b", "t", RosterState::Running, None),
-            sandbox("c", "t", RosterState::Running, None),
-        ],
+    let mut remembered = Remembered::default();
+    remembered
+        .tries
+        .extend([("d".to_owned(), 2), ("e".to_owned(), 99)]);
+    let mut moves = remembered.judge(&r, NOW);
+    moves.is_complete = true;
+    let roster = ["a", "b", "c", "d", "e"].map(|id| held(id, RosterState::Running));
+    let v = node(Drain::Draining, roster.to_vec());
+    assert_eq!(started(decided(&r, Some(&v), &moves)), ["c", "e"]);
+    assert_eq!(
+        [1, 2, 3, 4, 5, 40].map(pause_ms),
+        [60_000, 120_000, 240_000, 480_000, 600_000, 600_000]
     );
-    let Decision::Observe { start, .. } = decide(&r, me(), Some(&v), &m, false, NOW) else {
-        panic!("observed");
-    };
-    assert_eq!(start, vec!["c".to_owned()]);
+}
+
+#[test]
+fn a_guest_that_does_not_converge_is_stopped_unless_the_operator_said_otherwise() {
+    let r = row(NOW + 1);
+    assert_eq!(on_timeout(&r), HandoffOnTimeout::ForceComplete);
+    let reason = MigrationReason::NotConverging;
+    assert!(!final_reason(reason, HandoffOnTimeout::ForceComplete));
+    // It would be copied again and again, and never leave.
+    assert!(final_reason(reason, HandoffOnTimeout::Abort));
 }
 
 #[test]
 fn every_sandbox_failed_for_good_ends_incomplete() {
     let mut r = row(NOW + 1);
-    r.failures = vec![EvacuationFailure {
-        sandbox_id: "a".to_owned(),
-        reason: MigrationReason::Unmovable,
-        at: NOW,
-        ..EvacuationFailure::default()
-    }];
-    let v = node(
-        Drain::Draining,
-        vec![sandbox("a", "t", RosterState::Running, None)],
-    );
-    let m = Migrations::of_row(&r, NOW);
+    r.failures = vec![failure("a", MigrationReason::Unmovable, NOW)];
+    let v = node(Drain::Draining, vec![held("a", RosterState::Running)]);
+    let moves = Remembered::default().judge(&r, NOW);
     assert_eq!(
-        decide(&r, me(), Some(&v), &m, false, NOW),
-        Decision::End(EvacuationState::Incomplete)
+        decided(&r, Some(&v), &moves),
+        Decision::End(EvacuationState::Incomplete, vec![])
     );
 }
 
 #[test]
-fn at_most_sixteen_are_in_flight() {
-    let roster: Vec<RosterSandbox> = (0..20)
-        .map(|i| sandbox(&format!("s{i:02}"), "t", RosterState::Running, None))
+fn at_most_sixteen_are_on_their_way() {
+    let mut roster: Vec<RosterSandbox> = (0..20)
+        .map(|i| held(&format!("s{i:02}"), RosterState::Running))
         .collect();
+    // Two that somebody else stops, and one whose move is open.
+    roster[18].state = RosterState::Pausing;
+    roster[19].state = RosterState::Archiving;
     let v = node(Drain::Draining, roster);
-    let m = Migrations {
-        in_flight: (0..4).map(|i| format!("s{i:02}")).collect(),
-        ..Migrations::default()
-    };
-    let Decision::Observe { start, .. } = decide(&row(NOW + 1), me(), Some(&v), &m, false, NOW)
-    else {
-        panic!("observed");
-    };
-    assert_eq!(start.len(), 12);
+    let mut moves = none();
+    moves.in_flight = (0..4).map(|i| format!("s{i:02}")).collect();
+    let start = started(decided(&row(NOW + 1), Some(&v), &moves));
+    assert_eq!(start.len(), 10);
     assert_eq!(start[0], "s04");
+    // Which moves are open is not known: none more is started.
+    moves.is_complete = false;
+    assert!(started(decided(&row(NOW + 1), Some(&v), &moves)).is_empty());
+}
+
+#[test]
+fn the_deadline_names_what_is_left() {
+    let mut r = row(NOW);
+    r.failures = vec![failure("b", MigrationReason::NoTarget, NOW - 9)];
+    let v = node(
+        Drain::Draining,
+        vec![
+            held("a", RosterState::Running),
+            held("b", RosterState::Running),
+            held("c", RosterState::Pausing),
+            held("d", RosterState::Quarantined),
+            held("w", RosterState::Warm),
+        ],
+    );
+    let mut moves = Remembered::default().judge(&r, NOW);
+    moves.is_complete = true;
+    let Decision::End(EvacuationState::Incomplete, left) = decided(&r, Some(&v), &moves) else {
+        panic!("ended");
+    };
+    let mut named: Vec<_> = left
+        .iter()
+        .map(|f| (f.sandbox_id.as_str(), f.reason, f.state))
+        .collect();
+    named.sort_by_key(|(id, ..)| *id);
+    use NodeSandboxLifecycle::{Pausing, Quarantined, Running};
+    assert_eq!(
+        named,
+        [
+            ("a", MigrationReason::Deadline, Running),
+            ("c", MigrationReason::Deadline, Pausing),
+            ("d", MigrationReason::Unmovable, Quarantined),
+        ],
+        "the reason of the other is on the row already"
+    );
+}
+
+#[test]
+fn a_row_holds_one_failure_for_each_sandbox_and_counts_the_rest() {
+    let mut r = row(NOW);
+    for at in 0..5 {
+        (r.failures, r.failures_dropped) =
+            with_failures(&r, vec![failure("a", MigrationReason::NoTarget, at)]);
+    }
+    assert_eq!(r.failures, [failure("a", MigrationReason::NoTarget, 4)]);
+    let many = (0..2_000).map(|n| failure(&format!("s{n}"), MigrationReason::Deadline, NOW));
+    let (all, dropped) = with_failures(&r, many.collect());
+    assert_eq!((all.len(), dropped), (MAX_FAILURES, 977));
+}
+
+/// A worker that evacuates one node of `n` running sandboxes.
+struct Sweep {
+    rig: Rig,
+    memory: EvacuationMemory,
+    registry: Registry,
+}
+
+impl Sweep {
+    async fn of(n: u128) -> Self {
+        let rig = Rig::new();
+        let now = rig.clock.now_ms();
+        rig.store.state.lock().evacuations = vec![row(now + 600_000)];
+        let mut v = view("n1", 1, now);
+        v.drain = Drain::Draining;
+        let running = |i| sandbox(&sid("tenant01", i), "tenant01", RosterState::Running, None);
+        v.roster = Some((1..=n).map(running).collect());
+        rig.facts.state.lock().views = vec![v];
+        Sweep {
+            rig,
+            memory: EvacuationMemory::default(),
+            registry: Registry::from_records(vec![node_record("n1", 1, true)]),
+        }
+    }
+
+    /// One round; the store then holds the operations of the moves it started, and its row says
+    /// what the round recorded.
+    async fn round(&mut self) -> usize {
+        let held = self.rig.hold().await;
+        let started = run(
+            &self.rig.ctx,
+            &self.rig.api,
+            &self.registry,
+            &mut self.memory,
+            held,
+        )
+        .await
+        .unwrap();
+        let api = self.rig.api.state.lock();
+        let mut store = self.rig.store.state.lock();
+        for m in api.migrations.values() {
+            store.operations.insert(
+                m.migration_id,
+                InternalOperationView {
+                    operation_id: m.migration_id,
+                    kind: OperationKind::Migrate,
+                    status: m.status,
+                    sandbox_id: Some(m.sandbox_id.clone()),
+                    coordinator_plan: Some(CoordinatorPlan {
+                        source_node: Some(NodeInstanceKey {
+                            node_id: "n1".to_owned(),
+                            instance_uid: uuid(1),
+                        }),
+                        ..CoordinatorPlan::default()
+                    }),
+                    ..InternalOperationView::default()
+                },
+            );
+        }
+        if let Some((_, last)) = store.progress.last().cloned() {
+            let row = &mut store.evacuations[0];
+            row.state = last.state;
+            row.started = last.started;
+            row.remaining = last.remaining;
+            row.failures = last.failures;
+            row.admission_open_since = last.admission_open_since;
+        }
+        started
+    }
+
+    /// The `n`th move this worker started ends.
+    fn ends(&self, n: u128, reason: Option<MigrationReason>) {
+        let id = uuid(1_000 + n);
+        let mut api = self.rig.api.state.lock();
+        let sandbox_id = api.migrations[&id].sandbox_id.clone();
+        let status = match reason {
+            Some(_) => OperationStatus::Failed,
+            None => OperationStatus::Completed,
+        };
+        let ended = MigrationView {
+            migration_id: id,
+            sandbox_id,
+            status,
+            error: reason.map(|reason| MigrationError {
+                reason,
+                ..MigrationError::default()
+            }),
+            ..MigrationView::default()
+        };
+        api.migrations.insert(id, ended);
+        let mut store = self.rig.store.state.lock();
+        store.operations.get_mut(&id).unwrap().status = status;
+    }
+
+    fn row(&self) -> Evacuation {
+        self.rig.store.state.lock().evacuations[0].clone()
+    }
+
+    fn writes(&self) -> usize {
+        self.rig.store.state.lock().progress.len()
+    }
+
+    /// Time passes, and the node goes on speaking.
+    fn wait(&self, ms: i64) {
+        self.rig.clock.advance(ms);
+        let now = self.rig.clock.now_ms();
+        let mut facts = self.rig.facts.state.lock();
+        facts.views[0].last_frame_ms = Some(now);
+        facts.views[0].report_ms = Some(now);
+    }
 }
 
 #[tokio::test]
-async fn the_sweep_starts_keyed_migrations_and_reads_them_before_asking_again() {
-    let rig = Rig::new();
-    let held = rig.hold().await;
-    let now = rig.clock.now_ms();
-    let mut r = row(now + 600_000);
-    r.started = 3;
-    rig.store.state.lock().evacuations = vec![r];
-    let a = sid("tenant01", 1);
-    let mut v = view("n1", 1, now);
-    v.drain = Drain::Draining;
-    v.roster = Some(vec![sandbox(&a, "tenant01", RosterState::Running, None)]);
-    rig.facts.state.lock().views = vec![v];
-    let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
-    let mut memory = EvacuationMemory::default();
-    assert_eq!(
-        run(&rig.ctx, &rig.api, &registry, &mut memory, held)
-            .await
-            .unwrap(),
-        1
-    );
-    let (request, key) = rig.api.state.lock().started[0].clone();
+async fn the_sweep_starts_keyed_moves_and_hears_how_they_end() {
+    let mut sweep = Sweep::of(1).await;
+    let now = sweep.rig.clock.now_ms();
+    sweep.rig.store.state.lock().evacuations[0].started = 3;
+    assert_eq!(sweep.round().await, 1);
+    let (request, key) = sweep.rig.api.state.lock().started[0].clone();
     assert_eq!(request.source_node_id.as_deref(), Some("n1"));
+    assert_eq!(request.on_timeout, Some(HandoffOnTimeout::ForceComplete));
     assert!(key.starts_with("evac-"));
     assert!(key.ends_with(&format!("-{}", now / 1000 / 60)));
-    let progress = rig.store.state.lock().progress[0].1.clone();
-    assert_eq!(progress.started, 4);
-    assert_eq!(progress.remaining, Some(1));
+    assert_eq!((sweep.row().started, sweep.row().remaining), (4, Some(1)));
 
-    // Still running: not asked again.
-    assert_eq!(
-        run(&rig.ctx, &rig.api, &registry, &mut memory, held)
-            .await
-            .unwrap(),
-        0
-    );
+    assert_eq!(sweep.round().await, 0, "it is on its way");
 
-    // Failed for good: recorded, and never asked again.
+    sweep.ends(1, Some(MigrationReason::Unmovable));
+    assert_eq!(sweep.round().await, 0);
+    let row = sweep.row();
+    assert_eq!(row.failures.len(), 1);
+    assert_eq!(row.failures[0].reason, MigrationReason::Unmovable);
+    assert_eq!(row.state, EvacuationState::Incomplete);
+}
+
+#[tokio::test]
+async fn a_new_holder_goes_on_where_the_last_one_stopped() {
+    let mut sweep = Sweep::of(20).await;
+    assert_eq!(sweep.round().await, MAX_IN_FLIGHT);
+    // Another process holds the tenure, past the window of the keys.
+    sweep.memory = EvacuationMemory::default();
+    sweep.wait(120_000);
+    assert_eq!(sweep.round().await, 0, "no seventeenth move");
+    assert!(sweep.row().failures.is_empty());
+    sweep.ends(1, None);
+    sweep.ends(2, Some(MigrationReason::NoTarget));
+    assert_eq!(sweep.round().await, 2, "as many as ended");
+    assert_eq!(sweep.row().failures.len(), 1);
+}
+
+#[tokio::test]
+async fn what_cannot_be_read_starts_nothing_and_completes_nothing() {
+    let mut sweep = Sweep::of(1).await;
+    let refuse = |sweep: &Sweep, what| {
+        sweep.rig.store.state.lock().unavailable = [what].into_iter().collect();
+    };
+    refuse(&sweep, "pending_operations");
+    assert_eq!(sweep.round().await, 0);
     {
-        let mut api = rig.api.state.lock();
-        let id = *api.migrations.keys().next().unwrap();
-        api.migrations.insert(
-            id,
-            MigrationView {
-                migration_id: id,
-                status: OperationStatus::Failed,
-                error: Some(MigrationError {
-                    reason: MigrationReason::Unmovable,
-                    ..MigrationError::default()
-                }),
-                ..MigrationView::default()
-            },
-        );
+        let mut facts = sweep.rig.facts.state.lock();
+        facts.views[0].drain = Drain::Empty;
+        facts.views[0].roster = Some(Vec::new());
     }
-    run(&rig.ctx, &rig.api, &registry, &mut memory, held)
-        .await
-        .unwrap();
-    let last = rig.store.state.lock().progress.last().unwrap().1.clone();
-    assert_eq!(last.failures.len(), 1);
-    assert_eq!(last.failures[0].reason, MigrationReason::Unmovable);
-    assert_eq!(last.state, EvacuationState::Incomplete);
-    assert_eq!(rig.api.state.lock().started.len(), 1);
+    refuse(&sweep, "handoffs");
+    sweep.round().await;
+    assert_eq!(sweep.row().state, EvacuationState::Running);
+    sweep.rig.store.state.lock().unavailable.clear();
+    sweep.round().await;
+    assert_eq!(sweep.row().state, EvacuationState::Completed);
+}
+
+#[tokio::test]
+async fn an_unfinished_handoff_on_a_later_page_keeps_the_row_open() {
+    let mut sweep = Sweep::of(0).await;
+    sweep.rig.facts.state.lock().views[0].drain = Drain::Empty;
+    let handoff = |n: u128| HandoffRecovery {
+        sandbox_id: sid("tenant01", n),
+        source: NodeInstanceKey {
+            node_id: format!("n{}", if n == 290 { 1 } else { 2 }),
+            instance_uid: uuid(if n == 290 { 1 } else { 2 }),
+        },
+        ..HandoffRecovery::default()
+    };
+    sweep.rig.store.state.lock().handoffs = (1..=300).map(handoff).collect();
+    sweep.round().await;
+    assert_eq!(sweep.row().state, EvacuationState::Running);
+    sweep.rig.store.state.lock().handoffs.clear();
+    sweep.round().await;
+    assert_eq!(sweep.row().state, EvacuationState::Completed);
+}
+
+#[tokio::test]
+async fn an_unchanged_row_is_written_as_a_sign_of_life() {
+    let mut sweep = Sweep::of(1).await;
+    sweep.round().await;
+    let first = sweep.writes();
+    for _ in 0..12 {
+        sweep.wait(5_000);
+        sweep.round().await;
+    }
+    assert_eq!(sweep.writes() - first, 2, "in a minute");
 }
 
 #[tokio::test]
 async fn an_evacuation_that_ends_records_what_its_last_look_saw_left() {
-    let rig = Rig::new();
-    let held = rig.hold().await;
-    let now = rig.clock.now_ms();
-    let mut r = row(now + 600_000);
-    r.remaining = Some(3);
-    rig.store.state.lock().evacuations = vec![r];
-    let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
-    let mut memory = EvacuationMemory::default();
-    let mut v = view("n1", 1, now);
-    v.drain = Drain::Empty;
-    v.roster = Some(Vec::new());
-    rig.facts.state.lock().views = vec![v];
-    run(&rig.ctx, &rig.api, &registry, &mut memory, held)
-        .await
-        .unwrap();
-    let last = rig.store.state.lock().progress.last().unwrap().1.clone();
-    assert_eq!(last.state, EvacuationState::Completed);
-    assert_eq!(
-        last.remaining,
-        Some(0),
-        "nothing is left of the 3 last seen"
-    );
+    let mut sweep = Sweep::of(0).await;
+    let now = sweep.rig.clock.now_ms();
+    sweep.rig.store.state.lock().evacuations[0].remaining = Some(3);
+    sweep.rig.facts.state.lock().views[0].drain = Drain::Empty;
+    sweep.round().await;
+    let row = sweep.row();
+    assert_eq!(row.state, EvacuationState::Completed);
+    assert_eq!(row.remaining, Some(0), "nothing is left of the 3 last seen");
 
     // With no look at the node, the row keeps what was last seen.
-    let mut late = row(now);
+    let mut late = crate::master::evacuation::tests::row(now);
     late.remaining = Some(3);
-    rig.store.state.lock().evacuations = vec![late];
-    rig.facts.state.lock().views = Vec::new();
-    run(&rig.ctx, &rig.api, &registry, &mut memory, held)
-        .await
-        .unwrap();
-    let last = rig.store.state.lock().progress.last().unwrap().1.clone();
-    assert_eq!(last.state, EvacuationState::Incomplete);
-    assert_eq!(last.remaining, Some(3));
+    sweep.rig.store.state.lock().evacuations = vec![late];
+    sweep.rig.facts.state.lock().views = Vec::new();
+    sweep.round().await;
+    let row = sweep.row();
+    assert_eq!(row.state, EvacuationState::Incomplete);
+    assert_eq!(row.remaining, Some(3));
 }
