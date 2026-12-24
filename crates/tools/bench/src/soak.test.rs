@@ -41,6 +41,23 @@ fn a_rise_that_ends_with_the_warm_up_is_none() {
     );
 }
 
+/// What ended is kept for a quarter of an hour, so the memory of a sound cell rises that long. The
+/// warm-up of a run may be shorter; a leak is one that goes on.
+#[test]
+fn memory_that_rises_until_the_first_ends_are_let_go_holds() {
+    let run = |leak: f64, until: f64| {
+        let mut series = Series::default();
+        for i in 0..=(until as u32 / 10) {
+            let at = f64::from(i) * 10.0;
+            series.push(at, 280e6 + at.min(900.0) * 200e3 + at * leak);
+        }
+        judge(&series, Rule::Share(0.02), 100.0).verdict
+    };
+    assert_eq!(run(0.0, 1_800.0), Verdict::Holds);
+    assert_eq!(run(600e3, 1_800.0), Verdict::Grows);
+    assert_eq!(run(0.0, 1_500.0), Verdict::TooShort);
+}
+
 #[test]
 fn a_count_that_breathes_holds_and_one_that_steps_up_grows() {
     let (mut breathes, mut steps) = (Series::default(), Series::default());
@@ -98,7 +115,7 @@ fn an_outlier_and_a_short_run_claim_nothing() {
 fn a_size_that_appears_late_was_zero_before() {
     let mut sizes = Sizes::default();
     for i in 0..40 {
-        let at = f64::from(i) * 20.0;
+        let at = f64::from(i) * 60.0;
         sizes.sample(at, "memory", Rule::Share(0.02), 100.0);
         if i >= 10 {
             sizes.sample(at, "streams", Rule::Count(0.0), f64::from(i - 9));
@@ -136,7 +153,8 @@ fn only_what_counts_something_is_a_size() {
     let scrape = crate::levels::metrics::parse(
         "agentrun_sandboxes{state=\"running\"} 3\nagentrun_creates_total 900\n\
          agentrun_wait_seconds_bucket{le=\"1\"} 4\nagentrun_wait_seconds_count 4\n\
-         agentrun_oldest_seconds 12\nagentrun_store_epoch 7\n",
+         agentrun_oldest_seconds 12\nagentrun_store_epoch 7\n\
+         agentrun_sandbox_memory_bytes{sandbox_id=\"a\",tenant_id=\"b\"} 9\n",
     );
     let sizes: Vec<(String, f64)> = counts_of(&scrape).collect();
     assert_eq!(

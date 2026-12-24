@@ -22,7 +22,8 @@
 //! | `AGENTRUN_CHURN_REPORT` | The report's file |
 //! | `AGENTRUN_CHURN_LEAK_BYTES` | A defect: this much stays for each create |
 //!
-//! The whole cell and its load are one process here, so the memory is that of all of them.
+//! The whole cell and its load are one process here, so the memory is that of all of them. It is
+//! judged from 16 minutes on, so a run under 27 says nothing of it.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -168,6 +169,9 @@ pub fn churn() -> Outcome {
     let mut restarts = Vec::new();
     while began.elapsed() < Duration::from_secs(plan.secs) {
         std::thread::sleep(every);
+        cell.nodes
+            .iter()
+            .for_each(|node| node.forget_ended_guests());
         for (name, (rule, value)) in sizes_now(&cell, &plan)? {
             sizes.sample(began.elapsed().as_secs_f64(), &name, rule, value);
         }

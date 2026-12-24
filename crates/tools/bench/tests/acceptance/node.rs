@@ -1291,6 +1291,13 @@ impl Node {
     pub fn live_vmms(&self) -> usize {
         self.host.live().len()
     }
+
+    /// Lets the stand-in guests of ended VMs go: a run of many lives would keep each of them.
+    pub fn forget_ended_guests(&self) {
+        if let Host::Sim(host) = &self.host {
+            self.workload.forget_ended(|| host.live());
+        }
+    }
 }
 
 impl Drop for Node {

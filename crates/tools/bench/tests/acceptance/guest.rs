@@ -186,6 +186,22 @@ impl HostWorkload {
     }
 }
 
+impl HostWorkload {
+    /// Lets go of every guest whose VM is not among `live`, as its memory goes with it. `live` is
+    /// asked once no guest can be added, so it names the VM of each guest that is there.
+    pub fn forget_ended(&self, live: impl FnOnce() -> Vec<BackendId>) {
+        let mut agents = self.agents.lock();
+        let live = live();
+        let ended = agents.extract_if(|vm, _| !live.contains(vm));
+        for (_, agent) in ended {
+            // The agent waits for the daemon's end, which nothing else brings.
+            if let Some((_, stand_in)) = &agent.platform().daemon.lock().started {
+                let _ = stand_in.signal(Signal::Kill);
+            }
+        }
+    }
+}
+
 impl GuestWorkload for HostWorkload {
     fn serve_agent(&self, vm: BackendId, stream: UnixStream) {
         let Ok(agent) = self.agent(vm) else {

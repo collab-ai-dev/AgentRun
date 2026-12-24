@@ -88,12 +88,20 @@ pub enum Verdict {
 /// The fewest samples a line is drawn through.
 pub const FEWEST_POINTS: usize = 6;
 
-/// The judged part that memory needs. An allocator, a database's cache and a table of what ended
-/// lately all fill for minutes after a load began, and a leak does not stop.
+/// When the memory of a steady load is judged from, whatever the warm-up. A scheduler keeps an
+/// operation for ten minutes after its end and a node its end for fifteen, so what they hold
+/// rises with every life until the first of them are let go. A leak goes on after that.
+pub const MEMORY_SETTLES_SECS: f64 = 960.0;
+
+/// The judged part that memory needs after it.
 pub const MEMORY_NEEDS_SECS: f64 = 600.0;
 
 /// Judges `series` under `rule`, from `from_secs` on.
 pub fn judge(series: &Series, rule: Rule, from_secs: f64) -> Slope {
+    let from_secs = match rule {
+        Rule::Share(_) => from_secs.max(MEMORY_SETTLES_SECS),
+        Rule::Count(_) | Rule::History => from_secs,
+    };
     let points = series.judged(from_secs);
     let line = line_through(&points);
     let (first, last) = (
@@ -231,7 +239,8 @@ pub fn rule_of(series: &str) -> Rule {
 }
 
 /// The gauges of a scrape that count something. A counter only rises and a histogram holds two,
-/// and a gauge in seconds, or of a version or a name, is no size.
+/// and a gauge in seconds, or of a version or a name, is no size. Nor is the gauge of one sandbox:
+/// it ends with it, and a series for each would make the report grow with every life.
 pub fn counts_of(scrape: &Scrape) -> impl Iterator<Item = (String, f64)> {
     const NO_SIZE: [&str; 12] = [
         "_total",
@@ -247,7 +256,10 @@ pub fn counts_of(scrape: &Scrape) -> impl Iterator<Item = (String, f64)> {
         "_version",
         "_ratio",
     ];
-    let counts = |series: &str| !NO_SIZE.iter().any(|end| family(series).ends_with(end));
+    let counts = |series: &str| {
+        !series.contains("sandbox_id=\"")
+            && !NO_SIZE.iter().any(|end| family(series).ends_with(end))
+    };
     (scrape.iter())
         .filter(move |(series, _)| counts(series))
         .map(|(series, value)| (series.clone(), *value))

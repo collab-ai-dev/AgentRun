@@ -432,8 +432,9 @@ collector prunes it is reported and not judged. Then the load ends, and within 1
 figures and `--duration-secs 3600` for what grows. It reads the sizes from the node's metrics, so memory, descriptors and network
 namespaces are read by whoever runs it on the host. Scenario `r1.churn` runs it against a simulated node.
 
-A run in the tests lasts half a minute: it finds a leak of a count, and says of memory that it is too short to judge. A soak is the same run
-made longer:
+A run in the tests lasts half a minute: it finds a leak of a count, and says of memory that it is too short to judge. Memory and descriptors are
+judged from 16 minutes on, since a scheduler keeps an operation for ten minutes after its end and a node its end for fifteen, and only if ten
+more follow. A soak is the same run made longer:
 
 ```sh
 AGENTRUN_CHURN_SECS=3600 AGENTRUN_CHURN_POPULATION=300 AGENTRUN_CHURN_REPORT=/tmp/churn.json \
