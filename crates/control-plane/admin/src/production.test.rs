@@ -2,16 +2,6 @@ use clap::Parser;
 
 use super::*;
 
-fn tokens() -> Tokens {
-    Tokens {
-        store: "s".to_owned(),
-        node_control: crate::keyring::NodeTokens::parse("node-a=node-a-control-token").unwrap(),
-        warm_controller: None,
-        migrator: None,
-        toolkit_seal: agentrun_internal_api::seal::SealKeys::default(),
-    }
-}
-
 #[test]
 fn an_https_store_needs_an_identity() {
     let flags = Flags::parse_from([
@@ -21,9 +11,9 @@ fn an_https_store_needs_an_identity() {
         "--store-url",
         "https://store:2671",
     ]);
-    assert!(check(&flags, &tokens()).is_err());
+    assert!(check(&flags).is_err());
     let flags = Flags::parse_from(["agentrun-admin", "--worker-id", "w"]);
-    assert!(check(&flags, &tokens()).is_ok());
+    assert!(check(&flags).is_ok());
 }
 
 #[test]
@@ -31,7 +21,7 @@ fn a_token_leaves_the_host_in_cleartext_only_by_name() {
     let checked = |flags: &[&str]| {
         let base = ["agentrun-admin", "--worker-id", "w"];
         let flags = Flags::parse_from(base.iter().chain(flags));
-        check(&flags, &tokens())
+        check(&flags)
     };
     let store = ["--store-url", "http://store:2671"];
     let api = ["--api-server-url", "http://api:8443"];
@@ -54,7 +44,7 @@ fn a_bad_redis_prefix_is_refused() {
         "--redis-key-prefix",
         "a b",
     ]);
-    assert!(check(&flags, &tokens()).is_err());
+    assert!(check(&flags).is_err());
 }
 
 #[test]

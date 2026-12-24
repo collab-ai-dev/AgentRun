@@ -69,6 +69,8 @@ pub struct Tenure {
     ttl: Duration,
     clock: Arc<dyn Clock>,
     held: Mutex<Option<Held>>,
+    /// When the store last answered a claim, by this process's monotonic clock.
+    answered: Mutex<Option<Duration>>,
     /// The fence of the held tenure, 0 while none is held, for who waits for its end.
     fence: watch::Sender<u64>,
 }
@@ -92,6 +94,7 @@ impl Tenure {
             ttl,
             clock,
             held: Mutex::new(None),
+            answered: Mutex::new(None),
             fence: watch::Sender::new(0),
         }
     }
@@ -115,6 +118,12 @@ impl Tenure {
         &self.holder
     }
 
+    /// Whether the store answered a claim within the last lease, whoever holds the tenure.
+    pub fn hears_the_store(&self) -> bool {
+        let answered = *self.answered.lock();
+        answered.is_some_and(|at| self.clock.monotonic().saturating_sub(at) <= self.ttl)
+    }
+
     /// Claims or renews the tenure; its only call is the claim.
     pub async fn claim<S: StoreApi>(&self, store: &S) -> Claim {
         let sent = self.clock.monotonic();
@@ -130,12 +139,13 @@ impl Tenure {
                 return Claim::Unanswered;
             }
         };
+        let answered = self.clock.monotonic();
+        *self.answered.lock() = Some(answered);
         let mut held = self.held.lock();
         if !lease.granted {
             self.keep(&mut held, None);
             return Claim::Elsewhere;
         }
-        let answered = self.clock.monotonic();
         let waited = i64::try_from(answered.saturating_sub(sent).as_millis()).unwrap_or(i64::MAX);
         let remaining = lease
             .lease_until

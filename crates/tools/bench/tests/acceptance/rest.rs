@@ -1393,9 +1393,10 @@ pub(crate) async fn published_snapshot(
 
 fn delayed_collector_delete() -> Outcome {
     use agentrun_cp_collector::{
-        CollectionSettings, Collector, HttpCaller, HttpNodes, HttpStore, Mode, NodeTokens,
-        RoundOutcome, SystemClock,
+        CollectionSettings, Collector, HttpCaller, HttpNodes, HttpStore, Mode, RoundOutcome,
+        SystemClock,
     };
+    use agentrun_secret_file::{NodeTokens, Token};
     use std::sync::Arc;
 
     let cell = cell(1, 1)?;
@@ -1415,7 +1416,8 @@ fn delayed_collector_delete() -> Outcome {
         settings.call_timeout(),
     ));
     let store_url = format!("http://{}", cell.store.address);
-    let store_token = "store-collector-token-0123456789".to_owned();
+    let store_token =
+        Token::parse("store-collector-token-0123456789").map_err(|e| e.to_string())?;
     let tokens = cell
         .nodes
         .iter()

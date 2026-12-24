@@ -106,6 +106,16 @@ pub enum QuotaFailure {
     Time,
 }
 
+/// How a second reading of the secret files ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "result")]
+pub enum Reload {
+    /// The worker uses what they hold now.
+    Taken,
+    /// One is refused, and the worker uses what it had.
+    Refused,
+}
+
 /// Something the warm controller did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "action")]
@@ -264,6 +274,8 @@ pub struct AdminMetrics {
     pub fact_stream_gaps_total: Counter<FactGap, { FactGap::CARDINALITY }>,
     /// Fact streams that ended, by why.
     pub fact_stream_ended_total: Counter<FactStreamEnd, { FactStreamEnd::CARDINALITY }>,
+    /// The secret files read again.
+    pub secret_reloads_total: Counter<Reload, { Reload::CARDINALITY }>,
     /// Calls that failed, by target.
     pub call_failures_total: Counter<Target, { Target::CARDINALITY }>,
 }

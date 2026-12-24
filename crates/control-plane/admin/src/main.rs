@@ -1,5 +1,5 @@
-//! `agentrun-admin`: the admin worker. Flags and environment only; `--check` validates them and
-//! exits.
+//! `agentrun-admin`: the admin worker. It takes flags alone, and its secrets from the files that
+//! they name; `--check` validates the flags and exits, `--check=full` reads the files too.
 
 #![forbid(unsafe_code)]
 
@@ -8,40 +8,52 @@ use agentrun_allocator as _;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use agentrun_cp_admin::config::{Flags, Tokens};
+use agentrun_cp_admin::config::{Check, Flags};
 use agentrun_cp_admin::metrics::METRICS;
 use agentrun_cp_admin::production::{self, export_settings};
+use agentrun_cp_admin::reload::{LOOK_EVERY, Reloader};
 use agentrun_cp_admin::worker::Worker;
 use agentrun_identity::ProcessEpoch;
 use agentrun_metrics::{Exporter, Registry};
-use agentrun_telemetry::{LogStyle, LogWriter, MetricsAddress, MetricsListener};
+use agentrun_telemetry::{LogStyle, LogWriter, MetricsAddress, MetricsListener, health_router};
 use clap::Parser;
+use tokio::signal::unix::{Signal, SignalKind, signal};
 
 static REGISTRY: Registry = Registry::new();
 
-async fn shutdown() {
-    let interrupt = tokio::signal::ctrl_c();
-    #[cfg(unix)]
-    {
-        let Ok(mut term) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        else {
-            let _ = interrupt.await;
-            return;
-        };
-        tokio::select! {
-            _ = interrupt => {}
-            _ = term.recv() => {}
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = interrupt.await;
+/// The signals the worker acts on. They are taken before anything runs: until a process takes one,
+/// it ends the process, and a tool that writes a token and sends `SIGHUP` right after a start would
+/// kill the worker.
+struct Signals {
+    hangup: Signal,
+    terminate: Signal,
+    interrupt: Signal,
+}
+
+impl Signals {
+    fn take() -> std::io::Result<Self> {
+        Ok(Signals {
+            hangup: signal(SignalKind::hangup())?,
+            terminate: signal(SignalKind::terminate())?,
+            interrupt: signal(SignalKind::interrupt())?,
+        })
     }
 }
 
 fn main() -> ExitCode {
     let flags = Flags::parse();
+    if let (Some(from), Some(into)) = (&flags.install_secrets, &flags.into) {
+        return match agentrun_secret_file::install_secrets(from, into) {
+            Ok(names) => {
+                println!("agentrun-admin: installed {}", names.join(", "));
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("agentrun-admin: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let style = match LogStyle::from_env() {
         Ok(style) => style,
         Err(e) => {
@@ -61,16 +73,13 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let tokens = match Tokens::from_lookup(|name| std::env::var(name).ok()) {
-        Ok(tokens) => tokens,
-        Err(e) => {
-            tracing::error!(error = %e, "the environment is incomplete");
-            return ExitCode::FAILURE;
-        }
-    };
-    if flags.check {
-        return match production::check(&flags, &tokens) {
-            Ok(_) => ExitCode::SUCCESS,
+    if let Some(check) = flags.check {
+        let checked = production::check(&flags).and_then(|_| match check {
+            Check::Flags => Ok(()),
+            Check::Full => production::check_files(&flags),
+        });
+        return match checked {
+            Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 tracing::error!(error = %e, "the settings are invalid");
                 ExitCode::FAILURE
@@ -87,7 +96,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(serve(flags, tokens)) {
+    match runtime.block_on(serve(flags)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             tracing::error!("{message}");
@@ -96,9 +105,25 @@ fn main() -> ExitCode {
     }
 }
 
-async fn serve(flags: Flags, tokens: Tokens) -> Result<(), String> {
+async fn serve(flags: Flags) -> Result<(), String> {
     let epoch = ProcessEpoch::new_v7();
+    let Signals {
+        mut hangup,
+        mut terminate,
+        mut interrupt,
+    } = Signals::take().map_err(|e| format!("cannot watch the signals: {e}"))?;
+    let mut reloader = Reloader::read(flags.clone()).map_err(|e| format!("{e:?}"))?;
+    let tokens = reloader.tokens();
     let ctx = production::build(&flags, tokens, epoch).map_err(|e| format!("{e:?}"))?;
+    tokio::spawn(async move {
+        loop {
+            let is_told = tokio::select! {
+                told = hangup.recv() => told.is_some(),
+                () = tokio::time::sleep(LOOK_EVERY) => false,
+            };
+            reloader.look(is_told, &METRICS);
+        }
+    });
     REGISTRY.register_collection(&METRICS);
     REGISTRY.register_collection(&agentrun_cp_derived::metrics::DERIVED_METRICS);
     agentrun_tls::register_metrics(&REGISTRY);
@@ -110,6 +135,16 @@ async fn serve(flags: Flags, tokens: Tokens) -> Result<(), String> {
     let listener = MetricsListener::bind(MetricsAddress::Tcp(flags.metrics_listen), &REGISTRY)
         .await
         .map_err(|e| e.to_string())?;
+    // A worker that cannot reach the store, or whose token it refuses, does not take the place of
+    // one that can.
+    let ready = {
+        let ctx = Arc::clone(&ctx);
+        move || match ctx.tenure.hears_the_store() {
+            true => Ok(()),
+            false => Err("the store answered no claim within a lease"),
+        }
+    };
+    let listener = listener.with_routes(health_router(ready));
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let metrics = tokio::spawn(listener.serve(async move {
         let mut stop_rx = stop_rx;
@@ -117,7 +152,13 @@ async fn serve(flags: Flags, tokens: Tokens) -> Result<(), String> {
     }));
     tracing::info!(worker = %ctx.settings.worker_id, cell = %ctx.settings.cell_id, "the admin worker runs");
     let worker = Arc::new(Worker::new(ctx, epoch));
-    worker.run(shutdown()).await;
+    let stopped = async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+    };
+    worker.run(stopped).await;
     let _ = stop_tx.send(true);
     let _ = metrics.await;
     agentrun_telemetry::finish_export(exporter);

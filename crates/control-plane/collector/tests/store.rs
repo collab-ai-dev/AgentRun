@@ -162,7 +162,7 @@ async fn a_round_runs_its_protocol_against_the_store_under_the_collector_role() 
     let store = Arc::new(HttpStore::new(
         Arc::clone(&caller),
         &base,
-        COLLECTOR.to_owned(),
+        agentrun_secret_file::Token::parse(COLLECTOR).unwrap(),
     ));
     let admitted = store.admitted_nodes().await.unwrap();
     assert_eq!(admitted.len(), 1);

@@ -77,7 +77,7 @@ async fn send(
             what: "a setup call",
             method,
             url: InternalPath::new(path).at(base),
-            token,
+            token: token.into(),
             body: body.map(|b| serde_json::to_vec(&b).unwrap().into()),
             headers: Vec::new(),
             timeout: TIMEOUT,
@@ -213,7 +213,12 @@ async fn the_admin_worker_reads_and_writes_the_store_under_its_role() {
     let dir = tempfile::tempdir().unwrap();
     let client = HttpClient::new(None);
     let (base, tenant) = cell(dir.path(), &client).await;
-    let store = HttpStore::new(client.clone(), &base, ADMIN.to_owned(), TIMEOUT);
+    let store = HttpStore::new(
+        client.clone(),
+        &base,
+        agentrun_secret_file::Token::parse(ADMIN).unwrap(),
+        TIMEOUT,
+    );
     let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
 
     // The cell tenure: the first replica takes it, a second finds it held.
@@ -445,7 +450,12 @@ async fn the_admin_worker_registers_a_template_version_under_its_role() {
     let dir = tempfile::tempdir().unwrap();
     let client = HttpClient::new(None);
     let (base, tenant) = cell(dir.path(), &client).await;
-    let store = HttpStore::new(client.clone(), &base, ADMIN.to_owned(), TIMEOUT);
+    let store = HttpStore::new(
+        client.clone(),
+        &base,
+        agentrun_secret_file::Token::parse(ADMIN).unwrap(),
+        TIMEOUT,
+    );
 
     // What a publication's pass does: its startup checkpoint staged, sealed and readied, then
     // the version registered with it.
@@ -509,7 +519,12 @@ async fn every_call_of_the_admin_worker_reaches_a_route_of_its_role() {
     let dir = tempfile::tempdir().unwrap();
     let client = HttpClient::new(None);
     let (base, tenant) = cell(dir.path(), &client).await;
-    let store = HttpStore::new(client.clone(), &base, ADMIN.to_owned(), TIMEOUT);
+    let store = HttpStore::new(
+        client.clone(),
+        &base,
+        agentrun_secret_file::Token::parse(ADMIN).unwrap(),
+        TIMEOUT,
+    );
     let operation = uuid(0x30);
     let artifact = artifact_id(&tenant, 0x31);
     let sandbox = format!("ar1-{tenant}-0000000000000000000000001-nodeaaaa");

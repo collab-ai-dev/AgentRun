@@ -1,6 +1,6 @@
 [package]
 name = "agentrun-secret-file"
-description = "The files of a process's secrets: the rule each is read under, and their copy out of a mounted Secret"
+description = "The files of a process's secrets: the rule each is read under, the tokens a process presents, and their copy out of a mounted Secret"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,9 @@ publish.workspace = true
 
 [dependencies]
 agentrun-error.workspace = true
+agentrun-identity.workspace = true
+ahash.workspace = true
+arc-swap.workspace = true
 libc.workspace = true
 snafu.workspace = true
 

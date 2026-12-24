@@ -37,6 +37,10 @@ pub struct CollectorConfig {
     /// absent, and cleartext off the host needs `trusted-proxy`.
     #[serde(default)]
     pub store_transport: Option<String>,
+    /// The token of the store's collector role: a secret file.
+    pub store_token_file: PathBuf,
+    /// Each node's control token, a `node_id=token` line for each: a secret file.
+    pub node_control_token_file: PathBuf,
     /// The collection settings.
     #[serde(default)]
     pub collector: CollectionSettings,

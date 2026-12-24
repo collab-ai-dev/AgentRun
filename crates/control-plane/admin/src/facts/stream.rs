@@ -16,6 +16,7 @@ use agentrun_fact_wire::{DrainProgress, FactConsumer, FactEvent, Facts, RosterSn
 use agentrun_identity::{InstanceId, NodeId, NodeTag};
 use agentrun_internal_api::models::NodeRecord;
 use agentrun_scheduling::NodeKey;
+use agentrun_secret_file::NodeTokens;
 use agentrun_tls::PooledConnector;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
@@ -25,7 +26,6 @@ use crate::clock::Clock;
 use crate::facts::{
     Drain, FactView, NodeIdentity, NodeView, Probe, RosterSandbox, RosterState, WarmHolding,
 };
-use crate::keyring::NodeTokens;
 use crate::metrics::{FactGap, FactStreamEnd, METRICS};
 
 /// How long a stream that ended waits before it is dialled again.

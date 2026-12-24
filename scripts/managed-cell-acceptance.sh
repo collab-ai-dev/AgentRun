@@ -1287,12 +1287,12 @@ make_secrets() {
   chmod 0600 "${secrets}/s3-credentials.json"
 }
 
-node_control_tokens() { # "<node id>=<token> ..." for the admin worker and the collector
-  local k out=""
+write_node_control_tokens() { # a "<node id>=<token>" line for each node, for the admin worker and the collector
+  local k
   for (( k = 0; k < nodes; k++ )); do
-    out+="${out:+ }${node_ids[k]}=$(cat "${secrets}/$(node_stem "$k")-control-token")"
-  done
-  echo "${out}"
+    printf '%s=%s\n' "${node_ids[k]}" "$(cat "${secrets}/$(node_stem "$k")-control-token")"
+  done > "${secrets}/node-control-tokens"
+  chmod 0600 "${secrets}/node-control-tokens"
 }
 
 make_certificates() {
@@ -1643,6 +1643,9 @@ write_collector_config() { # <mode>
   local f="${config_dir}/collector.toml"
   cp deploy/collector.example.toml "${f}"
   mc_toml_root "${f}" store_url "$(toml_str "${store_url}")"
+  mc_toml_root "${f}" store_token_file "$(toml_str "${secrets}/store-collector-token")"
+  write_node_control_tokens
+  mc_toml_root "${f}" node_control_token_file "$(toml_str "${secrets}/node-control-tokens")"
   acc_toml_set "${f}" collector mode "$(toml_str "$1")"
   # The age is a backstop: this run proves what decides without it.
   acc_toml_set "${f}" collector min_object_age_secs 0
@@ -1843,13 +1846,14 @@ start_admin() {
   elif (( e2b )); then
     admin_args+=(--redis-url "redis://127.0.0.1:${redis_port}" --redis-key-prefix "${redis_prefix}")
   fi
-  local -a envs=(SANDBOX_STORE_TOKEN="$(cat "${secrets}/store-admin-token")"
-    SANDBOX_NODE_CONTROL_TOKEN="$(node_control_tokens)"
-    SANDBOX_WARM_CONTROLLER_TOKEN="$(cat "${secrets}/warm-controller-token")")
-  (( migration || host_loss )) && envs+=(SANDBOX_MIGRATOR_TOKEN="$(cat "${secrets}/migrator-token")")
-  env "${envs[@]}" "${bin}/agentrun-admin" "${admin_args[@]}" --check > "${report_dir}/check-admin.log" 2>&1 \
+  write_node_control_tokens
+  admin_args+=(--store-token-file "${secrets}/store-admin-token"
+    --node-control-token-file "${secrets}/node-control-tokens"
+    --warm-controller-token-file "${secrets}/warm-controller-token")
+  (( migration || host_loss )) && admin_args+=(--migrator-token-file "${secrets}/migrator-token")
+  "${bin}/agentrun-admin" "${admin_args[@]}" --check=full > "${report_dir}/check-admin.log" 2>&1 \
     || acc_die "agentrun-admin refuses its settings: $(tail -2 "${report_dir}/check-admin.log" | tr '\n' ' ')"
-  acc_start admin "${report_dir}/admin.log" env RUST_LOG=agentrun=info,warn "${envs[@]}" \
+  acc_start admin "${report_dir}/admin.log" env RUST_LOG=agentrun=info,warn \
     "${bin}/agentrun-admin" "${admin_args[@]}"
   acc_wait_port "${admin_metrics_port}" admin 60 || acc_die "agentrun-admin did not listen: $(tail -3 "${report_dir}/admin.log" | tr '\n' ' ')"
 }
@@ -3457,8 +3461,7 @@ collect_round() { # <mode>: one round that held the origin's tenure
     # Every run is a holder of its own and none gives its tenure back: the run before keeps the
     # origin until its lease passes.
     mc_until $(( collector_lease_secs + 5 )) eval "(( \$(date +%s) > ${collector_lease_passes} ))"
-    env SANDBOX_STORE_TOKEN="$(cat "${secrets}/store-collector-token")" SANDBOX_NODE_CONTROL_TOKEN="$(node_control_tokens)" \
-      RUST_LOG=agentrun=info,warn "${bin}/agentrun-collector" --config "${config_dir}/collector.toml" \
+    env RUST_LOG=agentrun=info,warn "${bin}/agentrun-collector" --config "${config_dir}/collector.toml" \
       --worker-id collector-1 --once > "${out}" 2>&1
     collector_lease_passes=$(( $(date +%s) + collector_lease_secs ))
     cat "${out}" >> "${report_dir}/collector.log"

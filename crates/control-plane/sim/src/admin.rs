@@ -601,7 +601,7 @@ impl AdminProcess {
             clock,
             tenure,
             metrics: &METRICS,
-            toolkit_seal: agentrun_internal_api::seal::SealKeys::default(),
+            toolkit_seal: Arc::default(),
         });
         let worker = Arc::new(Worker::new(Arc::clone(&ctx), epoch));
         Ok(AdminProcess {

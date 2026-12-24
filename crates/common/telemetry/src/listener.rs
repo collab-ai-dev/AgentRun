@@ -6,6 +6,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 #[cfg(unix)]
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_http_server::{ServeBounds, Stop};
@@ -181,6 +182,26 @@ impl fmt::Debug for MetricsListener {
 /// process's control listener) or merge into its router.
 pub fn metrics_router(registry: &'static Registry) -> Router {
     Router::new().route("/metrics", get(move || render_metrics(registry)))
+}
+
+/// The health routes of a process that serves nobody: `GET /livez`, which answers while the process
+/// runs, and `GET /readyz`, which answers 503 with the reason while `ready` gives one.
+pub fn health_router(
+    ready: impl Fn() -> Result<(), &'static str> + Send + Sync + 'static,
+) -> Router {
+    let ready = Arc::new(ready);
+    let readyz = move || {
+        let ready = ready();
+        async move {
+            match ready {
+                Ok(()) => (StatusCode::OK, "ready"),
+                Err(why) => (StatusCode::SERVICE_UNAVAILABLE, why),
+            }
+        }
+    };
+    Router::new()
+        .route("/livez", get(|| async { "live" }))
+        .route("/readyz", get(readyz))
 }
 
 /// The answer to a scrape of `registry`: its text, rendered on a blocking thread so a large

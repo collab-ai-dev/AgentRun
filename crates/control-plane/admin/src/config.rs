@@ -1,36 +1,42 @@
-//! The admin worker's settings: flags and environment only, with no file.
+//! The admin worker's settings: flags alone, and the files of its secrets, which they name.
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_internal_api::seal::SealKeys;
+use agentrun_secret_file::{FileMarks, NodeTokens, Token, read_secret_file};
 use agentrun_tls::DialMode;
+use arc_swap::ArcSwap;
 use clap::Parser;
 
 use crate::error::{ConfigSnafu, Result};
-use crate::keyring::NodeTokens;
 
-/// The store token's variable.
-pub const STORE_TOKEN_ENV: &str = "SANDBOX_STORE_TOKEN";
-/// The node control tokens' variable: each node's own, as `node_id=token` entries separated by
-/// whitespace.
-pub const NODE_CONTROL_TOKEN_ENV: &str = "SANDBOX_NODE_CONTROL_TOKEN";
-/// The warm controller's token's variable.
-pub const WARM_CONTROLLER_TOKEN_ENV: &str = "SANDBOX_WARM_CONTROLLER_TOKEN";
-/// The migrator's token's variable.
-pub const MIGRATOR_TOKEN_ENV: &str = "SANDBOX_MIGRATOR_TOKEN";
-/// The toolkit seal keys' variable: the cell's keys, each 32 bytes as unpadded base64url,
-/// separated by whitespace. Absent, the worker sends no toolkit build again.
-pub const TOOLKIT_SEAL_KEYS_ENV: &str = "SANDBOX_TOOLKIT_SEAL_KEYS";
+/// What a check reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Check {
+    /// The flags alone.
+    Flags,
+    /// Every file a start reads, too.
+    Full,
+}
 
 /// The admin worker's flags.
 #[derive(Clone, Debug, Parser)]
 #[command(name = "agentrun-admin", version)]
 pub struct Flags {
-    /// Checks the settings and exits.
-    #[arg(long)]
-    pub check: bool,
+    /// Checks the settings and exits; `--check=full` reads the secret files and the certificate that
+    /// they name too.
+    #[arg(long, value_enum, num_args = 0..=1, require_equals = true, default_missing_value = "flags")]
+    pub check: Option<Check>,
+    /// Copies the files of a mounted Secret into the directory of `--into`, as this process may read
+    /// them, prints their names and exits. Needs no other option: a pod's first container runs it.
+    #[arg(long, value_name = "DIR", requires = "into")]
+    pub install_secrets: Option<PathBuf>,
+    /// Where `--install-secrets` puts them.
+    #[arg(long, value_name = "DIR", requires = "install_secrets")]
+    pub into: Option<PathBuf>,
     /// This worker's name; it holds the tenure under it.
     #[arg(long)]
     pub worker_id: Option<String>,
@@ -50,7 +56,24 @@ pub struct Flags {
     /// How the API servers are reached, as `--store-transport`.
     #[arg(long)]
     pub api_server_transport: Option<DialMode>,
-    /// The master round's period.
+    /// The token of the store's admin role: a secret file, as each of these.
+    #[arg(long)]
+    pub store_token_file: Option<PathBuf>,
+    /// Each node's control token, a `node_id=token` line for each.
+    #[arg(long)]
+    pub node_control_token_file: Option<PathBuf>,
+    /// The warm controller's token for the API servers. Without it no warm stock is built.
+    #[arg(long)]
+    pub warm_controller_token_file: Option<PathBuf>,
+    /// The migrator's token for the API servers. Without it no handoff is stepped, no node is
+    /// evacuated and no replica is restored.
+    #[arg(long)]
+    pub migrator_token_file: Option<PathBuf>,
+    /// The cell's toolkit seal keys, each 32 bytes as unpadded base64url. Without it no toolkit
+    /// build is sent again.
+    #[arg(long)]
+    pub toolkit_seal_key_file: Option<PathBuf>,
+    /// The period of the reconciliation and of the tenure holder's rounds.
     #[arg(long, default_value_t = 5)]
     pub interval_secs: u64,
     /// The cell tenure's lease.
@@ -154,19 +177,19 @@ pub struct Flags {
     pub tls_ca: Option<PathBuf>,
 }
 
-/// The tokens the worker presents, read from its environment.
-#[derive(Clone, Default)]
+/// The secrets the worker holds, each replaced whole at a reload: every clone is the same.
+#[derive(Clone)]
 pub struct Tokens {
     /// The store's admin role.
-    pub store: String,
+    pub store: Token,
     /// Each node's control token.
     pub node_control: NodeTokens,
     /// The warm controller's role on the API servers.
-    pub warm_controller: Option<String>,
+    pub warm_controller: Option<Token>,
     /// The migrator's role on the API servers.
-    pub migrator: Option<String>,
-    /// The keys a toolkit build's sealed source opens under; empty without the variable.
-    pub toolkit_seal: SealKeys,
+    pub migrator: Option<Token>,
+    /// The keys a toolkit build's sealed source opens under; empty without their file.
+    pub toolkit_seal: Arc<ArcSwap<SealKeys>>,
 }
 
 impl std::fmt::Debug for Tokens {
@@ -175,72 +198,99 @@ impl std::fmt::Debug for Tokens {
     }
 }
 
+fn unread(error: agentrun_secret_file::Error) -> crate::error::AdminError {
+    let reason = error.to_string();
+    ConfigSnafu { reason }.build()
+}
+
 impl Tokens {
-    /// The tokens `lookup` names (the process's environment in production).
-    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self> {
-        let required = |name: &str| -> Result<String> {
-            match lookup(name).filter(|v| !v.trim().is_empty()) {
-                Some(v) => Ok(v.trim().to_owned()),
-                None => ConfigSnafu {
-                    reason: format!("{name} is required"),
-                }
-                .fail(),
-            }
+    /// Reads the files that the flags name. One secret is one identity: a token or a key that two
+    /// of them hold refuses all.
+    pub fn read(flags: &Flags) -> Result<Self> {
+        let required = |file: &Option<PathBuf>, flag: &str| match file {
+            Some(file) => Ok(file.clone()),
+            None => refuse(format!("{flag} is required")),
         };
-        let optional = |name: &str| {
-            lookup(name)
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        };
-        let seal_text = optional(TOOLKIT_SEAL_KEYS_ENV);
-        let toolkit_seal = match &seal_text {
-            Some(text) => SealKeys::parse(text).map_err(|error| {
-                ConfigSnafu {
-                    reason: format!("{TOOLKIT_SEAL_KEYS_ENV}: {error}"),
-                }
-                .build()
-            })?,
-            None => SealKeys::default(),
+        let store = required(&flags.store_token_file, "--store-token-file")?;
+        let nodes = required(&flags.node_control_token_file, "--node-control-token-file")?;
+        let optional = |file: &Option<PathBuf>| {
+            let read = file.as_deref().map(Token::read).transpose();
+            read.map_err(unread)
         };
         let tokens = Tokens {
-            store: required(STORE_TOKEN_ENV)?,
-            node_control: NodeTokens::parse(&required(NODE_CONTROL_TOKEN_ENV)?)?,
-            warm_controller: optional(WARM_CONTROLLER_TOKEN_ENV),
-            migrator: optional(MIGRATOR_TOKEN_ENV),
-            toolkit_seal,
+            store: Token::read(&store).map_err(unread)?,
+            node_control: NodeTokens::read(&nodes).map_err(unread)?,
+            warm_controller: optional(&flags.warm_controller_token_file)?,
+            migrator: optional(&flags.migrator_token_file)?,
+            toolkit_seal: Arc::default(),
         };
-        // One secret is one identity: no node holds a token the worker presents elsewhere.
-        let others = [
-            (STORE_TOKEN_ENV, Some(&tokens.store)),
-            (WARM_CONTROLLER_TOKEN_ENV, tokens.warm_controller.as_ref()),
-            (MIGRATOR_TOKEN_ENV, tokens.migrator.as_ref()),
-        ];
-        for (name, token) in others {
-            if token.is_some_and(|t| tokens.node_control.holds(t)) {
-                return ConfigSnafu {
-                    reason: format!("{name} is also a node's control token"),
-                }
-                .fail();
+        let mut own = vec![("the store token", tokens.store.get())];
+        for (what, token) in [
+            ("the warm controller's token", &tokens.warm_controller),
+            ("the migrator's token", &tokens.migrator),
+        ] {
+            own.extend(token.as_ref().map(|token| (what, token.get())));
+        }
+        for (at, (what, token)) in own.iter().enumerate() {
+            if tokens.node_control.holds(token) {
+                return refuse(format!("{what} is also a node's control token"));
+            }
+            if let Some((other, _)) = own[at + 1..].iter().find(|(_, other)| other == token) {
+                return refuse(format!("{what} is also {other}"));
             }
         }
-        let presented = |key: &str| {
-            tokens.node_control.holds(key)
-                || others
-                    .iter()
-                    .any(|(_, token)| token.is_some_and(|t| t == key))
-        };
-        if seal_text
-            .as_deref()
-            .is_some_and(|text| text.split_ascii_whitespace().any(presented))
-        {
-            return ConfigSnafu {
-                reason: format!(
-                    "a key of {TOOLKIT_SEAL_KEYS_ENV} is also a token the worker presents"
-                ),
+        if let Some(file) = &flags.toolkit_seal_key_file {
+            let (keys, text) = seal_keys(file)?;
+            let presented = |key: &str| {
+                tokens.node_control.holds(key) || own.iter().any(|(_, token)| **token == *key)
+            };
+            if text.split_ascii_whitespace().any(presented) {
+                return refuse("a toolkit seal key is also a token the worker presents");
             }
-            .fail();
+            tokens.toolkit_seal.store(Arc::new(keys));
         }
         Ok(tokens)
+    }
+
+    /// Reads the files again and takes what they hold, all of it or nothing.
+    pub fn reload(&self, flags: &Flags) -> Result<()> {
+        let next = Tokens::read(flags)?;
+        self.store.replace(&next.store);
+        self.node_control.replace(&next.node_control);
+        for (held, next) in [
+            (&self.warm_controller, &next.warm_controller),
+            (&self.migrator, &next.migrator),
+        ] {
+            if let (Some(held), Some(next)) = (held, next) {
+                held.replace(next);
+            }
+        }
+        self.toolkit_seal.store(next.toolkit_seal.load_full());
+        Ok(())
+    }
+
+    /// The marks of the files that the flags name, by which a change of one shows.
+    pub fn marks(flags: &Flags) -> FileMarks {
+        let files = [
+            &flags.store_token_file,
+            &flags.node_control_token_file,
+            &flags.warm_controller_token_file,
+            &flags.migrator_token_file,
+            &flags.toolkit_seal_key_file,
+        ];
+        FileMarks::of(files.into_iter().flatten())
+    }
+}
+
+/// The keys of a seal key file, and its text.
+fn seal_keys(file: &Path) -> Result<(SealKeys, String)> {
+    let bytes = read_secret_file(file).map_err(unread)?;
+    let Ok(text) = String::from_utf8(bytes) else {
+        return refuse(format!("{} is not text", file.display()));
+    };
+    match SealKeys::parse(&text) {
+        Ok(keys) => Ok((keys, text)),
+        Err(error) => refuse(format!("{}: {error}", file.display())),
     }
 }
 

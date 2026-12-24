@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::{
@@ -14,6 +15,7 @@ use agentrun_internal_api::models::{
     ObjectReachQuery, ReapLease, ReapLeaseClaim,
 };
 use agentrun_internal_api::path::{InternalPath, InternalUrl};
+use agentrun_secret_file::Token;
 use http::Method;
 
 use crate::error::CallError;
@@ -151,17 +153,25 @@ impl<S: ControlStore> ControlStore for Arc<S> {
 pub struct HttpStore {
     caller: Arc<HttpCaller>,
     base: String,
-    token: String,
+    token: Token,
+    /// Whether the store answered the last claim of the tenure.
+    is_answered: AtomicBool,
 }
 
 impl HttpStore {
     /// The store at `base` (`http://host:port`), called with `token`.
-    pub fn new(caller: Arc<HttpCaller>, base: &str, token: String) -> Self {
+    pub fn new(caller: Arc<HttpCaller>, base: &str, token: Token) -> Self {
         HttpStore {
             caller,
             base: base.trim_end_matches('/').to_owned(),
             token,
+            is_answered: AtomicBool::new(false),
         }
+    }
+
+    /// Whether the store answered the last claim of the tenure, whoever holds it.
+    pub fn is_answered(&self) -> bool {
+        self.is_answered.load(Ordering::Relaxed)
     }
 
     fn url(&self, path: &InternalPath) -> InternalUrl {
@@ -175,15 +185,18 @@ impl ControlStore for HttpStore {
         name: &str,
         claim: ReapLeaseClaim,
     ) -> Result<ReapLease, CallError> {
-        self.caller
+        let answer = self
+            .caller
             .call(
                 "a tenure claim",
                 Method::PUT,
                 &self.url(&InternalPath::new("/internal/v1/reap-leases").segment(name)),
-                &self.token,
+                &self.token.get(),
                 Some(&claim),
             )
-            .await
+            .await;
+        self.is_answered.store(answer.is_ok(), Ordering::Relaxed);
+        answer
     }
 
     async fn condemnations(&self, origin: &str) -> Result<CondemnationList, CallError> {
@@ -196,7 +209,7 @@ impl ControlStore for HttpStore {
                         .segment(origin)
                         .fixed("condemnations"),
                 ),
-                &self.token,
+                &self.token.get(),
                 None,
             )
             .await
@@ -216,7 +229,7 @@ impl ControlStore for HttpStore {
                         .segment(origin)
                         .fixed("reached"),
                 ),
-                &self.token,
+                &self.token.get(),
                 Some(&query),
             )
             .await
@@ -236,7 +249,7 @@ impl ControlStore for HttpStore {
                         .segment(origin)
                         .fixed("condemnations"),
                 ),
-                &self.token,
+                &self.token.get(),
                 Some(&request),
             )
             .await
@@ -259,7 +272,7 @@ impl ControlStore for HttpStore {
                         .segment(condemnation)
                         .fixed("decision"),
                 ),
-                &self.token,
+                &self.token.get(),
                 Some(&request),
             )
             .await
@@ -282,7 +295,7 @@ impl ControlStore for HttpStore {
                         .segment(condemnation)
                         .fixed("purge"),
                 ),
-                &self.token,
+                &self.token.get(),
                 Some(&request),
             )
             .await
@@ -302,7 +315,7 @@ impl ControlStore for HttpStore {
                     "a read of the admitted nodes",
                     Method::GET,
                     &self.url(&path),
-                    &self.token,
+                    &self.token.get(),
                     None,
                 )
                 .await?;

@@ -7,11 +7,11 @@ use std::sync::Arc;
 
 use agentrun_internal_api::models::{NodeCondemnation, NodeCondemnationAck};
 use agentrun_internal_api::path::{InternalPath, InternalUrl};
+use agentrun_secret_file::NodeTokens;
 use http::Method;
 
 use crate::error::{CallError, NoTokenSnafu};
 use crate::http::HttpCaller;
-use crate::keyring::NodeTokens;
 use crate::store::AdmittedNode;
 
 /// The nodes of the cell, as the collector calls them.

@@ -15,6 +15,7 @@ use agentrun_internal_api::models::{
     WarmResolveRequest, WarmStockKillRequest, WarmStockKilled, WarmStockList, WarmStockListRequest,
 };
 use agentrun_internal_api::path::InternalPath;
+use agentrun_secret_file::Token;
 use bytes::Bytes;
 use http::Method;
 use http::header::HeaderName;
@@ -86,7 +87,7 @@ pub struct HttpApiServers {
     client: HttpClient,
     bases: Arc<Vec<String>>,
     next: Arc<AtomicUsize>,
-    token: String,
+    token: Token,
     timeout: Duration,
     /// The deadline of a call that waits on a VM start (a warm create).
     start_timeout: Duration,
@@ -102,7 +103,7 @@ impl std::fmt::Debug for HttpApiServers {
 
 impl HttpApiServers {
     /// The API servers at `bases` (the first 16), called with `token`.
-    pub fn new(client: HttpClient, bases: &[String], token: String, timeout: Duration) -> Self {
+    pub fn new(client: HttpClient, bases: &[String], token: Token, timeout: Duration) -> Self {
         let bases = bases
             .iter()
             .take(MAX_API_SERVERS)
@@ -157,7 +158,7 @@ impl HttpApiServers {
                 what,
                 method: method.clone(),
                 url: path.at(base),
-                token: &self.token,
+                token: self.token.get(),
                 body: body.clone(),
                 headers: headers.clone(),
                 timeout,

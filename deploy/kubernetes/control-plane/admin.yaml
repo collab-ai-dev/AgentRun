@@ -1,12 +1,33 @@
-# The admin worker: two replicas, one of which holds the cell tenure. Flags and environment only;
-# the tokens come from the Secret `agentrun-admin`, the transport identity mounts from
-# `agentrun-admin-tls`.
+# The admin worker: two replicas, one of which holds the cell's tenure. It takes flags alone.
+#
+# Before it starts, fill the Secret `agentrun-admin` with:
+#
+#   store.token             the token of the store's admin worker role
+#   nodes.tokens            each node's control token, a `node_id=token` line for each
+#   warm-controller.token   the token for the API servers under which warm stock is made
+#   migrator.token          the token for the API servers under which sandboxes move
+#   toolkit-seal.key        the API servers' key for the kept sources of toolkit builds
+#   tls.crt, tls.key, ca.crt   the identity for calls to the store, the API servers and the nodes
+#
+# A changed Secret needs a rollout: put a digest of it into the pod template's annotation
+# `agentrun.io/configuration`.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: agentrun-admin
+type: Opaque
+data: {}
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: agentrun-admin
 spec:
   replicas: 2
+  strategy:
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   selector:
     matchLabels:
       app.kubernetes.io/name: agentrun-admin
@@ -16,12 +37,47 @@ spec:
         app.kubernetes.io/name: agentrun-admin
     spec:
       automountServiceAccountToken: false
+      # Longer than a whole stop: the passes that run have 10 s to write down what they did.
+      terminationGracePeriodSeconds: 30
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
         runAsGroup: 65532
+        fsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: agentrun-admin
+      initContainers:
+        # A mounted Secret is links that the pod's group may read, which no AgentRun process takes
+        # for a secret file. This copy, in memory, is files of the process's own account.
+        - name: secrets
+          image: agentrun/agentrun-admin:latest
+          args:
+            - --install-secrets=/run/secrets-in
+            - --into=/run/agentrun-admin/secrets
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: secrets-in
+              mountPath: /run/secrets-in
+              readOnly: true
+            - name: secrets
+              mountPath: /run/agentrun-admin/secrets
       containers:
         - name: admin
           image: agentrun/agentrun-admin:latest
@@ -31,39 +87,38 @@ spec:
             - --store-url=https://agentrun-store:2671
             - --api-server-url=https://agentrun-api-server:8443
             - --metrics-listen=0.0.0.0:2672
-            - --tls-cert=/etc/agentrun-admin/tls/tls.crt
-            - --tls-key=/etc/agentrun-admin/tls/tls.key
-            - --tls-ca=/etc/agentrun-admin/tls/ca.crt
+            - --store-token-file=/run/agentrun-admin/secrets/store.token
+            - --node-control-token-file=/run/agentrun-admin/secrets/nodes.tokens
+            - --warm-controller-token-file=/run/agentrun-admin/secrets/warm-controller.token
+            - --migrator-token-file=/run/agentrun-admin/secrets/migrator.token
+            - --toolkit-seal-key-file=/run/agentrun-admin/secrets/toolkit-seal.key
+            - --tls-cert=/run/agentrun-admin/secrets/tls.crt
+            - --tls-key=/run/agentrun-admin/secrets/tls.key
+            - --tls-ca=/run/agentrun-admin/secrets/ca.crt
           env:
             - name: POD_NAME
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-            - name: SANDBOX_STORE_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: agentrun-admin
-                  key: store-token
-            - name: SANDBOX_NODE_CONTROL_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: agentrun-admin
-                  key: node-control-token
-            - name: SANDBOX_WARM_CONTROLLER_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: agentrun-admin
-                  key: warm-controller-token
-                  optional: true
-            - name: SANDBOX_MIGRATOR_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: agentrun-admin
-                  key: migrator-token
-                  optional: true
           ports:
             - name: metrics
               containerPort: 2672
+          # Ready while the store answers its claims of the tenure, whoever holds it: a rollout with
+          # a token that the store refuses stops at the first pod.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            periodSeconds: 2
+            timeoutSeconds: 1
+            failureThreshold: 2
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: metrics
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
           resources:
             requests:
               cpu: 250m
@@ -76,11 +131,44 @@ spec:
             capabilities:
               drop: ["ALL"]
           volumeMounts:
-            - name: tls
-              mountPath: /etc/agentrun-admin/tls
+            - name: secrets
+              mountPath: /run/agentrun-admin/secrets
               readOnly: true
       volumes:
-        - name: tls
+        - name: secrets-in
           secret:
-            secretName: agentrun-admin-tls
-            defaultMode: 0400
+            secretName: agentrun-admin
+            defaultMode: 0440
+        - name: secrets
+          emptyDir:
+            medium: Memory
+            sizeLimit: 8Mi
+---
+# The metrics for the scraper alone: they have no authentication. The kubelet's probes come from
+# the pod's own node, which no policy keeps out.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agentrun-admin
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: agentrun-admin
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - port: metrics
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: agentrun-admin
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: agentrun-admin

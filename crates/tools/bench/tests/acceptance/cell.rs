@@ -27,6 +27,7 @@ use agentrun_cp_placement::worker::{
 use agentrun_identity::SchedulerInstanceId;
 use agentrun_metrics::Registry;
 use agentrun_scheduling::{DomainId, PlacementSettings};
+use agentrun_secret_file::{NodeTokens, Token};
 use agentrun_tls::{
     ConnectorSettings, HopIdentity, HopListener, IdentityFiles, ListenerSettings, PeerCertificates,
     PooledConnector,
@@ -1078,14 +1079,14 @@ impl Cell {
             })
             .collect();
         let node_tokens = node_tokens.join(" ");
-        let tokens = agentrun_cp_admin::config::Tokens::from_lookup(|name| match name {
-            agentrun_cp_admin::config::STORE_TOKEN_ENV => Some(STORE_ADMIN_TOKEN.to_owned()),
-            agentrun_cp_admin::config::NODE_CONTROL_TOKEN_ENV => Some(node_tokens.clone()),
-            agentrun_cp_admin::config::WARM_CONTROLLER_TOKEN_ENV => Some(WARM_TOKEN.to_owned()),
-            agentrun_cp_admin::config::MIGRATOR_TOKEN_ENV => Some(MIGRATOR_TOKEN.to_owned()),
-            _ => None,
-        })
-        .map_err(|e| format!("the admin worker's tokens: {e:?}"))?;
+        let token = |text: &str| Token::parse(text).map_err(|e| e.to_string());
+        let tokens = agentrun_cp_admin::config::Tokens {
+            store: token(STORE_ADMIN_TOKEN)?,
+            node_control: NodeTokens::parse(&node_tokens).map_err(|e| e.to_string())?,
+            warm_controller: Some(token(WARM_TOKEN)?),
+            migrator: Some(token(MIGRATOR_TOKEN)?),
+            toolkit_seal: Arc::default(),
+        };
         let epoch = agentrun_identity::ProcessEpoch::new_v7();
         let stop = CancellationToken::new();
         let token = stop.clone();

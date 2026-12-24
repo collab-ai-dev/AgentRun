@@ -14,12 +14,12 @@ use agentrun_internal_api::models::{
     NodeToolkitBuildRequest, TemplateTargetAck, TemplateTargetPush,
 };
 use agentrun_internal_api::path::{InternalPath, InternalUrl};
+use agentrun_secret_file::NodeTokens;
 use bytes::Bytes;
 use http::Method;
 
 use crate::error::{CallError, CallResult};
 use crate::http::{Call, HttpClient, decode, encode};
-use crate::keyring::NodeTokens;
 
 /// Where a verb goes: one node incarnation's control address.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -273,7 +273,7 @@ impl HttpNodes {
                 what,
                 method,
                 url,
-                token: &token,
+                token,
                 body,
                 headers: Vec::new(),
                 timeout,

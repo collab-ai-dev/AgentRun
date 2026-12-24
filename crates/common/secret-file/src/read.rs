@@ -12,6 +12,9 @@ use crate::error::{Error, ReadSnafu, RefusedSnafu, TooLargeSnafu};
 /// The largest secret file.
 pub const MAX_SECRET_BYTES: u64 = 16 * 1024;
 
+/// The largest file that holds a secret for each node of a cell.
+pub const MAX_SECRET_LIST_BYTES: u64 = 1024 * 1024;
+
 /// The largest certificate or CA file: public material, bounded so a wrong path cannot fill the
 /// process's memory.
 pub const MAX_PUBLIC_BYTES: u64 = 1024 * 1024;
@@ -20,6 +23,16 @@ pub const MAX_PUBLIC_BYTES: u64 = 1024 * 1024;
 /// following a symbolic link and without waiting on a FIFO; the opened file must be a regular
 /// file of at most 16 KiB that its group and others can neither read nor write.
 pub fn read_secret_file(path: &Path) -> Result<Vec<u8>, Error> {
+    read_private(path, MAX_SECRET_BYTES)
+}
+
+/// Reads a file that holds one secret for each node of a cell, under the same rules but for its
+/// size: at most [`MAX_SECRET_LIST_BYTES`].
+pub fn read_secret_list(path: &Path) -> Result<Vec<u8>, Error> {
+    read_private(path, MAX_SECRET_LIST_BYTES)
+}
+
+fn read_private(path: &Path, limit: u64) -> Result<Vec<u8>, Error> {
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
@@ -54,16 +67,16 @@ pub fn read_secret_file(path: &Path) -> Result<Vec<u8>, Error> {
         }
     );
     ensure!(
-        metadata.len() <= MAX_SECRET_BYTES,
+        metadata.len() <= limit,
         RefusedSnafu {
             path,
-            reason: format!("it is larger than {MAX_SECRET_BYTES} bytes"),
+            reason: format!("it is larger than {limit} bytes"),
         }
     );
-    read_at_most(file, path, MAX_SECRET_BYTES).map_err(|error| match error {
+    read_at_most(file, path, limit).map_err(|error| match error {
         Error::TooLarge { .. } => Error::Refused {
             path: path.to_owned(),
-            reason: format!("it is larger than {MAX_SECRET_BYTES} bytes"),
+            reason: format!("it is larger than {limit} bytes"),
             location: snafu::location!(),
         },
         other => other,

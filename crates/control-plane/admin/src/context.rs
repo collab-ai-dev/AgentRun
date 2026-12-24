@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use agentrun_cp_derived::{DeadlineMirror, DerivedBackend};
 use agentrun_internal_api::seal::SealKeys;
+use arc_swap::ArcSwap;
 
 use crate::api::{MigratorApi, WarmApi};
 use crate::clock::Clock;
@@ -65,7 +66,7 @@ pub struct Context<P: Ports> {
     /// The metric families.
     pub metrics: &'static AdminMetrics,
     /// The keys a toolkit build's sealed source opens under; empty, no build is sent again.
-    pub toolkit_seal: SealKeys,
+    pub toolkit_seal: Arc<ArcSwap<SealKeys>>,
 }
 
 impl<P: Ports> std::fmt::Debug for Context<P> {

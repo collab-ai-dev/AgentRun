@@ -19,6 +19,7 @@ use agentrun_internal_api::models::{
     ToolsReleases,
 };
 use agentrun_internal_api::path::InternalPath;
+use agentrun_secret_file::Token;
 use http::Method;
 use http::header::IF_NONE_MATCH;
 
@@ -271,7 +272,7 @@ pub trait StoreApi: Send + Sync + 'static {
 pub struct HttpStore {
     client: HttpClient,
     base: String,
-    token: String,
+    token: Token,
     timeout: Duration,
 }
 
@@ -285,7 +286,7 @@ impl std::fmt::Debug for HttpStore {
 
 impl HttpStore {
     /// A store at `base` (`http://host:port`), every call bounded by `timeout`.
-    pub fn new(client: HttpClient, base: &str, token: String, timeout: Duration) -> Self {
+    pub fn new(client: HttpClient, base: &str, token: Token, timeout: Duration) -> Self {
         HttpStore {
             client,
             base: base.trim_end_matches('/').to_owned(),
@@ -294,12 +295,12 @@ impl HttpStore {
         }
     }
 
-    fn call(&self, what: &'static str, method: Method, path: InternalPath) -> Call<'_> {
+    fn call(&self, what: &'static str, method: Method, path: InternalPath) -> Call {
         Call {
             what,
             method,
             url: path.at(&self.base),
-            token: &self.token,
+            token: self.token.get(),
             body: None,
             headers: Vec::new(),
             timeout: self.timeout,

@@ -5,9 +5,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use super::*;
-use crate::keyring::NodeTokens;
 use crate::nodes::{HttpNodes, NodeApi, NodeTarget};
 use crate::store::{HttpStore, StoreApi};
+use agentrun_secret_file::{NodeTokens, Token};
 
 /// Answers one request with `answer` and hands back the request's text.
 async fn serve_once(answer: String) -> (String, tokio::task::JoinHandle<String>) {
@@ -66,7 +66,7 @@ async fn a_claim_goes_to_its_route_with_the_bearer_and_decodes() {
     let store = HttpStore::new(
         HttpClient::new(None),
         &base,
-        "secret-token".to_owned(),
+        Token::parse("secret-token-0001").unwrap(),
         Duration::from_secs(5),
     );
     let claim = ReapLeaseClaim {
@@ -100,7 +100,7 @@ async fn a_refusal_reads_its_error_body_and_retry_after() {
     let store = HttpStore::new(
         HttpClient::new(None),
         &base,
-        "t".to_owned(),
+        Token::parse("token-of-the-worker").unwrap(),
         Duration::from_secs(5),
     );
     let e = store.archived_counts().await.unwrap_err();
@@ -119,7 +119,7 @@ async fn an_answer_that_breaks_its_model_does_not_read() {
     let store = HttpStore::new(
         HttpClient::new(None),
         &base,
-        "t".to_owned(),
+        Token::parse("token-of-the-worker").unwrap(),
         Duration::from_secs(5),
     );
     let e = store.archived_counts().await.unwrap_err();
@@ -138,7 +138,7 @@ async fn a_silent_peer_times_out() {
     let store = HttpStore::new(
         HttpClient::new(None),
         &base,
-        "t".to_owned(),
+        Token::parse("token-of-the-worker").unwrap(),
         Duration::from_millis(200),
     );
     let e = store.archived_counts().await.unwrap_err();
@@ -150,7 +150,7 @@ async fn an_https_url_without_an_identity_is_refused_locally() {
     let store = HttpStore::new(
         HttpClient::new(None),
         "https://store:1",
-        "t".to_owned(),
+        Token::parse("token-of-the-worker").unwrap(),
         Duration::from_secs(1),
     );
     assert!(store.archived_counts().await.unwrap_err().unknown());

@@ -67,6 +67,15 @@ A node that needs more threads or descriptors than the host allows refuses to st
 | Desktop gateway | `agentrun-desktop-gateway.service` ([below](#the-desktop-gateways-unit)), or the Deployment | Any number; the proxy that ends HTTPS is on the same host or in the same pod |
 | Operator | The Deployment | 1, `Recreate` |
 
+Each of these processes has an account of its own, from a sysusers file beside its unit, and its secret files under `/etc/<process>` belong to that account alone with mode 0400. Every unit
+checks its configuration before each start, starts again 1 s after a failure, takes new secrets on a reload, and has no capability, no writable
+system path, no namespace of its own and the system calls of a service.
+
+| Unit | Account | Its settings | Stop |
+|---|---|---|---|
+| `agentrun-admin.service` | `agentrun-admin` | Flags, in `/etc/agentrun-admin/admin.env` (`admin.example.env`); its worker ID is the host's name | 30 s; the passes that run have 10 s |
+| `agentrun-collector.service` | `agentrun-collector` | `/etc/agentrun-collector/collector.toml` | 30 s; a round is left where it waits |
+
 ### The ingress's unit
 
 `agentrun-ingress.service` runs as `agentrun-dp`, an account of its own sysusers file, because a node's host never runs it. It checks its configuration before each start, starts again 1 s after a
@@ -98,11 +107,13 @@ service account token except the operator's.
 | A metrics listener that is not loopback stands behind a `NetworkPolicy` that admits the scraper alone | It has no authentication |
 | A listener in cleartext has a `ClusterIP` Service, never a load balancer | Its requests carry credentials |
 
-The ingress's manifest shows each of them. It ships an `Ingress` object that ends TLS, whose pods' networks `trusted_proxy_cidrs` has to name, and placeholders that the binary refuses by name.
+Every manifest follows them. The probes of the admin worker and the collector are on their metrics listeners, and say whether the store answers them: a rollout with a token that the store refuses
+stops at its first pod. The ingress ships an `Ingress` object that ends TLS, whose pods' networks `trusted_proxy_cidrs` has to name, and placeholders that the binary refuses by name.
 
 ## Checks
 
-A check parses every shipped configuration, also those inside a manifest, with its binary's `--check`, checks that a manifest mounts every path its configuration names, and checks that every flag a unit or manifest passes is one its binary accepts; a drill starts the control and
+A check parses every shipped configuration, also those inside a manifest, with its binary's `--check`, copies a Secret of the names that a manifest asks for as its pod does and reads it with
+`--check=full`, checks that a manifest mounts every path its configuration names, and checks that every flag a unit or manifest passes is one its binary accepts; a drill starts the control and
 remote processes under exactly their unit's capability lines, so a capability a process uses and its unit drops fails the drill.
 The node's doctor reports a data directory that is not a mount point, and refuses a configuration whose node directories the
 network unit and the egress workers' units do not hide: the network unit mounts an empty read-only file system over the system

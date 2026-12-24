@@ -13,8 +13,8 @@
 //!   without deleting, `enforce` deletes. A switch to a lower mode gives up an unfinished
 //!   condemnation of a higher one without deleting.
 //! - [`CollectorConfig`] is the configuration file; [`HttpStore`] and [`HttpNodes`] are the HTTP
-//!   seams, and a node is called with its own control token of [`NodeTokens`]; [`METRICS`] the
-//!   collector's families.
+//!   seams, and a node is called with its own control token; [`Secrets`] holds the tokens, and
+//!   takes new ones while a round goes on; [`METRICS`] the collector's families.
 
 #![forbid(unsafe_code)]
 
@@ -22,10 +22,10 @@ mod config;
 mod copies;
 mod error;
 mod http;
-mod keyring;
 mod metrics;
 mod nodes;
 mod round;
+mod secrets;
 mod store;
 mod tenure;
 
@@ -38,10 +38,10 @@ pub use config::{
 pub use copies::object_key;
 pub use error::{CallError, CollectorError};
 pub use http::{HttpCaller, MAX_ANSWER_BYTES};
-pub use keyring::{NodeTokens, TOKEN_MAX_BYTES, TOKEN_MIN_BYTES};
 pub use metrics::{CollectorMetrics, METRICS, RoundLabel, mode_value};
 pub use nodes::{HttpNodes, NodeFleet};
 pub use round::{Collector, RoundOutcome, RoundReport};
+pub use secrets::Secrets;
 pub use store::{AdmittedNode, ControlStore, HttpStore, REACH_BATCH, TENURE_PREFIX, tenure_name};
 pub use tenure::{
     Claimed, Clock, HeldTenure, LEASE_SKEW_MAX, Lost, StoreTenure, SystemClock, TenureKeeper,

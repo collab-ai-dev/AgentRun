@@ -36,6 +36,13 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("{reason}"))]
+    Token {
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("cannot write {}", path.display()))]
     Write {
         path: PathBuf,
@@ -49,7 +56,9 @@ pub enum Error {
 impl ErrorExt for Error {
     fn status_code(&self) -> StatusCode {
         StatusCode::Public(match self {
-            Error::Refused { .. } | Error::TooLarge { .. } => PublicCode::InvalidRequest.answer(),
+            Error::Refused { .. } | Error::TooLarge { .. } | Error::Token { .. } => {
+                PublicCode::InvalidRequest.answer()
+            }
             Error::Read { .. } | Error::Write { .. } => PublicCode::Internal.answer(),
         })
     }

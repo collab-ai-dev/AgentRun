@@ -22,7 +22,7 @@
 | Forwarded metadata key | The public ingress | Owner ingress | That this request, client address and scheme passed a public ingress |
 | SDK daemon credential | Owner ingress | The guest's SDK daemon | The daemon's calls; never seen by a client |
 | Toolkit source key | A tenant, in a build request; the admin worker, sending a build again | The building node | Reading the toolkit's source objects |
-| Toolkit seal key | Nobody: the API servers (`[toolkits] seal_key_file`) and the admin worker (`SANDBOX_TOOLKIT_SEAL_KEYS`) hold it | — | Sealing a toolkit build's source into its operation record, and opening it to send the build again ([node/toolkits-and-exports.md](../node/toolkits-and-exports.md#build)) |
+| Toolkit seal key | Nobody: the API servers (`[toolkits] seal_key_file`) and the admin worker (`--toolkit-seal-key-file`) hold it | — | Sealing a toolkit build's source into its operation record, and opening it to send the build again ([node/toolkits-and-exports.md](../node/toolkits-and-exports.md#build)) |
 | Peer range identity | A node's remote process | Another node's remote process | Peer reads, by membership ([contracts/peer-transport.md](../contracts/peer-transport.md)) |
 | Owner lease key | The node's control process (`<system_dir>/owner.key`, 32 random bytes, 0600) | Itself, after a restart | The HMAC-SHA256 owner claim each VMM keeps, verified when a restarted control process adopts the VMM ([node/restart-and-adoption.md](../node/restart-and-adoption.md#owner-lease)) |
 | Peer uid | Node processes | Each other | The node channels (`SO_PEERCRED`) |
@@ -36,11 +36,12 @@ role, every service role, E2B keys, the store token and the toolkit seal keys ar
 the store binds the tag at first registration.
 
 3. **Every secret file** is a regular file of at most 16 KiB, with no group or other permission, opened without following a symlink; a process refuses a start or a reload that
-finds one outside these rules. `agentrun-secret-file` holds the rule; [Secret files in pods](#secret-files-in-pods) says how a pod meets it.
+finds one outside these rules. A file that lists every node's control token may have 1 MiB. `agentrun-secret-file` holds the rule; [Secret files in pods](#secret-files-in-pods) says how a pod meets it.
 
 4. A process reads every secret at its start and again on `SIGHUP`, and installs the new tables whole. **Rotation needs no restart**: add the new token, reload, move every holder to
 it, remove the old one, reload. A role token file of the control store holds one token to a line, the oldest first, and the store counts the requests
-of each (`agentrun_control_store_role_requests_total{role,token}`): the old line goes once its count stands still.
+of each (`agentrun_control_store_role_requests_total{role,token}`): the old line goes once its count stands still. The admin worker and the collector also look at their secret files every 5 s, and
+take a change by themselves.
 
 5. A credential never appears in a log, a metric, a record, a command line or an error; types that hold one print no secret, the generated
 models of a request or an answer among them ([implementation/build.md](../implementation/build.md#code-generation)). The one record

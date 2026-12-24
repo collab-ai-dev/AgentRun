@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::error::CallError;
-use crate::keyring::NodeTokens;
 use crate::nodes::{HttpNodes, NodeFleet};
+use agentrun_secret_file::NodeTokens;
 
 const UID: &str = "0190d0d0000070008000000000000001";
 const COPY: &str = "0190f000aaaa7bbb8ccc000000000001";
@@ -148,7 +148,7 @@ async fn every_store_call_takes_its_route_and_model() {
     let store = HttpStore::new(
         caller,
         &format!("http://{address}/"),
-        "store-token".to_owned(),
+        Token::parse("store-token-0123456789").unwrap(),
     );
 
     let lease = store
@@ -227,7 +227,7 @@ async fn every_store_call_takes_its_route_and_model() {
     assert!(
         log.calls
             .iter()
-            .all(|(_, _, _, token)| token.as_deref() == Some("Bearer store-token"))
+            .all(|(_, _, _, token)| token.as_deref() == Some("Bearer store-token-0123456789"))
     );
     assert_eq!(
         log.calls[0].2,

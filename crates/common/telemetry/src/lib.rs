@@ -46,7 +46,9 @@ pub use error::Error;
 pub use events::{EVENTS_TOTAL, EdgeEvent, EventSeries};
 pub use export::{DEFAULT_PERIODIC_INTERVAL_SECS, ExportSection, PeriodicSection, finish_export};
 pub use failure::{FailureNote, FailureTracker, LogRate, Recovery};
-pub use listener::{MetricsAddress, MetricsListener, metrics_router, render_metrics};
+pub use listener::{
+    MetricsAddress, MetricsListener, health_router, metrics_router, render_metrics,
+};
 pub use log::{LogFormat, LogGuard, LogStyle, LogWriter, init};
 pub use lossy::{LOG_EVENTS_DROPPED, LOSSY_QUEUE_EVENTS, LossyLine, LossyWriter};
 pub use phase::{

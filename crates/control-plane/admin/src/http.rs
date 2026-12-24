@@ -5,6 +5,7 @@
 //! An `http://` URL goes over a plain HTTP/1.1 pool (the loopback store); an `https://` URL over
 //! the process's mutual-TLS pool, which needs the process's identity.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_internal_api::boundary;
@@ -40,7 +41,7 @@ pub struct Raw {
 
 /// One call.
 #[derive(Clone, Debug)]
-pub struct Call<'a> {
+pub struct Call {
     /// What the call is, for errors and logs.
     pub what: &'static str,
     /// The method.
@@ -48,7 +49,7 @@ pub struct Call<'a> {
     /// The whole URL.
     pub url: InternalUrl,
     /// The bearer token.
-    pub token: &'a str,
+    pub token: Arc<str>,
     /// The JSON body, if any.
     pub body: Option<Bytes>,
     /// Further headers.
@@ -85,7 +86,7 @@ impl HttpClient {
 
     /// Sends one call and reads its whole answer. A `2xx` or `304` answer is returned; anything
     /// else is a refusal read from its internal error body.
-    pub async fn call(&self, call: Call<'_>) -> CallResult<Raw> {
+    pub async fn call(&self, call: Call) -> CallResult<Raw> {
         let what = call.what;
         let timeout = call.timeout;
         let run = self.exchange(call);
@@ -105,7 +106,7 @@ impl HttpClient {
         Err(refusal(what, &raw))
     }
 
-    async fn exchange(&self, call: Call<'_>) -> CallResult<Raw> {
+    async fn exchange(&self, call: Call) -> CallResult<Raw> {
         let what = call.what;
         let request = build(&call)?;
         let response = if call.url.as_str().starts_with("https://") {
@@ -135,7 +136,7 @@ impl HttpClient {
     }
 }
 
-fn build(call: &Call<'_>) -> CallResult<Request<Full<Bytes>>> {
+fn build(call: &Call) -> CallResult<Request<Full<Bytes>>> {
     let bad = |reason: String| DecodeSnafu {
         what: call.what,
         reason,

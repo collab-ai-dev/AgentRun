@@ -11,8 +11,23 @@ id = "o1"
 root = "/var/lib/agentrun/origin"
 "#;
 
+/// Every configuration names them, and no check reads them.
+const TOKENS: &str = r#"
+store_token_file = "/etc/agentrun-cp/collector/store.token"
+node_control_token_file = "/etc/agentrun-cp/collector/nodes.tokens"
+"#;
+
 fn parse(text: &str) -> Result<CollectorConfig, CollectorError> {
-    CollectorConfig::parse(text, Path::new("collector.toml"))
+    CollectorConfig::parse(&format!("{TOKENS}{text}"), Path::new("collector.toml"))
+}
+
+#[test]
+fn the_token_files_are_required() {
+    let error = CollectorConfig::parse(ORIGIN, Path::new("collector.toml")).unwrap_err();
+    assert!(
+        format!("{error:?}").contains("store_token_file"),
+        "{error:?}"
+    );
 }
 
 #[test]

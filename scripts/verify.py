@@ -1690,7 +1690,10 @@ def gate_deployment_configurations():
     out = run(["cargo", "test", "--locked", "-p", "agentrun-cp-operator", "--lib", "manifests"], capture=True)
     for filter_ in ("units", "setup"):
         out += run(["cargo", "test", "--locked", "-p", "agentrun-daemon", "--lib", filter_], capture=True)
-    out += run(["cargo", "test", "--locked", "-p", "agentrun-dp-ingress", "--test", "deploy_example"], capture=True)
+    for package in ("dp-ingress", "cp-admin", "cp-collector"):
+        out += run(
+            ["cargo", "test", "--locked", "-p", f"agentrun-{package}", "--test", "deploy_example"], capture=True
+        )
     passed = sum(int(m) for m in re.findall(r"test result: ok\. (\d+) passed", out))
     if passed == 0:
         raise GateFailure("the deployment configuration tests ran no test")

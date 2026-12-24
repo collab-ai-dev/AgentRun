@@ -38,7 +38,8 @@ impl Ports for Production {
     type Derived = AnyBackend;
 }
 
-fn identity(flags: &Flags) -> Result<Option<HopIdentity>> {
+/// The transport identity of the flags' files.
+pub fn identity(flags: &Flags) -> Result<Option<HopIdentity>> {
     match (&flags.tls_cert, &flags.tls_key, &flags.tls_ca) {
         (None, None, None) => Ok(None),
         (Some(cert), Some(key), Some(ca)) => {
@@ -61,8 +62,8 @@ fn identity(flags: &Flags) -> Result<Option<HopIdentity>> {
     }
 }
 
-/// Checks the flags and the environment without starting anything.
-pub fn check(flags: &Flags, tokens: &Tokens) -> Result<Settings> {
+/// Checks the flags without starting anything. It reads no file.
+pub fn check(flags: &Flags) -> Result<Settings> {
     let settings = Settings::from_flags(flags)?;
     let mut derived = DerivedConfig::admin_worker(flags.redis_key_prefix.clone());
     derived.deadline_ms = flags.redis_deadline_ms;
@@ -85,13 +86,14 @@ pub fn check(flags: &Flags, tokens: &Tokens) -> Result<Settings> {
         }
         .fail();
     }
-    if tokens.store.is_empty() || tokens.node_control.is_empty() {
-        return ConfigSnafu {
-            reason: "the store and node control tokens are required".to_owned(),
-        }
-        .fail();
-    }
     Ok(settings)
+}
+
+/// Reads every file that a start reads, so that what would fail a start fails before the running
+/// worker is stopped.
+pub fn check_files(flags: &Flags) -> Result<()> {
+    Tokens::read(flags)?;
+    identity(flags).map(drop)
 }
 
 /// The composed worker's context.
@@ -100,7 +102,7 @@ pub fn build(
     tokens: Tokens,
     epoch: ProcessEpoch,
 ) -> Result<Arc<Context<Production>>> {
-    let settings = check(flags, &tokens)?;
+    let settings = check(flags)?;
     let identity = identity(flags)?;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
     let client = HttpClient::new(identity.clone());
@@ -145,7 +147,7 @@ pub fn build(
             None
         }
     };
-    if tokens.toolkit_seal.is_empty() {
+    if tokens.toolkit_seal.load().is_empty() {
         tracing::info!(
             "no toolkit seal key: a toolkit build whose send failed waits for its caller's retry"
         );
@@ -192,7 +194,7 @@ pub fn build(
         clock,
         tenure,
         metrics: &METRICS,
-        toolkit_seal: tokens.toolkit_seal.clone(),
+        toolkit_seal: Arc::clone(&tokens.toolkit_seal),
     }))
 }
 

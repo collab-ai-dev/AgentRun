@@ -18,6 +18,7 @@ agentrun-identity.workspace = true
 agentrun-internal-api.workspace = true
 agentrun-metrics.workspace = true
 agentrun-origin.workspace = true
+agentrun-secret-file.workspace = true
 agentrun-telemetry.workspace = true
 agentrun-tls.workspace = true
 bytes.workspace = true
@@ -36,6 +37,8 @@ tracing.workspace = true
 [dev-dependencies]
 agentrun-cp-store.workspace = true
 axum.workspace = true
+rcgen.workspace = true
+serde-saphyr.workspace = true
 tempfile.workspace = true
 
 [lints]

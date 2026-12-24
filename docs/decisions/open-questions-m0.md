@@ -91,10 +91,8 @@ read each such row by the sense of its page and the standard it names; the origi
 
 ### One node-control token or one for each node
 
-[control-plane/workers.md](../control-plane/workers.md) gives the admin worker one node-control token (`SANDBOX_NODE_CONTROL_TOKEN`),
-while the API server presents each node's own control token from its admission. **Meanwhile**: the admin worker reads
-`SANDBOX_NODE_CONTROL_TOKEN` as whitespace-separated `node_id=token` entries and presents each node its own token, and so does the
-collector; a node with no token is not called.
+The admin worker and the collector called every node with one node-control token, while the API server presents each node's own from its admission. **Taken**: both read a secret file of
+`node_id=token` lines ([control-plane/workers.md](../control-plane/workers.md#settings)) and present each node its own token; a node with no line is not called.
 
 ### Values the design leaves open
 

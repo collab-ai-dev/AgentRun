@@ -184,6 +184,7 @@ agentrun-origin.workspace = true
 agentrun-placement-wire.workspace = true
 agentrun-publication.workspace = true
 agentrun-scheduling.workspace = true
+agentrun-secret-file.workspace = true
 agentrun-vmm-ir = { workspace = true, features = ["test-support"] }
 agentrun-vmm-driver.workspace = true
 agentrun-vmm-simulated.workspace = true

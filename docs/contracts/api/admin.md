@@ -14,7 +14,7 @@ a secret ([security/keys-and-credentials.md](../../security/keys-and-credentials
 
 | Role | Routes |
 |---|---|
-| `operator` | Evacuations on API servers. The node snapshot, tools releases and toolkit hosts are **control store** routes of the store's admin role (`SANDBOX_STORE_ADMIN_TOKEN`), not API server routes; `GET /internal/v1/tools-releases` also takes an API server's store token ([control-plane/store.md](../../control-plane/store.md)) |
+| `operator` | Evacuations on API servers. The node snapshot, tools releases and toolkit hosts are **control store** routes of the store's admin worker role, not API server routes; `GET /internal/v1/tools-releases` also takes an API server's store token ([control-plane/store.md](../../control-plane/store.md)) |
 | `migrator` | Migrations and evacuations, and the admin worker's handoff round and evacuation sweep |
 | `warm_controller` | The warm-stock routes |
 | `data_plane` | The node table and owner resolution, for the public ingress |

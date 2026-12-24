@@ -306,11 +306,22 @@ The admin worker's flags, with their defaults (design goals, not measured):
 | `redis_url`, `redis_key_prefix`, `redis_deadline_ms` | none, `cp`, 500 | The deadline mirror; without a URL it lives in memory; the prefix must equal the API servers' |
 | `metrics_listen`, `metrics_exit_file`, `metrics_file`, `metrics_file_interval_secs` | `127.0.0.1:2672`, none, none, 60 | Metrics, served and written |
 
-The admin worker takes flags and environment only, with no file. `SANDBOX_STORE_TOKEN` and `SANDBOX_NODE_CONTROL_TOKEN` are
-required; `SANDBOX_TOOLKIT_SEAL_KEYS` holds the API servers' toolkit seal keys (each 32 bytes as unpadded base64url, separated by
-whitespace), and without it no toolkit build is sent again; the warm controller's token is required with an API server URL (without one no warm stock is built, and the worker
-logs it); without the migrator's token or an API server URL the handoff round, the evacuation sweep and the replica restores do
-not run. Checks: `interval_secs` above 0 and below the lease; the call timeout 1 to below the lease; the quota interval above 0;
+The admin worker takes flags alone, with no configuration file; its unit keeps them in one variable of an environment file. Its secrets are [secret files](../security/keys-and-credentials.md#rules) that
+flags name:
+
+| Flag | The file holds | Without it |
+|---|---|---|
+| `--store-token-file` | The token of the store's admin worker role | No start |
+| `--node-control-token-file` | Each node's control token, a `node_id=token` line for each | No start |
+| `--warm-controller-token-file` | The warm controller's token for the API servers; required with an API server URL | No warm stock is built, and the worker logs it |
+| `--migrator-token-file` | The migrator's token for the API servers | The handoff round, the evacuation sweep and the replica restores do not run |
+| `--toolkit-seal-key-file` | The API servers' toolkit seal keys, each 32 bytes as unpadded base64url | No toolkit build is sent again |
+
+The worker reads the files again on `SIGHUP`, and within 5 s when one of them changed. It takes all of them or none: a file it refuses is logged and counted (`agentrun_admin_secret_reloads_total`), and
+the secrets in use stay. A node that joins needs its line here, and no restart. `--check` checks the flags; `--check=full` also reads the secret files and the certificate. The metrics listener also
+serves `/livez`, and `/readyz`: ready while the store answered a claim of the tenure within the last lease, whoever holds it.
+
+Checks: `interval_secs` above 0 and below the lease; the call timeout 1 to below the lease; the quota interval above 0;
 tombstone retention at least a day; the warm bounds above.
 
 The collector's settings are in [artifacts/collection.md](../artifacts/collection.md).

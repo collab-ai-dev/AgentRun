@@ -1,6 +1,7 @@
 //! `agentrun-collector`: the only process that deletes from a durable origin. It reads its file,
 //! claims its origin's tenure each round and runs the condemnation protocol until it is told to
-//! stop; `--once` runs one round, `--check` checks the file and reads no secret.
+//! stop; `--once` runs one round, `--check` checks the file and reads no secret, `--check=full`
+//! reads every file a start reads.
 
 #![forbid(unsafe_code)]
 
@@ -10,23 +11,22 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use agentrun_cp_collector::{
-    Collector, CollectorConfig, HttpCaller, HttpNodes, HttpStore, METRICS, NodeTokens, SystemClock,
+    Collector, CollectorConfig, HttpCaller, HttpNodes, HttpStore, METRICS, Secrets, SystemClock,
 };
 use agentrun_identity::ProcessEpoch;
 use agentrun_metrics::Registry;
 use agentrun_origin::{ClientSettings, Origin, OriginClient};
-use agentrun_telemetry::{LogStyle, LogWriter, MetricsAddress, MetricsListener};
+use agentrun_telemetry::{LogStyle, LogWriter, MetricsAddress, MetricsListener, health_router};
 use agentrun_tls::HopIdentity;
 use clap::Parser;
+use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::watch;
 
-/// The environment variable of the collector role's store token.
-const STORE_TOKEN_VARIABLE: &str = "SANDBOX_STORE_TOKEN";
-/// The environment variable of the node control tokens: each node's own, as `node_id=token`
-/// entries separated by whitespace.
-const NODE_TOKEN_VARIABLE: &str = "SANDBOX_NODE_CONTROL_TOKEN";
+/// Between two looks at the secret files.
+const LOOK_EVERY: Duration = Duration::from_secs(5);
 
 static REGISTRY: Registry = Registry::new();
 
@@ -37,9 +37,17 @@ struct Flags {
     /// The configuration file.
     #[arg(long, default_value = "/etc/agentrun-cp/collector.toml")]
     config: PathBuf,
-    /// Check the configuration and exit; reads no secret.
-    #[arg(long)]
-    check: bool,
+    /// Check the configuration and exit; `--check=full` reads the secret files and the certificate
+    /// that it names too.
+    #[arg(long, value_enum, num_args = 0..=1, require_equals = true, default_missing_value = "file")]
+    check: Option<Check>,
+    /// Copies the files of a mounted Secret into the directory of `--into`, as this process may read
+    /// them, prints their names and exits. Needs no other option: a pod's first container runs it.
+    #[arg(long, value_name = "DIR", requires = "into")]
+    install_secrets: Option<PathBuf>,
+    /// Where `--install-secrets` puts them.
+    #[arg(long, value_name = "DIR", requires = "install_secrets")]
+    into: Option<PathBuf>,
     /// This collector's name in its origin's tenure; required to run.
     #[arg(long)]
     worker_id: Option<String>,
@@ -51,8 +59,29 @@ struct Flags {
     metrics_listen: Option<SocketAddr>,
 }
 
+/// What a check reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum Check {
+    /// The configuration file alone.
+    File,
+    /// Every file a start reads.
+    Full,
+}
+
 fn main() -> ExitCode {
     let flags = Flags::parse();
+    if let (Some(from), Some(into)) = (&flags.install_secrets, &flags.into) {
+        return match agentrun_secret_file::install_secrets(from, into) {
+            Ok(names) => {
+                println!("agentrun-collector: installed {}", names.join(", "));
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("agentrun-collector: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let config = match CollectorConfig::load(&flags.config) {
         Ok(config) => config,
         Err(error) => {
@@ -60,7 +89,13 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if flags.check {
+    if let Some(check) = flags.check {
+        if check == Check::Full
+            && let Err(message) = check_files(&config)
+        {
+            eprintln!("agentrun-collector: {message}");
+            return ExitCode::FAILURE;
+        }
         println!(
             "agentrun-collector: {} is valid (origin {}, mode {})",
             flags.config.display(),
@@ -107,27 +142,36 @@ fn main() -> ExitCode {
     }
 }
 
-fn token(variable: &'static str) -> Result<String, String> {
-    let value = std::env::var(variable).map_err(|_| format!("{variable} is not set"))?;
-    let value = value.trim();
-    if value.is_empty() {
-        return Err(format!("{variable} is empty"));
-    }
-    Ok(value.to_owned())
+/// Reads every file that a start reads.
+fn check_files(config: &CollectorConfig) -> Result<(), String> {
+    Secrets::read(config).map_err(|e| e.to_string())?;
+    identity(config).map(drop)
 }
 
-async fn stop_signal() {
-    let interrupt = tokio::signal::ctrl_c();
-    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-        Ok(mut term) => {
-            tokio::select! {
-                _ = interrupt => {}
-                _ = term.recv() => {}
-            }
-        }
-        Err(_) => {
-            let _ = interrupt.await;
-        }
+fn identity(config: &CollectorConfig) -> Result<Option<HopIdentity>, String> {
+    let Some(tls) = &config.tls else {
+        return Ok(None);
+    };
+    HopIdentity::load(&tls.files())
+        .map(Some)
+        .map_err(|e| format!("the transport identity does not load: {e}"))
+}
+
+/// The signals the collector acts on. They are taken before anything runs: until a process takes
+/// one, it ends the process.
+struct Signals {
+    hangup: Signal,
+    terminate: Signal,
+    interrupt: Signal,
+}
+
+impl Signals {
+    fn take() -> std::io::Result<Self> {
+        Ok(Signals {
+            hangup: signal(SignalKind::hangup())?,
+            terminate: signal(SignalKind::terminate())?,
+            interrupt: signal(SignalKind::interrupt())?,
+        })
     }
 }
 
@@ -137,30 +181,21 @@ async fn run(flags: Flags, config: CollectorConfig) -> Result<ExitCode, String> 
         .clone()
         .filter(|id| !id.trim().is_empty())
         .ok_or("--worker-id is required to run")?;
-    let store_token = token(STORE_TOKEN_VARIABLE)?;
-    let node_tokens = NodeTokens::parse(&token(NODE_TOKEN_VARIABLE)?)
-        .map_err(|e| format!("{NODE_TOKEN_VARIABLE}: {e}"))?;
-    // One secret is one identity: no node holds the token the collector presents to the store.
-    if node_tokens.holds(&store_token) {
-        return Err(format!(
-            "{STORE_TOKEN_VARIABLE} is also a node's control token"
-        ));
-    }
-    let identity = match &config.tls {
-        Some(tls) => Some(
-            HopIdentity::load(&tls.files())
-                .map_err(|e| format!("the transport identity does not load: {e}"))?,
-        ),
-        None => None,
-    };
+    let Signals {
+        mut hangup,
+        mut terminate,
+        mut interrupt,
+    } = Signals::take().map_err(|e| format!("cannot watch the signals: {e}"))?;
+    let mut secrets = Secrets::read(&config).map_err(|e| e.to_string())?;
+    let identity = identity(&config)?;
     let settings = config.collector;
     let caller = Arc::new(HttpCaller::new(identity, settings.call_timeout()));
     let store = Arc::new(HttpStore::new(
         Arc::clone(&caller),
         &config.store_url,
-        store_token,
+        secrets.store.clone(),
     ));
-    let nodes = Arc::new(HttpNodes::new(caller, node_tokens));
+    let nodes = Arc::new(HttpNodes::new(caller, secrets.nodes.clone()));
     let client = OriginClient::new(ClientSettings::default())
         .map_err(|e| format!("cannot build the origin client: {e}"))?;
     let origin = Origin::open(&config.origin, &client)
@@ -172,13 +207,39 @@ async fn run(flags: Flags, config: CollectorConfig) -> Result<ExitCode, String> 
     tokio::spawn(agentrun_tls::keep_identities(std::future::pending()));
     let (stop_tx, mut stop_rx) = watch::channel(false);
     tokio::spawn(async move {
-        stop_signal().await;
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
         let _ = stop_tx.send(true);
+    });
+    tokio::spawn(async move {
+        loop {
+            let is_told = tokio::select! {
+                told = hangup.recv() => told.is_some(),
+                () = tokio::time::sleep(LOOK_EVERY) => false,
+            };
+            match secrets.look(is_told) {
+                Ok(true) => tracing::info!("the secret files were read again"),
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::error!(%error, "the secret files are refused, and the secrets in use stay");
+                }
+            }
+        }
     });
     let listen = flags.metrics_listen.unwrap_or(config.metrics.listen);
     let listener = MetricsListener::bind(MetricsAddress::Tcp(listen), &REGISTRY)
         .await
         .map_err(|e| format!("cannot serve metrics on {listen}: {e}"))?;
+    let ready = {
+        let store = Arc::clone(&store);
+        move || match store.is_answered() {
+            true => Ok(()),
+            false => Err("the store did not answer the last claim of the tenure"),
+        }
+    };
+    let listener = listener.with_routes(health_router(ready));
     let mut metrics_stop = stop_rx.clone();
     tokio::spawn(async move {
         let stopped = async move {

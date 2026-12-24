@@ -1483,7 +1483,7 @@ impl Rig {
             tenure,
             // A rig counts for itself: tests run beside each other.
             metrics: Box::leak(Box::new(AdminMetrics::new())),
-            toolkit_seal,
+            toolkit_seal: Arc::new(arc_swap::ArcSwap::from_pointee(toolkit_seal)),
         });
         Rig {
             clock,

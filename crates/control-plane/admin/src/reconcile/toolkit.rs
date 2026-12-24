@@ -109,7 +109,7 @@ fn resendable<'a, P: Ports>(
             build
                 .sealed_source
                 .as_ref()
-                .is_some_and(|sealed| ctx.toolkit_seal.holds(&sealed.key_id))
+                .is_some_and(|sealed| ctx.toolkit_seal.load().holds(&sealed.key_id))
         })
 }
 
@@ -126,7 +126,7 @@ async fn send<P: Ports>(
         return Ok(Verdict::Wait);
     };
     let mut request = kept.request.clone();
-    request.source = match ctx.toolkit_seal.open(&kept.request, sealed) {
+    request.source = match ctx.toolkit_seal.load().open(&kept.request, sealed) {
         Ok(source) => source,
         Err(error) => {
             return Ok(Verdict::Failed(format!(

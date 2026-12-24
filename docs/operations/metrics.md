@@ -18,7 +18,8 @@
 | Network | `network.metrics_listen` (`127.0.0.1:2676`) |
 | Egress worker | A private Unix socket beside its management socket |
 | API server | `/internal/v1/metrics` (metrics scraper token, and over TLS a certificate of the cell) |
-| Admin worker, collector, store | Their own metrics listeners |
+| Admin worker, collector | Their own metrics listeners (`127.0.0.1:2672`, `127.0.0.1:2673`), with `/livez` and `/readyz` |
+| Store | `/metrics` of the store API, with a store role token |
 | Public ingress | `--metrics-listen` (`127.0.0.1:2681`), never the public listener |
 | Desktop gateway | `metrics_listen` (`127.0.0.1:2684`), with `/livez` and `/readyz` |
 
@@ -194,6 +195,7 @@ caches (`cache_*{cache}`, `sparse` or `hydration`) and the replica rounds.
 | `agentrun_admin_recoveries_total`, `agentrun_admin_recoveries_refused_total{reason}` (`capacity`, `artifact`, `tenant`, `conflict`, `unanswered`, `other`) | Replica restores an API server took, and those refused. `capacity`: add nodes; `artifact`: the replica cannot be read, so that sandbox is lost unless its objects come back |
 | `agentrun_admin_nodes_without_stream`, `agentrun_admin_nodes_without_targets` | Admitted nodes whose fact stream does not speak, and those that did not take the current templates and toolkits: a create on one of the second may prepare its template again |
 | `agentrun_admin_quota_reconciles_total`, `agentrun_admin_quota_rounds_failed_total{reason}` (`policies`, `facts`, `roster`, `store`, `redis`, `fence`, `time`) | The admin worker's quota rounds: those that wrote each tenant's counter, and those that were due and wrote none. `facts`: no admitted node's stream speaks; `roster`: a node named a sandbox for a tenant its ID does not. A row of failures longer than two quota intervals leaves the counters unbelieved, and `agentrun_api_quota_uncounted_total` starts to move |
+| `agentrun_admin_secret_reloads_total{result}` (`taken`, `refused`) | The admin worker's secret files read again. `refused`: a file breaks the rule for secrets or two identities hold one secret; the worker goes on with what it had ([control-plane/workers.md](../control-plane/workers.md#settings)) |
 | `agentrun_api_quota_uncounted_total` | Creates and forks that met a full quota counter past the time its count is believed: no admin worker reconciles |
 | `agentrun_placement_foreign_answers_total`, `agentrun_api_node_answers_refused_total{verdict}` (`foreign`, `unfit`) | Nodes' answers that named a sandbox they were not asked for (zero in a sound cell: read the error log for the node), and sandboxes killed since their record was of no use ([lifecycle/create.md](../lifecycle/create.md#the-fence-between-a-nodes-answer-and-the-caller)) |
 | `agentrun_placement_charges{phase}`, `agentrun_placement_operations{state}` | Local charges and operations held; both return to zero in a cell at rest |

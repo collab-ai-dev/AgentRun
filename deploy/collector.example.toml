@@ -2,13 +2,15 @@
 # admitted node has acknowledged the condemnation; every section stated. One per origin is enough;
 # run two for availability, and the collection tenure lets only one act at a time.
 #
-# Tokens come from the environment: SANDBOX_STORE_TOKEN, the collector's own token for
-# agentrun-store, and SANDBOX_NODE_CONTROL_TOKEN for the nodes' control API, each node's own as
-# `node_id=token` entries separated by whitespace. `agentrun-collector --check --config <file>`
-# checks a copy and reads no secret.
+# `agentrun-collector --check --config <file>` checks a copy and reads no secret; `--check=full`
+# reads every file it names too.
 
 # The cell's store.
 store_url = "https://store.cell-a.example.net:2671"
+# The collector's own token for the store, and each node's control token, a `node_id=token` line for
+# each. Secret files: mode 0400, of the collector's account. They are read again when one changes.
+store_token_file = "/etc/agentrun-collector/store.token"
+node_control_token_file = "/etc/agentrun-collector/nodes.tokens"
 
 [collector]
 # How far collection acts, and the kill switch:
@@ -38,9 +40,9 @@ node_concurrency = 16
 listen = "127.0.0.1:2673"
 
 [tls]
-certificate = "/etc/agentrun-cp/tls/collector.crt"
-key = "/etc/agentrun-cp/tls/collector.key"
-ca = "/etc/agentrun-cp/tls/ca.crt"
+certificate = "/etc/agentrun-collector/tls.crt"
+key = "/etc/agentrun-collector/tls.key"
+ca = "/etc/agentrun-collector/ca.crt"
 
 # The cell's durable origin, as the nodes name it.
 [origin]

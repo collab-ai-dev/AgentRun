@@ -589,12 +589,12 @@ make_secrets() {
   acc_ed25519 "${secrets}/ticket-1" || acc_die "cannot make the ticket key"
 }
 
-node_control_tokens() { # "<node id>=<token> ..." for the admin worker
-  local k out=""
+write_node_control_tokens() { # a "<node id>=<token>" line for each node, for the admin worker
+  local k
   for k in 0 1; do
-    out+="${out:+ }${node_ids[k]}=$(cat "${secrets}/$(node_stem "$k")-control-token")"
-  done
-  echo "${out}"
+    printf '%s=%s\n' "${node_ids[k]}" "$(cat "${secrets}/$(node_stem "$k")-control-token")"
+  done > "${secrets}/node-control-tokens"
+  chmod 0600 "${secrets}/node-control-tokens"
 }
 
 make_certificates() {
@@ -781,13 +781,14 @@ start_admin() {
   local -a args=(--worker-id admin-1 --cell-id cell-1 --store-url "${store_url}" --interval-secs 5
     --metrics-exit-file "${mount_dir}/metrics/agentrun-admin.prom" --api-server-url "${api_url}"
     --metrics-listen "127.0.0.1:${admin_metrics_port}"
-    --tls-cert "${certs}/admin.crt" --tls-key "${certs}/admin.key" --tls-ca "${certs}/ca.crt")
-  local -a envs=(SANDBOX_STORE_TOKEN="$(cat "${secrets}/store-admin-token")"
-    SANDBOX_NODE_CONTROL_TOKEN="$(node_control_tokens)"
-    SANDBOX_WARM_CONTROLLER_TOKEN="$(cat "${secrets}/warm-controller-token")")
-  env "${envs[@]}" "${bin}/agentrun-admin" "${args[@]}" --check > "${report_dir}/check-admin.log" 2>&1 \
+    --tls-cert "${certs}/admin.crt" --tls-key "${certs}/admin.key" --tls-ca "${certs}/ca.crt"
+    --store-token-file "${secrets}/store-admin-token"
+    --node-control-token-file "${secrets}/node-control-tokens"
+    --warm-controller-token-file "${secrets}/warm-controller-token")
+  write_node_control_tokens
+  "${bin}/agentrun-admin" "${args[@]}" --check=full > "${report_dir}/check-admin.log" 2>&1 \
     || acc_die "agentrun-admin refuses its settings: $(tail -n 2 "${report_dir}/check-admin.log" | tr '\n' ' ')"
-  acc_start admin "${report_dir}/admin.log" env RUST_LOG=agentrun=info,warn "${envs[@]}" "${bin}/agentrun-admin" "${args[@]}"
+  acc_start admin "${report_dir}/admin.log" env RUST_LOG=agentrun=info,warn "${bin}/agentrun-admin" "${args[@]}"
   acc_wait_port "${admin_metrics_port}" admin 60 \
     || acc_die "agentrun-admin did not listen: $(tail -n 3 "${report_dir}/admin.log" | tr '\n' ' ')"
 }

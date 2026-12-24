@@ -2,7 +2,10 @@
 //!
 //! **Read**: [`read_secret_file`] takes a regular file of at most 16 KiB that its group and others
 //! can neither read nor write, and follows no symbolic link. Every process reads its secrets under
-//! this one rule. [`read_public_file`] is for a certificate or a CA.
+//! this one rule; [`read_secret_list`] lets a file that holds a token for each node of a cell be
+//! larger. [`read_public_file`] is for a certificate or a CA.
+//!
+//! **Hold**: a [`Token`], or the [`NodeTokens`] of a cell, is replaced while calls use it.
 //!
 //! **Watch**: [`FileMarks`] tells whether files changed since they were last read, so that a process
 //! takes a renewed one without a signal.
@@ -17,8 +20,13 @@ mod error;
 mod install;
 mod marks;
 mod read;
+mod tokens;
 
 pub use error::Error;
 pub use install::{MAX_INSTALLED_BYTES, install_secrets};
 pub use marks::FileMarks;
-pub use read::{MAX_PUBLIC_BYTES, MAX_SECRET_BYTES, read_public_file, read_secret_file};
+pub use read::{
+    MAX_PUBLIC_BYTES, MAX_SECRET_BYTES, MAX_SECRET_LIST_BYTES, read_public_file, read_secret_file,
+    read_secret_list,
+};
+pub use tokens::{NodeTokens, TOKEN_MAX_BYTES, TOKEN_MIN_BYTES, Token};

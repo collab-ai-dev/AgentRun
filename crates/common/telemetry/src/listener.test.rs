@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use agentrun_metrics::{Counter, Descriptor};
@@ -104,11 +105,16 @@ async fn a_tcp_listener_serves_the_registry() {
 /// The health of a process answers beside its metrics, and a slow scraper holds no stop.
 #[tokio::test]
 async fn a_process_adds_its_health_routes() {
+    static READY: AtomicBool = AtomicBool::new(false);
+    let ready = || match READY.load(Ordering::SeqCst) {
+        true => Ok(()),
+        false => Err("the store did not answer"),
+    };
     let any = MetricsAddress::Tcp("127.0.0.1:0".parse().unwrap());
     let listener = MetricsListener::bind(any, &REGISTRY)
         .await
         .unwrap()
-        .with_routes(Router::new().route("/livez", get(|| async { "ok" })));
+        .with_routes(health_router(ready));
     let MetricsAddress::Tcp(address) = listener.local_address().clone() else {
         panic!("bound a TCP address");
     };
@@ -117,7 +123,13 @@ async fn a_process_adds_its_health_routes() {
         let _ = stopped.await;
     }));
     let connect = || async { tokio::net::TcpStream::connect(address).await.unwrap() };
-    assert!(exchange(connect().await, "/livez").await.ends_with("ok"));
+    assert!(exchange(connect().await, "/livez").await.ends_with("live"));
+    let unready = exchange(connect().await, "/readyz").await;
+    assert!(unready.starts_with("HTTP/1.1 503"), "{unready}");
+    assert!(unready.ends_with("the store did not answer"), "{unready}");
+    READY.store(true, Ordering::SeqCst);
+    let ready = exchange(connect().await, "/readyz").await;
+    assert!(ready.starts_with("HTTP/1.1 200"), "{ready}");
     let metrics = exchange(connect().await, "/metrics").await;
     assert!(metrics.starts_with("HTTP/1.1 200"), "{metrics}");
     let mut half = connect().await;

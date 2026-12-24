@@ -730,7 +730,7 @@ most 4 builds at once (a fifth is refused `capacity_unavailable`, retryable), an
   the admin worker drives a build whose send failed, or never left its API server, as it drives every other long operation, the
   operation keeps the source key sealed for its life. Its plan keeps the build (`toolkit_build`): the request as sent, with no key
   and no query or fragment, and, where the API servers hold toolkit seal keys (`[toolkits] seal_key_file`; the admin worker's
-  `SANDBOX_TOOLKIT_SEAL_KEYS`), the whole source sealed: AES-256-GCM under the first key, a random 96-bit nonce, the associated
+  `--toolkit-seal-key-file`), the whole source sealed: AES-256-GCM under the first key, a random 96-bit nonce, the associated
   data binding it to the operation, the toolkit and the tenant (a sealed source copied into another record does not open), the
   key named by the first 8 bytes of its SHA-256 so a rotation opens what the older key sealed. The store drops the sealed source
   in the transaction that ends the operation, whatever ends it. A pass of the worker that finds the plan's node (still admitted)
