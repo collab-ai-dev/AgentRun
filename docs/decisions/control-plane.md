@@ -287,7 +287,7 @@ that the record names as its home; this page holds the reasons only.
 | Alternatives | A claim step and two TTLs (a round trip and a store commit on every create); never retrying an unknown outcome; an indirect probe; judging by a transport ping alone (the HTTP/2 stack answers it, not the process). |
 | Cost | A stray attempt lives until its node answers or its budget ends. |
 | Failure | Before this rule, a tenant whose attempts on lost nodes filled its room placed nothing for 55 s of a 60 s deadline. |
-| Evidence | Evidence (sandbox-lab): CP-DR-54, CP-DR-152 (simulation). |
+| Evidence | Evidence (sandbox-lab): CP-DR-54, CP-DR-152 (simulation). Evidence (AgentRun): M-356. |
 | Qualification | Tests: an attempt on a lost node moves to another and its caller sees no failure; a silent node that answers a question is not lost. |
 | Reversal | None. |
 
