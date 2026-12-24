@@ -9,7 +9,7 @@ use agentrun_error::{
     BoxError, Condition, ErrorExt, HttpStatus, OperationKind, PublicAnswer, PublicCode, StatusCode,
     stack_trace_debug,
 };
-use agentrun_identity::{IdentityError, SandboxId, TenantId};
+use agentrun_identity::{IdentityError, SandboxId};
 use agentrun_network_policy::PolicyError;
 use snafu::{IntoError, Location, Snafu};
 
@@ -294,28 +294,6 @@ pub enum FacadeError {
         location: Location,
     },
 
-    /// One key is configured for two tenants, or twice.
-    #[snafu(display("an E2B API key is configured twice"))]
-    DuplicateKey {
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    /// A tenant names more than one key.
-    #[snafu(display("tenant {tenant} has more than one E2B API key"))]
-    TenantKeyTwice {
-        tenant: TenantId,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    /// A key equals the token of another identity.
-    #[snafu(display("an E2B API key equals another identity's token"))]
-    KeyIsToken {
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     /// A configuration value that breaks its rule.
     #[snafu(display("invalid {what}: {reason}"))]
     Config {
@@ -367,9 +345,6 @@ impl FacadeError {
             | FacadeError::FieldNotServed { .. }
             | FacadeError::NoEnvd { .. }
             | FacadeError::MalformedKey { .. }
-            | FacadeError::DuplicateKey { .. }
-            | FacadeError::TenantKeyTwice { .. }
-            | FacadeError::KeyIsToken { .. }
             | FacadeError::Config { .. } => (400, self.to_string(), None),
             FacadeError::TooLarge { .. } => (413, self.to_string(), None),
             FacadeError::Unauthenticated { .. } => (401, self.to_string(), None),
@@ -444,9 +419,6 @@ impl ErrorExt for FacadeError {
             | FacadeError::TooLarge { .. }
             | FacadeError::InvalidEgress { .. }
             | FacadeError::MalformedKey { .. }
-            | FacadeError::DuplicateKey { .. }
-            | FacadeError::TenantKeyTwice { .. }
-            | FacadeError::KeyIsToken { .. }
             | FacadeError::Config { .. } => public(PublicCode::InvalidRequest),
             FacadeError::InvalidField { source, .. } => source.status_code(),
             FacadeError::InvalidIdentity { source, .. } => source.status_code(),
@@ -458,14 +430,12 @@ impl ErrorExt for FacadeError {
             FacadeError::RateLimited { .. } => public(PublicCode::RateLimited),
             FacadeError::Native { source, .. } => source.status_code(),
             FacadeError::ArchiveFailed { retryable, .. } => StatusCode::Public(if *retryable {
-                PublicCode::Internal.answer_when(Condition::RetryableDependency)
+                PublicAnswer::DEPENDENCY_AWAY
             } else {
                 PublicCode::Internal.answer()
             }),
             FacadeError::StillTransitioning { .. } => public(PublicCode::OwnerUnavailable),
-            FacadeError::UnknownRelease { .. } => {
-                StatusCode::Public(PublicCode::Internal.answer_when(Condition::RetryableDependency))
-            }
+            FacadeError::UnknownRelease { .. } => StatusCode::Public(PublicAnswer::DEPENDENCY_AWAY),
             FacadeError::NoDaemonFigures { .. } => StatusCode::Public(PublicAnswer {
                 code: PublicCode::SandboxNotReady,
                 status: HttpStatus::SERVICE_UNAVAILABLE,

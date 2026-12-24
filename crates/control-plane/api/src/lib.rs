@@ -47,6 +47,7 @@ pub mod owner;
 pub mod pause;
 pub mod placement;
 pub mod policy;
+pub mod policy_catalog;
 pub mod profiles;
 pub mod proofs;
 pub mod push;
@@ -60,7 +61,10 @@ pub mod service;
 pub mod store;
 pub mod targets;
 pub mod tasks;
+pub mod template_catalog;
 pub mod tickets;
+pub mod times;
+pub mod toolkits;
 pub mod tools;
 pub mod transport;
 

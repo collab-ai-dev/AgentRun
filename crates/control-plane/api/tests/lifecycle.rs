@@ -591,3 +591,62 @@ async fn an_archived_pause_answers_its_operation_and_its_events() {
     assert_eq!(ahead.body["code"], "revision_gap");
     let _ = Arc::clone(&cell.placer);
 }
+
+/// A tenant's E2B key changes while its clients work: at every step of the rotation, on a replica
+/// that has taken the step and on one that has not, some key each client may hold is served.
+#[tokio::test]
+async fn an_e2b_key_changes_with_no_refusal_on_any_replica() {
+    let cell = Cell::new().await;
+    let config = |cell: &Cell| ServerConfig::parse(&config_text(cell.dir.path(), "")).unwrap();
+    let second = Cell::boot(config(&cell), &cell.transport, &cell.secrets, &cell.placer)
+        .await
+        .unwrap();
+    let next = format!("e2b_{}", "7".repeat(64));
+    let listed = async |server: &agentrun_cp_api::server::ApiServer, header: &str, key: &str| {
+        let request = Request::builder()
+            .uri(if header == "x-api-key" {
+                "/e2b/v2/sandboxes"
+            } else {
+                "/v1/sandboxes"
+            })
+            .header(header, key)
+            .body(Body::empty())
+            .unwrap();
+        server.router().oneshot(request).await.unwrap().status()
+    };
+    let with = async |key: &str| {
+        [
+            listed(&cell.server, "x-api-key", key).await,
+            listed(&second, "x-api-key", key).await,
+        ]
+    };
+    let (ok, no) = (StatusCode::OK, StatusCode::UNAUTHORIZED);
+
+    // The new key beside the old, on one replica and then on the other: the old one works on both.
+    cell.secrets
+        .put("/s/acme-e2b", format!("{E2B_KEY}\n{next}\n"));
+    cell.server.reload(config(&cell)).await.unwrap();
+    assert_eq!(with(E2B_KEY).await, [ok, ok]);
+    assert_eq!(with(&next).await, [ok, no]);
+    second.reload(config(&cell)).await.unwrap();
+    // Every client may move now, each in its time.
+    assert_eq!(with(E2B_KEY).await, [ok, ok]);
+    assert_eq!(with(&next).await, [ok, ok]);
+    // The old one goes: the first request after the reload is refused.
+    cell.secrets.put("/s/acme-e2b", next.clone());
+    cell.server.reload(config(&cell)).await.unwrap();
+    assert_eq!(with(E2B_KEY).await, [no, ok]);
+    assert_eq!(with(&next).await, [ok, ok]);
+
+    // A key opens the facade alone, and a bearer the native routes alone.
+    let bearer = |token: &str| format!("Bearer {token}");
+    assert_eq!(
+        listed(&cell.server, "authorization", &bearer(&next)).await,
+        no
+    );
+    assert_eq!(
+        listed(&cell.server, "authorization", &bearer(TENANT_TOKEN)).await,
+        ok
+    );
+    assert_eq!(with(TENANT_TOKEN).await, [no, no]);
+}

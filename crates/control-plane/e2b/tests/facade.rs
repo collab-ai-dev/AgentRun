@@ -14,7 +14,7 @@ use agentrun_api::models::{
     SandboxState,
 };
 use agentrun_cp_e2b::{
-    NEXT_TOKEN_HEADER, NativeError, RateDecision, RateGroup, RateHeaders, RateVerdict,
+    NEXT_TOKEN_HEADER, NativeError, RateDecision, RateGroup, RateHeaders, RateVerdict, Startup,
 };
 use agentrun_domain::PageLimit;
 use agentrun_error::{Condition, PublicCode};
@@ -23,8 +23,8 @@ use axum::body::Body;
 use axum::http::Request;
 use serde_json::json;
 use support::{
-    BASE_ARTIFACT, ENVD_RELEASE, Harness, SDK_DOMAIN, SNAP_ARTIFACT, START_MS, alice, bob, key,
-    operation, revoked, stale,
+    BASE_ARTIFACT, ENVD_RELEASE, Harness, SDK_DOMAIN, SNAP_ARTIFACT, START_MS, alice, alice_next,
+    bob, key, operation, revoked, stale,
 };
 
 /// A sandbox ID of `tenant01` that no backend holds.
@@ -62,6 +62,25 @@ async fn a_call_without_a_configured_key_answers_401() {
     // Nothing reached the backend's operations or its limiter.
     assert!(h.backend.calls().is_empty());
     assert!(h.backend.rate_checks().is_empty());
+}
+
+#[tokio::test]
+async fn a_tenant_s_second_key_is_the_same_caller() {
+    let h = Harness::new();
+    let made = h
+        .call_as(
+            Some(&alice()),
+            "POST",
+            "/sandboxes",
+            Some(sdk_create("base")),
+        )
+        .await;
+    assert_eq!(made.status, 201);
+    for key in [alice(), alice_next()] {
+        let reply = h.call_as(Some(&key), "GET", "/v2/sandboxes", None).await;
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.body.as_array().unwrap().len(), 1);
+    }
 }
 
 #[tokio::test]
@@ -282,7 +301,8 @@ async fn create_answers_201_with_a_ticket_for_the_daemon() {
     let id = body["sandboxID"].as_str().unwrap();
     assert_eq!(SandboxId::parse(id).unwrap().tenant().as_str(), "tenant01");
 
-    // One native create of the exact version, a boot (no startup checkpoint is ready).
+    // One native create of the exact version, a boot: no live node restores its startup checkpoint.
+    assert_eq!(h.backend.starts(), [Startup::NoNode]);
     let creates = h.backend.creates();
     assert_eq!(creates.len(), 1);
     let create = &creates[0];
@@ -328,6 +348,7 @@ async fn a_restorable_startup_checkpoint_starts_a_restore() {
     assert_eq!(reply.status, 201);
     assert_eq!(reply.body["templateID"], SNAP_ARTIFACT);
     assert_eq!(reply.body["alias"], "snap:2");
+    assert_eq!(h.backend.starts(), [Startup::Restorable]);
     match &h.backend.creates()[0].source {
         CreateSource::RestoreSource(restore) => {
             assert_eq!(restore.template, "tenant01/snap@2");
@@ -1166,6 +1187,35 @@ async fn connect_to_a_sandbox_still_pausing_after_50_s_answers_503() {
     assert_eq!(reply.header("retry-after"), Some("1"));
     assert!(reply.error_message().contains("archiving"));
     assert!(!h.backend.ops().contains(&"resume"));
+}
+
+/// The archive of a sandbox comes back on a node, asked for by somebody else.
+#[tokio::test(start_paused = true)]
+async fn connect_joins_a_restore_and_gives_up_before_the_sdk_does() {
+    let h = Harness::new();
+    let restoring = || {
+        let id = h.backend.insert(SandboxState::Restoring);
+        h.backend.update(&id, |r| r.archived = true);
+        id
+    };
+    let id = restoring();
+    let read = h.call("GET", &format!("/sandboxes/{id}"), None).await;
+    assert_eq!(read.body["state"], "paused", "{read:?}");
+    let connect = async |id: &str| {
+        let path = format!("/sandboxes/{id}/connect");
+        h.call("POST", &path, Some(json!({"timeout": 30}))).await
+    };
+    h.backend.resume_takes(Duration::from_secs(20));
+    let reply = connect(&id).await;
+    assert_eq!(reply.status, 201, "{reply:?}");
+    assert!(reply.body["envdAccessToken"].is_string());
+
+    h.backend.resume_takes(Duration::from_secs(90));
+    let began = tokio::time::Instant::now();
+    let reply = connect(&restoring()).await;
+    assert_eq!(reply.status, 503, "{reply:?}");
+    assert_eq!(began.elapsed(), Duration::from_secs(50));
+    assert!(reply.error_message().contains("restoring"));
 }
 
 #[tokio::test]

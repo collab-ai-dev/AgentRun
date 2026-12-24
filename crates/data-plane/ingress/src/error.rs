@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use agentrun_error::{
-    BodyCode, Condition, DataPlaneCode, ErrorBody, ErrorExt, HttpStatus, InternalCode,
-    PublicAnswer, PublicCode, StatusCode, stack_trace_debug,
+    BodyCode, DataPlaneCode, ErrorBody, ErrorExt, HttpStatus, InternalCode, PublicAnswer,
+    PublicCode, StatusCode, stack_trace_debug,
 };
 use agentrun_identity::RequestId;
 use agentrun_internal_api::models::InternalErrorCode;
@@ -308,9 +308,7 @@ impl ErrorExt for ApiError {
                     (Err(_), Err(_)) => StatusCode::Public(PublicCode::Internal.answer()),
                 }
             }
-            ApiError::Unavailable { .. } => {
-                StatusCode::Public(PublicCode::Internal.answer_when(Condition::RetryableDependency))
-            }
+            ApiError::Unavailable { .. } => StatusCode::Public(PublicAnswer::DEPENDENCY_AWAY),
         }
     }
 

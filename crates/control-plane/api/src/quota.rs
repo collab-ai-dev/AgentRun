@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use agentrun_cp_derived::{Acquire, QuotaCounter};
-use agentrun_error::{Condition, PublicCode};
+use agentrun_error::PublicCode;
 use agentrun_identity::{OperationId, SandboxId, TenantId};
 use agentrun_internal_api::models::{QuotaMode, RedisDegradeMode, TenantPolicy};
 use ahash::{AHashMap, AHashSet};
@@ -261,9 +261,8 @@ impl QuotaGate {
             }
         }
         match policy.redis_degrade {
-            RedisDegradeMode::FailClosed => Err(ApiError::refused_when(
-                PublicCode::Internal,
-                Condition::RetryableDependency,
+            RedisDegradeMode::FailClosed => Err(ApiError::refused(
+                PublicCode::CapacityUnavailable,
                 "the tenant's quota cannot be read now",
             )),
             RedisDegradeMode::LocalRateLimit if self.take_local(tenant, policy, charges) => {

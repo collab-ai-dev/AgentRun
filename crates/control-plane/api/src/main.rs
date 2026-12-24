@@ -21,6 +21,7 @@ use agentrun_cp_api::placement::{
     AdmittedTokens, NoPlacement, Placer, TableMembership, WorkerPlacer,
 };
 use agentrun_cp_api::server::{ApiServer, FileSecrets, Parts};
+use agentrun_cp_api::times::CREATE_METRICS;
 use agentrun_cp_api::transport::HttpTransport;
 use agentrun_cp_derived::{DerivedConfig, NoBackend};
 use agentrun_cp_placement::client::TlsDialer;
@@ -149,6 +150,7 @@ async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
     } = Signals::take()?;
     REGISTRY.register_collection(&API_METRICS);
     REGISTRY.register_collection(&REPLICA_METRICS);
+    REGISTRY.register_collection(&CREATE_METRICS);
     REGISTRY.register_collection(&agentrun_cp_derived::metrics::DERIVED_METRICS);
     REGISTRY.register(&API_EVENTS);
     REGISTRY.register_collection(&API_REQUESTS);

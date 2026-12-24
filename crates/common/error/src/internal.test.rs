@@ -1,5 +1,5 @@
 use super::*;
-use crate::public::HttpStatus;
+use crate::public::{HttpStatus, PublicAnswer};
 
 const KINDS: [OperationKind; 3] = [
     OperationKind::Create,
@@ -33,7 +33,7 @@ fn the_internal_only_subset_is_not_empty_and_has_no_public_spelling() {
 }
 
 #[test]
-fn a_host_fault_fails_a_create_over_to_capacity_and_another_operation_to_a_retryable_internal() {
+fn a_host_fault_answers_a_retryable_code_and_only_a_create_goes_on_elsewhere() {
     let create = InternalCode::VmmFailed
         .public_answer(OperationKind::Create)
         .unwrap();
@@ -41,7 +41,7 @@ fn a_host_fault_fails_a_create_over_to_capacity_and_another_operation_to_a_retry
     let other = InternalCode::VmmFailed
         .public_answer(OperationKind::Other)
         .unwrap();
-    assert_eq!(other.code, PublicCode::Internal);
+    assert_eq!(other, PublicAnswer::DEPENDENCY_AWAY);
     assert_eq!(other.status, HttpStatus::SERVICE_UNAVAILABLE);
     assert!(other.retryable);
     assert!(InternalCode::VmmFailed.create_retried_elsewhere());

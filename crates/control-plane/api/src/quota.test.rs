@@ -81,7 +81,7 @@ async fn without_the_derived_state_fail_closed_refuses_retryably() {
         .await
         .unwrap_err();
     let answer = refused.public_answer(OperationKind::Create);
-    assert_eq!(answer.code, PublicCode::Internal);
+    assert_eq!(answer.code, PublicCode::CapacityUnavailable);
     assert!(answer.retryable);
 }
 
@@ -316,7 +316,7 @@ async fn a_full_counter_nobody_corrects_degrades_like_no_answer() {
     let answer = unknown.public_answer(OperationKind::Create);
     assert_eq!(
         (answer.code, answer.retryable),
-        (PublicCode::Internal, true)
+        (PublicCode::CapacityUnavailable, true)
     );
     let open = approx(1, 0, RedisDegradeMode::LocalRateLimit);
     assert_eq!(

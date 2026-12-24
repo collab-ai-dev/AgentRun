@@ -108,6 +108,17 @@ impl FailureClass {
     };
 }
 
+/// How a node that fails every create does so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeFailure {
+    /// It refuses each at once: its disk is full, a helper of it died.
+    Refuses,
+    /// It admits each, and no start ends well.
+    FailsAfterAdmission,
+    /// It answers none.
+    NeverAnswers,
+}
+
 /// Whether a node runs, has gone quiet, or is down.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Life {
@@ -326,6 +337,8 @@ pub struct SimNode {
     pub class: FailureClass,
     /// Whether it runs.
     pub life: Life,
+    /// How it fails every create it is sent, while it does.
+    pub failing: Option<NodeFailure>,
     /// Whether it drains.
     pub draining: bool,
     /// When its life last changed.
@@ -456,6 +469,7 @@ impl SimNode {
             spec,
             class,
             life: Life::Up,
+            failing: None,
             draining: false,
             life_since: now,
             restarts: 0,
@@ -613,7 +627,8 @@ impl SimNode {
     fn admit(&mut self, a: Admission, now: UnixMs, out: &mut Vec<NodeOut>) -> wire::CreateReply {
         let sandbox = SandboxId::create_attempt(a.tenant, a.operation, self.incarnation, self.tag);
         let length = self.start_length();
-        let fails = if self.rng.chance(self.class.host_fault_ppm) {
+        let faulty = self.failing == Some(NodeFailure::FailsAfterAdmission);
+        let fails = if faulty || self.rng.chance(self.class.host_fault_ppm) {
             Some(wire::FailureClass::HostFault)
         } else if self.rng.chance(self.class.guest_fault_ppm) {
             Some(wire::FailureClass::GuestFault)
@@ -719,6 +734,14 @@ impl SimNode {
             out.push(reject(RejectionCode::InvalidRequest, 0));
             return out;
         };
+        match self.failing {
+            Some(NodeFailure::Refuses) => {
+                out.push(reject(RejectionCode::NodeFault, 0));
+                return out;
+            }
+            Some(NodeFailure::NeverAnswers) => return out,
+            Some(NodeFailure::FailsAfterAdmission) | None => {}
+        }
         if self.rng.chance(self.class.busy_ppm) {
             out.push(reject(RejectionCode::NodeBusy, BUSY_RETRY_AFTER_MS));
             return out;

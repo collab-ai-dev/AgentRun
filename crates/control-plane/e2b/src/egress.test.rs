@@ -1,8 +1,12 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
 use agentrun_api::models::{
     EgressMode, NetworkInput, NetworkInspectionProfile, NetworkPolicyAllowMode,
     NetworkPolicyDocument, NetworkPolicySelection, NetworkPolicyTransport,
 };
-use agentrun_network_policy::{Allow, Cidr, PolicyDocument};
+use agentrun_network_policy::{Allow, Cidr, Flow, FlowTransport, PolicyDocument};
+use proptest::prelude::*;
+use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
 
 use super::{
     DOMAIN_NEEDS_DENY_ALL, Egress, EgressEntry, network_input, subtract, translate, wire_document,
@@ -336,4 +340,147 @@ fn packet_inspection_refuses_an_allowed_domain() {
         )
         .is_ok()
     );
+}
+
+/// A network drawn where networks overlap often: IPv4 of 10.0.0.0/6, IPv6 of fd00::/8's first
+/// addresses.
+fn any_cidr() -> impl Strategy<Value = Cidr> {
+    prop_oneof![
+        3 => (any::<u32>(), 6u8..=32).prop_map(|(bits, prefix)| {
+            let address = Ipv4Addr::from(0x0800_0000 | (bits & 0x03ff_ffff));
+            Cidr::new(IpAddr::V4(address), prefix).unwrap()
+        }),
+        1 => (any::<u16>(), 112u8..=128).prop_map(|(bits, prefix)| {
+            let address = Ipv6Addr::from((0xfd00_u128 << 112) | u128::from(bits));
+            Cidr::new(IpAddr::V6(address), prefix).unwrap()
+        }),
+    ]
+}
+
+/// The addresses at both ends of each network and beside them, and some anywhere.
+fn probes(networks: &[Cidr], anywhere: &[u32]) -> Vec<IpAddr> {
+    let mut out: Vec<IpAddr> = anywhere
+        .iter()
+        .map(|bits| IpAddr::V4(Ipv4Addr::from(0x0800_0000 | (bits & 0x07ff_ffff))))
+        .collect();
+    out.push(IpAddr::V6(Ipv6Addr::from(0x2001_0db8_u128 << 96)));
+    for network in networks {
+        let host = network.family().width() - network.prefix();
+        let span = 1u128
+            .checked_shl(u32::from(host))
+            .map_or(u128::MAX, |n| n - 1);
+        match network.network() {
+            IpAddr::V4(first) => {
+                let first = u32::from(first);
+                let last = first + u32::try_from(span).unwrap();
+                for bits in [first, last, first - 1, last + 1] {
+                    out.push(IpAddr::V4(Ipv4Addr::from(bits)));
+                }
+            }
+            IpAddr::V6(first) => {
+                let first = u128::from(first);
+                for bits in [first, first + span, first - 1, first + span + 1] {
+                    out.push(IpAddr::V6(Ipv6Addr::from(bits)));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether one of `networks` holds `address`.
+fn within(networks: &[Cidr], address: IpAddr) -> bool {
+    networks.iter().any(|network| network.contains(address))
+}
+
+/// Whether `document` lets a guest reach `address`.
+fn lets(document: &PolicyDocument, address: IpAddr) -> bool {
+    document
+        .judge_flow(&Flow::new(FlowTransport::Tcp(443), address))
+        .is_allowed()
+}
+
+/// Runs `check` over 256 drawn requests, the same ones each run.
+fn over_requests(
+    check: impl Fn(Vec<Cidr>, Vec<Cidr>, Vec<u32>) -> Result<(), TestCaseError>,
+) -> Result<(), String> {
+    let rng = TestRng::deterministic_rng(RngAlgorithm::ChaCha);
+    let config = Config {
+        failure_persistence: None,
+        ..Config::with_cases(256)
+    };
+    let lists = (
+        prop::collection::vec(any_cidr(), 0..=5),
+        prop::collection::vec(any_cidr(), 1..=5),
+        prop::collection::vec(any::<u32>(), 16),
+    );
+    TestRunner::new_with_rng(config, rng)
+        .run(&lists, |(allow, deny, anywhere)| {
+            check(allow, deny, anywhere)
+        })
+        .map_err(|error| error.to_string())
+}
+
+/// The network configuration that lists `allow` and `deny`.
+fn asks(allow: &[Cidr], deny: &[Cidr]) -> SandboxNetworkConfig {
+    let list = |cidrs: &[Cidr]| (!cidrs.is_empty()).then(|| texts(cidrs));
+    SandboxNetworkConfig {
+        allow_out: list(allow),
+        deny_out: list(deny),
+        ..SandboxNetworkConfig::new()
+    }
+}
+
+/// The rule in the API's own words: what `allowOut` holds is allowed, else what `denyOut` holds is
+/// refused, else it is allowed. The policy says it the other way round, as a deny that wins.
+#[test]
+fn a_partial_deny_gives_the_verdict_of_the_two_lists() {
+    over_requests(|allow, deny, anywhere| {
+        let egress = translate(None, Some(&asks(&allow, &deny))).unwrap();
+        for address in probes(&[allow.clone(), deny.clone()].concat(), &anywhere) {
+            let expected = within(&allow, address) || !within(&deny, address);
+            let actual = match &egress {
+                Egress::Default => true,
+                Egress::Inline(document) => lets(document, address),
+            };
+            prop_assert_eq!(actual, expected, "{} of {:?} {:?}", address, allow, deny);
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_deny_of_everything_gives_the_verdict_of_allow_out_over_both_families() {
+    over_requests(|allow, _, anywhere| {
+        let network = asks(&allow, &[]);
+        let document = policy(translate(Some(false), Some(&network)).unwrap());
+        for address in probes(&allow, &anywhere) {
+            let actual = lets(&document, address);
+            prop_assert_eq!(
+                actual,
+                within(&allow, address),
+                "{} of {:?}",
+                address,
+                allow
+            );
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// The requests drawn above tell a translation apart that leaves out all but one allowed network.
+#[test]
+fn the_drawn_requests_find_a_translation_that_forgets_an_allowed_network() {
+    let found = over_requests(|allow, deny, anywhere| {
+        let first = allow.first().copied().into_iter().collect::<Vec<_>>();
+        let closed = subtract(&deny, &first).unwrap();
+        for address in probes(&[allow.clone(), deny.clone()].concat(), &anywhere) {
+            let expected = within(&allow, address) || !within(&deny, address);
+            prop_assert_eq!(!within(&closed, address), expected);
+        }
+        Ok(())
+    });
+    assert!(found.is_err());
 }

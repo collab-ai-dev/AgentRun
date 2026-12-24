@@ -1,0 +1,509 @@
+//! The template catalog of a replica: for each registered name, the latest version and the highest
+//! version with a ready startup checkpoint, with who may read each.
+//!
+//! What it holds is valid by a number, never by a time. The store marks a name in every
+//! transaction that changes what a read of the name answers, and the **template generation** is
+//! the highest mark that is safe to read. A catalog at generation G is right as long as nothing
+//! above G is known, so a store that is away costs it nothing: no write is possible meanwhile.
+//!
+//! One task keeps it current ([`TemplateCatalog::follow`]): it reads the catalog whole once, then
+//! the changes since the generation held, each time a higher one is heard of. While it catches up
+//! or the store does not answer, what is held goes on answering, but for a name this replica wrote
+//! itself: that name waits for a generation at or above the write's own mark.
+//!
+//! It answers a question only as the store would. Anything else (an older version, a name it does
+//! not hold, a reader the held version is not for) is "I do not know", and the caller asks on. It
+//! never says that a template does not exist.
+
+use std::path::Path;
+use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Duration;
+
+use agentrun_domain::template_readable;
+use agentrun_identity::{TemplateName, TenantId};
+use agentrun_internal_api::models::{
+    StoreTemplateRecord, TemplateCatalogChanges, TemplateCatalogEntry, TemplateCatalogPage,
+    TemplateCatalogVersion,
+};
+use agentrun_internal_api::path::InternalPath;
+use ahash::AHashMap;
+use http::Method;
+use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+
+use crate::boot;
+use crate::error::{ApiError, Result};
+use crate::metrics::REPLICA_METRICS;
+use crate::store::StoreClient;
+
+/// The most names held, and the most bytes of them as the store encodes them. A name past either
+/// is read from the store as if there were no catalog.
+pub const NAMES_MAX: usize = 200_000;
+/// See [`NAMES_MAX`].
+pub const BYTES_MAX: usize = 256 << 20;
+
+/// The format of the file this build writes and reads.
+const FORMAT: u32 = 1;
+
+/// The largest file read.
+const FILE_MAX: u64 = 2 * BYTES_MAX as u64;
+
+/// The names of one page of a whole read.
+const PAGE: u32 = 256;
+
+/// The first pause and the longest after a read that failed.
+const PAUSES: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(30));
+
+/// The first pause and the longest while the store's generation is still below one it named: an
+/// older transaction holds it back for as long as it is open.
+const HELD_BACK: (Duration, Duration) = (Duration::from_millis(50), Duration::from_secs(1));
+
+/// Which version of a name a start asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Wanted {
+    /// The latest.
+    Latest,
+    /// The highest with a ready startup checkpoint.
+    Ready,
+    /// This one.
+    Version(u32),
+}
+
+/// One version as the catalog holds it.
+#[derive(Debug, Serialize)]
+struct Held {
+    #[serde(serialize_with = "by_value")]
+    record: Arc<StoreTemplateRecord>,
+    published: bool,
+    grants: Vec<String>,
+    /// Whether it has a ready startup checkpoint. A version without one is as good for a boot.
+    ready: bool,
+}
+
+fn by_value<S: serde::Serializer>(
+    record: &Arc<StoreTemplateRecord>,
+    to: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    record.as_ref().serialize(to)
+}
+
+impl Held {
+    fn of(version: TemplateCatalogVersion) -> Self {
+        Held {
+            record: Arc::new(version.record),
+            published: version.published,
+            grants: version.grants,
+            ready: version.ready,
+        }
+    }
+
+    fn for_reader(&self, reader: TenantId) -> Option<Arc<StoreTemplateRecord>> {
+        template_readable(
+            reader.as_str(),
+            &self.record.owner,
+            self.published,
+            &self.grants,
+        )
+        .then(|| Arc::clone(&self.record))
+    }
+}
+
+/// One name. Its fields are those of the store's entry.
+#[derive(Debug, Serialize)]
+struct Entry {
+    owner: String,
+    name: String,
+    latest: Held,
+    ready_snapshot: Option<Held>,
+    #[serde(skip)]
+    bytes: usize,
+}
+
+/// Counts what a value takes as JSON, without the text.
+#[derive(Default)]
+struct Counted(usize);
+
+impl std::io::Write for Counted {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Entry {
+    /// The entry and its name; `None` for a name that is none.
+    fn of(entry: TemplateCatalogEntry) -> Option<(TemplateName, Self)> {
+        let owner = TenantId::parse(&entry.owner).ok()?;
+        let name = TemplateName::new(owner, &entry.name).ok()?;
+        let mut counted = Counted::default();
+        serde_json::to_writer(&mut counted, &entry).ok()?;
+        let entry = Entry {
+            owner: entry.owner,
+            name: entry.name,
+            latest: Held::of(entry.latest),
+            ready_snapshot: entry.ready_snapshot.map(Held::of),
+            bytes: counted.0,
+        };
+        Some((name, entry))
+    }
+
+    /// Whether a version held is the artifact `id` or records it as a startup checkpoint.
+    fn names(&self, id: &str) -> bool {
+        [Some(&self.latest), self.ready_snapshot.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|held| {
+                held.record.artifact_id == id
+                    || held.record.startups.iter().any(|s| s.artifact_id == id)
+            })
+    }
+
+    fn version(&self, wanted: Wanted) -> Option<&Held> {
+        let ready = self.ready_snapshot.as_ref();
+        match wanted {
+            Wanted::Latest => Some(&self.latest),
+            Wanted::Ready => ready,
+            Wanted::Version(n) => [Some(&self.latest), ready]
+                .into_iter()
+                .flatten()
+                .find(|held| held.record.version == u64::from(n)),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Names {
+    /// The generation the names are right at; `None` before the first whole read.
+    generation: Option<u64>,
+    names: AHashMap<TemplateName, Arc<Entry>>,
+    bytes: usize,
+    /// The names this replica wrote, each with the mark of its last write, until the catalog is
+    /// at that mark.
+    written: AHashMap<TemplateName, u64>,
+    /// Whether a name was left out for want of room.
+    full: bool,
+}
+
+impl Names {
+    fn put(&mut self, name: TemplateName, entry: Entry, bounds: (usize, usize)) {
+        let was = self.names.get(&name).map_or(0, |held| held.bytes);
+        let bytes = self.bytes - was + entry.bytes;
+        let names = self.names.len() + usize::from(was == 0);
+        if names > bounds.0 || bytes > bounds.1 {
+            // Not the older state of it either: that would be wrong for as long as it is held.
+            if self.names.remove(&name).is_some() {
+                self.bytes -= was;
+            }
+            if !std::mem::replace(&mut self.full, true) {
+                tracing::error!(
+                    names = self.names.len(),
+                    bytes = self.bytes,
+                    "the template catalog is full: a create of a name it does not hold asks the store"
+                );
+            }
+            return;
+        }
+        self.bytes = bytes;
+        self.names.insert(name, Arc::new(entry));
+    }
+
+    /// No name of `names` is answered before the catalog is at `mark`.
+    fn wait_for(&mut self, names: impl IntoIterator<Item = TemplateName>, mark: u64) {
+        if self.generation.is_some_and(|held| held >= mark) {
+            return;
+        }
+        for name in names {
+            let last = self.written.entry(name).or_default();
+            *last = (*last).max(mark);
+        }
+    }
+
+    /// The names are right at `generation`.
+    fn reached(&mut self, generation: u64) {
+        self.generation = Some(generation);
+        self.written.retain(|_, mark| *mark > generation);
+        REPLICA_METRICS
+            .template_catalog_names
+            .set(i64::try_from(self.names.len()).unwrap_or(i64::MAX));
+        REPLICA_METRICS
+            .template_catalog_bytes
+            .set(i64::try_from(self.bytes).unwrap_or(i64::MAX));
+    }
+}
+
+/// The template catalog of a replica.
+#[derive(Debug)]
+pub struct TemplateCatalog {
+    names: RwLock<Names>,
+    /// The highest generation this replica has heard of.
+    known: watch::Sender<u64>,
+    bounds: (usize, usize),
+}
+
+/// Raises `known` to `generation`, never back. Whether it is news.
+pub(crate) fn raise(known: &watch::Sender<u64>, generation: u64) -> bool {
+    known.send_if_modified(|known| {
+        let news = generation > *known;
+        *known = (*known).max(generation);
+        news
+    })
+}
+
+/// The first line of a file of the catalog; an entry a line follows.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Header {
+    format: u32,
+    generation: u64,
+    body_sha256: String,
+}
+
+impl TemplateCatalog {
+    /// An empty catalog that hears of generations through `known`.
+    pub fn new(known: watch::Sender<u64>) -> Self {
+        Self::bounded(known, NAMES_MAX, BYTES_MAX)
+    }
+
+    /// An empty catalog of at most `names` names and `bytes` bytes.
+    fn bounded(known: watch::Sender<u64>, names: usize, bytes: usize) -> Self {
+        TemplateCatalog {
+            names: RwLock::default(),
+            known,
+            bounds: (names, bytes),
+        }
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, Names> {
+        self.names.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn change(&self) -> std::sync::RwLockWriteGuard<'_, Names> {
+        self.names.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The highest generation this replica has heard of. An answer read under it is right until a
+    /// higher one is known.
+    pub fn known(&self) -> u64 {
+        *self.known.borrow()
+    }
+
+    /// The generation the catalog is at; `None` before the first whole read.
+    pub fn generation(&self) -> Option<u64> {
+        self.read().generation
+    }
+
+    /// Somebody who knows named `generation`: a policy poll, a write, an announcement. Whether it
+    /// is news.
+    pub fn learn(&self, generation: u64) -> bool {
+        raise(&self.known, generation)
+    }
+
+    /// This replica wrote `name`, and the store marked it with `mark`: no answer from before the
+    /// write is given again.
+    pub fn wrote(&self, name: &TemplateName, mark: u64) {
+        self.change().wait_for([name.clone()], mark);
+        self.learn(mark);
+    }
+
+    /// This replica changed the artifact `id`, and the store marked with `mark` the names of the
+    /// versions that are it or record it.
+    pub fn wrote_artifact(&self, id: &str, mark: u64) {
+        let names = {
+            let names = self.read();
+            let named = names.names.iter().filter(|(_, entry)| entry.names(id));
+            named.map(|(name, _)| name.clone()).collect::<Vec<_>>()
+        };
+        self.change().wait_for(names, mark);
+        self.learn(mark);
+    }
+
+    /// The version of `name` that `reader` asks for, where the catalog can say what the store
+    /// would.
+    pub fn resolve(
+        &self,
+        reader: TenantId,
+        name: &TemplateName,
+        wanted: Wanted,
+    ) -> Option<Arc<StoreTemplateRecord>> {
+        let names = self.read();
+        if names.written.contains_key(name) {
+            return None;
+        }
+        names.names.get(name)?.version(wanted)?.for_reader(reader)
+    }
+
+    /// Installs a whole read that began at `generation`, unless what is held is newer: a slow read
+    /// must not take back what a later read of the changes brought.
+    fn install(&self, generation: u64, entries: Vec<TemplateCatalogEntry>) {
+        let mut whole = Names::default();
+        for (name, entry) in entries.into_iter().filter_map(Entry::of) {
+            whole.put(name, entry, self.bounds);
+        }
+        let mut names = self.change();
+        if names.generation.is_some_and(|held| held >= generation) {
+            return;
+        }
+        whole.written = std::mem::take(&mut names.written);
+        *names = whole;
+        names.reached(generation);
+        drop(names);
+        self.learn(generation);
+    }
+
+    /// Applies the changes since what is held: each entry replaces its name whole. A name never
+    /// leaves the feed, since the latest version of a name cannot be deleted.
+    fn apply(&self, generation: u64, entries: Vec<TemplateCatalogEntry>) {
+        let mut names = self.change();
+        if names.generation.is_none_or(|held| held >= generation) {
+            return;
+        }
+        for (name, entry) in entries.into_iter().filter_map(Entry::of) {
+            names.put(name, entry, self.bounds);
+        }
+        names.reached(generation);
+        drop(names);
+        self.learn(generation);
+    }
+
+    /// Reads what the store has beyond what is held: the changes, or the catalog whole where
+    /// nothing is held or the changes were too many for one answer.
+    pub async fn catch_up(&self, store: &StoreClient) -> Result<()> {
+        let path = InternalPath::new("/internal/v1/template-catalog");
+        if let Some(held) = self.generation() {
+            let path = InternalPath::new("/internal/v1/template-catalog/changes")
+                .query("generation", held);
+            let (_, changes): (_, TemplateCatalogChanges) =
+                store.call(Method::GET, &path, None).await?;
+            if changes.complete {
+                self.apply(changes.generation, changes.entries);
+                return Ok(());
+            }
+        }
+        // The first page's generation is the safe one: a name written between two pages has a
+        // higher mark, so the next read of the changes brings it again.
+        let mut began: Option<u64> = None;
+        let mut after: Option<String> = None;
+        let mut entries = Vec::new();
+        loop {
+            let mut path = path.clone().query("limit", PAGE);
+            if let Some(after) = &after {
+                path = path.query("after", after);
+            }
+            let (_, page): (_, TemplateCatalogPage) = store.call(Method::GET, &path, None).await?;
+            began.get_or_insert(page.generation);
+            entries.extend(page.entries);
+            match page.next {
+                Some(next) if after.as_ref() != Some(&next) => after = Some(next),
+                _ => break,
+            }
+        }
+        self.install(began.unwrap_or(0), entries);
+        Ok(())
+    }
+
+    /// Keeps the catalog current. It never ends.
+    pub async fn follow(&self, store: &StoreClient) {
+        let mut known = self.known.subscribe();
+        let mut failed = PAUSES.0;
+        let mut held_back = HELD_BACK.0;
+        loop {
+            let behind = {
+                let known = *known.borrow_and_update();
+                self.generation().is_none_or(|held| held < known)
+            };
+            if !behind {
+                (failed, held_back) = (PAUSES.0, HELD_BACK.0);
+                // The sender is this catalog's own.
+                let _ = known.changed().await;
+                continue;
+            }
+            let before = self.generation();
+            match self.catch_up(store).await {
+                Ok(()) if self.generation() != before => {
+                    (failed, held_back) = (PAUSES.0, HELD_BACK.0);
+                }
+                Ok(()) => {
+                    tokio::time::sleep(held_back).await;
+                    held_back = (held_back * 2).min(HELD_BACK.1);
+                }
+                Err(error) => {
+                    tracing::info!(error = %error, held = ?before, "the template catalog waits for the store");
+                    // The next news says that the store answers again.
+                    let _ = tokio::time::timeout(failed, known.changed()).await;
+                    failed = (failed * 2).min(PAUSES.1);
+                }
+            }
+        }
+    }
+
+    /// Writes the catalog to `path` where it is at another generation than `written`, that of the
+    /// file; the generation of the file then.
+    pub fn keep(&self, path: &Path, written: Option<u64>) -> Result<Option<u64>> {
+        let (generation, entries) = {
+            let names = self.read();
+            if names.generation == written {
+                return Ok(written);
+            }
+            (names.generation, names.names.values().cloned().collect())
+        };
+        let encoded = |error| ApiError::Encode {
+            what: "template catalog",
+            error,
+            location: snafu::location!(),
+        };
+        let entries: Vec<Arc<Entry>> = entries;
+        let mut body = Vec::new();
+        for entry in &entries {
+            serde_json::to_writer(&mut body, entry.as_ref()).map_err(encoded)?;
+            body.push(b'\n');
+        }
+        let header = Header {
+            format: FORMAT,
+            generation: generation.unwrap_or(0),
+            body_sha256: boot::hex_sha256(&body),
+        };
+        let header = serde_json::to_vec(&header).map_err(encoded)?;
+        boot::replace_file(path, &header, &body)?;
+        Ok(generation)
+    }
+
+    /// Installs the catalog a file holds, for a replica that starts while the store is away; its
+    /// generation, and `None` where there is no file. A caller goes on without it: what a file
+    /// does not give is read from the store.
+    pub fn restore(&self, path: &Path) -> Result<Option<u64>> {
+        let refuse = |why: String| {
+            ApiError::config(format!("the template catalog {}: {why}", path.display()))
+        };
+        let Some(bytes) = boot::read_own_file(path, "the template catalog", FILE_MAX)? else {
+            return Ok(None);
+        };
+        let mut lines = bytes.splitn(2, |byte| *byte == b'\n');
+        let (header, body) = (
+            lines.next().unwrap_or_default(),
+            lines.next().unwrap_or_default(),
+        );
+        let header: Header = serde_json::from_slice(header)
+            .map_err(|e| refuse(format!("its header does not read: {e}")))?;
+        if header.format != FORMAT || header.body_sha256 != boot::hex_sha256(body) {
+            return Err(refuse(
+                "it has another format, or it was cut or changed".to_owned(),
+            ));
+        }
+        let entries = body
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(serde_json::from_slice)
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|e| refuse(format!("an entry does not read: {e}")))?;
+        self.install(header.generation, entries);
+        Ok(Some(header.generation))
+    }
+}
+
+#[cfg(test)]
+#[path = "template_catalog.test.rs"]
+mod tests;

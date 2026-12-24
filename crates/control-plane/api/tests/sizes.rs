@@ -121,6 +121,15 @@ async fn a_create_says_at_once_that_its_resize_maximum_is_past_the_ceiling() {
             json!({"mem_resize": {"mode": "grow", "max_mib": 4_096}}),
             true,
         ),
+        // Less than it boots with, and no whole number of steps above it.
+        (
+            json!({"mem_resize": {"mode": "grow", "max_mib": 1_920}}),
+            false,
+        ),
+        (
+            json!({"mem_resize": {"mode": "grow", "max_mib": 2_112}}),
+            false,
+        ),
     ] {
         let mut source = json!({"kind": "boot", "template": "base", "vcpus": 2, "mem_mib": 2048});
         for (name, value) in resize.as_object().unwrap() {

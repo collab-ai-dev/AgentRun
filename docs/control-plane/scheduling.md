@@ -219,8 +219,8 @@ looks at other nodes than before) applies the filters and stops once it found wh
 | Is large | The eighth node that can host it now; after 256 nodes, eight that could ever hold it are enough |
 
 A create ranks the whole list when the list holds 16 nodes or
-fewer, names a memory image, or builds stock. A create that names a template walks the template's **holders** first (an index of nodes whose objects of it are local) until it
-has found the sample size of them, then walks the list and ranks both. A take samples the same way over the nodes holding idle stock of its key (eight of more than 32). Evidence (AgentRun): M-25: at 5,000 nodes the choice after four nodes takes 1.3 to 1.4 µs, a look at every node
+fewer, or builds stock. **Holders come first**: a restore walks the nodes that hold its checkpoint's memory decoded, then those that hold the memory it is based on, and a create that names a template
+then walks the nodes whose objects of it are local, each list from an index and until the sample size is found; then the create walks the list and ranks all it found. A take samples the same way over the nodes holding idle stock of its key (eight of more than 32). Evidence (AgentRun): M-25: at 5,000 nodes the choice after four nodes takes 1.3 to 1.4 µs, a look at every node
 of a cell without room 1,285 to 1,320 µs, and 19 µs where the create leaves tickets.
 
 **Layouts that keep a rank cheap.** Resource names and domain IDs are interned, each in a table of at most 4,096 for the
@@ -228,7 +228,7 @@ process's life: a copy copies a pointer, and two names compare by pointer (a nam
 resource vector is a list sorted by name, decoded from the wire by the catalog ordinal of each descriptor, with no sort. A
 node's tenants are one packed row of quantities each, in the node's resource order; its tenants, holdings and stock are maps in shared chunks, of which a change copies one. What nodes state alike
 (the catalog, the kind, the lists of templates, formats, origins and capabilities) is held once for all of them. Beside the list stand dense columns of each node's free room, which a census reads
-without touching the nodes, and an index of the holders of each template and stock key, which moves with the list. The in-flight account and the fault board
+without touching the nodes, and an index of the holders of each template, each decoded memory image and each stock key, which moves with the list. The in-flight account and the fault board
 each keep 64 shards on cache lines of their own, so a rank reads a node with one lookup under one shard lock, and a healthy
 cell's fault board answers from one atomic count. A round counts one census per kind of create (request shape, constraints,
 meanings and domain) and reuses it for every create of that kind. An API server's directory rows name their owner by an index
@@ -383,7 +383,7 @@ An operation keeps a ledger of attempts (node, `not_after`, admission knowledge:
 | Host fault | Retry while `create_retries` (1) and the budget last; else fail `host_faults` |
 | Guest fault, invalid, ambiguous | Fail |
 
-A refusal `invalid_request` is final: it fails the create with `400 invalid_request`, whose message names the refusal's code and detail. `duplicate_conflict` and `sender_mismatch`
+A refusal `invalid_request` is final: it fails the create with `400 invalid_request`, in one fixed text. The refusal's detail goes to the API server's log alone, with the operation, the request ID and the nodes tried: it is a node's own text and may name a path of the host, a format of the fleet or a provider's address. A field that a caller can put right is refused by name before the placement. `duplicate_conflict` and `sender_mismatch`
 say that the node read the create as another request or another sender's, which is a defect of the replica and not of the caller: the create leaves the node out and queues again, and
 ends `internal` when every refusal it met was one of these. A node that refuses a create `request_deadline_exceeded` or `create_cancelled` ends nothing either:
 this replica's clock and this create's caller decide when it is over, so the node is left out like any other that refused. A create's later settlement and a query's answer are read in the phase its attempt was sent in. Each create's end is logged
@@ -425,7 +425,7 @@ Quota is approximate with an O(1) acquire. The counter of a tenant (`{prefix}:qu
 
 | Event | The counter |
 |---|---|
-| A create | Takes one charge before it is queued, within `quota_margin`; a full counter answers `429 quota_exceeded` |
+| A create | Takes one charge before it is queued, within `quota_margin`; a full counter answers `429 quota_exceeded`. A create of a tenant that the placement step would refuse by its last count (its queue is full, or it is at its running limit) takes none |
 | A fork | Takes one charge for each child that has a node to start on, all or none; one that does not fit is refused whole, before its operation exists. A retry of a fork the store holds takes none |
 | A create that is not placed | Gives its charge back: at once where it left no sandbox for sure, else when its attempts have ended at their nodes |
 | A kill, an archived delete, a kill of idle stock | Gives one charge back for the run it ended. A repeat gives none, and neither does a delete of what a failed create named |

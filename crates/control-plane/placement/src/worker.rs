@@ -567,6 +567,13 @@ impl<D: NodeDialer> PlacementWorker<D> {
         self.shared.door.terms(tenant)
     }
 
+    /// Why a create of `tenant` that came now would be refused before any node is asked: its
+    /// queue is full, or it is at its running limit. Nothing is held for a create that would be
+    /// let in, which its placement judges again.
+    pub fn admits(&self, tenant: agentrun_identity::TenantId) -> std::result::Result<(), Reason> {
+        self.shared.door.admits(tenant)
+    }
+
     /// The first task to end of those no replica places without: its engine, the supervisor of its
     /// channels, and the applier of its nodes' reports. The process ends then: its peers place for
     /// the cell better than a replica that no longer sees it.

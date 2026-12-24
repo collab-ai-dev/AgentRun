@@ -159,6 +159,9 @@ pub struct AdminMetrics {
     pub quota_reconciles_total: Counter<(), 1>,
     /// What the warm controller did.
     pub warm_actions_total: Counter<WarmAction, { WarmAction::CARDINALITY }>,
+    /// Lists of warm stock that did not name all of a key's: a node did not answer, or there is
+    /// more than one list names.
+    pub warm_lists_truncated_total: Counter<(), 1>,
     /// Gaps in the state of a node's fact stream, by what did not fit.
     pub fact_stream_gaps_total: Counter<FactGap, { FactGap::CARDINALITY }>,
     /// Fact streams that ended, by why.

@@ -6,7 +6,7 @@
 use std::any::Any;
 use std::path::PathBuf;
 
-use agentrun_error::{Condition, ErrorExt, PublicCode, StatusCode, stack_trace_debug};
+use agentrun_error::{ErrorExt, PublicAnswer, PublicCode, StatusCode, stack_trace_debug};
 use agentrun_internal_api::models::InternalErrorCode;
 use snafu::{Location, Snafu};
 
@@ -352,7 +352,7 @@ impl ErrorExt for StoreError {
             return StatusCode::Public(refusal.public_code().answer());
         }
         if self.retryable() {
-            StatusCode::Public(PublicCode::Internal.answer_when(Condition::RetryableDependency))
+            StatusCode::Public(PublicAnswer::DEPENDENCY_AWAY)
         } else {
             StatusCode::Public(PublicCode::Internal.answer())
         }

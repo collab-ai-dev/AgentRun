@@ -60,20 +60,19 @@ impl<B: FacadeBackend> Facade<B> {
         Facade { backend, config }
     }
 
-    /// Authenticates a request by its key: the key's form, a constant-time lookup in the current ring,
-    /// then the backend's check of the tenant's credential epoch.
+    /// Authenticates a request by its key: the key's form, then whose it is and whether that tenant's
+    /// credentials stand, which the backend answers.
     pub(crate) fn authenticate(&self, headers: &HeaderMap) -> Result<Caller> {
         let presented = auth::presented_key(headers)?;
-        let ring = self.backend.key_ring();
-        let Some(entry) = ring.find(presented) else {
-            return UnauthenticatedSnafu {
-                reason: "the X-API-Key header names no configured key",
-            }
-            .fail();
-        };
         self.backend
-            .authorize(&entry)
-            .map_err(|e| FacadeError::native("authorization", OperationKind::Other, e))
+            .authorize(&presented)
+            .map_err(|e| FacadeError::native("authorization", OperationKind::Other, e))?
+            .ok_or_else(|| {
+                UnauthenticatedSnafu {
+                    reason: "the X-API-Key header names no configured key",
+                }
+                .build()
+            })
     }
 
     /// The sandbox a path names, which must be the caller's: an ID that does not parse and another
@@ -99,6 +98,7 @@ impl<B: FacadeBackend> Facade<B> {
             }
             .fail();
         }
+        self.backend.starts_from(template.startup);
         let default = self
             .backend
             .default_network(
@@ -170,7 +170,7 @@ impl<B: FacadeBackend> Facade<B> {
             .map_err(|e| FacadeError::native("list", OperationKind::Other, e))?;
         let mut listed = Vec::with_capacity(page.sandboxes.len());
         for record in page.sandboxes {
-            let Some(state) = Shown::of(record.state).listed() else {
+            let Some(state) = Shown::of_record(&record).listed() else {
                 continue;
             };
             if !request.states.is_empty() && !request.states.contains(&state) {
@@ -201,7 +201,7 @@ impl<B: FacadeBackend> Facade<B> {
     pub(crate) async fn get(&self, caller: &Caller, raw: &str) -> Result<SandboxDetail> {
         let id = self.sandbox_id(caller, raw)?;
         let record = self.read(caller, id).await?;
-        let Some(state) = Shown::of(record.state).read() else {
+        let Some(state) = Shown::of_record(&record).read() else {
             return SandboxNotFoundSnafu { id: echoed(raw) }.fail();
         };
         let envd_version = self.envd_version(&record)?;
@@ -316,7 +316,8 @@ impl<B: FacadeBackend> Facade<B> {
 
     /// `POST /sandboxes/{sandboxID}/connect`: waits out a pause or an archive, resumes a paused sandbox
     /// (whatever its auto-resume setting) or joins a restore in flight, extends the deadline where the
-    /// timeout reaches past it, and answers a fresh ticket.
+    /// timeout reaches past it, and answers a fresh ticket. All of the waiting ends before the SDK gives
+    /// its request up; a restore goes on after it, and the next connect joins it.
     pub(crate) async fn connect(
         &self,
         caller: &Caller,
@@ -333,10 +334,18 @@ impl<B: FacadeBackend> Facade<B> {
                 | NativeState::Forking
                 | NativeState::RollingBack => break (Connected::Running, record),
                 NativeState::Paused | NativeState::Restoring | NativeState::Resuming => {
-                    let resumed = self
+                    let resume = self
                         .backend
-                        .resume(caller, id, ResumeRequest::new(), mint_key()?)
-                        .await
+                        .resume(caller, id, ResumeRequest::new(), mint_key()?);
+                    let Ok(resumed) = tokio::time::timeout_at(wait.deadline, resume).await else {
+                        return StillTransitioningSnafu {
+                            id: id.to_string(),
+                            what: "restoring",
+                            waited_secs: wait.waited_secs(),
+                        }
+                        .fail();
+                    };
+                    let resumed = resumed
                         .map_err(|e| FacadeError::native("resume", OperationKind::Other, e))?;
                     break (Connected::Resumed, resumed);
                 }
@@ -414,7 +423,7 @@ impl<B: FacadeBackend> Facade<B> {
             return invalid("timeout: 0 is refused");
         }
         let record = self.read(caller, id).await?;
-        match Shown::of(record.state).read() {
+        match Shown::of_record(&record).read() {
             Some(SandboxState::Running) => {}
             Some(SandboxState::Paused) => return SandboxPausedSnafu { id: id.to_string() }.fail(),
             None => return SandboxNotFoundSnafu { id: id.to_string() }.fail(),

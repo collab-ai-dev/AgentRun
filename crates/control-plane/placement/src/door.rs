@@ -107,6 +107,12 @@ impl Door {
         &self.callers[usize::try_from(hash % PARTS as u64).unwrap_or(0)]
     }
 
+    /// Why a create of `tenant` that came now would not be let in, so its caller need prepare
+    /// nothing for it. That one would be is no promise: only a submitted create is counted.
+    pub(crate) fn admits(&self, tenant: TenantId) -> Result<(), Reason> {
+        self.desk.lock().admits(tenant).map_err(Reason::from)
+    }
+
     /// Lets `create` in, or refuses it with nothing changed; the caller waits on the answer.
     pub(crate) fn submit(&self, create: Create) -> Result<oneshot::Receiver<Delivery>, Reason> {
         let (operation, tenant) = (create.operation, create.tenant);

@@ -12,6 +12,7 @@ use crate::event::Event;
 use crate::invariants::Violation;
 use crate::node::Life;
 use crate::sim::{Phase, Simulation, millis};
+use crate::trouble::Trouble;
 use crate::workload::Reports;
 
 /// Counts of what a run did.
@@ -114,6 +115,8 @@ pub struct Stats {
     pub orphans_of_dead_replicas: u64,
     /// Nodes that left for good.
     pub leaves: u64,
+    /// What nodes that failed every create cost.
+    pub trouble: Trouble,
 }
 
 impl Stats {
@@ -395,6 +398,17 @@ impl fmt::Display for Report {
             self.stats.call_timeouts,
             self.stats.orphans_of_dead_replicas
         )?;
+        let trouble = &self.stats.trouble;
+        if trouble.attempts > 0 {
+            writeln!(
+                f,
+                "failing nodes: attempts {} recovered after {:?} ms, answered after {} ms, outcomes {:?}",
+                trouble.attempts,
+                trouble.recovered_after_ms,
+                trouble.answered_after_ms,
+                trouble.outcomes
+            )?;
+        }
         writeln!(
             f,
             "store calls {} refused {} lost {}; tombstones {}; reconciles {}; probes {} unanswered {}",

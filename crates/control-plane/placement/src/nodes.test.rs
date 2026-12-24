@@ -145,6 +145,27 @@ enum Step {
     Rejoin(usize),
 }
 
+/// What a node of the model stated last.
+#[derive(Clone, Debug)]
+struct Stated {
+    templates: SharedMap<Arc<str>, Holding>,
+    images: Arc<BTreeMap<ArtifactId, bool>>,
+}
+
+fn held(stated: Option<&Stated>) -> OnNode<'_> {
+    OnNode {
+        templates: stated.map(|stated| &stated.templates),
+        images: stated.map(|stated| &stated.images),
+    }
+}
+
+fn image(n: u8) -> ArtifactId {
+    ArtifactId::parse(&format!(
+        "art1-abcd1234-0190f5a87c3e7d4a9b2c0000000000{n:02x}"
+    ))
+    .unwrap()
+}
+
 fn steps() -> impl Strategy<Value = Vec<Step>> {
     let holds = prop::collection::btree_map(0..6u8, any::<bool>(), 0..5);
     let step = prop_oneof![
@@ -160,43 +181,49 @@ proptest! {
     #[test]
     fn the_index_names_the_nodes_a_scan_finds(steps in steps()) {
         let mut index = HolderIndex::default();
-        let mut nodes: Vec<(u32, Option<Held>)> = (0..12).map(|_| (index.join(), None)).collect();
+        let mut nodes: Vec<(u32, Option<Stated>)> = (0..12).map(|_| (index.join(), None)).collect();
         for step in steps {
             let before = index.clone();
-            let seen = before.by_template.clone();
+            let seen = (before.by_template.clone(), before.by_image.clone());
             match step {
                 Step::Publish(at, holds) => {
-                    let held: Held = holds
+                    let templates = holds
                         .iter()
                         .map(|(name, realized)| {
                             (Arc::from(format!("t{name}").as_str()), holding(*realized))
                         })
                         .collect();
-                    index.moved(nodes[at].0, nodes[at].1.as_ref(), Some(&held));
-                    nodes[at].1 = Some(held);
+                    // A mapped image and one that is not are both held.
+                    let images = holds.iter().map(|(n, mapped)| (image(*n), *mapped)).collect();
+                    let stated = Stated { templates, images: Arc::new(images) };
+                    index.moved(nodes[at].0, held(nodes[at].1.as_ref()), held(Some(&stated)));
+                    nodes[at].1 = Some(stated);
                 }
                 Step::Rejoin(at) => {
-                    index.leave(nodes[at].0, nodes[at].1.as_ref());
+                    index.leave(nodes[at].0, held(nodes[at].1.as_ref()));
                     nodes[at] = (index.join(), None);
                 }
             }
-            for name in 0..6u8 {
-                let name = format!("t{name}");
-                let mut scan: Vec<u32> = nodes
-                    .iter()
-                    .filter(|(_, held)| {
-                        held.as_ref()
-                            .and_then(|held| held.get(name.as_str()))
-                            .is_some_and(is_local)
-                    })
-                    .map(|(ordinal, _)| *ordinal)
-                    .collect();
-                scan.sort_unstable();
+            for n in 0..6u8 {
+                let name = format!("t{n}");
+                let scan = |holds: &dyn Fn(&Stated) -> bool| {
+                    let mut scan: Vec<u32> = nodes
+                        .iter()
+                        .filter(|(_, stated)| stated.as_ref().is_some_and(holds))
+                        .map(|(ordinal, _)| *ordinal)
+                        .collect();
+                    scan.sort_unstable();
+                    scan
+                };
                 let indexed = index.by_template.get(name.as_str()).map(|held| (**held).clone());
-                prop_assert_eq!(indexed.unwrap_or_default(), scan);
+                let bytes = scan(&|stated| stated.templates.get(name.as_str()).is_some_and(is_local));
+                prop_assert_eq!(indexed.unwrap_or_default(), bytes);
+                let indexed = index.by_image.get(&image(n)).map(|held| (**held).clone());
+                let memory = scan(&|stated| stated.images.contains_key(&image(n)));
+                prop_assert_eq!(indexed.unwrap_or_default(), memory);
             }
             // Who read the index before the change still reads what it was.
-            prop_assert_eq!(&before.by_template, &seen);
+            prop_assert_eq!((&before.by_template, &before.by_image), (&seen.0, &seen.1));
         }
     }
 }
@@ -204,11 +231,23 @@ proptest! {
 #[test]
 fn holders_stand_where_the_list_says_and_registered_ones_are_none() {
     let mut index = HolderIndex::default();
-    let held = |realized| -> Held { [(Arc::from("t"), holding(realized))].into_iter().collect() };
     let ordinals: Vec<u32> = (0..4).map(|_| index.join()).collect();
-    index.moved(ordinals[1], None, Some(&held(true)));
-    index.moved(ordinals[2], None, Some(&held(false)));
-    index.moved(ordinals[3], None, Some(&held(true)));
+    let mut takes = |ordinal, realized| {
+        let templates = [(Arc::from("t"), holding(realized))].into_iter().collect();
+        let templates = Some(&templates);
+        index.moved(
+            ordinal,
+            OnNode::default(),
+            OnNode {
+                templates,
+                images: None,
+            },
+        );
+        index.clone()
+    };
+    takes(ordinals[1], true);
+    takes(ordinals[2], false);
+    let index = takes(ordinals[3], true);
     let of = |at: usize| (ordinals[at], Arc::new(node(at, &[("memory", 1)], &[])));
     let mut list = NodeList::default();
     list.list([of(0), of(1), of(2)]);
@@ -219,11 +258,41 @@ fn holders_stand_where_the_list_says_and_registered_ones_are_none() {
     assert_eq!(places, [Some(1), None]);
     assert!(list.holders("other").is_empty());
     // A node came in before them: the same index, other places.
-    index.moved(ordinals[0], None, Some(&held(true)));
+    let index = takes(ordinals[0], true);
     let first = (ordinals[0], Arc::new(node(9, &[("memory", 1)], &[])));
     list.list([of(1), of(3), first]);
     list.hold(&index);
     let holders = list.holders("t");
     let places: Vec<Option<usize>> = (0..holders.len()).map(|at| holders.place(at)).collect();
     assert_eq!(places, [Some(2), Some(0), Some(1)]);
+}
+
+#[test]
+fn nodes_alike_are_counted_together_and_those_that_take_nothing_not_at_all() {
+    let wires = |majors: &[u32]| {
+        Arc::new(NodeTraits {
+            agent_wire_majors: majors.to_vec(),
+            ..NodeTraits::default()
+        })
+    };
+    let (old, new) = (wires(&[1]), wires(&[1, 2]));
+    let list: NodeList = (0..70)
+        .map(|at| {
+            let mut node = node(at, &[("memory", 1)], &[]);
+            node.traits = Arc::clone(if at < 60 { &old } else { &new });
+            node.placeable = at != 65;
+            Arc::new(node)
+        })
+        .collect();
+    let speaks = |major| PlacementConstraints {
+        agent_wire_major: Some(major),
+        ..PlacementConstraints::default()
+    };
+    let asked = [speaks(1), speaks(2), speaks(3)];
+    assert_eq!(list.placeable(&asked), [69, 9, 0]);
+    assert_eq!(
+        asked.each_ref().map(|asked| list.any_placeable(asked)),
+        [true, true, false]
+    );
+    assert!(!NodeList::default().any_placeable(&PlacementConstraints::default()));
 }

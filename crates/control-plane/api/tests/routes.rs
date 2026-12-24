@@ -521,6 +521,41 @@ async fn create_refusals() {
 }
 
 #[tokio::test]
+async fn an_environment_no_guest_takes_is_refused_by_the_variable_s_name() {
+    let cell = Cell::new().await;
+    let created = boot(&cell).await;
+    let id = created.body["sandbox_id"].as_str().unwrap();
+    let path = format!("/v1/sandboxes/{id}/environment");
+    let placed = cell.placer.requests.lock().len();
+    for (name, value) in [
+        ("1A", "x"),
+        ("A=B", "x"),
+        ("AGENTRUN_INTERNAL_A", "x"),
+        ("HOLDS_A_NUL", "a\0b"),
+    ] {
+        let create = json!({
+            "source": {"kind": "boot", "template": "base"}, "env": {name: value},
+        });
+        let update = json!({
+            "expected_epoch": "0".repeat(32), "expected_revision": 0, "mode": "patch",
+            "env": {name: value}, "remove": [],
+        });
+        for (method, path, body) in [
+            (Method::POST, "/v1/sandboxes", create),
+            (Method::PUT, path.as_str(), update),
+        ] {
+            let reply = cell
+                .call_with(method, path, Some(TENANT_TOKEN), Some(body), &key("env"))
+                .await;
+            assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+            let message = reply.body["message"].as_str().unwrap();
+            assert!(message.contains(name), "{path}: {message}");
+        }
+    }
+    assert_eq!(cell.placer.requests.lock().len(), placed);
+}
+
+#[tokio::test]
 async fn reads_of_absent_or_foreign_sandboxes() {
     let cell = Cell::new().await;
     let id = cell.create().await;

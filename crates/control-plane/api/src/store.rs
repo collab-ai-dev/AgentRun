@@ -18,7 +18,10 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::sync::{PoisonError, RwLock};
 
+use tokio::sync::watch;
+
 use crate::error::{ApiError, Peer, Result};
+use crate::template_catalog;
 use crate::transport::{PeerReply, PeerRequest, PeerTransport};
 
 /// The deadline of every store call.
@@ -72,9 +75,25 @@ pub fn encode<T: Serialize>(what: &'static str, value: &T) -> Result<Vec<u8>> {
     })
 }
 
+/// The header beside a policy snapshot, changed or not: the template generation.
+const TEMPLATE_GENERATION: &str = "agentrun-template-generation";
+
+/// The header of a write that changed what a read of a template answers: the mark it left.
+pub const TEMPLATE_MARK: &str = "agentrun-template-mark";
+
+/// The header of a write of a toolkit: the revision of the toolkit list that carries it.
+pub const TOOLKIT_REVISION: &str = "agentrun-toolkit-revision";
+
+/// The number the store gave a write in the header `header`, if it gave one.
+pub(crate) fn number_in(reply: &PeerReply, header: &str) -> Option<u64> {
+    reply.headers.get(header)?.to_str().ok()?.parse().ok()
+}
+
 /// The control store's client.
 #[derive(Debug)]
 pub struct StoreClient {
+    /// The highest template generation the store has named to this replica.
+    generation: watch::Sender<u64>,
     transport: Arc<dyn PeerTransport>,
     origin: String,
     token: RwLock<Arc<str>>,
@@ -91,7 +110,13 @@ impl StoreClient {
             transport,
             origin: origin.into(),
             token: RwLock::new(token),
+            generation: watch::Sender::new(0),
         }
+    }
+
+    /// The highest template generation the store has named to this replica, for whoever follows it.
+    pub fn template_generation(&self) -> watch::Sender<u64> {
+        self.generation.clone()
     }
 
     /// Installs the token a reload read.
@@ -127,7 +152,8 @@ impl StoreClient {
         {
             request = request.header(header::IF_NONE_MATCH, value);
         }
-        self.transport
+        let reply = self
+            .transport
             .send(&self.origin, request)
             .await
             .map_err(|no| ApiError::Unreachable {
@@ -135,7 +161,11 @@ impl StoreClient {
                 sent: no.sent(),
                 reason: no.to_string(),
                 location: snafu::location!(),
-            })
+            })?;
+        if let Some(generation) = number_in(&reply, TEMPLATE_GENERATION) {
+            template_catalog::raise(&self.generation, generation);
+        }
+        Ok(reply)
     }
 
     /// One call whose success answers `T`; a non-success answer is the store's refusal.
@@ -150,6 +180,40 @@ impl StoreClient {
             return Err(refusal_of(Peer::Store, &reply));
         }
         Ok((reply.status, decode_reply(Peer::Store, &reply)?))
+    }
+
+    /// One write of what the replica holds a copy of: its status, its answer, and the number the
+    /// store gave it in the header `numbered`, if it gave one. A copy of that number or a higher
+    /// one carries the write.
+    pub async fn write<T: Validated + DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &InternalPath,
+        body: Option<Vec<u8>>,
+        numbered: &str,
+    ) -> Result<(StatusCode, T, Option<u64>)> {
+        let reply = self.send(method, path, body).await?;
+        if !reply.status.is_success() {
+            return Err(refusal_of(Peer::Store, &reply));
+        }
+        let number = number_in(&reply, numbered);
+        Ok((reply.status, decode_reply(Peer::Store, &reply)?, number))
+    }
+
+    /// What `path` reads now, or `None` where the revision `held` is still current.
+    pub async fn changed<T: Validated + DeserializeOwned>(
+        &self,
+        path: &InternalPath,
+        held: Option<u64>,
+    ) -> Result<Option<T>> {
+        let reply = self.send_with(Method::GET, path, None, held).await?;
+        if reply.status == StatusCode::NOT_MODIFIED {
+            return Ok(None);
+        }
+        if !reply.status.is_success() {
+            return Err(refusal_of(Peer::Store, &reply));
+        }
+        decode_reply(Peer::Store, &reply).map(Some)
     }
 
     /// One call whose answer is `T`, or `None` where the store answers `404 not_found`.
@@ -206,21 +270,11 @@ impl StoreClient {
 
     /// The policy snapshot, or `None` when the held revision is still current.
     pub async fn policy_snapshot(&self, held: Option<u64>) -> Result<Option<TenantPolicySnapshot>> {
-        let reply = self
-            .send_with(
-                Method::GET,
-                &InternalPath::new("/internal/v1/tenants/policies/snapshot"),
-                None,
-                held,
-            )
-            .await?;
-        if reply.status == StatusCode::NOT_MODIFIED {
-            return Ok(None);
-        }
-        if !reply.status.is_success() {
-            return Err(refusal_of(Peer::Store, &reply));
-        }
-        decode_reply(Peer::Store, &reply).map(Some)
+        self.changed(
+            &InternalPath::new("/internal/v1/tenants/policies/snapshot"),
+            held,
+        )
+        .await
     }
 
     /// The admitted-node snapshot.

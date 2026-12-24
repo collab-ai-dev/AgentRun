@@ -746,10 +746,9 @@ fn digests_tell_shapes_and_workloads_apart() {
 
 #[test]
 fn the_whole_list_is_ranked_when_small_or_special() {
-    assert!(ranks_whole_list(16, false, false));
-    assert!(!ranks_whole_list(17, false, false));
-    assert!(ranks_whole_list(1_000, true, false));
-    assert!(ranks_whole_list(1_000, false, true));
+    assert!(ranks_whole_list(16, false));
+    assert!(!ranks_whole_list(17, false));
+    assert!(ranks_whole_list(1_000, true));
 }
 
 #[test]

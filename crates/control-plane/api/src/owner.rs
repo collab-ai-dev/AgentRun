@@ -26,7 +26,8 @@ use agentrun_cp_derived::{Entry, Hint, HintState, Owner, Version, Warm};
 use agentrun_error::PublicCode;
 use agentrun_identity::{SandboxId, TenantId};
 use agentrun_internal_api::models::{
-    ArchivedAnchor, InternalErrorCode, NodeSandboxLifecycle, NodeSandboxRecord, SandboxAnchor,
+    ActiveAnchor, ArchivedAnchor, InternalErrorCode, NodeSandboxLifecycle, NodeSandboxRecord,
+    SandboxAnchor,
 };
 use agentrun_internal_api::path::InternalPath;
 use agentrun_singleflight::FlightGroup;
@@ -52,7 +53,35 @@ pub enum Resolved {
     },
     /// Archived: its checkpoint has no owner node.
     Archived(Arc<ArchivedAnchor>),
+    /// A restore of it is pending: the anchor names the node that is to hold it, and no node's
+    /// answer proves that it does.
+    Restoring(Arc<ActiveAnchor>),
 }
+
+impl Resolved {
+    /// Whether the sandbox is on its way to a node.
+    pub fn is_restoring(&self) -> bool {
+        match self {
+            Resolved::Restoring(_) => true,
+            Resolved::Node { record, .. } => {
+                record.state == NodeSandboxLifecycle::CreatingFromArtifact
+            }
+            Resolved::Archived(_) => false,
+        }
+    }
+}
+
+/// The refusal of whoever needs the node of a sandbox whose restore is pending.
+pub fn restoring() -> ApiError {
+    ApiError::refused(
+        PublicCode::Restoring,
+        crate::error::generic_message(PublicCode::Restoring),
+    )
+}
+
+/// The first pause and the longest one between two looks at a pending restore.
+const LOOK_FIRST: Duration = Duration::from_millis(50);
+const LOOK_AT_MOST: Duration = Duration::from_millis(250);
 
 /// Why a sandbox has no owner to route to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,8 +92,6 @@ pub enum Unresolved {
     Gone,
     /// Nobody can say now where it is, or its owner does not answer.
     OwnerUnavailable(Doubt),
-    /// A restore of the sandbox is pending.
-    Restoring,
 }
 
 impl Unresolved {
@@ -81,10 +108,6 @@ impl Unresolved {
                     crate::error::generic_message(PublicCode::OwnerUnavailable),
                 )
             }
-            Unresolved::Restoring => ApiError::refused(
-                PublicCode::Restoring,
-                crate::error::generic_message(PublicCode::Restoring),
-            ),
         }
     }
 }
@@ -278,6 +301,8 @@ pub struct OwnerResolution {
     tag_timeout: Duration,
     /// One lookup past the hints for each sandbox and node left out of it.
     flights: FlightGroup<(SandboxId, Option<Tried>), std::result::Result<Resolved, Unresolved>>,
+    /// The next look at a pending restore: one for all who wait for it.
+    looks: FlightGroup<SandboxId, std::result::Result<Resolved, Unresolved>>,
     absent: Absent,
 }
 
@@ -299,6 +324,7 @@ impl OwnerResolution {
             clock,
             tag_timeout,
             flights: FlightGroup::new(),
+            looks: FlightGroup::new(),
             absent: Absent::default(),
         }
     }
@@ -342,6 +368,38 @@ impl OwnerResolution {
     /// to get a verb that it then judges itself.
     pub async fn hinted(&self, caller: TenantId, sandbox: &SandboxId) -> Result<Option<Hinted>> {
         self.hint_of(caller, sandbox).await.map_err(unresolved)
+    }
+
+    /// [`Self::resolve`], and for a sandbox whose restore is pending what became of it: held by a
+    /// node, or archived again. After `wait` it answers that the restore is still pending. An owner
+    /// that does not answer meanwhile is asked again.
+    pub async fn settled(
+        &self,
+        caller: TenantId,
+        sandbox: SandboxId,
+        patience: Duration,
+        wait: Duration,
+    ) -> Result<Resolved> {
+        let resolved = self.resolve(caller, sandbox, patience).await?;
+        if !resolved.is_restoring() {
+            return Ok(resolved);
+        }
+        let until = tokio::time::Instant::now() + wait;
+        let mut pause = LOOK_FIRST;
+        loop {
+            let look = self.looks.run(sandbox, || async {
+                tokio::time::sleep(pause).await;
+                // Not at the hints: one of them led to the restore under way.
+                self.tag_and_anchor(sandbox, None).await
+            });
+            match tokio::time::timeout_at(until, look).await {
+                Err(_) => return Ok(resolved),
+                Ok(Ok(looked)) if !looked.is_restoring() => return Ok(looked),
+                Ok(Ok(_) | Err(Unresolved::OwnerUnavailable(_))) => {}
+                Ok(Err(ended)) => return Err(unresolved(ended)),
+            }
+            pause = (pause * 2).min(LOOK_AT_MOST);
+        }
     }
 
     async fn hint_of(
@@ -505,7 +563,7 @@ impl OwnerResolution {
             }
             Some(SandboxAnchor::ActiveAnchor(active)) => {
                 if active.pending.is_some() {
-                    return Err(Unresolved::Restoring);
+                    return Ok(Resolved::Restoring(Arc::new(active)));
                 }
                 let doubt = |doubt| Err(Unresolved::OwnerUnavailable(doubt));
                 let view = self.nodes().view();

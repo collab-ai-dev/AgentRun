@@ -63,6 +63,16 @@ pub(super) fn readiness_time(application: Option<&internal::TemplateStart>) -> D
     })
 }
 
+/// What the startup build of a version with `application` may take: the cell's wait budget
+/// `ceiling`, and the readiness of its application. Nobody waits for a build, so it has what any
+/// boot of the version may take.
+pub(super) fn build_time(
+    ceiling: Duration,
+    application: Option<&internal::TemplateStart>,
+) -> Duration {
+    ceiling.saturating_add(readiness_time(application))
+}
+
 /// The time an application's restart may take: its stop, its start and its readiness.
 fn restart_time(application: &internal::TemplateStart) -> Duration {
     let stop = application.stop.as_ref().map_or(Duration::ZERO, |stop| {

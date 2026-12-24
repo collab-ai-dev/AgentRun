@@ -50,3 +50,14 @@ fn every_retryable_429_and_503_is_retryable() {
         }
     }
 }
+
+#[test]
+fn internal_is_a_defect_under_every_condition() {
+    let defect = PublicCode::Internal.answer();
+    assert!(!defect.retryable && PublicCode::Internal.conditions().is_empty());
+    let away = PublicAnswer::DEPENDENCY_AWAY;
+    assert_eq!(
+        (away.code, away.retryable),
+        (PublicCode::CapacityUnavailable, true)
+    );
+}

@@ -20,7 +20,7 @@ use crate::error::{ApiError, Result};
 use crate::registry::ReadStart;
 
 /// The format this build writes and reads.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 
 /// The largest file read.
 pub const MAX_BYTES: u64 = 64 << 20;
@@ -39,6 +39,8 @@ pub struct BootSnapshot {
     pub nodes_read: ReadStart,
     /// The tools releases, where the store has answered them.
     pub tools: Option<internal::ToolsReleases>,
+    /// What is known of the network policies that the tenants' policies name as their ceilings.
+    pub ceilings: Vec<internal::NetworkPolicyMetadata>,
 }
 
 /// A boot snapshot read from its file.
@@ -81,6 +83,7 @@ struct Body<'a> {
     nodes: &'a internal::NodeRegistrySnapshot,
     nodes_read_at_ms: u64,
     tools: &'a Option<internal::ToolsReleases>,
+    ceilings: &'a [internal::NetworkPolicyMetadata],
 }
 
 /// A body before its models are checked.
@@ -92,6 +95,7 @@ struct RawBody {
     nodes: Value,
     nodes_read_at_ms: u64,
     tools: Option<Value>,
+    ceilings: Vec<Value>,
 }
 
 /// Removes a file that did not take its final name.
@@ -105,7 +109,8 @@ impl Drop for Temporary {
     }
 }
 
-fn hex_sha256(bytes: &[u8]) -> String {
+/// The SHA-256 of `bytes` in hexadecimal digits.
+pub(crate) fn hex_sha256(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     Sha256::digest(bytes)
         .iter()
@@ -115,18 +120,82 @@ fn hex_sha256(bytes: &[u8]) -> String {
         })
 }
 
+/// Writes a file of a header line and a body at `path`: a new file only its owner reads, renamed
+/// over the old one. It is not synced to the disk; a file a power cut tears is refused by its
+/// digest, and costs what a missing one costs.
+pub(crate) fn replace_file(path: &Path, header: &[u8], body: &[u8]) -> Result<()> {
+    let file_error = |error| ApiError::File {
+        what: path.display().to_string(),
+        error,
+        location: snafu::location!(),
+    };
+    // Its own name in the same directory: another replica on the host, or the process this one
+    // follows, may be writing its own at this moment.
+    let unique = agentrun_identity::Uuid::now_v7();
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(format!(".{unique}.tmp"));
+    let at = path.with_file_name(name);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&at)
+        .map_err(file_error)?;
+    let mut temporary = Temporary(Some(at.clone()));
+    for part in [header, b"\n", body] {
+        file.write_all(part).map_err(file_error)?;
+    }
+    std::fs::rename(&at, path).map_err(file_error)?;
+    temporary.0 = None;
+    Ok(())
+}
+
+/// The bytes of the file at `path`, `None` where there is none. A file that is larger than `max`,
+/// that is not a regular one, or that another user owns or may write is refused: what a replica
+/// starts from decides whom it serves. `what` names the file in a refusal.
+pub(crate) fn read_own_file(path: &Path, what: &str, max: u64) -> Result<Option<Vec<u8>>> {
+    let refuse = |why: String| ApiError::config(format!("{what} {}: {why}", path.display()));
+    let file_error = |error| ApiError::File {
+        what: path.display().to_string(),
+        error,
+        location: snafu::location!(),
+    };
+    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags.bits() as i32)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(file_error(error)),
+    };
+    let metadata = file.metadata().map_err(file_error)?;
+    if !metadata.is_file() {
+        return Err(refuse("it is not a regular file".to_owned()));
+    }
+    if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o022 != 0 {
+        return Err(refuse(format!(
+            "another user owns or may write it (owner {}, mode {:o})",
+            metadata.uid(),
+            metadata.mode() & 0o777
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.take(max + 1)
+        .read_to_end(&mut bytes)
+        .map_err(file_error)?;
+    if bytes.len() as u64 > max {
+        return Err(refuse(format!("it is larger than {max} bytes")));
+    }
+    Ok(Some(bytes))
+}
+
 impl BootSnapshot {
-    /// Writes the snapshot to `path`: a new file only its owner reads, renamed over the old one.
-    /// It is not synced to the disk; a file a power cut tears is refused by its digest, and costs
-    /// what a missing one costs.
+    /// Writes the snapshot to `path`, in place of the one there.
     pub fn write(&self, path: &Path, replica_id: &str, now_ms: u64) -> Result<()> {
         let encode = |error| ApiError::Encode {
             what: "boot snapshot",
-            error,
-            location: snafu::location!(),
-        };
-        let file_error = |error| ApiError::File {
-            what: path.display().to_string(),
             error,
             location: snafu::location!(),
         };
@@ -136,6 +205,7 @@ impl BootSnapshot {
             nodes: &self.nodes,
             nodes_read_at_ms: self.nodes_read.unix_ms,
             tools: &self.tools,
+            ceilings: &self.ceilings,
         })
         .map_err(encode)?;
         let header = serde_json::to_vec(&Header {
@@ -147,64 +217,16 @@ impl BootSnapshot {
             body_sha256: hex_sha256(&body),
         })
         .map_err(encode)?;
-        // Its own name in the same directory: another replica on the host, or the process this one
-        // follows, may be writing its own at this moment.
-        let unique = agentrun_identity::Uuid::now_v7();
-        let mut name = path.file_name().unwrap_or_default().to_owned();
-        name.push(format!(".{unique}.tmp"));
-        let at = path.with_file_name(name);
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&at)
-            .map_err(file_error)?;
-        let mut temporary = Temporary(Some(at.clone()));
-        for part in [header.as_slice(), b"\n", body.as_slice()] {
-            file.write_all(part).map_err(file_error)?;
-        }
-        std::fs::rename(&at, path).map_err(file_error)?;
-        temporary.0 = None;
-        Ok(())
+        replace_file(path, &header, &body)
     }
 
     /// Reads the snapshot at `path`; `None` when there is no file.
     pub fn read(path: &Path) -> Result<Option<KeptSnapshot>> {
         let refuse =
             |why: String| ApiError::config(format!("the boot snapshot {}: {why}", path.display()));
-        let file_error = |error| ApiError::File {
-            what: path.display().to_string(),
-            error,
-            location: snafu::location!(),
+        let Some(bytes) = read_own_file(path, "the boot snapshot", MAX_BYTES)? else {
+            return Ok(None);
         };
-        let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
-        let file = match std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(flags.bits() as i32)
-            .open(path)
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(file_error(error)),
-        };
-        let metadata = file.metadata().map_err(file_error)?;
-        if !metadata.is_file() {
-            return Err(refuse("it is not a regular file".to_owned()));
-        }
-        if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o022 != 0 {
-            return Err(refuse(format!(
-                "another user owns or may write it (owner {}, mode {:o})",
-                metadata.uid(),
-                metadata.mode() & 0o777
-            )));
-        }
-        let mut bytes = Vec::new();
-        file.take(MAX_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(file_error)?;
-        if bytes.len() as u64 > MAX_BYTES {
-            return Err(refuse(format!("it is larger than {MAX_BYTES} bytes")));
-        }
         let split = bytes
             .iter()
             .position(|byte| *byte == b'\n')
@@ -245,6 +267,12 @@ impl BootSnapshot {
                     .tools
                     .map(from_value)
                     .transpose()
+                    .map_err(|e| wrong(e.to_string()))?,
+                ceilings: body
+                    .ceilings
+                    .into_iter()
+                    .map(from_value)
+                    .collect::<std::result::Result<_, _>>()
                     .map_err(|e| wrong(e.to_string()))?,
             },
             written_at_ms: header.written_at_ms,

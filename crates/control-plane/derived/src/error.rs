@@ -3,7 +3,7 @@
 
 use std::any::Any;
 
-use agentrun_error::{Condition, ErrorExt, PublicCode, StatusCode, stack_trace_debug};
+use agentrun_error::{ErrorExt, PublicAnswer, PublicCode, StatusCode, stack_trace_debug};
 use snafu::{Location, Snafu};
 
 /// An error of the derived state.
@@ -87,9 +87,7 @@ impl ErrorExt for DerivedError {
             DerivedError::Config { .. } | DerivedError::Corrupt { .. } => {
                 StatusCode::Public(PublicCode::Internal.answer())
             }
-            _ => {
-                StatusCode::Public(PublicCode::Internal.answer_when(Condition::RetryableDependency))
-            }
+            _ => StatusCode::Public(PublicAnswer::DEPENDENCY_AWAY),
         }
     }
 

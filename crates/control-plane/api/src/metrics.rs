@@ -160,10 +160,26 @@ pub static API_METRICS: ApiMetrics = ApiMetrics::new();
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "source")]
 pub enum TemplateReadSource {
-    /// The replica's own short-lived catalog.
+    /// The template catalog in the replica's memory.
     Catalog,
+    /// What the store answered this replica before, under the same template generation.
+    Kept,
     /// The control store, whatever it answered.
     Store,
+}
+
+/// What a create through the E2B facade starts from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "from")]
+pub enum FacadeStart {
+    /// A startup checkpoint of the version.
+    Startup,
+    /// The version's disk: no startup checkpoint of it is ready.
+    Unprepared,
+    /// The version's disk: its ready checkpoints were built under another guest network.
+    OtherNetwork,
+    /// The version's disk: no live node the tenant may use restores its ready checkpoints.
+    NoNode,
 }
 
 /// Whether a fact stream is of use.
@@ -244,8 +260,12 @@ pub struct ReplicaMetrics {
     pub policies_stale: Gauge,
     /// Template versions read for a create, by where the read was answered.
     pub template_reads_total: Counter<TemplateReadSource, { TemplateReadSource::CARDINALITY }>,
-    /// Refills of warm stock a take of this replica started.
-    pub warm_refill_total: Counter,
+    /// The registered names the replica's template catalog holds.
+    pub template_catalog_names: Gauge,
+    /// The bytes of those names as the store encodes them.
+    pub template_catalog_bytes: Gauge,
+    /// Creates through the E2B facade, by what they start from.
+    pub e2b_starts_total: Counter<FacadeStart, { FacadeStart::CARDINALITY }>,
 }
 
 /// The process's families of what it serves from.

@@ -110,7 +110,7 @@ fn a_peer_that_did_not_answer_is_unavailable() {
     }
     .build();
     let answer = store.public_answer(OperationKind::Other);
-    assert_eq!(answer.code, PublicCode::Internal);
+    assert_eq!(answer.code, PublicCode::CapacityUnavailable);
     assert!(answer.retryable);
 }
 

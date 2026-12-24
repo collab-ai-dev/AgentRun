@@ -9,7 +9,7 @@ use agentrun_identity::{TemplateVersion, TenantId};
 use serde_json::json;
 
 use super::{CreatePlan, source};
-use crate::backend::ResolvedTemplate;
+use crate::backend::{ResolvedTemplate, Startup};
 use crate::egress::Egress;
 use crate::wire::decode;
 use crate::wire::models::NewSandbox;
@@ -84,7 +84,7 @@ fn every_field_translates() {
         NetworkInspectionProfile::HttpTlsSni,
         NetworkPolicySelection::new(Vec::new()),
     );
-    let template = resolved(true);
+    let template = resolved(Startup::Restorable);
     let request = plan.request(&template, network.clone()).unwrap();
     assert_eq!(
         request.source,
@@ -169,31 +169,33 @@ fn environment_names_values_and_totals_follow_the_native_rules() {
     assert_eq!(check_env_vars(&many).unwrap_err().answer().status, 400);
 }
 
-fn resolved(startup_restorable: bool) -> ResolvedTemplate {
+fn resolved(startup: Startup) -> ResolvedTemplate {
     ResolvedTemplate {
         version: TemplateVersion::parse("tenant01/base@2").unwrap(),
         artifact_id: "art1-tenant01-0123456789ab7123a123456789abcdef0".to_owned(),
         envd: true,
         envd_version: "0.5.28".to_owned(),
-        startup_restorable,
+        startup,
         mount_slots: MountSlots::default(),
     }
 }
 
 #[test]
 fn a_startup_checkpoint_a_live_node_restores_makes_the_start_a_restore() {
-    match source(&resolved(true), "tenant01/base@2".to_owned()) {
+    match source(&resolved(Startup::Restorable), "tenant01/base@2".to_owned()) {
         CreateSource::RestoreSource(restore) => {
             assert_eq!(restore.template, "tenant01/base@2");
             assert!(matches!(restore.from, RestoreFrom::StartupRestore(_)));
         }
         other => panic!("expected a restore, got {other:?}"),
     }
-    match source(&resolved(false), "tenant01/base".to_owned()) {
-        CreateSource::BootSource(boot) => {
-            assert_eq!(boot.template, "tenant01/base");
-            assert!(boot.vcpus.is_none());
+    for startup in [Startup::Unprepared, Startup::OtherNetwork, Startup::NoNode] {
+        match source(&resolved(startup), "tenant01/base".to_owned()) {
+            CreateSource::BootSource(boot) => {
+                assert_eq!(boot.template, "tenant01/base");
+                assert!(boot.vcpus.is_none());
+            }
+            other => panic!("expected a boot of {startup:?}, got {other:?}"),
         }
-        other => panic!("expected a boot, got {other:?}"),
     }
 }

@@ -1215,6 +1215,7 @@ impl<D: Driver + 'static> Engine<D> {
             .or(fetched);
         // The part an inbound running handoff's rounds filled is sealed before the plan.
         if let Some(chain) = chain {
+            core.checkpoint_chains.note(artifact_id, chain);
             crate::entry::round_part::finish(core, artifact_id, chain);
         }
         // A served closure may map its chain's newest generations from a part device of the

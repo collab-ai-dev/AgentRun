@@ -20,12 +20,15 @@ use base64::Engine as _;
 use http::{Method, StatusCode};
 
 use crate::answer::{Answer, same_shape};
+use crate::catalog::Catalog;
 use crate::create::CreateBoundary;
 use crate::error::{ApiError, Peer, Result};
 use crate::policy::{PolicyHolder, TenantCaller};
 use crate::profiles::ResolvedProfile;
 use crate::proofs::ObjectProofs;
-use crate::store::{StoreClient, decode_reply, encode, refusal_of};
+use crate::store::{
+    StoreClient, TEMPLATE_MARK, TOOLKIT_REVISION, decode_reply, encode, number_in, refusal_of,
+};
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
@@ -94,7 +97,8 @@ fn check_manifest(manifest: &serde_json::Value, digest: &str) -> Result<()> {
 
 /// The store's answer to a registration.
 enum Registered {
-    Version(StatusCode, Box<internal::StoreTemplateRecord>),
+    /// The version, and the number of the change that wrote it.
+    Version(StatusCode, Box<internal::StoreTemplateRecord>, Option<u64>),
     /// Nothing was written: these objects are to be shown first.
     Unproven(Vec<String>),
 }
@@ -239,56 +243,6 @@ pub fn toolkit(stored: &internal::StoreToolkit) -> Option<public::Toolkit> {
     })
 }
 
-/// Every toolkit of the cell that is not deleted, and the hosts a build may fetch from.
-pub async fn toolkit_catalog(store: &StoreClient) -> Result<internal::StoreToolkitCatalog> {
-    let (_, catalog) = store
-        .call(
-            Method::GET,
-            &InternalPath::new("/internal/v1/toolkits"),
-            None,
-        )
-        .await?;
-    Ok(catalog)
-}
-
-/// The caller's toolkit `id` as a start or an export takes it: ready, with its image. A
-/// toolkit still building is a retryable conflict (another replica may read it ready); a
-/// failed one is a conflict; another tenant's, or none, is not found.
-pub fn usable_toolkit<'a>(
-    catalog: &'a internal::StoreToolkitCatalog,
-    tenant: TenantId,
-    id: &str,
-) -> Result<(&'a internal::StoreToolkit, &'a str, u64)> {
-    let found = catalog
-        .toolkits
-        .iter()
-        .find(|t| t.id == id && t.tenant_id == tenant.as_str())
-        .ok_or_else(|| not_found("toolkit"))?;
-    match found.state {
-        internal::StoreToolkitState::Ready => {}
-        internal::StoreToolkitState::Building => {
-            return Err(ApiError::refused_when(
-                PublicCode::LifecycleConflict,
-                agentrun_error::Condition::TransientState,
-                format!("the toolkit {id} is still building"),
-            ));
-        }
-        internal::StoreToolkitState::Failed | internal::StoreToolkitState::Deleted => {
-            return Err(ApiError::refused(
-                PublicCode::LifecycleConflict,
-                format!("the toolkit {id} is not ready"),
-            ));
-        }
-    }
-    match (&found.digest, found.size_bytes) {
-        (Some(digest), Some(size)) => Ok((found, digest, size)),
-        _ => Err(ApiError::refused(
-            PublicCode::Internal,
-            format!("the ready toolkit {id} names no image"),
-        )),
-    }
-}
-
 /// The public template version of a stored one.
 pub fn template_version(record: &internal::StoreTemplateRecord) -> Result<public::TemplateVersion> {
     Ok(public::TemplateVersion {
@@ -426,18 +380,22 @@ pub struct Resources {
     store: Arc<StoreClient>,
     policies: Arc<PolicyHolder>,
     /// The reads a create keeps of templates, which a template write here forgets.
-    catalog: Option<Arc<crate::catalog::Catalog>>,
+    catalog: Arc<Catalog>,
     /// What shows that a registration's own copies hold their bytes; none shows nothing.
     proofs: Option<ObjectProofs>,
 }
 
 impl Resources {
-    /// The resources over the store and the policy snapshot.
-    pub fn new(store: Arc<StoreClient>, policies: Arc<PolicyHolder>) -> Self {
+    /// The resources over the store, the policy snapshot and what the creates read.
+    pub fn new(
+        store: Arc<StoreClient>,
+        policies: Arc<PolicyHolder>,
+        catalog: Arc<Catalog>,
+    ) -> Self {
         Resources {
             store,
             policies,
-            catalog: None,
+            catalog,
             proofs: None,
         }
     }
@@ -446,12 +404,6 @@ impl Resources {
     /// other tenants' artifacts hold.
     pub fn with_proofs(mut self, proofs: ObjectProofs) -> Self {
         self.proofs = Some(proofs);
-        self
-    }
-
-    /// The resources, whose template writes forget what `catalog` kept of the names written.
-    pub fn with_catalog(mut self, catalog: Arc<crate::catalog::Catalog>) -> Self {
-        self.catalog = Some(catalog);
         self
     }
 
@@ -490,23 +442,21 @@ impl Resources {
         if artifact.tenant() != caller.tenant {
             return Err(not_found("snapshot"));
         }
-        let reply = self
+        let (_, record, mark): (_, internal::InternalArtifactRecord, _) = self
             .store
-            .send(
+            .write(
                 Method::DELETE,
                 &InternalPath::new("/internal/v1/artifacts")
                     .segment(artifact)
                     .query("tenant_id", caller.tenant),
                 None,
+                TEMPLATE_MARK,
             )
             .await?;
-        if !reply.status.is_success() {
-            return Err(crate::store::refusal_of(crate::Peer::Store, &reply));
-        }
-        let record: internal::InternalArtifactRecord =
-            crate::store::decode_reply(crate::Peer::Store, &reply)?;
-        if let Some(catalog) = &self.catalog {
-            catalog.forget_startup(&artifact.to_string());
+        let id = artifact.to_string();
+        self.catalog.forget_snapshot(&id);
+        if let Some(mark) = mark {
+            self.catalog.names().wrote_artifact(&id, mark);
         }
         Answer::ok(&snapshot(&record)?)
     }
@@ -642,6 +592,7 @@ impl Resources {
         };
         let (_, record): (_, internal::NetworkPolicyRecord) =
             self.store.call(method, &path, None).await?;
+        self.catalog.policies().wrote(&record.metadata);
         Answer::ok(&policy_version(&record)?)
     }
 
@@ -818,34 +769,31 @@ impl Resources {
 
     // ---- toolkits
 
-    async fn catalog(&self) -> Result<internal::StoreToolkitCatalog> {
-        toolkit_catalog(&self.store).await
-    }
-
     /// `GET /v1/toolkits` and `GET .../{toolkit_id}`.
     pub async fn toolkits(&self, caller: &TenantCaller, id: Option<ArtifactId>) -> Result<Answer> {
         // A toolkit is its tenant's alone, and its ID states the tenant.
         if id.is_some_and(|id| id.tenant() != caller.tenant) {
             return Err(not_found("toolkit"));
         }
-        let id = id.map(|id| id.to_string());
-        let catalog = self.catalog().await?;
-        let mine: Vec<public::Toolkit> = catalog
-            .toolkits
-            .iter()
-            .filter(|t| t.tenant_id == caller.tenant.as_str())
-            .filter(|t| id.as_ref().is_none_or(|id| t.id == *id))
-            .filter_map(toolkit)
-            .collect();
-        match id {
-            Some(_) => match mine.into_iter().next() {
-                Some(found) => Answer::ok(&found),
-                None => Err(not_found("toolkit")),
-            },
-            None => Answer::ok(&public::ToolkitList {
-                toolkits: mine,
+        let toolkits = self.catalog.toolkits();
+        let Some(id) = id.map(|id| id.to_string()) else {
+            let held = toolkits.now().await?;
+            return Answer::ok(&public::ToolkitList {
+                toolkits: held
+                    .of(caller.tenant)
+                    .into_iter()
+                    .filter_map(toolkit)
+                    .collect(),
                 next_cursor: None,
-            }),
+            });
+        };
+        let held = toolkits.now().await?;
+        match held
+            .get(caller.tenant, &id)
+            .and_then(|found| toolkit(found))
+        {
+            Some(found) => Answer::ok(&found),
+            None => Err(not_found("toolkit")),
         }
     }
 
@@ -860,16 +808,18 @@ impl Resources {
         if id.tenant() != caller.tenant {
             return Err(not_found("toolkit"));
         }
-        let (_, stored): (_, internal::StoreToolkit) = self
+        let (_, stored, revision): (_, internal::StoreToolkit, _) = self
             .store
-            .call(
+            .write(
                 Method::DELETE,
                 &InternalPath::new("/internal/v1/toolkits")
                     .segment(id)
                     .query("tenant_id", caller.tenant),
                 None,
+                TOOLKIT_REVISION,
             )
             .await?;
+        self.catalog.toolkits().wrote(&stored, revision);
         let mut answer = toolkit(&stored);
         if answer.is_none() {
             let mut kept = stored.clone();
@@ -895,16 +845,18 @@ impl Resources {
             tenant_id: caller.tenant.to_string(),
             pushed: request.pushed,
         };
-        let (_, stored): (_, internal::StoreToolkit) = self
+        let (_, stored, revision): (_, internal::StoreToolkit, _) = self
             .store
-            .call(
+            .write(
                 Method::PUT,
                 &InternalPath::new("/internal/v1/toolkits")
                     .segment(id)
                     .fixed("distribution"),
                 Some(encode("toolkit push", &body)?),
+                TOOLKIT_REVISION,
             )
             .await?;
+        self.catalog.toolkits().wrote(&stored, revision);
         toolkit(&stored)
             .ok_or_else(|| not_found("toolkit"))
             .and_then(|t| Answer::ok(&t))
@@ -1036,11 +988,10 @@ impl Resources {
         }
     }
 
-    /// Forgets what this replica's creates kept of the template `written`, which a write here
-    /// changed: the kept reads would answer the name as it was for their whole life.
-    fn forget_template(&self, written: &TemplateName) {
-        if let Some(catalog) = &self.catalog {
-            catalog.forget_template(written);
+    /// This replica wrote the template `name`: its next create reads the write, or asks the store.
+    fn wrote_template(&self, name: &TemplateName, mark: Option<u64>) {
+        if let Some(mark) = mark {
+            self.catalog.names().wrote(name, mark);
         }
     }
 
@@ -1067,6 +1018,9 @@ impl Resources {
         let published = request.published.unwrap_or(false);
         if published && request.grants.as_ref().is_some_and(|g| !g.is_empty()) {
             return Err(invalid("a published template takes no grants".to_owned()));
+        }
+        if let Some(start) = &request.start {
+            agentrun_domain::check_template_start(start).map_err(|e| invalid(e.to_string()))?;
         }
         check_manifest(&request.manifest, &request.manifest_digest)?;
         // A root names at most 4 layers and an image of metadata: the node takes each image's
@@ -1136,12 +1090,12 @@ impl Resources {
             tools_release: request.tools_release.clone(),
             verified: None,
         };
-        let (status, record) = match self.send_registration(&body).await? {
-            Registered::Version(status, record) => (status, record),
+        let (status, record, mark) = match self.send_registration(&body).await? {
+            Registered::Version(status, record, mark) => (status, record, mark),
             Registered::Unproven(names) => {
                 body.verified = Some(self.prove(&body, &names, &sizes).await?);
                 match self.send_registration(&body).await? {
-                    Registered::Version(status, record) => (status, record),
+                    Registered::Version(status, record, mark) => (status, record, mark),
                     // An artifact of another tenant took one more of its objects meanwhile.
                     Registered::Unproven(_) => {
                         return Err(ApiError::refused(
@@ -1152,7 +1106,7 @@ impl Resources {
                 }
             }
         };
-        self.forget_template(&template);
+        self.wrote_template(&template, mark);
         self.read_back().await;
         let status = if record.created {
             StatusCode::CREATED
@@ -1182,7 +1136,8 @@ impl Resources {
             return Ok(Registered::Unproven(asked.objects));
         }
         let record = Box::new(decode_reply(Peer::Store, &reply)?);
-        Ok(Registered::Version(reply.status, record))
+        let mark = number_in(&reply, TEMPLATE_MARK);
+        Ok(Registered::Version(reply.status, record, mark))
     }
 
     /// Has a node read the registration's copies of `names`: each must hold its bytes.
@@ -1243,18 +1198,19 @@ impl Resources {
         if template.tenant() != caller.tenant {
             return Err(not_found("template"));
         }
-        let (_, record): (_, internal::StoreTemplateRecord) = self
+        let (_, record, mark): (_, internal::StoreTemplateRecord, _) = self
             .store
-            .call(
+            .write(
                 Method::DELETE,
                 &InternalPath::new("/internal/v1/templates")
                     .segment(template.tenant())
                     .segment(template.name())
                     .query("version", version),
                 None,
+                TEMPLATE_MARK,
             )
             .await?;
-        self.forget_template(&template);
+        self.wrote_template(&template, mark);
         self.read_back().await;
         Answer::ok(&template_version(&record)?)
     }
@@ -1300,18 +1256,19 @@ impl Resources {
                 .and_then(|r| r.flat_memory)
                 .unwrap_or(false),
         };
-        let (_, record): (_, internal::StoreTemplateRecord) = self
+        let (_, record, mark): (_, internal::StoreTemplateRecord, _) = self
             .store
-            .call(
+            .write(
                 Method::PUT,
                 &InternalPath::new("/internal/v1/templates")
                     .segment(template.tenant())
                     .segment(template.name())
                     .fixed("distribution"),
                 Some(encode("distribution", &body)?),
+                TEMPLATE_MARK,
             )
             .await?;
-        self.forget_template(&template);
+        self.wrote_template(&template, mark);
         self.read_back().await;
         Answer::ok(&distribution(&record, nodes)?)
     }

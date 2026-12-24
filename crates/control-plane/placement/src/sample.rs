@@ -5,8 +5,9 @@
 //! end of the list. What that is, its [`Reach`] says: nodes with room now for one that is sent at
 //! once, any node that could ever hold it for one that leaves tickets, so a cell without room is
 //! not read whole for each create. A create ranks the whole list when the list holds 16 nodes or
-//! fewer, names a memory image, or builds stock. A create that names a template walks the
-//! template's holders first, then the list without them.
+//! fewer, or builds stock. A restore walks the nodes that hold its checkpoint's memory decoded
+//! first, then those that hold the memory it is based on; a create that names a template then
+//! walks the template's holders; and each then the list without the nodes it looked at.
 //!
 //! "No node can ever hold it" is an answer only of a walk that reached the end.
 
@@ -110,9 +111,9 @@ struct Walk<'a> {
 }
 
 impl Walk<'_> {
-    /// The walk of one of the two lists of `len` nodes a look goes through.
+    /// The walk of one of the four lists of `len` nodes a look goes through.
     fn walk(&self, list: u64, len: usize) -> SampleWalk {
-        let salt = self.probe.look.wrapping_mul(2).wrapping_add(list);
+        let salt = self.probe.look.wrapping_mul(4).wrapping_add(list);
         SampleWalk::new(&self.probe.demand.operation, salt, len)
     }
 
@@ -126,28 +127,37 @@ impl Walk<'_> {
         );
     }
 
-    /// The holders of the create's template, until enough of them serve it: their places, in
+    /// The holders of what the create reads, until enough of them serve it: their places, in
     /// order.
     fn holders(&mut self, reach: Reach) -> Vec<usize> {
-        let mut visited = Vec::new();
-        let Some(template) = self.probe.demand.template_key else {
-            return visited;
+        let constraints = self.probe.demand.constraints;
+        let nodes = self.nodes;
+        let images = [&constraints.memory_image, &constraints.memory_base];
+        let lists = images
+            .map(|image| image.as_ref().map(|image| nodes.image_holders(image)))
+            .into_iter()
+            .chain([self.probe.demand.template_key.map(|key| nodes.holders(key))]);
+        let most = match reach.need {
+            Need::Immediate => HOLDERS_WITHIN,
+            Need::ImmediateWithin(most) => most,
         };
-        let holders = self.nodes.holders(template);
-        for step in self.walk(1, holders.len()) {
-            let most = match reach.need {
-                Need::Immediate => HOLDERS_WITHIN,
-                Need::ImmediateWithin(most) => most,
-            };
-            if visited.len() >= most || self.selector.immediate_found() >= reach.count {
-                break;
-            }
-            if let Some(place) = holders.place(step) {
-                visited.push(place);
-                self.look(place);
+        let mut visited = Vec::new();
+        for (list, holders) in (1..).zip(lists) {
+            let Some(holders) = holders else { continue };
+            let mut looked = 0;
+            for step in self.walk(list, holders.len()) {
+                if looked >= most || self.selector.immediate_found() >= reach.count {
+                    break;
+                }
+                if let Some(place) = holders.place(step)
+                    && let Err(at) = visited.binary_search(&place)
+                {
+                    visited.insert(at, place);
+                    looked += 1;
+                    self.look(place);
+                }
             }
         }
-        visited.sort_unstable();
         visited
     }
 
@@ -190,11 +200,7 @@ pub fn sample(
         selector: Selector::new(),
         looked: 0,
     };
-    let whole = ranks_whole_list(
-        nodes.len(),
-        probe.demand.constraints.memory_image.is_some(),
-        probe.demand.stock_key.is_some(),
-    );
+    let whole = ranks_whole_list(nodes.len(), probe.demand.stock_key.is_some());
     let end = if whole {
         for place in 0..nodes.len() {
             walk.look(place);

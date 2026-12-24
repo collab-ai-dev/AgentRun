@@ -21,8 +21,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_cp_derived::{DerivedConfig, QuotaCounter};
-use agentrun_cp_e2b::{E2bKey, FacadeConfig, KeyEntry, KeyRing, PathPrefix, SdkDomain};
+use agentrun_cp_e2b::{E2bKey, FacadeConfig, KEYS_PER_TENANT_MAX, PathPrefix, SdkDomain};
 use agentrun_domain::ReturnMargin;
+use agentrun_error::PublicCode;
 use agentrun_identity::{NodeId, TenantId};
 use agentrun_internal_api::models as internal;
 use agentrun_internal_api::seal::SealKeys;
@@ -164,7 +165,8 @@ impl std::fmt::Debug for Parts {
 struct Secrets {
     store_token: Arc<str>,
     ticket_seed: String,
-    tenants: Vec<(Vec<Vec<u8>>, Option<E2bKey>)>,
+    /// Each tenant's bearers and its E2B keys.
+    tenants: Vec<(Vec<Vec<u8>>, Vec<E2bKey>)>,
     nodes: Vec<(Vec<Vec<u8>>, Arc<str>)>,
     services: Vec<(Role, Vec<Vec<u8>>)>,
     toolkit_seal: SealKeys,
@@ -187,6 +189,25 @@ fn single_token(what: &str, bytes: &[u8]) -> Result<Arc<str>> {
     Ok(Arc::from(utf8(what, token)?))
 }
 
+/// The E2B keys of a tenant's key file: one a line, as in a token file, and at most
+/// [`KEYS_PER_TENANT_MAX`]. A second one lets the tenant's clients move to it one by one.
+fn e2b_keys(tenant: &str, text: &[u8]) -> Result<Vec<E2bKey>> {
+    let what = format!("tenant {tenant}'s e2b_key_file");
+    let lines = tokens_of(&what, text)?;
+    if lines.len() > KEYS_PER_TENANT_MAX {
+        return Err(ApiError::config(format!(
+            "{what} holds {} keys, and at most {KEYS_PER_TENANT_MAX}",
+            lines.len()
+        )));
+    }
+    lines
+        .iter()
+        .map(|line| {
+            E2bKey::parse(line).map_err(|error| ApiError::config(format!("{what}: {error}")))
+        })
+        .collect()
+}
+
 fn read_secrets(config: &ServerConfig, source: &dyn SecretSource) -> Result<Secrets> {
     let store_token = single_token("store.token_file", &source.read(&config.store.token_file)?)?;
     let ticket_seed = utf8(
@@ -198,13 +219,8 @@ fn read_secrets(config: &ServerConfig, source: &dyn SecretSource) -> Result<Secr
         let what = format!("tenant {}'s token_file", tenant.name);
         let bearers = tokens_of(&what, &source.read(&tenant.token_file)?)?;
         let e2b = match &tenant.e2b_key_file {
-            Some(path) => {
-                let text = source.read(path)?;
-                Some(E2bKey::parse(text.trim_ascii()).map_err(|e| {
-                    ApiError::config(format!("tenant {}'s E2B key: {e}", tenant.name))
-                })?)
-            }
-            None => None,
+            Some(path) => e2b_keys(&tenant.name, &source.read(path)?)?,
+            None => Vec::new(),
         };
         tenants.push((bearers, e2b));
     }
@@ -271,31 +287,29 @@ fn tables(
 ) -> Result<(Tables, NodeAdmissions)> {
     let mut keyring = Keyring::new();
     let mut revoked = AHashSet::new();
-    let mut e2b = Vec::new();
-    for (section, (bearers, key)) in config.tenants.iter().zip(&secrets.tenants) {
-        let credential = match ids.get(&section.name) {
+    for (section, (bearers, keys)) in config.tenants.iter().zip(&secrets.tenants) {
+        let (credential, facade) = match ids.get(&section.name) {
             Some(tenant) => {
                 if section.revoked {
                     revoked.insert(*tenant);
                 }
-                if let Some(key) = key {
-                    e2b.push((
-                        key.clone(),
-                        KeyEntry {
-                            tenant: *tenant,
-                            credential_epoch: section.auth_epoch,
-                        },
-                    ));
-                }
-                Credential::Tenant {
-                    tenant: *tenant,
-                    epoch: section.auth_epoch,
-                }
+                let (tenant, epoch) = (*tenant, section.auth_epoch);
+                (
+                    Credential::Tenant { tenant, epoch },
+                    Credential::E2bKey { tenant, epoch },
+                )
             }
-            None => Credential::PendingTenant {
-                name: section.name.clone(),
-            },
+            None => {
+                let name = section.name.clone();
+                (
+                    Credential::PendingTenant { name: name.clone() },
+                    Credential::PendingE2bKey { name },
+                )
+            }
         };
+        for key in keys {
+            keyring.insert(key.as_bytes(), facade.clone())?;
+        }
         for bearer in bearers {
             keyring.insert(bearer, credential.clone())?;
         }
@@ -326,23 +340,7 @@ fn tables(
     for key in &secrets.toolkit_seal_texts {
         keyring.forbid(key, "a toolkit seal key")?;
     }
-    for (section, (_, key)) in config.tenants.iter().zip(&secrets.tenants) {
-        if let Some(key) = key {
-            keyring.forbid(
-                key.as_bytes(),
-                format!("the E2B key of tenant {}", section.name),
-            )?;
-        }
-    }
-    let ring = KeyRing::new(e2b).map_err(|e| ApiError::config(format!("the E2B keys: {e}")))?;
-    Ok((
-        Tables {
-            keyring,
-            revoked,
-            e2b: Arc::new(ring),
-        },
-        admissions,
-    ))
+    Ok((Tables { keyring, revoked }, admissions))
 }
 
 /// The policy the store keeps for a configured tenant.
@@ -459,6 +457,7 @@ struct KeptFrom {
     nodes: u64,
     tenants: usize,
     tools: u64,
+    ceilings: u64,
 }
 
 /// The running replica.
@@ -467,6 +466,8 @@ pub struct ApiServer {
     secrets: Arc<dyn SecretSource>,
     clock: Arc<dyn Clock>,
     kept_from: Mutex<Option<KeptFrom>>,
+    /// The generation of the template catalog its file holds.
+    kept_templates_at: Mutex<Option<u64>>,
     push: Arc<PolicyPush>,
     quota: Arc<QuotaGate>,
     reloading: tokio::sync::Mutex<()>,
@@ -619,6 +620,12 @@ impl ApiServer {
             .with_browser_domain(config.api_server.browser_domain.as_deref()),
         );
         let catalog = Arc::new(Catalog::new(Arc::clone(&store), Arc::clone(&parts.clock)));
+        if !from_store {
+            Self::kept_templates(&config, &catalog);
+            if let Some(view) = policies.view() {
+                catalog.policies().restore(&view, &snapshot.ceilings);
+            }
+        }
         let create = Arc::new(
             CreateBoundary::new(
                 create_settings(&config)?,
@@ -673,13 +680,16 @@ impl ApiServer {
         );
         let state = Arc::new(Shared {
             resources: Arc::new(
-                Resources::new(Arc::clone(&store), Arc::clone(&policies))
-                    .with_catalog(Arc::clone(&catalog))
-                    .with_proofs(ObjectProofs::new(
-                        Arc::clone(&nodes),
-                        Arc::clone(&client),
-                        Arc::clone(&parts.clock),
-                    )),
+                Resources::new(
+                    Arc::clone(&store),
+                    Arc::clone(&policies),
+                    Arc::clone(&catalog),
+                )
+                .with_proofs(ObjectProofs::new(
+                    Arc::clone(&nodes),
+                    Arc::clone(&client),
+                    Arc::clone(&parts.clock),
+                )),
             ),
             service,
             auth: Arc::clone(&auth),
@@ -717,6 +727,7 @@ impl ApiServer {
             secrets: parts.secrets,
             clock: parts.clock,
             kept_from: Mutex::new(None),
+            kept_templates_at: Mutex::new(None),
             push,
             quota,
             reloading: tokio::sync::Mutex::new(()),
@@ -767,6 +778,24 @@ impl ApiServer {
         Ok(kept.snapshot)
     }
 
+    /// Puts the template catalog of the replica's file in, so that a create finds its template
+    /// while the store is away. A replica starts without it as well: those creates are refused
+    /// until the store answers.
+    fn kept_templates(config: &ServerConfig, catalog: &Catalog) {
+        let path = templates_file(&config.api_server.boot_snapshot_file);
+        match catalog.names().restore(&path) {
+            Ok(Some(generation)) => tracing::warn!(
+                generation,
+                "the replica starts with the template catalog of its file"
+            ),
+            Ok(None) => tracing::warn!("no template catalog was kept: creates wait for the store"),
+            Err(error) => tracing::error!(
+                error = ?error,
+                "the kept template catalog is not used: creates wait for the store"
+            ),
+        }
+    }
+
     /// Reads what a replica starts from, and registers every configured tenant.
     async fn ask_store(
         config: &ServerConfig,
@@ -807,6 +836,8 @@ impl ApiServer {
             nodes,
             nodes_read,
             tools: tools.ok(),
+            // The catalog reads them, tenant by tenant.
+            ceilings: Vec::new(),
         })
     }
 
@@ -988,23 +1019,50 @@ impl ApiServer {
         let Some((nodes, nodes_read)) = self.state.nodes.registry() else {
             return Ok(());
         };
+        let (ceilings, known) = self.catalog.policies().ceilings();
         let snapshot = BootSnapshot {
             tenants,
             policies: policies.snapshot().clone(),
             nodes,
             nodes_read,
             tools: self.tools.releases(),
+            ceilings,
         };
-        self.write_boot_snapshot(&snapshot, changes)
+        self.write_boot_snapshot(&snapshot, changes, known)
     }
 
-    /// Writes `snapshot`, whose nodes are those of the table at its change `nodes`.
-    fn write_boot_snapshot(&self, snapshot: &BootSnapshot, nodes: u64) -> Result<()> {
+    /// Writes the template catalog beside the boot snapshot, where it changed since the last write.
+    pub async fn keep_templates(&self) -> Result<()> {
+        let path = templates_file(&self.installed.lock().config.api_server.boot_snapshot_file);
+        let names = Arc::clone(self.catalog.names());
+        let written = *self.kept_templates_at.lock();
+        // Hundreds of megabytes at the most: off the tasks that serve.
+        let kept = tokio::task::spawn_blocking(move || names.keep(&path, written))
+            .await
+            .map_err(|error| {
+                ApiError::refused(
+                    PublicCode::Internal,
+                    format!("the write of the template catalog ended: {error}"),
+                )
+            })??;
+        *self.kept_templates_at.lock() = kept;
+        Ok(())
+    }
+
+    /// Writes `snapshot`, whose nodes are those of the table at its change `nodes`, and whose
+    /// ceilings those of the catalog at its change `ceilings`.
+    fn write_boot_snapshot(
+        &self,
+        snapshot: &BootSnapshot,
+        nodes: u64,
+        ceilings: u64,
+    ) -> Result<()> {
         let from = KeptFrom {
             policies: snapshot.policies.revision,
             nodes,
             tenants: snapshot.tenants.len(),
             tools: self.tools.changes(),
+            ceilings,
         };
         let (path, replica) = {
             let installed = self.installed.lock();
@@ -1202,11 +1260,33 @@ impl ApiServer {
                     if let Err(error) = this.keep_boot_snapshot().await {
                         tracing::info!(error = %error, "the boot snapshot was not kept");
                     }
+                    if let Err(error) = this.keep_templates().await {
+                        tracing::info!(error = ?error, "the template catalog was not kept");
+                    }
                 }
             }
         });
+        let catalog = Arc::clone(&self.catalog);
+        tasks.restarted("template catalog", move || {
+            let catalog = Arc::clone(&catalog);
+            async move { catalog.names().follow(catalog.store()).await }
+        });
+        let versions = Arc::clone(self.catalog.policies());
+        let policies = Arc::clone(self.auth.policies());
+        tasks.restarted("network policy catalog", move || {
+            Arc::clone(&versions).follow(Arc::clone(&policies))
+        });
+        let toolkits = Arc::clone(self.catalog.toolkits());
+        tasks.restarted("toolkit catalog", move || Arc::clone(&toolkits).follow());
         tasks
     }
+}
+
+/// The file of the template catalog: beside the boot snapshot `path`.
+fn templates_file(path: &std::path::Path) -> std::path::PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(".templates");
+    path.with_file_name(name)
 }
 
 fn rate_limits(

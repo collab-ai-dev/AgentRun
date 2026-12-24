@@ -484,7 +484,8 @@ mod restore {
     use agentrun_cp_derived::{DerivedConfig, MemoryBackend, QuotaCounter};
     use agentrun_cp_placement::board::FaultBoard;
     use agentrun_cp_placement::delivered::{Delivered, Delivery};
-    use agentrun_cp_placement::engine::{Born, PlaceRequest, Placed};
+    use agentrun_cp_placement::engine::{Born, PlaceRequest, Placed, Reason};
+    use agentrun_cp_placement::nodes::NodeList;
     use agentrun_cp_placement::takes::{Reservation, StockCount, TakeAnswer, TakeBoard};
     use agentrun_cp_placement::view::Pulse;
     use agentrun_domain::{
@@ -496,7 +497,7 @@ mod restore {
     };
     use agentrun_internal_api::models as internal;
     use agentrun_scheduling::{
-        AdmissionGeneration, NodeKey, StockKey, TenantTerms, UnixMs, WarmKeyText,
+        AdmissionGeneration, NodeKey, NodeKind, StockKey, TenantTerms, UnixMs, WarmKeyText,
     };
     use parking_lot::Mutex;
     use serde_json::json;
@@ -523,9 +524,8 @@ mod restore {
     const STORE: &str = "http://store";
     const NODE: &str = "https://node-a.test:8443";
     const TEMPLATE: &str = "tenant01/python";
-    const LATEST: &str = "/internal/v1/templates/tenant01/python?reader=tenant01";
-    const VERSIONS: &str =
-        "/internal/v1/templates/tenant01/python/versions?reader=tenant01&limit=100";
+    const PREPARED: &str =
+        "/internal/v1/templates/tenant01/python?reader=tenant01&kind=ready_snapshot";
     const TAKE: &str = "/internal/v1/warm:take";
     const MIB: u64 = 1 << 20;
     /// A 32-byte seed as unpadded base64url.
@@ -572,6 +572,10 @@ mod restore {
         answers: Mutex<Vec<(NodeKey, TakeAnswer, usize)>>,
         /// The sandboxes nobody accepted.
         killed: Arc<Killed>,
+        /// The nodes it sees; none in most tests, where nothing is decided by them.
+        facts: Mutex<NodeList>,
+        /// Why it would let no create in.
+        full: Mutex<Option<Reason>>,
     }
 
     impl Recorder {
@@ -603,6 +607,14 @@ mod restore {
     }
 
     impl Placer for Recorder {
+        fn node_facts(&self) -> NodeList {
+            self.facts.lock().clone()
+        }
+
+        fn admits(&self, _tenant: TenantId) -> Result<(), Reason> {
+            self.full.lock().clone().map_or(Ok(()), Err)
+        }
+
         fn place(
             &self,
             request: PlaceRequest,
@@ -1000,7 +1012,7 @@ mod restore {
             mem_mib: 512,
             disk_mib: 1_024,
             served_from: public::ServedFrom::Template,
-            constraints: agentrun_scheduling::PlacementConstraints::default(),
+            needs: crate::targets::Needs::default(),
             template: Some(Arc::new(record)),
         }
     }
@@ -1023,13 +1035,13 @@ mod restore {
             .map(|n| refills.taken(tenant, "k", 3, 3, n).expect("a refill"))
             .collect();
         // A report that shows two of the refills already leaves the fourth take one short.
-        assert!(refills.taken(tenant, "k", 2, 3, SECOND).is_some());
+        assert!(refills.taken(tenant, "k", 2, 3, SECOND).is_ok());
         // Stock above the count by a duplicate is not replaced; another key counts alone.
-        assert!(refills.taken(tenant, "k", 9, 3, SECOND).is_none());
-        assert!(refills.taken(tenant, "other", 1, 1, SECOND).is_some());
+        assert!(refills.taken(tenant, "k", 9, 3, SECOND).is_err());
+        assert!(refills.taken(tenant, "other", 1, 1, SECOND).is_ok());
         // Past the window the reports alone say what the stock is.
-        assert!(refills.taken(tenant, "k", 4, 3, 7 * SECOND).is_none());
-        assert!(refills.taken(tenant, "k", 3, 3, 13 * SECOND).is_some());
+        assert!(refills.taken(tenant, "k", 4, 3, 7 * SECOND).is_err());
+        assert!(refills.taken(tenant, "k", 3, 3, 13 * SECOND).is_ok());
         drop(places);
     }
 
@@ -1038,11 +1050,11 @@ mod restore {
         let tenant = TenantId::parse(TENANT).unwrap();
         let refills = Refills::default();
         let places: Vec<_> = (0..80)
-            .filter_map(|_| refills.taken(tenant, "k", 0, 100, 0))
+            .filter_map(|_| refills.taken(tenant, "k", 0, 100, 0).ok())
             .collect();
         assert_eq!(places.len(), super::super::REFILLS_AT_ONCE);
         drop(places);
-        assert!(refills.taken(tenant, "k", 0, 100, 0).is_some());
+        assert!(refills.taken(tenant, "k", 0, 100, 0).is_ok());
     }
 
     #[test]
@@ -1073,7 +1085,7 @@ mod restore {
         fixture.transport.answer(
             STORE,
             "GET",
-            LATEST,
+            PREPARED,
             200,
             version(&[(1, 1, class("t2"), true), (2, 2, class("t2"), true)]),
         );
@@ -1129,26 +1141,25 @@ mod restore {
             }
         );
         // One catalog read served every resolution.
-        assert_eq!(fixture.transport.count(STORE, "GET", LATEST), 1);
+        assert_eq!(fixture.transport.count(STORE, "GET", PREPARED), 1);
     }
 
     /// How a restore profile of `template` resolves over the latest version `latest`.
+    ///
+    /// The cell's one node reads `fc` under `t2`.
     async fn resolved(
         template: &str,
         latest: Option<serde_json::Value>,
     ) -> (internal::WarmResolution, StockCounts) {
         let source = profile(json!({"kind": "restore", "template": template}), None);
         let fixture = fixture(vec![source.clone()]);
+        *fixture.placer.facts.lock() =
+            crate::testkit::cell(&[(NodeKind::Hardware, ("fc", 1), &["t2"], true)]);
         if let Some(latest) = latest {
-            fixture.transport.answer(STORE, "GET", LATEST, 200, latest);
+            fixture
+                .transport
+                .answer(STORE, "GET", PREPARED, 200, latest);
         }
-        fixture.transport.answer(
-            STORE,
-            "GET",
-            VERSIONS,
-            200,
-            json!({"templates": [], "next": null}),
-        );
         let resolution = fixture
             .boundary
             .resolve_stock(&fixture.caller, &source.source)
@@ -1163,7 +1174,7 @@ mod restore {
 
     #[tokio::test]
     async fn a_restore_profile_without_a_ready_startup_checkpoint_resolves_snapshot_not_ready() {
-        // None ready, and no earlier version with one.
+        // None ready.
         let (resolution, counts) =
             resolved(TEMPLATE, Some(version(&[(1, 1, class("t2"), false)]))).await;
         assert_eq!(
@@ -1173,12 +1184,13 @@ mod restore {
         assert!(resolution.key.is_none());
         assert!(!resolution.message.is_empty());
         assert_eq!(counts, StockCounts::default());
-        // Ready only under another network than the profile's.
+        // Ready only under another network than the profile's, which no preparation changes.
         let (resolution, _) = resolved(TEMPLATE, Some(version(&[(1, 2, class("t2"), true)]))).await;
         assert_eq!(
             resolution.state,
-            internal::WarmResolutionState::SnapshotNotReady
+            internal::WarmResolutionState::TemplateUnavailable
         );
+        assert!(resolution.message.contains("guest network"));
         // Ready, but no node of the cell restores its class.
         let (resolution, _) = resolved(TEMPLATE, Some(version(&[(1, 1, class("t9"), true)]))).await;
         assert_eq!(
@@ -1266,7 +1278,7 @@ mod restore {
         fixture.transport.answer(
             STORE,
             "GET",
-            LATEST,
+            PREPARED,
             200,
             version(&[(1, 1, class("t2"), true), (2, 2, class("t2"), true)]),
         );
@@ -1370,7 +1382,7 @@ mod restore {
         fixture.transport.answer(
             STORE,
             "GET",
-            LATEST,
+            PREPARED,
             200,
             version(&[(1, 1, class("t2"), true)]),
         );
@@ -1453,7 +1465,7 @@ mod restore {
         fixture.transport.answer(
             STORE,
             "GET",
-            LATEST,
+            PREPARED,
             200,
             version(&[(1, 1, class("t2"), true)]),
         );
@@ -1489,7 +1501,7 @@ mod restore {
         fixture.transport.answer(
             STORE,
             "GET",
-            LATEST,
+            PREPARED,
             200,
             version(&[(1, 1, class("t2"), true)]),
         );
@@ -1511,7 +1523,7 @@ mod restore {
         fixture.transport.answer(
             STORE,
             "GET",
-            LATEST,
+            PREPARED,
             200,
             version(&[(1, 1, class("t2"), true)]),
         );
@@ -1781,12 +1793,148 @@ mod restore {
     }
 
     #[tokio::test]
+    async fn a_create_of_a_full_tenant_is_refused_before_it_is_charged() {
+        let mut fixture = fixture(Vec::new());
+        fixture.has_latest(BOOT_LATEST, version(&[]));
+        // The counter would refuse this tenant too, so the text tells who was asked first.
+        let counted = Arc::make_mut(&mut fixture.caller.policy);
+        counted.quota_mode = internal::QuotaMode::Approx;
+        (counted.quota_limit, counted.quota_margin) = (0, 0);
+        let boot = || json!({"source": {"kind": "boot", "template": BOOT_TEMPLATE}});
+
+        *fixture.placer.full.lock() = Some(Reason::QuotaExceeded);
+        let refused = fixture.create_of(boot()).await.unwrap_err();
+        assert!(refused.to_string().contains("running limit"), "{refused}");
+        *fixture.placer.full.lock() = None;
+        let refused = fixture.create_of(boot()).await.unwrap_err();
+        assert!(refused.to_string().contains("its quota"), "{refused}");
+        assert!(fixture.placer.placed.lock().is_empty());
+    }
+
+    const LIST: &str = "/internal/v1/warm:list";
+    const KILL: &str = "/internal/v1/warm:kill";
+
+    /// A sandbox of `tenant` on the node `n`.
+    fn sandbox_on(n: usize, tenant: &str) -> SandboxId {
+        SandboxId::create_attempt(
+            TenantId::parse(tenant).unwrap(),
+            OperationId::new_create(),
+            InstanceId::from_uuid(instance_of(n)),
+            NodeTag::parse(&format!("node{:04}", n + 1)).unwrap(),
+        )
+    }
+
+    /// The node `n` lists `count` idle sandboxes.
+    fn lists(fixture: &Fixture, n: usize, count: usize) {
+        let sandboxes: Vec<_> = (0..count)
+            .map(|_| {
+                json!({"sandbox_id": sandbox_on(n, TENANT), "ready_age_secs": 9,
+                       "held_for_offer": false})
+            })
+            .collect();
+        fixture.transport.answer(
+            &origin_of(n),
+            "POST",
+            LIST,
+            200,
+            json!({"sandboxes": sandboxes, "truncated": false}),
+        );
+    }
+
+    async fn listed(fixture: &Fixture) -> internal::WarmStockList {
+        fixture
+            .boundary
+            .list_stock(&fixture.caller, &restore_key(&checkpoint(1), 1, None))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_list_of_stock_waits_two_seconds_for_a_silent_node_and_says_it_misses_some() {
+        let fixture = stocked_cell(10, 1);
+        for n in 0..10 {
+            lists(&fixture, n, 1);
+        }
+        assert!(!listed(&fixture).await.truncated);
+
+        fixture
+            .transport
+            .slow(&origin_of(3), Duration::from_secs(60));
+        let began = tokio::time::Instant::now();
+        let list = listed(&fixture).await;
+        assert_eq!(began.elapsed(), Duration::from_secs(2));
+        assert!(list.truncated);
+        let mut nodes: Vec<&str> = list.sandboxes.iter().map(|s| s.node.as_str()).collect();
+        nodes.sort_unstable();
+        let answered: Vec<String> = (0..10)
+            .filter(|n| *n != 3)
+            .map(|n| node_key_of(n).node_id.to_string())
+            .collect();
+        assert_eq!(nodes, answered);
+    }
+
+    #[tokio::test]
+    async fn a_list_of_more_stock_than_it_names_says_so() {
+        let fixture = stocked_cell(2, 700);
+        lists(&fixture, 0, 512);
+        lists(&fixture, 1, 512);
+        let list = listed(&fixture).await;
+        assert_eq!((list.sandboxes.len(), list.truncated), (1_024, false));
+        lists(&fixture, 1, 513);
+        let list = listed(&fixture).await;
+        assert_eq!((list.sandboxes.len(), list.truncated), (1_024, true));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn kills_run_side_by_side_and_answer_in_the_order_asked() {
+        let fixture = stocked_cell(16, 1);
+        let outcome = |n| match n {
+            1 => "taken",
+            _ => "killed",
+        };
+        for n in 0..16 {
+            fixture.transport.answer(
+                &origin_of(n),
+                "POST",
+                KILL,
+                200,
+                json!({"outcome": outcome(n), "sandbox": null}),
+            );
+        }
+        fixture.transport.lose(&origin_of(2), "POST", KILL);
+        fixture.transport.delay(Duration::from_millis(20));
+        let mut ids: Vec<String> = (0..16).map(|n| sandbox_on(n, TENANT).to_string()).collect();
+        // Another tenant's: no node is asked.
+        ids.push(sandbox_on(0, "tenant02").to_string());
+
+        let began = tokio::time::Instant::now();
+        let killed = fixture
+            .boundary
+            .kill_stock(&fixture.caller, &ids)
+            .await
+            .unwrap();
+        assert_eq!(began.elapsed(), Duration::from_millis(40));
+        let named: Vec<&String> = killed.results.iter().map(|r| &r.sandbox_id).collect();
+        assert_eq!(named, ids.iter().collect::<Vec<_>>());
+        for (n, result) in killed.results.iter().enumerate() {
+            let expected = match n {
+                1 => internal::WarmStockKillOutcome::Taken,
+                2 => internal::WarmStockKillOutcome::Unavailable,
+                16 => internal::WarmStockKillOutcome::NotFound,
+                _ => internal::WarmStockKillOutcome::Killed,
+            };
+            assert_eq!(result.outcome, expected, "{n}");
+        }
+        assert_eq!(fixture.transport.count(&origin_of(0), "POST", KILL), 1);
+    }
+
+    #[tokio::test]
     async fn a_create_with_no_stock_in_view_is_served_by_an_offer_of_it() {
         let fixture = fixture(vec![restore_profile(None)]);
         fixture.transport.answer(
             STORE,
             "GET",
-            LATEST,
+            PREPARED,
             200,
             with_start(version(&[(1, 1, class("t2"), true)]), 30, None),
         );
@@ -2103,7 +2251,7 @@ mod restore {
         };
         let fixture = stocked();
         fixture.has_latest(
-            LATEST,
+            PREPARED,
             with_start(version(&[(1, 1, class("t2"), true)]), 120, None),
         );
         fixture.hands_over(0);
@@ -2113,7 +2261,7 @@ mod restore {
         // The cell's 30 s, the readiness and the grace of a restart.
         let fixture = stocked();
         fixture.has_latest(
-            LATEST,
+            PREPARED,
             with_start(version(&[(1, 1, class("t2"), true)]), 120, None),
         );
         fixture.hands_over(0);
@@ -2162,7 +2310,7 @@ mod restore {
     async fn a_restart_that_fails_at_a_node_is_not_tried_at_another() {
         let fixture = stocked_cell(3, 1);
         fixture.has_latest(
-            LATEST,
+            PREPARED,
             with_start(version(&[(1, 1, class("t2"), true)]), 30, None),
         );
         for n in 0..3 {
@@ -2242,7 +2390,7 @@ mod restore {
     async fn stock_is_built_for_a_profile_of_this_replica_alone() {
         let source = restore_profile(None);
         let fixture = fixture(vec![source.clone()]);
-        fixture.has_latest(LATEST, version(&[(1, 1, class("t2"), true)]));
+        fixture.has_latest(PREPARED, version(&[(1, 1, class("t2"), true)]));
         let running = restore_key(&checkpoint(1), 1, None);
         let other: internal::WarmSource =
             serde_json::from_value(json!({"kind": "boot", "template": BOOT_TEMPLATE})).unwrap();

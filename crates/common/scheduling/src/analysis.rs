@@ -996,9 +996,9 @@ pub fn spread_places(
 }
 
 /// Whether a create ranks the whole node list rather than a sample: a list of at most 16
-/// nodes, a create that names a memory image, or a stock build.
-pub fn ranks_whole_list(len: usize, names_memory_image: bool, stock_build: bool) -> bool {
-    len <= RANK_WHOLE_LIST_AT_MOST || names_memory_image || stock_build
+/// nodes, or a stock build.
+pub fn ranks_whole_list(len: usize, stock_build: bool) -> bool {
+    len <= RANK_WHOLE_LIST_AT_MOST || stock_build
 }
 
 fn put_text(out: &mut Vec<u8>, text: &str) {

@@ -213,7 +213,7 @@ states, for each checkpoint, whether it is ready and how many live placeable nod
 wire major); coverage is computed on each read, never stored.
 
 A publication registers its version with a startup checkpoint for the publishing node's class: `memory: none` boots the version on the
-publishing node and cuts it once its start is ready; `memory: source` captures the source with its disk in one pause. A version whose
+publishing node with its start and cuts it once the application is ready (600 s for the boot, and the readiness timeout the start declares); `memory: source` captures the source with its disk in one pause. A version whose
 checkpoint carries its source's memory has no other; a prepare of it, a `boot` of it and warm stock of it are refused.
 
 ### Which version and checkpoint a start uses
@@ -225,9 +225,13 @@ checkpoint carries its source's memory has no other; a prepare of it, a `boot` o
 | `restore` `startup` of `owner/name` | The highest version with a ready startup checkpoint the caller may read | `snapshot_not_ready` (`409`) |
 | `restore` `startup` of `owner/name@N` | N | `snapshot_not_ready` |
 
-Of the version's ready checkpoints under the guest network shape the create asks, a startup restore takes the one whose class has the most
-live placeable nodes (of the kind the tenant's policy names), the newest among equals. No class with a live node fails
-`snapshot_not_restorable` (`503`, retryable). **A source never becomes another source**: a missing checkpoint never boots the template.
+A startup restore takes one of the version's ready checkpoints under the guest network shape the create asks and of the kind of node the
+tenant's policy names. One alone is taken as it is; of several, the one that the most nodes that take creates now restore, the newest among
+equals. A node counts by the same constraints the placement then uses, so what is chosen is what can be placed. Where nodes take creates and
+none restores the checkpoint, a restore fails `snapshot_not_restorable` (`503`, retryable) before anything is charged; where no node takes
+creates, it waits for one like a boot. A version whose ready checkpoints were built under another guest network alone is refused with
+`unsupported_combination`, which names both networks: another preparation would help nobody. **A source never becomes another source**: a
+missing checkpoint never boots the template.
 
 ## Distribution
 
@@ -265,26 +269,36 @@ wire major; a node that does not boot the image's layout or qualify its SDK daem
 
 ## The template catalog
 
-Each API server holds, for every registered name, the latest version and the highest version with a ready startup checkpoint, with what decides
-who may read each (no manifests and no object lists).
+Each API server holds in memory, for every registered name, the latest version and the highest version with a ready startup checkpoint,
+with what decides who may read each (no manifests and no object lists). It holds at most 200,000 names and 256 MiB; a name past a bound
+is left out and logged, and its creates use the tiers after the catalog.
 
 | Step | What happens |
 |---|---|
-| First read | The catalog page by page (256 a page) under the generation of the first page |
+| First read | The catalog page by page (256 a page) under the generation of the first page; the replica serves meanwhile |
 | Catch-up | On a higher generation, the changes since the one held (1,024 at most); an incomplete answer reads the whole catalog again |
-| Wake | The policy poll, a template write this replica made, or an announcement through Redis; a 5 s recheck covers a lost wake; a failed read backs off up to 30 s |
-| Announce | A replica that learns a higher generation from the store publishes it, only where higher |
+| Wake | A store answer that names a higher generation: the policy poll names it every 5 s, whether the policies changed or not, and a template write names its own mark. A failed read backs off up to 30 s |
+| Kept file | The catalog is written to `<boot_snapshot_file>.templates` with the boot snapshot, where it changed; a replica that starts while the store is away starts from it. A file that was cut or changed is logged and left aside |
 
-The store marks a name with its new generation in the same transaction as every write that can change its entry; a delete of a checkpoint marks each name of whose versions one started from it. A create resolves a registered
-template from the catalog where it can answer the store's way; then from this replica's kept reads under its generation (two halves of 2,048);
-then from shared reads in Redis under the same generation (kept an hour); then from the store, with one call for concurrent reads of one key. A read
-that finds nothing is not kept, so a template registered a moment ago is found at once. Redis is a cache: a replica without it reads the store.
+The store marks a name with its new generation in the same transaction as every write that can change its entry; a delete of a checkpoint marks
+each name one of whose versions started from it. A create resolves a registered
+template from three tiers, and each answers as the store would or not at all:
+
+1. The catalog: the version the create means is one of the two held, and the reader may read the latest.
+2. This replica's kept reads (two halves of 2,048): what the store answered under the generation the replica knows. A version its reader
+pinned is asked for again after 15 minutes, because an older version can be deleted.
+3. The store, with one call for concurrent reads of one question.
+
+**No time ends what a replica holds, only a higher generation.** So creates of registered templates go on through an outage of the store and of
+Redis, however long it lasts. That there is no such template only the store says, and that answer is not kept, so a template registered a
+moment ago is found at once.
 
 ### Read-back of a write
 
-A replica that registers or deletes a version, sets distribution, or deletes a checkpoint reads the catalog's changes since its generation and
-makes one conditional policy poll before it answers, so **its next create sees its own write**. A store that does not answer leaves the write
-answered and the catalog to its own loop.
+The store answers a write that changed a template (a registration, a delete, a distribution, the delete of a checkpoint) with the mark it left.
+The replica does not answer the names it changed from memory until its catalog has reached that mark, and asks the store meanwhile. So **its
+next create sees its own write**, also while an older transaction still holds the store's generation back. Other replicas follow by their
+policy poll.
 
 ## Warm profiles
 
@@ -328,7 +342,7 @@ profile's network would name stock the profile does not keep.
 ## The take-first create path
 
 The create route asks for a take before it acquires quota or queues a placement operation; a take calls no Redis and calls the store only for
-network-policy references the catalog does not hold yet.
+network-policy references the replica does not hold yet.
 
 1. Skip the take when `delivery.warm` is `never`, the source restores a named checkpoint, the create names a bare template or asks to be
 resizable, no profile of the tenant covers the create, or no node reports idle stock of the tenant.

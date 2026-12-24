@@ -957,7 +957,7 @@ pub(crate) fn workload_start(
     let budget = Duration::from_millis(workload.budget_ms);
     if budget.is_zero() || budget > max_budget {
         return Err(NodeApiError::invalid(
-            "budget_ms is above 0 and at most the node's longest create budget",
+            "budget_ms is above 0 and at most the node's lifecycle.max_create_budget_secs",
         ));
     }
     let create = CreateRequest {
@@ -1031,7 +1031,9 @@ pub(crate) fn root_set(rootfs: &[internal::RootfsRealization]) -> agentrun_node:
 }
 
 /// A registered version's start as the engine takes it: the template start's shape.
-fn start_of(start: Option<&internal::TemplateStart>) -> Result<Option<serde_json::Value>> {
+pub(crate) fn start_of(
+    start: Option<&internal::TemplateStart>,
+) -> Result<Option<serde_json::Value>> {
     start
         .map(|start| {
             serde_json::to_value(start).map_err(|error| {

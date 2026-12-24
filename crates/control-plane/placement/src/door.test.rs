@@ -57,6 +57,38 @@ fn a_second_submission_is_refused_and_leaves_the_first_ones_caller() {
 }
 
 #[test]
+fn a_full_tenant_is_told_before_it_comes_in_and_only_until_the_load_told_next() {
+    let door = Door::new();
+    let tenant = testkit::tenant(0);
+    door.set_terms(
+        tenant,
+        TenantTerms {
+            max_running_sandboxes: 1,
+            max_queued_operations: 1,
+            ..TenantTerms::default()
+        },
+    );
+    // Asking counts nothing.
+    for _ in 0..3 {
+        assert_eq!(door.admits(tenant), Ok(()));
+    }
+    door.submit(create(1, 0)).unwrap();
+    assert_eq!(door.admits(tenant), Err(Reason::QueueFull));
+    assert_eq!(door.admits(testkit::tenant(1)), Ok(()));
+    assert_eq!(door.take().creates.len(), 1);
+    door.tell_loads(vec![(
+        tenant,
+        TenantLoad {
+            running: 1,
+            ..TenantLoad::default()
+        },
+    )]);
+    assert_eq!(door.admits(tenant), Err(Reason::QuotaExceeded));
+    door.tell_loads(vec![(tenant, TenantLoad::default())]);
+    assert_eq!(door.admits(tenant), Ok(()));
+}
+
+#[test]
 fn a_tenants_queue_counts_what_came_in_what_was_taken_and_what_the_engine_holds() {
     let door = Door::new();
     let (tenant, other) = (testkit::tenant(0), testkit::tenant(1));

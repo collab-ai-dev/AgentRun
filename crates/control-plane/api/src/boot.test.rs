@@ -27,6 +27,17 @@ fn boot() -> BootSnapshot {
         tools: Some(internal::ToolsReleases {
             releases: Vec::new(),
         }),
+        ceilings: vec![internal::NetworkPolicyMetadata {
+            tenant_id: "tenant01".into(),
+            reference: internal::NetworkPolicyReference {
+                policy_id: "ceiling".into(),
+                version: "1".into(),
+            },
+            content_digest: format!("sha256:{}", "a".repeat(64)),
+            state: internal::NetworkPolicyVersionState::Active,
+            revision: 4,
+            catalog_epoch: agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1)),
+        }],
     }
 }
 
@@ -70,8 +81,8 @@ fn a_file_that_was_cut_changed_or_written_by_another_build_is_refused() {
     assert!(refusal(&path).contains("cut or changed"));
 
     let text = String::from_utf8(whole.clone()).unwrap();
-    std::fs::write(&path, text.replacen("\"format\":1", "\"format\":2", 1)).unwrap();
-    assert!(refusal(&path).contains("format 2"));
+    std::fs::write(&path, text.replacen("\"format\":2", "\"format\":3", 1)).unwrap();
+    assert!(refusal(&path).contains("format 3"));
 
     // The file of a build before the format line.
     std::fs::write(&path, b"{\"tenants\": []}\n").unwrap();

@@ -12,7 +12,7 @@ use agentrun_domain::{TTL_SECS_MAX, TemplatePin, check_env, check_labels};
 use agentrun_identity::TenantId;
 use snafu::ResultExt;
 
-use crate::backend::ResolvedTemplate;
+use crate::backend::{ResolvedTemplate, Startup};
 use crate::config::DEFAULT_TIMEOUT_SECS;
 use crate::egress::{self, Egress};
 use crate::error::{FieldNotServedSnafu, InvalidFieldSnafu, Result, invalid};
@@ -117,15 +117,20 @@ impl CreatePlan {
 /// checkpoint of the version, otherwise a boot. The choice is made once, before the create: a restore that
 /// failed is not repeated as a boot, for its caller would wait twice.
 pub fn source(template: &ResolvedTemplate, reference: String) -> CreateSource {
-    if template.startup_restorable {
-        CreateSource::RestoreSource(RestoreSource::new(
-            restore_source::Kind::Restore,
-            RestoreFrom::StartupRestore(StartupRestore::new(startup_restore::Kind::Startup)),
-            reference,
-        ))
+    if template.startup == Startup::Restorable {
+        restore(reference)
     } else {
         CreateSource::BootSource(BootSource::new(boot_source::Kind::Boot, reference))
     }
+}
+
+/// A restore of a startup checkpoint of the template spelled `reference`.
+pub fn restore(reference: String) -> CreateSource {
+    CreateSource::RestoreSource(RestoreSource::new(
+        restore_source::Kind::Restore,
+        RestoreFrom::StartupRestore(StartupRestore::new(startup_restore::Kind::Startup)),
+        reference,
+    ))
 }
 
 fn lifecycle(body: &NewSandbox) -> Result<LifecycleRequest> {

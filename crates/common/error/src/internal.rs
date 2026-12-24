@@ -6,7 +6,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use crate::public::{Condition, PublicAnswer, PublicCode, UnknownCode};
+use crate::public::{PublicAnswer, PublicCode, UnknownCode};
 
 /// The operation an internal code met, which decides its public answer where the table says
 /// "a create: ...; another operation: ...".
@@ -149,7 +149,7 @@ impl InternalCode {
             I::Unsupported | I::WireMismatch => P::UnsupportedCombination.answer(),
             I::ArtifactUnavailable => P::ArtifactUnavailable.answer(),
             // A host fault with a known outcome: a create is retried on another node, then
-            // answers capacity_unavailable; another operation answers a retryable internal.
+            // answers capacity_unavailable; another operation answers the same at once.
             I::RemoteUnavailable
             | I::NetworkUnavailable
             | I::BackingFailed
@@ -158,7 +158,7 @@ impl InternalCode {
             | I::BudgetExhausted => match kind {
                 OperationKind::Create => P::CapacityUnavailable.answer(),
                 OperationKind::ReadOfAttempt | OperationKind::Other => {
-                    P::Internal.answer_when(Condition::RetryableDependency)
+                    PublicAnswer::DEPENDENCY_AWAY
                 }
             },
             I::Cancelled => P::NotFound.answer(),

@@ -35,6 +35,13 @@ pub struct PublicAnswer {
     pub retryable: bool,
 }
 
+impl PublicAnswer {
+    /// The answer where something the request needs does not answer now, or failed in a way that
+    /// is known to pass: `capacity_unavailable`, 503, retryable. `internal` always means a defect,
+    /// and is never worth asking again.
+    pub const DEPENDENCY_AWAY: PublicAnswer = PublicCode::CapacityUnavailable.answer();
+}
+
 /// A condition under which a public code answers another status or retryability than its
 /// default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -47,8 +54,6 @@ pub enum Condition {
     BusyHolder,
     /// `capacity_unavailable` when the tenant's own create queue is full: 429.
     TenantQueueFull,
-    /// `internal` where a dependency reports a retryable fault: 503, retryable.
-    RetryableDependency,
 }
 
 macro_rules! public_codes {
@@ -132,7 +137,6 @@ impl PublicCode {
             PublicCode::SnapshotNotReady => &[Condition::BeingPrepared],
             PublicCode::NotCapturable => &[Condition::BusyHolder],
             PublicCode::CapacityUnavailable => &[Condition::TenantQueueFull],
-            PublicCode::Internal => &[Condition::RetryableDependency],
             _ => &[],
         }
     }
@@ -147,8 +151,7 @@ impl PublicCode {
                 retryable: true,
                 ..base
             },
-            (PublicCode::SnapshotNotReady, Condition::BeingPrepared)
-            | (PublicCode::Internal, Condition::RetryableDependency) => PublicAnswer {
+            (PublicCode::SnapshotNotReady, Condition::BeingPrepared) => PublicAnswer {
                 status: HttpStatus::SERVICE_UNAVAILABLE,
                 retryable: true,
                 ..base

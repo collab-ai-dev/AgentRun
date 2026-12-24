@@ -209,6 +209,45 @@ impl ApiError {
         self
     }
 
+    /// The same failure for another caller that waited for one question.
+    pub fn for_another(&self) -> Self {
+        match self {
+            ApiError::Answered {
+                peer,
+                code,
+                message,
+                retryable,
+                retry_after,
+                location,
+            } => ApiError::Answered {
+                peer: peer.clone(),
+                code: *code,
+                message: message.clone(),
+                retryable: *retryable,
+                retry_after: *retry_after,
+                location: *location,
+            },
+            ApiError::Unreachable {
+                peer,
+                reason,
+                sent,
+                location,
+            } => ApiError::Unreachable {
+                peer: peer.clone(),
+                reason: reason.clone(),
+                sent: *sent,
+                location: *location,
+            },
+            other => ApiError::Refused {
+                answer: other.public_answer(OperationKind::Other),
+                message: other.public_message(OperationKind::Other),
+                sandbox_ids: other.sandbox_ids().to_vec(),
+                retry_after: other.retry_after(),
+                location: snafu::location!(),
+            },
+        }
+    }
+
     /// The public answer of the error for an operation of `kind`. An internal code that never
     /// reaches a client answers `internal`.
     pub fn public_answer(&self, kind: OperationKind) -> PublicAnswer {
@@ -268,13 +307,25 @@ impl ApiError {
         let answer = self.public_answer(kind);
         match self {
             ApiError::Refused { message, .. } => message.clone(),
-            ApiError::Answered { message, .. } if answer.code != PublicCode::Internal => {
+            ApiError::Answered { code, message, .. } if tells_its_cause(*code, answer) => {
                 message.clone()
             }
+            _ if answer == PublicAnswer::DEPENDENCY_AWAY => DEPENDENCY_AWAY.to_owned(),
             _ => generic_message(answer.code).to_owned(),
         }
     }
 }
+
+/// Whether a peer's own text may stand in the body of `answer`: a failure this server or its peers
+/// do not classify, and one of the node's machinery, are said in this server's words.
+pub fn tells_its_cause(code: InternalErrorCode, answer: PublicAnswer) -> bool {
+    answer.code != PublicCode::Internal
+        && (answer != PublicAnswer::DEPENDENCY_AWAY
+            || code == InternalErrorCode::CapacityUnavailable)
+}
+
+/// The text where something the request needs does not answer: which one is in the log.
+pub const DEPENDENCY_AWAY: &str = "the control plane cannot answer this now; ask again";
 
 /// The text of a code whose cause the body does not name.
 pub fn generic_message(code: PublicCode) -> &'static str {
@@ -300,7 +351,7 @@ pub fn peer_status(code: InternalErrorCode, retryable: bool) -> StatusCode {
             (PublicCode::LifecycleConflict, true) => public.answer_when(Condition::TransientState),
             (PublicCode::SnapshotNotReady, true) => public.answer_when(Condition::BeingPrepared),
             (PublicCode::NotCapturable, true) => public.answer_when(Condition::BusyHolder),
-            (PublicCode::Internal, true) => public.answer_when(Condition::RetryableDependency),
+            (PublicCode::Internal, true) => PublicAnswer::DEPENDENCY_AWAY,
             _ => public.answer(),
         };
         return StatusCode::Public(answer);
@@ -308,7 +359,7 @@ pub fn peer_status(code: InternalErrorCode, retryable: bool) -> StatusCode {
     match text.parse::<InternalCode>() {
         Ok(internal) => StatusCode::Internal(internal),
         Err(_) => StatusCode::Public(if retryable {
-            PublicCode::Internal.answer_when(Condition::RetryableDependency)
+            PublicAnswer::DEPENDENCY_AWAY
         } else {
             PublicCode::Internal.answer()
         }),
@@ -324,9 +375,7 @@ impl ErrorExt for ApiError {
             } => peer_status(*code, *retryable),
             ApiError::Unreachable { peer, .. } => match peer {
                 Peer::Node(_) => StatusCode::Public(PublicCode::OwnerUnavailable.answer()),
-                Peer::Store => StatusCode::Public(
-                    PublicCode::Internal.answer_when(Condition::RetryableDependency),
-                ),
+                Peer::Store => StatusCode::Public(PublicAnswer::DEPENDENCY_AWAY),
             },
             ApiError::Decode { source, .. } => source.status_code(),
             ApiError::Derived { source, .. } => source.status_code(),

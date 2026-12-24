@@ -323,13 +323,11 @@ impl ChannelEnd {
     }
 }
 
-/// How a take of warm stock ended.
+/// What became of a take of warm stock at one node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
 pub enum Take {
     /// It got a sandbox.
     Taken,
-    /// No node this replica sees holds stock of the key.
-    NoneHeld,
     /// The node had none left, or refused.
     Refused,
     /// The node did not answer.
@@ -501,7 +499,7 @@ pub struct PlacementMetrics {
     pub dials_failed_total: Counter,
     /// Placement channels that ended, by why.
     pub channels_ended_total: Counter<ChannelEnd, { ChannelEnd::CARDINALITY }>,
-    /// Takes of warm stock, by how they ended.
+    /// Takes of warm stock sent to a node, by what became of them there.
     pub takes_total: Counter<Take, { Take::CARDINALITY }>,
 }
 

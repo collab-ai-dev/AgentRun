@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use agentrun_error::{
-    Condition, ErrorExt, InternalCode, PublicAnswer, PublicCode, StatusCode, stack_trace_debug,
+    ErrorExt, InternalCode, PublicAnswer, PublicCode, StatusCode, stack_trace_debug,
 };
 use agentrun_internal_api::boundary::DecodeError;
 use snafu::{Location, Snafu};
@@ -158,9 +158,7 @@ impl ErrorExt for CallError {
                         ..code.answer()
                     })
                 } else if *retryable {
-                    StatusCode::Public(
-                        PublicCode::Internal.answer_when(Condition::RetryableDependency),
-                    )
+                    StatusCode::Public(PublicAnswer::DEPENDENCY_AWAY)
                 } else {
                     StatusCode::Public(PublicCode::Internal.answer())
                 }
@@ -168,9 +166,7 @@ impl ErrorExt for CallError {
             CallError::Send { .. }
             | CallError::TimedOut { .. }
             | CallError::ReadBody { .. }
-            | CallError::Status { .. } => {
-                StatusCode::Public(PublicCode::Internal.answer_when(Condition::RetryableDependency))
-            }
+            | CallError::Status { .. } => StatusCode::Public(PublicAnswer::DEPENDENCY_AWAY),
             CallError::Url { .. }
             | CallError::NoIdentity { .. }
             | CallError::NoToken { .. }

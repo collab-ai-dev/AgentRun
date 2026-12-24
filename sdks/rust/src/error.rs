@@ -4,8 +4,8 @@ use std::any::Any;
 use std::time::Duration;
 
 use agentrun_error::{
-    BodyCode, Condition, DataPlaneCode, ErrorBody, ErrorExt, HttpStatus, PublicAnswer, PublicCode,
-    StatusCode, stack_trace_debug,
+    BodyCode, DataPlaneCode, ErrorBody, ErrorExt, HttpStatus, PublicAnswer, PublicCode, StatusCode,
+    stack_trace_debug,
 };
 use agentrun_guest_wire::{AgentError, AgentErrorCode};
 use snafu::{Location, Snafu};
@@ -283,7 +283,7 @@ fn agent_public(error: &AgentError) -> PublicAnswer {
 
 /// A failure of the path to the server: retryable, as a dependency's passing fault is.
 fn passing_fault() -> StatusCode {
-    StatusCode::Public(PublicCode::Internal.answer_when(Condition::RetryableDependency))
+    StatusCode::Public(PublicAnswer::DEPENDENCY_AWAY)
 }
 
 impl ErrorExt for Error {

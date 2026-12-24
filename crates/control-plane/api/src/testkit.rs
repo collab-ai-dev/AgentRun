@@ -202,6 +202,8 @@ pub(crate) struct Scripted {
     answers: parking_lot::Mutex<HashMap<CallKey, ScriptedAnswer>>,
     calls: parking_lot::Mutex<Vec<Call>>,
     delay: parking_lot::Mutex<Option<std::time::Duration>>,
+    /// The origins that take this long for every call.
+    slow: parking_lot::Mutex<HashMap<String, std::time::Duration>>,
     lost: parking_lot::Mutex<std::collections::HashSet<CallKey>>,
     /// What the next calls meet, one each, before the answer that stands.
     once: parking_lot::Mutex<HashMap<CallKey, std::collections::VecDeque<Option<ScriptedAnswer>>>>,
@@ -299,6 +301,11 @@ impl Scripted {
         *self.delay.lock() = Some(wait);
     }
 
+    /// Makes every call of `origin` wait this long before it answers.
+    pub(crate) fn slow(&self, origin: &str, wait: std::time::Duration) {
+        self.slow.lock().insert(origin.to_owned(), wait);
+    }
+
     /// Makes `method path` reach `origin` and lose its answer.
     pub(crate) fn lose(&self, origin: &str, method: &str, path: &str) {
         self.lost
@@ -377,7 +384,8 @@ impl crate::transport::PeerTransport for Scripted {
                 Some(answer) => Some(answer),
                 None => self.answers.lock().get(&key).cloned(),
             };
-            let delay = *self.delay.lock();
+            let slow = self.slow.lock().get(origin).copied();
+            let delay = slow.or(*self.delay.lock());
             if let Some(wait) = delay {
                 if wait >= request.deadline {
                     tokio::time::sleep(request.deadline).await;
@@ -467,4 +475,44 @@ pub(crate) fn error_body(code: &str) -> serde_json::Value {
         "retryable": false,
         "request_id": agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1)),
     })
+}
+
+/// A node as the placement step sees it: its kind, the format it reads, its CPU templates and
+/// whether it takes creates.
+pub(crate) type Seen = (
+    agentrun_scheduling::NodeKind,
+    (&'static str, u64),
+    &'static [&'static str],
+    bool,
+);
+
+/// The node list of `nodes`, whose agents all speak wire 1.
+pub(crate) fn cell(nodes: &[Seen]) -> agentrun_cp_placement::nodes::NodeList {
+    use agentrun_identity::{InstanceId, NodeId, NodeTag, Uuid};
+    use agentrun_scheduling::{NodeKey, NodeSnapshot, NodeTraits, ResourceVector, RestoreFormat};
+    let node = |(i, (kind, (family, revision), templates, placeable)): (usize, &Seen)| {
+        let traits = NodeTraits {
+            kind: Some(*kind),
+            cpu_templates: templates.iter().map(|t| (*t).to_owned()).collect(),
+            restore_formats: vec![RestoreFormat {
+                family: (*family).to_owned(),
+                revision: *revision,
+            }],
+            agent_wire_majors: vec![1],
+            ..NodeTraits::default()
+        };
+        std::sync::Arc::new(NodeSnapshot {
+            placeable: *placeable,
+            ..NodeSnapshot::open(
+                NodeKey::new(
+                    NodeId::parse(&format!("node-{i:03}")).unwrap(),
+                    InstanceId::from_uuid(Uuid::from_bytes([1; 16])),
+                ),
+                NodeTag::from_value(1).unwrap(),
+                std::sync::Arc::new(traits),
+                ResourceVector::default(),
+            )
+        })
+    };
+    nodes.iter().enumerate().map(node).collect()
 }

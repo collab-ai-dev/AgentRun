@@ -853,43 +853,21 @@ pub fn check_template_name(name: &str) -> Result<()> {
     }
 }
 
-/// Checks a start's argv where it names one: not empty, and no argument empty.
+/// Checks a start that names a command as every other template's start is checked: `env` may be
+/// left out here. One without a command is a guest whose application the platform does not start.
 fn check_start(start: Option<&serde_json::Value>) -> Result<()> {
-    let Some(start) = start else {
+    let Some(start) = start.filter(|start| start.get("argv").is_some()) else {
         return Ok(());
     };
-    let Some(argv) = start.get("argv") else {
-        return Ok(());
-    };
-    let arguments = argv
-        .as_array()
-        .ok_or_else(|| invalid("a start's argv is a list of strings"))?;
-    if arguments.is_empty() {
-        return Err(invalid("a start's argv is not empty"));
+    let mut whole = start.clone();
+    if let Some(fields) = whole.as_object_mut() {
+        fields
+            .entry("env")
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
     }
-    if arguments
-        .iter()
-        .any(|argument| argument.as_str().is_none_or(str::is_empty))
-    {
-        return Err(invalid("a start's argv holds no empty argument"));
-    }
-    let readiness = start.get("readiness").unwrap_or(&serde_json::Value::Null);
-    let period = readiness
-        .get("period_ms")
-        .and_then(serde_json::Value::as_u64);
-    let timeout = readiness
-        .get("timeout_secs")
-        .and_then(serde_json::Value::as_u64);
-    if !period.is_some_and(|ms| (100..=60_000).contains(&ms))
-        || !timeout.is_some_and(|secs| (1..=1_800).contains(&secs))
-    {
-        return Err(invalid(
-            "a start's readiness: a period of 100 to 60,000 ms and a timeout of 1 to 1,800 s",
-        ));
-    }
-    application_of(start)?;
-    hooks_of(start)?;
-    Ok(())
+    let whole =
+        serde_json::from_value(whole).map_err(|e| invalid(format!("a template's start: {e}")))?;
+    agentrun_domain::check_template_start(&whole).map_err(|e| invalid(e.to_string()))
 }
 
 /// Reads at most `bound` bytes of `path`; a longer file is refused.

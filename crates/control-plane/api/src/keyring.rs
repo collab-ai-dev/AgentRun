@@ -1,6 +1,7 @@
-//! The credentials a replica accepts: tenant bearers (with their credential epoch), service tokens
-//! of each operator role, and node identity tokens. One secret is one identity: a keyring that
-//! finds two identities holding one secret is refused whole.
+//! The credentials a replica accepts: tenant bearers (with their credential epoch), tenants' E2B
+//! keys, service tokens of each operator role, and node identity tokens. One secret is one
+//! identity: a keyring that finds two identities holding one secret is refused whole. A tenant's
+//! bearer and its E2B key are two identities: neither opens what the other does.
 //!
 //! A presented token is looked up by its SHA-256 digest, so no comparison runs over the secret's
 //! bytes and the time taken does not depend on how much of a configured token a guess matches.
@@ -55,6 +56,10 @@ pub enum Credential {
     Tenant { tenant: TenantId, epoch: u64 },
     /// A configured tenant the store has not registered yet: it waits for the store.
     PendingTenant { name: String },
+    /// A tenant's caller of the E2B facade, under the same epoch.
+    E2bKey { tenant: TenantId, epoch: u64 },
+    /// A key of a configured tenant the store has not registered yet.
+    PendingE2bKey { name: String },
     /// An operator or service role.
     Role(Role),
     /// A node, by the ID its identity token proves.
@@ -66,6 +71,12 @@ impl fmt::Display for Credential {
         match self {
             Credential::Tenant { tenant, epoch } => write!(f, "tenant {tenant} at epoch {epoch}"),
             Credential::PendingTenant { name } => write!(f, "tenant {name} (not registered)"),
+            Credential::E2bKey { tenant, epoch } => {
+                write!(f, "the E2B key of tenant {tenant} at epoch {epoch}")
+            }
+            Credential::PendingE2bKey { name } => {
+                write!(f, "the E2B key of tenant {name} (not registered)")
+            }
             Credential::Role(role) => write!(f, "the {} role", role.as_str()),
             Credential::Node(node) => write!(f, "node {node}"),
         }
@@ -165,12 +176,6 @@ impl Keyring {
                 "the credential does not verify",
             )
         })
-    }
-
-    /// Every token's digest that authenticates anyone or that the replica presents, for the
-    /// check that the E2B keys hold no other identity's secret.
-    pub fn digests(&self) -> impl Iterator<Item = &TokenDigest> {
-        self.by_digest.keys().chain(self.forbidden.keys())
     }
 
     /// The number of tokens that authenticate someone.

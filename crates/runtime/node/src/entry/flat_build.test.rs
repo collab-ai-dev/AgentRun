@@ -252,8 +252,12 @@ fn a_checkpoint_a_create_restored_with_no_image_is_built_and_its_next_create_map
         wanted[0].beside.as_deref(),
         Some(std::path::Path::new(&checkpoint))
     );
+    // The empty base that restore made holds nothing of the checkpoint.
+    assert!(engine.decoded_checkpoints().is_empty(), "no image yet");
     let report = engine.build_flat(&|| false);
     assert_eq!((report.built, report.failed), (1, 0));
+    // The node says that it holds the checkpoint's memory, for as long as it does.
+    assert_eq!(engine.decoded_checkpoints(), [(artifact, false)]);
     let roots = &node.remote.flattens.lock()[0].roots;
     assert!(
         roots.contains(
@@ -276,6 +280,7 @@ fn a_checkpoint_a_create_restored_with_no_image_is_built_and_its_next_create_map
         .collect();
     assert_eq!(view.len(), 1);
     assert_eq!((view[0].chain, view[0].leases), (Some(chain), 1));
+    assert_eq!(engine.decoded_checkpoints(), [(artifact, true)]);
     assert!(engine.core.flat_builds.is_empty());
     // The create's restore had the driver read the image's first reads ahead: the seed
     // recorded none, so its read-ahead is asked of nothing.

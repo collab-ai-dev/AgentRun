@@ -14,7 +14,7 @@ use agentrun_cp_placement::engine::{
 };
 use agentrun_cp_placement::takes::{Reservation, TakeAnswer};
 use agentrun_domain::{Budget, ReturnMargin, Size, TtlSecs};
-use agentrun_error::{Condition, PublicAnswer, PublicCode};
+use agentrun_error::{PublicAnswer, PublicCode};
 use agentrun_identity::{OperationId, SandboxId, TenantId, Uuid};
 use agentrun_internal_api::models::{InternalErrorCode, WarmCreated};
 use agentrun_scheduling::{
@@ -526,7 +526,7 @@ impl Simulation {
                 match tenant.quota.unavailable() {
                     QuotaDecision::Admit => Ok(Charge::Nothing),
                     QuotaDecision::Unavailable | QuotaDecision::Exceeded => {
-                        Err(PublicCode::Internal.answer_when(Condition::RetryableDependency))
+                        Err(PublicAnswer::DEPENDENCY_AWAY)
                     }
                     QuotaDecision::LocalRateLimit => {
                         let now = self.clock.now();
@@ -683,10 +683,12 @@ impl Simulation {
         record.outcome = Some(outcome.clone());
         record.answered_at = Some(now);
         let dwell = record.dwell_ms;
-        let latency = now.since(record.arrival);
+        let arrival = record.arrival;
+        let latency = now.since(arrival);
         let stock = record.stock.take();
         let waiters = std::mem::take(&mut record.waiters);
         self.stats.answered(&outcome, latency);
+        self.stats.trouble.answered(&outcome, arrival, now);
         self.q.trace().fold(operation.as_bytes());
         self.q.trace().fold(outcome.name().as_bytes());
         match &outcome {

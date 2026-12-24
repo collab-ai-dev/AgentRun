@@ -101,7 +101,14 @@ fn tables_hold_every_credential_and_a_pending_tenant() {
     ));
     assert_eq!(ring.authenticate(b"nodea-control-0123456789"), None);
     assert_eq!(ring.authenticate(b"store-token-0123456789"), None);
-    assert_eq!(tables.e2b.len(), 1);
+    let key = format!("e2b_{}", "a".repeat(64));
+    assert_eq!(
+        ring.authenticate(key.as_bytes()),
+        Some(Credential::E2bKey {
+            tenant: TenantId::parse("tenant01").unwrap(),
+            epoch: 2
+        })
+    );
     assert!(tables.revoked.is_empty(), "globex has no ID yet");
     assert!(
         admissions
@@ -133,6 +140,38 @@ fn one_secret_held_by_two_identities_refuses_the_tables() {
     assert!(
         tables(&config, &read, &ids()).is_err(),
         "an E2B key that is also a bearer"
+    );
+}
+
+/// A tenant's file of E2B keys holds the key its clients leave and the one they move to.
+#[test]
+fn a_tenant_has_one_to_four_e2b_keys_each_its_own() {
+    let config = ServerConfig::parse(CONFIG).unwrap();
+    let key = |digit: char| format!("e2b_{}", digit.to_string().repeat(64));
+    let of = |lines: &[String]| {
+        let s = secrets();
+        s.put("/s/acme-e2b", lines.join("\n"));
+        let read = read_secrets(&config, &s)?;
+        tables(&config, &read, &ids()).map(|(tables, _)| tables.keyring)
+    };
+    let four = ['a', 'b', 'c', 'd'].map(key);
+    let ring = of(&four).unwrap();
+    for key in &four {
+        assert!(matches!(
+            ring.authenticate(key.as_bytes()),
+            Some(Credential::E2bKey { epoch: 2, .. })
+        ));
+    }
+    let five = ['a', 'b', 'c', 'd', 'e'].map(key);
+    let error = of(&five).unwrap_err().to_string();
+    assert!(error.contains("holds 5 keys, and at most 4"), "{error}");
+    // One that is no key names its tenant and not its text.
+    let error = of(&[key('a'), "e2b_nothexadecimal".to_owned()])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("tenant acme") && !error.contains("nothex"),
+        "{error}"
     );
 }
 

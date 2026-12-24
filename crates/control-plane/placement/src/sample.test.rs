@@ -332,9 +332,43 @@ fn a_restore_of_a_memory_image_finds_its_holders_in_any_cell() {
         fixture.nodes[place].images = Arc::new([(image, mapped)].into());
     }
     fixture.constraints.memory_image = Some(image);
+    for op in 0..50 {
+        let sample = fixture.run(op);
+        assert_eq!(immediate(&sample)[..2], [100, 300]);
+        assert!(sample.looked <= 40, "{}", sample.looked);
+    }
+    // Holders with no room send the restore elsewhere.
+    for place in [100, 300] {
+        fixture.nodes[place].free = memory(0);
+    }
     let sample = fixture.run(1);
-    assert_eq!((sample.looked, sample.end), (500, WalkEnd::Whole));
-    assert_eq!(immediate(&sample)[..2], [100, 300]);
+    assert_eq!(sample.end, WalkEnd::Found);
+    assert_eq!(immediate(&sample).len(), 4);
+}
+
+#[test]
+fn a_restore_goes_to_its_image_before_its_base_and_to_its_base_before_its_template() {
+    let mut fixture = Fixture::new(500, 256);
+    let image = |n: u8| {
+        let text = format!("art1-abcd1234-0190f5a87c3e7d4a9b2c0000000000{n:02x}");
+        agentrun_identity::ArtifactId::parse(&text).unwrap()
+    };
+    fixture.constraints.memory_image = Some(image(1));
+    fixture.constraints.memory_base = Some(image(2));
+    fixture.template = Some("base".to_owned());
+    fixture.nodes[7].images = Arc::new([(image(1), false)].into());
+    // One node holds the image and the base: it is looked at once.
+    fixture.nodes[9].images = Arc::new([(image(1), false), (image(2), false)].into());
+    fixture.nodes[11].images = Arc::new([(image(2), false)].into());
+    fixture.hold(13, "base");
+    for op in 0..20 {
+        let sample = fixture.run(op);
+        let ranked = immediate(&sample);
+        let found: BTreeSet<usize> = ranked.iter().copied().collect();
+        assert_eq!(found.len(), ranked.len(), "none twice");
+        assert!(found.is_superset(&[7, 9, 11, 13].into()), "{ranked:?}");
+        assert_eq!(sample.looked, 8);
+    }
 }
 
 #[test]
@@ -702,7 +736,8 @@ fn each_look_of_a_large_create_is_at_other_nodes_and_takes_the_nearest_to_room()
             seen.insert(place);
         }
     }
-    assert!(seen.len() >= 20, "{} nodes in three looks", seen.len());
+    // One look names 8; two of them may name a node both, the emptiest ones most of all.
+    assert!(seen.len() >= 16, "{} nodes in three looks", seen.len());
 }
 
 /// A create goes to a node that speaks while any does, however full it is, and leaves a ticket,

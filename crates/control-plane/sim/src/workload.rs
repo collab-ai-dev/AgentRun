@@ -216,6 +216,8 @@ pub struct Faults {
     pub store_lost_reply_ppm: u32,
     /// Derived state outages: every call fails while one lasts.
     pub derived_outage: Episodes,
+    /// Restarts of the derived state without its data.
+    pub derived_loss: Episodes,
     /// Parts per million of nodes' starts failing as host faults.
     pub host_fault_ppm: u32,
     /// Parts per million of nodes' starts failing as guest faults.
@@ -241,6 +243,7 @@ impl Faults {
         store_error_ppm: 0,
         store_lost_reply_ppm: 0,
         derived_outage: Episodes::NONE,
+        derived_loss: Episodes::NONE,
         host_fault_ppm: 0,
         guest_fault_ppm: 0,
         busy_ppm: 0,
@@ -266,12 +269,12 @@ impl Scripted {
     /// The actor the fault hits; `None` for the store and the derived state, which are one.
     pub fn actor(&self) -> Option<crate::SimActor> {
         match self.fault {
-            Fault::Silent | Fault::Crash | Fault::Drain | Fault::Leave => {
+            Fault::Silent | Fault::Crash | Fault::Drain | Fault::Leave | Fault::NodeFails(_) => {
                 Some(crate::SimActor::Node(self.target))
             }
             Fault::ReplicaCrash => Some(crate::SimActor::Replica(self.target)),
             Fault::AdminCrash => Some(crate::SimActor::Admin(self.target)),
-            Fault::StoreOutage | Fault::DerivedOutage => None,
+            Fault::StoreOutage | Fault::DerivedOutage | Fault::DerivedLoss => None,
         }
     }
 }
@@ -399,6 +402,11 @@ impl SimConfig {
                         Duration::from_secs(25),
                         Duration::from_secs(70),
                         Duration::from_secs(110),
+                    ),
+                    derived_loss: Episodes::new(
+                        Duration::from_secs(90),
+                        Duration::from_millis(200),
+                        Duration::from_secs(2),
                     ),
                     lost_reply_ppm: 5_000,
                     ..Faults::NONE

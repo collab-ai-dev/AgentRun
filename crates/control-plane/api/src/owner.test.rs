@@ -153,6 +153,24 @@ fn restore_spec() -> Value {
     })
 }
 
+/// The anchor of a restore on node B, still pending or confirmed.
+fn active(pending: bool) -> Value {
+    let node = |name: &str, n: u128| json!({"node_id": name, "instance_uid": agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(n))});
+    let pending = pending.then(|| {
+        json!({
+            "artifact_id": ARTIFACT, "manifest_digest": format!("sha256:{}", "a".repeat(64)),
+            "source": node("nodea", 1), "resume_mode": "memory_restore",
+            "operation_id": agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(5)),
+            "lease_until": 0, "assigned_at": 0,
+        })
+    });
+    json!({
+        "state": "active", "sandbox_id": ID, "tenant_id": "tenant01", "tenancy": "2",
+        "owner": node("nodeb", 2), "restore_spec": restore_spec(), "pending": pending,
+        "expires_at": 0, "updated_at": 5,
+    })
+}
+
 fn code(error: ApiError) -> PublicCode {
     error.public_code(OperationKind::Other)
 }
@@ -338,35 +356,20 @@ async fn the_anchor_decides_after_the_tag_node() {
     };
     assert_eq!(anchor.artifact_id, ARTIFACT);
 
-    let pending = json!({
-        "state": "active", "sandbox_id": ID, "tenant_id": "tenant01", "tenancy": "2",
-        "owner": {"node_id": "nodeb", "instance_uid": agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(2))},
-        "restore_spec": restore_spec(),
-        "pending": {
-            "artifact_id": ARTIFACT, "manifest_digest": format!("sha256:{}", "a".repeat(64)),
-            "source": {"node_id": "nodea", "instance_uid": agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1))},
-            "resume_mode": "memory_restore", "operation_id": agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(5)),
-            "lease_until": 0, "assigned_at": 0,
-        },
-        "expires_at": 0, "updated_at": 5,
-    });
+    let pending = active(true);
     f.scripted
         .answer(STORE, "GET", &anchor_path(), 200, pending);
-    assert_eq!(
-        code(
-            f.owner
-                .resolve(tenant(), sandbox(), PATIENCE)
-                .await
-                .unwrap_err()
-        ),
-        PublicCode::Restoring
-    );
+    let Resolved::Restoring(anchor) = f
+        .owner
+        .resolve(tenant(), sandbox(), PATIENCE)
+        .await
+        .unwrap()
+    else {
+        panic!("no restore is pending");
+    };
+    assert_eq!(anchor.owner.node_id, "nodeb");
 
-    let moved = json!({
-        "state": "active", "sandbox_id": ID, "tenant_id": "tenant01", "tenancy": "2",
-        "owner": {"node_id": "nodeb", "instance_uid": agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(2))},
-        "restore_spec": restore_spec(), "pending": null, "expires_at": 0, "updated_at": 5,
-    });
+    let moved = active(false);
     f.scripted.answer(STORE, "GET", &anchor_path(), 200, moved);
     assert_eq!(
         code(
@@ -570,6 +573,91 @@ async fn a_refresh_sees_what_registered_after_the_read_in_flight_began() {
     // The callers share the one read that follows.
     assert_eq!(f.scripted.count(STORE, "GET", SNAPSHOT), 1);
     assert_eq!(f.scripted.count(STORE, "GET", WATCH), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn all_who_wait_for_a_restore_look_together_and_hear_what_became_of_it() {
+    let f = fixture(true);
+    let minute = Duration::from_secs(60);
+    f.scripted
+        .answer(A, "GET", &read_path(), 404, error_body("not_found"));
+    f.scripted
+        .answer(STORE, "GET", &anchor_path(), 200, active(true));
+    // One that has no time left hears that it is still pending.
+    let short = f
+        .owner
+        .settled(tenant(), sandbox(), PATIENCE, Duration::from_secs(1));
+    assert!(short.await.unwrap().is_restoring());
+
+    let before = f.scripted.count(STORE, "GET", &anchor_path());
+    let began = tokio::time::Instant::now();
+    let (one, two, three, ()) = tokio::join!(
+        f.owner.settled(tenant(), sandbox(), PATIENCE, minute),
+        f.owner.settled(tenant(), sandbox(), PATIENCE, minute),
+        f.owner.settled(tenant(), sandbox(), PATIENCE, minute),
+        async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            // The store does not answer for a while: the waiters ask again.
+            f.scripted
+                .refuse(STORE, "GET", &anchor_path(), 503, "internal", true);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            holds(&f, B, "nodeb", 2);
+            f.scripted
+                .answer(STORE, "GET", &anchor_path(), 200, active(false));
+        }
+    );
+    for resolved in [one, two, three] {
+        let Resolved::Node { node, .. } = resolved.unwrap() else {
+            panic!("not a node");
+        };
+        assert_eq!(node.node_id.as_str(), "nodeb");
+    }
+    assert!(
+        began.elapsed() < Duration::from_secs(16),
+        "{:?}",
+        began.elapsed()
+    );
+    let looks = f.scripted.count(STORE, "GET", &anchor_path()) - before;
+    assert!(looks < 75, "{looks} looks of three waiters in 15 s");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restore_that_was_taken_back_leaves_the_sandbox_archived() {
+    let f = fixture(true);
+    f.scripted
+        .answer(A, "GET", &read_path(), 404, error_body("not_found"));
+    f.scripted
+        .answer(STORE, "GET", &anchor_path(), 200, active(true));
+    let archived = json!({
+        "state": "archived", "sandbox_id": ID, "tenant_id": "tenant01", "tenancy": "2",
+        "artifact_id": ARTIFACT, "manifest_digest": format!("sha256:{}", "a".repeat(64)),
+        "source": {"node_id": "nodea", "instance_uid": agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1))},
+        "reverted_owner": null, "resume_mode": "memory_restore", "restore_spec": restore_spec(),
+        "expires_at": 0, "updated_at": 5,
+    });
+    let (settled, ()) = tokio::join!(
+        f.owner
+            .settled(tenant(), sandbox(), PATIENCE, Duration::from_secs(60)),
+        async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            f.scripted
+                .answer(STORE, "GET", &anchor_path(), 200, archived);
+        }
+    );
+    assert!(matches!(settled.unwrap(), Resolved::Archived(_)));
+}
+
+#[test]
+fn a_sandbox_whose_restore_is_pending_reads_as_restoring_from_its_archive() {
+    let anchor: ActiveAnchor = serde_json::from_value(active(true)).unwrap();
+    let read = crate::convert::restoring(&anchor).unwrap();
+    assert_eq!(read.state, agentrun_api::models::SandboxState::Restoring);
+    assert!(read.archived);
+    assert_eq!(read.checkpoint_artifact_id.as_deref(), Some(ARTIFACT));
+    assert!(read.data_plane.is_none() && read.execution_id.is_none());
+    // A confirmed one is read at its node.
+    let confirmed: ActiveAnchor = serde_json::from_value(active(false)).unwrap();
+    assert!(crate::convert::restoring(&confirmed).is_err());
 }
 
 fn instance(n: u128) -> agentrun_identity::Uuid {

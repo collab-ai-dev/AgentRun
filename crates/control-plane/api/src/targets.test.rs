@@ -273,3 +273,178 @@ fn a_node_is_of_the_kind_its_facts_state_and_else_its_registration() {
     let unnamed = entry(None);
     assert!(is_of_kind(&unnamed, &none, Any) && !is_of_kind(&unnamed, &none, Hardware));
 }
+
+/// A ready checkpoint of a guest under `T2`, taken on a hardware node.
+fn ready(object_url: &str, base: Option<ArtifactId>) -> internal::ReadyArtifactDescriptor {
+    internal::ReadyArtifactDescriptor {
+        artifact_id: ArtifactId::new_v7(false, tenant()).to_string(),
+        cpu_template: "T2".to_owned(),
+        restore_format: internal::RestoreFormat {
+            family: "firecracker".to_owned(),
+            revision: 3,
+            virt: Some(internal::Virt::Hardware),
+        },
+        agent_wire: "2.4".to_owned(),
+        memory_base: base.map(|base| base.to_string()),
+        object_url: object_url.to_owned(),
+        ..internal::ReadyArtifactDescriptor::default()
+    }
+}
+
+#[test]
+fn a_create_asks_of_its_node_what_it_reads_and_nothing_else() {
+    let template = ArtifactId::new_v7(false, tenant());
+    let base = ArtifactId::new_v7(false, tenant());
+    let version = internal::StoreTemplateRecord {
+        origin: "east".to_owned(),
+        ..internal::StoreTemplateRecord::default()
+    };
+    let checkpoint = ready("origin://east/roots/sha256:ab.cd", Some(base));
+    let allowed = Allowed {
+        virt: VirtRequirement::Any,
+        remote_memory: &[internal::RemoteMemoryBackend::Device],
+        rootfs: &[internal::RootfsRealization::Served],
+    };
+    // A boot of a template a node file names: any node that names it.
+    assert_eq!(
+        Needs::default()
+            .constraints(Allowed {
+                rootfs: &[],
+                ..allowed
+            })
+            .unwrap(),
+        PlacementConstraints::default()
+    );
+    // A boot of a registered version: its origin, and the wire of the agent it pins.
+    let boot = Needs {
+        template: Some(template),
+        origin: one_origin(None, Some(&version)).unwrap(),
+        agent_wire_major: Some(1),
+        ..Needs::default()
+    };
+    assert_eq!(
+        boot.constraints(Allowed {
+            rootfs: &[],
+            ..allowed
+        })
+        .unwrap(),
+        PlacementConstraints {
+            registered_template: Some(template),
+            origin: Some("east".to_owned()),
+            agent_wire_major: Some(1),
+            ..PlacementConstraints::default()
+        }
+    );
+    // A restore: also all that its checkpoint's memory needs, and where that memory is.
+    let restore = Needs {
+        template: Some(template),
+        origin: one_origin(Some(&checkpoint), Some(&version)).unwrap(),
+        memory: Some(Memory::of_ready(&checkpoint)),
+        ..Needs::default()
+    };
+    assert_eq!(
+        restore.constraints(allowed).unwrap(),
+        PlacementConstraints {
+            virt: VirtRequirement::Hardware,
+            registered_template: Some(template),
+            origin: Some("east".to_owned()),
+            cpu_template: Some("T2".to_owned()),
+            restore_format: Some(RestoreFormat {
+                family: "firecracker".to_owned(),
+                revision: 3,
+            }),
+            agent_wire_major: Some(2),
+            memory_backends: vec!["device".to_owned()],
+            root_realizations: vec!["served".to_owned()],
+            memory_image: Some(ArtifactId::parse(&checkpoint.artifact_id).unwrap()),
+            memory_base: Some(base),
+            ..PlacementConstraints::default()
+        }
+    );
+}
+
+#[test]
+fn a_checkpoint_and_a_template_at_two_origins_start_on_no_node() {
+    let version = internal::StoreTemplateRecord {
+        origin: "west".to_owned(),
+        ..internal::StoreTemplateRecord::default()
+    };
+    let here = ready("origin://east/roots/sha256:ab.cd", None);
+    let ApiError::Refused { answer, .. } = one_origin(Some(&here), Some(&version)).unwrap_err()
+    else {
+        panic!("a refusal");
+    };
+    assert_eq!(answer.code, PublicCode::InvalidRequest);
+    // A snapshot over a template its node names, and a location that names no origin.
+    assert_eq!(
+        one_origin(Some(&here), None).unwrap().as_deref(),
+        Some("east")
+    );
+    let unnamed = ready("s3://bucket/x", None);
+    let origin = one_origin(Some(&unnamed), Some(&version)).unwrap();
+    assert_eq!(origin.as_deref(), Some("west"));
+}
+
+#[test]
+fn a_start_no_node_takes_is_refused_before_it_is_charged() {
+    use VirtRequirement::{Any, Hardware, Pvm};
+    let of = |name: &str, kind, placeable| {
+        let node = fact(name, kind);
+        Arc::new(NodeSnapshot {
+            placeable,
+            traits: Arc::new(NodeTraits {
+                kind,
+                cpu_templates: vec!["T2".to_owned()],
+                restore_formats: vec![RestoreFormat {
+                    family: "firecracker".to_owned(),
+                    revision: 3,
+                }],
+                agent_wire_majors: vec![2],
+                ..NodeTraits::default()
+            }),
+            ..NodeSnapshot::clone(&node)
+        })
+    };
+    let hardware = |placeable| of("node-a", Some(NodeKind::Hardware), placeable);
+    let pvm = |placeable| of("node-b", Some(NodeKind::Pvm), placeable);
+    let none = NodeView::default();
+    let boot = |virt| PlacementConstraints {
+        virt,
+        ..PlacementConstraints::default()
+    };
+    let code = |constraints: &PlacementConstraints, facts: &[Arc<NodeSnapshot>]| {
+        let facts: NodeList = facts.iter().cloned().collect();
+        check_nodes(constraints, &none, &facts)
+            .err()
+            .map(|error| error.public_answer(agentrun_error::OperationKind::Create))
+            .map(|answer| (answer.code, answer.retryable))
+    };
+    let never = Some((PublicCode::UnsupportedCombination, false));
+    let later = Some((PublicCode::CapacityUnavailable, true));
+    assert_eq!(code(&boot(Pvm), &[hardware(true), pvm(true)]), None);
+    assert_eq!(code(&boot(Pvm), &[hardware(true)]), never);
+    assert_eq!(code(&boot(Pvm), &[hardware(true), pvm(false)]), later);
+    // Nothing takes creates now, so nothing is known: placement waits.
+    assert_eq!(code(&boot(Pvm), &[hardware(false)]), None);
+    assert_eq!(code(&boot(Pvm), &[]), None);
+    // A tenant of any kind is held to none.
+    assert_eq!(code(&boot(Any), &[hardware(true)]), None);
+
+    let restore = |cpu: &str, wire| {
+        Memory {
+            cpu_template: cpu.to_owned(),
+            restore_format: Some(RestoreFormat {
+                family: "firecracker".to_owned(),
+                revision: 2,
+            }),
+            agent_wire_major: Some(wire),
+            ..Memory::default()
+        }
+        .asks(Hardware)
+    };
+    let gone = Some((PublicCode::SnapshotNotRestorable, true));
+    assert_eq!(code(&restore("T2", 2), &[hardware(true)]), None);
+    assert_eq!(code(&restore("T9", 2), &[hardware(true)]), gone);
+    assert_eq!(code(&restore("T2", 1), &[hardware(true)]), gone);
+    assert_eq!(code(&restore("T2", 2), &[pvm(true)]), never);
+}

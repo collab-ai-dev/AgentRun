@@ -247,6 +247,12 @@ impl FromStr for RegisteredPin {
 
 text_serde!(RegisteredPin);
 
+/// Whether the tenant `reader` may read a version of `owner`'s: its owner, everybody where it is
+/// published, and whom it is granted to.
+pub fn template_readable(reader: &str, owner: &str, published: bool, grants: &[String]) -> bool {
+    reader == owner || published || grants.iter().any(|granted| granted == reader)
+}
+
 #[cfg(test)]
 #[path = "template.test.rs"]
 mod tests;

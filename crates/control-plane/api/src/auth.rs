@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use agentrun_cp_e2b::{KeyRing, RateDecision, RateGroup};
+use agentrun_cp_e2b::{E2bKey, RateDecision, RateGroup};
 use agentrun_error::PublicCode;
 use agentrun_identity::{NodeId, TenantId};
 use ahash::AHashSet;
@@ -22,8 +22,6 @@ pub struct Tables {
     pub keyring: Keyring,
     /// The tenants the configuration revokes.
     pub revoked: AHashSet<TenantId>,
-    /// The E2B keys.
-    pub e2b: Arc<KeyRing>,
 }
 
 /// The authorization state of a replica.
@@ -71,7 +69,28 @@ impl Auth {
         authorize_tenant(&credential, &self.policies, &tables.revoked)
     }
 
-    /// Authorizes an already authenticated tenant (the E2B facade's key).
+    /// The tenant `key` opens the E2B facade for, authorized against its policy; none where the key is
+    /// nobody's.
+    pub fn facade_tenant(&self, key: &E2bKey) -> Result<Option<TenantCaller>> {
+        let tables = self.tables.load();
+        match tables.keyring.authenticate(key.as_bytes()) {
+            Some(Credential::E2bKey { tenant, epoch }) => authorize_tenant(
+                &Credential::Tenant { tenant, epoch },
+                &self.policies,
+                &tables.revoked,
+            )
+            .map(Some),
+            Some(Credential::PendingE2bKey { name }) => authorize_tenant(
+                &Credential::PendingTenant { name },
+                &self.policies,
+                &tables.revoked,
+            )
+            .map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// Authorizes an already authenticated tenant (a caller of the E2B facade).
     pub fn tenant_of(&self, tenant: TenantId, epoch: u64) -> Result<TenantCaller> {
         let tables = self.tables.load();
         authorize_tenant(

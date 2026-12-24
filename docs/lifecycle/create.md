@@ -23,7 +23,8 @@ so a request that is wrong whatever the store holds costs no read.
 
 2. It resolves the start from its template catalog in memory: the template version, the startup
 checkpoint of each node class, the warm key ([control-plane/templates.md](../control-plane/templates.md#the-template-catalog)).
-A catalog miss reads the control store once and fills the catalog. A create from a tenant's snapshot resolves the snapshot to an
+So a create of a registered template needs neither the control store nor Redis, and goes on while both are away. A name or a version the
+catalog does not hold is read from the control store once and kept under the generation it was read at. A create from a tenant's snapshot resolves the snapshot to an
 authorized descriptor here: the API server reads the snapshot's record from the control store and keeps the read 5 s for that
 snapshot and tenant (state, durable locations, ready revision, grants). It keeps the manifest, which never changes after the seal,
 with no expiry in a bounded cache (two generations of 2,048). A release or a revoked grant reaches a create at most 5 s late; a node
@@ -32,6 +33,8 @@ refuses to read a condemned copy, so no kept answer outlives the copies it names
 3. It acquires approximate quota: an O(1) counter in the derived state, bounded by
 `quota_limit + quota_margin` ([control-plane/scheduling.md](../control-plane/scheduling.md#approximate-quota)).
 A derived-state failure follows the tenant's degradation policy; it never waits for a complete view.
+A tenant whose queue is full or that is at its running limit, by the placement step's last count, is refused before the charge: such a
+create calls the derived state for nothing, and its charge would count against the creates beside it.
 
 4. It sets the ceiling of the caller's wait: `placement.create_wait_timeout_secs` and what the start is known to need.
 A boot needs its template's readiness timeout. A restore needs a synchronous `after_restore` hook's timeout and 10 s, and with

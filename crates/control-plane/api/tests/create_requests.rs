@@ -1,0 +1,253 @@
+//! What a create asks the placement step for, read where it arrives there: the size it is charged,
+//! the class and its limits, how long it may wait and what the node is told, and that a request
+//! nobody can serve is answered before anything is asked, counted or charged.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod support;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use agentrun_cp_placement::engine::PlaceRequest;
+use agentrun_scheduling::{DISK, MEMORY, NATIVE_NETWORK_SLOTS, SANDBOX, VCPU};
+use axum::http::{Method, StatusCode};
+use serde_json::{Value, json};
+use support::*;
+
+/// Tenant globex, whose plan and quota are small.
+const SMALL_PLAN: &str = "quota_mode = \"approx\"\nquota_limit = 1\nsandbox_vcpus_max = 4
+sandbox_mem_mib_max = 8192\ndefault_class = \"best_effort\"\n
+[classes.latency_sensitive.limits]\ndisk_iops = 500\negress_mbit_per_sec = 100\n
+[redis]\nurl = \"redis://127.0.0.1:1\"\nkey_prefix = \"cp\"";
+
+/// Creates `body` for the tenant of `token`.
+async fn create(cell: &Cell, token: &str, body: Value) -> Reply {
+    cell.call(Method::POST, "/v1/sandboxes", Some(token), Some(body))
+        .await
+}
+
+/// A boot of the node's own template, with what `more` adds to the request.
+fn boot(more: &Value) -> Value {
+    let mut body = json!({"source": {"kind": "boot", "template": "base"}});
+    for (name, value) in more.as_object().unwrap() {
+        body[name] = value.clone();
+    }
+    body
+}
+
+/// The last request the placement step got, and the workload it carries.
+fn asked(cell: &Cell) -> (PlaceRequest, Value) {
+    let request = cell.placer.requests.lock().last().unwrap().clone();
+    let workload = serde_json::from_slice(&request.workload).unwrap();
+    (request, workload)
+}
+
+/// How many creates came as far as the placement step.
+fn placed(cell: &Cell) -> usize {
+    cell.placer.requests.lock().len()
+}
+
+#[tokio::test]
+async fn a_create_is_charged_what_it_takes_of_its_node() {
+    let cell = Cell::new().await;
+    let sized =
+        json!({"source": {"kind": "boot", "template": "base", "vcpus": 3, "mem_mib": 1_536}});
+    assert_eq!(
+        create(&cell, TENANT_TOKEN, sized).await.status,
+        StatusCode::CREATED
+    );
+    let (request, _) = asked(&cell);
+    let of = |name| request.request.get(name);
+    assert_eq!((of(SANDBOX), of(VCPU), of(MEMORY)), (1, 3_000, 1_536 << 20));
+    assert!(of(DISK) > 0);
+    // Its network takes one of the node's slots.
+    assert_eq!(of(NATIVE_NETWORK_SLOTS), 1);
+}
+
+/// Each refusal of a request the caller has to change comes before the quota is asked: with room
+/// for one sandbox, the valid create after them has it.
+#[tokio::test]
+async fn a_create_nobody_can_serve_takes_no_quota_and_no_place() {
+    let cell = Cell::with(store_router(), SMALL_PLAN).await;
+    let source = |more: Value| {
+        let mut source = json!({"kind": "boot", "template": "base"});
+        for (name, value) in more.as_object().unwrap() {
+            source[name] = value.clone();
+        }
+        json!({ "source": source })
+    };
+    let refused = [
+        // Above the plan, in either dimension.
+        source(json!({"vcpus": 5})),
+        source(json!({"mem_mib": 8_193})),
+        // Room to grow past the plan, below the boot size, or by no whole step.
+        source(json!({"vcpus": 2, "vcpus_resize": {"max_vcpus": 5}})),
+        source(json!({"vcpus": 2, "vcpus_resize": {"max_vcpus": 1}})),
+        source(json!({"mem_mib": 1_024, "mem_resize": {"mode": "grow", "max_mib": 8_320}})),
+        source(json!({"mem_mib": 1_024, "mem_resize": {"mode": "grow", "max_mib": 1_100}})),
+        boot(&json!({"lifecycle": {"ttl_secs": 0}})),
+        boot(&json!({"limits": {"disk": {}}})),
+        boot(&json!({"diagnostics": {"enabled": true, "period_secs": 0}})),
+        boot(&json!({"diagnostics": {"enabled": true, "top_n": 33}})),
+        boot(&json!({"diagnostics": {"enabled": true, "watermark_percent": 101}})),
+    ];
+    for body in refused {
+        let reply = create(&cell, OTHER_TOKEN, body.clone()).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{body}: {}",
+            reply.body
+        );
+        assert_eq!(placed(&cell), 0, "{body}");
+    }
+    let over = create(&cell, OTHER_TOKEN, source(json!({"vcpus": 5}))).await;
+    let message = over.body["message"].as_str().unwrap();
+    assert!(
+        message.contains('4') && message.contains("8192"),
+        "{message}"
+    );
+    // Exactly the plan is within it, and the quota's one place is still free.
+    let whole = source(json!({"vcpus": 4, "mem_mib": 8_192}));
+    let reply = create(&cell, OTHER_TOKEN, whole).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    let second = create(&cell, OTHER_TOKEN, boot(&json!({}))).await;
+    assert_eq!(
+        second.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        second.body
+    );
+}
+
+/// A plan below the size a create gets by default refuses a create that names none: a sandbox
+/// smaller than what was promised is no answer to it.
+#[tokio::test]
+async fn a_plan_below_the_default_size_refuses_a_create_that_names_no_size() {
+    let cell = Cell::with(store_router(), "sandbox_vcpus_max = 1").await;
+    let default = create(&cell, OTHER_TOKEN, boot(&json!({}))).await;
+    assert_eq!(default.status, StatusCode::BAD_REQUEST, "{}", default.body);
+    assert_eq!(placed(&cell), 0);
+    let one = json!({"source": {"kind": "boot", "template": "base", "vcpus": 1}});
+    let named = create(&cell, OTHER_TOKEN, one).await;
+    assert_eq!(named.status, StatusCode::CREATED, "{}", named.body);
+}
+
+#[tokio::test]
+async fn a_create_carries_the_class_of_its_tenant_and_that_class_s_limits_narrowed_by_the_caller() {
+    let classes = "default_class = \"best_effort\"\nmax_class = \"best_effort\"\n
+[classes.latency_sensitive.limits]\ndisk_iops = 500\negress_mbit_per_sec = 100";
+    let cell = Cell::with(store_router(), classes).await;
+    // Globex may not have the class above its own; none named is its default.
+    let above = boot(&json!({"class": "latency_sensitive"}));
+    let refused = create(&cell, OTHER_TOKEN, above.clone()).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+    assert_eq!(placed(&cell), 0);
+    let default = create(&cell, OTHER_TOKEN, boot(&json!({}))).await;
+    assert_eq!(default.status, StatusCode::CREATED, "{}", default.body);
+    assert_eq!(asked(&cell).1["class"], "best_effort");
+
+    // The class gives each vCPU its rates.
+    let sized = |limits: Value| {
+        json!({"class": "latency_sensitive", "limits": limits,
+            "source": {"kind": "boot", "template": "base", "vcpus": 2, "mem_mib": 1_024}})
+    };
+    let plain = create(&cell, TENANT_TOKEN, sized(json!({}))).await;
+    assert_eq!(plain.status, StatusCode::CREATED, "{}", plain.body);
+    let (_, workload) = asked(&cell);
+    assert_eq!(workload["class"], "latency_sensitive");
+    let ceilings = workload["limits"].clone();
+    let narrowed = create(
+        &cell,
+        TENANT_TOKEN,
+        sized(json!({"disk": {"operations_per_sec": 300}})),
+    )
+    .await;
+    assert_eq!(narrowed.status, StatusCode::CREATED, "{}", narrowed.body);
+    let mut expected = ceilings;
+    assert_eq!(expected["disk"]["operations_per_sec"], 1_000);
+    assert_eq!(expected["egress"]["bytes_per_sec"], 25_000_000);
+    expected["disk"]["operations_per_sec"] = json!(300);
+    // Only the rate the caller named moves.
+    assert_eq!(asked(&cell).1["limits"], expected);
+    let wide = create(
+        &cell,
+        TENANT_TOKEN,
+        sized(json!({"disk": {"operations_per_sec": 1_001}})),
+    )
+    .await;
+    assert_eq!(wide.status, StatusCode::BAD_REQUEST, "{}", wide.body);
+}
+
+/// The caller's own time is the request's bound, and its node is told to answer before it.
+#[tokio::test]
+async fn a_create_waits_no_longer_than_its_caller() {
+    let cell = Cell::new().await;
+    for (more, wait_ms) in [
+        (json!({}), 30_000),
+        (json!({"timeout_secs": 5}), 5_000),
+        // Above the ceiling, the ceiling.
+        (json!({"timeout_secs": 31}), 30_000),
+    ] {
+        let reply = create(&cell, TENANT_TOKEN, boot(&more)).await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+        let (request, workload) = asked(&cell);
+        let within = |ms: u64| ms <= wait_ms - 1_000 && ms > wait_ms - 3_000;
+        let placed_for = request.not_after.0 - request.arrival.0;
+        let budget = workload["budget_ms"].as_u64().unwrap();
+        assert!(
+            within(placed_for) && within(budget),
+            "{more}: {placed_for}, {budget}"
+        );
+    }
+}
+
+/// Room to grow is the start's, and costs nothing until it is used.
+#[tokio::test]
+async fn a_create_that_may_grow_carries_its_maxima_and_is_charged_its_size() {
+    let cell = Cell::new().await;
+    let body = json!({"source": {"kind": "boot", "template": "base", "vcpus": 1, "mem_mib": 1_024,
+        "vcpus_resize": {"max_vcpus": 2}, "mem_resize": {"mode": "grow", "max_mib": 2_048}}});
+    let reply = create(&cell, TENANT_TOKEN, body).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    let (request, workload) = asked(&cell);
+    assert_eq!(workload["start"]["vcpus_max"], 2);
+    assert_eq!(workload["start"]["mem_resize"]["max_mib"], 2_048);
+    assert_eq!(request.request.get(VCPU), 1_000);
+    assert_eq!(request.request.get(MEMORY), 1_024 << 20);
+}
+
+#[tokio::test]
+async fn a_recording_is_the_one_asked_for() {
+    let cell = Cell::new().await;
+    let create = async |more: Value| {
+        let reply = create(&cell, TENANT_TOKEN, boot(&more)).await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+        asked(&cell).1["diagnostics"].clone()
+    };
+    assert!(create(json!({})).await.is_null());
+    let asked = json!({"enabled": true, "period_secs": 5, "top_n": 10, "watermark_percent": 80});
+    assert_eq!(create(json!({"diagnostics": asked.clone()})).await, asked);
+}
+
+/// A node's own template is known to the node alone: nothing about it is asked of the store, so a
+/// cell whose store is away goes on starting it.
+#[tokio::test]
+async fn a_start_of_a_node_s_own_template_asks_the_store_nothing() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let store = store_router().layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            next.run(request)
+        },
+    ));
+    let cell = Cell::with(store, "").await;
+    let before = calls.load(Ordering::Relaxed);
+    let sandbox = cell.create().await;
+    let (_, workload) = asked(&cell);
+    assert_eq!(calls.load(Ordering::Relaxed), before, "{sandbox}");
+    assert_eq!(workload["start"]["template_ref"], "base");
+    assert!(workload["start"].get("registered").is_none());
+}

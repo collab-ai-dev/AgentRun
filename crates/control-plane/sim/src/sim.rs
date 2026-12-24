@@ -613,6 +613,7 @@ impl Simulation {
             (Fault::AdminCrash, f.admin_crash),
             (Fault::StoreOutage, f.store_outage),
             (Fault::DerivedOutage, f.derived_outage),
+            (Fault::DerivedLoss, f.derived_loss),
         ] {
             if episodes.enabled() {
                 let wait = self.q.rng().exponential(millis(episodes.every));
@@ -881,11 +882,11 @@ impl Simulation {
 
     fn fault_kind(fault: Fault) -> usize {
         match fault {
-            Fault::Silent | Fault::Crash | Fault::Drain | Fault::Leave => 0,
+            Fault::Silent | Fault::Crash | Fault::Drain | Fault::Leave | Fault::NodeFails(_) => 0,
             Fault::ReplicaCrash => 1,
             Fault::AdminCrash => 2,
             Fault::StoreOutage => 3,
-            Fault::DerivedOutage => 4,
+            Fault::DerivedOutage | Fault::DerivedLoss => 4,
         }
     }
 
@@ -896,10 +897,13 @@ impl Simulation {
             Fault::Crash => f.crash,
             Fault::Drain => f.drain,
             Fault::Leave => f.leave,
+            // Scripted alone.
+            Fault::NodeFails(_) => Episodes::NONE,
             Fault::ReplicaCrash => f.replica_crash,
             Fault::AdminCrash => f.admin_crash,
             Fault::StoreOutage => f.store_outage,
             Fault::DerivedOutage => f.derived_outage,
+            Fault::DerivedLoss => f.derived_loss,
         }
     }
 
@@ -963,6 +967,10 @@ impl Simulation {
             Fault::Crash => self.node_crash(target),
             Fault::Drain => self.node_drain(target, true),
             Fault::Leave => self.node_leave(target),
+            Fault::NodeFails(how) => {
+                self.nodes[target].failing = Some(how);
+                self.stats.trouble.begin(target, self.clock.now());
+            }
             Fault::ReplicaCrash => self.replica_crash(target),
             Fault::AdminCrash => self.admin_crash(target),
             Fault::StoreOutage => {
@@ -970,7 +978,9 @@ impl Simulation {
                 faults.outage = true;
                 self.store.set_faults(faults);
             }
-            Fault::DerivedOutage => self.derived.fail_next(usize::MAX / 2),
+            Fault::DerivedOutage | Fault::DerivedLoss => {
+                self.derived.fail_next(usize::MAX / 2);
+            }
         }
     }
 
@@ -983,6 +993,10 @@ impl Simulation {
             Fault::Silent => self.node_silent(target, false),
             Fault::Crash | Fault::Leave => self.node_boot(target),
             Fault::Drain => self.node_drain(target, false),
+            Fault::NodeFails(_) => {
+                self.nodes[target].failing = None;
+                self.stats.trouble.end(target, self.clock.now());
+            }
             Fault::ReplicaCrash => self.replica_start(target)?,
             Fault::AdminCrash => self.admin_start(target)?,
             Fault::StoreOutage => {
@@ -991,6 +1005,10 @@ impl Simulation {
                 self.store.set_faults(faults);
             }
             Fault::DerivedOutage => self.derived.fail_next(0),
+            Fault::DerivedLoss => {
+                self.derived.flush();
+                self.derived.fail_next(0);
+            }
         }
         Ok(())
     }

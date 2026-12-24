@@ -3,7 +3,7 @@ use std::time::Duration;
 use agentrun_internal_api::models as internal;
 use serde_json::json;
 
-use super::{Waited, allowance, take_wait};
+use super::{Waited, allowance, build_time, take_wait};
 
 const MINUTE: Duration = Duration::from_secs(60);
 
@@ -49,6 +49,16 @@ fn a_boot_adds_the_readiness_of_its_application() {
         let allowed = allowance(application.as_ref(), true, restart);
         assert_eq!(allowed, secs(more), "{application:?}");
     }
+}
+
+#[test]
+fn a_builds_budget_has_the_readiness_time() {
+    let slow = application(300, &json!({}));
+    assert_eq!(build_time(MINUTE, Some(&slow)), secs(360));
+    assert_eq!(build_time(MINUTE, None), MINUTE);
+    // The longest a cell and a template may ask for together is within what a node takes.
+    let longest = application(1_800, &json!({}));
+    assert_eq!(build_time(secs(1_800), Some(&longest)), secs(3_600));
 }
 
 #[test]

@@ -23,6 +23,7 @@ pub mod profile;
 mod recovery;
 mod roles;
 mod root;
+mod version;
 
 pub use bitmap::GenerationBitmap;
 pub use chunk::{CHUNK_RECORD_BYTES, ChunkRecord, PUBLICATION_CHUNK_BYTES};
@@ -62,3 +63,4 @@ pub use root::{
     MAX_DESCRIPTOR_PATH_BYTES, MAX_ROOT_BYTES, PublicationRoot, ROOT_VERSION, RawJson, RootfsBase,
     root_name,
 };
+pub use version::VersionImages;

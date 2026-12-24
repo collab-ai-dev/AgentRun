@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use agentrun_api::models as public;
 use agentrun_cp_e2b::{
-    Caller, FacadeBackend, KeyEntry, KeyRing, NativeError, NativeListQuery, PauseOutcome,
-    RateDecision, RateGroup, ResolvedTemplate,
+    Caller, E2bKey, FacadeBackend, NativeError, NativeListQuery, PauseOutcome, RateDecision,
+    RateGroup, ResolvedTemplate, Startup, create::restore,
 };
 use agentrun_domain::{IdempotencyKey, TemplatePin};
 use agentrun_error::{OperationKind, PublicCode};
@@ -18,6 +18,7 @@ use crate::auth::Auth;
 use crate::catalog::Catalog;
 use crate::clock::Clock;
 use crate::error::{ApiError, native};
+use crate::metrics::{FacadeStart, REPLICA_METRICS};
 use crate::policy::TenantCaller;
 use crate::service::{ApiService, ListQuery, Paused};
 use crate::tools::ToolsCatalog;
@@ -64,19 +65,12 @@ fn other(error: ApiError) -> NativeError {
 }
 
 impl FacadeBackend for FacadeService {
-    fn key_ring(&self) -> Arc<KeyRing> {
-        Arc::clone(&self.auth.tables().e2b)
-    }
-
-    fn authorize(&self, key: &KeyEntry) -> Result<Caller, NativeError> {
-        let caller = self
-            .auth
-            .tenant_of(key.tenant, key.credential_epoch)
-            .map_err(other)?;
-        Ok(Caller {
+    fn authorize(&self, key: &E2bKey) -> Result<Option<Caller>, NativeError> {
+        let caller = self.auth.facade_tenant(key).map_err(other)?;
+        Ok(caller.map(|caller| Caller {
             tenant: caller.tenant,
             credential_epoch: caller.epoch,
-        })
+        }))
     }
 
     fn check_rate(&self, caller: &Caller, group: RateGroup) -> RateDecision {
@@ -118,7 +112,15 @@ impl FacadeBackend for FacadeService {
             envd_version: image
                 .and_then(|i| i.envd_version.clone())
                 .unwrap_or_default(),
-            startup_restorable: crate::create::has_ready_startup(&record),
+            startup: self
+                .service
+                .creator()
+                .startup_of(
+                    &self.caller(caller)?,
+                    &record,
+                    &restore(template.to_string()),
+                )
+                .map_err(other)?,
             mount_slots: record
                 .mount_slots
                 .as_ref()
@@ -127,6 +129,16 @@ impl FacadeBackend for FacadeService {
                 .map_err(other)?
                 .unwrap_or_default(),
         })
+    }
+
+    fn starts_from(&self, startup: Startup) {
+        let from = match startup {
+            Startup::Restorable => FacadeStart::Startup,
+            Startup::Unprepared => FacadeStart::Unprepared,
+            Startup::OtherNetwork => FacadeStart::OtherNetwork,
+            Startup::NoNode => FacadeStart::NoNode,
+        };
+        REPLICA_METRICS.e2b_starts_total.with(from).inc();
     }
 
     fn default_network(

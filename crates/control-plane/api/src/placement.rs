@@ -49,6 +49,13 @@ pub trait Placer: Send + Sync + std::fmt::Debug + 'static {
     /// Whether the engine can run a round: it turned lately and one admitted node is live.
     fn is_ready(&self) -> bool;
 
+    /// Why a create of `tenant` that came now would be refused before any node is asked, so that
+    /// nothing is charged for it.
+    fn admits(&self, tenant: TenantId) -> std::result::Result<(), Reason> {
+        let _ = tenant;
+        Ok(())
+    }
+
     /// Waits for the end of a task this step cannot go on without, and names it. A step with no
     /// task of its own never answers.
     fn task_ended(&self) -> BoxFuture<'static, &'static str> {
@@ -170,6 +177,10 @@ impl<D: NodeDialer> Placer for WorkerPlacer<D> {
 
     fn is_ready(&self) -> bool {
         self.worker.is_ready()
+    }
+
+    fn admits(&self, tenant: TenantId) -> std::result::Result<(), Reason> {
+        self.worker.admits(tenant)
     }
 
     fn task_ended(&self) -> BoxFuture<'static, &'static str> {

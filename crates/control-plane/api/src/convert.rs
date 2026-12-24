@@ -251,6 +251,35 @@ pub fn archived(anchor: &internal::ArchivedAnchor) -> Result<public::Sandbox> {
     })
 }
 
+/// The public record of a sandbox whose restore is pending, from its anchor: its bytes are still
+/// the archive's, and no node answers for it yet.
+pub fn restoring(anchor: &internal::ActiveAnchor) -> Result<public::Sandbox> {
+    let Some(pending) = &anchor.pending else {
+        return Err(ApiError::refused(
+            PublicCode::Internal,
+            "the anchor names no pending restore",
+        ));
+    };
+    let from = internal::ArchivedAnchor {
+        state: internal::archived_anchor::State::Archived,
+        sandbox_id: anchor.sandbox_id.clone(),
+        tenant_id: anchor.tenant_id.clone(),
+        tenancy: anchor.tenancy.clone(),
+        artifact_id: pending.artifact_id.clone(),
+        manifest_digest: pending.manifest_digest.clone(),
+        source: pending.source.clone(),
+        reverted_owner: None,
+        resume_mode: pending.resume_mode,
+        restore_spec: anchor.restore_spec.clone(),
+        expires_at: anchor.expires_at,
+        updated_at: anchor.updated_at,
+    };
+    Ok(public::Sandbox {
+        state: public::SandboxState::Restoring,
+        ..archived(&from)?
+    })
+}
+
 /// The public state of a cluster operation's status.
 pub fn operation_state(status: internal::OperationStatus) -> public::OperationState {
     match status {
@@ -365,10 +394,12 @@ pub fn operation(view: &internal::InternalOperationView) -> Result<public::Opera
         public::ErrorBody {
             code: same_shape::<_, public::ErrorCode>("error code", &answer.code.as_str())
                 .unwrap_or(public::ErrorCode::Internal),
-            message: if answer.code == PublicCode::Internal {
+            message: if crate::error::tells_its_cause(error.code, answer) {
+                error.message.clone()
+            } else if answer.code == PublicCode::Internal {
                 crate::error::generic_message(answer.code).to_owned()
             } else {
-                error.message.clone()
+                crate::error::DEPENDENCY_AWAY.to_owned()
             },
             retryable: answer.retryable,
             request_id: error.request_id.to_string(),

@@ -169,6 +169,9 @@ impl Simulation {
         let Some(call) = self.calls.get(&id) else {
             return;
         };
+        if self.nodes[n].failing.is_some() && matches!(call.kind, CallKind::TryCreate { .. }) {
+            self.stats.trouble.attempts += 1;
+        }
         let (outs, reply) = match &call.kind {
             CallKind::TryCreate { request, .. } => {
                 let request = request.clone();
@@ -488,6 +491,7 @@ impl Simulation {
                         );
                     }
                     self.stats.admitted += 1;
+                    self.stats.trouble.admitted(n, now);
                     self.alive.insert(sandbox);
                     self.lives.insert(
                         sandbox,

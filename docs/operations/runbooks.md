@@ -57,6 +57,16 @@ evacuate or end its sandboxes, and reopen admission only once every node's roste
 Add the new secret beside the old, reload every holder (`SIGHUP`), move every presenter to it, remove the old one, reload again. For ticket keys, add the public half to every verifier first, sign
 with the new key, and remove the old public half once the longest ticket lifetime has passed.
 
+| Credential | Both at once | Holders to reload | Then |
+|---|---|---|---|
+| A tenant's bearer | Lines of the tenant's `token_file` | Every API server | Give the tenant the new token; remove the old line once no client sends it |
+| A tenant's E2B key | Lines of its `e2b_key_file`, at most 4 | Every API server | The same; a file with one key refuses the clients that hold the other |
+| A service token (`data_plane`, `warm_controller`, `migration`, `metrics_scraper`, `operator`) | Lines of the section's `token_file` | Every API server | Reload the service that presents it, then remove the old line |
+| A node's identity token | Lines of the node's `identity_token_file` | Every API server | Restart the node's control process with the new one, then remove the old line |
+| The ticket key | Public halves at every ingress and node | Every verifier, then every API server | Remove the old public half after the longest ticket lifetime |
+
+Raise a tenant's `auth_epoch` only to cut a credential that leaked: a planned rotation needs none, and a raised epoch refuses the old credential at once.
+
 ### Rotate the forwarded metadata key
 
 Nodes take the new key before any proxy uses it, and give up the old one after the last proxy did.

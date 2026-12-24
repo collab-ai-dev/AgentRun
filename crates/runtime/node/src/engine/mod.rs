@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use agentrun_domain::SandboxClass;
-use agentrun_identity::{BackendId, ExecutionGeneration, OperationId, SandboxId};
+use agentrun_identity::{ArtifactId, BackendId, ExecutionGeneration, OperationId, SandboxId};
 use agentrun_launch::{
     Addition, AdmitConditions, BackendFit, HostMemoryAdmission, HostPressure, LaunchLease,
     LaunchLedger, LaunchPlan, MemoryReading, MemoryReservation, MemorySources, NodeFacts,
@@ -286,6 +286,8 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) mobility: crate::entry::handoff::Mobility<D::Vm>,
     /// The flat memory catalog.
     pub(crate) flat: Arc<crate::flat::FlatCatalog>,
+    /// The memory chains of the checkpoints restored here lately.
+    pub(crate) checkpoint_chains: crate::flat::CheckpointChains,
     /// The chains the flat memory build wants.
     pub(crate) flat_builds: crate::flat::Builds,
     /// The pushed startup checkpoints laid out here, and the fills of their jobs.
@@ -459,6 +461,7 @@ impl<D: Driver + 'static> Engine<D> {
         let parts = crate::flat::PartStore::open(&settings.data_dir)?;
         let core = Core {
             flat,
+            checkpoint_chains: crate::flat::CheckpointChains::default(),
             flat_builds: crate::flat::Builds::default(),
             hydration: crate::entry::hydration::Hydration::default(),
             disk_settling: crate::entry::disk_settle::DiskSettling::default(),
@@ -545,6 +548,34 @@ impl<D: Driver + 'static> Engine<D> {
     /// The flat memory catalog.
     pub fn flat_memory(&self) -> &Arc<crate::flat::FlatCatalog> {
         &self.core.flat
+    }
+
+    /// The checkpoints whose memory an offered flat image holds whole, and whether an execution
+    /// maps it: those restored here lately, the last first, then those the cell pushed here.
+    pub fn decoded_checkpoints(&self) -> Vec<(ArtifactId, bool)> {
+        let mut mapped: ahash::AHashMap<agentrun_identity::ChainIdentity, bool> =
+            ahash::AHashMap::new();
+        for image in self.core.flat.view() {
+            if let (true, Some(chain)) = (image.offered && image.has_data, image.chain) {
+                *mapped.entry(chain).or_default() |= image.leases > 0;
+            }
+        }
+        if mapped.is_empty() {
+            return Vec::new();
+        }
+        let pushed = self.held_startups();
+        let pushed = pushed
+            .iter()
+            .filter_map(|held| Some((held.artifact, held.memory_chain()?)));
+        let mut said = ahash::AHashSet::new();
+        self.core
+            .checkpoint_chains
+            .recent()
+            .into_iter()
+            .chain(pushed)
+            .filter(|(artifact, _)| said.insert(*artifact))
+            .filter_map(|(artifact, chain)| Some((artifact, *mapped.get(&chain)?)))
+            .collect()
     }
 
     /// One pass of the disk guard: each filesystem above `capacity.disk.evict_above` gives up,

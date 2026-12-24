@@ -6,17 +6,21 @@
 //! the cell reads one dense array and not every node.
 //!
 //! With the list goes its index of **holders**: for each template, the nodes whose bytes of it
-//! are complete on local disk. The index names a node by its ordinal, a small number it keeps
-//! for as long as the view knows it, so a node that joins or leaves moves no entry; the list
-//! says where each ordinal stands in it.
+//! are complete on local disk, and for each checkpoint, the nodes that hold its memory decoded.
+//! The index names a node by its ordinal, a small number it keeps for as long as the view knows
+//! it, so a node that joins or leaves moves no entry; the list says where each ordinal stands in
+//! it.
 
+use std::collections::BTreeMap;
 use std::ops::Index;
 use std::sync::Arc;
 
-use agentrun_identity::NodeId;
+use agentrun_identity::{ArtifactId, NodeId};
 use agentrun_scheduling::{
-    Holding, NodeKey, NodeSnapshot, ResourceName, ResourceVector, SharedMap, TemplateDistance,
+    Holding, NodeKey, NodeSnapshot, PlacementConstraints, ResourceName, ResourceVector, SharedMap,
+    TemplateDistance, unmet_trait,
 };
+use ahash::{AHashMap, AHashSet};
 use arc_swap::ArcSwap;
 
 /// How many nodes one chunk holds.
@@ -50,6 +54,9 @@ struct Chunk {
 
 /// The holders of every template: ordinals in order.
 type ByTemplate = SharedMap<Arc<str>, Arc<Vec<u32>>>;
+
+/// The holders of every checkpoint's memory: ordinals in order.
+type ByImage = SharedMap<ArtifactId, Arc<Vec<u32>>>;
 
 /// The names of the sold resources that have a column, by column. Names are only ever added, so
 /// a row once written stays right.
@@ -99,6 +106,7 @@ struct Listed {
     len: usize,
     columns: Columns,
     holders: ByTemplate,
+    image_holders: ByImage,
     /// Where each ordinal stands in the list.
     places: Arc<Vec<u32>>,
 }
@@ -174,6 +182,14 @@ impl NodeList {
         }
     }
 
+    /// The places of the nodes that hold the memory of the checkpoint `image` decoded.
+    pub fn image_holders(&self, image: &ArtifactId) -> Holders<'_> {
+        Holders {
+            ordinals: self.0.image_holders.get(image).map_or(&[], |held| held),
+            places: &self.0.places,
+        }
+    }
+
     /// What `request` asks, by column.
     pub fn ask<'a>(&self, request: &'a ResourceVector) -> Ask<'a> {
         let mut columns = [(0, 0); COLUMNS];
@@ -217,6 +233,39 @@ impl NodeList {
             copies = copies.min(row.free[*column] / asked);
         }
         Some(if ask.len == 0 { 0 } else { copies })
+    }
+
+    /// How many of the nodes that take new creates meet each of `asked`, which name only what a
+    /// node's traits settle.
+    pub fn placeable(&self, asked: &[PlacementConstraints]) -> Vec<usize> {
+        let mut alike: AHashMap<usize, (usize, usize)> = AHashMap::new();
+        for place in (0..self.len()).filter(|place| self.row(*place).open) {
+            alike.entry(self.traits_at(place)).or_insert((place, 0)).1 += 1;
+        }
+        asked
+            .iter()
+            .map(|asked| {
+                alike
+                    .values()
+                    .filter(|(place, _)| unmet_trait(&self[*place].traits, asked).is_none())
+                    .map(|(_, nodes)| nodes)
+                    .sum()
+            })
+            .collect()
+    }
+
+    /// Whether any node that takes new creates meets `asked`, which name only what a node's
+    /// traits settle. The first that does ends the walk.
+    pub fn any_placeable(&self, asked: &PlacementConstraints) -> bool {
+        let mut unmet = AHashSet::new();
+        (0..self.len()).any(|place| {
+            self.row(place).open
+                && !unmet.contains(&self.traits_at(place))
+                && (unmet_trait(&self[place].traits, asked).is_none() || {
+                    unmet.insert(self.traits_at(place));
+                    false
+                })
+        })
     }
 
     /// What tells the traits of the node at `place` from other traits in this list.
@@ -272,6 +321,9 @@ impl NodeList {
         if !self.0.holders.is(&index.by_template) {
             Arc::make_mut(&mut self.0).holders = index.by_template.clone();
         }
+        if !self.0.image_holders.is(&index.by_image) {
+            Arc::make_mut(&mut self.0).image_holders = index.by_image.clone();
+        }
     }
 }
 
@@ -300,7 +352,11 @@ impl FromIterator<Arc<NodeSnapshot>> for NodeList {
         let mut list = NodeList::default();
         list.list(nodes.into_iter().map(|node| {
             let ordinal = index.join();
-            index.moved(ordinal, None, node.holdings.as_ref());
+            let held = OnNode {
+                templates: node.holdings.as_ref(),
+                images: Some(&node.images),
+            };
+            index.moved(ordinal, OnNode::default(), held);
             (ordinal, node)
         }));
         list.hold(&index);
@@ -334,7 +390,7 @@ pub struct Ask<'a> {
     beyond: bool,
 }
 
-/// The nodes of a list that hold the bytes of one template.
+/// The nodes of a list that hold the bytes of one template, or the memory of one checkpoint.
 #[derive(Clone, Copy, Debug)]
 pub struct Holders<'a> {
     ordinals: &'a [u32],
@@ -360,16 +416,23 @@ impl Holders<'_> {
     }
 }
 
-/// The index of template holders as the view keeps it: moved by what a node's holdings change.
+/// The index of holders as the view keeps it: moved by what a node's holdings change.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct HolderIndex {
     by_template: ByTemplate,
+    by_image: ByImage,
     next: u32,
     /// Ordinals of nodes that left.
     given_back: Vec<u32>,
 }
 
-type Held = SharedMap<Arc<str>, Holding>;
+/// What one node holds, as it last stated it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct OnNode<'a> {
+    pub(crate) templates: Option<&'a SharedMap<Arc<str>, Holding>>,
+    /// The checkpoints whose memory is decoded, and whether a guest maps it.
+    pub(crate) images: Option<&'a Arc<BTreeMap<ArtifactId, bool>>>,
+}
 
 /// Whether the bytes themselves are on the node, and not the name alone.
 fn is_local(holding: &Holding) -> bool {
@@ -386,36 +449,68 @@ impl HolderIndex {
     }
 
     /// Takes back the ordinal of a node that held `held`.
-    pub(crate) fn leave(&mut self, ordinal: u32, held: Option<&Held>) {
-        self.moved(ordinal, held, None);
+    pub(crate) fn leave(&mut self, ordinal: u32, held: OnNode<'_>) {
+        self.moved(ordinal, held, OnNode::default());
         self.given_back.push(ordinal);
     }
 
-    /// The node `ordinal` held `before` and holds `after`: only the templates whose bytes came or
-    /// went are touched.
-    pub(crate) fn moved(&mut self, ordinal: u32, before: Option<&Held>, after: Option<&Held>) {
-        let none = Held::new();
-        for change in SharedMap::changes(before.unwrap_or(&none), after.unwrap_or(&none)) {
+    /// The node `ordinal` held `before` and holds `after`: only what came or went is touched.
+    pub(crate) fn moved(&mut self, ordinal: u32, before: OnNode<'_>, after: OnNode<'_>) {
+        let none = SharedMap::new();
+        let (was, is) = (
+            before.templates.unwrap_or(&none),
+            after.templates.unwrap_or(&none),
+        );
+        for change in SharedMap::changes(was, is) {
             let (was, is) = (
                 change.before.is_some_and(is_local),
                 change.after.is_some_and(is_local),
             );
-            if was == is {
-                continue;
-            }
-            let mut holders = self.by_template.remove(change.key).unwrap_or_default();
-            let ordinals = Arc::make_mut(&mut holders);
-            match ordinals.binary_search(&ordinal) {
-                Ok(at) if !is => {
-                    ordinals.remove(at);
-                }
-                Err(at) if is => ordinals.insert(at, ordinal),
-                _ => {}
-            }
-            if !holders.is_empty() {
-                self.by_template.insert(Arc::clone(change.key), holders);
+            if was != is {
+                set(&mut self.by_template, change.key, ordinal, is);
             }
         }
+        let same = match (before.images, after.images) {
+            (Some(before), Some(after)) => Arc::ptr_eq(before, after),
+            (before, after) => before.is_none() && after.is_none(),
+        };
+        if same {
+            return;
+        }
+        let holds = |held: OnNode<'_>, image: &ArtifactId| {
+            held.images.is_some_and(|images| images.contains_key(image))
+        };
+        for image in before.images.into_iter().flat_map(|images| images.keys()) {
+            if !holds(after, image) {
+                set(&mut self.by_image, image, ordinal, false);
+            }
+        }
+        for image in after.images.into_iter().flat_map(|images| images.keys()) {
+            if !holds(before, image) {
+                set(&mut self.by_image, image, ordinal, true);
+            }
+        }
+    }
+}
+
+/// Puts `ordinal` among the holders of `key`, or takes it out. A key nobody holds has no entry.
+fn set<K: Ord + Clone>(
+    index: &mut SharedMap<K, Arc<Vec<u32>>>,
+    key: &K,
+    ordinal: u32,
+    holds: bool,
+) {
+    let mut holders = index.remove(key).unwrap_or_default();
+    let ordinals = Arc::make_mut(&mut holders);
+    match ordinals.binary_search(&ordinal) {
+        Ok(at) if !holds => {
+            ordinals.remove(at);
+        }
+        Err(at) if holds => ordinals.insert(at, ordinal),
+        _ => {}
+    }
+    if !holders.is_empty() {
+        index.insert(key.clone(), holders);
     }
 }
 

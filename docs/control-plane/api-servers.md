@@ -69,11 +69,12 @@ nodes register through it, and a cell with no live node has no ready replica.
 | Directory writer | Sends directory changes to the derived state in batches, from a bounded queue that never blocks a request |
 | Stray reaper | Ends create attempts and takes whose caller went away |
 | Refill worker | Builds one warm sandbox for each successful take |
-| Template catalog sync | Reads the catalog whole once, then by changes |
-| Network catalog | Keeps the network-policy metadata of the tenants this replica serves, every second and when a request hints a change |
+| Template catalog sync | Reads the catalog whole once, then by changes when the store names a higher generation ([templates.md](templates.md#the-template-catalog)) |
+| Network catalog | Every second, syncs the network-policy versions of the tenants whose creates named one in the last 60 s, and reads the version of each tenant's `network_ceiling` that it does not know, at most 256 a second. Every start of a tenant pins its ceiling, a resume on the owner node included, so none waits for the store |
+| Toolkits | Reads the toolkit list every 5 s, where it changed |
 | Generation announcements | Subscribes to template generations other replicas announce through Redis |
 | Redis connector | Connects in the background when the replica started without Redis |
-| Boot snapshot keeper | Writes the boot snapshot again every `boot_snapshot_interval_secs` (60) where a policy, a node, a tenant or a tools release changed |
+| Boot snapshot keeper | Writes the boot snapshot again every `boot_snapshot_interval_secs` (60) where a policy, a node, a tenant, a tools release or a known ceiling changed |
 | Reloader | Reloads tenants, credentials and the node table on `SIGHUP` |
 
 ### The node table
@@ -155,7 +156,7 @@ store) stand above 0 while an operator has something to look at.
 | A policy snapshot is replaced only by a strictly higher revision and never expires | Last-known-good holder |
 | The template catalog is read without a copy | Shared records under a read lock |
 | Concurrent owner lookups and template reads of one key make one call | Singleflight |
-| **A create makes no store call** when the catalog or a kept read answers and the network catalog holds every policy reference it names | — |
+| **A create makes no store call** when the replica holds the template, the policy versions and the toolkits it names | Each is held in memory and kept current by a task |
 | A take makes no Redis call | — |
 | Every Redis call has one deadline (`redis.deadline_ms`, 1 ms to 1 s); every store call one (15 s) | — |
 | Placement composition runs on one actor task; node commands use bounded owners | [scheduling.md](scheduling.md) |
@@ -181,12 +182,19 @@ nodes, and one core places 40,000 to 50,000 a second; the view and each channel'
 
 A connect waits at most 1 s, and a node's pre-dial probe 2 s. An answer is at most 8 MiB, a network-policy sync 18 MiB.
 
-**The network policy catalog.** A replica keeps at most 1,024 tenant scopes and 65,536 policy records in all; past either a
-create answers `503 capacity_unavailable`. A loop every second, also woken by hints, syncs at most 4 scopes a pass (hinted
-tenants first), drops the scopes of revoked or unknown tenants, and sends preparation hints to nodes
-(`network-policies:prepare`). A create resolves at most 16 references from the catalog, each validated; a cold miss syncs inside
-the request (pages of 128), at most 8 at once, and past that the create answers `503 capacity_unavailable`. A referenced version
-that is not `active` answers `409 lifecycle_conflict`.
+**The network policy catalog.** Of each tenant whose creates name network policies, a replica holds the state and the content digest of
+the versions they named: at most 256 a tenant and 1,024 tenants, past which what was used longest ago goes. The versions a create names
+that are not held are asked for in one call for all of them (at most 16 references a call), which also brings the changes since the last
+one; a tenant has one such call at a time, at most 8 tenants have one at once, and the others wait. A task syncs, every second, the
+tenants whose policies a create named in the last 60 s and whose last sync is 3 s old, so their creates make no call. A create that finds
+its tenant's last sync older than 5 s reads the changes first, for 1 s at most. While the store does not answer, what is held goes on: an
+active version starts, one known to be retired or revoked is refused, and one that is not held is a retryable refusal. A referenced
+version that is not `active` answers `409 lifecycle_conflict`.
+
+**The toolkit catalog.** A replica holds the cell's toolkits and the hosts a build may fetch from. A task asks the store for the list every
+5 s with the revision held. A create, an export or a build that names a toolkit the replica does not know, or knows as still building,
+waits for a read that began after it, so a toolkit another replica made a moment ago is found; such reads are at least 250 ms apart and
+one serves everybody who waits. The answer of a write this replica makes stands beside the list until a list of that revision is read.
 
 Every internal hop is mutual TLS 1.3 on kept HTTP/2 connections (pinged every 20 s idle, closed after 600 s unused, resumed from a session ticket), so no
 request waits for a handshake ([security/isolation.md](../security/isolation.md#transport-between-processes)). Measured (M-69, shared host): p50 with one request in flight 43 us

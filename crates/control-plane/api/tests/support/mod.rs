@@ -740,6 +740,8 @@ pub enum Script {
     Fail { attempts: Vec<usize>, why: Reason },
     /// What the test makes of the request.
     Answer(Box<Answering>),
+    /// It waits for a node, for as long as its caller does.
+    Wait,
 }
 
 /// How a test answers a request.
@@ -885,6 +887,7 @@ impl Placer for FakePlacer {
                     unnamed: Vec::new(),
                 }),
                 Script::Answer(answer) => answer(&request),
+                Script::Wait => std::future::pending().await,
             };
             let strays = Arc::clone(&self.killed) as Arc<dyn Strays>;
             placed.map(|placed| Delivered::new(placed, Some(strays)))

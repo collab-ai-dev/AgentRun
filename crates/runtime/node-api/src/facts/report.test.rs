@@ -675,6 +675,16 @@ fn more_live_tenants_than_a_fresh_dictionary_holds_is_an_error_and_never_a_part_
     assert_eq!(report.tenants.unwrap().upserts.len(), 65_536);
 }
 
+#[test]
+fn of_more_images_than_a_node_may_state_the_first_are_stated_each_once() {
+    let held = (0..IMAGES + 9).map(|n| (format!("c{n:06}"), n % 2 == 0));
+    // One restored from its image is also one the node sealed.
+    let images = first_images([("c000001".to_owned(), true)].into_iter().chain(held));
+    assert_eq!(images.len(), IMAGES);
+    assert_eq!(images[1], ("c000001".to_owned(), true));
+    assert!(images.is_sorted() && images.last().unwrap().0 == format!("c{:06}", IMAGES - 1));
+}
+
 /// A name of the longest length, another for each `n`, that deflates to nothing smaller in
 /// practice: what a tenant may choose.
 fn longest(n: u64) -> String {

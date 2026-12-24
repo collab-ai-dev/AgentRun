@@ -13,7 +13,7 @@ use agentrun_scheduling::{NodeKey, TicketTerminalReason, WaitTicket, WarmKeyText
 use crate::admin::{AdminLoop, StreamFrame};
 use crate::exec::Slot;
 use crate::net::LostTake;
-use crate::node::NodeTimer;
+use crate::node::{NodeFailure, NodeTimer};
 
 /// A message a replica sends a node over its placement channel, one-way.
 #[derive(Debug)]
@@ -93,6 +93,8 @@ pub enum Fault {
     Drain,
     /// A node leaves for good.
     Leave,
+    /// A node runs, answers its facts, and serves no create.
+    NodeFails(NodeFailure),
     /// A replica crashes.
     ReplicaCrash,
     /// An admin worker crashes.
@@ -101,6 +103,8 @@ pub enum Fault {
     StoreOutage,
     /// The derived state is out.
     DerivedOutage,
+    /// The derived state is out and comes back empty.
+    DerivedLoss,
 }
 
 /// One scheduled happening.

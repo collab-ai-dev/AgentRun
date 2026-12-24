@@ -18,19 +18,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_api::models as public;
+use agentrun_cp_e2b::Startup;
 use agentrun_cp_placement::delivered::Delivered;
 use agentrun_cp_placement::engine::{Born, CreateKind, PlaceRequest, Reason, Unplaceable};
 use agentrun_cp_placement::nodes::NodeList;
-use agentrun_domain::{Budget, ReturnMargin, TemplatePin};
+use agentrun_domain::{BootShape, Budget, MemResize, ReturnMargin, TemplatePin, VcpusResize};
 use agentrun_error::{Condition, PublicCode};
 use agentrun_identity::{ArtifactId, OperationId, SandboxId, TenantId};
 use agentrun_internal_api::models as internal;
-use agentrun_internal_api::path::InternalPath;
 use agentrun_scheduling::{
-    DISK, FailureClass, MEMORY, NATIVE_NETWORK_SLOTS, PlacementConstraints, ResourceMeaning,
-    ResourceVector, RestoreFormat, SANDBOX, TemplateDistance, UnixMs, Unplaced, VCPU,
-    standard_catalog,
+    DISK, FailureClass, MEMORY, NATIVE_NETWORK_SLOTS, ResourceMeaning, ResourceVector, SANDBOX,
+    TemplateDistance, UnixMs, Unplaced, VCPU, VirtRequirement, standard_catalog,
 };
+use agentrun_telemetry::current_request_id;
 
 use crate::answer::same_shape;
 use crate::auth::Auth;
@@ -41,13 +41,16 @@ use crate::convert;
 use crate::error::{ApiError, Result};
 use crate::fence::{self, Asked};
 use crate::metrics::NodeAnswerLabel;
-use crate::nodes::NodeTable;
+use crate::nodes::{NodeTable, kind_of};
 use crate::owner::OwnerResolution;
 use crate::placement::Placer;
 use crate::policy::TenantCaller;
 use crate::profiles::SourceText;
 use crate::quota::{Charged, QuotaGate};
+use crate::targets::{self, Allowed, Memory, Needs};
 use crate::tickets::TicketIssue;
+use crate::times::{CreateStep, CreateTimes, WarmTake};
+use crate::toolkits::Toolkits;
 
 #[path = "wait.rs"]
 mod wait;
@@ -136,16 +139,7 @@ fn bind_mounts(start: &mut Start, request: &public::CreateSandboxRequest) -> Res
     if mounts.is_none() && live_fs.is_none() {
         return Ok(());
     }
-    let mut demand: BTreeMap<String, u32> = BTreeMap::new();
-    for mount in mounts.iter().flatten() {
-        if let Some(provider) = &mount.source.provider {
-            *demand.entry(provider.clone()).or_insert(0) += 1;
-        }
-    }
-    start.constraints.mounts = demand
-        .into_iter()
-        .map(|(provider, count)| agentrun_scheduling::MountDemand { provider, count })
-        .collect();
+    start.needs.mounts = targets::mount_demands(mounts.as_deref().unwrap_or_default());
     match &mut start.start {
         internal::NodeStart::NodeBootConfigured(s) => {
             s.mounts = mounts;
@@ -178,12 +172,12 @@ fn bind_mounts(start: &mut Start, request: &public::CreateSandboxRequest) -> Res
 /// The most toolkit mounts one create names.
 pub const TOOLKIT_MOUNTS_MAX: usize = 8;
 
-/// The toolkit mounts of `asked`, resolved in `catalog` among `tenant`'s toolkits: no toolkit
-/// twice, mount *i* at index *i*.
+/// The toolkit mounts of `asked`, resolved among `tenant`'s `toolkits`: no toolkit twice, mount
+/// *i* at index *i*.
 pub fn toolkit_mounts(
     tenant: TenantId,
     asked: &[public::ToolkitMountRequest],
-    catalog: Option<&internal::StoreToolkitCatalog>,
+    toolkits: &Toolkits,
 ) -> Result<Vec<internal::NodeToolkitMount>> {
     if asked.len() > TOOLKIT_MOUNTS_MAX {
         return Err(invalid(format!(
@@ -198,11 +192,7 @@ pub fn toolkit_mounts(
                 mount.toolkit
             )));
         }
-        let catalog = catalog.ok_or_else(|| {
-            ApiError::refused(PublicCode::Internal, "no toolkit catalog was read")
-        })?;
-        let (stored, digest, size_bytes) =
-            crate::resources::usable_toolkit(catalog, tenant, &mount.toolkit)?;
+        let (stored, digest, size_bytes) = toolkits.usable(tenant, &mount.toolkit)?;
         mounts.push(internal::NodeToolkitMount {
             toolkit: mount.toolkit.clone(),
             digest: digest.to_owned(),
@@ -383,9 +373,8 @@ fn no_time_left() -> ApiError {
 async fn answered_within<T>(share: Duration, read: impl Future<Output = Result<T>>) -> Result<T> {
     match tokio::time::timeout(share, read).await {
         Ok(answer) => answer,
-        Err(_) => Err(ApiError::refused_when(
-            PublicCode::Internal,
-            Condition::RetryableDependency,
+        Err(_) => Err(ApiError::refused(
+            PublicCode::CapacityUnavailable,
             "what the create starts from could not be read in time",
         )),
     }
@@ -463,6 +452,26 @@ fn inline_digest(selection: &public::NetworkPolicySelection) -> Result<Option<St
     Ok(Some(parsed.digest().to_string()))
 }
 
+/// Refuses an environment that a guest would not take, or that no start carries.
+pub(crate) fn check_env(env: &std::collections::HashMap<String, String>) -> Result<()> {
+    agentrun_domain::check_env(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .map_err(|e| invalid(e.to_string()))?;
+    let encoded = serde_json::to_vec(env)
+        .map_err(|error| ApiError::Encode {
+            what: "env",
+            error,
+            location: snafu::location!(),
+        })?
+        .len();
+    if encoded > agentrun_domain::ENV_ENCODED_BYTES_MAX {
+        return Err(invalid(format!(
+            "env: {encoded} bytes as JSON, where escapes count, and at most {}",
+            agentrun_domain::ENV_ENCODED_BYTES_MAX
+        )));
+    }
+    Ok(())
+}
+
 /// Every rule of a create that its request alone decides, before anything is read or charged. A
 /// refusal names the field.
 fn check_request(request: &public::CreateSandboxRequest) -> Result<()> {
@@ -520,21 +529,7 @@ fn check_request(request: &public::CreateSandboxRequest) -> Result<()> {
             .map_err(|e| invalid(e.to_string()))?;
     }
     if let Some(env) = env {
-        agentrun_domain::check_env(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-            .map_err(|e| invalid(e.to_string()))?;
-        let encoded = serde_json::to_vec(env)
-            .map_err(|error| ApiError::Encode {
-                what: "env",
-                error,
-                location: snafu::location!(),
-            })?
-            .len();
-        if encoded > agentrun_domain::ENV_ENCODED_BYTES_MAX {
-            return Err(invalid(format!(
-                "env: {encoded} bytes as JSON, where escapes count, and at most {}",
-                agentrun_domain::ENV_ENCODED_BYTES_MAX
-            )));
-        }
+        check_env(env)?;
     }
     if let Some(ttl) = lifecycle.as_ref().and_then(|l| l.ttl_secs) {
         agentrun_domain::TtlSecs::new(ttl).map_err(|e| invalid(e.to_string()))?;
@@ -603,7 +598,7 @@ struct Start {
     mem_mib: u64,
     disk_mib: u64,
     served_from: public::ServedFrom,
-    constraints: PlacementConstraints,
+    needs: Needs,
     /// The version it starts from; none for a bare name's, which the node resolves.
     template: Option<Arc<internal::StoreTemplateRecord>>,
 }
@@ -670,6 +665,11 @@ impl CreateBoundary {
         self
     }
 
+    /// The templates, policies and toolkits a create reads.
+    pub fn catalog(&self) -> &Arc<Catalog> {
+        &self.catalog
+    }
+
     /// The placement step.
     pub fn placer(&self) -> &Arc<dyn Placer> {
         &self.placer
@@ -681,16 +681,24 @@ impl CreateBoundary {
         caller: &TenantCaller,
         request: public::CreateSandboxRequest,
     ) -> Result<public::Sandbox> {
-        match self
-            .create_as(caller, request, warm::CreateMode::default())
-            .await?
-        {
-            Created::Sandbox(sandbox) => Ok(*sandbox),
-            Created::Stock(_) => Err(ApiError::refused(
+        let mut times = CreateTimes::arrival();
+        let created = self
+            .create_as(caller, request, warm::CreateMode::default(), &mut times)
+            .await;
+        let answer = match created {
+            Ok(Created::Sandbox(sandbox)) => Ok(*sandbox),
+            Ok(Created::Stock(_)) => Err(ApiError::refused(
                 PublicCode::Internal,
                 "a create that builds no stock answered stock",
             )),
-        }
+            Err(error) => Err(error),
+        };
+        times.answered(
+            answer
+                .as_ref()
+                .map(|sandbox| sandbox.served_from.unwrap_or(public::ServedFrom::Template)),
+        );
+        answer
     }
 
     /// [`Self::create`] as `mode` says: an ordinary create (which takes stock first where it can),
@@ -700,6 +708,7 @@ impl CreateBoundary {
         caller: &TenantCaller,
         request: public::CreateSandboxRequest,
         mode: warm::CreateMode,
+        times: &mut CreateTimes,
     ) -> Result<Created> {
         let policy = &caller.policy;
         check_request(&request)?;
@@ -732,6 +741,7 @@ impl CreateBoundary {
                 "restart_application: the template declares no application",
             ));
         }
+        times.enter(CreateStep::Prepare);
         // The start is known, and so is what it needs beyond the cell's wait budget.
         let ceiling = ceiling.saturating_add(wait::start_allowance(&start.start, restart));
         let waited = waited.of(asked.map_or(ceiling, |asked| asked.min(ceiling)));
@@ -786,6 +796,47 @@ impl CreateBoundary {
             replica_period_secs: policy.replica_period_secs,
             env: request.env.clone(),
         };
+        let mut operation = mode.operation.unwrap_or_else(OperationId::new_create);
+        let covering = match &mode.warm {
+            Some(_) => None,
+            None => self.covering_profile(caller.tenant, &request, &start),
+        };
+        times.runs_as(operation);
+        if covering.is_none() {
+            times.take(self.uncovered(caller.tenant));
+        }
+        let plan = covering.as_ref().and_then(|profile| {
+            self.take_plan(
+                caller, &request, &start, profile, &input, &workload, operation,
+            )
+            .map(|plan| (profile, plan))
+        });
+        if let Some((profile, plan)) = &plan {
+            times.enter(CreateStep::Take);
+            match self.take_first(caller, profile, plan, waited.left()).await {
+                warm::TakeEnd::Taken(sandbox, tier) => {
+                    times.take(tier);
+                    return Ok(Created::Sandbox(sandbox));
+                }
+                warm::TakeEnd::NotTaken(why) => times.take(why),
+                // Its node may hold a sandbox of the take, which is looked for by the take's
+                // operation and killed: the create goes on under one of its own, so what it
+                // starts on the same node is never taken for the take's.
+                warm::TakeEnd::Unanswered => {
+                    times.take(WarmTake::Unanswered);
+                    let take = std::mem::replace(&mut operation, OperationId::new_create());
+                    times.runs_as(operation);
+                    tracing::info!(%take, %operation, "a take went unanswered; the create goes on under an operation of its own");
+                }
+                warm::TakeEnd::Forbidden(error) => return Err(error),
+            }
+            times.enter(CreateStep::Prepare);
+            // A take that restarted an application may have used the caller's time.
+            if restart && waited.left() < PLACE_WAIT_MIN {
+                return Err(no_time_left());
+            }
+        }
+        // A create that stock serves needs none of what follows.
         let encoded = serde_json::to_value(&workload)
             .map_err(|error| ApiError::Encode {
                 what: "start",
@@ -804,41 +855,22 @@ impl CreateBoundary {
                 WORKLOAD_MAX_BYTES >> 10
             )));
         }
-        let mut constraints = start.constraints.clone();
-        constraints.virt = crate::policy::virt_of(policy);
-        let constraints = constraints
+        let constraints = start
+            .needs
+            .clone()
+            .constraints(Allowed {
+                virt: crate::policy::virt_of(policy),
+                remote_memory: &workload.remote_memory,
+                // A boot lays its root out of the template's files, whichever way.
+                rootfs: match start.needs.memory {
+                    Some(_) => &workload.rootfs,
+                    None => &[],
+                },
+            })?
             .normalize()
             .map_err(|e| invalid(format!("the placement constraints: {e}")))?;
         let (resources, meanings) = self.resources(&start, network.native)?;
-        let mut operation = mode.operation.unwrap_or_else(OperationId::new_create);
-        let covering = match &mode.warm {
-            Some(_) => None,
-            None => self.covering_profile(caller.tenant, &request, &start),
-        };
-        let plan = covering.as_ref().and_then(|profile| {
-            self.take_plan(
-                caller, &request, &start, profile, &input, &workload, operation,
-            )
-            .map(|plan| (profile, plan))
-        });
-        if let Some((profile, plan)) = &plan {
-            match self.take_first(caller, profile, plan, waited.left()).await {
-                warm::TakeEnd::Taken(sandbox) => return Ok(Created::Sandbox(sandbox)),
-                warm::TakeEnd::NotTaken => {}
-                // Its node may hold a sandbox of the take, which is looked for by the take's
-                // operation and killed: the create goes on under one of its own, so what it
-                // starts on the same node is never taken for the take's.
-                warm::TakeEnd::Unanswered => {
-                    let take = std::mem::replace(&mut operation, OperationId::new_create());
-                    tracing::info!(%take, %operation, "a take went unanswered; the create goes on under an operation of its own");
-                }
-                warm::TakeEnd::Forbidden(error) => return Err(error),
-            }
-            // A take that restarted an application may have used the caller's time.
-            if restart && waited.left() < PLACE_WAIT_MIN {
-                return Err(no_time_left());
-            }
-        }
+        targets::check_nodes(&constraints, &self.nodes.view(), &self.placer.node_facts())?;
         let kind = match &mode.warm {
             Some(spec) => CreateKind::Build {
                 key: agentrun_scheduling::WarmKeyText::parse(&spec.key)
@@ -869,6 +901,13 @@ impl CreateBoundary {
             workload: encoded,
             kind,
         };
+        // Asked again by the placement, which decides. A charge taken for a create it refuses
+        // costs two calls, and counts against the creates beside it until it is given back.
+        times.enter(CreateStep::Quota);
+        if let Err(why) = self.placer.admits(caller.tenant) {
+            times.not_placed(&why);
+            return Err(refusal(&why));
+        }
         let runs_for = place.not_after.0.saturating_sub(self.clock.unix_ms());
         let mut charge = Charged::new(
             Arc::clone(&self.quota),
@@ -879,7 +918,10 @@ impl CreateBoundary {
                 + self.settings.clock_skew_allowance,
             self.quota.acquire(caller.tenant, &caller.policy, 1).await?,
         );
-        let why = match self.placer.place(place, waited.left()).await {
+        times.enter(CreateStep::Place);
+        let placed = self.placer.place(place, waited.left()).await;
+        times.enter(CreateStep::Answer);
+        let why = match placed {
             // Stock is not a public sandbox: its build answers the ID it built.
             Ok(placed) if mode.warm.is_some() => {
                 let stock = self.stock_built(caller.tenant, placed)?;
@@ -890,6 +932,7 @@ impl CreateBoundary {
                 // The build of the stock holds its quota.
                 charge.give_back();
                 let sandbox = self.ready(caller, placed, public::ServedFrom::Warm)?;
+                times.take(WarmTake::Offered);
                 if let Some((profile, plan)) = &plan {
                     self.offer_taken(caller, profile, plan, operation);
                 }
@@ -902,13 +945,22 @@ impl CreateBoundary {
             }
             Err(why) => why,
         };
+        times.not_placed(&why.reason);
         let attempts = self.attempt_ids(caller.tenant, operation, &why);
         if why.leaves_no_sandbox() {
             charge.give_back();
         } else {
             charge.failed(&attempts);
         }
-        tracing::info!(%operation, reason = ?why.reason, attempts = why.attempts.len(), "a create was not placed");
+        // What a node said of it is told here alone: its text may name a path of the host, a
+        // format of the fleet or a provider's address.
+        tracing::info!(
+            %operation,
+            request_id = current_request_id().map(tracing::field::display),
+            reason = ?why.reason,
+            nodes = ?why.attempts,
+            "a create was not placed"
+        );
         Err(refusal(&why.reason).with_sandbox_ids(attempts))
     }
 
@@ -933,6 +985,47 @@ impl CreateBoundary {
         Ok(self.settings.default_network.clone())
     }
 
+    /// What a create of `record` that names no network starts from, where `restore` is the restore
+    /// of a startup checkpoint of it by the name its caller wrote.
+    pub fn startup_of(
+        &self,
+        caller: &TenantCaller,
+        record: &internal::StoreTemplateRecord,
+        restore: &public::CreateSource,
+    ) -> Result<Startup> {
+        if !has_ready_startup(record) {
+            return Ok(Startup::Unprepared);
+        }
+        let shape = guest_shape(&self.network_of(caller.tenant, restore)?)?;
+        let virt = crate::policy::virt_of(&caller.policy);
+        Ok(match self.live_startup(record, &shape, virt) {
+            Ok(_) => Startup::Restorable,
+            Err(NoStartup::Shape { .. }) => Startup::OtherNetwork,
+            Err(NoStartup::Kind(_) | NoStartup::NoNode) => Startup::NoNode,
+            Err(NoStartup::NeverPrepared | NoStartup::NotReady) => Startup::Unprepared,
+        })
+    }
+
+    /// [`pick_startup`], of a checkpoint that a node of the cell restores now. Where no node takes
+    /// creates nothing is known: a restore waits for one as a boot does.
+    fn live_startup(
+        &self,
+        record: &internal::StoreTemplateRecord,
+        shape: &internal::GuestNetworkShape,
+        virt: VirtRequirement,
+    ) -> std::result::Result<
+        (internal::TemplateStartup, internal::ReadyArtifactDescriptor),
+        NoStartup,
+    > {
+        let facts = self.placer.node_facts();
+        let (startup, ready) = pick_startup(record, shape, virt, || facts.clone())?;
+        let asked = Memory::of_ready(&ready).asks(virt);
+        if facts.takes_creates() && !facts.any_placeable(&asked) {
+            return Err(NoStartup::NoNode);
+        }
+        Ok((startup, ready))
+    }
+
     /// The network of a create that names none.
     pub fn default_network(&self) -> &public::NetworkInput {
         &self.settings.default_network
@@ -950,12 +1043,9 @@ impl CreateBoundary {
         if asked.is_empty() && request.exports.is_none() {
             return Ok(());
         }
-        let catalog = if asked.is_empty() {
-            None
-        } else {
-            Some(crate::resources::toolkit_catalog(self.catalog.store()).await?)
-        };
-        let mounts = toolkit_mounts(tenant, asked, catalog.as_ref())?;
+        let ids: Vec<&str> = asked.iter().map(|mount| mount.toolkit.as_str()).collect();
+        let toolkits = self.catalog.toolkits().with(tenant, &ids).await?;
+        let mounts = toolkit_mounts(tenant, asked, &toolkits)?;
         check_start_paths(&mounts, request)?;
         let mounts = (!mounts.is_empty()).then_some(mounts);
         let export_path = request.exports.clone();
@@ -1016,7 +1106,8 @@ impl CreateBoundary {
                             mem_mib: self.settings.default_mem_mib,
                             disk_mib: self.settings.default_disk_mib,
                             served_from: public::ServedFrom::Snapshot,
-                            constraints: PlacementConstraints::default(),
+                            // The node resolves the checkpoint, so nothing is known of it here.
+                            needs: Needs::default(),
                             template: None,
                         })
                     }
@@ -1042,21 +1133,7 @@ impl CreateBoundary {
         snapshot: &str,
         pin: TemplatePin,
     ) -> Result<Start> {
-        let record: internal::InternalArtifactRecord = self
-            .catalog
-            .store()
-            .find(
-                &InternalPath::new("/internal/v1/artifacts")
-                    .segment(snapshot)
-                    .query("reader", caller.tenant),
-            )
-            .await?
-            .ok_or_else(|| {
-                ApiError::refused(
-                    PublicCode::NotFound,
-                    "the snapshot is not the caller's to read",
-                )
-            })?;
+        let record = self.catalog.snapshot(caller.tenant, snapshot).await?;
         if record.kind != internal::ArtifactKind::Snapshot || record.recovery.is_some() {
             return Err(ApiError::refused(
                 PublicCode::NotFound,
@@ -1066,11 +1143,23 @@ impl CreateBoundary {
         let ready = convert::ready_descriptor(&record).ok_or_else(|| {
             ApiError::refused(PublicCode::SnapshotNotReady, "the snapshot is not ready")
         })?;
+        // A restored guest has the size it was captured with, whatever the replica's defaults are:
+        // a record that does not state it charges and places the wrong sandbox.
+        let (Some(vcpus), Some(mem_mib), Some(disk_mib)) =
+            (record.vcpus, record.mem_mib, record.disk_mib)
+        else {
+            tracing::error!(%snapshot, "a ready snapshot's record does not state its size");
+            return Err(ApiError::refused(
+                PublicCode::SnapshotNotRestorable,
+                "the snapshot's record does not state its size",
+            ));
+        };
+        let memory = Memory::of_ready(&ready);
         let source = internal::AuthorizedArtifactDescriptor {
             kind: internal::AuthorizedArtifactKind::Ready,
             sealed: None,
             committed: None,
-            ready: Some(ready),
+            ready: Some(ready.clone()),
             held: None,
         };
         let mut registered_template = None;
@@ -1107,13 +1196,18 @@ impl CreateBoundary {
         };
         Ok(Start {
             start,
-            vcpus: record.vcpus.unwrap_or(self.settings.default_vcpus),
-            mem_mib: record.mem_mib.unwrap_or(self.settings.default_mem_mib),
-            disk_mib: record.disk_mib.unwrap_or(self.settings.default_disk_mib),
+            vcpus,
+            mem_mib,
+            disk_mib,
             served_from: public::ServedFrom::Snapshot,
-            constraints: PlacementConstraints {
-                cpu_template: record.cpu_template.clone(),
-                ..PlacementConstraints::default()
+            needs: Needs {
+                template: registered_template
+                    .as_deref()
+                    .map(artifact_of)
+                    .transpose()?,
+                origin: targets::one_origin(Some(&ready), registered_template.as_deref())?,
+                memory: Some(memory),
+                ..Needs::default()
             },
             template: registered_template,
         })
@@ -1129,26 +1223,16 @@ impl CreateBoundary {
         wanted: &public::NetworkInput,
         pin: &agentrun_domain::RegisteredPin,
     ) -> Result<Start> {
-        let shape = internal::GuestNetworkShape {
-            egress_mode: same_shape("egress mode", &wanted.egress_mode)?,
-            adapter_profile_version: wanted.adapter_profile_version,
-        };
+        let shape = guest_shape(wanted)?;
         let record = self.startup_version(caller.tenant, pin).await?;
-        let view = self.nodes.view();
-        let nodes: Vec<&crate::nodes::NodeEntry> = view.nodes().map(|n| &**n).collect();
-        let (startup, ready) = pick_startup(&record, &shape, &nodes)?;
-        let artifact = ArtifactId::parse(&record.artifact_id).map_err(|e| {
-            ApiError::refused(PublicCode::Internal, format!("a template's artifact: {e}"))
-        })?;
-        let constraints = PlacementConstraints {
-            registered_template: Some(artifact),
-            origin: Some(record.origin.clone()),
-            cpu_template: Some(startup.class.cpu_template.clone()),
-            restore_format: Some(RestoreFormat {
-                family: startup.class.restore_format.family.clone(),
-                revision: startup.class.restore_format.revision,
-            }),
-            ..PlacementConstraints::default()
+        let virt = crate::policy::virt_of(&caller.policy);
+        let (startup, ready) = pick_startup(&record, &shape, virt, || self.placer.node_facts())
+            .map_err(|none| none.refusal(&record))?;
+        let needs = Needs {
+            template: Some(artifact_of(&record)?),
+            origin: targets::one_origin(Some(&ready), Some(&record))?,
+            memory: Some(Memory::of_ready(&ready)),
+            ..Needs::default()
         };
         Ok(Start {
             start: internal::NodeStart::NodeRestoreStartupRegistered(
@@ -1174,14 +1258,13 @@ impl CreateBoundary {
             mem_mib: startup.mem_mib,
             disk_mib: record.virtual_size.div_ceil(MIB).max(1),
             served_from: public::ServedFrom::Snapshot,
-            constraints,
+            needs,
             template: Some(record),
         })
     }
 
     /// The version a startup restore of `pin` takes: the version it names, else the highest
-    /// version with a ready startup checkpoint `reader` may read. The latest version is read
-    /// first, from the catalog; only where it has no ready checkpoint are the others listed.
+    /// version with a ready startup checkpoint `reader` may read.
     async fn startup_version(
         &self,
         reader: TenantId,
@@ -1193,45 +1276,17 @@ impl CreateBoundary {
                 format!("no startup checkpoint of {pin} is ready"),
             )
         };
-        let latest = self.catalog.template(reader, pin).await?;
-        if has_ready_startup(&latest) {
-            return Ok(latest);
-        }
-        let agentrun_domain::RegisteredPin::Latest(name) = pin else {
-            return Err(not_ready());
+        let record = match pin {
+            agentrun_domain::RegisteredPin::Latest(name) => {
+                self.catalog.prepared(reader, name).await
+            }
+            agentrun_domain::RegisteredPin::Version(_) => self.catalog.template(reader, pin).await,
         };
-        let mut best: Option<internal::StoreTemplateRecord> = None;
-        let mut after: Option<String> = None;
-        for _ in 0..VERSION_PAGES_MAX {
-            let mut path = InternalPath::new("/internal/v1/templates")
-                .segment(name.tenant())
-                .segment(name.name())
-                .fixed("versions")
-                .query("reader", reader)
-                .query("limit", VERSION_PAGE);
-            if let Some(after) = &after {
-                path = path.query("after", after);
-            }
-            let page: internal::StoreTemplatePage = self
-                .catalog
-                .store()
-                .find(&path)
-                .await?
-                .ok_or_else(not_ready)?;
-            for version in page.templates {
-                if version.version < latest.version
-                    && has_ready_startup(&version)
-                    && best.as_ref().is_none_or(|b| b.version < version.version)
-                {
-                    best = Some(version);
-                }
-            }
-            match page.next {
-                Some(next) => after = Some(next),
-                None => break,
-            }
+        match record {
+            Ok(record) if has_ready_startup(&record) => Ok(record),
+            Err(error) if !crate::catalog::is_unprepared(&error) => Err(error),
+            _ => Err(not_ready()),
         }
-        best.map(Arc::new).ok_or_else(not_ready)
     }
 
     async fn boot(&self, caller: &TenantCaller, boot: &public::BootSource) -> Result<Start> {
@@ -1264,9 +1319,6 @@ impl CreateBoundary {
         };
         let mem_resize: Option<internal::MemResize> = match &boot.mem_resize {
             Some(resize) => {
-                if resize.max_mib < mem_mib {
-                    return Err(invalid("mem_resize.max_mib is below mem_mib"));
-                }
                 if resize.max_mib > policy.sandbox_mem_mib_max {
                     return Err(invalid(format!(
                         "mem_resize.max_mib is above the tenant's {} MiB",
@@ -1277,6 +1329,14 @@ impl CreateBoundary {
             }
             None => None,
         };
+        // The node checks the same shape, after the create was charged and placed.
+        agentrun_domain::Size::new(vcpus, mem_mib)
+            .and_then(|size| {
+                let vcpus = vcpus_max.map(VcpusResize::new).transpose()?;
+                let memory = boot.mem_resize.as_ref().map(MemResize::try_from);
+                BootShape::at_create(size, vcpus, memory.transpose()?)
+            })
+            .map_err(|e| invalid(e.to_string()))?;
         match pin {
             TemplatePin::Local(name) => Ok(Start {
                 start: internal::NodeStart::NodeBootConfigured(internal::NodeBootConfigured {
@@ -1295,7 +1355,7 @@ impl CreateBoundary {
                 mem_mib,
                 disk_mib: self.settings.default_disk_mib,
                 served_from: public::ServedFrom::Template,
-                constraints: PlacementConstraints::default(),
+                needs: Needs::default(),
                 template: None,
             }),
             registered => {
@@ -1308,13 +1368,14 @@ impl CreateBoundary {
                         "a version whose checkpoint carries its source's memory does not boot",
                     ));
                 }
-                let artifact = ArtifactId::parse(&record.artifact_id).map_err(|e| {
-                    ApiError::refused(PublicCode::Internal, format!("a template's artifact: {e}"))
-                })?;
-                let constraints = PlacementConstraints {
-                    registered_template: Some(artifact),
-                    origin: Some(record.origin.clone()),
-                    ..PlacementConstraints::default()
+                let needs = Needs {
+                    template: Some(artifact_of(&record)?),
+                    origin: targets::one_origin(None, Some(&record))?,
+                    agent_wire_major: record
+                        .tools
+                        .as_ref()
+                        .and_then(|tools| targets::wire_major(&tools.image.agent_wire)),
+                    ..Needs::default()
                 };
                 Ok(Start {
                     start: internal::NodeStart::NodeBootRegistered(internal::NodeBootRegistered {
@@ -1334,7 +1395,7 @@ impl CreateBoundary {
                     mem_mib,
                     disk_mib: record.virtual_size.div_ceil(MIB).max(1),
                     served_from: public::ServedFrom::Template,
-                    constraints,
+                    needs,
                     template: Some(record),
                 })
             }
@@ -1382,9 +1443,10 @@ impl CreateBoundary {
         let network = self
             .network(caller.tenant, policy, &self.settings.default_network)
             .await?;
-        // Nobody waits for a build: it has what any boot of the template may take.
-        let budget = Duration::from_secs(self.settings.wait_ceiling_secs)
-            .saturating_add(wait::readiness_time(record.start.as_ref()));
+        let budget = wait::build_time(
+            Duration::from_secs(self.settings.wait_ceiling_secs),
+            record.start.as_ref(),
+        );
         let view = self.nodes.view();
         let nodes: Vec<&crate::nodes::NodeEntry> = view.nodes().map(|n| &**n).collect();
         let facts = self.placer.node_facts();
@@ -1597,55 +1659,6 @@ impl CreateBoundary {
         })
     }
 
-    /// The pin of one active version of `tenant`'s network policy.
-    async fn pin(
-        &self,
-        tenant: TenantId,
-        reference: &public::NetworkPolicyReference,
-    ) -> Result<internal::NetworkPolicyPin> {
-        let metadata = self
-            .catalog
-            .policy_version(tenant, &reference.policy_id, &reference.version)
-            .await?;
-        if metadata.state != internal::NetworkPolicyVersionState::Active {
-            return Err(ApiError::refused(
-                PublicCode::LifecycleConflict,
-                format!(
-                    "the network policy {}@{} is not active",
-                    reference.policy_id, reference.version
-                ),
-            ));
-        }
-        Ok(internal::NetworkPolicyPin {
-            reference: internal::NetworkPolicyReference {
-                policy_id: reference.policy_id.clone(),
-                version: reference.version.clone(),
-            },
-            content_digest: metadata.content_digest.clone(),
-        })
-    }
-
-    /// The tenant's ceiling, pinned; none where its policy names none.
-    async fn ceiling(
-        &self,
-        tenant: TenantId,
-        policy: &internal::TenantPolicy,
-    ) -> Result<Option<internal::NetworkPolicyPin>> {
-        match &policy.network_ceiling {
-            Some(reference) => Ok(Some(
-                self.pin(
-                    tenant,
-                    &public::NetworkPolicyReference {
-                        policy_id: reference.policy_id.clone(),
-                        version: reference.version.clone(),
-                    },
-                )
-                .await?,
-            )),
-            None => Ok(None),
-        }
-    }
-
     /// The tenant's current network authority a node holds its runs to: the mandatory epoch
     /// (the tenant's credential epoch, which never moves backwards) and its ceiling, pinned.
     pub async fn network_authority(
@@ -1653,9 +1666,10 @@ impl CreateBoundary {
         tenant: TenantId,
         policy: &internal::TenantPolicy,
     ) -> Result<internal::NodeNetworkAuthority> {
+        let named = policy.network_ceiling.as_slice();
         Ok(internal::NodeNetworkAuthority {
             mandatory_epoch: policy.auth_epoch,
-            ceiling: self.ceiling(tenant, policy).await?,
+            ceiling: self.catalog.policies().pins(tenant, named).await?.pop(),
         })
     }
 
@@ -1697,23 +1711,26 @@ impl CreateBoundary {
         Option<internal::NetworkPolicyDocument>,
     )> {
         check_references(selection)?;
-        let pin =
-            async |reference: &public::NetworkPolicyReference| self.pin(tenant, reference).await;
-        let mut restrictions = Vec::with_capacity(selection.restrictions.len());
-        for reference in &selection.restrictions {
-            restrictions.push(pin(reference).await?);
-        }
-        let grants = match &selection.grants {
-            Some(grants) => {
-                let mut pins = Vec::with_capacity(grants.len());
-                for reference in grants {
-                    pins.push(pin(reference).await?);
-                }
-                Some(pins)
-            }
-            None => None,
-        };
-        let ceiling = self.ceiling(tenant, policy).await?;
+        let grants = selection.grants.as_deref();
+        let named: Vec<internal::NetworkPolicyReference> = selection
+            .restrictions
+            .iter()
+            .chain(grants.unwrap_or_default())
+            .map(|named| internal::NetworkPolicyReference {
+                policy_id: named.policy_id.clone(),
+                version: named.version.clone(),
+            })
+            .chain(policy.network_ceiling.clone())
+            .collect();
+        let mut pins = self
+            .catalog
+            .policies()
+            .pins(tenant, &named)
+            .await?
+            .into_iter();
+        let restrictions: Vec<_> = pins.by_ref().take(selection.restrictions.len()).collect();
+        let grants = grants.map(|named| pins.by_ref().take(named.len()).collect::<Vec<_>>());
+        let ceiling = pins.next();
         let inline: Option<internal::NetworkPolicyDocument> = selection
             .inline
             .as_ref()
@@ -2042,10 +2059,6 @@ fn nearest_build_node<'a>(
         })
 }
 
-/// A page of versions a startup restore lists, and the most pages it reads.
-const VERSION_PAGE: u32 = 100;
-const VERSION_PAGES_MAX: usize = 64;
-
 /// The ready descriptor of a startup checkpoint of `record`, where its artifact is ready.
 fn ready_startup(
     record: &internal::StoreTemplateRecord,
@@ -2075,60 +2088,138 @@ pub fn has_ready_startup(record: &internal::StoreTemplateRecord) -> bool {
         .any(|s| ready_startup(record, s).is_some())
 }
 
-/// Whether `node` restores a checkpoint of `class`: it presents the class's CPU template and
-/// reads its restore format's family at the same or a newer revision.
-pub fn restores_class(node: &crate::nodes::NodeEntry, class: &internal::NodeClass) -> bool {
-    node.restore_format
-        .as_ref()
-        .is_some_and(|(family, revision)| {
-            *family == class.restore_format.family && *revision >= class.restore_format.revision
-        })
-        && node.cpu_templates.contains(&class.cpu_template)
+/// Why no startup checkpoint of a version serves a create.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NoStartup {
+    /// The version has none.
+    NeverPrepared,
+    /// None of its checkpoints is ready.
+    NotReady,
+    /// The ready ones are of other guest network shapes than this.
+    Shape {
+        /// The one the create asks for.
+        asked: internal::GuestNetworkShape,
+        /// One the version is prepared for.
+        prepared: internal::GuestNetworkShape,
+    },
+    /// Those of the create's shape are of another kind of node than this, the tenant's.
+    Kind(VirtRequirement),
+    /// No live node of the cell restores any of them.
+    NoNode,
 }
 
-/// Of `record`'s ready startup checkpoints under `shape`, the one whose class the most of
-/// `nodes` restore, the newest among equals; `snapshot_not_ready` where none is ready under the
-/// shape, `snapshot_not_restorable` where no node restores any.
+impl NoStartup {
+    /// The refusal of a startup restore of `record`.
+    fn refusal(self, record: &internal::StoreTemplateRecord) -> ApiError {
+        let version = format!("{}/{}@{}", record.owner, record.name, record.version);
+        match self {
+            NoStartup::NeverPrepared => ApiError::refused(
+                PublicCode::SnapshotNotReady,
+                format!("{version} has no startup checkpoint: prepare one"),
+            ),
+            NoStartup::NotReady => ApiError::refused(
+                PublicCode::SnapshotNotReady,
+                format!("no startup checkpoint of {version} is ready"),
+            ),
+            // A build runs under the cell's default network, so preparing another helps nobody.
+            NoStartup::Shape { asked, prepared } => {
+                let text = |shape: internal::GuestNetworkShape| {
+                    format!("{}/{}", shape.egress_mode, shape.adapter_profile_version)
+                };
+                unsupported(format!(
+                    "a startup checkpoint restores under the guest network it was built with, for {version} {} (egress mode/adapter profile), and the create asks for {}",
+                    text(prepared),
+                    text(asked),
+                ))
+            }
+            NoStartup::Kind(virt) => ApiError::refused(
+                PublicCode::SnapshotNotReady,
+                format!(
+                    "no startup checkpoint of {version} is of a {} node: prepare one there",
+                    virt.as_str()
+                ),
+            ),
+            NoStartup::NoNode => ApiError::refused(
+                PublicCode::SnapshotNotRestorable,
+                format!("no live node of the cell restores a startup checkpoint of {version}"),
+            ),
+        }
+    }
+}
+
+/// The startup checkpoint of `record` that a create under `shape` of a tenant bound to `virt`
+/// restores.
+///
+/// Of the ready ones of the shape and the kind, one alone is taken as it is: whether a node
+/// restores it is asked of a create that takes no stock. Of several it is the one that the most
+/// nodes restore, of those that take creates now; of equals the one that became ready last, then
+/// the one built last, then the lower ID, so every replica takes the same.
 pub fn pick_startup(
     record: &internal::StoreTemplateRecord,
     shape: &internal::GuestNetworkShape,
-    nodes: &[&crate::nodes::NodeEntry],
-) -> Result<(internal::TemplateStartup, internal::ReadyArtifactDescriptor)> {
-    let mut best: Option<(
-        usize,
-        i64,
-        &internal::TemplateStartup,
-        internal::ReadyArtifactDescriptor,
-    )> = None;
-    for startup in record.startups.iter().filter(|s| s.network == *shape) {
-        let Some(ready) = ready_startup(record, startup) else {
-            continue;
-        };
-        let count = nodes
-            .iter()
-            .filter(|node| restores_class(node, &startup.class))
-            .count();
-        if best
-            .as_ref()
-            .is_none_or(|(c, at, ..)| (count, startup.built_at) > (*c, *at))
-        {
-            best = Some((count, startup.built_at, startup, ready));
+    virt: VirtRequirement,
+    facts: impl FnOnce() -> NodeList,
+) -> std::result::Result<(internal::TemplateStartup, internal::ReadyArtifactDescriptor), NoStartup>
+{
+    let ready: Vec<_> = record
+        .startups
+        .iter()
+        .filter_map(|startup| Some((startup, ready_startup(record, startup)?)))
+        .collect();
+    let Some((prepared, _)) = ready.first() else {
+        return Err(match record.startups.is_empty() {
+            true => NoStartup::NeverPrepared,
+            false => NoStartup::NotReady,
+        });
+    };
+    let prepared = prepared.network.clone();
+    let mut left = ready;
+    left.retain(|(startup, _)| startup.network == *shape);
+    if left.is_empty() {
+        return Err(NoStartup::Shape {
+            asked: shape.clone(),
+            prepared,
+        });
+    }
+    left.retain(|(startup, _)| {
+        kind_of(startup.class.restore_format.virt).is_none_or(|kind| virt.admits(kind))
+    });
+    let mut nodes = match left.len() {
+        0 => return Err(NoStartup::Kind(virt)),
+        1 => vec![1],
+        _ => {
+            let restores: Vec<_> = left
+                .iter()
+                .map(|(_, ready)| Memory::of_ready(ready).asks(virt))
+                .collect();
+            facts().placeable(&restores)
         }
     }
-    match best {
-        None => Err(ApiError::refused(
-            PublicCode::SnapshotNotReady,
-            format!(
-                "no startup checkpoint of {}/{}@{} is ready under the create's network",
-                record.owner, record.name, record.version
-            ),
-        )),
-        Some((0, ..)) => Err(ApiError::refused(
-            PublicCode::SnapshotNotRestorable,
-            "no node of this cell restores a startup checkpoint of the version",
-        )),
-        Some((_, _, startup, ready)) => Ok((startup.clone(), ready)),
-    }
+    .into_iter();
+    left.into_iter()
+        .filter_map(|(startup, ready)| Some((nodes.next()?, startup, ready)))
+        .filter(|(nodes, ..)| *nodes > 0)
+        .max_by(|(a_nodes, a, a_ready), (b_nodes, b, b_ready)| {
+            (a_nodes, a_ready.ready_revision, a.built_at)
+                .cmp(&(b_nodes, b_ready.ready_revision, b.built_at))
+                .then_with(|| b.artifact_id.cmp(&a.artifact_id))
+        })
+        .map(|(_, startup, ready)| (startup.clone(), ready))
+        .ok_or(NoStartup::NoNode)
+}
+
+/// The guest network shape of `network`: what a checkpoint built under it restores under.
+fn guest_shape(network: &public::NetworkInput) -> Result<internal::GuestNetworkShape> {
+    Ok(internal::GuestNetworkShape {
+        egress_mode: same_shape("egress mode", &network.egress_mode)?,
+        adapter_profile_version: network.adapter_profile_version,
+    })
+}
+
+/// The artifact of a template version.
+fn artifact_of(record: &internal::StoreTemplateRecord) -> Result<ArtifactId> {
+    ArtifactId::parse(&record.artifact_id)
+        .map_err(|e| ApiError::refused(PublicCode::Internal, format!("a template's artifact: {e}")))
 }
 
 /// The registered template reference a node starts from.
@@ -2153,7 +2244,8 @@ pub fn registered_ref(record: &internal::StoreTemplateRecord) -> internal::Regis
     }
 }
 
-/// The public refusal of a create the placement step did not place.
+/// The public refusal of a create the placement step did not place: one fixed text per reason,
+/// never one that a node wrote.
 pub fn refusal(why: &Reason) -> ApiError {
     match why {
         Reason::QueueFull => ApiError::refused_when(
@@ -2181,12 +2273,11 @@ pub fn refusal(why: &Reason) -> ApiError {
             "the guest did not become ready",
         ),
         Reason::Unsupported => unsupported("no node of this cell can ever take the create"),
-        Reason::Rejected { code, detail } if detail.is_empty() => {
-            invalid(format!("the create was refused: {code}"))
-        }
-        Reason::Rejected { code, detail } => {
-            invalid(format!("the create was refused: {code}: {detail}"))
-        }
+        // A field of the caller's that is wrong is refused by its name before the placement, so
+        // this one is between the API server and a node.
+        Reason::Rejected { .. } => invalid(
+            "the cell refused the create as invalid; the reason is in its log under the request ID",
+        ),
         other => ApiError::answer(other.public_answer(), describe(other)),
     }
 }

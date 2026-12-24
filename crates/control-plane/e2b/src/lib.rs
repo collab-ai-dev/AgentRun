@@ -36,10 +36,10 @@ pub mod wire;
 // The generated code names its models `crate::models`.
 use wire::models;
 
-pub use auth::{E2bKey, KeyEntry, KeyRing};
+pub use auth::{E2bKey, KEYS_PER_TENANT_MAX};
 pub use backend::{
     Caller, FacadeBackend, NativeListQuery, PauseOutcome, RateDecision, RateGroup, RateHeaders,
-    RateVerdict, ResolvedTemplate,
+    RateVerdict, ResolvedTemplate, Startup,
 };
 pub use config::{FacadeConfig, PathPrefix, SdkDomain, WaitPolicy};
 pub use error::{E2bAnswer, FacadeError, NativeError, Result};

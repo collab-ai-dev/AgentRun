@@ -188,7 +188,7 @@ pub fn internal_error(error: &ApiError) -> Response {
         } => (*code, message.clone(), *retryable, *retry_after),
         other => {
             let answer = other.public_answer(OperationKind::Other);
-            if answer.code == PublicCode::Internal || other.is_unreachable() {
+            if crate::answer::is_failure(other, answer) {
                 tracing::warn!(error = ?other, "an internal route failed");
             }
             (

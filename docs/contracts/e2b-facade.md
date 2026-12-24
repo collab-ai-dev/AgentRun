@@ -45,7 +45,7 @@ per-tenant rate limit, on served routes only.
 |---|---|
 | Header | `X-API-Key` (the SDK sends `X-API-KEY`; header names are case insensitive) |
 | Key format | `e2b_` followed by 64 lower-case hexadecimal digits |
-| Key to tenant | One key per tenant, from the tenant's `e2b_key_file`. The facade compares the presented key against every configured key in constant time. A key authorizes exactly what the tenant's bearer token authorizes, under the same credential epoch. |
+| Key to tenant | 1 to 4 keys per tenant, one a line of the tenant's `e2b_key_file`, so that a new key works before the old one is withdrawn ([the steps](../operations/runbooks.md#rotate-a-credential)). A key is looked up by its SHA-256 digest beside every other credential of the process, whatever their number. It authorizes what the tenant's bearer token does, under the same credential epoch, on the facade's routes alone: a bearer opens none of them, and a key none of `/v1`. |
 | Reload | Keys load at start and on `SIGHUP`. A duplicate key, or a key equal to any other identity's token, refuses the load. |
 | Stale epoch or revoked tenant | `403` |
 
@@ -62,7 +62,7 @@ mutation it makes.
 | `GET /sandboxes/{id}` | — | `200 SandboxDetail` | `sandboxes.get`; `tickets.issue` | Read; a fresh ticket on every call |
 | `DELETE /sandboxes/{id}` | — | `204` | `sandboxes.kill` | A second kill answers `404` |
 | `POST /sandboxes/{id}/pause` | Empty, or `{"memory": bool}` | `204` | `sandboxes.pause` with `memory` false mapped to a filesystem-only pause. An archived pause that answers `202` is polled up to 50 s, then `503`. | Each pause is its own. A second pause of a sandbox its node holds paused answers `204` (the native pause answers the record); of an archived sandbox, the native `explicit_resume_required` answers `409`, which the SDK reads as success. |
-| `POST /sandboxes/{id}/connect` | `{"timeout": u32}`, required | `200` if it was running, `201` if it was resumed; `Sandbox` with a fresh ticket | `sandboxes.get`. If pausing or archiving: poll with a backoff from 50 ms to 1 s for up to 50 s, then `503 owner_unavailable`. If paused: `sandboxes.resume`. If restoring: join it with `sandboxes.resume`. Then [extend](#connect-extend). | Safe to repeat: extend never shortens |
+| `POST /sandboxes/{id}/connect` | `{"timeout": u32}`, required | `200` if it was running, `201` if it was resumed; `Sandbox` with a fresh ticket | `sandboxes.get`. If pausing or archiving: poll with a backoff from 50 ms to 1 s for up to 50 s, then `503 owner_unavailable`. If paused: `sandboxes.resume`. If restoring: join it with `sandboxes.resume`. A resume that outlasts the same 50 s answers `503 owner_unavailable` and goes on; the next connect joins it. Then [extend](#connect-extend). | Safe to repeat: extend never shortens |
 | `POST /sandboxes/{id}/timeout` | `{"timeout": u32}`, 0 refused | `204` | `sandboxes.get` (a paused sandbox answers `404` "is paused"); `sandboxes.patch` of the lifecycle `ttl_secs` where it differs; `sandboxes.touch` | Moves the deadline to now plus `timeout`, sooner or later |
 | `GET /sandboxes/{id}/metrics` | Query `start`, `end` (must parse as integers; ignored); any other parameter `400` | `200 [SandboxMetric]`, always one element | `sandboxes.usage`, which the owner node reads from the guest daemon's metrics | Read |
 
@@ -90,8 +90,9 @@ list, `GET /sandboxes/metrics`, logs, refreshes, `POST /sandboxes/{id}/resume`, 
 | any unknown field | `400` |
 
 The template version must run the SDK daemon (`start.envd: true`); otherwise `400` naming envd.
-The start is a restore where any startup checkpoint of the version is ready on at least one node,
-otherwise a boot. A failed restore never falls back to a boot.
+The start is a restore where a startup checkpoint of the version is ready under the cell's default guest network and a node that takes
+creates restores it, else a boot; `agentrun_e2b_starts_total{from}` counts each and why it was a boot. A failed restore never falls back to
+a boot.
 
 `Sandbox` answer: `templateID` (the template version's artifact ID), `sandboxID`, `alias` (the
 `templateID` as sent), `clientID` `""`, `envdVersion` (the daemon release the version pins),
@@ -270,7 +271,7 @@ The facade shares the native rate groups ([control-plane/api-servers.md](../cont
 |---|---|
 | `e2b.path_prefix` | `/` plus lower-case segments; not under `v1`, `internal`, `healthz` or `readyz` |
 | `e2b.sdk_domain` | A lower-case DNS name; also set on the public ingress |
-| `[[tenants]] e2b_key_file` | Only where `[e2b]` is configured |
+| `[[tenants]] e2b_key_file` | Only where `[e2b]` is configured; 1 to 4 keys, one a line |
 
 ## Limits
 

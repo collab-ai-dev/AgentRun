@@ -12,7 +12,7 @@ use std::time::Duration;
 use agentrun_api::models as public;
 use agentrun_cp_placement::planner::Children;
 use agentrun_domain::IdempotencyKey;
-use agentrun_error::{Condition, PublicCode};
+use agentrun_error::PublicCode;
 use agentrun_identity::{DigestRoute, NodeId, OperationId, SandboxId, TenantId};
 use agentrun_internal_api::models as internal;
 use agentrun_internal_api::path::InternalPath;
@@ -32,7 +32,7 @@ use crate::error::{ApiError, Result};
 pub use crate::list::ListQuery;
 use crate::list::Lister;
 use crate::nodes::{self, NodeAnswer, NodeClient, NodeEntry, NodeTable};
-use crate::owner::{OwnerResolution, Resolved, Tried};
+use crate::owner::{OwnerResolution, Resolved, Tried, restoring};
 use crate::policy::{PolicyHolder, TenantCaller};
 use crate::quota::{Charge, QuotaGate};
 use crate::store::{StoreClient, encode};
@@ -415,9 +415,8 @@ impl ApiService {
     /// from a file that is too old: a revoked tenant would gain by it.
     fn vouched_for(&self) -> Result<()> {
         match &self.policies {
-            Some(policies) if policies.is_expired() => Err(ApiError::refused_when(
-                PublicCode::Internal,
-                Condition::RetryableDependency,
+            Some(policies) if policies.is_expired() => Err(ApiError::refused(
+                PublicCode::CapacityUnavailable,
                 "the replica started from an old boot snapshot and waits for the control store",
             )),
             _ => Ok(()),
@@ -502,13 +501,15 @@ impl ApiService {
         self.create.create(caller, request).await
     }
 
-    /// Reads a sandbox's record: the owner's, with its data plane, or the archived one.
+    /// Reads a sandbox's record: the owner's, with its data plane, the archived one, or the one of
+    /// a sandbox whose restore is pending.
     pub async fn get(&self, caller: &TenantCaller, sandbox: SandboxId) -> Result<public::Sandbox> {
         match self.locate(caller, sandbox).await? {
             Resolved::Node { node, record } => {
                 convert::record(&record, Some(&node.data_plane_address))
             }
             Resolved::Archived(anchor) => convert::archived(&anchor),
+            Resolved::Restoring(anchor) => convert::restoring(&anchor),
         }
     }
 
@@ -528,6 +529,7 @@ impl ApiService {
         match self.locate(caller, sandbox).await? {
             Resolved::Node { node, record } => Ok((node, record)),
             Resolved::Archived(_) => Err(explicit_resume()),
+            Resolved::Restoring(_) => Err(restoring()),
         }
     }
 
@@ -570,6 +572,7 @@ impl ApiService {
                 Ok(Sent::Node(node, reply))
             }
             Resolved::Archived(anchor) => Ok(Sent::Archived(anchor)),
+            Resolved::Restoring(_) => Err(restoring()),
         }
     }
 
@@ -845,9 +848,35 @@ impl ApiService {
     }
 
     /// Resumes a paused sandbox on its owner node; a running one answers its record. An archived
-    /// sandbox's resume restores it on a placed node, which this cell does not offer yet: it
-    /// answers a retryable refusal.
+    /// sandbox is restored on a placed node, and one whose restore is pending is waited for: the
+    /// caller hears what became of it, whoever began it.
+    ///
+    /// The resume goes on where its caller leaves: a restore whose anchor is written is confirmed
+    /// or reverted by whoever sent it, and by the admin worker's settler only where that one died.
     pub async fn resume(
+        self: &Arc<Self>,
+        caller: &TenantCaller,
+        sandbox: SandboxId,
+        request: public::ResumeRequest,
+        key: &IdempotencyKey,
+    ) -> Result<Reply<public::Sandbox>> {
+        let (service, caller, key) = (Arc::clone(self), caller.clone(), key.clone());
+        tokio::spawn(async move {
+            service
+                .resume_to_the_end(&caller, sandbox, request, &key)
+                .await
+        })
+        .await
+        .unwrap_or_else(|error| {
+            tracing::error!(%sandbox, error = %error, "a resume ended before its answer");
+            Err(ApiError::refused(
+                PublicCode::Internal,
+                "the resume ended before its answer",
+            ))
+        })
+    }
+
+    async fn resume_to_the_end(
         &self,
         caller: &TenantCaller,
         sandbox: SandboxId,
@@ -894,12 +923,29 @@ impl ApiService {
         } else {
             nodes::VM_WORK
         };
-        let owner = match self.locate(caller, sandbox).await? {
-            Resolved::Node { node, record } => (node, record),
-            Resolved::Archived(anchor) => {
-                return self
-                    .resume_archived(caller, sandbox, &anchor, &request, &body)
-                    .await;
+        let until = tokio::time::Instant::now() + deadline;
+        let owner = loop {
+            let left = until.saturating_duration_since(tokio::time::Instant::now());
+            let resolved = (self.owner)
+                .settled(caller.tenant, sandbox, nodes::FAST, left)
+                .await?;
+            if resolved.is_restoring() {
+                return Err(restoring());
+            }
+            let anchor = match resolved {
+                Resolved::Node { node, record } => break (node, record),
+                Resolved::Archived(anchor) => anchor,
+                Resolved::Restoring(_) => return Err(restoring()),
+            };
+            match self
+                .resume_archived(caller, sandbox, &anchor, &request, &body)
+                .await
+            {
+                // Another resume of the sandbox wrote the anchor first: this one joins it.
+                Err(error)
+                    if error.peer_code() == Some(internal::InternalErrorCode::AnchorSuperseded)
+                        && !left.is_zero() => {}
+                answered => return answered,
             }
         };
         let path = InternalPath::new("/internal/v1/sandboxes")
@@ -1512,12 +1558,7 @@ impl ApiService {
                     }
                     let record = match self.locate(caller, sandbox).await? {
                         Resolved::Node { record, .. } => record,
-                        Resolved::Archived(_) => {
-                            return Err(ApiError::refused(
-                                PublicCode::Restoring,
-                                "the sandbox is restoring",
-                            ));
-                        }
+                        Resolved::Archived(_) | Resolved::Restoring(_) => return Err(restoring()),
                     };
                     let record = self
                         .resize_after_resume(
@@ -1560,10 +1601,7 @@ impl ApiService {
                     last = Some(error);
                 }
                 Err(_) => {
-                    return Err(ApiError::refused(
-                        PublicCode::Restoring,
-                        "the sandbox is restoring; ask again",
-                    ));
+                    return Err(restoring());
                 }
             }
         }
@@ -1762,6 +1800,7 @@ impl ApiService {
         request: public::UpdateEnvironmentRequest,
         key: &IdempotencyKey,
     ) -> Result<Reply<public::EnvironmentStatus>> {
+        crate::create::check_env(&request.env)?;
         let (operation, mutation) = mutation(
             caller.tenant,
             &sandbox,
@@ -2007,6 +2046,7 @@ impl ApiService {
                 data_plane_address: node.data_plane_address.clone(),
             }),
             Resolved::Archived(_) => Err(explicit_resume()),
+            Resolved::Restoring(_) => Err(restoring()),
         }
     }
 }
@@ -2193,7 +2233,11 @@ impl ApiService {
             agentrun_identity::ArtifactPurpose::TemplatePublishStartup,
         );
         let start = match &request.start {
-            Some(start) => Some(same_shape("start", start)?),
+            Some(start) => {
+                agentrun_domain::check_template_start(start)
+                    .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))?;
+                Some(same_shape("start", start)?)
+            }
             None => source.start.clone(),
         };
         let object_compression = match request.object_compression {
@@ -2428,14 +2472,13 @@ impl ApiService {
         };
         let kept = keyless(&request);
         let invalid = |m: String| ApiError::refused(PublicCode::InvalidRequest, m);
-        let catalog = crate::resources::toolkit_catalog(&self.store).await?;
         let server = agentrun_domain::fetch_host(&secret.url, secret.endpoint.as_deref())
             .map_err(|error| invalid(error.to_string()))?;
-        if !catalog
-            .hosts
-            .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(&server.host))
-        {
+        let toolkits = self.create.catalog().toolkits();
+        let held = toolkits
+            .allowing(std::slice::from_ref(&server.host))
+            .await?;
+        if !held.allows(&server.host) {
             return Err(invalid(format!(
                 "the source's host {} is not on the cell's allow list",
                 server.host
@@ -2489,7 +2532,7 @@ impl ApiService {
             owner: owner.clone(),
             max_image_bytes: TOOLKIT_IMAGE_MAX_BYTES,
             deadline_ms: u64::try_from(now.saturating_add(TOOLKIT_BUILD_DEADLINE_MS)).unwrap_or(0),
-            allowed_hosts: catalog.hosts.clone(),
+            allowed_hosts: held.hosts().to_vec(),
         };
         let sealed_source = self
             .toolkit_seal
@@ -2591,17 +2634,13 @@ impl ApiService {
                 Err(error) => return Err(error),
             }
         }
-        let stored = crate::resources::toolkit_catalog(&self.store)
-            .await
-            .ok()
-            .and_then(|c| {
-                c.toolkits
-                    .into_iter()
-                    .find(|t| t.id == artifact.to_string())
-            });
-        let toolkit = stored
+        let id = artifact.to_string();
+        let held = toolkits.now().await.ok();
+        let stored = held
             .as_ref()
-            .and_then(crate::resources::toolkit)
+            .and_then(|toolkits| toolkits.get(caller.tenant, &id));
+        let toolkit = stored
+            .and_then(|stored| crate::resources::toolkit(stored))
             .unwrap_or_else(|| public::Toolkit {
                 toolkit_id: artifact.to_string(),
                 state: public::ToolkitState::Building,
@@ -2632,9 +2671,9 @@ impl ApiService {
     ) -> Result<public::SandboxExports> {
         let _ = key;
         digest_of(DigestRoute::SandboxesExports, &request)?;
-        let catalog = crate::resources::toolkit_catalog(&self.store).await?;
-        let (stored, digest, size_bytes) =
-            crate::resources::usable_toolkit(&catalog, caller.tenant, &request.toolkit)?;
+        let toolkits = self.create.catalog().toolkits();
+        let held = toolkits.with(caller.tenant, &[&request.toolkit]).await?;
+        let (stored, digest, size_bytes) = held.usable(caller.tenant, &request.toolkit)?;
         let body = encode(
             "export",
             &internal::NodeExportRequest {

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use agentrun_error::{Condition, PublicCode};
+use agentrun_error::PublicCode;
 use agentrun_identity::TenantId;
 use agentrun_internal_api::models::{TenantPolicy, TenantPolicySnapshot, TenantVirt};
 use agentrun_scheduling::VirtRequirement;
@@ -219,12 +219,14 @@ pub fn authorize_tenant(
                 policy,
             })
         }
-        Credential::PendingTenant { name } => Err(ApiError::refused_when(
-            PublicCode::Internal,
-            Condition::RetryableDependency,
+        Credential::PendingTenant { name } => Err(ApiError::refused(
+            PublicCode::CapacityUnavailable,
             format!("tenant {name} waits for the control store to register it"),
         )),
-        Credential::Role(_) | Credential::Node(_) => Err(ApiError::refused(
+        Credential::E2bKey { .. }
+        | Credential::PendingE2bKey { .. }
+        | Credential::Role(_)
+        | Credential::Node(_) => Err(ApiError::refused(
             PublicCode::Unauthenticated,
             "the credential is not a tenant's",
         )),

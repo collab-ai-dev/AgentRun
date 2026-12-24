@@ -50,6 +50,7 @@ pub mod rng;
 pub mod sim;
 pub mod store;
 pub mod time;
+pub mod trouble;
 pub mod turns;
 pub mod workload;
 

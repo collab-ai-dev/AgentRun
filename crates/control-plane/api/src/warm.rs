@@ -45,7 +45,6 @@ use std::time::Duration;
 use agentrun_api::models as public;
 use agentrun_cp_placement::delivered::Delivered;
 use agentrun_cp_placement::engine::{Born, Placed, StockTake};
-use agentrun_cp_placement::metrics::{PLACEMENT_METRICS, Take};
 use agentrun_cp_placement::takes::{Reservation, TakeAnswer};
 use agentrun_cp_placement::worker::Strays;
 use agentrun_domain::{
@@ -58,6 +57,7 @@ use agentrun_internal_api::models as internal;
 use agentrun_internal_api::path::InternalPath;
 use agentrun_scheduling::{AdmissionGeneration, NodeKey, StockKey, VirtRequirement, WarmKeyText};
 use ahash::AHashMap;
+use futures_util::{StreamExt as _, TryStreamExt as _};
 use http::Method;
 use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -73,6 +73,8 @@ use crate::nodes::NodeClient;
 use crate::placement::Placer;
 use crate::policy::{PolicyHolder, TenantCaller};
 use crate::profiles::{ResolvedProfile, SourceText};
+use crate::registry::NodeView;
+use crate::times::{CREATE_METRICS, CreateTimes, Refill, WarmTake};
 use crate::transport::BoxFuture;
 
 /// The nodes a take asks at most.
@@ -117,10 +119,10 @@ fn lost_looks(budget: Duration) -> [Duration; 3] {
 /// How a take ended.
 #[derive(Debug)]
 pub(crate) enum TakeEnd {
-    /// A node handed over a sandbox.
-    Taken(Box<public::Sandbox>),
-    /// No node took one: nothing runs of the take.
-    NotTaken,
+    /// A node handed over a sandbox, of running or of frozen stock.
+    Taken(Box<public::Sandbox>, WarmTake),
+    /// No node took one, and why: nothing runs of the take.
+    NotTaken(WarmTake),
     /// A node was sent the take and did not answer, or its answer cannot be used: it may hold a
     /// sandbox of the take's operation, which is looked for and killed.
     Unanswered,
@@ -308,6 +310,21 @@ fn stock_held(answer: &internal::NodeTakeResponse) -> bool {
 const REFILL_WINDOW: Duration = Duration::from_secs(5);
 /// The refills a replica builds at once, at most: a take past them seeds none.
 const REFILLS_AT_ONCE: usize = 64;
+
+/// The most nodes one list of stock asks at the same time.
+const LISTS_AT_ONCE: usize = 16;
+
+/// How long a list waits for one node.
+const LIST_NODE: Duration = Duration::from_secs(2);
+
+/// How long a list waits for all of them: the warm controller, which asks, waits 10 s.
+const LIST_ALL: Duration = Duration::from_secs(8);
+
+/// The most sandboxes one list names.
+const LISTED_MAX: usize = 1_024;
+
+/// The most kills of one request under way at the same time.
+const KILLS_AT_ONCE: usize = 8;
 /// The keys whose takes a replica remembers before it forgets those with none in the window.
 const REFILL_KEYS: usize = 1_024;
 
@@ -360,7 +377,7 @@ impl Refills {
         reported: u64,
         wanted: u64,
         now_ns: u64,
-    ) -> Option<OwnedSemaphorePermit> {
+    ) -> std::result::Result<OwnedSemaphorePermit, Refill> {
         let mut recent = self.recent.lock();
         if recent.len() >= REFILL_KEYS {
             recent.retain(|_, of| {
@@ -373,11 +390,13 @@ impl Refills {
         of.takes.push_back(now_ns);
         let stock = reported.saturating_add(of.refills.len() as u64);
         if stock >= wanted.saturating_add(of.takes.len() as u64) {
-            return None;
+            return Err(Refill::AtCount);
         }
-        let place = Arc::clone(&self.building).try_acquire_owned().ok()?;
+        let place = Arc::clone(&self.building)
+            .try_acquire_owned()
+            .map_err(|_| Refill::AtBound)?;
         of.refills.push_back(now_ns);
-        Some(place)
+        Ok(place)
     }
 }
 
@@ -628,6 +647,15 @@ impl CreateBoundary {
         self
     }
 
+    /// Why warm stock does nothing for a create of `tenant` that no profile covers.
+    pub(super) fn uncovered(&self, tenant: TenantId) -> WarmTake {
+        let view = self.warm.as_ref().and_then(|warm| warm.policies.view());
+        match view.is_some_and(|view| !view.warm().of_tenant(tenant).is_empty()) {
+            true => WarmTake::Uncovered,
+            false => WarmTake::NoProfile,
+        }
+    }
+
     /// The profile of `tenant` whose stock can serve the create: one that resolves to the same
     /// start, the one written as the create is before any other. None where the create refuses
     /// warm delivery, asks a resizable boot, restores a named snapshot, binds a mount no take
@@ -792,7 +820,8 @@ impl CreateBoundary {
 
     /// The startup checkpoint a startup restore of `pin` by `caller` takes now under `network`'s
     /// guest network shape, and its vCPUs: the version and checkpoint a create's startup restore
-    /// picks. A version whose checkpoint carries its source's memory keeps no stock at all.
+    /// picks, where a node restores it. A version whose checkpoint carries its source's memory
+    /// keeps no stock at all.
     async fn stock_checkpoint(
         &self,
         caller: &TenantCaller,
@@ -805,13 +834,12 @@ impl CreateBoundary {
                 "a version whose checkpoint carries its source's memory keeps no warm stock",
             ));
         }
-        let shape = internal::GuestNetworkShape {
-            egress_mode: same_shape("egress mode", &network.egress_mode)?,
-            adapter_profile_version: network.adapter_profile_version,
-        };
-        let view = self.nodes.view();
-        let nodes: Vec<&crate::nodes::NodeEntry> = view.nodes().map(|n| &**n).collect();
-        let (startup, _) = super::pick_startup(&record, &shape, &nodes)?;
+        let shape = super::guest_shape(network)?;
+        let virt = crate::policy::virt_of(&caller.policy);
+        // No create builds stock of a checkpoint that no node restores.
+        let (startup, _) = self
+            .live_startup(&record, &shape, virt)
+            .map_err(|none| none.refusal(&record))?;
         let checkpoint = ArtifactId::parse(&startup.artifact_id).map_err(|e| {
             ApiError::refused(
                 PublicCode::Internal,
@@ -981,6 +1009,7 @@ impl CreateBoundary {
                     }),
                     profile: Some(profile),
                 },
+                &mut CreateTimes::of_a_build(),
             )
             .await?;
         match created {
@@ -990,7 +1019,9 @@ impl CreateBoundary {
         }
     }
 
-    /// `warm-stock:list`: the idle stock of `key` on every live node that reports any.
+    /// `warm-stock:list`: the idle stock of `key` on every live node that reports any, asked side
+    /// by side. A list that misses any of it says so: a node answered in part, did not answer or
+    /// is not known here, or there is more than one list names.
     pub async fn list_stock(
         &self,
         caller: &TenantCaller,
@@ -998,45 +1029,54 @@ impl CreateBoundary {
     ) -> Result<internal::WarmStockList> {
         let client = self.warm_client()?;
         let view = self.nodes.view();
-        let mut sandboxes = Vec::new();
-        let mut truncated = false;
         let holders = stock_key(caller.tenant, key)
             .map(|key| self.placer.stock_nodes(&key))
             .unwrap_or_default();
-        for holder in holders {
-            let Some(node) = view.get(&holder.node_id) else {
+        let body = crate::store::encode(
+            "warm list",
+            &internal::NodeWarmListRequest {
+                tenant_id: caller.tenant.to_string(),
+                key: key.to_owned(),
+            },
+        )?;
+        let path = InternalPath::new("/internal/v1/warm:list");
+        let until = tokio::time::Instant::now() + LIST_ALL;
+        let mut answers = futures_util::stream::iter(holders)
+            .map(|holder| {
+                let (view, path, body) = (&view, &path, body.clone());
+                async move {
+                    let node = view.get(&holder.node_id)?;
+                    let answer = client.verb::<internal::NodeWarmListResponse>(
+                        node,
+                        Method::POST,
+                        path,
+                        Some(body),
+                        LIST_NODE,
+                    );
+                    let answer = tokio::time::timeout_at(until, answer).await.ok()?.ok()?;
+                    Some((node.node_id.to_string(), answer.body))
+                }
+            })
+            .buffer_unordered(LISTS_AT_ONCE);
+        let mut sandboxes = Vec::new();
+        let mut truncated = false;
+        while let Some(answer) = answers.next().await {
+            let Some((node, answer)) = answer else {
+                truncated = true;
                 continue;
             };
-            let body = crate::store::encode(
-                "warm list",
-                &internal::NodeWarmListRequest {
-                    tenant_id: caller.tenant.to_string(),
-                    key: key.to_owned(),
-                },
-            )?;
-            let Ok(answer) = client
-                .verb::<internal::NodeWarmListResponse>(
-                    node,
-                    Method::POST,
-                    &InternalPath::new("/internal/v1/warm:list"),
-                    Some(body),
-                    crate::nodes::FAST,
-                )
-                .await
-            else {
-                continue;
-            };
-            truncated |= answer.body.truncated;
-            sandboxes.extend(answer.body.sandboxes.into_iter().map(|listed| {
+            truncated |= answer.truncated;
+            sandboxes.extend(answer.sandboxes.into_iter().map(|listed| {
                 internal::WarmStockListed {
                     sandbox_id: listed.sandbox_id,
-                    node: node.node_id.to_string(),
+                    node: node.clone(),
                     ready_age_secs: listed.ready_age_secs,
                     held_for_offer: listed.held_for_offer,
                 }
             }));
         }
-        sandboxes.truncate(1024);
+        truncated |= sandboxes.len() > LISTED_MAX;
+        sandboxes.truncate(LISTED_MAX);
         Ok(internal::WarmStockList {
             sandboxes,
             truncated,
@@ -1052,51 +1092,64 @@ impl CreateBoundary {
     ) -> Result<internal::WarmStockKilled> {
         let client = self.warm_client()?;
         let view = self.nodes.view();
-        let mut results = Vec::with_capacity(sandboxes.len());
-        for text in sandboxes {
-            let outcome = match SandboxId::parse(text) {
-                Ok(sandbox) if sandbox.tenant() == caller.tenant => {
-                    match view.nodes().find(|node| node.tag == sandbox.tag()) {
-                        Some(node) => {
-                            let body = crate::store::encode(
-                                "warm kill",
-                                &internal::NodeWarmKillRequest {
-                                    tenant_id: caller.tenant.to_string(),
-                                    sandbox_id: text.clone(),
-                                },
-                            )?;
-                            match client
-                                .verb::<internal::NodeWarmKillResponse>(
-                                    node,
-                                    Method::POST,
-                                    &InternalPath::new("/internal/v1/warm:kill"),
-                                    Some(body),
-                                    crate::nodes::FAST,
-                                )
-                                .await
-                            {
-                                Ok(answer) => {
-                                    // A stock sandbox holds the charge of its build.
-                                    if answer.body.outcome == internal::NodeWarmKillOutcome::Killed
-                                    {
-                                        self.quota.ended(sandbox, &caller.policy);
-                                    }
-                                    kill_outcome(answer.body.outcome)
-                                }
-                                Err(_) => internal::WarmStockKillOutcome::Unavailable,
-                            }
-                        }
-                        None => internal::WarmStockKillOutcome::Unavailable,
-                    }
+        let results = futures_util::stream::iter(sandboxes.to_vec())
+            .map(|text| {
+                let view = &view;
+                async move {
+                    Ok(internal::WarmStockKillResult {
+                        outcome: self.kill_one(client, view, caller, &text).await?,
+                        sandbox_id: text,
+                    })
                 }
-                _ => internal::WarmStockKillOutcome::NotFound,
-            };
-            results.push(internal::WarmStockKillResult {
-                sandbox_id: text.clone(),
-                outcome,
-            });
-        }
+            })
+            // In the order of the request, whatever the order of the answers.
+            .buffered(KILLS_AT_ONCE)
+            .try_collect()
+            .await?;
         Ok(internal::WarmStockKilled { results })
+    }
+
+    async fn kill_one(
+        &self,
+        client: &NodeClient,
+        view: &NodeView,
+        caller: &TenantCaller,
+        text: &str,
+    ) -> Result<internal::WarmStockKillOutcome> {
+        let Some(sandbox) = SandboxId::parse(text)
+            .ok()
+            .filter(|sandbox| sandbox.tenant() == caller.tenant)
+        else {
+            return Ok(internal::WarmStockKillOutcome::NotFound);
+        };
+        let Some(node) = view.nodes().find(|node| node.tag == sandbox.tag()) else {
+            return Ok(internal::WarmStockKillOutcome::Unavailable);
+        };
+        let body = crate::store::encode(
+            "warm kill",
+            &internal::NodeWarmKillRequest {
+                tenant_id: caller.tenant.to_string(),
+                sandbox_id: text.to_owned(),
+            },
+        )?;
+        let answer = client
+            .verb::<internal::NodeWarmKillResponse>(
+                node,
+                Method::POST,
+                &InternalPath::new("/internal/v1/warm:kill"),
+                Some(body),
+                crate::nodes::FAST,
+            )
+            .await;
+        let Ok(answer) = answer else {
+            // It may still run, and holds its charge until the tenant's count is made again.
+            return Ok(internal::WarmStockKillOutcome::Unavailable);
+        };
+        // A stock sandbox holds the charge of its build. One that was taken goes on holding it.
+        if answer.body.outcome == internal::NodeWarmKillOutcome::Killed {
+            self.quota.ended(sandbox, &caller.policy);
+        }
+        Ok(kill_outcome(answer.body.outcome))
     }
 
     fn warm_client(&self) -> Result<&Arc<NodeClient>> {
@@ -1188,51 +1241,9 @@ impl CreateBoundary {
         plan: &TakePlan,
         wait: Duration,
     ) -> TakeEnd {
-        self.try_take(caller, profile, plan, wait)
-            .await
-            .unwrap_or(TakeEnd::NotTaken)
-    }
-
-    /// The stock of `key` the nodes report, what is being built included.
-    fn reported_stock(&self, tenant: TenantId, key: &str) -> u64 {
-        stock_key(tenant, key).map_or(0, |key| {
-            let held = self.placer.stock_count(&key);
-            held.ready.saturating_add(held.creating)
-        })
-    }
-
-    /// An offer of running stock served the create `operation`: its replacement is built where
-    /// the profile is left short.
-    pub(super) fn offer_taken(
-        self: &Arc<Self>,
-        caller: &TenantCaller,
-        profile: &ResolvedProfile,
-        plan: &TakePlan,
-        operation: OperationId,
-    ) {
-        // No node reports a sandbox an offer holds.
-        let reported = self
-            .reported_stock(caller.tenant, &plan.keys.running)
-            .saturating_add(1);
-        self.seed_refill(
-            caller,
-            profile,
-            &plan.keys,
-            &plan.keys.running,
-            reported,
-            operation,
-        );
-    }
-
-    /// [`Self::take_first`], none where nothing was taken.
-    async fn try_take(
-        self: &Arc<Self>,
-        caller: &TenantCaller,
-        profile: &ResolvedProfile,
-        plan: &TakePlan,
-        wait: Duration,
-    ) -> Option<TakeEnd> {
-        let warm = self.warm.as_ref()?;
+        let Some(warm) = &self.warm else {
+            return TakeEnd::NotTaken(WarmTake::NoProfile);
+        };
         let client = Arc::clone(&warm.client);
         let keys = &plan.keys;
         let operation = OperationId::from_uuid(plan.take.operation_id);
@@ -1262,12 +1273,12 @@ impl CreateBoundary {
                 Some((tier, reserved))
             });
             let Some((tier, reserved)) = reserved else {
-                if asks == 0 {
-                    PLACEMENT_METRICS.takes_total.with(Take::NoneHeld).inc();
-                    tracing::debug!(running = %keys.running, frozen = %keys.frozen,
-                        "a take finds no ready stock of its keys");
+                if asks > 0 {
+                    break;
                 }
-                return None;
+                tracing::debug!(running = %keys.running, frozen = %keys.frozen,
+                    "a take finds no ready stock of its keys");
+                return TakeEnd::NotTaken(WarmTake::NoStock);
             };
             let holder = reserved.node().clone();
             tier.asked.push(holder.clone());
@@ -1312,24 +1323,24 @@ impl CreateBoundary {
                     // Any other answer to a restart may come after it ran: another node would
                     // spend the rest of the caller's time on the same failure.
                     if plan.restart && outcome != internal::NodeTakeOutcome::NoWarm {
-                        return None;
+                        return TakeEnd::NotTaken(WarmTake::RestartFailed);
                     }
                     continue;
                 }
                 Handed::Refused => {
                     tracing::debug!(node = %node.node_id, "a take's node refused it");
                     if plan.restart {
-                        return None;
+                        return TakeEnd::NotTaken(WarmTake::RestartFailed);
                     }
                     continue;
                 }
-                Handed::Late => return None,
-                Handed::Forbidden(error) => return Some(TakeEnd::Forbidden(error)),
+                Handed::Late => return TakeEnd::NotTaken(WarmTake::Late),
+                Handed::Forbidden(error) => return TakeEnd::Forbidden(error),
                 // Asked of another node, or of this one's other stock, the take could end with
                 // two sandboxes of one operation.
                 Handed::Unanswered | Handed::Foreign => {
                     tracing::debug!(node = %node.node_id, "a take's node gave no answer to use");
-                    return Some(TakeEnd::Unanswered);
+                    return TakeEnd::Unanswered;
                 }
             };
             let sandbox = taken.sandbox;
@@ -1340,24 +1351,57 @@ impl CreateBoundary {
                 node: &node,
             };
             // Dropped before it is accepted, the sandbox is killed at its node.
-            return Some(
-                match self.answered(caller, &asked, sandbox, &record, public::ServedFrom::Warm) {
-                    Ok(answer) => {
-                        taken.accept();
-                        self.seed_refill(caller, profile, keys, tier.text, reported, operation);
-                        TakeEnd::Taken(Box::new(answer))
-                    }
-                    Err(error)
-                        if error.public_code(agentrun_error::OperationKind::Create)
-                            == PublicCode::Forbidden =>
-                    {
-                        TakeEnd::Forbidden(error.with_sandbox_ids(vec![sandbox]))
-                    }
-                    Err(_) => TakeEnd::Unanswered,
-                },
-            );
+            return match self.answered(caller, &asked, sandbox, &record, public::ServedFrom::Warm) {
+                Ok(answer) => {
+                    taken.accept();
+                    self.seed_refill(caller, profile, keys, tier.text, reported, operation);
+                    let took = match tier.text == keys.frozen {
+                        true => WarmTake::Frozen,
+                        false => WarmTake::Running,
+                    };
+                    TakeEnd::Taken(Box::new(answer), took)
+                }
+                Err(error)
+                    if error.public_code(agentrun_error::OperationKind::Create)
+                        == PublicCode::Forbidden =>
+                {
+                    TakeEnd::Forbidden(error.with_sandbox_ids(vec![sandbox]))
+                }
+                Err(_) => TakeEnd::Unanswered,
+            };
         }
-        None
+        TakeEnd::NotTaken(WarmTake::Refused)
+    }
+
+    /// The stock of `key` the nodes report, what is being built included.
+    fn reported_stock(&self, tenant: TenantId, key: &str) -> u64 {
+        stock_key(tenant, key).map_or(0, |key| {
+            let held = self.placer.stock_count(&key);
+            held.ready.saturating_add(held.creating)
+        })
+    }
+
+    /// An offer of running stock served the create `operation`: its replacement is built where
+    /// the profile is left short.
+    pub(super) fn offer_taken(
+        self: &Arc<Self>,
+        caller: &TenantCaller,
+        profile: &ResolvedProfile,
+        plan: &TakePlan,
+        operation: OperationId,
+    ) {
+        // No node reports a sandbox an offer holds.
+        let reported = self
+            .reported_stock(caller.tenant, &plan.keys.running)
+            .saturating_add(1);
+        self.seed_refill(
+            caller,
+            profile,
+            &plan.keys,
+            &plan.keys.running,
+            reported,
+            operation,
+        );
     }
 
     /// Builds the replacement of the sandbox `operation` took of `key` on a task of its own,
@@ -1374,14 +1418,17 @@ impl CreateBoundary {
         let Some(warm) = &self.warm else { return };
         let wanted = wanted_stock(&profile.profile, key == keys.frozen);
         let now_ns = self.clock.monotonic_ns();
-        let Some(place) = warm
+        let place = match warm
             .refills
             .taken(caller.tenant, key, reported, wanted, now_ns)
-        else {
-            tracing::debug!(%operation, %key, reported, wanted, "a take seeds no refill");
-            return;
+        {
+            Ok(place) => place,
+            Err(why) => {
+                CREATE_METRICS.warm_refills_total.with(why).inc();
+                tracing::debug!(%operation, %key, reported, wanted, ?why, "a take seeds no refill");
+                return;
+            }
         };
-        crate::metrics::REPLICA_METRICS.warm_refill_total.inc();
         let refill = OperationId::warm_refill(operation, self.clock.unix_ms());
         tokio::spawn(Arc::clone(self).refill(
             caller.clone(),
@@ -1406,9 +1453,11 @@ impl CreateBoundary {
             let _place = place;
             match self.build_stock(&caller, operation, &source, &key).await {
                 Ok(sandbox) => {
+                    CREATE_METRICS.warm_refills_total.with(Refill::Built).inc();
                     tracing::debug!(%operation, %sandbox, "a take's stock is replaced");
                 }
                 Err(error) => {
+                    CREATE_METRICS.warm_refills_total.with(Refill::Failed).inc();
                     tracing::info!(%operation, %key, %error,
                         "a take's stock is not replaced here: the warm controller builds it");
                 }

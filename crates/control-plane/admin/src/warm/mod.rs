@@ -521,6 +521,11 @@ impl<P: Ports> WarmController<P> {
             let Ok(list) = result else {
                 continue;
             };
+            // How many go is told by the nodes' reports, so a list that misses some only picks
+            // among fewer; the rest of a key nobody names goes in the next rounds.
+            if list.truncated {
+                ctx.metrics.warm_lists_truncated_total.inc();
+            }
             let Some((n, retiring)) = kills_wanted.get(&k).copied() else {
                 continue;
             };

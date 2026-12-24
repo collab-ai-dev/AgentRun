@@ -25,8 +25,8 @@ use agentrun_scheduling::{
     UnixMs,
 };
 
-use crate::nodes::HolderIndex;
 pub use crate::nodes::NodeList;
+use crate::nodes::{HolderIndex, OnNode};
 use crate::slot::Update;
 use crate::takes::StockView;
 pub use agentrun_fact_wire::RangeProvider;
@@ -175,7 +175,7 @@ struct NodeEntry {
     /// overdue, then when it goes silent; none while it is not live.
     due: Option<UnixMs>,
     refusals: Arc<RefusalMemory>,
-    /// Its number in the index of template holders.
+    /// Its number in the index of holders.
     ordinal: u32,
     /// Where it stands in the kept list; none while it is not in it.
     place: Option<usize>,
@@ -364,7 +364,7 @@ impl NodeView {
         self.waiting.remove(key);
         self.refusing.remove(key);
         self.relist |= entry.place.is_some();
-        self.holders.leave(entry.ordinal, templates(&entry.facts));
+        self.holders.leave(entry.ordinal, on_node(&entry.facts));
         if self.membership.contains(key) {
             self.departed.insert(
                 key.clone(),
@@ -429,7 +429,7 @@ impl NodeView {
         };
         let before = std::mem::replace(&mut entry.facts, update.facts);
         self.holders
-            .moved(entry.ordinal, templates(&before), templates(&entry.facts));
+            .moved(entry.ordinal, on_node(&before), on_node(&entry.facts));
         self.dirty.extend(entry.place);
         self.relist |= entry.place.is_some() != entry.facts.is_open();
         if update.inventory {
@@ -856,6 +856,13 @@ impl NodeView {
 /// The templates a node's facts say it holds; none until it publishes its holdings.
 fn templates(facts: &Facts) -> Option<&SharedMap<Arc<str>, Holding>> {
     facts.state.holdings().map(|holdings| &holdings.templates)
+}
+
+fn on_node(facts: &Facts) -> OnNode<'_> {
+    OnNode {
+        templates: templates(facts),
+        images: facts.state.images(),
+    }
 }
 
 fn scalars_of(facts: &Facts) -> Scalars {

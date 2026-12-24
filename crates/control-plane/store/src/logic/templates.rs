@@ -13,7 +13,7 @@ use agentrun_internal_api::models::{
     RegisteredStartupRef, RegisteredTemplateRef, StoreDistributedTemplates,
     StoreTemplateDistribution, StoreTemplatePage, StoreTemplateRecord, StoreTemplateRegistration,
     StoreTemplateStartupRecord, TemplateCatalogChanges, TemplateCatalogEntry, TemplateCatalogPage,
-    TemplateCatalogVersion, TemplateStartup, WarmTemplateKind,
+    TemplateCatalogVersion, TemplateStart, TemplateStartup, WarmTemplateKind,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -259,7 +259,7 @@ fn versions_of(tx: &mut dyn Tx, artifacts: Vec<Value>) -> Result<HashMap<String,
 }
 
 fn readable(body: &VersionBody, reader: &str) -> bool {
-    body.record.owner == reader || body.published || body.grants.iter().any(|g| g == reader)
+    agentrun_domain::template_readable(reader, &body.record.owner, body.published, &body.grants)
 }
 
 /// The records of versions as a read answers them, each with its name's distribution and its
@@ -440,6 +440,18 @@ fn check_objects(request: &StoreTemplateRegistration) -> Result<()> {
     Ok(())
 }
 
+/// A start that no node runs would stay a version whose every create fails.
+fn check_start(start: &TemplateStart) -> Result<()> {
+    let checked = serde_json::to_value(start)
+        .and_then(serde_json::from_value)
+        .map_err(|e| e.to_string())
+        .and_then(|start| agentrun_domain::check_template_start(&start).map_err(|e| e.to_string()));
+    match checked {
+        Ok(()) => Ok(()),
+        Err(message) => refuse(Refusal::InvalidRequest, message),
+    }
+}
+
 /// The most objects one registration is asked to show.
 const PROOFS_MAX: usize = 64;
 
@@ -508,6 +520,9 @@ pub fn register(tx: &mut dyn Tx, request: &StoreTemplateRegistration) -> Result<
             Refusal::InvalidRequest,
             "the owner is never in its own grants",
         );
+    }
+    if let Some(start) = &request.start {
+        check_start(start)?;
     }
     let drive = match &request.startup {
         Some(startup) if startup.tools_drive_digest.is_none() => {

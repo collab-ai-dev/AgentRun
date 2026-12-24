@@ -226,6 +226,7 @@ impl ApiService {
                     "the sandbox is archived: it has no node to move from",
                 ));
             }
+            Resolved::Restoring(_) => return Err(crate::owner::restoring()),
         };
         if request
             .source_node_id

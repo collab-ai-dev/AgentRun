@@ -548,9 +548,8 @@ async fn policy_sync(Axum(s): Axum<State>, body: Received) -> Response {
             let tenant = agentrun_identity::TenantId::parse(&request.tenant_id)
                 .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))?;
             let policy = s.auth.policies().get(tenant).ok_or_else(|| {
-                ApiError::refused_when(
-                    PublicCode::Internal,
-                    agentrun_error::Condition::RetryableDependency,
+                ApiError::refused(
+                    PublicCode::CapacityUnavailable,
                     format!("the policy of tenant {tenant} has not arrived"),
                 )
             })?;
@@ -665,9 +664,8 @@ fn warm_tenant(s: &State, tenant: &str) -> Result<crate::policy::TenantCaller> {
     let tenant = agentrun_identity::TenantId::parse(tenant)
         .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))?;
     let policy = s.auth.policies().get(tenant).ok_or_else(|| {
-        ApiError::refused_when(
-            PublicCode::Internal,
-            agentrun_error::Condition::RetryableDependency,
+        ApiError::refused(
+            PublicCode::CapacityUnavailable,
             format!("the policy of tenant {tenant} has not arrived"),
         )
     })?;

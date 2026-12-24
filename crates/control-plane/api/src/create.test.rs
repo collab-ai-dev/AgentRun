@@ -1,8 +1,11 @@
 use agentrun_cp_placement::engine::Reason;
 use agentrun_error::{HttpStatus, OperationKind, PublicCode};
-use agentrun_scheduling::{FailureClass, NodeErrorCode, NodeKey, RejectionCode, Unplaced};
+use agentrun_scheduling::{
+    FailureClass, NodeErrorCode, NodeKey, NodeKind, RejectionCode, Unplaced,
+};
 
 use super::*;
+use crate::testkit::{Seen, cell};
 
 fn code(why: Reason) -> (PublicCode, HttpStatus, bool) {
     let answer = refusal(&why).public_answer(OperationKind::Create);
@@ -67,19 +70,14 @@ fn every_unplaced_create_has_its_public_answer() {
     );
     let rejected = Reason::Rejected {
         code: RejectionCode::InvalidRequest,
-        detail: "offer_invalid_or_expired is not legal in direct_create: gone".to_owned(),
+        detail: "/var/lib/agentrun/images/a1: the CPU template t2s of 10.0.0.7".to_owned(),
     };
     assert_eq!(code(rejected.clone()).0, PublicCode::InvalidRequest);
-    // The 400 names the code and the node's detail.
-    assert_eq!(
-        refusal(&rejected).to_string(),
-        "the create was refused: invalid_request: \
-         offer_invalid_or_expired is not legal in direct_create: gone"
-    );
-    assert_eq!(
-        refusal(&Reason::rejected("")).to_string(),
-        "the create was refused: invalid_request"
-    );
+    let message = refusal(&rejected).public_message(OperationKind::Create);
+    assert!(message.contains("under the request ID"), "{message}");
+    for of_the_node in ["/var/lib", "t2s", "10.0.0.7"] {
+        assert!(!message.contains(of_the_node), "{message}");
+    }
 }
 
 #[test]
@@ -178,47 +176,147 @@ fn version(startups: &[(internal::NodeClass, u32, i64, bool)]) -> internal::Stor
     record
 }
 
+/// `count` nodes alike.
+fn alike<T: Clone>(count: usize, node: T) -> Vec<T> {
+    vec![node; count]
+}
+
 #[test]
 fn a_startup_restore_takes_the_class_most_nodes_restore_under_its_network() {
+    use NodeKind::Hardware;
     let a = class("fc", 2, "t2");
     let b = class("fc", 1, "t3");
     let record = version(&[
         (a.clone(), 1, 10, true),
         (b.clone(), 1, 20, true),
-        (b.clone(), 2, 30, true),
+        (b, 2, 30, true),
         (a.clone(), 1, 40, false),
     ]);
     assert!(has_ready_startup(&record));
-    let n1 = node("nodea", Some(("fc", 2)), &["t2"], 4096);
-    let n2 = node("nodeb", Some(("fc", 3)), &["t2", "t3"], 4096);
-    let n3 = node("nodec", Some(("fc", 1)), &["t3"], 4096);
-    let n4 = node("noded", None, &["t3"], 4096);
-    // A newer revision of the family restores; an older one, another template, or none does not.
-    assert!(restores_class(&n2, &a) && restores_class(&n2, &b));
-    assert!(!restores_class(&n3, &a) && !restores_class(&n4, &b));
-
-    // Two nodes restore `b`, two `a`: the newest among equals, under the create's network.
-    let (picked, ready) = pick_startup(&record, &shape(1), &[&n1, &n2, &n3]).unwrap();
-    assert_eq!(picked.built_at, 20);
-    assert_eq!(ready.artifact_id, picked.artifact_id);
-    let (picked, _) = pick_startup(&record, &shape(1), &[&n1, &n2]).unwrap();
+    let n1: Seen = (Hardware, ("fc", 2), &["t2"], true);
+    let n2: Seen = (Hardware, ("fc", 3), &["t2", "t3"], true);
+    let n3: Seen = (Hardware, ("fc", 1), &["t3"], true);
+    let pick = |adapter, nodes: &[Seen]| {
+        pick_startup(&record, &shape(adapter), VirtRequirement::Any, || {
+            cell(nodes)
+        })
+        .map(|(picked, ready)| {
+            assert_eq!(ready.artifact_id, picked.artifact_id);
+            picked.built_at
+        })
+    };
+    // A newer revision of the family restores a checkpoint, an older one does not. Two nodes
+    // restore each: the newest of equals.
+    assert_eq!(pick(1, &[n1, n2, n3]), Ok(20));
+    assert_eq!(pick(1, &[n1, n2]), Ok(10), "two nodes over one");
+    // A node that drains counts for nothing.
+    let drains = |(kind, format, templates, _): Seen| -> Seen { (kind, format, templates, false) };
+    let moving = [alike(60, drains(n1)), alike(40, n3)].concat();
+    assert_eq!(pick(1, &moving), Ok(20));
+    assert_eq!(pick(1, &[drains(n1), drains(n3)]), Err(NoStartup::NoNode));
     assert_eq!(
-        picked.class, a,
-        "the class two nodes restore over the one of one"
+        pick(9, &[n1]),
+        Err(NoStartup::Shape {
+            asked: shape(9),
+            prepared: shape(1),
+        })
     );
-    let (picked, _) = pick_startup(&record, &shape(2), &[&n3]).unwrap();
-    assert_eq!(picked.built_at, 30);
 
-    let refused = pick_startup(&record, &shape(9), &[&n1]).unwrap_err();
+    let answer = |none: NoStartup| none.refusal(&record).public_answer(OperationKind::Create);
+    let none = answer(NoStartup::NoNode);
+    assert_eq!(none.code, PublicCode::SnapshotNotRestorable);
+    assert!(none.retryable);
+    let other_shape = pick(9, &[n1]).unwrap_err().refusal(&record);
     assert_eq!(
-        refused.public_answer(OperationKind::Create).code,
+        other_shape.public_answer(OperationKind::Create).code,
+        PublicCode::UnsupportedCombination
+    );
+    let text = other_shape.to_string();
+    assert!(
+        text.contains("native/1") && text.contains("native/9"),
+        "{text}"
+    );
+
+    let staged = version(&[(a, 1, 1, false)]);
+    assert!(!has_ready_startup(&staged));
+    let of = |record| {
+        pick_startup(record, &shape(1), VirtRequirement::Any, || {
+            panic!("no node is looked at")
+        })
+        .unwrap_err()
+    };
+    assert_eq!(of(&staged), NoStartup::NotReady);
+    assert_eq!(of(&version(&[])), NoStartup::NeverPrepared);
+    assert_eq!(
+        answer(NoStartup::NotReady).code,
         PublicCode::SnapshotNotReady
     );
-    let refused = pick_startup(&record, &shape(1), &[&n4]).unwrap_err();
+}
+
+#[test]
+fn a_tenant_bound_to_a_kind_of_node_restores_a_checkpoint_of_that_kind() {
+    use NodeKind::{Hardware, Pvm};
+    let kind = |virt, revision| {
+        let mut class = class("fc", revision, "t2");
+        class.restore_format.virt = Some(virt);
+        class
+    };
+    let hardware = (kind(internal::Virt::Hardware, 1), 1, 10, true);
+    let pvm = (kind(internal::Virt::Pvm, 2), 1, 20, true);
+    let nodes = [
+        alike::<Seen>(90, (Hardware, ("fc", 1), &["t2"], true)),
+        alike(10, (Pvm, ("fc", 2), &["t2"], true)),
+    ]
+    .concat();
+    let both = version(&[hardware.clone(), pvm]);
+    let pick = |record: &_, virt| {
+        pick_startup(record, &shape(1), virt, || cell(&nodes)).map(|(picked, _)| picked.built_at)
+    };
+    assert_eq!(pick(&both, VirtRequirement::Pvm), Ok(20));
+    assert_eq!(pick(&both, VirtRequirement::Hardware), Ok(10));
+    // Only the tenant's kind is named, and the owner is told where to prepare one.
+    let one = version(&[hardware]);
+    let none = pick(&one, VirtRequirement::Pvm).unwrap_err();
+    assert_eq!(none, NoStartup::Kind(VirtRequirement::Pvm));
+    let refused = none.refusal(&one);
     let answer = refused.public_answer(OperationKind::Create);
-    assert_eq!(answer.code, PublicCode::SnapshotNotRestorable);
-    assert!(answer.retryable);
-    assert!(!has_ready_startup(&version(&[(a, 1, 1, false)])));
+    assert_eq!(answer.code, PublicCode::SnapshotNotReady);
+    assert!(refused.to_string().contains("of a pvm node"), "{refused}");
+    // One alone is taken without a look at the nodes.
+    let alone = pick_startup(&one, &shape(1), VirtRequirement::Any, || {
+        panic!("no node is looked at")
+    });
+    assert_eq!(alone.unwrap().0.built_at, 10);
+}
+
+#[test]
+fn of_checkpoints_as_many_nodes_restore_every_replica_takes_the_same() {
+    let mut record = version(&[
+        (class("fc", 1, "t1"), 1, 30, true),
+        (class("fc", 1, "t2"), 1, 30, true),
+        (class("fc", 1, "t3"), 1, 20, true),
+    ]);
+    let nodes: [Seen; 1] = [(NodeKind::Hardware, ("fc", 1), &["t1", "t2", "t3"], true)];
+    let pick = |record: &internal::StoreTemplateRecord| {
+        pick_startup(record, &shape(1), VirtRequirement::Any, || cell(&nodes))
+            .unwrap()
+            .0
+            .artifact_id
+    };
+    let id = |i: usize| record.startups[i].artifact_id.clone();
+    let (first, last) = (id(0), id(2));
+    // Built at one time: the lower ID, in whatever order the record lists them.
+    assert_eq!(pick(&record), first);
+    record.startups.reverse();
+    assert_eq!(pick(&record), first);
+    // One that became ready later goes before one built later.
+    let artifact = record
+        .startup_artifacts
+        .iter_mut()
+        .find(|a| a.artifact_id == last)
+        .unwrap();
+    artifact.ready_revision = Some(2);
+    assert_eq!(pick(&record), last);
 }
 
 #[test]
@@ -370,8 +468,8 @@ fn a_startup_build_runs_nearest_the_template_s_bytes_then_on_the_most_free_memor
     assert!(pick_build_node(&record, &[&a], &view, 1024 * MIB).is_err());
 }
 
-fn catalog(states: &[(&str, &str, internal::StoreToolkitState)]) -> internal::StoreToolkitCatalog {
-    internal::StoreToolkitCatalog {
+fn catalog(states: &[(&str, &str, internal::StoreToolkitState)]) -> Toolkits {
+    Toolkits::from(internal::StoreToolkitCatalog {
         revision: 1,
         toolkits: states
             .iter()
@@ -387,7 +485,7 @@ fn catalog(states: &[(&str, &str, internal::StoreToolkitState)]) -> internal::St
             })
             .collect(),
         hosts: Vec::new(),
-    }
+    })
 }
 
 fn mount(toolkit: &str, path: &str) -> public::ToolkitMountRequest {
@@ -410,7 +508,7 @@ fn a_create_s_toolkit_mounts_are_the_caller_s_ready_toolkits_in_order() {
     ]);
     let mut rw = mount("kb", "/opt/b");
     rw.mode = Some(public::ToolkitMountMode::Rw);
-    let mounts = toolkit_mounts(tenant, &[mount("ka", "/opt/a"), rw], Some(&toolkits)).unwrap();
+    let mounts = toolkit_mounts(tenant, &[mount("ka", "/opt/a"), rw], &toolkits).unwrap();
     assert_eq!(
         mounts.iter().map(|m| (m.index, m.mode)).collect::<Vec<_>>(),
         [
@@ -425,7 +523,7 @@ fn a_create_s_toolkit_mounts_are_the_caller_s_ready_toolkits_in_order() {
         [None, Some("0190d0b1000070008000000000000002")]
     );
     let answer = |id: &str| {
-        toolkit_mounts(tenant, &[mount(id, "/opt/x")], Some(&toolkits))
+        toolkit_mounts(tenant, &[mount(id, "/opt/x")], &toolkits)
             .unwrap_err()
             .public_answer(OperationKind::Create)
     };
@@ -440,7 +538,7 @@ fn a_create_s_toolkit_mounts_are_the_caller_s_ready_toolkits_in_order() {
     let twice = toolkit_mounts(
         tenant,
         &[mount("ka", "/opt/a"), mount("ka", "/opt/b")],
-        Some(&toolkits),
+        &toolkits,
     )
     .unwrap_err();
     assert_eq!(
@@ -450,7 +548,7 @@ fn a_create_s_toolkit_mounts_are_the_caller_s_ready_toolkits_in_order() {
     let nine: Vec<_> = (0..=TOOLKIT_MOUNTS_MAX)
         .map(|i| mount("ka", &format!("/opt/{i}")))
         .collect();
-    assert!(toolkit_mounts(tenant, &nine, Some(&toolkits)).is_err());
+    assert!(toolkit_mounts(tenant, &nine, &toolkits).is_err());
 }
 
 fn configured_boot() -> Start {
@@ -471,7 +569,7 @@ fn configured_boot() -> Start {
         mem_mib: 512,
         disk_mib: 1_024,
         served_from: public::ServedFrom::Template,
-        constraints: PlacementConstraints::default(),
+        needs: Needs::default(),
         template: None,
     }
 }
@@ -514,7 +612,7 @@ fn a_create_names_live_fs_exactly_when_it_names_a_provider_s_mount() {
     };
     assert!(boot.live_fs.is_none());
     assert_eq!(boot.mounts.as_ref().map(Vec::len), Some(1));
-    assert!(start.constraints.mounts.is_empty());
+    assert!(start.needs.mounts.is_empty());
 
     // A scratch disk beside a provider's volume, with its policy: one placement constraint.
     let mut start = configured_boot();
@@ -523,7 +621,7 @@ fn a_create_names_live_fs_exactly_when_it_names_a_provider_s_mount() {
         &create_with(serde_json::json!([scratch.clone(), volume.clone()]), true),
     )
     .unwrap();
-    assert_eq!(start.constraints.mounts.len(), 1);
+    assert_eq!(start.needs.mounts.len(), 1);
 
     // A scratch disk with a policy, and a volume without one, are invalid.
     for (mounts, live_fs) in [

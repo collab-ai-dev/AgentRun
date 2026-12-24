@@ -42,7 +42,7 @@ Every public error answers this body, on the cell's API servers and on a standal
 | `sandbox_not_ready` | 422 | no | The guest did not become ready (on create); a taken stock guest not ready |
 | `quota_exceeded` | 429 | yes | The tenant's approximate quota or running limit |
 | `rate_limited` | 429 | yes | The tenant's request rate; `Retry-After` is the limiter's wait |
-| `capacity_unavailable` | 503; 429 when the tenant's own create queue is full | yes | No node can take the work now |
+| `capacity_unavailable` | 503; 429 when the tenant's own create queue is full | yes | No node can take the work now, or something the request needs (the control store, the quota's counter, a node's machinery) does not answer now |
 | `owner_unavailable` | 503 | yes | The owner of the sandbox cannot be reached now |
 | `restoring` | 503 | yes | A restore of the sandbox is pending |
 | `artifact_unavailable` | 503 | yes | An artifact cannot be read now |
@@ -50,7 +50,7 @@ Every public error answers this body, on the cell's API servers and on a standal
 | `publication_failed` | 409 | no | A publication failed terminally; a publication that failed for a passing cause answers `artifact_unavailable` (503, retryable) |
 | `create_outcome_ambiguous` | 500 | no | An attempt of the create is still unknown; delete the listed `sandbox_ids` or wait |
 | `operation_outcome_ambiguous` | 500 | no | A side effect may have happened and cannot be proven |
-| `internal` | 500 | no; 503 and yes where a dependency reports a retryable fault | A defect or an unclassified failure |
+| `internal` | 500 | no | A defect or an unclassified failure. A passing fault is never answered `internal`, so an alert on this code finds defects only |
 
 ## Rules
 
@@ -100,7 +100,7 @@ worker and nodes ([contracts/node-control.md](node-control.md), [contracts/place
 | `node_infeasible` | This node cannot serve the start (a subject is named) | `capacity_unavailable` after placement elsewhere |
 | `capacity_unavailable` | No room on this node now | `capacity_unavailable` |
 | `artifact_unavailable` | An artifact cannot be read now | `artifact_unavailable` |
-| `remote_unavailable`, `network_unavailable`, `backing_failed`, `store_failed`, `vmm_failed`, `budget_exhausted` | A host fault with a known outcome | A create: retried on another node, then `capacity_unavailable`; another operation: `internal` (503, retryable) |
+| `remote_unavailable`, `network_unavailable`, `backing_failed`, `store_failed`, `vmm_failed`, `budget_exhausted` | A host fault with a known outcome | A create: retried on another node, then `capacity_unavailable`; another operation: `capacity_unavailable` |
 | `start_failed` | The template's start command or its readiness probe failed, or a hook declared that its failure aborts the operation: the application's own failure, which another node would start no better | A guest fault: a create fails and is never retried; `invalid_request` (400, not retryable) |
 | `guest_not_ready` | The guest did not become ready | `sandbox_not_ready` |
 | `cancelled` | The attempt was cancelled | `not_found` for a read of it |
