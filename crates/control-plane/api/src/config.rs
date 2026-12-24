@@ -875,6 +875,9 @@ pub struct MigrationSettings {
     pub hold_margin_secs: u64,
 }
 
+/// The longest a target holds room for a guest that does not come.
+const MOST_HELD_SECS: u64 = 86_400;
+
 impl MigrationSection {
     /// The section's service tokens.
     pub fn service(&self) -> ServiceSection {
@@ -941,6 +944,25 @@ impl MigrationSection {
         }
         if settings.retry_window_secs <= settings.restore_lease_secs {
             return refuse("retry_window_secs is above restore_lease_secs");
+        }
+        if settings.rounds > 0 {
+            // A round is the last once it copied this little in this little time: with 0 none is,
+            // and a guest that writes next to nothing "does not converge".
+            if !(1..=65_536).contains(&settings.round_residual_mib) {
+                return refuse("round_residual_mib is 1 to 65,536");
+            }
+            if !(1..=60_000).contains(&settings.round_residual_ms) {
+                return refuse("round_residual_ms is 1 to 60,000");
+            }
+            if !(1..=600).contains(&settings.rounds_secs) {
+                return refuse("rounds_secs is 1 to 600");
+            }
+        }
+        let held = settings
+            .deadline_secs
+            .saturating_add(settings.hold_margin_secs);
+        if held > MOST_HELD_SECS {
+            return refuse("deadline_secs + hold_margin_secs is at most 86,400");
         }
         Ok(Some(settings))
     }

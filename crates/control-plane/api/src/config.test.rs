@@ -109,6 +109,52 @@ fn every_placement_setting_has_a_key_that_reaches_the_scheduler() {
     }
 }
 
+/// With 0 no round would be the last, and a target would hold room for a guest for a week.
+#[test]
+fn a_round_and_the_hold_of_a_target_have_bounds() {
+    const GOOD: [(&str, u64); 10] = [
+        ("deadline_secs", 600),
+        ("stop_timeout_secs", 120),
+        ("restore_lease_secs", 120),
+        ("retry_attempts", 3),
+        ("retry_window_secs", 600),
+        ("rounds", 8),
+        ("round_residual_mib", 32),
+        ("round_residual_ms", 200),
+        ("rounds_secs", 30),
+        ("hold_margin_secs", 180),
+    ];
+    let of = |changes: &[(&str, u64)]| {
+        let mut text = "[migration]\ntoken_file = \"/secrets/move\"\n".to_owned();
+        for (name, good) in GOOD {
+            let changed = changes.iter().find(|(changed, _)| *changed == name);
+            let value = changed.map_or(good, |(_, value)| *value);
+            text.push_str(&format!("{name} = {value}\n"));
+        }
+        let config = ServerConfig::parse(&with(&text));
+        config.and_then(|config| config.migration.unwrap().settings())
+    };
+    let long = ("deadline_secs", 86_220);
+    for (name, least, most) in [
+        ("round_residual_mib", 1, 65_536),
+        ("round_residual_ms", 1, 60_000),
+        ("rounds_secs", 1, 600),
+    ] {
+        for (value, good) in [(0, false), (least, true), (most, true), (most + 1, false)] {
+            let read = of(&[(name, value), long]);
+            match good {
+                true => assert!(read.is_ok(), "{name} = {value}"),
+                false => assert!(read.unwrap_err().to_string().contains(name), "{value}"),
+            }
+        }
+        // With no rounds, what bounds them says nothing.
+        assert_eq!(of(&[("rounds", 0), (name, 0)]).unwrap().unwrap().rounds, 0);
+    }
+    assert!(of(&[long]).is_ok());
+    let refused = of(&[("deadline_secs", 86_221)]).unwrap_err().to_string();
+    assert!(refused.contains("hold_margin_secs"), "{refused}");
+}
+
 #[test]
 fn unknown_keys_are_refused() {
     let text = MINIMAL.replace(

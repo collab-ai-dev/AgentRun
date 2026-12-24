@@ -150,8 +150,8 @@ Migration settings have **no code defaults**: a node or an API server that enabl
 | `migration.stop_timeout_secs` | 120 | The source's stop |
 | `migration.restore_lease_secs` | 120 | The target's restore lease |
 | `migration.retry_attempts`, `retry_window_secs` | 3, 600 | Retries of a failed move |
-| `migration.rounds`, `round_residual_mib`, `round_residual_ms`, `rounds_secs` | 8, 32, 200, 30 | Memory rounds of a running move |
-| `migration.hold_margin_secs` | 180 | The target's hold of room beyond the deadline |
+| `migration.rounds`, `round_residual_mib`, `round_residual_ms`, `rounds_secs` | 8, 32, 200, 30 | Memory rounds of a running move: at most 32 rounds; with one or more, 1 to 65,536 MiB, 1 to 60,000 ms and 1 to 600 s |
+| `migration.hold_margin_secs` | 180 | The target's hold of room beyond the deadline; the two together at most 86,400 |
 | `replica.rounds_at_once`, `busy_cpu_permille`, `start_deferral_secs` | 2, 10, 30 | Protection rounds, of the guest's CPU use and not the node's. A node names all three or none; with none its rounds run by these values |
 
 [lifecycle/migration.md](../lifecycle/migration.md) owns their semantics.
