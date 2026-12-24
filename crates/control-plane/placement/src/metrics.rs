@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use agentrun_metrics::{
     Collection, Counter, Descriptor, Gauge, Histogram, LabelSet, MetricFamily, MetricKind, Sample,
 };
-use agentrun_placement_wire::convert::NodeReply;
+use agentrun_placement_wire::convert::{NodeReply, Repair};
 use agentrun_scheduling::{
     ChargePhase, FailureClass, Pressure, RejectionCode, TicketTerminalReason,
 };
@@ -80,7 +80,7 @@ impl AttemptResult {
                     AttemptResult::Refused
                 }
             },
-            NodeReply::Rejected(refusal) => match refusal.code {
+            NodeReply::Rejected(refusal) => match refusal.code() {
                 RejectionCode::CapacityUnavailable => AttemptResult::Capacity,
                 RejectionCode::NodeBusy
                 | RejectionCode::NodeDraining
@@ -91,6 +91,28 @@ impl AttemptResult {
                 RejectionCode::NodeFault => AttemptResult::Fault,
                 _ => AttemptResult::Refused,
             },
+        }
+    }
+}
+
+/// What a node's refusal said against itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "what")]
+pub enum WireRepair {
+    /// Busy, with no wait.
+    BusyWithoutWait,
+    /// A wait beside another code than busy.
+    WaitOfAnotherCode,
+    /// Busy with, or failing over, a fixed trait of the node.
+    FixedSubject,
+}
+
+impl WireRepair {
+    pub(crate) fn of(repair: Repair) -> Self {
+        match repair {
+            Repair::BusyWithoutWait => WireRepair::BusyWithoutWait,
+            Repair::WaitOfAnotherCode => WireRepair::WaitOfAnotherCode,
+            Repair::FixedSubject => WireRepair::FixedSubject,
         }
     }
 }
@@ -422,6 +444,9 @@ pub struct PlacementMetrics {
     pub undelivered_total: Counter,
     /// Answers of nodes that named a sandbox they were not asked for.
     pub foreign_answers_total: Counter,
+    /// Refusals that contradicted themselves, by what was read without; zero for nodes of this
+    /// build.
+    pub wire_repaired_total: Counter<WireRepair, { WireRepair::CARDINALITY }>,
     /// The local charges held; zero in a cell at rest.
     pub charges: Gauge<Charge, { Charge::CARDINALITY }>,
     /// The operations held.

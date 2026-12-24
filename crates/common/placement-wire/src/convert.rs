@@ -239,21 +239,120 @@ pub fn wire_ticket(ticket: &WaitTicket) -> Result<wire::WaitTicket> {
     })
 }
 
-/// A node's typed refusal.
+/// The wait of a busy answer that advises none: the node is not asked again in the same round.
+const UNSTATED_RETRY_MS: u64 = 100;
+
+/// What a refusal said against itself and is read without. The refusal itself is still true.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Repair {
+    /// Busy, with no wait: read with one of 100 ms.
+    BusyWithoutWait,
+    /// A wait beside a code that is not busy.
+    WaitOfAnotherCode,
+    /// Busy with, or failing over, something the node is and no start works through.
+    FixedSubject,
+}
+
+/// A node's typed refusal. Only a busy one advises a wait, and always one above zero; a busy one
+/// and a fault name nothing but what a start works through.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeRejection {
+    code: RejectionCode,
+    phase: RejectionPhase,
+    detail: String,
+    subject: Option<Subject>,
+    holdings_revision: u64,
+    retry_after_ms: u64,
+    repairs: Vec<Repair>,
+}
+
+impl NodeRejection {
+    /// A refusal with `code` in `phase`; `detail` is for logs only. One of busy advises the wait
+    /// of an answer that states none: see [`NodeRejection::advising`].
+    pub fn new(code: RejectionCode, phase: RejectionPhase, detail: impl Into<String>) -> Self {
+        NodeRejection {
+            code,
+            phase,
+            detail: detail.into(),
+            subject: None,
+            holdings_revision: 0,
+            retry_after_ms: if code == RejectionCode::NodeBusy {
+                UNSTATED_RETRY_MS
+            } else {
+                0
+            },
+            repairs: Vec::new(),
+        }
+    }
+
+    /// The refusal, of a node whose holdings stood at `revision`.
+    #[must_use]
+    pub fn at_holdings(mut self, revision: u64) -> Self {
+        self.holdings_revision = revision;
+        self
+    }
+
+    /// The refusal, advising `wait_ms`, where it is busy.
+    #[must_use]
+    pub fn advising(mut self, wait_ms: u64) -> Self {
+        match (self.code, wait_ms) {
+            (RejectionCode::NodeBusy, 0) => self.repairs.push(Repair::BusyWithoutWait),
+            (RejectionCode::NodeBusy, _) => self.retry_after_ms = wait_ms,
+            (_, 0) => {}
+            _ => self.repairs.push(Repair::WaitOfAnotherCode),
+        }
+        self
+    }
+
+    /// The refusal, naming `subject`, where one of its code may.
+    #[must_use]
+    pub fn naming(mut self, subject: Subject) -> Self {
+        let of_a_start = matches!(
+            self.code,
+            RejectionCode::NodeBusy | RejectionCode::NodeFault
+        );
+        if of_a_start && !subject.is_used_by_a_start() {
+            self.repairs.push(Repair::FixedSubject);
+        } else {
+            self.subject = Some(subject);
+        }
+        self
+    }
+
     /// The code, as read in its phase.
-    pub code: RejectionCode,
+    pub fn code(&self) -> RejectionCode {
+        self.code
+    }
+
     /// The phase.
-    pub phase: RejectionPhase,
+    pub fn phase(&self) -> RejectionPhase {
+        self.phase
+    }
+
     /// For logs only.
-    pub detail: String,
+    pub fn detail(&self) -> &str {
+        &self.detail
+    }
+
     /// The subject it names.
-    pub subject: Option<Subject>,
+    pub fn subject(&self) -> Option<&Subject> {
+        self.subject.as_ref()
+    }
+
     /// The holdings revision it names.
-    pub holdings_revision: u64,
-    /// The advised wait of a busy answer.
-    pub retry_after_ms: u64,
+    pub fn holdings_revision(&self) -> u64 {
+        self.holdings_revision
+    }
+
+    /// The advised wait of a busy answer; 0 for any other.
+    pub fn retry_after_ms(&self) -> u64 {
+        self.retry_after_ms
+    }
+
+    /// What it was read without.
+    pub fn repairs(&self) -> &[Repair] {
+        &self.repairs
+    }
 }
 
 fn rejection_code(value: i32) -> Option<RejectionCode> {
@@ -333,7 +432,7 @@ fn subject(wire: Option<&wire::RejectionSubject>) -> Option<Subject> {
 /// A rejection as read where it arrived: in `phase`. A code that is unknown, unspecified, or
 /// illegal in its phase is read as `invalid_request`, and its detail then names the code it was;
 /// a rejection that names another phase than the one it arrived in is read in the phase it
-/// arrived in.
+/// arrived in. What contradicts the code is left out and named in the refusal's repairs.
 pub fn rejection(wire: &wire::Rejection, phase: RejectionPhase) -> NodeRejection {
     let (code, detail) = match rejection_code(wire.code) {
         Some(code) if code.legal_in(phase) => (code, wire.detail.clone()),
@@ -346,13 +445,12 @@ pub fn rejection(wire: &wire::Rejection, phase: RejectionPhase) -> NodeRejection
             format!("an unknown code {}: {}", wire.code, wire.detail),
         ),
     };
-    NodeRejection {
-        code,
-        phase,
-        detail,
-        subject: subject(wire.subject.as_ref()),
-        holdings_revision: wire.holdings_revision,
-        retry_after_ms: wire.retry_after_ms,
+    let refusal = NodeRejection::new(code, phase, detail)
+        .at_holdings(wire.holdings_revision)
+        .advising(wire.retry_after_ms);
+    match subject(wire.subject.as_ref()) {
+        Some(subject) => refusal.naming(subject),
+        None => refusal,
     }
 }
 

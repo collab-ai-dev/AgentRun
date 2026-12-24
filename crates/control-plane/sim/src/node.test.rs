@@ -199,7 +199,7 @@ fn the_ledger_refuses_what_it_cannot_hold() {
     let NodeReply::Rejected(refusal) = &replies(&out)[0].1 else {
         panic!();
     };
-    assert_eq!(refusal.code, RejectionCode::CapacityUnavailable);
+    assert_eq!(refusal.code(), RejectionCode::CapacityUnavailable);
     assert!(n.free().get(SANDBOX) == 0);
 }
 
@@ -210,20 +210,20 @@ fn a_late_or_misaddressed_create_is_refused() {
     let NodeReply::Rejected(r) = &replies(&late)[0].1 else {
         panic!()
     };
-    assert_eq!(r.code, RejectionCode::RequestDeadlineExceeded);
+    assert_eq!(r.code(), RejectionCode::RequestDeadlineExceeded);
     let mut other = try_create(&n, op(2), 512, NOW.plus(5_000));
     other.instance_uid = InstanceId::from_boot(1, Uuid::from_bytes([9; 16])).to_string();
     let wrong = n.try_create(2, &other, NOW);
     let NodeReply::Rejected(r) = &replies(&wrong)[0].1 else {
         panic!()
     };
-    assert_eq!(r.code, RejectionCode::NodeIncarnationMismatch);
+    assert_eq!(r.code(), RejectionCode::NodeIncarnationMismatch);
     n.set_draining(true, NOW);
     let draining = n.try_create(3, &try_create(&n, op(3), 512, NOW.plus(5_000)), NOW);
     let NodeReply::Rejected(r) = &replies(&draining)[0].1 else {
         panic!()
     };
-    assert_eq!(r.code, RejectionCode::NodeDraining);
+    assert_eq!(r.code(), RejectionCode::NodeDraining);
 }
 
 #[test]
@@ -386,7 +386,7 @@ fn an_expired_or_declined_offer_frees_its_room_for_the_next_ticket() {
         other => panic!("{other:?}"),
     };
     assert!(
-        matches!(r, NodeReply::Rejected(ref x) if x.code == RejectionCode::OfferInvalidOrExpired)
+        matches!(r, NodeReply::Rejected(ref x) if x.code() == RejectionCode::OfferInvalidOrExpired)
     );
 }
 
@@ -508,7 +508,7 @@ fn faults_draw_their_failures() {
         panic!()
     };
     assert_eq!(
-        (r.code, r.retry_after_ms),
+        (r.code(), r.retry_after_ms()),
         (RejectionCode::NodeBusy, BUSY_RETRY_AFTER_MS)
     );
 }
@@ -580,7 +580,7 @@ fn stock_that_becomes_idle_is_offered_to_a_waiting_ticket_of_its_key_and_taken_o
     };
     assert!(matches!(
         reply(refused, op(2), RejectionPhase::CreateWithOffer).unwrap(),
-        NodeReply::Rejected(r) if r.code == RejectionCode::OfferInvalidOrExpired
+        NodeReply::Rejected(r) if r.code() == RejectionCode::OfferInvalidOrExpired
     ));
 
     let answered = |outs: &[NodeOut]| {
@@ -627,7 +627,7 @@ fn a_take_whose_cancel_came_first_leaves_the_stock_idle() {
     };
     assert!(matches!(
         reply(late, op(1), RejectionPhase::CreateWithOffer).unwrap(),
-        NodeReply::Rejected(r) if r.code == RejectionCode::CreateCancelled
+        NodeReply::Rejected(r) if r.code() == RejectionCode::CreateCancelled
     ));
     assert_eq!(n.sandbox(&id).unwrap().state, SandboxState::Idle);
 }

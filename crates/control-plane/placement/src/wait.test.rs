@@ -80,14 +80,11 @@ fn rejected(at: u8, ticket: Option<&WaitTicket>) -> WaitEvent {
     WaitEvent::Rejected {
         node: node(at),
         ticket: ticket.map(|ticket| ticket.parts().ticket_id),
-        rejection: NodeRejection {
-            code: RejectionCode::CapacityUnavailable,
-            phase: RejectionPhase::TicketAdmission,
-            detail: String::new(),
-            subject: None,
-            holdings_revision: 0,
-            retry_after_ms: 0,
-        },
+        rejection: NodeRejection::new(
+            RejectionCode::CapacityUnavailable,
+            RejectionPhase::TicketAdmission,
+            "",
+        ),
     }
 }
 

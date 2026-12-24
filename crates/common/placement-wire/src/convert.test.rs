@@ -123,9 +123,10 @@ fn the_rejection_vector_reads_as_a_busy_refusal() {
     else {
         panic!("not a rejection");
     };
-    assert_eq!(refusal.code, RejectionCode::NodeBusy);
-    assert_eq!(refusal.retry_after_ms, 250);
-    assert_eq!(refusal.subject, None);
+    assert_eq!(refusal.code(), RejectionCode::NodeBusy);
+    assert_eq!(refusal.retry_after_ms(), 250);
+    assert_eq!(refusal.subject(), None);
+    assert!(refusal.repairs().is_empty());
 }
 
 #[test]
@@ -137,23 +138,23 @@ fn a_code_illegal_in_its_phase_reads_as_invalid_request() {
         ..wire::Rejection::default()
     };
     let illegal = rejection(&wire, RejectionPhase::TicketAdmission);
-    assert_eq!(illegal.code, RejectionCode::InvalidRequest);
+    assert_eq!(illegal.code(), RejectionCode::InvalidRequest);
     // The detail names the code the phase replaced, and keeps the node's own.
     assert_eq!(
-        illegal.detail,
+        illegal.detail(),
         "capacity_unavailable is not legal in ticket_admission: the ledger is full"
     );
     let legal = rejection(&wire, RejectionPhase::DirectCreate);
-    assert_eq!(legal.code, RejectionCode::CapacityUnavailable);
-    assert_eq!(legal.detail, "the ledger is full");
+    assert_eq!(legal.code(), RejectionCode::CapacityUnavailable);
+    assert_eq!(legal.detail(), "the ledger is full");
     let unknown = wire::Rejection {
         code: 99,
         detail: "what".to_owned(),
         ..wire::Rejection::default()
     };
     let read = rejection(&unknown, RejectionPhase::DirectCreate);
-    assert_eq!(read.code, RejectionCode::InvalidRequest);
-    assert_eq!(read.detail, "an unknown code 99: what");
+    assert_eq!(read.code(), RejectionCode::InvalidRequest);
+    assert_eq!(read.detail(), "an unknown code 99: what");
     let with_subject = wire::Rejection {
         code: wire_rejection_code(RejectionCode::NodeInfeasible),
         subject: Some(wire::RejectionSubject {
@@ -163,15 +164,15 @@ fn a_code_illegal_in_its_phase_reads_as_invalid_request() {
         ..wire::Rejection::default()
     };
     let read = rejection(&with_subject, RejectionPhase::CreateWithOffer);
-    assert_eq!(read.subject, Some(Subject::Origin("s3".to_owned())));
-    assert_eq!(read.holdings_revision, 4);
+    assert_eq!(read.subject(), Some(&Subject::Origin("s3".to_owned())));
+    assert_eq!(read.holdings_revision(), 4);
     for code in RejectionCode::ALL {
         let wire = wire::Rejection {
             code: wire_rejection_code(code),
             ..wire::Rejection::default()
         };
         assert_eq!(
-            rejection(&wire, RejectionPhase::DirectCreate).code,
+            rejection(&wire, RejectionPhase::DirectCreate).code(),
             code.in_phase(RejectionPhase::DirectCreate)
         );
     }
@@ -333,4 +334,63 @@ fn a_ready_record_is_bounded_and_not_printed() {
     let printed = format!("{:?}", read(&accepted_reply(true, label)).unwrap());
     assert!(printed.contains(&format!("record_bytes: {}", label.len())));
     assert!(!printed.contains("secret") && !printed.contains(&format!("{}", label[0])));
+}
+
+/// Each refusal that contradicts itself is read without the part that does, and says so; what it
+/// refuses stays refused.
+#[test]
+fn a_refusal_is_read_without_what_contradicts_its_code() {
+    use wire::rejection_subject::Kind;
+    let read = |code: RejectionCode, wait: u64, kind: Option<Kind>| {
+        let wire = wire::Rejection {
+            code: wire_rejection_code(code),
+            retry_after_ms: wait,
+            subject: kind.map(|kind| wire::RejectionSubject { kind: Some(kind) }),
+            ..wire::Rejection::default()
+        };
+        let read = rejection(&wire, RejectionPhase::DirectCreate);
+        assert_eq!(read.code(), code);
+        read
+    };
+    let busy = read(RejectionCode::NodeBusy, 0, None);
+    assert_eq!(busy.retry_after_ms(), 100, "not again in the same round");
+    assert_eq!(busy.repairs(), [Repair::BusyWithoutWait]);
+    let full = read(RejectionCode::CapacityUnavailable, 500, None);
+    assert_eq!(full.retry_after_ms(), 0);
+    assert_eq!(full.repairs(), [Repair::WaitOfAnotherCode]);
+
+    let name = || "x".to_owned();
+    let fixed = [
+        Kind::CpuTemplate(name()),
+        Kind::RestoreFormat(name()),
+        Kind::Constraint(name()),
+        Kind::RootRealization(name()),
+    ];
+    let used = [
+        Kind::Template(name()),
+        Kind::TemplateIdentity(name()),
+        Kind::Artifact(name()),
+        Kind::Origin(name()),
+        Kind::MemoryBackend(name()),
+        Kind::MountProvider(name()),
+    ];
+    for (code, wait) in [(RejectionCode::NodeBusy, 5), (RejectionCode::NodeFault, 0)] {
+        for kind in &fixed {
+            let read = read(code, wait, Some(kind.clone()));
+            assert_eq!(read.subject(), None, "{code} {kind:?}");
+            assert_eq!(read.repairs(), [Repair::FixedSubject]);
+        }
+        for kind in &used {
+            let read = read(code, wait, Some(kind.clone()));
+            assert!(
+                read.subject().is_some() && read.repairs().is_empty(),
+                "{code} {kind:?}"
+            );
+        }
+    }
+    // A node that cannot run the create may name anything it lacks.
+    for kind in fixed.into_iter().chain(used) {
+        let read = read(RejectionCode::NodeInfeasible, 0, Some(kind));
+        assert!(read.subject().is_some() && read.repairs().is_empty());
+    }
 }

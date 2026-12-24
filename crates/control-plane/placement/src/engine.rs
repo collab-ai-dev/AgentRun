@@ -41,7 +41,7 @@ use crate::create::Create;
 use crate::error::{Result, SchedulingSnafu};
 use crate::metrics::{
     AttemptResult, Mechanism as SentBy, OperationsIn, PLACEMENT_METRICS, PassedOver, Requeue, Step,
-    StrayReason,
+    StrayReason, WireRepair,
 };
 use crate::redeem::Redeem;
 use crate::sample::census;
@@ -1530,7 +1530,13 @@ impl PlacementEngine {
         let Some(op) = self.operations.get_mut(&operation) else {
             return;
         };
-        op.refused.count(refusal.code);
+        op.refused.count(refusal.code());
+        for repair in refusal.repairs() {
+            PLACEMENT_METRICS
+                .wire_repaired_total
+                .with(WireRepair::of(*repair))
+                .inc();
+        }
         let create = Arc::clone(&op.request);
         let holdings_revision = ctx
             .view
@@ -1541,18 +1547,18 @@ impl PlacementEngine {
         ctx.board.weigh(
             node,
             Answer::Rejected {
-                code: refusal.code,
-                subject: refusal.subject.as_ref(),
-                retry_after_ms: refusal.retry_after_ms,
+                code: refusal.code(),
+                subject: refusal.subject(),
+                retry_after_ms: refusal.retry_after_ms(),
             },
             create.subjects(),
-            refusal.holdings_revision.max(holdings_revision),
+            refusal.holdings_revision().max(holdings_revision),
             now,
         );
         let kept = Refusal {
-            code: refusal.code,
-            subject: refusal.subject.clone(),
-            holdings_revision: refusal.holdings_revision,
+            code: refusal.code(),
+            subject: refusal.subject().cloned(),
+            holdings_revision: refusal.holdings_revision(),
         };
         if !kept.is_remembered() {
             return;
@@ -1828,7 +1834,7 @@ impl PlacementEngine {
         }
         if refusals
             .iter()
-            .any(|(_, refusal)| refusal.code == RejectionCode::CapacityUnavailable)
+            .any(|(_, refusal)| refusal.code() == RejectionCode::CapacityUnavailable)
         {
             self.feed(operation, true, now);
         }
@@ -1931,7 +1937,9 @@ impl PlacementEngine {
         };
         match &reply {
             NodeReply::Ready(_) | NodeReply::Creating(_) => self.feed(operation, false, now),
-            NodeReply::Rejected(refusal) if refusal.code == RejectionCode::CapacityUnavailable => {
+            NodeReply::Rejected(refusal)
+                if refusal.code() == RejectionCode::CapacityUnavailable =>
+            {
                 self.feed(operation, true, now);
             }
             _ => {}
@@ -2233,14 +2241,14 @@ impl PlacementEngine {
                     }
                     return;
                 }
-                match refusal.code {
+                match refusal.code() {
                     // No node runs the request. A node that read it as another sender's or
                     // another request's says nothing about the request itself: that node is left
                     // out and the create is placed again.
                     RejectionCode::InvalidRequest => {
                         let why = Reason::Rejected {
-                            code: refusal.code,
-                            detail: refusal.detail,
+                            code: refusal.code(),
+                            detail: refusal.detail().to_owned(),
                         };
                         self.fail(operation, why, true, now);
                     }

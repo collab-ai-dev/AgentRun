@@ -171,7 +171,7 @@ fn ticket_frames_are_read() {
     };
     // Capacity is illegal in the ticket admission phase.
     assert_eq!(
-        rejection.code,
+        rejection.code(),
         agentrun_scheduling::RejectionCode::InvalidRequest
     );
     let inbound = session

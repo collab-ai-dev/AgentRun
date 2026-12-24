@@ -55,6 +55,9 @@ fn ticket_request<D: Driver + 'static>(
         ));
     }
     let invalid = |what: &str| Refusal::new(RefusalCode::InvalidRequest, what);
+    if ticket.generation == 0 {
+        return Err(invalid("a ticket's generation is above 0"));
+    }
     let operation = OperationId::parse(&ticket.operation_id)
         .map_err(|_| invalid("an operation ID that does not parse"))?;
     let tenant =

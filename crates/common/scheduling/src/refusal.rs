@@ -292,6 +292,13 @@ impl Subject {
         )
     }
 
+    /// Whether a start reads the subject or works through it, so that the node can be busy with
+    /// it or fail over it. The others are what the node is: it has them or not.
+    pub const fn is_used_by_a_start(&self) -> bool {
+        self.keeps_fault_score()
+            || matches!(self, Subject::MemoryBackend(_) | Subject::MountProvider(_))
+    }
+
     /// Whether newer holdings make an answer about the subject stale.
     pub const fn follows_holdings(&self) -> bool {
         matches!(

@@ -1160,6 +1160,82 @@ async fn what_the_node_is_not_refuses_a_create_and_a_ticket_with_its_subject() {
     assert!(node.engine().ledger_view().used().unwrap().is_zero());
 }
 
+/// A ticket is judged as a create is, whole, before it holds a place in the queue: each that no
+/// create with its offer could keep is refused with its code.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ticket_that_contradicts_the_node_is_refused_and_holds_nothing() {
+    let node = TestNode::new();
+    let replica = scheduler();
+    let mut channel = Channel::open(&node, hello(&node, &replica, 1))
+        .await
+        .unwrap();
+    let good = || ticket(&node, &replica, &operation());
+    let unread = wire::PlacementConstraints {
+        origin: "elsewhere".to_owned(),
+        ..wire::PlacementConstraints::default()
+    };
+    let mut unit = good();
+    for meaning in &mut unit.meanings {
+        if meaning.name == "memory" {
+            meaning.descriptor_digest = vec![7; 32];
+        }
+    }
+    use wire::RejectionCode as Code;
+    let cases = [
+        (
+            "no generation",
+            wire::WaitTicket {
+                generation: 0,
+                ..good()
+            },
+            Code::InvalidRequest,
+        ),
+        (
+            "another domain",
+            wire::WaitTicket {
+                domain_id: "elsewhere".to_owned(),
+                ..good()
+            },
+            Code::SenderMismatch,
+        ),
+        (
+            "an origin the node does not read",
+            wire::WaitTicket {
+                constraints: Some(unread),
+                ..good()
+            },
+            Code::NodeInfeasible,
+        ),
+        ("another unit of memory", unit, Code::CatalogIncompatible),
+        (
+            "no resources",
+            wire::WaitTicket {
+                resource_request: None,
+                ..good()
+            },
+            Code::InvalidRequest,
+        ),
+    ];
+    for (what, ticket, code) in cases {
+        let id = ticket.ticket_id.clone();
+        channel
+            .send(wire::scheduler_frame::Payload::EnqueueTicket(ticket))
+            .await;
+        let wire::node_frame::Payload::TicketRejected(refused) = channel.event().await else {
+            panic!("{what} is refused");
+        };
+        assert_eq!(refused.code(), code, "{what}: {}", refused.detail);
+        assert_eq!(refused.ticket_id, id);
+        assert_eq!(node.api.placement_actor().held(), (0, 0), "{what}");
+    }
+    // The same ticket without a fault waits and is offered.
+    channel
+        .send(wire::scheduler_frame::Payload::EnqueueTicket(good()))
+        .await;
+    let next = channel.event().await;
+    assert!(matches!(next, wire::node_frame::Payload::TicketAck(_)));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_later_delivery_must_ask_the_same_and_a_ready_record_ends_with_its_sandbox() {
     let node = TestNode::new();
