@@ -443,6 +443,7 @@ impl Drive {
             resume_mode: archive.resume_mode,
             source,
             restore_spec: self.sized(&archive.restore_spec, archive.resume_mode)?,
+            virt: self.caller.policy.virt,
             remote_memory: self.body.remote_memory.clone(),
             rootfs: self.body.rootfs.clone(),
             lease_expires_at: lease_until,

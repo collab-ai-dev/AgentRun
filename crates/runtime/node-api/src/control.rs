@@ -46,6 +46,7 @@ use crate::error::{
     IdentitySnafu, NodeApiError, Result, StaleInstanceSnafu, StaleRunSnafu, StoreSnafu,
     UnknownActionSnafu,
 };
+use crate::facts::inventory::check_kind;
 use crate::record::{
     Owner, created_record, disk_mib, node_record, node_state, parse_uuid, resume_ready,
     served_from_of, spelled,
@@ -1306,6 +1307,7 @@ async fn restore<D: Driver + 'static>(
     if InstanceId::from_uuid(request.instance_uid) != shared.engine.identity().instance() {
         return StaleInstanceSnafu.fail();
     }
+    check_kind(&shared.engine, &shared.settings, request.virt)?;
     let activation_pause = request.activation == Some(internal::RestoreActivation::Pause);
     // The application is replaced once the restored guest is ready, under the environment its
     // memory kept; a restore that stays paused runs no application to replace.
@@ -2032,6 +2034,9 @@ async fn materialize_inner<D: Driver + 'static>(
     }
     let sandbox = sandbox_id(&request.sandbox_id)?;
     check_tenant(&sandbox, &request.tenant_id)?;
+    if let Err(error) = check_kind(&shared.engine, &shared.settings, request.virt) {
+        return Ok(json(StatusCode::OK, &rejected(request.slot, &error)));
+    }
     crate::start::ensure_policies(
         &shared.settings.native(),
         shared.settings.policy_sync.as_ref(),
@@ -2095,24 +2100,21 @@ async fn materialize_inner<D: Driver + 'static>(
             sandbox: Some(record),
             error: None,
         },
-        Err(error) if refused_before_start(&error) => {
-            let wire = node_answer(&error, OperationKind::Create);
-            internal::NodeMaterializeResult {
-                outcome: internal::NodeMaterializeOutcome::Rejected,
-                slot,
-                sandbox: None,
-                error: Some(internal::InternalError {
-                    code: wire.code,
-                    message: wire.message,
-                    public_detail: wire.public_detail,
-                    retryable: wire.retryable,
-                    request_id: crate::answer::request_id(),
-                }),
-            }
-        }
+        Err(error) if refused_before_start(&error) => rejected(slot, &error),
         Err(error) => return Err(error),
     };
     Ok(json(StatusCode::OK, &result))
+}
+
+/// A child that this node refused, with its error.
+fn rejected(slot: u32, error: &NodeApiError) -> internal::NodeMaterializeResult {
+    let wire = node_answer(error, OperationKind::Create);
+    internal::NodeMaterializeResult {
+        outcome: internal::NodeMaterializeOutcome::Rejected,
+        slot,
+        sandbox: None,
+        error: Some(wire.body(crate::answer::request_id())),
+    }
 }
 
 /// Whether a child's start was refused before it took any effect: a refusal the node answers

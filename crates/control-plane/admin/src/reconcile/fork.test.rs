@@ -1,7 +1,7 @@
 use agentrun_internal_api::models::{
     CoordinatorPlan, Disposition, NetworkPolicyDocument, NetworkPolicyPin, NetworkPolicyReference,
     NodeCancelCreateOutcome, NodeForkSourceRequest, NodeForkSourceSealed, NodeNetworkRequirement,
-    NodeOperationPhase, NodeSandboxRecord, OperationKind,
+    NodeOperationPhase, NodeSandboxRecord, OperationKind, TenantVirt,
 };
 
 use super::*;
@@ -256,18 +256,22 @@ fn a_child_starts_under_the_ceiling_the_fork_read_and_the_rest_of_its_parent_s_n
 }
 
 #[tokio::test]
-async fn a_fork_whose_plan_names_no_authority_ends_before_any_node_is_asked() {
-    let (rig, mut view, registry) = fork_rig(vec![child(0, vec![key("n1", 1)])]);
-    if let Some(plan) = &mut view.coordinator_plan {
-        plan.fork_network_authority = None;
+async fn a_fork_whose_plan_names_no_authority_or_no_kind_ends_before_any_node_is_asked() {
+    let without: [fn(&mut CoordinatorPlan); 2] = [
+        |plan| plan.fork_network_authority = None,
+        |plan| plan.fork_virt = None,
+    ];
+    for left_out in without {
+        let (rig, mut view, registry) = fork_rig(vec![child(0, vec![key("n1", 1)])]);
+        left_out(view.coordinator_plan.as_mut().unwrap());
+        let l = lease(&rig, &view).await;
+        pass(&rig.ctx, &registry, &l, view.clone()).await.unwrap();
+        let nodes = rig.nodes.state.lock();
+        assert!(nodes.fork_sources.is_empty() && nodes.materialized.is_empty());
+        let done = rig.store.operation_view(view.operation_id);
+        assert_eq!(done.status, OperationStatus::Failed);
+        assert_eq!(done.error.unwrap().code, InternalErrorCode::InvalidRequest);
     }
-    let l = lease(&rig, &view).await;
-    pass(&rig.ctx, &registry, &l, view.clone()).await.unwrap();
-    let nodes = rig.nodes.state.lock();
-    assert!(nodes.fork_sources.is_empty() && nodes.materialized.is_empty());
-    let done = rig.store.operation_view(view.operation_id);
-    assert_eq!(done.status, OperationStatus::Failed);
-    assert_eq!(done.error.unwrap().code, InternalErrorCode::InvalidRequest);
 }
 
 fn fork_rig(children: Vec<InternalOperationChild>) -> (Rig, InternalOperationView, Registry) {
@@ -285,6 +289,7 @@ fn fork_rig(children: Vec<InternalOperationChild>) -> (Rig, InternalOperationVie
         source_node: Some(key("n1", 1)),
         fork_source_request: Some(source),
         fork_network_authority: Some(authority(4, Some(2))),
+        fork_virt: Some(TenantVirt::Pvm),
         accepted_at: T0 as u64,
         ..CoordinatorPlan::default()
     });
@@ -400,6 +405,9 @@ async fn the_next_worker_finishes_a_fork_and_makes_no_child_twice() {
             .all(|child| child.state == OperationChildState::Ready)
     );
     let sent = &rig.nodes.state.lock().materialized;
+    // Each is asked for the kind that the tenant requires.
+    let kinds = sent.iter().map(|(_, request)| request.virt);
+    assert!(kinds.into_iter().all(|virt| virt == TenantVirt::Pvm));
     let ids_of = |slot: u32| -> Vec<&String> {
         let of = sent.iter().filter(|(_, request)| request.slot == slot);
         of.map(|(_, request)| &request.sandbox_id).collect()

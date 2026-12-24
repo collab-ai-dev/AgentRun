@@ -18,7 +18,8 @@ tenant's share; that skew is accepted, because every node still refuses what its
 
 Each node lists one kind as a capability, `virt.hardware` or `virt.pvm`, from its host probe. A tenant policy's `virt` is `any`, `hardware` or `pvm`;
 other than `any`, every placement of the tenant's sandboxes (create, stock build, archived resume, fork, migration, template prepare) requires it. A
-checkpoint's restore format names its kind, and only nodes of that kind read it.
+checkpoint's restore format names its kind, and only nodes of that kind read it. A create, a restore and a fork's child also carry the requirement to
+the node, which refuses one it does not meet before it writes anything.
 
 | Case | Answer |
 |---|---|

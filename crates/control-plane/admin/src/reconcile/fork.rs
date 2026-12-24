@@ -407,11 +407,8 @@ fn materialize_request(
         }
     };
     let parent = &sources.parent;
-    let authority = view
-        .coordinator_plan
-        .as_ref()?
-        .fork_network_authority
-        .as_ref()?;
+    let plan = view.coordinator_plan.as_ref()?;
+    let authority = plan.fork_network_authority.as_ref()?;
     Some(NodeMaterializeRequest {
         request_id: agentrun_identity::Uuid::now_v7(),
         expected_instance: expected,
@@ -421,6 +418,7 @@ fn materialize_request(
         sandbox_id,
         tenant_id: view.tenant_id.clone(),
         source,
+        virt: plan.fork_virt?,
         resources: parent.resources.clone(),
         class: parent.class,
         limits: parent.limits.clone(),
@@ -466,12 +464,13 @@ pub async fn pass<P: Ports>(
     if !view.children.is_empty()
         && plan
             .as_ref()
-            .is_none_or(|p| p.fork_network_authority.is_none())
+            .is_none_or(|p| p.fork_network_authority.is_none() || p.fork_virt.is_none())
     {
-        // The parent's own epoch and ceiling are no stand-in: nothing starts under them.
+        // The parent's own epoch and ceiling are no stand-in, nor is its node's kind: nothing
+        // starts under them.
         let error = internal_error(
             InternalErrorCode::InvalidRequest,
-            "the fork's plan names no network authority",
+            "the fork's plan names no network authority or no kind of node",
             false,
         );
         return fail_with(&ctx.store, lease, &view, error).await.map(|_| ());

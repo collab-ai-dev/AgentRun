@@ -22,6 +22,8 @@ pub struct NodeMaterializeRequest {
     pub tenant_id: String,
     #[serde(rename = "source")]
     pub source: models::AuthorizedArtifactDescriptor,
+    #[serde(rename = "virt")]
+    pub virt: models::TenantVirt,
     #[serde(rename = "resources")]
     pub resources: models::ResourceRequest,
     #[serde(rename = "class")]
@@ -57,6 +59,7 @@ impl NodeMaterializeRequest {
         sandbox_id: String,
         tenant_id: String,
         source: models::AuthorizedArtifactDescriptor,
+        virt: models::TenantVirt,
         resources: models::ResourceRequest,
         class: models::SandboxClass,
         limits: models::SandboxLimits,
@@ -76,6 +79,7 @@ impl NodeMaterializeRequest {
             sandbox_id,
             tenant_id,
             source,
+            virt,
             resources,
             class,
             limits,

@@ -3996,6 +3996,9 @@ components:
             - {type: "null"}
         accepted_at: {type: integer, format: int64, minimum: 0}
         fork_network_authority: {$ref: "#/components/schemas/NodeNetworkAuthority"}
+        fork_virt:
+          $ref: "#/components/schemas/TenantVirt"
+          description: "The kind of node that the policy of a fork's tenant requires, which each child's start names."
         template_prepare_request: {$ref: "#/components/schemas/NodeTemplatePrepareRequest"}
         template_publish: {$ref: "#/components/schemas/TemplatePublishPlan"}
         migration_on_timeout: {$ref: "#/components/schemas/HandoffOnTimeout"}
@@ -5585,7 +5588,7 @@ components:
     NodeMaterializeRequest:
       type: object
       additionalProperties: false
-      required: [request_id, expected_instance, operation_id, operation_digest, slot, sandbox_id, tenant_id, source, resources, class, limits, effective_lifecycle, network, labels, remote_memory, rootfs, archive_target]
+      required: [request_id, expected_instance, operation_id, operation_digest, slot, sandbox_id, tenant_id, source, virt, resources, class, limits, effective_lifecycle, network, labels, remote_memory, rootfs, archive_target]
       properties:
         request_id: {type: string, format: uuid, pattern: "^[0-9a-f]{32}$"}
         expected_instance: {$ref: "#/components/schemas/NodeInstanceKey"}
@@ -5595,6 +5598,9 @@ components:
         sandbox_id: {$ref: "#/components/schemas/SandboxId"}
         tenant_id: {$ref: "#/components/schemas/TenantId"}
         source: {$ref: "#/components/schemas/AuthorizedArtifactDescriptor"}
+        virt:
+          $ref: "#/components/schemas/TenantVirt"
+          description: "The kind of node that the policy of the sandbox's tenant requires. A node of another kind refuses before it writes anything."
         resources: {$ref: "#/components/schemas/ResourceRequest"}
         class: {$ref: "#/components/schemas/SandboxClass"}
         limits: {$ref: "#/components/schemas/SandboxLimits"}
@@ -6134,7 +6140,7 @@ components:
     NodeRestoreRequest:
       type: object
       additionalProperties: false
-      required: [request_id, operation_id, operation_digest, tenant_id, tenancy, instance_uid, execution_id, resume_mode, source, restore_spec, remote_memory, rootfs, lease_expires_at, expires_at, network_authority, archive_target]
+      required: [request_id, operation_id, operation_digest, tenant_id, tenancy, instance_uid, execution_id, resume_mode, source, restore_spec, virt, remote_memory, rootfs, lease_expires_at, expires_at, network_authority, archive_target]
       properties:
         restart_application: {type: boolean, default: false}
         request_id: {type: string, format: uuid, pattern: "^[0-9a-f]{32}$"}
@@ -6147,6 +6153,9 @@ components:
         resume_mode: {$ref: "#/components/schemas/ResumeMode"}
         source: {$ref: "#/components/schemas/AuthorizedArtifactDescriptor"}
         restore_spec: {$ref: "#/components/schemas/SandboxRestoreSpec"}
+        virt:
+          $ref: "#/components/schemas/TenantVirt"
+          description: "The kind of node that the policy of the sandbox's tenant requires. A node of another kind refuses before it writes anything."
         remote_memory: {$ref: "#/components/schemas/RemoteMemoryBackends"}
         rootfs: {$ref: "#/components/schemas/RootfsRealizations"}
         lease_expires_at: {type: integer, format: int64}

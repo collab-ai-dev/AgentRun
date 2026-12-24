@@ -10,10 +10,11 @@ use agentrun_fact_wire::limits;
 use agentrun_fact_wire::node::v1 as facts;
 use agentrun_internal_api::models as internal;
 use agentrun_node::Engine;
+use agentrun_scheduling::{NodeKind, VirtRequirement};
 use agentrun_vmm_driver::Driver;
 use snafu::ResultExt;
 
-use crate::error::{LaunchSnafu, Result};
+use crate::error::{LaunchSnafu, NodeApiError, Result};
 use crate::facts::report::CatalogIndex;
 use crate::settings::NodeApiSettings;
 
@@ -90,6 +91,31 @@ pub(crate) fn restore_format<D: Driver + 'static>(engine: &Engine<D>) -> interna
             _ => None,
         }),
     }
+}
+
+/// Refuses a start whose tenant requires a node of another kind than the inventory states, or of
+/// any kind where it states none. Its sender chose the node by the same rule: this holds the
+/// sender that did not.
+pub(crate) fn check_kind<D: Driver + 'static>(
+    engine: &Engine<D>,
+    settings: &NodeApiSettings,
+    asked: internal::TenantVirt,
+) -> Result<()> {
+    let required = match asked {
+        internal::TenantVirt::Any => return Ok(()),
+        internal::TenantVirt::Hardware => VirtRequirement::Hardware,
+        internal::TenantVirt::Pvm => VirtRequirement::Pvm,
+    };
+    let stated = capabilities(engine, settings, &[]);
+    let own = NodeKind::of_capabilities(stated.iter().map(String::as_str));
+    if own.is_some_and(|own| required.admits(own)) {
+        return Ok(());
+    }
+    let own = own.map_or("unknown", NodeKind::as_str);
+    Err(NodeApiError::refused(
+        agentrun_error::InternalCode::NodeInfeasible,
+        format!("the tenant requires a node of kind {asked}, and this node's kind is {own}"),
+    ))
 }
 
 /// The live mount providers the mount plane registers, by name, each with its limit, and the

@@ -631,21 +631,25 @@ fn no_profile() -> ApiError {
 }
 
 impl CreateBoundary {
-    /// The kind of node the policy of `tenant` asks for, as the held snapshot states it. A
-    /// tenant this replica holds no policy of is refused for now: its kind is not guessed.
-    pub(crate) fn tenant_virt(&self, tenant: TenantId) -> Result<VirtRequirement> {
-        let policy = self
-            .warm
+    /// The policy of `tenant` that the held snapshot states, for a call no caller of the tenant
+    /// makes. A tenant this replica holds no policy of is refused for now: which nodes may run
+    /// its sandboxes is not guessed.
+    pub(crate) fn tenant_policy(&self, tenant: TenantId) -> Result<Arc<internal::TenantPolicy>> {
+        self.warm
             .as_ref()
-            .and_then(|parts| parts.policies.get(tenant));
-        policy
-            .map(|policy| crate::policy::virt_of(&policy))
+            .and_then(|parts| parts.policies.get(tenant))
             .ok_or_else(|| {
                 ApiError::refused(
                     PublicCode::CapacityUnavailable,
                     "this replica holds no policy of the tenant yet, so it cannot tell which nodes may run its sandboxes",
                 )
             })
+    }
+
+    /// The kind of node the policy of `tenant` asks for.
+    pub(crate) fn tenant_virt(&self, tenant: TenantId) -> Result<VirtRequirement> {
+        let policy = self.tenant_policy(tenant)?;
+        Ok(crate::policy::virt_of(&policy))
     }
 
     /// The boundary reading `parts` for warm stock.

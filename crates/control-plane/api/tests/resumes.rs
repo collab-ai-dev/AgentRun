@@ -9,6 +9,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agentrun_identity::{ArtifactId, OperationId, SandboxId, Uuid};
+use agentrun_internal_api::models as internal;
+use agentrun_scheduling::{NodeKind, NodeSnapshot};
 use axum::Json;
 use axum::http::{Method, StatusCode};
 use axum::response::IntoResponse;
@@ -530,13 +532,17 @@ async fn a_restored_sandbox_has_what_its_tenant_s_policy_says_today() {
     // The policy changed while the sandbox was at rest.
     let text = config_text(cell.dir.path(), "").replace(
         "e2b_key_file = \"/s/acme-e2b\"",
-        "e2b_key_file = \"/s/acme-e2b\"\nreplica_period_secs = 300\narchive_after_secs = 600",
+        "e2b_key_file = \"/s/acme-e2b\"\nreplica_period_secs = 300\narchive_after_secs = 600\nvirt = \"hardware\"",
     );
+    for (node, kind) in cell.nodes.iter().zip([NodeKind::Pvm, NodeKind::Hardware]) {
+        let state = |fact: &mut NodeSnapshot| Arc::make_mut(&mut fact.traits).kind = Some(kind);
+        cell.placer.restate(node, state);
+    }
     let today = cell.replica_of(&Faulty::new(&cell), &text).await.router();
     let resumed = resume_with(&today, &id, "r-1", json!({})).await;
     assert_eq!(resumed.status, StatusCode::OK, "{}", resumed.body);
-    let (first, _) = first_and_second(&cell);
-    let sent = cell.nodes[first].restores.sent.lock()[0].clone();
+    let sent = cell.nodes[1].restores.sent.lock()[0].clone();
+    assert_eq!(sent.virt, internal::TenantVirt::Hardware);
     assert_eq!(sent.replica_period_secs, Some(300));
     assert_eq!(sent.archive_after_secs, Some(600));
     assert_eq!(resumed.body["survives_node_failure"], true);

@@ -31,6 +31,8 @@ pub struct NodeRestoreRequest {
     pub source: models::AuthorizedArtifactDescriptor,
     #[serde(rename = "restore_spec")]
     pub restore_spec: models::SandboxRestoreSpec,
+    #[serde(rename = "virt")]
+    pub virt: models::TenantVirt,
     #[serde(rename = "remote_memory")]
     pub remote_memory: Vec<models::RemoteMemoryBackend>,
     #[serde(rename = "rootfs")]
@@ -71,6 +73,7 @@ impl NodeRestoreRequest {
         resume_mode: models::ResumeMode,
         source: models::AuthorizedArtifactDescriptor,
         restore_spec: models::SandboxRestoreSpec,
+        virt: models::TenantVirt,
         remote_memory: Vec<models::RemoteMemoryBackend>,
         rootfs: Vec<models::RootfsRealization>,
         lease_expires_at: i64,
@@ -90,6 +93,7 @@ impl NodeRestoreRequest {
             resume_mode,
             source,
             restore_spec,
+            virt,
             remote_memory,
             rootfs,
             lease_expires_at,

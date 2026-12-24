@@ -110,6 +110,7 @@ fn restore_body(
             },
             "created_at": 1,
         },
+        "virt": "any",
         "remote_memory": ["device"],
         "rootfs": ["assembled"],
         "lease_expires_at": lease_until,
@@ -160,6 +161,75 @@ async fn a_moved_run_keeps_its_deadline_and_the_ttl_its_next_run_starts_with() {
         restored.body["expires_at"], deadline,
         "the deadline is kept"
     );
+}
+
+/// The control plane chooses a node of the tenant's kind; a request that reaches another is
+/// refused with nothing written, so the sandbox starts elsewhere under the same tenancy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_and_a_fork_s_child_start_on_no_node_of_another_kind() {
+    let node = TestNode::new();
+    let router = node.router();
+    let artifact = snapshot(&node);
+    let sandbox = SandboxId::standalone_create(tenant(), node.tag());
+    let mut body = restore_body(&node, &artifact, 2, now_ms() + 300_000);
+    let restore = |body: &Value| {
+        let (path, body) = (verb(&sandbox, "restore"), body.clone());
+        let router = &router;
+        async move { call(router, "POST", &path, Some(CONTROL), &[], Some(body)).await }
+    };
+    body["virt"] = json!("pvm");
+    let refused = restore(&body).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{:#}", refused.body);
+    assert_eq!(refused.code(), "unsupported_combination");
+    let kinds = refused.body["message"].as_str().unwrap();
+    assert!(
+        kinds.contains("pvm") && kinds.contains("hardware"),
+        "{kinds}"
+    );
+    let status = json!({"tenancy": "2", "operation_id": Uuid::now_v7()});
+    let path = verb(&sandbox, "restore-status");
+    let status = call(&router, "POST", &path, Some(CONTROL), &[], Some(status)).await;
+    assert_eq!(status.body["state"], "unknown");
+
+    let child = |virt: &str| {
+        json!({
+            "request_id": Uuid::now_v7(),
+            "expected_instance": {"node_id": "node1", "instance_uid": node.instance().uuid()},
+            "operation_id": Uuid::now_v7(),
+            "operation_digest": SemanticDigest::of_bytes(b"fork").to_string(),
+            "slot": 3,
+            "sandbox_id": SandboxId::standalone_create(tenant(), node.tag()),
+            "tenant_id": tenant().as_str(),
+            "source": sealed(&node, &artifact),
+            "virt": virt,
+            "resources": body["restore_spec"]["resources"],
+            "class": "latency_sensitive",
+            "limits": {"disk": null, "egress": null},
+            "effective_lifecycle": body["restore_spec"]["effective_lifecycle"],
+            "network": {
+                "egress_mode": "native",
+                "required_capabilities": [],
+                "adapter_profile_version": 1,
+                "inspection": "packet",
+                "policy": {"mandatory_epoch": 0, "restrictions": []},
+            },
+            "labels": {},
+            "remote_memory": ["device"],
+            "rootfs": ["assembled"],
+            "archive_target": "none",
+        })
+    };
+    for (virt, outcome) in [("pvm", "rejected"), ("hardware", "ready"), ("any", "ready")] {
+        let path = "/internal/v1/sandboxes:materialize";
+        let answer = call(&router, "POST", path, Some(CONTROL), &[], Some(child(virt))).await;
+        assert_eq!(answer.status, StatusCode::OK, "{:#}", answer.body);
+        valid::<internal::NodeMaterializeResult>(&answer.body);
+        assert_eq!(answer.body["outcome"], outcome, "{:#}", answer.body);
+        assert_eq!(answer.body["slot"], 3);
+    }
+    body["virt"] = json!("hardware");
+    let restored = restore(&body).await;
+    assert_eq!(restored.status, StatusCode::OK, "{:#}", restored.body);
 }
 
 #[tokio::test(flavor = "multi_thread")]

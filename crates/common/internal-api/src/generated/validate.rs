@@ -7694,6 +7694,9 @@ fn check_coordinator_plan(v: &Value, at: &At<'_>) -> R {
             "fork_network_authority" => {
                 check_node_network_authority(x165, at166)?;
             }
+            "fork_virt" => {
+                check_tenant_virt(x165, at166)?;
+            }
             "template_prepare_request" => {
                 check_node_template_prepare_request(x165, at166)?;
             }
@@ -13562,6 +13565,7 @@ fn check_node_materialize_request(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "sandbox_id"), at, "missing field sandbox_id")?;
     refuse(missing(v, "tenant_id"), at, "missing field tenant_id")?;
     refuse(missing(v, "source"), at, "missing field source")?;
+    refuse(missing(v, "virt"), at, "missing field virt")?;
     refuse(missing(v, "resources"), at, "missing field resources")?;
     refuse(missing(v, "class"), at, "missing field class")?;
     refuse(missing(v, "limits"), at, "missing field limits")?;
@@ -13611,6 +13615,9 @@ fn check_node_materialize_request(v: &Value, at: &At<'_>) -> R {
             }
             "source" => {
                 check_authorized_artifact_descriptor(x612, at613)?;
+            }
+            "virt" => {
+                check_tenant_virt(x612, at613)?;
             }
             "resources" => {
                 check_resource_request(x612, at613)?;
@@ -15499,6 +15506,7 @@ fn check_node_restore_request(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "resume_mode"), at, "missing field resume_mode")?;
     refuse(missing(v, "source"), at, "missing field source")?;
     refuse(missing(v, "restore_spec"), at, "missing field restore_spec")?;
+    refuse(missing(v, "virt"), at, "missing field virt")?;
     refuse(
         missing(v, "remote_memory"),
         at,
@@ -15558,6 +15566,9 @@ fn check_node_restore_request(v: &Value, at: &At<'_>) -> R {
             }
             "restore_spec" => {
                 check_sandbox_restore_spec(x765, at766)?;
+            }
+            "virt" => {
+                check_tenant_virt(x765, at766)?;
             }
             "remote_memory" => {
                 check_remote_memory_backends(x765, at766)?;

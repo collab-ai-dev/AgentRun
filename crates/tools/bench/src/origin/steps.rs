@@ -768,6 +768,7 @@ pub fn restore_body(args: &OriginArgs, checkpoint: &Checkpoint, instance: Uuid) 
         "resume_mode": "memory_restore",
         "source": {"kind": "ready", "ready": checkpoint.ready(args.peer_endpoint.as_deref())?},
         "restore_spec": spec,
+        "virt": "any",
         "remote_memory": if args.remote_memory { json!(["device"]) } else { json!([]) },
         "rootfs": args.realizations(),
         "lease_expires_at": lease_until,
