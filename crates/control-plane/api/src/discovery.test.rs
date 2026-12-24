@@ -133,6 +133,25 @@ fn an_interest_is_answered_with_the_peers_that_hold_it_less_the_caller() {
     assert!(hints_of(&index, wanted, NOW + 60_000).is_empty());
 }
 
+/// Nothing is sent to a node that is to be emptied; it stays a member, as its readers and what it
+/// reads itself are still served.
+#[test]
+fn a_draining_node_is_hinted_to_nobody_until_its_drain_ends() {
+    let index = ProviderIndex::default();
+    let nodes = [entry(1), entry(2)];
+    state(&index, &nodes[1], &stated(&[digest(1)]));
+    let mut own = stated(&[digest(1)]);
+    own.draining = true;
+    state(&index, &nodes[0], &own);
+    assert_eq!(hints_of(&index, digest(1), NOW), [endpoint(2)]);
+    let its_question = index.hints(&[interest(digest(1))], &node_id(1), NOW, 0);
+    assert_eq!(hinted(&its_question[0]), [endpoint(2)]);
+    assert_eq!(Members::of(nodes.iter()).page(None, 10).0.len(), 2);
+    own.draining = false;
+    state(&index, &nodes[0], &own);
+    assert_eq!(hints_of(&index, digest(1), NOW).len(), 2);
+}
+
 #[test]
 fn a_statement_holds_two_minutes_at_most_and_none_from_the_future_is_used() {
     let (index, node) = (ProviderIndex::default(), entry(1));

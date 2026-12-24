@@ -8,6 +8,7 @@ mod support;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use agentrun_cp_api::config::ServerConfig;
 use agentrun_cp_api::metrics::API_METRICS;
 use agentrun_cp_placement::engine::{Born, Placed, Reason, Unplaceable};
 use agentrun_identity::{InstanceId, NodeId, SandboxId, TenantId, Uuid};
@@ -955,6 +956,27 @@ async fn the_samples_of_a_sandbox_read_while_it_runs_and_after_it_ended() {
     assert_eq!(nothing.status, StatusCode::NOT_FOUND, "{}", nothing.body);
 }
 
+/// A node forgets the row of an ended sandbox a day after its end, and its samples two days later.
+#[tokio::test]
+async fn the_samples_of_a_sandbox_outlive_its_row() {
+    let cell = Cell::new().await;
+    let id = cell.create().await;
+    let read = async |token: &str| {
+        let path = format!("/v1/sandboxes/{id}/diagnostics");
+        cell.call(Method::GET, &path, Some(token), None).await
+    };
+    let gone = cell.nodes[0].records.lock().remove(&id.to_string());
+    let tenant = gone.expect("it ran on the first node").tenant_id;
+    assert_eq!(read(TENANT_TOKEN).await.status, StatusCode::NOT_FOUND);
+    let samples = &cell.nodes[0].restores.samples;
+    samples.lock().insert(id.to_string(), tenant);
+    let kept = read(TENANT_TOKEN).await;
+    assert_eq!(kept.status, StatusCode::OK, "{}", kept.body);
+    assert_eq!(kept.body["sandbox_id"], id.to_string());
+    let foreign = read(OTHER_TOKEN).await;
+    assert_eq!(foreign.status, StatusCode::NOT_FOUND, "{}", foreign.body);
+}
+
 #[tokio::test]
 async fn a_list_refuses_what_it_would_not_filter_by() {
     let cell = Cell::new().await;
@@ -1604,6 +1626,76 @@ async fn a_node_that_holds_the_cell_s_members_is_not_told_them_again() {
     assert_eq!(stranger.status, StatusCode::FORBIDDEN);
 }
 
+/// A node that misses a member trusts one peer too few, and no page says so.
+#[tokio::test]
+async fn the_members_of_a_large_cell_come_in_pages_each_once() {
+    // Beside the two of every cell, which its configuration names too.
+    let more = |n: usize| (format!("more-{n:04}"), format!("{:032x}", n + 100));
+    let listed = |n| {
+        let (node, instance) = more(n);
+        format!(
+            "[[nodes]]\nnode_id = \"{node}\"\ninstance_uid = \"{instance}\"\n\
+             identity_token_file = \"/s/{node}-id\"\ncontrol_token_file = \"/s/{node}-control\"\n"
+        )
+    };
+    let nodes: String = (0..258).map(listed).collect();
+    let cell = Cell::with_secrets(store_router(), &nodes, |secrets| {
+        for n in 0..258 {
+            for of in ["id", "control"] {
+                let node = more(n).0;
+                secrets.put(format!("/s/{node}-{of}"), format!("{node}-{of}-0123456789"));
+            }
+        }
+    })
+    .await;
+    let a = &cell.nodes[0];
+    let record = store_nodes(&cell).await["nodes"][0].clone();
+    for n in 0..258 {
+        let mut record = record.clone();
+        let (node, instance) = more(n);
+        record["instance"] = json!({"node_id": node, "instance_uid": instance});
+        record["node_tag"] = json!(format!("m{n:07}"));
+        record["peer"]["endpoint_id"] = json!(format!("{n:064x}"));
+        let path = "/internal/v1/registry/nodes";
+        let (status, body) = cell.store_call(Method::POST, path, record).await;
+        assert!(status.is_success(), "{body}");
+    }
+    cell.server.refresh_nodes().await.unwrap();
+    let mut cursor = Value::Null;
+    let (mut sizes, mut named) = (Vec::new(), std::collections::BTreeSet::new());
+    loop {
+        let body = json!({
+            "consumer_endpoint": "ab".repeat(32), "member_cursor": cursor,
+            "members_generation": null, "interests": [],
+        });
+        let path = "/internal/v1/artifacts/ranges:discover";
+        let page = cell
+            .call(Method::POST, path, Some(&a.identity_token), Some(body))
+            .await;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+        let members = page.body["members"].as_array().unwrap();
+        sizes.push(members.len());
+        for member in members {
+            let node = member["identity"]["node_instance_key"].as_str().unwrap();
+            assert!(named.insert(node.to_owned()), "{node} twice");
+        }
+        cursor = page.body["next_member_cursor"].clone();
+        if cursor.is_null() {
+            break;
+        }
+    }
+    assert_eq!(sizes, [128, 128, 4]);
+    assert_eq!(named.len(), 260);
+}
+
+/// The store's own list of nodes.
+async fn store_nodes(cell: &Cell) -> Value {
+    let path = "/internal/v1/nodes/snapshot";
+    let (status, body) = cell.store_call(Method::GET, path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
 #[tokio::test]
 async fn a_node_the_store_forgot_is_told_to_register_again() {
     use agentrun_cp_store::backend::{Access, Cond, Value as Column};
@@ -1795,6 +1887,31 @@ async fn the_e2b_facade_is_mounted_under_its_prefix() {
         )
         .await;
     assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
+}
+
+/// Where nobody serves the SDK's paths, its key opens nothing and they are no routes.
+#[tokio::test]
+async fn without_its_section_the_e2b_facade_has_no_path() {
+    let cell = Cell::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let text = config_text(dir.path(), "")
+        .replace(
+            "[e2b]\npath_prefix = \"/e2b\"\nsdk_domain = \"sdk.example.test\"\n",
+            "",
+        )
+        .replace("e2b_key_file = \"/s/acme-e2b\"\n", "");
+    let config = ServerConfig::parse(&text).unwrap();
+    let router = Cell::boot(config, &cell.transport, &cell.secrets, &cell.placer)
+        .await
+        .unwrap()
+        .router();
+    let key = [("x-api-key", E2B_KEY)];
+    for path in ["/e2b/v2/sandboxes", "/e2b/sandboxes/nope"] {
+        let reply = call_at(&router, Method::GET, path, None, None, &key).await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
+    }
+    let native = call_at(&router, Method::GET, "/v1/sandboxes", None, None, &key).await;
+    assert_eq!(native.status, StatusCode::UNAUTHORIZED, "{}", native.body);
 }
 
 #[tokio::test]

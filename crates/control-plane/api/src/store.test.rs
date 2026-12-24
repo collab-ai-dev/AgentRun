@@ -67,6 +67,63 @@ async fn an_unmodified_snapshot_answers_none() {
     assert!(store.policy_snapshot(Some(&held)).await.unwrap().is_none());
 }
 
+/// The store at revision 6, which answers whoever names that revision that nothing changed.
+fn at_revision_six(asked: Arc<parking_lot::Mutex<Vec<Option<String>>>>) -> axum::Router {
+    axum::Router::new().fallback(move |headers: http::HeaderMap| {
+        let tag = headers.get(header::IF_NONE_MATCH);
+        let tag = tag.map(|tag| tag.to_str().unwrap().to_owned());
+        asked.lock().push(tag.clone());
+        let status = match tag.as_deref() {
+            Some("\"e.6\"") => StatusCode::NOT_MODIFIED,
+            _ => StatusCode::OK,
+        };
+        let body = serde_json::to_vec(&snapshot(6, vec![])).unwrap();
+        let body = if status == StatusCode::OK {
+            body
+        } else {
+            Vec::new()
+        };
+        std::future::ready((status, [(TEMPLATE_GENERATION, "e.9")], body))
+    })
+}
+
+/// A poll names what it holds, so an answer that nothing changed is about that, and it says all
+/// the same how far the templates are.
+#[tokio::test]
+async fn a_poll_names_the_revision_it_holds() {
+    use agentrun_internal_api::feed::FeedMark;
+
+    let peers = crate::transport::RouterTransport::new();
+    let asked = Arc::default();
+    peers.serve(STORE, at_revision_six(Arc::clone(&asked)));
+    let token = Arc::from("store-token-0123456789");
+    let store = StoreClient::new(Arc::new(peers.clone()), STORE, token);
+    let held = |revision| FeedMark::new("e", revision);
+
+    assert!(
+        store
+            .policy_snapshot(Some(&held(6)))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(*store.template_generation().borrow(), held(9));
+    for older in [Some(held(5)), None] {
+        let whole = store.policy_snapshot(older.as_ref()).await.unwrap();
+        assert_eq!(whole.unwrap().revision, 6, "{older:?}");
+    }
+    let named = [Some("\"e.6\"".to_owned()), Some("\"e.5\"".to_owned()), None];
+    assert_eq!(*asked.lock(), named);
+
+    // That nothing changed is no word to a reader that holds nothing, nor is silence to any.
+    let nothing = || std::future::ready(StatusCode::NOT_MODIFIED);
+    peers.serve(STORE, axum::Router::new().fallback(nothing));
+    store.policy_snapshot(None).await.unwrap_err();
+    peers.remove(STORE);
+    let away = store.policy_snapshot(Some(&held(6))).await.unwrap_err();
+    assert!(away.is_unreachable());
+}
+
 #[tokio::test]
 async fn refusals_keep_their_code_and_wait() {
     let (store, scripted) = client();

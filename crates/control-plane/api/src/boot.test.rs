@@ -71,6 +71,17 @@ fn a_snapshot_round_trips_and_only_its_owner_reads_it() {
 }
 
 #[test]
+fn a_missing_directory_is_made_for_its_owner_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().join("a/b");
+    let path = parent.join("boot.json");
+    boot().write(&path, "api-0", 1_000).unwrap();
+    assert!(BootSnapshot::read(&path).unwrap().is_some());
+    let mode = std::fs::metadata(&parent).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+}
+
+#[test]
 fn a_file_that_was_cut_changed_or_written_by_another_build_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("boot.json");

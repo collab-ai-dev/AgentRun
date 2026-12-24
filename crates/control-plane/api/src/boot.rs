@@ -6,7 +6,7 @@
 //! with the reason: it decides whom the replica admits.
 
 use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -129,6 +129,12 @@ pub(crate) fn replace_file(path: &Path, header: &[u8], body: &[u8]) -> Result<()
         error,
         location: snafu::location!(),
     };
+    // A replica that cannot write here would start all the same, and not again without the store.
+    if let Some(parent) = path.parent() {
+        let mut made = std::fs::DirBuilder::new();
+        made.recursive(true).mode(0o700);
+        made.create(parent).map_err(file_error)?;
+    }
     // Its own name in the same directory: another replica on the host, or the process this one
     // follows, may be writing its own at this moment.
     let unique = agentrun_identity::Uuid::now_v7();

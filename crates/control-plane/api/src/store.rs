@@ -213,14 +213,15 @@ impl StoreClient {
         Ok((reply.status, decode_reply(Peer::Store, &reply)?, number))
     }
 
-    /// What `path` reads now, or `None` where the revision `held` is still current.
+    /// What `path` reads now, or `None` where the revision `held` is still current. That nothing
+    /// changed is no answer to a read that holds nothing.
     pub async fn changed<T: Validated + DeserializeOwned>(
         &self,
         path: &InternalPath,
         held: Option<&FeedMark>,
     ) -> Result<Option<T>> {
         let reply = self.send_with(Method::GET, path, None, held).await?;
-        if reply.status == StatusCode::NOT_MODIFIED {
+        if reply.status == StatusCode::NOT_MODIFIED && held.is_some() {
             return Ok(None);
         }
         if !reply.status.is_success() {

@@ -139,7 +139,7 @@ starts again in place after 1 s. Each end counts `agentrun_events_total{event="t
 1. Read the configuration file and every secret it names; install the tokens presented to the store and to each node.
 
 2. Within `boot_store_deadline_ms` (10,000): read the policy snapshot, the node registry and the tools releases, register each configured tenant,
-and send the policies that differ from the store's, 16 calls at a time. Write these answers to `boot_snapshot_file`. A replica that
+and send the policies that differ from the store's, 16 calls at a time. Write these answers to `boot_snapshot_file`, whose directory is made where it is missing. A replica that
 starts with the file its cell runs writes no policy and moves no revision. A policy the store does not take in time follows in the
 background.
 

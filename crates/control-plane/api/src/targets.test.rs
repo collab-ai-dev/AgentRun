@@ -480,6 +480,14 @@ fn a_start_no_node_takes_is_refused_before_it_is_charged() {
     assert_eq!(code(&boot(Pvm), &[hardware(true), pvm(true)]), None);
     assert_eq!(code(&boot(Pvm), &[hardware(true)]), never);
     assert_eq!(code(&boot(Pvm), &[hardware(true), pvm(false)]), later);
+    // The placement step says the same of a create that it refuses.
+    let early = check_nodes(&boot(Pvm), &none, &[hardware(true)].into_iter().collect());
+    let kind = agentrun_error::OperationKind::Create;
+    let placed = crate::create::refusal(&agentrun_cp_placement::engine::Reason::Unsupported);
+    assert_eq!(
+        early.unwrap_err().public_answer(kind),
+        placed.public_answer(kind)
+    );
     // Nothing takes creates now, so nothing is known: placement waits.
     assert_eq!(code(&boot(Pvm), &[hardware(false)]), None);
     assert_eq!(code(&boot(Pvm), &[]), None);

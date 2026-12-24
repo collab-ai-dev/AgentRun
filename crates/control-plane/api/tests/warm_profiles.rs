@@ -130,6 +130,9 @@ async fn a_profile_is_read_where_it_was_written_and_gone_where_it_was_deleted() 
     ] {
         let refused = set(&cell, "other", boot(&template), 1).await;
         assert_eq!(refused.status, status, "{template}: {}", refused.body);
+        let named = !template.contains('/');
+        let message = refused.body["message"].as_str().unwrap();
+        assert_eq!(message.contains("registered"), named, "{message}");
     }
     // Two profiles of one source would each take the other's stock for its own.
     let twice = set(&cell, "other", boot(&server), 1).await;
