@@ -9,8 +9,7 @@ use agentrun_internal_api::models::{
     InternalErrorCode, InternalOperationView, MigrationFailureRequest, NodeInstanceKey,
     OperationChanges, OperationCreateRequest, OperationEvent, OperationEventBatch,
     OperationFailureRequest, OperationKind, OperationLease, OperationLeaseRequest, OperationPhase,
-    OperationQuery, OperationStatus, OperationUpdateRequest, RequestedCompletion, SandboxProgress,
-    ToolkitReadyRequest,
+    OperationQuery, OperationStatus, OperationUpdateRequest, SandboxProgress, ToolkitReadyRequest,
 };
 use serde_json::Value as Json;
 
