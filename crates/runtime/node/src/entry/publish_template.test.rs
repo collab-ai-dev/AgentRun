@@ -816,3 +816,39 @@ fn a_host_that_cannot_build_the_disk_refuses_the_publication_before_the_guest_is
     assert!(tools.0.plans.lock().is_empty());
     assert!(tools.0.stored.lock().is_empty());
 }
+
+/// Every compression of the contract is one that the images and the captures are written in, under
+/// the same text, and there is no other.
+#[test]
+fn a_compression_has_one_spelling_wherever_it_is_named() {
+    let levels = (1..=22).map(|level| format!("zstd:{level}"));
+    let texts: Vec<String> = ["none".to_owned(), "lz4".to_owned()]
+        .into_iter()
+        .chain(levels)
+        .collect();
+    let last = internal::ObjectCompression::ZstdColon22 as usize;
+    assert_eq!(
+        last + 1,
+        texts.len(),
+        "a value of the contract is not looked at"
+    );
+    let image = |text: &str| agentrun_image_builder::ObjectCompression::parse(text, 16);
+    let capture = |text: &str| agentrun_publication::Compression::parse(text);
+    let mut images = Vec::new();
+    for text in &texts {
+        let value = serde_json::Value::from(text.as_str());
+        let object: internal::ObjectCompression = serde_json::from_value(value.clone()).unwrap();
+        let memory: internal::MemoryCompression = serde_json::from_value(value).unwrap();
+        assert_eq!((&object.to_string(), &memory.to_string()), (text, text));
+        assert_eq!(&capture(text).unwrap().as_str(), text);
+        let image = image(text).unwrap();
+        assert!(!images.contains(&image), "{text}");
+        images.push(image);
+    }
+    for text in ["", "LZ4", "zstd", "zstd:", "zstd:0", "zstd:23", "gzip"] {
+        let value = serde_json::Value::from(text);
+        serde_json::from_value::<internal::ObjectCompression>(value.clone()).unwrap_err();
+        serde_json::from_value::<internal::MemoryCompression>(value).unwrap_err();
+        assert!(capture(text).is_err() && image(text).is_err(), "{text}");
+    }
+}

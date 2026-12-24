@@ -273,8 +273,10 @@ impl<D: Driver + 'static> Engine<D> {
         if handoff.running {
             let entry = live_row(core, sandbox)?;
             if entry.state == NodeState::Paused || entry.state == NodeState::Archiving {
-                if self.handoff_of(&sandbox)?.is_some() {
-                    // A redelivery of the pause after its seal answers the paused row.
+                let held = self.handoff_of(&sandbox)?;
+                if held.is_some_and(|held| held.migration == handoff.migration) {
+                    // A redelivery of the pause after its seal answers the paused row. Another
+                    // migration's plan was not taken, and is told so.
                     return Ok(self.view(entry));
                 }
                 return Err(EngineError::conflict(sandbox, entry.state, "handoff"));

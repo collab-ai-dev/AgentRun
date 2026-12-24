@@ -13,7 +13,7 @@ use crate::engine::HandoffRecord;
 use crate::kp::{Crash, Point, hook};
 use crate::subsystems::ArchiveAnswer;
 use crate::testing::{FakeNode, mutation};
-use crate::{FenceReason, HandoffOutcome, KillOutcome};
+use crate::{EngineError, FenceReason, HandoffOutcome, KillOutcome};
 
 fn record(running: bool) -> HandoffRecord {
     HandoffRecord {
@@ -249,6 +249,65 @@ fn a_commit_unanswered_past_the_stop_timeout_is_abandoned_with_the_guest_stopped
     // Past the timeout the attempt is abandoned; the store abandons it and the guest runs.
     assert!(!node.archives.abandons.lock().is_empty());
     assert_eq!(state(&node, id), NodeState::Running);
+}
+
+/// Runs the archives `turns` times, a second apart; how many commits the store has seen.
+fn turns(node: &FakeNode, turns: usize) -> usize {
+    let engine = node.engine();
+    for _ in 0..turns {
+        engine.run_archives();
+        for status in engine.owed_publications().unwrap() {
+            engine.turn_publication(status.artifact_id).unwrap();
+        }
+        node.clock.advance(1_100);
+    }
+    node.archives.commits.lock().len()
+}
+
+/// What a caller may ask of a sandbox that leaves: none of it is a second way back or on.
+#[test]
+fn only_the_store_s_word_moves_a_sandbox_whose_commit_is_in_doubt() {
+    for (word, ends) in [
+        (ArchiveAnswer::Committed, NodeState::Ended),
+        (ArchiveAnswer::Refused, NodeState::Running),
+    ] {
+        let node = FakeNode::new();
+        let id = node.create();
+        let engine = node.engine();
+        let plan = record(true);
+        engine.handoff_pause(id, mutation(), plan.clone()).unwrap();
+        // The store is asked, and does not answer.
+        node.archives.answers.lock().extend([None, None, None]);
+        let asked = (0..8).find(|_| turns(&node, 1) > 0);
+        assert!(asked.is_some(), "the commit was sent");
+        let doubt = state(&node, id);
+        assert!(!matches!(doubt, NodeState::Running | NodeState::Ended));
+        assert!(engine.resume(id, mutation()).is_err(), "a way back");
+        let mut other = plan.clone();
+        other.migration = agentrun_identity::Uuid::now_v7();
+        let second = engine.handoff_pause(id, mutation(), other).unwrap_err();
+        assert!(matches!(second, EngineError::Conflict { .. }), "{second}");
+        // The same migration asks again after a lost answer, and learns where it stands.
+        let again = engine.handoff_pause(id, mutation(), plan.clone()).unwrap();
+        assert_eq!((again.state(), state(&node, id)), (doubt, doubt));
+        assert!(engine.holds_vm(&id), "the guest stays stopped, and whole");
+        assert!(engine.handoff_of(&id).unwrap().is_some());
+
+        *node.archives.answers.lock() = vec![Some(word), Some(ArchiveAnswer::Abandoned)];
+        let decided = turns(&node, 4);
+        assert_eq!(state(&node, id), ends);
+        // It was decided: the attempt is sent no more, and its plan moves nothing.
+        assert_eq!(turns(&node, 4), decided);
+        assert_eq!(state(&node, id), ends);
+        assert!(engine.handoff_of(&id).unwrap().is_none());
+        if ends == NodeState::Ended {
+            assert!(engine.resume(id, mutation()).is_err(), "it runs elsewhere");
+            assert!(engine.handoff_pause(id, mutation(), plan).is_err());
+            assert!(node.host.live_of(id).is_empty());
+        } else {
+            assert_eq!(node.host.live_of(id).len(), 1);
+        }
+    }
 }
 
 #[test]

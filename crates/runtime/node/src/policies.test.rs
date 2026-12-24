@@ -991,6 +991,15 @@ fn a_page_that_contradicts_itself_or_what_is_held_changes_nothing() {
             }),
         ),
         (
+            "a version of another tenant beside a good one",
+            broken(|p| {
+                let mut other = p.catalog.changes[0].clone();
+                "t9z8y7x6".clone_into(&mut other.tenant_id);
+                other.reference.version = "v7".to_owned();
+                p.catalog.changes.push(other);
+            }),
+        ),
+        (
             "more changes than asked for",
             broken(|p| {
                 p.catalog.changes = vec![p.catalog.changes[0].clone(); 129];
