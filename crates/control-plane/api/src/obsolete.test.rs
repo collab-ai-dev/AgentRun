@@ -120,6 +120,39 @@ async fn a_run_is_named_to_its_node_exactly_and_once() {
     assert_eq!(sent, Some(expected));
 }
 
+/// The node had the sandbox back before its older run was ended, and has lost it once more. Were
+/// the newer run taken for the older one, nobody would end it.
+#[tokio::test(start_paused = true)]
+async fn a_newer_run_of_a_sandbox_takes_the_place_of_the_older_one() {
+    let mut f = fixture(1);
+    let at = |tenancy: u64| ObsoleteRun {
+        tenancy,
+        execution: Uuid::from_bytes(u128::from(tenancy).to_be_bytes()),
+        ..f.run(1, 7)
+    };
+    let [older, newer, newest] = [3, 4, 5].map(at);
+    f.answers(1, &older, 200, json!({"outcome": "discarded"}));
+    for run in [&older, &newer, &older] {
+        f.runs.offer(run.clone());
+    }
+    assert_eq!(f.runs.held.lock().queue.len(), 1, "one waits");
+    let origin = f.node(1).control_origin.clone();
+    f.scripted.slow(&origin, Duration::from_secs(1));
+    f.start();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let named = |f: &Fixture| {
+        let sent = f.scripted.last_body(&origin, "POST", &path_of(&older));
+        sent.unwrap()["tenancy"].clone()
+    };
+    assert_eq!((f.asked(1, &older), named(&f)), (1, json!("4")));
+    // The call that ends it is under way as the next one is found.
+    f.runs.offer(newest);
+    f.runs.offer(newer.clone());
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!((f.asked(1, &older), named(&f)), (2, json!("5")));
+    assert_eq!(f.waiting(), 0);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_node_that_hangs_holds_up_no_other() {
     let mut f = fixture(10);

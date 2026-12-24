@@ -20,7 +20,7 @@ use std::time::Duration;
 use agentrun_cp_rules::runs::Superseded;
 use agentrun_identity::{NodeId, SandboxId, Uuid};
 use agentrun_internal_api::models as internal;
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
@@ -69,8 +69,8 @@ struct Dirty {
 #[derive(Debug, Default)]
 struct Held {
     queue: VecDeque<ObsoleteRun>,
-    /// The runs in the queue or under way.
-    known: AHashSet<(NodeId, SandboxId)>,
+    /// The tenancy of each run in the queue or under way, the newest where there are two.
+    known: AHashMap<(NodeId, SandboxId), u64>,
     under_way: AHashMap<NodeId, usize>,
     dirty: AHashMap<NodeId, Dirty>,
 }
@@ -90,6 +90,23 @@ impl Held {
             read: false,
         };
         self.dirty.insert(node.clone(), dirty);
+    }
+
+    /// Whether `run` is one that nobody knows of: a node may have had the sandbox back, and lost it
+    /// again, before its older run was ended.
+    fn admits(&self, run: &ObsoleteRun) -> bool {
+        (self.known.get(&run.key())).is_none_or(|tenancy| *tenancy < run.tenancy)
+    }
+
+    /// Queues `run`, in the place of an older one of its sandbox that still waits.
+    fn push(&mut self, run: ObsoleteRun) {
+        let key = run.key();
+        let older = (self.known.insert(key.clone(), run.tenancy))
+            .and_then(|_| self.queue.iter_mut().find(|waits| waits.key() == key));
+        match older {
+            Some(waits) => *waits = run,
+            None => self.queue.push_back(run),
+        }
     }
 
     /// The next run whose node has room for a call.
@@ -128,12 +145,12 @@ impl ObsoleteRuns {
         let mut held = self.held.lock();
         if held.queue.len() >= WAITING_MAX {
             held.mark(&run.node.node_id, Instant::now());
-        } else if held.known.insert(run.key()) {
+        } else if held.admits(&run) {
             tracing::warn!(
                 sandbox = %run.sandbox, node = %run.node.node_id, tenancy = run.tenancy, why = ?run.why,
                 "a node holds a run that its sandbox has left"
             );
-            held.queue.push_back(run);
+            held.push(run);
         }
         note(&held);
         drop(held);
@@ -147,7 +164,9 @@ impl ObsoleteRuns {
         {
             let mut held = self.held.lock();
             held.under_way.clear();
-            held.known = held.queue.iter().map(ObsoleteRun::key).collect();
+            held.known = (held.queue.iter())
+                .map(|run| (run.key(), run.tenancy))
+                .collect();
         }
         let mut calls = JoinSet::new();
         loop {
@@ -194,7 +213,10 @@ impl ObsoleteRuns {
     fn ended(&self, run: &ObsoleteRun, ended: ObsoleteEnd) {
         REPLICA_METRICS.obsolete_runs_total.with(ended).inc();
         let mut held = self.held.lock();
-        held.known.remove(&run.key());
+        // A newer run of the sandbox may have come to wait while this one was ended.
+        if held.known.get(&run.key()) == Some(&run.tenancy) {
+            held.known.remove(&run.key());
+        }
         let node = &run.node.node_id;
         if let Some(calls) = held.under_way.get_mut(node) {
             *calls = calls.saturating_sub(1);
