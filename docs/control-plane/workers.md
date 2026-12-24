@@ -337,11 +337,14 @@ The admin worker's flags, with their defaults (design goals, not measured):
 |---|---|---|
 | `interval_secs` | 5 | The period of the reconciliation and of the holder's rounds |
 | `lease_ttl_secs` | 15 | The cell tenure's lease ([Cell tenure](#cell-tenure)) |
+| `call_timeout_secs`, `start_timeout_secs` | 10, 120 | The deadline of a store call and of a node call that reads or dispatches, and of a node call that waits on a VM start |
+| `fork_child_concurrency`, `fork_child_deadline_secs` | 32, 600 | Fork children a pass sends at once, and how long one stays bound to its node ([lifecycle/snapshot-fork.md](../lifecycle/snapshot-fork.md#fork)) |
 | `evict_after_secs` | 3,600 | Node silence after which its expired sandboxes may be recorded terminal; must equal the API servers' value, or the two disagree on whether the node's sandboxes still count ([control-plane/api-servers.md](api-servers.md)) |
 | `snapshot_interval_secs` | 30 | The deadline snapshot interval S: the lag compensation of reap criterion 2, the extra reap delay of a dead node, and the write volume of the deadline mirror (a sandbox that lives less than S is never written). The first setting to turn at scale |
 | `probe_timeout_secs` | 5 | How long the reap waits for a node's answer, on the fact stream the worker holds or to a dial, and for an API server's word about it |
 | `probe_failure_fraction_limit`, `probe_failure_floor` | 0.30, 4 | Above this share of nodes that give no answer, once at least the floor give none, the cell stops judging and raises an alarm: many machines dying at once is less likely than the observer's network failing, and the floor keeps a small cell able to reap one dead node |
 | `tombstone_rate_limit` | 64 | Tombstones a round writes at most, bounding the reach of a wrong decision before a person sees it |
+| `tombstone_retention_secs`, `tombstone_prune_interval_secs` | 259,200, 600 | How long a tombstone is kept, and the time between two prunes ([control-plane/anchors.md](anchors.md#the-anchor)) |
 | `quota_reconcile_interval_secs` | 30 | Between two absolute overwrites of the approximate quota |
 | `warm_resolve_spread_secs` | 5 | Over how long a new holder spreads the resolutions of its first round, which asks about every source of the cell; at most the interval, 0 for no pacing |
 | `warm_interval_secs`, `warm_max_in_flight` | 10, 8 | The warm round's period and its calls in flight cell-wide |

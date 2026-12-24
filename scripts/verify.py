@@ -602,6 +602,107 @@ def setting_violations(pages, known):
     return bad
 
 
+FLAG = re.compile(
+    r"#\[arg\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)\]\s*(?:(?:///[^\n]*|#\[[^\n]*\])\s*)*(?:pub(?:\([a-z]+\))?\s+)?([a-z_0-9]+)\s*:",
+    re.S,
+)
+# A page that lists every flag of a program in tables, and the crate of that program.
+FLAG_PAGES = {"docs/control-plane/workers.md": "agentrun-cp-admin"}
+# The programs that an operator starts: each flag of theirs is on some page.
+FLAG_CRATES = ("crates/control-plane/", "crates/data-plane/", "crates/runtime/")
+# Programs for those who work on this repository.
+FLAG_CRATES_LEFT_OUT = ("agentrun-cp-sim",)
+
+
+def flags_of(text):
+    """The options that a program declares, each with its default where the source gives a plain one."""
+    flags = {}
+    for options, field in FLAG.findall(text):
+        long = re.search(r'\blong\b(?:\s*=\s*"([^"]+)")?', options)
+        if not long:
+            continue
+        default = re.search(r'\bdefault_value(?:_t)?\s*=\s*("[^"]*"|[0-9][0-9_.]*)(?=\s*(?:,|$))', options)
+        flags[(long.group(1) or field).replace("-", "_")] = default and default.group(1).replace("_", "").strip('"')
+    return flags
+
+
+def flag_table(text):
+    """The flags in the first column of a page's tables headed `Flag`, each with the default beside it."""
+    listed, columns = {}, None
+    for line in text.split("\n"):
+        cells = [c.strip() for c in line.strip().strip("|").split("|")] if line.startswith("|") else None
+        if cells is None:
+            columns = None
+        elif columns is None:
+            columns = cells
+        elif columns[0] == "Flag" and not set(line) <= set("|-: "):
+            names = [n.lstrip("-").replace("-", "_") for n in re.findall(r"`([^`]+)`", cells[0])]
+            defaults = re.sub(r"\([^)]*\)|`", "", cells[1]) if columns[1] == "Default" else ""
+            defaults = [d.strip() for d in re.sub(r"(?<=\d),(?=\d{3}\b)", "", defaults).split(",")]
+            for i, name in enumerate(names):
+                listed[name] = defaults[i] if len(defaults) == len(names) else None
+    return listed
+
+
+def flag_page_violations(page, flags):
+    """Where a page that lists a program's flags and the program differ, in either direction."""
+    listed = flag_table(page)
+    bad = [f"it lists `{name}`, which the program does not take" for name in sorted(set(listed) - set(flags))]
+    for name, default in sorted(flags.items()):
+        if name not in listed:
+            # One that is named beside the table with its own spelling is on the page too.
+            if not re.search(rf"(?<![\w-])--{name.replace('_', '-')}(?![\w-])", page):
+                bad.append(f"it does not name --{name.replace('_', '-')}")
+        elif default is not None and listed[name] is not None and not same_default(listed[name], default):
+            bad.append(f"it says {listed[name]} for `{name}`, and the default is {default}")
+    return bad
+
+
+def same_default(said, default):
+    try:
+        return float(said) == float(default)
+    except ValueError:
+        return said == default
+
+
+def undocumented_flags(flags, pages):
+    """The flags that no page names, neither as an option nor as a setting."""
+    text = "\n".join(pages)
+    named = set(re.findall(r"(?<![\w-])--([a-z][a-z0-9-]*[a-z0-9])", text))
+    named = {n.replace("-", "_") for n in named} | set(re.findall(r"`(?:[a-z0-9_]+\.)*([a-z][a-z0-9_]*)`", text))
+    return sorted(set(flags) - named)
+
+
+def check_flag_pages(crates):
+    code = (
+        '#[arg(long, default_value_t = 1_000)]\n/// Doc.\npub first_ms: u64,\n'
+        '#[arg(long = "second", conflicts_with_all = ["a", "b"])]\npub other: bool,\n#[arg(short)]\nx: bool,\n'
+    )
+    flags = flags_of(code)
+    page = "| Flag | Default | Meaning |\n|---|---|---|\n| `first_ms`, `second` | {} | x |\n"
+    if flags != {"first_ms": "1000", "second": None} or flag_page_violations(page.format("1,000, none"), flags):
+        raise GateFailure(f"the check of flags reads the planted program as {flags}")
+    prove(flag_page_violations, (page.format("2,000, none"), flags), "changed default")
+    renamed = flag_page_violations(page.replace("second", "third").format("1,000, none"), flags)
+    if len(renamed) != 2:
+        raise GateFailure(f"the check of flags reads a planted page that names another flag as {renamed}")
+    prove(undocumented_flags, (flags, ["`--first-ms` and seconds"]), "undocumented flag")
+    pages = [read(os.path.join(b, f)) for b, _, fs in os.walk(os.path.join(ROOT, "docs")) for f in fs if f.endswith(".md")]
+    bad = []
+    for name, crate in sorted(crates.items()):
+        where = os.path.relpath(crate.dir, ROOT) + "/"
+        if not where.startswith(FLAG_CRATES) or name in FLAG_CRATES_LEFT_OUT:
+            continue
+        flags = {}
+        for path in rust_files(crate.dir, include_tests=False):
+            flags.update(flags_of(read(path)))
+        bad += [f"no page names --{flag.replace('_', '-')} of {name}" for flag in undocumented_flags(flags, pages)]
+        for page in (page for page, of in FLAG_PAGES.items() if of == name):
+            bad += [f"{page}: {text}" for text in flag_page_violations(read(os.path.join(ROOT, page)), flags)]
+    if bad:
+        raise GateFailure("the pages and the flags of a program differ: " + "; ".join(bad))
+
+
 SETTING_FILE_TYPES = {f".{t}" for t in "rs toml json md sh py sock service socket yaml yml slice scope target sqlite log key crt pem".split()}
 
 
@@ -627,6 +728,7 @@ def gate_documented_settings():
         files = [full] if os.path.isfile(full) else [os.path.join(b, f) for b, _, fs in os.walk(full) for f in sorted(fs)]
         # The page of the metrics leaves their common prefix out; the gate of the drills knows them.
         pages += [(os.path.relpath(f, ROOT), read(f)) for f in files if f.endswith(".md") and not f.endswith("operations/metrics.md")]
+    check_flag_pages(workspace())
     bad = setting_violations(pages, known)
     if bad:
         raise GateFailure(
