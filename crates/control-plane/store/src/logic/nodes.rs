@@ -512,7 +512,7 @@ pub fn watch(tx: &mut dyn Tx, after: &FeedMark, limit: i64) -> Result<NodeWatchB
     let mut events = Vec::with_capacity(rows.len());
     for row in &rows {
         events.push(NodeWatchEvent {
-            revision: u64::try_from(row.int("stamp")?).unwrap_or(0),
+            revision: row.count("stamp")?,
             node: record_of(row)?,
         });
     }
