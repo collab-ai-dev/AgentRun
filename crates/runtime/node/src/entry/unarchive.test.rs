@@ -482,12 +482,17 @@ fn a_fence_and_an_acceptance_exclude_each_other() {
 }
 
 #[test]
-fn two_deliveries_of_a_restore_fetch_once() {
+fn a_restore_delivered_again_and_again_while_it_fetches_is_one_attempt() {
     let node = FakeNode::new();
     let remote = node.publish_remote();
-    *node.remote.delay.lock() = Duration::from_millis(100);
+    *node.remote.delay.lock() = Duration::from_millis(200);
     let id = sandbox();
-    let deliver = || {
+    let deliver = |after: u64| {
+        std::thread::sleep(Duration::from_millis(10 * after));
+        if after > 0 {
+            let status = node.engine().restore_status(id, Tenancy(3)).unwrap();
+            assert_ne!(status, RestoreStatus::Failed);
+        }
         node.engine()
             .restore_archived(
                 restore_request(&node, id, remote.artifact_id),
@@ -497,14 +502,19 @@ fn two_deliveries_of_a_restore_fetch_once() {
             )
             .unwrap()
     };
-    let (first, second) = std::thread::scope(|scope| {
-        let first = scope.spawn(deliver);
-        let second = scope.spawn(deliver);
-        (first.join().unwrap(), second.join().unwrap())
+    let ends = std::thread::scope(|scope| {
+        let running: Vec<_> = (0..12)
+            .map(|after| scope.spawn(move || deliver(after)))
+            .collect();
+        running
+            .into_iter()
+            .map(|delivery| delivery.join().unwrap())
+            .collect::<Vec<_>>()
     });
     assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 1);
-    assert_eq!(first.sandbox.execution_id(), second.sandbox.execution_id());
-    assert_ne!(first.replayed, second.replayed, "one of them is a replay");
+    let run = ends[0].sandbox.execution_id();
+    assert!(ends.iter().all(|end| end.sandbox.execution_id() == run));
+    assert_eq!(ends.iter().filter(|end| !end.replayed).count(), 1);
 }
 
 #[test]
@@ -673,4 +683,230 @@ fn a_restore_an_archive_ended_does_not_start_again_at_its_tenancy() {
         )
         .unwrap_err();
     assert_eq!(late.refusal().unwrap().code(), RefusalCode::StaleGeneration);
+}
+
+/// The anchor of a sandbox that two nodes serve, as the cell holds it.
+#[derive(Clone, Copy, Debug)]
+enum Anchor {
+    Archived,
+    Pending(usize, ArchivedLease),
+    Owned(usize, Tenancy),
+}
+
+/// One sandbox under an archived resume whose calls, answers and confirms are late, doubled or
+/// lost: the cell acts on what the nodes answer, and on nothing else.
+struct Cell {
+    sandbox: agentrun_identity::SandboxId,
+    anchor: Anchor,
+    tenancy: Tenancy,
+    /// The restores the cell took back from a node.
+    reverted: Vec<(usize, Tenancy)>,
+    /// The restores sent and not delivered yet; one may be here twice.
+    sent: Vec<(usize, ArchivedLease)>,
+    /// Where a verb of the sandbox stands half done.
+    in_a_verb: bool,
+    draws: u64,
+}
+
+type Pair = [FakeNode; 2];
+
+impl Cell {
+    fn draw(&mut self, below: u64) -> u64 {
+        self.draws = self.draws.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut x = self.draws;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (x ^ (x >> 31)) % below
+    }
+
+    /// The runs of the sandbox that live on the nodes.
+    fn runs(&self, nodes: &Pair) -> Vec<(usize, Tenancy)> {
+        let row = |n: usize| nodes[n].engine().core.store.row_any(&self.sandbox).unwrap();
+        (0..2)
+            .filter_map(|n| Some((n, row(n)?)))
+            .filter(|(_, row)| row.state != NodeState::Ended)
+            .map(|(n, row)| (n, row.record.tenancy))
+            .collect()
+    }
+
+    fn check(&self, nodes: &Pair) {
+        let runs = self.runs(nodes);
+        assert!(
+            runs.iter().all(|run| !self.reverted.contains(run)),
+            "{runs:?} run, and the cell took {:?} back",
+            self.reverted
+        );
+        assert!(runs.len() < 2, "two owners: {runs:?}");
+    }
+
+    fn revert(&mut self, node: usize, tenancy: Tenancy) {
+        self.reverted.push((node, tenancy));
+        self.anchor = Anchor::Archived;
+    }
+
+    /// One round of the settler over a pending anchor.
+    fn settle(&mut self, nodes: &Pair) {
+        let Anchor::Pending(node, lease) = self.anchor else {
+            return;
+        };
+        let (engine, tenancy) = (nodes[node].engine(), lease.tenancy);
+        let lapsed = nodes[node].clock.now_ms() > lease.lease_until_ms;
+        match engine.restore_status(self.sandbox, tenancy).unwrap() {
+            RestoreStatus::Running => self.anchor = Anchor::Owned(node, tenancy),
+            RestoreStatus::Failed => self.revert(node, tenancy),
+            RestoreStatus::Unknown if lapsed => {
+                match engine.fence_restore(self.sandbox, tenancy).unwrap() {
+                    FenceOutcome::Restored => self.anchor = Anchor::Owned(node, tenancy),
+                    FenceOutcome::Fenced | FenceOutcome::Failed => self.revert(node, tenancy),
+                    FenceOutcome::Restoring => {}
+                }
+            }
+            RestoreStatus::Unknown | RestoreStatus::Restoring => {}
+        }
+    }
+
+    /// The live run enters a verb, or ends the one it is in.
+    fn verb(&mut self, nodes: &Pair) {
+        const MIDDLES: [NodeState; 6] = [
+            NodeState::Pausing,
+            NodeState::Resuming,
+            NodeState::Snapshotting,
+            NodeState::Forking,
+            NodeState::RollingBack,
+            NodeState::Archiving,
+        ];
+        let Some(&(node, tenancy)) = self.runs(nodes).first() else {
+            return;
+        };
+        let state = if self.in_a_verb {
+            NodeState::Running
+        } else {
+            let middle = usize::try_from(self.draw(MIDDLES.len() as u64)).unwrap();
+            MIDDLES[middle]
+        };
+        self.in_a_verb = !self.in_a_verb;
+        put_state(&nodes[node], self.sandbox, state, tenancy.0);
+    }
+
+    fn finish_verb(&mut self, nodes: &Pair) {
+        if self.in_a_verb {
+            self.verb(nodes);
+        }
+    }
+
+    /// What may happen at any moment, in the middle of a fetch too.
+    fn meanwhile(&mut self, nodes: &Pair, fetching: bool) {
+        match self.draw(4) {
+            0 => {
+                let passed = i64::try_from(1 + self.draw(40_000)).unwrap();
+                nodes.iter().for_each(|node| node.clock.advance(passed));
+            }
+            1 if !fetching => self.verb(nodes),
+            _ => self.settle(nodes),
+        }
+        self.check(nodes);
+    }
+
+    fn resume(&mut self, nodes: &Pair) {
+        if !matches!(self.anchor, Anchor::Archived) {
+            return;
+        }
+        let node = usize::try_from(self.draw(2)).unwrap();
+        self.tenancy = Tenancy(self.tenancy.0 + 1);
+        let until = i64::try_from(1 + self.draw(60_000)).unwrap();
+        let lease = ArchivedLease {
+            tenancy: self.tenancy,
+            lease_until_ms: nodes[node].clock.now_ms() + until,
+            execution: None,
+        };
+        self.anchor = Anchor::Pending(node, lease);
+        for _ in 0..self.draw(3) {
+            self.sent.push((node, lease));
+        }
+    }
+
+    /// A restore sent some time ago reaches its node.
+    fn deliver(&mut self, nodes: &mut Pair, remotes: &[crate::RemoteCheckpoint; 2]) {
+        if self.sent.is_empty() {
+            return;
+        }
+        let at = usize::try_from(self.draw(self.sent.len() as u64)).unwrap();
+        let (node, lease) = self.sent.swap_remove(at);
+        let remote = &remotes[node];
+        let request = restore_request(&nodes[node], self.sandbox, remote.artifact_id);
+        let dies = self.draw(20) == 0;
+        if dies {
+            self.finish_verb(nodes);
+            let _ = nodes[node].engine().accept_restore(&request, lease);
+            nodes[node].restart();
+            return;
+        }
+        let turns = self.draw(6);
+        let restored = nodes[node].engine().restore_archived_from(
+            request,
+            lease,
+            StartOptions::default(),
+            |_| {
+                (0..turns).for_each(|_| self.meanwhile(nodes, true));
+                Ok::<_, EngineError>(Some((remote.clone(), Vec::new())))
+            },
+        );
+        // The answer, and with it the confirm, may be lost.
+        if restored.is_ok() && self.draw(2) == 0 {
+            self.settle(nodes);
+        }
+    }
+}
+
+/// The seeds a run of the search takes where the environment names no other number.
+const SEEDS: u64 = 60;
+
+#[test]
+fn no_run_starts_or_lives_where_the_cell_took_its_restore_back() {
+    let seeds = std::env::var("AGENTRUN_TEST_SEEDS").map_or(SEEDS, |text| text.parse().unwrap());
+    let mut nodes = [FakeNode::new(), FakeNode::new()];
+    let remotes = [nodes[0].publish_remote(), nodes[1].publish_remote()];
+    let (mut owned, mut reverted) = (0, 0);
+    for seed in 0..seeds {
+        let mut cell = Cell {
+            sandbox: sandbox(),
+            anchor: Anchor::Archived,
+            tenancy: Tenancy::BIRTH,
+            reverted: Vec::new(),
+            sent: Vec::new(),
+            in_a_verb: false,
+            draws: seed,
+        };
+        for _ in 0..24 {
+            match cell.draw(6) {
+                0 => cell.resume(&nodes),
+                1 | 2 => cell.deliver(&mut nodes, &remotes),
+                _ => cell.meanwhile(&nodes, false),
+            }
+            cell.check(&nodes);
+        }
+        // What was sent arrives, and the settler decides.
+        while !cell.sent.is_empty() {
+            cell.deliver(&mut nodes, &remotes);
+            cell.check(&nodes);
+        }
+        cell.finish_verb(&nodes);
+        nodes.iter().for_each(|node| node.clock.advance(120_000));
+        cell.settle(&nodes);
+        cell.check(&nodes);
+        match cell.anchor {
+            Anchor::Owned(node, tenancy) => {
+                owned += 1;
+                assert_eq!(cell.runs(&nodes), [(node, tenancy)], "seed {seed}");
+                nodes[node].engine().kill(cell.sandbox, mutation()).unwrap();
+            }
+            Anchor::Archived => assert!(cell.runs(&nodes).is_empty(), "seed {seed}"),
+            Anchor::Pending(..) => panic!("seed {seed}: {:?} is not decided", cell.anchor),
+        }
+        reverted += cell.reverted.len();
+    }
+    assert!(
+        owned > 0 && reverted > 0,
+        "{owned} owned, {reverted} reverted"
+    );
 }
