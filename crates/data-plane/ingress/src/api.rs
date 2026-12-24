@@ -80,6 +80,7 @@ impl AnswerClass {
             InternalErrorCode::InvalidRequest
             | InternalErrorCode::UnsupportedCombination
             | InternalErrorCode::LifecycleConflict
+            | InternalErrorCode::NotCapturable
             | InternalErrorCode::NodeRegistrationRequired
             | InternalErrorCode::IdempotencyConflict
             | InternalErrorCode::OperationSuperseded
