@@ -40,6 +40,9 @@ source "${ACC_LIB_DIR}/drill-verdict.sh"
 : "${ACC_SUMMARY:=/dev/null}"
 : "${ACC_OWN_NODE_IDS:=}"
 : "${ACC_OWN_CONFIGS:=}"
+# What acc_http adds to each call: a cell whose listeners take mutual TLS names the CA and an
+# identity here.
+ACC_CURL_ARGS=()
 ACC_SLOT_FDS=()
 ACC_CLAIM_FD=""
 ACC_BOUNDS=()
@@ -1974,7 +1977,7 @@ acc_http() {
   local -a args=(-sS -o "${out}" -w '%{http_code}' -X "${method}" --max-time "${ACC_HTTP_SECS:-60}")
   [[ "${token}" != - ]] && args+=(-H "Authorization: Bearer $(cat "${token}")")
   [[ -n "${body}" ]] && args+=(-H 'content-type: application/json' --data "${body}")
-  curl "${args[@]}" "${url}"
+  curl "${args[@]}" ${ACC_CURL_ARGS[@]+"${ACC_CURL_ARGS[@]}"} "${url}"
 }
 
 # acc_metric <url> <token-file|-> <series>: one series' value from a Prometheus exposition

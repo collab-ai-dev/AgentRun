@@ -1051,9 +1051,17 @@ impl ApiServer {
                 installed.ids.clone(),
             )
         };
+        let registered = found.len();
         ids.extend(found);
-        if let Err(error) = self.install(config, secrets, ids) {
-            tracing::warn!(error = ?error, "the tables of newly registered tenants were refused");
+        match self.install(config, secrets, ids) {
+            Ok(()) => tracing::info!(
+                registered,
+                waiting = left,
+                "tenants that waited for the store are registered"
+            ),
+            Err(error) => {
+                tracing::warn!(error = ?error, "the tables of newly registered tenants were refused");
+            }
         }
         left
     }

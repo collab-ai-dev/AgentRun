@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""Tests of the cell drills' checks, without a cell: each check runs over a product that is sound and
+over one that is broken in the way the check is there for. A check that passes on both shows nothing.
+
+The functions are taken from the drills by name. What they ask of a cell is answered by stand-ins
+that a case replaces to break the product."""
+
+import json
+import os
+import re
+import subprocess
+import tempfile
+import unittest
+
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+CELL = "managed-cell-acceptance.sh"
+WARM = "managed-cell-warm-acceptance.sh"
+BURST = "managed-cell-burst-acceptance.sh"
+
+# What every case starts from. A wait asks a few times and never sleeps.
+COMMON = r"""
+acc_note() { printf '%s\n' "$*"; }
+acc_now_ms() { echo "${now_ms:-0}"; }
+acc_log_plain() { cat "$1"; }
+mc_until() { shift; local i; for i in 1 2 3; do "$@" && return 0; done; return 1; }
+last="${T}/last.json"
+work="${T}"
+report_dir="${T}"
+api_url=http://api
+first=sbx-first
+nodes=1
+node_ids=(node-a)
+secrets="${T}"
+api_log() { echo "${T}/api.log"; }
+node_log() { echo "${T}/node.log"; }
+node_stem() { echo node; }
+node_toml() { echo node.toml; }
+acc_metrics_url() { echo http://metrics; }
+owner_index() { echo 0; }
+mint_connect() { echo ticket; }
+"""
+
+
+def function(script, name):
+    with open(os.path.join(SCRIPTS, script)) as handle:
+        text = handle.read()
+    found = re.search(rf"^{re.escape(name)}\(\) \{{.* \}}$", text, re.M) or re.search(
+        rf"^{re.escape(name)}\(\) \{{.*?^\}}$", text, re.M | re.S
+    )
+    if found is None:
+        raise AssertionError(f"{script} has no function {name}")
+    return found.group(0)
+
+
+class Checks(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+
+    def write(self, name, text):
+        with open(os.path.join(self.dir.name, name), "w") as handle:
+            handle.write(text)
+
+    def verdicts(self, script, names, stubs, body):
+        """Runs `body` over the named functions and the stand-ins; answers its verdict lines."""
+        library = [function("acceptance-lib.sh", "acc_expect")]
+        library += [function(CELL, name) for name in ("jv", "jpy", "check", "status_is")]
+        library.append('field() { jv "${last}" "$1"; }')
+        taken = [function(script, name) for name in names]
+        text = "\n".join(
+            [f'T="{self.dir.name}"', f'source "{SCRIPTS}/drill-verdict.sh"', *library, COMMON]
+            + taken
+            + [stubs, body, ""]
+        )
+        self.write("case.sh", text)
+        self.write("none.tsv", "# nothing\n")
+        ran = subprocess.run(
+            ["bash", os.path.join(self.dir.name, "case.sh")],
+            env={"PATH": os.environ["PATH"], "ACC_UNPORTED_STEPS": f"{self.dir.name}/none.tsv"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(ran.stderr, "", ran.stdout)
+        return [line for line in ran.stdout.splitlines() if line.startswith(("PASS ", "FAIL ", "SKIP ", "UNPORTED "))]
+
+    def sound(self, lines):
+        self.assertTrue(lines)
+        self.assertEqual([line for line in lines if not line.startswith("PASS ")], [])
+
+    def broken(self, lines, step):
+        failed = [line for line in lines if line.startswith("FAIL ")]
+        self.assertTrue(any(step in line for line in failed), f"{step!r} did not fail: {lines}")
+
+    # -- names a guest resolves
+
+    RESOLVE = ["resolves_now", "resolves_both", "resolves_eventually", "witness_logged"]
+
+    def resolve(self, lookups, body):
+        stubs = f'dns_asked=""\ndns_answers=""\nwitness_log="${{T}}/witness"\n: > "${{witness_log}}"\nsleep() {{ now_ms=60000; }}\n{lookups}'
+        return self.verdicts(CELL, self.RESOLVE, stubs, body)
+
+    WITNESS = r"""
+witness() { # <name>: the witness hears the question over both transports
+  printf '{"transport":"udp","family":4,"name":"%s"}\n{"transport":"tcp","family":4,"name":"%s"}\n' "$1" "$1" >> "${witness_log}"
+}
+"""
+
+    def test_an_answer_out_of_a_cache_is_not_a_path_that_works(self):
+        works = self.WITNESS + 'dns_lookups() { witness "$2"; echo "udp=9.9.9.53 tcp=9.9.9.53"; }'
+        body = 'resolves_both "the create" id\nresolves_eventually "after the restart" id'
+        self.sound(self.resolve(works, body))
+        # The guest answers each name it was told once, and nothing leaves it any more.
+        cached = self.WITNESS + r"""
+dns_lookups() {
+  if grep -qxF "$2" "${T}/cache" 2>/dev/null || [[ ! -e "${T}/cache" ]]; then
+    echo "$2" >> "${T}/cache"; echo "udp=9.9.9.53 tcp=9.9.9.53"
+  else
+    echo "udp=gaierror tcp=TimeoutError"
+  fi
+}"""
+        self.broken(self.resolve(cached, body), "after the restart")
+
+    def test_the_witness_must_have_heard_this_question(self):
+        body = 'resolves_both "the restore" id\ncheck "the witness logged it" eval "witness_logged udp 4 && witness_logged tcp 4"'
+        heard = self.WITNESS + 'dns_lookups() { witness "$2"; echo "udp=9.9.9.53 tcp=9.9.9.53"; }'
+        self.sound(self.resolve(heard, body))
+        # Somebody else answers, and the log still holds a question of an earlier step.
+        other = self.WITNESS + 'witness q0.dns-drill.test\ndns_lookups() { echo "udp=9.9.9.53 tcp=9.9.9.53"; }'
+        self.broken(self.resolve(other, body), "the witness logged it")
+
+    # -- a connection held through a restart
+
+    def held(self, after):
+        # A frame arrives each second; `after` is what the log says from the restart on.
+        stubs = f"""
+holder_pid=""
+hold_connection() {{ printf '100.0 upgrade 101\\n101.0 hello_ack\\n' >> "$3"; }}
+kill() {{ :; }}
+stop_control() {{ :; }}
+start_control() {{ :; }}
+clock=110
+date() {{ clock=$(( $(cat "${{T}}/clock" 2>/dev/null || echo 110) + 10 )); echo "${{clock}}" > "${{T}}/clock"; echo "${{clock}}.0"; }}
+printf '{after}' > "${{T}}/after"
+mc_until() {{ shift; "$@" && return 0; cat "${{T}}/after" >> "${{T}}/held-connection.log"; "$@"; }}
+"""
+        names = ["held_through", "held_open", "section_control_restart"]
+        return self.verdicts(CELL, names, stubs, "section_control_restart")
+
+    def test_a_connection_cut_after_the_restart_does_not_pass(self):
+        self.sound(self.held(r"125.0 heartbeat\n135.0 heartbeat\n"))
+        self.broken(self.held(r"125.0 heartbeat\n126.0 closed EOFError\n"), "the held connection ended")
+        self.broken(self.held(r"125.0 heartbeat\n135.0 heartbeat\n136.0 closed EOFError\n"), "the held connection ended")
+        self.broken(self.held(""), "no guest frame arrived")
+
+    # -- a node that says nothing
+
+    SILENT = r"""
+echo 'node=silent-node/7 error=refused "cannot open a placement channel"' > "${T}/api.log"
+live_record() { echo '{"instance":{},"node_tag":"ab"}'; }
+acc_uuid_v7() { echo 7; }
+store_call() { echo 200; }
+api() { echo 200; }
+mc_http() { echo 200; }
+new_sandbox() { echo sbx; }
+boot_body() { echo '{}'; }
+kill_sandbox() { :; }
+sleep() { now_ms=$(( ${now_ms:-0} + 10000 )); }
+api_metric() {
+  case "$2" in
+    agentrun_placement_dials_failed_total)
+      echo dial >> "${T}/dials"; wc -l < "${T}/dials" | tr -d ' ' ;;
+    agentrun_placement_live_nodes_lowest) echo 1 ;;
+  esac
+}
+"""
+
+    def silent(self, broken=""):
+        return self.verdicts(
+            CELL, ["api_log_names", "section_silent_node"], self.SILENT + broken, "section_silent_node"
+        )
+
+    def test_a_silent_node_nobody_noticed_does_not_pass(self):
+        self.sound(self.silent())
+        still = "api_metric() { [[ $2 == *lowest ]] && echo 1 || echo 4; }"
+        self.broken(self.silent(still), "the API server tried the silent node")
+        live = "api_metric() { echo dial >> \"${T}/dials\"; [[ $2 == *lowest ]] && echo 2 || wc -l < \"${T}/dials\"; }"
+        self.broken(self.silent(live), "the silent node does not count as live")
+        self.broken(self.silent(': > "${T}/api.log"'), "and its log names the node")
+        slow = 'acc_now_ms() { local n; n=$(( $(cat "${T}/ms" 2>/dev/null || echo 0) + 9000 )); echo "${n}" | tee "${T}/ms"; }'
+        self.broken(self.silent(slow), "but it took 9000 ms")
+
+    # -- the reads a startup build records
+
+    def first_reads(self, log):
+        self.write("node.log", log)
+        stubs = 'mc_logs_have() { grep -qF -- "$1" "${T}/node.log"; }'
+        return self.verdicts(CELL, ["recorded_orders", "section_first_reads"], stubs, "section_first_reads")
+
+    def test_an_absent_line_is_no_recorded_order(self):
+        recorded = 'INFO a startup checkpoint\'s first reads are recorded artifact=a runs=3 pages={} took_ms=4\n'
+        self.sound(self.first_reads(recorded.format(812)))
+        self.assertTrue(self.first_reads("nothing\n")[0].startswith("SKIP "))
+        self.assertTrue(self.first_reads(recorded.format(0))[0].startswith("SKIP "))
+        lost = "WARN a startup build's recording failed: its checkpoint has no recorded order\n"
+        self.broken(self.first_reads(recorded.format(812) + lost), "a node logged a startup build")
+
+    # -- an upgrade that resumes a paused sandbox
+
+    LIFE = r"""
+echo running > "${T}/state"
+echo 0 > "${T}/wakes"
+state_of() { cat "${T}/state"; }
+wait_state() { [[ "$(state_of)" == "$2" ]]; }
+pause() { echo paused > "${T}/state"; echo 200; }
+resume() { echo running > "${T}/state"; echo 200; }
+upgraded() {
+  if [[ "$(state_of)" == paused ]]; then
+    echo running > "${T}/state"; echo $(( $(cat "${T}/wakes") + 1 )) > "${T}/wakes"
+  fi
+}
+mc_http() { :; }
+metric_value() { cat "${T}/wakes"; }
+"""
+
+    def lifecycle(self, broken=""):
+        return self.verdicts(CELL, ["net_wakes", "section_lifecycle"], self.LIFE + broken, "section_lifecycle")
+
+    def test_an_upgrade_to_a_sandbox_that_never_paused_does_not_pass(self):
+        self.sound(self.lifecycle())
+        # The first pause works and the second one is refused: the sandbox runs all along.
+        refused = 'pause() { if [[ -e "${T}/once" ]]; then echo 409; else : > "${T}/once"; echo paused > "${T}/state"; echo 200; fi; }'
+        lines = self.lifecycle(refused)
+        self.broken(lines, "the pause before the upgrade answers")
+        self.broken(lines, "the sandbox is running before the upgrade")
+        self.broken(self.lifecycle('metric_value() { echo 0; }'), "the node counted one resume by an upgrade")
+
+    # -- an archive after its predecessor was collected
+
+    AGAIN = r"""
+origin_id=origin
+origin_dir="${T}/origin"
+mkdir -p "${origin_dir}/roots"
+: > "${origin_dir}/roots/second"
+empty_body='{}'
+archived_as=second
+pause() { echo 202; }
+resume() { echo 200; }
+anchor() { printf '{"state":"archived","artifact_id":"%s"}' "${archived_as}" > "${last}"; }
+artifact_record() { printf '{"durable_locations":["origin://origin/roots/second"]}' > "${last}"; }
+artifact_state() { cat "${T}/artifact" 2>/dev/null || echo ready; }
+collect_round() { :; }
+wait_state() { :; }
+state_of() { echo running; }
+"""
+
+    def again(self, broken=""):
+        return self.verdicts(CELL, ["collection_again"], self.AGAIN + broken, "collection_again first")
+
+    def test_a_second_archive_needs_what_the_first_one_s_purge_took(self):
+        self.sound(self.again())
+        self.broken(self.again("archived_as=first"), "the second archive names first")
+        self.broken(self.again('rm "${origin_dir}/roots/second"'), "its root is on the origin")
+        self.broken(self.again('collect_round() { echo purged > "${T}/artifact"; }'), "a round leaves the second archive alone")
+        self.broken(self.again("wait_state() { false; }"), "after the second archive's resume")
+
+    # -- what a guest wrote to a live mount
+
+    def slot(self, answer):
+        stubs = f"""
+out="${{last}}"
+status=201
+merge() {{ :; }}
+slot_mount() {{ :; }}
+create() {{ sid=reader; }}
+end_sandbox() {{ :; }}
+guest() {{ printf '{answer}'; }}
+"""
+        return self.verdicts(WARM, ["slot_writes_kept"], stubs, "slot_writes_kept source live")
+
+    def test_a_write_that_stayed_in_its_guest_does_not_pass(self):
+        self.sound(self.slot(r"by-alice by-bob 0\n"))
+        self.broken(self.slot(r"0\n"), "another sandbox reads each user")
+        self.broken(self.slot(r"by-alice by-bob 1\n"), "another sandbox reads each user")
+
+    # -- a burst's refusals
+
+    def burst(self, report):
+        self.write("report.json", report if isinstance(report, str) else json.dumps(report))
+        body = 'burst_counts "${T}/report.json" alone "${T}/counts"'
+        return self.verdicts(BURST, ["burst_counts"], "samples=64", body)
+
+    def test_a_refused_create_of_a_burst_does_not_pass(self):
+        def counts(answered, refused, failed):
+            return {"answered": answered, "refused": refused, "failed": failed}
+
+        self.sound(self.burst({"creates": counts(80, 0, 0), "beside": None}))
+        self.broken(self.burst({"creates": counts(80, 1, 0)}), "was refused: expected 0, got 1")
+        self.broken(self.burst({"creates": counts(80, 0, 0), "beside": counts(9, 2, 0)}), "expected 0, got 2")
+        self.broken(self.burst({"creates": counts(80, 0, 3)}), "failed: expected 0, got 3")
+        self.broken(self.burst({"creates": counts(12, 0, 0)}), "only 12 creates")
+        self.broken(self.burst({"notes": ["nothing said"]}), "left no report that counts its creates")
+
+
+if __name__ == "__main__":
+    unittest.main()

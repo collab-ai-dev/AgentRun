@@ -63,7 +63,10 @@ fn main() -> ExitCode {
         }
     };
     let mut code = EXIT_PASSED;
-    if let Some(stored) = &stored {
+    if let Some(failure) = &report.failure {
+        eprintln!("agentrun-bench: {failure}");
+        code = EXIT_FAILED;
+    } else if let Some(stored) = &stored {
         let comparison = baseline::compare(&report, stored);
         for line in &comparison.checked {
             eprintln!("baseline: {line}");
@@ -96,6 +99,9 @@ fn main() -> ExitCode {
     if let Err(error) = written {
         eprintln!("agentrun-bench: cannot write the report: {error}");
         return ExitCode::from(EXIT_FAILED);
+    }
+    if report.failure.is_some() {
+        return ExitCode::from(code);
     }
     if args.require_target && report.target_met != Some(true) {
         eprintln!(

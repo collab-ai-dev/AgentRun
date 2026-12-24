@@ -123,6 +123,8 @@ generation() { # the store's template generation
   local out="${dir}/policies.json"
   [[ "$(curl -sS -o "${out}" -w '%{http_code}' --max-time 30 \
     -H "Authorization: Bearer $(cat "${CELL_STORE_TOKEN_FILE}")" \
+    ${CELL_CA_FILE:+--cacert "${CELL_CA_FILE}"} \
+    ${CELL_CLIENT_CERT_FILE:+--cert "${CELL_CLIENT_CERT_FILE}" --key "${CELL_CLIENT_KEY_FILE}"} \
     "${CELL_STORE_URL%/}/internal/v1/tenants/policies/snapshot" 2>> "${dir}/curl.log")" == 200 ]] || return 1
   acc_json "${out}" template_generation
 }

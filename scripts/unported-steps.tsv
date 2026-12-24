@@ -26,13 +26,7 @@ hydration-acceptance	step 4: the next fills resumed the bytes the stopped ones h
 linux-kvm-acceptance	the sandboxed-exec level	0099
 linux-kvm-acceptance	the guest * bench	0262
 linux-kvm-acceptance	the address-space switcher's self-tests	0262
-managed-cell-acceptance	agentrun metrics --output	0269
-managed-cell-acceptance	the dump is private to its owner	0269
-managed-cell-acceptance	agentrun metrics --path against agentrun-store	0269
-managed-cell-acceptance	agentrun-store over mutual TLS	0269
-managed-cell-acceptance	the API server has a capacity report from every node of the cell	0269
 managed-cell-acceptance	and sealed the guest's memory at the stop with no join	0269
-managed-cell-acceptance	the source was lost before the handoff settled on its target	0269
 managed-cell-acceptance	a restarted node offers again the checkpoints it holds for peers	0269
 managed-cell-acceptance	handoff-stops.tsv's image column: whether a move's target restored over the part its rounds filled	0269
 managed-cell-acceptance	a move of a guest at the deepest chain	0269
@@ -43,11 +37,9 @@ managed-cell-acceptance	the template at hot, laid out on two nodes that did not 
 managed-cell-acceptance	the template at head, laid out on two nodes that did not build it, holding its chain and filling none of its data	0269
 managed-cell-acceptance	and its new node started no VM for it	0269
 managed-cell-acceptance	the node phase of a guest's toolkit mounts	0269
-managed-cell-acceptance	and says that Redis does not answer	0269
-managed-cell-acceptance	the replica connects once Redis answers	0269
-managed-cell-acceptance	the replica registers its tenants once the store returns	0269
-managed-cell-acceptance	its quota round fails and says so while Redis is away	0269
-managed-cell-acceptance	agentrun-admin connects once Redis answers	0269
+managed-cell-acceptance	agentrun metrics --output	0269
+managed-cell-acceptance	the dump is private to its owner	0269
+managed-cell-acceptance	agentrun metrics --path against agentrun-store	0269
 managed-cell-acceptance	every node runs a build of the same agent wire major at a newer minor	0269
 managed-cell-acceptance	a startup snapshot laid out, and its fills in	0269
 managed-cell-acceptance	the tools image the templates pin	0269

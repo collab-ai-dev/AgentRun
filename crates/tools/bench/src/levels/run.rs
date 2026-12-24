@@ -22,17 +22,21 @@ use crate::authority::{Authority, Conditions, decide};
 use crate::host::{self, Host, Pressure, StallPpm};
 use crate::levels::args::{Level, LevelArgs};
 use crate::levels::baseline::Baseline;
-use crate::levels::error::{LevelsError, NodeSnafu, ReadFileSnafu, Result, UsageSnafu};
+use crate::levels::error::{EXIT_USAGE, LevelsError, NodeSnafu, ReadFileSnafu, Result, UsageSnafu};
 use crate::levels::metrics::{self, NamedPhase, PoolServed};
 use crate::levels::node::{Created, Node, create_request};
-use crate::levels::report::{BurstFigures, DensityFigures, LevelReport, Population, RateFigures};
+use crate::levels::report::{
+    BurstFigures, CreateCounts, DensityFigures, LevelReport, Population, RateFigures,
+};
 use crate::levels::stock;
 
 /// The note a warm or arrival report carries: the node keeps refilling its stock beside the
 /// takes, which a stock nothing refills would not.
 pub const REFILL_NOTE: &str = "the warm profile route keeps at least one of its stock wanted, so the node refills the stock beside the takes: no stock nothing refills can be held";
 
-/// Runs the level `args` names and answers its report; `baseline` bounds its stall.
+/// Runs the level `args` names and answers its report; `baseline` bounds its stall. A run its
+/// first error ended has a report too, which says so in `failure`: it holds no figure, and what
+/// the creates came to until then.
 pub fn run(args: &LevelArgs, baseline: Option<&Baseline>) -> Result<LevelReport> {
     args.check()
         .map_err(|message| UsageSnafu { message }.build())?;
@@ -142,12 +146,17 @@ async fn run_level(
         }
         .fail(),
     };
-    let origin_failures = origin.stop().await;
-    outcome?;
-    if origin_failures > 0 {
-        report.notes.push(format!(
-            "{origin_failures} create(s) of --origin-template failed beside the level"
-        ));
+    report.beside = origin.stop().await;
+    report.creates = node.creates();
+    if let Err(error) = outcome {
+        if error.exit_code() == EXIT_USAGE {
+            return Err(error);
+        }
+        report.failure = Some(error.to_string());
+        report.wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+        report.authority = Authority::NotAuthoritative.as_str().to_owned();
+        report.authority_reasons = vec!["the run failed".to_owned()];
+        return Ok(report);
     }
     let wall = started.elapsed();
     report.wall_ms = wall.as_secs_f64() * 1000.0;
@@ -1024,14 +1033,15 @@ async fn fanout(node: &Node, args: &LevelArgs, report: &mut LevelReport) -> Resu
 /// The creates of `--origin-template` kept `--origin-concurrency` in flight beside the level.
 struct Origin {
     stop: Arc<AtomicBool>,
-    failures: Arc<AtomicU64>,
+    /// The node as these creates use it: they are counted apart from the level's.
+    node: Node,
     workers: JoinSet<()>,
 }
 
 impl Origin {
     fn start(node: &Node, args: &LevelArgs) -> Result<Origin> {
         let stop = Arc::new(AtomicBool::new(false));
-        let failures = Arc::new(AtomicU64::new(0));
+        let node = node.counted_apart();
         let mut workers = JoinSet::new();
         if let (Some(template), true) = (&args.origin_template, args.origin_concurrency > 0) {
             let source = json!({"kind": "boot", "template": template, "vcpus": args.vcpus, "mem_mib": args.mem_mib});
@@ -1040,7 +1050,6 @@ impl Origin {
                 let node = node.clone();
                 let request = request.clone();
                 let stop = stop.clone();
-                let failures = failures.clone();
                 workers.spawn(async move {
                     while !stop.load(Ordering::Acquire) {
                         match node.create(&request).await {
@@ -1048,7 +1057,6 @@ impl Origin {
                                 let _ = node.delete(&created.id).await;
                             }
                             Err(_) => {
-                                failures.fetch_add(1, Ordering::AcqRel);
                                 tokio::time::sleep(Duration::from_millis(100)).await;
                             }
                         }
@@ -1058,16 +1066,19 @@ impl Origin {
         }
         Ok(Origin {
             stop,
-            failures,
+            node,
             workers,
         })
     }
 
-    /// Stops the creates beside the level; answers how many failed.
-    async fn stop(mut self) -> u64 {
+    /// Stops the creates beside the level; answers what they came to, where any ran.
+    async fn stop(mut self) -> Option<CreateCounts> {
+        if self.workers.is_empty() {
+            return None;
+        }
         self.stop.store(true, Ordering::Release);
         while self.workers.join_next().await.is_some() {}
-        self.failures.load(Ordering::Acquire)
+        Some(self.node.creates())
     }
 }
 

@@ -73,6 +73,8 @@ fi
 burst() { # <series> [extra bench arguments...]
   local series="$1"
   shift
+  # The report of a run before is not this one's.
+  rm -f "${dir}/${series}.json"
   if "${CELL_BENCH_BIN}" --endpoint "${CELL_API_ENDPOINT}" --token-file "${CELL_TENANT_TOKEN_FILE}" \
       --level "${level}" --template "${CELL_TENANT_ID}/burst" --vcpus "${CELL_BENCH_VCPUS}" \
       --mem-mib "${CELL_BENCH_MEM_MIB}" --concurrency "${concurrency}" --warmup "${concurrency}" \
@@ -80,19 +82,41 @@ burst() { # <series> [extra bench arguments...]
     acc_pass "the ${series} burst of ${samples} at ${concurrency} in flight ran"
   else
     acc_fail "the ${series} burst failed: $(tail -3 "${dir}/${series}.log" | tr '\n' ' ')"
-    return 1
   fi
-  python3 -I - "${dir}/${series}.json" "${series}" <<'PY'
+  burst_counts "${dir}/${series}.json" "${series}" "${dir}/${series}.counts"
+}
+
+burst_counts() { # <report> <series> <file>: judges what the burst's creates came to
+  if [[ ! -s "$1" ]] || ! python3 -I - "$1" "$2" > "$3" <<'PY'
 import json, sys
 report = json.load(open(sys.argv[1]))
 series = sys.argv[2]
 population = report.get("populations", {}).get("create") or {}
-notes = report.get("notes", [])
-refused = sum(1 for note in notes if "refused" in note)
 measured = population.get("count", 0)
+# A report without the counts is no report of zero.
+if "creates" not in report:
+    sys.exit(1)
+level, beside = report["creates"], report.get("beside") or {"answered": 0, "refused": 0, "failed": 0}
+refused = level["refused"] + beside["refused"]
+failed = level["failed"] + beside["failed"]
+print(level["answered"], refused, failed)
 print(f"LATENCY burst {series}: wall_us p50 {population.get('p50_us', '-')} p99 {population.get('p99_us', '-')}; "
-      f"measured_samples {measured}; refused_creates {refused}")
+      f"measured_samples {measured}; refused_creates {refused}; failed_creates {failed}")
 PY
+  then
+    acc_fail "the $2 burst left no report that counts its creates"
+    return 1
+  fi
+  sed -n '2p' "$3"
+  local answered refused failed
+  read -r answered refused failed < "$3"
+  acc_expect "no create of the $2 burst was refused" 0 "${refused}"
+  acc_expect "no create of the $2 burst failed" 0 "${failed}"
+  if (( answered >= samples )); then
+    acc_pass "the $2 burst's creates were served (${answered})"
+  else
+    acc_fail "only ${answered} creates of the $2 burst were served, of ${samples}"
+  fi
 }
 
 register burst || exit 1

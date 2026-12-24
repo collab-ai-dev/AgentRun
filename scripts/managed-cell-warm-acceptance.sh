@@ -1328,6 +1328,21 @@ slot_mount() { # <slot> <guest path> <subpath> <access>: a live mount binding th
     "$1" "$2" "$3" "$4"
 }
 
+slot_writes_kept() { # <source> <live>: a third sandbox reads both users' writes from the store
+  local reader kept
+  # Read back in the guest that wrote it, a file shows only that guest's cache. A sandbox that
+  # mounts the subpath above both reads what reached the store, and under which user.
+  create "$(merge "{\"source\":$1,\"mounts\":[$(slot_mount work /mnt/work users shared_write)]}" "$2")"
+  reader="${sid}"
+  if [[ -z "${reader}" ]]; then
+    acc_fail "a sandbox that reads both users' data answered ${status}: $(head -c 300 "${out}")"
+    return
+  fi
+  kept="$(guest "${reader}" 'for i in $(seq 60); do [ -e /mnt/work/alice/by-alice ] && [ -e /mnt/work/bob/by-bob ] && break; sleep 1; done; cd /mnt/work && cat alice/by-alice bob/by-bob | tr "\n" " "; ls alice/by-bob bob/by-alice 2>/dev/null | wc -l')"
+  acc_expect "another sandbox reads each user's write under that user alone" "by-alice by-bob 0" "$(tr -s ' \n' ' ' <<< "${kept}" | sed 's/ $//')"
+  end_sandbox "${reader}"
+}
+
 section_mount_slots() {
   acc_note "mount slots"
   local source live seed seeded sessions0 sessions1 alice bob user id line types options deadline
@@ -1339,7 +1354,7 @@ section_mount_slots() {
   # writable slot is a slot of its own, which a create may leave unbound.
   register warm-slot '{"mount_slots":[{"name":"work","guest_path":"/mnt/work","provider":"s3","volume":"livemount","access":"shared_write"},{"name":"ref","guest_path":"/mnt/ref","provider":"s3","volume":"livemount","access":"read_only","required":false}]}' \
     || return
-  room_for 5 "mount slots" || return
+  room_for 6 "mount slots" || return
   source="{\"kind\":\"boot\",\"template\":\"${tenant}/warm-slot\",\"vcpus\":${vcpus},\"mem_mib\":${mem}}"
   live='{"live_fs":{"delivery":"nfs","capture":"detach_on_pause"}}'
 
@@ -1408,6 +1423,7 @@ section_mount_slots() {
   fi
   end_sandbox "${alice}"
   end_sandbox "${bob}"
+  slot_writes_kept "${source}" "${live}"
   if [[ -n "${sessions1}" ]]; then
     deadline=$(( $(acc_now_ms) + 60000 ))
     while (( $(acc_now_ms) < deadline )); do
