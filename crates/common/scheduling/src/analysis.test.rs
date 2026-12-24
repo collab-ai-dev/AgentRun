@@ -967,10 +967,25 @@ fn a_withdrawn_provider_serves_no_mount() {
     }];
     assert!(standing(&assess_with(&node, &Context::new(), &demand)).is_some());
     traits(&mut node).mounts[0].withdrawn = true;
+    // Its server comes back; one the node has none of, or too little of, does not.
     assert_eq!(
         why(&assess_with(&node, &Context::new(), &demand)),
-        Some(Infeasibility::Constraint)
+        Some(Infeasibility::WithdrawnBackend)
     );
+    let mounts = demand.constraints.mounts.clone();
+    let room = traits(&mut node).mounts[0].max_mounts;
+    for (provider, count) in [("fuse", room + 1), ("nfs", 1)] {
+        demand.constraints.mounts = mounts.clone();
+        demand.constraints.mounts.push(MountDemand {
+            provider: provider.to_owned(),
+            count,
+        });
+        assert_eq!(
+            why(&assess_with(&node, &Context::new(), &demand)),
+            Some(Infeasibility::Constraint),
+            "{provider}"
+        );
+    }
 }
 
 /// The base of a checkpoint is near its memory and is not its memory: the rest still needs a

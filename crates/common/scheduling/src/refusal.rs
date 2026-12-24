@@ -277,6 +277,8 @@ pub enum Subject {
     RootRealization(String),
     /// A live-mount provider.
     MountProvider(String),
+    /// The network policies of a tenant, which a node reads of the cell.
+    NetworkPolicy(String),
 }
 
 impl Subject {
@@ -289,6 +291,7 @@ impl Subject {
                 | Subject::Template(_)
                 | Subject::TemplateIdentity(_)
                 | Subject::Artifact(_)
+                | Subject::NetworkPolicy(_)
         )
     }
 

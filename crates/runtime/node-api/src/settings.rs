@@ -182,6 +182,9 @@ pub struct NodeApiSettings {
     /// The remote process's provider inventory record, which the facts state; none states no
     /// inventory.
     pub range_inventory: Option<Arc<crate::facts::ProviderInventorySource>>,
+    /// What the node reaches its network over now, which its inventory states among its
+    /// capabilities; none states no family.
+    pub network_reach: Option<Arc<dyn crate::facts::NetworkReach>>,
     /// The node's network policy catalog: a managed node's cell fills it, and on a node with
     /// native networking every start's network is bound in it, named by its effective digest.
     /// With none, a preparation hint is refused `network_unavailable`, and a native start's
@@ -251,6 +254,7 @@ impl Default for NodeApiSettings {
             peer_key: PeerKey::default(),
             peer_endpoint: PeerEndpointSource::default(),
             range_inventory: None,
+            network_reach: None,
             policies: None,
             policy_sync: None,
             toolkit_builds: None,

@@ -2369,10 +2369,10 @@ components:
     MountDeclaration:
       type: object
       additionalProperties: false
-      required: [name, guest_path, source, snapshot_policy]
+      required: [name, source, snapshot_policy]
       properties:
         name: {type: string, pattern: "^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$", maxLength: 32}
-        guest_path: {type: string, minLength: 2, maxLength: 4096}
+        guest_path: {type: string, minLength: 2, maxLength: 4096, description: "Where the guest sees the mount. A provider's mount that binds a mount slot of the template may leave it out where the slot fixes it, as it may the source's provider, volume and access; every other mount names it."}
         source: {$ref: "#/components/schemas/MountSource"}
         snapshot_policy: {$ref: "#/components/schemas/MountSnapshotPolicy"}
         device_profile: {$ref: "#/components/schemas/MountDeviceProfile"}

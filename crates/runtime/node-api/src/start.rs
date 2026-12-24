@@ -291,6 +291,23 @@ pub(crate) struct WorkloadStart {
     pub(crate) warm: Option<StockBuild>,
     /// The closure of the published checkpoint it restores, where it was resolved already.
     pub(crate) closure: Option<crate::control::Closure>,
+    /// The network to bind before it runs, where that needs policies the node must read first.
+    pub(crate) unbound: Option<Box<internal::NodeNetworkInput>>,
+}
+
+/// When a start's network is bound.
+#[derive(Clone, Debug)]
+pub(crate) enum Bind {
+    /// As the start is decoded: the node holds the policies it names.
+    Now(Native),
+    /// Before the start runs, from [`WorkloadStart::unbound`].
+    Later,
+}
+
+impl<T: Into<Native>> From<T> for Bind {
+    fn from(native: T) -> Self {
+        Bind::Now(native.into())
+    }
 }
 
 /// The stock a boot's warm specification builds: its key, egress open where it runs under its
@@ -430,6 +447,37 @@ pub(crate) fn default_network(policy: Option<&serde_json::Value>) -> Result<publ
     ))
 }
 
+/// Why a policy the node lacks was not read of the cell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PolicyMiss {
+    /// The cell did not answer, or answered with something else.
+    Unanswered(String),
+    /// The cell keeps no such policy.
+    Absent(String),
+}
+
+impl From<String> for PolicyMiss {
+    fn from(why: String) -> Self {
+        PolicyMiss::Unanswered(why)
+    }
+}
+
+impl PolicyMiss {
+    /// The refusal of what needed `what`.
+    fn refusal(self, what: std::fmt::Arguments<'_>) -> NodeApiError {
+        let (code, why) = match self {
+            PolicyMiss::Unanswered(why) => (InternalCode::NetworkUnavailable, why),
+            PolicyMiss::Absent(why) => (InternalCode::NodeInfeasible, why),
+        };
+        NodeApiError::refused(code, format!("{what}: {why}"))
+    }
+}
+
+/// A read of policies on its way.
+pub type PolicyRead<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = std::result::Result<(), PolicyMiss>> + Send + 'a>,
+>;
+
 /// What synchronizes one tenant's policy catalog from the cell, holding the sync gate's place
 /// for the tenant, asking for `required` (the versions a start's binding misses), before
 /// `deadline`.
@@ -441,20 +489,16 @@ pub trait PolicySync: Send + Sync + std::fmt::Debug {
         tenant: TenantId,
         required: Vec<internal::NetworkPolicyReference>,
         deadline: tokio::time::Instant,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = std::result::Result<(), String>> + Send + 'a>,
-    >;
+    ) -> PolicyRead<'a>;
 
     /// Reads the content `digest` the cell keeps for `tenant` into the catalog, before
-    /// `deadline`; fails where the cell keeps none.
+    /// `deadline`; [`PolicyMiss::Absent`] where the cell keeps none.
     fn content<'a>(
         &'a self,
         tenant: TenantId,
         digest: &'a str,
         deadline: tokio::time::Instant,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = std::result::Result<(), String>> + Send + 'a>,
-    >;
+    ) -> PolicyRead<'a>;
 }
 
 /// The digest of the inline policy `network` names without its document and `catalog` does not
@@ -471,6 +515,20 @@ fn missing_inline<'a>(
         .inline_digest
         .as_deref()
         .filter(|digest| catalog.content_of(digest).is_none())
+}
+
+/// Whether a native start names a policy the node does not hold and `sync` can read.
+pub(crate) fn lacks_policies(
+    native: &Native,
+    sync: Option<&Arc<dyn PolicySync>>,
+    tenant: &TenantId,
+    network: &internal::NodeNetworkInput,
+) -> bool {
+    let (true, Some(catalog), Some(_)) = (native.enabled, &native.catalog, sync) else {
+        return false;
+    };
+    missing_inline(catalog, network).is_some()
+        || !catalog.missing_pins(tenant, &network.policy).is_empty()
 }
 
 /// A create miss: a native start whose binding names a version the tenant's scope does not hold
@@ -493,11 +551,10 @@ pub(crate) async fn ensure_policies(
     if let Some(digest) = missing_inline(catalog, network) {
         sync.content(*tenant, digest, deadline)
             .await
-            .map_err(|why| {
-                NodeApiError::refused(
-                    InternalCode::NetworkUnavailable,
-                    format!("the inline policy {digest} of tenant {tenant} was not read: {why}"),
-                )
+            .map_err(|miss| {
+                miss.refusal(format_args!(
+                    "the inline policy {digest} of tenant {tenant} was not read"
+                ))
             })?;
     }
     if catalog.missing_pins(tenant, &network.policy).is_empty() {
@@ -514,11 +571,10 @@ pub(crate) async fn ensure_policies(
     }
     sync.sync(&place, *tenant, missing, deadline)
         .await
-        .map_err(|why| {
-            NodeApiError::refused(
-                InternalCode::NetworkUnavailable,
-                format!("the policies of tenant {tenant} were not synchronized: {why}"),
-            )
+        .map_err(|miss| {
+            miss.refusal(format_args!(
+                "the policies of tenant {tenant} were not synchronized"
+            ))
         })
 }
 
@@ -818,7 +874,7 @@ pub(crate) fn workload_start(
     resources: Option<&internal::ResourceRequest>,
     attempt: Attempt,
     max_budget: Duration,
-    native: impl Into<Native>,
+    bind: impl Into<Bind>,
 ) -> Result<WorkloadStart> {
     let diagnostics = diagnostics_of(workload.diagnostics.as_ref())?;
     if workload
@@ -831,7 +887,10 @@ pub(crate) fn workload_start(
     }
     let environment = environment_of(workload.env.as_ref())?;
     let tenant = attempt.sandbox.tenant();
-    let network = network_binding(&workload.network, &tenant, &native.into())?;
+    let network = match bind.into() {
+        Bind::Now(native) => network_binding(&workload.network, &tenant, &native)?,
+        Bind::Later => None,
+    };
     let roots = root_set(&workload.rootfs);
     if workload.tenant_id != tenant.as_str() {
         return Err(NodeApiError::invalid(
@@ -947,6 +1006,10 @@ pub(crate) fn workload_start(
             )
         }
     };
+    let slots = match &registered {
+        Some(Registered::Template(template)) => version_slots(template)?,
+        _ => agentrun_domain::MountSlots::default(),
+    };
     let boot = matches!(source, StartSource::Template { .. });
     let size = match resources.filter(|_| boot) {
         Some(resources) => {
@@ -1010,13 +1073,25 @@ pub(crate) fn workload_start(
             replica_period_secs: workload.replica_period_secs,
             toolkits,
             start: application,
+            slots,
             roots,
             ..StartOptions::default()
         },
         registered,
         warm,
         closure: None,
+        unbound: None,
     })
+}
+
+/// The mount slots of a registered template's version.
+fn version_slots(
+    template: &internal::RegisteredTemplateRef,
+) -> Result<agentrun_domain::MountSlots, NodeApiError> {
+    match &template.mount_slots {
+        Some(slots) => same_shape("the version's mount slots", slots),
+        None => Ok(agentrun_domain::MountSlots::default()),
+    }
 }
 
 /// The root realizations a start's list allows: both where it names none.

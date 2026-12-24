@@ -280,12 +280,9 @@ impl Volumes {
             source.subpath = url.subpath;
             source.secret_ref = url.secret;
             source.access = Some(access);
-            let mut declaration = MountDeclaration::new(
-                name,
-                path.as_str().to_owned(),
-                source,
-                MountSnapshotPolicy::Excluded,
-            );
+            let mut declaration =
+                MountDeclaration::new(name, source, MountSnapshotPolicy::Excluded);
+            declaration.guest_path = Some(path.as_str().to_owned());
             declaration.cache = url.cache;
             declaration.cache_secs = url.cache_secs;
             declaration.cache_lookups = url.cache_lookups;

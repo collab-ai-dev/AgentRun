@@ -511,7 +511,8 @@ impl AuditSettings {
     }
 }
 
-/// `[network.probes]`: controlled TCP endpoints the probes dial.
+/// `[network.probes]`: the TCP endpoints whose answer says that an address family is reached. A
+/// family with none is reached while the host has a route out over it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProbeSettings {
@@ -521,9 +522,6 @@ pub struct ProbeSettings {
     /// The IPv6 endpoint.
     #[serde(deserialize_with = "crate::values::optional_socket_address")]
     pub ipv6_endpoint: Option<SocketAddr>,
-    /// The NAT64 endpoint.
-    #[serde(deserialize_with = "crate::values::optional_socket_address")]
-    pub nat64_endpoint: Option<SocketAddr>,
 }
 
 impl NetworkSettings {

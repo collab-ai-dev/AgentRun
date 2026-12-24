@@ -1041,6 +1041,7 @@ impl Resources {
                 .map_err(|e| invalid(format!("lower_manifests[{n}]: {e}")))?;
             lower_manifests.push(object.clone().into_iter().collect());
         }
+        crate::slots::checked(request.mount_slots.as_deref())?;
         let copies = registration_copies(&request)?;
         let location = format!(
             "origin://{}/objects/{}.{}",

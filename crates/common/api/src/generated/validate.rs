@@ -4237,7 +4237,6 @@ fn check_mount_dax_mode(v: &Value, at: &At<'_>) -> R {
 fn check_mount_declaration(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "name"), at, "missing field name")?;
-    refuse(missing(v, "guest_path"), at, "missing field guest_path")?;
     refuse(missing(v, "source"), at, "missing field source")?;
     refuse(
         missing(v, "snapshot_policy"),

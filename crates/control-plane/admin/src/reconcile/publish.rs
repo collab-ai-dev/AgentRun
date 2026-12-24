@@ -112,7 +112,8 @@ pub fn registration(
                 StartupSnapshotOf::Version => TemplateStartupProducer::Start,
             },
         }),
-        mount_slots: None,
+        // What the source version's creates bind, the new version's do.
+        mount_slots: plan.request.source.mount_slots.clone(),
         verified: None,
         tools_release: plan
             .request

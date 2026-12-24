@@ -468,8 +468,9 @@ pub enum Unmet<'a> {
     RootRealizations(&'a [String], bool),
     /// An agent wire major it does not restore.
     AgentWire(u32),
-    /// A mount provider it does not have, or that holds fewer mounts than the start needs.
-    MountProvider(&'a str),
+    /// A mount provider it does not have, or that holds fewer mounts than the start needs;
+    /// whether it only withdrew it while its server is down.
+    MountProvider(&'a str, bool),
 }
 
 impl From<Unmet<'_>> for Infeasibility {
@@ -477,9 +478,9 @@ impl From<Unmet<'_>> for Infeasibility {
         match unmet {
             Unmet::Pinned => Infeasibility::Pinned,
             Unmet::Kind(_) => Infeasibility::Kind,
-            Unmet::MemoryBackends(_, true) | Unmet::RootRealizations(_, true) => {
-                Infeasibility::WithdrawnBackend
-            }
+            Unmet::MemoryBackends(_, true)
+            | Unmet::RootRealizations(_, true)
+            | Unmet::MountProvider(_, true) => Infeasibility::WithdrawnBackend,
             _ => Infeasibility::Constraint,
         }
     }
@@ -581,15 +582,19 @@ fn unmet<'a>(
     {
         return Some(Unmet::AgentWire(major));
     }
-    constraints
-        .mounts
-        .iter()
-        .find(|mount| {
-            traits
-                .provider(&mount.provider)
-                .is_none_or(|(_, room)| room.withdrawn || room.max_mounts < mount.count)
-        })
-        .map(|mount| Unmet::MountProvider(&mount.provider))
+    // A provider the node never serves so many mounts of is named before one that comes back.
+    let mut withdrawn = None;
+    for mount in &constraints.mounts {
+        match traits.provider(&mount.provider) {
+            Some((_, room)) if room.max_mounts >= mount.count => {
+                if room.withdrawn {
+                    withdrawn = withdrawn.or(Some(Unmet::MountProvider(&mount.provider, true)));
+                }
+            }
+            _ => return Some(Unmet::MountProvider(&mount.provider, false)),
+        }
+    }
+    withdrawn
 }
 
 impl AsRef<NodeTraits> for NodeTraits {

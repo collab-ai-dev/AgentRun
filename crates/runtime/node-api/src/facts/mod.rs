@@ -33,6 +33,7 @@ use tonic::{Request, Response, Status, Streaming};
 
 pub use feed::{FeedState, FeedStream, StateFeed};
 pub use holdings::{Holding, Holdings, TemplateHoldings};
+pub use inventory::NetworkReach;
 pub(crate) use inventory::inventory;
 pub use provider::ProviderInventorySource;
 pub(crate) use publisher::{State, StatePublisher};

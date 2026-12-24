@@ -636,8 +636,37 @@ def gate_page_tests():
         raise GateFailure("; ".join(bad))
 
 
+# A page names a placement setting by its key, and the ones beside it in the same cell without
+# the section: `placement.fill_low_percent`, `fill_high_percent`.
+PLACEMENT_KEYS = re.compile(r"`placement\.(\w+)`((?:, `\w+`)*)")
+
+
+def missing_placement_keys(pages, section):
+    known = set(re.findall(r"^    pub (\w+):", section, re.M))
+    bad = []
+    for path, text in pages:
+        for i, line in enumerate(text.split("\n")):
+            for first, more in PLACEMENT_KEYS.findall(line):
+                for key in [first, *re.findall(r"\w+", more)]:
+                    if key != "proto" and key not in known:
+                        bad.append(f"{path}:{i + 1}: the API server has no setting placement.{key}")
+    return bad
+
+
+def gate_placement_keys():
+    planted = ([("x", "| `placement.domain`, `gone` |")], "    pub domain: String,")
+    prove(missing_placement_keys, planted, "placement keys")
+    config = read(os.path.join(ROOT, "crates/control-plane/api/src/config.rs"))
+    section = config.split("pub struct PlacementSection {", 1)[1].split("\n}", 1)[0]
+    pages = [(os.path.relpath(path, ROOT), read(path)) for path in text_files(["docs"]) if path.endswith(".md")]
+    bad = missing_placement_keys(pages, section)
+    if bad:
+        raise GateFailure("; ".join(bad))
+
+
 def gate_doc_references():
     gate_page_tests()
+    gate_placement_keys()
     prove(doc_reference_violations, ([("x.rs", "// see " + "docs" + "/contracts/identity." + "md")],), "doc references")
     files = []
     me = os.path.abspath(__file__)

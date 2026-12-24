@@ -195,7 +195,8 @@ A node is **statically feasible** when: it is active and in the domain; it satis
 memory or a held memory image, root realization, agent wire major, required capabilities, live mount providers with room); it has not refused this workload or a subject
 the operation carries; its catalog agrees with the operation's meanings; its allocatable holds the request and it has not refused the shape as infeasible; the operation
 has not tried it (a tried node counts as feasible but is no candidate); and it is not taking trials only, or its trial is free. A feasible node is **immediate** when its
-free room, less this replica's in-flight claims, holds the request, each provider's limit holds the start's mounts, and it is not **quiet**. The selector keeps the best eight of each set.
+free room, less this replica's in-flight claims, holds the request, each provider's limit holds the start's mounts, and it is not **quiet**. The selector keeps the best eight of each set. Where no node
+is feasible the create ends `unsupported_combination`, unless one only withdrew the memory backend, the root realization or the mount provider it needs while that process is down: then it waits.
 
 A live node is quiet once its beat is half a beat overdue (7.5 s after its last frame at the default), until it speaks. It may be late or gone, and a create sent to a node that is gone stays in doubt until the node is
 judged lost, 15 s after its last frame. So a quiet node gets no direct create and serves no take: it is a candidate for wait tickets, which leave no doubt, and ranks behind the nodes that speak. It still counts in
@@ -282,7 +283,7 @@ at least 2 while a busy hold lasts.
 | Rejection `node_busy` | Busy, with its retry-after | Its subject, else the node |
 | Failure `host_fault` or ambiguous | Fault | The node only |
 | `refused`, `guest_fault`, `invalid` and every other rejection | Nothing | — |
-| `creating` or `ready` | Success | The node and every subject the create carries (template, registered template, origin, memory image, CPU template, restore family, memory backends, roots, agent wire, each mount provider, each capability) |
+| `creating` or `ready` | Success | The node and every subject the create carries (template, registered template, origin, memory image, CPU template, restore family, memory backends, roots, agent wire, each mount provider, each capability, the tenant's network policies) |
 | A take: taken | Success | The node |
 | A take: outcome unknown, destroyed, or `node_fault` | Fault | The node |
 | A take: `node_busy` | Busy, retry-after 1,000 ms | The node |
@@ -296,7 +297,7 @@ close the node to the tenants the bound protects. What a refused ticket says of 
 ID, and an atomic count of entries, so a healthy cell answers every band, gate and trial query with one load. An entry holds the
 node's incarnation, its own score, at most **8 subject scores** (each with the holdings revision it was raised at), a trial out
 and the last trial's time; an answer about another incarnation replaces the entry. Only subjects that name a read score on
-their own (`origin`, `template`, `template_identity`, `artifact`); an answer naming another subject weighs against the node. A
+their own (`origin`, `template`, `template_identity`, `artifact`, `network_policy`: the tenant whose policies the node could not read of the cell); an answer naming another subject weighs against the node. A
 ninth subject **replaces the one whose decayed level is lowest now**. A template or artifact subject counts only while the node's
 holdings revision is at or below the one it was raised at, so newer holdings make it ignored; an origin's never expires so.
 Clear subjects are dropped after every write, an entry with nothing left is removed, a node that detaches is forgotten, and a
@@ -506,6 +507,10 @@ attempt its node has no record of is passed over at once, with a cancel: a node 
 5. Pressure, traffic and faults rank and never exclude.
 
 ## Settings
+
+The `placement` keys are of the API server's configuration and are read at its start: a reload that changes one is refused. Replicas may differ for the
+time of a rolling restart, because each node still decides what it takes. With `offers_enabled = false` a create for which no node has room waits in its
+replica's queue and asks no node; `fill_low_percent` equal to `fill_high_percent` spreads creates at any use.
 
 | Key | Default |
 |---|---|

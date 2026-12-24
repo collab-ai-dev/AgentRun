@@ -125,7 +125,6 @@ pub struct NodeState {
     warm: SharedMap<StockKey, WarmStock>,
     warm_digest: u64,
     disk: Option<Disk>,
-    network: Option<facts::NetworkState>,
     range_provider: Option<Arc<RangeProvider>>,
     mounts: Option<Arc<[u32]>>,
 }
@@ -337,11 +336,6 @@ impl NodeState {
         self.disk.as_ref()
     }
 
-    /// The network section.
-    pub fn network(&self) -> Option<&facts::NetworkState> {
-        self.network.as_ref()
-    }
-
     /// What it serves to its peers, while it states it.
     pub fn range_provider(&self) -> Option<&Arc<RangeProvider>> {
         self.range_provider.as_ref()
@@ -516,7 +510,6 @@ impl NodeState {
             self.holdings = None;
             self.images = None;
             self.disk = None;
-            self.network = None;
             self.range_provider = None;
             self.mounts = None;
             changes.sections = true;
@@ -601,10 +594,6 @@ impl NodeState {
                 free_sandbox_bytes: section.free_sandbox_bytes,
                 free_artifact_bytes: section.free_artifact_bytes,
             });
-            changes.sections = true;
-        }
-        if let Some(section) = &report.network {
-            self.network = Some(*section);
             changes.sections = true;
         }
         if let Some(section) = &report.range_provider {

@@ -7,6 +7,9 @@ use std::time::Duration;
 /// How often a node states its state at least.
 pub const NODE_BEAT: Duration = Duration::from_secs(5);
 
+/// The wait a node advises with a refusal for want of a place, in milliseconds.
+pub const BUSY_RETRY_AFTER_MS: u64 = 1_000;
+
 /// The bounds of a node's queue of wait tickets, and the lives of its tickets and offers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TicketBounds {

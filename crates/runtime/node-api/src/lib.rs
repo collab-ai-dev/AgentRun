@@ -62,12 +62,12 @@ pub use auth::Credentials;
 pub use control::ControlVerbs;
 pub use error::{NodeApiError, Result};
 pub use facts::{
-    FactStreamServer, FeedState, FeedStream, Holding, Holdings, ProviderInventorySource,
-    RosterFeed, StateFeed, TemplateHoldings,
+    FactStreamServer, FeedState, FeedStream, Holding, Holdings, NetworkReach,
+    ProviderInventorySource, RosterFeed, StateFeed, TemplateHoldings,
 };
 pub use placement::PlacementServer;
 pub use public::PublicRoutes;
 pub use resolve::{ArtifactResolver, PublishedResolver};
 pub use server::{NodeApi, WeakNodeApi};
 pub use settings::{HostFacts, NodeApiSettings, PeerEndpointSource, PeerKey, PlacementBounds};
-pub use start::PolicySync;
+pub use start::{PolicyMiss, PolicyRead, PolicySync};

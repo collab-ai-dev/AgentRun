@@ -426,6 +426,7 @@ fn subject(wire: Option<&wire::RejectionSubject>) -> Option<Subject> {
         Kind::MemoryBackend(text) => Subject::MemoryBackend(text.clone()),
         Kind::RootRealization(text) => Subject::RootRealization(text.clone()),
         Kind::MountProvider(text) => Subject::MountProvider(text.clone()),
+        Kind::NetworkPolicy(text) => Subject::NetworkPolicy(text.clone()),
     })
 }
 

@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use agentrun_domain::TicketBounds;
+use agentrun_domain::{BUSY_RETRY_AFTER_MS, TicketBounds};
 use agentrun_identity::{
     InstanceId, NodeId, NodeTag, OfferId, OperationId, SandboxId, SchedulerInstanceId, TenantId,
     Uuid, WaitTicketId,
@@ -28,11 +28,6 @@ use crate::sim::millis;
 
 /// The queue bounds of every simulated node: those of a real one.
 pub const BOUNDS: TicketBounds = TicketBounds::DEFAULT;
-/// A start shorter than this is answered `ready` on the create's own call; a longer one is
-/// answered `creating` and settled by a push.
-pub const READY_INLINE_MS: u64 = 50;
-/// The advised wait of a busy refusal.
-pub const BUSY_RETRY_AFTER_MS: u64 = 500;
 
 /// The start a create carries, as the simulation encodes it in the workload bytes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,8 +165,6 @@ pub struct Sandbox {
     pub expires_at: Option<UnixMs>,
     /// The create's lateness bound.
     pub not_after: UnixMs,
-    /// The call waiting for its ready answer, where the start was short.
-    pub inline_call: Option<u64>,
     /// Whether its start fails, and how.
     pub fails: Option<wire::FailureClass>,
 }
@@ -445,7 +438,6 @@ struct Admission {
     not_after: UnixMs,
     ttl_ms: u64,
     warm_key: Option<WarmKeyText>,
-    call: u64,
 }
 
 impl SimNode {
@@ -635,7 +627,6 @@ impl SimNode {
         } else {
             None
         };
-        let inline = length <= READY_INLINE_MS;
         self.sandboxes.insert(
             sandbox,
             Sandbox {
@@ -652,7 +643,6 @@ impl SimNode {
                 ready_at: None,
                 expires_at: None,
                 not_after: a.not_after,
-                inline_call: inline.then_some(a.call),
                 fails,
             },
         );
@@ -764,22 +754,12 @@ impl SimNode {
                 not_after: UnixMs(request.not_after_unix_ms),
                 ttl_ms: start.ttl_secs.saturating_mul(1_000),
                 warm_key,
-                call,
             },
             now,
             &mut out,
         );
-        if !self.answers_inline(operation) {
-            out.push(NodeOut::Reply { call, reply });
-        }
+        out.push(NodeOut::Reply { call, reply });
         out
-    }
-
-    fn answers_inline(&self, operation: OperationId) -> bool {
-        self.records
-            .get(&operation)
-            .and_then(|r| self.sandboxes.get(&r.sandbox))
-            .is_some_and(|s| s.inline_call.is_some())
     }
 
     /// Queues a wait ticket; offers room at once where some is free.
@@ -1061,14 +1041,11 @@ impl SimNode {
                 not_after: UnixMs(request.not_after_unix_ms),
                 ttl_ms,
                 warm_key: None,
-                call,
             },
             now,
             &mut out,
         );
-        if !self.answers_inline(operation) {
-            out.push(NodeOut::Reply { call, reply });
-        }
+        out.push(NodeOut::Reply { call, reply });
         out
     }
 
@@ -1413,13 +1390,8 @@ impl SimNode {
         if let Some(record) = self.records.get_mut(&s.operation) {
             record.reply = reply.clone();
         }
-        match s.inline_call {
-            Some(call) => out.push(NodeOut::Reply { call, reply }),
-            None => {
-                if let Some(scheduler) = s.scheduler {
-                    out.push(NodeOut::Settled { scheduler, reply });
-                }
-            }
+        if let Some(scheduler) = s.scheduler {
+            out.push(NodeOut::Settled { scheduler, reply });
         }
     }
 

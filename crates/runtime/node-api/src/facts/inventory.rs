@@ -1,7 +1,8 @@
 //! The node's inventory: its identity, catalog, what it sells, its capabilities and what it
-//! restores. Its revision is the engine's start, and moves on within the process only when the
-//! remote process starts or stops serving: a served root and device memory are stated served
-//! while it serves and withdrawn while it is down, and an assembled root is always served.
+//! restores. Its revision is the engine's start, and moves on within the process when the remote
+//! process starts or stops serving (a served root and device memory are stated served while it
+//! serves and withdrawn while it is down, and an assembled root is always served), and when the
+//! node gains or loses an address family of its network.
 
 use agentrun_fact_wire::FACT_PLANE;
 use agentrun_fact_wire::convert::wire_resource_vector;
@@ -16,15 +17,32 @@ use crate::error::{LaunchSnafu, Result};
 use crate::facts::report::CatalogIndex;
 use crate::settings::NodeApiSettings;
 
-/// The capabilities the node states: the settings', its backend's and the vCPU kind its restore
-/// format names (`virt.hardware`, `virt.pvm`), sorted, once each.
+/// What a node reaches its network over.
+pub trait NetworkReach: std::fmt::Debug + Send + Sync {
+    /// The requirements of a sandbox's network that the node meets now.
+    fn reached(&self) -> Vec<internal::NodeNetworkRequirement>;
+}
+
+/// What of an inventory moves while the process runs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Standing {
+    /// The remote process serves.
+    pub(crate) serves: bool,
+    /// The requirements of a sandbox's network the node meets.
+    pub(crate) reached: Vec<internal::NodeNetworkRequirement>,
+}
+
+/// The capabilities the node states: the settings', its backend's, the vCPU kind its restore
+/// format names (`virt.hardware`, `virt.pvm`) and what its network reaches, sorted, once each.
 pub(crate) fn capabilities<D: Driver + 'static>(
     engine: &Engine<D>,
     settings: &NodeApiSettings,
+    reached: &[internal::NodeNetworkRequirement],
 ) -> Vec<String> {
     let backend = engine.driver().capabilities().backend.as_str();
     let mut capabilities = settings.capabilities.clone();
     capabilities.push(format!("backend.{backend}"));
+    capabilities.extend(reached.iter().map(ToString::to_string));
     if let Some(virt) = engine.driver().restore_format_key().projected().virt() {
         capabilities.push(format!("virt.{}", virt.as_str()));
     }
@@ -160,23 +178,23 @@ pub(crate) fn sources(settings: &NodeApiSettings, serves: bool) -> Sources {
     }
 }
 
-/// The inventory's revision within the process: the process's start, one more each time the
-/// remote process starts or stops serving.
+/// The inventory's revision within the process: the process's start, one more each time what
+/// moves of the inventory is another.
 #[derive(Debug, Default)]
 pub(crate) struct Revision {
-    seen: parking_lot::Mutex<(Option<bool>, u64)>,
+    seen: parking_lot::Mutex<(Option<Standing>, u64)>,
 }
 
 impl Revision {
-    /// The revision once the remote process was seen serving or not: `base`, plus each change
-    /// seen since.
-    pub(crate) fn at(&self, base: u64, serves: bool) -> u64 {
+    /// The revision once the node was seen at `standing`: `base`, plus each change seen since.
+    pub(crate) fn at(&self, base: u64, standing: &Standing) -> u64 {
         let mut seen = self.seen.lock();
-        match seen.0 {
-            Some(last) if last != serves => seen.1 = seen.1.saturating_add(1),
-            _ => {}
+        if seen.0.as_ref() != Some(standing) {
+            if seen.0.is_some() {
+                seen.1 = seen.1.saturating_add(1);
+            }
+            seen.0 = Some(standing.clone());
         }
-        seen.0 = Some(serves);
         base.max(1).saturating_add(seen.1)
     }
 }
@@ -200,7 +218,7 @@ pub(crate) fn inventory<D: Driver + 'static>(
     settings: &NodeApiSettings,
     catalog: &CatalogIndex,
     revision: u64,
-    serves: bool,
+    standing: &Standing,
 ) -> Result<facts::NodeInventory> {
     let identity = engine.identity();
     let allocatable = engine
@@ -211,7 +229,7 @@ pub(crate) fn inventory<D: Driver + 'static>(
     let beat_interval_secs =
         u32::try_from(settings.beat_interval.as_secs().max(1)).unwrap_or(u32::MAX);
     let format = restore_format(engine);
-    let sources = sources(settings, serves);
+    let sources = sources(settings, standing.serves);
     let (current_template, qualified_templates) = cpu_templates(engine, settings);
     Ok(facts::NodeInventory {
         version: Some(FACT_PLANE),
@@ -222,7 +240,7 @@ pub(crate) fn inventory<D: Driver + 'static>(
         inventory_revision: revision.max(1),
         catalog: Some(catalog.wire().clone()),
         allocatable: Some(wire_resource_vector(&allocatable)),
-        capabilities: capabilities(engine, settings),
+        capabilities: capabilities(engine, settings, &standing.reached),
         beat_interval_secs,
         cpu: Some(facts::NodeCpu {
             current_template,

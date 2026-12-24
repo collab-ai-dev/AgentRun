@@ -30,7 +30,7 @@ use agentrun_node::{
     ActorSettings, Background, Engine, EngineParts, EngineSettings, LaneBounds, NodeIdentity,
 };
 use agentrun_node_api::{
-    Credentials, NodeApi, NodeApiSettings, PlacementBounds, PublishedResolver,
+    Credentials, NetworkReach, NodeApi, NodeApiSettings, PlacementBounds, PublishedResolver,
 };
 use agentrun_node_config::{
     Listen, MemoryProtection, NodeConfiguration, PlacementSettings, TokenSource, Transport,
@@ -1526,6 +1526,12 @@ impl<B: Backend> ControlProcess<B> {
         set_default_network(&mut api_settings, &configuration)?;
         crate::cell::fill_settings(&mut api_settings, &configuration, &mounts, policies.clone());
         let peer_endpoint = api_settings.peer_endpoint.clone();
+        // What the node's network reaches is known before the node is a target.
+        let probe = Arc::new(crate::probes::NetworkProbe::default());
+        if configuration.network.native.enabled {
+            probe.look(&configuration.network.probes).await;
+            api_settings.network_reach = Some(Arc::clone(&probe) as Arc<dyn NetworkReach>);
+        }
         if let (Some(catalog), Some(client)) = (&policies, &cell)
             && let Some(registration) = client.registration().cloned()
         {
@@ -1682,6 +1688,9 @@ impl<B: Backend> ControlProcess<B> {
             engine.clone(),
             draining.clone(),
         ));
+        if configuration.network.native.enabled {
+            tokio::spawn(probe.keep(configuration.network.probes, draining.clone()));
+        }
         // The other spare groups, and a version offered later, are prepared off the start's path.
         if let Some(supervisor) = &egress {
             tokio::spawn(prepare_workers(Arc::clone(supervisor), draining.clone()));

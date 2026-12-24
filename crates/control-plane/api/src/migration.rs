@@ -348,9 +348,10 @@ impl ApiService {
             virt,
             template_ref: &record.template_ref,
             mounts: record.mounts.as_deref().unwrap_or_default(),
+            network: &record.effective_network.required_capabilities,
             rootfs: &policy.rootfs,
             remote_memory: &policy.remote_memory,
-            memory: Some(Memory::of_guest(&record.cpu_template, Some(source))),
+            memory: Some(Memory::of_running(record, source)),
         }
         .start()?;
         if source.peer.is_none() {
@@ -359,13 +360,13 @@ impl ApiService {
         let (view, placer) = (self.nodes().view(), self.creator().placer().as_ref());
         let other = |node: &NodeEntry| node.node_id != source.node_id && node.peer.is_some();
         // A node the migrator names is asked whatever room its facts state: its own ledger
-        // decides. The tenant's kind of node is no question of room, and no node checks it.
+        // decides. What the node is, is no question of room: it would only refuse.
         let target = if let Some(asked) = asked {
             let facts = placer.node_facts();
             let named = view.nodes().find(|node| {
                 other(node)
                     && node.node_id.as_str() == asked
-                    && targets::is_of_kind(node, &facts, virt)
+                    && targets::can_take(node, &facts, virt, &start)
             });
             named.cloned()
         } else {
@@ -909,13 +910,15 @@ impl ApiService {
     }
 
     /// The node a handoff's next attempt goes to: the best of those not tried yet but its
-    /// source, which the last attempt is left to.
+    /// source, which the last attempt is left to. Where this replica cannot tell the tenant's
+    /// kind of node the attempt waits.
     fn next_candidate(
         &self,
         recovery: &internal::HandoffRecovery,
         spec: &internal::SandboxRestoreSpec,
         tenant: TenantId,
-    ) -> Option<Arc<NodeEntry>> {
+    ) -> Result<Option<Arc<NodeEntry>>> {
+        let virt = self.creator().tenant_virt(tenant)?;
         let mut excluded: Vec<agentrun_identity::Uuid> = recovery
             .attempts
             .iter()
@@ -930,9 +933,10 @@ impl ApiService {
                 recovery.attempts.len() as u64,
             ),
             room: Room::of(&spec.resources),
-            virt: self.creator().tenant_virt(tenant),
+            virt,
             template_ref: &spec.template_ref,
             mounts: spec.mounts.as_deref().unwrap_or_default(),
+            network: &spec.effective_network.required_capabilities,
             rootfs: &recovery.restore_plan.rootfs,
             remote_memory: &recovery.restore_plan.remote_memory,
             memory: Some(Memory {
@@ -940,13 +944,14 @@ impl ApiService {
                 ..Memory::of_guest(&spec.cpu_template, source.map(Arc::as_ref))
             }),
         }
-        .start()
-        .ok()?;
-        targets::targets(self.creator().placer().as_ref(), &view, &start, |node| {
+        .start();
+        let Ok(start) = start else {
+            return Ok(None);
+        };
+        let targets = targets::targets(self.creator().placer().as_ref(), &view, &start, |node| {
             !excluded.contains(&node.instance)
-        })
-        .into_iter()
-        .next()
+        });
+        Ok(targets.into_iter().next())
     }
 
     async fn advance_once(&self, recovery: &internal::HandoffRecovery) -> Result<Step> {
@@ -1057,7 +1062,7 @@ impl ApiService {
                 let next = if last {
                     entry_of(&recovery.source)
                 } else {
-                    self.next_candidate(recovery, &anchor.restore_spec, sandbox.tenant())
+                    self.next_candidate(recovery, &anchor.restore_spec, sandbox.tenant())?
                         .or_else(|| entry_of(&recovery.source))
                 };
                 let Some(next) = next.filter(|_| !spent) else {
@@ -1495,6 +1500,7 @@ impl ApiService {
             virt,
             template_ref: &active.restore_spec.template_ref,
             mounts: active.restore_spec.mounts.as_deref().unwrap_or_default(),
+            network: &active.restore_spec.effective_network.required_capabilities,
             rootfs: &policy.rootfs,
             remote_memory: &policy.remote_memory,
             memory,

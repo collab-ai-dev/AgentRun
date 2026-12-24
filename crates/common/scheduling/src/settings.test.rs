@@ -39,6 +39,14 @@ fn bounds_are_checked() {
             ..base
         },
         PlacementSettings {
+            ticket_fanout: 9,
+            ..base
+        },
+        PlacementSettings {
+            large_ticket_fanout: 9,
+            ..base
+        },
+        PlacementSettings {
             round_interval_ms: 0,
             ..base
         },

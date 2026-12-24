@@ -236,8 +236,8 @@ A **create of a scheduler** is judged before it is answered, in order: protocol 
 operation, where the node knows it (below); `not_after`; scheduling domain (`sender_mismatch`); the workload's size and the
 shape (one sandbox slot, integral non-zero vCPU, memory and disk); the constraints, by the same function the scheduler
 filters by (`node_infeasible` with a subject and the holdings revision); the size of the empty node (`static_infeasible`);
-the drain; the meanings of the resources (`catalog_incompatible`); the network policies its workload names, which the node
-fetches where it lacks them; a place among `placement_workers + worker_queue_capacity` creates (`node_busy`, retry after
+the drain; the meanings of the resources (`catalog_incompatible`); the network policies its workload names, as far as the
+node holds them; a place among `placement_workers + worker_queue_capacity` creates (`node_busy`, retry after
 1 s); and last the room with the host's memory (`capacity_unavailable`), or the offer it redeems. **Only then the node
 answers `creating`, with the capacity revision of the first report that holds the create.** Nothing before the last check
 holds anything, so a caller that goes away leaves nothing behind; after it, a task of the node's own runs the create, which
@@ -255,7 +255,11 @@ searches the store for a row the index does not hold.
 
 A start of a template the node does not hold goes first to the **prepare
 stage**, which pulls the template's manifests (one flight per template, 8 pulls per origin, a busy answer about the origin
-past that) and lays out a restore's closure beside it, as tasks that hold no worker.
+past that) and lays out a restore's closure beside it, as tasks that hold no worker. The same holds for a start that names a
+network policy the node does not hold: its answer is `creating`, and its own task reads the policy of the cell within the
+create's budget, before it takes a worker. So a cell that answers slowly costs the starts that need it their time and no other
+start anything. A read the cell did not answer refuses the create `node_fault` with the subject `network_policy`, which counts
+against the node for that tenant alone; a policy the cell does not keep fails it as `node_infeasible`.
 
 A **wait ticket** reserves nothing and is judged as a create is, by what the node is. The ticket of an operation the node
 already holds is answered with it (`ticket_committed`). Tickets queue by scheduling class (the resource digest), ordered by

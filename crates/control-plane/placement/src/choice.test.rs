@@ -507,6 +507,31 @@ fn a_create_goes_to_the_one_node_that_presents_what_it_needs() {
     }
 }
 
+#[test]
+fn a_create_waits_for_a_mount_provider_whose_server_is_away() {
+    let served = |withdrawn| {
+        with_traits(node("serves", 256), |traits| {
+            traits.mounts = vec![MountProvider {
+                name: "fuse".to_owned(),
+                max_mounts: 4,
+                withdrawn,
+            }];
+        })
+    };
+    let mounts = || PlacementConstraints {
+        mounts: vec![MountDemand {
+            provider: "fuse".to_owned(),
+            count: 1,
+        }],
+        ..PlacementConstraints::default()
+    };
+    let away = Rig::new([served(true), node("lacks", 256)]);
+    let asked = away.ask(1, PLAIN, size(16), mounts(), NOW);
+    assert_eq!(why(&asked), &Unsent::Requeue(Requeue::NoRoom));
+    let back = Rig::new([served(false), node("lacks", 256)]);
+    assert_eq!(all_to(&back, &mounts()), "serves");
+}
+
 /// A node that stated no holdings may hold the template: it is asked where no holder has room.
 #[test]
 fn a_node_that_stated_no_holdings_is_still_a_candidate_for_a_template() {

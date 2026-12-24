@@ -129,7 +129,7 @@ denser design is reversed through [decisions/register.md](../decisions/register.
 
 | ID | Rule | Prevents | Enforcement | Test |
 |---|---|---|---|---|
-| W-1 | Idle warm stock belongs to its node; nobody holds its ID; a take is a create's own attempt under the create's operation. | A lost node owing callers for stock | construction | Warm model |
+| W-1 | Idle warm stock belongs to its node; nobody holds its ID; a take is a create's own attempt under the create's operation; after a take nobody answered the create goes on under an operation of its own. | A lost node owing callers for stock | construction | Warm model |
 
 ## Local data paths
 

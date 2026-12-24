@@ -99,14 +99,18 @@ fn a_node_that_states_nothing_remote_is_never_moved_by_the_remote_process() {
 }
 
 #[test]
-fn the_revision_moves_once_for_each_change_of_the_remote_process() {
+fn the_revision_moves_once_for_each_change_of_the_remote_process_and_of_the_network() {
     let revision = Revision::default();
-    assert_eq!(revision.at(100, true), 100);
-    assert_eq!(revision.at(100, true), 100);
-    assert_eq!(revision.at(100, false), 101);
-    assert_eq!(revision.at(100, false), 101);
-    assert_eq!(revision.at(100, true), 102);
-    assert_eq!(Revision::default().at(0, false), 1);
+    let v4 = || vec![internal::NodeNetworkRequirement::EgressConnectV4];
+    let at = |serves, reached| revision.at(100, &Standing { serves, reached });
+    assert_eq!(at(true, v4()), 100);
+    assert_eq!(at(true, v4()), 100);
+    assert_eq!(at(false, v4()), 101);
+    assert_eq!(at(false, v4()), 101);
+    assert_eq!(at(true, v4()), 102);
+    assert_eq!(at(true, Vec::new()), 103);
+    assert_eq!(at(true, Vec::new()), 103);
+    assert_eq!(Revision::default().at(0, &Standing::default()), 1);
 }
 
 #[test]

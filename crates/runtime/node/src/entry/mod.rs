@@ -366,6 +366,10 @@ pub struct StartOptions {
     /// boot launches its application and hands its hooks over. None takes the start of the
     /// template the node's configuration registered.
     pub start: Option<serde_json::Value>,
+    /// The mount slots a registered template's version declares: a boot holds a placeholder at
+    /// each fixed path. The create's mounts arrive bound to them. A template the node's
+    /// configuration registered has its own.
+    pub slots: agentrun_domain::MountSlots,
     /// The root realizations the start allows.
     pub roots: RootSet,
     /// What the sandbox is to the node, which its row records: a startup build's sandbox is a

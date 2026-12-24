@@ -7084,6 +7084,11 @@ components:
         flat_memory: {type: boolean}
         tools: {$ref: "#/components/schemas/ToolsImage"}
         kernel: {$ref: "#/components/schemas/ToolsKernel"}
+        mount_slots:
+          type: array
+          maxItems: 16
+          description: The version's mount slots. A boot of the version holds a read-only placeholder at each fixed guest path; the create's own mounts arrive bound. Absent is none.
+          items: {$ref: "#/components/schemas/TemplateMountSlot"}
     RemoteMemoryBackend: {type: string, enum: [device]}
     RemoteMemoryBackends:
       type: array

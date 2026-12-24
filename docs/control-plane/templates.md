@@ -35,7 +35,8 @@ a liveness needs a restart of `on_failure` or `always`, a period of 1,000 to 600
 against `tenant_root`: the guest's agent refuses an execution of root in a tenant with no root
 ([sentry/integration.md](../sentry/integration.md#the-tenant-with-no-root)).
 
-5. Check the mount slots: unique by name and by fixed guest path, each fixed path absolute and below the root.
+5. Check the mount slots together: at most 16, unique by name, each fixed path absolute, clean, below the root, under no reserved path, and none equal
+to or nested in another (`invalid_request`). The store checks them again: a version made from a sandbox keeps the slots of the version it started from.
 
 6. Mint a root artifact ID for the owner, public when `published`.
 
@@ -77,9 +78,16 @@ an audience, saves that and the second copy.
 A version's slots are the live mounts each create of it binds (for example one subpath of a bucket per end user). A slot names a
 provider and an access, and fixes the guest path and the volume where it names them. A create's mount of a slot's name binds what the
 slot leaves open (subpath, credential, cache), may repeat what it fixes, and may ask the slot's access or `read_only`; another value for
-a fixed field, or more access, is refused. A required slot left unbound refuses the create; an unbound optional slot keeps its
-placeholder. Every boot of the version places a read-only placeholder at each fixed slot path, so startup checkpoints and stock hold the
-placeholders.
+a fixed field, or more access, is refused. A required slot left unbound refuses the create, and so does a provider's mount that names no slot of a version
+that declares some; an unbound optional slot keeps its placeholder. Every boot of the version places a read-only placeholder at each fixed slot path, so
+startup checkpoints and stock hold the placeholders.
+
+The API server binds, once it knows the version and before it charges quota or places anything: a boot of the version and a restore of its startup
+checkpoint alike (test `a_create_of_a_version_binds_its_mount_slots_before_anything_is_placed`). A mount may leave out what its slot fixes, its
+`guest_path` too; a mount that binds no slot names all of itself. The refusal names the slot. The node gets complete mounts, and the slots in the version's
+reference for the placeholders alone. Placement counts the providers of the bound mounts; stock is built with no mount, on a node that serves the providers
+of the required slots. A create from a snapshot binds none: it carries the mounts its sandbox had. A template a node's own file configures has its slots
+there, and that node binds them by the same rule.
 
 ### Versions and holds
 

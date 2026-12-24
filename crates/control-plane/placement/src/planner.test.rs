@@ -433,10 +433,13 @@ fn starts_of_one_size_spread_over_nodes_that_are_alike() {
     assert_eq!(rig.targets(&one), rig.targets(&one));
 }
 
+fn device() -> Vec<String> {
+    texts(&["device"])
+}
+
 #[test]
 fn a_restore_reads_what_a_node_offers_now() {
     let offers = |name, traits| with_traits(node(name, 8_192), traits);
-    let device = || texts(&["device"]);
     let checkpoint = image();
     let remote = PlacementConstraints {
         memory_backends: device(),
@@ -764,4 +767,37 @@ fn the_children_s_room_is_taken_together() {
     let held = rig.claims.held(&at).unwrap();
     assert_eq!((held.get(MEMORY) / MIB, held.get(SANDBOX)), (6_144, 3));
     assert_eq!(rig.claims.count(&at), 1);
+}
+
+#[test]
+fn a_named_node_is_judged_by_what_it_is_and_not_by_its_room() {
+    let asked = PlacementConstraints {
+        cpu_template: Some("t1".to_owned()),
+        memory_backends: device(),
+        ..anything()
+    };
+    let start = start(1_024, asked);
+    let of = |cpu: &str, serves: &[&str], withdrew: &[&str]| {
+        with_traits(
+            node("node-a", 0),
+            NodeTraits {
+                cpu_templates: texts(&[cpu]),
+                memory_backends: texts(serves),
+                withdrawn_memory_backends: texts(withdrew),
+                ..NodeTraits::default()
+            },
+        )
+    };
+    let backend = device();
+    let backend: Vec<&str> = backend.iter().map(String::as_str).collect();
+    // It has no room now, which its own ledger says; one that withdrew its backend lays out.
+    assert!(start.is_met_by(&of("t1", &backend, &[])));
+    assert!(start.is_met_by(&of("t1", &[], &backend)));
+    assert!(!start.is_met_by(&of("t2", &backend, &[])));
+    assert!(!start.is_met_by(&of("t1", &[], &[])));
+    let drains = NodeSnapshot {
+        placeable: false,
+        ..of("t1", &backend, &[])
+    };
+    assert!(!start.is_met_by(&drains));
 }

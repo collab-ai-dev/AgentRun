@@ -497,12 +497,14 @@ mod restore {
     };
     use agentrun_internal_api::models as internal;
     use agentrun_scheduling::{
-        AdmissionGeneration, NodeKey, NodeKind, StockKey, TenantTerms, UnixMs, WarmKeyText,
+        AdmissionGeneration, NodeKey, NodeKind, StockKey, TenantTerms, UnixMs, VirtRequirement,
+        WarmKeyText,
     };
     use parking_lot::Mutex;
     use serde_json::json;
 
     use super::super::{Refills, StockCounts, WarmParts, wanted_stock};
+    use crate::ApiError;
     use crate::auth::{Auth, Tables};
     use crate::catalog::Catalog;
     use crate::clock::ManualClock;
@@ -566,6 +568,8 @@ mod restore {
         takes: TakeBoard,
         faults: FaultBoard,
         placed: Mutex<Vec<PlaceRequest>>,
+        /// Until when each placement was waited for.
+        waited_until: Mutex<Vec<tokio::time::Instant>>,
         /// The idle sandbox an offer of stock answers the next caller's create with.
         offered: Mutex<Option<SandboxId>>,
         /// What the nodes answered the takes, each with how many placements came before it.
@@ -618,8 +622,10 @@ mod restore {
         fn place(
             &self,
             request: PlaceRequest,
-            _wait: std::time::Duration,
+            wait: std::time::Duration,
         ) -> BoxFuture<'_, Delivery> {
+            let until = tokio::time::Instant::now() + wait;
+            self.waited_until.lock().push(until);
             Box::pin(async move {
                 self.placed.lock().push(request.clone());
                 let node = node_key();
@@ -1268,6 +1274,97 @@ mod restore {
             "source": {"kind": "ephemeral", "size_bytes": 67_108_864, "fs": "ext4"},
             "snapshot_policy": "excluded"}]);
         assert_eq!(covered(scratch), None);
+    }
+
+    #[tokio::test]
+    async fn a_create_of_a_version_binds_its_mount_slots_before_anything_is_placed() {
+        let fixture = fixture(Vec::new());
+        let mut slotted = version(&[]);
+        slotted["mount_slots"] = json!([
+            {"name": "data", "provider": "nas", "access": "shared_write", "guest_path": "/data"},
+            {"name": "models", "provider": "s3", "access": "read_only", "guest_path": "/models",
+                "required": false},
+        ]);
+        fixture.has_latest(BOOT_LATEST, slotted);
+        let boot = |mounts: serde_json::Value| {
+            let mut request = json!({"source": {"kind": "boot", "template": BOOT_TEMPLATE},
+                "live_fs": {"delivery": "nfs", "capture": "detach_on_pause"}});
+            if mounts == json!([]) {
+                request.as_object_mut().unwrap().remove("live_fs");
+            } else {
+                request["mounts"] = mounts;
+            }
+            fixture.boundary.create(&fixture.caller, create(request))
+        };
+        let error = boot(json!([])).await.unwrap_err();
+        assert!(matches!(&error, ApiError::Refused { answer, message, .. }
+            if answer.code == PublicCode::InvalidRequest && message.contains("data")));
+        assert!(fixture.placer.placed.lock().is_empty(), "nothing is placed");
+
+        let _ = boot(
+            json!([{"name": "data", "source": {"kind": "provider", "volume": "v1"},
+            "snapshot_policy": "excluded"}]),
+        )
+        .await;
+        let placed = fixture.placer.placed.lock().clone();
+        assert_eq!(placed.len(), 1);
+        // The node is one that serves the slot's provider, which the create never named.
+        let demand: Vec<_> = placed[0]
+            .constraints
+            .mounts
+            .iter()
+            .map(|asked| (asked.provider.as_str(), asked.count))
+            .collect();
+        assert_eq!(demand, [("nas", 1)]);
+        let workload: internal::NodeWorkload = serde_json::from_slice(&placed[0].workload).unwrap();
+        let internal::NodeStart::NodeBootRegistered(start) = workload.start else {
+            panic!("not a boot of the version");
+        };
+        let mounts = start.mounts.unwrap();
+        assert_eq!(mounts[0].guest_path, "/data");
+        assert_eq!(mounts[0].source.provider.as_deref(), Some("nas"));
+        assert_eq!(
+            mounts[0].source.access,
+            Some(internal::NodeMountAccess::SharedWrite)
+        );
+        // The node is told of both slots: it holds a directory at the one left open.
+        assert_eq!(start.registered.mount_slots.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_create_asks_for_a_node_that_reaches_the_family_of_each_dns_server() {
+        let fixture = fixture(Vec::new());
+        fixture.has_latest(BOOT_LATEST, version(&[]));
+        for (servers, needs) in [
+            (json!(null), vec![]),
+            (
+                json!(["8.8.8.8", "::ffff:9.9.9.9"]),
+                vec!["egress_connect_v4"],
+            ),
+            (
+                json!(["2001:4860:4860::8888", "8.8.8.8"]),
+                vec!["egress_connect_v4", "egress_connect_v6"],
+            ),
+        ] {
+            let mut request = json!({"source": {"kind": "boot", "template": BOOT_TEMPLATE},
+                "network": {"egress_mode": "native", "adapter_profile_version": 1,
+                    "inspection": "packet", "policy": {"restrictions": []}}});
+            if let Some(servers) = servers.as_array() {
+                let servers: Vec<_> = servers.iter().map(|of| json!({"address": of})).collect();
+                request["network"]["dns"] = json!({"servers": servers});
+            }
+            let _ = fixture
+                .boundary
+                .create(&fixture.caller, create(request))
+                .await;
+            let placed = fixture.placer.placed.lock().pop().unwrap();
+            assert_eq!(placed.constraints.required_capabilities, needs);
+            // The node keeps them with the sandbox: its restores ask the same.
+            let workload: internal::NodeWorkload =
+                serde_json::from_slice(&placed.workload).unwrap();
+            let kept = workload.network.required_capabilities.iter();
+            assert_eq!(kept.map(ToString::to_string).collect::<Vec<_>>(), needs);
+        }
     }
 
     #[tokio::test]
@@ -2057,14 +2154,8 @@ mod restore {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(fixture.transport.count(NODE, "POST", &killed), 1);
-        if let Ok(sandbox) = sandbox {
-            assert_eq!(
-                fixture
-                    .transport
-                    .count(NODE, "POST", &kill(&sandbox.sandbox_id)),
-                0
-            );
-        }
+        let own = kill(&sandbox.unwrap().sandbox_id);
+        assert_eq!(fixture.transport.count(NODE, "POST", &own), 0);
     }
 
     #[tokio::test]
@@ -2271,6 +2362,39 @@ mod restore {
         fixture.create_of(request).await.unwrap();
         let asked = budget(&fixture);
         assert!((160_000..=169_000).contains(&asked), "{asked}");
+    }
+
+    #[tokio::test]
+    async fn the_kind_of_node_of_a_tenant_with_no_policy_here_is_not_guessed() {
+        let boundary = stocked().boundary;
+        let known = TenantId::parse(TENANT).unwrap();
+        assert_eq!(boundary.tenant_virt(known).unwrap(), VirtRequirement::Any);
+        let unknown = TenantId::parse("t0b1c2d3").unwrap();
+        let refused = boundary.tenant_virt(unknown).unwrap_err();
+        assert!(
+            agentrun_error::ErrorExt::is_retryable(&refused),
+            "{refused}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_create_whose_take_took_time_waits_no_longer_than_its_caller() {
+        let fixture = stocked();
+        fixture.has_none(0);
+        fixture
+            .transport
+            .delay(std::time::Duration::from_millis(1_500));
+        let mut request = startup_restore();
+        request["timeout_secs"] = json!(12);
+        let began = tokio::time::Instant::now();
+        fixture.create_of(request).await.unwrap();
+        assert!(fixture.transport.count(NODE, "POST", TAKE) > 0);
+        let until = fixture.placer.waited_until.lock().clone();
+        assert_eq!(until, [began + std::time::Duration::from_secs(12)]);
+        // The node starts nothing that only the caller's lost time would have paid for.
+        let place = fixture.placer.placed.lock()[0].clone();
+        let left = place.not_after.0 - place.arrival.0;
+        assert!(left <= 12_000, "{left} ms from its arrival");
     }
 
     #[tokio::test]

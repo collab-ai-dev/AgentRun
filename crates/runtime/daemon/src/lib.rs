@@ -35,6 +35,7 @@ pub mod keepers;
 pub mod mounts;
 pub mod native;
 pub mod net;
+pub mod probes;
 pub mod publish_tools;
 pub mod remote;
 pub mod setup;

@@ -370,6 +370,7 @@ fn publish<D: Driver + 'static>(
             registered: Some(Registered::Template(Box::new(reference))),
             warm: None,
             closure: None,
+            unbound: None,
         },
     )?;
     let captured = engine.snapshot_named(

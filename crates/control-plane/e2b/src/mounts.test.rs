@@ -106,7 +106,7 @@ fn each_mount_is_a_live_mount_vol_i_over_nfs_that_remounts_on_resume() {
     assert_eq!(live_fs.capture, LiveFsCapture::RemountOnResume);
     assert_eq!(mounts.len(), 2);
     assert_eq!(mounts[0].name, "vol0");
-    assert_eq!(mounts[0].guest_path, "/mnt/data");
+    assert_eq!(mounts[0].guest_path.as_deref(), Some("/mnt/data"));
     assert_eq!(mounts[0].snapshot_policy, MountSnapshotPolicy::Excluded);
     assert_eq!(mounts[0].source.kind, MountSourceKind::Provider);
     assert_eq!(mounts[0].source.provider.as_deref(), Some("s3"));

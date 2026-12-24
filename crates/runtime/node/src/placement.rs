@@ -657,7 +657,7 @@ impl<R: PlacementRoom> PlacementActor<R> {
         let busy = |what: &str| {
             Err(Refusal::busy(
                 format!("{what} holds every ticket place"),
-                1_000,
+                agentrun_domain::BUSY_RETRY_AFTER_MS,
             ))
         };
         let replaced = state

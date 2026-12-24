@@ -521,6 +521,12 @@ pub fn register(tx: &mut dyn Tx, request: &StoreTemplateRegistration) -> Result<
             "the owner is never in its own grants",
         );
     }
+    if let Some(slots) = &request.mount_slots
+        && let Err(error) = serde_json::to_value(slots)
+            .and_then(serde_json::from_value::<agentrun_domain::MountSlots>)
+    {
+        return refuse(Refusal::InvalidRequest, format!("mount_slots: {error}"));
+    }
     if let Some(start) = &request.start {
         check_start(start)?;
     }
@@ -1206,6 +1212,7 @@ pub fn distributed(tx: &mut dyn Tx) -> Result<StoreDistributedTemplates> {
             durable_location: record.durable_location.clone(),
             copies: record.copies.clone(),
             lower_manifests: record.lower_manifests.clone(),
+            mount_slots: record.mount_slots.clone(),
         });
     }
     Ok(StoreDistributedTemplates { templates: out })

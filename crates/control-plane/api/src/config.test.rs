@@ -63,6 +63,50 @@ fn a_minimal_file_takes_every_default() {
 }
 
 #[test]
+fn every_placement_setting_has_a_key_that_reaches_the_scheduler() {
+    let placed = |keys: &str| {
+        let text = MINIMAL.replace(
+            "domain = \"cell-a\"",
+            &format!("domain = \"cell-a\"\n{keys}"),
+        );
+        ServerConfig::parse(&text).map(|config| config.placement.settings().unwrap())
+    };
+    assert_eq!(placed("").unwrap(), PlacementSettings::default());
+    let keys = "fill_low_percent = 100\nfill_high_percent = 100\nticket_fanout = 2\n\
+        large_ticket_fanout = 4\nlarge_above_vcpus = 16\nlarge_above_memory_mib = 1024\n\
+        ticket_reprobe_ms = 700\noffers_enabled = false\nclock_skew_allowance_ms = 900\n\
+        create_retries = 3\nnode_silent_beats = 5\nround_interval_ms = 50\n\
+        node_connect_timeout_ms = 4000\nnode_request_timeout_ms = 3000\n\
+        create_wait_timeout_secs = 30";
+    let every = PlacementSettings {
+        fill_low_percent: 100,
+        fill_high_percent: 100,
+        ticket_fanout: 2,
+        large_ticket_fanout: 4,
+        large_above_vcpus: 16,
+        large_above_memory_mib: 1_024,
+        ticket_reprobe_ms: 700,
+        offers_enabled: false,
+        clock_skew_allowance_ms: 900,
+        create_retries: 3,
+        node_silent_beats: 5,
+        round_interval_ms: 50,
+        node_connect_timeout_ms: 4_000,
+        node_request_timeout_ms: 3_000,
+        create_wait_timeout_secs: 30,
+    };
+    assert_eq!(placed(keys).unwrap(), every);
+    for (bad, names) in [
+        ("ticket_fanout = 9", "ticket_fanout"),
+        ("fill_low_percent = 95", "fill"),
+        ("node_silent_beats = 1", "silent beats"),
+    ] {
+        let refused = placed(bad).unwrap_err().to_string();
+        assert!(refused.contains(names), "{bad}: {refused}");
+    }
+}
+
+#[test]
 fn unknown_keys_are_refused() {
     let text = MINIMAL.replace(
         "replica_id = \"api-0\"",

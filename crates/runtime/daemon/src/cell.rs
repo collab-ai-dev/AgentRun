@@ -31,7 +31,9 @@ use agentrun_node_api::cell::{
     NodeAddresses, abandon_answer, archive_abandon, archive_fail, commit_answer, handoff_fail,
     replica_answer,
 };
-use agentrun_node_api::{NodeApi, NodeApiSettings, PeerKey, TemplateHoldings, WeakNodeApi};
+use agentrun_node_api::{
+    NodeApi, NodeApiSettings, PeerKey, PolicyMiss, PolicyRead, TemplateHoldings, WeakNodeApi,
+};
 use agentrun_node_config::{GuestProfile, NodeConfiguration, Origin, Transport as Listened};
 use agentrun_tls::{ConnectorSettings, HopIdentity, IdentityFiles, PooledConnector};
 use bytes::Bytes;
@@ -1447,9 +1449,7 @@ impl agentrun_node_api::PolicySync for CellPolicySync {
         tenant: TenantId,
         required: Vec<internal::NetworkPolicyReference>,
         deadline: tokio::time::Instant,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = std::result::Result<(), String>> + Send + 'a>,
-    > {
+    ) -> PolicyRead<'a> {
         Box::pin(async move {
             tokio::time::timeout_at(
                 deadline,
@@ -1462,7 +1462,8 @@ impl agentrun_node_api::PolicySync for CellPolicySync {
                 ),
             )
             .await
-            .map_err(|_| format!("the sync of {tenant} took longer than the start's deadline"))?
+            .map_err(|_| format!("the sync of {tenant} took longer than the start's deadline"))??;
+            Ok(())
         })
     }
 
@@ -1471,20 +1472,18 @@ impl agentrun_node_api::PolicySync for CellPolicySync {
         tenant: TenantId,
         digest: &'a str,
         deadline: tokio::time::Instant,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = std::result::Result<(), String>> + Send + 'a>,
-    > {
+    ) -> PolicyRead<'a> {
         Box::pin(async move {
             let read = read_content(&self.client, &self.registration, &tenant, digest);
             let document = tokio::time::timeout_at(deadline, read)
                 .await
                 .map_err(|_| "its read took longer than the start's deadline".to_owned())??
-                .ok_or_else(|| "the cell keeps no such content".to_owned())?;
+                .ok_or_else(|| PolicyMiss::Absent("the cell keeps none".to_owned()))?;
             count_policy_read(PolicyReadSource::ControlPlane);
             self.catalog
                 .insert_document(digest, &document)
                 .map(drop)
-                .map_err(|error| error.to_string())
+                .map_err(|error| PolicyMiss::Unanswered(error.to_string()))
         })
     }
 }

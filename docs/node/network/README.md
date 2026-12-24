@@ -43,13 +43,18 @@ no durable state and read no store.**
 
 ## Network probes and capability
 
-The control process probes from the host namespace every `network.probe_interval_secs` (30); a result
-expires after `network.probe_ttl_secs` (90). It dials the configured IPv4 and IPv6 endpoints, asks the
-DNS resolver over UDP and TCP, and dials a NAT64 endpoint where one is configured. A native node refuses
-to start when its first DNS probe fails. The node reports, at registration and whenever it changes:
-`egress_connect_v4`, `egress_connect_v6`, `nat64`, `dns`, the guest families, the MTU and the probe's
-generation and validity. A create whose required capabilities the probes do not currently confirm is
-refused as capacity. The node reports `traffic_degraded` once the network process has not served for
+The control process of a node with native networking looks every 30 s, from the host namespace, which
+address families the network is reached over: a family with an endpoint configured
+(`network.probes.ipv4_endpoint`, `network.probes.ipv6_endpoint`) is reached while a connection to it opens
+within 5 s, and one with none while the host has a route out over it, which sends nothing. The first look
+ends before the node is a target; an answer holds for 90 s. The node's inventory states the families
+among its capabilities, `egress_connect_v4` and `egress_connect_v6`, and is published again when they
+change. A create that names DNS servers requires the family of each server, a mapped address counting as
+IPv4, and so does every restore, migration and fork child of the sandbox: placement asks no other node,
+and where no node of the domain has the family the create is refused with its name. A create that names no
+server asks the node's own resolver and requires nothing.
+
+The node reports `traffic_degraded` once the network process has not served for
 30 s; placement ranks such a node last and never filters by it. The control process judges it by the
 network channel's beats: the 30 s count from the last beat, or from the control process's first dial of
 the channel where it has heard none, so a network process that never came up degrades the node too and a

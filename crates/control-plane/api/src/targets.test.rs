@@ -22,6 +22,7 @@ fn restore<'a>() -> Restore<'a> {
         virt: VirtRequirement::Any,
         template_ref: "base",
         mounts: &[],
+        network: &[],
         rootfs: &[],
         remote_memory: &[],
         memory: None,
@@ -114,6 +115,7 @@ fn a_start_from_the_disk_alone_is_held_to_the_disk_alone() {
             internal::RootfsRealization::Assembled,
         ],
         remote_memory: &[internal::RemoteMemoryBackend::Device],
+        network: &[internal::NodeNetworkRequirement::EgressConnectV6],
         ..restore()
     }
     .start()
@@ -128,6 +130,7 @@ fn a_start_from_the_disk_alone_is_held_to_the_disk_alone() {
             registered_template: Some(template),
             root_realizations: vec!["assembled".to_owned(), "served".to_owned()],
             mounts: vec![demand("nfs", 1), demand("s3", 2)],
+            required_capabilities: vec!["egress_connect_v6".to_owned()],
             ..PlacementConstraints::default()
         }
     );
@@ -247,10 +250,9 @@ fn a_cell_with_no_node_of_the_kind_never_takes_the_restore() {
     assert_eq!(code(&unknown, Pvm), PublicCode::CapacityUnavailable);
 }
 
-#[test]
-fn a_node_is_of_the_kind_its_facts_state_and_else_its_registration() {
-    use VirtRequirement::{Any, Hardware, Pvm};
-    let entry = |kind| NodeEntry {
+/// A registration of `node-a` that names `kind`.
+fn entry(kind: Option<NodeKind>) -> NodeEntry {
+    NodeEntry {
         node_id: NodeId::parse("node-a").unwrap(),
         instance: Uuid::from_bytes([1; 16]),
         tag: NodeTag::parse("node0001").unwrap(),
@@ -258,11 +260,59 @@ fn a_node_is_of_the_kind_its_facts_state_and_else_its_registration() {
         data_plane_address: "https://node-a.data.test:443".to_owned(),
         fact_address: None,
         peer: None,
-        restore_format: None,
+        restore_format: Some(("firecracker".to_owned(), 3)),
         kind,
         cpu_templates: Vec::new(),
         memory_bytes: 64 << 30,
+    }
+}
+
+#[test]
+fn a_running_sandbox_moves_to_a_node_that_reads_what_its_own_saves() {
+    let base = ArtifactId::new_v7(false, tenant());
+    let source = entry(Some(NodeKind::Hardware));
+    let running = internal::NodeSandboxRecord {
+        memory_base: Some(base.to_string()),
+        ..crate::testkit::record("sandbox", "node-a", source.instance)
     };
+    let start = Restore {
+        memory: Some(Memory::of_running(&running, &source)),
+        ..restore()
+    };
+    let start = start.start().unwrap();
+    assert_eq!(
+        *start.constraints(),
+        PlacementConstraints {
+            virt: VirtRequirement::Hardware,
+            cpu_template: Some("t2".to_owned()),
+            restore_format: Some(RestoreFormat {
+                family: "firecracker".to_owned(),
+                revision: 3,
+            }),
+            memory_base: Some(base),
+            ..PlacementConstraints::default()
+        }
+    );
+    // A node the caller names is judged by its facts; one that has sent none, by its kind.
+    let of_kind = |kind| {
+        let facts: NodeList = [fact("node-a", kind)].into_iter().collect();
+        can_take(&source, &facts, VirtRequirement::Hardware, &start)
+    };
+    assert!(!of_kind(Some(NodeKind::Pvm)), "another kind of node");
+    assert!(!of_kind(Some(NodeKind::Hardware)), "another CPU template");
+    let silent = NodeList::default();
+    assert!(can_take(
+        &source,
+        &silent,
+        VirtRequirement::Hardware,
+        &start
+    ));
+    assert!(!can_take(&source, &silent, VirtRequirement::Pvm, &start));
+}
+
+#[test]
+fn a_node_is_of_the_kind_its_facts_state_and_else_its_registration() {
+    use VirtRequirement::{Any, Hardware, Pvm};
     let stated: NodeList = [fact("node-a", Some(NodeKind::Pvm))].into_iter().collect();
     let none = NodeList::default();
     let registered = entry(Some(NodeKind::Hardware));
@@ -272,6 +322,11 @@ fn a_node_is_of_the_kind_its_facts_state_and_else_its_registration() {
     // One that names no kind is of none.
     let unnamed = entry(None);
     assert!(is_of_kind(&unnamed, &none, Any) && !is_of_kind(&unnamed, &none, Hardware));
+    // A build of a tenant that asks for a kind finds the nodes of it, and no other.
+    let cell = [registered, unnamed];
+    assert_eq!(of_kind(cell.iter(), &none, Any).unwrap().len(), 2);
+    assert_eq!(of_kind(cell.iter(), &none, Hardware).unwrap(), [&cell[0]]);
+    assert!(of_kind(cell.iter(), &none, Pvm).is_err());
 }
 
 /// A ready checkpoint of a guest under `T2`, taken on a hardware node.

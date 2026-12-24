@@ -257,9 +257,6 @@ struct Contents {
     asked: parking_lot::Mutex<Vec<String>>,
 }
 
-type Synced<'a> =
-    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>;
-
 impl agentrun_node_api::PolicySync for Contents {
     fn sync<'a>(
         &'a self,
@@ -267,8 +264,8 @@ impl agentrun_node_api::PolicySync for Contents {
         _tenant: agentrun_identity::TenantId,
         _required: Vec<internal::NetworkPolicyReference>,
         _deadline: tokio::time::Instant,
-    ) -> Synced<'a> {
-        Box::pin(async { Err("no version is asked here".to_owned()) })
+    ) -> agentrun_node_api::PolicyRead<'a> {
+        Box::pin(async { Err("no version is asked here".to_owned().into()) })
     }
 
     fn content<'a>(
@@ -276,13 +273,13 @@ impl agentrun_node_api::PolicySync for Contents {
         _tenant: agentrun_identity::TenantId,
         digest: &'a str,
         _deadline: tokio::time::Instant,
-    ) -> Synced<'a> {
+    ) -> agentrun_node_api::PolicyRead<'a> {
         Box::pin(async move {
             self.asked.lock().push(digest.to_owned());
             self.catalog
                 .insert_document(digest, &self.kept)
                 .map(drop)
-                .map_err(|error| error.to_string())
+                .map_err(|error| error.to_string().into())
         })
     }
 }

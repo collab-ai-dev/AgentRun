@@ -45,7 +45,7 @@ pub use mount::{
     Volume, check_guest_paths,
 };
 pub use network::{DNS_SERVERS_MAX, GuestNetworkShape, check_dns_servers, parse_egress_mode};
-pub use placement::{NODE_BEAT, TicketBounds};
+pub use placement::{BUSY_RETRY_AFTER_MS, NODE_BEAT, TicketBounds};
 pub use shape::{
     BootShape, MEMORY_STEP_MIB, MemResize, MemResizeMode, RESIZABLE_VCPUS_MAX, Size, VcpusResize,
 };

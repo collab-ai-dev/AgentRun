@@ -48,7 +48,7 @@ uses them.
 | `holdings` | Template holdings and their revision | Upserts and removals, with a digest |
 | `images` | The memory images the node holds decoded | Whole |
 | `warm` | Idle and creating warm stock per tenant and key, running and frozen | Upserts and removals, with a digest |
-| `disk`, `network` | Free disk; the latest network probe | Whole |
+| `disk` | Free disk | Whole |
 | `range_provider` | The node's provider inventory | Whole; an empty section withdraws the node's hints |
 | `mounts` | Live mounts held per provider, running or paused | Whole |
 

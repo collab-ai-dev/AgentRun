@@ -1387,22 +1387,40 @@ fn redeeming(offer: &wire::ReadyOffer, replica: &str) -> wire::CreateWithOfferRe
     }
 }
 
-type Answered<'a> =
-    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>;
-
-/// A policy source that never answers.
+/// The cell's side of a node's policy reads: every read waits to be let go, then ends as told.
 #[derive(Debug)]
-struct Blocked(tokio::sync::watch::Sender<bool>);
+struct Source {
+    end: tokio::sync::watch::Sender<Option<Result<(), agentrun_node_api::PolicyMiss>>>,
+    reads: std::sync::atomic::AtomicUsize,
+}
 
-impl agentrun_node_api::PolicySync for Blocked {
+impl Source {
+    fn blocked() -> std::sync::Arc<Source> {
+        std::sync::Arc::new(Source {
+            end: tokio::sync::watch::channel(None).0,
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn read(&self) -> agentrun_node_api::PolicyRead<'_> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async {
+            let mut end = self.end.subscribe();
+            let ended = end.wait_for(Option::is_some).await.unwrap();
+            ended.clone().unwrap()
+        })
+    }
+}
+
+impl agentrun_node_api::PolicySync for Source {
     fn sync<'a>(
         &'a self,
         _place: &'a agentrun_node::policies::SyncPlace,
         _tenant: agentrun_identity::TenantId,
         _required: Vec<internal::NetworkPolicyReference>,
         _deadline: tokio::time::Instant,
-    ) -> Answered<'a> {
-        Box::pin(std::future::pending())
+    ) -> agentrun_node_api::PolicyRead<'a> {
+        self.read()
     }
 
     fn content<'a>(
@@ -1410,49 +1428,149 @@ impl agentrun_node_api::PolicySync for Blocked {
         _tenant: agentrun_identity::TenantId,
         _digest: &'a str,
         _deadline: tokio::time::Instant,
-    ) -> Answered<'a> {
-        self.0.send_replace(true);
-        Box::pin(std::future::pending())
+    ) -> agentrun_node_api::PolicyRead<'a> {
+        self.read()
+    }
+}
+
+/// A node of one placement worker that reads policies of `source`.
+fn node_of(source: &std::sync::Arc<Source>) -> TestNode {
+    let source = std::sync::Arc::clone(source);
+    TestNode::build(
+        |engine, api| {
+            engine.max_network_slots = 64;
+            engine.ceiling = agentrun_launch::Charge::new(64, 64_000, 1_000_000, 10_000_000, 64);
+            api.native_network = true;
+            api.policies = Some(agentrun_node::policies::PolicyCatalog::in_memory());
+            api.policy_sync = Some(source);
+            api.placement.workers = 1;
+            api.placement.worker_queue_capacity = 63;
+        },
+        true,
+    )
+}
+
+/// `workload` under an inline policy the node does not hold.
+fn unread(workload: &[u8]) -> Vec<u8> {
+    let mut workload: serde_json::Value = serde_json::from_slice(workload).unwrap();
+    workload["network"]["policy"]["inline_digest"] = json!(format!("sha256:{}", "ab".repeat(32)));
+    canon(&workload).unwrap()
+}
+
+async fn settled(channel: &mut Channel) -> wire::CreateReply {
+    match channel.event().await {
+        wire::node_frame::Payload::CreateSettled(settled) => settled,
+        other => panic!("settled, not {other:?}"),
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_caller_that_leaves_before_its_create_was_judged_takes_nothing_with_it() {
-    let (called, mut waits) = tokio::sync::watch::channel(false);
-    let blocked = std::sync::Arc::new(Blocked(called));
-    let node = TestNode::build(
-        |_, api| {
-            api.native_network = true;
-            api.policies = Some(agentrun_node::policies::PolicyCatalog::in_memory());
-            api.policy_sync = Some(blocked);
-        },
-        true,
-    );
+async fn a_create_whose_policies_the_node_must_read_is_answered_at_once_and_holds_no_worker() {
+    let source = Source::blocked();
+    let node = node_of(&source);
     let replica = scheduler();
     let mut channel = Channel::open(&node, hello(&node, &replica, 1))
         .await
         .unwrap();
-    let operation = operation();
-    let offer = offered(&node, &mut channel, &replica, &operation).await;
-    let mut request = redeeming(&offer, &replica);
-    let mut workload: serde_json::Value = serde_json::from_slice(&request.workload).unwrap();
-    workload["network"]["policy"]["inline_digest"] = json!(format!("sha256:{}", "ab".repeat(32)));
-    request.workload = canon(&workload).unwrap();
-    let mut client = client(&node);
-    let call = tokio::spawn(async move { client.create_with_offer(authorized(request)).await });
-    waits.wait_for(|called| *called).await.unwrap();
-    call.abort();
-    assert!(call.await.unwrap_err().is_cancelled());
-    // The offer is as it was: it ends by its own life.
-    let wire::node_frame::Payload::TicketTerminated(ended) = channel.event().await else {
-        panic!("the offer lapses");
-    };
-    assert_eq!(
-        ended.reason,
-        wire::TicketTerminalReason::TicketExpired as i32
-    );
+    // A create with an offer, and a direct one: each is under way before anything was read.
+    let redeemed = operation();
+    let offer = offered(&node, &mut channel, &replica, &redeemed).await;
+    let mut with_offer = redeeming(&offer, &replica);
+    with_offer.workload = unread(&with_offer.workload);
+    let reply = client(&node)
+        .create_with_offer(authorized(with_offer))
+        .await
+        .unwrap()
+        .into_inner();
+    accepted(&reply);
+    let direct = operation();
+    let mut request = try_create(&node, &direct, &replica);
+    request.workload = unread(&request.workload);
+    accepted(&create(&node, request).await);
     assert_eq!(node.api.placement_actor().held(), (0, 0));
-    assert!(node.engine().ledger_view().used().unwrap().is_zero());
+
+    // The one worker serves a start that lacks nothing meanwhile.
+    let held = operation();
+    accepted(&create(&node, try_create(&node, &held, &replica)).await);
+    let first = settled(&mut channel).await;
+    assert_eq!(first.operation_id, held.to_string());
+    assert!(matches!(
+        first.outcome,
+        Some(wire::create_reply::Outcome::Ready(_))
+    ));
+
+    // A source that does not answer is a fault of the tenant's policies, not of the node's.
+    let fault = agentrun_node_api::PolicyMiss::Unanswered("the cell is away".to_owned());
+    source.end.send_replace(Some(Err(fault)));
+    for _ in 0..2 {
+        let end = settled(&mut channel).await;
+        assert!(
+            [redeemed, direct]
+                .map(|o| o.to_string())
+                .contains(&end.operation_id)
+        );
+        let Some(wire::create_reply::Outcome::Rejected(refused)) = &end.outcome else {
+            panic!("refused, not {end:?}");
+        };
+        assert_eq!(refused.code, wire::RejectionCode::NodeFault as i32);
+        assert_eq!(
+            refused
+                .subject
+                .as_ref()
+                .and_then(|subject| subject.kind.clone()),
+            Some(wire::rejection_subject::Kind::NetworkPolicy(
+                tenant().to_string()
+            ))
+        );
+    }
+    let view = node.engine().ledger_view();
+    assert_eq!((view.accepts, view.committed.sandboxes()), (0, 1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_create_that_waits_for_its_policies_ends_with_its_budget_or_its_cancel() {
+    let source = Source::blocked();
+    let node = node_of(&source);
+    let replica = scheduler();
+    let mut channel = Channel::open(&node, hello(&node, &replica, 1))
+        .await
+        .unwrap();
+    let mut request = try_create(&node, &operation(), &replica);
+    request.workload = unread(&request.workload);
+    request.budget_ms = 200;
+    accepted(&create(&node, request).await);
+    let end = settled(&mut channel).await;
+    assert_eq!(rejection(&end).0, wire::RejectionCode::NodeFault, "{end:?}");
+
+    let cancelled = operation();
+    let mut request = try_create(&node, &cancelled, &replica);
+    request.workload = unread(&request.workload);
+    accepted(&create(&node, request).await);
+    let cancel = wire::CancelCreateRequest {
+        version: Some(V1),
+        operation_id: cancelled.to_string(),
+        node_id: "node1".to_owned(),
+        instance_uid: node.instance().to_string(),
+        tenant_id: tenant().to_string(),
+    };
+    let answer = client(&node).cancel_create(authorized(cancel)).await;
+    let outcome = answer.unwrap().into_inner().outcome;
+    assert_eq!(outcome, wire::CancelOutcome::Ended as i32);
+    let end = settled(&mut channel).await;
+    assert_eq!(rejection(&end).0, wire::RejectionCode::CreateCancelled);
+    // A policy no cell keeps is refused: another node may not have it either, and none is sick.
+    let absent = agentrun_node_api::PolicyMiss::Absent("the cell keeps none".to_owned());
+    source.end.send_replace(Some(Err(absent)));
+    let mut request = try_create(&node, &operation(), &replica);
+    request.workload = unread(&request.workload);
+    accepted(&create(&node, request).await);
+    let end = settled(&mut channel).await;
+    let Some(wire::create_reply::Outcome::Failed(failed)) = &end.outcome else {
+        panic!("failed, not {end:?}");
+    };
+    assert_eq!(failed.class, wire::FailureClass::Refused as i32);
+    let view = node.engine().ledger_view();
+    assert_eq!((view.accepts, view.committed.sandboxes()), (0, 0));
 }
 
 #[tokio::test(flavor = "multi_thread")]

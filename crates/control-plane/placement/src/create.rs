@@ -47,7 +47,8 @@ impl Create {
             .normalize()
             .map_err(|error| Reason::rejected(format!("the placement constraints: {error}")))?;
         let constraints = &request.constraints;
-        let subjects = subjects_of(constraints);
+        let mut subjects = subjects_of(constraints);
+        subjects.push(Subject::NetworkPolicy(request.tenant.to_string()));
         Ok(Create {
             shape: shape_digest(&request.request, &request.meanings, constraints),
             workload: workload_digest(&request.workload),

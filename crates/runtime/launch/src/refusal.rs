@@ -250,6 +250,8 @@ pub enum RefusalSubject {
     RootRealization(String),
     /// A live mount provider.
     MountProvider(String),
+    /// The tenant whose network policies the node could not read.
+    NetworkPolicy(String),
 }
 
 impl RefusalSubject {
@@ -266,6 +268,7 @@ impl RefusalSubject {
             RefusalSubject::MemoryBackend(_) => "memory_backend",
             RefusalSubject::RootRealization(_) => "root_realization",
             RefusalSubject::MountProvider(_) => "mount_provider",
+            RefusalSubject::NetworkPolicy(_) => "network_policy",
         }
     }
 
@@ -281,7 +284,8 @@ impl RefusalSubject {
             | RefusalSubject::Constraint(value)
             | RefusalSubject::MemoryBackend(value)
             | RefusalSubject::RootRealization(value)
-            | RefusalSubject::MountProvider(value) => value,
+            | RefusalSubject::MountProvider(value)
+            | RefusalSubject::NetworkPolicy(value) => value,
         }
     }
 }

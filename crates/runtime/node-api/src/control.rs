@@ -489,7 +489,13 @@ pub(crate) fn start_workload<D: Driver + 'static>(
         registered,
         warm,
         closure,
+        unbound,
     } = start;
+    if unbound.is_some() {
+        return Err(NodeApiError::invalid(
+            "a start runs once the policies of its network are read",
+        ));
+    }
     if let Some(build) = warm {
         let pull = match registered {
             None => None,
@@ -2073,6 +2079,7 @@ async fn materialize_inner<D: Driver + 'static>(
         registered: Some(Registered::Snapshot(Box::new(request.source.clone()), None)),
         warm: None,
         closure: None,
+        unbound: None,
     };
     let resolver = shared.settings.resolver.clone();
     let owner = shared.owner.clone();

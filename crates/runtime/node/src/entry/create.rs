@@ -441,18 +441,18 @@ impl<D: Driver + 'static> Engine<D> {
         let mounts_at = Instant::now();
         // A boot of a template with mount slots places a placeholder at each slot's path,
         // before the live mounts that bind some of them.
-        let placeholders: Vec<String> = (admitted.entry.record.start.kind
-            == agentrun_node_store::StartKind::Boot)
-            .then(|| admitted.entry.record.start.template_version.as_deref())
-            .flatten()
-            .map(|reference| {
-                self.template_slots(reference)
-                    .as_slice()
-                    .iter()
-                    .filter_map(|slot| slot.guest_path().map(|path| path.as_str().to_owned()))
+        let started = &admitted.entry.record.start;
+        let placeholders: Vec<String> = match started.template_version.as_deref() {
+            Some(reference) if started.kind == agentrun_node_store::StartKind::Boot => {
+                let configured = self.template_slots(reference);
+                configured
+                    .placeholders()
+                    .chain(admitted.options.slots.placeholders())
+                    .map(ToString::to_string)
                     .collect()
-            })
-            .unwrap_or_default();
+            }
+            _ => Vec::new(),
+        };
         if !placeholders.is_empty() {
             let Some(target) = target_of(core, &admitted.entry, &live) else {
                 return Err(self.end_failed(
@@ -891,9 +891,12 @@ impl<D: Driver + 'static> Engine<D> {
             None => agentrun_mounts::StartKind::Boot,
         };
         // A node-configured template's slots bind the create's live mounts; stock binds none.
-        let slots = self.template_slots(reference);
+        let mut slots = self.template_slots(reference);
         if warm.is_none() {
             super::slots::bind_slots(&slots, &options.mounts.mounts)?;
+        }
+        if slots.as_slice().is_empty() {
+            slots.clone_from(&options.slots);
         }
         self.admit_mounts(sandbox, start, options)?;
         self.admit_toolkits(options, warm.is_some(), &slots, request.budget)?;

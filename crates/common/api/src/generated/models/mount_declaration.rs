@@ -8,8 +8,9 @@ use serde::{Deserialize, Serialize};
 pub struct MountDeclaration {
     #[serde(rename = "name")]
     pub name: String,
-    #[serde(rename = "guest_path")]
-    pub guest_path: String,
+    /// Where the guest sees the mount. A provider's mount that binds a mount slot of the template may leave it out where the slot fixes it, as it may the source's provider, volume and access; every other mount names it.
+    #[serde(rename = "guest_path", skip_serializing_if = "Option::is_none")]
+    pub guest_path: Option<String>,
     #[serde(rename = "source")]
     pub source: models::MountSource,
     #[serde(rename = "snapshot_policy")]
@@ -29,13 +30,12 @@ pub struct MountDeclaration {
 impl MountDeclaration {
     pub fn new(
         name: String,
-        guest_path: String,
         source: models::MountSource,
         snapshot_policy: models::MountSnapshotPolicy,
     ) -> MountDeclaration {
         MountDeclaration {
             name,
-            guest_path,
+            guest_path: None,
             source,
             snapshot_policy,
             device_profile: None,

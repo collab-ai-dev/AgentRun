@@ -105,6 +105,23 @@ impl Start {
         self.operation
     }
 
+    /// Whether `node` is one that takes starts and presents what this one needs, whatever room it
+    /// has now.
+    pub fn is_met_by(&self, node: &NodeSnapshot) -> bool {
+        let key = self.template_key.as_deref();
+        let meets =
+            |constraints: &PlacementConstraints| unmet_constraint(node, constraints, key).is_none();
+        let lays_out = || {
+            node.traits
+                .withdrew_memory(&self.constraints.memory_backends)
+                && meets(&PlacementConstraints {
+                    memory_backends: Vec::new(),
+                    ..self.constraints.clone()
+                })
+        };
+        node.placeable && (meets(&self.constraints) || lays_out())
+    }
+
     /// What it takes of its node.
     pub fn request(&self) -> &ResourceVector {
         &self.request

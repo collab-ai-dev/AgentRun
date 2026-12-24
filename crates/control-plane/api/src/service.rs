@@ -1115,9 +1115,10 @@ impl ApiService {
                 template_ref: &record.template_ref,
                 // A child has its template's mounts, not its parent's.
                 mounts: &[],
+                network: &record.effective_network.required_capabilities,
                 rootfs: &rootfs,
                 remote_memory: &remote_memory,
-                memory: Some(Memory::of_guest(&record.cpu_template, Some(&parent))),
+                memory: Some(Memory::of_running(&record, &parent)),
             }
             .start()?
             .from_holder(parent.node_id.clone());
@@ -1458,6 +1459,7 @@ impl ApiService {
             virt,
             template_ref: &anchor.restore_spec.template_ref,
             mounts: anchor.restore_spec.mounts.as_deref().unwrap_or_default(),
+            network: &anchor.restore_spec.effective_network.required_capabilities,
             rootfs: &resume.rootfs,
             remote_memory: &resume.remote_memory,
             // A start from the disk alone takes a node of any class.

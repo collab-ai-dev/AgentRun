@@ -280,7 +280,8 @@ impl<D: Driver + 'static> NodeApi<D> {
                     .map(|descriptor| descriptor.name.clone())
                     .collect(),
             },
-            capabilities: crate::facts::inventory::capabilities(engine, settings),
+            // What the node's network reaches moves while the node serves: its facts state it.
+            capabilities: crate::facts::inventory::capabilities(engine, settings, &[]),
             allocatable,
             network,
             cpu: internal::NodeCpuLabel {

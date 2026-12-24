@@ -87,6 +87,16 @@ impl Memory {
         }
     }
 
+    /// The memory of the sandbox `record`, which runs on `node`. A node that holds the checkpoint
+    /// it is based on reads only what differs.
+    pub fn of_running(record: &internal::NodeSandboxRecord, node: &NodeEntry) -> Self {
+        let base = record.memory_base.as_deref();
+        Memory {
+            base: base.and_then(|base| ArtifactId::parse(base).ok()),
+            ..Memory::of_guest(&record.cpu_template, Some(node))
+        }
+    }
+
     /// What a node of the kind `virt` asks for must present to restore it, whatever else the
     /// start needs.
     pub(crate) fn asks(self, virt: VirtRequirement) -> PlacementConstraints {
@@ -177,6 +187,8 @@ pub struct Needs {
     pub agent_wire_major: Option<u32>,
     /// What its mounts ask of each live-mount provider.
     pub mounts: Vec<MountDemand>,
+    /// What its network needs of a node.
+    pub network: Vec<String>,
     /// The memory it restores; none for a start that reads none, and for one whose checkpoint
     /// its node resolves.
     pub memory: Option<Memory>,
@@ -209,8 +221,8 @@ impl Needs {
             None => allowed.virt,
         };
         Ok(PlacementConstraints {
-            // What a node may lack has a constraint of its own below.
-            required_capabilities: Vec::new(),
+            // What else a node may lack has a constraint of its own below.
+            required_capabilities: self.network,
             pinned_node: None,
             cpu_template: Some(memory.cpu_template).filter(|template| !template.is_empty()),
             restore_format: memory.restore_format,
@@ -245,6 +257,8 @@ pub struct Restore<'a> {
     pub template_ref: &'a str,
     /// The sandbox's mounts.
     pub mounts: &'a [internal::NodeMountDeclaration],
+    /// What its network needs of a node.
+    pub network: &'a [internal::NodeNetworkRequirement],
     /// The realizations its root may take; any where it names none.
     pub rootfs: &'a [internal::RootfsRealization],
     /// The remote memory backends it may take; a start that names none is held to none.
@@ -263,6 +277,7 @@ impl Restore<'_> {
             origin: None,
             agent_wire_major: None,
             mounts: mount_demands(self.mounts),
+            network: named(self.network),
             memory: self.memory,
         }
         .constraints(Allowed {
@@ -291,7 +306,7 @@ fn other_kind(virt: VirtRequirement, kind: NodeKind) -> ApiError {
 }
 
 /// The names nodes state these by, sorted, each once.
-fn named<T: ToString>(of: &[T]) -> Vec<String> {
+pub(crate) fn named<T: ToString>(of: &[T]) -> Vec<String> {
     let mut names: Vec<String> = of.iter().map(ToString::to_string).collect();
     names.sort_unstable();
     names.dedup();
@@ -330,6 +345,28 @@ pub fn fact_of<'a>(facts: &'a NodeList, node: &NodeEntry) -> Option<&'a NodeSnap
 pub fn is_of_kind(node: &NodeEntry, facts: &NodeList, virt: VirtRequirement) -> bool {
     let stated = fact_of(facts, node).and_then(|fact| fact.traits.kind);
     virt == VirtRequirement::Any || stated.or(node.kind).is_some_and(|kind| virt.admits(kind))
+}
+
+/// Whether `node` can take `start` whatever room it has, as far as its facts say. Of a node with
+/// no facts only the kind `virt` asks for is known.
+pub fn can_take(node: &NodeEntry, facts: &NodeList, virt: VirtRequirement, start: &Start) -> bool {
+    match fact_of(facts, node) {
+        Some(fact) => start.is_met_by(fact),
+        None => is_of_kind(node, facts, virt),
+    }
+}
+
+/// Those of `nodes` that are of the kind `virt` asks for; a cell without one is refused.
+pub fn of_kind<'a>(
+    nodes: impl Iterator<Item = &'a NodeEntry>,
+    facts: &NodeList,
+    virt: VirtRequirement,
+) -> Result<Vec<&'a NodeEntry>> {
+    let nodes: Vec<&NodeEntry> = nodes.filter(|node| is_of_kind(node, facts, virt)).collect();
+    if nodes.is_empty() {
+        return Err(no_target(facts, virt));
+    }
+    Ok(nodes)
 }
 
 /// The entry of an incarnation in the node table.
@@ -422,7 +459,7 @@ pub fn no_target(facts: &NodeList, virt: VirtRequirement) -> ApiError {
     }
     ApiError::refused(
         PublicCode::CapacityUnavailable,
-        "no node with room can restore the sandbox",
+        "no node with room can run the sandbox",
     )
 }
 

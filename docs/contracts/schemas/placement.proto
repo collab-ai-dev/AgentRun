@@ -276,6 +276,8 @@ message RejectionSubject {
     string memory_backend = 8;
     string root_realization = 9;
     string mount_provider = 10;
+    // The tenant whose network policies the node could not read.
+    string network_policy = 11;
   }
 }
 

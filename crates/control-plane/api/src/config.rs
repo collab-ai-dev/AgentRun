@@ -12,6 +12,7 @@ use agentrun_internal_api::models::{
     ArchiveTarget, ArtifactSharing, NetworkPolicyReference, QuotaMode, RedisDegradeMode,
     RemoteMemoryBackend, RootfsRealization, SandboxClass, TenantVirt,
 };
+use agentrun_scheduling::PlacementSettings;
 use agentrun_telemetry::ExportSection;
 use agentrun_tls::{ConnectorSettings, DialMode, ListenerMode};
 use serde::Deserialize;
@@ -434,13 +435,41 @@ pub struct PlacementSection {
     /// How long past its deadline an unknown attempt waits for its node.
     #[serde(default = "d_clock_skew_allowance_ms")]
     pub clock_skew_allowance_ms: u64,
+    /// Below this use of a node, in percent, creates spread; equal to the other level they
+    /// spread at any use.
+    #[serde(default = "d_fill_low_percent")]
+    pub fill_low_percent: u8,
+    /// Between the two levels creates fill the fuller node first; above this one they spread.
+    #[serde(default = "d_fill_high_percent")]
+    pub fill_high_percent: u8,
+    /// Wait tickets a create sends where the cell has little room.
+    #[serde(default = "d_ticket_fanout")]
+    pub ticket_fanout: u32,
+    /// Wait tickets a large create sends.
+    #[serde(default = "d_large_ticket_fanout")]
+    pub large_ticket_fanout: u32,
+    /// A create above this many vCPUs is large.
+    #[serde(default = "d_large_above_vcpus")]
+    pub large_above_vcpus: u32,
+    /// A create above this much memory is large.
+    #[serde(default = "d_large_above_memory_mib")]
+    pub large_above_memory_mib: u64,
+    /// How long tickets may bring no offer before their create is placed again.
+    #[serde(default = "d_ticket_reprobe_ms")]
+    pub ticket_reprobe_ms: u64,
+    /// Whether creates wait at nodes with tickets, and nodes offer them room.
+    #[serde(default = "d_offers_enabled")]
+    pub offers_enabled: bool,
+    /// How many beats a node may be silent before its attempts go elsewhere.
+    #[serde(default = "d_node_silent_beats")]
+    pub node_silent_beats: u32,
 }
 
 fn d_replicas() -> u32 {
     1
 }
 fn d_create_wait_timeout_secs() -> u64 {
-    60
+    PlacementSettings::default().create_wait_timeout_secs
 }
 fn d_create_return_margin_ms() -> u64 {
     1_000
@@ -449,7 +478,7 @@ fn d_create_return_margin_from_ms() -> u64 {
     3_000
 }
 fn d_round_interval_ms() -> u64 {
-    100
+    PlacementSettings::default().round_interval_ms
 }
 fn d_node_timeout_ms() -> u64 {
     5_000
@@ -461,13 +490,63 @@ fn d_node_keep_alive_timeout_ms() -> u64 {
     5_000
 }
 fn d_create_retries() -> u32 {
-    1
+    PlacementSettings::default().create_retries
 }
 fn d_clock_skew_allowance_ms() -> u64 {
-    1_000
+    PlacementSettings::default().clock_skew_allowance_ms
+}
+fn d_fill_low_percent() -> u8 {
+    PlacementSettings::default().fill_low_percent
+}
+fn d_fill_high_percent() -> u8 {
+    PlacementSettings::default().fill_high_percent
+}
+fn d_ticket_fanout() -> u32 {
+    PlacementSettings::default().ticket_fanout
+}
+fn d_large_ticket_fanout() -> u32 {
+    PlacementSettings::default().large_ticket_fanout
+}
+fn d_large_above_vcpus() -> u32 {
+    PlacementSettings::default().large_above_vcpus
+}
+fn d_large_above_memory_mib() -> u64 {
+    PlacementSettings::default().large_above_memory_mib
+}
+fn d_ticket_reprobe_ms() -> u64 {
+    PlacementSettings::default().ticket_reprobe_ms
+}
+fn d_offers_enabled() -> bool {
+    PlacementSettings::default().offers_enabled
+}
+fn d_node_silent_beats() -> u32 {
+    PlacementSettings::default().node_silent_beats
 }
 
 impl PlacementSection {
+    /// What the scheduler decides by, within its bounds. Each field is named: a setting the
+    /// scheduler gains is one the section states.
+    pub fn settings(&self) -> agentrun_scheduling::Result<PlacementSettings> {
+        PlacementSettings {
+            fill_low_percent: self.fill_low_percent,
+            fill_high_percent: self.fill_high_percent,
+            ticket_fanout: self.ticket_fanout,
+            large_ticket_fanout: self.large_ticket_fanout,
+            large_above_vcpus: self.large_above_vcpus,
+            large_above_memory_mib: self.large_above_memory_mib,
+            ticket_reprobe_ms: self.ticket_reprobe_ms,
+            offers_enabled: self.offers_enabled,
+            clock_skew_allowance_ms: self.clock_skew_allowance_ms,
+            create_retries: self.create_retries,
+            node_silent_beats: self.node_silent_beats,
+            round_interval_ms: self.round_interval_ms,
+            node_connect_timeout_ms: self.node_connect_timeout_ms,
+            node_request_timeout_ms: self.node_request_timeout_ms,
+            create_wait_timeout_secs: self.create_wait_timeout_secs,
+        }
+        .validate()
+    }
+
     /// The bounds of the connections to the nodes' placement service: a node whose network was
     /// cut is noticed sooner than a peer of an ordinary call is.
     pub fn connector(&self) -> ConnectorSettings {
@@ -1106,6 +1185,9 @@ impl ServerConfig {
         let p = &self.placement;
         if p.domain.is_empty() {
             return refuse("placement.domain is empty".into());
+        }
+        if let Err(error) = p.settings() {
+            return refuse(format!("[placement]: {error}"));
         }
         bounded(
             "placement.replicas",

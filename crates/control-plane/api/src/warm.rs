@@ -631,13 +631,20 @@ fn no_profile() -> ApiError {
 }
 
 impl CreateBoundary {
-    /// The kind of node the policy of `tenant` asks for, as the held snapshot states it.
-    pub(crate) fn tenant_virt(&self, tenant: TenantId) -> VirtRequirement {
-        self.warm
+    /// The kind of node the policy of `tenant` asks for, as the held snapshot states it. A
+    /// tenant this replica holds no policy of is refused for now: its kind is not guessed.
+    pub(crate) fn tenant_virt(&self, tenant: TenantId) -> Result<VirtRequirement> {
+        let policy = self
+            .warm
             .as_ref()
-            .and_then(|parts| parts.policies.get(tenant))
-            .map_or(VirtRequirement::Any, |policy| {
-                crate::policy::virt_of(&policy)
+            .and_then(|parts| parts.policies.get(tenant));
+        policy
+            .map(|policy| crate::policy::virt_of(&policy))
+            .ok_or_else(|| {
+                ApiError::refused(
+                    PublicCode::CapacityUnavailable,
+                    "this replica holds no policy of the tenant yet, so it cannot tell which nodes may run its sandboxes",
+                )
             })
     }
 

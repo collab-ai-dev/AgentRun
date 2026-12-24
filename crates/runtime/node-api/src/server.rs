@@ -95,7 +95,8 @@ impl<D: Driver + 'static> Shared<D> {
         }
     }
 
-    /// The node's inventory, stating what the remote process serves now.
+    /// The node's inventory, stating what the remote process serves and what the node's network
+    /// reaches now.
     pub(crate) async fn inventory(&self) -> Result<facts::NodeInventory> {
         // A node that states nothing the remote process serves never asks it.
         let serves = if crate::facts::inventory::states_remote(&self.settings) {
@@ -104,12 +105,17 @@ impl<D: Driver + 'static> Shared<D> {
         } else {
             true
         };
+        let reach = self.settings.network_reach.as_ref();
+        let standing = crate::facts::inventory::Standing {
+            serves,
+            reached: reach.map(|reach| reach.reached()).unwrap_or_default(),
+        };
         crate::facts::inventory(
             &self.engine,
             &self.settings,
             &self.catalog,
-            self.inventory_moves.at(self.inventory_revision, serves),
-            serves,
+            self.inventory_moves.at(self.inventory_revision, &standing),
+            &standing,
         )
     }
 }

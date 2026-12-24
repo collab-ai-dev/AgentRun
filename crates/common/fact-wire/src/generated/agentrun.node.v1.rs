@@ -226,8 +226,6 @@ pub struct StateReport {
     pub warm: ::core::option::Option<WarmSection>,
     #[prost(message, optional, tag = "11")]
     pub disk: ::core::option::Option<DiskState>,
-    #[prost(message, optional, tag = "12")]
-    pub network: ::core::option::Option<NetworkState>,
     #[prost(message, optional, tag = "13")]
     pub range_provider: ::core::option::Option<RangeProviderSection>,
     #[prost(message, optional, tag = "14")]
@@ -405,29 +403,6 @@ pub struct DiskState {
     pub free_sandbox_bytes: u64,
     #[prost(uint64, tag = "2")]
     pub free_artifact_bytes: u64,
-}
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct NetworkState {
-    #[prost(bool, tag = "1")]
-    pub egress_connect_v4: bool,
-    #[prost(bool, tag = "2")]
-    pub egress_connect_v6: bool,
-    #[prost(bool, tag = "3")]
-    pub nat64: bool,
-    #[prost(bool, tag = "4")]
-    pub guest_ipv4: bool,
-    #[prost(bool, tag = "5")]
-    pub guest_ipv6: bool,
-    #[prost(bool, tag = "6")]
-    pub dns: bool,
-    #[prost(uint32, tag = "7")]
-    pub mtu: u32,
-    #[prost(uint64, tag = "8")]
-    pub probe_generation: u64,
-    #[prost(int64, tag = "9")]
-    pub observed_at_ms: i64,
-    #[prost(int64, tag = "10")]
-    pub valid_until_ms: i64,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RangeProviderSection {

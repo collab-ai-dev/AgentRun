@@ -213,6 +213,26 @@ async fn a_deleted_version_is_not_answered_again_by_a_registration_of_its_conten
 }
 
 #[tokio::test]
+async fn a_version_keeps_its_mount_slots_and_none_that_do_not_hold_together() {
+    let h = Harness::new();
+    let t = tenant(&h, "acme").await;
+    let mut body = registration(&t, "base", &template_artifact(&t, 1), "o1");
+    let slot = json!({"name": "data", "provider": "nas", "access": "read_only",
+        "guest_path": "/data"});
+    body["mount_slots"] = json!([slot, slot]);
+    h.post("/internal/v1/templates", API, body.clone())
+        .await
+        .expect(400);
+    let read = format!("/internal/v1/templates/{t}/base?reader={t}");
+    h.get(&read, API).await.expect(404);
+    body["mount_slots"] = json!([slot]);
+    assert_eq!(registered(&h, body).await, 1);
+    let reply = h.get(&read, API).await;
+    let kept = reply.expect(200);
+    assert_eq!(kept["mount_slots"][0]["name"], "data");
+}
+
+#[tokio::test]
 async fn a_deleted_checkpoint_moves_the_revision_of_the_profile_that_names_its_version() {
     let h = Harness::new();
     let t = tenant(&h, "acme").await;

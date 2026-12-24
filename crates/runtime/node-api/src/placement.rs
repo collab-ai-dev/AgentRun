@@ -29,6 +29,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use agentrun_domain::BUSY_RETRY_AFTER_MS;
 use agentrun_error::{Disposition, ErrorExt, InternalCode, StatusCode as Closed};
 use agentrun_fact_wire::node::v1 as facts;
 use agentrun_fact_wire::{FactPayload, compress};
@@ -61,7 +62,7 @@ use crate::facts::{State, StateEncoder, TenantOrdinals, admit, sections, status_
 use crate::record::{Owner, created_record, disk_mib, served_from_of};
 use crate::server::Shared;
 use crate::settings::PlacementBounds;
-use crate::start::{Attempt, WorkloadStart, workload_start};
+use crate::start::{Attempt, Bind, WorkloadStart, workload_start};
 
 mod fetch;
 mod offers;
@@ -70,9 +71,6 @@ use fetch::{Fetches, Missing};
 
 /// How long the end of a create is kept for a query.
 pub const COMMIT_REPLAY_TTL: Duration = Duration::from_secs(15 * 60);
-
-/// The wait a busy refusal advises, in milliseconds.
-const BUSY_RETRY_AFTER_MS: u64 = 1_000;
 
 /// The most bytes a workload holds: what the API server sends at most.
 const WORKLOAD_MAX_BYTES: usize = agentrun_domain::WORKLOAD_BYTES_MAX;
@@ -415,6 +413,7 @@ fn subject(subject: &RefusalSubject) -> wire::RejectionSubject {
         RefusalSubject::MemoryBackend(_) => Kind::MemoryBackend(value),
         RefusalSubject::RootRealization(_) => Kind::RootRealization(value),
         RefusalSubject::MountProvider(_) => Kind::MountProvider(value),
+        RefusalSubject::NetworkPolicy(_) => Kind::NetworkPolicy(value),
     };
     wire::RejectionSubject { kind: Some(kind) }
 }
@@ -805,9 +804,10 @@ impl<D: Driver + 'static> PlacementServer<D> {
             .map_err(|error| Status::failed_precondition(error.to_string()))
     }
 
-    /// Decodes a judged create's workload and fetches the policies it names: the engine's
-    /// create.
-    async fn prepare(
+    /// Decodes a judged create's workload: the engine's create. One whose network names a policy
+    /// the node does not hold is bound to it by its own task, once it is read: nobody's call
+    /// waits for the cell.
+    fn prepare(
         &self,
         create: &Judged<'_>,
         operation: OperationId,
@@ -820,15 +820,15 @@ impl<D: Driver + 'static> PlacementServer<D> {
         if create.budget_ms > 0 {
             workload.budget_ms = workload.budget_ms.min(create.budget_ms);
         }
-        crate::start::ensure_policies(
-            &shared.settings.native(),
-            shared.settings.policy_sync.as_ref(),
-            &tenant,
-            &workload.network,
-            Duration::from_millis(workload.budget_ms),
-        )
-        .await?;
-        workload_start(
+        let native = shared.settings.native();
+        let sync = shared.settings.policy_sync.as_ref();
+        let unbound = crate::start::lacks_policies(&native, sync, &tenant, &workload.network)
+            .then(|| Box::new(workload.network.clone()));
+        let bind = match unbound {
+            Some(_) => Bind::Later,
+            None => Bind::Now(native),
+        };
+        let start = workload_start(
             &workload,
             Some(&create.resources),
             Attempt {
@@ -845,8 +845,9 @@ impl<D: Driver + 'static> PlacementServer<D> {
                 digest: create.asked.workload,
             },
             shared.engine.settings().max_create_budget,
-            shared.settings.native(),
-        )
+            bind,
+        )?;
+        Ok(WorkloadStart { unbound, ..start })
     }
 
     /// The reply of an operation the node knows, by its records or its row. `asked` is what a
@@ -989,7 +990,7 @@ impl<D: Driver + 'static> PlacementServer<D> {
                 return Ok(judged_at(rejected(text, refusal, phase), revision));
             }
         };
-        let start = match self.prepare(&judged, operation).await {
+        let start = match self.prepare(&judged, operation) {
             Ok(start) => start,
             Err(error) => return Ok(reply_of_error(text, &error, phase)),
         };
@@ -1135,6 +1136,12 @@ async fn started<D: Driver + 'static>(
 ) -> Result<Box<wire::CreateReply>, Arc<NodeApiError>> {
     let budget = run.start.create.budget;
     let mut start = run.start;
+    if let Some(network) = start.unbound.take() {
+        let left = budget.saturating_sub(run.received.elapsed());
+        let tenant = start.create.sandbox_id.tenant();
+        let bound = fetch::network(shared, &tenant, &network, left);
+        start.options.network = unless_cancelled(&run.cancelled, bound).await??;
+    }
     let mut fetched = false;
     loop {
         let missing = {
@@ -1482,7 +1489,7 @@ fn unmet_refusal(unmet: Unmet<'_>) -> Refusal {
             RefusalSubject::Constraint("agent_wire_major".to_owned()),
             "an agent wire the node does not restore",
         ),
-        Unmet::MountProvider(name) => (
+        Unmet::MountProvider(name, _) => (
             RefusalSubject::MountProvider(name.to_owned()),
             "live mounts the node cannot hold",
         ),

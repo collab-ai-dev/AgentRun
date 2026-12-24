@@ -47,6 +47,7 @@ use crate::placement::Placer;
 use crate::policy::TenantCaller;
 use crate::profiles::SourceText;
 use crate::quota::{Charged, QuotaGate};
+use crate::slots;
 use crate::targets::{self, Allowed, Memory, Needs};
 use crate::tickets::TicketIssue;
 use crate::times::{CreateStep, CreateTimes, WarmTake};
@@ -123,6 +124,16 @@ fn bind_mounts(start: &mut Start, request: &public::CreateSandboxRequest) -> Res
         return Err(invalid(
             "a create with a provider's mount names live_fs, and one with none names none",
         ));
+    }
+    for (i, mount) in request.mounts.iter().flatten().enumerate() {
+        if mount.guest_path.is_none() {
+            return Err(invalid(format!("mounts[{i}].guest_path: required")));
+        }
+        if mount.source.kind == public::MountSourceKind::Provider && mount.source.access.is_none() {
+            return Err(invalid(format!(
+                "mounts[{i}].source.access: a provider's mount names its access"
+            )));
+        }
     }
     check_cache_bounds(request)?;
     let mounts: Option<Vec<internal::NodeMountDeclaration>> = request
@@ -210,23 +221,24 @@ pub fn toolkit_mounts(
     Ok(mounts)
 }
 
-/// The path check of a create's guest paths: its toolkit mounts, its export path and its live
-/// mounts; none reserved, no two equal or nested.
+/// The path check of a create's guest paths: its toolkit mounts, its export path, its live mounts
+/// and the placeholders of the slots it leaves open; none reserved, no two equal or nested.
 fn check_start_paths(
     mounts: &[internal::NodeToolkitMount],
     request: &public::CreateSandboxRequest,
+    slots: &agentrun_domain::MountSlots,
 ) -> Result<()> {
-    let live: Vec<internal::NodeMountDeclaration> = request
-        .mounts
-        .as_ref()
-        .map(|m| same_shape("mounts", m))
-        .transpose()?
-        .unwrap_or_default();
+    let live = request.mounts.as_deref().unwrap_or_default();
+    let open = slots
+        .as_slice()
+        .iter()
+        .filter(|slot| live.iter().all(|mount| mount.name != slot.name().as_str()));
     let texts = mounts
         .iter()
         .map(|m| m.path.as_str())
         .chain(request.exports.as_deref())
-        .chain(live.iter().map(|m| m.guest_path.as_str()));
+        .chain(live.iter().filter_map(|m| m.guest_path.as_deref()))
+        .chain(open.filter_map(|slot| Some(slot.guest_path()?.as_str())));
     let mut paths = Vec::new();
     for text in texts {
         paths.push(
@@ -402,6 +414,27 @@ fn check_references(selection: &public::NetworkPolicySelection) -> Result<()> {
     Ok(())
 }
 
+fn checked_dns(dns: &public::NetworkDns) -> Result<Vec<std::net::SocketAddr>> {
+    let servers = dns.servers.iter();
+    agentrun_domain::check_dns_servers(servers.map(|server| (server.address.as_str(), server.port)))
+        .map_err(|e| invalid(e.to_string()))
+}
+
+/// What a node must reach for a sandbox that asks `servers` for its names: a server is asked over
+/// its own family. A sandbox that names none asks the node's resolver, which every node has.
+fn network_needs(servers: &[std::net::SocketAddr]) -> Vec<internal::NodeNetworkRequirement> {
+    let mut needs: Vec<_> = servers
+        .iter()
+        .map(|server| match server.ip().to_canonical() {
+            std::net::IpAddr::V4(_) => internal::NodeNetworkRequirement::EgressConnectV4,
+            std::net::IpAddr::V6(_) => internal::NodeNetworkRequirement::EgressConnectV6,
+        })
+        .collect();
+    needs.sort_unstable();
+    needs.dedup();
+    needs
+}
+
 /// Refuses a network no node could run, by what it says alone: its shape, its DNS servers, the
 /// count of the policies it names and its inline policy.
 pub fn check_network(network: &public::NetworkInput) -> Result<()> {
@@ -411,14 +444,7 @@ pub fn check_network(network: &public::NetworkInput) -> Result<()> {
             agentrun_domain::GuestNetworkShape::new(mode, network.adapter_profile_version)
         })
         .map_err(|e| invalid(format!("network: {e}")))?;
-    if let Some(dns) = &network.dns {
-        agentrun_domain::check_dns_servers(
-            dns.servers
-                .iter()
-                .map(|server| (server.address.as_str(), server.port)),
-        )
-        .map_err(|e| invalid(e.to_string()))?;
-    }
+    network.dns.as_ref().map(checked_dns).transpose()?;
     check_references(&network.policy)?;
     inline_digest(&network.policy).map(|_| ())
 }
@@ -491,7 +517,7 @@ fn check_request(request: &public::CreateSandboxRequest) -> Result<()> {
         labels,
         env,
         timeout_secs,
-        // Bound by `bind_mounts`.
+        // Bound to the version's slots, then by `bind_mounts`.
         mounts,
         live_fs: _,
         // Bound by `CreateBoundary::bind_toolkits`.
@@ -514,13 +540,6 @@ fn check_request(request: &public::CreateSandboxRequest) -> Result<()> {
         return Err(invalid(format!(
             "a create declares at most {MOUNTS_MAX} mounts"
         )));
-    }
-    for (i, mount) in mounts.iter().flatten().enumerate() {
-        if mount.source.kind == public::MountSourceKind::Provider && mount.source.access.is_none() {
-            return Err(invalid(format!(
-                "mounts[{i}].source.access: a provider's mount names its access"
-            )));
-        }
     }
     agentrun_domain::check_toolkit_mounts(toolkits.as_ref().map_or(0, Vec::len))
         .map_err(|e| invalid(e.to_string()))?;
@@ -706,7 +725,7 @@ impl CreateBoundary {
     async fn create_as(
         self: &Arc<Self>,
         caller: &TenantCaller,
-        request: public::CreateSandboxRequest,
+        mut request: public::CreateSandboxRequest,
         mode: warm::CreateMode,
         times: &mut CreateTimes,
     ) -> Result<Created> {
@@ -729,10 +748,17 @@ impl CreateBoundary {
         let (remote_memory, rootfs) = narrowed_sources(policy, &request.source)?;
         let mut start =
             answered_within(waited.share(), self.start(caller, &request, &input)).await?;
+        let slots = slots::of_version(&start.start, start.template.as_deref())?;
+        if mode.warm.is_none() {
+            slots::bind(&slots, request.mounts.as_mut())?;
+        }
         bind_mounts(&mut start, &request)?;
+        if mode.warm.is_some() {
+            start.needs.mounts = slots::stock_demand(&slots);
+        }
         answered_within(
             waited.share(),
-            self.bind_toolkits(caller.tenant, &mut start, &request),
+            self.bind_toolkits(caller.tenant, &mut start, &request, &slots),
         )
         .await?;
         let restart = request.restart_application == Some(true);
@@ -855,9 +881,9 @@ impl CreateBoundary {
                 WORKLOAD_MAX_BYTES >> 10
             )));
         }
-        let constraints = start
-            .needs
-            .clone()
+        let mut needs = start.needs.clone();
+        needs.network = targets::named(&workload.network.required_capabilities);
+        let constraints = needs
             .constraints(Allowed {
                 virt: crate::policy::virt_of(policy),
                 remote_memory: &workload.remote_memory,
@@ -1038,6 +1064,7 @@ impl CreateBoundary {
         tenant: TenantId,
         start: &mut Start,
         request: &public::CreateSandboxRequest,
+        slots: &agentrun_domain::MountSlots,
     ) -> Result<()> {
         let asked = request.toolkits.as_deref().unwrap_or_default();
         if asked.is_empty() && request.exports.is_none() {
@@ -1046,7 +1073,7 @@ impl CreateBoundary {
         let ids: Vec<&str> = asked.iter().map(|mount| mount.toolkit.as_str()).collect();
         let toolkits = self.catalog.toolkits().with(tenant, &ids).await?;
         let mounts = toolkit_mounts(tenant, asked, &toolkits)?;
-        check_start_paths(&mounts, request)?;
+        check_start_paths(&mounts, request, slots)?;
         let mounts = (!mounts.is_empty()).then_some(mounts);
         let export_path = request.exports.clone();
         match &mut start.start {
@@ -1448,8 +1475,9 @@ impl CreateBoundary {
             record.start.as_ref(),
         );
         let view = self.nodes.view();
-        let nodes: Vec<&crate::nodes::NodeEntry> = view.nodes().map(|n| &**n).collect();
         let facts = self.placer.node_facts();
+        let virt = crate::policy::virt_of(policy);
+        let nodes = crate::targets::of_kind(view.nodes().map(|node| &**node), &facts, virt)?;
         let node = pick_build_node(&record, &nodes, &facts, mem_mib.saturating_mul(MIB))?.clone();
         let tenant = caller.tenant;
         let operation = OperationId::from_uuid(mutation.operation_id);
@@ -1681,11 +1709,12 @@ impl CreateBoundary {
     ) -> Result<ResolvedNetwork> {
         let (binding, inline) = self.selection(tenant, policy, &input.policy).await?;
         let native = input.egress_mode == public::EgressMode::Native;
+        let servers = input.dns.as_ref().map(checked_dns).transpose()?;
         Ok(ResolvedNetwork {
             native,
             input: internal::NodeNetworkInput {
                 egress_mode: same_shape("egress mode", &input.egress_mode)?,
-                required_capabilities: Vec::new(),
+                required_capabilities: network_needs(servers.as_deref().unwrap_or_default()),
                 adapter_profile_version: input.adapter_profile_version,
                 inspection: same_shape("inspection", &input.inspection)?,
                 policy: binding,
@@ -2241,6 +2270,7 @@ pub fn registered_ref(record: &internal::StoreTemplateRecord) -> internal::Regis
         durable_location: record.durable_location.clone(),
         copies: record.copies.clone(),
         lower_manifests: record.lower_manifests.clone(),
+        mount_slots: record.mount_slots.clone(),
     }
 }
 

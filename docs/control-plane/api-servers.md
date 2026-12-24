@@ -251,7 +251,8 @@ it; `archived_resume_timeout_secs` (1 to 3,600); `tag_question_timeout_ms` (1 to
 
 - `placement`: `round_interval_ms` 100; node connect and request
 timeouts 5,000 ms each (the request timeout at most the create wait); `node_keep_alive_interval_ms` 10,000 and
-`node_keep_alive_timeout_ms` 5,000 on the placement channels; `create_return_margin_ms` below `create_return_margin_from_ms`.
+`node_keep_alive_timeout_ms` 5,000 on the placement channels; `create_return_margin_ms` below `create_return_margin_from_ms`;
+and what the scheduler decides by ([scheduling.md](scheduling.md#settings)).
 
 - `ticket`: `signing_key_id` (not empty) and `signing_seed_file` (32 bytes, unpadded base64url).
 

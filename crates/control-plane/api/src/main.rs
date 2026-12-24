@@ -31,7 +31,7 @@ use agentrun_cp_placement::worker::{
 };
 use agentrun_identity::SchedulerInstanceId;
 use agentrun_metrics::{Exporter, Registry};
-use agentrun_scheduling::{DomainId, PlacementSettings};
+use agentrun_scheduling::DomainId;
 use agentrun_tls::{
     ConnectorSettings, HopIdentity, HopListener, IdentityFiles, ListenerSettings, PeerCertificates,
     PooledConnector,
@@ -203,17 +203,10 @@ async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
     };
     let domain =
         DomainId::parse(&config.placement.domain).map_err(|e| format!("placement.domain: {e}"))?;
-    let placement_settings = PlacementSettings {
-        round_interval_ms: config.placement.round_interval_ms,
-        node_connect_timeout_ms: config.placement.node_connect_timeout_ms,
-        node_request_timeout_ms: config.placement.node_request_timeout_ms,
-        create_wait_timeout_secs: config.placement.create_wait_timeout_secs,
-        create_retries: config.placement.create_retries,
-        clock_skew_allowance_ms: config.placement.clock_skew_allowance_ms,
-        ..PlacementSettings::default()
-    }
-    .validate()
-    .map_err(|e| format!("placement: {e}"))?;
+    let placement_settings = config
+        .placement
+        .settings()
+        .map_err(|e| format!("placement: {e}"))?;
     let planner = PlannerSettings {
         max_starting_per_node: config.api_server.max_starting_per_node,
         min_free_disk_mib: config.api_server.min_free_disk_mib,

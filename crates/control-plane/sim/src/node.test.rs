@@ -164,24 +164,23 @@ fn a_create_is_admitted_named_by_its_attempt_and_settled_by_a_push() {
 }
 
 #[test]
-fn a_short_start_is_answered_ready_on_its_own_call() {
+fn a_start_however_short_is_answered_creating_and_told_ready_by_a_push() {
     let fast = FailureClass {
-        start_min_ms: 10,
-        start_max_ms: 10,
+        start_min_ms: 0,
+        start_max_ms: 0,
         ..FailureClass::HEALTHY
     };
     let mut n = node(fast);
     let out = n.try_create(9, &try_create(&n, op(1), 512, NOW.plus(5_000)), NOW);
-    assert!(replies(&out).is_empty(), "the call waits for the start");
+    let answers = replies(&out);
+    assert_eq!((answers.len(), answers[0].0), (1, 9));
+    assert!(matches!(answers[0].1, NodeReply::Creating(_)));
     let [NodeTimer::StartDone(id)] = timers(&out)[..] else {
         panic!();
     };
-    let done = n.timer(NodeTimer::StartDone(id), NOW.plus(10));
-    let answers = replies(&done);
-    assert_eq!(answers.len(), 1);
-    assert_eq!(answers[0].0, 9);
-    assert!(matches!(answers[0].1, NodeReply::Ready(_)));
-    assert!(!done.iter().any(|o| matches!(o, NodeOut::Settled { .. })));
+    let done = n.timer(NodeTimer::StartDone(id), NOW);
+    assert!(replies(&done).is_empty());
+    assert!(done.iter().any(|o| matches!(o, NodeOut::Settled { .. })));
 }
 
 #[test]

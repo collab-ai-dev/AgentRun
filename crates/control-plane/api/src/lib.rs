@@ -58,6 +58,7 @@ pub mod resources;
 pub mod routes;
 pub mod server;
 pub mod service;
+pub mod slots;
 pub mod store;
 pub mod targets;
 pub mod tasks;

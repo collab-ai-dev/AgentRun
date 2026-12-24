@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use agentrun_domain::BUSY_RETRY_AFTER_MS;
 use agentrun_fact_wire::node::v1 as facts;
 use agentrun_identity::{InstanceId, OfferId, OperationId, SandboxId, TenantId};
 use agentrun_internal_api::models as internal;
@@ -17,9 +18,7 @@ use agentrun_vmm_driver::Driver;
 use prost::Message;
 use sha2::{Digest, Sha256};
 
-use super::{
-    BUSY_RETRY_AFTER_MS, PlacementServer, RequestParts, judge, now_ms, rejection, reply_of_error,
-};
+use super::{PlacementServer, RequestParts, judge, now_ms, rejection, reply_of_error};
 use crate::error::NodeApiError;
 use crate::server::Shared;
 
