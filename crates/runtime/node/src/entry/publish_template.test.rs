@@ -7,7 +7,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use agentrun_artifact_format::{FilesystemProfile, RootRole};
+use agentrun_artifact_format::{FilesystemProfile, Manifest, RootRole, VersionImages};
 use agentrun_error::BoxError;
 use agentrun_identity::{ArtifactId, SandboxId};
 use agentrun_image_builder::erofs::write_image;
@@ -333,6 +333,24 @@ fn a_publication_cuts_frozen_and_uploads_the_next_version() {
     assert!(node.dir.path().join("origin").join(root).is_file());
     let upper: serde_json::Value = serde_json::to_value(&published.manifest).unwrap();
     assert_eq!(upper["artifact_id"], order.version.to_string());
+
+    // What it answers is one version as a registration states one: its images name each other, and
+    // its copies are of the objects they read and of no other.
+    let lowers = published.lower_manifests.iter().map(|lower| {
+        let lower = serde_json::to_value(lower).unwrap();
+        Manifest::from_json(&lower).unwrap()
+    });
+    let images = VersionImages::check(
+        Manifest::from_json(&upper).unwrap(),
+        &fs::read(node.dir.path().join("origin").join(root)).unwrap(),
+        lowers.collect(),
+    )
+    .unwrap();
+    assert_eq!(images.digest().to_string(), published.manifest_digest);
+    assert_eq!(images.virtual_size(), published.virtual_size);
+    let objects = images.objects().into_iter().map(|name| name.to_string());
+    let copies = published.copies.iter().map(|copy| copy.name.clone());
+    assert_eq!(objects.collect::<Vec<_>>(), copies.collect::<Vec<_>>());
 
     // The outcome is journaled and answered from the journal.
     node.engine()
