@@ -73,7 +73,15 @@ fn answer(
         "reset": reset,
         "changes": changes,
         "required": required.iter().map(record).collect::<Vec<_>>(),
+        "missing": [],
     })
+}
+
+/// An answer with no change, to a call for `name`, which nobody may use for `reason`.
+fn without(name: &str, reason: &str) -> Value {
+    let mut answer = answer((1, "changes", 5, 5), false, &[], &[]);
+    answer["missing"] = json!([{"reference": named(name), "reason": reason}]);
+    answer
 }
 
 impl Rig {
@@ -209,29 +217,13 @@ async fn while_the_store_is_away_what_is_known_goes_on() {
 }
 
 #[tokio::test]
-async fn a_reference_the_store_does_not_name_is_revoked_or_none() {
+async fn a_missing_reference_is_refused_for_the_reason_the_store_gives() {
     let rig = Rig::started().await;
-    let path = |policy: &str| {
-        format!("/internal/v1/tenants/tenant01/network-policies/{policy}/versions/1")
-    };
-    rig.scripted.answer(
-        STORE,
-        "POST",
-        SYNC,
-        200,
-        answer((1, "changes", 5, 5), false, &[], &[]),
-    );
-    rig.scripted.answer(
-        STORE,
-        "GET",
-        &path("gone"),
-        200,
-        record(&metadata("gone@1", 3, "revoked", 1)),
-    );
-    rig.scripted
-        .refuse(STORE, "GET", &path("none"), 404, "not_found", false);
+    rig.once(without("gone@1", "revoked"));
     assert_eq!(rig.code("gone@1").await, PublicCode::LifecycleConflict);
+    rig.once(without("none@1", "unknown"));
     assert_eq!(rig.code("none@1").await, PublicCode::NotFound);
+    assert_eq!(rig.calls(), 3, "one call each says it");
 }
 
 #[tokio::test]
@@ -379,7 +371,7 @@ async fn only_the_ceilings_the_policies_name_now_are_kept() {
     rig.catalog.read_ceilings(&policies(1, Some("top@1"))).await;
     let (_, before) = rig.catalog.ceilings();
     // One the store does not name is asked for again after a while and not each round.
-    rig.once(answer((1, "changes", 5, 5), false, &[], &[]));
+    rig.once(without("top@2", "unknown"));
     let next = policies(2, Some("top@2"));
     rig.catalog.read_ceilings(&next).await;
     rig.catalog.read_ceilings(&next).await;

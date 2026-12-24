@@ -227,7 +227,8 @@ one; a tenant has one such call at a time, at most 8 tenants have one at once, a
 tenants whose policies a create named in the last 60 s and whose last sync is 3 s old, so their creates make no call. A create that finds
 its tenant's last sync older than 5 s reads the changes first, for 1 s at most. While the store does not answer, what is held goes on: an
 active version starts, one known to be retired or revoked is refused, and one that is not held is a retryable refusal. A referenced
-version that is not `active` answers `409 lifecycle_conflict`.
+version that is not `active` answers `409 lifecycle_conflict`, and one the tenant never had `404 not_found`: the store's answer says for each version it does
+not bring which of the two it is (`missing`), and a tenant it does not know at all is `404` there.
 
 **The toolkit catalog.** A replica holds the cell's toolkits and the hosts a build may fetch from. A task asks the store for the list every
 5 s with the revision held. A create, an export or a build that names a toolkit the replica does not know, or knows as still building,

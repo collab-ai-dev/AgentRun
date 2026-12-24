@@ -5,9 +5,9 @@
 use std::collections::BTreeMap;
 
 use agentrun_internal_api::models::{
-    NetworkPolicyCursor, NetworkPolicyDocument, NetworkPolicyMetadata, NetworkPolicyRecord,
-    NetworkPolicyReference, NetworkPolicySyncMode, NetworkPolicySyncRequest,
-    NetworkPolicySyncResponse, NetworkPolicyVersionState,
+    NetworkPolicyCursor, NetworkPolicyDocument, NetworkPolicyMetadata, NetworkPolicyMissing,
+    NetworkPolicyMissingReason, NetworkPolicyRecord, NetworkPolicyReference, NetworkPolicySyncMode,
+    NetworkPolicySyncRequest, NetworkPolicySyncResponse, NetworkPolicyVersionState,
 };
 use agentrun_network_policy::CanonicalPolicy;
 
@@ -465,7 +465,7 @@ pub fn object(tx: &mut dyn Tx, tenant_id: &str, digest: &str) -> Result<NetworkP
 }
 
 /// Synchronizes one tenant scope: a bounded baseline from a fixed watermark, then the changes
-/// after it; and every required version.
+/// after it; and every required version, or why there is none.
 pub fn sync(
     tx: &mut dyn Tx,
     request: &NetworkPolicySyncRequest,
@@ -554,13 +554,23 @@ pub fn sync(
         }
     }
     let mut required = Vec::new();
+    let mut missing = Vec::new();
     for reference in &request.required {
         let key = version_key(&request.tenant_id, &reference.policy_id, &reference.version);
-        if let Some(row) = tx.get(Table::NetworkPolicyVersions, &key, Lock::None)?
-            && row.text("state")? != state_text(NetworkPolicyVersionState::Revoked)
-        {
-            required.push(record_of(tx, &row, catalog.epoch)?);
-        }
+        let reason = match tx.get(Table::NetworkPolicyVersions, &key, Lock::None)? {
+            None => NetworkPolicyMissingReason::Unknown,
+            Some(row) if row.text("state")? == state_text(NetworkPolicyVersionState::Revoked) => {
+                NetworkPolicyMissingReason::Revoked
+            }
+            Some(row) => {
+                required.push(record_of(tx, &row, catalog.epoch)?);
+                continue;
+            }
+        };
+        missing.push(NetworkPolicyMissing {
+            reference: reference.clone(),
+            reason,
+        });
     }
     Ok(NetworkPolicySyncResponse {
         cursor,
@@ -568,6 +578,7 @@ pub fn sync(
         reset,
         changes,
         required,
+        missing,
     })
 }
 

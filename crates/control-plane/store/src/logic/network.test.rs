@@ -208,6 +208,17 @@ fn a_cursor_of_another_scope_restarts_the_baseline_and_required_versions_are_ans
         "a revoked or absent version is not served"
     );
     assert_eq!(answer.required[0].metadata.reference.version, "v1");
+    let why = |version: &str, reason| NetworkPolicyMissing {
+        reference: reference(version),
+        reason,
+    };
+    assert_eq!(
+        answer.missing,
+        [
+            why("v2", NetworkPolicyMissingReason::Revoked),
+            why("v3", NetworkPolicyMissingReason::Unknown),
+        ]
+    );
 }
 
 #[test]
@@ -217,6 +228,46 @@ fn a_tenant_with_no_catalog_syncs_empty() {
     assert!(answer.reset);
     assert!(answer.changes.is_empty());
     assert_eq!(answer.cursor.mode, NetworkPolicySyncMode::Changes);
+    assert!(answer.missing.is_empty());
+
+    // Nor is that the answer to a version it was thought to have, or to a tenant nobody knows.
+    let asked = sync_as(&db, None, 10, vec![reference("v1")]);
+    assert_eq!(asked.missing.len(), 1);
+    assert_eq!(asked.missing[0].reason, NetworkPolicyMissingReason::Unknown);
+    let stranger = NetworkPolicySyncRequest {
+        tenant_id: "tenant99".to_owned(),
+        cursor: None,
+        limit: 10,
+        required: Vec::new(),
+    };
+    let refused = db.call_blocking(Access::Read, &|tx| sync(tx, &stranger));
+    assert_eq!(refused.unwrap_err().refusal(), Some(Refusal::NotFound));
+}
+
+/// The caller holds a cursor from before; the version it needs is revoked between two pages.
+#[test]
+fn a_version_that_is_revoked_during_a_sync_is_said_to_be() {
+    let db = setup();
+    for (version, cidr) in [("v1", "10.0.0.0/8"), ("v2", "11.0.0.0/8")] {
+        publish_as(&db, "egress", version, &document(cidr)).unwrap();
+    }
+    let first = sync_as(&db, None, 1, vec![reference("v2")]);
+    assert!(first.has_more && first.missing.is_empty());
+    assert_eq!(first.required.len(), 1);
+    db.call_blocking(Access::Write, &|tx| revoke(tx, TENANT, "egress", "v2"))
+        .unwrap();
+    let second = sync_as(&db, Some(first.cursor), 1, vec![reference("v2")]);
+    assert!(second.required.is_empty());
+    assert_eq!(
+        second.missing[0].reason,
+        NetworkPolicyMissingReason::Revoked
+    );
+    // The change itself still comes: the cursor did not go past it.
+    let third = sync_as(&db, Some(second.cursor), 1, Vec::new());
+    assert_eq!(
+        versions(&third.changes),
+        [("v2", NetworkPolicyVersionState::Revoked)]
+    );
 }
 
 fn reference(version: &str) -> NetworkPolicyReference {

@@ -17345,6 +17345,30 @@
     "changes"
    ]
   },
+  "NetworkPolicyMissingReason": {
+   "type": "string",
+   "enum": [
+    "unknown",
+    "revoked"
+   ],
+   "description": "`unknown`: the tenant has no such version. `revoked`: it had it, and nothing may use it any more."
+  },
+  "NetworkPolicyMissing": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "reference",
+    "reason"
+   ],
+   "properties": {
+    "reference": {
+     "$ref": "#/$defs/NetworkPolicyReference"
+    },
+    "reason": {
+     "$ref": "#/$defs/NetworkPolicyMissingReason"
+    }
+   }
+  },
   "NetworkPolicyVersionState": {
    "type": "string",
    "enum": [
@@ -17475,7 +17499,8 @@
     "has_more",
     "reset",
     "changes",
-    "required"
+    "required",
+    "missing"
    ],
    "properties": {
     "cursor": {
@@ -17502,6 +17527,14 @@
       "$ref": "#/$defs/NetworkPolicyRecord"
      },
      "description": "Every required version, even one older than the cursor or newer than the round's fixed watermark."
+    },
+    "missing": {
+     "type": "array",
+     "maxItems": 16,
+     "items": {
+      "$ref": "#/$defs/NetworkPolicyMissing"
+     },
+     "description": "Every version asked for that `required` does not have. The cursor moves all the same: what it passes is in the answer."
     }
    }
   },

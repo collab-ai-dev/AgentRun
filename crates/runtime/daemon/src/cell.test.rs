@@ -316,6 +316,7 @@ fn policy_cell(
                                 reset: request.cursor.is_none(),
                                 changes: vec![metadata],
                                 required: Vec::new(),
+                                missing: Vec::new(),
                             };
                             let value = if first {
                                 serde_json::to_value(catalog).unwrap()

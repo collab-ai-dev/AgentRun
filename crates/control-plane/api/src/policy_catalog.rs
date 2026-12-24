@@ -26,8 +26,8 @@ use agentrun_error::PublicCode;
 use agentrun_identity::TenantId;
 use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::{
-    NetworkPolicyCursor, NetworkPolicyMetadata, NetworkPolicyPin, NetworkPolicyRecord,
-    NetworkPolicyReference, NetworkPolicySyncMode, NetworkPolicySyncRequest,
+    NetworkPolicyCursor, NetworkPolicyMetadata, NetworkPolicyMissing, NetworkPolicyMissingReason,
+    NetworkPolicyPin, NetworkPolicyReference, NetworkPolicySyncMode, NetworkPolicySyncRequest,
     NetworkPolicySyncResponse, NetworkPolicyVersionState,
 };
 use agentrun_internal_api::path::InternalPath;
@@ -393,32 +393,15 @@ impl PolicyCatalog {
             ));
         };
         for some in missing.chunks(REFERENCES_MAX) {
-            let brought = self.sync(tenant, scope, some.to_vec()).await?;
-            for reference in some {
-                if brought.contains(reference) {
-                    continue;
-                }
-                // The feed names no revoked version: it is one, or there is none.
-                if self.record(tenant, reference).await?.is_some() {
-                    return Err(not_active(reference));
-                }
+            let absent = self.sync(tenant, scope, some.to_vec()).await?;
+            let revoked =
+                |none: &&NetworkPolicyMissing| none.reason == NetworkPolicyMissingReason::Revoked;
+            // What the store does not know is held by nobody after this, and is refused as such.
+            if let Some(none) = absent.iter().find(revoked) {
+                return Err(not_active(&none.reference));
             }
         }
         Ok(())
-    }
-
-    async fn record(
-        &self,
-        tenant: TenantId,
-        reference: &NetworkPolicyReference,
-    ) -> Result<Option<NetworkPolicyRecord>> {
-        let path = InternalPath::new("/internal/v1/tenants")
-            .segment(tenant)
-            .fixed("network-policies")
-            .segment(&reference.policy_id)
-            .fixed("versions")
-            .segment(&reference.version);
-        self.store.find(&path).await
     }
 
     /// Whether nobody kept the scope fresh, nor failed to a moment ago.
@@ -447,13 +430,14 @@ impl PolicyCatalog {
         }
     }
 
-    /// The changes since the scope's number, and `required`; those of `required` the store named.
+    /// The changes since the scope's number, and `required`; those of `required` that nobody may
+    /// use, and why.
     async fn sync(
         &self,
         tenant: TenantId,
         scope: &Scope,
         required: Vec<NetworkPolicyReference>,
-    ) -> Result<Vec<NetworkPolicyReference>> {
+    ) -> Result<Vec<NetworkPolicyMissing>> {
         let began = self.clock.monotonic_ns();
         let mut request = NetworkPolicySyncRequest {
             tenant_id: tenant.to_string(),
@@ -461,7 +445,7 @@ impl PolicyCatalog {
             limit: CHANGES_PAGE,
             required,
         };
-        let mut brought = Vec::new();
+        let mut missing = Vec::new();
         loop {
             let (_, answer): (_, NetworkPolicySyncResponse) = self
                 .store
@@ -479,10 +463,10 @@ impl PolicyCatalog {
                 self.learn_ceiling(tenant, &versions);
                 versions.cursor(tenant)
             };
-            brought.extend(answer.required.into_iter().map(|r| r.metadata.reference));
+            missing.extend(answer.missing);
             if !more {
                 scope.synced_ns.store(began, Ordering::Relaxed);
-                return Ok(brought);
+                return Ok(missing);
             }
             request.cursor = cursor;
             request.required = Vec::new();
@@ -572,13 +556,17 @@ impl PolicyCatalog {
                 }
                 let asked = this.sync(tenant, &scope, vec![reference.clone()]);
                 match tokio::time::timeout(CHANGES_WAIT, asked).await {
-                    Ok(Ok(named)) if named.is_empty() => tracing::warn!(
-                        %tenant,
-                        policy = %reference.policy_id,
-                        version = %reference.version,
-                        "the ceiling a tenant's policy names is revoked or does not exist: every start of the tenant is refused"
-                    ),
-                    Ok(Ok(_)) => {}
+                    Ok(Ok(missing)) => {
+                        if let Some(none) = missing.first() {
+                            tracing::warn!(
+                                %tenant,
+                                policy = %reference.policy_id,
+                                version = %reference.version,
+                                why = %none.reason,
+                                "the ceiling a tenant's policy names cannot be used: every start of the tenant is refused"
+                            );
+                        }
+                    }
                     failed => {
                         tracing::debug!(%tenant, ?failed, "a tenant's ceiling was not read");
                     }

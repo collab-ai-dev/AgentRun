@@ -964,6 +964,10 @@ impl PolicyCatalog {
                 Err(error) => tracing::warn!(%tenant, %error, "a required policy document refused"),
             }
         }
+        for none in &catalog.missing {
+            let (policy, version) = (&none.reference.policy_id, &none.reference.version);
+            tracing::warn!(%tenant, %policy, %version, why = %none.reason, "the cell has no such policy version for the start that needs it");
+        }
         {
             let mut state = self.inner.state.lock();
             let known = state.scopes.get(tenant);

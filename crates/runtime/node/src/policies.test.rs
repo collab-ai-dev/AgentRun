@@ -73,6 +73,7 @@ fn answer(
             reset,
             changes,
             required,
+            missing: Vec::new(),
         },
         mandatory_epoch: 3,
         revoked: false,

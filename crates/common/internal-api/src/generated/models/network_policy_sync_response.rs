@@ -18,6 +18,9 @@ pub struct NetworkPolicySyncResponse {
     /// Every required version, even one older than the cursor or newer than the round's fixed watermark.
     #[serde(rename = "required")]
     pub required: Vec<models::NetworkPolicyRecord>,
+    /// Every version asked for that `required` does not have. The cursor moves all the same: what it passes is in the answer.
+    #[serde(rename = "missing")]
+    pub missing: Vec<models::NetworkPolicyMissing>,
 }
 
 impl NetworkPolicySyncResponse {
@@ -27,6 +30,7 @@ impl NetworkPolicySyncResponse {
         reset: bool,
         changes: Vec<models::NetworkPolicyMetadata>,
         required: Vec<models::NetworkPolicyRecord>,
+        missing: Vec<models::NetworkPolicyMissing>,
     ) -> NetworkPolicySyncResponse {
         NetworkPolicySyncResponse {
             cursor,
@@ -34,6 +38,7 @@ impl NetworkPolicySyncResponse {
             reset,
             changes,
             required,
+            missing,
         }
     }
 }

@@ -9195,6 +9195,17 @@ components:
               copy: {type: [string, "null"], description: "The present copy's key suffix, or null for none"}
     NetworkPolicySyncMode: {type: string, enum: [baseline, changes]}
     NetworkPolicyVersionState: {type: string, enum: [active, retired, revoked]}
+    NetworkPolicyMissingReason:
+      type: string
+      enum: [unknown, revoked]
+      description: "`unknown`: the tenant has no such version. `revoked`: it had it, and nothing may use it any more."
+    NetworkPolicyMissing:
+      type: object
+      additionalProperties: false
+      required: [reference, reason]
+      properties:
+        reference: {$ref: "#/components/schemas/NetworkPolicyReference"}
+        reason: {$ref: "#/components/schemas/NetworkPolicyMissingReason"}
     NetworkPolicyCursor:
       type: object
       additionalProperties: false
@@ -9239,7 +9250,7 @@ components:
     NetworkPolicySyncResponse:
       type: object
       additionalProperties: false
-      required: [cursor, has_more, reset, changes, required]
+      required: [cursor, has_more, reset, changes, required, missing]
       properties:
         cursor: {$ref: "#/components/schemas/NetworkPolicyCursor"}
         has_more: {type: boolean}
@@ -9255,6 +9266,11 @@ components:
           maxItems: 16
           items: {$ref: "#/components/schemas/NetworkPolicyRecord"}
           description: Every required version, even one older than the cursor or newer than the round's fixed watermark.
+        missing:
+          type: array
+          maxItems: 16
+          items: {$ref: "#/components/schemas/NetworkPolicyMissing"}
+          description: "Every version asked for that `required` does not have. The cursor moves all the same: what it passes is in the answer."
     NodeNetworkPolicySyncResponse:
       type: object
       additionalProperties: false
