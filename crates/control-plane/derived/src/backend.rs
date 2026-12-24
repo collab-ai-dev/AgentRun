@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
 use ahash::AHashMap;
 use parking_lot::Mutex;
+use tokio::sync::Semaphore;
 
 use crate::directory::{Answer, Change, Entry, decide_publish, decide_remove};
 use crate::error::{CorruptSnafu, Result, UnavailableSnafu};
@@ -324,6 +325,8 @@ pub struct MemoryBackend {
     calls: Arc<AtomicUsize>,
     /// Keys whose writes are refused, as one that holds another type is.
     refused: Arc<Mutex<Vec<String>>>,
+    /// The directory rounds that may be answered, where they are held back.
+    answers: Arc<Mutex<Option<Arc<Semaphore>>>>,
 }
 
 impl MemoryBackend {
@@ -335,6 +338,7 @@ impl MemoryBackend {
             failures: Arc::new(AtomicUsize::new(0)),
             calls: Arc::default(),
             refused: Arc::default(),
+            answers: Arc::default(),
         }
     }
 
@@ -357,6 +361,14 @@ impl MemoryBackend {
     /// type.
     pub fn refuse(&self, key: String) {
         self.refused.lock().push(key);
+    }
+
+    /// Takes directory rounds and answers none, as a store that hangs does: one for each permit
+    /// that is added to the semaphore it answers.
+    pub fn hold_rounds(&self) -> Arc<Semaphore> {
+        let answers = Arc::new(Semaphore::new(0));
+        *self.answers.lock() = Some(Arc::clone(&answers));
+        answers
     }
 
     /// Loses everything, as a store that restarts without its data does.
@@ -419,6 +431,12 @@ impl DerivedBackend for MemoryBackend {
         ttl_secs: u64,
     ) -> Result<Vec<Result<Answer>>> {
         self.gate()?;
+        let answers = self.answers.lock().clone();
+        if let Some(answers) = answers
+            && let Ok(answer) = answers.acquire().await
+        {
+            answer.forget();
+        }
         let now = self.clock.load(Ordering::SeqCst);
         let ttl_ms = i64::try_from(ttl_secs)
             .unwrap_or(i64::MAX)

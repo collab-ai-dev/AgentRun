@@ -1,7 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use proptest::prelude::*;
+use tokio::sync::Semaphore;
 
 use super::*;
 use crate::backend::MemoryBackend;
@@ -140,6 +141,64 @@ async fn the_loop_sends_at_once_and_retries_after_a_failure() {
     task.await.unwrap();
 }
 
+/// A writer of rounds of two whose store has taken the change of sandbox 1 and does not answer,
+/// with the store's answers.
+async fn hung() -> (
+    Arc<MemoryBackend>,
+    Arc<DirectoryWriter<MemoryBackend>>,
+    Arc<Semaphore>,
+) {
+    let (backend, w) = writer(2, 4);
+    let (answers, w) = (backend.hold_rounds(), Arc::new(w));
+    tokio::spawn(w.clone().run(std::future::pending()));
+    w.enqueue(publish(1, 1));
+    settle().await;
+    assert_eq!(
+        (backend.calls(), w.pending()),
+        (1, 0),
+        "sent alone, at once"
+    );
+    (backend, w, answers)
+}
+
+/// Lets the loop run as far as it can.
+async fn settle() {
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test]
+async fn what_changes_while_a_round_is_out_goes_with_the_next_ones() {
+    let (backend, w, answers) = hung().await;
+    w.enqueue_all((2..5).map(|n| publish(n, 1)));
+    settle().await;
+    assert_eq!(
+        (backend.calls(), w.pending()),
+        (1, 3),
+        "one round at a time"
+    );
+    for (calls, waiting) in [(2, 1), (3, 0), (3, 0)] {
+        answers.add_permits(1);
+        settle().await;
+        assert_eq!((backend.calls(), w.pending()), (calls, waiting));
+    }
+    assert_eq!(backend.keys().len(), 4);
+}
+
+/// Callers queue their changes on the way to an answer: a store that hangs is none of their wait.
+#[tokio::test]
+async fn a_store_that_hangs_holds_up_no_change_and_the_bound_stands() {
+    let (backend, w, _answers) = hung().await;
+    for n in 2..10 {
+        w.enqueue(publish(n, 1));
+        assert_eq!(w.pending(), usize::try_from(n - 1).unwrap().min(4));
+    }
+    settle().await;
+    assert_eq!((backend.calls(), w.pending()), (1, 4));
+    assert_eq!(counted(&w, ChangeLabel::Dropped), 4);
+}
+
 #[tokio::test]
 async fn a_key_the_store_refuses_holds_nothing_up() {
     let (backend, w) = writer(512, 1_024);
@@ -269,7 +328,9 @@ proptest! {
         let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
         runtime.block_on(async {
             let (backend, w) = writer(512, 16);
-            let (_, narrow) = writer(512, bound);
+            let (away, narrow) = writer(512, bound);
+            away.fail_next(usize::MAX);
+            let mut changed = BTreeSet::new();
             // By (tenancy, sequence, a removal over a publish), since the last round that arrived.
             let mut newest: BTreeMap<u32, (u64, u64, bool)> = BTreeMap::new();
             for step in steps {
@@ -282,7 +343,8 @@ proptest! {
                             _ => change = Change::Remove { sandbox_id: sandbox(of), version: at },
                         }
                         narrow.enqueue(change.clone());
-                        assert!(narrow.pending() <= bound);
+                        changed.insert(of);
+                        assert_eq!(narrow.pending(), bound.min(changed.len()));
                         w.enqueue(change);
                         let held = newest.entry(of).or_default();
                         *held = (*held).max((tenancy, seq, removes));
@@ -291,6 +353,8 @@ proptest! {
                         backend.fail_next(1);
                         assert_eq!(w.flush_once().await.is_err(), !newest.is_empty());
                         backend.fail_next(0);
+                        assert_eq!(narrow.flush_once().await.is_err(), !changed.is_empty());
+                        assert_eq!(narrow.pending(), bound.min(changed.len()));
                     }
                     Step::Sends => {
                         w.flush_once().await.unwrap();
