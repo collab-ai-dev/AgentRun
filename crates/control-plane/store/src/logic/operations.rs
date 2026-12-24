@@ -316,9 +316,6 @@ fn same_milestone(view: &InternalOperationView, update: &OperationUpdateRequest)
 
 /// Checks that what an operation was asked to make is there, whatever its coordinator says.
 fn check_made(tx: &mut dyn Tx, view: &InternalOperationView) -> Result<()> {
-    if view.requested_completion == RequestedCompletion::ChildrenTerminal {
-        return Ok(());
-    }
     let Some(stage) = &view.artifact_stage else {
         return Ok(());
     };
@@ -383,7 +380,9 @@ pub fn update(
         );
     }
     ruled(operation::check_step(&stored.view, update))?;
-    if update.status == OperationStatus::Completed {
+    if update.status == OperationStatus::Completed
+        && operation::needs_artifact(&stored.view, update)
+    {
         check_made(tx, &stored.view)?;
     }
     let v = &mut stored.view;

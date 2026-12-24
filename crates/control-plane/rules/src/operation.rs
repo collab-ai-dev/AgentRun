@@ -230,6 +230,12 @@ fn cancelled(child: &InternalOperationChild) -> bool {
         && error.is_some_and(|error| error.code == InternalErrorCode::AttemptCancelled)
 }
 
+/// Whether the node that a child was asked of is no longer among its candidates: that node refused
+/// it, and the next one makes it under IDs of its own.
+fn went_on(was: &InternalOperationChild, is: &InternalOperationChild) -> bool {
+    is.nodes.len() < was.nodes.len() && was.nodes.ends_with(&is.nodes)
+}
+
 /// Checks that a coordinator's step goes forward: a client that polls the operation never sees it
 /// go back, and what has ended stands.
 pub fn check_step(view: &InternalOperationView, step: &OperationUpdateRequest) -> Result<()> {
@@ -251,10 +257,10 @@ pub fn check_step(view: &InternalOperationView, step: &OperationUpdateRequest) -
         return malformed("a step names every child of the operation, and no other");
     }
     for (was, is) in view.children.iter().zip(&step.children) {
-        if was.slot != is.slot
-            || (was.node_operation_id.is_some() && was.node_operation_id != is.node_operation_id)
-            || (was.sandbox_id.is_some() && was.sandbox_id != is.sandbox_id)
-        {
+        let renamed = (was.node_operation_id.is_some()
+            && was.node_operation_id != is.node_operation_id)
+            || (was.sandbox_id.is_some() && was.sandbox_id != is.sandbox_id);
+        if was.slot != is.slot || (renamed && !went_on(was, is)) {
             return malformed("a step names every child of the operation, and no other");
         }
         if settled(was.state) && was.state != is.state {
@@ -270,6 +276,21 @@ pub fn check_step(view: &InternalOperationView, step: &OperationUpdateRequest) -
     }
 }
 
+/// Whether the operation may complete by `step` only with its artifact ready. A fork that publishes
+/// ends as its children did where the publication failed: they run, whatever became of the copy. A
+/// snapshot has no child, so without its artifact it made nothing.
+pub fn needs_artifact(view: &InternalOperationView, step: &OperationUpdateRequest) -> bool {
+    match view.requested_completion {
+        RequestedCompletion::ChildrenTerminal => false,
+        RequestedCompletion::ChildrenTerminalAndArtifactReady => {
+            let progress = step.artifact_progress.as_ref();
+            step.children.is_empty()
+                || progress.is_none_or(|p| p.state != ArtifactProgressState::PublicationFailed)
+        }
+        _ => true,
+    }
+}
+
 /// Whether the step itself shows the milestone the operation was asked to end at.
 fn check_completed(view: &InternalOperationView, step: &OperationUpdateRequest) -> Result<()> {
     let ready = step
@@ -282,7 +303,9 @@ fn check_completed(view: &InternalOperationView, step: &OperationUpdateRequest) 
         .all(|c| settled(c.state) || cancelled(c));
     let reached = match view.requested_completion {
         RequestedCompletion::ChildrenTerminal => children,
-        RequestedCompletion::ChildrenTerminalAndArtifactReady => children && ready,
+        RequestedCompletion::ChildrenTerminalAndArtifactReady => {
+            children && (ready || !needs_artifact(view, step))
+        }
         RequestedCompletion::ArtifactReady => ready,
         RequestedCompletion::TemplateRegistered => step.result.is_some(),
         // The commit of the archive and the end of the handoff write these.

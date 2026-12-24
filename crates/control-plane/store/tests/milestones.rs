@@ -214,3 +214,60 @@ async fn a_fork_ends_with_an_unknown_child_only_once_its_cancel_is_owed() {
     let answer = step(&cell, 1, ended(&children)).await;
     assert_eq!(answer.expect(200)["status"], "completed");
 }
+
+/// Its child runs, whatever became of the copy of its parent. A snapshot is that copy alone.
+#[tokio::test]
+async fn a_fork_whose_checkpoint_was_not_published_ends_by_its_children() {
+    let cell = Cell::new().await;
+    let on = [node_json(&cell.a)];
+    let progress = |state: &str| json!({"state": state, "manifest_digest": null, "ready_revision": null, "error": null});
+    for (n, children) in [(1, vec![child(0, "pending", &on)]), (2, Vec::new())] {
+        let mut create = fork(n, children);
+        create["requested_completion"] = json!("children_terminal_and_artifact_ready");
+        cell.post(OPERATIONS, API, create).await.expect(201);
+        let mut children = cell.operation_now(op(n)).await["children"].clone();
+        for child in children.as_array_mut().unwrap() {
+            child["state"] = json!("ready");
+        }
+        let ended = |state: &str| {
+            json!({
+                "status": "completed", "children": children, "artifact_progress": progress(state)
+            })
+        };
+        // The coordinator says that it is ready, and it is not.
+        for state in ["publishing", "ready"] {
+            step(&cell, n, ended(state))
+                .await
+                .refused(409, "lifecycle_conflict");
+        }
+        let answer = step(&cell, n, ended("publication_failed")).await;
+        if n == 1 {
+            assert_eq!(answer.expect(200)["status"], "completed");
+        } else {
+            answer.refused(409, "lifecycle_conflict");
+        }
+    }
+}
+
+/// Its first node refused it, after the fork had recorded under which ID it was asked for there.
+#[tokio::test]
+async fn a_child_goes_on_to_its_next_node_under_another_id() {
+    let cell = Cell::new().await;
+    let on = [node_json(&cell.a), node_json(&cell.b)];
+    cell.post(OPERATIONS, API, fork(1, vec![child(0, "pending", &on)]))
+        .await
+        .expect(201);
+    let mut children = cell.operation_now(op(1)).await["children"].clone();
+    children[0]["sandbox_id"] = json!(sandbox("tagaaaaa", 1));
+    children[0]["node_operation_id"] = json!(op(1).to_string());
+    step(&cell, 1, json!({"children": children}))
+        .await
+        .expect(200);
+    children[0]["sandbox_id"] = json!(sandbox("tagbbbbb", 2));
+    step(&cell, 1, json!({"children": children}))
+        .await
+        .refused(400, "invalid_request");
+    children[0]["nodes"] = json!([on[1]]);
+    let answer = step(&cell, 1, json!({"children": children})).await;
+    assert_eq!(answer.expect(200)["children"], children);
+}

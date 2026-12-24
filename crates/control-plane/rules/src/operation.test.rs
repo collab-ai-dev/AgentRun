@@ -360,6 +360,31 @@ fn a_step_keeps_every_child_and_what_has_ended() {
     assert!(check_step(&view, &on).is_ok());
 }
 
+/// A child is known by its ID while the node that was asked for it may have it, and by another
+/// at the next node.
+#[test]
+fn a_child_takes_another_id_only_with_another_node() {
+    let mut view = view();
+    let node = |id: &str| node(id, 1);
+    view.children[1].nodes = vec![node("a"), node("b"), node("c")];
+    for (nodes, goes) in [
+        (vec![node("a"), node("b"), node("c")], false),
+        (vec![node("b"), node("c")], true),
+        (vec![node("c")], true),
+        (Vec::new(), true),
+        (vec![node("a"), node("c")], false),
+        (vec![node("d")], false),
+    ] {
+        for (id, operation) in [(None, None), (Some("other".to_owned()), Some(uuid(9)))] {
+            let mut step = step(&view);
+            let child = &mut step.children[1];
+            (child.sandbox_id, child.node_operation_id) = (id, operation);
+            child.nodes = nodes.clone();
+            assert_eq!(check_step(&view, &step).is_ok(), goes, "{nodes:?}");
+        }
+    }
+}
+
 #[test]
 fn an_operation_ends_at_its_milestone_or_says_why_not() {
     let mut view = view();
@@ -382,6 +407,17 @@ fn an_operation_ends_at_its_milestone_or_says_why_not() {
     assert!(check_step(&view, &step).is_err());
     step.artifact_progress = progress(ArtifactProgressState::Ready);
     assert!(check_step(&view, &step).is_ok());
+    // The children of a fork run though the copy of their parent was not published; a snapshot
+    // is nothing else than that copy.
+    step.artifact_progress = progress(ArtifactProgressState::Publishing);
+    assert!(check_step(&view, &step).is_err());
+    step.artifact_progress = progress(ArtifactProgressState::PublicationFailed);
+    assert!(check_step(&view, &step).is_ok());
+    let (mut snapshot, mut last) = (view.clone(), step.clone());
+    (snapshot.children, last.children) = (Vec::new(), Vec::new());
+    assert!(check_step(&snapshot, &last).is_err());
+    last.artifact_progress = progress(ArtifactProgressState::Ready);
+    assert!(check_step(&snapshot, &last).is_ok());
     // What a commit writes, no coordinator does.
     view.requested_completion = RequestedCompletion::ArchiveCommitted;
     assert!(check_step(&view, &step).is_err());

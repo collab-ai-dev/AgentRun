@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
 use agentrun_cp_derived::{DeadlineMirror, DerivedConfig, MemoryBackend, QuotaCounter};
+use agentrun_error::PublicCode;
 use agentrun_identity::{InstanceId, OperationId, SandboxId, TenantId};
 use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::*;
@@ -541,17 +542,38 @@ impl StoreApi for FakeStore {
         }
         let now = self.now();
         let mut s = self.state.lock();
-        let held = s
-            .leases
-            .get(&id)
-            .is_some_and(|(h, f, u)| *h == update.holder && *f == update.lease_fence && *u > now);
+        let lease_until = (s.leases.get(&id))
+            .filter(|(h, f, _)| *h == update.holder && *f == update.lease_fence)
+            .map(|(_, _, until)| *until);
+        let is_ready = |artifact: &str| s.readies.iter().any(|(id, _)| id == artifact);
+        let made = (s.operations.get(&id)).is_none_or(|view| {
+            !agentrun_cp_rules::operation::needs_artifact(view, update)
+                || (view.artifact_stage.as_ref()).is_none_or(|stage| is_ready(&stage.artifact_id))
+        });
         let Some(view) = s.operations.get_mut(&id) else {
             return Err(refused(InternalErrorCode::NotFound, 404));
         };
-        if !held
+        // The step whose answer was lost, sent again by its holder.
+        if lease_until.is_some()
+            && view.revision == update.expected_revision + 1
+            && stands_at(view, update)
+        {
+            return Ok(view.clone());
+        }
+        if lease_until.is_none_or(|until| until <= now)
             || view.revision != update.expected_revision
             || crate::reconcile::terminal(view.status)
         {
+            return Err(refused(InternalErrorCode::LifecycleConflict, 409));
+        }
+        if let Err(rule) = agentrun_cp_rules::operation::check_step(view, update) {
+            return Err(if rule.code() == PublicCode::InvalidRequest {
+                refused(InternalErrorCode::InvalidRequest, 400)
+            } else {
+                refused(InternalErrorCode::LifecycleConflict, 409)
+            });
+        }
+        if update.status == OperationStatus::Completed && !made {
             return Err(refused(InternalErrorCode::LifecycleConflict, 409));
         }
         view.status = update.status;
@@ -562,6 +584,7 @@ impl StoreApi for FakeStore {
         view.result = update.result.clone();
         view.error = update.error.clone();
         view.revision += 1;
+        view.updated_at = now;
         let out = view.clone();
         s.updates.push(update.clone());
         s.stamp(id);
@@ -574,15 +597,25 @@ impl StoreApi for FakeStore {
         failure: &OperationFailureRequest,
     ) -> CallResult<InternalOperationView> {
         self.life.call().await;
+        let now = self.now();
         let mut s = self.state.lock();
         s.failed.push((id, failure.clone()));
         let view = s
             .operations
             .get_mut(&id)
             .ok_or_else(|| refused(InternalErrorCode::NotFound, 404))?;
+        // What has ended is answered as it ended.
+        if crate::reconcile::terminal(view.status) {
+            return Ok(view.clone());
+        }
         view.status = OperationStatus::Failed;
+        view.phase = OperationPhase::Finalizing;
         view.error = Some(failure.error.clone());
-        Ok(view.clone())
+        view.revision += 1;
+        view.updated_at = now;
+        let out = view.clone();
+        s.stamp(id);
+        Ok(out)
     }
 
     async fn lease_operation(
@@ -595,10 +628,12 @@ impl StoreApi for FakeStore {
         let now = self.now();
         let (next, takes) = {
             let mut s = self.state.lock();
-            if let Some(view) = s.operations.get(&id)
-                && crate::reconcile::terminal(view.status)
-            {
-                return Err(refused(InternalErrorCode::LifecycleConflict, 409));
+            match s.operations.get(&id) {
+                None => return Err(refused(InternalErrorCode::NotFound, 404)),
+                Some(view) if crate::reconcile::terminal(view.status) => {
+                    return Err(refused(InternalErrorCode::LifecycleConflict, 409));
+                }
+                Some(_) => {}
             }
             let until = now + request.ttl_secs as i64 * 1000;
             let next = match s.leases.get(&id).cloned() {
@@ -986,6 +1021,17 @@ impl StoreApi for FakeStore {
             ..StoreWarmProfile::default()
         })
     }
+}
+
+/// Whether `update` is the step that brought the operation where it stands.
+fn stands_at(view: &InternalOperationView, update: &OperationUpdateRequest) -> bool {
+    view.status == update.status
+        && view.phase == update.phase
+        && view.artifact_progress == update.artifact_progress
+        && view.sandbox_progress == update.sandbox_progress
+        && view.children == update.children
+        && view.result == update.result
+        && view.error == update.error
 }
 
 fn anchor_page(anchors: Vec<SandboxAnchor>, limit: u32) -> SandboxAnchorSnapshot {
@@ -1883,6 +1929,15 @@ impl Rig {
 
 pub fn operation(kind: OperationKind, id: u128) -> InternalOperationView {
     InternalOperationView {
+        requested_completion: match kind {
+            OperationKind::Pause => RequestedCompletion::ArchiveCommitted,
+            OperationKind::Fork => RequestedCompletion::ChildrenTerminal,
+            OperationKind::TemplatePrepare | OperationKind::ToolkitBuild => {
+                RequestedCompletion::ArtifactReady
+            }
+            OperationKind::TemplatePublish => RequestedCompletion::TemplateRegistered,
+            OperationKind::Migrate => RequestedCompletion::MigrationSettled,
+        },
         operation_id: agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(id)),
         tenant_id: "tenant01".to_owned(),
         kind,
@@ -2013,3 +2068,6 @@ pub async fn pass_time(rig: &Rig, ms: i64) -> crate::tenure::Held {
     }
     rig.hold().await
 }
+
+#[path = "testkit.test.rs"]
+mod tests;
