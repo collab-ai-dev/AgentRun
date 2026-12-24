@@ -895,6 +895,8 @@ impl CreateBoundary {
             diagnostics: request
                 .diagnostics
                 .as_ref()
+                // One that is turned off asks nothing of the node.
+                .filter(|d| d.enabled)
                 .map(|d| same_shape("diagnostics", d))
                 .transpose()?,
             memory_guard: request
@@ -1378,28 +1380,26 @@ impl CreateBoundary {
     }
 
     /// The version a startup restore of `pin` takes: the version it names, else the highest
-    /// version with a ready startup checkpoint `reader` may read.
+    /// version with a ready startup checkpoint `reader` may read. A name with none prepared is
+    /// refused with its latest version, the one to prepare.
     async fn startup_version(
         &self,
         reader: TenantId,
         pin: &agentrun_domain::RegisteredPin,
     ) -> Result<Arc<internal::StoreTemplateRecord>> {
-        let not_ready = || {
-            ApiError::refused(
-                PublicCode::SnapshotNotReady,
-                format!("no startup checkpoint of {pin} is ready"),
-            )
-        };
-        let record = match pin {
+        let prepared = match pin {
             agentrun_domain::RegisteredPin::Latest(name) => {
-                self.catalog.prepared(reader, name).await
+                self.catalog.prepared(reader, name).await?
             }
-            agentrun_domain::RegisteredPin::Version(_) => self.catalog.template(reader, pin).await,
+            agentrun_domain::RegisteredPin::Version(_) => None,
         };
-        match record {
-            Ok(record) if has_ready_startup(&record) => Ok(record),
-            Err(error) if !crate::catalog::is_unprepared(&error) => Err(error),
-            _ => Err(not_ready()),
+        let record = match prepared {
+            Some(record) => record,
+            None => self.catalog.template(reader, pin).await?,
+        };
+        match has_ready_startup(&record) {
+            true => Ok(record),
+            false => Err(unready(&record).refusal(&record)),
         }
     }
 
@@ -2271,6 +2271,14 @@ pub fn has_ready_startup(record: &internal::StoreTemplateRecord) -> bool {
         .any(|s| ready_startup(record, s).is_some())
 }
 
+/// Why `record`, which holds no ready startup checkpoint, holds none.
+fn unready(record: &internal::StoreTemplateRecord) -> NoStartup {
+    match record.startups.is_empty() {
+        true => NoStartup::NeverPrepared,
+        false => NoStartup::NotReady,
+    }
+}
+
 /// Why no startup checkpoint of a version serves a create.
 #[derive(Clone, Debug, PartialEq)]
 pub enum NoStartup {
@@ -2350,10 +2358,7 @@ pub fn pick_startup(
         .filter_map(|startup| Some((startup, ready_startup(record, startup)?)))
         .collect();
     let Some((prepared, _)) = ready.first() else {
-        return Err(match record.startups.is_empty() {
-            true => NoStartup::NeverPrepared,
-            false => NoStartup::NotReady,
-        });
+        return Err(unready(record));
     };
     let prepared = prepared.network.clone();
     let mut left = ready;

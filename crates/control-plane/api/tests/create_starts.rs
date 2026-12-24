@@ -1,0 +1,389 @@
+//! What a create hands the node that starts it: the version and the checkpoint it resolved, the
+//! application the version declares, its mounts, and what a node must present to run it.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod support;
+
+use agentrun_cp_placement::engine::{PlaceRequest, Reason};
+use agentrun_scheduling::{DISK, MEMORY, Unplaced, VCPU};
+use http::{Method, StatusCode};
+use serde_json::{Value, json};
+use support::life::Calls;
+use support::*;
+
+async fn create(cell: &Cell, token: &str, body: Value) -> Reply {
+    cell.call(Method::POST, "/v1/sandboxes", Some(token), Some(body))
+        .await
+}
+
+/// Creates `body` for the cell's tenant; what the placement step was asked, and the workload.
+async fn started(cell: &Cell, body: Value) -> (PlaceRequest, Value) {
+    let reply = create(cell, TENANT_TOKEN, body).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    let request = cell.placer.requests.lock().last().unwrap().clone();
+    let workload = serde_json::from_slice(&request.workload).unwrap();
+    (request, workload)
+}
+
+/// `body` is refused with `status`, and no node is asked for it; the refusal.
+async fn refused(cell: &Cell, token: &str, body: Value, status: StatusCode) -> Value {
+    let before = cell.placer.requests.lock().len();
+    let reply = create(cell, token, body.clone()).await;
+    assert_eq!(reply.status, status, "{body}: {}", reply.body);
+    assert_eq!(cell.placer.requests.lock().len(), before, "{body}");
+    reply.body
+}
+
+/// A create of `source`, with what `more` adds to it.
+fn from(mut source: Value, more: &Value) -> Value {
+    for (name, value) in more.as_object().unwrap() {
+        source[name] = value.clone();
+    }
+    json!({ "source": source })
+}
+
+fn boot(template: &str) -> Value {
+    json!({"kind": "boot", "template": template})
+}
+
+fn startup(template: &str) -> Value {
+    json!({"kind": "restore", "from": {"kind": "startup"}, "template": template})
+}
+
+fn snapshot(snapshot: &str, template: &str) -> Value {
+    json!({
+        "kind": "restore", "from": {"kind": "snapshot", "snapshot": snapshot}, "template": template
+    })
+}
+
+const SMALL: Checkpoint = Checkpoint {
+    n: 1,
+    vcpus: 1,
+    mem_mib: 512,
+    revision: 1,
+};
+
+/// Stages the tools release `release`, whose agent speaks `agent_wire`.
+async fn tools(cell: &Cell, release: &str, agent_wire: &str) {
+    let digest = agentrun_identity::ContentDigest::of_bytes(release.as_bytes()).to_string();
+    let body = json!({"images": [{
+        "system": "linux", "architecture": "x86_64", "flavor": "plain", "digest": digest,
+        "size_bytes": 1, "format": "tools-erofs", "agent_wire": agent_wire
+    }]});
+    let path = format!("/internal/v1/tools-releases/{release}");
+    store_admin(&cell.store, Method::PUT, &path, body).await;
+}
+
+/// A name says which version once, here: the node is told the version, never the name. What the
+/// version needs of a node is a filter; where its files already lie is not.
+#[tokio::test]
+async fn a_boot_of_a_name_names_the_exact_version_and_what_its_node_must_present() {
+    let cell = Cell::new().await;
+    let owner = cell.tenant();
+    let artifact = register_template(&cell.store, owner, "python", 1).await;
+    let name = format!("{owner}/python");
+    let (request, workload) = started(&cell, from(boot(&name), &json!({}))).await;
+    let start = &workload["start"];
+    assert_eq!(start["kind"], "boot_registered");
+    let registered = &start["registered"];
+    assert_eq!(registered["artifact_id"], artifact.as_str());
+    let digest = |of: &str| agentrun_identity::ContentDigest::of_bytes(of.as_bytes()).to_string();
+    assert_eq!(registered["manifest_digest"], digest("manifest-1"));
+
+    let needs = &request.constraints;
+    assert_eq!(needs.required_capabilities, ["backend.simulated"]);
+    assert_eq!(needs.origin.as_deref(), Some("o1"));
+    let preferred = needs.registered_template.as_ref().map(ToString::to_string);
+    assert_eq!(preferred.as_deref(), Some(artifact.as_str()));
+    assert_eq!(needs.template, None);
+    // The disk is the image's.
+    assert_eq!(request.request.get(DISK), 1 << 30);
+
+    let nowhere = from(boot(&format!("{owner}/nowhere")), &json!({}));
+    refused(&cell, TENANT_TOKEN, nowhere, StatusCode::NOT_FOUND).await;
+}
+
+/// The agent a boot starts comes with the version's tools, and a node of another wire refuses it:
+/// each such node would cost the create an attempt.
+#[tokio::test]
+async fn a_boot_asks_for_the_agent_wire_of_its_version_s_tools() {
+    let cell = Cell::new().await;
+    let owner = cell.tenant();
+    tools(&cell, "r2", "2.0").await;
+    register_template(&cell.store, owner, "python", 1).await;
+    let second = json!({"tools_release": "r2"});
+    register_template_of(&cell.store, owner, "python", 2, second).await;
+    let name = format!("{owner}/python");
+    for (template, major) in [
+        (name.clone(), Some(2)),
+        (format!("{name}@2"), Some(2)),
+        (format!("{name}@1"), Some(1)),
+        // The node's own template: the node knows its tools.
+        ("base".to_owned(), None),
+    ] {
+        let (request, _) = started(&cell, from(boot(&template), &json!({}))).await;
+        assert_eq!(request.constraints.agent_wire_major, major, "{template}");
+    }
+}
+
+/// The application is the version's own: its command, its environment, its probe and its stop go
+/// to the node as they were registered, and the create waits for its readiness on top of the
+/// cell's own ceiling.
+#[tokio::test]
+async fn a_boot_carries_the_application_of_its_version_and_waits_for_its_readiness() {
+    let cell = Cell::new().await;
+    let owner = cell.tenant();
+    let application = json!({
+        "argv": ["/opt/run", "--port", "8080"],
+        "env": {"MODE": "serve"},
+        "readiness": {"probe": {"kind": "exec", "argv": ["/opt/ready"]}, "period_ms": 200,
+            "timeout_secs": 30},
+        "stop": {"argv": ["/opt/stop"], "timeout_ms": 4_000},
+    });
+    let served = json!({ "start": application });
+    register_template_of(&cell.store, owner, "server", 1, served).await;
+    register_template(&cell.store, owner, "python", 2).await;
+    for (template, wait_ms) in [("server", 60_000), ("python", 30_000)] {
+        let source = boot(&format!("{owner}/{template}"));
+        let (request, workload) = started(&cell, from(source, &json!({}))).await;
+        let within = |ms: u64| ms <= wait_ms - 1_000 && ms > wait_ms - 3_000;
+        let placed_for = request.not_after.0 - request.arrival.0;
+        let budget = workload["budget_ms"].as_u64().unwrap();
+        assert!(within(placed_for) && within(budget), "{template}: {budget}");
+        let sent = &workload["start"]["application"];
+        if template == "python" {
+            assert!(sent.is_null(), "{sent}");
+            continue;
+        }
+        for field in ["argv", "env", "readiness", "stop"] {
+            assert_eq!(sent[field], application[field], "{field}");
+        }
+    }
+}
+
+/// The memory of a snapshot is read by the nodes that save as its own did and speak to its agent;
+/// the template it names is the one whose application it runs.
+#[tokio::test]
+async fn a_restore_of_a_snapshot_asks_for_a_node_that_reads_its_memory() {
+    let cell = Cell::new().await;
+    let owner = cell.tenant();
+    let version = register_template(&cell.store, owner, "python", 1).await;
+    let own = ready_checkpoint(&cell.store, owner, SMALL).await;
+    let source = snapshot(&own, &format!("{owner}/python"));
+    let (request, workload) = started(&cell, from(source, &json!({}))).await;
+    let start = &workload["start"];
+    assert_eq!(start["kind"], "restore_snapshot_registered");
+    assert_eq!(start["registered"]["artifact_id"], version.as_str());
+    let ready = &start["source"]["ready"];
+    assert_eq!(ready["artifact_id"], own.as_str());
+    assert_eq!(
+        (&ready["cpu_template"], &ready["agent_wire"]),
+        (&json!("t2"), &json!("1.0"))
+    );
+    let digest = ready["manifest_digest"].as_str().unwrap();
+    assert!(digest.starts_with("sha256:"), "{digest}");
+    let needs = &request.constraints;
+    assert_eq!(needs.cpu_template.as_deref(), Some("t2"));
+    let format = needs.restore_format.as_ref().unwrap();
+    assert_eq!((format.family.as_str(), format.revision), ("simulated", 1));
+    assert_eq!(needs.agent_wire_major, Some(1));
+    // The size it was captured with, and none may be named.
+    let charged = [VCPU, MEMORY, DISK].map(|of| request.request.get(of));
+    assert_eq!(charged, [1_000, 512 << 20, 1 << 30]);
+    let resizes = [
+        json!({"vcpus_resize": {"max_vcpus": 2}}),
+        json!({"mem_resize": {"mode": "grow", "max_mib": 1_024}}),
+        json!({"vcpus": 2}),
+    ];
+    for more in resizes {
+        for source in [
+            snapshot(&own, "base"),
+            startup(&format!("{owner}/python")),
+            startup("base"),
+        ] {
+            let body = from(source, &more);
+            refused(&cell, TENANT_TOKEN, body, StatusCode::BAD_REQUEST).await;
+        }
+    }
+}
+
+/// A node's own template is known to its nodes alone: a snapshot under its name runs no
+/// application the control plane knows of, and a startup restore of it is the node's to resolve.
+#[tokio::test]
+async fn a_restore_under_a_node_s_own_template_names_no_version() {
+    let cell = Cell::new().await;
+    let own = ready_checkpoint(&cell.store, cell.tenant(), SMALL).await;
+    let (_, workload) = started(&cell, from(snapshot(&own, "base"), &json!({}))).await;
+    let start = &workload["start"];
+    assert_eq!(start["kind"], "restore_snapshot_configured");
+    assert_eq!(start["template_ref"], "base");
+    assert!(start.get("registered").is_none(), "{start}");
+    assert!(start["application"].is_null(), "{start}");
+
+    let calls = Calls::default();
+    calls.watch(&cell, STORE, cell.store.clone(), |_| None);
+    let (request, workload) = started(&cell, from(startup("base"), &json!({}))).await;
+    assert_eq!(calls.take(), [""; 0]);
+    let start = &workload["start"];
+    assert_eq!(start["kind"], "restore_startup_local");
+    assert_eq!(start["template_ref"], "base");
+    assert!(start.get("source").is_none(), "{start}");
+    assert_eq!(request.constraints.cpu_template, None);
+}
+
+/// A checkpoint that every node refuses to take for want of room is a full cell, and no reason to
+/// boot what the caller asked to restore.
+#[tokio::test]
+async fn a_restore_no_node_has_room_for_is_a_full_cell_and_no_boot() {
+    let cell = Cell::new().await;
+    let owner = cell.tenant();
+    let version = register_template(&cell.store, owner, "python", 1).await;
+    prepare(&cell.store, owner, &version, SMALL).await;
+    cell.placer.push(Script::Fail {
+        attempts: vec![],
+        why: Reason::Unplaced(Unplaced::NoCapacity),
+    });
+    let body = from(startup(&format!("{owner}/python")), &json!({}));
+    let full = create(&cell, TENANT_TOKEN, body).await;
+    assert_eq!(
+        full.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        full.body
+    );
+    assert_eq!(full.body["code"], "capacity_unavailable");
+    assert_eq!(full.body["retryable"], true);
+    let requests = cell.placer.requests.lock();
+    let kinds: Vec<Value> = (requests.iter())
+        .map(|request| serde_json::from_slice::<Value>(&request.workload).unwrap())
+        .map(|workload| workload["start"]["kind"].clone())
+        .collect();
+    assert_eq!(kinds, ["restore_startup_registered"]);
+}
+
+/// A snapshot above the plan is refused before the quota is asked: with room for one sandbox, the
+/// restore after it has it.
+#[tokio::test]
+async fn a_snapshot_above_the_plan_takes_no_quota() {
+    let plan = "quota_mode = \"approx\"\nquota_limit = 1\nsandbox_vcpus_max = 4
+sandbox_mem_mib_max = 8192\n
+[redis]\nurl = \"redis://127.0.0.1:1\"\nkey_prefix = \"cp\"";
+    let cell = Cell::with(store_router(), plan).await;
+    let globex = cell.server.tenants()["globex"];
+    let large = Checkpoint {
+        n: 2,
+        vcpus: 5,
+        mem_mib: 1_024,
+        revision: 1,
+    };
+    let above = ready_checkpoint(&cell.store, globex, large).await;
+    let body = from(snapshot(&above, "base"), &json!({}));
+    let error = refused(&cell, OTHER_TOKEN, body, StatusCode::BAD_REQUEST).await;
+    let message = error["message"].as_str().unwrap();
+    assert!(
+        message.contains('4') && message.contains("8192"),
+        "{message}"
+    );
+    let small = ready_checkpoint(&cell.store, globex, SMALL).await;
+    let body = from(snapshot(&small, "base"), &json!({}));
+    let first = create(&cell, OTHER_TOKEN, body.clone()).await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.body);
+    let second = create(&cell, OTHER_TOKEN, body).await;
+    assert_eq!(second.status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+/// Each provider's client mounts are counted, whatever the order the request names them in.
+#[tokio::test]
+async fn a_create_with_volumes_asks_each_provider_for_its_mounts() {
+    let cell = Cell::new().await;
+    let volume = |name: &str, provider: &str, access: &str| {
+        json!({"name": name, "guest_path": format!("/{name}"), "snapshot_policy": "excluded",
+            "source": {"kind": "provider", "provider": provider, "volume": name,
+                "access": access}})
+    };
+    let mounts = json!([
+        volume("one", "nas-a", "read_only"),
+        volume("two", "nas-b", "exclusive"),
+        volume("three", "nas-a", "shared_write"),
+    ]);
+    let body = json!({"source": boot("base"), "mounts": mounts,
+        "live_fs": {"delivery": "nfs", "capture": "detach_on_pause"}});
+    let (request, workload) = started(&cell, body).await;
+    let carried: Vec<[&Value; 3]> = (workload["start"]["mounts"].as_array().unwrap().iter())
+        .map(|m| {
+            [
+                &m["guest_path"],
+                &m["source"]["provider"],
+                &m["source"]["access"],
+            ]
+        })
+        .collect();
+    assert_eq!(
+        json!(carried),
+        json!([
+            ["/one", "nas-a", "read_only"],
+            ["/two", "nas-b", "exclusive"],
+            ["/three", "nas-a", "shared_write"],
+        ])
+    );
+    let asked: Vec<(&str, u32)> = (request.constraints.mounts.iter())
+        .map(|mount| (mount.provider.as_str(), mount.count))
+        .collect();
+    assert_eq!(asked, [("nas-a", 2), ("nas-b", 1)]);
+}
+
+/// The versions prepared and those that are not: a boot takes the latest at the size asked, a
+/// restore the highest prepared, and a name with none prepared says which version to prepare.
+#[tokio::test]
+async fn a_name_nobody_prepared_boots_and_is_not_restored() {
+    let cell = Cell::new().await;
+    let owner = cell.tenant();
+    let name = format!("{owner}/python");
+    register_template(&cell.store, owner, "python", 1).await;
+    let latest = register_template(&cell.store, owner, "python", 2).await;
+    let body = from(startup(&name), &json!({}));
+    let error = refused(&cell, TENANT_TOKEN, body, StatusCode::CONFLICT).await;
+    assert_eq!(error["code"], "snapshot_not_ready");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains(&format!("{name}@2")), "{message}");
+
+    let (request, workload) = started(&cell, from(boot(&name), &json!({}))).await;
+    let version = &workload["start"]["registered"]["artifact_id"];
+    assert_eq!(version, latest.as_str());
+    let charged = |request: &PlaceRequest| [VCPU, MEMORY].map(|of| request.request.get(of));
+    assert_eq!(charged(&request), [2_000, 2_048 << 20]);
+    let sized = json!({"vcpus": 4, "mem_mib": 8_192});
+    let (request, _) = started(&cell, from(boot(&name), &sized)).await;
+    assert_eq!(charged(&request), [4_000, 8_192 << 20]);
+}
+
+/// A recording that is turned off asks nothing of the node, as one that is not named.
+#[tokio::test]
+async fn a_recording_turned_off_is_not_sent() {
+    let cell = Cell::new().await;
+    let mut body = from(boot("base"), &json!({}));
+    body["diagnostics"] = json!({"enabled": false, "period_secs": 5});
+    let (_, workload) = started(&cell, body.clone()).await;
+    assert!(workload["diagnostics"].is_null(), "{workload}");
+    for bound in [
+        json!({"enabled": true, "period_secs": 61}),
+        json!({"enabled": true, "top_n": 0}),
+    ] {
+        body["diagnostics"] = bound;
+        refused(&cell, TENANT_TOKEN, body.clone(), StatusCode::BAD_REQUEST).await;
+    }
+}
+
+/// A class with no rate of its own lets the caller name one.
+#[tokio::test]
+async fn a_rate_the_class_leaves_open_is_the_caller_s() {
+    let cell = Cell::new().await;
+    let mut body = from(boot("base"), &json!({}));
+    body["class"] = json!("best_effort");
+    body["limits"] = json!({"disk": {"operations_per_sec": 77}});
+    let (_, workload) = started(&cell, body).await;
+    assert_eq!(workload["class"], "best_effort");
+    assert_eq!(workload["limits"]["disk"]["operations_per_sec"], 77);
+    assert!(workload["limits"]["egress"].is_null(), "{workload}");
+}

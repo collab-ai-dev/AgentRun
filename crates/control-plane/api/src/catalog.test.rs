@@ -189,19 +189,16 @@ async fn a_restore_asks_for_the_highest_prepared_version_in_one_call() {
     let rig = rig();
     let path = format!("{LATEST}&kind=ready_snapshot");
     rig.scripted
-        .refuse(STORE, "GET", &path, 409, "snapshot_not_ready", false);
-    let none = rig.catalog.prepared(tenant(), &base()).await.unwrap_err();
-    let answer = none.public_answer(OperationKind::Create);
-    assert_eq!(
-        (answer.code, answer.retryable),
-        (PublicCode::SnapshotNotReady, false)
-    );
+        .refuse(STORE, "GET", &path, 404, "not_found", false);
+    let none = rig.catalog.prepared(tenant(), &base()).await.unwrap();
+    assert!(none.is_none(), "none is prepared, or there is no such name");
     rig.answers(&path, stored(3));
     for _ in 0..100 {
         assert_eq!(
             rig.catalog
                 .prepared(tenant(), &base())
                 .await
+                .unwrap()
                 .unwrap()
                 .version,
             3

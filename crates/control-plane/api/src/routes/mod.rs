@@ -198,6 +198,10 @@ where
 /// The internal error code of a public code; a code the internal enumeration lacks is
 /// `internal`.
 fn internal_code(code: PublicCode) -> InternalErrorCode {
+    // Said on an internal route of the stock its guest was to be: the one start a peer asks for.
+    if code == PublicCode::SandboxNotReady {
+        return InternalErrorCode::WarmNotReady;
+    }
     serde_json::from_value(serde_json::Value::String(code.as_str().to_owned()))
         .unwrap_or(InternalErrorCode::Internal)
 }

@@ -16,12 +16,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_domain::RegisteredPin;
-use agentrun_error::PublicCode;
+use agentrun_error::{OperationKind, PublicCode};
 use agentrun_identity::{TemplateName, TenantId};
 use agentrun_internal_api::feed::FeedMark;
-use agentrun_internal_api::models::{
-    InternalArtifactRecord, InternalErrorCode, StoreTemplateRecord,
-};
+use agentrun_internal_api::models::{InternalArtifactRecord, StoreTemplateRecord};
 use agentrun_internal_api::path::InternalPath;
 use agentrun_singleflight::FlightGroup;
 use ahash::AHashMap;
@@ -203,13 +201,19 @@ impl Catalog {
         self.version(reader, pin.name(), wanted).await
     }
 
-    /// The highest version of `name` with a ready startup checkpoint that `reader` may read.
+    /// The highest version of `name` with a ready startup checkpoint that `reader` may read. None
+    /// says that there is no such version, or no such name: the store does not tell them apart.
     pub async fn prepared(
         &self,
         reader: TenantId,
         name: &TemplateName,
-    ) -> Result<Arc<StoreTemplateRecord>> {
-        self.version(reader, name, Wanted::Ready).await
+    ) -> Result<Option<Arc<StoreTemplateRecord>>> {
+        match self.version(reader, name, Wanted::Ready).await {
+            Err(error) if error.public_code(OperationKind::Create) == PublicCode::NotFound => {
+                Ok(None)
+            }
+            found => found.map(Some),
+        }
     }
 
     async fn version(
@@ -355,11 +359,6 @@ impl Catalog {
         snapshots.0 += 1;
         snapshots.1.retain(|(_, kept)| kept != id);
     }
-}
-
-/// Whether `error` says that the template has no ready startup checkpoint.
-pub fn is_unprepared(error: &ApiError) -> bool {
-    error.peer_code() == Some(InternalErrorCode::SnapshotNotReady)
 }
 
 #[cfg(test)]

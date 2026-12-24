@@ -266,8 +266,9 @@ is armed.
 
 ## Take
 
-A take is the first step of a create when the scheduler finds idle stock of the warm key. It runs
-on the stock's node:
+A take is the first step of a create when the scheduler finds idle stock of the warm key. A node
+that states no room at a provider whose volumes the create names is not asked. A take runs on the
+stock's node:
 
 | Step | Action | On failure |
 |---|---|---|

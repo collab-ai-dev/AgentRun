@@ -140,6 +140,8 @@ pub(crate) struct TakePlan {
     /// Whether taking running stock runs the synchronous `after_restore` hook: it was restored
     /// from a startup checkpoint. Taking frozen stock always does, for the take restores it.
     restored: bool,
+    /// The nodes that say they have no room for its volumes: each would refuse the take.
+    full: Vec<NodeKey>,
     /// What that hook may add to a take.
     hook: Duration,
     /// Whether the take restarts the application.
@@ -1073,13 +1075,16 @@ impl CreateBoundary {
                 continue;
             };
             truncated |= answer.truncated;
-            sandboxes.extend(answer.sandboxes.into_iter().map(|listed| {
-                internal::WarmStockListed {
-                    sandbox_id: listed.sandbox_id,
-                    node: node.clone(),
-                    ready_age_secs: listed.ready_age_secs,
-                    held_for_offer: listed.held_for_offer,
-                }
+            // An ID is the node's word: another tenant's is no stock of this one's.
+            let own = answer.sandboxes.into_iter().filter(|listed| {
+                SandboxId::parse(&listed.sandbox_id)
+                    .is_ok_and(|sandbox| sandbox.tenant() == caller.tenant)
+            });
+            sandboxes.extend(own.map(|listed| internal::WarmStockListed {
+                sandbox_id: listed.sandbox_id,
+                node: node.clone(),
+                ready_age_secs: listed.ready_age_secs,
+                held_for_offer: listed.held_for_offer,
             }));
         }
         truncated |= sandboxes.len() > LISTED_MAX;
@@ -1231,9 +1236,21 @@ impl CreateBoundary {
             toolkit_mounts,
             export_path,
         };
+        let volumes = agentrun_scheduling::PlacementConstraints {
+            mounts: start.needs.mounts.clone(),
+            ..Default::default()
+        };
+        let full = match volumes.mounts.is_empty() {
+            true => Vec::new(),
+            false => (self.placer.node_facts().iter())
+                .filter(|node| !node.mounts_have_room(&volumes))
+                .map(|node| node.key.clone())
+                .collect(),
+        };
         Some(TakePlan {
             keys,
             take,
+            full,
             restored,
             hook: hook_time(application_of(&start.start)),
             restart: request.restart_application == Some(true),
@@ -1268,7 +1285,7 @@ impl CreateBoundary {
             (&keys.frozen, share(plan.hook)),
         ]
         .into_iter()
-        .filter_map(|(text, deadline)| Tier::of(caller.tenant, text, deadline))
+        .filter_map(|(text, deadline)| Tier::of(caller.tenant, text, deadline, plan.full.clone()))
         .collect();
         let view = self.nodes.view();
         let mut asks = 0;
@@ -1488,7 +1505,7 @@ pub fn stock_carries(mounts: Option<&[public::MountDeclaration]>) -> bool {
 struct Tier<'a> {
     text: &'a str,
     key: StockKey,
-    /// The nodes asked for it.
+    /// The nodes asked for it, and those not worth asking.
     asked: Vec<NodeKey>,
     /// What the nodes reported of it when it was first reserved.
     reported: Option<u64>,
@@ -1497,11 +1514,16 @@ struct Tier<'a> {
 }
 
 impl<'a> Tier<'a> {
-    fn of(tenant: TenantId, text: &'a str, deadline: tokio::time::Instant) -> Option<Self> {
+    fn of(
+        tenant: TenantId,
+        text: &'a str,
+        deadline: tokio::time::Instant,
+        passed: Vec<NodeKey>,
+    ) -> Option<Self> {
         Some(Tier {
             text,
             key: stock_key(tenant, text)?,
-            asked: Vec::new(),
+            asked: passed,
             reported: None,
             deadline,
         })
