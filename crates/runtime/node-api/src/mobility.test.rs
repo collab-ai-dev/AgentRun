@@ -203,3 +203,25 @@ fn a_round_is_fetched_from_its_holders_that_state_a_peer_endpoint_within_20_s() 
     request.memory_chain = "chain".into();
     assert!(super::prefetch_of(&request, artifact, 1_000).is_err());
 }
+
+/// The replica period has one schema, which every field that carries one names.
+#[test]
+fn the_shortest_replica_period_is_the_contract_s() {
+    let taken = |secs: u64| {
+        agentrun_internal_api::validate::validate("ReplicaPeriodSecs", &json!(secs))
+            .unwrap()
+            .is_ok()
+    };
+    assert!(taken(super::MIN_REPLICA_PERIOD_SECS));
+    assert!(!taken(super::MIN_REPLICA_PERIOD_SECS - 1));
+    let contract = include_str!("../../../../specs/openapi/internal.yaml");
+    let fields: Vec<&str> = contract
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("replica_period_secs:"))
+        .collect();
+    assert!(fields.len() > 5, "{fields:?}");
+    for field in fields {
+        assert!(field.contains("/ReplicaPeriodSecs\""), "{field}");
+    }
+}
