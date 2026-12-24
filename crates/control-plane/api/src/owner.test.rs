@@ -16,6 +16,7 @@ use crate::testkit::{Scripted, error_body, node_record, read_at, record};
 
 /// The time of the tests, in Unix milliseconds.
 const NOW_MS: u64 = 1_800_000_000_000;
+const PATIENCE: Duration = Duration::from_secs(5);
 const STORE: &str = "http://store";
 const SNAPSHOT: &str = "/internal/v1/nodes/snapshot";
 const WATCH: &str = "/internal/v1/nodes/watch?after=1&limit=256";
@@ -161,7 +162,12 @@ async fn another_tenant_s_sandbox_is_absent() {
     let f = fixture(true);
     let other = TenantId::parse("tenant02").unwrap();
     assert_eq!(
-        code(f.owner.resolve(other, sandbox()).await.unwrap_err()),
+        code(
+            f.owner
+                .resolve(other, sandbox(), PATIENCE)
+                .await
+                .unwrap_err()
+        ),
         PublicCode::NotFound
     );
 }
@@ -170,7 +176,12 @@ async fn another_tenant_s_sandbox_is_absent() {
 async fn no_node_table_is_owner_unavailable() {
     let f = fixture(false);
     assert_eq!(
-        code(f.owner.resolve(tenant(), sandbox()).await.unwrap_err()),
+        code(
+            f.owner
+                .resolve(tenant(), sandbox(), PATIENCE)
+                .await
+                .unwrap_err()
+        ),
         PublicCode::OwnerUnavailable
     );
 }
@@ -179,7 +190,11 @@ async fn no_node_table_is_owner_unavailable() {
 async fn the_tag_node_holds_the_run_and_it_is_published() {
     let f = fixture(true);
     holds(&f, A, "nodea", 1);
-    let Resolved::Node { node, record } = f.owner.resolve(tenant(), sandbox()).await.unwrap()
+    let Resolved::Node { node, record } = f
+        .owner
+        .resolve(tenant(), sandbox(), PATIENCE)
+        .await
+        .unwrap()
     else {
         panic!("not a node");
     };
@@ -195,7 +210,10 @@ async fn the_tag_node_holds_the_run_and_it_is_published() {
         "no anchor read"
     );
     // The next resolution proves the hint at its node.
-    f.owner.resolve(tenant(), sandbox()).await.unwrap();
+    f.owner
+        .resolve(tenant(), sandbox(), PATIENCE)
+        .await
+        .unwrap();
     assert_eq!(f.scripted.count(A, "GET", &read_path()), 2);
 }
 
@@ -207,7 +225,12 @@ async fn not_held_and_no_anchor_is_not_found() {
     f.scripted
         .answer(STORE, "GET", &anchor_path(), 404, error_body("not_found"));
     assert_eq!(
-        code(f.owner.resolve(tenant(), sandbox()).await.unwrap_err()),
+        code(
+            f.owner
+                .resolve(tenant(), sandbox(), PATIENCE)
+                .await
+                .unwrap_err()
+        ),
         PublicCode::NotFound
     );
 }
@@ -218,7 +241,12 @@ async fn an_unavailable_tag_node_and_no_anchor_is_owner_unavailable() {
     f.scripted
         .answer(STORE, "GET", &anchor_path(), 404, error_body("not_found"));
     assert_eq!(
-        code(f.owner.resolve(tenant(), sandbox()).await.unwrap_err()),
+        code(
+            f.owner
+                .resolve(tenant(), sandbox(), PATIENCE)
+                .await
+                .unwrap_err()
+        ),
         PublicCode::OwnerUnavailable
     );
 }
@@ -241,7 +269,12 @@ async fn the_ended_row_is_gone_and_reads_no_anchor() {
         serde_json::to_value(ended).unwrap(),
     );
     assert_eq!(
-        code(f.owner.resolve(tenant(), sandbox()).await.unwrap_err()),
+        code(
+            f.owner
+                .resolve(tenant(), sandbox(), PATIENCE)
+                .await
+                .unwrap_err()
+        ),
         PublicCode::Gone
     );
     assert_eq!(f.scripted.count(STORE, "GET", &anchor_path()), 0);
@@ -254,7 +287,12 @@ async fn a_record_of_another_owner_is_not_held() {
     f.scripted
         .answer(STORE, "GET", &anchor_path(), 404, error_body("not_found"));
     assert_eq!(
-        code(f.owner.resolve(tenant(), sandbox()).await.unwrap_err()),
+        code(
+            f.owner
+                .resolve(tenant(), sandbox(), PATIENCE)
+                .await
+                .unwrap_err()
+        ),
         PublicCode::NotFound
     );
 }
@@ -272,7 +310,12 @@ async fn the_anchor_decides_after_the_tag_node() {
     f.scripted
         .answer(STORE, "GET", &anchor_path(), 200, deleted);
     assert_eq!(
-        code(f.owner.resolve(tenant(), sandbox()).await.unwrap_err()),
+        code(
+            f.owner
+                .resolve(tenant(), sandbox(), PATIENCE)
+                .await
+                .unwrap_err()
+        ),
         PublicCode::Gone
     );
 
@@ -285,7 +328,12 @@ async fn the_anchor_decides_after_the_tag_node() {
     });
     f.scripted
         .answer(STORE, "GET", &anchor_path(), 200, archived);
-    let Resolved::Archived(anchor) = f.owner.resolve(tenant(), sandbox()).await.unwrap() else {
+    let Resolved::Archived(anchor) = f
+        .owner
+        .resolve(tenant(), sandbox(), PATIENCE)
+        .await
+        .unwrap()
+    else {
         panic!("not archived");
     };
     assert_eq!(anchor.artifact_id, ARTIFACT);
@@ -305,7 +353,12 @@ async fn the_anchor_decides_after_the_tag_node() {
     f.scripted
         .answer(STORE, "GET", &anchor_path(), 200, pending);
     assert_eq!(
-        code(f.owner.resolve(tenant(), sandbox()).await.unwrap_err()),
+        code(
+            f.owner
+                .resolve(tenant(), sandbox(), PATIENCE)
+                .await
+                .unwrap_err()
+        ),
         PublicCode::Restoring
     );
 
@@ -316,11 +369,21 @@ async fn the_anchor_decides_after_the_tag_node() {
     });
     f.scripted.answer(STORE, "GET", &anchor_path(), 200, moved);
     assert_eq!(
-        code(f.owner.resolve(tenant(), sandbox()).await.unwrap_err()),
+        code(
+            f.owner
+                .resolve(tenant(), sandbox(), PATIENCE)
+                .await
+                .unwrap_err()
+        ),
         PublicCode::OwnerUnavailable
     );
     holds(&f, B, "nodeb", 2);
-    let Resolved::Node { node, .. } = f.owner.resolve(tenant(), sandbox()).await.unwrap() else {
+    let Resolved::Node { node, .. } = f
+        .owner
+        .resolve(tenant(), sandbox(), PATIENCE)
+        .await
+        .unwrap()
+    else {
         panic!("not a node");
     };
     assert_eq!(
@@ -353,7 +416,12 @@ async fn a_hint_the_owner_does_not_hold_is_dropped() {
     f.scripted
         .answer(B, "GET", &read_path(), 404, error_body("not_found"));
     holds(&f, A, "nodea", 1);
-    let Resolved::Node { node, .. } = f.owner.resolve(tenant(), sandbox()).await.unwrap() else {
+    let Resolved::Node { node, .. } = f
+        .owner
+        .resolve(tenant(), sandbox(), PATIENCE)
+        .await
+        .unwrap()
+    else {
         panic!("not a node");
     };
     assert_eq!(node.node_id.as_str(), "nodea");
@@ -372,7 +440,10 @@ async fn concurrent_questions_of_one_sandbox_make_one_call() {
     for _ in 0..8 {
         let f = Arc::clone(&f);
         tasks.push(tokio::spawn(async move {
-            f.owner.resolve(tenant(), sandbox()).await.is_err()
+            f.owner
+                .resolve(tenant(), sandbox(), PATIENCE)
+                .await
+                .is_err()
         }));
     }
     for task in tasks {
@@ -397,14 +468,14 @@ async fn a_tag_no_node_bears_is_absent_and_the_store_is_asked_once_a_second() {
     let anchor = no_anchor(&f, &id);
     for _ in 0..100 {
         assert_eq!(
-            code(f.owner.resolve(tenant(), id).await.unwrap_err()),
+            code(f.owner.resolve(tenant(), id, PATIENCE).await.unwrap_err()),
             PublicCode::NotFound
         );
     }
     assert_eq!(f.scripted.count(STORE, "GET", &anchor), 1);
     assert_eq!(f.scripted.count(STORE, "GET", SNAPSHOT), 0);
     f.clock.advance_ms(1_000);
-    f.owner.resolve(tenant(), id).await.unwrap_err();
+    f.owner.resolve(tenant(), id, PATIENCE).await.unwrap_err();
     assert_eq!(f.scripted.count(STORE, "GET", &anchor), 2);
 }
 
@@ -418,7 +489,7 @@ async fn an_id_younger_than_the_table_is_never_answered_absent() {
     let id = SandboxId::from_uuid(tenant(), uuid, "node0009".parse().unwrap());
     let anchor = no_anchor(&f, &id);
     assert_eq!(
-        code(f.owner.resolve(tenant(), id).await.unwrap_err()),
+        code(f.owner.resolve(tenant(), id, PATIENCE).await.unwrap_err()),
         PublicCode::OwnerUnavailable
     );
     assert_eq!(f.scripted.count(STORE, "GET", &anchor), 0);
@@ -435,7 +506,7 @@ async fn a_registered_node_this_replica_does_not_admit_is_unavailable_and_never_
     let id = SandboxId::parse("ar1-tenant01-0000000000000000000000001-node0002").unwrap();
     let anchor = no_anchor(&f, &id);
     assert_eq!(
-        code(f.owner.resolve(tenant(), id).await.unwrap_err()),
+        code(f.owner.resolve(tenant(), id, PATIENCE).await.unwrap_err()),
         PublicCode::OwnerUnavailable
     );
     let read = format!("/internal/v1/sandboxes/{id}?tenant_id=tenant01");
@@ -450,7 +521,7 @@ async fn a_registered_node_this_replica_does_not_admit_is_unavailable_and_never_
     });
     f.scripted.answer(STORE, "GET", &anchor, 200, archived);
     assert!(matches!(
-        f.owner.resolve(tenant(), id).await.unwrap(),
+        f.owner.resolve(tenant(), id, PATIENCE).await.unwrap(),
         Resolved::Archived(_)
     ));
 }
@@ -499,4 +570,94 @@ async fn a_refresh_sees_what_registered_after_the_read_in_flight_began() {
     // The callers share the one read that follows.
     assert_eq!(f.scripted.count(STORE, "GET", SNAPSHOT), 1);
     assert_eq!(f.scripted.count(STORE, "GET", WATCH), 1);
+}
+
+fn instance(n: u128) -> agentrun_identity::Uuid {
+    agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(n))
+}
+
+/// An answer of node A as its incarnation `n`.
+fn answers_as(f: &Fixture, n: u128, ended: bool) {
+    let mut row = record(ID, "nodea", instance(n));
+    if ended {
+        row.state = NodeSandboxLifecycle::TerminalLocal;
+        row.ended_here = Some(true);
+    }
+    let body = serde_json::to_value(row).unwrap();
+    f.scripted.answer(A, "GET", &read_path(), 200, body);
+}
+
+#[tokio::test]
+async fn a_node_that_answers_as_a_later_incarnation_shows_that_the_table_is_behind() {
+    let f = fixture(true);
+    no_anchor(&f, &sandbox());
+    answers_as(&f, 9, false);
+    let error = f.owner.resolve(tenant(), sandbox(), PATIENCE).await;
+    assert_eq!(code(error.unwrap_err()), PublicCode::OwnerUnavailable);
+}
+
+#[tokio::test]
+async fn an_earlier_incarnation_s_record_is_not_held_and_its_end_is_an_end() {
+    let f = fixture(true);
+    no_anchor(&f, &sandbox());
+    answers_as(&f, 0, false);
+    let error = f.owner.resolve(tenant(), sandbox(), PATIENCE).await;
+    assert_eq!(code(error.unwrap_err()), PublicCode::NotFound);
+    // An ended row states the node's present incarnation, which the table may not know.
+    for n in [0, 1, 9] {
+        answers_as(&f, n, true);
+        let error = f.owner.resolve(tenant(), sandbox(), PATIENCE).await;
+        assert_eq!(code(error.unwrap_err()), PublicCode::Gone, "{n}");
+    }
+}
+
+#[tokio::test]
+async fn the_word_of_the_anchor_s_owner_is_a_proof_and_its_silence_is_none() {
+    let f = fixture(true);
+    f.scripted
+        .answer(A, "GET", &read_path(), 404, error_body("not_found"));
+    let settled = json!({
+        "state": "active", "sandbox_id": ID, "tenant_id": "tenant01", "tenancy": "2",
+        "owner": {"node_id": "nodeb", "instance_uid": instance(2)},
+        "restore_spec": restore_spec(), "pending": null, "expires_at": 0, "updated_at": 5,
+    });
+    f.scripted
+        .answer(STORE, "GET", &anchor_path(), 200, settled.clone());
+    let error = f.owner.resolve(tenant(), sandbox(), PATIENCE).await;
+    assert_eq!(code(error.unwrap_err()), PublicCode::OwnerUnavailable);
+    f.scripted
+        .answer(B, "GET", &read_path(), 404, error_body("not_found"));
+    let error = f.owner.resolve(tenant(), sandbox(), PATIENCE).await;
+    assert_eq!(code(error.unwrap_err()), PublicCode::NotFound);
+
+    // A verb found node A without the run, and it was restored there before the anchor was read:
+    // the earlier word proves nothing.
+    let mut here = settled;
+    here["owner"] = json!({"node_id": "nodea", "instance_uid": instance(1)});
+    f.scripted.answer(STORE, "GET", &anchor_path(), 200, here);
+    holds(&f, A, "nodea", 1);
+    let disowned = Some(Tried::Disowned(instance(1)));
+    let resolved = f.owner.past_hints(sandbox(), disowned).await;
+    assert!(matches!(resolved.unwrap(), Resolved::Node { .. }));
+    // One that did not answer the verb is not waited for again.
+    let asked = f.scripted.count(A, "GET", &read_path());
+    let unreached = Some(Tried::Unreached(instance(1)));
+    let error = f.owner.past_hints(sandbox(), unreached).await;
+    assert_eq!(code(error.unwrap_err()), PublicCode::OwnerUnavailable);
+    assert_eq!(f.scripted.count(A, "GET", &read_path()), asked);
+}
+
+#[tokio::test]
+async fn a_hinted_node_may_be_slower_than_a_guess() {
+    let f = fixture(true);
+    holds(&f, A, "nodea", 1);
+    f.owner
+        .resolve(tenant(), sandbox(), PATIENCE)
+        .await
+        .unwrap();
+    tokio::time::pause();
+    // Longer than the question to a tag node waits.
+    f.scripted.delay(Duration::from_millis(300));
+    let resolved = f.owner.resolve(tenant(), sandbox(), PATIENCE).await;
+    assert!(matches!(resolved.unwrap(), Resolved::Node { .. }));
 }

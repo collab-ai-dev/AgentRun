@@ -32,12 +32,13 @@ use crate::error::{ApiError, Result};
 pub use crate::list::ListQuery;
 use crate::list::Lister;
 use crate::nodes::{self, NodeAnswer, NodeClient, NodeEntry, NodeTable};
-use crate::owner::{OwnerResolution, Resolved};
+use crate::owner::{OwnerResolution, Resolved, Tried};
 use crate::policy::{PolicyHolder, TenantCaller};
 use crate::quota::{Charge, QuotaGate};
 use crate::store::{StoreClient, encode};
 use crate::targets::{self, Memory, Restore, Room};
 use crate::tickets::TicketIssue;
+use crate::transport::PeerReply;
 
 /// A native operation's answer.
 #[derive(Clone, Debug)]
@@ -106,6 +107,20 @@ type OwnerAnswer<T> = (
     Arc<internal::NodeSandboxRecord>,
     NodeAnswer<T>,
 );
+
+/// How long a hinted node has to prove itself to the data plane, whose own wait is two seconds.
+const DATA_PLANE_PATIENCE: Duration = Duration::from_secs(1);
+
+/// The node that runs a sandbox, with the record it answered.
+type Owned = (Arc<NodeEntry>, Arc<internal::NodeSandboxRecord>);
+
+/// What a verb for the owner came to.
+enum Sent {
+    /// The node did it, and answered this.
+    Node(Arc<NodeEntry>, PeerReply),
+    /// No node runs the sandbox: it is archived.
+    Archived(Arc<internal::ArchivedAnchor>),
+}
 
 /// One verb to an owner node.
 #[derive(Clone, Debug)]
@@ -476,20 +491,9 @@ impl ApiService {
         self.create.create(caller, request).await
     }
 
-    async fn owner_node(
-        &self,
-        caller: &TenantCaller,
-        sandbox: SandboxId,
-    ) -> Result<(Arc<NodeEntry>, Arc<internal::NodeSandboxRecord>)> {
-        match self.owner.resolve(caller.tenant, sandbox).await? {
-            Resolved::Node { node, record } => Ok((node, record)),
-            Resolved::Archived(_) => Err(explicit_resume()),
-        }
-    }
-
     /// Reads a sandbox's record: the owner's, with its data plane, or the archived one.
     pub async fn get(&self, caller: &TenantCaller, sandbox: SandboxId) -> Result<public::Sandbox> {
-        match self.owner.resolve(caller.tenant, sandbox).await? {
+        match self.locate(caller, sandbox).await? {
             Resolved::Node { node, record } => {
                 convert::record(&record, Some(&node.data_plane_address))
             }
@@ -497,30 +501,89 @@ impl ApiService {
         }
     }
 
-    /// Sends a verb to the owner node, its body built from the owner's record; a node that says it
-    /// does not hold the sandbox makes the resolver read the tag node and the anchor once more,
-    /// and the second answer stands.
+    /// Where a sandbox of the caller's is, with the record its owner answered.
+    async fn locate(&self, caller: &TenantCaller, sandbox: SandboxId) -> Result<Resolved> {
+        self.owner
+            .resolve(caller.tenant, sandbox, nodes::FAST)
+            .await
+    }
+
+    /// The node that runs a sandbox of the caller's, with the record it answered.
+    async fn owner_node(&self, caller: &TenantCaller, sandbox: SandboxId) -> Result<Owned> {
+        match self.locate(caller, sandbox).await? {
+            Resolved::Node { node, record } => Ok((node, record)),
+            Resolved::Archived(_) => Err(explicit_resume()),
+        }
+    }
+
+    /// Sends a verb whose body needs nothing of the owner's record. The node a hint names gets it
+    /// at once, and judges whether it holds the run. Only a node that disowns the run, or that
+    /// received nothing, lets the verb go to another one, past the hints and once: so no two
+    /// nodes run it, and the second answer stands.
+    async fn send_owner(
+        &self,
+        caller: &TenantCaller,
+        sandbox: SandboxId,
+        call: OwnerCall<'_>,
+        body: Option<Vec<u8>>,
+    ) -> Result<Sent> {
+        let send = async |node: &NodeEntry| {
+            let (method, body) = (call.method.clone(), body.clone());
+            let reply = self
+                .client
+                .send(node, method, call.path, body, call.deadline)
+                .await?;
+            if reply.status.is_success() {
+                Ok(reply)
+            } else {
+                Err(crate::store::refusal_of(node.peer(), &reply))
+            }
+        };
+        let mut tried = None;
+        if let Some(hinted) = self.owner.hinted(caller.tenant, &sandbox).await? {
+            match send(&hinted.node).await {
+                Ok(reply) => {
+                    self.owner.held(&hinted);
+                    return Ok(Sent::Node(hinted.node, reply));
+                }
+                Err(error) => tried = Some(self.owner.refused(&sandbox, hinted, error)?),
+            }
+        }
+        match self.owner.past_hints(sandbox, tried).await? {
+            Resolved::Node { node, .. } => {
+                let reply = send(&node).await?;
+                Ok(Sent::Node(node, reply))
+            }
+            Resolved::Archived(anchor) => Ok(Sent::Archived(anchor)),
+        }
+    }
+
+    /// [`Self::send_owner`] of a verb that only a node can do, its answer decoded.
     async fn on_owner<T: Validated + DeserializeOwned>(
         &self,
         caller: &TenantCaller,
         sandbox: SandboxId,
         call: OwnerCall<'_>,
-        body: impl Fn(&internal::NodeSandboxRecord) -> Result<Option<Vec<u8>>> + Send + Sync,
+        body: Option<Vec<u8>>,
     ) -> Result<(Arc<NodeEntry>, NodeAnswer<T>)> {
-        self.on_owner_record(caller, sandbox, call, body)
-            .await
-            .map(|(node, _, answer)| (node, answer))
+        match self.send_owner(caller, sandbox, call, body).await? {
+            Sent::Node(node, reply) => {
+                let answer = nodes::answer_of(&node, &reply)?;
+                Ok((node, answer))
+            }
+            Sent::Archived(_) => Err(explicit_resume()),
+        }
     }
 
-    /// [`Self::on_owner`], with the owner's record the answering call's body was built from.
+    /// Sends a verb whose body is built from the owner's record, which is read first. A node that
+    /// disowns the run between the two is not asked again, and the second answer stands.
     async fn on_owner_record<T: Validated + DeserializeOwned>(
         &self,
-        caller: &TenantCaller,
         sandbox: SandboxId,
+        (node, record): Owned,
         call: OwnerCall<'_>,
         body: impl Fn(&internal::NodeSandboxRecord) -> Result<Option<Vec<u8>>> + Send + Sync,
     ) -> Result<OwnerAnswer<T>> {
-        let (node, record) = self.owner_node(caller, sandbox).await?;
         let first = self
             .client
             .verb::<T>(
@@ -536,7 +599,12 @@ impl ApiService {
                 if let Some(entry) = crate::owner::entry_of(&node, &record) {
                     self.owner.forget(&sandbox, entry.version);
                 }
-                let (node, record) = self.owner_node(caller, sandbox).await?;
+                let tried = Tried::Disowned(node.instance);
+                let Resolved::Node { node, record } =
+                    self.owner.past_hints(sandbox, Some(tried)).await?
+                else {
+                    return Err(explicit_resume());
+                };
                 let answer = self
                     .client
                     .verb::<T>(&node, call.method, call.path, body(&record)?, call.deadline)
@@ -568,7 +636,7 @@ impl ApiService {
                     path: &path,
                     deadline,
                 },
-                |_| Ok(Some(bytes.clone())),
+                Some(bytes),
             )
             .await?;
         self.owner.publish(&node, &answer.body);
@@ -599,32 +667,40 @@ impl ApiService {
             key,
         )?;
         let path = InternalPath::new("/internal/v1/sandboxes").segment(sandbox);
-        let (node, answer) = self
-            .on_owner::<internal::NodeSandboxRecord>(
-                caller,
-                sandbox,
-                OwnerCall {
-                    method: Method::PATCH,
-                    path: &path,
-                    deadline: nodes::FAST,
-                },
-                |record| {
-                    let lifecycle = match &request.lifecycle {
-                        Some(asked) => Some(merge_lifecycle(&record.effective_lifecycle, asked)?),
-                        None => None,
-                    };
-                    encode(
-                        "patch",
-                        &internal::NodeSandboxPatchRequest {
-                            mutation: mutation.clone(),
-                            labels: request.labels.clone(),
-                            effective_lifecycle: lifecycle,
-                        },
-                    )
-                    .map(Some)
+        let call = OwnerCall {
+            method: Method::PATCH,
+            path: &path,
+            deadline: nodes::FAST,
+        };
+        let body = |lifecycle| {
+            encode(
+                "patch",
+                &internal::NodeSandboxPatchRequest {
+                    mutation: mutation.clone(),
+                    labels: request.labels.clone(),
+                    effective_lifecycle: lifecycle,
                 },
             )
-            .await?;
+            .map(Some)
+        };
+        let (node, answer) = match &request.lifecycle {
+            None => {
+                self.on_owner::<internal::NodeSandboxRecord>(caller, sandbox, call, body(None)?)
+                    .await?
+            }
+            Some(asked) => {
+                let owner = self.owner_node(caller, sandbox).await?;
+                let (node, _, answer) = self
+                    .on_owner_record::<internal::NodeSandboxRecord>(
+                        sandbox,
+                        owner,
+                        call,
+                        |record| body(Some(merge_lifecycle(&record.effective_lifecycle, asked)?)),
+                    )
+                    .await?;
+                (node, answer)
+            }
+        };
         Ok(Reply {
             status: StatusCode::OK,
             body: convert::record(&answer.body, Some(&node.data_plane_address))?,
@@ -659,16 +735,27 @@ impl ApiService {
         let path = InternalPath::new("/internal/v1/sandboxes")
             .segment(sandbox)
             .verb("kill");
-        let resolved = self.owner.resolve(caller.tenant, sandbox).await;
-        let node = match resolved {
-            Ok(Resolved::Archived(anchor)) => {
+        let call = || OwnerCall {
+            method: Method::POST,
+            path: &path,
+            deadline: nodes::VM_WORK,
+        };
+        let sent = self
+            .send_owner(caller, sandbox, call(), Some(body.clone()))
+            .await;
+        let (node, answer) = match sent {
+            Ok(Sent::Archived(anchor)) => {
                 let reply = self.delete_archived(&anchor, operation).await?;
                 if !reply.replayed {
                     self.quota.ended(sandbox, &caller.policy);
                 }
                 return Ok(reply);
             }
-            Ok(Resolved::Node { node, .. }) => node,
+            Ok(Sent::Node(node, reply)) => {
+                let answer: NodeAnswer<internal::NodeSandboxRecord> =
+                    nodes::answer_of(&node, &reply)?;
+                (node, answer)
+            }
             Err(error)
                 if error.public_code(agentrun_error::OperationKind::Other) == PublicCode::Gone =>
             {
@@ -676,20 +763,15 @@ impl ApiService {
                 let Some(node) = self.nodes.view().by_tag(&sandbox.tag()).cloned() else {
                     return Err(error);
                 };
-                node
+                let call = call();
+                let answer = self
+                    .client
+                    .verb(&node, call.method, call.path, Some(body), call.deadline)
+                    .await?;
+                (node, answer)
             }
             Err(error) => return Err(error),
         };
-        let answer = self
-            .client
-            .verb::<internal::NodeSandboxRecord>(
-                &node,
-                Method::POST,
-                &path,
-                Some(body),
-                nodes::VM_WORK,
-            )
-            .await?;
         let mut record = answer.body;
         // The final record of a kill: the run ended.
         if record.state == internal::NodeSandboxLifecycle::TerminalLocal {
@@ -840,17 +922,15 @@ impl ApiService {
             .segment(sandbox)
             .verb("pause");
         let deadline = nodes::pause_deadline(request.hook_timeout_ms);
-        let (node, reply) = {
-            let (node, _) = self.owner_node(caller, sandbox).await?;
-            let reply = self
-                .client
-                .send(&node, Method::POST, &path, Some(body), deadline)
-                .await?;
-            (node, reply)
+        let call = OwnerCall {
+            method: Method::POST,
+            path: &path,
+            deadline,
         };
-        if !reply.status.is_success() {
-            return Err(crate::store::refusal_of(node.peer(), &reply));
-        }
+        let Sent::Node(node, reply) = self.send_owner(caller, sandbox, call, Some(body)).await?
+        else {
+            return Err(explicit_resume());
+        };
         let replayed = nodes::replayed(&reply) || store_replayed;
         if reply.status == StatusCode::ACCEPTED {
             let accepted: internal::NodeOperationAccepted =
@@ -946,18 +1026,21 @@ impl ApiService {
         } else {
             nodes::VM_WORK
         };
-        if let Resolved::Archived(anchor) = self.owner.resolve(caller.tenant, sandbox).await? {
-            return self
-                .resume_archived(caller, sandbox, &anchor, &request, &body)
-                .await;
-        }
+        let owner = match self.locate(caller, sandbox).await? {
+            Resolved::Node { node, record } => (node, record),
+            Resolved::Archived(anchor) => {
+                return self
+                    .resume_archived(caller, sandbox, &anchor, &request, &body)
+                    .await;
+            }
+        };
         let path = InternalPath::new("/internal/v1/sandboxes")
             .segment(sandbox)
             .verb("resume");
         let (node, before, answer) = self
             .on_owner_record::<internal::NodeResumeReady>(
-                caller,
                 sandbox,
+                owner,
                 OwnerCall {
                     method: Method::POST,
                     path: &path,
@@ -1038,10 +1121,11 @@ impl ApiService {
         let path = InternalPath::new("/internal/v1/sandboxes")
             .segment(sandbox)
             .verb("resize");
-        let (node, answer) = self
-            .on_owner::<internal::NodeSandboxRecord>(
-                caller,
+        let owner = self.owner_node(caller, sandbox).await?;
+        let (node, _, answer) = self
+            .on_owner_record::<internal::NodeSandboxRecord>(
                 sandbox,
+                owner,
                 OwnerCall {
                     method: Method::POST,
                     path: &path,
@@ -1322,10 +1406,11 @@ impl ApiService {
         let path = InternalPath::new("/internal/v1/sandboxes")
             .segment(sandbox)
             .verb("rollback");
+        let owner = self.owner_node(caller, sandbox).await?;
         let (node, before, answer) = self
             .on_owner_record::<internal::NodeResumeReady>(
-                caller,
                 sandbox,
+                owner,
                 OwnerCall {
                     method: Method::POST,
                     path: &path,
@@ -1557,7 +1642,7 @@ impl ApiService {
                     if let Err(error) = self.anchor_write(sandbox, &confirm).await {
                         tracing::warn!(%sandbox, error = %error, "an archived resume's confirm was not written; the settler confirms it");
                     }
-                    let record = match self.owner.resolve(caller.tenant, sandbox).await? {
+                    let record = match self.locate(caller, sandbox).await? {
                         Resolved::Node { record, .. } => record,
                         Resolved::Archived(_) => {
                             return Err(ApiError::refused(
@@ -1671,10 +1756,11 @@ impl ApiService {
         let path = InternalPath::new("/internal/v1/sandboxes")
             .segment(sandbox)
             .verb("resize");
-        let (node, answer) = self
-            .on_owner::<internal::NodeSandboxRecord>(
-                caller,
+        let owner = self.owner_node(caller, sandbox).await?;
+        let (node, _, answer) = self
+            .on_owner_record::<internal::NodeSandboxRecord>(
                 sandbox,
+                owner,
                 OwnerCall {
                     method: Method::POST,
                     path: &path,
@@ -1741,7 +1827,7 @@ impl ApiService {
                     path: &path,
                     deadline: nodes::FAST,
                 },
-                |_| Ok(None),
+                None,
             )
             .await?;
         same_shape("document", &answer.body)
@@ -1818,10 +1904,11 @@ impl ApiService {
         let path = InternalPath::new("/internal/v1/sandboxes")
             .segment(sandbox)
             .fixed("environment");
-        let (_, answer) = self
-            .on_owner::<internal::EnvironmentStatus>(
-                caller,
+        let owner = self.owner_node(caller, sandbox).await?;
+        let (_, _, answer) = self
+            .on_owner_record::<internal::EnvironmentStatus>(
                 sandbox,
+                owner,
                 OwnerCall {
                     method: Method::PUT,
                     path: &path,
@@ -1877,10 +1964,11 @@ impl ApiService {
         let path = InternalPath::new("/internal/v1/sandboxes")
             .segment(sandbox)
             .fixed("network-policy");
-        let (_, answer) = self
-            .on_owner::<internal::NetworkBindingStatus>(
-                caller,
+        let owner = self.owner_node(caller, sandbox).await?;
+        let (_, _, answer) = self
+            .on_owner_record::<internal::NetworkBindingStatus>(
                 sandbox,
+                owner,
                 OwnerCall {
                     method: Method::PUT,
                     path: &path,
@@ -1934,10 +2022,11 @@ impl ApiService {
             .segment(sandbox)
             .fixed("application/restart");
         let wait = nodes::VM_WORK + Duration::from_millis(request.timeout_ms.unwrap_or(0));
-        let (_, answer) = self
-            .on_owner::<internal::ApplicationStatus>(
-                caller,
+        let owner = self.owner_node(caller, sandbox).await?;
+        let (_, _, answer) = self
+            .on_owner_record::<internal::ApplicationStatus>(
                 sandbox,
+                owner,
                 OwnerCall {
                     method: Method::POST,
                     path: &path,
@@ -1988,7 +2077,7 @@ impl ApiService {
                     path: &path,
                     deadline: nodes::GUEST_READ,
                 },
-                |_| Ok(Some(body.clone())),
+                Some(body),
             )
             .await?;
         same_shape("sentry dumps", &answer.body)
@@ -2039,7 +2128,12 @@ impl ApiService {
 
     /// Reads a node's answer for the data plane: the owner's address of a sandbox.
     pub async fn data_plane_owner(&self, sandbox: SandboxId) -> Result<internal::DataPlaneOwner> {
-        match self.owner.resolve(sandbox.tenant(), sandbox).await? {
+        let tenant = sandbox.tenant();
+        match self
+            .owner
+            .resolve(tenant, sandbox, DATA_PLANE_PATIENCE)
+            .await?
+        {
             Resolved::Node { node, .. } => Ok(internal::DataPlaneOwner {
                 sandbox_id: sandbox.to_string(),
                 data_plane_address: node.data_plane_address.clone(),
@@ -2703,7 +2797,7 @@ impl ApiService {
                     path: &path,
                     deadline: nodes::VM_WORK,
                 },
-                |_| Ok(Some(body.clone())),
+                Some(body),
             )
             .await?;
         same_shape("exports", &answer.body)

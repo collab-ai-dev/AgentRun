@@ -295,12 +295,20 @@ impl NodeClient {
         if !reply.status.is_success() {
             return Err(refusal_of(node.peer(), &reply));
         }
-        Ok(NodeAnswer {
-            status: reply.status,
-            replayed: replayed(&reply),
-            body: decode_reply(node.peer(), &reply)?,
-        })
+        answer_of(node, &reply)
     }
+}
+
+/// What a success of `node` says.
+pub fn answer_of<T: Validated + DeserializeOwned>(
+    node: &NodeEntry,
+    reply: &PeerReply,
+) -> Result<NodeAnswer<T>> {
+    Ok(NodeAnswer {
+        status: reply.status,
+        replayed: replayed(reply),
+        body: decode_reply(node.peer(), reply)?,
+    })
 }
 
 /// Whether a reply replays an earlier request.

@@ -2,17 +2,23 @@
 //!
 //! 1. The tenant in the ID must be the caller's; another tenant's sandbox is `404`.
 //! 2. The local view, then the shared directory: a routable hint whose node is in the node table
-//!    is the candidate, and proves itself only when its node answers. A node that says "not held"
-//!    has the hint dropped by version, and resolution goes on from step 3.
-//! 3. The node the ID's tag names, bounded by `tag_question_timeout_ms`; a run it holds is the
-//!    owner and is published to the directory. A node this replica may not call is unavailable,
-//!    never "not held".
+//!    says where to ask, or where to send a verb. It is no fact: the node judges. A node that says
+//!    "not held" has the hint dropped by version, and resolution goes on from step 3.
+//! 3. The node the ID's tag names, a guess, bounded by `tag_question_timeout_ms`; a run it holds
+//!    is the owner and is published to the directory. A node this replica may not call is
+//!    unavailable, never "not held".
 //! 4. The anchor.
 //!
-//! Steps 3 and 4 run once per sandbox per replica at a time (singleflight). Only a node's control
-//! API, by a decoded answer, or the anchor can make a sandbox absent. Of a tag that names no node
-//! of the table, [`NodeRegistry::tag_node`] says whether the table is new enough to prove it.
+//! Steps 3 and 4 take the word of the node that step 2 tried. They run once per sandbox and such
+//! node per replica at a time (singleflight).
+//!
+//! That a sandbox is absent or over needs a proof: a node's control API, by a decoded answer, or
+//! the anchor. A node that is silent, not in the table or not admitted proves nothing, and neither
+//! does a table that a node's own answer shows to be old: that is `503`, with a [`Doubt`]. Of a tag
+//! that names no node of the table, [`NodeRegistry::tag_node`] says whether the table is new enough
+//! to prove it.
 
+use std::cmp::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,7 +37,7 @@ use parking_lot::Mutex;
 use crate::clock::Clock;
 use crate::derived::Derived;
 use crate::error::{ApiError, Result};
-use crate::metrics::{API_METRICS, REPLICA_METRICS, ResolutionStep};
+use crate::metrics::{API_METRICS, Doubt, REPLICA_METRICS, ResolutionStep};
 use crate::nodes::{NodeClient, NodeEntry, NodeTable};
 use crate::registry::{NodeRegistry, TagNode};
 use crate::store::{StoreClient, decode_reply, refusal_of};
@@ -55,8 +61,8 @@ pub enum Unresolved {
     NotFound,
     /// A tombstone, or the ended row of the node that ended the run.
     Gone,
-    /// The owner cannot be reached now.
-    OwnerUnavailable(String),
+    /// Nobody can say now where it is, or its owner does not answer.
+    OwnerUnavailable(Doubt),
     /// A restore of the sandbox is pending.
     Restoring,
 }
@@ -67,8 +73,9 @@ impl Unresolved {
         match self {
             Unresolved::NotFound => ApiError::refused(PublicCode::NotFound, "no such sandbox"),
             Unresolved::Gone => ApiError::refused(PublicCode::Gone, "the sandbox ended"),
-            Unresolved::OwnerUnavailable(why) => {
-                tracing::info!(reason = %why, "the owner is unavailable");
+            Unresolved::OwnerUnavailable(doubt) => {
+                tracing::info!(reason = ?doubt, "the owner is unavailable");
+                API_METRICS.owner_unavailable_total.with(*doubt).inc();
                 ApiError::refused(
                     PublicCode::OwnerUnavailable,
                     crate::error::generic_message(PublicCode::OwnerUnavailable),
@@ -91,6 +98,9 @@ pub enum Asked {
     Ended,
     /// It does not hold it.
     NotHeld,
+    /// It answered as a later incarnation than the node table names: the table is behind, and
+    /// follows the registry within a second.
+    Behind,
     /// No decoded answer.
     Unavailable(String),
 }
@@ -102,23 +112,22 @@ pub fn instance_text(instance: &agentrun_identity::Uuid) -> String {
 
 /// What a node's read answer says of `sandbox` at `node`.
 pub fn judge(node: &NodeEntry, sandbox: &SandboxId, record: NodeSandboxRecord) -> Asked {
-    let sandbox_text = sandbox.to_string();
-    if record.sandbox_id != sandbox_text
-        || record.owner.node_id != node.node_id.as_str()
-        || record.owner.instance_uid != node.instance
-    {
+    if record.sandbox_id != sandbox.to_string() || record.owner.node_id != node.node_id.as_str() {
         return Asked::NotHeld;
     }
-    match record.state {
-        NodeSandboxLifecycle::TerminalLocal => {
-            if record.ended_here == Some(true) {
-                Asked::Ended
-            } else {
-                Asked::NotHeld
-            }
-        }
-        NodeSandboxLifecycle::Warm => Asked::NotHeld,
-        _ => Asked::Holds(Arc::new(record)),
+    // An ended row outlives the process that wrote it, and the node states its present
+    // incarnation in it: whichever the table names, the sandbox is over.
+    if record.state == NodeSandboxLifecycle::TerminalLocal && record.ended_here == Some(true) {
+        return Asked::Ended;
+    }
+    // A later boot has the higher instance.
+    match record.owner.instance_uid.cmp(&node.instance) {
+        Ordering::Greater => Asked::Behind,
+        Ordering::Less => Asked::NotHeld,
+        Ordering::Equal => match record.state {
+            NodeSandboxLifecycle::TerminalLocal | NodeSandboxLifecycle::Warm => Asked::NotHeld,
+            _ => Asked::Holds(Arc::new(record)),
+        },
     }
 }
 
@@ -179,12 +188,51 @@ pub fn entry_of(node: &NodeEntry, record: &NodeSandboxRecord) -> Option<Entry> {
     })
 }
 
-/// What the tag node said.
-enum TagSaid {
-    NotHeld,
-    Unavailable(String),
-    /// No registered node bears the tag.
+/// The node a hint names, which has not said yet that it holds the run.
+#[derive(Clone, Debug)]
+pub struct Hinted {
+    /// The node.
+    pub node: Arc<NodeEntry>,
+    version: Version,
+    step: ResolutionStep,
+}
+
+/// The node incarnation a request has turned to already, and what came of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Tried {
+    /// It said that it does not hold the run.
+    Disowned(agentrun_identity::Uuid),
+    /// It did not answer.
+    Unreached(agentrun_identity::Uuid),
+}
+
+impl Tried {
+    fn instance(self) -> agentrun_identity::Uuid {
+        let (Tried::Disowned(instance) | Tried::Unreached(instance)) = self;
+        instance
+    }
+}
+
+/// The refusal of a sandbox with no owner to route to, counted.
+fn unresolved(why: Unresolved) -> ApiError {
+    API_METRICS
+        .owner_resolutions_total
+        .with(ResolutionStep::Unresolved)
+        .inc();
+    why.error()
+}
+
+/// How long a node that an anchor names has for its answer.
+const OWNER_PATIENCE: Duration = Duration::from_secs(1);
+
+/// What the tag proves where the anchor says nothing.
+enum Birth {
+    /// The node it names does not hold the run.
+    Disowned,
+    /// No registered node bears it.
     NoNode,
+    /// Nothing.
+    Doubt(Doubt),
 }
 
 /// The sandboxes found absent a moment ago: a client that asks again and again for one no node
@@ -228,7 +276,8 @@ pub struct OwnerResolution {
     derived: Arc<Derived>,
     clock: Arc<dyn Clock>,
     tag_timeout: Duration,
-    flights: FlightGroup<SandboxId, std::result::Result<Resolved, Unresolved>>,
+    /// One lookup past the hints for each sandbox and node left out of it.
+    flights: FlightGroup<(SandboxId, Option<Tried>), std::result::Result<Resolved, Unresolved>>,
     absent: Absent,
 }
 
@@ -289,109 +338,162 @@ impl OwnerResolution {
         self.derived.remove(sandbox, version);
     }
 
-    /// Resolves the owner of `sandbox` for `caller`.
-    pub async fn resolve(&self, caller: TenantId, sandbox: SandboxId) -> Result<Resolved> {
-        self.resolve_inner(caller, sandbox).await.map_err(|why| {
-            API_METRICS
-                .owner_resolutions_total
-                .with(ResolutionStep::Unresolved)
-                .inc();
-            why.error()
-        })
+    /// The node a hint names for `sandbox`, which nobody has asked yet: the first to be asked, or
+    /// to get a verb that it then judges itself.
+    pub async fn hinted(&self, caller: TenantId, sandbox: &SandboxId) -> Result<Option<Hinted>> {
+        self.hint_of(caller, sandbox).await.map_err(unresolved)
     }
 
-    async fn resolve_inner(
+    async fn hint_of(
         &self,
         caller: TenantId,
-        sandbox: SandboxId,
-    ) -> std::result::Result<Resolved, Unresolved> {
+        sandbox: &SandboxId,
+    ) -> std::result::Result<Option<Hinted>, Unresolved> {
         if sandbox.tenant() != caller {
             return Err(Unresolved::NotFound);
         }
         let view = self.nodes().view();
         if !view.is_loaded() {
-            return Err(Unresolved::OwnerUnavailable(
-                "the node table is not loaded".to_owned(),
-            ));
+            return Err(Unresolved::OwnerUnavailable(Doubt::TableUnread));
         }
-        let (hint, step) = match self.derived.lookup(&sandbox).await {
-            Hint::Local(entry) => (Some(entry), ResolutionStep::LocalView),
-            Hint::Shared(entry) => (Some(entry), ResolutionStep::Directory),
-            Hint::None => (None, ResolutionStep::TagNode),
+        let (entry, step) = match self.derived.lookup(sandbox).await {
+            Hint::Local(entry) => (entry, ResolutionStep::LocalView),
+            Hint::Shared(entry) => (entry, ResolutionStep::Directory),
+            Hint::None => return Ok(None),
         };
-        if let Some(entry) = hint {
-            let node = agentrun_identity::Uuid::parse(&entry.version.owner.instance)
-                .ok()
-                .and_then(|instance| view.incarnation(&entry.version.owner.node_id, &instance))
-                .cloned();
-            if let Some(node) = node {
-                match ask(&self.client, &node, &sandbox, self.tag_timeout).await {
-                    Asked::Holds(record) => {
-                        API_METRICS.owner_resolutions_total.with(step).inc();
-                        return Ok(Resolved::Node { node, record });
-                    }
-                    Asked::Ended => {
-                        self.forget(&sandbox, entry.version);
-                        return Err(Unresolved::Gone);
-                    }
-                    Asked::NotHeld => self.forget(&sandbox, entry.version),
-                    Asked::Unavailable(why) => {
-                        tracing::debug!(sandbox = %sandbox, reason = %why, "a hinted node did not answer");
-                    }
-                }
-            }
+        let owner = &entry.version.owner;
+        let node = agentrun_identity::Uuid::parse(&owner.instance)
+            .ok()
+            .and_then(|instance| view.incarnation(&owner.node_id, &instance));
+        Ok(node.map(|node| Hinted {
+            node: Arc::clone(node),
+            version: entry.version,
+            step,
+        }))
+    }
+
+    /// Notes that the hinted node answered for the run.
+    pub fn held(&self, hinted: &Hinted) {
+        API_METRICS.owner_resolutions_total.with(hinted.step).inc();
+    }
+
+    /// What the refusal of a verb by the node a hint named means for the request: where the node
+    /// disowns the run, or received nothing, the lookup goes on without that node. Every other
+    /// refusal is the answer: the verb may have run there, so no other node may get it.
+    pub fn refused(&self, sandbox: &SandboxId, hinted: Hinted, error: ApiError) -> Result<Tried> {
+        let instance = hinted.node.instance;
+        if let ApiError::Unreachable { sent: false, .. } = &error {
+            tracing::debug!(%sandbox, %error, "a hinted node was not reached");
+            return Ok(Tried::Unreached(instance));
         }
+        match error.peer_code() {
+            Some(InternalErrorCode::NotFound) => {
+                self.forget(sandbox, hinted.version);
+                Ok(Tried::Disowned(instance))
+            }
+            Some(InternalErrorCode::Gone) => {
+                self.forget(sandbox, hinted.version);
+                Err(error)
+            }
+            _ => Err(error),
+        }
+    }
+
+    /// Resolves the owner of `sandbox` for `caller`: the hinted node has `patience` for its answer.
+    pub async fn resolve(
+        &self,
+        caller: TenantId,
+        sandbox: SandboxId,
+        patience: Duration,
+    ) -> Result<Resolved> {
+        let hinted = self.hinted(caller, &sandbox).await?;
+        let Some(hinted) = hinted else {
+            return self.past_hints(sandbox, None).await;
+        };
+        let instance = hinted.node.instance;
+        let tried = match ask(&self.client, &hinted.node, &sandbox, patience).await {
+            Asked::Holds(record) => {
+                self.held(&hinted);
+                return Ok(Resolved::Node {
+                    node: hinted.node,
+                    record,
+                });
+            }
+            Asked::Behind => {
+                return Err(unresolved(Unresolved::OwnerUnavailable(Doubt::TableBehind)));
+            }
+            Asked::Ended => {
+                self.forget(&sandbox, hinted.version);
+                return Err(unresolved(Unresolved::Gone));
+            }
+            Asked::NotHeld => {
+                self.forget(&sandbox, hinted.version);
+                Tried::Disowned(instance)
+            }
+            Asked::Unavailable(why) => {
+                tracing::debug!(%sandbox, reason = %why, "a hinted node did not answer");
+                Tried::Unreached(instance)
+            }
+        };
+        self.past_hints(sandbox, Some(tried)).await
+    }
+
+    /// Resolves the owner of `sandbox`, a sandbox of the caller's, from the node its tag names and
+    /// from its anchor. The node that was `tried` is taken at its word.
+    pub async fn past_hints(&self, sandbox: SandboxId, tried: Option<Tried>) -> Result<Resolved> {
         self.flights
-            .run(sandbox, || self.tag_and_anchor(sandbox))
+            .run((sandbox, tried), || self.tag_and_anchor(sandbox, tried))
             .await
+            .map_err(unresolved)
     }
 
     async fn tag_and_anchor(
         &self,
         sandbox: SandboxId,
+        tried: Option<Tried>,
     ) -> std::result::Result<Resolved, Unresolved> {
         if self.absent.holds(&sandbox, self.clock.monotonic_ns()) {
             return Err(Unresolved::NotFound);
         }
-        let said = match self.registry.tag_node(&sandbox).await {
-            TagNode::Node(node) => match ask(&self.client, &node, &sandbox, self.tag_timeout).await
-            {
-                Asked::Holds(record) => {
-                    self.publish(&node, &record);
-                    API_METRICS
-                        .owner_resolutions_total
-                        .with(ResolutionStep::TagNode)
-                        .inc();
-                    return Ok(Resolved::Node { node, record });
-                }
-                Asked::Ended => return Err(Unresolved::Gone),
-                Asked::NotHeld => TagSaid::NotHeld,
-                Asked::Unavailable(why) => TagSaid::Unavailable(why),
+        let tried_at = |node: &NodeEntry| tried.filter(|tried| tried.instance() == node.instance);
+        let birth = match self.registry.tag_node(&sandbox).await {
+            TagNode::Node(node) => match tried_at(&node) {
+                Some(Tried::Disowned(_)) => Birth::Disowned,
+                Some(Tried::Unreached(_)) => Birth::Doubt(Doubt::BirthNodeSilent),
+                None => match ask(&self.client, &node, &sandbox, self.tag_timeout).await {
+                    Asked::Holds(record) => {
+                        self.publish(&node, &record);
+                        API_METRICS
+                            .owner_resolutions_total
+                            .with(ResolutionStep::TagNode)
+                            .inc();
+                        return Ok(Resolved::Node { node, record });
+                    }
+                    Asked::Ended => return Err(Unresolved::Gone),
+                    Asked::NotHeld => Birth::Disowned,
+                    Asked::Behind => Birth::Doubt(Doubt::TableBehind),
+                    Asked::Unavailable(why) => {
+                        tracing::debug!(%sandbox, reason = %why, "a tag node did not answer");
+                        Birth::Doubt(Doubt::BirthNodeSilent)
+                    }
+                },
             },
-            TagNode::NotCallable(node) => TagSaid::Unavailable(format!(
-                "node {node} is registered, and this replica's configuration does not admit its \
-                 incarnation"
-            )),
-            TagNode::Unknown => TagSaid::NoNode,
-            TagNode::Behind => {
-                return Err(Unresolved::OwnerUnavailable(
-                    "the node table may be older than the sandbox's node".to_owned(),
-                ));
-            }
+            TagNode::NotCallable(_) => Birth::Doubt(Doubt::NotAdmitted),
+            TagNode::Unknown => Birth::NoNode,
+            TagNode::Behind => return Err(Unresolved::OwnerUnavailable(Doubt::TableBehind)),
         };
-        let anchor = self
-            .store
-            .anchor(&sandbox)
-            .await
-            .map_err(|error| Unresolved::OwnerUnavailable(error.to_string()))?;
+        let anchor = self.store.anchor(&sandbox).await.map_err(|error| {
+            tracing::info!(%sandbox, %error, "an anchor was not read");
+            Unresolved::OwnerUnavailable(Doubt::AnchorUnread)
+        })?;
         let resolved = match anchor {
-            None => match said {
-                TagSaid::NotHeld => Err(Unresolved::NotFound),
-                TagSaid::NoNode => {
+            None => match birth {
+                Birth::Disowned => Err(Unresolved::NotFound),
+                Birth::NoNode => {
                     self.absent.insert(sandbox, self.clock.monotonic_ns());
                     Err(Unresolved::NotFound)
                 }
-                TagSaid::Unavailable(why) => Err(Unresolved::OwnerUnavailable(why)),
+                Birth::Doubt(doubt) => Err(Unresolved::OwnerUnavailable(doubt)),
             },
             Some(SandboxAnchor::DeletedAnchor(_)) => Err(Unresolved::Gone),
             Some(SandboxAnchor::ArchivedAnchor(archived)) => {
@@ -401,24 +503,31 @@ impl OwnerResolution {
                 if active.pending.is_some() {
                     return Err(Unresolved::Restoring);
                 }
+                let doubt = |doubt| Err(Unresolved::OwnerUnavailable(doubt));
                 let view = self.nodes().view();
-                let Some(node) = view
+                let owner = view
                     .incarnation(&active.owner.node_id, &active.owner.instance_uid)
-                    .cloned()
-                else {
-                    return Err(Unresolved::OwnerUnavailable(
-                        "the anchor's owner is not in the node table".to_owned(),
-                    ));
+                    .cloned();
+                let Some(node) = owner else {
+                    return doubt(Doubt::OwnerNotInTable);
                 };
-                match ask(&self.client, &node, &sandbox, self.tag_timeout).await {
+                if matches!(tried_at(&node), Some(Tried::Unreached(_))) {
+                    return doubt(Doubt::OwnerSilent);
+                }
+                // A node that disowned the run before the anchor was read is asked again: the run
+                // may have been restored there in between.
+                match ask(&self.client, &node, &sandbox, OWNER_PATIENCE).await {
                     Asked::Holds(record) => {
                         self.publish(&node, &record);
                         Ok(Resolved::Node { node, record })
                     }
                     Asked::Ended => Err(Unresolved::Gone),
-                    Asked::NotHeld | Asked::Unavailable(_) => Err(Unresolved::OwnerUnavailable(
-                        "the anchor's owner does not answer for the run".to_owned(),
-                    )),
+                    // The run is over, and its tombstone was not written: the very incarnation the
+                    // anchor names says so.
+                    Asked::NotHeld => Err(Unresolved::NotFound),
+                    // That incarnation is gone, and its sandboxes are being recovered.
+                    Asked::Behind => return doubt(Doubt::TableBehind),
+                    Asked::Unavailable(_) => return doubt(Doubt::OwnerSilent),
                 }
             }
         };

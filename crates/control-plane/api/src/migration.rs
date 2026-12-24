@@ -215,7 +215,11 @@ impl ApiService {
             }
             return Ok(view_of(&existing));
         }
-        let (source, record) = match self.owner().resolve(caller.tenant, sandbox).await? {
+        let resolved = self
+            .owner()
+            .resolve(caller.tenant, sandbox, nodes::FAST)
+            .await?;
+        let (source, record) = match resolved {
             Resolved::Node { node, record } => (node, record),
             Resolved::Archived(_) => {
                 return Err(conflict(

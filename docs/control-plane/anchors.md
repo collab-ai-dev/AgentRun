@@ -172,8 +172,16 @@ An API server turns a sandbox ID into an owner in this order:
 3. Look in the Redis directory. A routable entry whose node is in the view is the candidate and
 enters the local view. A Redis error falls through.
 
+The candidate of step 2 or 3 is a hint, and it is not checked first: its node gets the verb itself,
+with the verb's own deadline, and judges whether it holds the run. A verb with a good hint is one
+call. Only a verb whose body is built from the owner's record reads that record before it. Where the
+node disowns the run, or received nothing, resolution goes on past the hints, once, and the second
+answer stands. Every other refusal of the hinted node is the answer: the verb may have run there, so
+no second node may get it.
+
 4. Ask the node that the tag names: `GET /internal/v1/sandboxes/{id}`, bounded by
-`tag_question_timeout_ms` (200). A run that the node holds is the candidate and is published.
+`tag_question_timeout_ms` (200), because this is a guess. A run that the node holds is the owner and
+is published. A node that a hint named is not asked again: its word stands.
 A tag of a registered node that this replica's configuration does not admit counts as a node that is
 unavailable. For a tag that no registered node bears, the ID's time hint is compared with the start
 of the newest read of [the node table](api-servers.md#the-node-table), less
@@ -185,17 +193,19 @@ sandbox found absent this way is remembered for 1 s (4,096 of them).
 
 5. Read the anchor.
 
-Steps 4 and 5 run once per sandbox per replica at a time (singleflight).
+Steps 4 and 5 run once at a time per replica, per sandbox and node tried before them (singleflight).
 
 | Outcome | Answer |
 |---|---|
 | The tag node holds the run | The owner |
-| The tag node's ended row says the sandbox ended there | `410 gone`; no anchor is read |
+| The tag node's ended row says the sandbox ended there, whichever incarnation answers | `410 gone`; no anchor is read |
+| A node answers as a later incarnation than the table names: the table is behind | `503 owner_unavailable` |
 | No anchor; the tag node said "not held", or the tag names no node and the ID is older than the node table | `404 not_found` |
 | No anchor; the tag node is unavailable or not admitted by this replica | `503 owner_unavailable` |
 | The tag names no node and the ID is younger than the node table; no anchor is read | `503 owner_unavailable` |
 | The node table is not loaded | `503 owner_unavailable` |
-| `Active`, owner not in the view | `503 owner_unavailable` |
+| `Active`, owner not in the table, or silent | `503 owner_unavailable` |
+| `Active`, and that very incarnation of the owner says "not held" after the anchor was read | `404 not_found`: the run is over and its tombstone was not written |
 | `Active` with a pending restore | `503 restoring`; the reader changes nothing |
 | `Archived` | The archived record; an operation that needs a running guest answers `409 explicit_resume_required` |
 | `Deleted` | `410 gone` |
@@ -203,10 +213,14 @@ Steps 4 and 5 run once per sandbox per replica at a time (singleflight).
 "The ID is older than the node table" reads the ID's time hint: this is the one place a decision
 reads a time hint, and it chooses only between `404` and `503`, never a terminal state.
 
-A hint proves itself only when its node answers. If the owner says "not held", the API server drops
-the hint from the view and from Redis by version, and resolves once more from step 4; the second
-answer stands. Only a node's control API can say "not held": a decoded `not_found`, an `ended` row,
-or a record of another run or owner. A body that does not decode is an unavailable node. An owner
+`404` and `410` tell a client to forget its sandbox, so they need a proof: a decoded answer of a
+node, or the anchor. Each `503 owner_unavailable` is counted by its reason
+(`agentrun_api_owner_unavailable_total`).
+
+If the owner says "not held", the API server drops the hint from the view and from Redis by
+version. Only a node's control API can say "not held": a decoded `not_found`, the `ended` row of a
+run that moved away, or a record of another node or of an earlier incarnation. A body that does not
+decode is an unavailable node. An owner
 ingress `not_here` is a data-plane hint: it makes resolution ask the control API, and a control API
 that still holds the sandbox answers `503`.
 

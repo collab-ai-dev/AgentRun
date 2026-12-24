@@ -56,6 +56,28 @@ pub enum ResolutionStep {
     Unresolved,
 }
 
+/// Why nobody can say now where a sandbox is, or its owner does not answer. None of them says that
+/// the sandbox is absent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "reason")]
+pub enum Doubt {
+    /// The node table was never read.
+    TableUnread,
+    /// The node table is older than the sandbox, or than its node's present incarnation.
+    TableBehind,
+    /// The node its tag names is registered, and this replica's configuration does not admit its
+    /// incarnation.
+    NotAdmitted,
+    /// The node its tag names does not answer, and it has no anchor.
+    BirthNodeSilent,
+    /// The node its anchor names is not in the table.
+    OwnerNotInTable,
+    /// The node its anchor names does not answer.
+    OwnerSilent,
+    /// The store did not answer its anchor.
+    AnchorUnread,
+}
+
 /// Why a node's answer to a create or a take was not used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "verdict")]
@@ -112,6 +134,8 @@ pub struct ApiMetrics {
     pub rate_limit_requests_total: Counter<RateLabels, { RateLabels::CARDINALITY }>,
     /// Owner resolutions, by the step that answered.
     pub owner_resolutions_total: Counter<ResolutionStep, { ResolutionStep::CARDINALITY }>,
+    /// Requests answered that their sandbox's owner is unavailable, by why.
+    pub owner_unavailable_total: Counter<Doubt, { Doubt::CARDINALITY }>,
     /// Nodes' answers to a create or a take that were not used, by why.
     pub node_answers_refused_total: Counter<NodeAnswerLabel, { NodeAnswerLabel::CARDINALITY }>,
     /// Stray sandboxes this replica was to kill, by how that ended.
