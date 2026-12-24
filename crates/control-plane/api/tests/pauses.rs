@@ -295,8 +295,49 @@ async fn a_node_that_does_not_hold_the_sandbox_cannot_fail_its_pause() {
     assert_eq!(status().await, "failed");
 }
 
-/// Whatever is asked of an archived sandbox but its record, its end and its start: the same code
-/// says that a resume comes first.
+/// A report names the pause that it ends: one of another sandbox, a fork, or an operation that
+/// nobody knows stays as it is.
+#[tokio::test]
+async fn a_node_ends_no_operation_but_the_pause_of_the_sandbox_it_names() {
+    let (cell, id) = cell_of(LATER).await;
+    let started = pause(&cell, &id, "k1", archived()).await;
+    assert_eq!(started.status, StatusCode::ACCEPTED, "{}", started.body);
+    let paused = started.body["operation_id"].clone();
+    let holds = |node: &&Arc<FakeNode>| id.to_string().contains(&node.tag);
+    let owner = cell.nodes.iter().find(holds).unwrap();
+    let other = owner.attempt(id.tenant(), OperationId::new_create());
+    let runs = cell.create().await;
+    let path = format!("/v1/sandboxes/{runs}:fork");
+    let headers = [("idempotency-key", "f1")];
+    let body = Some(json!({"count": 1}));
+    let forked = cell
+        .call_with(Method::POST, &path, Some(TENANT_TOKEN), body, &headers)
+        .await;
+    assert_eq!(forked.status, StatusCode::ACCEPTED, "{}", forked.body);
+    for (operation, sandbox) in [
+        (json!(agentrun_identity::Uuid::now_v7()), id),
+        (paused, other),
+        (forked.body["operation_id"].clone(), runs),
+    ] {
+        let read = format!("/internal/v1/operations/{}", operation.as_str().unwrap());
+        let stands = async || {
+            let (status, view) = cell.store_call(Method::GET, &read, Value::Null).await;
+            (status, view["status"].clone(), view["error"].clone())
+        };
+        let before = stands().await;
+        let body = json!({
+            "operation_id": operation, "sandbox_id": sandbox.to_string(),
+            "failure": "publication_failed", "outcome": null, "message": "m",
+        });
+        let path = "/internal/v1/archives:fail";
+        let refused = cell
+            .call(Method::POST, path, Some(&owner.identity_token), Some(body))
+            .await;
+        assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.body);
+        assert_eq!(stands().await, before);
+    }
+}
+
 /// A new application has its own readiness to wait for, up to half an hour; anything else that a
 /// node does to a VM is over in 180 s or lost.
 #[tokio::test(start_paused = true)]
@@ -350,6 +391,8 @@ async fn a_resume_that_restarts_the_application_waits_for_it() {
     assert!(waited >= took, "{waited:?}");
 }
 
+/// Whatever is asked of an archived sandbox but its record, its end and its start: the same code
+/// says that a resume comes first.
 #[tokio::test]
 async fn every_verb_of_an_archived_sandbox_answers_that_it_has_to_be_resumed() {
     let (cell, id) = cell_of(AT_ONCE).await;

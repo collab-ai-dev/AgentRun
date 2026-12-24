@@ -232,6 +232,47 @@ async fn a_restore_of_a_snapshot_has_the_size_it_was_captured_with() {
     assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
 }
 
+/// The checkpoint of an archived sandbox is that sandbox, and no snapshot of its tenant's: whoever
+/// started a second one from it would have two of it.
+#[tokio::test]
+async fn an_archive_is_no_snapshot() {
+    let cell = Cell::new().await;
+    let owner = cell.tenant();
+    let version = register_template(&cell.store, owner, "python", 1).await;
+    prepare(&cell.store, owner, &version, SMALL).await;
+    let (id, runs) = (cell.create().await, cell.create().await);
+    cell.nodes[0]
+        .records
+        .lock()
+        .get_mut(&id.to_string())
+        .unwrap()
+        .state = agentrun_internal_api::models::NodeSandboxLifecycle::PausedLocalReady;
+    let anchor = cell.archive(&cell.nodes[0], &id, None).await;
+    let archive = anchor["artifact_id"].as_str().unwrap();
+    let listed = cell
+        .call(Method::GET, "/v1/snapshots", Some(TENANT_TOKEN), None)
+        .await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    // The template's own is one.
+    let snapshots = listed.body["snapshots"].as_array().unwrap();
+    assert!(!snapshots.is_empty());
+    assert!(snapshots.iter().all(|s| s["artifact_id"] != archive));
+
+    let before = placed(&cell);
+    let name = format!("{owner}/python");
+    let second = create(&cell, TENANT_TOKEN, snapshot(archive, &name)).await;
+    assert_eq!(second.status, StatusCode::NOT_FOUND, "{}", second.body);
+    assert_eq!(placed(&cell), before);
+    let path = format!("/v1/sandboxes/{runs}:rollback");
+    let body = Some(json!({"snapshot_id": archive}));
+    let back = cell
+        .call_with(Method::POST, &path, Some(TENANT_TOKEN), body, &key("b"))
+        .await;
+    assert_eq!(back.status, StatusCode::NOT_FOUND, "{}", back.body);
+    let verbs = cell.nodes[0].verbs.lock();
+    assert!(verbs.iter().all(|(verb, _)| verb != "rollback"));
+}
+
 /// A caller that tries many ends from one snapshot asks the store for it once in a while.
 #[tokio::test]
 async fn rollbacks_to_one_snapshot_read_it_once() {

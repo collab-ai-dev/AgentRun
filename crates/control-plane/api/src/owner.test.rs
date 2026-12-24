@@ -305,6 +305,26 @@ async fn an_unavailable_tag_node_and_no_anchor_is_owner_unavailable() {
     );
 }
 
+/// The host a sandbox was born on may be gone long after the sandbox left it.
+#[tokio::test]
+async fn a_birth_node_that_does_not_answer_blocks_no_sandbox_that_left_it() {
+    let f = fixture(true);
+    let archived = json!({
+        "state": "archived", "sandbox_id": ID, "tenant_id": "tenant01", "tenancy": "1",
+        "artifact_id": ARTIFACT, "manifest_digest": format!("sha256:{}", "a".repeat(64)),
+        "source": {"node_id": "nodea", "instance_uid": agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1))},
+        "reverted_owner": null, "resume_mode": "memory_restore", "restore_spec": restore_spec(),
+        "expires_at": 0, "updated_at": 5,
+    });
+    f.scripted
+        .answer(STORE, "GET", &anchor_path(), 200, archived);
+    let found = f.owner.resolve(tenant(), sandbox(), PATIENCE).await;
+    let Resolved::Archived(anchor) = found.unwrap() else {
+        panic!("not archived");
+    };
+    assert_eq!(anchor.artifact_id, ARTIFACT);
+}
+
 #[tokio::test]
 async fn the_ended_row_is_gone_and_reads_no_anchor() {
     let f = fixture(true);

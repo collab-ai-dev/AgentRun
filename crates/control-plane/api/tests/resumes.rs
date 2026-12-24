@@ -686,6 +686,55 @@ async fn a_checkpoint_is_brought_from_the_nodes_that_hold_it_before_the_anchor_m
     assert!(at("PUT anchors") < at("POST restore"), "{calls:?}");
 }
 
+/// Whatever the store says that an archive is: a guest that is not this sandbox's is not started
+/// as it.
+#[tokio::test]
+async fn a_checkpoint_that_is_not_the_sandbox_s_own_is_not_restored() {
+    let (cell, id) = cell_with(Where::Archived).await;
+    let anchor = cell.anchor(&id).await;
+    let artifact = anchor["artifact_id"].as_str().unwrap();
+    let path = format!("/internal/v1/artifacts/{artifact}?reader={}", id.tenant());
+    let (status, record) = cell.store_call(Method::GET, &path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{record}");
+    let said = Arc::new(parking_lot::Mutex::new(Value::Null));
+    let (calls, answer) = (Calls::default(), Arc::clone(&said));
+    calls.watch(&cell, STORE, cell.store.clone(), move |call| {
+        (call == "store GET artifacts").then(|| Json(answer.lock().clone()).into_response())
+    });
+    let other = cell.nodes[0].attempt(id.tenant(), OperationId::new_create());
+    let ask = async |field: Option<&str>, value: Value, key: &str| {
+        let mut record = record.clone();
+        match field {
+            Some(field) => record["recovery"][field] = value,
+            None => record["recovery"] = value,
+        }
+        *said.lock() = record;
+        resume(&cell, &id, key).await
+    };
+    for (n, (field, value)) in [
+        (None, Value::Null),
+        (Some("sandbox_id"), json!(other)),
+        (Some("tenancy"), json!("9")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let refused = ask(field, value, &format!("r-{n}")).await;
+        let what = format!("{field:?}: {}", refused.body);
+        assert_eq!(refused.status, StatusCode::CONFLICT, "{what}");
+        assert_eq!(refused.body["retryable"], false, "{what}");
+        assert_eq!(cell.anchor(&id).await, anchor, "{what}");
+    }
+    let made = calls.take();
+    assert!(!made.iter().any(|call| call.contains("PUT")), "{made:?}");
+    assert!(cell.nodes.iter().all(|n| n.restores.sent.lock().is_empty()));
+    // The sandbox's own, of the run it was archived from.
+    let tenancy = anchor["tenancy"].clone();
+    let resumed = ask(Some("tenancy"), tenancy, "r-own").await;
+    assert_eq!(resumed.status, StatusCode::OK, "{}", resumed.body);
+    assert_runs(&cell, &id, "its own").await;
+}
+
 #[tokio::test]
 async fn a_checkpoint_whose_every_holder_is_gone_is_gone() {
     let (cell, id) = cell_with(Where::Archived).await;

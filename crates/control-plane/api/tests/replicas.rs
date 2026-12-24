@@ -230,3 +230,37 @@ async fn a_sandbox_whose_host_is_there_is_not_restored() {
     let refused = recover_at(&cell.server, &id).await;
     assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
 }
+
+/// Nothing brings back what no copy was kept of, and an anchor that says so is left as it is.
+#[tokio::test]
+async fn a_lost_sandbox_without_a_replica_stays_where_its_anchor_says() {
+    let cell = Cell::with(store_router(), PROTECTED).await;
+    let id = cell.create().await;
+    cell.nodes[0]
+        .records
+        .lock()
+        .get_mut(&id.to_string())
+        .unwrap()
+        .state = agentrun_internal_api::models::NodeSandboxLifecycle::PausedLocalReady;
+    cell.archive(&cell.nodes[0], &id, None).await;
+    let path = format!("/v1/sandboxes/{id}:resume");
+    let body = Some(json!({}));
+    let resumed = cell
+        .call_with(Method::POST, &path, Some(TENANT_TOKEN), body, &key("r"))
+        .await;
+    assert_eq!(resumed.status, StatusCode::OK, "{}", resumed.body);
+    let settled = tokio::time::timeout(Duration::from_secs(5), async {
+        while !cell.anchor(&id).await["pending"].is_null() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    settled.await.expect("the resume is confirmed");
+    let runs = |node: &std::sync::Arc<FakeNode>| node.runs(&id);
+    let owner = cell.nodes.iter().position(runs).unwrap();
+    cell.host_gone(owner).await;
+    let before = cell.anchor(&id).await;
+    let refused = recover_at(&cell.server, &id).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    assert_eq!(refused.body["code"], "lifecycle_conflict");
+    assert_eq!(cell.anchor(&id).await, before);
+}

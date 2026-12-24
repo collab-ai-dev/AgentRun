@@ -137,7 +137,8 @@ the sandbox runs, and its application was not replaced. One that asked for anoth
 
 The anchor is written before any node restores:
 
-1. The task reads the checkpoint's record and checks it against the anchor. A checkpoint that no origin has, as after a move that
+1. The task reads the checkpoint's record and checks it against the anchor: its digest, and that it is a recovery checkpoint of
+this sandbox at a tenancy the anchor has had. Any other is `409 lifecycle_conflict`, before anything is written. A checkpoint that no origin has, as after a move that
 ended without a run, is read from the nodes that hold it, whichever incarnation they have by now: where the registry knows none of
 those nodes any more, the checkpoint is lost and the answer is `409 lifecycle_conflict`; while one is only not callable, `503`.
 

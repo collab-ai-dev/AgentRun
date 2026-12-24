@@ -181,6 +181,36 @@ async fn a_kill_follows_a_run_that_moved_once() {
     assert_eq!(calls.take(), once);
 }
 
+/// A host that was given up comes back with the run it had, and the sandbox runs elsewhere from
+/// its replica: the kill that meets the old run is not over with it.
+#[tokio::test]
+async fn a_kill_that_ended_a_run_left_behind_ends_the_present_one_too() {
+    let (cell, id) = cell_with(Where::Moved).await;
+    let mut old = cell.nodes[0].record(&id);
+    old.archive_in_flight = Some(true);
+    cell.nodes[0].hold(old);
+    assert!(cell.nodes.iter().all(|node| node.runs(&id)));
+    let killed = kill(&cell, &id, "k-1").await;
+    assert_eq!(killed.status, StatusCode::OK, "{}", killed.body);
+    assert_over(&cell, &id, Where::Moved, "killed").await;
+    assert_eq!(cell.anchor(&id).await["tenancy"], "1");
+}
+
+/// Only a sandbox that nobody knows has a create on its way.
+#[tokio::test]
+async fn a_kill_of_an_archived_sandbox_cancels_no_create() {
+    let (cell, id) = cell_with(Where::Archived).await;
+    let calls = Calls::default();
+    for node in &cell.nodes {
+        calls.watch(&cell, &node.origin, node.router(), |_| None);
+    }
+    let killed = kill(&cell, &id, "k-1").await;
+    assert_eq!(killed.status, StatusCode::OK, "{}", killed.body);
+    let made = calls.take();
+    assert!(!made.iter().any(|c| c.contains("cancel")), "{made:?}");
+    assert_over(&cell, &id, Where::Archived, "killed").await;
+}
+
 /// The crash table: each call of each kill loses its answer, or is the last that the replica
 /// makes. The caller asks again, at another replica, and then the kill is whole.
 #[tokio::test]
