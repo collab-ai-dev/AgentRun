@@ -512,3 +512,125 @@ fn a_start_no_node_takes_is_refused_before_it_is_charged() {
     assert_eq!(code(&restore("T2", 1), &[hardware(true)]), gone);
     assert_eq!(code(&restore("T2", 2), &[pvm(true)]), never);
 }
+
+/// What the planner is given of a cell: equal nodes of 64 vCPUs and 1 TiB that `change` changes.
+fn cell_of(
+    count: usize,
+    free_mib: impl Fn(usize) -> u64,
+    change: impl Fn(usize, &mut NodeSnapshot),
+) -> NodeList {
+    let sized = |mem_mib: u64| {
+        let room = [
+            (SANDBOX, 1_000),
+            (VCPU, 64_000),
+            (MEMORY, mem_mib * MIB),
+            (DISK, MIB * MIB),
+        ];
+        ResourceVector::of(&room).unwrap()
+    };
+    let node = |n: usize| {
+        let mut node = NodeSnapshot {
+            allocatable: sized(1 << 20),
+            free: sized(free_mib(n)),
+            free_disk_mib: Some(1 << 20),
+            ..NodeSnapshot::clone(&fact(&format!("node-{n:02}"), None))
+        };
+        change(n, &mut node);
+        Arc::new(node)
+    };
+    (0..count).map(node).collect()
+}
+
+/// The nodes that the resume `n`, of 2 GiB with `constraints`, is tried on, in order.
+fn planned(nodes: &NodeList, n: usize, constraints: PlacementConstraints) -> Vec<String> {
+    use agentrun_cp_placement::board::FaultBoard;
+    use agentrun_cp_placement::claims::InFlightClaims;
+    use agentrun_cp_placement::planner::{Planner, PlannerSettings};
+    use agentrun_scheduling::{DomainId, UnixMs};
+
+    let takes = [
+        (SANDBOX, 1),
+        (VCPU, 1_000),
+        (MEMORY, 2_048 * MIB),
+        (DISK, 1),
+    ];
+    let operation = OperationId::mutation(tenant(), "resume", &n.to_string());
+    let start = Start::new(operation, ResourceVector::of(&takes).unwrap(), constraints).unwrap();
+    let planner = Planner {
+        nodes,
+        board: &FaultBoard::new(),
+        claims: &InFlightClaims::new(),
+        settings: &PlannerSettings::default(),
+        domain: &DomainId::default_domain(),
+        now: UnixMs(1_000_000),
+    };
+    let targets = planner.targets(&start, &|_| true);
+    targets
+        .iter()
+        .map(|node| node.node_id.to_string())
+        .collect()
+}
+
+/// Every replica reads the same facts: ordered by name, equal nodes would all be asked for each
+/// resume of the cell in one order, and the first would refuse most of them.
+#[test]
+fn equal_nodes_share_the_resumes_of_a_cell() {
+    let nodes = cell_of(10, |_| 32_768, |_, _| {});
+    let mut first = BTreeMap::<String, usize>::new();
+    for n in 0..1_000 {
+        let targets = planned(&nodes, n, PlacementConstraints::default());
+        *first.entry(targets[0].clone()).or_default() += 1;
+        let again = planned(&nodes, n, PlacementConstraints::default());
+        assert_eq!(again, targets, "every replica asks in one order");
+    }
+    assert_eq!(first.len(), 10);
+    assert!(first.values().all(|times| *times <= 160), "{first:?}");
+}
+
+/// A resume reads no idle stock and fills no disk: neither makes a node better for it.
+#[test]
+fn free_disk_and_idle_stock_make_no_node_better() {
+    let free = |n| if n == 0 { 4_096 } else { 32_768 };
+    let disk = cell_of(2, free, |n, node| {
+        node.free_disk_mib = Some(if n == 0 { 4_000_000 } else { 20_000 });
+    });
+    let any = PlacementConstraints::default;
+    assert_eq!(planned(&disk, 1, any()), ["node-01", "node-00"]);
+    let stocked = cell_of(2, free, |n, node| {
+        let key = agentrun_scheduling::WarmKeyText::parse("k").unwrap();
+        let idle = agentrun_scheduling::WarmStock {
+            ready: 10,
+            ..Default::default()
+        };
+        if n == 0 {
+            node.warm_stock = [((tenant(), key), idle)].into_iter().collect();
+        }
+    });
+    assert_eq!(planned(&stocked, 1, any()), ["node-01", "node-00"]);
+}
+
+/// A drain leaves no node of a full cell a target, and a pressed one is not made calm by what it
+/// holds.
+#[test]
+fn a_drain_is_final_and_pressure_goes_before_an_image() {
+    let alone = cell_of(1, |_| 32_768, |_, node| node.placeable = false);
+    let any = PlacementConstraints::default;
+    assert_eq!(planned(&alone, 1, any()), [""; 0]);
+
+    let image = ArtifactId::new_v7(false, tenant());
+    let pressed = cell_of(
+        2,
+        |_| 32_768,
+        |n, node| {
+            if n == 0 {
+                node.pressure = agentrun_scheduling::PressureLevel::Elevated;
+                node.images = Arc::new([(image, true)].into());
+            }
+        },
+    );
+    let wanted = PlacementConstraints {
+        memory_image: Some(image),
+        ..any()
+    };
+    assert_eq!(planned(&pressed, 1, wanted), ["node-01", "node-00"]);
+}
