@@ -1355,7 +1355,7 @@ async fn restore<D: Driver + 'static>(
             spec.exports.as_ref(),
         ),
         archive_target: Some(request.archive_target.to_string()),
-        archive_after_secs: request.archive_after_secs.filter(|secs| *secs > 0),
+        archive_after_secs: request.archive_after_secs,
         replica_period_secs: request.replica_period_secs,
         activation_pause,
         deadline_ms: kept_deadline(&request, shared.engine.now_ms()),

@@ -234,3 +234,27 @@ async fn whatever_call_goes_wrong_a_repeat_finishes_the_one_operation() {
         }
     }
 }
+
+#[tokio::test]
+async fn the_node_s_own_archive_does_not_leave_a_pause_open() {
+    let (cell, id) = cell_of(AT_ONCE).await;
+    let calls = Calls::default();
+    let origin = cell.nodes[0].origin.clone();
+    // The node commits an archive of its own, and says so in place of taking the pause.
+    calls.watch(&cell, &origin, cell.nodes[0].router(), |call| {
+        call.ends_with("pause")
+            .then(|| refusing(StatusCode::SERVICE_UNAVAILABLE, "archive_settling", true))
+    });
+    let refused = pause(&cell, &id, "p-1", archived()).await;
+    assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+    calls.watch(&cell, &origin, cell.nodes[0].router(), |_| None);
+    cell.archive(&cell.nodes[0], &id, None).await;
+    let again = pause(&cell, &id, "p-1", archived()).await;
+    assert_eq!(
+        again.body["code"], "explicit_resume_required",
+        "{}",
+        again.body
+    );
+    let operations = cell.pause_operations(&id, &["p-1"]).await;
+    assert_eq!(operations[0]["status"], "failed");
+}

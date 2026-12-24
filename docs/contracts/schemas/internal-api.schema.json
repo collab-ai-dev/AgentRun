@@ -5353,7 +5353,7 @@
     "archive_after_secs": {
      "type": "integer",
      "format": "int64",
-     "minimum": 1
+     "minimum": 0
     },
     "archive_target": {
      "$ref": "#/$defs/ArchiveTarget"
@@ -9738,7 +9738,7 @@
     "archive_after_secs": {
      "type": "integer",
      "format": "int64",
-     "minimum": 1
+     "minimum": 0
     },
     "network_authority": {
      "$ref": "#/$defs/NodeNetworkAuthority"
@@ -11304,7 +11304,7 @@
     "archive_after_secs": {
      "type": "integer",
      "format": "int64",
-     "minimum": 1
+     "minimum": 0
     },
     "replica_period_secs": {
      "$ref": "#/$defs/ReplicaPeriodSecs"

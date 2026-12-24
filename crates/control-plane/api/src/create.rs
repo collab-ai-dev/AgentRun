@@ -782,8 +782,7 @@ impl CreateBoundary {
             remote_memory,
             rootfs,
             archive_target: policy.archive_target,
-            archive_after_secs: (policy.archive_after_secs > 0)
-                .then_some(policy.archive_after_secs),
+            archive_after_secs: crate::pause::own_pause_delay(policy),
             replica_period_secs: policy.replica_period_secs,
             env: request.env.clone(),
         };

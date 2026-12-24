@@ -182,7 +182,8 @@ impl Archive {
 
 /// The archive a node's own pause of `entry` owes: the node's own, after the row's delay, where
 /// the row names an archive target other than `none` and a delay, and the node has a control
-/// store to commit it to; none otherwise.
+/// store to commit it to; none otherwise. A delay of 0 still leaves traffic a second to wake the
+/// sandbox, which then meets a paused one and no commit under way.
 pub(crate) fn row_plan<D: Driver + 'static>(
     core: &Core<D>,
     entry: &SandboxEntry,
@@ -196,7 +197,7 @@ pub(crate) fn row_plan<D: Driver + 'static>(
         .archive_after_secs
         .map(|delay_secs| ArchivePlan {
             owner: ArchiveOwner::Node,
-            delay_secs,
+            delay_secs: delay_secs.max(1),
         })
 }
 
@@ -324,6 +325,45 @@ pub(crate) fn bring_forward<D: Driver + 'static>(
     write_archive(core, &archive)?;
     core.archive_tasks.wake.notify(*sandbox);
     Ok(true)
+}
+
+/// Whether `sandbox` has an archive already, which the pause `operation` then waits for.
+///
+/// An archived pause of a sandbox whose node owes its own archive takes that one over: the
+/// archive starts now in place of after its delay, and its commit ends the operation. Once the
+/// node's own commit may have been sent the operation cannot be named in it any more, so the
+/// pause is refused until that attempt is settled.
+pub(crate) fn taken_over<D: Driver + 'static>(
+    core: &Core<D>,
+    sandbox: SandboxId,
+    plan: &ArchivePlan,
+    operation: OperationId,
+) -> Result<bool> {
+    let Some(mut archive) = read_archive(core, &sandbox)? else {
+        return Ok(false);
+    };
+    if plan.owner != ArchiveOwner::Operation || archive.record.operation_id == operation {
+        return Ok(true);
+    }
+    match (archive.record.owner, archive.stage) {
+        (ArchiveOwner::Node, ArchiveStage::Due | ArchiveStage::Publishing) => {
+            archive.record.owner = ArchiveOwner::Operation;
+            archive.record.operation_id = operation;
+            if archive.stage == ArchiveStage::Due {
+                archive.next_at_ms = core.now_ms();
+            }
+            write_archive(core, &archive)?;
+            core.archive_tasks.wake.notify(sandbox);
+            Ok(true)
+        }
+        // Another operation's archive, or one that may have committed: the pause cannot be
+        // the one that the commit ends.
+        _ => Err(EngineError::ArchiveSettling {
+            sandbox,
+            reason: "another archive of the sandbox is under way".to_owned(),
+            location: snafu::location!(),
+        }),
+    }
 }
 
 fn read_archive<D: Driver + 'static>(
@@ -1125,9 +1165,10 @@ impl<D: Driver + 'static> Engine<D> {
             });
         }
         match archive.stage {
-            ArchiveStage::Due => delete_archive(core, &archive),
-            ArchiveStage::Publishing => {
-                self.cancel_archive_publication(&archive);
+            ArchiveStage::Due | ArchiveStage::Publishing => {
+                if archive.stage == ArchiveStage::Publishing {
+                    self.cancel_archive_publication(&archive);
+                }
                 if archive.record.owner == ArchiveOwner::Operation
                     && let Err(error) = core.archives.fail(&archive.attempt(self), "resumed")
                 {

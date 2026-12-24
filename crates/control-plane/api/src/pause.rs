@@ -32,6 +32,19 @@ use crate::service::{
 };
 use crate::store::{decode_reply, encode};
 
+fn archive_policy(policy: &internal::TenantPolicy) -> ArchivePolicy {
+    ArchivePolicy {
+        target: policy.archive_target,
+        after_secs: policy.archive_after_secs,
+    }
+}
+
+/// How long after a pause that a node takes on its own (an expiry, an idle sandbox) it archives
+/// the sandbox: none where the tenant archives nothing.
+pub(crate) fn own_pause_delay(policy: &internal::TenantPolicy) -> Option<u64> {
+    archive_policy(policy).delay()
+}
+
 /// An archived pause on its way.
 struct ArchivedPause<'a> {
     caller: &'a TenantCaller,
@@ -59,10 +72,7 @@ impl ApiService {
                     .transpose()?,
                 archive_after_secs: request.archive_after_secs,
             },
-            ArchivePolicy {
-                target: policy.archive_target,
-                after_secs: policy.archive_after_secs,
-            },
+            archive_policy(policy),
         )
         .map_err(|refused| ApiError::refused(refused.code(), refused.to_string()))?;
         let hook_timeout_ms = request
@@ -178,11 +188,11 @@ impl ApiService {
                 }
                 answer(&view, repeated || nodes::replayed(&reply))
             }
-            // The archive of this very pause may have committed since the operation was read.
+            // The archive of this very pause may have committed since the operation was read: the
+            // commit ends the operation with the anchor. One that is still open is not the
+            // archive's, and no node will end it.
             Ok(Sent::Archived(_)) => match self.store().operation(view.operation_id).await? {
-                Some(view) if repeated || crate::migration::terminal(view.status) => {
-                    answer(&view, true)
-                }
+                Some(view) if crate::migration::terminal(view.status) => answer(&view, true),
                 _ => {
                     let refused = explicit_resume();
                     self.end_pause(&view, &refused).await;
@@ -229,8 +239,8 @@ impl ApiService {
                 code: same_shape("error code", &answer.code.to_string())
                     .unwrap_or(internal::InternalErrorCode::Internal),
                 message: refused.public_message(OperationKind::Other),
-                retryable: false,
                 request_id: OperationId::new_create().uuid(),
+                ..internal::InternalError::default()
             },
         };
         let path = InternalPath::new("/internal/v1/operations")

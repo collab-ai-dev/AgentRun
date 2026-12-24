@@ -1003,7 +1003,7 @@ pub(crate) fn workload_start(
             network,
             environment,
             archive_target: Some(workload.archive_target.to_string()),
-            archive_after_secs: workload.archive_after_secs.filter(|secs| *secs > 0),
+            archive_after_secs: workload.archive_after_secs,
             early_kill: workload.memory_guard.as_ref().map(|guard| guard.early_kill),
             restart_application: workload.restart_application == Some(true),
             diagnostics,

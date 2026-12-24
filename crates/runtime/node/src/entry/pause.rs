@@ -150,14 +150,10 @@ impl<D: Driver + 'static> Engine<D> {
         }
         let entry = live_row(core, sandbox)?;
         if entry.state == NodeState::Paused {
-            // An archived pause of a paused sandbox starts its archive.
+            // An archived pause of a paused sandbox starts its archive, or takes over the one its
+            // node owes.
             if let (Some(plan), Some(snapshot)) = (plan, &entry.record.snapshot)
-                && core
-                    .store
-                    .node()
-                    .read(|view| view.archive(&sandbox))
-                    .context(crate::error::StoreSnafu)?
-                    .is_none()
+                && !crate::entry::archive::taken_over(core, sandbox, &plan, mutation.operation_id)?
             {
                 let row = crate::entry::archive::archive_row(
                     sandbox,
@@ -174,6 +170,12 @@ impl<D: Driver + 'static> Engine<D> {
                     .context(crate::error::StoreSnafu)?;
                 core.archive_tasks.sealed(&row, core.now_ms());
             }
+            return Ok(self.view(entry));
+        }
+        if entry.state == NodeState::Archiving
+            && let Some(plan) = &plan
+            && crate::entry::archive::taken_over(core, sandbox, plan, mutation.operation_id)?
+        {
             return Ok(self.view(entry));
         }
         check_accepts(&entry, Command::Pause)?;

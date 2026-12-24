@@ -707,7 +707,12 @@ async fn node_verb(
             return refusal(StatusCode::NOT_FOUND, "not_found");
         };
         if record.state == internal::NodeSandboxLifecycle::TerminalLocal {
-            return refusal(StatusCode::GONE, "gone");
+            // A run that moved away did not end here.
+            return if record.ended_here == Some(false) {
+                refusal(StatusCode::NOT_FOUND, "not_found")
+            } else {
+                refusal(StatusCode::GONE, "gone")
+            };
         }
         change(record);
         let answer = record.clone();

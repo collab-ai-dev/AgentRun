@@ -39,6 +39,7 @@ pub struct NodeRestoreRequest {
     pub lease_expires_at: i64,
     #[serde(rename = "expires_at")]
     pub expires_at: i64,
+    /// How long after a pause of its own the node archives the sandbox: 0 at once, absent never.
     #[serde(rename = "archive_after_secs", skip_serializing_if = "Option::is_none")]
     pub archive_after_secs: Option<u64>,
     #[serde(rename = "network_authority")]

@@ -459,7 +459,8 @@ impl<D: Driver + 'static> Engine<D> {
             return Ok(created);
         }
         // A paused handoff's target: the run is paused again at once on its own checkpoint,
-        // its archive delay armed; the sandbox stays paused.
+        // its archive delay armed; the sandbox stays paused. A sandbox of a tenant that archives
+        // at once and was paused all the same was asked to stay on its node.
         let sandbox = created.sandbox.entry().sandbox_id;
         let operation = OperationId::new_create();
         let mutation = crate::entry::Mutation {
@@ -469,6 +470,7 @@ impl<D: Driver + 'static> Engine<D> {
         };
         let plan = core
             .row_any(&sandbox)?
+            .filter(|entry| entry.record.archive_after_secs != Some(0))
             .and_then(|entry| crate::entry::archive::row_plan(core, &entry));
         let paused = self.pause_archived(
             sandbox,

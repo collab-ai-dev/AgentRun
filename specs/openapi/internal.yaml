@@ -4420,7 +4420,7 @@ components:
         remote_memory: {$ref: "#/components/schemas/RemoteMemoryBackends"}
         rootfs: {$ref: "#/components/schemas/RootfsRealizations"}
         network_authority: {$ref: "#/components/schemas/NodeNetworkAuthority"}
-        archive_after_secs: {type: integer, format: int64, minimum: 1}
+        archive_after_secs: {type: integer, format: int64, minimum: 0, description: "How long after a pause of its own the node archives the sandbox: 0 at once, absent never."}
         archive_target: {$ref: "#/components/schemas/ArchiveTarget"}
         replica_period_secs: {$ref: "#/components/schemas/ReplicaPeriodSecs"}
         diagnostics: {$ref: "#/components/schemas/SandboxDiagnosticsRequest"}
@@ -5958,7 +5958,7 @@ components:
         rootfs: {$ref: "#/components/schemas/RootfsRealizations"}
         lease_expires_at: {type: integer, format: int64}
         expires_at: {type: integer, format: int64}
-        archive_after_secs: {type: integer, format: int64, minimum: 1}
+        archive_after_secs: {type: integer, format: int64, minimum: 0, description: "How long after a pause of its own the node archives the sandbox: 0 at once, absent never."}
         network_authority: {$ref: "#/components/schemas/NodeNetworkAuthority"}
         archive_target: {$ref: "#/components/schemas/ArchiveTarget"}
         replica_period_secs: {$ref: "#/components/schemas/ReplicaPeriodSecs"}
@@ -6531,7 +6531,7 @@ components:
           items: {$ref: "#/components/schemas/RemoteMemoryBackend"}
         rootfs: {$ref: "#/components/schemas/RootfsRealizations"}
         archive_target: {$ref: "#/components/schemas/ArchiveTarget"}
-        archive_after_secs: {type: integer, format: int64, minimum: 1}
+        archive_after_secs: {type: integer, format: int64, minimum: 0, description: "How long after a pause of its own the node archives the sandbox: 0 at once, absent never."}
         replica_period_secs: {$ref: "#/components/schemas/ReplicaPeriodSecs"}
         env:
           type: object

@@ -456,8 +456,7 @@ impl ApiService {
                 remote_memory: policy.remote_memory.clone(),
                 rootfs: policy.rootfs.clone(),
                 network_authority,
-                archive_after_secs: (policy.archive_after_secs > 0)
-                    .then_some(policy.archive_after_secs),
+                archive_after_secs: crate::pause::own_pause_delay(policy),
                 archive_target: policy.archive_target,
                 replica_period_secs: policy.replica_period_secs,
                 diagnostics: None,
@@ -1562,8 +1561,7 @@ impl ApiService {
                 rootfs: policy.rootfs.clone(),
                 lease_expires_at: lease_until,
                 expires_at: active.expires_at,
-                archive_after_secs: (policy.archive_after_secs > 0)
-                    .then_some(policy.archive_after_secs),
+                archive_after_secs: crate::pause::own_pause_delay(policy),
                 network_authority: network_authority.clone(),
                 archive_target: policy.archive_target,
                 replica_period_secs: policy.replica_period_secs,

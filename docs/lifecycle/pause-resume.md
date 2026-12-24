@@ -29,9 +29,12 @@ archive policy:
 | absent | `object_storage`, delay N > 0 | Local pause; the node archives it N seconds after the seal |
 
 A request may name `archive_after_secs` in place of the tenant's delay. It needs an
-`object_storage` target and no `retention`; otherwise `409` or `unsupported_combination`. A
-sandbox whose node reports that none of its guest profiles admits an archive takes a local pause
-with no delay; an explicit archive request for it is refused `unsupported_combination`.
+`object_storage` target and no `retention`; otherwise `409` or `unsupported_combination`.
+
+An archived pause of a sandbox that is paused already archives its checkpoint. Where the node owes
+the sandbox an archive of its own (it waits for its delay, or publishes), the pause takes that one
+over: it starts now, and its commit ends the pause's operation. Once the node's own commit may have
+been sent, the pause is refused `owner_unavailable` until that attempt is settled.
 
 Every pause carries the tenant's archive target as it reads at the pause. A pause, a fork and a
 publication may name `hook_timeout_ms` (100 to 600000) and `drop_page_cache` (default `false`).
@@ -81,6 +84,11 @@ Hypervisor): it is built as `.<name>.tmp` and renamed into place, and holds the 
 | Another node can restore it | Only after a publication, which an archive starts |
 
 ## A node's own pause
+
+The run carries the tenant's archive delay from its create, its restore or its move, and the node
+archives the sandbox that long after a pause of its own: a second after it where the tenant archives
+at once, so that traffic which wakes the sandbox at that moment meets no commit. A tenant with no
+archive target sends no delay, and the sandbox stays paused on its node.
 
 A node pauses a sandbox itself in two cases:
 

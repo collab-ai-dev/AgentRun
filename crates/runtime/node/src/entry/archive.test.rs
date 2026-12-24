@@ -101,6 +101,105 @@ fn the_nodes_own_archive_waits_for_its_delay() {
     assert!(node.archives.commits.lock()[0].operation.is_none());
 }
 
+/// Pauses `id` with an archive of the node's own, due in 60 s.
+fn delayed(node: &FakeNode, id: agentrun_identity::SandboxId) {
+    let request = PauseRequest {
+        archived: false,
+        ..archived()
+    };
+    let plan = ArchivePlan {
+        owner: ArchiveOwner::Node,
+        delay_secs: 60,
+    };
+    let paused = node.engine().pause_archived(id, request, Some(plan));
+    assert_eq!(paused.unwrap().state(), NodeState::Paused);
+}
+
+#[test]
+fn an_archived_pause_takes_over_the_archive_its_node_owes() {
+    for publishing in [false, true] {
+        let node = FakeNode::new();
+        let id = node.create();
+        delayed(&node, id);
+        if publishing {
+            node.clock.advance(60_000);
+            node.engine().run_archives();
+            assert_eq!(stage(&node, id), Some(ArchiveStage::Publishing));
+        }
+        let request = archived();
+        let operation = request.mutation.operation_id;
+        let paused = node.engine().pause(id, request).unwrap();
+        assert_eq!(paused.state(), NodeState::Paused);
+        // The same pause again changes nothing.
+        node.engine().pause(id, request).unwrap();
+        settle(&node);
+        assert_eq!(
+            node.engine().get(id).unwrap().end_reason(),
+            Some("archived")
+        );
+        let commits = node.archives.commits.lock().clone();
+        assert_eq!(commits.len(), 1, "{publishing}");
+        assert_eq!(commits[0].operation, Some(operation), "{publishing}");
+    }
+}
+
+#[test]
+fn the_nodes_own_pause_of_a_tenant_that_archives_at_once_is_archived() {
+    let node = FakeNode::new();
+    let id = crate::testing::sandbox();
+    let mut request = node.boot_request(id);
+    request.lifecycle.ttl_secs = Some(60);
+    request.lifecycle.on_expiry = agentrun_node_store::ExpiryAction::Pause;
+    let options = crate::StartOptions {
+        archive_target: Some("object_storage".to_owned()),
+        archive_after_secs: Some(0),
+        ..crate::StartOptions::default()
+    };
+    node.engine().create_with_options(request, options).unwrap();
+    node.clock.advance(60_000);
+    node.engine().sweep();
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Paused);
+    // Traffic has a second to wake it.
+    node.engine().run_archives();
+    assert_eq!(stage(&node, id), Some(ArchiveStage::Due));
+    node.clock.advance(1_000);
+    settle(&node);
+    assert_eq!(
+        node.engine().get(id).unwrap().end_reason(),
+        Some("archived")
+    );
+    assert!(node.archives.commits.lock()[0].operation.is_none());
+}
+
+#[test]
+fn a_commit_that_may_have_been_sent_is_not_taken_over() {
+    let node = FakeNode::new();
+    let id = node.create();
+    delayed(&node, id);
+    node.clock.advance(60_000);
+    // The commit's answer is lost: the archive stays committing, the row archiving.
+    node.archives.answers.lock().push(None);
+    settle(&node);
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Archiving);
+    let error = node.engine().pause(id, archived()).unwrap_err();
+    assert!(
+        matches!(error, EngineError::ArchiveSettling { .. }),
+        "{error}"
+    );
+}
+
+#[test]
+fn another_operations_archive_is_not_taken_over() {
+    let node = FakeNode::new();
+    let id = node.create();
+    node.engine().pause(id, archived()).unwrap();
+    let error = node.engine().pause(id, archived()).unwrap_err();
+    assert!(
+        matches!(error, EngineError::ArchiveSettling { .. }),
+        "{error}"
+    );
+}
+
 #[test]
 fn a_transport_error_is_sent_again_after_a_doubling_wait() {
     let node = FakeNode::new();
@@ -435,6 +534,8 @@ fn a_resume_clears_a_due_archive_and_goes_on() {
     let resumed = node.engine().resume(id, mutation()).unwrap();
     assert_eq!(resumed.state(), NodeState::Running);
     assert_eq!(stage(&node, id), None);
+    // The operation the archive was for is told, or it would wait for its deadline.
+    assert_eq!(node.archives.failures.lock().len(), 1);
 }
 
 #[test]

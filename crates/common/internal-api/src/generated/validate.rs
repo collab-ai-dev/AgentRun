@@ -9540,7 +9540,7 @@ fn check_handoff_restore_plan(v: &Value, at: &At<'_>) -> R {
             }
             "archive_after_secs" => {
                 refuse(!(is_integer(x294)), at295, "not integer")?;
-                refuse(below(x294, 1), at295, "below 1")?;
+                refuse(below(x294, 0), at295, "below 0")?;
             }
             "archive_target" => {
                 check_archive_target(x294, at295)?;
@@ -15205,7 +15205,7 @@ fn check_node_restore_request(v: &Value, at: &At<'_>) -> R {
             }
             "archive_after_secs" => {
                 refuse(!(is_integer(x736)), at737, "not integer")?;
-                refuse(below(x736, 1), at737, "below 1")?;
+                refuse(below(x736, 0), at737, "below 0")?;
             }
             "network_authority" => {
                 check_node_network_authority(x736, at737)?;
@@ -17148,7 +17148,7 @@ fn check_node_workload(v: &Value, at: &At<'_>) -> R {
             }
             "archive_after_secs" => {
                 refuse(!(is_integer(x902)), at903, "not integer")?;
-                refuse(below(x902, 1), at903, "below 1")?;
+                refuse(below(x902, 0), at903, "below 0")?;
             }
             "replica_period_secs" => {
                 check_replica_period_secs(x902, at903)?;
