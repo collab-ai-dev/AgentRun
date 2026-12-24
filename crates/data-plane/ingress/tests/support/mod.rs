@@ -119,6 +119,8 @@ pub enum Behavior {
     Upgrade,
     /// Answers 200 and one piece of a body, and then nothing more.
     Quiet,
+    /// Answers 200 and one piece of a body, and then ends the connection.
+    Broken,
     /// Answers 200 and a body that does not end, as fast as it is read.
     Flood,
     /// Answers 200 and this many bytes, one after each wait.
@@ -338,6 +340,16 @@ async fn owner_answer(
                 Behavior::Never => std::future::pending().await,
                 Behavior::Quiet => {
                     Ok(respond(200, "").map(|_| pieces(1, 5, Duration::ZERO, false)))
+                }
+                Behavior::Broken => {
+                    let (mut sender, body) =
+                        http_body_util::channel::Channel::<Bytes, std::io::Error>::new(1);
+                    tokio::spawn(async move {
+                        let _ = sender.send_data(Bytes::from_static(b"xxxxx")).await;
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        sender.abort(std::io::Error::other("broken"));
+                    });
+                    Ok(respond(200, "").map(|_| body.boxed()))
                 }
                 Behavior::Flood => {
                     Ok(respond(200, "")

@@ -52,6 +52,17 @@ pub enum IngressOrigin {
     Sdk,
 }
 
+impl IngressOrigin {
+    /// Its name in a log line.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            IngressOrigin::Path => "path",
+            IngressOrigin::Browser => "browser",
+            IngressOrigin::Sdk => "sdk",
+        }
+    }
+}
+
 /// The domains under which each port of a sandbox has a host of its own.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Domains {

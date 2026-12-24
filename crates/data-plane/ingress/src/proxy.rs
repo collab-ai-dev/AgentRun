@@ -19,10 +19,11 @@
 //! credential, and never decides that a sandbox is gone: only an API server's answer says so.
 
 use std::error::Error as StdError;
-use std::pin::Pin;
+use std::future::poll_fn;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agentrun_identity::RequestId;
 use agentrun_relay::{
@@ -45,6 +46,7 @@ use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Empty};
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::upgrade::OnUpgrade;
+use hyper_util::client::legacy::connect::capture_connection;
 use hyper_util::rt::TokioIo;
 use snafu::ResultExt;
 
@@ -56,11 +58,13 @@ use crate::crowd::{ClientBounds, Clients};
 use crate::drain::{Drain, Phase};
 use crate::error::{ConnectionLimitSnafu, RequestError, SdkPortSnafu, TicketSnafu};
 use crate::metrics::{
-    AnswerCode, EVENTS, ForwardOutcome, IngressEvent, METRICS, REQUESTS, count_cut,
+    AnswerCode, CutSide, EVENTS, ForwardOutcome, IngressEvent, METRICS, REQUESTS, RequestPhase,
+    count_cut,
 };
 use crate::owner_client::{OwnerClients, Sent};
 use crate::owners::{Attempts, Candidate, ControlPlane, MAX_CANDIDATES, OwnerLookup};
 use crate::reload::Live;
+use crate::request_log::{RequestLine, RequestLog};
 use crate::route::{
     self, ACCESS_TOKEN_HEADER, Domains, IngressOrigin, Redirect, Route, SDK_DAEMON_PORT, host_name,
 };
@@ -125,6 +129,7 @@ pub struct PublicIngress<C> {
     owners: Arc<OwnerLookup<C>>,
     drain: Arc<Drain>,
     stalls: Arc<StallTable>,
+    log: Arc<RequestLog>,
 }
 
 impl<C> std::fmt::Debug for PublicIngress<C> {
@@ -142,8 +147,23 @@ struct RelayBody {
     inner: StallBody<Incoming>,
     /// Whether the answer came over a connection that other requests share.
     shared: bool,
+    /// Whether the owner's end of the answer came, or its failure.
+    ended: bool,
     _permit: Option<RelayPermit>,
-    _open: Open,
+    open: Open,
+}
+
+impl Drop for RelayBody {
+    fn drop(&mut self) {
+        if !self.ended && !self.inner.is_end_stream() {
+            let side = if self.open.connection().stop().is_cancelled() {
+                CutSide::Stop
+            } else {
+                CutSide::Client
+            };
+            METRICS.relays_cut_total.with(side).inc();
+        }
+    }
 }
 
 impl Body for RelayBody {
@@ -155,10 +175,16 @@ impl Body for RelayBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
         let polled = Pin::new(&mut self.inner).poll_frame(cx);
-        if let Poll::Ready(Some(Err(error))) = &polled
-            && self.shared
-        {
-            count_cut(error);
+        match &polled {
+            Poll::Ready(Some(Err(error))) => {
+                METRICS.relays_cut_total.with(CutSide::Owner).inc();
+                if self.shared {
+                    count_cut(error);
+                }
+                self.ended = true;
+            }
+            Poll::Ready(None) => self.ended = true,
+            _ => {}
         }
         polled
     }
@@ -221,10 +247,12 @@ impl Bridge {
             stop.cancelled(),
         )
         .await;
-        if let CopyEnd::Failed(error) = &copied.end
-            && self.shared
-        {
-            count_cut(error);
+        match &copied.end {
+            CopyEnd::Failed(error) if self.shared => count_cut(error),
+            CopyEnd::Stopped(()) | CopyEnd::Silent => {
+                METRICS.relays_cut_total.with(CutSide::Stop).inc();
+            }
+            _ => {}
         }
         tracing::debug!(up = copied.up, down = copied.down, end = ?copied.end, "a tunnel ended");
     }
@@ -316,6 +344,7 @@ impl<C: ControlPlane> PublicIngress<C> {
             owners,
             drain,
             stalls: StallTable::new(StallBounds::default()),
+            log: Arc::default(),
         }
     }
 
@@ -366,19 +395,28 @@ impl<C: ControlPlane> PublicIngress<C> {
         client: &Arc<ClientConnection>,
     ) -> Response<ProxyBody> {
         let open = client.open();
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let (request_id, inbound) =
             request_id_from_header(request.headers().get(REQUEST_ID_HEADER));
         if inbound == InboundId::Replaced {
             EVENTS.record_invalid_request_id();
         }
-        let mut response = match self.serve(request, client, open, request_id).await {
-            Ok(response) => response,
+        let mut line = RequestLine::new(request.method(), request_id);
+        let served = self.serve(request, client, open, &mut line).await;
+        // Counted and timed at the answer's head: a relay's or a tunnel's life is not a
+        // request's duration.
+        let took = started.elapsed();
+        let mut response = match served {
+            Ok(response) => {
+                self.log.answered(&line, response.status(), took);
+                response
+            }
             Err(error) => {
-                let code = error.data_plane_code();
-                METRICS.refusals_total.with(AnswerCode::from(code)).inc();
-                tracing::debug!(code = %code, error = %error, "answered a request");
-                error.answer(request_id).map(boxed)
+                let code = AnswerCode::from(error.data_plane_code());
+                METRICS.refusals_total.with(code).inc();
+                let answer = error.answer(request_id).map(boxed);
+                self.log.refused(&line, &error, answer.status(), took);
+                answer
             }
         };
         // Last, and in the place of what a guest may have written there: this is the ID to ask for.
@@ -392,9 +430,7 @@ impl<C: ControlPlane> PublicIngress<C> {
                 .headers_mut()
                 .insert(CONNECTION, HeaderValue::from_static("close"));
         }
-        // Counted and timed at the answer's head: a relay's or a tunnel's life is not a
-        // request's duration.
-        REQUESTS.record(response.status().as_u16(), started.elapsed());
+        REQUESTS.record(response.status().as_u16(), took);
         response
     }
 
@@ -432,8 +468,9 @@ impl<C: ControlPlane> PublicIngress<C> {
         request: Request<Incoming>,
         connection: &Arc<ClientConnection>,
         open: Open,
-        request_id: RequestId,
+        line: &mut RequestLine,
     ) -> Result<Response<ProxyBody>, RequestError> {
+        let request_id = line.request_id;
         let (mut parts, body) = request.into_parts();
         // Before every rule for requests: a probe may be HTTP/1.0 without a Host, and one that
         // meets a drain asks whether the process lives.
@@ -452,6 +489,7 @@ impl<C: ControlPlane> PublicIngress<C> {
             &shape.host,
             &self.settings.domains,
         )?;
+        line.routed(&route);
         if route.port == SDK_DAEMON_PORT {
             match route.origin {
                 IngressOrigin::Path | IngressOrigin::Browser => {
@@ -466,15 +504,14 @@ impl<C: ControlPlane> PublicIngress<C> {
         let token = route::ticket(&route, &parts.headers)?;
         let now = now_secs();
         let live = self.live();
-        let ticket = live
+        let access = Access::Ingress(route.port);
+        let began = Instant::now();
+        let checked = live
             .verifier
-            .authorize(
-                token.as_bytes(),
-                now,
-                &route.sandbox,
-                Access::Ingress(route.port),
-            )
-            .context(TicketSnafu)?;
+            .authorize(token.as_bytes(), now, &route.sandbox, access);
+        METRICS.observe(RequestPhase::Verify, began);
+        METRICS.ticket_checks_total.with((&checked).into()).inc();
+        let ticket = checked.context(TicketSnafu)?.ticket;
         connection.prove();
         let redirect = route::redirect(
             &route,
@@ -639,11 +676,32 @@ impl<C: ControlPlane> PublicIngress<C> {
         &self,
         origin: &str,
         forward: &Forward,
-        request: Request<crate::body::LentBody>,
+        mut request: Request<crate::body::LentBody>,
     ) -> Result<Sent, Unanswered> {
         let live = &forward.live;
+        let began = Instant::now();
+        let mut connected = capture_connection(&mut request);
+        let mut connected = pin!(connected.wait_for_connection_metadata());
+        let mut connected_at = None;
         let sent = live.clients.send(origin, &forward.route.sandbox, request);
-        await_head(sent, forward.slot.progress(), live.head_bounds).await
+        let mut answered = pin!(await_head(sent, forward.slot.progress(), live.head_bounds));
+        let answered = poll_fn(|cx| {
+            // The request first: one that finds an open connection has it after this poll.
+            let polled = answered.as_mut().poll(cx);
+            if connected_at.is_none()
+                && let Poll::Ready(connection) = connected.as_mut().poll(cx)
+                && connection.is_some()
+            {
+                connected_at = Some(METRICS.observe(RequestPhase::Connect, began));
+            }
+            polled
+        })
+        .await;
+        match connected_at {
+            Some(at) => METRICS.observe(RequestPhase::Head, at),
+            None => METRICS.observe(RequestPhase::Connect, began),
+        };
+        answered
     }
 
     async fn forward(&self, mut forward: Forward) -> Result<Response<ProxyBody>, RequestError> {
@@ -655,15 +713,21 @@ impl<C: ControlPlane> PublicIngress<C> {
         while attempts.count() < MAX_CANDIDATES {
             let origin = match redial.take() {
                 Some(origin) => origin,
-                None => match self.owners.next(&sandbox, &attempts).await {
-                    Candidate::Owner { origin, .. } => origin,
-                    Candidate::Refuse {
-                        refusal,
-                        retry_after,
-                    } => return Err(refusal.error(retry_after)),
-                },
+                None => {
+                    let began = Instant::now();
+                    let found = self.owners.next(&sandbox, &attempts).await;
+                    METRICS.observe(RequestPhase::Lookup, began);
+                    match found {
+                        Candidate::Owner { origin, .. } => origin,
+                        Candidate::Refuse {
+                            refusal,
+                            retry_after,
+                        } => return Err(refusal.error(retry_after)),
+                    }
+                }
             };
             if std::mem::replace(&mut tried, true) && !forward.slot.take_back() {
+                METRICS.body_resend_refused_total.inc();
                 return Err(RequestError::owner_unavailable(
                     "the request's body already went",
                 ));
@@ -679,6 +743,7 @@ impl<C: ControlPlane> PublicIngress<C> {
                     self.owners.passed(&sandbox, &origin);
                     attempts.not_here(&origin);
                     if forward.slot.was_sent() {
+                        METRICS.body_resend_refused_total.inc();
                         // This request is not sent again. An owner found now serves the client's
                         // retry; a settled refusal spares it one.
                         if let Candidate::Refuse {
@@ -840,8 +905,9 @@ impl<C: ControlPlane> PublicIngress<C> {
             boxed(RelayBody {
                 inner: StallBody::new(body, watch),
                 shared,
+                ended: false,
                 _permit: permit,
-                _open: forward.open.clone(),
+                open: forward.open.clone(),
             }),
         ))
     }

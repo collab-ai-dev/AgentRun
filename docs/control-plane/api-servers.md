@@ -221,7 +221,7 @@ Keys the sections above hold, with their defaults (design goals, not measured):
 the pod name). `public_endpoint` and `ingress_endpoint`: HTTP origins.
 
 - `api_server.browser_domain`: none. The `browser_domain` of the public ingress: an ingress URL then names a host below it, one for each
-port of each sandbox ([ingress.md](ingress.md#browsers)). Without it the URL is a path of `ingress_endpoint`, which a browser takes for one site.
+port of each sandbox ([ingress.md](ingress.md#origins)). Without it the URL is a path of `ingress_endpoint`, which a browser takes for one site.
 
 - `api.body_memory_mib` 256 (32 to 65,536): the memory of the request bodies a replica reads at once.
 

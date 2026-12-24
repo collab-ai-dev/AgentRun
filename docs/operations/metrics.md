@@ -169,6 +169,44 @@ caches (`cache_*{cache}`, `sparse` or `hydration`) and the replica rounds.
 The API server also counts its node watch (batches, events, failures, recoveries, snapshot reloads) and its policy refresh
 (successes, failures, recoveries) as log event counters.
 
+## Public ingress
+
+No family names a tenant, a sandbox or a node: those are in the log.
+
+| Family | Meaning |
+|---|---|
+| `agentrun_ingress_refusals_total{code}` | Requests the ingress answered itself, by the [code](../control-plane/ingress.md#errors) |
+| `agentrun_ingress_phase_duration_seconds{phase}` (`verify`, `lookup`, `connect`, `head`) | The time to an answer's head: the ticket's check; the choice of an owner, a question to an API server included; the wait for a connection to it, near 0 where one was open; from there to the head, which is the request's body, the node and the guest. The last three count once for each owner tried |
+| `agentrun_ingress_ticket_checks_total{result}` (`remembered`, `full`, `refused`) | Ticket checks; `remembered` had its signature checked before |
+| `agentrun_ingress_lookups_total{source}` (`cache`, `tag`, `api`), `agentrun_ingress_forwards_total{outcome}` (`answered`, `upgraded`, `not_here`, `unreachable`, `failed`, `timed_out`, `skipped`) | Where owners were found, and how the sends to them ended |
+| `agentrun_ingress_body_resend_refused_total` | Requests that could go to no other owner because their body had gone to one |
+| `agentrun_ingress_api_calls_total{outcome}` (`ok`, `final`, `credential`, `unanswered`) | Calls to the API servers. `credential`: every server that answered refused the ingress's token |
+| `agentrun_ingress_node_table_nodes`, `agentrun_ingress_node_table_refreshed_timestamp_seconds`, `agentrun_ingress_node_table_refresh_failures_total`, `agentrun_ingress_node_table_empty_total` | The node table: its nodes, when it was last read, reads that failed, and answers without a node that were not believed |
+| `agentrun_ingress_routes_dropped_total`, `agentrun_ingress_withdrawn_tunnels_total`, `agentrun_ingress_peers_unreachable` | Kept routes and tunnels ended because their node left the table; nodes marked as not answering |
+| `agentrun_ingress_relays`, `agentrun_ingress_relay_limit`, `agentrun_ingress_tunnels`, `agentrun_ingress_admission_refusals_total{bound}` | Places in use and in all, WebSockets, and requests refused a place |
+| `agentrun_ingress_client_connections`, `agentrun_ingress_accept_waits_total`, `agentrun_ingress_crowded_connections_total`, `agentrun_ingress_shed_connections_total`, `agentrun_ingress_descriptors{kind}` (`open`, `limit`) | Clients' connections and what bounds them |
+| `agentrun_ingress_relays_cut_total{side}` (`owner`, `client`, `stop`) | Answers that ended after their head and before their end, and WebSockets the ingress ended. The client of an `owner` cut has a broken body under a status of 200 |
+| `agentrun_ingress_streams_cut_total{reason}`, `agentrun_ingress_stalled_streams_total`, `agentrun_ingress_silent_connections_total` | Streams that the end of their shared connection cut; readers and connections ended because nothing moved |
+| `agentrun_ingress_reloads_total{result}` (`ok`, `refused`) | Reloads of the configuration and its secrets |
+
+What to ask when requests fail, in the order of the [failures](../control-plane/ingress.md#failures):
+
+| Failure | Query |
+|---|---|
+| No API server answers | `rate(agentrun_ingress_api_calls_total{outcome="unanswered"}[5m]) > 0`, with `rate(agentrun_ingress_refusals_total{code="owner_unavailable"}[5m])` for the requests it costs |
+| An API server refuses the token | `rate(agentrun_ingress_api_calls_total{outcome="credential"}[5m]) > 0` |
+| An API server is slow | `histogram_quantile(0.99, sum by (le) (rate(agentrun_ingress_phase_duration_seconds_bucket{phase="lookup"}[5m])))` |
+| No node table, or an old one | `agentrun_ingress_node_table_nodes == 0`; `time() - agentrun_ingress_node_table_refreshed_timestamp_seconds > 120` |
+| The kept table file cannot be read or written | The log only |
+| An owner node is down | `agentrun_ingress_peers_unreachable > 0`, `rate(agentrun_ingress_forwards_total{outcome="unreachable"}[5m])` |
+| An owner takes requests and does not answer | `rate(agentrun_ingress_forwards_total{outcome="timed_out"}[5m])`; a slow guest first shows in the phase `head` |
+| An owner restarts its network process | `rate(agentrun_ingress_forwards_total{outcome=~"unreachable\|failed"}[1m])` and `rate(agentrun_ingress_relays_cut_total{side="owner"}[1m])` rise together and end |
+| Places run out | `agentrun_ingress_relays / agentrun_ingress_relay_limit > 0.8`, `rate(agentrun_ingress_admission_refusals_total[5m])` |
+
+The ingress writes one line for each request at its answer's head: status, code, method, the form of its route, sandbox, port,
+milliseconds and request ID, never the path or the query. Its own 5xx and `429` are warnings, at most ten a second for each code
+and then one line with the count of the others; every other line is `debug`.
+
 ## Transport identity
 
 Each process with a certificate ([security/keys-and-credentials.md](../security/keys-and-credentials.md#transport)) exports these.

@@ -123,6 +123,8 @@ pub struct RelayPermit {
 impl Admission {
     /// No relay yet.
     pub fn new(bounds: AdmissionBounds) -> Arc<Self> {
+        let limit = i64::try_from(bounds.relays).unwrap_or(i64::MAX);
+        METRICS.relay_limit.set(limit);
         Arc::new(Admission {
             bounds,
             open: CachePadded::new(AtomicUsize::new(0)),

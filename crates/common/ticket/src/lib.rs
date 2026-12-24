@@ -45,4 +45,5 @@ pub use key::{IssuerKey, KID_MAX_LEN, KeyId, KeySet};
 pub use ticket::{Access, CLAIMS_VERSION, TOKEN_MAX_LEN, TOKEN_PREFIX, Ticket, TicketKind};
 pub use verifier::{
     CACHE_BUCKETS, CACHE_WAYS, CACHEABLE_TOKEN_MAX_LEN, DEFAULT_CLOCK_SKEW_SECS, OfflineVerifier,
+    Passed,
 };

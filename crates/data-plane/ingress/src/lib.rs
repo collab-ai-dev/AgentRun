@@ -41,6 +41,7 @@ mod peers;
 pub mod proxy;
 mod refresh;
 mod reload;
+mod request_log;
 pub mod route;
 mod server;
 mod streams;
@@ -59,8 +60,8 @@ pub use descriptors::{
 pub use drain::{Drain, DrainGuard, END_WAIT, Phase, StopBounds, Stopped};
 pub use error::{ApiError, IngressError, RequestError};
 pub use metrics::{
-    AnswerCode, ApiOutcome, EVENTS, ForwardOutcome, IngressEvent, IngressMetrics, LookupSource,
-    METRICS, REQUESTS, register_metrics,
+    AnswerCode, ApiOutcome, CutSide, EVENTS, ForwardOutcome, IngressEvent, IngressMetrics,
+    LookupSource, METRICS, REQUESTS, RequestPhase, TicketCheck, register_metrics,
 };
 pub use node_table::{NodeTable, NodeTableFile, normalize_origin};
 pub use owner_client::{IDLE_PER_OWNER, IDLE_TIMEOUT, OwnerClients, POOLS, Sent};

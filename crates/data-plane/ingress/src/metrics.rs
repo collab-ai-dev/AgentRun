@@ -1,8 +1,13 @@
 //! The public ingress's metric families. The binary registers [`METRICS`] with its registry.
 
+use std::time::Instant;
+
 use agentrun_error::DataPlaneCode;
-use agentrun_metrics::{Collection, Counter, Gauge, LabelSet, Registry, ShardedCounter};
+use agentrun_metrics::{
+    Collection, Counter, Gauge, LabelSet, Registry, ShardedCounter, ShardedHistogram,
+};
 use agentrun_telemetry::{EVENTS_TOTAL, EdgeEvent, EventSeries, LOG_EVENTS_DROPPED, RequestSeries};
+use agentrun_ticket::{Passed, TicketError};
 use agentrun_tls::SharedEnd;
 
 use crate::admission::AdmissionBound;
@@ -86,6 +91,60 @@ pub enum ApiOutcome {
     Unanswered,
 }
 
+/// A part of the time to a request's answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "phase")]
+pub enum RequestPhase {
+    /// The ticket's check.
+    Verify,
+    /// The choice of one owner candidate, a question to an API server included.
+    Lookup,
+    /// From one send until it had a connection, or was given up without.
+    Connect,
+    /// From there to the answer's head, or the end of the wait for it: the request's body, the
+    /// owner and the guest.
+    Head,
+}
+
+/// The upper bounds of the phases' buckets, in seconds.
+pub const PHASE_EDGES: [f64; 11] = [
+    0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 30.0,
+];
+
+/// How the check of a request's ticket ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "result")]
+pub enum TicketCheck {
+    /// The table had the ticket: no signature was checked.
+    Remembered,
+    /// The ticket passed the whole check.
+    Full,
+    /// The ticket was refused.
+    Refused,
+}
+
+impl From<&Result<Passed, TicketError>> for TicketCheck {
+    fn from(checked: &Result<Passed, TicketError>) -> Self {
+        match checked {
+            Ok(passed) if passed.remembered => TicketCheck::Remembered,
+            Ok(_) => TicketCheck::Full,
+            Err(_) => TicketCheck::Refused,
+        }
+    }
+}
+
+/// Who ended a relay after the answer's head and before its end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "side")]
+pub enum CutSide {
+    /// The owner, or the connection to it.
+    Owner,
+    /// The client left.
+    Client,
+    /// The ingress: a drain's end, or a connection silent for its bound.
+    Stop,
+}
+
 /// How a reload of the configuration and its secrets ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "result")]
@@ -130,6 +189,17 @@ pub struct IngressMetrics {
     pub refusals_total: Counter<AnswerCode, { AnswerCode::CARDINALITY }>,
     /// Reloads, asked for or of a changed secret or certificate, by how they ended.
     pub reloads_total: Counter<ReloadResult, { ReloadResult::CARDINALITY }>,
+    /// The parts of a request's time to the answer's head; the last three once for each send.
+    #[metric(buckets = PHASE_EDGES)]
+    pub phase_duration_seconds:
+        ShardedHistogram<SHARDS, 11, RequestPhase, { RequestPhase::CARDINALITY }>,
+    /// Ticket checks, by how they ended.
+    pub ticket_checks_total: ShardedCounter<SHARDS, TicketCheck, { TicketCheck::CARDINALITY }>,
+    /// Relays ended between the answer's head and its end, and tunnels the ingress ended, by who
+    /// did.
+    pub relays_cut_total: Counter<CutSide, { CutSide::CARDINALITY }>,
+    /// Requests that could go to no other owner because their body had gone to one.
+    pub body_resend_refused_total: Counter,
     /// Sends to owners, by how they ended.
     pub forwards_total: Counter<ForwardOutcome, { ForwardOutcome::CARDINALITY }>,
     /// Owner candidates, by where they were found.
@@ -144,6 +214,8 @@ pub struct IngressMetrics {
     pub silent_connections_total: Counter,
     /// Relays holding a connection permit.
     pub relays: Gauge,
+    /// Connection permits of the replica.
+    pub relay_limit: Gauge,
     /// Relays refused at a bound, by the bound.
     pub admission_refusals_total: Counter<AdmissionBound, { AdmissionBound::CARDINALITY }>,
     /// Connections of clients, idle ones included.
@@ -182,6 +254,16 @@ impl std::fmt::Debug for IngressMetrics {
             .field("relays", &self.relays.value())
             .field("tunnels", &self.tunnels.value())
             .finish_non_exhaustive()
+    }
+}
+
+impl IngressMetrics {
+    /// Counts what `phase` took since `began`, and answers when it ended.
+    pub(crate) fn observe(&self, phase: RequestPhase, began: Instant) -> Instant {
+        let now = Instant::now();
+        let took = now.saturating_duration_since(began);
+        self.phase_duration_seconds.with(phase).observe_duration(took);
+        now
     }
 }
 

@@ -201,6 +201,12 @@ impl Drop for ClientConnection {
 #[derive(Debug)]
 pub(crate) struct Open(Arc<ClientConnection>);
 
+impl Open {
+    pub(crate) fn connection(&self) -> &ClientConnection {
+        &self.0
+    }
+}
+
 impl Clone for Open {
     fn clone(&self) -> Self {
         self.0.presence.opened();
