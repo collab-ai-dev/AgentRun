@@ -32,7 +32,10 @@ use agentrun_ticket::{
     FORWARDED_SIGNATURE_HEADER, ForwardedMetadata, ForwardedScheme, ForwardingKey, OfflineVerifier,
 };
 use bytes::Bytes;
-use http::header::{CONNECTION, CONTENT_LENGTH, COOKIE, SET_COOKIE, TRANSFER_ENCODING, UPGRADE};
+use http::header::{
+    CONNECTION, CONTENT_LENGTH, COOKIE, SEC_WEBSOCKET_ACCEPT, SET_COOKIE, TRANSFER_ENCODING,
+    UPGRADE,
+};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Empty};
@@ -583,6 +586,18 @@ impl<C: ControlPlane> PublicIngress<C> {
                     "the owner switched protocols unasked",
                 ));
             };
+            if !response.headers().contains_key(SEC_WEBSOCKET_ACCEPT) {
+                // The client would refuse this handshake without saying why. The value is not
+                // computed here: a guest that serves no WebSocket would then look like one.
+                METRICS.forwards_total.with(ForwardOutcome::Failed).inc();
+                tracing::warn!(
+                    sandbox = %forward.route.sandbox, port = forward.route.port,
+                    "an upgrade was answered without the client's accept value"
+                );
+                return Err(RequestError::owner_unavailable(
+                    "the upgrade was answered without an accept value",
+                ));
+            }
             METRICS.forwards_total.with(ForwardOutcome::Upgraded).inc();
             let owner_upgrade = hyper::upgrade::on(&mut response);
             let (mut parts, _) = response.into_parts();

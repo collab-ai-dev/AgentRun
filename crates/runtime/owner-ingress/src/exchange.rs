@@ -100,7 +100,8 @@ where
             head.headers.insert(ACCESS_TOKEN_HEADER, value);
         }
     }
-    if upgrade && !head.headers.contains_key(SEC_WEBSOCKET_KEY) {
+    let client_key = head.headers.contains_key(SEC_WEBSOCKET_KEY);
+    if upgrade && !client_key {
         // An HTTP/2 WebSocket carries no key; the guest's HTTP/1.1 handshake needs one.
         let key = base64::engine::general_purpose::STANDARD
             .encode(agentrun_identity::Uuid::now_v7().as_bytes());
@@ -135,7 +136,10 @@ where
         let guest_upgrade = hyper::upgrade::on(&mut response);
         let mut answer = std::mem::take(response.headers_mut());
         headers::from_guest(&mut answer, true, sdk);
-        if http2 {
+        if !client_key {
+            // It answers the key made here, which the client never saw. A client that sent a key,
+            // over HTTP/2 the public ingress on behalf of an HTTP/1.1 one, must get the guest's
+            // answer to it, or its handshake fails.
             answer.remove(SEC_WEBSOCKET_ACCEPT);
         }
         let liveness = Liveness::Idle(ingress.config.stream_idle_timeout);

@@ -126,11 +126,67 @@ async fn a_websocket_on_the_forwarded_route_is_bridged() {
     let response = sender.send_request(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
     assert_eq!(response.headers()["referrer-policy"], "no-referrer");
+    assert_eq!(
+        response.headers()["sec-websocket-accept"],
+        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    );
     let mut stream = TokioIo::new(hyper::upgrade::on(response).await.unwrap());
     stream.write_all(b"frame").await.unwrap();
     let mut echoed = [0u8; 5];
     stream.read_exact(&mut echoed).await.unwrap();
     assert_eq!(&echoed, b"frame");
+}
+
+/// A WebSocket over an extended CONNECT to the forwarded route, with or without the key of an
+/// HTTP/1.1 client; answers the head.
+async fn forwarded_connect(key: Option<&str>) -> http::Response<hyper::body::Incoming> {
+    let (address, h, _accepting) = start().await;
+    let token = ingress_ticket(&h.issuer, sandbox(1), 8080);
+    let forwarded = forwarded_request(&token, 8080, "/ws", Method::GET);
+    let stream = TcpStream::connect(address).await.unwrap();
+    let (mut sender, connection) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+            .await
+            .unwrap();
+    tokio::spawn(connection);
+    let mut request = Request::builder()
+        .method(Method::CONNECT)
+        .version(Version::HTTP_2)
+        .uri(format!("http://owner{}", forwarded.uri()))
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    *request.headers_mut() = forwarded.headers().clone();
+    if let Some(key) = key {
+        request
+            .headers_mut()
+            .insert("sec-websocket-key", key.parse().unwrap());
+        request
+            .headers_mut()
+            .insert("sec-websocket-version", "13".parse().unwrap());
+    }
+    request
+        .extensions_mut()
+        .insert(hyper::ext::Protocol::from_static("websocket"));
+    let response = sender.send_request(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["sec-websocket-protocol"], "chat");
+    assert_eq!(response.headers()["x-seen-version"], "13");
+    response
+}
+
+#[tokio::test]
+async fn a_websocket_over_http2_gets_the_answer_to_the_key_its_client_sent() {
+    let response = forwarded_connect(Some("dGhlIHNhbXBsZSBub25jZQ==")).await;
+    assert_eq!(
+        response.headers()["sec-websocket-accept"],
+        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    );
+}
+
+#[tokio::test]
+async fn a_websocket_over_http2_without_a_key_gets_no_answer_to_the_key_made_here() {
+    let response = forwarded_connect(None).await;
+    assert!(!response.headers().contains_key("sec-websocket-accept"));
 }
 
 #[tokio::test]

@@ -128,10 +128,14 @@ async fn answer(
             }
         });
         let mut response = Response::new(Full::new(Bytes::new()));
-        response.headers_mut().insert(
-            "sec-websocket-accept",
-            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=".parse().unwrap(),
-        );
+        // The owner keeps the guest's accept value only for a key that crossed the hop, so an
+        // ingress that drops the key gets no value to answer its client with.
+        if request.headers().get("sec-websocket-key").is_some() && !target.ends_with("/no-accept") {
+            response.headers_mut().insert(
+                "sec-websocket-accept",
+                "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=".parse().unwrap(),
+            );
+        }
         return Ok(response);
     }
     let mut response = Response::new(Full::new(Bytes::from(format!("tls {target}"))));
@@ -225,6 +229,35 @@ async fn a_tls_owner_is_reached_over_http2_and_an_upgrade_over_extended_connect(
         .unwrap()
         .unwrap();
     assert_eq!(&echoed, b"over h2");
+}
+
+#[tokio::test]
+async fn an_upgrade_without_an_accept_value_is_not_answered_as_an_open_websocket() {
+    let pki = Pki::new();
+    let (address, _seen) = tls_owner(&pki.identity("owner")).await;
+    let control = FakeControl::default();
+    control.route_tag_to(&format!("https://127.0.0.1:{}", address.port()));
+    let h = start(
+        control,
+        Options {
+            identity: Some(pki.identity("ingress")),
+            ..Options::default()
+        },
+    )
+    .await;
+    let raw = get(
+        h.address,
+        HOST,
+        &path_target(8080, "/no-accept", &ticket(ID, 8080)),
+        &[
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+            "Sec-WebSocket-Version: 13",
+        ],
+    )
+    .await;
+    assert_eq!(raw.status, 503, "{raw:?}");
 }
 
 #[tokio::test]

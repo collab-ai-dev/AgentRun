@@ -81,6 +81,8 @@ async fn guest_side(mut stream: DuplexStream, port: u32, refuse: Option<&'static
     let _ = stream.write_all(b"OK\n").await;
     let service = service_fn(|mut request: Request<hyper::body::Incoming>| async move {
         if request.uri().path() == "/ws" {
+            let key = request.headers()["sec-websocket-key"].clone();
+            let version = request.headers()["sec-websocket-version"].clone();
             let upgrade = hyper::upgrade::on(&mut request);
             tokio::spawn(async move {
                 if let Ok(upgraded) = upgrade.await {
@@ -97,7 +99,16 @@ async fn guest_side(mut stream: DuplexStream, port: u32, refuse: Option<&'static
                 .status(StatusCode::SWITCHING_PROTOCOLS)
                 .header("connection", "upgrade")
                 .header("upgrade", "websocket")
-                .header("sec-websocket-accept", "x")
+                .header(
+                    "sec-websocket-accept",
+                    if key == "dGhlIHNhbXBsZSBub25jZQ==" {
+                        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+                    } else {
+                        "an answer to another key"
+                    },
+                )
+                .header("sec-websocket-protocol", "chat")
+                .header("x-seen-version", version)
                 .body(Full::new(Bytes::new()))
                 .unwrap();
             return Ok::<_, std::convert::Infallible>(response);
