@@ -168,7 +168,8 @@ whole, and the running tables stay, when it changes any other setting (the refus
 register within `boot_store_deadline_ms`, states a tenant's authority older than the store's policy, or carries a policy the engine refuses. **Only an added
 tenant makes a reload wait for the store**: a revocation or a rotation acts at once on this replica, and the changed policies follow by the policy push. A tenant that waits for
 the store never fails a reload. The replica's certificate is taken apart from this, at the same signal and whenever its files change
-([isolation.md](../security/isolation.md#transport-between-processes)): a bad one leaves the old one and refuses no token. **Every secret file has no group or other permission, is at most 16 KiB, is a regular file, and is opened without following a symlink**; a
+([isolation.md](../security/isolation.md#transport-between-processes)). A pair that a start would refuse refuses no reload: the rest is installed, the old certificate stays
+in use, the refusal is a warning in the log, and the files are tried again at their next change. **Every secret file has no group or other permission, is at most 16 KiB, is a regular file, and is opened without following a symlink**; a
 replica refuses a start or reload that finds two identities holding one secret.
 
 ### The policy push
