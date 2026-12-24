@@ -139,7 +139,12 @@ fn mode_of(plan: &HandoffPlan) -> HandoffExpiryMode {
     }
 }
 
-fn view_of(sandbox_id: &str, recovery: &Recovery, anchor: SandboxAnchor) -> HandoffRecovery {
+/// A recovery as its drivers read it, with the anchor it was written or read with.
+pub(super) fn view_of(
+    sandbox_id: &str,
+    recovery: &Recovery,
+    anchor: SandboxAnchor,
+) -> HandoffRecovery {
     HandoffRecovery {
         sandbox_id: sandbox_id.to_owned(),
         migration_id: recovery.plan.migration_id,

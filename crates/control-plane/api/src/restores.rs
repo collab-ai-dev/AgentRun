@@ -4,10 +4,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use agentrun_cp_placement::planner::StartAnswer;
 use agentrun_cp_rules::settle::{Contact, Evidence, Unanswered, is_silent};
 use agentrun_identity::{ExecutionId, OperationId, SandboxId, Uuid};
 use agentrun_internal_api::models::{
-    self as internal, ActiveAnchor, NodeResumeReady, SandboxAnchor,
+    self as internal, ActiveAnchor, InternalErrorCode, NodeResumeReady, SandboxAnchor,
 };
 use agentrun_internal_api::path::InternalPath;
 use agentrun_internal_api::validate::Validated;
@@ -16,8 +17,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::time::Instant;
 
-use crate::error::Result;
-use crate::nodes::{NodeClient, NodeEntry};
+use crate::error::{ApiError, Result};
+use crate::nodes::{NodeAnswer, NodeClient, NodeEntry};
 use crate::registry::Incarnation;
 use crate::service::ApiService;
 use crate::store::{decode_reply, encode, refusal_of};
@@ -28,6 +29,26 @@ pub(crate) const NODE_CALL: Duration = Duration::from_secs(10);
 
 /// How long a target has to say how a restore stands: it only reads its records.
 const STATUS_PATIENCE: Duration = Duration::from_secs(2);
+
+/// The first and the longest pause between two questions about one restore.
+const LOOKS: (Duration, Duration) = (Duration::from_millis(50), Duration::from_secs(1));
+
+/// How often a driver that waits for its restore looks whether the target still speaks.
+const WATCH: Duration = Duration::from_secs(2);
+
+/// Pauses that double, up to a second.
+pub(crate) struct Pauses(Duration);
+
+impl Pauses {
+    pub fn new() -> Self {
+        Pauses(LOOKS.0)
+    }
+
+    pub async fn wait(&mut self) {
+        tokio::time::sleep(agentrun_fact_wire::follow::spread(self.0, 0.25)).await;
+        self.0 = (self.0 * 2).min(LOOKS.1);
+    }
+}
 
 /// What a restore takes from its tenant's policy as it is now, whichever way it comes about: a
 /// resume of an archive, a move, the recovery of a lost host. A checkpoint never carries a policy,
@@ -64,10 +85,6 @@ impl Silence {
         *count += 1;
     }
 
-    pub fn is_broken(&self) -> bool {
-        self.0.is_none()
-    }
-
     fn unanswered(&self) -> Unanswered {
         self.0
             .map_or_else(Unanswered::default, |(since, count)| Unanswered {
@@ -88,6 +105,24 @@ impl From<Evidence> for Word {
         Word {
             evidence,
             ready: None,
+        }
+    }
+}
+
+/// How the call that carries a restore ended.
+pub(crate) enum Sent {
+    Answered(Box<Result<NodeAnswer<NodeResumeReady>>>),
+    /// Its target is lost, or says without it how the restore ended.
+    Overtaken(Box<Word>),
+}
+
+impl Sent {
+    /// What it says of the target to the placement step.
+    pub fn said(&self) -> StartAnswer {
+        match self {
+            Sent::Answered(answered) => targets::said(answered),
+            Sent::Overtaken(word) if word.ready.is_some() => StartAnswer::Started,
+            Sent::Overtaken(_) => StartAnswer::Unanswered,
         }
     }
 }
@@ -115,6 +150,74 @@ impl<'a> Awaited<'a> {
             active,
             pending,
         })
+    }
+
+    /// Sends `target` the restore, and waits for its answer as long as the target can still be
+    /// there.
+    pub async fn send(
+        &self,
+        target: &Arc<NodeEntry>,
+        restore: Vec<u8>,
+        deadline: Duration,
+    ) -> Sent {
+        let path = InternalPath::new("/internal/v1/sandboxes")
+            .segment(self.sandbox)
+            .verb("restore");
+        let client = self.service.client();
+        let call =
+            client.verb::<NodeResumeReady>(target, Method::POST, &path, Some(restore), deadline);
+        tokio::pin!(call);
+        let mut silence = Silence::default();
+        let mut no_run = false;
+        loop {
+            tokio::select! {
+                answered = &mut call => return Sent::Answered(Box::new(answered)),
+                () = tokio::time::sleep(WATCH) => {}
+            }
+            if contact(self.service, target) == Contact::Live {
+                silence.heard();
+            }
+            // The answer may never come, though the target is there: a kill ended the restore, or
+            // the call was lost on its way. The target is asked beside it.
+            let word = tokio::select! {
+                answered = &mut call => return Sent::Answered(Box::new(answered)),
+                word = self.ask(&mut silence) => word,
+            };
+            match word {
+                Ok(word) => match word.evidence {
+                    Evidence::Withdrawn | Evidence::Silent => {
+                        return Sent::Overtaken(Box::new(word));
+                    }
+                    Evidence::Status(internal::NodeRestoreState::Running) => {
+                        return Sent::Overtaken(Box::new(word));
+                    }
+                    // Its answer says more, if it is on its way: it has until the next look.
+                    Evidence::Status(
+                        internal::NodeRestoreState::Failed | internal::NodeRestoreState::Unknown,
+                    ) => {
+                        if no_run {
+                            return Sent::Overtaken(Box::new(word));
+                        }
+                        no_run = true;
+                    }
+                    _ => no_run = false,
+                },
+                Err(error) => tracing::debug!(%error, "a restore's target was not asked"),
+            }
+        }
+    }
+
+    /// What is known of the restore once its call ended in `error`; none where it may still run,
+    /// and has to be asked for.
+    pub async fn after(&self, error: &ApiError) -> Option<Word> {
+        // It did nothing, or it did not say what it did, or it says that it will not.
+        if error.never_began() || is_unadmitted(error) {
+            Some(Evidence::Fenced(internal::NodeRestoreFenceOutcome::Fenced).into())
+        } else if error.is_unreachable() || is_ambiguous(error) {
+            None
+        } else {
+            self.fence().await.ok()
+        }
     }
 
     /// Asks the target how the restore stands.
@@ -291,6 +394,26 @@ impl RestoreAt<'_> {
         let body = encode(what, body)?;
         ask(self.client, self.target, self.sandbox, verb, body, patience).await
     }
+}
+
+/// Whether the target did not let this replica in: then it did nothing.
+fn is_unadmitted(error: &ApiError) -> bool {
+    matches!(
+        error.peer_code(),
+        Some(InternalErrorCode::Unauthenticated | InternalErrorCode::Forbidden)
+    )
+}
+
+/// Whether the target answered without saying what became of the restore.
+fn is_ambiguous(error: &ApiError) -> bool {
+    matches!(
+        error.peer_code(),
+        Some(
+            InternalErrorCode::OperationOutcomeAmbiguous
+                | InternalErrorCode::CreateOutcomeAmbiguous
+                | InternalErrorCode::Internal
+        )
+    )
 }
 
 /// Has `target` end the run of `sandbox` that `tenancy` and `execution` name, and no other.

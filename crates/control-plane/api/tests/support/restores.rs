@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use agentrun_internal_api::models as internal;
 use axum::Json;
-use axum::http::StatusCode;
+use axum::body::Bytes;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use parking_lot::Mutex;
 use serde_json::json;
@@ -49,6 +51,10 @@ pub struct Restores {
     pub next: Mutex<VecDeque<Next>>,
     /// The restores it was sent.
     pub sent: Mutex<Vec<internal::NodeRestoreRequest>>,
+    /// The closures it holds for others, by their artifact.
+    pub closures: Mutex<HashSet<String>>,
+    /// How it refuses the next closures it is told to hold: the code, and whether to ask again.
+    pub no_closure: Mutex<VecDeque<(&'static str, bool)>>,
 }
 
 impl Restores {
@@ -86,6 +92,41 @@ impl Restores {
             }
             _ => false,
         }
+    }
+}
+
+/// The verbs of a checkpoint's closure: a node is told to hold one, and to let go of it.
+pub async fn closure_verb(
+    State(node): State<Arc<FakeNode>>,
+    headers: HeaderMap,
+    Path(segment): Path<String>,
+    body: Bytes,
+) -> Response {
+    if !node.authorized(&headers) {
+        return refusal(StatusCode::UNAUTHORIZED, "unauthenticated");
+    }
+    let restores = &node.restores;
+    match segment.rsplit_once(':') {
+        Some((artifact, "hold")) => {
+            let hold: internal::NodeArtifactHoldRequest = serde_json::from_slice(&body).unwrap();
+            assert_eq!(hold.held.artifact_id, artifact);
+            if let Some((code, retryable)) = restores.no_closure.lock().pop_front() {
+                return refusing(StatusCode::CONFLICT, code, retryable);
+            }
+            let already_held = !restores.closures.lock().insert(artifact.to_owned());
+            Json(internal::NodeArtifactHoldResult {
+                artifact_id: artifact.to_owned(),
+                already_held,
+                objects: 2,
+                bytes: 8_192,
+            })
+            .into_response()
+        }
+        Some((artifact, "release")) => {
+            let dropped = restores.closures.lock().remove(artifact);
+            Json(json!({"artifact_id": artifact, "dropped": dropped})).into_response()
+        }
+        _ => refusal(StatusCode::NOT_FOUND, "not_found"),
     }
 }
 
@@ -204,6 +245,9 @@ fn finish(node: &FakeNode, id: &str, request: &internal::NodeRestoreRequest) -> 
         return refusing(StatusCode::CONFLICT, "attempt_cancelled", false);
     }
     let record = restored(node, id, request);
+    if let Some(migration) = request.inbound_hold {
+        node.inbound.lock().remove(&migration);
+    }
     node.hold(record.clone());
     (node.restores).put(id, tenancy, request.operation_id, Stands::Running);
     Json(node.ready(&record)).into_response()

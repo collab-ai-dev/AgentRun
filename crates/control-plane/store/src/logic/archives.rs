@@ -9,8 +9,8 @@ use agentrun_internal_api::models::{
     HandoffOutcome, InternalOperationView, MigrationFailureRequest, MigrationReason,
     NetworkPolicyDocument, NodeInstanceKey, OperationKind, OperationStatus, RecoveryBinding,
     ReplicaCommitOutcome, ReplicaReleaseOutcome, SandboxAnchor, SandboxProgress,
-    SandboxRestoreSpec, StoreArchiveAbandon, StoreArchiveCommit, StoreHandoffCommit,
-    StoreReplicaCommit, StoreReplicaRelease,
+    SandboxRestoreSpec, StoreArchiveAbandon, StoreArchiveCommit, StoreHandoffAnswer,
+    StoreHandoffCommit, StoreReplicaCommit, StoreReplicaRelease,
 };
 
 use super::{
@@ -520,6 +520,10 @@ fn check_handoff(request: &StoreHandoffCommit, migration: &InternalOperationView
     if !request.request.peers.holders.iter().all(known) {
         return refused("a holder of the closure is neither the source nor the target");
     }
+    // The source alone is certain to hold it, and a later candidate reads it from there.
+    if !request.request.peers.holders.contains(&request.caller) {
+        return refused("the source is no holder of the closure it commits");
+    }
     Ok(())
 }
 
@@ -527,7 +531,7 @@ fn check_handoff(request: &StoreHandoffCommit, migration: &InternalOperationView
 /// transaction (the anchor `Active` at the next tenancy with the restore pending), a handoff
 /// recovery row, and the artifact held by its peers with no durable location. The migration
 /// stays open.
-pub fn handoff(tx: &mut dyn Tx, request: &StoreHandoffCommit) -> Result<ArchiveCommitOutcome> {
+pub fn handoff(tx: &mut dyn Tx, request: &StoreHandoffCommit) -> Result<StoreHandoffAnswer> {
     let commit = &request.request.commit;
     let plan = &request.request.handoff;
     let caller = &request.caller;
@@ -550,18 +554,19 @@ pub fn handoff(tx: &mut dyn Tx, request: &StoreHandoffCommit) -> Result<ArchiveC
     if let Some(migration) = &migration {
         check_handoff(request, &migration.view)?;
     }
+    let only = |outcome| Ok(StoreHandoffAnswer::new(outcome));
     if let Replayed::Answer(outcome) = replay_by_key(tx, &caller.node_id, commit, t)? {
-        return Ok(outcome);
+        return only(outcome);
     }
     let Some(migration) = migration else {
-        return Ok(ArchiveCommitOutcome::Superseded);
+        return only(ArchiveCommitOutcome::Superseded);
     };
     if operations::terminal(migration.view.status) {
-        return Ok(ArchiveCommitOutcome::Superseded);
+        return only(ArchiveCommitOutcome::Superseded);
     }
     let now = tx.now_ms()?;
     if commit.commit_not_after < now {
-        return Ok(ArchiveCommitOutcome::Expired);
+        return only(ArchiveCommitOutcome::Expired);
     }
     if commit.commit_not_after > now + COMMIT_HORIZON_MS {
         return refuse(
@@ -579,17 +584,14 @@ pub fn handoff(tx: &mut dyn Tx, request: &StoreHandoffCommit) -> Result<ArchiveC
     )? {
         Ok(d) => d,
         Err(refused) => {
-            return moved_for_good(
-                tx,
-                &plan.migration_id,
-                current.as_ref(),
-                archive_refusal(refused),
-            );
+            let outcome = archive_refusal(refused);
+            let current = current.as_ref();
+            return only(moved_for_good(tx, &plan.migration_id, current, outcome)?);
         }
     };
     let archived = match &decided.decision {
         Decision::Write(Some(a)) => a.clone(),
-        _ => return Ok(ArchiveCommitOutcome::Superseded),
+        _ => return only(ArchiveCommitOutcome::Superseded),
     };
     let lease_until = now.saturating_add(i64::from(plan.restore_lease_secs) * 1000);
     let resume = Command::Resume(anchor::Resume {
@@ -603,7 +605,7 @@ pub fn handoff(tx: &mut dyn Tx, request: &StoreHandoffCommit) -> Result<ArchiveC
     });
     let assigned = match anchor::apply(Some(&archived), &resume, &decided.context) {
         Ok(Decision::Write(Some(a))) => a,
-        Ok(_) | Err(_) => return Ok(ArchiveCommitOutcome::Superseded),
+        Ok(_) | Err(_) => return only(ArchiveCommitOutcome::Superseded),
     };
     artifacts::commit_checkpoint(
         tx,
@@ -625,25 +627,22 @@ pub fn handoff(tx: &mut dyn Tx, request: &StoreHandoffCommit) -> Result<ArchiveC
         SandboxAnchor::ActiveAnchor(a) => a.tenancy.clone(),
         _ => (t + 1).to_string(),
     };
-    handoffs::insert(
-        tx,
-        &commit.sandbox_id,
-        &handoffs::Recovery {
-            commit: commit.clone(),
-            plan: plan.clone(),
-            peers: request.request.peers.clone(),
-            source: caller.clone(),
-            attempts: vec![HandoffAttempt {
-                owner: plan.target.clone(),
-                tenancy: next_tenancy,
-                operation_id: plan.restore_operation_id,
-                lease_until,
-            }],
-            committed_at: now,
-            retry_until_ms: now.saturating_add(i64::from(plan.retry_window_secs) * 1000),
-            source_ms: request.request.source_ms,
-        },
-    )?;
+    let recovery = handoffs::Recovery {
+        commit: commit.clone(),
+        plan: plan.clone(),
+        peers: request.request.peers.clone(),
+        source: caller.clone(),
+        attempts: vec![HandoffAttempt {
+            owner: plan.target.clone(),
+            tenancy: next_tenancy,
+            operation_id: plan.restore_operation_id,
+            lease_until,
+        }],
+        committed_at: now,
+        retry_until_ms: now.saturating_add(i64::from(plan.retry_window_secs) * 1000),
+        source_ms: request.request.source_ms,
+    };
+    handoffs::insert(tx, &commit.sandbox_id, &recovery)?;
     settle_attempt(
         tx,
         &commit.archive_attempt_id,
@@ -664,7 +663,10 @@ pub fn handoff(tx: &mut dyn Tx, request: &StoreHandoffCommit) -> Result<ArchiveC
     let document = commit.network_policy_content.as_ref();
     hold_policy(tx, &tenant, &commit.restore_spec, document)?;
     collect(tx)?;
-    Ok(ArchiveCommitOutcome::Committed)
+    Ok(StoreHandoffAnswer {
+        outcome: ArchiveCommitOutcome::Committed,
+        recovery: Some(handoffs::view_of(&commit.sandbox_id, &recovery, assigned)),
+    })
 }
 
 /// Applies the owner's replica commit: the anchor holds the round's replica. A commit whose

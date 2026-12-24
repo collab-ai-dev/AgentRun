@@ -256,6 +256,7 @@ fn archive(
             restore_spec: c.restore_spec.clone(),
             expires_at: c.expires_at,
             updated_at: ctx.now,
+            resume_wanted: None,
         },
     ))))
 }
@@ -287,7 +288,8 @@ fn resume(current: Option<&SandboxAnchor>, c: &Resume, ctx: &Context) -> Result<
     let pending_from = |artifact_id: &str,
                         manifest_digest: &str,
                         source: &NodeInstanceKey,
-                        resume_mode: ResumeMode| PendingRestore {
+                        resume_mode: ResumeMode,
+                        resume_wanted: Option<bool>| PendingRestore {
         artifact_id: artifact_id.to_owned(),
         manifest_digest: manifest_digest.to_owned(),
         source: source.clone(),
@@ -295,6 +297,7 @@ fn resume(current: Option<&SandboxAnchor>, c: &Resume, ctx: &Context) -> Result<
         operation_id: c.operation_id,
         lease_until: c.lease_until,
         assigned_at: ctx.now,
+        resume_wanted,
     };
     let next = match (current, &c.replica_of) {
         (Some(SandboxAnchor::ArchivedAnchor(a)), None) => {
@@ -315,6 +318,7 @@ fn resume(current: Option<&SandboxAnchor>, c: &Resume, ctx: &Context) -> Result<
                     &a.manifest_digest,
                     &a.source,
                     a.resume_mode,
+                    a.resume_wanted,
                 )),
                 replica: None,
                 expires_at: a.expires_at,
@@ -345,6 +349,8 @@ fn resume(current: Option<&SandboxAnchor>, c: &Resume, ctx: &Context) -> Result<
                     &replica.manifest_digest,
                     old_owner,
                     replica.resume_mode,
+                    // It ran: nobody has to ask for it again should this target not take it.
+                    Some(true),
                 )),
                 replica: None,
                 expires_at: a.expires_at,
@@ -389,6 +395,7 @@ fn revert(current: Option<&SandboxAnchor>, c: &Settle, ctx: &Context) -> Result<
                     restore_spec: a.restore_spec.clone(),
                     expires_at: a.expires_at,
                     updated_at: ctx.now,
+                    resume_wanted: p.resume_wanted,
                 },
             ))))
         }

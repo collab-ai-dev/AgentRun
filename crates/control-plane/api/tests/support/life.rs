@@ -7,8 +7,9 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
-use agentrun_cp_api::clock::SystemClock;
+use agentrun_cp_api::clock::{Clock, SystemClock};
 use agentrun_cp_api::config::ServerConfig;
 use agentrun_cp_api::derived::AnyBackend;
 use agentrun_cp_api::placement::Placer;
@@ -91,6 +92,8 @@ pub fn refusing(status: StatusCode, code: &str, retryable: bool) -> Response {
 /// What happens to one call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
+    /// The peer is not reached.
+    Unreached,
     /// The peer does what it was asked, and its answer is lost.
     AnswerLost,
     /// The peer does what it was asked, and the replica stops before it hears of it.
@@ -103,6 +106,8 @@ pub struct Faulty {
     inner: agentrun_cp_api::transport::RouterTransport,
     fault: Arc<Mutex<Option<(usize, Fault)>>>,
     made: Arc<Mutex<Vec<String>>>,
+    /// How long the peer had for each of them.
+    pub patience: Arc<Mutex<Vec<(String, Duration)>>>,
     stopped: Arc<tokio::sync::Notify>,
     stops: Arc<AtomicUsize>,
 }
@@ -119,6 +124,7 @@ impl Faulty {
             inner: cell.transport.clone(),
             fault: Arc::default(),
             made: Arc::default(),
+            patience: Arc::default(),
             stopped: Arc::default(),
             stops: Arc::default(),
         }
@@ -163,13 +169,18 @@ impl PeerTransport for Faulty {
             }
             let peer = origin.trim_start_matches("http://");
             let call = format!("{peer} {} {}", request.method, what(&path));
+            let patience = (call.clone(), request.deadline);
+            self.patience.lock().push(patience);
             let index = {
                 let mut made = self.made.lock();
                 made.push(call);
                 made.len() - 1
             };
-            let reply = self.inner.send(origin, request).await;
             let fault = *self.fault.lock();
+            if fault == Some((index, Fault::Unreached)) {
+                return Err(NoAnswer::NeverSent("the peer is away".to_owned()));
+            }
+            let reply = self.inner.send(origin, request).await;
             match fault {
                 Some((at, Fault::AnswerLost)) if at == index => {
                     Err(NoAnswer::Lost("the answer was lost".to_owned()))
@@ -185,6 +196,20 @@ impl PeerTransport for Faulty {
     }
 }
 
+/// The system's clock, this many milliseconds ahead.
+#[derive(Debug)]
+pub struct Ahead(pub SystemClock, pub u64);
+
+impl Clock for Ahead {
+    fn monotonic_ns(&self) -> u64 {
+        self.0.monotonic_ns()
+    }
+
+    fn unix_ms(&self) -> u64 {
+        self.0.unix_ms() + self.1
+    }
+}
+
 impl Cell {
     /// Another replica of the cell, which reaches its peers through `transport`.
     pub async fn replica(&self, transport: &Faulty, extra_tenant: &str) -> Arc<ApiServer> {
@@ -194,11 +219,22 @@ impl Cell {
 
     /// Another replica, of the configuration `text`.
     pub async fn replica_of(&self, transport: &Faulty, text: &str) -> Arc<ApiServer> {
+        self.replica_at(transport, text, Arc::new(SystemClock::new()))
+            .await
+    }
+
+    /// Another replica, of the configuration `text`, whose clock is `clock`.
+    pub async fn replica_at(
+        &self,
+        transport: &Faulty,
+        text: &str,
+        clock: Arc<dyn Clock>,
+    ) -> Arc<ApiServer> {
         let config = ServerConfig::parse(text).unwrap();
         let placer = Arc::clone(&self.placer);
         let parts = Parts {
             transport: Arc::new(transport.clone()),
-            clock: Arc::new(SystemClock::new()),
+            clock,
             registry: &REGISTRY,
             secrets: Arc::new(self.secrets.clone()),
             derived: AnyBackend::Memory(self.derived.clone()),

@@ -16,7 +16,7 @@ node, or is archived, or is deleted. Its states:
 | State | Holds |
 |---|---|
 | `Active` | The owner instance, the tenancy, the restore specification, an optional `pending` restore (attempt operation, request operation, lease, `assigned_at`, candidate history), an optional `replica` |
-| `Archived` | The ready recovery checkpoint, the node it left (`source`), and `reverted_owner` after a revert |
+| `Archived` | The ready recovery checkpoint, the node it left (`source`), and `reverted_owner` after a revert; `resume_wanted` where nobody paused the sandbox: a restore of its replica after a lost host was reverted, and is owed |
 | `Deleted` | The tombstone: tenancy, reason (`killed` or `expired`), the deleting operation, `written_at`. The admin worker drops it 3 days after its write. |
 
 ## Transitions
@@ -29,7 +29,7 @@ function of the anchor and the command; every store backend runs the same functi
 |---|---|---|---|
 | Archive | no anchor at tenancy 0, or `Active` at the caller's owner and tenancy | `Archived` | The archive commit transaction |
 | Resume | `Archived` at the expected artifact and tenancy; for a replica restore, `Active` with a replica and nothing pending, while the owner's incarnation is withdrawn | `Active` at tenancy + 1 with `pending` (for a replica restore the pending artifact is the replica, `replica_of` names the old owner, and the replica is cleared) | An archived resume; a handoff commit's assignment; a replica restore |
-| Revert | `Active` with the exact pending owner, tenancy and operation | `Archived` at the same tenancy with the pending artifact (a replica restore's replica becomes the archive), `reverted_owner` set | A resume, a kill, or the admin worker's settler |
+| Revert | `Active` with the exact pending owner, tenancy and operation | `Archived` at the same tenancy with the pending artifact (a replica restore's replica becomes the archive, with `resume_wanted`), `reverted_owner` set | A resume, a kill, or the admin worker's settler |
 | Confirm | The same exact pending assignment | `Active` without `pending` | A resume (best effort), `advance`, or the settler |
 | Delete | Any state the expectation names. `active` names an owner and a tenancy, whether their resume is confirmed or not; `pending` names the resume as well | `Deleted` | A kill, or the lost-node reap |
 | Replicate | no anchor at tenancy 0, or `Active` at the caller's owner and tenancy with nothing pending | `Active` with the round's replica | The owner's replica commit |

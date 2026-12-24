@@ -206,7 +206,7 @@ A node's commit names the operation it ends. The store holds that name to the co
 only a `pause`, a handoff commit carries out only a `migrate`, each of the commit's own sandbox and tenant; anything else answers `400` and writes
 nothing. An archive commit that is refused for good (its time passed, its attempt was abandoned, its anchor went on) ends the `pause` it names as
 `failed`, in the refusal's own transaction, so nobody waits for its deadline. A handoff commit that finds its sandbox deleted or archived ends its
-`migrate` the same way (`sandbox_ended`, `aborted`), and an evacuation counts it as done. A handoff's target must be the one its migration accepted, its holders are its source and its target only, and its retry window is longer than
+`migrate` the same way (`sandbox_ended`, `aborted`), and an evacuation counts it as done. A handoff's target must be the one its migration accepted, its holders are its source, always named, and at most its target, and its retry window is longer than
 its restore lease. An archive commit whose operation is gone still commits: the sandbox's data comes first.
 
 #### What an operation may become

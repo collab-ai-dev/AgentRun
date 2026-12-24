@@ -175,6 +175,10 @@ pub struct ApiService {
     archive: crate::config::ArchiveSettings,
     /// The archived sandboxes this replica restores now, each for all who asked for it.
     resumes: FlightGroup<SandboxId, Driven>,
+    /// The committed handoffs that this replica drives.
+    handoffs: crate::handoff::Drives,
+    /// The migrations that this replica is starting.
+    starts: FlightGroup<agentrun_identity::Uuid, ()>,
     toolkit_seal: ArcSwap<SealKeys>,
 }
 
@@ -429,6 +433,8 @@ impl ApiService {
             migration: None,
             archive: crate::config::ArchiveSettings::default(),
             resumes: FlightGroup::new(),
+            handoffs: FlightGroup::new(),
+            starts: FlightGroup::new(),
             toolkit_seal: ArcSwap::from_pointee(SealKeys::default()),
         }
     }
@@ -487,6 +493,14 @@ impl ApiService {
     /// The archived sandboxes under way.
     pub(crate) fn resumes(&self) -> &FlightGroup<SandboxId, Driven> {
         &self.resumes
+    }
+
+    pub(crate) fn handoffs(&self) -> &crate::handoff::Drives {
+        &self.handoffs
+    }
+
+    pub(crate) fn starts(&self) -> &FlightGroup<agentrun_identity::Uuid, ()> {
+        &self.starts
     }
 
     /// The node table.
@@ -1326,8 +1340,7 @@ impl ApiService {
         })
     }
 
-    /// Writes one anchor command; answers what it did. A write whose answer is lost is sent again:
-    /// the store knows the exact command.
+    /// Writes one anchor command; answers what it did.
     pub(crate) async fn anchor_write(
         &self,
         sandbox: SandboxId,
@@ -1335,13 +1348,26 @@ impl ApiService {
     ) -> Result<internal::AnchorWrite> {
         let body = encode("anchor command", command)?;
         let path = InternalPath::new("/internal/v1/anchors").segment(sandbox);
+        self.store_write(Method::PUT, &path, body).await
+    }
+
+    /// Sends the store a write that it knows again: one whose answer is lost is sent once more.
+    pub(crate) async fn store_write<T>(
+        &self,
+        method: Method,
+        path: &InternalPath,
+        body: Vec<u8>,
+    ) -> Result<T>
+    where
+        T: Validated + DeserializeOwned,
+    {
         let began = tokio::time::Instant::now();
         let mut pause = ANCHOR_SEND_PAUSE;
         let mut sends = 1;
         loop {
             let written = self
                 .store
-                .call::<internal::AnchorWrite>(Method::PUT, &path, Some(body.clone()))
+                .call::<T>(method.clone(), path, Some(body.clone()))
                 .await;
             match written {
                 Ok((_, write)) => return Ok(write),

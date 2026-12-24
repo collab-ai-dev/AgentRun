@@ -23,8 +23,8 @@
 //!
 //! **The target.** `:hold-inbound` charges the guest's room to the ledger as an offer under
 //! the migration, for its ceiling on the monotonic clock, never renewed; a drain gives every
-//! hold back, the sweep ends one past its ceiling, and a restore of the migration frees it
-//! first under the ledger's lock.
+//! hold back, the sweep ends one past its ceiling, and a restore that names the migration takes
+//! its room under the ledger's lock: nobody comes in between.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -598,6 +598,11 @@ impl<D: Driver + 'static> Engine<D> {
             core.with_book(|book| book.release_offer(&OperationId::from_uuid(migration)));
         }
         held.is_some()
+    }
+
+    /// The restore of the migration's guest took the held room for its own.
+    pub(super) fn take_inbound(&self, migration: Uuid) {
+        self.core.mobility.inbound.lock().remove(&migration);
     }
 
     /// Whether the node holds room for the migration.

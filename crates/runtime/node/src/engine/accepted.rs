@@ -233,17 +233,19 @@ impl<D: Driver + 'static> Core<D> {
     }
 
     /// The host memory a start of `class` begins with: what was reserved when the node accepted
-    /// the placed create of `operation`, or a reservation now.
+    /// the placed create of `operation`, or a reservation now. The offer `held` keeps the start's
+    /// room, if one does.
     pub(crate) fn start_memory(
         &self,
         operation: &OperationId,
+        held: Option<&OperationId>,
         class: SandboxClass,
         guest_mib: u64,
     ) -> Result<MemoryReservation, Refusal> {
         let accepted = self.accepted_memory.lock().remove(operation);
         match accepted {
             Some(reservation) => Ok(reservation),
-            None => self.reserve_memory(class, guest_mib),
+            None => self.reserve_memory_beside(held, class, guest_mib),
         }
     }
 

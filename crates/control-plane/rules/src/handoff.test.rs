@@ -1,6 +1,6 @@
 use agentrun_internal_api::models::{HandoffAttempt, NodeInstanceKey};
 
-use super::Handoff;
+use super::{Handoff, Source, Turn};
 use crate::testkit::{node, uuid};
 
 fn attempt(owner: NodeInstanceKey, operation: u128) -> HandoffAttempt {
@@ -131,6 +131,57 @@ fn no_order_of_asks_breaks_the_plan() {
             assert!(attempts[..i].iter().all(|other| {
                 other.owner != one.owner && other.operation_id != one.operation_id
             }));
+        }
+    }
+}
+
+/// Every turn that a driver takes is one that the store lets it take, however much of the handoff
+/// is spent and whatever is known of its source.
+#[test]
+fn the_store_takes_every_turn() {
+    let source = node("a", 1);
+    let others = [node("b", 2), node("c", 3), node("d", 4), node("e", 5)];
+    for made in 0..=others.len() {
+        for source_had_one in [false, true] {
+            let mut tried: Vec<_> = (others.iter().take(made).cloned())
+                .zip(20..)
+                .map(|(owner, operation)| attempt(owner, operation))
+                .collect();
+            if source_had_one {
+                tried.push(attempt(source.clone(), 40));
+            }
+            let handoff = handoff(&source, &tried);
+            for (known, now) in [Source::Open, Source::Leaving, Source::Gone, Source::Unsure]
+                .into_iter()
+                .flat_map(|known| [(known, 0), (known, 1_000)])
+            {
+                let turn = handoff.turn(known, now);
+                let case = format!("{made} attempts, {source_had_one}, {known:?}: {turn:?}");
+                let gives_up = turn == Turn::GiveUp;
+                assert_eq!(gives_up, handoff.check_exhaust(now).is_ok(), "{case}");
+                let registered = known != Source::Gone;
+                let takes = |target: &NodeInstanceKey, source_closed: bool| {
+                    let open = registered && !source_closed;
+                    handoff.check_assign(target, &uuid(90), open, now)
+                };
+                match turn {
+                    Turn::GiveUp => {}
+                    Turn::Wait => assert_eq!((known, tried.len()), (Source::Unsure, 2), "{case}"),
+                    Turn::Source => takes(&source, false).unwrap(),
+                    Turn::Another {
+                        or_source,
+                        source_closed,
+                    } => {
+                        takes(&node("f", 6), source_closed).unwrap();
+                        if or_source {
+                            takes(&source, source_closed).unwrap();
+                        }
+                        // Nobody is sent to a source that is gone, or that nobody knows of.
+                        let there = matches!(known, Source::Open | Source::Leaving);
+                        assert_eq!(or_source, there, "{case}");
+                    }
+                }
+            }
         }
     }
 }

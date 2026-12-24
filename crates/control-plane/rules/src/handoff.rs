@@ -22,7 +22,58 @@ pub struct Handoff<'a> {
     pub retry_until_ms: i64,
 }
 
+/// What is known of the node that gave the sandbox away.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// It takes its sandbox back; one that started again does too, for its files are still there.
+    Open,
+    /// It is to be emptied: it takes its sandbox back where no other node takes it.
+    Leaving,
+    /// The registry knows it no more, or it is silent.
+    Gone,
+    /// This process cannot tell.
+    Unsure,
+}
+
+/// Who gets a handed-off sandbox next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turn {
+    /// Nobody: the checkpoint stays an archive.
+    GiveUp,
+    /// Its source.
+    Source,
+    /// The best of the nodes that had no attempt. Where none has room the source gets it, if
+    /// `or_source`: a guest that runs where it was is better off than one that waits.
+    /// `source_closed` is to be said to the store, which keeps the last attempt for the source.
+    Another {
+        or_source: bool,
+        source_closed: bool,
+    },
+    /// Nobody yet: the source may have to be the one.
+    Wait,
+}
+
 impl Handoff<'_> {
+    /// Who gets the sandbox next, now that it runs nowhere.
+    pub fn turn(&self, source: Source, now_ms: i64) -> Turn {
+        if self.spent(now_ms) {
+            return Turn::GiveUp;
+        }
+        let last = self.left() == 1;
+        match source {
+            Source::Open if last => Turn::Source,
+            Source::Unsure if last => Turn::Wait,
+            Source::Open | Source::Leaving => Turn::Another {
+                or_source: true,
+                source_closed: last,
+            },
+            Source::Gone | Source::Unsure => Turn::Another {
+                or_source: false,
+                source_closed: last,
+            },
+        }
+    }
+
     fn left(&self) -> u64 {
         self.retry_attempts
             .saturating_sub(self.attempts.len() as u64)

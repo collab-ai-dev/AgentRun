@@ -274,6 +274,10 @@ impl FakeNode {
             )
             .route("/internal/v1/toolkits:build", post(node_toolkit_build))
             .route("/internal/v1/objects:verify", post(node_objects_verify))
+            .route(
+                "/internal/v1/artifacts/{segment}",
+                post(restores::closure_verb),
+            )
             .with_state(Arc::clone(self))
     }
 

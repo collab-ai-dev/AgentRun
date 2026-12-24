@@ -1363,6 +1363,7 @@ async fn restore<D: Driver + 'static>(
         archive_after_secs: request.archive_after_secs,
         replica_period_secs: request.replica_period_secs,
         activation_pause,
+        inbound_hold: request.inbound_hold,
         deadline_ms: kept_deadline(&request, shared.engine.now_ms()),
         restart_application,
         diagnostics,

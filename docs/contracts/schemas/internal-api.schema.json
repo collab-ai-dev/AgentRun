@@ -989,7 +989,7 @@
    ],
    "request": "StoreHandoffCommit",
    "answers": {
-    "200": "ArchiveCommitAnswer"
+    "200": "StoreHandoffAnswer"
    }
   },
   {
@@ -2787,6 +2787,10 @@
     "updated_at": {
      "type": "integer",
      "format": "int64"
+    },
+    "resume_wanted": {
+     "type": "boolean",
+     "default": false
     }
    }
   },
@@ -10100,6 +10104,10 @@
     },
     "activation": {
      "$ref": "#/$defs/RestoreActivation"
+    },
+    "inbound_hold": {
+     "$ref": "#/$defs/OperationId",
+     "description": "The migration that the node holds room for the sandbox under. The restore is admitted into that room, in one step: no other start finds it free in between."
     }
    }
   },
@@ -12308,6 +12316,10 @@
     "assigned_at": {
      "type": "integer",
      "format": "int64"
+    },
+    "resume_wanted": {
+     "type": "boolean",
+     "default": false
     }
    }
   },
@@ -14444,6 +14456,22 @@
      "items": {
       "$ref": "#/$defs/RegisteredTemplateRef"
      }
+    }
+   }
+  },
+  "StoreHandoffAnswer": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "outcome"
+   ],
+   "properties": {
+    "outcome": {
+     "$ref": "#/$defs/ArchiveCommitOutcome"
+    },
+    "recovery": {
+     "$ref": "#/$defs/HandoffRecovery",
+     "description": "What this very commit assigned: whoever sent it may send the target its restore at once. Absent for a commit that is told again, whose restore somebody may have sent, and for one that did not apply."
     }
    }
   },

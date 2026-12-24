@@ -2,14 +2,19 @@
 //! sandbox handed from node to node is published nowhere, so until its next archive the nodes that
 //! took part in the move are all that has it.
 
+use agentrun_error::PublicCode;
 use agentrun_identity::{NodeId, SandboxId};
 use agentrun_internal_api::models as internal;
 use agentrun_internal_api::path::InternalPath;
 use http::Method;
 
 use crate::convert;
-use crate::error::Result;
+use crate::error::{ApiError, Result};
+use crate::metrics::Doubt;
 use crate::nodes::{NodeClient, NodeEntry, NodeView};
+use crate::owner::{Unresolved, unresolved};
+use crate::registry::Incarnation;
+use crate::service::ApiService;
 use crate::store::encode;
 
 /// The source of a restore of `record`: ready where an origin holds it, with the `peers` that hold
@@ -110,6 +115,41 @@ pub(crate) fn peer_holder(
             endpoint_id: holder.node_id.clone(),
             direct_addresses: Vec::new(),
         },
+    }
+}
+
+/// Those of `holders` that a restore can read from. A holder that started again has its files
+/// still, under another incarnation. Where all are gone for good the archive is too; one that
+/// this replica may only not call is worth a repeat.
+pub(crate) async fn there(
+    service: &ApiService,
+    holders: Vec<internal::PeerHolder>,
+) -> Result<Vec<internal::PeerHolder>> {
+    let registry = service.owner().registry();
+    let mut there = Vec::with_capacity(holders.len());
+    let mut unsure = None;
+    for holder in holders {
+        match registry.incarnation(&holder.instance).await {
+            Incarnation::Callable(_) => there.push(holder),
+            Incarnation::Withdrawn => match registry.newest(&holder.instance.node_id) {
+                Some(Incarnation::Callable(node)) => {
+                    let view = service.nodes().view();
+                    there.push(peer_holder(&view, &key_of(&node)));
+                }
+                Some(_) => unsure = Some(Doubt::NotAdmitted),
+                None => {}
+            },
+            Incarnation::NotCallable => unsure = Some(Doubt::NotAdmitted),
+            Incarnation::Unknown => unsure = Some(Doubt::OwnerNotInTable),
+        }
+    }
+    match unsure {
+        _ if !there.is_empty() => Ok(there),
+        Some(doubt) => Err(unresolved(Unresolved::OwnerUnavailable(doubt))),
+        None => Err(ApiError::refused(
+            PublicCode::LifecycleConflict,
+            "the sandbox's checkpoint is lost: the nodes that held it are gone",
+        )),
     }
 }
 

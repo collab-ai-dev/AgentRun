@@ -366,6 +366,7 @@ pub fn restoring(anchor: &internal::ActiveAnchor) -> Result<public::Sandbox> {
         restore_spec: anchor.restore_spec.clone(),
         expires_at: anchor.expires_at,
         updated_at: anchor.updated_at,
+        resume_wanted: None,
     };
     Ok(public::Sandbox {
         state: public::SandboxState::Restoring,

@@ -500,6 +500,7 @@ impl Run {
         let commit_once = |run: &Self| {
             run.store
                 .direct(Access::Write, &|tx| archives::handoff(tx, &body))
+                .map(|answer| answer.outcome)
         };
         let abandon_once = |run: &Self| {
             run.store

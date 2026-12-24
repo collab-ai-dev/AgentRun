@@ -815,6 +815,16 @@ fn restore_archived_at(
     artifact: agentrun_identity::ArtifactId,
     tenancy: u64,
 ) -> crate::Result<crate::CreateOutcome> {
+    restore_archived_with(node, id, artifact, tenancy, crate::StartOptions::default())
+}
+
+fn restore_archived_with(
+    node: &FakeNode,
+    id: agentrun_identity::SandboxId,
+    artifact: agentrun_identity::ArtifactId,
+    tenancy: u64,
+    options: crate::StartOptions,
+) -> crate::Result<crate::CreateOutcome> {
     let mut request = node.boot_request(id);
     request.source = crate::StartSource::Checkpoint {
         artifact_id: artifact,
@@ -828,8 +838,65 @@ fn restore_archived_at(
             execution: None,
         },
         None,
-        crate::StartOptions::default(),
+        options,
     )
+}
+
+#[test]
+fn a_full_node_that_holds_the_room_takes_the_guest() {
+    let node = FakeNode::new();
+    let (id, artifact) = archived(&node);
+    let engine = node.engine();
+    let demand = agentrun_launch::SandboxDemand {
+        vcpus: 1,
+        memory_mib: 256,
+        disk_mib: 1_024,
+        scratch_mib: 0,
+        native_network: false,
+    };
+    let hold = |n: u128, demand| {
+        let migration = agentrun_identity::Uuid::from_bytes(n.to_be_bytes());
+        let ceiling = std::time::Duration::from_secs(600);
+        let held = engine.hold_inbound(migration, demand, ceiling);
+        held.map(|_| migration)
+    };
+    let migration = hold(1, demand).unwrap();
+    // The others take what is left, to the last guest that fits.
+    let others = (2..100_000)
+        .take_while(|n| hold(*n, demand).is_ok())
+        .count();
+    assert!(others < 90_000, "the node was never full");
+    let error = restore_archived(&node, id, artifact).unwrap_err();
+    let refusal = error.refusal().unwrap();
+    assert_eq!(refusal.code(), RefusalCode::CapacityUnavailable);
+    still_archived(&node, id);
+    assert!(engine.holds_inbound(migration), "a refusal takes nothing");
+
+    let held = crate::StartOptions {
+        inbound_hold: Some(migration),
+        ..crate::StartOptions::default()
+    };
+    // The attempt that was refused stays refused: the anchor gives the next one a tenancy more.
+    let restored = restore_archived_with(&node, id, artifact, 2, held).unwrap();
+    assert_eq!(restored.sandbox.state(), NodeState::Running);
+    assert!(!engine.holds_inbound(migration), "the guest has the room");
+    assert!(!engine.release_inbound(migration));
+    assert_eq!(engine.inbound_holds(), others);
+    // Its room came once: nobody else fits, now as before.
+    assert!(hold(200_000, demand).is_err());
+}
+
+#[test]
+fn a_hold_that_is_over_leaves_the_restore_to_the_room_there_is() {
+    let node = FakeNode::new();
+    let (id, artifact) = archived(&node);
+    let gone = agentrun_identity::Uuid::from_bytes(9_u128.to_be_bytes());
+    let held = crate::StartOptions {
+        inbound_hold: Some(gone),
+        ..crate::StartOptions::default()
+    };
+    let restored = restore_archived_with(&node, id, artifact, 1, held).unwrap();
+    assert_eq!(restored.sandbox.state(), NodeState::Running);
 }
 
 fn restores(node: &FakeNode) -> usize {

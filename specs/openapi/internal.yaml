@@ -1666,7 +1666,7 @@ paths:
           description: Success.
           content:
             application/json:
-              schema: {$ref: "#/components/schemas/ArchiveCommitAnswer"}
+              schema: {$ref: "#/components/schemas/StoreHandoffAnswer"}
         default: {$ref: "#/components/responses/Error"}
   /internal/v1/handoffs:
     get:
@@ -3647,6 +3647,8 @@ components:
         restore_spec: {$ref: "#/components/schemas/SandboxRestoreSpec"}
         expires_at: {type: integer, format: int64}
         updated_at: {type: integer, format: int64}
+        # Nobody paused it: a restore of its replica after a lost host was taken back, and is owed.
+        resume_wanted: {type: boolean, default: false}
     ArchivedAnchorCounts:
       type: object
       additionalProperties: false
@@ -6180,6 +6182,9 @@ components:
         diagnostics: {$ref: "#/components/schemas/SandboxDiagnosticsRequest"}
         expiry: {$ref: "#/components/schemas/RestoreExpiry"}
         activation: {$ref: "#/components/schemas/RestoreActivation"}
+        inbound_hold:
+          $ref: "#/components/schemas/OperationId"
+          description: "The migration that the node holds room for the sandbox under. The restore is admitted into that room, in one step: no other start finds it free in between."
     NodeRestoreSnapshotConfigured:
       type: object
       additionalProperties: false
@@ -6985,6 +6990,7 @@ components:
         operation_id: {$ref: "#/components/schemas/OperationId"}
         lease_until: {type: integer, format: int64}
         assigned_at: {type: integer, format: int64}
+        resume_wanted: {type: boolean, default: false}
     PublishedImage:
       type: object
       additionalProperties: false
@@ -7748,6 +7754,15 @@ components:
           type: array
           maxItems: 1024
           items: {$ref: "#/components/schemas/RegisteredTemplateRef"}
+    StoreHandoffAnswer:
+      type: object
+      additionalProperties: false
+      required: [outcome]
+      properties:
+        outcome: {$ref: "#/components/schemas/ArchiveCommitOutcome"}
+        recovery:
+          $ref: "#/components/schemas/HandoffRecovery"
+          description: "What this very commit assigned: whoever sent it may send the target its restore at once. Absent for a commit that is told again, whose restore somebody may have sent, and for one that did not apply."
     StoreHandoffCommit:
       type: object
       additionalProperties: false

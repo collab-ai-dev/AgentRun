@@ -489,10 +489,7 @@ pub(super) fn post_archive_abandon(c: &Call<'_>) -> Result<Reply> {
 
 pub(super) fn post_handoff_commit(c: &Call<'_>) -> Result<Reply> {
     let request: models::StoreHandoffCommit = c.body()?;
-    c.write(|tx| {
-        let outcome = archives::handoff(tx, &request)?;
-        Ok(models::ArchiveCommitAnswer::new(outcome))
-    })
+    c.write(|tx| archives::handoff(tx, &request))
 }
 
 pub(super) fn post_replica_commit(c: &Call<'_>) -> Result<Reply> {

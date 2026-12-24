@@ -10,6 +10,7 @@
 //! | The anchor | The drive |
 //! |---|---|
 //! | archived | writes the next target on it, then sends that one the restore |
+//! | of an owner whose host is gone, with a replica | the same, from the replica: `:recover` |
 //! | a pending restore, its own or another's | settles it by what its target says ([`settle`]) |
 //! | anything else | is done: its callers look for the sandbox again |
 //!
@@ -30,26 +31,27 @@ use std::time::Duration;
 
 use agentrun_api::models as public;
 use agentrun_cp_placement::planner::{Start, StartAnswer, TARGETS};
-use agentrun_cp_rules::settle::{Attempt, Contact, Evidence, SettleAction, settle};
+use agentrun_cp_rules::settle::{Attempt, Evidence, SettleAction, settle};
 use agentrun_error::PublicCode;
-use agentrun_identity::{ExecutionId, NodeId, OperationId, SandboxId, Uuid};
+use agentrun_identity::{ExecutionId, NodeId, OperationId, SandboxId, SemanticDigest, Uuid};
 use agentrun_internal_api::models::{
     self as internal, ActiveAnchor, AnchorCommand, ArchivedAnchor, InternalErrorCode,
     NodeResumeReady, SandboxAnchor,
 };
 use agentrun_internal_api::path::InternalPath;
-use http::{Method, StatusCode};
+use agentrun_singleflight::Follower;
+use http::StatusCode;
 use tokio::time::Instant;
 
 use crate::config::ArchiveSettings;
 use crate::convert;
 use crate::error::{ApiError, Result};
 use crate::metrics::{API_METRICS, Doubt, LostTarget, SettleLabel};
-use crate::nodes::{self, NodeAnswer, NodeEntry};
+use crate::nodes::{self, NodeEntry};
 use crate::owner::{Asked, Unresolved, ask, restoring, unresolved};
 use crate::policy::TenantCaller;
 use crate::registry::Incarnation;
-use crate::restores::{Awaited, RestorePolicy, Silence, Word, contact};
+use crate::restores::{Awaited, Pauses, RestorePolicy, Sent, Silence, Word};
 use crate::service::{
     ApiService, Reply, archived_room, check_archived_size, request_uuid, uuid_of,
 };
@@ -60,12 +62,6 @@ use crate::targets::{self, Memory, Restore, Room};
 /// The sandboxes one replica resumes from their archives at a time. A task is small; what waits
 /// behind it (a restore on a node, an open request) is not.
 pub const DRIVES_MAX: usize = 1_024;
-
-/// The first and the longest pause between two questions about one restore.
-const LOOKS: (Duration, Duration) = (Duration::from_millis(50), Duration::from_secs(1));
-
-/// How often a drive that waits for its restore looks whether the target still speaks.
-const WATCH: Duration = Duration::from_secs(2);
 
 /// How often a write that the store does not take is sent again, once nobody waits for it.
 const WRITE_AGAIN: Duration = Duration::from_secs(1);
@@ -97,27 +93,6 @@ enum Step {
     At(Box<SandboxAnchor>),
     /// The anchor moved: it is read again.
     Look,
-}
-
-/// How the call that carries a restore ended.
-enum Sent {
-    Answered(Box<Result<NodeAnswer<NodeResumeReady>>>),
-    /// Its target is lost, or says without it how the restore ended.
-    Overtaken(Box<Word>),
-}
-
-/// Pauses that double, up to a second.
-struct Pauses(Duration);
-
-impl Pauses {
-    fn new() -> Self {
-        Pauses(LOOKS.0)
-    }
-
-    async fn wait(&mut self) {
-        tokio::time::sleep(agentrun_fact_wire::follow::spread(self.0, 0.25)).await;
-        self.0 = (self.0 * 2).min(LOOKS.1);
-    }
 }
 
 /// A resume of one caller, on its way to a drive.
@@ -157,26 +132,7 @@ impl ApiService {
         let request = resume.request;
         check_archived_size(spec, mode, request.vcpus, request.mem_mib)?;
 
-        let (driven, leader) = self.resumes().attend(resume.sandbox);
-        match leader {
-            None => API_METRICS.resumes_joined_total.inc(),
-            Some(_) if self.resumes().in_flight() > DRIVES_MAX => {
-                return Err(ApiError::refused(
-                    PublicCode::CapacityUnavailable,
-                    "the replica resumes as many archived sandboxes as it may",
-                )
-                .with_retry_after(Duration::from_secs(1)));
-            }
-            Some(leader) => {
-                let drive = Drive::of(self, resume);
-                tokio::spawn(agentrun_telemetry::with_request_id(
-                    agentrun_telemetry::request_id_or_new(),
-                    async move {
-                        leader.complete(drive.run(found).await);
-                    },
-                ));
-            }
-        }
+        let driven = self.drive(resume, found)?;
         let restored = match tokio::time::timeout_at(resume.until, driven).await {
             // It goes on, and so it does where its task went away: the anchor says how far it is.
             Err(_) | Ok(None) => return Err(restoring()),
@@ -205,6 +161,99 @@ impl ApiService {
             body: convert::record(&record, Some(&restored.endpoint))?,
             replayed: own && restored.replayed,
         }))
+    }
+
+    /// Follows the drive of a sandbox, which a task begins at the anchor `found` where none is
+    /// under way.
+    fn drive(
+        self: &Arc<Self>,
+        resume: &Resume<'_>,
+        found: SandboxAnchor,
+    ) -> Result<Follower<Driven>> {
+        let (driven, leader) = self.resumes().attend(resume.sandbox);
+        match leader {
+            None => API_METRICS.resumes_joined_total.inc(),
+            Some(_) if self.resumes().in_flight() > DRIVES_MAX => {
+                return Err(ApiError::refused(
+                    PublicCode::CapacityUnavailable,
+                    "the replica resumes as many archived sandboxes as it may",
+                )
+                .with_retry_after(Duration::from_secs(1)));
+            }
+            Some(leader) => {
+                let drive = Drive::of(self, resume, &found);
+                tokio::spawn(agentrun_telemetry::with_request_id(
+                    agentrun_telemetry::request_id_or_new(),
+                    async move {
+                        leader.complete(drive.run(found).await);
+                    },
+                ));
+            }
+        }
+        Ok(driven)
+    }
+
+    /// Restores a sandbox from its replica once its host is gone: a resume of an archive whose
+    /// first target takes the anchor from the lost owner. A repeat joins the one under way, and
+    /// sends its restores under the same operations.
+    pub async fn recover(
+        self: &Arc<Self>,
+        caller: &TenantCaller,
+        sandbox: SandboxId,
+    ) -> Result<()> {
+        let found = self.store().anchor(&sandbox).await?;
+        let found =
+            found.ok_or_else(|| ApiError::refused(PublicCode::NotFound, "no such sandbox"))?;
+        let artifact = match &found {
+            SandboxAnchor::ActiveAnchor(active) => {
+                let pending = active.pending.as_ref().map(|pending| &pending.artifact_id);
+                pending.or(active.replica.as_ref().map(|replica| &replica.artifact_id))
+            }
+            // Its targets did not take it, and it is still owed.
+            SandboxAnchor::ArchivedAnchor(archive) if archive.resume_wanted == Some(true) => {
+                Some(&archive.artifact_id)
+            }
+            _ => None,
+        };
+        let artifact = artifact.ok_or_else(|| {
+            ApiError::refused(
+                PublicCode::LifecycleConflict,
+                "the sandbox has no replica to restore",
+            )
+        })?;
+        let policy = &caller.policy;
+        let of = format!("{sandbox}:{artifact}");
+        let operation = OperationId::mutation(caller.tenant, "recover", &of);
+        let digest = SemanticDigest::of_bytes(operation.to_string().as_bytes());
+        let body = internal::NodeResumeRequest {
+            restart_application: None,
+            request_id: request_uuid(),
+            operation_id: uuid_of(operation),
+            operation_digest: digest.to_string(),
+            tenant_id: caller.tenant.to_string(),
+            remote_memory: policy.remote_memory.clone(),
+            rootfs: policy.rootfs.clone(),
+            network_authority: (self.creator())
+                .network_authority(caller.tenant, policy)
+                .await?,
+            vcpus: None,
+            mem_mib: None,
+            limits: None,
+        };
+        let resume = Resume {
+            caller,
+            sandbox,
+            operation,
+            request: &public::ResumeRequest::default(),
+            body: &body,
+            until: Instant::now() + self.archive_settings().resume_timeout,
+        };
+        let driven = self.drive(&resume, found)?;
+        match tokio::time::timeout_at(resume.until, driven).await {
+            Err(_) | Ok(None) => Err(restoring()),
+            Ok(Some(Driven::Ready(_) | Driven::Moved)) => Ok(()),
+            Ok(Some(Driven::Failed(error))) => Err(error.for_another()),
+        }
     }
 }
 
@@ -238,6 +287,8 @@ struct Drive {
     checkpoint: Option<(String, Checkpoint)>,
     /// The tenancy of the archive whose resume the store refused: a move may own it.
     held_back: Option<String>,
+    /// The owner whose host is gone, where its replica is what is restored.
+    lost: Option<internal::NodeInstanceKey>,
 }
 
 #[derive(Clone)]
@@ -262,7 +313,7 @@ struct Next {
 }
 
 impl Drive {
-    fn of(service: &Arc<ApiService>, resume: &Resume<'_>) -> Self {
+    fn of(service: &Arc<ApiService>, resume: &Resume<'_>, found: &SandboxAnchor) -> Self {
         let settings = service.archive_settings();
         let body = resume.body.clone();
         Drive {
@@ -278,6 +329,15 @@ impl Drive {
             own: Vec::new(),
             checkpoint: None,
             held_back: None,
+            lost: match found {
+                SandboxAnchor::ActiveAnchor(active) if active.pending.is_none() => {
+                    Some(active.owner.clone())
+                }
+                SandboxAnchor::ArchivedAnchor(archive) if archive.resume_wanted == Some(true) => {
+                    Some(archive.source.clone())
+                }
+                _ => None,
+            },
         }
     }
 
@@ -287,11 +347,18 @@ impl Drive {
         let failed = |error| Driven::Failed(Arc::new(error));
         loop {
             let step = match &anchor {
-                SandboxAnchor::ArchivedAnchor(archive) => self.start(archive).await,
+                SandboxAnchor::ArchivedAnchor(archive) => self.start(archive, None).await,
                 SandboxAnchor::ActiveAnchor(active) if active.pending.is_some() => {
                     self.settle(active, None).await
                 }
-                _ => return Driven::Moved,
+                SandboxAnchor::ActiveAnchor(active) => match &active.replica {
+                    Some(replica) if self.lost.as_ref() == Some(&active.owner) => {
+                        let archive = archive_of(active, replica);
+                        self.start(&archive, Some(&active.owner)).await
+                    }
+                    _ => return Driven::Moved,
+                },
+                SandboxAnchor::DeletedAnchor(_) => return Driven::Moved,
             };
             anchor = match step {
                 Ok(Step::Ready(restored)) => return Driven::Ready(restored),
@@ -315,13 +382,19 @@ impl Drive {
         }
     }
 
-    /// Writes the next target on the anchor of `archive`, and sends it the restore.
-    async fn start(&mut self, archive: &ArchivedAnchor) -> Result<Step> {
+    /// Writes the next target on the anchor of `archive`, and sends it the restore. The first one
+    /// after a lost host takes the anchor from its owner, `replica_of`, whose replica the archive
+    /// is.
+    async fn start(
+        &mut self,
+        archive: &ArchivedAnchor,
+        replica_of: Option<&internal::NodeInstanceKey>,
+    ) -> Result<Step> {
         if self.tried.len() >= TARGETS {
             return Err(self.spent());
         }
         if self.held_back.as_ref() == Some(&archive.tenancy) {
-            if let Some(handoff) = self.handoff().await? {
+            if let Some(handoff) = self.service.handoff_of(self.sandbox).await? {
                 // The archive is a move's last copy: the move gives it its next target.
                 let service = Arc::clone(&self.service);
                 tokio::spawn(async move {
@@ -358,9 +431,12 @@ impl Drive {
             }
         }
         let node = targets::key_of(&target);
-        let placer = Arc::clone(self.service.creator().placer());
+        let service = Arc::clone(&self.service);
+        let placer = service.creator().placer();
         placer.start_sent(&start, &node);
-        let planned = self.write_target(archive, source, &target, &next).await;
+        let planned = self
+            .write_target(archive, replica_of, source, &target, &next)
+            .await;
         let (active, restore) = match planned {
             Ok(Some(written)) => written,
             Ok(None) => {
@@ -373,30 +449,20 @@ impl Drive {
                 return Err(error);
             }
         };
-        let sent = self.send(&target, &active, restore).await;
-        let said = match &sent {
-            Sent::Answered(answered) => targets::said(answered),
-            Sent::Overtaken(word) if word.ready.is_some() => StartAnswer::Started,
-            Sent::Overtaken(_) => StartAnswer::Unanswered,
+        let Some(awaited) = Awaited::of(&service, self.sandbox, &active) else {
+            return Ok(Step::Look);
         };
-        placer.start_answered(&start, &node, said);
+        let sent = awaited
+            .send(&target, restore, deadline_of(&self.body))
+            .await;
+        placer.start_answered(&start, &node, sent.said());
         let word = match sent {
             Sent::Answered(answered) => match *answered {
                 Ok(answer) => {
                     return Ok(self.ready(&active, &target, answer.body, answer.replayed));
                 }
                 Err(error) => {
-                    // It did nothing, or it did not say what it did, or it says that it will not.
-                    let word = if error.never_began() || is_unadmitted(&error) {
-                        Some(Evidence::Fenced(internal::NodeRestoreFenceOutcome::Fenced).into())
-                    } else if error.is_unreachable() || is_ambiguous(&error) {
-                        None
-                    } else {
-                        match self.awaited(&active) {
-                            Some(restore) => restore.fence().await.ok(),
-                            None => None,
-                        }
-                    };
+                    let word = awaited.after(&error).await;
                     self.refusal = Some(error);
                     word
                 }
@@ -425,6 +491,7 @@ impl Drive {
     async fn write_target(
         &mut self,
         archive: &ArchivedAnchor,
+        replica_of: Option<&internal::NodeInstanceKey>,
         source: internal::AuthorizedArtifactDescriptor,
         target: &NodeEntry,
         next: &Next,
@@ -455,6 +522,7 @@ impl Drive {
             diagnostics: None,
             expiry: None,
             activation: None,
+            inbound_hold: None,
         };
         // Whatever can be refused for a known reason is refused before the anchor moves.
         let restore = encode("restore", &restore)?;
@@ -465,7 +533,7 @@ impl Drive {
             target: sources::key_of(target),
             operation_id: uuid_of(attempt),
             lease_until,
-            replica_of: None,
+            replica_of: replica_of.cloned(),
         });
         match self.service.anchor_write(self.sandbox, &command).await {
             Ok(internal::AnchorWrite {
@@ -478,64 +546,6 @@ impl Drive {
             Ok(_) => Ok(None),
             Err(error) if moved(&error) => Ok(None),
             Err(error) => Err(error),
-        }
-    }
-
-    /// Sends `target` the restore of `active`, and waits for its answer as long as the target can
-    /// still be there.
-    async fn send(&self, target: &Arc<NodeEntry>, active: &ActiveAnchor, restore: Vec<u8>) -> Sent {
-        let path = InternalPath::new("/internal/v1/sandboxes")
-            .segment(self.sandbox)
-            .verb("restore");
-        let deadline = deadline_of(&self.body);
-        let call = self.service.client().verb::<NodeResumeReady>(
-            target,
-            Method::POST,
-            &path,
-            Some(restore),
-            deadline,
-        );
-        tokio::pin!(call);
-        let mut silence = Silence::default();
-        let mut no_run = false;
-        let Some(restore) = self.awaited(active) else {
-            return Sent::Answered(Box::new(call.await));
-        };
-        loop {
-            tokio::select! {
-                answered = &mut call => return Sent::Answered(Box::new(answered)),
-                () = tokio::time::sleep(WATCH) => {}
-            }
-            if contact(&self.service, target) == Contact::Live {
-                silence.heard();
-            }
-            // The answer may never come, though the target is there: a kill ended the restore, or
-            // the call was lost on its way. The target is asked beside it.
-            let word = tokio::select! {
-                answered = &mut call => return Sent::Answered(Box::new(answered)),
-                word = restore.ask(&mut silence) => word,
-            };
-            match word {
-                Ok(word) => match word.evidence {
-                    Evidence::Withdrawn | Evidence::Silent => {
-                        return Sent::Overtaken(Box::new(word));
-                    }
-                    Evidence::Status(internal::NodeRestoreState::Running) => {
-                        return Sent::Overtaken(Box::new(word));
-                    }
-                    // Its answer says more, if it is on its way: it has until the next look.
-                    Evidence::Status(
-                        internal::NodeRestoreState::Failed | internal::NodeRestoreState::Unknown,
-                    ) => {
-                        if no_run {
-                            return Sent::Overtaken(Box::new(word));
-                        }
-                        no_run = true;
-                    }
-                    _ => no_run = false,
-                },
-                Err(error) => tracing::debug!(%error, "a restore's target was not asked"),
-            }
         }
     }
 
@@ -573,7 +583,7 @@ impl Drive {
             if !own && !matches!(action, SettleAction::Confirm | SettleAction::Wait) {
                 attempt.of_migration = match of_migration {
                     Some(known) => known,
-                    None => match self.handoff().await {
+                    None => match self.service.handoff_of(self.sandbox).await {
                         Ok(handoff) => *of_migration.insert(handoff.is_some()),
                         // Not known is not no: it is asked again.
                         Err(_) => true,
@@ -741,16 +751,6 @@ impl Drive {
         }
     }
 
-    fn awaited<'a>(&'a self, active: &'a ActiveAnchor) -> Option<Awaited<'a>> {
-        Awaited::of(&self.service, self.sandbox, active)
-    }
-
-    /// The move that owns the sandbox's anchor, if one does.
-    async fn handoff(&self) -> Result<Option<internal::HandoffRecovery>> {
-        let path = InternalPath::new("/internal/v1/handoffs").segment(self.sandbox);
-        self.service.store().find(&path).await
-    }
-
     /// What the drive ends with once it tried its targets.
     fn spent(&mut self) -> ApiError {
         self.refusal.take().unwrap_or_else(|| {
@@ -792,7 +792,7 @@ impl Drive {
             )
         })?;
         if let Some(held) = &mut source.held {
-            held.holders = self.there(std::mem::take(&mut held.holders)).await?;
+            held.holders = sources::there(&self.service, std::mem::take(&mut held.holders)).await?;
         }
         let checkpoint = Checkpoint {
             record: Arc::new(record),
@@ -800,38 +800,6 @@ impl Drive {
         };
         self.checkpoint = Some((archive.artifact_id.clone(), checkpoint.clone()));
         Ok(checkpoint)
-    }
-
-    /// Those of `holders` that a restore can read from. A holder that started again has its files
-    /// still, under another incarnation. Where all are gone for good the archive is too; one that
-    /// this replica may only not call is worth a repeat.
-    async fn there(&self, holders: Vec<internal::PeerHolder>) -> Result<Vec<internal::PeerHolder>> {
-        let registry = self.service.owner().registry();
-        let mut there = Vec::with_capacity(holders.len());
-        let mut unsure = None;
-        for holder in holders {
-            match registry.incarnation(&holder.instance).await {
-                Incarnation::Callable(_) => there.push(holder),
-                Incarnation::Withdrawn => match registry.newest(&holder.instance.node_id) {
-                    Some(Incarnation::Callable(node)) => {
-                        let view = self.service.nodes().view();
-                        there.push(sources::peer_holder(&view, &sources::key_of(&node)));
-                    }
-                    Some(_) => unsure = Some(Doubt::NotAdmitted),
-                    None => {}
-                },
-                Incarnation::NotCallable => unsure = Some(Doubt::NotAdmitted),
-                Incarnation::Unknown => unsure = Some(Doubt::OwnerNotInTable),
-            }
-        }
-        match unsure {
-            _ if !there.is_empty() => Ok(there),
-            Some(doubt) => Err(unresolved(Unresolved::OwnerUnavailable(doubt))),
-            None => Err(ApiError::refused(
-                PublicCode::LifecycleConflict,
-                "the sandbox's checkpoint is lost: the nodes that held it are gone",
-            )),
-        }
     }
 
     /// The specification of the start: a cold boot boots at the size the resume names, with the
@@ -899,7 +867,7 @@ impl Drive {
 
     /// The best node for the start that this drive has not tried. The one that an earlier resume
     /// took the sandbox back from is the last to be asked, not never: it may have been full, and it
-    /// may be the only one. A node that holds a checkpoint which no origin has comes first: the
+    /// may be the only one. So is a lost host that is back under another incarnation. A node that holds a checkpoint which no origin has comes first: the
     /// others import it, for which they need a way to the holders.
     fn target(
         &mut self,
@@ -910,6 +878,7 @@ impl Drive {
         let placer = self.service.creator().placer().as_ref();
         let view = self.service.nodes().view();
         let reverted = archive.reverted_owner.as_ref();
+        let lost = self.lost.as_ref();
         let holders = checkpoint.holders();
         let holds = |node: &NodeEntry| {
             let mut holders = holders.unwrap_or_default().iter();
@@ -923,7 +892,8 @@ impl Drive {
                 };
                 fits && !self.tried.contains(&node.instance)
                     && (also_reverted
-                        || reverted.is_none_or(|owner| owner.instance_uid != node.instance))
+                        || (reverted.is_none_or(|owner| owner.instance_uid != node.instance)
+                            && lost.is_none_or(|owner| owner.node_id != node.node_id.as_str())))
             });
             targets.into_iter().next()
         };
@@ -952,6 +922,25 @@ fn deadline_of(body: &internal::NodeResumeRequest) -> Duration {
     }
 }
 
+/// The archive that `replica` is once its owner `active` is gone.
+fn archive_of(active: &ActiveAnchor, replica: &internal::AnchorReplica) -> ArchivedAnchor {
+    ArchivedAnchor {
+        state: internal::archived_anchor::State::Archived,
+        sandbox_id: active.sandbox_id.clone(),
+        tenant_id: active.tenant_id.clone(),
+        tenancy: active.tenancy.clone(),
+        artifact_id: replica.artifact_id.clone(),
+        manifest_digest: replica.manifest_digest.clone(),
+        source: active.owner.clone(),
+        reverted_owner: None,
+        resume_wanted: Some(true),
+        resume_mode: replica.resume_mode,
+        restore_spec: active.restore_spec.clone(),
+        expires_at: active.expires_at,
+        updated_at: active.updated_at,
+    }
+}
+
 /// Whether two reads show the same assignment.
 fn is_same(one: &ActiveAnchor, other: &ActiveAnchor) -> bool {
     let attempt = |anchor: &ActiveAnchor| anchor.pending.as_ref().map(|p| p.operation_id);
@@ -963,25 +952,5 @@ fn moved(error: &ApiError) -> bool {
     matches!(
         error.peer_code(),
         Some(InternalErrorCode::AnchorSuperseded | InternalErrorCode::Gone)
-    )
-}
-
-/// Whether the target did not let this replica in: then it did nothing.
-fn is_unadmitted(error: &ApiError) -> bool {
-    matches!(
-        error.peer_code(),
-        Some(InternalErrorCode::Unauthenticated | InternalErrorCode::Forbidden)
-    )
-}
-
-/// Whether the target answered without saying what became of the restore.
-fn is_ambiguous(error: &ApiError) -> bool {
-    matches!(
-        error.peer_code(),
-        Some(
-            InternalErrorCode::OperationOutcomeAmbiguous
-                | InternalErrorCode::CreateOutcomeAmbiguous
-                | InternalErrorCode::Internal
-        )
     )
 }

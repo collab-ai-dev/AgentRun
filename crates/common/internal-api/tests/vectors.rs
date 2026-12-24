@@ -197,6 +197,7 @@ models! {
     StoreArchiveAbandon
     StoreArchiveCommit
     StoreDistributedTemplates
+    StoreHandoffAnswer
     StoreHandoffCommit
     StoreReplicaCommit
     StoreReplicaRelease

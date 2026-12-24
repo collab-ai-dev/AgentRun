@@ -102,6 +102,10 @@ fn row_of(sandbox_id: &str, tenant_id: &str, anchor: &SandboxAnchor, now: i64) -
             a.replica.is_some(),
             None,
         ),
+        // An archive whose restore is owed stands with the replicas of its lost owner.
+        SandboxAnchor::ArchivedAnchor(a) if a.resume_wanted == Some(true) => {
+            ("archived", Some(&a.source), false, true, None)
+        }
         SandboxAnchor::ArchivedAnchor(_) => ("archived", None, false, false, None),
         SandboxAnchor::DeletedAnchor(_) => ("deleted", None, false, false, Some(now)),
     };
@@ -565,7 +569,8 @@ pub fn pending(tx: &mut dyn Tx, after: Option<&str>, limit: i64) -> Result<Sandb
     page_of(&tx.select(&select)?, limit)
 }
 
-/// The anchors that hold a replica of one incarnation's runs.
+/// The anchors that hold a replica of one incarnation's runs, and the archives that such a
+/// replica became when its restore was taken back.
 pub fn replicated(
     tx: &mut dyn Tx,
     node_id: &str,

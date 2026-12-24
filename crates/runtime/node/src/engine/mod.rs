@@ -1422,7 +1422,18 @@ impl<D: Driver + 'static> Core<D> {
         class: SandboxClass,
         guest_mib: u64,
     ) -> std::result::Result<MemoryReservation, Refusal> {
-        let level = self.pressure_now(|pressure| {
+        self.reserve_memory_beside(None, class, guest_mib)
+    }
+
+    /// As [`Core::reserve_memory`], for a start whose room the offer `held` keeps: what the node
+    /// promised it does not count against it.
+    pub(crate) fn reserve_memory_beside(
+        &self,
+        held: Option<&OperationId>,
+        class: SandboxClass,
+        guest_mib: u64,
+    ) -> std::result::Result<MemoryReservation, Refusal> {
+        let level = self.pressure_beside(held, |pressure| {
             pressure
                 .admits(Addition::Start(class))
                 .map(|()| pressure.level())
@@ -1433,10 +1444,25 @@ impl<D: Driver + 'static> Core<D> {
     /// Reads the host's pressure with the ledger's reading taken now, so a node that just gave
     /// room back no longer reads as full.
     pub(crate) fn pressure_now<R>(&self, read: impl FnOnce(&HostPressure) -> R) -> R {
-        let reached = self.with_book(|book| book.view()).any_ceiling_reached();
+        self.pressure_beside(None, read)
+    }
+
+    /// As [`Core::pressure_now`], with the room of the offer `held` read as free.
+    fn pressure_beside<R>(
+        &self,
+        held: Option<&OperationId>,
+        read: impl FnOnce(&HostPressure) -> R,
+    ) -> R {
+        let (reached, beside) = self.with_book(|book| {
+            let reached = book.view().any_ceiling_reached();
+            let beside = held.map(|offer| book.view_beside(offer).any_ceiling_reached());
+            (reached, beside)
+        });
         let mut pressure = self.pressure.lock();
+        pressure.observe_ledger(beside.unwrap_or(reached));
+        let read = read(&pressure);
         pressure.observe_ledger(reached);
-        read(&pressure)
+        read
     }
 
     /// Records the launch a started VMM holds and arms the watch of its exit.

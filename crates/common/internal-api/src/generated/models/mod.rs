@@ -819,6 +819,8 @@ pub mod store_archive_commit;
 pub use self::store_archive_commit::StoreArchiveCommit;
 pub mod store_distributed_templates;
 pub use self::store_distributed_templates::StoreDistributedTemplates;
+pub mod store_handoff_answer;
+pub use self::store_handoff_answer::StoreHandoffAnswer;
 pub mod store_handoff_commit;
 pub use self::store_handoff_commit::StoreHandoffCommit;
 pub mod store_replica_commit;

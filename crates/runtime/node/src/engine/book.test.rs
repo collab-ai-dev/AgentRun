@@ -167,6 +167,27 @@ fn a_start_settles_its_room_at_its_commit_and_gives_it_back_on_failure() {
 }
 
 #[test]
+fn a_start_has_the_room_its_offer_holds_and_a_refused_one_leaves_it() {
+    let mut book = book();
+    let conditions = AdmitConditions::OPEN;
+    let small = Charge::new(1, 1_000, 100, 100, 0);
+    let offer = OperationId::from_uuid(agentrun_identity::Uuid::from_bytes(7_u128.to_be_bytes()));
+    book.reserve_offer(offer, small, conditions).unwrap();
+    let held = book.view();
+    let large = Charge::new(1, 1_000, 200_000, 100, 0);
+    let guest = sandbox();
+    book.admit_held(&offer, guest, large, conditions)
+        .unwrap_err();
+    assert_eq!(book.view(), held, "the offer is as it was");
+    book.admit_held(&offer, guest, small, conditions).unwrap();
+    assert!(
+        book.release_offer(&offer).is_none(),
+        "the guest has its room"
+    );
+    book.forget(&guest);
+}
+
+#[test]
 fn what_a_pause_gives_up_stays_charged_until_its_vmm_exits() {
     let mut book = book();
     let id = sandbox();

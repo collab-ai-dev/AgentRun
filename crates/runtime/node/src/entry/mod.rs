@@ -358,6 +358,8 @@ pub struct StartOptions {
     /// An archived restore installs the checkpoint and keeps the sandbox paused (a paused
     /// handoff's target).
     pub activation_pause: bool,
+    /// The migration whose inbound hold keeps the room of this restore.
+    pub inbound_hold: Option<agentrun_identity::Uuid>,
     /// The running deadline a moved run keeps, Unix milliseconds; none starts the run's TTL now.
     pub deadline_ms: Option<i64>,
     /// The recording of the guest's diagnostics the create asks for; none records nothing.

@@ -59,6 +59,8 @@ pub struct NodeRestoreRequest {
     pub expiry: Option<models::RestoreExpiry>,
     #[serde(rename = "activation", skip_serializing_if = "Option::is_none")]
     pub activation: Option<models::RestoreActivation>,
+    #[serde(rename = "inbound_hold", skip_serializing_if = "Option::is_none")]
+    pub inbound_hold: Option<agentrun_identity::Uuid>,
 }
 
 impl NodeRestoreRequest {
@@ -105,6 +107,7 @@ impl NodeRestoreRequest {
             diagnostics: None,
             expiry: None,
             activation: None,
+            inbound_hold: None,
         }
     }
 }

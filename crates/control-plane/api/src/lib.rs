@@ -41,6 +41,7 @@ pub mod events;
 pub mod facade;
 pub mod facts;
 pub mod fence;
+mod handoff;
 pub mod keyring;
 pub mod kill;
 pub mod list;

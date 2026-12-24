@@ -20,6 +20,8 @@ pub struct PendingRestore {
     pub lease_until: i64,
     #[serde(rename = "assigned_at")]
     pub assigned_at: i64,
+    #[serde(rename = "resume_wanted", skip_serializing_if = "Option::is_none")]
+    pub resume_wanted: Option<bool>,
 }
 
 impl PendingRestore {
@@ -40,6 +42,7 @@ impl PendingRestore {
             operation_id,
             lease_until,
             assigned_at,
+            resume_wanted: None,
         }
     }
 }

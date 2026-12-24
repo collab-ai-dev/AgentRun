@@ -1,10 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use agentrun_identity::OperationId;
 use agentrun_internal_api::models as internal;
 use serde_json::json;
 
-use super::{restore_attempt, terminal, view_of};
+use super::{terminal, view_of};
 
 fn operation(status: &str, result: serde_json::Value) -> internal::InternalOperationView {
     serde_json::from_value(json!({
@@ -82,30 +81,6 @@ fn a_completed_migration_names_its_target_and_stop() {
     assert!(terminal(view.status));
 }
 
-#[test]
-fn each_attempt_restores_under_an_operation_of_its_own() {
-    let migration = OperationId::new_create();
-    assert_ne!(restore_attempt(migration, 0), restore_attempt(migration, 1));
-    assert_eq!(restore_attempt(migration, 2), restore_attempt(migration, 2));
-}
-
-#[test]
-fn a_handoff_s_target_is_a_holder_once() {
-    let instance = agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1));
-    let key = |node: &str| internal::NodeInstanceKey {
-        node_id: node.to_owned(),
-        instance_uid: instance,
-    };
-    let mut peers = internal::PeerHeld::new("root".to_owned(), vec![key("nodea")]);
-    super::add_holder(&mut peers, &key("nodeb"));
-    super::add_holder(&mut peers, &key("nodeb"));
-    assert_eq!(peers.holders, [key("nodea"), key("nodeb")]);
-    for n in 0..20 {
-        super::add_holder(&mut peers, &key(&format!("more{n}")));
-    }
-    assert_eq!(peers.holders.len(), super::MOST_HOLDERS);
-}
-
 fn round(deadline_at: u64) -> internal::HandoffRoundRequest {
     internal::HandoffRoundRequest {
         migration_id: agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(0x42)),
@@ -176,87 +151,4 @@ fn a_round_s_fetch_names_the_source_and_waits_at_most_20_s() {
     );
     // A round past its deadline is not fetched.
     assert!(super::round_prefetch(&round(900), holder, &migration, 1_000).is_err());
-}
-
-fn answered(code: internal::InternalErrorCode, retryable: bool) -> crate::error::ApiError {
-    crate::error::ApiError::Answered {
-        peer: crate::error::Peer::Node("node-a".to_owned()),
-        code,
-        message: "refused".to_owned(),
-        detail: None,
-        retryable,
-        retry_after: None,
-        location: snafu::location!(),
-    }
-}
-
-#[test]
-fn a_target_that_cannot_hold_the_closure_ends_the_handoff_at_once_or_at_the_window_s_end() {
-    use internal::InternalErrorCode as W;
-    use std::time::Duration;
-    let window = Duration::from_secs(5);
-    let refused = |error: &crate::error::ApiError, secs| {
-        super::hold_refused(error, Duration::from_secs(secs), window)
-    };
-    // Refused for good: never asked again.
-    let unqualified = answered(W::UnsupportedCombination, false);
-    assert!(refused(&unqualified, 0));
-    // No holder gave it, or no answer: asked again until the stop's window is spent.
-    let ungiven = answered(W::ArtifactUnavailable, true);
-    let silent = crate::error::ApiError::Unreachable {
-        peer: crate::error::Peer::Store,
-        reason: "timed out".to_owned(),
-        sent: true,
-        location: snafu::location!(),
-    };
-    for error in [&ungiven, &silent] {
-        assert!(!refused(error, 0), "{error}");
-        assert!(!refused(error, 4), "{error}");
-        assert!(refused(error, 5), "{error}");
-    }
-    // A stop that spent the window already leaves one try.
-    assert!(super::hold_refused(
-        &ungiven,
-        Duration::ZERO,
-        Duration::ZERO
-    ));
-}
-
-#[test]
-fn the_source_s_own_attempt_waits_out_a_retryable_unavailable_artifact_within_its_lease() {
-    let recovery = internal::HandoffRecovery {
-        source: node_key("node-a", 1),
-        ..Default::default()
-    };
-    let attempt = |owner| internal::HandoffAttempt {
-        owner,
-        ..Default::default()
-    };
-    let unavailable = answered(internal::InternalErrorCode::ArtifactUnavailable, true);
-    // The source builds the image of the chain its rounds sealed: it is asked again.
-    assert!(super::source_waits(
-        &recovery,
-        &attempt(node_key("node-a", 1)),
-        &unavailable
-    ));
-    // A target, or another incarnation of the source, is reverted for the next candidate.
-    for owner in [node_key("node-b", 2), node_key("node-a", 9)] {
-        assert!(!super::source_waits(
-            &recovery,
-            &attempt(owner),
-            &unavailable
-        ));
-    }
-    assert!(super::refused_for_good(&unavailable));
-    // A refusal for good, or another code, reverts the source's attempt too.
-    for error in [
-        answered(internal::InternalErrorCode::ArtifactUnavailable, false),
-        answered(internal::InternalErrorCode::CapacityUnavailable, true),
-    ] {
-        assert!(!super::source_waits(
-            &recovery,
-            &attempt(node_key("node-a", 1)),
-            &error
-        ));
-    }
 }

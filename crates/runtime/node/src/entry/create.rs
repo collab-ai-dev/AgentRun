@@ -943,7 +943,7 @@ impl<D: Driver + 'static> Engine<D> {
                 .map_err(EngineError::refused)?,
         );
         guard.hold_reservation(
-            core.start_memory(&operation, request.class, size.mem_mib())
+            core.start_memory(&operation, None, request.class, size.mem_mib())
                 .map_err(EngineError::refused)?,
         );
         kp::kp_cr1(&operation);
@@ -1395,9 +1395,15 @@ impl<D: Driver + 'static> Engine<D> {
             )
             .map_err(EngineError::refused)?,
         );
+        let held = options.inbound_hold.map(OperationId::from_uuid);
         guard.hold_reservation(
-            core.start_memory(&operation, request.class, checkpoint.size.mem_mib())
-                .map_err(EngineError::refused)?,
+            core.start_memory(
+                &operation,
+                held.as_ref(),
+                request.class,
+                checkpoint.size.mem_mib(),
+            )
+            .map_err(EngineError::refused)?,
         );
         kp::kp_cr1(&operation);
         let draft = RowDraft {
@@ -1663,6 +1669,9 @@ impl<D: Driver + 'static> Engine<D> {
                 let admit = |book: &mut crate::engine::EngineBook| {
                     if book.holds_accepted(&operation) {
                         book.admit_accepted(&operation, sandbox, charge)
+                    } else if let Some(migration) = options.inbound_hold {
+                        let offer = OperationId::from_uuid(migration);
+                        book.admit_held(&offer, sandbox, charge, conditions)
                     } else {
                         book.admit_start(sandbox, charge, conditions)
                     }
@@ -1686,6 +1695,9 @@ impl<D: Driver + 'static> Engine<D> {
                 }
                 Ok(Admit::Admitted(txn.put_row(prepared)?))
             });
+        if admitted && let Some(migration) = options.inbound_hold {
+            self.take_inbound(migration);
+        }
         let found = match written {
             Ok(found) => found,
             Err(error) => {
