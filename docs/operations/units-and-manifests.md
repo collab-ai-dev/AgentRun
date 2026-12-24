@@ -60,7 +60,7 @@ A node that needs more threads or descriptors than the host allows refuses to st
 |---|---|---|
 | API servers | `agentrun-api-server.service`, or the Deployment | 2 or more; stateless; a disruption budget |
 | Control store | `agentrun-store.service` over PostgreSQL, or the Deployment | 2 or more replicas over one database |
-| Store maintenance | `store-maintenance.yaml`, a CronJob; off Kubernetes, a timer that runs `backup --into` and then `drill --newest-in` | One run a night, never two at once |
+| Store maintenance | `agentrun-store-maintenance.timer` on one host, or `store-maintenance.yaml`, a CronJob: `backup --into`, then `drill --newest-in` | One run a night, never two at once |
 | Admin worker | `agentrun-admin.service`, or the Deployment | 2 (one holds the tenure) |
 | Collector | `agentrun-collector.service`, or the Deployment | 2 (one holds each origin's tenure) |
 | Public ingress | `agentrun-ingress.service` ([below](#the-ingresss-unit)), or the Deployment | 2 or more; a disruption budget |
@@ -75,6 +75,7 @@ system path, no namespace of its own and the system calls of a service.
 |---|---|---|---|
 | `agentrun-api-server.service` | `agentrun-api-server` | `/etc/agentrun-api-server/api-server.toml`; the boot snapshot is in `/var/lib/agentrun-api-server` | 90 s; `lame_duck_secs`, `stop_drain_secs` and 7 s |
 | `agentrun-store.service` | `agentrun-store` | Flags, in `/etc/agentrun-store/store.env` (`store.example.env`) | 45 s; `--lame-duck-secs`, and 30 s for open calls |
+| `agentrun-store-maintenance.service` | `agentrun-store` | The database flags of the same file; the last 14 copies are in `/var/lib/agentrun-store-backups` | It ends by itself, within 2 h. A run that fails is tried twice more, and then the unit is `failed`: alert on that |
 | `agentrun-admin.service` | `agentrun-admin` | Flags, in `/etc/agentrun-admin/admin.env` (`admin.example.env`); its worker ID is the host's name | 30 s; the passes that run have 10 s |
 | `agentrun-collector.service` | `agentrun-collector` | `/etc/agentrun-collector/collector.toml` | 30 s; a round is left where it waits |
 

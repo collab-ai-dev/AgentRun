@@ -11,8 +11,8 @@ Type=exec
 User=agentrun-store
 Group=agentrun-store
 EnvironmentFile=/etc/agentrun-store/store.env
-ExecStartPre=/usr/bin/agentrun-store --check $AGENTRUN_STORE_FLAGS
-ExecStart=/usr/bin/agentrun-store $AGENTRUN_STORE_FLAGS
+ExecStartPre=/usr/bin/agentrun-store --check $AGENTRUN_STORE_DATABASE_FLAGS $AGENTRUN_STORE_FLAGS
+ExecStart=/usr/bin/agentrun-store $AGENTRUN_STORE_DATABASE_FLAGS $AGENTRUN_STORE_FLAGS
 # Reads the role tokens and the certificate again; no connection ends, and a file it refuses changes
 # nothing.
 ExecReload=/bin/kill -HUP $MAINPID
