@@ -775,7 +775,6 @@ dependencies = [
  "agentrun-scheduling",
  "flate2",
  "hex",
- "parking_lot",
  "proptest",
  "prost",
  "prost-reflect",

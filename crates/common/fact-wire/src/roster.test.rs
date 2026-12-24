@@ -59,6 +59,14 @@ fn delta(
     }
 }
 
+fn key(n: u8) -> u128 {
+    u128::from_be_bytes([n; 16])
+}
+
+fn keys(entries: &[RosterEntry]) -> Vec<u128> {
+    entries.iter().map(|e| e.canonical.sandbox_key).collect()
+}
+
 fn digest_of(entries: &[&facts::RosterEntry]) -> SetDigest {
     let mut digest = SetDigest::default();
     for entry in entries {
@@ -90,25 +98,38 @@ fn reset_view() -> (RosterView, TenantDictionary) {
 }
 
 #[test]
-fn a_reset_replaces_the_set_and_reports_every_entry_removed() {
+fn a_reset_replaces_the_set_and_reports_what_the_node_holds_no_more() {
     let (mut view, mut tenants) = reset_view();
     assert!(view.is_initialized());
     assert_eq!(view.cursor(), 4);
     assert_eq!(view.len(), 2);
+    // The first stays, with a newer sequence; the second is gone.
+    let a = wire_entry(1, 0, 8);
     let c = wire_entry(3, 0, 9);
     let outcome = view
         .apply(
-            &delta(0, 9, true, vec![c.clone()], Vec::new(), digest_of(&[&c])),
+            &delta(
+                0,
+                9,
+                true,
+                vec![a.clone(), c.clone()],
+                Vec::new(),
+                digest_of(&[&a, &c]),
+            ),
             &mut tenants,
         )
         .unwrap();
     let RosterOutcome::Reset { removed, upserted } = outcome else {
         panic!("not a reset");
     };
-    assert_eq!(removed.len(), 2);
-    assert_eq!(upserted.len(), 1);
-    assert_eq!(view.digest(), digest_of(&[&c]));
-    assert_eq!(view.tenant_counts().get(&tenant(0)), Some(&1));
+    assert_eq!(keys(&removed), [key(2)]);
+    assert_eq!(
+        removed[0].canonical.tenancy, 1,
+        "a removal names its version"
+    );
+    assert_eq!(keys(&upserted), [key(1), key(3)]);
+    assert_eq!(view.digest(), digest_of(&[&a, &c]));
+    assert_eq!(view.len(), 2);
 }
 
 #[test]
@@ -150,7 +171,11 @@ fn an_incremental_delta_applies_at_the_cursor() {
         panic!("not applied: {outcome:?}");
     };
     assert_eq!(upserted.len(), 2);
-    assert_eq!(removed, vec![u128::from_be_bytes([1; 16])]);
+    assert_eq!(keys(&removed), [key(1)]);
+    assert_eq!(
+        removed[0].sandbox(),
+        SandboxId::new(tenant(0), key(1), tag())
+    );
     assert_eq!(view.cursor(), 6);
     assert_eq!(view.digest(), expected);
     let _ = a;
@@ -260,4 +285,129 @@ fn another_birth_tag_is_kept_in_the_canonical_bytes() {
     assert!(!entry.own_tag);
     canonical.birth_tag = tag();
     assert_ne!(entry.hash(), canonical.hash());
+}
+
+/// Applies `upserts` and removals to `view` as its node would state them.
+fn change(
+    view: &mut RosterView,
+    tenants: &mut TenantDictionary,
+    upserts: Vec<facts::RosterEntry>,
+    removed: Vec<u8>,
+) -> RosterOutcome {
+    let own = |ordinal: u32| tenant(ordinal as usize);
+    let mut digest = view.digest();
+    for wire in &upserts {
+        let hash = hash_of(wire, own(wire.tenant_ordinal));
+        let key = u128::from_be_bytes(wire.sandbox_key.clone().try_into().unwrap());
+        match view.entries().find(|e| e.canonical.sandbox_key == key) {
+            Some(old) => digest.replace(old.hash(), hash),
+            None => digest.insert(hash),
+        }
+    }
+    for n in &removed {
+        let old = view.entries().find(|e| e.canonical.sandbox_key == key(*n));
+        digest.remove(old.unwrap().hash());
+    }
+    let at = view.cursor();
+    let mut wire = delta(at, at + 1, false, upserts, removed, digest);
+    wire.tenants = (0..3)
+        .map(|ordinal| facts::TenantDictEntry {
+            ordinal,
+            tenant_id: own(ordinal).to_string(),
+        })
+        .collect();
+    view.apply(&wire, tenants).unwrap()
+}
+
+#[test]
+fn a_snapshot_stays_and_shares_the_shards_a_change_leaves() {
+    let (mut view, mut tenants) = reset_view();
+    let before = view.snapshot();
+    change(&mut view, &mut tenants, vec![wire_entry(3, 0, 5)], vec![1]);
+    let after = view.snapshot();
+    let held = |s: &RosterSnapshot| {
+        let mut keys: Vec<u128> = s.iter().map(|e| e.canonical.sandbox_key).collect();
+        keys.sort_unstable();
+        keys
+    };
+    assert_eq!(held(&before), [key(1), key(2)]);
+    assert_eq!((held(&after), after.len()), (vec![key(2), key(3)], 2));
+    // The low four bits of a key choose its shard: 1 and 3 changed, 2 did not.
+    for (shard, shared) in [(1, false), (3, false), (2, true), (9, true)] {
+        assert_eq!(
+            Arc::ptr_eq(&before.shards[shard], &after.shards[shard]),
+            shared,
+            "shard {shard}"
+        );
+    }
+    assert!(Arc::ptr_eq(&before.tenants, &after.tenants));
+}
+
+#[test]
+fn a_sandbox_is_found_by_its_whole_id() {
+    let (view, _) = reset_view();
+    let snapshot = view.snapshot();
+    let own = SandboxId::new(tenant(0), key(1), tag());
+    assert_eq!(snapshot.get(&own).unwrap().sandbox(), own);
+    let other = NodeTag::parse("node0002").unwrap();
+    for id in [
+        SandboxId::new(tenant(1), key(1), tag()),
+        SandboxId::new(tenant(0), key(1), other),
+        SandboxId::new(tenant(0), key(5), tag()),
+    ] {
+        assert!(snapshot.get(&id).is_none());
+    }
+}
+
+#[test]
+fn the_tenants_of_a_roster_are_known_without_a_walk() {
+    let (mut view, mut tenants) = reset_view();
+    let stock = |n: u8, ordinal: u32, seq: u64| facts::RosterEntry {
+        state: i32::from(STOCK_STATE),
+        ..wire_entry(n, ordinal, seq)
+    };
+    let holds = |view: &RosterView, n: usize| {
+        let s = view.snapshot();
+        (s.holds(&tenant(n)), s.holds_beyond_stock(&tenant(n)))
+    };
+    assert_eq!(holds(&view, 0), (true, true));
+    assert_eq!(holds(&view, 1), (false, false));
+
+    change(&mut view, &mut tenants, vec![stock(3, 1, 5)], vec![]);
+    assert_eq!(holds(&view, 1), (true, false), "idle stock is no sandbox");
+    // Taken: the same entry in another state.
+    change(&mut view, &mut tenants, vec![wire_entry(3, 1, 6)], vec![]);
+    assert_eq!(holds(&view, 1), (true, true));
+    let before = view.snapshot();
+    // The only sandbox of a tenant changes: the tenant never leaves the shared set.
+    change(&mut view, &mut tenants, vec![wire_entry(3, 1, 7)], vec![]);
+    assert!(Arc::ptr_eq(
+        &before.beyond_stock,
+        &view.snapshot().beyond_stock
+    ));
+    change(&mut view, &mut tenants, vec![], vec![1]);
+    assert_eq!(holds(&view, 0), (true, true), "one of two is left");
+    change(&mut view, &mut tenants, vec![], vec![2, 3]);
+    assert_eq!(
+        (holds(&view, 0), holds(&view, 1)),
+        ((false, false), (false, false))
+    );
+    assert!(view.is_empty() && view.held.is_empty());
+}
+
+#[test]
+fn a_reset_that_names_a_key_twice_is_refused() {
+    let mut view = RosterView::new(tag());
+    let mut tenants = TenantDictionary::tenants();
+    let a = wire_entry(1, 0, 1);
+    let twice = delta(
+        0,
+        1,
+        true,
+        vec![a.clone(), a.clone()],
+        Vec::new(),
+        digest_of(&[&a]),
+    );
+    assert!(view.apply(&twice, &mut tenants).is_err());
+    assert!(!view.is_initialized());
 }

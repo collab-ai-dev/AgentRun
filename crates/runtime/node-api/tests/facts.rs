@@ -177,7 +177,8 @@ async fn a_stream_opens_with_the_inventory_a_full_report_and_a_roster_reset() {
         panic!("then a roster reset");
     };
     assert!(removed.is_empty());
-    assert_eq!(upserted, [running.id()]);
+    assert_eq!(upserted.len(), 1);
+    assert_eq!(upserted[0].sandbox(), running);
     let roster = stream.consumer.roster().unwrap();
     let entry = roster.entries().next().unwrap();
     assert_eq!(entry.canonical.state, 3);
@@ -196,7 +197,7 @@ async fn rows_that_change_reach_the_roster_and_an_ack_answers_a_report() {
             panic!("an incremental delta");
         };
         assert!(removed.is_empty());
-        if upserted.contains(&sandbox.id()) {
+        if upserted.iter().any(|entry| entry.sandbox() == sandbox) {
             break;
         }
     }
@@ -225,7 +226,11 @@ async fn rows_that_change_reach_the_roster_and_an_ack_answers_a_report() {
     kill(&node, sandbox);
     loop {
         match stream.roster().await {
-            RosterOutcome::Applied { removed, .. } if removed.contains(&sandbox.id()) => break,
+            RosterOutcome::Applied { removed, .. }
+                if removed.iter().any(|entry| entry.sandbox() == sandbox) =>
+            {
+                break;
+            }
             RosterOutcome::Applied { .. } => {}
             other => panic!("an unexpected roster outcome {other:?}"),
         }

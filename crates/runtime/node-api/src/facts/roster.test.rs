@@ -38,6 +38,17 @@ fn feed() -> RosterFeed {
     }
 }
 
+/// The keys an incremental delta upserted and removed.
+fn applied(outcome: &agentrun_fact_wire::RosterOutcome) -> (Vec<u128>, Vec<u128>) {
+    let agentrun_fact_wire::RosterOutcome::Applied { upserted, removed } = outcome else {
+        panic!("not applied: {outcome:?}");
+    };
+    let keys = |entries: &[agentrun_fact_wire::RosterEntry]| {
+        entries.iter().map(|e| e.canonical.sandbox_key).collect()
+    };
+    (keys(upserted), keys(removed))
+}
+
 fn change(feed: &RosterFeed, seq: u64, key: u128, entry: Option<FeedEntry>) {
     feed.state
         .lock()
@@ -133,14 +144,7 @@ fn a_change_waits_for_the_cursor_before_a_stream_sees_it() {
     change(&feed, 5, 1, Some(entry(1, tenant(0), 5, 3)));
     change(&feed, 6, 2, Some(entry(2, tenant(1), 6, 3)));
     feed.advance(5);
-    let outcome = view.follow(&feed).unwrap();
-    assert_eq!(
-        outcome,
-        agentrun_fact_wire::RosterOutcome::Applied {
-            upserted: vec![1],
-            removed: vec![]
-        }
-    );
+    assert_eq!(applied(&view.follow(&feed).unwrap()), (vec![1], vec![]));
     assert!(feed.has_pending());
     assert!(view.follow(&feed).is_none(), "nothing past the cursor");
     feed.advance(6);
@@ -161,14 +165,7 @@ fn a_removal_and_a_replace_fold_into_the_digest() {
     change(&feed, 3, 1, Some(entry(1, tenant(0), 3, 6)));
     change(&feed, 4, 2, None);
     feed.advance(4);
-    let outcome = view.follow(&feed).unwrap();
-    assert_eq!(
-        outcome,
-        agentrun_fact_wire::RosterOutcome::Applied {
-            upserted: vec![1],
-            removed: vec![2]
-        }
-    );
+    assert_eq!(applied(&view.follow(&feed).unwrap()), (vec![1], vec![2]));
     assert_eq!(view.view.len(), 1);
     assert_eq!(view.view.entries().next().unwrap().canonical.state, 6);
     assert_eq!(view.view.digest(), feed.digest().1);
