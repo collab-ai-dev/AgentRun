@@ -175,8 +175,12 @@ answers `503 owner_unavailable`; it never reaches a client.
 | 409 | `unsupported` | no | A screen or pointer route on a VM with no display |
 | 410 | `gone` | no | Deleted, as an API server or the owner answered |
 | 429 | `connection_limit` | yes | A replica's, a node's or a sandbox's connection bound |
-| 503 | `owner_unavailable` | yes | The owner cannot be reached, drains, or times out; `Retry-After: 1` |
+| 503 | `owner_unavailable` | yes | The owner or the guest cannot be reached, or drains; `Retry-After: 1` |
 | 503 | `route_closed` | yes | The SDK route is closed while the daemon starts; `Retry-After: 1` |
+| 504 | `outcome_unknown` | yes for `GET`, `HEAD`, `OPTIONS` and `TRACE`, with `Retry-After: 1`; no for every other method | The request went to the owner, or from the owner to the guest, and no answer head came: it may have run |
+
+**`owner_unavailable` says that nothing of the request reached a guest**, so every method may be sent again; a request that may have
+run is never answered with it. The SDK maps `outcome_unknown` to `operation_outcome_ambiguous`.
 
 ## Vectors
 

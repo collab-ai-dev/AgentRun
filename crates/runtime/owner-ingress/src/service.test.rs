@@ -111,7 +111,12 @@ async fn guest_side(mut stream: DuplexStream, port: u32, refuse: Option<&'static
                 .header("x-seen-version", version)
                 .body(Full::new(Bytes::new()))
                 .unwrap();
-            return Ok::<_, std::convert::Infallible>(response);
+            return Ok::<_, io::Error>(response);
+        }
+        match request.uri().path() {
+            "/never" => return std::future::pending().await,
+            "/hangup" => return Err(io::ErrorKind::ConnectionReset.into()),
+            _ => {}
         }
         let mut seen = String::new();
         seen.push_str(&format!("{} {}\n", request.method(), request.uri()));
@@ -726,4 +731,41 @@ async fn the_listener_counts_and_times_each_answer_and_an_id_that_is_no_uuid() {
     assert!(EVENTS.count(NetEvent::InvalidRequestId) > replaced);
     assert!(REQUESTS.answered(StatusClass::ServerError) > unavailable);
     assert!(REQUESTS.timed() > timed);
+}
+
+/// The code, the retryability and the `Retry-After` of the internal route's refusal.
+async fn refusal_of(h: &Harness, path: &str, method: Method) -> (StatusCode, String, bool, bool) {
+    let token = ingress_ticket(&h.issuer, sandbox(1), 8080);
+    let response = Arc::clone(&h.ingress)
+        .handle(forwarded_request(&token, 8080, path, method))
+        .await;
+    let retry_after = response.headers().contains_key("retry-after");
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body: ErrorBody = serde_json::from_slice(&bytes).unwrap();
+    (
+        status,
+        body.code.as_str().to_owned(),
+        body.retryable,
+        retry_after,
+    )
+}
+
+#[tokio::test]
+async fn a_request_that_reached_the_guest_and_got_no_answer_has_an_unknown_outcome() {
+    let config = IngressConfig {
+        response_header_timeout: Duration::from_millis(100),
+        ..IngressConfig::default()
+    };
+    let h = harness_with(config, FakeGuest::default());
+    state(&h, vec![running(sandbox(1), run(1, 1))]);
+    let unknown = || (StatusCode::GATEWAY_TIMEOUT, "outcome_unknown".to_owned());
+    for path in ["/never", "/hangup"] {
+        let (status, code, retryable, retry_after) = refusal_of(&h, path, Method::POST).await;
+        assert_eq!((status, code), unknown(), "{path}");
+        assert!(!retryable && !retry_after, "{path}: a POST may have run");
+        let (status, code, retryable, retry_after) = refusal_of(&h, path, Method::GET).await;
+        assert_eq!((status, code), unknown(), "{path}");
+        assert!(retryable && retry_after, "{path}: a GET has no effect");
+    }
 }

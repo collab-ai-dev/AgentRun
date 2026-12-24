@@ -34,6 +34,10 @@ async fn every_answer_carries_its_code_status_and_retryability() {
             RequestError::owner_unavailable("draining"),
             DataPlaneCode::OwnerUnavailable,
         ),
+        (
+            RequestError::outcome_unknown("no answer", &Method::POST),
+            DataPlaneCode::OutcomeUnknown,
+        ),
     ];
     for (error, code) in cases {
         assert_eq!(error.data_plane_code(), code);
@@ -53,6 +57,26 @@ async fn every_answer_carries_its_code_status_and_retryability() {
             assert_eq!(retry, None, "{code}");
             assert_eq!(body.retry_after_ms, None);
         }
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_outcome_may_be_asked_for_again_only_for_a_safe_method() {
+    for (method, retryable) in [
+        (Method::GET, true),
+        (Method::HEAD, true),
+        (Method::OPTIONS, true),
+        (Method::POST, false),
+        (Method::PUT, false),
+        (Method::DELETE, false),
+    ] {
+        let error = RequestError::outcome_unknown("no answer", &method);
+        assert_eq!(error.is_retryable(), retryable, "{method}");
+        let (status, retry, body) = body(error.answer(RequestId::new_v7())).await;
+        assert_eq!(status, 504);
+        assert_eq!(body.code.as_str(), "outcome_unknown");
+        assert_eq!(body.retryable, retryable, "{method}");
+        assert_eq!(retry.is_some(), retryable, "{method}");
     }
 }
 

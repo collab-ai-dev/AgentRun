@@ -6,15 +6,15 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use agentrun_error::{
-    BodyCode, Condition, DataPlaneCode, ErrorBody, ErrorExt, HttpStatus, InternalCode, PublicCode,
-    StatusCode, stack_trace_debug,
+    BodyCode, Condition, DataPlaneCode, ErrorBody, ErrorExt, HttpStatus, InternalCode,
+    PublicAnswer, PublicCode, StatusCode, stack_trace_debug,
 };
 use agentrun_identity::RequestId;
 use agentrun_telemetry::REQUEST_ID_HEADER;
 use agentrun_ticket::{KeyError, TicketError};
 use bytes::Bytes;
 use http::header::{CONTENT_TYPE, RETRY_AFTER};
-use http::{HeaderValue, Response};
+use http::{HeaderValue, Method, Response};
 use http_body_util::Full;
 use snafu::{Location, Snafu};
 
@@ -80,6 +80,15 @@ pub enum RequestError {
         #[snafu(implicit)]
         location: Location,
     },
+
+    #[snafu(display("the request went to the sandbox's owner and may have run: {reason}"))]
+    OutcomeUnknown {
+        reason: &'static str,
+        /// Whether the request's method has no effect by contract, so that it may be sent again.
+        safe_method: bool,
+        #[snafu(implicit)]
+        location: Location,
+    },
 }
 
 impl RequestError {
@@ -91,6 +100,27 @@ impl RequestError {
     /// An owner that cannot be reached now.
     pub fn owner_unavailable(reason: &'static str) -> Self {
         OwnerUnavailableSnafu { reason }.build()
+    }
+
+    /// A request with `method` that went to an owner, and got no answer.
+    pub fn outcome_unknown(reason: &'static str, method: &Method) -> Self {
+        OutcomeUnknownSnafu {
+            reason,
+            safe_method: method.is_safe(),
+        }
+        .build()
+    }
+
+    /// Whether the client may send the same request again.
+    pub fn retryable(&self) -> bool {
+        let safe_method = matches!(
+            self,
+            RequestError::OutcomeUnknown {
+                safe_method: true,
+                ..
+            }
+        );
+        self.data_plane_code().retryable_for(safe_method)
     }
 
     /// The data-plane code the client is answered.
@@ -105,13 +135,14 @@ impl RequestError {
             RequestError::OwnerUnresolved { .. } => DataPlaneCode::OwnerUnresolved,
             RequestError::Gone { .. } => DataPlaneCode::Gone,
             RequestError::OwnerUnavailable { .. } => DataPlaneCode::OwnerUnavailable,
+            RequestError::OutcomeUnknown { .. } => DataPlaneCode::OutcomeUnknown,
         }
     }
 
     /// The error body and headers of this answer: `Retry-After: 1` on every retryable one.
     pub fn answer(&self, request_id: RequestId) -> Response<Full<Bytes>> {
         let code = self.data_plane_code();
-        let retryable = code.retryable();
+        let retryable = self.retryable();
         let retry_after_secs = if retryable {
             Some(code.fixed_retry_after_secs().unwrap_or(1))
         } else {
@@ -161,14 +192,16 @@ impl ErrorExt for RequestError {
             DataPlaneCode::OwnerUnavailable | DataPlaneCode::RouteClosed => {
                 PublicCode::OwnerUnavailable.answer()
             }
+            DataPlaneCode::OutcomeUnknown => PublicAnswer {
+                retryable: self.retryable(),
+                ..PublicCode::OperationOutcomeAmbiguous.answer()
+            },
         };
         StatusCode::Public(public)
     }
 
     fn retry_after(&self) -> Option<Duration> {
-        self.data_plane_code()
-            .retryable()
-            .then_some(Duration::from_secs(1))
+        self.retryable().then_some(Duration::from_secs(1))
     }
 
     fn http_status(&self) -> HttpStatus {

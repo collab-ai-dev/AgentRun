@@ -555,12 +555,16 @@ impl<C: ControlPlane> PublicIngress<C> {
                 Some(Sent::Failed(reason)) => {
                     METRICS.forwards_total.with(ForwardOutcome::Failed).inc();
                     tracing::debug!(owner = %origin, reason = %reason, "an owner did not answer");
-                    return Err(RequestError::owner_unavailable("the owner did not answer"));
+                    return Err(RequestError::outcome_unknown(
+                        "the owner did not answer",
+                        &forward.method,
+                    ));
                 }
                 None => {
                     METRICS.forwards_total.with(ForwardOutcome::TimedOut).inc();
-                    return Err(RequestError::owner_unavailable(
+                    return Err(RequestError::outcome_unknown(
                         "the owner did not answer in time",
+                        &forward.method,
                     ));
                 }
             }
@@ -582,8 +586,9 @@ impl<C: ControlPlane> PublicIngress<C> {
         if switched {
             let Some(client_upgrade) = forward.on_upgrade.take() else {
                 METRICS.forwards_total.with(ForwardOutcome::Failed).inc();
-                return Err(RequestError::owner_unavailable(
+                return Err(RequestError::outcome_unknown(
                     "the owner switched protocols unasked",
+                    &forward.method,
                 ));
             };
             if !response.headers().contains_key(SEC_WEBSOCKET_ACCEPT) {
@@ -594,8 +599,9 @@ impl<C: ControlPlane> PublicIngress<C> {
                     sandbox = %forward.route.sandbox, port = forward.route.port,
                     "an upgrade was answered without the client's accept value"
                 );
-                return Err(RequestError::owner_unavailable(
+                return Err(RequestError::outcome_unknown(
                     "the upgrade was answered without an accept value",
+                    &forward.method,
                 ));
             }
             METRICS.forwards_total.with(ForwardOutcome::Upgraded).inc();

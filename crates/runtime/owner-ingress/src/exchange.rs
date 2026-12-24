@@ -121,13 +121,22 @@ where
     head.extensions = http::Extensions::new();
     let outbound = Request::from_parts(head, body);
 
+    // Once the request went, the guest may have acted on it: only a request that comes back whole
+    // was never sent.
+    let method = &exchange.parsed.method;
     let mut response = tokio::time::timeout(
         ingress.config.response_header_timeout,
-        sender.send_request(outbound),
+        sender.try_send_request(outbound),
     )
     .await
-    .map_err(|_| Refusal::unavailable(RefusalReason::Guest, "the guest's response head timed out"))?
-    .map_err(|_| Refusal::unavailable(RefusalReason::Guest, "the guest port's HTTP failed"))?;
+    .map_err(|_| Refusal::outcome_unknown(method, "the guest's response head timed out"))?
+    .map_err(|failed| {
+        if failed.message().is_some() {
+            Refusal::unavailable(RefusalReason::Guest, "the guest port closed the connection")
+        } else {
+            Refusal::outcome_unknown(method, "the guest port's HTTP failed")
+        }
+    })?;
 
     let sdk = exchange.sdk.is_some();
     if let Some(client_upgrade) = client_upgrade

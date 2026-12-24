@@ -257,7 +257,8 @@ async fn an_upgrade_without_an_accept_value_is_not_answered_as_an_open_websocket
         ],
     )
     .await;
-    assert_eq!(raw.status, 503, "{raw:?}");
+    assert_eq!(raw.status, 504, "{raw:?}");
+    assert_eq!(raw.code(), "outcome_unknown");
 }
 
 #[tokio::test]

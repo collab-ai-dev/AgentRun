@@ -259,6 +259,7 @@ pub(crate) fn data_plane_public(code: DataPlaneCode) -> PublicCode {
         DataPlaneCode::OwnerUnavailable | DataPlaneCode::RouteClosed => {
             PublicCode::OwnerUnavailable
         }
+        DataPlaneCode::OutcomeUnknown => PublicCode::OperationOutcomeAmbiguous,
     }
 }
 

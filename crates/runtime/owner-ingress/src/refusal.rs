@@ -10,7 +10,7 @@ use agentrun_error::{BodyCode, DataPlaneCode, ErrorBody};
 use agentrun_identity::RequestId;
 use bytes::Bytes;
 use http::header::{CONTENT_TYPE, HeaderValue, RETRY_AFTER};
-use http::{Response, StatusCode};
+use http::{Method, Response, StatusCode};
 
 use crate::body::{Body, full};
 
@@ -50,6 +50,7 @@ pub struct Refusal {
     message: Cow<'static, str>,
     retry_after_secs: Option<u32>,
     reason: RefusalReason,
+    safe_method: bool,
 }
 
 impl Refusal {
@@ -64,6 +65,7 @@ impl Refusal {
             message: message.into(),
             retry_after_secs: code.fixed_retry_after_secs(),
             reason,
+            safe_method: false,
         }
     }
 
@@ -74,6 +76,7 @@ impl Refusal {
             message: Cow::Borrowed("this node does not hold the sandbox"),
             retry_after_secs: None,
             reason: RefusalReason::Route,
+            safe_method: false,
         }
     }
 
@@ -91,12 +94,26 @@ impl Refusal {
         Refusal::code(DataPlaneCode::OwnerUnavailable, reason, message)
     }
 
+    /// `504 outcome_unknown`: the request went to the guest, which may have acted on it, and no
+    /// answer came. Only a request whose `method` has no effect by contract may be sent again.
+    pub fn outcome_unknown(method: &Method, message: impl Into<Cow<'static, str>>) -> Self {
+        let mut refusal =
+            Refusal::code(DataPlaneCode::OutcomeUnknown, RefusalReason::Guest, message);
+        refusal.safe_method = method.is_safe();
+        refusal.retry_after_secs = refusal.retryable().then_some(1);
+        refusal
+    }
+
+    /// Whether the client may send the same request again.
+    pub fn retryable(&self) -> bool {
+        self.data_plane_code()
+            .is_some_and(|code| code.retryable_for(self.safe_method))
+    }
+
     /// The same refusal with another `Retry-After`, at least one second; only a retryable code
     /// carries one.
     pub fn with_retry_after_secs(mut self, secs: u32) -> Self {
-        if let Answer::Code(code) = self.answer
-            && code.retryable()
-        {
+        if self.retryable() {
             self.retry_after_secs = Some(secs.max(1));
         }
         self
@@ -144,12 +161,13 @@ impl Refusal {
     /// `not_here`.
     pub fn into_response(self, request_id: RequestId) -> Response<Body> {
         let status = self.status();
+        let retryable = self.retryable();
         let body = match self.answer {
             Answer::Code(code) => {
                 let body = ErrorBody {
                     code: BodyCode::DataPlane(code),
                     message: self.message.into_owned(),
-                    retryable: code.retryable(),
+                    retryable,
                     request_id: request_id.to_string(),
                     sandbox_ids: None,
                     retry_after_ms: self.retry_after_secs.map(|secs| u64::from(secs) * 1_000),

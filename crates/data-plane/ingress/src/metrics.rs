@@ -22,6 +22,7 @@ pub enum AnswerCode {
     ConnectionLimit,
     OwnerUnavailable,
     RouteClosed,
+    OutcomeUnknown,
 }
 
 impl From<DataPlaneCode> for AnswerCode {
@@ -41,6 +42,7 @@ impl From<DataPlaneCode> for AnswerCode {
             DataPlaneCode::ConnectionLimit => AnswerCode::ConnectionLimit,
             DataPlaneCode::OwnerUnavailable => AnswerCode::OwnerUnavailable,
             DataPlaneCode::RouteClosed => AnswerCode::RouteClosed,
+            DataPlaneCode::OutcomeUnknown => AnswerCode::OutcomeUnknown,
         }
     }
 }

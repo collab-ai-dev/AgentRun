@@ -29,13 +29,17 @@ async fn one_owner(options: Options) -> (Harness, FakeOwner) {
 }
 
 fn assert_refusal(raw: &Raw, status: u16, code: &str) {
-    assert_eq!(raw.status, status, "{raw:?}");
-    let body = raw.json();
-    assert_eq!(body["code"], code, "{raw:?}");
     let retryable = matches!(
         code,
         "connection_limit" | "owner_unavailable" | "route_closed"
     );
+    assert_refused(raw, status, code, retryable);
+}
+
+fn assert_refused(raw: &Raw, status: u16, code: &str, retryable: bool) {
+    assert_eq!(raw.status, status, "{raw:?}");
+    let body = raw.json();
+    assert_eq!(body["code"], code, "{raw:?}");
     assert_eq!(body["retryable"], retryable, "{code}");
     assert!(
         body["request_id"]
@@ -487,18 +491,17 @@ async fn an_unreachable_owner_passes_to_the_next_candidate() {
 }
 
 #[tokio::test]
-async fn a_failure_after_the_request_went_is_unavailable_and_not_repeated() {
+async fn a_failure_after_the_request_went_is_an_unknown_outcome_and_not_repeated() {
     let (h, owner) = one_owner(Options::default()).await;
     owner.set(Behavior::Hangup);
-    let raw = get(
-        h.address,
-        HOST,
-        &path_target(8080, "/", &ticket(ID, 8080)),
-        &[],
-    )
-    .await;
-    assert_refusal(&raw, 503, "owner_unavailable");
+    let target = path_target(8080, "/", &ticket(ID, 8080));
+    let raw = post(h.address, HOST, &target, &[], "an order").await;
+    assert_refused(&raw, 504, "outcome_unknown", false);
     assert_eq!(owner.count(), 1);
+    // A method with no effect by contract may be asked again, and the client is told so.
+    let raw = get(h.address, HOST, &target, &[]).await;
+    assert_refused(&raw, 504, "outcome_unknown", true);
+    assert_eq!(owner.count(), 2);
     assert_eq!(h.control.asked(), 0);
 }
 
@@ -510,13 +513,23 @@ async fn a_late_owner_answer_times_out() {
     })
     .await;
     owner.set(Behavior::Slow(Duration::from_secs(3)));
-    let raw = get(
-        h.address,
-        HOST,
-        &path_target(8080, "/", &ticket(ID, 8080)),
-        &[],
-    )
-    .await;
+    let target = path_target(8080, "/", &ticket(ID, 8080));
+    let raw = get(h.address, HOST, &target, &[]).await;
+    assert_refused(&raw, 504, "outcome_unknown", true);
+    let raw = post(h.address, HOST, &target, &[], "an order").await;
+    assert_refused(&raw, 504, "outcome_unknown", false);
+}
+
+#[tokio::test]
+async fn a_post_that_reached_no_owner_may_be_sent_again() {
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_origin = format!("http://{}", dead.local_addr().unwrap());
+    drop(dead);
+    let control = FakeControl::default();
+    control.route_tag_to(&dead_origin);
+    let h = start(control, Options::default()).await;
+    let target = path_target(8080, "/", &ticket(ID, 8080));
+    let raw = post(h.address, HOST, &target, &[], "an order").await;
     assert_refusal(&raw, 503, "owner_unavailable");
 }
 

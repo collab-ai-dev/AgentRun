@@ -60,6 +60,10 @@ ends after `stream_idle_timeout_secs` (610) with no byte either way.
 The owner strips `Authorization`, `Cookie` and the capability header before the guest, and regenerates
 `X-Forwarded-*` and `Forwarded`.
 
+**Failures toward the guest.** A dial that opened no stream to the guest port, or a guest that closed the stream before the
+request went, answers 503 `owner_unavailable`. Once the request went, no answer head within its bound or a broken connection answers
+504 `outcome_unknown`: the guest may have acted on it.
+
 **Responses.** Every answer from a guest, plain HTTP or the head of an upgrade, has its hop-by-hop headers removed with every
 header its `Connection` field names (except `Upgrade` on an upgrade), `Set-Cookie` removed, `x-agentrun-owner-not-here` removed
 (a guest cannot speak for the node that serves it, so only the owner's own `not_here` carries the marker, set to `1`), and

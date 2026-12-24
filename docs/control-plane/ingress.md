@@ -67,7 +67,7 @@ an upgrade being an extended CONNECT stream whose `200` it answers the client as
 | No connection within `owner_connect_timeout_ms` | Nothing was sent; take the body back; try the next |
 | Marked `not_here` before the body was read | Take the body back; try the next |
 | Marked `not_here` after the body was read | Find the owner for the client's retry, then answer `503 owner_unavailable` |
-| Any failure after the request went | `503 owner_unavailable`; **never sent again**, because the owner may have acted on it |
+| Any failure or timeout after the request went | `504 outcome_unknown`; **never sent again**, because the owner may have acted on it. Its `retryable` is true only for a method with no effect by contract |
 
 ## Owner resolution
 
@@ -115,7 +115,8 @@ is more than `forwarded_metadata_max_age_secs` (30) from its own clock in either
 | A ticket of another profile, sandbox or port; the SDK port on the path origin | `403 capability_scope_denied`, `sdk_port_needs_sdk_origin` |
 | The replica's connection limit | `429 connection_limit` |
 | Absent, archived, deleted or restoring, as an API server answered | `404 not_found`, `409 owner_unresolved`, `410 gone` or `503 owner_unavailable` |
-| No reachable owner, draining, timeout, API unreachable or misconfigured | `503 owner_unavailable`, `Retry-After: 1` |
+| No reachable owner, draining, API unreachable or misconfigured | `503 owner_unavailable`, `Retry-After: 1` |
+| The request went to an owner and no answer head came | `504 outcome_unknown` ([contracts/errors.md](../contracts/errors.md#data-plane-errors)) |
 
 ## Stop and drain
 
