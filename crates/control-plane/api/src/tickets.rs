@@ -16,7 +16,33 @@ use crate::error::{ApiError, Result};
 pub struct TicketIssue {
     issuer: TicketIssuer,
     ingress_endpoint: String,
+    browser: Option<BrowserOrigin>,
     clock: Arc<dyn Clock>,
+}
+
+/// Where the public ingress serves each port of a sandbox on a host of its own: the scheme before
+/// that host, and the domain and port after it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BrowserOrigin {
+    scheme: String,
+    after: String,
+}
+
+impl BrowserOrigin {
+    /// Below `domain`, with the scheme and the port of the origin `endpoint`.
+    fn new(endpoint: &str, domain: &str) -> Self {
+        let (scheme, rest) = endpoint.split_once("://").unwrap_or(("https", endpoint));
+        let authority = rest.split('/').next().unwrap_or_default();
+        let port = authority
+            .rsplit_once(':')
+            .map(|(_, port)| port)
+            .filter(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+            .map_or_else(String::new, |port| format!(":{port}"));
+        BrowserOrigin {
+            scheme: scheme.to_owned(),
+            after: format!("{domain}{port}"),
+        }
+    }
 }
 
 /// A connect ticket a create or a take answers.
@@ -66,8 +92,16 @@ impl TicketIssue {
         Ok(TicketIssue {
             issuer,
             ingress_endpoint: ingress_endpoint.trim_end_matches('/').to_owned(),
+            browser: None,
             clock,
         })
+    }
+
+    /// Names ingress URLs by a host below `domain`, where the public ingress serves browsers.
+    #[must_use]
+    pub fn with_browser_domain(mut self, domain: Option<&str>) -> Self {
+        self.browser = domain.map(|domain| BrowserOrigin::new(&self.ingress_endpoint, domain));
+        self
     }
 
     fn now_secs(&self) -> i64 {
@@ -132,11 +166,17 @@ impl TicketIssue {
             .map_err(|error| ApiError::refused(PublicCode::InvalidRequest, error.to_string()))?;
         let expires_at_ms = expires_ms(&ticket);
         let token = ticket.into_token();
-        Ok(IngressTicket {
-            url: format!(
+        let url = match &self.browser {
+            Some(BrowserOrigin { scheme, after }) => {
+                format!("{scheme}://{port}-{sandbox}.{after}/?cap={token}")
+            }
+            None => format!(
                 "{}/sandbox/{sandbox}/{port}/?cap={token}",
                 self.ingress_endpoint
             ),
+        };
+        Ok(IngressTicket {
+            url,
             ticket: token,
             expires_at_ms,
         })

@@ -124,3 +124,32 @@ fn a_bad_seed_or_key_id_is_refused() {
     assert!(TicketIssue::new("k1", "not-a-seed", 300, "https://x", clock.clone()).is_err());
     assert!(TicketIssue::new("bad kid!", SEED, 300, "https://x", clock).is_err());
 }
+
+/// Where the ingress serves browsers, a URL names a host of the sandbox's port, on the ingress's
+/// own scheme and port.
+#[test]
+fn an_ingress_url_names_the_browser_domain_where_there_is_one() {
+    let request = IngressTicketRequest {
+        port: 8080,
+        ttl_secs: None,
+    };
+    for (endpoint, before, after) in [
+        ("https://ingress.example.test/", "https://", ""),
+        ("https://ingress.example.test:8443", "https://", ":8443"),
+        ("http://[::1]:9000", "http://", ":9000"),
+    ] {
+        let clock = Arc::new(ManualClock::new(NOW_MS));
+        let issue = TicketIssue::new("k1", SEED, 300, endpoint, clock)
+            .unwrap()
+            .with_browser_domain(Some("apps.example.test"));
+        let answer = issue.ingress(tenant(), sandbox(), &request).unwrap();
+        assert_eq!(
+            answer.url,
+            format!(
+                "{before}8080-{}.apps.example.test{after}/?cap={}",
+                sandbox(),
+                answer.ticket
+            )
+        );
+    }
+}
