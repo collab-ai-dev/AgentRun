@@ -41,7 +41,7 @@ pub mod worker;
 pub use error::{AdminError, CallError, CallResult, Result};
 
 #[cfg(test)]
-mod testkit;
-#[cfg(test)]
 #[path = "cost.test.rs"]
 mod cost;
+#[cfg(test)]
+mod testkit;
