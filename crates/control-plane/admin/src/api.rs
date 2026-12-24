@@ -26,7 +26,7 @@ use crate::error::{CallError, CallResult};
 use crate::http::{Call, HttpClient, Raw, decode, encode};
 use crate::join::join_limited;
 
-/// The most API servers a worker uses.
+/// The most API servers a worker takes.
 pub const MAX_API_SERVERS: usize = 16;
 
 /// The header that carries a mutation's idempotency key.
@@ -115,11 +115,10 @@ impl std::fmt::Debug for HttpApiServers {
 }
 
 impl HttpApiServers {
-    /// The API servers at `bases` (the first 16), called with `token`.
+    /// The API servers at `bases`, called with `token`.
     pub fn new(client: HttpClient, bases: &[String], token: Token, timeout: Duration) -> Self {
         let bases = bases
             .iter()
-            .take(MAX_API_SERVERS)
             .map(|b| b.trim_end_matches('/').to_owned())
             .collect();
         HttpApiServers {

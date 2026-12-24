@@ -207,6 +207,38 @@ async fn a_node_call_presents_that_node_s_own_token() {
     assert!(error.unknown(), "{error:?}");
 }
 
+/// Two of three are gone.
+#[tokio::test]
+async fn a_call_finds_the_one_api_server_that_is_up() {
+    let mut bases = Vec::new();
+    for _ in 0..2 {
+        let gone = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        bases.push(format!("http://{}", gone.local_addr().unwrap()));
+    }
+    let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    bases.push(format!("http://{}", up.local_addr().unwrap()));
+    let serving = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = up.accept().await.unwrap();
+            let mut request = [0; 4096];
+            assert!(socket.read(&mut request).await.unwrap() > 0);
+            let answer = response("200 OK", "", "{}");
+            socket.write_all(answer.as_bytes()).await.unwrap();
+        }
+    });
+    let api = HttpApiServers::new(
+        HttpClient::new(None),
+        &bases,
+        Token::parse("token-of-the-migrator").unwrap(),
+        Duration::from_secs(60),
+    );
+    // One call after another starts at each of the three.
+    for n in 0..6 {
+        assert!(api.recover("a-sandbox").await.is_ok(), "call {n}");
+    }
+    serving.abort();
+}
+
 /// One is gone, and one is there and never answers.
 #[tokio::test]
 async fn every_api_server_is_asked_at_once_who_heard_a_node() {

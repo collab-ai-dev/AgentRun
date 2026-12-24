@@ -2,7 +2,7 @@
 # The registered-template lifecycle on a small managed cell of the drill's own.
 #
 # The cell: `agentrun-store` (SQLite), `agentrun-api-server`, `agentrun-admin` and two managed nodes,
-# node-a and node-b, of three processes each, sharing one directory origin; no Redis, no migrator,
+# node-a and node-b, of three processes each, sharing one directory origin; no Redis,
 # no proxy. Two tenants, `acceptance` and `acceptance-other`, quota off, 64 operations admitted and
 # 64 sandboxes running. Only node-a starts at first.
 #
@@ -784,7 +784,8 @@ start_admin() {
     --tls-cert "${certs}/admin.crt" --tls-key "${certs}/admin.key" --tls-ca "${certs}/ca.crt"
     --store-token-file "${secrets}/store-admin-token"
     --node-control-token-file "${secrets}/node-control-tokens"
-    --warm-controller-token-file "${secrets}/warm-controller-token")
+    --warm-controller-token-file "${secrets}/warm-controller-token"
+    --migrator-token-file "${secrets}/migrator-token")
   write_node_control_tokens
   "${bin}/agentrun-admin" "${args[@]}" --check=full > "${report_dir}/check-admin.log" 2>&1 \
     || acc_die "agentrun-admin refuses its settings: $(tail -n 2 "${report_dir}/check-admin.log" | tr '\n' ' ')"

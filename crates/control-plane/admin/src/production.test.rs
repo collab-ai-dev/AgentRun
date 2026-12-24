@@ -32,7 +32,55 @@ fn a_token_leaves_the_host_in_cleartext_only_by_name() {
     let named = ["--store-transport", "trusted-proxy"];
     assert!(checked(&[store, named].concat()).is_ok());
     let named = ["--api-server-transport", "trusted-proxy"];
-    assert!(checked(&[api, named].concat()).is_ok());
+    assert!(checked(&[&api[..], &named, &TOKENS].concat()).is_ok());
+}
+
+/// The files of the two roles by which a worker calls an API server.
+const TOKENS: [&str; 4] = [
+    "--warm-controller-token-file",
+    "/warm",
+    "--migrator-token-file",
+    "/migrator",
+];
+
+/// Each would start, and then do nothing for some part of the cell.
+#[test]
+fn a_worker_that_cannot_call_its_api_servers_does_not_start() {
+    let checked = |flags: &[&str]| {
+        let base = ["agentrun-admin", "--worker-id", "w"];
+        let flags = Flags::parse_from(base.iter().chain(flags));
+        check(&flags).map(drop).map_err(|e| e.to_string())
+    };
+    let api = |url| ["--api-server-url", url];
+    let one = api("http://127.0.0.1:1");
+    let (warm, migrator) = TOKENS.split_at(2);
+    assert_eq!(checked(&[&one, &TOKENS[..]].concat()), Ok(()));
+    assert_eq!(
+        checked(&[&one, migrator, &["--no-warm-controller"]].concat()),
+        Ok(())
+    );
+    for (flags, named) in [
+        ([&one, migrator].concat(), "--warm-controller-token-file"),
+        ([&one, warm].concat(), "--migrator-token-file"),
+        (
+            [&one[..], &["--no-warm-controller"]].concat(),
+            "--migrator-token-file",
+        ),
+        (
+            [&api("ftp://127.0.0.1"), &TOKENS[..]].concat(),
+            "ftp://127.0.0.1",
+        ),
+        ([&api("127.0.0.1:1"), &TOKENS[..]].concat(), "127.0.0.1:1"),
+        ([&api("https://api"), &TOKENS[..]].concat(), "certificate"),
+        ([&one.repeat(17), &TOKENS[..]].concat(), "--api-server-url"),
+        (vec!["--start-timeout-secs", "9"], "start_timeout_secs"),
+    ] {
+        let refused = checked(&flags).unwrap_err();
+        assert!(refused.contains(named), "{named}: {refused}");
+    }
+    assert_eq!(checked(&[&one.repeat(16), &TOKENS[..]].concat()), Ok(()));
+    let both = ["agentrun-admin", "--no-warm-controller"];
+    assert!(Flags::try_parse_from(both.iter().chain(warm)).is_err());
 }
 
 #[test]

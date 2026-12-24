@@ -50,7 +50,7 @@ pub struct Flags {
     /// says which where this is absent, and cleartext off the host needs `trusted-proxy`.
     #[arg(long)]
     pub store_transport: Option<DialMode>,
-    /// An API server the warm controller and the migrator call; repeatable, at most 16 used.
+    /// An API server the warm controller and the migrator call; repeatable, at most 16.
     #[arg(long)]
     pub api_server_url: Vec<String>,
     /// How the API servers are reached, as `--store-transport`.
@@ -62,11 +62,15 @@ pub struct Flags {
     /// Each node's control token, a `node_id=token` line for each.
     #[arg(long)]
     pub node_control_token_file: Option<PathBuf>,
-    /// The warm controller's token for the API servers. Without it no warm stock is built.
-    #[arg(long)]
+    /// The warm controller's token for the API servers. With an API server the worker needs it,
+    /// or `--no-warm-controller`.
+    #[arg(long, conflicts_with = "no_warm_controller")]
     pub warm_controller_token_file: Option<PathBuf>,
-    /// The migrator's token for the API servers. Without it no handoff is stepped, no node is
-    /// evacuated and no replica is restored.
+    /// This cell keeps no warm stock.
+    #[arg(long)]
+    pub no_warm_controller: bool,
+    /// The migrator's token for the API servers: under it handoffs are stepped, nodes evacuated and
+    /// replicas restored. With an API server the worker needs it.
     #[arg(long)]
     pub migrator_token_file: Option<PathBuf>,
     /// The cell's toolkit seal keys, each 32 bytes as unpadded base64url. Without it no toolkit
@@ -431,6 +435,9 @@ impl Settings {
         }
         if self.call_timeout < Duration::from_secs(1) || self.call_timeout >= self.lease_ttl {
             return refuse("call_timeout_secs must be 1 to below the lease");
+        }
+        if self.start_timeout < self.call_timeout {
+            return refuse("start_timeout_secs must be at least call_timeout_secs");
         }
         if self.quota_reconcile_interval.is_zero() {
             return refuse("quota_reconcile_interval_secs must be above 0");

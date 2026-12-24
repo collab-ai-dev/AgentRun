@@ -9,7 +9,7 @@ use agentrun_cp_derived::{AnyBackend, DeadlineMirror, DerivedConfig, MemoryBacke
 use agentrun_identity::ProcessEpoch;
 use agentrun_tls::{DialMode, HopIdentity, IdentityFiles};
 
-use crate::api::HttpApiServers;
+use crate::api::{HttpApiServers, MAX_API_SERVERS};
 use crate::clock::{Clock, SystemClock};
 use crate::config::{Flags, Settings, Tokens};
 use crate::context::{Context, Ports};
@@ -64,6 +64,41 @@ pub fn identity(flags: &Flags) -> Result<Option<HopIdentity>> {
 
 /// Checks the flags without starting anything. It reads no file.
 pub fn check(flags: &Flags) -> Result<Settings> {
+    let settings = settings(flags)?;
+    let has_warm = flags.warm_controller_token_file.is_some();
+    check_roles(flags, has_warm, flags.migrator_token_file.is_some())?;
+    Ok(settings)
+}
+
+/// Refuses a worker that has API servers and may not call them: it would run, and keep no warm
+/// stock, move nothing and restore nothing.
+fn check_roles(flags: &Flags, has_warm: bool, has_migrator: bool) -> Result<()> {
+    let refuse = |reason: &str| {
+        let reason = reason.to_owned();
+        ConfigSnafu { reason }.fail()
+    };
+    let servers = flags.api_server_url.len();
+    if servers > MAX_API_SERVERS {
+        let reason =
+            format!("--api-server-url is given {servers} times, and {MAX_API_SERVERS} is the most");
+        return refuse(&reason);
+    }
+    if servers == 0 {
+        return Ok(());
+    }
+    if !has_warm && !flags.no_warm_controller {
+        return refuse(
+            "with --api-server-url the worker needs --warm-controller-token-file, or --no-warm-controller where the cell keeps no warm stock",
+        );
+    }
+    if !has_migrator {
+        return refuse("with --api-server-url the worker needs --migrator-token-file");
+    }
+    Ok(())
+}
+
+/// The settings that the flags say, and whether each address can be called.
+fn settings(flags: &Flags) -> Result<Settings> {
     let settings = Settings::from_flags(flags)?;
     let mut derived = DerivedConfig::admin_worker(flags.redis_key_prefix.clone());
     derived.deadline_ms = flags.redis_deadline_ms;
@@ -102,7 +137,12 @@ pub fn build(
     tokens: Tokens,
     epoch: ProcessEpoch,
 ) -> Result<Arc<Context<Production>>> {
-    let settings = check(flags)?;
+    let settings = settings(flags)?;
+    check_roles(
+        flags,
+        tokens.warm_controller.is_some(),
+        tokens.migrator.is_some(),
+    )?;
     let identity = identity(flags)?;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
     let client = HttpClient::new(identity.clone());
@@ -133,8 +173,9 @@ pub fn build(
             )
             .with_start_timeout(settings.start_timeout),
         ),
+        _ if flags.no_warm_controller => None,
         _ => {
-            tracing::warn!("no API server URL or warm controller token: no warm stock is built");
+            tracing::warn!("no API server URL: no warm stock is built");
             None
         }
     };
@@ -147,7 +188,7 @@ pub fn build(
         )),
         _ => {
             tracing::warn!(
-                "no API server URL or migrator token: the handoff round, the evacuation sweep and replica restores do not run, and no node whose stream ended is taken for lost"
+                "no API server URL: the handoff round, the evacuation sweep and replica restores do not run, and no node whose stream ended is taken for lost"
             );
             None
         }

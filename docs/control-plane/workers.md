@@ -346,7 +346,7 @@ The admin worker's flags, with their defaults (design goals, not measured):
 | `warm_resolve_ttl_secs` | 60 | How long a resolution is remembered; 0 or at least the interval |
 | `worker_id`, `cell_id` | required, `default` | The worker and the cell its tenure is of |
 | `store_url` | `http://127.0.0.1:2671` | The control store |
-| `api_server_url` | none, repeatable (at most 16 used) | The API servers the warm controller and the migrator call |
+| `api_server_url` | none, repeatable (at most 16) | The API servers the warm controller and the migrator call |
 | `redis_url`, `redis_key_prefix`, `redis_deadline_ms` | none, `cp`, 500 | The deadline mirror; without a URL it lives in memory; the prefix must equal the API servers' |
 | `metrics_listen`, `metrics_exit_file`, `metrics_file`, `metrics_file_interval_secs` | `127.0.0.1:2672`, none, none, 60 | Metrics, served and written |
 
@@ -357,15 +357,16 @@ flags name:
 |---|---|---|
 | `--store-token-file` | The token of the store's admin worker role | No start |
 | `--node-control-token-file` | Each node's control token, a `node_id=token` line for each | No start |
-| `--warm-controller-token-file` | The warm controller's token for the API servers; required with an API server URL | No warm stock is built, and the worker logs it |
-| `--migrator-token-file` | The migrator's token for the API servers | The handoff round, the evacuation sweep and the replica restores do not run, and a node the worker has no stream to is never found unreachable |
+| `--warm-controller-token-file` | The warm controller's token for the API servers | No start with an API server URL, unless `--no-warm-controller` says that the cell keeps no warm stock |
+| `--migrator-token-file` | The migrator's token for the API servers: under it the handoff round, the evacuation sweep and the replica restores run, and a node the worker has no stream to is found unreachable | No start with an API server URL |
 | `--toolkit-seal-key-file` | The API servers' toolkit seal keys, each 32 bytes as unpadded base64url | No toolkit build is sent again |
 
 The worker reads the files again on `SIGHUP`, and within 5 s when one of them changed. It takes all of them or none: a file it refuses is logged and counted (`agentrun_admin_secret_reloads_total`), and
 the secrets in use stay. A node that joins needs its line here, and no restart. `--check` checks the flags; `--check=full` also reads the secret files and the certificate. The metrics listener also
 serves `/livez`, and `/readyz`: ready while the store answered a claim of the tenure within the last lease, whoever holds it.
 
-Checks: `interval_secs` above 0 and below the lease; the call timeout 1 to below the lease; the quota interval above 0;
+Checks: `interval_secs` above 0 and below the lease; the call timeout 1 to below the lease; the start timeout at least the call timeout; the quota interval above 0;
+at most 16 API servers, each an `http` or `https` URL with a host, and with any of them both roles' tokens;
 tombstone retention at least a day; the warm bounds above.
 
 The collector's settings are in [artifacts/collection.md](../artifacts/collection.md).

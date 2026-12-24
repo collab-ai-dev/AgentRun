@@ -1849,8 +1849,8 @@ start_admin() {
   write_node_control_tokens
   admin_args+=(--store-token-file "${secrets}/store-admin-token"
     --node-control-token-file "${secrets}/node-control-tokens"
-    --warm-controller-token-file "${secrets}/warm-controller-token")
-  (( migration || host_loss )) && admin_args+=(--migrator-token-file "${secrets}/migrator-token")
+    --warm-controller-token-file "${secrets}/warm-controller-token"
+    --migrator-token-file "${secrets}/migrator-token")
   "${bin}/agentrun-admin" "${admin_args[@]}" --check=full > "${report_dir}/check-admin.log" 2>&1 \
     || acc_die "agentrun-admin refuses its settings: $(tail -2 "${report_dir}/check-admin.log" | tr '\n' ' ')"
   acc_start admin "${report_dir}/admin.log" env RUST_LOG=agentrun=info,warn \
