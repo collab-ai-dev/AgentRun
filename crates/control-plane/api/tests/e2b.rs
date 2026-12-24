@@ -7,6 +7,7 @@ mod support;
 
 use std::sync::Arc;
 
+use agentrun_cp_api::metrics::REPLICA_METRICS;
 use agentrun_identity::SandboxId;
 use axum::http::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -357,4 +358,25 @@ async fn a_second_connect_waits_for_the_restore_of_the_first() {
     }
     assert_eq!(restores(), 1);
     assert_eq!(cell.nodes.iter().filter(|node| node.runs(&id)).count(), 1);
+}
+
+/// A field that the qualified SDK does not send is refused by its name and counted, each time: it
+/// is how an operator learns of clients with a later release.
+#[tokio::test]
+async fn a_field_that_the_qualified_sdk_does_not_send_is_counted() {
+    let cell = cell().await;
+    let counted = || REPLICA_METRICS.e2b_unknown_fields_total.value();
+    // No other test of this binary sends one.
+    let before = counted();
+    for times in 1..=2 {
+        let body = json!({"templateID": "python", "timeout": 300, "gpuCount": 1});
+        let refused = e2b(&cell, Method::POST, "/sandboxes", Some(body)).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+        let words = refused.body.to_string();
+        assert!(words.contains("gpuCount"), "{words}");
+        assert_eq!(counted(), before + times);
+    }
+    assert_eq!(cell.placer.requests.lock().len(), 0);
+    create(&cell, json!({})).await;
+    assert_eq!(counted(), before + 2);
 }
