@@ -221,6 +221,52 @@ async fn a_toolkit_id_that_holds_a_query_reaches_no_toolkit() {
     }
 }
 
+/// A reference no grammar has is the caller's mistake, and neither an absence nor a failure.
+#[tokio::test]
+async fn a_template_reference_outside_its_grammar_reaches_no_peer() {
+    let (cell, calls) = recorded_cell().await;
+    let tenant = tenant_of(&cell, "globex");
+    let long = "a".repeat(129);
+    let refused = async |method: Method, path: &str, body: Option<Value>| {
+        let answer = cell
+            .call_with(method, path, Some(OTHER_TOKEN), body, &key("t-1"))
+            .await;
+        let what = format!("{path}: {}", answer.body);
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{what}");
+        assert_eq!(answer.body["code"], "invalid_request", "{what}");
+        assert_eq!(*calls.lock(), Vec::<String>::new(), "{what}");
+    };
+    for template in [
+        "python@0",
+        "python@x",
+        "python@4294967296",
+        "-x",
+        "Python",
+        "a/b",
+        "",
+        &long,
+    ] {
+        let named = format!("{tenant}/{template}");
+        let body = json!({"source": {"kind": "boot", "template": named}});
+        refused(Method::POST, "/v1/sandboxes", Some(body)).await;
+    }
+    for version in ["0", "x", "-1", "4294967296"] {
+        let path = format!("/v1/templates/{tenant}/python?version={version}");
+        refused(Method::GET, &path, None).await;
+        refused(Method::DELETE, &path, None).await;
+    }
+    let body = sample_body("registerTemplate", &tenant);
+    assert!(body.is_some());
+    for name in ["-x", "Python", "a%2Fb", &long] {
+        let path = format!("/v1/templates/{tenant}/{name}");
+        refused(Method::PUT, &path, body.clone()).await;
+    }
+    // The longest name there is asks the store who has it.
+    let path = format!("/v1/templates/{tenant}/{}", "a".repeat(128));
+    let longest = cell.call(Method::GET, &path, Some(OTHER_TOKEN), None).await;
+    assert_eq!(longest.status, StatusCode::NOT_FOUND, "{}", longest.body);
+}
+
 #[tokio::test]
 async fn a_warm_profile_id_is_checked_before_anything_is_written() {
     let (cell, calls) = recorded_cell().await;

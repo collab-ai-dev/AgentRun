@@ -55,6 +55,9 @@ fn a_mutation_names_its_operation_by_tenant_resource_and_key() {
     )
     .unwrap();
     assert_eq!(a, c, "the same key names the same operation");
+    // A node reads the digest as one.
+    let read = agentrun_identity::SemanticDigest::parse(&ma.operation_digest).unwrap();
+    assert_eq!(read.to_string(), ma.operation_digest);
     assert_ne!(
         ma.operation_digest, mc.operation_digest,
         "another body is another digest"

@@ -272,6 +272,10 @@ async fn a_request_at_its_bounds_is_served_and_one_past_them_is_refused_before_a
             .collect();
         network(&json!({"dns": {"servers": servers}}))
     };
+    let env = |env: Value| boot(&json!({ "env": env }));
+    let names =
+        |count: usize| -> Value { (0..count).map(|n| (format!("V{n}"), json!("x"))).collect() };
+    let (longest, too_long) = ("N".repeat(256), "N".repeat(257));
     let week = 7 * 24 * 3_600;
     for body in [
         lifecycle("ttl_secs", week),
@@ -280,6 +284,8 @@ async fn a_request_at_its_bounds_is_served_and_one_past_them_is_refused_before_a
         lifecycle("idle_timeout_secs", week),
         dns(&["192.0.2.53"]),
         dns(&["192.0.2.53", "192.0.2.54", "2001:db8::53"]),
+        env(names(128)),
+        env(json!({ longest: "v".repeat(32_768) })),
     ] {
         let reply = create(&cell, TENANT_TOKEN, body.clone()).await;
         assert_eq!(reply.status, StatusCode::CREATED, "{body}: {}", reply.body);
@@ -294,6 +300,12 @@ async fn a_request_at_its_bounds_is_served_and_one_past_them_is_refused_before_a
         dns(&["127.0.0.53"]),
         dns(&["169.254.0.1"]),
         dns(&["dns.example.test"]),
+        env(names(129)),
+        env(json!({"A": "v".repeat(32_769)})),
+        env(json!({ too_long: "x" })),
+        env(json!({"": "x"})),
+        env(json!({"2BAD": "x"})),
+        env(json!({"BAD-NAME": "x"})),
         // The digest of a policy is the platform's to say.
         network(&json!({"policy_digest": format!("sha256:{}", "0".repeat(64))})),
     ] {
@@ -327,18 +339,24 @@ async fn a_create_binds_its_own_tenant_s_active_policy_versions_alone() {
     let foreign = create(&cell, OTHER_TOKEN, named.clone()).await;
     assert_eq!(foreign.status, StatusCode::NOT_FOUND, "{}", foreign.body);
 
-    let retired = cell
-        .call_with(
-            Method::DELETE,
-            path,
-            Some(TENANT_TOKEN),
-            None,
-            &key("retire"),
-        )
-        .await;
-    assert_eq!(retired.status, StatusCode::OK, "{}", retired.body);
-    let ended = create(&cell, TENANT_TOKEN, named).await;
-    assert!(ended.status.is_client_error(), "{}", ended.body);
-    assert_eq!(ended.body["retryable"], false, "{}", ended.body);
-    assert_eq!(placed(&cell), 1);
+    let revoke = format!("{path}/revoke");
+    for (method, path, state) in [
+        (Method::DELETE, path, "retired"),
+        (Method::POST, revoke.as_str(), "revoked"),
+    ] {
+        let over = cell
+            .call_with(method, path, Some(TENANT_TOKEN), None, &key(state))
+            .await;
+        assert_eq!(over.status, StatusCode::OK, "{}", over.body);
+        assert_eq!(over.body["state"], state, "{}", over.body);
+        let ended = create(&cell, TENANT_TOKEN, named.clone()).await;
+        assert_eq!(
+            ended.status,
+            StatusCode::CONFLICT,
+            "{state}: {}",
+            ended.body
+        );
+        assert_eq!(ended.body["retryable"], false, "{}", ended.body);
+        assert_eq!(placed(&cell), 1, "{state}");
+    }
 }

@@ -90,6 +90,18 @@ pub fn number(pairs: &[(String, String)], name: &str) -> Result<Option<u64>> {
         .transpose()
 }
 
+/// The template version that `pairs` name, a number from 1 to 4,294,967,295.
+pub fn version(pairs: &[(String, String)]) -> Result<Option<u64>> {
+    let version = number(pairs, "version")?;
+    if version.is_some_and(|version| version == 0 || version > u64::from(u32::MAX)) {
+        return Err(ApiError::refused(
+            PublicCode::InvalidRequest,
+            "version is not a number from 1 to 4,294,967,295",
+        ));
+    }
+    Ok(version)
+}
+
 /// The value of `name` as a boolean.
 pub fn boolean(pairs: &[(String, String)], name: &str) -> Result<bool> {
     match single(pairs, name)? {

@@ -811,7 +811,7 @@ async fn get_template(
     tenant_route(caller, OTHER, async |caller| {
         let pairs = pairs(uri.query())?;
         only(&pairs, &["version"])?;
-        let version = number(&pairs, "version")?;
+        let version = query::version(&pairs)?;
         let nodes = s.service.creator().census(&caller.policy);
         s.resources
             .get_template(&caller, &owner, &name, version, nodes.as_ref())
@@ -831,7 +831,7 @@ async fn delete_template(
         let key = idempotency_key(&headers)?;
         let pairs = pairs(uri.query())?;
         only(&pairs, &["version"])?;
-        let version = number(&pairs, "version")?;
+        let version = query::version(&pairs)?;
         let nodes = s.service.creator().census(&caller.policy);
         s.resources
             .delete_template(&caller, &owner, &name, version, &key, nodes.as_ref())

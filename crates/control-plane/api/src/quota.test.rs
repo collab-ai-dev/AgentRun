@@ -194,12 +194,17 @@ async fn a_charge_let_go_waits_for_the_end_of_its_create() {
         (used(&memory), gate.waiting.load(Ordering::Relaxed)),
         (1, 1)
     );
+    let single = approx(1, 0, RedisDegradeMode::FailClosed);
+    let next = gate.acquire(tenant(), &single, 1).await.unwrap_err();
+    assert_eq!(code(next), PublicCode::QuotaExceeded);
     ends.ended.notify_one();
     tokio::time::sleep(Duration::from_millis(1)).await;
     assert_eq!(
         (used(&memory), gate.waiting.load(Ordering::Relaxed)),
         (0, 0)
     );
+    let next = gate.acquire(tenant(), &single, 1).await.unwrap();
+    assert_eq!((next, used(&memory)), (held(1), 1));
 
     for unknown in [false, true] {
         let ends = Ends {
