@@ -13,6 +13,7 @@ use agentrun_fact_wire::node::v1 as facts;
 use agentrun_fact_wire::{FactConsumer, FactEvent, FactPayload, inflate};
 use agentrun_identity::{NodeId, OperationId, SchedulerInstanceId, Uuid, canon};
 use agentrun_internal_api::models as internal;
+use agentrun_node::LaneKind;
 use agentrun_placement_wire::placement::v1 as wire;
 use agentrun_placement_wire::placement::v1::node_placement_client::NodePlacementClient;
 use agentrun_scheduling::NodeKey;
@@ -2327,6 +2328,68 @@ async fn a_fault_is_kept_for_a_later_delivery_and_a_busy_refusal_is_not() {
     assert_eq!(query(&node, &first).await.unwrap(), settled);
     // The busy one left no word of itself and is judged anew.
     accepted(&create(&node, second).await);
+}
+
+/// The node knows its creates by heart: one it answered for is answered again, and one that runs is
+/// told of, while every place for reads of its rows is taken.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_create_the_node_knows_is_answered_without_a_read_of_its_rows() {
+    let node = TestNode::new();
+    let replica = scheduler();
+    let mut channel = Channel::open(&node, hello(&node, &replica, 1))
+        .await
+        .unwrap();
+    node.host.inject(FakeFault::GuestSilent);
+    let ended = operation();
+    let mut request = try_create(&node, &ended, &replica);
+    request.budget_ms = 200;
+    accepted(&create(&node, request.clone()).await);
+    let wire::node_frame::Payload::CreateSettled(settled) = channel.event().await else {
+        panic!("settled");
+    };
+    node.host.inject(FakeFault::GuestSilent);
+    let runs = operation();
+    let running = try_create(&node, &runs, &replica);
+    let answer = create(&node, running.clone()).await;
+    accepted(&answer);
+
+    let reads = node.engine().lanes().lane(LaneKind::Reads);
+    let over = std::sync::Arc::new(std::sync::Barrier::new(reads.bound() + 1));
+    let busy: Vec<_> = (0..reads.bound())
+        .map(|_| {
+            let (engine, over) = (node.engine().clone(), std::sync::Arc::clone(&over));
+            tokio::spawn(async move {
+                let read = engine.lanes().run(LaneKind::Reads, move || over.wait());
+                read.await.unwrap();
+            })
+        })
+        .collect();
+    while reads.available() > 0 {
+        tokio::task::yield_now().await;
+    }
+    let known = async {
+        assert_eq!(create(&node, request).await, settled);
+        assert_eq!(query(&node, &ended).await.unwrap(), settled);
+        assert_eq!(create(&node, running).await, answer);
+        assert_eq!(query(&node, &runs).await.unwrap(), answer);
+    };
+    let known = tokio::time::timeout(Duration::from_secs(5), known).await;
+    tokio::task::block_in_place(|| over.wait());
+    for read in busy {
+        read.await.unwrap();
+    }
+    assert!(known.is_ok(), "it waited for a place to read its rows");
+    let cancel = wire::CancelCreateRequest {
+        version: Some(V1),
+        operation_id: runs.to_string(),
+        node_id: "node1".to_owned(),
+        instance_uid: node.instance().to_string(),
+        tenant_id: tenant().to_string(),
+    };
+    client(&node)
+        .cancel_create(authorized(cancel))
+        .await
+        .unwrap();
 }
 
 /// A create whose guest is slow holds nobody: its node answers a query of it, a ticket and another

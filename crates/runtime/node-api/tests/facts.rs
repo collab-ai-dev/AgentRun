@@ -595,7 +595,7 @@ async fn room_that_is_taken_or_freed_is_reported_when_it_moves() {
     }
     let (taken, _) = totals(&stream);
     assert!(taken > first, "the room moved with its revision");
-    // Nothing asks the node: the sandbox ends on its own.
+    // Nothing asks for a report: the sandbox ends, and its room is told.
     kill(&node, sandbox);
     while totals(&stream).1 != 0 {
         stream.state().await;
@@ -621,6 +621,51 @@ async fn every_stream_of_a_node_reads_the_same_states() {
         other.state().await;
     }
     assert_eq!(totals(&one), totals(&other));
+}
+
+/// A higher revision knows more: a scheduler ends what it holds against a node by it. Sandboxes that
+/// start and stay are only ever added to what a stream has read, and each revision says the same to
+/// all of them, however many streams read while the rows move.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_state_never_goes_back_on_any_of_many_streams() {
+    const STARTS: u64 = 24;
+    let node = std::sync::Arc::new(TestNode::new());
+    let mut readers = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let mut stream = opened(&node).await;
+        readers.spawn(async move {
+            let mut read = vec![totals(&stream)];
+            while read.last().is_none_or(|(_, held)| *held < STARTS) {
+                stream.state().await;
+                read.push(totals(&stream));
+            }
+            read
+        });
+    }
+    let writers = (0..4).map(|_| {
+        let node = std::sync::Arc::clone(&node);
+        tokio::task::spawn_blocking(move || {
+            for _ in 0..STARTS / 4 {
+                node.create();
+            }
+        })
+    });
+    for writer in writers.collect::<Vec<_>>() {
+        writer.await.unwrap();
+    }
+    let mut known = std::collections::BTreeMap::new();
+    while let Some(read) = readers.join_next().await {
+        let read = read.unwrap();
+        assert!(
+            read.windows(2)
+                .all(|pair| pair[0].0 <= pair[1].0 && pair[0].1 <= pair[1].1),
+            "{read:?}"
+        );
+        for (revision, held) in read {
+            assert_eq!(*known.entry(revision).or_insert(held), held, "{revision}");
+        }
+    }
+    assert!(known.len() > 2, "{known:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -620,9 +620,15 @@ fn a_run_past_its_deadline_ends_or_pauses_by_its_policy() {
     let kept = short.sandbox_id;
     engine.create(short).unwrap();
     node.clock.advance(86_400 * 1_000 + 1);
+    let mut moves = engine.moves().subscribe();
+    let held = engine.capacity_revision();
     let report = engine.sweep();
     assert_eq!(report.expired, 1, "{report:?}");
     assert_eq!(report.own_pauses, 1);
+    // No command came, and whoever reports the node's room hears that it moved.
+    assert!(moves.has_changed().unwrap());
+    assert!(engine.capacity_revision() > held);
+    moves.mark_unchanged();
     assert_eq!(engine.get(killed).unwrap().state(), NodeState::Ended);
     assert_eq!(engine.get(paused).unwrap().state(), NodeState::Paused);
     assert_eq!(engine.get(kept).unwrap().state(), NodeState::Running);

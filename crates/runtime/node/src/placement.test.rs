@@ -378,6 +378,13 @@ fn no_more_is_offered_than_the_host_s_memory_holds() {
     }
     assert!(offers(&actor.run(now)).is_empty());
     assert_eq!(actor.held(), (2, 0));
+    // The host's memory is back: whoever waited is offered it.
+    engine.record_memory(&MemoryReading {
+        total_bytes: 256 * GIB,
+        available_bytes: kept + 8 * one,
+        ..MemoryReading::default()
+    });
+    assert_eq!(offers(&actor.run(now)).len(), 2);
 }
 
 #[test]
@@ -829,6 +836,18 @@ fn a_ticket_the_node_could_never_serve_leaves_nothing_behind() {
         );
     }
     assert_eq!(actor.queue(), (revision, 0, 0), "nothing is remembered");
+}
+
+/// A placement that stopped at a failed check starts nothing more: every scheduler hears it as it
+/// hears of a drain, and none asks the node again.
+#[test]
+fn a_node_whose_placement_stopped_says_it_takes_no_create() {
+    let node = FakeNode::new();
+    let draining = |stopped| node.engine().node_standing(stopped).0.draining;
+    assert!(!draining(false));
+    assert!(draining(true));
+    node.engine().hold_drain("maintenance").unwrap();
+    assert!(draining(false));
 }
 
 /// Whichever of an offer and the end of its scheduler's channel comes first, the room is back
