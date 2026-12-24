@@ -142,7 +142,16 @@ async fn a_reader_after_a_failed_fetch_starts_its_own() {
         assert_eq!(read.bytes().as_ref(), b"a");
     }
     assert_eq!(fetches.in_flight(), 0);
-    assert_eq!(fetches.free_kib(), 64 << 10);
+    // A fetch keeps the document that it answered until its task ends, which may be a moment
+    // after the reader has gone on.
+    let given_back = async {
+        while fetches.free_kib() != 64 << 10 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), given_back)
+        .await
+        .expect("the room of every document is given back");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
