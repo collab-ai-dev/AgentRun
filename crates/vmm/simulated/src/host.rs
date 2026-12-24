@@ -4,7 +4,7 @@
 //! a control process: a new backend over the same host (and system directory) is a restarted
 //! node, which discovers and adopts the VMs still running.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -30,6 +30,9 @@ pub struct SimEvent {
     /// None where the call succeeded.
     pub failed: Option<Disposition>,
 }
+
+/// The driver calls that the host remembers: a run of thousands of VMs keeps the last of them.
+const EVENTS_KEPT: usize = 1 << 16;
 
 /// Where a simulated VM stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,7 +128,8 @@ struct Inner {
     next_pid: AtomicU32,
     ticks: AtomicU64,
     faults: Mutex<Vec<Armed>>,
-    events: Mutex<Vec<SimEvent>>,
+    /// The last [`EVENTS_KEPT`] driver calls.
+    events: Mutex<VecDeque<SimEvent>>,
     breakpoints: Mutex<Vec<Breakpoint>>,
     workload: Mutex<Option<Arc<dyn GuestWorkload>>>,
     /// The pages each next round copies, by VM (none: any VM), oldest first.
@@ -348,9 +352,9 @@ impl SimHost {
         Some(faults.remove(index).fault)
     }
 
-    /// Every driver call so far, in order.
+    /// The driver calls so far, in order: the last 65,536 of them.
     pub fn events(&self) -> Vec<SimEvent> {
-        self.inner.events.lock().clone()
+        self.inner.events.lock().iter().cloned().collect()
     }
 
     pub(crate) fn record(
@@ -360,7 +364,11 @@ impl SimHost {
         backend_id: Option<BackendId>,
         failed: Option<Disposition>,
     ) {
-        self.inner.events.lock().push(SimEvent {
+        let mut events = self.inner.events.lock();
+        if events.len() == EVENTS_KEPT {
+            events.pop_front();
+        }
+        events.push_back(SimEvent {
             call,
             op,
             backend_id,

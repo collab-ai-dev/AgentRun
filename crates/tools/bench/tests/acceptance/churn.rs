@@ -18,6 +18,7 @@
 //! | `AGENTRUN_CHURN_WARMUP_SECS` | What of it is not judged (a third) |
 //! | `AGENTRUN_CHURN_POPULATION` | Sandboxes at once (24) |
 //! | `AGENTRUN_CHURN_DWELL_MS`, `_DWELL_SPREAD_MS` | How long each is kept (500, 250) |
+//! | `AGENTRUN_CHURN_ARCHIVE_EVERY` | One life in this many is paused to its archive (50) |
 //! | `AGENTRUN_CHURN_RESTART_SECS` | A replica restarts this often (half of the load) |
 //! | `AGENTRUN_CHURN_REPORT` | The report's file |
 //! | `AGENTRUN_CHURN_LEAK_BYTES` | A defect: this much stays for each create |
@@ -34,7 +35,7 @@ use agentrun_bench::levels::metrics::parse;
 use agentrun_bench::soak::{Rule, Sizes, counts_of, growing, rule_of};
 use agentrun_bench::stats::Summary;
 use agentrun_sdk::models::{PauseRequest, ResumeRequest};
-use agentrun_sdk::{Client, SandboxId, SandboxQuery};
+use agentrun_sdk::{Client, PauseOutcome, SandboxId, SandboxQuery};
 use clap::Parser as _;
 use parking_lot::Mutex;
 use serde_json::json;
@@ -77,6 +78,7 @@ struct Plan {
     population: u64,
     dwell_ms: u64,
     dwell_spread_ms: u64,
+    archive_every: u64,
     restart_secs: u64,
     leak_bytes: usize,
 }
@@ -97,6 +99,7 @@ impl Plan {
             population: number("POPULATION", 24).max(1),
             dwell_ms: number("DWELL_MS", 500),
             dwell_spread_ms: number("DWELL_SPREAD_MS", 250),
+            archive_every: number("ARCHIVE_EVERY", 50).max(1),
             restart_secs: number("RESTART_SECS", secs / 2).max(5),
             leak_bytes: usize::try_from(number("LEAK_BYTES", 0)).unwrap_or(0),
         }
@@ -318,7 +321,7 @@ async fn live_once(clients: &[Client; 2], turn: u64, plan: &Plan, tally: &Tally)
     }
     let spread = plan.dwell_spread_ms * (turn * 7_919 % 1_000) / 1_000;
     tokio::time::sleep(Duration::from_millis(plan.dwell_ms + spread)).await;
-    let archived = turn % 50 == 49;
+    let archived = turn % plan.archive_every == plan.archive_every - 1;
     if (archived || turn % 20 == 19)
         && let Err(why) = pause_and_resume(client, &id, archived).await
     {
@@ -342,12 +345,23 @@ async fn live_once(clients: &[Client; 2], turn: u64, plan: &Plan, tally: &Tally)
 async fn pause_and_resume(client: &Client, id: &SandboxId, archived: bool) -> Result<(), String> {
     let retention = if archived { "archived" } else { "node_local" };
     let request: PauseRequest = model(json!({"retention": retention}))?;
-    client
+    let paused = client
         .pause_sandbox(id, &request)
         .await
         .map_err(|error| code_of(&error))?;
-    if archived {
-        crate::steps::until_archived(client, id, Duration::from_secs(30)).await?;
+    if archived
+        && let Err(why) = crate::steps::until_archived(client, id, Duration::from_secs(30)).await
+    {
+        // The archive's own word tells one that failed from one that is only late.
+        let word = match &paused {
+            PauseOutcome::Archiving(operation) => client
+                .get_operation(&operation.operation_id)
+                .await
+                .map(|now| format!("{:?}, {:?}", now.state, now.error))
+                .unwrap_or_else(|error| code_of(&error)),
+            PauseOutcome::Paused(_) => "the pause made no operation".to_owned(),
+        };
+        return Err(format!("{why}; its operation: {word}"));
     }
     client
         .resume_sandbox(id, &ResumeRequest::default())
