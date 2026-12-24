@@ -378,6 +378,7 @@ fn a_refused_pause_says_when_the_next_one_fits() {
     );
     clock.advance_ms(30_000);
     assert!(admitted(&rate, pause));
+    assert!(!admitted(&rate, pause), "half a period gives one back");
 }
 
 /// How many sandboxes the tenant's pause map holds, and when it is looked through.

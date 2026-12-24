@@ -381,3 +381,42 @@ fn strays_wait_in_order_and_are_bounded() {
     assert_eq!(backlog.killing, 0);
     assert!(backlog.push(stray()).0);
 }
+
+/// A node that registers again at another address is the member it was: its channel stays open and
+/// what it said stands.
+#[test]
+fn a_new_address_of_an_incarnation_leaves_what_the_node_said() {
+    use agentrun_cp_placement::view::NodeView;
+    use agentrun_scheduling::{DomainId, UnixMs};
+
+    let (table, _) = reaped(&Arc::default());
+    let members = TableMembership::new(Arc::clone(&table));
+    let member = || {
+        let [member] = members.admitted().try_into().unwrap();
+        member
+    };
+    let first: NodeTarget = member();
+    let mut view = NodeView::new(DomainId::default_domain(), 3);
+    view.set_membership([first.key.clone()].into());
+    view.attach(first.key.clone(), UnixMs(0));
+
+    let mut again = crate::testkit::node_record(
+        "nodea",
+        agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1)),
+        "node0001",
+        "node-a.test:8443",
+    );
+    again.fact_address = Some("https://moved.facts.test:7443".to_owned());
+    table.install(
+        agentrun_internal_api::models::NodeRegistrySnapshot {
+            epoch: "e".to_owned(),
+            revision: 2,
+            nodes: vec![again],
+        },
+        crate::testkit::read_at(2),
+    );
+    let second = member();
+    assert_ne!(second.address, first.address, "the next dial goes there");
+    assert!(view.set_membership([second.key].into()).is_empty());
+    assert!(view.is_attached(&first.key));
+}

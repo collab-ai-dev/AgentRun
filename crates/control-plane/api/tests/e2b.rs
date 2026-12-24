@@ -238,3 +238,60 @@ async fn a_text_that_is_no_sandbox_id_is_not_found_on_every_call() {
     }
     assert_eq!(calls.take(), [""; 0]);
 }
+
+/// No node knows an archived sandbox: the call that runs it again finds it in the store, and any
+/// node takes it.
+#[tokio::test]
+async fn a_connect_runs_an_archived_sandbox_again_and_a_timeout_does_not() {
+    let cell = cell().await;
+    let id = create(&cell, json!({})).await;
+    cell.archive(&cell.nodes[0], &id, None).await;
+    let call = async |verb: &str, timeout: u32| {
+        let path = format!("/sandboxes/{id}/{verb}");
+        e2b(
+            &cell,
+            Method::POST,
+            &path,
+            Some(json!({"timeout": timeout})),
+        )
+        .await
+    };
+    let timeout = call("timeout", 600).await;
+    assert_eq!(timeout.status, StatusCode::NOT_FOUND, "{}", timeout.body);
+    assert!(cell.nodes.iter().all(|node| !node.runs(&id)));
+
+    let connected = call("connect", 200).await;
+    assert_eq!(connected.status, StatusCode::CREATED, "{}", connected.body);
+    assert!(connected.body["envdAccessToken"].is_string());
+    assert_eq!(cell.nodes.iter().filter(|node| node.runs(&id)).count(), 1);
+    let read = e2b(&cell, Method::GET, &format!("/sandboxes/{id}"), None).await;
+    assert_eq!(read.body["state"], "running", "{}", read.body);
+}
+
+/// To a caller that may not read it, a template is one that does not exist.
+#[tokio::test]
+async fn a_template_of_another_tenant_starts_nothing_until_it_is_shared() {
+    let cell = cell().await;
+    let (caller, owner) = (cell.tenant(), cell.server.tenants()["globex"]);
+    let probe = json!({"kind": "exec", "argv": ["true"]});
+    let start = json!({
+        "argv": ["/bin/serve"], "env": {}, "envd": true,
+        "readiness": {"probe": probe, "period_ms": 100, "timeout_secs": 30}
+    });
+    let private = json!({"start": start});
+    register_template_of(&cell.store, owner, "secret", 2, private).await;
+    let shared = json!({"start": start, "grants": [caller]});
+    register_template_of(&cell.store, owner, "shared", 3, shared).await;
+    let create = async |name: &str| {
+        let body = json!({"templateID": format!("{owner}/{name}"), "timeout": 300});
+        e2b(&cell, Method::POST, "/sandboxes", Some(body)).await
+    };
+    let [unknown, secret] = [create("nobody").await, create("secret").await];
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", unknown.body);
+    assert_eq!(secret.status, StatusCode::NOT_FOUND, "{}", secret.body);
+    let words = |reply: &Reply, name: &str| reply.body.to_string().replace(name, "<name>");
+    assert_eq!(words(&unknown, "nobody"), words(&secret, "secret"));
+    assert_eq!(cell.placer.requests.lock().len(), 0);
+    let shared = create("shared").await;
+    assert_eq!(shared.status, StatusCode::CREATED, "{}", shared.body);
+}

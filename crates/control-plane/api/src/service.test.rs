@@ -142,6 +142,14 @@ fn a_toolkit_request_s_identity_holds_no_key_and_no_query() {
     for gone in ["AKID", "secret", "session", "versionId", "token"] {
         assert!(!text.contains(gone), "{gone} in {text}");
     }
+    // A log line that prints the request as it came has no secret of it either.
+    let mut request = request;
+    request.source.secret_access_key = Some("s3cr3t".to_owned());
+    request.source.session_token = Some("s3ss10n".to_owned());
+    let printed = format!("{request:?} {kept:?}");
+    for gone in ["s3cr3t", "s3ss10n"] {
+        assert!(!printed.contains(gone), "{printed}");
+    }
 }
 
 fn code_of<T: std::fmt::Debug>(result: Result<T>) -> agentrun_error::PublicCode {

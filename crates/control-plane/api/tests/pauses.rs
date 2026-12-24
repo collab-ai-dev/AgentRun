@@ -395,3 +395,42 @@ async fn every_verb_of_an_archived_sandbox_answers_that_it_has_to_be_resumed() {
     }
     assert!(told > 12, "{told}");
 }
+
+/// A pause writes the sandbox's memory out: one that is paused all the time costs its node and
+/// the tenant's other sandboxes nothing but the refusal.
+#[tokio::test]
+async fn a_sandbox_paused_too_often_goes_on_and_another_may_be_paused() {
+    let limits = "[tenants.rate_limits]\npause_per_sandbox = { limit = 1, period_secs = 60 }";
+    let (cell, id) = cell_of(&format!("{NEVER}\n{limits}")).await;
+    let first = pause(&cell, &id, "p-1", json!({})).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    let path = format!("/v1/sandboxes/{id}:resume");
+    let resumed = cell
+        .call_with(
+            Method::POST,
+            &path,
+            Some(TOKEN),
+            Some(json!({})),
+            &[("idempotency-key", "r-1")],
+        )
+        .await;
+    assert_eq!(resumed.status, StatusCode::OK, "{}", resumed.body);
+
+    let second = pause(&cell, &id, "p-2", json!({})).await;
+    assert_eq!(second.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(second.body["code"], "rate_limited", "{}", second.body);
+    assert_eq!(second.header("retry-after"), Some("60"));
+    assert_eq!(second.header("ratelimit-remaining"), Some("0"));
+    let state = || cell.nodes[0].record(&id).state;
+    assert_eq!(
+        state(),
+        agentrun_internal_api::models::NodeSandboxLifecycle::Running
+    );
+    let body = json!({"source": {"kind": "boot", "template": "base"}});
+    let other = cell
+        .call(Method::POST, "/v1/sandboxes", Some(TOKEN), Some(body))
+        .await;
+    let other = other.body["sandbox_id"].as_str().unwrap().parse().unwrap();
+    let paused = pause(&cell, &other, "p-1", json!({})).await;
+    assert_eq!(paused.status, StatusCode::OK, "{}", paused.body);
+}

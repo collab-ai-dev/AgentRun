@@ -399,6 +399,15 @@ async fn what_ended_while_the_stream_was_down_leaves_with_the_next_roster() {
     f.open(1, 1).await;
     assert!(f.owner(&a).is_some());
     assert_eq!(f.owner(&b), None);
+
+    // The whole roster comes with every stream: one that says nothing new writes nothing.
+    let held = f.derived.view().snapshot();
+    f.nodes[0].cut();
+    settle().await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    f.open(1, 1).await;
+    assert_eq!(f.nodes[0].streams(), 3);
+    assert!(Arc::ptr_eq(&held, &f.derived.view().snapshot()));
 }
 
 /// The first kill or pause of a node that is up waits for no handshake.
@@ -675,6 +684,9 @@ async fn idle_stock_is_no_sandbox_of_its_tenant() {
     assert!(f.may_hold(1, &tenant(0)));
     let entry = f.derived.view().get(&stock.sandbox).unwrap();
     assert_eq!(entry.warm, Some(Warm::Taken));
+    let never = sandbox(1, 2);
+    f.change(1, &[row(never, 0, 3)], &[]).await;
+    assert_eq!(f.derived.view().get(&never).unwrap().warm, None);
 }
 
 #[tokio::test(start_paused = true)]
@@ -724,4 +736,20 @@ async fn the_keeper_renews_what_the_rosters_hold_and_drops_what_they_do_not() {
     // Every live run is in the shared directory with no request of a client; what another
     // replica may still use stays there.
     assert_eq!(f.shared().await, 300 + 3);
+}
+
+/// Until then the replica still has the facts it held: a node that lost its stream for a moment is
+/// not passed over for it.
+#[test]
+fn a_broken_stream_is_dialled_again_before_its_node_counts_as_silent() {
+    let beat = Duration::from_secs(5);
+    let beats = agentrun_scheduling::PlacementSettings::default().node_silent_beats;
+    let mut redial = Redial::new(REDIAL.0, REDIAL.1);
+    // However long it had been refused before it was open.
+    for _ in 0..10 {
+        redial.pause(false);
+    }
+    for _ in 0..100 {
+        assert!(redial.pause(true) < beat * beats);
+    }
 }

@@ -9,6 +9,7 @@ mod support;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use agentrun_cp_api::config::ServerConfig;
 use agentrun_cp_placement::engine::PlaceRequest;
 use agentrun_scheduling::{DISK, MEMORY, NATIVE_NETWORK_SLOTS, SANDBOX, VCPU};
 use axum::http::{Method, StatusCode};
@@ -383,4 +384,78 @@ async fn a_create_binds_its_own_tenant_s_active_policy_versions_alone() {
         assert_eq!(ended.body["retryable"], false, "{}", ended.body);
         assert_eq!(placed(&cell), 1, "{state}");
     }
+}
+
+/// What binds a guest's network is the tenant's authority and the exact content of each document,
+/// for a resume as for a create, and a replica that has read them once asks nobody again.
+#[tokio::test]
+async fn a_create_pins_its_policies_and_its_tenant_s_ceiling_without_the_store() {
+    let token = "initech-token-0123456789";
+    let tenant = |more: &str| {
+        format!("[[tenants]]\nname = \"initech\"\ntoken_file = \"/s/initech\"\n{more}\n")
+    };
+    let cell = Cell::with_secrets(store_router(), &tenant("auth_epoch = 8"), |secrets| {
+        secrets.put("/s/initech", token);
+    })
+    .await;
+    let mut pins = Vec::new();
+    let inline = json!({"allow": {"mode": "none"}, "deny": [{"transport": "any", "cidrs": ["203.0.113.0/24"]}]});
+    for (name, policy) in [
+        (
+            "roof",
+            json!({"allow": {"mode": "unrestricted"}, "deny": []}),
+        ),
+        ("base", json!({"allow": {"mode": "none"}, "deny": []})),
+        // What the create states inline has the digest of the same document under a name.
+        ("same", inline.clone()),
+    ] {
+        let path = format!("/v1/network-policies/{name}/versions/v1");
+        let stored = cell
+            .call(Method::PUT, &path, Some(token), Some(policy))
+            .await;
+        assert_eq!(stored.status, StatusCode::CREATED, "{}", stored.body);
+        pins.push(json!({
+            "reference": {"policy_id": name, "version": "v1"},
+            "content_digest": stored.body["digest"],
+        }));
+    }
+    // A ceiling is a version that exists, so its operator names it afterwards.
+    let capped =
+        tenant("auth_epoch = 9\nnetwork_ceiling = { policy_id = \"roof\", version = \"v1\" }");
+    let capped = ServerConfig::parse(&config_text(cell.dir.path(), &capped)).unwrap();
+    cell.server.reload(capped).await.unwrap();
+    assert_eq!(cell.server.push_policies().await.unwrap(), 0);
+    let named = network(&json!({"policy": {
+        "restrictions": [{"policy_id": "base", "version": "v1"}], "inline": inline
+    }}));
+    let first = create(&cell, token, named.clone()).await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.body);
+
+    cell.transport.remove(STORE);
+    let made = create(&cell, token, named).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+    let (_, workload) = asked(&cell);
+    let bound = &workload["network"]["policy"];
+    assert_eq!(bound["mandatory_epoch"], 9, "{workload}");
+    assert_eq!(bound["ceiling"], pins[0], "{bound}");
+    assert_eq!(bound["restrictions"], json!([pins[1]]), "{bound}");
+    assert_eq!(bound["inline_digest"], pins[2]["content_digest"], "{bound}");
+
+    let id = made.body["sandbox_id"].as_str().unwrap();
+    for (verb, body) in [
+        ("pause", json!({"retention": "node_local"})),
+        ("resume", json!({})),
+    ] {
+        let path = format!("/v1/sandboxes/{id}:{verb}");
+        let reply = cell
+            .call_with(Method::POST, &path, Some(token), Some(body), &key(verb))
+            .await;
+        assert_eq!(reply.status, StatusCode::OK, "{verb}: {}", reply.body);
+    }
+    let (_, resumed) = cell.nodes[0].verbs.lock().last().cloned().unwrap();
+    assert_eq!(
+        resumed["network_authority"],
+        json!({"mandatory_epoch": 9, "ceiling": pins[0]}),
+        "{resumed}"
+    );
 }
