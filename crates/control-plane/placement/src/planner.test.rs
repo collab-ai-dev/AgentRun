@@ -738,7 +738,7 @@ fn a_fork_packs_within_room_spread_and_pressure() {
     let rig = Rig::new([node("node-a", 32_768), node("node-b", 32_768)]);
     assert_eq!(
         rig.children(&fork(2_048), laid(3, Some(1), false)),
-        [vec!["node-a", "node-b"], vec!["node-b"], none.to_vec()]
+        [vec!["node-a"], vec!["node-b"], none.to_vec()]
     );
     let relaxed = rig.children(&fork(2_048), laid(3, Some(1), true));
     let firsts: Vec<&str> = relaxed.iter().map(|nodes| nodes[0].as_str()).collect();
@@ -762,6 +762,28 @@ fn a_fork_packs_within_room_spread_and_pressure() {
         rig.children(&fork(2_048), laid(1, None, false)),
         [["node-b", "node-a"]]
     );
+}
+
+#[test]
+fn a_strict_spread_holds_whichever_nodes_refuse() {
+    let cell = ["node-a", "node-b", "node-c", "node-d", "node-e"];
+    for (count, bound) in [(4, 1), (7, 2), (10, 2), (12, 2), (9, 3)] {
+        let rig = Rig::new(cell.map(|name| node(name, 65_536)));
+        let children = rig.children(&fork(2_048), laid(count, Some(bound), false));
+        let placed = children.iter().filter(|nodes| !nodes.is_empty()).count();
+        assert_eq!(placed, count.min(5 * bound) as usize, "{count} of {bound}");
+        // Each child may end at any node it names: all of them may end at the same one.
+        for name in cell {
+            let may = children
+                .iter()
+                .filter(|nodes| nodes.iter().any(|n| n == name));
+            assert!(may.count() <= bound as usize, "{count} of {bound}: {name}");
+        }
+    }
+    // A place that no first choice needs is somebody's second.
+    let rig = Rig::new(cell.map(|name| node(name, 65_536)));
+    let children = rig.children(&fork(2_048), laid(3, Some(1), false));
+    assert_eq!(children.iter().map(Vec::len).sum::<usize>(), 5);
 }
 
 #[test]

@@ -480,7 +480,7 @@ stable hash of the operation and the node, modulo 10,000. Pressure is a rank and
 | Caller | Preference, then score |
 |---|---|
 | Archived resume, migration target, restore of a replica | `(served traffic, fault band, pressure, memory locality, node == the origin node)` |
-| Fork children | `(served traffic, placed on the node < max_per_node, starts in flight < max_starting_per_node, fault band, pressure, placed > 0, node == the origin node)`; reservations are spent as each child is assigned, so a node that fills drops back; under `relax` a node at the bound ranks last instead of being left out |
+| Fork children | `(served traffic, placed on the node < max_per_node, starts in flight < max_starting_per_node, fault band, pressure, placed > 0, node == the origin node)`; reservations are spent as each child is assigned, so a node that fills drops back; under `relax` a node at the bound ranks last instead of being left out. A child names up to 3 nodes. Without `relax` a node counts every child that names it, as its first or a later one, so the bound holds whichever nodes refuse |
 
 The planner keeps the best `top_n` (3) in a bounded heap rather than sorting every node; the head of a child's list is
 where it is tried, the rest its fallbacks. The origin of a fork's children holds the checkpoint, so it needs no remote

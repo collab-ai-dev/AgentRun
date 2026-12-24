@@ -133,6 +133,27 @@ impl Start {
     }
 }
 
+/// Takes from the children the second and third nodes that they could not go to within `bound`.
+/// A node counts every child that may come to it, so the bound holds whichever nodes refuse.
+fn keep_spread(children: &mut [Vec<NodeKey>], bound: u32) {
+    let mut coming: AHashMap<NodeKey, u32> = AHashMap::new();
+    for first in children.iter().filter_map(|nodes| nodes.first()) {
+        *coming.entry(first.clone()).or_default() += 1;
+    }
+    for nodes in children {
+        let mut others = 0..;
+        nodes.retain(|node| {
+            if others.next() == Some(0) {
+                return true;
+            }
+            let coming = coming.entry(node.clone()).or_default();
+            let fits = *coming < bound;
+            *coming += u32::from(fits);
+            fits
+        });
+    }
+}
+
 /// How the children of a fork are laid out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Children {
@@ -265,7 +286,7 @@ impl Planner<'_> {
         });
         let bound = children.max_per_node.unwrap_or(u32::MAX);
         let asked_mib = start.request.get(MEMORY) / MIB;
-        (0..children.count)
+        let mut laid: Vec<Vec<NodeKey>> = (0..children.count)
             .map(|_| {
                 let mut tried: Vec<Seat> = (0..TARGETS)
                     .filter_map(|_| seats.pop().map(|Reverse(seat)| seat))
@@ -289,7 +310,11 @@ impl Planner<'_> {
                 );
                 nodes
             })
-            .collect()
+            .collect();
+        if !children.relax {
+            keep_spread(&mut laid, bound);
+        }
+        laid
     }
 
     /// Takes the room of `copies` of `start` at `node` until a report shows them.

@@ -38,9 +38,9 @@ guest is ready), not the call timeout.
 ### A cell fork's candidates and a snapshot's end
 
 [lifecycle/snapshot-fork.md](../lifecycle/snapshot-fork.md#fork) has the API server rank candidates for each child without naming the rank.
-**Reading taken**: each child names the parent's node first; with `publish` every other admitted node follows, rotated by the slot so the
-children spread; a `spread` moves the children past `max_per_node` to start off the parent's node; a child names at most 8 nodes. A
-snapshot is a fork of no children that always publishes: it completes once its artifact is ready and fails with the fork source's own
+**Reading taken**: the planner of every other start lays the children out one after the other, each with the room of those before it
+taken ([control-plane/scheduling.md](../control-plane/scheduling.md#what-each-replica-keeps)); a child names at most 3 nodes, and the
+parent's node last where no strict `spread` forbids it. A snapshot is a fork of no children that always publishes: it completes once its artifact is ready and fails with the fork source's own
 error or `publication_failed`. Its operation's result names `artifact_id`, and a fork's also names `sandbox_ids` (the children that
 started), where the store recorded no result. A fork source's `disposition_url` names the node by its ID (`node://<node_id>/…`).
 
