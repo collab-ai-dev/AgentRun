@@ -67,7 +67,7 @@ fn an_identity_loads_from_its_files_and_reloads_whole() {
     assert!(identity.reload().is_err());
     assert_eq!(identity.certificate(), second);
     write(&files.key, &pki.leaf("third").key, 0o644);
-    assert!(matches!(identity.reload(), Err(Error::SecretFile { .. })));
+    assert!(matches!(identity.reload(), Err(Error::File { .. })));
     assert_eq!(identity.certificate(), second);
 }
 

@@ -3,7 +3,6 @@
 
 use std::any::Any;
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use agentrun_error::{ErrorExt, PublicCode, StatusCode};
@@ -14,27 +13,9 @@ use snafu::{Location, Snafu};
 #[derive(Snafu)]
 #[snafu(visibility(pub(crate)))]
 pub enum Error {
-    #[snafu(display("cannot read {}", path.display()))]
-    ReadFile {
-        path: PathBuf,
-        #[snafu(source)]
-        error: std::io::Error,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("the secret file {} is refused: {reason}", path.display()))]
-    SecretFile {
-        path: PathBuf,
-        reason: String,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("{} is larger than {limit} bytes", path.display()))]
-    FileTooLarge {
-        path: PathBuf,
-        limit: u64,
+    #[snafu(display("{source}"))]
+    File {
+        source: agentrun_secret_file::Error,
         #[snafu(implicit)]
         location: Location,
     },
@@ -184,9 +165,8 @@ pub enum Error {
 impl ErrorExt for Error {
     fn status_code(&self) -> StatusCode {
         match self {
-            Error::SecretFile { .. }
-            | Error::FileTooLarge { .. }
-            | Error::Pem { .. }
+            Error::File { source, .. } => source.status_code(),
+            Error::Pem { .. }
             | Error::NoCertificate { .. }
             | Error::CaCertificate { .. }
             | Error::Config { .. }
@@ -201,9 +181,7 @@ impl ErrorExt for Error {
             | Error::InvalidOrigin { .. } => {
                 StatusCode::Public(PublicCode::InvalidRequest.answer())
             }
-            Error::ReadFile { .. } | Error::Bind { .. } => {
-                StatusCode::Public(PublicCode::Internal.answer())
-            }
+            Error::Bind { .. } => StatusCode::Public(PublicCode::Internal.answer()),
             Error::Connect { .. } | Error::TimedOut { .. } | Error::Handshake { .. } => {
                 StatusCode::Public(PublicCode::OwnerUnavailable.answer())
             }

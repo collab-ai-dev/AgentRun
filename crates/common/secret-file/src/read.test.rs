@@ -9,7 +9,7 @@ fn write(path: &Path, bytes: &[u8], mode: u32) {
 
 fn reason(error: Error) -> String {
     match error {
-        Error::SecretFile { reason, .. } => reason,
+        Error::Refused { reason, .. } => reason,
         other => panic!("not a secret-file refusal: {other:?}"),
     }
 }
@@ -57,7 +57,7 @@ fn only_a_regular_file_is_a_secret_file() {
         "it is not a regular file"
     );
     let missing = read_secret_file(&dir.path().join("missing")).unwrap_err();
-    assert!(matches!(missing, Error::ReadFile { .. }));
+    assert!(matches!(missing, Error::Read { .. }));
 }
 
 #[test]
@@ -79,7 +79,7 @@ fn a_public_file_is_bounded_too() {
     write(&path, &vec![b'c'; limit + 1], 0o644);
     assert!(matches!(
         read_public_file(&path).unwrap_err(),
-        Error::FileTooLarge { .. }
+        Error::TooLarge { .. }
     ));
     write(&path, b"ca", 0o644);
     assert_eq!(read_public_file(&path).unwrap(), b"ca");

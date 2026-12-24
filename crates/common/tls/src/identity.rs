@@ -1,9 +1,10 @@
 //! A process's transport identity: its certificate, its key, and the CA its peers chain to.
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use agentrun_secret_file::read_public_file;
 use arc_swap::ArcSwap;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
@@ -13,10 +14,9 @@ use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use snafu::{OptionExt, ResultExt, ensure};
 
 use crate::error::{
-    CaCertificateSnafu, ConfigSnafu, Error, NoCertificateSnafu, NotReloadableSnafu, PemSnafu,
-    VerifierSnafu,
+    CaCertificateSnafu, ConfigSnafu, Error, FileSnafu, NoCertificateSnafu, NotReloadableSnafu,
+    PemSnafu, VerifierSnafu,
 };
-use crate::secret::{read_public_file, read_secret_file};
 
 /// The ALPN protocols a listener offers, in order.
 pub const SERVER_ALPN: [&[u8]; 2] = [b"h2", b"http/1.1"];
@@ -156,13 +156,18 @@ fn new_ticketer() -> Result<Arc<dyn ProducesTickets>, Error> {
     })
 }
 
+/// Reads a secret file under the rule every process shares.
+pub fn read_secret_file(path: &Path) -> Result<Vec<u8>, Error> {
+    agentrun_secret_file::read_secret_file(path).context(FileSnafu)
+}
+
 fn load_configs(
     files: &IdentityFiles,
     ticketer: &Arc<dyn ProducesTickets>,
 ) -> Result<Configs, Error> {
-    let certificate = read_public_file(&files.certificate)?;
+    let certificate = read_public_file(&files.certificate).context(FileSnafu)?;
     let mut key = read_secret_file(&files.key)?;
-    let ca = read_public_file(&files.ca)?;
+    let ca = read_public_file(&files.ca).context(FileSnafu)?;
     let parsed_key = parse_key(&key, &files.key.display().to_string());
     key.fill(0);
     build(

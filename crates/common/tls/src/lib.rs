@@ -25,7 +25,6 @@ mod error;
 mod identity;
 mod listener;
 mod role;
-mod secret;
 mod shared;
 #[cfg(test)]
 #[path = "support.test.rs"]
@@ -35,10 +34,11 @@ pub use connector::{
     BoxError, ConnectorSettings, GrpcChannel, HopClientStream, HopConnector, PooledConnector,
 };
 pub use error::Error;
-pub use identity::{CLIENT_ALPN, HopIdentity, IdentityFiles, PeerCertificates, SERVER_ALPN};
+pub use identity::{
+    CLIENT_ALPN, HopIdentity, IdentityFiles, PeerCertificates, SERVER_ALPN, read_secret_file,
+};
 pub use listener::{HopConnection, HopListener, HopStream, ListenerMode, ListenerSettings};
 pub use role::{CallerRole, HopPeer, Transport};
-pub use secret::{MAX_SECRET_BYTES, read_secret_file};
 pub use shared::{
     CONNECTION_WINDOW, MAX_PENDING_RESETS, MAX_STREAMS, SEND_BUFFER, STREAM_WINDOW, SharedEnd,
 };

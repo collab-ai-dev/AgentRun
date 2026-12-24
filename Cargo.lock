@@ -305,7 +305,6 @@ dependencies = [
  "snafu",
  "tempfile",
  "tokio",
- "tokio-stream",
  "tonic",
  "tracing",
 ]
@@ -776,12 +775,15 @@ dependencies = [
  "agentrun-scheduling",
  "flate2",
  "hex",
+ "parking_lot",
  "proptest",
  "prost",
  "prost-reflect",
  "serde_json",
  "sha2 0.10.9",
  "snafu",
+ "tokio",
+ "tokio-stream",
  "tonic",
  "tonic-prost",
 ]
@@ -1467,6 +1469,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "agentrun-secret-file"
+version = "0.1.0"
+dependencies = [
+ "agentrun-error",
+ "libc",
+ "snafu",
+ "tempfile",
+]
+
+[[package]]
 name = "agentrun-sentry"
 version = "0.1.0"
 dependencies = [
@@ -1592,6 +1604,7 @@ version = "0.1.0"
 dependencies = [
  "agentrun-error",
  "agentrun-metrics",
+ "agentrun-secret-file",
  "arc-swap",
  "axum",
  "bytes",
@@ -1600,7 +1613,6 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "libc",
  "rcgen",
  "rustls",
  "snafu",

@@ -36,7 +36,7 @@ role, every service role, E2B keys, the store token and the toolkit seal keys ar
 the store binds the tag at first registration.
 
 3. **Every secret file** is a regular file of at most 16 KiB, with no group or other permission, opened without following a symlink; a process refuses a start or a reload that
-finds one outside these rules.
+finds one outside these rules. `agentrun-secret-file` holds the rule; [Secret files in pods](#secret-files-in-pods) says how a pod meets it.
 
 4. A process reads every secret at its start and again on `SIGHUP`, and installs the new tables whole. **Rotation needs no restart**: add the new token, reload, move every holder to
 it, remove the old one, reload.
@@ -45,6 +45,23 @@ it, remove the old one, reload.
 that holds a credential holds it sealed: a running toolkit build's operation keeps its source key under the toolkit seal key (AES-256-GCM, bound to the
 operation), and the store erases it when the operation ends, so at rest only a seal key's holders read it, and only while the build
 runs ([decisions/open-questions-node.md](../decisions/open-questions-node.md#the-cells-side-of-toolkits-and-exports)).
+
+## Secret files in pods
+
+A kubelet mounts a Secret as links into a directory of its present version, owned by root and readable by the pod's group: no option of the volume makes files that rule 3 takes, and rule 3 stays
+as it is, because other accounts exist on a node's host. A pod copies its Secret into memory instead:
+
+| Part | It is |
+|---|---|
+| Volume `secrets-in` | The Secret, `defaultMode: 0440`, with the pod's `fsGroup`; mounted by the init container alone |
+| Volume `secrets` | An `emptyDir` in memory, `sizeLimit: 8Mi` |
+| Init container | The process's own image and account, with `--install-secrets <secrets-in> --into <secrets>` |
+| Main container | Mounts `secrets` read-only |
+
+`--install-secrets` comes before everything else a process does: it reads no configuration and needs no other flag. It copies each file that a name of the directory leads to, at most 1 MiB each and
+4 MiB in all (a Secret also holds certificate chains; the bound of 16 KiB is checked where a secret is read), writes nothing when one is refused, and prints the names. A copy has mode 0400 and takes
+its place by a rename, so a second run in the same pod succeeds. **A new secret in a pod needs a rollout**: the copy is made once in a pod's life, so the pod template carries a digest of the Secret as an
+annotation.
 
 ## Ticket keys
 

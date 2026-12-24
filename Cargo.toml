@@ -41,6 +41,7 @@ agentrun-network-policy = { path = "crates/common/network-policy" }
 agentrun-placement-wire = { path = "crates/common/placement-wire" }
 agentrun-scheduling = { path = "crates/common/scheduling" }
 agentrun-ticket = { path = "crates/common/ticket" }
+agentrun-secret-file = { path = "crates/common/secret-file" }
 agentrun-telemetry = { path = "crates/common/telemetry" }
 agentrun-capability = { path = "crates/common/capability" }
 agentrun-tls = { path = "crates/common/tls" }
