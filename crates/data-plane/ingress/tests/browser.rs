@@ -10,6 +10,8 @@ use std::path::PathBuf;
 use chromium::{Chromium, until_text};
 use serde_json::json;
 use support::*;
+// What the browser's driver is built with. It stands beside the drill of the desktop's page.
+use {futures_util as _, tokio_tungstenite as _};
 
 #[allow(dead_code, reason = "the drill of the desktop's page asks more of it")]
 #[path = "../../desktop-gateway/tests/drill/chromium.rs"]

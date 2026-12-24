@@ -151,7 +151,10 @@ async fn a_port_ticket_opens_its_port_and_nothing_else() {
         }
         for (what, head) in [
             ("agent", stream(format!("/v1/sandboxes/{id}/agent"))),
-            ("another port", stream(format!("/v1/sandboxes/{id}/ports/22"))),
+            (
+                "another port",
+                stream(format!("/v1/sandboxes/{id}/ports/22")),
+            ),
             ("screen", bearer(format!("/v1/sandboxes/{id}/screen"))),
             ("http", forwarded),
         ] {
