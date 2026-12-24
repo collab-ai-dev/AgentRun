@@ -5,25 +5,37 @@ use agentrun_internal_api::models::{
 use super::*;
 use crate::testkit::{Rig, node_record, speaking};
 
-fn release(name: &str, state: ToolsReleaseState) -> ToolsRelease {
+/// A release of `images` and `kernels`, each a digest.
+fn release(state: ToolsReleaseState, images: &[&str], kernels: &[&str]) -> ToolsRelease {
+    let image = |digest: &&str| ToolsImage {
+        digest: (*digest).to_owned(),
+        ..ToolsImage::default()
+    };
+    let kernel = |digest: &&str| ToolsKernel {
+        digest: (*digest).to_owned(),
+        ..ToolsKernel::default()
+    };
     ToolsRelease {
-        name: name.to_owned(),
         state,
-        images: vec![ToolsImage::default()],
+        images: images.iter().map(image).collect(),
+        kernels: Some(kernels.iter().map(kernel).collect()),
         ..ToolsRelease::default()
     }
 }
 
 #[test]
-fn retired_releases_are_not_pushed() {
+fn a_file_of_two_releases_is_pushed_once_and_none_of_a_retired_one() {
     let releases = ToolsReleases {
         releases: vec![
-            release("a", ToolsReleaseState::Staged),
-            release("b", ToolsReleaseState::Active),
-            release("c", ToolsReleaseState::Retired),
+            release(ToolsReleaseState::Active, &["b", "c"], &["f"]),
+            release(ToolsReleaseState::Staged, &["a", "c"], &["f", "c"]),
+            release(ToolsReleaseState::Retired, &["d"], &["d"]),
         ],
     };
-    assert_eq!(tools_of(&releases).0.len(), 2);
+    let (images, kernels) = tools_of(&releases);
+    let images: Vec<&str> = images.iter().map(|image| image.digest.as_str()).collect();
+    let kernels: Vec<&str> = kernels.iter().map(|k| k.digest.as_str()).collect();
+    assert_eq!((images, kernels), (vec!["b", "c", "a"], vec!["f", "c"]));
 }
 
 #[test]

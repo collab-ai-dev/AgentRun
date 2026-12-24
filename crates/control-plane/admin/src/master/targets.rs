@@ -49,16 +49,26 @@ pub struct TargetSet {
 }
 
 /// The tools images and kernels every node should hold: those of every release not retired.
+/// The files stand in the order the releases name them, each once: a file that two releases ship
+/// is one file for a node.
 pub fn tools_of(releases: &ToolsReleases) -> (Vec<ToolsImage>, Vec<ToolsKernel>) {
-    let mut images = Vec::new();
-    let mut kernels = Vec::new();
+    let mut images: Vec<ToolsImage> = Vec::new();
+    let mut kernels: Vec<ToolsKernel> = Vec::new();
     for release in releases
         .releases
         .iter()
         .filter(|r| r.state != ToolsReleaseState::Retired)
     {
-        images.extend(release.images.iter().cloned());
-        kernels.extend(release.kernels.iter().flatten().cloned());
+        for image in &release.images {
+            if !images.contains(image) {
+                images.push(image.clone());
+            }
+        }
+        for kernel in release.kernels.iter().flatten() {
+            if !kernels.contains(kernel) {
+                kernels.push(kernel.clone());
+            }
+        }
     }
     (images, kernels)
 }
