@@ -79,6 +79,33 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display(
+        "the transport to a peer is tls, loopback-cleartext or trusted-proxy, not {value:?}"
+    ))]
+    InvalidDial {
+        value: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("the peer URL {url:?} is refused: {reason}"))]
+    PeerUrl {
+        url: String,
+        reason: &'static str,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "{url:?} would carry a token in cleartext off this host: use an https URL, or say that the \
+         transport is trusted-proxy"
+    ))]
+    CleartextPeer {
+        url: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("{value:?} is not a caller role"))]
     InvalidRole {
         value: String,
@@ -173,6 +200,9 @@ impl ErrorExt for Error {
             | Error::Verifier { .. }
             | Error::NotReloadable { .. }
             | Error::InvalidMode { .. }
+            | Error::InvalidDial { .. }
+            | Error::PeerUrl { .. }
+            | Error::CleartextPeer { .. }
             | Error::InvalidRole { .. }
             | Error::NotLoopback { .. }
             | Error::NoIdentity { .. }
