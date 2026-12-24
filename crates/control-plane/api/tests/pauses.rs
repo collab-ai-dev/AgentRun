@@ -6,12 +6,14 @@
 mod support;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use agentrun_identity::{OperationId, SandboxId};
 use axum::http::{Method, StatusCode};
 use serde_json::{Value, json};
 use support::contract::{filled, operations, sample, sample_body};
 use support::life::{Calls, Fault, Faulty, refusing};
+use support::restores::Next;
 use support::*;
 
 /// A third tenant, with this archive policy.
@@ -295,6 +297,59 @@ async fn a_node_that_does_not_hold_the_sandbox_cannot_fail_its_pause() {
 
 /// Whatever is asked of an archived sandbox but its record, its end and its start: the same code
 /// says that a resume comes first.
+/// A new application has its own readiness to wait for, up to half an hour; anything else that a
+/// node does to a VM is over in 180 s or lost.
+#[tokio::test(start_paused = true)]
+async fn a_resume_that_restarts_the_application_waits_for_it() {
+    let took = Duration::from_secs(190);
+    let restart = json!({"restart_application": true});
+    let resume = async |cell: &Cell, id: &SandboxId, k: &'static str, body: &Value| {
+        let path = format!("/v1/sandboxes/{id}:resume");
+        let began = tokio::time::Instant::now();
+        let reply = cell
+            .call_with(
+                Method::POST,
+                &path,
+                Some(TOKEN),
+                Some(body.clone()),
+                &key(k),
+            )
+            .await;
+        (reply, began.elapsed())
+    };
+    // On its own node.
+    let (cell, id) = cell_of(NEVER).await;
+    let node = &cell.nodes[0];
+    let slow = axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| async move {
+            if request.uri().path().ends_with(":resume") {
+                tokio::time::sleep(took).await;
+            }
+            next.run(request).await
+        },
+    );
+    cell.transport
+        .serve(node.origin.clone(), node.router().layer(slow));
+    pause(&cell, &id, "p-1", json!({})).await;
+    let (reply, waited) = resume(&cell, &id, "r-1", &restart).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert!(waited >= took, "{waited:?}");
+    pause(&cell, &id, "p-2", json!({})).await;
+    let (reply, waited) = resume(&cell, &id, "r-2", &json!({})).await;
+    assert!(!reply.status.is_success(), "{}", reply.body);
+    assert_eq!(waited, Duration::from_secs(180));
+
+    // From its archive.
+    let (cell, id) = cell_of(AT_ONCE).await;
+    cell.archive(&cell.nodes[0], &id, None).await;
+    for node in &cell.nodes {
+        node.restores.next.lock().push_back(Next::Slow(took));
+    }
+    let (reply, waited) = resume(&cell, &id, "r-1", &restart).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert!(waited >= took, "{waited:?}");
+}
+
 #[tokio::test]
 async fn every_verb_of_an_archived_sandbox_answers_that_it_has_to_be_resumed() {
     let (cell, id) = cell_of(AT_ONCE).await;

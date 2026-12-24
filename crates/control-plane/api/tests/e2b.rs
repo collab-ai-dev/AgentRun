@@ -92,6 +92,39 @@ async fn the_facade_says_of_a_sandbox_what_the_native_read_says() {
     assert_eq!(list.body[0]["sandboxID"], id.to_string());
 }
 
+/// A node sorts out what it holds itself: it is sent the filters, and not every sandbox back.
+#[tokio::test]
+async fn a_list_sends_its_filters_to_every_node() {
+    let cell = cell().await;
+    let asked: Arc<parking_lot::Mutex<Vec<Value>>> = Arc::default();
+    for node in &cell.nodes {
+        let asked = Arc::clone(&asked);
+        let listen = move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let asked = Arc::clone(&asked);
+            async move {
+                let (head, body) = request.into_parts();
+                let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+                asked.lock().push(serde_json::from_slice(&body).unwrap());
+                let request = axum::extract::Request::from_parts(head, body.into());
+                next.run(request).await
+            }
+        };
+        let router = node.router().layer(axum::middleware::from_fn(listen));
+        cell.transport.serve(node.origin.clone(), router);
+    }
+    let path = "/v2/sandboxes?metadata=team%3Da%2520b&state=running,paused";
+    let list = e2b(&cell, Method::GET, path, None).await;
+    assert_eq!(list.status, StatusCode::OK, "{}", list.body);
+    let asked = asked.lock();
+    assert_eq!(asked.len(), cell.nodes.len(), "{asked:?}");
+    for query in &*asked {
+        assert_eq!(query["labels"], json!({"team": "a b"}), "{query}");
+        let states = query["states"].as_array().unwrap();
+        assert!(states.contains(&json!("running")), "{query}");
+        assert!(!states.contains(&json!("terminating")), "{query}");
+    }
+}
+
 /// No node holds an archived sandbox: the store's row alone answers, as a paused one that waits
 /// for its resume.
 #[tokio::test]
@@ -102,6 +135,43 @@ async fn an_archived_sandbox_is_read_as_paused() {
     let read = e2b(&cell, Method::GET, &format!("/sandboxes/{id}"), None).await;
     assert_eq!(read.status, StatusCode::OK, "{}", read.body);
     assert_eq!(read.body["state"], "paused", "{}", read.body);
+    let native = cell
+        .call(
+            Method::GET,
+            &format!("/v1/sandboxes/{id}"),
+            Some(TENANT_TOKEN),
+            None,
+        )
+        .await;
+    assert_eq!(native.body["archived"], true, "{}", native.body);
+    let template = native.body["template"].as_str().unwrap();
+    assert_eq!(read.body["templateID"], template, "{}", read.body);
+}
+
+/// The SDK reaches its daemon through the ingress, by its port alone and for as long as a ticket
+/// may live.
+#[tokio::test]
+async fn the_daemon_s_ticket_is_one_of_the_ingress_for_its_port() {
+    use agentrun_ticket::{KeyId, KeySet, OfflineVerifier, TicketIssuer, TicketKind};
+
+    let cell = cell().await;
+    let body = json!({"templateID": "python", "timeout": 300});
+    let made = e2b(&cell, Method::POST, "/sandboxes", Some(body)).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+    let id = made.body["sandboxID"].as_str().unwrap().to_owned();
+    let read = e2b(&cell, Method::GET, &format!("/sandboxes/{id}"), None).await;
+    let issuer = TicketIssuer::from_seed_text(KeyId::parse("k1").unwrap(), SEED).unwrap();
+    let verifier = OfflineVerifier::new(KeySet::new([issuer.issuer_key()]).unwrap(), 5);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let now = i64::try_from(now.unwrap().as_secs()).unwrap();
+    for answer in [made, read] {
+        let ticket = answer.body["envdAccessToken"].as_str().unwrap();
+        let ticket = verifier.verify(ticket, now).unwrap();
+        assert_eq!(ticket.sandbox_id().to_string(), id);
+        let port = 49_983.try_into().unwrap();
+        assert_eq!(ticket.kind(), TicketKind::Ingress { port });
+        assert!((86_390..=86_400).contains(&(ticket.expires_at() - now)));
+    }
 }
 
 /// The SDK names no operation, so two pauses are two, and each is kept as the tenant keeps its own.

@@ -86,11 +86,23 @@ async fn a_tenant_s_second_key_is_the_same_caller() {
 #[tokio::test]
 async fn a_revoked_tenant_or_a_stale_epoch_answers_403() {
     let h = Harness::new();
+    let one = format!("/sandboxes/{UNKNOWN}");
     for key in [revoked(), stale()] {
-        let reply = h.call_as(Some(&key), "GET", "/v2/sandboxes", None).await;
-        assert_eq!(reply.status, 403);
-        reply.error_message();
+        for (method, path, body) in [
+            ("GET", "/v2/sandboxes", None),
+            ("GET", one.as_str(), None),
+            ("POST", "/sandboxes", Some(sdk_create("base"))),
+        ] {
+            let reply = h.call_as(Some(&key), method, path, body).await;
+            assert_eq!(reply.status, 403, "{method} {path}");
+            reply.error_message();
+        }
     }
+    assert_eq!(
+        h.backend.ops(),
+        [""; 0],
+        "nothing is read, no template either"
+    );
 }
 
 #[tokio::test]
@@ -1046,6 +1058,16 @@ async fn a_failed_archive_answers_503_when_retryable_and_500_otherwise() {
         .await;
     assert_eq!(reply.status, 500);
     assert_eq!(reply.header("retry-after"), None);
+
+    // A 409 would tell the SDK that the sandbox is paused already.
+    let id = h.backend.insert(SandboxState::Running);
+    let mut conflict = operation(OperationState::Failed, Some(("another verb runs", false)));
+    conflict.error.as_mut().unwrap().code = agentrun_api::models::ErrorCode::LifecycleConflict;
+    h.backend.archive_with(vec![conflict]);
+    let path = format!("/sandboxes/{id}/pause");
+    let reply = h.call("POST", &path, None).await;
+    assert_eq!(reply.status, 500);
+    assert!(reply.error_message().contains("another verb runs"));
 
     let id = h.backend.insert(SandboxState::Running);
     h.backend
