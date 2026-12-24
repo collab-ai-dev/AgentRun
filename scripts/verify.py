@@ -1167,6 +1167,7 @@ def gate_drill_steps():
     run([sys.executable, os.path.join("scripts", "drill-checks.test.py")], capture=True)
     run([sys.executable, os.path.join("scripts", "replica-writer.test.py")], capture=True)
     run([sys.executable, os.path.join("scripts", "regression.test.py")], capture=True)
+    run([sys.executable, os.path.join("scripts", "seed-sweep.test.py")], capture=True)
 
 
 # The script-side copies of the sentry's design lists: the same entries in the same order. Their

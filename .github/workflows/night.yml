@@ -1,0 +1,106 @@
+name: night
+
+# What a change's run has no time for. A red night is read from its summary and its artifact: each seed that
+# broke an invariant has a page there with the command that replays it.
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      first_seed:
+        description: The first seed (else the day's)
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: night
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  seeds:
+    name: seeds that no run took before
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (pinned by rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-night-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: ${{ runner.os }}-night-
+      - name: The simulator
+        run: cargo build --locked --release -p agentrun-cp-sim
+      - name: A thousand seeds of each workload
+        env:
+          FIRST_SEED: ${{ inputs.first_seed }}
+        run: |
+          status=0
+          python3 scripts/seed-sweep.py --sim target/release/agentrun-sim --report "$RUNNER_TEMP/seeds" \
+            ${FIRST_SEED:+--first "$FIRST_SEED"} --count 1000 --jobs 4 --budget-secs 10800 -- --sparse-checks \
+            | tee "$RUNNER_TEMP/sweep.txt" || status=${PIPESTATUS[0]}
+          { echo '```'; cat "$RUNNER_TEMP/sweep.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          # 3: the budget ended before the range. What did not run is in the summary, and nothing broke.
+          [[ "$status" -eq 3 ]] && exit 0
+          exit "$status"
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: seeds
+          path: ${{ runner.temp }}/seeds
+          if-no-files-found: ignore
+
+  models:
+    name: property tests, twenty times as deep
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      # The default is 256. A property that names its own number of cases keeps it.
+      PROPTEST_CASES: "5120"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (pinned by rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: The crates that test properties
+        run: |
+          crates=$(grep -l '^proptest' crates/*/*/Cargo.toml | xargs sed -n 's/^name = "\(.*\)"/-p \1/p' | tr '\n' ' ')
+          [[ -n "$crates" ]]
+          # shellcheck disable=SC2086
+          cargo test --locked $crates --lib --no-fail-fast
+        shell: bash
+
+  store:
+    name: the store on PostgreSQL ${{ matrix.postgres }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        # One before 17, where only the store's own bounds end a transaction, and one that has a bound of its own.
+        postgres: ["14", "17"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: PostgreSQL ${{ matrix.postgres }} from its own archive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y "postgresql-${{ matrix.postgres }}"
+      - name: Toolchain (pinned by rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Every test of the store
+        run: |
+          export PATH="/usr/lib/postgresql/${{ matrix.postgres }}/bin:$PATH"
+          pg_ctl --version | grep -F " ${{ matrix.postgres }}."
+          python3 scripts/verify.py --only store-postgres
+        shell: bash

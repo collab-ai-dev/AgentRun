@@ -505,6 +505,30 @@ printf 'torn' > "${T}/node/vms/vm-1/torn.json"
         self.broken(self.served("71"), "store-a ran no store call")
         self.broken(self.served("72"), "store-b ran no store call")
 
+    # The suites that a runner may leave out.
+
+    def test_a_skip_that_no_line_lists_does_not_pass(self):
+        suite = "agentrun-vmm-firecracker|--test binary|"
+        listed = "test linux::a ... skipped: AGENTRUN_FIRECRACKER_BINARY is not set\n"
+        new = "test linux::b ... skipped: /dev/kvm is not there\n"
+
+        def unlisted(suite, log):
+            script = function("privileged-tests.sh", "unlisted_skips") + '\nunlisted_skips "$1" "$2"'
+            ran = subprocess.run(
+                ["bash", "-c", script, "test", suite, os.path.join(SCRIPTS, "runner-skips.tsv")],
+                input=log, capture_output=True, text=True, check=True,
+            )
+            return ran.stdout
+
+        self.assertEqual(unlisted(suite, "running 2 tests\n" + listed), "")
+        self.assertEqual(unlisted(suite, listed + new), new)
+        self.assertEqual(unlisted("agentrun-net|--test kernel|", listed), listed, "another suite's line excused it")
+        self.assertIn("scripts/runner-skips.tsv", source("privileged-tests.sh"))
+        suites = re.search(r"^suites=\((.*?)^\)", source("privileged-tests.sh"), re.M | re.S).group(1)
+        for line in source("runner-skips.tsv").splitlines():
+            if not line.startswith("#"):
+                self.assertIn(f'"{line.split(chr(9))[0]}"', suites)
+
 
 if __name__ == "__main__":
     unittest.main()

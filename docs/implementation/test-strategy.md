@@ -52,6 +52,16 @@ and no line gives a reason for. The two drills over PostgreSQL need `--store-pos
 `--changed COMMIT` runs only the drills that the changed files can break, by a table in the script, and every drill for a file the table does not
 name: it serves while one works on a part. Before a branch lands, and before a release, the whole list runs.
 
+`.github/workflows/night.yml` runs each night what a change has no time for: a thousand seeds of each simulated workload with
+`scripts/seed-sweep.py`, the property tests at twenty times their depth, and the store's tests on PostgreSQL 14 and 17, since
+only 17 and later bound a transaction by themselves. The seeds move each night, since a fixed range finds nothing after its first pass. A seed that breaks an invariant turns the
+night red; the run's artifact holds a page for it with the invariant, the command that replays it and the end of its trace, and the seed
+becomes a test beside the fix. What the budget left out is reported as not run. No job runs a guest: the drills run on a Linux/KVM host by
+hand, with the regression runner.
+
+A CI runner lacks what a node has, a VMM binary for one. `scripts/runner-skips.tsv` lists the skips of the privileged suites that it may have;
+any other fails the job.
+
 ## Rules
 
 1. **A test may not assert a defect**: a test that pins wrong behavior is a bug, and a fix starts with a failing test of the right behavior.
