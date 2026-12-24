@@ -1427,6 +1427,11 @@ fn policy_update(cell: &mut Cell, rounds: usize) -> Result<()> {
 
 fn template_publication(cell: &mut Cell, rounds: usize) -> Result<()> {
     let mut given: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
+    // The version the published sandboxes booted.
+    let base = cell.artifact_id();
+    let request = registration(TENANT, "base", &base, "o1")?;
+    cell.write(&|tx| templates::register(tx, &request))
+        .map_err(config)?;
     for round in 0..rounds {
         let operation = OperationId::from_uuid(cell.fresh());
         let artifact_id = ArtifactId::of_operation(
@@ -1463,9 +1468,14 @@ fn template_publication(cell: &mut Cell, rounds: usize) -> Result<()> {
             "children": [],
             "deadline": cell.now() + 600_000
         }))?;
+        let mut plan = TemplatePublishPlan {
+            artifact_id: artifact_id.clone(),
+            ..TemplatePublishPlan::default()
+        };
+        plan.request.source.artifact_id.clone_from(&base);
         create.coordinator_plan = Some(CoordinatorPlan {
             source_node: Some(cell.nodes[0].clone()),
-            template_publish: Some(TemplatePublishPlan::default()),
+            template_publish: Some(plan),
             ..CoordinatorPlan::default()
         });
         // The create, perhaps sent again: one operation, one artifact.
