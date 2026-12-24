@@ -25,7 +25,7 @@ use futures_util::{SinkExt, StreamExt};
 use rcgen::{CertificateParams, KeyPair};
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Notify};
 use tokio_rustls::TlsAcceptor;
@@ -35,6 +35,7 @@ use tokio_tungstenite::tungstenite::{self, Message};
 
 const ORIGIN: &str = "https://desktop.example.com";
 const SANDBOX: &str = "ar1-t0a1b2c3-0000000000000000000000001-n0000001";
+const OTHER_SANDBOX: &str = "ar1-t0a1b2c3-0000000000000000000000002-n0000001";
 const TICKET: &str = "atk1.payload.signature";
 
 /// An X.224 connection request asking for TLS, CredSSP and CredSSP with the early result.
@@ -100,11 +101,26 @@ enum Negotiation {
     Oversized,
 }
 
+/// What the guest does with its session beside giving back what it reads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Behaviour {
+    /// Nothing else.
+    #[default]
+    Echo,
+    /// Writes ten bytes, and then its stream breaks.
+    TenBytesThenBreaks,
+    /// Writes for as long as it is read, and reads.
+    Flood,
+    /// Writes a little every 50 ms, and reads nothing.
+    Deaf,
+}
+
 /// The fake desktop guest behind the owner's port forwarder: the RDP listener's X.224 and TLS,
 /// then an echo of every byte until it is told to revoke the transport.
 struct Guest {
     identity: Mutex<Arc<Identity>>,
     negotiation: Mutex<Negotiation>,
+    behaviour: Mutex<Behaviour>,
     revoke: Notify,
     /// The stream ends without a word of the guest.
     cut: Notify,
@@ -112,7 +128,11 @@ struct Guest {
     pace: Mutex<[Duration; 2]>,
     connections: AtomicUsize,
     live: AtomicUsize,
+    /// What a flooding guest got rid of.
+    written: AtomicUsize,
     requests: Mutex<Vec<Vec<u8>>>,
+    /// What a guest that echoes read first inside its TLS.
+    first_read: Mutex<Vec<u8>>,
 }
 
 impl Guest {
@@ -120,12 +140,15 @@ impl Guest {
         Arc::new(Guest {
             identity: Mutex::new(Identity::new()),
             negotiation: Mutex::new(Negotiation::Nla),
+            behaviour: Mutex::default(),
             revoke: Notify::new(),
             cut: Notify::new(),
             pace: Mutex::new([Duration::ZERO; 2]),
             connections: AtomicUsize::new(0),
             live: AtomicUsize::new(0),
+            written: AtomicUsize::new(0),
             requests: Mutex::new(Vec::new()),
+            first_read: Mutex::default(),
         })
     }
 
@@ -138,7 +161,7 @@ impl Guest {
         *self.identity.lock().await = Identity::new();
     }
 
-    async fn serve(&self, mut stream: TcpStream) {
+    async fn serve<S: AsyncRead + AsyncWrite + Unpin>(&self, mut stream: S) {
         self.connections.fetch_add(1, Ordering::SeqCst);
         let mut header = [0u8; 4];
         if stream.read_exact(&mut header).await.is_err() {
@@ -174,11 +197,47 @@ impl Guest {
         };
         self.live.fetch_add(1, Ordering::SeqCst);
         let mut buffer = vec![0u8; 64 << 10];
+        let behaviour = *self.behaviour.lock().await;
+        match behaviour {
+            Behaviour::Echo => {}
+            Behaviour::TenBytesThenBreaks => {
+                tls.write_all(&[7; 10]).await.unwrap();
+                tls.flush().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                self.live.fetch_sub(1, Ordering::SeqCst);
+                return;
+            }
+            Behaviour::Flood => {
+                let (mut read, mut write) = tokio::io::split(tls);
+                let flood = async {
+                    while write.write_all(&buffer).await.is_ok() {
+                        self.written.fetch_add(buffer.len(), Ordering::SeqCst);
+                    }
+                };
+                let mut sink = vec![0u8; 64 << 10];
+                let drain = async { while read.read(&mut sink).await.is_ok_and(|n| n > 0) {} };
+                tokio::join!(flood, drain);
+                self.live.fetch_sub(1, Ordering::SeqCst);
+                return;
+            }
+            Behaviour::Deaf => {
+                while tls.write_all(&[7; 10]).await.is_ok() && tls.flush().await.is_ok() {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                self.live.fetch_sub(1, Ordering::SeqCst);
+                return;
+            }
+        }
         loop {
             tokio::select! {
                 read = tls.read(&mut buffer) => match read {
                     Ok(0) | Err(_) => break,
                     Ok(read) => {
+                        let mut first = self.first_read.lock().await;
+                        if first.is_empty() {
+                            first.extend_from_slice(&buffer[..read]);
+                        }
+                        drop(first);
                         if tls.write_all(&buffer[..read]).await.is_err() {
                             break;
                         }
@@ -200,6 +259,7 @@ impl Guest {
 /// it hands the stream to the guest.
 struct Owner {
     address: SocketAddr,
+    scheme: &'static str,
     guest: Arc<Guest>,
     requests: AtomicUsize,
     bearers: Mutex<Vec<String>>,
@@ -211,10 +271,11 @@ struct Owner {
 }
 
 impl Owner {
-    async fn start(guest: Arc<Guest>) -> Arc<Self> {
+    async fn start(guest: Arc<Guest>, tls: Option<TlsAcceptor>) -> Arc<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let owner = Arc::new(Owner {
             address: listener.local_addr().unwrap(),
+            scheme: if tls.is_some() { "https" } else { "http" },
             guest,
             requests: AtomicUsize::new(0),
             bearers: Mutex::new(Vec::new()),
@@ -226,17 +287,27 @@ impl Owner {
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let owner = Arc::clone(&serving);
-                tokio::spawn(async move { owner.handle(stream).await });
+                let tls = tls.clone();
+                tokio::spawn(async move {
+                    match tls {
+                        None => owner.handle(stream).await,
+                        Some(tls) => {
+                            if let Ok(stream) = tls.accept(stream).await {
+                                owner.handle(stream).await;
+                            }
+                        }
+                    }
+                });
             }
         });
         owner
     }
 
     fn endpoint(&self) -> String {
-        format!("http://{}", self.address)
+        format!("{}://{}", self.scheme, self.address)
     }
 
-    async fn handle(&self, mut stream: TcpStream) {
+    async fn handle<S: AsyncRead + AsyncWrite + Unpin>(&self, mut stream: S) {
         let mut head = Vec::new();
         let mut byte = [0u8; 1];
         while !head.ends_with(b"\r\n\r\n") && head.len() < 16 << 10 {
@@ -298,12 +369,37 @@ impl Owner {
     }
 }
 
-/// A CA certificate's PEM: the owner client trusts only it, so no test reads the host's roots.
-fn owner_ca_pem() -> String {
-    let key = KeyPair::generate().unwrap();
-    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
-    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    params.self_signed(&key).unwrap().pem()
+/// The authority of the owners' certificates: the owner client trusts only it, so no test reads the
+/// host's roots.
+struct Authority {
+    issuer: rcgen::Issuer<'static, KeyPair>,
+    pem: String,
+}
+
+impl Authority {
+    fn new() -> Self {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let pem = params.self_signed(&key).unwrap().pem();
+        Authority {
+            issuer: rcgen::Issuer::new(params, key),
+            pem,
+        }
+    }
+
+    /// The TLS of an owner on this host.
+    fn owner(&self) -> TlsAcceptor {
+        let key = KeyPair::generate().unwrap();
+        let params = CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap();
+        let certificate = params.signed_by(&key, &self.issuer).unwrap();
+        let private = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
+        let config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate.der().clone()], private)
+            .unwrap();
+        TlsAcceptor::from(Arc::new(config))
+    }
 }
 
 struct Harness {
@@ -317,21 +413,42 @@ struct Harness {
 
 impl Harness {
     async fn start(tune: impl FnOnce(&mut Settings)) -> Self {
-        Harness::start_with_owner(tune, None).await
+        Harness::start_with_owner(tune, None, None).await
+    }
+
+    /// Serves the page of `dir`, on the origin a browser on this host sees.
+    async fn start_page(dir: &std::path::Path) -> Self {
+        Harness::start_at(|_| {}, None, None, Some(dir)).await
     }
 
     async fn start_with_owner(
         tune: impl FnOnce(&mut Settings),
         owner_endpoint: Option<String>,
+        owner_tls: Option<TlsAcceptor>,
     ) -> Self {
+        Harness::start_at(tune, owner_endpoint, owner_tls, None).await
+    }
+
+    async fn start_at(
+        tune: impl FnOnce(&mut Settings),
+        owner_endpoint: Option<String>,
+        owner_tls: Option<TlsAcceptor>,
+        page: Option<&std::path::Path>,
+    ) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
         let guest = Guest::new();
-        let owner = Owner::start(Arc::clone(&guest)).await;
+        let owner = Owner::start(Arc::clone(&guest), owner_tls).await;
         let assets = tempfile::tempdir().unwrap();
         std::fs::write(assets.path().join("index.html"), "<!doctype html>").unwrap();
         let endpoint = owner_endpoint.unwrap_or_else(|| owner.endpoint());
+        let (origin, assets_dir) = match page {
+            Some(dir) => (format!("http://{address}"), dir),
+            None => (ORIGIN.to_string(), assets.path()),
+        };
         let text = format!(
-            "browser_origin = {ORIGIN:?}\nowner_endpoints = [{endpoint:?}]\nassets_dir = {:?}\n",
-            assets.path().display().to_string()
+            "browser_origin = {origin:?}\nowner_endpoints = [{endpoint:?}]\nassets_dir = {:?}\n",
+            assets_dir.display().to_string()
         );
         let mut settings = FileSettings::parse(&text).unwrap().settle().unwrap();
         settings.limits.io_timeout = Duration::from_secs(3);
@@ -342,12 +459,11 @@ impl Harness {
             settings.browser_origin.socket_origin(),
         )
         .unwrap();
+        let authority = Authority::new().pem;
         let connector =
-            SdkPortConnector::new(Some(owner_ca_pem().as_bytes()), settings.limits.owner).unwrap();
+            SdkPortConnector::new(Some(authority.as_bytes()), settings.limits.owner).unwrap();
         let owners = Owners::new(settings.owners.read().unwrap().unwrap());
         let gateway = Gateway::new(settings, owners, connector, loaded);
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
         let bounds = ServeBounds {
             connections: 512,
             head: Duration::from_secs(10),
@@ -1040,7 +1156,7 @@ async fn an_unreachable_owner_is_a_gateway_error() {
     let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", closed.local_addr().unwrap());
     drop(closed);
-    let harness = Harness::start_with_owner(|_| {}, Some(endpoint.clone())).await;
+    let harness = Harness::start_with_owner(|_| {}, Some(endpoint.clone()), None).await;
     let access = DesktopProxyAccess {
         data_plane_endpoint: endpoint,
         ..harness.access().await
@@ -1139,8 +1255,10 @@ async fn a_slow_viewer_is_not_a_silent_one() {
     let mut received = 0;
     let began = std::time::Instant::now();
     while received < 4 * payload.len() {
-        received += binary(&mut browser).await.len();
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        let len = binary(&mut browser).await.len();
+        received += len;
+        // About 1 MiB/s, however much comes as one message.
+        tokio::time::sleep(Duration::from_micros(len as u64)).await;
     }
     assert!(began.elapsed() > Duration::from_millis(1_500));
     echo(&mut browser, b"still here").await;
@@ -1198,6 +1316,121 @@ async fn a_frame_with_a_reserved_bit_is_a_protocol_error() {
         Some(GatewayClose::BrowserProtocol.code())
     );
     harness.idle().await;
+}
+
+/// The stream breaks after the guest's first bytes: they arrive, then the close, and between them
+/// nothing that the protocol before the session would send.
+#[tokio::test]
+async fn a_broken_stream_ends_with_a_close_and_nothing_else() {
+    let harness = Harness::start(|_| {}).await;
+    *harness.guest.behaviour.lock().await = Behaviour::TenBytesThenBreaks;
+    let (mut browser, _) = harness.session().await;
+    assert_eq!(binary(&mut browser).await, [7; 10]);
+    assert_eq!(
+        closed(&mut browser).await,
+        Some(GatewayClose::TransportEnded.code())
+    );
+    harness.idle().await;
+}
+
+/// A browser that stops reading holds what the sockets and the write buffer hold, for the time of
+/// one write.
+#[tokio::test]
+async fn a_browser_that_stops_reading_ends_after_the_time_of_a_write() {
+    let harness = Harness::start(|settings| {
+        settings.limits.io_timeout = Duration::from_millis(800);
+    })
+    .await;
+    *harness.guest.behaviour.lock().await = Behaviour::Flood;
+    let before = METRICS.relay_ends_total.get(RelayEnd::WriteStalled);
+    let (_still, _) = harness.session().await;
+    let began = std::time::Instant::now();
+    harness.idle().await;
+    assert!(began.elapsed() >= Duration::from_millis(700));
+    assert!(METRICS.relay_ends_total.get(RelayEnd::WriteStalled) > before);
+    let written = harness.guest.written.load(Ordering::SeqCst);
+    assert!(written < 32 << 20, "{written} bytes for nobody");
+}
+
+/// A guest that reads nothing: its picture comes through until the write to it is over its time.
+#[tokio::test]
+async fn a_guest_that_stops_reading_still_shows_its_picture() {
+    let harness = Harness::start(|settings| {
+        settings.limits.io_timeout = Duration::from_millis(1_000);
+    })
+    .await;
+    *harness.guest.behaviour.lock().await = Behaviour::Deaf;
+    let (browser, _) = harness.session().await;
+    let (mut sink, mut stream) = browser.split();
+    let sending = tokio::spawn(async move {
+        for _ in 0..32 {
+            let message = Message::Binary(vec![1u8; 512 << 10].into());
+            if sink.send(message).await.is_err() {
+                break;
+            }
+        }
+        sink
+    });
+    let mut pictures = 0;
+    let code = loop {
+        match stream.next().await {
+            Some(Ok(Message::Binary(_))) => pictures += 1,
+            Some(Ok(Message::Close(frame))) => break frame.map(|frame| u16::from(frame.code)),
+            Some(Ok(_)) => {}
+            None | Some(Err(_)) => break None,
+        }
+    };
+    assert!(pictures >= 10, "{pictures}");
+    assert_eq!(code, Some(GatewayClose::WriteStalled.code()));
+    harness.idle().await;
+    sending.abort();
+}
+
+#[tokio::test]
+async fn both_directions_carry_much_at_once() {
+    const BYTES: usize = 50 << 20;
+    let harness = Harness::start(|_| {}).await;
+    let (browser, _) = harness.session().await;
+    let (mut sink, mut stream) = browser.split();
+    let chunk = |n: usize| vec![u8::try_from(n % 251).unwrap(); 256 << 10];
+    let sending = async {
+        for n in 0..BYTES / (256 << 10) {
+            sink.send(Message::Binary(chunk(n).into())).await.unwrap();
+        }
+    };
+    let reading = async {
+        let mut at = 0;
+        while at < BYTES {
+            if let Message::Binary(bytes) = stream.next().await.unwrap().unwrap() {
+                for byte in bytes.iter() {
+                    assert_eq!(usize::from(*byte), (at / (256 << 10)) % 251, "at {at}");
+                    at += 1;
+                }
+            }
+        }
+        at
+    };
+    let ((), read) = tokio::join!(sending, reading);
+    assert_eq!(read, BYTES);
+    drop((sink, stream));
+    harness.idle().await;
+}
+
+/// An owner over TLS, under the operator's authority; another authority is no owner.
+#[tokio::test]
+async fn an_owner_proves_itself_to_the_gateway() {
+    let authority = Authority::new();
+    let harness = Harness::start_with_owner(|_| {}, None, Some(authority.owner())).await;
+    let error = harness.refused(harness.first().await).await;
+    assert_eq!(
+        error,
+        CleanPathError::http(502).with_code(TARGET_UNREACHABLE_ERROR)
+    );
+    let connector = harness.gateway.connector();
+    connector.trust(Some(authority.pem.as_bytes())).unwrap();
+    let (mut browser, _) = harness.session().await;
+    echo(&mut browser, b"over TLS").await;
+    harness.idle_after(browser).await;
 }
 
 #[tokio::test]
@@ -1283,10 +1516,11 @@ async fn a_stop_goes_through_its_phases() {
 #[tokio::test]
 async fn a_stop_ends_a_negotiation_with_the_same_word() {
     let harness = Harness::start(|_| {}).await;
-    *harness.owner.wake.lock().await = Duration::from_secs(30);
+    // The guest has the request, and never confirms it.
+    harness.guest.pace.lock().await[0] = Duration::from_secs(30);
     let mut browser = harness.browser(Some(ORIGIN)).await.unwrap();
     send(&mut browser, harness.first().await).await;
-    while harness.owner.requests.load(Ordering::SeqCst) == 0 {
+    while harness.guest.requests.lock().await.is_empty() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     harness.gateway.close();
@@ -1312,4 +1546,17 @@ async fn the_page_is_served_from_the_gateway() {
     assert!(lower.contains("permissions-policy: camera=(), microphone=(), clipboard-read=()"));
     assert!(lower.contains("x-agentrun-request-id:"));
     assert!(answer.ends_with("<!doctype html>"));
+
+    // A link whose ticket stands in the query, where proxies log it, opens nothing.
+    let mut stream = TcpStream::connect(harness.address).await.unwrap();
+    stream
+        .write_all(b"GET /?ticket=x HTTP/1.1\r\nhost: gateway\r\nconnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await.unwrap();
+    assert!(answer.starts_with("HTTP/1.1 404"), "{answer}");
 }
+
+#[path = "drill/page.rs"]
+mod page;

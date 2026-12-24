@@ -1,0 +1,59 @@
+:root {
+  color-scheme: light dark;
+  font: 14px/1.4 system-ui, sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  margin: 0;
+}
+
+header {
+  align-items: center;
+  border-bottom: 1px solid color-mix(in srgb, currentColor 25%, transparent);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 1rem;
+  padding: 0.4rem 0.8rem;
+}
+
+header p {
+  margin: 0;
+}
+
+#until {
+  opacity: 0.7;
+}
+
+nav {
+  display: flex;
+  gap: 0.5rem;
+  margin-left: auto;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+#screen {
+  background: #000;
+  flex: 1;
+  min-height: 0;
+  position: relative;
+}
+
+/* Laid out while it connects, and dark until there is a picture. */
+#screen.dark > * {
+  visibility: hidden;
+}
+
+#screen > * {
+  inset: 0;
+  position: absolute;
+}

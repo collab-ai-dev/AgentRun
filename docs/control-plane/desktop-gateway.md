@@ -15,24 +15,36 @@ guests, and a reconnect opens another transport to the retained desktop session.
 
 ## Browser client
 
-The browser UI is a Rust WebAssembly page with a pinned RDP client (IronRDP) that decodes frames and sends input.
+The page is a small script around the pinned web component of the IronRDP project, which decodes frames in WebAssembly, draws them and sends input
+([decisions/control-plane.md](../decisions/control-plane.md#cp-28-the-browsers-rdp-client-is-the-web-component-of-ironrdp)).
 
-1. The SDK's desktop call inspects the desktop ([guest/desktop-services.md](../guest/desktop-services.md#windows)) and obtains a `connect` ticket; the CLI's `desktop browser` saves the link in a private file.
+1. The link is `browser_origin`, a `#` and the launch data: the unpadded base64url of a `BrowserDesktop`
+([contracts/schemas/desktop.schema.json](../contracts/schemas/desktop.schema.json)). A browser sends what stands behind the `#` to no server.
 
-2. The URL fragment carries the launch data; the page erases it before connecting and keeps credentials only in memory: no cookie and no local storage.
+2. The page takes the launch data out of the address before it does anything else, and keeps it in memory only: no cookie, no storage. A reload forgets the desktop.
 
-3. The page's **first WebSocket frame** carries the connect ticket, the owner endpoint and the certificate pin of the guest's listener.
+3. The page's **first WebSocket frame** carries the ticket, the owner endpoint and the certificate pin of the guest's listener.
 
 4. The RDP password stays in the browser's protocol client and its NLA exchange with the guest.
 
-Assets load from the same origin; the page disables clipboard, file, camera and microphone access.
+| Event | What the page does |
+|---|---|
+| A lost connection whose [close code](#close-codes) allows it | Says why and offers `Reconnect`. It never connects by itself: two pages of one desktop would take it from each other |
+| Windows says why it ends the session: a sign-out, an administrator | Shows the reason. There is nothing to reconnect to |
+| Until the ticket's end | Shows until when the link can reconnect. After it, the page names the command that makes a new link |
+| A new link in the same tab, of the same sandbox | Replaces the launch data; a session that runs goes on |
+| A new link of another sandbox while a session runs | Asks before it leaves the session |
+| Four hours without a key or the pointer | Asks whether somebody is there, and disconnects after 5 minutes without an answer: an open desktop keeps its sandbox awake |
+| `Disconnect` | Ends the connection. The programs of the desktop go on |
+
+Nothing of the person's computer reaches the guest but keys, the pointer and the size: the clipboard is off, and the page may use no camera, microphone or file.
 
 ## Checks
 
 | Check | Rule |
 |---|---|
 | Origin | Exactly one `Origin` header, equal to `browser_origin`: 403 otherwise. The gateway does not check `Host`, for the origin alone says which page asks |
-| Path | `/connect` with no query, 400 otherwise: a ticket in a query would stand in the log of a proxy |
+| Path | `/connect` with no query, 400 otherwise, and no file of the page with one, 404: a ticket in a query would stand in the log of a proxy |
 | Owner endpoint | One of the operator's ([Owner endpoints](#owner-endpoints)) |
 | Port | The fixed RDP port |
 | Ticket | The owner verifies the connect ticket for the named sandbox before it opens the guest port |
@@ -79,6 +91,9 @@ node that left the list included. A file that it refuses changes nothing. A chan
 | `heartbeat_secs` | 5 to 60 | 20 | Between two pings |
 | `silence_secs` | 30 to 600, at least twice `heartbeat_secs` | 90 | Without a word of the browser. A ping waits behind the pictures on their way, so a slow link answers late |
 | `lame_duck_secs`, `session_drain_secs` | 0 to 300, 0 to 3,600 | 5, 0 | [Stop](#stop) |
+
+What the guest has ready goes to the browser as one message of at most 64 KiB; the first byte waits for nothing. After 256 KiB a session lets the others of its
+thread run, so that a key press does not wait behind a neighbour's pictures.
 
 Fixed limits: a WebSocket message and frame of at most 1 MiB, a write buffer of at most 2 MiB, an RDP handshake of at most 16 KiB each way, a request head of at most
 16 KiB within 10 s, and 75 s for an idle connection of the proxy.
@@ -134,10 +149,15 @@ A page reconnects only while its ticket is valid.
 
 ## Page delivery
 
+`node build.mjs --out <new directory>` in `crates/tools/desktop-web/page` writes the directory that `assets_dir` names. It takes the RDP client from the npm registry at the
+version and the digest of the lock file, runs no script of a package, and gives the same bytes for the same inputs and the same Node. `SOURCE.txt` lists the packages, their
+digests and the digest of each file. With `--gateway <agentrun-desktop-gateway>` the gateway's own `--check` loads the result.
+
 The build writes compressed forms (`name.br`, `name.gz`) beside each file. The gateway serves the best one that a browser takes, compresses nothing itself, and refuses to
 start over a form without its file. A file whose name holds 12 or more digits of its own SHA-256 may be cached for ever; every other file is asked for each time and answered
 with `304` while it is the same. The page's policy allows scripts and WebAssembly from its own origin only, connections to its own WebSocket only, and inline styles, which its RDP
-component writes; it runs in no frame.
+component writes; it runs in no frame. The RDP client's package holds its WebAssembly as a `data:` address; the build makes it a file of its own, so the policy needs no
+right to load such addresses, and the browser compiles the module while it loads.
 
 ## What it never holds
 

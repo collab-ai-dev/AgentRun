@@ -284,7 +284,7 @@ The facade shares the native rate groups ([control-plane/api-servers.md](../cont
 | Filesystem-only pause | `memory: false` and `autoPauseMemory: false` take a filesystem-only pause; its resume boots, so processes are lost |
 | Daemon credential | The ticket in `envdAccessToken` expires after 24 h; the SDK calls `connect` again for a fresh one |
 | Metadata | Cannot change after create: no route serves it |
-| Browsers | Every port on the SDK origin needs a ticket in `X-Access-Token`; a browser uses the path origin's `?cap=` URL from the native ingress route instead |
+| Browsers | Every port on the SDK origin needs a ticket in `X-Access-Token`; a browser uses the path origin's `?cap=` URL from the native ingress route instead. A page of another origin cannot call the SDK origin: the check that its browser sends first carries no ticket, and is refused |
 | Resize, MCP, volumes API, snapshots, network update | Not served |
 
 ## Qualification

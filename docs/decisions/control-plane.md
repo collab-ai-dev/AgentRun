@@ -371,6 +371,19 @@ that the record names as its home; this page holds the reasons only.
 | Qualification | A list test with one node partitioned. |
 | Reversal | None. |
 
+### CP-28. The browser's RDP client is the web component of IronRDP
+
+| Field | Record |
+|---|---|
+| Problem | A page needs a canvas, keyboard and pointer mapping, a decoder and the RDP security exchange. The repository has the protocol core of a page (`agentrun-desktop-web`), and none of these. |
+| Baseline | The page embeds the published packages `@devolutions/iron-remote-desktop` 0.12.1 and `@devolutions/iron-remote-desktop-rdp` 0.9.0, pinned by version and digest. The component opens the WebSocket and writes the RDCleanPath frame; the page gives it the access as its token, and the login. Home: [control-plane/desktop-gateway.md](../control-plane/desktop-gateway.md#browser-client). |
+| Alternatives | A client of our own on the `ironrdp-*` crates: it would compare the certificate's pin a second time in the browser before it lends the password, and it needs own drawing and input mapping. A canvas client in JavaScript: a second RDP implementation. |
+| Cost | The page trusts the gateway's check of the pin. Its policy allows inline styles, which run no code. |
+| Failure | A gateway that lies about the pin is not seen by the page. The gateway ends the guest's TLS and could read a session in any case; CredSSP never gives it the password in clear text. |
+| Evidence | A headless browser opened the built page under the gateway's own headers with no policy violation, and the client reached CredSSP with a fake guest. |
+| Qualification | A session on a Windows guest of a real node ([implementation/acceptance.md](../implementation/acceptance.md)). |
+| Reversal | A second check of the pin in the browser becomes necessary, or the packages are no longer published. `agentrun-desktop-web` then drives an own client. |
+
 ## Difficulties
 
 The problems below cost sandbox-lab the most rounds. Each row names what made it hard, what went wrong, the rule that answers it here, and the test that

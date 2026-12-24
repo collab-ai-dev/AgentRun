@@ -223,6 +223,11 @@ async fn asset<C: PortConnector>(
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
+    // Nothing of the page has a query. One that holds a link's ticket by mistake would stand in the
+    // log of every proxy on the way: the mistake shows at the first try.
+    if uri.query().is_some() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     gateway.assets.serve(uri.path(), &headers)
 }
 

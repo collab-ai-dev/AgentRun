@@ -80,6 +80,17 @@ jobs:
           if [[ "$RUNNER_OS" == macOS ]]; then elsewhere+=(-e musl); fi
           gates=$(python3 scripts/verify.py --list | sed 's/ (skippable)$//' | grep -vxF "${elsewhere[@]}" | paste -sd, -)
           python3 scripts/verify.py --only "$gates"
+      - name: The desktop gateway's page, from its pinned inputs
+        working-directory: crates/tools/desktop-web/page
+        run: npm test && npm run build -- --out "$RUNNER_TEMP/desktop-page"
+      - name: The gateway's page and two sandboxes' pages in a browser
+        if: runner.os == 'macOS'
+        env:
+          AGENTRUN_BROWSER: /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
+        run: |
+          AGENTRUN_DESKTOP_PAGE="$RUNNER_TEMP/desktop-page" \
+            cargo test -p agentrun-dp-desktop-gateway --test gateway -- --ignored the_page_opens_a_desktop_in_a_browser
+          cargo test -p agentrun-dp-ingress --test browser -- --ignored
 
   upstream:
     name: upstream series and tests
