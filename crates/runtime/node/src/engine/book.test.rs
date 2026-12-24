@@ -17,6 +17,8 @@ fn record() -> SandboxRecord {
         tenant_id: tenant(),
         labels: BTreeMap::new(),
         metadata: BTreeMap::new(),
+        created_at_ms: 1,
+        memory_base: None,
         tenancy: Tenancy(0),
         execution_id: None,
         execution_generation: ExecutionGeneration(1),

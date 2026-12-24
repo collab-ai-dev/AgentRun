@@ -132,6 +132,9 @@ pub struct SandboxRecord {
     /// The tenant's metadata.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, String>,
+    /// When the sandbox was created, in Unix milliseconds: a restore on another node keeps it,
+    /// and stock is created when it is taken.
+    pub created_at_ms: i64,
     /// The run's tenancy.
     #[serde(with = "tenancy")]
     pub tenancy: Tenancy,
@@ -147,6 +150,10 @@ pub struct SandboxRecord {
     pub size: Size,
     /// The start source.
     pub start: StartRecord,
+    /// The startup checkpoint whose memory lies under the guest's own: that of the first start,
+    /// however often it was restored since. None for a guest that booted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_base: Option<ArtifactId>,
     /// The lifecycle policy.
     pub lifecycle: LifecycleRecord,
     /// The running deadline in Unix milliseconds; the largest int64 while paused.

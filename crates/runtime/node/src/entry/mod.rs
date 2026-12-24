@@ -362,6 +362,9 @@ pub struct StartOptions {
     pub inbound_hold: Option<agentrun_identity::Uuid>,
     /// The running deadline a moved run keeps, Unix milliseconds; none starts the run's TTL now.
     pub deadline_ms: Option<i64>,
+    /// When the sandbox that a restore starts again was created, Unix milliseconds; none for a
+    /// sandbox that this start creates.
+    pub created_at_ms: Option<i64>,
     /// The recording of the guest's diagnostics the create asks for; none records nothing.
     pub diagnostics: Option<DiagnosticsAsk>,
     /// The start's toolkit mounts and export path, served over the native network.

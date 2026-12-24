@@ -161,6 +161,12 @@ async fn a_moved_run_keeps_its_deadline_and_the_ttl_its_next_run_starts_with() {
         restored.body["expires_at"], deadline,
         "the deadline is kept"
     );
+    let row = node.engine().get(sandbox).unwrap();
+    assert_eq!(
+        row.entry().record.created_at_ms,
+        1,
+        "it is as old as it was"
+    );
 }
 
 /// A guest whose deadline passed while it moved runs for a moment at its target, where its own

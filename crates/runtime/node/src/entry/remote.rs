@@ -70,6 +70,8 @@ pub struct RemoteCheckpoint {
     pub agent_wire: u32,
     /// The CPU template the captured run started as.
     pub cpu_template: String,
+    /// The startup checkpoint whose memory lies under this one's, as its descriptor names it.
+    pub memory_base: Option<ArtifactId>,
     /// The closure's files whose bytes the start already holds (what a publication root
     /// carries): written in place, never fetched.
     pub carried: Vec<CarriedFile>,
@@ -770,6 +772,7 @@ impl<D: Driver + 'static> Engine<D> {
             after_restore: remote.after_restore,
             agent_wire: remote.agent_wire,
             cpu_template: remote.cpu_template.clone(),
+            memory_base: remote.memory_base,
             tenancy: 0,
             generation: 0,
             disk_chain: None,

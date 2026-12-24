@@ -125,6 +125,10 @@ pub struct CheckpointRecord {
     pub agent_wire: u32,
     /// The CPU template the run started as.
     pub cpu_template: String,
+    /// The startup checkpoint whose memory lies under this one's; a startup checkpoint is its
+    /// own. None where the guest booted, and for a checkpoint of the disks alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_base: Option<ArtifactId>,
     /// The run's tenancy at the capture.
     pub tenancy: u64,
     /// The run's execution generation at the capture.

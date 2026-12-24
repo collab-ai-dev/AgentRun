@@ -193,6 +193,7 @@ pub(crate) fn record(draw: &mut Draw, tenant: TenantId, state: NodeState) -> San
         tenant_id: tenant,
         labels,
         metadata,
+        created_at_ms: now_ms,
         tenancy: Tenancy(draw.below(3)),
         execution_id: (!paused || draw.chance(50)).then(|| ExecutionId::from_uuid(draw.uuid())),
         execution_generation: ExecutionGeneration(1 + draw.below(5)),
@@ -216,6 +217,7 @@ pub(crate) fn record(draw: &mut Draw, tenant: TenantId, state: NodeState) -> San
                 None
             },
         },
+        memory_base: (restored && draw.chance(80)).then(|| artifact(draw, tenant)),
         lifecycle: LifecycleRecord {
             ttl_secs: ttl,
             on_expiry: if draw.chance(30) {

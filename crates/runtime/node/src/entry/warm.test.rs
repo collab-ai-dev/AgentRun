@@ -55,8 +55,14 @@ fn a_build_commits_warm_stock_with_no_deadline_and_a_take_hands_it_over() {
     assert!(row.entry().record.warm.is_some());
     assert_eq!(engine.warm_index().list().len(), 1);
 
+    node.clock.advance(5_000);
     let request = take(KEY);
     let taken = engine.take(request.clone()).unwrap();
+    assert_eq!(
+        taken.sandbox.entry().record.created_at_ms,
+        crate::testing::START_MS + 5_000,
+        "the sandbox is as old as its take"
+    );
     assert_eq!(taken.sandbox.sandbox_id(), id);
     assert_eq!(taken.sandbox.state(), NodeState::Running);
     assert_eq!(taken.served_from, ServedFrom::Warm);
@@ -69,7 +75,7 @@ fn a_build_commits_warm_stock_with_no_deadline_and_a_take_hands_it_over() {
     );
     assert_eq!(
         taken.sandbox.deadline_ms(),
-        crate::testing::START_MS + 600_000,
+        crate::testing::START_MS + 605_000,
         "the TTL counts from the take"
     );
     assert!(engine.warm_index().list().is_empty());

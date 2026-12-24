@@ -808,6 +808,7 @@ impl<D: Driver + 'static> Engine<D> {
         draft.state = NodeState::Running;
         draft.updated_at_ms = now;
         draft.take_operation_id = Some(operation);
+        draft.record.created_at_ms = now;
         draft.record.labels = request.labels.clone();
         draft.record.metadata = request.metadata.clone();
         let ttl_secs = request

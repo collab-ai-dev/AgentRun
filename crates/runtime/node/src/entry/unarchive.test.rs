@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use super::{DiscardOutcome, FenceOutcome, RestoreStatus};
 use crate::subsystems::TemplateHooks;
-use crate::testing::{FakeNode, live_mount, live_mounts, mounted, mutation, sandbox};
+use crate::testing::{FakeNode, TEMPLATE, live_mount, live_mounts, mounted, mutation, sandbox};
 use crate::{
     ArchivedLease, Clock, EngineError, KillOutcome, PauseRequest, StartOptions, StartSource,
 };
@@ -133,6 +133,77 @@ fn an_archived_sandbox_is_restored_with_the_live_mounts_its_row_stated() {
         crate::row_live_mounts(restored.sandbox.entry()),
         Some(stated)
     );
+}
+
+/// A restore is sent to a node that has the template's memory decoded: the checkpoint has to say
+/// which memory lies under its own, wherever the sandbox ran in between.
+#[test]
+fn a_checkpoint_names_the_startup_checkpoint_under_it_after_every_move() {
+    let (first, second) = (FakeNode::new(), FakeNode::new());
+    let startup = first
+        .engine()
+        .build_startup(TEMPLATE, agentrun_domain::Size::new(1, 512).unwrap())
+        .unwrap()
+        .artifact_id;
+    let base = first.engine().checkpoint_record(&startup).unwrap();
+    assert_eq!(base.memory_base, Some(startup), "it is its own");
+
+    let id = sandbox();
+    let mut request = first.boot_request(id);
+    request.source = StartSource::Startup {
+        template: TEMPLATE.to_owned(),
+    };
+    first.engine().create(request).unwrap();
+    let artifact = archive(&first, id);
+    let named = |node: &FakeNode, artifact| {
+        let record = node.engine().checkpoint_record(artifact).unwrap();
+        record.memory_base
+    };
+    assert_eq!(named(&first, &artifact), Some(startup));
+
+    // The other node knows of the checkpoint what its descriptor says.
+    let mut remote = second.publish_remote();
+    assert_eq!(remote.memory_base, None, "that guest booted");
+    remote.memory_base = Some(startup);
+    let restored = second
+        .engine()
+        .restore_archived(
+            restore_request(&second, id, remote.artifact_id),
+            lease(&second, 1),
+            Some((remote, Vec::new())),
+            StartOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(restored.sandbox.entry().record.memory_base, Some(startup));
+    let again = archive(&second, id);
+    assert_eq!(named(&second, &again), Some(startup));
+}
+
+/// Who bills or deletes sandboxes by their age reads one time, whatever was done to them.
+#[test]
+fn a_sandbox_is_as_old_after_a_pause_and_a_restore_as_before() {
+    let node = FakeNode::new();
+    let id = node.create();
+    let created = || node.engine().get(id).unwrap().entry().record.created_at_ms;
+    let born = created();
+    assert_eq!(born, crate::testing::START_MS);
+    let artifact = archive(&node, id);
+    assert!(node.clock.now_ms() > born);
+    assert_eq!(created(), born);
+    let restored = node
+        .engine()
+        .restore_archived(
+            restore_request(&node, id, artifact),
+            lease(&node, 1),
+            None,
+            StartOptions {
+                created_at_ms: Some(born),
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(restored.sandbox.entry().record.created_at_ms, born);
+    assert!(restored.sandbox.entry().updated_at_ms > born);
 }
 
 #[test]

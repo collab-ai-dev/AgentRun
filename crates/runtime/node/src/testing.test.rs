@@ -4455,6 +4455,7 @@ impl FakeNode {
             after_restore: record.after_restore,
             agent_wire: record.agent_wire,
             cpu_template: record.cpu_template,
+            memory_base: record.memory_base,
             carried: Vec::new(),
             manifest_file: None,
             served: None,

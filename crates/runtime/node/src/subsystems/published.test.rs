@@ -147,6 +147,7 @@ fn asked(artifact: ArtifactId, root: &PublicationRoot) -> PublishedCheckpoint<'s
         rootfs_chain: None,
         memory_chain: None,
         cpu_template: "T2",
+        memory_base: None,
         size: None,
         disk_mib: Some(64),
         deadline_unix_ms: u64::MAX,

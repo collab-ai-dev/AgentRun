@@ -115,6 +115,13 @@ node bound it to and the row's binding revision. The node keeps the statement in
 selection names its digest); a live update that does not apply leaves the statement that stood. A run with no native network states the empty
 binding.
 
+`created_at` is when the sandbox was created: no verb moves it, a restore on another node takes it from the restore specification, and
+stock taken for a create is as old as its take. `updated_at` is the row's last write.
+
+`memory_base` is the startup checkpoint whose memory lies under the guest's own: a startup checkpoint is its own base, a guest restored from
+a checkpoint has that checkpoint's, and one that booted has none. A seal, an archive's commit and every descriptor carry it, so that a restore
+goes first to a node that has that memory decoded.
+
 | Call | Request | Answer |
 |---|---|---|
 | `:restore` | `request_id`, `operation_id`, `operation_digest`, `tenant_id`, `tenancy`, `instance_uid`, `execution_id`, `resume_mode`, `source` (an authorized artifact descriptor), `restore_spec`, `virt` (the kind of node the tenant requires), `remote_memory`, `rootfs`, `lease_expires_at`, `expires_at`, `network_authority`, `archive_target`; optional `restart_application`, `archive_after_secs`, `replica_period_secs`, `diagnostics`, `expiry` (`inherited` or a new one), `activation` (`run` or `pause`), `inbound_hold` (the migration whose hold keeps the room: the restore takes it over in the step that admits it) | `sandbox_id`, `execution_id`, `tenancy`, `seq`, `resume_mode`, `effective_lifecycle`, `effective_network`, `data_plane`, `expires_at`, `application_start`, `resources?` |

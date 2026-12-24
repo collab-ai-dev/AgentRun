@@ -1349,6 +1349,8 @@ impl<D: Driver + 'static> Engine<D> {
             now,
             received,
         )?;
+        record.created_at_ms = options.created_at_ms.unwrap_or(now);
+        record.memory_base = checkpoint.memory_base;
         record.cpu_template = checkpoint.cpu_template.clone();
         record.archive_target = options.archive_target.clone();
         record.archive_after_secs = options.archive_after_secs;
@@ -2272,12 +2274,14 @@ fn new_record<D: Driver + 'static>(
         tenant_id: request.sandbox_id.tenant(),
         labels: request.labels.clone(),
         metadata: request.metadata.clone(),
+        created_at_ms: now_ms,
         tenancy: Tenancy::BIRTH,
         execution_id: Some(ExecutionId::new_v7()),
         execution_generation: ExecutionGeneration::FIRST,
         boot_shape: boot,
         size,
         start,
+        memory_base: None,
         lifecycle: LifecycleRecord {
             ttl_secs,
             on_expiry: request.lifecycle.on_expiry,

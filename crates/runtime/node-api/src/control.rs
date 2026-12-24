@@ -1365,6 +1365,7 @@ async fn restore<D: Driver + 'static>(
         activation_pause,
         inbound_hold: request.inbound_hold,
         deadline_ms: kept_deadline(&request, shared.engine.now_ms()),
+        created_at_ms: Some(spec.created_at),
         restart_application,
         diagnostics,
         roots: crate::start::root_set(&request.rootfs),

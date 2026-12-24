@@ -106,6 +106,8 @@ pub struct PublishedCheckpoint<'a> {
     pub memory_chain: Option<ObjectDigest>,
     /// The CPU template the captured run started as.
     pub cpu_template: &'a str,
+    /// The startup checkpoint whose memory lies under this one's, as the descriptor names it.
+    pub memory_base: Option<ArtifactId>,
     /// The size at the capture, where the descriptor names it; the closure's own description
     /// is the truth once it is laid out.
     pub size: Option<Size>,
@@ -554,6 +556,7 @@ impl PublishedReader {
                 after_restore: true,
                 agent_wire: root.agent_version.major,
                 cpu_template: asked.cpu_template.to_owned(),
+                memory_base: asked.memory_base,
                 carried: held,
                 manifest_file: Some(manifest_file.clone()),
                 served: (served_memory.is_some() || !disks.is_empty()).then(|| ServedClosure {

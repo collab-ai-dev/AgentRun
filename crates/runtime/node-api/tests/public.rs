@@ -732,6 +732,57 @@ async fn a_patch_relabels_and_a_sized_resume_is_resized_after_its_restore() {
     assert_eq!(again.body["vcpus"], 3);
 }
 
+/// A record says of each change that it happened, and nothing else of the sandbox moves with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_verb_moves_what_a_sandbox_was_created_with() {
+    let node = TestNode::new();
+    let router = node.router();
+    let id = create(&router).await;
+    let path = format!("/v1/sandboxes/{id}");
+    let read = async || {
+        let read = call(&router, "GET", &path, Some(TENANT_TOKEN), &[], None).await;
+        assert_eq!(read.status, StatusCode::OK, "{:#}", read.body);
+        read.body
+    };
+    let first = read().await;
+    let mut last = first["updated_at_ms"].as_u64().unwrap();
+    assert!(first["created_at_ms"].as_u64().unwrap() <= last);
+    for verb in ["pause", "resume", "snapshot", "pause", "resume"] {
+        tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+        let path = format!("{path}:{verb}");
+        let headers = [("idempotency-key", key())];
+        let headers = headers
+            .each_ref()
+            .map(|(name, value)| (*name, value.as_str()));
+        let done = call(&router, "POST", &path, Some(TENANT_TOKEN), &headers, None).await;
+        assert_eq!(done.status, StatusCode::OK, "{verb}: {:#}", done.body);
+        let now = read().await;
+        for field in [
+            "tenant_id",
+            "template",
+            "tools_image",
+            "backend",
+            "cpu_template",
+            "vcpus",
+            "mem_mib",
+            "disk_mib",
+            "vcpus_resize",
+            "mem_resize",
+            "class",
+            "limits",
+            "labels",
+            "effective_lifecycle",
+            "effective_network",
+            "created_at_ms",
+        ] {
+            assert_eq!(now.get(field), first.get(field), "{verb} moved {field}");
+        }
+        let updated = now["updated_at_ms"].as_u64().unwrap();
+        assert!(updated > last || verb == "snapshot", "{verb}");
+        last = updated;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_environment_is_read_updated_and_the_application_restarted() {
     let node = TestNode::new();

@@ -120,7 +120,7 @@ pub(crate) fn sealed_descriptor<D: Driver + 'static>(
         cpu_template: checkpoint.cpu_template.clone(),
         restore_format: crate::facts::inventory::restore_format(engine),
         agent_wire,
-        memory_base: None,
+        memory_base: checkpoint.memory_base.map(|base| base.to_string()),
         boot_fingerprint: digest_of("a boot shape", &checkpoint.boot_shape)?.to_string(),
         origin: internal::NodeInstanceKey {
             node_id: owner.node_id.clone(),
@@ -183,7 +183,7 @@ fn archive_artifact<D: Driver + 'static>(
         // node that reads it.
         restore_format: crate::facts::inventory::restore_format(engine),
         agent_wire,
-        memory_base: None,
+        memory_base: checkpoint.memory_base.map(|base| base.to_string()),
         boot_fingerprint: digest_of("a boot shape", &checkpoint.boot_shape)?.to_string(),
         vcpus: checkpoint.size.vcpus(),
         mem_mib: checkpoint.size.mem_mib(),

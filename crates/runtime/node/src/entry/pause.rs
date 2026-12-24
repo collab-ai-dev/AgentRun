@@ -635,6 +635,9 @@ pub(crate) fn seal_pause<D: Driver + 'static>(
     };
     let mut record = checkpoint_record(pausing, operation, captured, disk_chain.clone());
     memory_form.clone_into(&mut record.memory_form);
+    if run.filesystem_only() {
+        record.memory_base = None;
+    }
     let archive = run
         .archive
         .map(|plan| {
@@ -686,6 +689,7 @@ pub(crate) fn seal_pause<D: Driver + 'static>(
     paused.updated_at_ms = now;
     paused.record.backend_id = None;
     paused.record.deadline_ms = NO_DEADLINE;
+    paused.record.memory_base = record.memory_base;
     paused.record.snapshot = Some(SnapshotRecord {
         artifact_id: run.artifact_id,
         directory: captured.directory.display().to_string(),

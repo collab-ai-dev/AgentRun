@@ -74,6 +74,8 @@ pub fn record() -> SandboxRecord {
         tenant_id: tenant(),
         labels: BTreeMap::from([("team".to_owned(), "research".to_owned())]),
         metadata: BTreeMap::new(),
+        created_at_ms: 1,
+        memory_base: None,
         tenancy: Tenancy(0),
         execution_id: Some(ExecutionId::from_uuid(Uuid::now_v7())),
         execution_generation: ExecutionGeneration(1),

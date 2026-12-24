@@ -317,7 +317,11 @@ pub(crate) fn seal_snapshot<D: Driver + 'static>(
             )?);
         }
     };
-    let record = checkpoint_record(snapshotting, operation, captured, disk_chain);
+    let mut record = checkpoint_record(snapshotting, operation, captured, disk_chain);
+    if snapshotting.record.role == Some(agentrun_node_store::SandboxRole::Build) {
+        // What starts from it maps its memory.
+        record.memory_base = Some(run.artifact_id);
+    }
     let sealing = match record_checkpoint(core, run.artifact_id, SNAPSHOT_KIND, &record, &operation)
     {
         Ok(guard) => guard,

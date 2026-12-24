@@ -325,7 +325,7 @@ pub(crate) fn node_record(
         pause_kind: paused.then_some(pause_shape(view).0),
         resume_mode: paused.then_some(pause_shape(view).1),
         checkpoint_artifact_id: view.checkpoint().map(|id| id.to_string()),
-        memory_base: None,
+        memory_base: record.memory_base.map(|base| base.to_string()),
         application_start: None,
         warm_key: view.warm_key(),
         end_reason: record.end_reason.as_deref().and_then(spelled),
@@ -337,7 +337,7 @@ pub(crate) fn node_record(
         export_path: toolkits.export_path,
         exports: toolkits.exports,
         replica_period_secs: record.replica_period_secs,
-        created_at: entry.updated_at_ms,
+        created_at: record.created_at_ms,
         updated_at: entry.updated_at_ms,
         expires_at: expires_at(view),
     })
@@ -496,7 +496,7 @@ pub(crate) fn public_sandbox(
                 protocol: public::data_plane::Protocol::SandboxVsockHttpUpgradeV1,
             },
         ),
-        created_at_ms: u64::try_from(entry.updated_at_ms).unwrap_or(0),
+        created_at_ms: u64::try_from(entry.record.created_at_ms).unwrap_or(0),
         updated_at_ms: u64::try_from(entry.updated_at_ms).unwrap_or(0),
         expires_at_ms: (deadline != i64::MAX && entry.state.has_deadline())
             .then(|| u64::try_from(deadline).unwrap_or(0)),
