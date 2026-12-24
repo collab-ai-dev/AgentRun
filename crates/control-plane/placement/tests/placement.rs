@@ -57,6 +57,10 @@ fn request(n: u8, memory: u64) -> PlaceRequest {
     }
 }
 
+/// A small create goes to the first of these: it stays below the level every node fills to before
+/// any other is filled further.
+const FIRST_AND_SECOND: [(&str, u64); 2] = [("node-a", 0), ("node-b", 100)];
+
 struct Cell {
     worker: PlacementWorker<FakeDialer>,
     nodes: Vec<FakeNode>,
@@ -143,18 +147,16 @@ async fn a_create_is_placed_directly() {
 
 #[tokio::test]
 async fn a_refusal_sends_the_create_to_another_node() {
-    let cell = cell(&[("node-a", 0), ("node-b", 0)], settings()).await;
+    let cell = cell(&FIRST_AND_SECOND, settings()).await;
     cell.nodes[0].on_create(OnCreate::Reject(wire::RejectionCode::CapacityUnavailable));
     for n in 1..=4 {
-        let before = cell.nodes[0].seen(|seen| seen.try_creates.len());
-        let placed = cell.worker.place(request(n, 64)).await.unwrap();
+        let placed = cell.worker.place(request(n, 16)).await.unwrap();
         assert_eq!(placed.node, cell.nodes[1].key());
-        let refused = cell.nodes[0].seen(|seen| seen.try_creates.len()) - before;
-        // A create node-a refused came back to the queue and was admitted again.
-        assert_eq!(placed.generation.get(), 1 + refused as u64);
+        // The first came back to the queue and was admitted again; for the others of the shape its
+        // refusal is remembered.
+        assert_eq!(placed.generation.get(), if n == 1 { 2 } else { 1 });
     }
-    // node-a refused one create of the shape at most: its refusal is remembered.
-    assert!(cell.nodes[0].seen(|seen| seen.try_creates.len()) <= 1);
+    assert_eq!(cell.nodes[0].seen(|seen| seen.try_creates.len()), 1);
 }
 
 #[tokio::test]
@@ -182,15 +184,15 @@ async fn a_guest_fault_fails_and_a_host_fault_is_retried() {
     assert!(matches!(why.reason, Reason::Failed { .. }));
     assert_eq!(why.attempts, vec![single.nodes[0].key()]);
 
-    let pair = cell(&[("node-a", 0), ("node-b", 0)], settings()).await;
+    let pair = cell(&FIRST_AND_SECOND, settings()).await;
     pair.nodes[0].on_create(OnCreate::Fail(wire::FailureClass::HostFault));
     for n in 2..=4 {
-        let before = pair.nodes[0].seen(|seen| seen.try_creates.len());
-        let placed = pair.worker.place(request(n, 64)).await.unwrap();
+        let placed = pair.worker.place(request(n, 16)).await.unwrap();
         assert_eq!(placed.node, pair.nodes[1].key());
-        let faulted = pair.nodes[0].seen(|seen| seen.try_creates.len()) - before;
-        assert_eq!(placed.generation.get(), 1 + faulted as u64);
+        // A node that failed one is behind the other for those that follow.
+        assert_eq!(placed.generation.get(), if n == 2 { 2 } else { 1 });
     }
+    assert_eq!(pair.nodes[0].seen(|seen| seen.try_creates.len()), 1);
 }
 
 #[tokio::test]
@@ -206,36 +208,23 @@ async fn a_create_a_node_took_and_then_failed_for_its_host_goes_to_another_node(
     ));
     // Every node failed it after taking it: a host fault, never an internal error.
     let why = pair.worker.place(request(1, 64)).await.unwrap_err();
-    assert!(
-        matches!(
-            why.reason,
-            Reason::Unplaced(Unplaced::HostFaults) | Reason::DeadlineExceeded
-        ),
-        "{:?}",
-        why.reason
-    );
+    assert_eq!(why.reason, Reason::Unplaced(Unplaced::HostFaults));
     let alone = cell(&[("node-a", 0)], settings()).await;
     alone.nodes[0].on_create(OnCreate::CreatingThenFail(
         Duration::from_millis(300),
         wire::FailureClass::HostFault,
     ));
     let why = alone.worker.place(request(3, 64)).await.unwrap_err();
-    assert!(
-        matches!(
-            why.reason,
-            Reason::Unplaced(Unplaced::HostFaults) | Reason::DeadlineExceeded
-        ),
-        "alone: {:?}",
-        why.reason
-    );
-    let single = cell(&[("node-a", 0), ("node-b", 0)], settings()).await;
+    assert_eq!(why.reason, Reason::Unplaced(Unplaced::HostFaults));
+    let single = cell(&FIRST_AND_SECOND, settings()).await;
     single.nodes[0].on_create(OnCreate::CreatingThenFail(
         Duration::from_millis(300),
         wire::FailureClass::HostFault,
     ));
     single.nodes[1].on_create(OnCreate::CreatingThenReady(Duration::from_millis(50)));
-    let placed = single.worker.place(request(2, 64)).await.unwrap();
+    let placed = single.worker.place(request(2, 16)).await.unwrap();
     assert_eq!(placed.node, single.nodes[1].key());
+    assert_eq!(placed.generation.get(), 2);
 }
 
 #[tokio::test]
@@ -244,6 +233,7 @@ async fn a_creating_create_is_settled_by_the_node_push() {
     cell.nodes[0].on_create(OnCreate::CreatingThenReady(Duration::from_millis(50)));
     let placed = cell.worker.place(request(1, 64)).await.unwrap();
     assert_eq!(placed.node, cell.nodes[0].key());
+    assert!(cell.nodes[0].seen(|seen| seen.queries.is_empty()));
 }
 
 #[tokio::test]
@@ -362,7 +352,8 @@ async fn tickets_that_bring_no_offer_are_tried_again_until_the_deadline() {
         .iter()
         .map(|node| node.seen(|seen| seen.tickets.len()))
         .sum();
-    assert!(tickets >= 3, "{tickets} tickets");
+    // Three at once, and three again at each re-probe.
+    assert!(tickets >= 6, "{tickets} tickets");
 }
 
 #[tokio::test]
@@ -374,7 +365,14 @@ async fn refused_tickets_return_the_create_at_once() {
     let mut short = request(1, 64);
     short.not_after = short.arrival.plus(500);
     let outcome = cell.worker.place(short).await;
-    assert!(outcome.is_err());
+    assert_eq!(outcome.unwrap_err().reason, Reason::DeadlineExceeded);
+    let tickets = cell
+        .nodes
+        .iter()
+        .map(|node| node.seen(|seen| seen.tickets.len()));
+    // A create that waited for its re-probe asks twice in that time.
+    let tickets = tickets.sum::<usize>();
+    assert!(tickets >= 12, "{tickets} tickets");
 }
 
 #[tokio::test]
@@ -557,23 +555,17 @@ async fn a_channel_the_node_ends_is_dialled_again_with_a_rising_epoch() {
 }
 
 #[tokio::test]
-async fn a_request_no_node_holds_is_unsupported_and_limits_refuse_at_once() {
+async fn a_request_no_node_holds_is_unsupported_and_one_past_its_time_is_not_sent() {
     let cell = cell(&[("node-a", 0)], settings()).await;
     let why = cell.worker.place(request(1, 1_000)).await.unwrap_err();
     assert_eq!(why.reason, Reason::Unsupported);
     assert!(why.attempts.is_empty());
-    cell.worker
-        .set_terms(
-            tenant(),
-            agentrun_scheduling::TenantTerms {
-                max_queued_operations: 1,
-                ..agentrun_scheduling::TenantTerms::default()
-            },
-        )
-        .unwrap();
     let mut late = request(2, 64);
     late.not_after = UnixMs(1);
-    assert!(cell.worker.place(late).await.is_err());
+    let why = cell.worker.place(late).await.unwrap_err();
+    let refused = matches!(why.reason, Reason::Rejected { by_node: false, .. });
+    assert!(refused, "{:?}", why.reason);
+    assert!(cell.nodes[0].seen(|seen| seen.try_creates.is_empty()));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

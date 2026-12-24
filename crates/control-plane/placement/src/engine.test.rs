@@ -3983,7 +3983,7 @@ fn a_snapshot_that_was_not_ready_is_asked_for_again() {
 /// A caller that left a create whose node cannot be reached leaves its charge behind: a sandbox
 /// may exist, until the node says otherwise or can start none any more.
 #[test]
-fn a_node_that_cannot_be_reached_keeps_the_charge_of_a_caller_that_left() {
+fn a_node_that_cannot_be_reached_keeps_the_charge_of_a_caller_that_left_until_its_time_is_over() {
     let mut harness = Harness::new(2);
     let (op, dispatch, node) = harness.sends(1, 10);
     harness.result(unknown_direct(op, dispatch, &node), 20);
@@ -4015,6 +4015,17 @@ fn a_node_that_cannot_be_reached_keeps_the_charge_of_a_caller_that_left() {
             1
         );
         assert_eq!(harness.engine.state(op), Some(OperationState::Cancelled));
+    }
+    // Past its deadline the node starts nothing: a few cancels more, and what it may hold is for
+    // its reports to say.
+    let ends = 60_000 + harness.engine.settings().clock_skew_allowance_ms + CANCEL_GRACE_MS;
+    for now in (61_000..90_000).step_by(1_000) {
+        harness.beat(now);
+        let effects = harness.round(now);
+        assert!(now <= ends || !cancels(&effects, &node), "at {now}");
+        // It is given up as the next one would be due.
+        let over = now >= ends + CANCEL_BACKOFF_MAX_MS;
+        assert_eq!(harness.charges(), usize::from(!over), "at {now}");
     }
 }
 

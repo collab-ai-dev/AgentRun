@@ -306,6 +306,18 @@ fn a_cancel_leaves_the_queue_or_releases_an_unsent_charge() {
     fair.charge(operation(3), ChargeEvent::NodeLost).unwrap();
     assert!(!fair.holds(operation(3)));
     assert!(fair.usage(tenant(0)).unwrap().is_zero());
+    // Each left once: another cancel takes nothing more, and the ID may come again.
+    fair.enqueue(create(4, 0, 4, 1, 1)).unwrap();
+    fair.admit(operation(4)).unwrap();
+    for gone in 1..=3 {
+        assert_eq!(
+            fair.cancel(operation(gone)).unwrap(),
+            CancelOutcome::Unknown
+        );
+    }
+    assert_eq!(fair.usage(tenant(0)).unwrap().get("vcpu"), 1);
+    assert_eq!(fair.enqueue(create(2, 0, 5, 1, 1)).unwrap(), None);
+    assert_eq!(decide(&fair, &big_room()).unwrap().operation, operation(2));
 }
 
 #[test]
