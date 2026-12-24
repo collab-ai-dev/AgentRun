@@ -159,7 +159,18 @@ async fn a_kill_of_a_sandbox_that_never_moved_calls_no_store() {
     calls.watch(&cell, STORE, cell.store.clone(), |_| None);
     let killed = kill(&cell, &id, "k-1").await;
     assert_eq!(killed.status, StatusCode::OK, "{}", killed.body);
+    let other = kill(&cell, &id, "k-2").await;
+    assert_eq!(other.status, StatusCode::GONE, "{}", other.body);
     assert_eq!(calls.take(), [""; 0]);
+
+    // So it is no worse while the store is away.
+    let (cell, id) = cell_with(Where::Home).await;
+    cell.transport.remove(STORE);
+    let killed = kill(&cell, &id, "k-1").await;
+    assert_eq!(killed.status, StatusCode::OK, "{}", killed.body);
+    let other = kill(&cell, &id, "k-2").await;
+    assert_eq!(other.status, StatusCode::GONE, "{}", other.body);
+    assert_over(&cell, &id, Where::Home, "without the store").await;
 }
 
 #[tokio::test]
@@ -355,10 +366,15 @@ fn attempt(cell: &Cell) -> SandboxId {
 async fn a_kill_before_its_create_arrives_refuses_the_create() {
     let cell = Cell::new().await;
     let id = attempt(&cell);
-    let answer = kill(&cell, &id, "k-1").await;
-    assert_eq!(answer.status, StatusCode::NOT_FOUND, "{}", answer.body);
-    let cancelled = cell.nodes[0].restores.cancelled.lock().clone();
-    assert!(cancelled.contains(&id.to_string()));
+    let calls = Calls::default();
+    calls.watch(&cell, STORE, cell.store.clone(), |_| None);
+    for key in ["k-1", "k-2"] {
+        let answer = kill(&cell, &id, key).await;
+        assert_eq!(answer.status, StatusCode::NOT_FOUND, "{}", answer.body);
+        assert_eq!(calls.take(), ["store GET anchors"]);
+        let cancelled = cell.nodes[0].restores.cancelled.lock().clone();
+        assert!(cancelled.contains(&id.to_string()));
+    }
 
     // The create was faster.
     let id = attempt(&cell);

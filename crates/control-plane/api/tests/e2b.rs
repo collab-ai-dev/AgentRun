@@ -115,13 +115,38 @@ async fn a_list_sends_its_filters_to_every_node() {
     let path = "/v2/sandboxes?metadata=team%3Da%2520b&state=running,paused";
     let list = e2b(&cell, Method::GET, path, None).await;
     assert_eq!(list.status, StatusCode::OK, "{}", list.body);
-    let asked = asked.lock();
-    assert_eq!(asked.len(), cell.nodes.len(), "{asked:?}");
-    for query in &*asked {
+    let sent = std::mem::take(&mut *asked.lock());
+    assert_eq!(sent.len(), cell.nodes.len(), "{sent:?}");
+    for query in sent {
         assert_eq!(query["labels"], json!({"team": "a b"}), "{query}");
         let states = query["states"].as_array().unwrap();
         assert!(states.contains(&json!("running")), "{query}");
         assert!(!states.contains(&json!("terminating")), "{query}");
+    }
+    // The cell's own interface: a value holds what follows the first `=`.
+    let both = "?state=running&state=paused&label=team%3Dml&label=role%3Dx%3Dy";
+    for (filter, labels) in [
+        (both, json!({"team": "ml", "role": "x=y"})),
+        ("", Value::Null),
+    ] {
+        let path = format!("/v1/sandboxes{filter}");
+        let list = cell
+            .call(Method::GET, &path, Some(TENANT_TOKEN), None)
+            .await;
+        assert_eq!(list.status, StatusCode::OK, "{}", list.body);
+        let sent = std::mem::take(&mut *asked.lock());
+        assert_eq!(sent.len(), cell.nodes.len(), "{sent:?}");
+        for query in sent {
+            assert_eq!(query["labels"], labels, "{query}");
+            let states = query["states"].as_array();
+            assert_eq!(states.is_some(), !filter.is_empty(), "{query}");
+            let has = |state: &str| states.is_some_and(|all| all.contains(&json!(state)));
+            assert_eq!(
+                has("running") && has("paused_local_ready"),
+                !filter.is_empty()
+            );
+            assert!(!has("terminating"), "{query}");
+        }
     }
 }
 

@@ -9,6 +9,7 @@ use agentrun_cp_placement::engine::PlaceRequest;
 use agentrun_scheduling::{MEMORY, VCPU};
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
+use support::acts::{Act, Acts};
 use support::life::Faulty;
 use support::*;
 
@@ -313,4 +314,61 @@ async fn rollbacks_to_one_snapshot_read_it_once() {
     // What is kept is the reader's own.
     let foreign = back(OTHER_TOKEN, "r-4").await;
     assert_eq!(foreign.status, StatusCode::NOT_FOUND, "{}", foreign.body);
+}
+
+/// Who does not hear how a rollback ended sends it again under its key: the node knows it by that,
+/// and rolls back once.
+#[tokio::test]
+async fn a_rollback_answers_what_its_node_said_and_one_without_an_answer_is_sent_again() {
+    let of = Checkpoint {
+        n: 1,
+        vcpus: 1,
+        mem_mib: 512,
+        revision: 1,
+    };
+    let refuse = |status, code, retryable| Some(Act::Refuse(status, code, retryable));
+    for (act, status, code) in [
+        (None, 409, "explicit_resume_required"),
+        (
+            refuse(StatusCode::CONFLICT, "lifecycle_conflict", false),
+            409,
+            "lifecycle_conflict",
+        ),
+        (
+            refuse(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable", true),
+            503,
+            "owner_unavailable",
+        ),
+        (Some(Act::EffectThenDrop), 503, "owner_unavailable"),
+    ] {
+        let cell = Cell::new().await;
+        let id = cell.create().await;
+        let snapshot = ready_checkpoint(&cell.store, cell.tenant(), of).await;
+        let back = async || {
+            let path = format!("/v1/sandboxes/{id}:rollback");
+            let body = Some(json!({"snapshot_id": snapshot}));
+            cell.call_with(Method::POST, &path, Some(TENANT_TOKEN), body, &key("b"))
+                .await
+        };
+        let is_archived = act.is_none();
+        let lost = matches!(act, Some(Act::EffectThenDrop));
+        if is_archived {
+            cell.archive(&cell.nodes[0], &id, None).await;
+        }
+        let peers = Acts::over(&cell);
+        if let Some(act) = act {
+            peers.next("nodea POST rollback", act);
+        }
+        let refused = back().await;
+        assert_eq!(refused.status.as_u16(), status, "{}", refused.body);
+        assert_eq!(refused.body["code"], code, "{}", refused.body);
+        assert_eq!(refused.body["retryable"], status == 503, "{code}");
+        assert!(peers.played());
+        if status == 503 {
+            let again = back().await;
+            assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+            let replayed = again.header("idempotency-replayed");
+            assert_eq!(replayed, lost.then_some("true"));
+        }
+    }
 }

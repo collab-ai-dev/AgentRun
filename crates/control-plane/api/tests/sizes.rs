@@ -9,9 +9,9 @@ use axum::http::{Method, StatusCode};
 use serde_json::{Value, json};
 use support::*;
 
-/// globex may run 4 vCPUs and 4 GiB; its class gives each vCPU 100 MiB/s and 1,000 operations of
-/// disk, and 100 Mbit/s of egress.
-const TERMS: &str = "sandbox_vcpus_max = 4\nsandbox_mem_mib_max = 4096\n\n\
+/// globex may run 4 vCPUs and 4 GiB and fork 8 children; its class gives each vCPU 100 MiB/s and
+/// 1,000 operations of disk, and 100 Mbit/s of egress.
+const TERMS: &str = "sandbox_vcpus_max = 4\nsandbox_mem_mib_max = 4096\nfork_max = 8\n\n\
     [classes.latency_sensitive.limits]\ndisk_mib_per_sec = 100\ndisk_iops = 1000\negress_mbit_per_sec = 100\n";
 
 const MIB: u64 = 1 << 20;
@@ -49,9 +49,18 @@ async fn running(cell: &Cell, vcpus: u32, limits: Value) -> String {
 /// A plan that was lowered holds for the children of a sandbox that is older than it.
 #[tokio::test]
 async fn a_fork_starts_no_child_above_the_ceiling() {
-    let cell = cell().await;
-    for (vcpus, status) in [(5, StatusCode::BAD_REQUEST), (4, StatusCode::ACCEPTED)] {
+    for (vcpus, mem_mib, status) in [
+        (4, 4_097, StatusCode::BAD_REQUEST),
+        (5, 4_096, StatusCode::BAD_REQUEST),
+        (4, 4_096, StatusCode::ACCEPTED),
+    ] {
+        // Its own cell: the snapshot of the row before is still on its way to the node.
+        let cell = cell().await;
         let id = running(&cell, vcpus, of_class(u64::from(vcpus))).await;
+        {
+            let mut records = cell.nodes[0].records.lock();
+            records.get_mut(&id).unwrap().resources.mem_mib = mem_mib;
+        }
         let sent = || {
             let verbs = cell.nodes[0].verbs.lock();
             verbs
@@ -71,9 +80,23 @@ async fn a_fork_starts_no_child_above_the_ceiling() {
             let saved = post(&cell, &snapshot, json!({}), "s").await;
             assert_eq!(saved.status, StatusCode::ACCEPTED, "{}", saved.body);
         }
-        let mut records = cell.nodes[0].records.lock();
-        records.remove(&id);
     }
+}
+
+#[tokio::test]
+async fn a_fork_has_no_more_children_than_its_tenant_may_start() {
+    let cell = cell().await;
+    let id = running(&cell, 1, of_class(1)).await;
+    let fork = format!("/v1/sandboxes/{id}:fork");
+    for count in [0, 9, 1_000_000] {
+        let refused = post(&cell, &fork, json!({"count": count}), "f").await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+        assert_eq!(refused.body["code"], "invalid_request");
+        let message = refused.body["message"].as_str().unwrap();
+        assert!(count == 0 || message.contains("1 to 8"), "{message}");
+    }
+    let accepted = post(&cell, &fork, json!({"count": 8}), "f").await;
+    assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.body);
 }
 
 /// The class's limits for `vcpus`.
@@ -220,9 +243,12 @@ async fn a_memory_resize_moves_no_rate_and_a_node_answers_before_its_caller_give
     // More than the class gives now: the operator lowered the class since.
     let own = of_class(9);
     let id = running(&cell, 2, own.clone()).await;
+    cell.nodes[0].records.lock().get_mut(&id).unwrap().vcpus_max = Some(4);
     let resize = format!("/v1/sandboxes/{id}:resize");
     let reply = post(&cell, &resize, json!({"mem_mib": 3_072}), "r-1").await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.body["mem_mib"], 3_072);
+    assert_eq!(reply.body["vcpus_resize"]["max_vcpus"], 4, "{}", reply.body);
     assert_eq!(sent(&cell, "resize"), own);
     let verbs = cell.nodes[0].verbs.lock();
     assert_eq!(verbs.last().unwrap().1["budget_ms"], 30_000);

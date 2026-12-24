@@ -342,10 +342,15 @@ fn a_confirm_settles_the_exact_pending_assignment() {
         ),
         Err(Refused::Superseded)
     );
+    // The lease bounds the start of a restore, and not when a finished one may be recorded.
+    let late = Context {
+        now: NOW + 86_400_000,
+        ..ctx()
+    };
     let confirmed = written(apply(
         Some(&pending),
         &Command::Confirm(settle(&b, 1, op(1))),
-        &ctx(),
+        &late,
     ));
     let SandboxAnchor::ActiveAnchor(x) = &confirmed else {
         panic!()

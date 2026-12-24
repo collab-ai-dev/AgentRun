@@ -12,7 +12,7 @@ use agentrun_identity::{OperationId, SandboxId};
 use axum::http::{Method, StatusCode};
 use serde_json::{Value, json};
 use support::contract::{filled, operations, sample, sample_body};
-use support::life::{Calls, Fault, Faulty, refusing};
+use support::life::{Calls, Fault, Faulty, now_ms, refusing};
 use support::restores::Next;
 use support::*;
 
@@ -69,6 +69,12 @@ async fn the_tenant_s_policy_and_the_request_make_the_plan() {
         ),
         (
             AT_ONCE,
+            json!({"archive_after_secs": 5}),
+            StatusCode::OK,
+            ("node_local", json!(5)),
+        ),
+        (
+            AT_ONCE,
             json!({"retention": "node_local"}),
             StatusCode::OK,
             ("node_local", Value::Null),
@@ -93,6 +99,13 @@ async fn the_tenant_s_policy_and_the_request_make_the_plan() {
         assert_eq!(verb, "pause");
         assert_eq!(body["retention"], sent.0, "{policy} {request}");
         assert_eq!(body["archive_after_secs"], sent.1, "{policy} {request}");
+        // Said in either case: a node takes one that is not for the object storage.
+        let target = if policy == NEVER {
+            "none"
+        } else {
+            "object_storage"
+        };
+        assert_eq!(body["archive_target"], target, "{policy} {request}");
         let written = cell.pause_operations(&id, &["p-1"]).await.len();
         assert_eq!(written, usize::from(status == accepted));
     }
@@ -100,8 +113,55 @@ async fn the_tenant_s_policy_and_the_request_make_the_plan() {
     for request in [archived(), json!({"archive_after_secs": 5})] {
         let refused = pause(&cell, &id, "p-1", request).await;
         assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+        assert_eq!(refused.body["code"], "lifecycle_conflict");
     }
     assert!(cell.nodes[0].verbs.lock().is_empty());
+    assert!(cell.pause_operations(&id, &["p-1"]).await.is_empty());
+    let (cell, id) = cell_of(LATER).await;
+    let both = json!({"archive_after_secs": 5, "retention": "node_local"});
+    let refused = pause(&cell, &id, "p-1", both).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+    assert_eq!(refused.body["code"], "unsupported_combination");
+    assert!(cell.nodes[0].verbs.lock().is_empty());
+}
+
+/// A node pauses an idle or an expired sandbox by itself, and asks nobody then.
+#[tokio::test]
+async fn a_create_carries_when_its_node_s_own_pauses_are_archived() {
+    for (policy, target, delay) in [
+        (AT_ONCE, "object_storage", json!(0)),
+        (LATER, "object_storage", json!(600)),
+        (NEVER, "none", Value::Null),
+    ] {
+        let (cell, _) = cell_of(policy).await;
+        let request = cell.placer.requests.lock().last().unwrap().clone();
+        let workload: Value = serde_json::from_slice(&request.workload).unwrap();
+        assert_eq!(workload["archive_target"], target, "{policy}");
+        assert_eq!(workload["archive_after_secs"], delay, "{policy}");
+    }
+}
+
+/// Nothing else ends an operation whose node never archives.
+#[tokio::test]
+async fn an_archived_pause_has_an_hour_and_a_repeat_asks_the_node_again() {
+    let (cell, id) = cell_of(AT_ONCE).await;
+    let before = now_ms();
+    for _ in 0..2 {
+        let reply = pause(&cell, &id, "p-1", archived()).await;
+        assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.body);
+    }
+    let operations = cell.pause_operations(&id, &["p-1"]).await;
+    let operation = &operations[0];
+    let deadline = operation["deadline"].as_i64().unwrap() - 3_600_000;
+    assert!((before..=now_ms()).contains(&deadline), "{operation}");
+    for none in ["coordinator_plan", "artifact_stage"] {
+        assert_eq!(operation[none], Value::Null, "{none}");
+    }
+    let verbs = cell.nodes[0].verbs.lock().clone();
+    assert_eq!(verbs.len(), 2);
+    let sent = |at: usize| verbs[at].1["mutation"]["operation_id"].clone();
+    assert_eq!(sent(0), sent(1));
+    assert_eq!(sent(0), operation["operation_id"]);
 }
 
 #[tokio::test]
@@ -179,6 +239,9 @@ async fn a_final_refusal_ends_the_operation_and_no_other_does() {
         } else {
             assert_eq!(operations[0]["status"], "failed", "{code}");
             assert_eq!(operations[0]["error"]["code"], code);
+            // Its reader is the tenant: the node's own words are for the log.
+            let message = operations[0]["error"]["message"].as_str().unwrap();
+            assert!(!message.is_empty() && !message.contains("the node refuses"));
         }
         assert!(operations[0]["deadline"].as_i64().unwrap() > 0);
     }
@@ -293,6 +356,71 @@ async fn a_node_that_does_not_hold_the_sandbox_cannot_fail_its_pause() {
     let taken = fail(owner).await;
     assert_eq!(taken.status, StatusCode::NO_CONTENT, "{}", taken.body);
     assert_eq!(status().await, "failed");
+}
+
+/// The sandbox was born there, and went away.
+#[tokio::test]
+async fn a_node_that_the_sandbox_left_cannot_fail_its_pause() {
+    for runs_elsewhere in [false, true] {
+        let (cell, id) = cell_of(LATER).await;
+        let started = pause(&cell, &id, "k1", archived()).await;
+        assert_eq!(started.status, StatusCode::ACCEPTED, "{}", started.body);
+        let [home, away] = [&cell.nodes[0], &cell.nodes[1]];
+        cell.archive(home, &id, None).await;
+        if runs_elsewhere {
+            let anchor = cell.assign(&id, away, OperationId::new_create()).await;
+            away.restored(&id, &anchor);
+            cell.confirm(&id).await;
+        }
+        let body = json!({
+            "operation_id": started.body["operation_id"], "sandbox_id": id.to_string(),
+            "failure": "publication_failed", "outcome": null, "message": "m",
+        });
+        let (path, token) = ("/internal/v1/archives:fail", Some(&*home.identity_token));
+        let refused = cell.call(Method::POST, path, token, Some(body)).await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+        let operations = cell.pause_operations(&id, &["k1"]).await;
+        assert_eq!(operations[0]["status"], "accepted", "{runs_elsewhere}");
+    }
+}
+
+/// Who calls is known by its token, and what it holds by the store: a replica that started from
+/// its files, and has read no node since, can take a report as well as any other.
+#[tokio::test]
+async fn a_replica_that_has_read_no_node_yet_takes_a_node_s_report() {
+    let (cell, id) = cell_of(LATER).await;
+    let started = pause(&cell, &id, "k1", archived()).await;
+    cell.server.keep_boot_snapshot().await.unwrap();
+    cell.transport.remove(STORE);
+    let way = Faulty::new(&cell);
+    let replica = cell.replica(&way, &tenant_with(LATER)).await.router();
+    let report = |node: &FakeNode| {
+        let body = json!({
+            "operation_id": started.body["operation_id"], "sandbox_id": id.to_string(),
+            "failure": "publication_failed", "outcome": null, "message": "m",
+        });
+        let (replica, token) = (replica.clone(), node.identity_token.clone());
+        async move {
+            let path = "/internal/v1/archives:fail";
+            call_at(&replica, Method::POST, path, Some(&token), Some(body), &[]).await
+        }
+    };
+    // Nobody can say who holds the sandbox: the node is to report again.
+    let away = report(&cell.nodes[0]).await;
+    assert_eq!(away.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(away.body["retryable"], true, "{}", away.body);
+
+    cell.transport.serve(STORE, cell.store.clone());
+    let refused = report(&cell.nodes[1]).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    let taken = report(&cell.nodes[0]).await;
+    assert_eq!(taken.status, StatusCode::NO_CONTENT, "{}", taken.body);
+    let operations = cell.pause_operations(&id, &["k1"]).await;
+    assert_eq!(operations[0]["status"], "failed");
+    // A node that did not hear the answer reports it once more.
+    let again = report(&cell.nodes[0]).await;
+    assert_eq!(again.status, StatusCode::NO_CONTENT, "{}", again.body);
+    assert_eq!(cell.pause_operations(&id, &["k1"]).await, operations);
 }
 
 /// A report names the pause that it ends: one of another sandbox, a fork, or an operation that

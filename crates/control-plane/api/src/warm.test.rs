@@ -1755,6 +1755,12 @@ mod restore {
             assert_ne!(created, foreign);
             assert_eq!(fixture.placer.killed.sandboxes(), []);
         }
+        // Nor does a text that names no sandbox.
+        let fixture = stocked();
+        let taken = idle_sandbox(&fixture);
+        fixture.hands_over_a(0, taken, |r| r.sandbox_id = "a-sandbox".to_owned());
+        assert_ne!(goes_on_alone(&fixture).await, taken);
+        assert_eq!(fixture.placer.killed.sandboxes(), []);
     }
 
     #[tokio::test]

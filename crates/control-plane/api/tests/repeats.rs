@@ -51,6 +51,10 @@ async fn a_repeat_finds_its_operation_after_the_sandbox_paused_or_ended() {
                 record.execution_id = None;
             }
 
+            // Nobody asks a node about it, so it does not matter that they are away.
+            for node in &cell.nodes {
+                cell.transport.remove(&node.origin);
+            }
             let again = ask(&cell, &id, verb, body.clone(), "k").await;
             assert_eq!(again.status, StatusCode::ACCEPTED, "{case}: {}", again.body);
             assert_eq!(again.headers["idempotency-replayed"], "true", "{case}");
@@ -59,6 +63,9 @@ async fn a_repeat_finds_its_operation_after_the_sandbox_paused_or_ended() {
             }
             let wrong = ask(&cell, &id, verb, other.clone(), "k").await;
             assert_eq!(wrong.body["code"], "idempotency_conflict", "{case}");
+            for node in &cell.nodes {
+                cell.transport.serve(&node.origin, node.router());
+            }
             // A new key is a new request: it is told of the sandbox.
             let new = ask(&cell, &id, verb, body.clone(), "n").await;
             let code = if ends { "gone" } else { "lifecycle_conflict" };

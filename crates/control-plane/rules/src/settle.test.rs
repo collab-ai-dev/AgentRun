@@ -44,6 +44,12 @@ fn each_answer_has_its_action() {
         Revert,
     ];
     assert_eq!(every(YOUNG), young);
+    // The replica's clock is behind the store's: the attempt is young, and not of any great age.
+    let to_come = Attempt {
+        age_ms: -5_000,
+        ..YOUNG
+    };
+    assert_eq!(every(to_come), young);
     // Only an attempt that its target does not know grows out of the wait.
     let mut old = young;
     old[7] = Fence;

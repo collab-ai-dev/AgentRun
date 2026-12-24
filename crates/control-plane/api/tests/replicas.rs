@@ -286,3 +286,18 @@ async fn the_migrator_reads_how_long_ago_a_node_was_heard() {
     ]});
     assert_eq!(reply.body, expected);
 }
+
+#[tokio::test]
+async fn a_sandbox_that_came_back_is_not_brought_back_twice() {
+    let (cell, id) = lost().await;
+    let first = recover_at(&cell.server, &id).await;
+    assert!(first.status.is_success(), "{}", first.body);
+    is_back(&cell, &id, "once").await;
+    let anchor = cell.anchor(&id).await;
+    assert!(anchor["replica"].is_null(), "{anchor}");
+    let again = recover_at(&cell.server, &id).await;
+    assert_eq!(again.status, StatusCode::CONFLICT, "{}", again.body);
+    assert_eq!(again.body["code"], "lifecycle_conflict");
+    assert_eq!(cell.anchor(&id).await, anchor);
+    assert_eq!(cell.nodes[1].restores.sent.lock().len(), 1);
+}
