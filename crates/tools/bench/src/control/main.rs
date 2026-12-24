@@ -5,6 +5,7 @@
 //! - `store-calls`: the API server's calls of the production store over loopback, on SQLite or on
 //!   PostgreSQL.
 //! - `store-load`: the store's logic in this process, over a store that holds a cell's rows.
+//! - `registrations`: a cell's nodes that all register at once while its API servers follow them.
 //! - `view`: a replica's view of where every sandbox runs, by how many it holds.
 //! - `stock`: patterns of takes against the warm stock's rule and one that follows the arrival rate.
 //! - `metrics`: an increment of a metric, by threads.
@@ -22,6 +23,7 @@ mod error;
 mod life;
 mod load;
 mod metrics;
+mod registrations;
 mod stock;
 mod store_calls;
 mod view;
@@ -58,6 +60,9 @@ enum Command {
     StoreCalls(store_calls::Args),
     /// The control store's logic in this process, over a store that holds a cell's rows already.
     StoreLoad(load::Args),
+    /// The registry after a power cut: every node registers at once, again and again, and the API
+    /// servers follow in pages.
+    Registrations(registrations::Args),
     /// A replica's view of where every sandbox runs: its bytes and its times for one of them.
     View(view::Args),
     /// Patterns of takes against two rules that refill warm stock: misses and idle stock.
@@ -92,6 +97,13 @@ fn run(cli: &Cli) -> Result<bool> {
             let head = open("control store-load");
             let report = load::run(args)?;
             finish(cli, head, report, load::Report::text, |r| &r.unsound)
+        }
+        Command::Registrations(args) => {
+            let head = open("control registrations");
+            let report = registrations::run(args)?;
+            finish(cli, head, report, registrations::Report::text, |r| {
+                &r.unsound
+            })
         }
         Command::View(args) if args.cell => {
             let cell = view::cell(args)?;

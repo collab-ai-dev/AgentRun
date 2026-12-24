@@ -22,12 +22,12 @@ pub(crate) struct Node {
 }
 
 impl Node {
-    pub(crate) fn new(index: u8) -> Result<Self> {
-        let tag = NodeTag::parse(&format!("node000{index}")).map_err(part("naming a node"))?;
+    pub(crate) fn new(index: usize) -> Result<Self> {
+        let tag = NodeTag::parse(&format!("node{index:04}")).map_err(part("naming a node"))?;
         Ok(Node {
             key: NodeInstanceKey {
                 node_id: format!("node-{index}"),
-                instance_uid: uuid(0xe0de, u64::from(index), 0),
+                instance_uid: uuid(0xe0de, index as u64, 0),
             },
             tag,
         })

@@ -181,6 +181,28 @@ fn both_databases_take_every_call_of_the_load() {
     whole_load(&report);
 }
 
+/// The number of registrations is what was asked, and each follower holds the last of each node.
+#[test]
+fn a_follower_that_lost_a_registration_is_unsound() {
+    let sqlite = ["--backend", "sqlite"];
+    let report = sound_and_broken("registrations", &sqlite, "holds 19 of 20 nodes");
+    assert_eq!(report["registration"]["calls"], 80);
+    assert_eq!(report["metrics"].as_object().unwrap().len(), 7);
+}
+
+#[test]
+fn postgres_loses_no_registration_to_a_follower() {
+    let Some(bin) = std::env::var_os(POSTGRES_BIN) else {
+        eprintln!("not run: {POSTGRES_BIN} names no PostgreSQL");
+        return;
+    };
+    let bin = bin.to_str().unwrap();
+    let args = ["--backend", "postgres", "--postgres-bin", bin];
+    let (output, report) = checked("registrations", &args);
+    assert_eq!(output.status.code(), Some(0), "{report:#}");
+    assert_eq!(report["registration"]["calls"], 80);
+}
+
 #[test]
 fn a_view_that_lost_a_change_is_unsound() {
     let report = sound_and_broken("view", &[], "changes of a publish were Written");
