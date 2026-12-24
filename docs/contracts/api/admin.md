@@ -49,6 +49,7 @@ store from the operating system's random source, again on a collision, at most 8
 | Route | Behavior |
 |---|---|
 | `GET /internal/v1/nodes/snapshot` | A control store route: the authoritative admitted-node snapshot: every node with its registration, incarnation, facts freshness, fence reasons, drain state and capacity |
+| `DELETE /internal/v1/registry/nodes/{node_id}/incarnations/{instance_uid}` | A control store route: retire the incarnation of a host that is gone. It answers the node and how many sandboxes end, are restored and go back to their archive; where any ends, it needs `?confirm=true` ([control-plane/facts.md](../../control-plane/facts.md#retirement)) |
 | `POST /internal/v1/nodes:heard` | `{instances[1..1024]}`: how long ago this API server heard each incarnation, `silent_ms`, or null where it never did; migrator token. It is the answering server's own word, so the lost-node reap asks each one ([control-plane/workers.md](../../control-plane/workers.md#lost-node-reap)) |
 | `POST /internal/v1/evacuations`, `GET .../{node_id}`, `POST .../{node_id}:cancel` | Evacuate a node: move each sandbox that can move ([lifecycle/migration.md](../../lifecycle/migration.md#evacuation)) |
 

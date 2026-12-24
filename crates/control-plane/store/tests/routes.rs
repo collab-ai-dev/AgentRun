@@ -426,8 +426,9 @@ async fn the_admin_worker_retires_an_exact_incarnation() {
         a.instance_uid
     );
     let retired = h.delete(&path, ADMIN).await;
-    assert_eq!(retired.expect(200)["admitted"], false);
-    assert_eq!(h.delete(&path, ADMIN).await.expect(200)["admitted"], false);
+    assert_eq!(retired.expect(200)["node"]["admitted"], false);
+    let again = h.delete(&path, ADMIN).await;
+    assert_eq!(again.expect(200)["node"]["admitted"], false);
     h.delete(
         "/internal/v1/registry/nodes/node-a/incarnations/not-a-uuid",
         ADMIN,

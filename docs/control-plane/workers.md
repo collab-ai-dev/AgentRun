@@ -127,6 +127,7 @@ fails holds up no other. Inside a step the calls run side by side, and one that 
 | | [Template targets](#template-targets) | 5 s | 32 |
 | | Quota, every `quota_reconcile_interval_secs` ([control-plane/facts.md](facts.md#quota-reconciliation)) | 5 s | 4 |
 | | [Prune](#pruning) | 2 s | 1 |
+| | [Retired hosts](#retired-hosts) | 5 s | 1 |
 | | [Notices](#node-notices) | 10 s | 16 |
 | Moves | [Replica restores](#replica-restores) | 15 s | 16 |
 | | [Handoffs](#handoff-round) | 15 s | 16 |
@@ -190,6 +191,14 @@ mirrored deadlines showed past its start; revert a failed attempt; fence one tha
 A target is lost when the registry withdrew it, when this round's probe found it unreachable, or when it is silent to this worker: its stream went stale and a question
 stayed unanswered, or it has no stream here and left three questions in a row over 10 s unanswered. A lost target to whose run the [directory](anchors.md#the-directory) already led callers is waited for: what the run did since is only there. Where so many nodes are silent that the reap would stop (criterion 4),
 the worker itself is taken for cut off and passes nobody over for silence. Confirm and revert are exact compare-and-sets on owner, tenancy and operation.
+
+### Retired hosts
+
+An operator who [retires an incarnation](facts.md#retirement) says that its host is gone. The store lists the retired incarnations at which an anchor may still be active; the round reads that list every
+30 s and has each settled, a page of 64 anchors in one transaction and 4 pages a round. The store ends the sandboxes that nothing is left of (tombstone `host_lost`). It checks, in that transaction, the tenure and that the
+incarnation was retired, not only replaced. A sandbox with a replica that can be restored, or with a restore there that was not confirmed, waits for the step that restores or reverts it, and
+its incarnation is asked for again every 60 s. Once no anchor is active there the store takes it from the list, so a new holder goes on where the last one stopped. A sandbox that ends owes the release of its copies to
+nodes that still have an admitted incarnation, and to no other.
 
 ### Node notices
 

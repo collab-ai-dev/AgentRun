@@ -26,8 +26,8 @@ use agentrun_cp_derived::{Entry, Hint, HintState, Owner, Version, Warm};
 use agentrun_error::PublicCode;
 use agentrun_identity::{SandboxId, TenantId};
 use agentrun_internal_api::models::{
-    ActiveAnchor, ArchivedAnchor, InternalErrorCode, NodeSandboxLifecycle, NodeSandboxRecord,
-    SandboxAnchor,
+    ActiveAnchor, ArchivedAnchor, DeletedReason, InternalErrorCode, NodeSandboxLifecycle,
+    NodeSandboxRecord, SandboxAnchor,
 };
 use agentrun_internal_api::path::InternalPath;
 use agentrun_singleflight::FlightGroup;
@@ -105,6 +105,8 @@ pub enum Unresolved {
     NotFound,
     /// A tombstone, or the ended row of the node that ended the run.
     Gone,
+    /// The tombstone of a sandbox that ended with its host.
+    HostLost,
     /// Nobody can say now where it is, or its owner does not answer.
     OwnerUnavailable(Doubt),
 }
@@ -115,6 +117,10 @@ impl Unresolved {
         match self {
             Unresolved::NotFound => ApiError::refused(PublicCode::NotFound, "no such sandbox"),
             Unresolved::Gone => ApiError::refused(PublicCode::Gone, "the sandbox ended"),
+            Unresolved::HostLost => ApiError::refused(
+                PublicCode::Gone,
+                "the sandbox ended: the machine that ran it was lost",
+            ),
             Unresolved::OwnerUnavailable(doubt) => {
                 tracing::info!(reason = ?doubt, "the owner is unavailable");
                 API_METRICS.owner_unavailable_total.with(*doubt).inc();
@@ -596,7 +602,10 @@ impl OwnerResolution {
         tried: Option<Tried>,
     ) -> std::result::Result<Resolved, Unresolved> {
         match anchor {
-            SandboxAnchor::DeletedAnchor(_) => Err(Unresolved::Gone),
+            SandboxAnchor::DeletedAnchor(tombstone) => Err(match tombstone.reason {
+                DeletedReason::HostLost => Unresolved::HostLost,
+                DeletedReason::Killed | DeletedReason::Expired => Unresolved::Gone,
+            }),
             SandboxAnchor::ArchivedAnchor(archived) => {
                 Ok(Resolved::Archived(Arc::new(archived.clone())))
             }

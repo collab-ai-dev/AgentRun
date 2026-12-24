@@ -319,7 +319,7 @@ impl Cell {
         let node = &self.nodes[index];
         self.transport.remove(&node.origin);
         let (id, instance) = (&node.node_id, node.instance);
-        let path = format!("/internal/v1/registry/nodes/{id}/incarnations/{instance}");
+        let path = format!("/internal/v1/registry/nodes/{id}/incarnations/{instance}?confirm=true");
         store_admin(&self.store, Method::DELETE, &path, Value::Null).await;
         let registry = self.server.state().service.owner().registry();
         registry.refresh().await.unwrap();

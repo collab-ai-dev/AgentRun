@@ -146,7 +146,31 @@
    ],
    "request": null,
    "answers": {
-    "200": "NodeRecord"
+    "200": "NodeRetirement"
+   }
+  },
+  {
+   "path": "/internal/v1/registry/nodes/{node_id}/incarnations/{instance_uid}:settle",
+   "method": "POST",
+   "summary": "End the sandboxes that a retired incarnation took along, a page of its anchors at a time, under the cell's tenure",
+   "credential": [
+    "internalBearer"
+   ],
+   "request": "RetiredRunsRequest",
+   "answers": {
+    "200": "RetiredRunsSettled"
+   }
+  },
+  {
+   "path": "/internal/v1/registry/retired",
+   "method": "GET",
+   "summary": "Read the retired incarnations that may still have an active anchor",
+   "credential": [
+    "internalBearer"
+   ],
+   "request": null,
+   "answers": {
+    "200": "RetiredIncarnations"
    }
   },
   {
@@ -4036,8 +4060,10 @@
    "type": "string",
    "enum": [
     "killed",
-    "expired"
-   ]
+    "expired",
+    "host_lost"
+   ],
+   "description": "host_lost: an operator retired the incarnation that ran the sandbox, and nothing of it was left elsewhere."
   },
   "DiskAtime": {
    "type": "string",
@@ -10567,6 +10593,40 @@
     }
    }
   },
+  "NodeRetirement": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "node",
+    "ends",
+    "restores",
+    "pending"
+   ],
+   "description": "What a retirement does to the sandboxes that the store holds at the incarnation, as it was written. An archived sandbox is at no node and stays as it is.",
+   "properties": {
+    "node": {
+     "$ref": "#/$defs/NodeRecord"
+    },
+    "ends": {
+     "description": "Sandboxes that nothing is left of. The admin worker ends them.",
+     "type": "integer",
+     "format": "int64",
+     "minimum": 0
+    },
+    "restores": {
+     "description": "Sandboxes with a replica, which is restored on another node.",
+     "type": "integer",
+     "format": "int64",
+     "minimum": 0
+    },
+    "pending": {
+     "description": "Sandboxes whose restore on this incarnation had not been confirmed. It is taken back, and they are archived again.",
+     "type": "integer",
+     "format": "int64",
+     "minimum": 0
+    }
+   }
+  },
   "NodeRunFence": {
    "type": "object",
    "additionalProperties": false,
@@ -13455,6 +13515,82 @@
     },
     "replica_of": {
      "$ref": "#/$defs/NodeInstanceKey"
+    }
+   }
+  },
+  "RetiredIncarnations": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "incarnations"
+   ],
+   "properties": {
+    "incarnations": {
+     "type": "array",
+     "maxItems": 256,
+     "items": {
+      "$ref": "#/$defs/NodeInstanceKey"
+     }
+    }
+   }
+  },
+  "RetiredRunsRequest": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "cell_id",
+    "fence"
+   ],
+   "properties": {
+    "cell_id": {
+     "type": "string"
+    },
+    "fence": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 1
+    },
+    "after": {
+     "$ref": "#/$defs/SandboxId"
+    }
+   }
+  },
+  "RetiredRunsSettled": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "ended",
+    "waiting",
+    "next",
+    "settled"
+   ],
+   "properties": {
+    "ended": {
+     "description": "How many sandboxes of the page ended.",
+     "type": "integer",
+     "format": "int64",
+     "minimum": 0
+    },
+    "waiting": {
+     "description": "How many of the page wait for the restore of their replica, or for the end of a restore on this incarnation.",
+     "type": "integer",
+     "format": "int64",
+     "minimum": 0
+    },
+    "next": {
+     "description": "The `after` of the page that follows; null where this page is the last.",
+     "oneOf": [
+      {
+       "$ref": "#/$defs/SandboxId"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "settled": {
+     "description": "No anchor is active at the incarnation any more, and it is not read again.",
+     "type": "boolean"
     }
    }
   },

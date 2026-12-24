@@ -4,7 +4,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, dead_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
@@ -204,6 +204,11 @@ pub struct StoreState {
     pub pending_anchors: Vec<SandboxAnchor>,
     pub replicated: BTreeMap<agentrun_identity::Uuid, Vec<SandboxAnchor>>,
     pub replicated_reads: usize,
+    /// The retired incarnations, and what the next settles of each answer.
+    pub retired: BTreeMap<NodeIdentity, VecDeque<RetiredRunsSettled>>,
+    pub retired_reads: usize,
+    /// The settles asked for: the node, and after which sandbox.
+    pub settle_calls: Vec<(String, Option<String>)>,
     pub anchors: BTreeMap<String, SandboxAnchor>,
     pub anchor_writes: Vec<(String, AnchorCommand)>,
     /// The calls about sandboxes' anchors.
@@ -550,6 +555,33 @@ impl StoreApi for FakeStore {
             .cloned()
             .collect();
         Ok(anchor_page(anchors, limit))
+    }
+
+    async fn retired_incarnations(&self) -> CallResult<RetiredIncarnations> {
+        self.gate("retired_incarnations")?;
+        let mut s = self.state.lock();
+        s.retired_reads += 1;
+        Ok(RetiredIncarnations {
+            incarnations: s.retired.keys().map(NodeIdentity::key).collect(),
+        })
+    }
+
+    async fn settle_retired(
+        &self,
+        node: &NodeInstanceKey,
+        _cell: &str,
+        _fence: u64,
+        after: Option<&str>,
+    ) -> CallResult<RetiredRunsSettled> {
+        let mut s = self.state.lock();
+        (s.settle_calls).push((node.node_id.clone(), after.map(str::to_owned)));
+        let node = NodeIdentity::of_key(node);
+        let page = s.retired.get_mut(&node).and_then(VecDeque::pop_front);
+        let page = page.ok_or_else(|| refused(InternalErrorCode::NotFound, 404))?;
+        if page.settled {
+            s.retired.remove(&node);
+        }
+        Ok(page)
     }
 
     async fn replicated_anchors(
@@ -1689,4 +1721,16 @@ pub fn sid(tenant: &str, n: u128) -> String {
         agentrun_identity::NodeTag::parse("node0001").unwrap(),
     )
     .to_string()
+}
+
+/// Moves the clock on while this replica keeps its tenure, observing since `T0`.
+pub async fn pass_time(rig: &Rig, ms: i64) -> crate::tenure::Held {
+    rig.clock.advance(ms);
+    let now = rig.clock.now_ms();
+    {
+        let mut s = rig.store.state.lock();
+        let fence = s.tenure.as_ref().map_or(1, |t| t.1);
+        s.tenure = Some(("admin-a".to_owned(), fence, now + 15_000, T0));
+    }
+    rig.hold().await
 }

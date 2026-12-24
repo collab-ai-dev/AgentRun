@@ -38,7 +38,7 @@ async fn retire(h: &Harness, node: &NodeInstanceKey) -> Value {
         "{REGISTER}/{}/incarnations/{}",
         node.node_id, node.instance_uid
     );
-    h.delete(&path, ADMIN).await.expect(200).clone()
+    h.delete(&path, ADMIN).await.expect(200)["node"].clone()
 }
 
 #[tokio::test]

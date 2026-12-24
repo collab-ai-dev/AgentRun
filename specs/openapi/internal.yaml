@@ -210,12 +210,59 @@ paths:
           in: path
           required: true
           schema: {$ref: "#/components/schemas/InstanceUid"}
+        - name: confirm
+          in: query
+          required: false
+          description: The caller knows that sandboxes end with the incarnation. Without it a retirement that ends any is refused.
+          schema: {type: boolean, default: false}
       responses:
         "200":
           description: Success.
           content:
             application/json:
-              schema: {$ref: "#/components/schemas/NodeRecord"}
+              schema: {$ref: "#/components/schemas/NodeRetirement"}
+        default: {$ref: "#/components/responses/Error"}
+  /internal/v1/registry/nodes/{node_id}/incarnations/{instance_uid}:settle:
+    post:
+      operationId: postInternalRegistryNodesNodeIdIncarnationsInstanceUidSettle
+      summary: >-
+        End the sandboxes that a retired incarnation took along, a page of its anchors at a time,
+        under the cell's tenure
+      security:
+        - {internalBearer: []}
+      parameters:
+        - name: node_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/NodeId"}
+        - name: instance_uid
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/InstanceUid"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/RetiredRunsRequest"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/RetiredRunsSettled"}
+        default: {$ref: "#/components/responses/Error"}
+  /internal/v1/registry/retired:
+    get:
+      operationId: getInternalRegistryRetired
+      summary: Read the retired incarnations that may still have an active anchor
+      security:
+        - {internalBearer: []}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/RetiredIncarnations"}
         default: {$ref: "#/components/responses/Error"}
   /internal/v1/nodes/contacts:
     post:
@@ -4116,7 +4163,10 @@ components:
             - {type: "null"}
         expires_at: {type: integer, format: int64}
         updated_at: {type: integer, format: int64}
-    DeletedReason: {type: string, enum: [killed, expired]}
+    DeletedReason:
+      type: string
+      enum: [killed, expired, host_lost]
+      description: "host_lost: an operator retired the incarnation that ran the sandbox, and nothing of it was left elsewhere."
     DiskAtime: {type: string, enum: [noatime, relatime]}
     Disposition: {type: string, enum: [applied, not_applied, gone, indeterminate]}
     DistributionLevel: {type: string, enum: [head, hot, disk, full]}
@@ -6378,6 +6428,28 @@ components:
       required: [mutation]
       properties:
         mutation: {$ref: "#/components/schemas/NodeMutationRequest"}
+    NodeRetirement:
+      type: object
+      additionalProperties: false
+      required: [node, ends, restores, pending]
+      description: What a retirement does to the sandboxes that the store holds at the incarnation, as it was written. An archived sandbox is at no node and stays as it is.
+      properties:
+        node: {$ref: "#/components/schemas/NodeRecord"}
+        ends:
+          description: Sandboxes that nothing is left of. The admin worker ends them.
+          type: integer
+          format: int64
+          minimum: 0
+        restores:
+          description: Sandboxes with a replica, which is restored on another node.
+          type: integer
+          format: int64
+          minimum: 0
+        pending:
+          description: Sandboxes whose restore on this incarnation had not been confirmed. It is taken back, and they are archived again.
+          type: integer
+          format: int64
+          minimum: 0
     NodeRunFence:
       type: object
       additionalProperties: false
@@ -7426,6 +7498,46 @@ components:
         operation_id: {$ref: "#/components/schemas/OperationId"}
         lease_until: {type: integer, format: int64}
         replica_of: {$ref: "#/components/schemas/NodeInstanceKey"}
+    RetiredIncarnations:
+      type: object
+      additionalProperties: false
+      required: [incarnations]
+      properties:
+        incarnations:
+          type: array
+          maxItems: 256
+          items: {$ref: "#/components/schemas/NodeInstanceKey"}
+    RetiredRunsRequest:
+      type: object
+      additionalProperties: false
+      required: [cell_id, fence]
+      properties:
+        cell_id: {type: string}
+        fence: {type: integer, format: int64, minimum: 1}
+        after: {$ref: "#/components/schemas/SandboxId"}
+    RetiredRunsSettled:
+      type: object
+      additionalProperties: false
+      required: [ended, waiting, next, settled]
+      properties:
+        ended:
+          description: How many sandboxes of the page ended.
+          type: integer
+          format: int64
+          minimum: 0
+        waiting:
+          description: How many of the page wait for the restore of their replica, or for the end of a restore on this incarnation.
+          type: integer
+          format: int64
+          minimum: 0
+        next:
+          description: The `after` of the page that follows; null where this page is the last.
+          oneOf:
+            - {$ref: "#/components/schemas/SandboxId"}
+            - {type: "null"}
+        settled:
+          description: No anchor is active at the incarnation any more, and it is not read again.
+          type: boolean
     ResumeMode: {type: string, enum: [memory_restore, cold_boot]}
     RevertAnchorCommand:
       type: object

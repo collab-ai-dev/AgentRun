@@ -6,7 +6,7 @@
 //! text for every layout number ever used, so the change fails until [`LAYOUT`] moves to a new number.
 
 /// The layout number this build declares. A number is never used twice.
-pub const LAYOUT: i64 = 6;
+pub const LAYOUT: i64 = 7;
 
 /// The columns that hold the stamps of the feeds, with the rows a feed reads of each. Every one is
 /// the first of an index.
@@ -280,13 +280,18 @@ tables! {
             text("node_tag"),
             int("admitted"),
             text_null("withdrawal"),
+            // 1 while a retired incarnation may still have an active anchor.
+            int("unsettled"),
             int("last_contact_at"),
             int("updated_at"),
             int("stamp"),
             text("body"),
         ],
         key: &["node_id", "instance_uid"],
-        indexes: &[index("nodes_stamp", &["stamp"])],
+        indexes: &[
+            index("nodes_stamp", &["stamp"]),
+            partial("nodes_unsettled", &["node_id"], Partial::Equals("unsettled", 1)),
+        ],
         foreign_keys: &[],
         checks: &[],
         sqlite_only: false,
@@ -372,9 +377,9 @@ tables! {
         indexes: &[
             partial("anchors_pending", &["sandbox_id"], Partial::Equals("pending", 1)),
             partial(
-                "anchors_replicated",
+                "anchors_owner",
                 &["owner_node", "owner_instance", "sandbox_id"],
-                Partial::Equals("replicated", 1),
+                Partial::NotNull("owner_node"),
             ),
             partial("anchors_tombstones", &["written_at"], Partial::NotNull("written_at")),
             index("anchors_tenant_state", &["tenant_id", "state", "sandbox_id"]),

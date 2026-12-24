@@ -576,6 +576,10 @@ async fn every_call_of_the_admin_worker_reaches_a_route_of_its_role() {
         "replicated_anchors",
         store.replicated_anchors("node-a", uid, None, 8).await,
     );
+    reached("retired_incarnations", store.retired_incarnations().await);
+    let retired = node();
+    let settled = store.settle_retired(&retired, "default", 1, Some(&sandbox));
+    reached("settle_retired", settled.await);
     reached("anchor", store.anchor(&sandbox).await);
     let delete = model(json!({
         "command": "delete", "expect": {"kind": "absent"}, "reason": "killed",

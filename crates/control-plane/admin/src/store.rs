@@ -10,13 +10,13 @@ use agentrun_internal_api::models::{
     AnchorWrite, ArchivedAnchorCounts, ArtifactReadyAnswer, ArtifactReadyRequest,
     ArtifactSealRequest, Evacuation, EvacuationPage, EvacuationProgress, ExpiredOperationPage,
     HandoffRecoveryPage, InternalArtifactRecord, InternalOperationView, NodeContactQuery,
-    NodeContactStates, NodeContacts, NodeContactsRecorded, NodeNotice, NodeNoticeBatch,
-    NodeNoticePage, NodeWatchBatch, OperationEventBatch, OperationFailureRequest, OperationKind,
-    OperationLease, OperationLeaseRequest, OperationUpdateRequest, PushedToolkits, ReapLease,
-    ReapLeaseClaim, SandboxAnchor, SandboxAnchorSnapshot, StoreDistributedTemplates,
-    StoreTemplateRecord, StoreTemplateRegistration, StoreTemplateStartupRecord, StoreToolkit,
-    StoreWarmFailureRecord, StoreWarmProfile, TenantPolicySnapshot, ToolkitReadyRequest,
-    ToolsReleases,
+    NodeContactStates, NodeContacts, NodeContactsRecorded, NodeInstanceKey, NodeNotice,
+    NodeNoticeBatch, NodeNoticePage, NodeWatchBatch, OperationEventBatch, OperationFailureRequest,
+    OperationKind, OperationLease, OperationLeaseRequest, OperationUpdateRequest, PushedToolkits,
+    ReapLease, ReapLeaseClaim, RetiredIncarnations, RetiredRunsRequest, RetiredRunsSettled,
+    SandboxAnchor, SandboxAnchorSnapshot, StoreDistributedTemplates, StoreTemplateRecord,
+    StoreTemplateRegistration, StoreTemplateStartupRecord, StoreToolkit, StoreWarmFailureRecord,
+    StoreWarmProfile, TenantPolicySnapshot, ToolkitReadyRequest, ToolsReleases,
 };
 use agentrun_internal_api::path::InternalPath;
 use agentrun_secret_file::Token;
@@ -131,6 +131,19 @@ pub trait StoreApi: Send + Sync + 'static {
         after: Option<&str>,
         limit: u32,
     ) -> impl Future<Output = CallResult<SandboxAnchorSnapshot>> + Send;
+
+    /// The retired incarnations that may still have an active anchor.
+    fn retired_incarnations(&self) -> impl Future<Output = CallResult<RetiredIncarnations>> + Send;
+
+    /// Ends the sandboxes of a page of the anchors at the retired incarnation `node` that nothing
+    /// is left of, under the fence of `cell`'s tenure.
+    fn settle_retired(
+        &self,
+        node: &NodeInstanceKey,
+        cell: &str,
+        fence: u64,
+        after: Option<&str>,
+    ) -> impl Future<Output = CallResult<RetiredRunsSettled>> + Send;
 
     /// One anchor.
     fn anchor(&self, sandbox_id: &str) -> impl Future<Output = CallResult<SandboxAnchor>> + Send;
@@ -477,6 +490,33 @@ impl StoreApi for HttpStore {
         );
         self.json("read replicated anchors", Method::GET, path, NO_BODY)
             .await
+    }
+
+    async fn retired_incarnations(&self) -> CallResult<RetiredIncarnations> {
+        let path = InternalPath::new("/internal/v1/registry/retired");
+        self.json("read the retired incarnations", Method::GET, path, NO_BODY)
+            .await
+    }
+
+    async fn settle_retired(
+        &self,
+        node: &NodeInstanceKey,
+        cell: &str,
+        fence: u64,
+        after: Option<&str>,
+    ) -> CallResult<RetiredRunsSettled> {
+        let path = InternalPath::new("/internal/v1/registry/nodes")
+            .segment(&node.node_id)
+            .segment("incarnations")
+            .segment(node.instance_uid)
+            .verb("settle");
+        let request = RetiredRunsRequest {
+            cell_id: cell.to_owned(),
+            fence,
+            after: after.map(str::to_owned),
+        };
+        let what = "settle a retired incarnation";
+        self.json(what, Method::POST, path, Some(&request)).await
     }
 
     async fn anchor(&self, sandbox_id: &str) -> CallResult<SandboxAnchor> {

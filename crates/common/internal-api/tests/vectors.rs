@@ -153,6 +153,7 @@ models! {
     NodeRestoreRequest
     NodeRestoreStatus
     NodeResumeRequest
+    NodeRetirement
     NodeRollbackRequest
     NodeRootfsCheckpointAccepted
     NodeRootfsCheckpointRequest
@@ -190,6 +191,9 @@ models! {
     ReapLeaseClaim
     ReplicaCommitAnswer
     ReplicaReleaseAnswer
+    RetiredIncarnations
+    RetiredRunsRequest
+    RetiredRunsSettled
     SandboxAnchorSnapshot
     SandboxDiagnostics
     SandboxSentryDumps

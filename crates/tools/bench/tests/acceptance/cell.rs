@@ -1106,7 +1106,7 @@ impl Cell {
     /// positive evidence that its host is lost.
     pub fn retire(&self, index: usize) -> Result<(), String> {
         let path = format!(
-            "/internal/v1/registry/nodes/{}/incarnations/{}",
+            "/internal/v1/registry/nodes/{}/incarnations/{}?confirm=true",
             node_name(index),
             instance_of(index)
         );

@@ -69,6 +69,12 @@ struct WatchQuery {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RetirementQuery {
+    confirm: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReplicatedQuery {
     node_id: String,
     instance_uid: String,
@@ -310,10 +316,23 @@ pub(super) fn post_registry_node(c: &Call<'_>) -> Result<Reply> {
 pub(super) fn delete_incarnation(c: &Call<'_>) -> Result<Reply> {
     let node_id = c.param("node_id")?;
     let instance_uid = c.param("instance_uid")?;
-    let reply = c.write(|tx| nodes::retire(tx, node_id, instance_uid))?;
+    let q: RetirementQuery = c.query()?;
+    let confirms = q.confirm.unwrap_or(false);
+    let reply = c.write(|tx| nodes::retire_for_good(tx, node_id, instance_uid, confirms))?;
     let object = format_args!("{node_id}/{instance_uid}");
     note(c, "a node's incarnation is retired", object);
     Ok(reply)
+}
+
+pub(super) fn settle_incarnation(c: &Call<'_>) -> Result<Reply> {
+    let node_id = c.param("node_id")?;
+    let instance_uid = c.param("instance_uid")?;
+    let request: models::RetiredRunsRequest = c.body()?;
+    c.write(|tx| nodes::settle_retired(tx, node_id, instance_uid, &request))
+}
+
+pub(super) fn get_retired_incarnations(c: &Call<'_>) -> Result<Reply> {
+    c.read(nodes::unsettled)
 }
 
 pub(super) fn put_tenure(c: &Call<'_>) -> Result<Reply> {

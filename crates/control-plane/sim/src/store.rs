@@ -27,11 +27,12 @@ use agentrun_internal_api::models::{
     AnchorWrite, ArchivedAnchorCounts, ArtifactReadyAnswer, ArtifactReadyOutcome,
     ArtifactReadyRequest, ArtifactSealRequest, Evacuation, EvacuationPage, EvacuationProgress,
     ExpiredOperationPage, HandoffRecoveryPage, InternalArtifactRecord, InternalOperationView,
-    NodeContactQuery, NodeContactStates, NodeContacts, NodeContactsRecorded, NodeNotice,
-    NodeNoticeBatch, NodeNoticePage, NodeRecord, NodeRegistrySnapshot, NodeWatchBatch,
+    NodeContactQuery, NodeContactStates, NodeContacts, NodeContactsRecorded, NodeInstanceKey,
+    NodeNotice, NodeNoticeBatch, NodeNoticePage, NodeRecord, NodeRegistrySnapshot, NodeWatchBatch,
     OperationEventBatch, OperationFailureRequest, OperationKind, OperationLease,
     OperationLeaseRequest, OperationUpdateRequest, PushedToolkits, ReapLease, ReapLeaseClaim,
-    SandboxAnchor, SandboxAnchorSnapshot, StoreDistributedTemplates, StoreTemplateRecord,
+    RetiredIncarnations, RetiredRunsRequest, RetiredRunsSettled, SandboxAnchor,
+    SandboxAnchorSnapshot, StoreDistributedTemplates, StoreTemplateRecord,
     StoreTemplateStartupRecord, StoreToolkit, StoreWarmFailureRecord, StoreWarmProfile,
     StoreWarmProfileSet, TenantPolicy, TenantPolicySnapshot, TenantRecord, ToolkitReadyRequest,
     ToolsReleases,
@@ -400,6 +401,32 @@ impl StoreApi for SimStore {
         let limit = page(Some(i64::from(limit)));
         self.call("read pending anchors", Access::Read, &|tx| {
             anchors::pending(tx, after, limit)
+        })
+    }
+
+    async fn retired_incarnations(&self) -> CallResult<RetiredIncarnations> {
+        self.call(
+            "read the retired incarnations",
+            Access::Read,
+            &nodes::unsettled,
+        )
+    }
+
+    async fn settle_retired(
+        &self,
+        node: &NodeInstanceKey,
+        cell: &str,
+        fence: u64,
+        after: Option<&str>,
+    ) -> CallResult<RetiredRunsSettled> {
+        let request = RetiredRunsRequest {
+            cell_id: cell.to_owned(),
+            fence,
+            after: after.map(str::to_owned),
+        };
+        let instance = node.instance_uid.to_string();
+        self.call("settle a retired incarnation", Access::Write, &|tx| {
+            nodes::settle_retired(tx, &node.node_id, &instance, &request)
         })
     }
 

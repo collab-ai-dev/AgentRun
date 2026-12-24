@@ -120,6 +120,9 @@ An operator retires an incarnation with `DELETE /internal/v1/registry/nodes/{nod
 as a tombstone, so a late registration by that process is a conflict, and the notices owed to it are deleted. **Silence never retires a node.** Until retirement, a
 silent admitted node holds nothing and is a candidate for nothing.
 
+A retirement cannot be taken back, and one that names the wrong host ends its moved sandboxes. So it answers what it does to the sandboxes that the store holds there: how many end (`ends`), are restored from a
+replica (`restores`), or go back to their archive (`pending`). Where any ends, it is refused `409` with these numbers until the call says `?confirm=true`.
+
 Retirement is the operator's statement that the host's runs are gone, so it settles every anchor at the incarnation
 ([D-20](../decisions/register.md#deviations-from-sandbox-lab)):
 
@@ -127,9 +130,12 @@ Retirement is the operator's statement that the host's runs are gone, so it sett
 |---|---|
 | `Active` with a replica | The replica round restores it elsewhere ([workers.md](workers.md#replica-restores)) |
 | `Archived` | Unchanged; a resume places it on an admitted node |
-| `Active` with no replica and nothing pending | The admin worker's retirement round writes its tombstone, `end_reason: host_lost`, expecting the anchor it read (pages of 256, under its tenure); a read then answers `410 gone` |
-| `Active` with a pending restore at another node | Left to the settler: the pending assignment is that node's |
+| `Active` with a replica that nobody can read any more: its record is released, or every node that kept the only copy is retired | As one with no replica |
+| `Active` with no replica and nothing pending | The [retirement round](workers.md#retired-hosts) writes its tombstone, reason `host_lost`; a read then answers `410 gone` and says that the machine was lost |
+| `Active` with a restore there that was not confirmed | The [settler](workers.md#pending-resume-settler) takes it back: the sandbox is `Archived` again |
 | None (a sandbox its node never anchored) | Nothing to write: once the node leaves the view, resolution answers `404` |
+
+An incarnation that a later one of its node replaced lost its guests too, but no round ends them: the node itself says so of each once it is up again.
 
 Retire an incarnation only when its host is gone or powered off: a retired node that comes back is refused, and its runs are obsolete.
 

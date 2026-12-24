@@ -51,9 +51,9 @@ node by itself: one that comes back may still read what was condemned.
 
 1. A silent node is suspected, never declared dead; its sandboxes keep their anchors.
 
-2. Retire the incarnation: `DELETE /internal/v1/registry/nodes/{node_id}/incarnations/{instance_uid}` on the store. Retirement withdraws it: replicated sandboxes restore elsewhere in the next
-rounds; archived ones resume on demand; every other anchored sandbox of the incarnation gets its tombstone (`host_lost`) in the admin worker's
-next retirement round ([control-plane/facts.md](../control-plane/facts.md#retirement)). Retire only a host that is gone or powered off.
+2. Retire the incarnation: `DELETE /internal/v1/registry/nodes/{node_id}/incarnations/{instance_uid}` on the store. Where sandboxes end with it, the call answers `409` and says how many: check that this is the lost
+host, and ask again with `?confirm=true`. Retirement withdraws the incarnation: replicated sandboxes restore elsewhere in the next rounds; archived ones resume on demand; every other anchored sandbox there gets its tombstone
+(`host_lost`) within a minute ([control-plane/facts.md](../control-plane/facts.md#retirement)). `agentrun_admin_retired_unsettled` is 0 once nothing is left there. Retire only a host that is gone or powered off.
 
 3. Install the new host, run host setup, start the units with the same node ID: a new incarnation registers.
 

@@ -4,7 +4,7 @@
 //! | Round | Steps, in order |
 //! |---|---|
 //! | Contacts ([`contact`]) | Each node's last contact to the store, then its deadlines to the mirror |
-//! | Judgement ([`MasterRound`]) | Watch the admitted nodes; [`reap`]; [`settle`]; [`targets`]; [`quota`]; [`tombstones`]; [`notices`] |
+//! | Judgement ([`MasterRound`]) | Watch the admitted nodes; [`reap`]; [`settle`]; [`targets`]; [`quota`]; [`tombstones`]; [`retired`]; [`notices`] |
 //! | Moves ([`moves`]) | [`replicas`]; [`handoffs`]; [`evacuation`] |
 //!
 //! Each step has a time budget. One that needs more ends where it is, keeps where it stopped, and
@@ -39,6 +39,7 @@ pub mod notices;
 pub mod quota;
 pub mod reap;
 pub mod replicas;
+pub mod retired;
 pub mod settle;
 pub mod targets;
 pub mod tombstones;
@@ -59,6 +60,7 @@ mod budget {
     pub const TARGETS: Duration = Duration::from_secs(5);
     pub const QUOTA: Duration = Duration::from_secs(5);
     pub const PRUNE: Duration = Duration::from_secs(2);
+    pub const RETIRED: Duration = Duration::from_secs(5);
     pub const NOTICES: Duration = Duration::from_secs(10);
 }
 
@@ -237,6 +239,7 @@ struct Memory {
     tombstones: tombstones::PruneMemory,
     quota: quota::QuotaMemory,
     settle: settle::SettleMemory,
+    retired: retired::RetiredMemory,
     notices: notices::NoticeMemory,
 }
 
@@ -299,6 +302,9 @@ impl<P: Ports> MasterRound<P> {
         round.step(Step::Quota, budget::QUOTA, body).await?;
         let body = tombstones::run(ctx, &mut memory.tombstones, held);
         round.step(Step::Prune, budget::PRUNE, body).await?;
+        // What ends with a lost host owes notices, which go out behind it.
+        let body = retired::run(ctx, &mut memory.retired, held);
+        round.step(Step::Retired, budget::RETIRED, body).await?;
         let body = notices::run(ctx, &registry, &facts, &mut memory.notices, held);
         round.step(Step::Notices, budget::NOTICES, body).await?;
         Ok(())

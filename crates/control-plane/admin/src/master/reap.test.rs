@@ -7,7 +7,7 @@ use ahash::AHashMap;
 use super::*;
 use crate::clock::Clock;
 use crate::facts::NodeView;
-use crate::testkit::{Rig, T0, identity, node_record, view};
+use crate::testkit::{Rig, T0, identity, node_record, pass_time, view};
 
 const HOUR: i64 = 3_600_000;
 
@@ -112,18 +112,6 @@ fn only_no_anchor_or_a_confirmed_active_anchor_at_the_node_is_expected() {
     );
     let elsewhere = node_record("n2", 2, true).instance;
     assert!(expectation(Some(&anchor), &elsewhere, 1).is_none());
-}
-
-/// Moves the clock on while this replica keeps its tenure, observing since `T0`.
-async fn pass_time(rig: &Rig, ms: i64) -> crate::tenure::Held {
-    rig.clock.advance(ms);
-    let now = rig.clock.now_ms();
-    {
-        let mut s = rig.store.state.lock();
-        let fence = s.tenure.as_ref().map_or(1, |t| t.1);
-        s.tenure = Some(("admin-a".to_owned(), fence, now + 15_000, T0));
-    }
-    rig.hold().await
 }
 
 async fn silent_node(rig: &Rig) -> (Registry, crate::tenure::Held) {

@@ -4,12 +4,13 @@
 use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::{
     NodeContactQuery, NodeContactState, NodeContactStates, NodeContacts, NodeContactsRecorded,
-    NodeRecord, NodeRegistrySnapshot, NodeWatchBatch, NodeWatchEvent,
+    NodeInstanceKey, NodeRecord, NodeRegistrySnapshot, NodeRetirement, NodeWatchBatch,
+    NodeWatchEvent, RetiredIncarnations, RetiredRunsRequest, RetiredRunsSettled,
 };
 use agentrun_tls::HopOrigin;
 use ahash::AHashSet;
 
-use super::{from_json, instance_text, tenures, to_json};
+use super::{anchors, from_json, instance_text, tenures, to_json};
 use crate::backend::{Cond, Horizon, Lock, Row, Select, Tx, Value};
 use crate::error::{Refusal, Result, refuse};
 use crate::schema::Table;
@@ -28,6 +29,7 @@ fn record_of(row: &Row) -> Result<NodeRecord> {
 fn row_of(
     record: &NodeRecord,
     withdrawal: Option<&str>,
+    unsettled: bool,
     last_contact_at: i64,
     stamp: i64,
 ) -> Result<Row> {
@@ -39,6 +41,7 @@ fn row_of(
             Value::text(&record.node_tag),
             Value::from(record.admitted),
             Value::opt_text(withdrawal),
+            Value::from(unsettled),
             Value::Int(last_contact_at),
             Value::Int(record.updated_at),
             Value::Int(stamp),
@@ -158,14 +161,20 @@ pub fn register(tx: &mut dyn Tx, record: &NodeRecord) -> Result<NodeRecord> {
         other.admitted = false;
         other.updated_at = now;
         let last_contact_at = row.int("last_contact_at")?;
-        tx.update(&row_of(&other, Some(REPLACED), last_contact_at, stamp)?)?;
+        tx.update(&row_of(
+            &other,
+            Some(REPLACED),
+            false,
+            last_contact_at,
+            stamp,
+        )?)?;
     }
     stored.updated_at = now;
     let last_contact_at = held
         .map(|row| row.int("last_contact_at"))
         .transpose()?
         .map_or(now, |last| last.max(now));
-    let row = row_of(&stored, None, last_contact_at, stamp)?;
+    let row = row_of(&stored, None, false, last_contact_at, stamp)?;
     if held.is_some() {
         tx.update(&row)?;
     } else {
@@ -215,18 +224,127 @@ pub fn retire(tx: &mut dyn Tx, node_id: &str, instance_uid: &str) -> Result<Node
     record.updated_at = tx.now_ms()?;
     let stamp = tx.stamp()?;
     let last_contact_at = row.int("last_contact_at")?;
-    tx.update(&row_of(&record, Some(RETIRED), last_contact_at, stamp)?)?;
-    let of_node = Cond::Eq("node_id", Value::text(node_id));
-    let admitted = Cond::Eq("admitted", Value::Int(1));
-    let mut owed = vec![of_node.clone()];
-    if tx.count(Table::Nodes, &[of_node, admitted])? > 0 {
-        owed.push(Cond::Eq(
-            "instance_uid",
-            Value::text(instance_text(&instance)),
-        ));
-    }
-    tx.delete_where(Table::NodeNotices, &owed)?;
+    tx.update(&row_of(
+        &record,
+        Some(RETIRED),
+        true,
+        last_contact_at,
+        stamp,
+    )?)?;
+    forget_notices(tx, &record.instance)?;
     Ok(record)
+}
+
+/// Forgets the notices owed to a retired incarnation, and those owed to its node once the node has
+/// no admitted incarnation left.
+fn forget_notices(tx: &mut dyn Tx, retired: &NodeInstanceKey) -> Result<()> {
+    let mut owed = vec![Cond::Eq("node_id", Value::text(&retired.node_id))];
+    if admitted(tx, &retired.node_id)? {
+        let instance = instance_text(&retired.instance_uid);
+        owed.push(Cond::Eq("instance_uid", Value::text(instance)));
+    }
+    tx.delete_where(Table::NodeNotices, &owed).map(drop)
+}
+
+/// Retires an incarnation as [`retire`] does, for an operator who cannot take it back: where
+/// sandboxes end with it, only one who `confirms` that is obeyed. Answers what it does to them.
+pub fn retire_for_good(
+    tx: &mut dyn Tx,
+    node_id: &str,
+    instance_uid: &str,
+    confirms: bool,
+) -> Result<NodeRetirement> {
+    let instance = super::uuid_text("instance", instance_uid)?;
+    let key = [Value::text(node_id), Value::text(instance_text(&instance))];
+    let is_retired = match tx.get(Table::Nodes, &key, Lock::None)? {
+        Some(row) => row.opt_text("withdrawal")? == Some(RETIRED),
+        None => false,
+    };
+    let node = retire(tx, node_id, instance_uid)?;
+    // Counted behind the write: no replica and no archive of it commits any more.
+    let at = anchors::at_incarnation(tx, &node.instance)?;
+    if at.ends > 0 && !confirms && !is_retired {
+        return refuse(
+            Refusal::LifecycleConflict,
+            format!(
+                "{} sandboxes end with {instance_uid} of {node_id}, {} are restored from a replica \
+                 and {} go back to their archive: ask again with confirm=true",
+                at.ends, at.restores, at.pending
+            ),
+        );
+    }
+    Ok(NodeRetirement {
+        node,
+        ends: at.ends,
+        restores: at.restores,
+        pending: at.pending,
+    })
+}
+
+/// How many retired incarnations one read names.
+const UNSETTLED_PAGE: i64 = 256;
+
+/// The retired incarnations that may still have an active anchor.
+pub fn unsettled(tx: &mut dyn Tx) -> Result<RetiredIncarnations> {
+    let rows = tx.select(
+        &Select::from(Table::Nodes)
+            .when(Cond::Eq("unsettled", Value::Int(1)))
+            .asc("node_id")
+            .limit(UNSETTLED_PAGE),
+    )?;
+    let incarnations = rows.iter().map(|row| Ok(record_of(row)?.instance));
+    Ok(RetiredIncarnations {
+        incarnations: incarnations.collect::<Result<_>>()?,
+    })
+}
+
+/// Ends the sandboxes of a page of the anchors at a retired incarnation, of which nothing is left,
+/// under the cell's tenure. The incarnation is settled once no anchor is active at it.
+///
+/// Only a retirement is an operator's word that the host is gone. An incarnation that another one
+/// replaced lost its guests too, and its node says so of each itself.
+pub fn settle_retired(
+    tx: &mut dyn Tx,
+    node_id: &str,
+    instance_uid: &str,
+    request: &RetiredRunsRequest,
+) -> Result<RetiredRunsSettled> {
+    tenures::check_fence(tx, &request.cell_id, request.fence, None)?;
+    let instance = super::uuid_text("instance", instance_uid)?;
+    let key = [Value::text(node_id), Value::text(instance_text(&instance))];
+    let Some(row) = tx.get(Table::Nodes, &key, Lock::Update)? else {
+        return refuse(
+            Refusal::NotFound,
+            format!("no incarnation {instance_uid} of {node_id}"),
+        );
+    };
+    if row.opt_text("withdrawal")? != Some(RETIRED) {
+        return refuse(
+            Refusal::LifecycleConflict,
+            format!("incarnation {instance_uid} of {node_id} is not retired"),
+        );
+    }
+    let record = record_of(&row)?;
+    let page = anchors::end_lost(tx, &record.instance, request.after.as_deref())?;
+    // A page passes over what another call holds: only an empty index settles.
+    let settled = page.next.is_none() && !anchors::is_at(tx, &record.instance)?;
+    if settled && row.int("unsettled")? == 1 {
+        forget_notices(tx, &record.instance)?;
+        let (last_contact_at, stamp) = (row.int("last_contact_at")?, row.int("stamp")?);
+        tx.update(&row_of(
+            &record,
+            Some(RETIRED),
+            false,
+            last_contact_at,
+            stamp,
+        )?)?;
+    }
+    Ok(RetiredRunsSettled {
+        ended: page.ended,
+        waiting: page.waiting,
+        next: page.next,
+        settled,
+    })
 }
 
 /// Records that evidence was taken from nodes, under the reap tenure's fence, and answers the

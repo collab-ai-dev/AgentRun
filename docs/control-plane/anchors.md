@@ -17,7 +17,7 @@ node, or is archived, or is deleted. Its states:
 |---|---|
 | `Active` | The owner instance, the tenancy, the restore specification, an optional `pending` restore (attempt operation, request operation, lease, `assigned_at`, candidate history), an optional `replica` |
 | `Archived` | The ready recovery checkpoint, the node it left (`source`), and `reverted_owner` after a revert; `resume_wanted` where nobody paused the sandbox: a restore of its replica after a lost host was reverted, and is owed |
-| `Deleted` | The tombstone: tenancy, reason (`killed` or `expired`), the deleting operation, `written_at`. The admin worker drops it 3 days after its write. |
+| `Deleted` | The tombstone: tenancy, reason (`killed`, `expired` or `host_lost`), the deleting operation, `written_at`. The admin worker drops it 3 days after its write. |
 
 ## Transitions
 
@@ -61,7 +61,8 @@ of it, except its new owner, as a node notice in the same transaction.
 
 6. A Delete by the lost-node reap carries the reap tenure fence, the probe freshness (at most 5 s
 old at the transaction's read) and the node's admitted instance and contact time, all checked in
-the transaction.
+the transaction. The store itself runs the Delete of a sandbox that ended with a
+[retired host](workers.md#retired-hosts).
 
 ### Replica transitions
 

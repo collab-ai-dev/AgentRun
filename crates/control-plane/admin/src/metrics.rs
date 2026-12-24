@@ -29,6 +29,7 @@ pub enum Step {
     Targets,
     Quota,
     Prune,
+    Retired,
     Notices,
     Replicas,
     Handoffs,
@@ -247,6 +248,11 @@ pub struct AdminMetrics {
     pub probes_total: Counter<ProbeOutcome, { ProbeOutcome::CARDINALITY }>,
     /// Pending anchors confirmed, reverted or fenced by the settler.
     pub settled_total: Counter<(), 1>,
+    /// Sandboxes that ended with a host an operator retired.
+    pub host_lost_total: Counter<(), 1>,
+    /// Retired incarnations at which an anchor may still be active; 0 on a worker without the
+    /// tenure.
+    pub retired_unsettled: Gauge<(), 1>,
     /// Node notices answered.
     pub notices_total: Counter<(), 1>,
     /// Notices still owed to nodes, at the last whole look; 0 on a worker without the tenure.
@@ -298,6 +304,7 @@ impl AdminMetrics {
     /// sum over the replicas counts the holder alone.
     pub fn forget_cell(&self) {
         for gauge in [
+            &self.retired_unsettled,
             &self.open_notices,
             &self.oldest_notice_age_seconds,
             &self.pending_restores,

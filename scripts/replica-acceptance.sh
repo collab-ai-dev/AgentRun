@@ -352,7 +352,7 @@ end_recorded "${system_dirs[k]}"
 end_egress_workers "${system_dirs[k]}"
 acc_note "host loss of ${owner}: killed ${killed[*]:-nothing}"
 lost_at=$(( $(acc_now_ms) ))
-status="$(http "${CELL_STORE_URL}/internal/v1/registry/nodes/${owner}/incarnations/${uids[k]}" "${store_token}" DELETE)"
+status="$(http "${CELL_STORE_URL}/internal/v1/registry/nodes/${owner}/incarnations/${uids[k]}?confirm=true" "${store_token}" DELETE)"
 acc_expect "the lost node's incarnation is retired" 200 "${status}"
 
 deadline=$(( lost_at + 180000 ))

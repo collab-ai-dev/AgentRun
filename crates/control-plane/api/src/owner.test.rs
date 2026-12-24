@@ -376,22 +376,26 @@ async fn the_anchor_decides_after_the_tag_node() {
     let f = fixture(true);
     f.scripted
         .answer(A, "GET", &read_path(), 404, error_body("not_found"));
-    let deleted = json!({
-        "state": "deleted", "sandbox_id": ID, "tenant_id": "tenant01", "tenancy": "1",
-        "reason": "killed", "operation_id": null, "source": null, "restore_spec": null,
-        "expires_at": 0, "updated_at": 0,
-    });
-    f.scripted
-        .answer(STORE, "GET", &anchor_path(), 200, deleted);
-    assert_eq!(
-        code(
-            f.owner
-                .resolve(tenant(), sandbox(), PATIENCE)
-                .await
-                .unwrap_err()
+    for (reason, told) in [
+        ("killed", "the sandbox ended"),
+        ("expired", "the sandbox ended"),
+        (
+            "host_lost",
+            "the sandbox ended: the machine that ran it was lost",
         ),
-        PublicCode::Gone
-    );
+    ] {
+        let deleted = json!({
+            "state": "deleted", "sandbox_id": ID, "tenant_id": "tenant01", "tenancy": "1",
+            "reason": reason, "operation_id": null, "source": null, "restore_spec": null,
+            "expires_at": 0, "updated_at": 0,
+        });
+        f.scripted
+            .answer(STORE, "GET", &anchor_path(), 200, deleted);
+        let refused = f.owner.resolve(tenant(), sandbox(), PATIENCE).await;
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.to_string(), told);
+        assert_eq!(code(refused), PublicCode::Gone);
+    }
 
     let archived = json!({
         "state": "archived", "sandbox_id": ID, "tenant_id": "tenant01", "tenancy": "1",
