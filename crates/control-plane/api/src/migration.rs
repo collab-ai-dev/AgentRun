@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use agentrun_cp_placement::planner::Start;
 use agentrun_error::{OperationKind, PublicCode};
-use agentrun_identity::{OperationId, SandboxId, SemanticDigest};
+use agentrun_identity::{ArtifactId, OperationId, SandboxId, SemanticDigest};
 use agentrun_internal_api::models as internal;
 use agentrun_internal_api::path::InternalPath;
 use axum::http::Method;
@@ -999,8 +999,8 @@ pub fn terminal(status: internal::OperationStatus) -> bool {
     )
 }
 
-/// The target of the migration a round names, where the caller is its source and it has not
-/// ended.
+/// The target of the migration a round names, where the caller is its source, the round's capture
+/// is of the sandbox's tenant, and the migration has not ended.
 fn round_target(
     operation: &internal::InternalOperationView,
     caller: &internal::NodeInstanceKey,
@@ -1019,6 +1019,17 @@ fn round_target(
         return Err(ApiError::refused(
             PublicCode::Forbidden,
             "the caller is not the migration's source",
+        ));
+    }
+    let owner = ArtifactId::parse(&request.artifact_id).map(|artifact| artifact.tenant());
+    if owner.ok()
+        != SandboxId::parse(&request.sandbox_id)
+            .ok()
+            .map(|s| s.tenant())
+    {
+        return Err(ApiError::refused(
+            PublicCode::Forbidden,
+            "the round's artifact is not of the sandbox's tenant",
         ));
     }
     if terminal(operation.status) {

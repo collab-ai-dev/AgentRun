@@ -22,7 +22,8 @@ use agentrun_identity::SandboxId;
 use agentrun_internal_api::models as internal;
 use axum::http::{Method, StatusCode};
 use serde_json::{Value, json};
-use support::life::{Fault, Faulty, archive_commit};
+use support::acts::{Act, Acts};
+use support::life::{Fault, Faulty, archive_commit, now_ms};
 use support::restores::{Next, Stands};
 use support::*;
 
@@ -178,6 +179,14 @@ impl Move {
         .await
     }
 
+    /// The tenant's resume.
+    async fn resume_at(&self, replica: &Arc<ApiServer>) -> Reply {
+        let path = format!("/v1/sandboxes/{}:resume", self.sandbox);
+        let (token, key) = (Some(TENANT_TOKEN), [("idempotency-key", "r-1")]);
+        let (router, body) = (replica.router(), Some(json!({})));
+        call_at(&router, Method::POST, &path, token, body, &key).await
+    }
+
     fn runs_at(&self) -> Vec<&str> {
         let nodes = self.cell.nodes.iter();
         let running = nodes.filter(|node| {
@@ -201,7 +210,7 @@ fn commit_of(source: &FakeNode, sandbox: &SandboxId, plan: &Value) -> Value {
     let record = source.records.lock()[&sandbox.to_string()].clone();
     let mut commit = archive_commit(source, &record, sandbox, None)["commit"].clone();
     commit["operation_id"] = Value::Null;
-    commit["commit_not_after"] = json!(life::now_ms() + 100_000);
+    commit["commit_not_after"] = json!(now_ms() + 100_000);
     let artifact = &mut commit["artifact"];
     let root = artifact["object_digests"][0].clone();
     for at_origin in ["durable_locations", "copies", "object_digests"] {
@@ -253,11 +262,30 @@ async fn a_stopped_guest_waits_for_three_calls() {
     assert_eq!(moved.runs_at(), ["nodeb"]);
     // The room that the target held since before the stop is the run's.
     assert_eq!(moved.node(1).inbound.lock().len(), 0);
-    let restore = moved.node(1).restores.sent.lock()[0].clone();
+    let sent = moved.node(1).restores.sent.lock().clone();
+    assert_eq!(sent.len(), 1);
+    let restore = &sent[0];
     assert_eq!(
         restore.inbound_hold.map(|id| id.to_string()),
         Some(moved.migration.clone())
     );
+    // The move gives the sandbox no new time to live: it keeps the end that it had.
+    assert_eq!(restore.tenancy, "1");
+    assert_eq!(restore.expiry, Some(internal::RestoreExpiry::Inherited));
+    let expires_at = &moved.commit["commit"]["expires_at"];
+    assert_eq!(json!(restore.expires_at), *expires_at, "{}", moved.commit);
+    assert_lease(restore);
+
+    // There is nothing left to do.
+    let advanced = moved.advance_at(&replica).await;
+    assert_eq!(advanced.body["status"], "completed", "{}", advanced.body);
+    assert_eq!(way.take(), ["store GET operations"]);
+}
+
+/// A target of a handoff has the two minutes that the cell's settings give it.
+fn assert_lease(restore: &internal::NodeRestoreRequest) {
+    let left = restore.lease_expires_at - now_ms();
+    assert!((60_000..=120_000).contains(&left), "{left} ms");
 }
 
 #[tokio::test]
@@ -289,6 +317,8 @@ async fn whatever_goes_wrong_once_the_sandbox_moves_once() {
             assert_eq!(anchor["owner"]["node_id"], "nodeb", "{case}: {anchor}");
             assert_eq!(anchor["pending"], Value::Null, "{case}: {anchor}");
             assert_eq!(moved.node(1).inbound.lock().len(), 0, "{case}");
+            // A restore whose answer was lost is asked about, and not sent again.
+            assert_eq!(moved.node(1).restores.sent.lock().len(), 1, "{case}");
         }
     }
 }
@@ -339,6 +369,84 @@ async fn the_source_takes_its_sandbox_back_where_nobody_else_does() {
     assert_eq!(ended["error"]["reason"], "target_failed", "{ended}");
     assert_eq!(ended["outcome"], "running_on_source", "{ended}");
     assert_eq!(moved.runs_at(), ["nodea"]);
+    // It was the last that was asked, and each one was asked once.
+    for (index, tenancies) in [(1, &["1"][..]), (2, &["2", "3"]), (3, &["2", "3"])] {
+        let sent = moved.node(index).restores.sent.lock().clone();
+        assert_eq!(sent.len(), 1, "node {index}");
+        assert!(tenancies.contains(&sent[0].tenancy.as_str()), "{index}");
+        assert_lease(&sent[0]);
+    }
+    let sent = moved.node(0).restores.sent.lock().clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].tenancy, "4");
+    assert_lease(&sent[0]);
+}
+
+#[tokio::test]
+async fn a_sandbox_that_no_node_takes_stays_archived_and_resumes_later() {
+    let moved = Move::begin().await;
+    for index in 0..4 {
+        let refusal = Next::Refuse {
+            code: "capacity_unavailable",
+            on_record: true,
+        };
+        moved.node(index).restores.next.lock().push_back(refusal);
+    }
+    assert_eq!(moved.commit().await.body["outcome"], "committed");
+    // One drive goes to so many nodes; the admin worker has the next one go on.
+    let ended = eventually("the migration is given up", async || {
+        let advanced = moved.advance_at(&moved.cell.server).await;
+        (advanced.body["status"] == "failed").then_some(advanced.body)
+    })
+    .await;
+    assert_eq!(ended["error"]["reason"], "target_failed", "{ended}");
+    assert_eq!(ended["outcome"], "archived", "{ended}");
+    assert_eq!(moved.runs_at(), [""; 0]);
+    let anchor = moved.cell.anchor(&moved.sandbox).await;
+    assert_eq!(anchor["state"], "archived", "{anchor}");
+    assert_eq!(anchor["tenancy"], "4", "{anchor}");
+
+    let resumed = moved.resume_at(&moved.cell.server).await;
+    assert_eq!(resumed.status, StatusCode::OK, "{}", resumed.body);
+    assert_eq!(resumed.body["state"], "running");
+    assert_eq!(moved.runs_at().len(), 1);
+}
+
+/// A tenant's resume finds a target that the move named and did not tell yet. Only the move knows
+/// whether its restore is on the way.
+#[tokio::test(start_paused = true)]
+async fn a_resume_waits_for_the_move_it_meets_and_takes_nothing_from_it() {
+    let moved = Move::begin().await;
+    let way = Faulty::new(&moved.cell);
+    let replica = moved.replica(&way).await;
+    way.arm(1, Fault::Stopped);
+    assert!(way.drive(moved.commit_at(&replica)).await.is_none());
+    assert_eq!(way.take(), ["nodeb POST hold", "store POST handoffs"]);
+    moved.node(0).moved_away(&moved.sandbox);
+    let before = moved.cell.anchor(&moved.sandbox).await;
+    assert!(before["pending"].is_object(), "{before}");
+
+    let text = config_text(moved.cell.dir.path(), WIDE).replace(
+        "restore_fence_after_ms = 500",
+        "archived_resume_timeout_secs = 5\nrestore_fence_after_ms = 500",
+    );
+    let way = Faulty::new(&moved.cell);
+    let replica = moved.cell.replica_of(&way, &text).await;
+    way.take();
+    let waited = moved.resume_at(&replica).await;
+    assert_eq!(waited.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(waited.body["code"], "restoring", "{}", waited.body);
+    let calls = way.take();
+    let does = |call: &&String| call.contains("fence") || call.contains("PUT");
+    assert_eq!(calls.iter().find(does), None, "{calls:?}");
+    assert_eq!(moved.cell.anchor(&moved.sandbox).await, before);
+
+    let advanced = moved.advance_at(&replica).await;
+    assert_eq!(advanced.body["status"], "completed", "{}", advanced.body);
+    assert_eq!(moved.runs_at(), ["nodeb"]);
+    let sent = moved.node(1).restores.sent.lock().clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].tenancy, "1");
 }
 
 #[tokio::test]
@@ -430,8 +538,23 @@ async fn a_target_that_holds_no_closure_gets_no_sandbox() {
         .no_closure
         .lock()
         .push_back(("unsupported_combination", false));
+    let peers = Acts::over(&moved.cell);
     assert_eq!(moved.commit().await.body["outcome"], "refused");
     assert_eq!(moved.runs_at(), ["nodea"]);
+    assert_nothing_committed(&peers);
+
+    // One that may be mended is not waited for once the guest stands still for too long.
+    let mut moved = Move::begin().await;
+    moved.commit["source_ms"] = json!(5_000);
+    let target = &moved.node(1).restores;
+    target
+        .no_closure
+        .lock()
+        .push_back(("artifact_unavailable", true));
+    let peers = Acts::over(&moved.cell);
+    assert_eq!(moved.commit().await.body["outcome"], "refused");
+    assert_eq!(moved.runs_at(), ["nodea"]);
+    assert_nothing_committed(&peers);
 
     // One that a repeat may mend is told again while the guest stands still.
     let moved = Move::begin().await;
@@ -442,6 +565,31 @@ async fn a_target_that_holds_no_closure_gets_no_sandbox() {
         .push_back(("artifact_unavailable", true));
     assert_eq!(moved.commit().await.body["outcome"], "committed");
     assert_eq!(moved.ended().await["status"], "completed");
+}
+
+/// The target was told once to hold the closure, and the store heard of no commit.
+fn assert_nothing_committed(peers: &Acts) {
+    let calls = peers.take();
+    let holds = calls.iter().filter(|c| *c == "nodeb POST hold").count();
+    assert_eq!(holds, 1, "{calls:?}");
+    let commits = calls.iter().filter(|c| c.ends_with("POST handoffs"));
+    assert_eq!(commits.count(), 0, "{calls:?}");
+}
+
+/// The guest stands still meanwhile.
+#[tokio::test]
+async fn a_target_that_says_nothing_is_waited_for_until_the_commit_is_over() {
+    let mut moved = Move::begin().await;
+    moved.commit["commit"]["commit_not_after"] = json!(now_ms() + 700);
+    let peers = Acts::over(&moved.cell);
+    peers.next("nodeb POST hold", Act::Hang);
+    let began = tokio::time::Instant::now();
+    let refused = moved.commit().await;
+    let took = began.elapsed();
+    assert_eq!(refused.body["outcome"], "refused", "{}", refused.body);
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    assert_eq!(moved.runs_at(), ["nodea"]);
+    assert_nothing_committed(&peers);
 }
 
 #[tokio::test]

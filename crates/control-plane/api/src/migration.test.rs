@@ -85,7 +85,7 @@ fn round(deadline_at: u64) -> internal::HandoffRoundRequest {
     internal::HandoffRoundRequest {
         migration_id: agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(0x42)),
         sandbox_id: "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6".to_owned(),
-        artifact_id: "artifact".to_owned(),
+        artifact_id: format!("art1-t0a1b2c3-{}", "7".repeat(32)),
         round: 2,
         memory_chain: format!("sha256:{}", "ab".repeat(32)),
         deadline_at,
@@ -120,6 +120,15 @@ fn only_the_source_of_a_migration_under_way_relays_its_rounds() {
     let mut other = round(5_000);
     other.sandbox_id = "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-00000000".to_owned();
     assert!(super::round_target(&running, &source, &other).is_err());
+    // Nor is one that names what another tenant owns, or nothing at all.
+    for artifact in [
+        format!("art1-t0a1b2c4-{}", "7".repeat(32)),
+        "artifact".to_owned(),
+    ] {
+        let mut foreign = round(5_000);
+        foreign.artifact_id = artifact;
+        assert!(super::round_target(&running, &source, &foreign).is_err());
+    }
 }
 
 #[test]

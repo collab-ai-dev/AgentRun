@@ -16,6 +16,7 @@ use agentrun_cp_placement::planner::StartAnswer;
 use agentrun_identity::{OperationId, SandboxId};
 use axum::http::{Method, StatusCode};
 use serde_json::{Value, json};
+use support::acts::{Act, Acts};
 use support::life::{Ahead, Fault, Faulty};
 use support::*;
 
@@ -375,4 +376,305 @@ async fn the_end_of_a_start_reaches_a_store_that_was_away() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("{:?}", way.take());
+}
+
+/// Asks `replica` for a move whose body has `more` beside the sandbox.
+async fn ask(cell: &Cell, sandbox: &SandboxId, key: &str, more: Value) -> Reply {
+    let mut body = json!({"sandbox_id": sandbox, "target_node_id": null, "source_node_id": null});
+    let fields = more.as_object().unwrap().clone();
+    body.as_object_mut().unwrap().extend(fields);
+    let (path, token) = ("/internal/v1/migrations", Some(MIGRATOR_TOKEN));
+    let key = [("idempotency-key", key)];
+    cell.call_with(Method::POST, path, token, Some(body), &key)
+        .await
+}
+
+/// The operation of the move that `key` asks for, as the store has it.
+async fn stored(cell: &Cell, sandbox: &SandboxId, key: &str) -> Option<Value> {
+    let operation = OperationId::mutation(sandbox.tenant(), "migrations", key).uuid();
+    let path = format!("/internal/v1/operations/{operation}");
+    let (status, view) = cell.store_call(Method::GET, &path, Value::Null).await;
+    status.is_success().then_some(view)
+}
+
+/// No node was told anything of a move.
+fn assert_nobody_heard(cell: &Cell) {
+    for node in &cell.nodes {
+        let verbs: Vec<_> = node.verbs.lock().iter().map(|(v, _)| v.clone()).collect();
+        assert_eq!(verbs, [""; 0], "{}", node.node_id);
+    }
+}
+
+#[tokio::test]
+async fn a_sandbox_that_cannot_move_starts_no_migration() {
+    use agentrun_internal_api::models::NodeSandboxLifecycle::{PausedLocalReady, Resuming};
+    // From a node that does not have it.
+    let (cell, sandbox) = cell().await;
+    let elsewhere = ask(&cell, &sandbox, "one", json!({"source_node_id": "nodeb"})).await;
+    assert_eq!(elsewhere.status, StatusCode::CONFLICT);
+    assert_eq!(elsewhere.body["code"], "lifecycle_conflict");
+    // While it is on its way from one state to another.
+    let state = |state| {
+        let mut records = cell.nodes[0].records.lock();
+        records.get_mut(&sandbox.to_string()).unwrap().state = state;
+    };
+    state(Resuming);
+    let resuming = ask(&cell, &sandbox, "one", json!({})).await;
+    assert_eq!(resuming.status, StatusCode::CONFLICT, "{}", resuming.body);
+    assert_eq!(stored(&cell, &sandbox, "one").await, None);
+    assert_nobody_heard(&cell);
+
+    // A paused one moves as it is: nothing is copied while it runs.
+    state(PausedLocalReady);
+    let paused = ask(&cell, &sandbox, "one", json!({})).await;
+    assert_eq!(paused.status, StatusCode::ACCEPTED, "{}", paused.body);
+    is_sent(&cell.nodes[0], 1, "a paused sandbox moves").await;
+    assert_eq!(plan_at(&cell.nodes[0])["mode"], json!({"kind": "paused"}));
+
+    // One that no node has.
+    let gone = cell.nodes[0].attempt(sandbox.tenant(), OperationId::new_create());
+    let unknown = ask(&cell, &gone, "two", json!({})).await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", unknown.body);
+    assert_eq!(stored(&cell, &gone, "two").await, None);
+}
+
+/// The plan of the handoff that `node` was sent.
+fn plan_at(node: &FakeNode) -> Value {
+    let verbs = node.verbs.lock();
+    let mut pauses = verbs.iter().filter(|(verb, _)| verb == "pause");
+    pauses.next().unwrap().1["handoff"].clone()
+}
+
+#[tokio::test]
+async fn the_source_is_sent_the_rounds_that_the_settings_give_and_the_request_s_word_on_time() {
+    for (asked, on_timeout) in [
+        (json!({}), "abort"),
+        (json!({"on_timeout": "force_complete"}), "force_complete"),
+    ] {
+        let (cell, sandbox) = cell().await;
+        let started = ask(&cell, &sandbox, "one", asked).await;
+        assert_eq!(started.status, StatusCode::ACCEPTED, "{}", started.body);
+        let source = &cell.nodes[0];
+        is_sent(source, 1, "the source hears of it").await;
+        let plan = plan_at(source);
+        assert_eq!(plan["target"]["node_id"], "nodeb");
+        assert_eq!(
+            plan["mode"],
+            json!({
+                "kind": "running", "stop_timeout_secs": 120,
+                "rounds": {
+                    "max_rounds": 8, "residual_mib": 32, "residual_ms": 200,
+                    "budget_secs": 30, "on_timeout": on_timeout,
+                },
+            })
+        );
+    }
+}
+
+/// The room is kept as long as the move may take, and somewhat longer.
+#[tokio::test]
+async fn the_target_holds_room_before_the_source_stops_its_guest() {
+    let (cell, sandbox) = cell().await;
+    let peers = Acts::over(&cell);
+    migrate(&cell, &sandbox, "one", None).await;
+    is_sent(&cell.nodes[0], 1, "the source hears of it").await;
+    let calls = peers.take();
+    let at = |call: &str| calls.iter().position(|c| c == call);
+    let hold = at("nodeb POST hold-inbound").unwrap();
+    assert!(hold < at("nodea POST pause").unwrap(), "{calls:?}");
+    assert_eq!(at("nodeb POST release-inbound"), None, "{calls:?}");
+    let verbs = cell.nodes[1].verbs.lock().clone();
+    assert_eq!(verbs[0].1["ceiling_secs"], 780, "{verbs:?}");
+
+    // One that has none after all: the guest is not stopped for nothing.
+    let (cell, sandbox) = self::cell().await;
+    let peers = Acts::over(&cell);
+    let full = Act::Refuse(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "capacity_unavailable",
+        true,
+    );
+    peers.next("nodeb POST hold-inbound", full);
+    let started = migrate(&cell, &sandbox, "one", None).await;
+    let ended = ended(&cell, &started).await;
+    assert_eq!(ended["error"]["reason"], "no_target", "{ended}");
+    assert_eq!(ended["outcome"], "running_on_source", "{ended}");
+    assert_eq!(handoffs_at(&cell.nodes[0]).len(), 0);
+}
+
+/// The migration once it has ended, for at most 5 s.
+async fn ended(cell: &Cell, migration: &Value) -> Value {
+    for _ in 0..500 {
+        let status = status_of(cell, migration).await;
+        if status["status"] == "failed" || status["status"] == "completed" {
+            return status;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{}", status_of(cell, migration).await);
+}
+
+/// The guest's memory goes from node to node over their peer endpoints.
+#[tokio::test]
+async fn a_sandbox_moves_only_between_nodes_that_reach_each_other() {
+    for without in [0, 1] {
+        let (cell, sandbox) = cell().await;
+        let node = &cell.nodes[without];
+        let mut registration = node.registration();
+        registration.as_object_mut().unwrap().remove("peer");
+        let path = "/internal/v1/nodes/register";
+        let token = Some(node.identity_token.as_str());
+        let registered = cell
+            .call(Method::POST, path, token, Some(registration))
+            .await;
+        assert_eq!(registered.status, StatusCode::OK, "{}", registered.body);
+        let registry = cell.server.state().service.owner().registry();
+        registry.refresh().await.unwrap();
+        for (key, target) in [("one", None), ("two", Some("nodeb"))] {
+            let started = migrate(&cell, &sandbox, key, target).await;
+            let ended = ended(&cell, &started).await;
+            assert_eq!(ended["error"]["reason"], "no_target", "{ended}");
+            assert_eq!(ended["outcome"], "running_on_source", "{ended}");
+        }
+        assert_nobody_heard(&cell);
+    }
+}
+
+/// It is moved from where the migrator saw it, or not at all.
+#[tokio::test]
+async fn a_sandbox_that_went_elsewhere_after_the_acceptance_is_not_moved_again() {
+    let (cell, sandbox) = cell().await;
+    let way = Faulty::new(&cell);
+    let text = config_text(cell.dir.path(), MIGRATION);
+    let replica = cell.replica_of(&way, &text).await;
+    // It stops right after it accepted the move.
+    way.arm(2, Fault::Stopped);
+    let first = way.drive(async {
+        migrate_at(&replica, &sandbox, "one", None).await;
+        std::future::pending::<()>().await;
+    });
+    first.await;
+    assert!(way.take()[2].ends_with("POST operations"));
+    // Its own node archived the sandbox, and a resume had it run on the other one.
+    let [home, away] = [&cell.nodes[0], &cell.nodes[1]];
+    cell.archive(home, &sandbox, None).await;
+    let anchor = cell.assign(&sandbox, away, OperationId::new_create()).await;
+    away.restored(&sandbox, &anchor);
+    cell.confirm(&sandbox).await;
+
+    let again = migrate(&cell, &sandbox, "one", None).await;
+    let ended = ended(&cell, &again).await;
+    assert_eq!(ended["error"]["reason"], "operation_in_flight", "{ended}");
+    assert_eq!(ended["outcome"], Value::Null, "{ended}");
+    assert_eq!(handoffs_at(home).len() + handoffs_at(away).len(), 0);
+    assert!(away.runs(&sandbox));
+}
+
+#[tokio::test]
+async fn a_migration_that_is_none_is_not_found_and_an_early_advance_tells_nobody_anything() {
+    let (cell, sandbox) = cell().await;
+    // The operation of an archived pause is no migration.
+    let path = format!("/v1/sandboxes/{sandbox}:pause");
+    let body = Some(json!({"retention": "archived"}));
+    let headers = [("idempotency-key", "p")];
+    let paused = cell
+        .call_with(Method::POST, &path, Some(TENANT_TOKEN), body, &headers)
+        .await;
+    assert_eq!(paused.status, StatusCode::ACCEPTED, "{}", paused.body);
+    let other = paused.body["operation_id"].as_str().unwrap().to_owned();
+    for id in [other, "0".repeat(31) + "9"] {
+        let path = format!("/internal/v1/migrations/{id}");
+        for (method, path) in [
+            (Method::GET, path.clone()),
+            (Method::POST, format!("{path}:advance")),
+            (Method::POST, format!("{path}:abort")),
+        ] {
+            let reply = cell.call(method, &path, Some(MIGRATOR_TOKEN), None).await;
+            assert_eq!(
+                reply.status,
+                StatusCode::NOT_FOUND,
+                "{path}: {}",
+                reply.body
+            );
+        }
+    }
+
+    // The source has not committed: whatever comes next is its own.
+    let (cell, sandbox) = self::cell().await;
+    let started = migrate(&cell, &sandbox, "one", None).await;
+    assert_eq!(started["status"], "accepted", "{started}");
+    assert_eq!(started["error"], Value::Null, "{started}");
+    is_sent(&cell.nodes[0], 1, "the source hears of it").await;
+    let peers = Acts::over(&cell);
+    let id = started["migration_id"].as_str().unwrap();
+    let path = format!("/internal/v1/migrations/{id}:advance");
+    let advanced = cell
+        .call(Method::POST, &path, Some(MIGRATOR_TOKEN), None)
+        .await;
+    assert_eq!(advanced.status, StatusCode::OK, "{}", advanced.body);
+    assert_eq!(advanced.body["status"], "accepted", "{}", advanced.body);
+    let calls = peers.take();
+    assert!(
+        calls.iter().all(|c| c.starts_with("store GET")),
+        "{calls:?}"
+    );
+}
+
+/// A guest's memory is copied in rounds while it runs; the target fetches each from the source.
+#[tokio::test]
+async fn a_round_goes_to_the_target_of_the_move_and_to_nobody_else() {
+    let (cell, sandbox) = cell().await;
+    let started = migrate(&cell, &sandbox, "one", None).await;
+    is_sent(&cell.nodes[0], 1, "the source hears of it").await;
+    let chain = |byte: &str| format!("sha256:{}", byte.repeat(32));
+    let own = agentrun_identity::ArtifactId::new_v7(false, sandbox.tenant()).to_string();
+    let base = json!({"layers": 2, "image": chain("cc"), "image_size": 4_096});
+    let round = json!({
+        "migration_id": started["migration_id"], "sandbox_id": sandbox, "artifact_id": own,
+        "round": 2, "memory_chain": chain("ab"), "rootfs_chain": chain("bb"),
+        "rootfs_base": base, "deadline_at": support::life::now_ms() + 10_000,
+    });
+    let peers = Acts::over(&cell);
+    let fetched = json!({"objects": 3, "bytes": 8_192, "fetched_bytes": 4_096});
+    peers.next("nodeb POST prefetch", Act::Say(fetched.clone()));
+    let send = async |node: usize, body: &Value| {
+        let token = Some(cell.nodes[node].identity_token.as_str());
+        let path = "/internal/v1/archives:handoff-round";
+        cell.call(Method::POST, path, token, Some(body.clone()))
+            .await
+    };
+    let relayed = send(0, &round).await;
+    assert_eq!(relayed.status, StatusCode::OK, "{}", relayed.body);
+    assert_eq!(relayed.body, fetched);
+    let calls = peers.take();
+    let asked = |calls: &[String]| calls.iter().filter(|c| c.ends_with("prefetch")).count();
+    assert_eq!(asked(&calls), 1, "{calls:?}");
+
+    let other = cell.create().await;
+    let foreign = agentrun_identity::TenantId::parse("tzzzzzz9").unwrap();
+    let foreign = agentrun_identity::ArtifactId::new_v7(false, foreign).to_string();
+    let with = |field: &str, value: Value| {
+        let mut round = round.clone();
+        round[field] = value;
+        round
+    };
+    for (node, body, status) in [
+        (1, round.clone(), StatusCode::FORBIDDEN),
+        (0, with("sandbox_id", json!(other)), StatusCode::NOT_FOUND),
+        (
+            0,
+            with("artifact_id", json!(foreign)),
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let refused = send(node, &body).await;
+        assert_eq!(refused.status, status, "{}", refused.body);
+    }
+    let id = started["migration_id"].as_str().unwrap();
+    let path = format!("/internal/v1/migrations/{id}:abort");
+    cell.call(Method::POST, &path, Some(MIGRATOR_TOKEN), None)
+        .await;
+    let late = send(0, &round).await;
+    assert_eq!(late.status, StatusCode::CONFLICT, "{}", late.body);
+    assert_eq!(asked(&peers.take()), 0);
 }
