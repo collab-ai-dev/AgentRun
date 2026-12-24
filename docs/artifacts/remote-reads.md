@@ -236,7 +236,7 @@ so the background fetches no faster than the disk takes runs.
 takes none. A doubled window with no room is cut to the first window; a window ahead with no room is
 cut or not asked. Nothing waits for room.
 
-11. **The startup floor follows the origin**: every `remote.floor_interval_ms` (200) it reads the p10
+11. **The startup floor follows the origin**: every 200 ms (`FLOOR_INTERVAL`) it reads the p10
 and p50 of the busiest origin's times to a first byte, and moves the floor only where it held a
 waiting startup request back while a guest read: a cut to 50 % where the p50 is past 300 % of the
 lowest p10 within 5 s, held for 2 s; otherwise a raise by 25 %. The floor stays within
@@ -339,13 +339,13 @@ length is a refusal. At most 5 redirects; the credential is dropped on a redirec
 
 The primary never waits on these; they bound optional work only.
 
-| Limit (`remote_read.limits`) | Default |
+| Limit (not built: no key sets one) | Value |
 |---|---|
-| `max_duplicate_requests` | 32 |
-| `secondary_bytes_per_second`, `secondary_burst_bytes` | 0 (unlimited) |
-| `max_discard_tasks` | 32 |
-| `max_discard_bytes` | 256 KiB |
-| `discard_deadline_ms` | 50 |
+| Duplicate requests at once | 32 |
+| Secondary bytes per second, and their burst | Unlimited |
+| Tasks that drain a losing body, at once | 32 |
+| What one of them reads at most | 256 KiB |
+| How long one of them runs at most | 50 ms |
 
 The adaptive policy samples every 5 s, needs 32 starts, suppresses after 3 low windows, cools down for
 15 s and probes twice; it changes optional concurrency only. **Losing bytes are discarded before any
@@ -565,7 +565,7 @@ member, whatever source a request names.
 | Every source fails | The read fails as unavailable, retryable; a restore's fetch removes its staging |
 | A write meets a full disk | A cache write counts a failure and the chunk is fetched again; a fill or a restore's fetch ends with an error |
 | A cached chunk fails its CRC32C | The record is cleared and the chunk is fetched again within the read's budget |
-| A span fails its format's own check (a frame's checksum) | The span is withdrawn (flights and records), read again from **remote sources only** under a validator, one attempt at a time with a backoff of 10 to 250 ms, within the original read's budget; only validated bytes are cached. A complete local copy of the object is then compared, and renamed aside and removed if it differs; the next fill brings it back. `remote.checksum_checked_formats` (false) adds a CRC check to formats that check themselves |
+| A span fails its format's own check (a frame's checksum) | The span is withdrawn (flights and records), read again from **remote sources only** under a validator, one attempt at a time with a backoff of 10 to 250 ms, within the original read's budget; only validated bytes are cached. A complete local copy of the object is then compared, and renamed aside and removed if it differs; the next fill brings it back. A format that checks itself gets no CRC check beside its own |
 | Discovery is unavailable | Origins and unexpired hints; members expire within 125 s |
 | A member expired, or joined or started again and is not in the provider's view yet | The provider answers busy; the consumer passes it over for 100 ms. A read with that one peer to ask (a handoff's round, a hold with one holder) asks again after 50 ms, doubling to 500 ms, until its deadline |
 | A root disagrees with the admitted artifact, manifest or chain | The read fails; it is never accepted from another source |

@@ -549,6 +549,69 @@ def gate_drill_metrics():
         raise GateFailure("a script reads a metric that no code declares: " + ", ".join(bad))
 
 
+# A backticked name in a page is read as a setting when it stands under a section of a configuration
+# file, or ends in a unit.
+SETTING_SECTIONS = (
+    "node|api|tls|auth|machine|diagnostics|capacity|lifecycle|classes|warm|hydration|publication|snapshot|vmm|cpu|remote"
+    "|remote_block|remote_memory|remote_read|pool|network|mounts|artifact_storage|template|migration|replica|reclaim|store"
+    "|redis|placement|rate_limits|restore|metrics|admin|collector|e2b|tenant|local_cow"
+)
+SETTING_UNITS = "secs|seconds|second|ms|us|ns|minutes|hours|days|bytes|kib|mib|gib|percent|permille|ratio|fraction"
+SETTING_PAGES = ("artifacts", "control-plane", "guest", "inventories/settings.md", "lifecycle", "node", "operations", "security", "vmm")
+
+
+def setting_violations(pages, known):
+    """A setting on a page that no code reads: a file that sets it does not start, and an operator
+    believes in a bound that nothing keeps."""
+    name = re.compile(r"((?:[a-z][a-z0-9_]*\.)*)([a-z][a-z0-9_]*)(?:\s*=.*)?")
+    bad = []
+    for path, text in pages:
+        for i, line in enumerate(text.split("\n")):
+            for token in re.findall(r"`([^`]+)`", line):
+                m = name.fullmatch(token)
+                if not m or m.group(2) in known or m.group(2).startswith("agentrun_"):
+                    continue
+                prefix, last = m.groups()
+                setting = re.match(rf"(?:{SETTING_SECTIONS})\.", prefix) or re.search(rf"_(?:{SETTING_UNITS})$", last)
+                # A file's name has a dot too; the text says of a refused key that it is.
+                if not setting or os.path.splitext(token)[1] in SETTING_FILE_TYPES or "refused" in line:
+                    continue
+                bad.append(f"{path}:{i + 1}: {token}")
+    return bad
+
+
+SETTING_FILE_TYPES = {f".{t}" for t in "rs toml json md sh py sock service socket yaml yml slice scope target sqlite log key crt pem".split()}
+
+
+def gate_documented_settings():
+    planted = [("x.md", "`made_up_secs` (5), `node.made_up` and `node.real_ms`; `node.toml`, `other.made_up`\n")]
+    found = setting_violations(planted, {"real_ms"})
+    if len(found) != 2:
+        raise GateFailure(f"the documented settings check reads the planted page as {found}")
+    known = set()
+    listed = subprocess.run(
+        ["git", "ls-files", "crates", "deploy", "specs", "sdk"], cwd=ROOT, stdout=subprocess.PIPE, text=True, check=True
+    ).stdout.splitlines()
+    for path in listed:
+        if path.endswith((".rs", ".toml", ".yaml", ".yml", ".json", ".proto", ".env")) and not (
+            path.endswith(".test.rs") or "/tests/" in path or "/benches/" in path
+        ):
+            full = os.path.join(ROOT, path)
+            if os.path.isfile(full):
+                known.update(re.findall(r"[a-z][a-z0-9_]*", read(full)))
+    pages = []
+    for place in SETTING_PAGES:
+        full = os.path.join(ROOT, "docs", place)
+        files = [full] if os.path.isfile(full) else [os.path.join(b, f) for b, _, fs in os.walk(full) for f in sorted(fs)]
+        # The page of the metrics leaves their common prefix out; the gate of the drills knows them.
+        pages += [(os.path.relpath(f, ROOT), read(f)) for f in files if f.endswith(".md") and not f.endswith("operations/metrics.md")]
+    bad = setting_violations(pages, known)
+    if bad:
+        raise GateFailure(
+            "a page names a setting that no code reads (name the constant, or say that it is not built): " + ", ".join(bad)
+        )
+
+
 # The processes that call the store, the nodes and the API servers over their internal routes.
 PATH_CALLERS = ("agentrun-cp-api", "agentrun-cp-admin", "agentrun-cp-collector")
 
@@ -1931,6 +1994,7 @@ GATES = [
     ("code-rules", gate_code_rules),
     ("metrics-text", gate_metrics_text),
     ("drill-metrics", gate_drill_metrics),
+    ("documented-settings", gate_documented_settings),
     ("peer-paths", gate_peer_paths),
     ("launch-and-time-hints", gate_launch_and_time_hints),
     ("contract-numbers", gate_contract_numbers),

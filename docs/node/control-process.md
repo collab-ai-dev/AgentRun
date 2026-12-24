@@ -266,8 +266,8 @@ isolates no CPU, disk queue or network bandwidth, which is a qualification measu
 
 ## Health
 
-- `/livez` answers `200` while the node makes progress, and `503` when a start step, a settling
-check or the backing keeper has not moved for `node.progress_stall_secs` (300, range 60 to 3600).
+- `/livez` answers `200` while the engine runs, and `503` once it stopped. That a start step, a settling
+check or the backing keeper has not moved for 300 s turns it to `503` too is not built.
 
 - `/readyz` answers `200` only in the serving phase. Both carry the phase, the fence reasons, the
 counts of unanswered and retrying sandboxes, the current step, `traffic_degraded` and the age of

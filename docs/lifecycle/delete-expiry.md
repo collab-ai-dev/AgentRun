@@ -196,7 +196,7 @@ another VMM, or that an operation has moved on, is left as it is.
 ## An agent that stops answering
 
 A thread asks each running guest's agent for the opening exchange of a connection once per
-`agent_probe_period_secs` (60), each ask bounded by `agent_probe_check_bound_ms` (5000), with no
+`agent_probe_period_secs` (60), each ask bounded to 5 s (`agent_probe_check_bound`), with no
 lock held. An agent that misses `agent_probe_misses` (3) checks in a row is reported unresponsive:
 a log warning, a gauge and `agent_unresponsive_since_ms` in the sandbox's usage. An answer clears
 the report. **Nothing ends the sandbox for it**: agent silence never manufactures a terminal state.

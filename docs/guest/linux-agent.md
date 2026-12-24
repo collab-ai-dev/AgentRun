@@ -263,7 +263,7 @@ the limit; it then looks at most once per look interval.
 
 The guard chooses as the kernel does (resident pages plus the adjustment as a share of the limit), leaves PID 1 and a process with a
 negative adjustment alone, takes one at -1000 last, and passes over one that would free less than the margin. A create may turn early
-kills off (`memory_guard.early_kill`; the node's default is `lifecycle.guest_early_kill`), and the node then sends `SetMemoryGuard`
+kills off (`memory_guard.early_kill`; without it they are on), and the node then sends `SetMemoryGuard`
 once the guest is ready; off, the guard ends nothing but still rescues. The guard allocates nothing once it runs, apart from a kill's
 record; it costs 256 KiB and one thread.
 

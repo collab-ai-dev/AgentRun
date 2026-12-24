@@ -79,7 +79,7 @@ Hypervisor): it is built as `.<name>.tmp` and renamed into place, and holds the 
 | Not promised at the answer | What holds instead |
 |---|---|
 | The memory is encoded as a portable chain | The encode of a checkpoint whose memory is a Diff runs after the answer; a layered checkpoint has no encode until it is published. A resume, a restore from the artifact and a publication wait for a pending encode. A failed encode keeps the sandbox paused with its reason; a kill ends it. |
-| The VMM has exited | The launch is released when it has. The CPU and memory the paused row gives up stay charged to the VMM until then. A resume waits up to `resume_release_wait_ms` (5000) for the release, and the two releases end that wait differently: a **launch** still held after it lets the resume go on, planned against the capacity that is free (the VMM holds its capacity until it exits; a counter records each such timeout); a **network** release that failed or still runs after it refuses the resume as `network_unavailable`, retryable, while a worker retries the release with a doubling wait. A kill and an archive wait for the network release the same way. |
+| The VMM has exited | The launch is released when it has. The CPU and memory the paused row gives up stay charged to the VMM until then. A resume waits up to 5 s (`resume_release_wait`) for the release, and the two releases end that wait differently: a **launch** still held after it lets the resume go on, planned against the capacity that is free (the VMM holds its capacity until it exits; a counter records each such timeout); a **network** release that failed or still runs after it refuses the resume as `network_unavailable`, retryable, while a worker retries the release with a doubling wait. A kill and an archive wait for the network release the same way. |
 | The files are on stable storage | Nothing on a node syncs. A host reset loses a paused sandbox that no archive published. |
 | Another node can restore it | Only after a publication, which an archive starts |
 
@@ -109,7 +109,7 @@ row's archive target, and its archive delay where the guest profile admits an ar
 `filesystem_only` takes a disk-only pause that runs no hook, and a kill follows where it fails.
 An idle sandbox whose hook aborts waits a whole idle timeout again.
 
-3. An own pause waits at most `own_pause_hook_wait_ms` (30,000) for the hook: the sweep makes each own pause in turn, so a hook holds every other expiry and the disk guard behind it.
+3. An own pause waits at most 30 s (`own_pause_hook_wait`) for the hook: the sweep makes each own pause in turn, so a hook holds every other expiry and the disk guard behind it.
 
 4. Idle time starts at the latest of the row's last change, its last data-plane session close and
 the control process's start. An open data-plane session excludes the sandbox from idle pause.

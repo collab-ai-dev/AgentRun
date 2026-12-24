@@ -89,7 +89,7 @@ new slot generation: every element, translation and conntrack entry of a tenancy
 generation.
 
 5. A generation's addresses, zone and port are given out again only after the sweep deleted what the
-generation left in the kernel, and its addresses only after `network.native.reuse_delay_secs` (30) more.
+generation left in the kernel, and its addresses only 30 s later still (`REUSE_DELAY`).
 
 6. A slot's TAP queue is lent to one VMM at a time, and the slot is reused only once every VMM it was lent
 to has exited.
