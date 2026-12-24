@@ -13,6 +13,7 @@ use std::sync::Arc;
 use agentrun_fact_wire::digest::{CanonicalRosterEntry, SetDigest};
 use agentrun_fact_wire::node::v1 as facts;
 use agentrun_identity::NodeTag;
+use agentrun_node::FactPlane;
 use agentrun_node_store::{
     ExpiryAction, NodeState, NodeStore, RowChange, RowObserver, SandboxEntry,
 };
@@ -304,6 +305,9 @@ impl RosterFeed {
         };
         if !reset && let Ok(delta) = state.delta(since, own, ordinals) {
             return Ok(Some(delta));
+        }
+        if !reset {
+            super::restarted(FactPlane::Facts);
         }
         state.delta(None, own, ordinals).map(Some)
     }

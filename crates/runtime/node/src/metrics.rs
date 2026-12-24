@@ -81,6 +81,16 @@ pub enum TemplateTargetState {
     Failed,
 }
 
+/// A stream of the node's facts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "plane")]
+pub enum FactPlane {
+    /// An admin worker's or an API server's fact stream.
+    Facts,
+    /// A scheduler's placement channel.
+    Placement,
+}
+
 /// How one round of a sandbox's replica ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "outcome")]
@@ -291,6 +301,9 @@ pub struct EngineMetrics {
     pub lane_wait_seconds: Histogram<14, LaneLabel, { LaneLabel::CARDINALITY }>,
     /// The rows the node holds, by state; ended rows are not counted.
     pub sandboxes: Gauge<RowState, { RowState::CARDINALITY }>,
+    /// Times a stream had given every tenant or warm key number it has and began its
+    /// dictionaries again with a full message.
+    pub stream_dictionary_restarts_total: Counter<FactPlane, { FactPlane::CARDINALITY }>,
     /// Creates the node refused, by code: placed ones, and those of its own routes.
     pub create_refusals_total: Counter<CreateRefusal, { CreateRefusal::CARDINALITY }>,
     /// The restore gate's bound.

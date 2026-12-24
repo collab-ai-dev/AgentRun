@@ -229,24 +229,28 @@ fn a_reset_binds_the_tenants_again_and_names_a_foreign_birth_tag() {
 /// a reset, and the stream goes on.
 #[test]
 fn a_stream_that_named_more_tenants_than_it_has_ordinals_is_reset_and_goes_on() {
+    // 512 sandboxes at a time, each of a tenant of its own.
+    const EACH: u64 = 512;
     let feed = feed();
     let mut view = View::new();
     view.follow(&feed);
-    let mut resets = 0;
-    for seq in 1..=3_000u64 {
-        // One sandbox at a time, each of a tenant of its own.
-        change(
-            &feed,
-            2 * seq - 1,
-            u128::from(seq),
-            Some(entry(u128::from(seq), tenant(seq), seq, 3)),
-        );
-        change(&feed, 2 * seq, u128::from(seq) - 1, None);
-        feed.advance(2 * seq);
+    let (mut resets, mut seq) = (0, 0);
+    for step in 0..300u64 {
+        for n in step * EACH..(step + 1) * EACH {
+            seq += 1;
+            let made = entry(u128::from(n), tenant(n), seq, 3);
+            change(&feed, seq, u128::from(n), Some(made));
+            if let Some(gone) = n.checked_sub(EACH) {
+                seq += 1;
+                change(&feed, seq, u128::from(gone), None);
+            }
+        }
+        feed.advance(seq);
         if let Some(agentrun_fact_wire::RosterOutcome::Reset { .. }) = view.follow(&feed) {
             resets += 1;
         }
-        assert_eq!(view.view.digest(), feed.digest().1, "after change {seq}");
+        assert_eq!(view.view.digest(), feed.digest().1, "after step {step}");
+        assert_eq!(view.view.len(), 512);
     }
     assert_eq!(resets, 2, "one for each dictionary that filled");
 }

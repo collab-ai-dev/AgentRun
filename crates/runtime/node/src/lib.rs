@@ -98,9 +98,9 @@ pub use entry::{RootHolding, RootImage, RootShape, StartupHolding};
 pub use error::{EngineError, RECOVERING_RETRY_AFTER, Result, refusal_code};
 pub use kp::{Crash, Point};
 pub use metrics::{
-    CreateRefusal, EngineMetrics, METRICS, NodePhases, OperationLabel, PHASES, PhaseLabel,
-    PolicyReadSource, ReplicaOutcome, RowState, StartupFillState, TemplateTargetState, Timeline,
-    timeline,
+    CreateRefusal, EngineMetrics, FactPlane, METRICS, NodePhases, OperationLabel, PHASES,
+    PhaseLabel, PolicyReadSource, ReplicaOutcome, RowState, StartupFillState, TemplateTargetState,
+    Timeline, timeline,
 };
 pub use placement::{
     ActorEvent, ActorSettings, OfferClaim, OfferView, PlacementActor, PlacementRoom, TicketEnd,

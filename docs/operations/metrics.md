@@ -52,6 +52,7 @@ Further control process families, gauges (g), counters (c) and histograms (h):
 | Group | Families |
 |---|---|
 | Admission | `create_refusals_total{code}` takes `capacity_unavailable`, `node_busy`, `node_fault`, `node_infeasible`, `node_draining`, `warm_ceiling`, `snapshot_not_ready`, `invalid_request`, `create_cancelled`, `request_deadline_exceeded`, `other`; `restores_waiting` counts fork children waiting in the gate |
+| Fact streams | c `stream_dictionary_restarts_total{plane}` (`facts`, `placement`): a stream had given every tenant or warm key number and began its dictionaries again |
 | Launch ledger and backings | g `launch_committed{dimension}` (non-zero dimensions only: what makes a refused create debuggable), `launch_plans`, `launch_remote_rootfs`, `launch_remote_backed`, `memory_backings`, `rootfs_backings`, `remote_up` |
 | Launch release | c `launch_release_slow_exit_total` (30 s), `launch_release_settle_timeout_total` (5 s); g `launch_release_waiting`, `launch_release_oldest_wait_seconds` |
 | Warm | g `warm_takes_in_flight_peak`, `warm_ready`, `warm_creating`, `warm_keys`; c `warm_takes_total`, `warm_take_failures_total`, `warm_stock_built_total`, `warm_probes_total`, `warm_probe_destroyed_total`, `warm_vmm_exits_total`, `warm_no_warm_total{reason}` (`no_stock`, `shape`, `source`, `held`, `network`, `ended`, `mounts`, `capacity`) |

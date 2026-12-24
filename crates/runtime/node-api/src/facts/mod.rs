@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use agentrun_fact_wire::node::v1 as facts;
 use agentrun_fact_wire::node::v1::node_facts_server::NodeFacts;
 use agentrun_fact_wire::{FACT_PLANE, FactPayload, MAX_FRAME_BYTES, compress};
-use agentrun_node::Phase;
+use agentrun_node::{FactPlane, METRICS, Phase};
 use agentrun_vmm_driver::Driver;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -294,6 +294,9 @@ async fn serve<D: Driver + 'static>(
                 .report(&state.published, full, &mut ordinals)
                 .map_err(|error| status_of(&error))?;
             full = false;
+            if report.tenants_reset {
+                restarted(FactPlane::Facts);
+            }
             if !writer.send(FactPayload::state(report)).await? {
                 return Ok(());
             }
@@ -350,6 +353,11 @@ async fn serve<D: Driver + 'static>(
             () = sender.closed() => return Ok(()),
         }
     }
+}
+
+/// Counts a stream whose dictionaries began again.
+pub(crate) fn restarted(stream: FactPlane) {
+    METRICS.stream_dictionary_restarts_total.with(stream).inc();
 }
 
 /// Waits a little for the changes just committed to be published: the store hands a change to

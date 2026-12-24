@@ -8,11 +8,13 @@ use agentrun_scheduling::WarmKeyText;
 
 use crate::error::{Result, malformed};
 
-/// The tenant dictionary's capacity.
-pub const TENANT_ORDINALS: u32 = 1_024;
+/// The tenant dictionary's capacity: far above the sandboxes a host holds, so that a node of
+/// many small tenants names each of them at one time. A consumer's table grows with what it is
+/// told.
+pub const TENANT_ORDINALS: u32 = 65_536;
 
 /// The warm key dictionary's capacity.
-pub const WARM_KEY_ORDINALS: u32 = 4_096;
+pub const WARM_KEY_ORDINALS: u32 = 65_536;
 
 /// A dictionary of ordinals bound to values.
 #[derive(Clone, Debug, PartialEq, Eq)]

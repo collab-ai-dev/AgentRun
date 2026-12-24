@@ -38,8 +38,8 @@ use agentrun_launch::{
     Charge, PreAdmissionClass, Refusal, RefusalCode, RefusalPhase, RefusalSubject, SandboxDemand,
 };
 use agentrun_node::{
-    AcceptedCreate, CreateRefusal, Engine, EngineError, FenceReason, LaneKind, METRICS, OfferClaim,
-    PlacedCreate,
+    AcceptedCreate, CreateRefusal, Engine, EngineError, FactPlane, FenceReason, LaneKind, METRICS,
+    OfferClaim, PlacedCreate,
 };
 use agentrun_node_store::{NodeState, SandboxEntry};
 use agentrun_placement_wire::PLACEMENT;
@@ -1869,6 +1869,9 @@ impl ChannelWriter<'_> {
             .encoder
             .report(&state.published, full, &mut self.ordinals)
             .map_err(|error| status_of(&error))?;
+        if report.tenants_reset {
+            crate::facts::restarted(FactPlane::Placement);
+        }
         Ok(self.send(state_payload(report)?).await)
     }
 
