@@ -474,7 +474,7 @@ impl StoreApi for FakeStore {
             .take(limit as usize)
             .cloned()
             .collect();
-        Ok(SandboxAnchorSnapshot { anchors })
+        Ok(anchor_page(anchors, limit))
     }
 
     async fn replicated_anchors(
@@ -494,7 +494,7 @@ impl StoreApi for FakeStore {
             .filter(|a| after.is_none_or(|x| id_of(a).as_str() > x))
             .take(limit as usize)
             .collect();
-        Ok(SandboxAnchorSnapshot { anchors })
+        Ok(anchor_page(anchors, limit))
     }
 
     async fn anchor(&self, sandbox_id: &str) -> CallResult<SandboxAnchor> {
@@ -590,15 +590,16 @@ impl StoreApi for FakeStore {
 
     async fn notices(&self, after: u64, limit: u32) -> CallResult<NodeNoticePage> {
         let s = self.state.lock();
-        Ok(NodeNoticePage {
-            notices: s
-                .notices
-                .iter()
-                .filter(|n| n.notice_id > after && !s.forgotten.contains(&n.notice_id))
-                .take(limit as usize)
-                .cloned()
-                .collect(),
-        })
+        let notices: Vec<NodeNotice> = s
+            .notices
+            .iter()
+            .filter(|n| n.notice_id > after && !s.forgotten.contains(&n.notice_id))
+            .take(limit as usize)
+            .cloned()
+            .collect();
+        let full = notices.len() >= limit as usize;
+        let next = notices.last().filter(|_| full).map(|n| n.notice_id);
+        Ok(NodeNoticePage { notices, next })
     }
 
     async fn owe_notices(&self, batch: &NodeNoticeBatch) -> CallResult<()> {
@@ -753,6 +754,12 @@ impl StoreApi for FakeStore {
         ));
         Ok(StoreWarmProfile::default())
     }
+}
+
+fn anchor_page(anchors: Vec<SandboxAnchor>, limit: u32) -> SandboxAnchorSnapshot {
+    let full = anchors.len() >= limit as usize;
+    let next = anchors.last().filter(|_| full).map(id_of);
+    SandboxAnchorSnapshot { anchors, next }
 }
 
 pub fn id_of(a: &SandboxAnchor) -> String {

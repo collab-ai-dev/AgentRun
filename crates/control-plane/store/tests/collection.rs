@@ -815,7 +815,7 @@ async fn a_toolkit_and_a_tools_release_bind_the_copies_they_name() {
         "parent_id": null, "operation_id": op(1).to_string(),
         "toolkit": {"owner": {"uid": 0, "gid": 0}, "pushed": false}
     });
-    h.post("/internal/v1/artifacts", API, staged)
+    h.post("/internal/v1/artifacts", ADMIN, staged)
         .await
         .expect(201);
     let settle = async |copy: &str| {

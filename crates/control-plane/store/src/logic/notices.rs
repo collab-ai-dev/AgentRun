@@ -131,9 +131,10 @@ pub fn page(tx: &mut dyn Tx, after: i64, limit: i64) -> Result<NodeNoticePage> {
             .asc("notice_id")
             .limit(limit),
     )?;
-    Ok(NodeNoticePage {
-        notices: rows.iter().map(notice_of).collect::<Result<_>>()?,
-    })
+    let notices: Vec<NodeNotice> = rows.iter().map(notice_of).collect::<Result<_>>()?;
+    let full = notices.len() as i64 >= limit;
+    let next = notices.last().filter(|_| full).map(|n| n.notice_id);
+    Ok(NodeNoticePage { notices, next })
 }
 
 /// Forgets a notice a node answered. The caller names what it delivered beside the number, and a

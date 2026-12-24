@@ -6,15 +6,15 @@ use serde_json::json;
 use super::*;
 use crate::backend::sqlite::SqliteDatabase;
 use crate::backend::{Access, Database, ManualClock};
-use crate::call::run;
+use crate::{CallBounds, Store};
 
 const TENANT: &str = "tenant01";
 
-fn setup() -> Database {
-    let db = Database::Sqlite(
-        SqliteDatabase::open_in_memory(Arc::new(ManualClock::new(1_000))).unwrap(),
-    );
-    run(&db, Access::Write, &|tx| {
+fn setup() -> Store {
+    let clock = Arc::new(ManualClock::new(1_000));
+    let db = Database::Sqlite(SqliteDatabase::open_in_memory(clock).unwrap());
+    let db = Store::new(db, CallBounds::default());
+    db.call_blocking(Access::Write, &|tx| {
         tx.insert(&Row::new(
             Table::Tenants,
             vec![
@@ -38,18 +38,18 @@ fn document(cidr: &str) -> NetworkPolicyDocument {
 }
 
 fn publish_as(
-    db: &Database,
+    db: &Store,
     policy: &str,
     version: &str,
     doc: &NetworkPolicyDocument,
 ) -> Result<NetworkPolicyRecord> {
-    run(db, Access::Write, &|tx| {
+    db.call_blocking(Access::Write, &|tx| {
         publish(tx, TENANT, policy, version, doc)
     })
 }
 
 fn sync_as(
-    db: &Database,
+    db: &Store,
     cursor: Option<NetworkPolicyCursor>,
     limit: u64,
     required: Vec<NetworkPolicyReference>,
@@ -60,7 +60,8 @@ fn sync_as(
         limit,
         required,
     };
-    run(db, Access::Read, &|tx| sync(tx, &request)).unwrap()
+    db.call_blocking(Access::Read, &|tx| sync(tx, &request))
+        .unwrap()
 }
 
 #[test]
@@ -94,19 +95,25 @@ fn a_version_is_immutable_and_its_content_is_retained() {
     assert_eq!(again, first, "the same content again answers the version");
     let other = publish_as(&db, "egress", "v1", &document("11.0.0.0/8")).unwrap_err();
     assert_eq!(other.refusal(), Some(Refusal::LifecycleConflict));
-    let read_back = run(&db, Access::Read, &|tx| read(tx, TENANT, "egress", "v1")).unwrap();
+    let read_back = db
+        .call_blocking(Access::Read, &|tx| read(tx, TENANT, "egress", "v1"))
+        .unwrap();
     assert_eq!(read_back, first);
-    let content = run(&db, Access::Read, &|tx| {
-        object(tx, TENANT, &first.metadata.content_digest)
-    })
-    .unwrap();
+    let content = db
+        .call_blocking(Access::Read, &|tx| {
+            object(tx, TENANT, &first.metadata.content_digest)
+        })
+        .unwrap();
     assert_eq!(content, doc);
-    let missing = run(&db, Access::Read, &|tx| read(tx, TENANT, "egress", "v9")).unwrap_err();
+    let missing = db
+        .call_blocking(Access::Read, &|tx| read(tx, TENANT, "egress", "v9"))
+        .unwrap_err();
     assert_eq!(missing.refusal(), Some(Refusal::NotFound));
-    let stranger = run(&db, Access::Write, &|tx| {
-        publish(tx, "tenant99", "egress", "v1", &doc)
-    })
-    .unwrap_err();
+    let stranger = db
+        .call_blocking(Access::Write, &|tx| {
+            publish(tx, "tenant99", "egress", "v1", &doc)
+        })
+        .unwrap_err();
     assert_eq!(stranger.refusal(), Some(Refusal::NotFound));
 }
 
@@ -114,14 +121,22 @@ fn a_version_is_immutable_and_its_content_is_retained() {
 fn retire_and_revoke_move_forward_only() {
     let db = setup();
     publish_as(&db, "egress", "v1", &document("10.0.0.0/8")).unwrap();
-    let retired = run(&db, Access::Write, &|tx| retire(tx, TENANT, "egress", "v1")).unwrap();
+    let retired = db
+        .call_blocking(Access::Write, &|tx| retire(tx, TENANT, "egress", "v1"))
+        .unwrap();
     assert_eq!(retired.metadata.state, NetworkPolicyVersionState::Retired);
     assert_eq!(retired.metadata.revision, 2);
-    let again = run(&db, Access::Write, &|tx| retire(tx, TENANT, "egress", "v1")).unwrap();
+    let again = db
+        .call_blocking(Access::Write, &|tx| retire(tx, TENANT, "egress", "v1"))
+        .unwrap();
     assert_eq!(again.metadata.revision, 2);
-    let revoked = run(&db, Access::Write, &|tx| revoke(tx, TENANT, "egress", "v1")).unwrap();
+    let revoked = db
+        .call_blocking(Access::Write, &|tx| revoke(tx, TENANT, "egress", "v1"))
+        .unwrap();
     assert_eq!(revoked.metadata.state, NetworkPolicyVersionState::Revoked);
-    let back = run(&db, Access::Write, &|tx| retire(tx, TENANT, "egress", "v1")).unwrap();
+    let back = db
+        .call_blocking(Access::Write, &|tx| retire(tx, TENANT, "egress", "v1"))
+        .unwrap();
     assert_eq!(back.metadata.state, NetworkPolicyVersionState::Revoked);
 }
 
@@ -167,7 +182,8 @@ fn a_cursor_of_another_scope_restarts_the_baseline_and_required_versions_are_ans
     let db = setup();
     publish_as(&db, "egress", "v1", &document("10.0.0.0/8")).unwrap();
     publish_as(&db, "egress", "v2", &document("11.0.0.0/8")).unwrap();
-    run(&db, Access::Write, &|tx| revoke(tx, TENANT, "egress", "v2")).unwrap();
+    db.call_blocking(Access::Write, &|tx| revoke(tx, TENANT, "egress", "v2"))
+        .unwrap();
     let cursor = NetworkPolicyCursor {
         tenant_id: TENANT.to_owned(),
         epoch: agentrun_identity::Uuid::default(),

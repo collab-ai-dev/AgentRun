@@ -70,17 +70,18 @@ impl World {
             .filter_map(|pair| pair.split_once('='))
             .collect();
         let after = query.get("after").map(|id| SandboxId::parse(id).unwrap());
-        let anchors: Vec<Value> = self
+        let limit: usize = query["limit"].parse().unwrap();
+        let (ids, anchors): (Vec<String>, Vec<Value>) = self
             .archived
             .lock()
             .iter()
             .filter(|(id, _)| id.tenant().as_str() == query["tenant_id"])
             .filter(|(id, _)| after.is_none_or(|after| **id > after))
-            .map(|(_, anchor)| anchor.clone())
-            .take(query["limit"].parse().unwrap())
-            .collect();
+            .map(|(id, anchor)| (id.to_string(), anchor.clone()))
+            .take(limit)
+            .unzip();
         self.asked.lock().push((STORE.to_owned(), anchors.len()));
-        json!({"anchors": anchors})
+        json!({"anchors": anchors, "next": ids.last().filter(|_| ids.len() == limit)})
     }
 
     fn run(&self, node: usize, id: SandboxId, tenancy: u64) {

@@ -377,8 +377,8 @@ impl Lister {
             let call = self
                 .store
                 .call::<internal::SandboxAnchorSnapshot>(Method::GET, &path, None);
-            let anchors = match timeout_at(deadline, call).await {
-                Ok(Ok((_, answer))) => answer.anchors,
+            let (anchors, next) = match timeout_at(deadline, call).await {
+                Ok(Ok((_, answer))) => (answer.anchors, answer.next),
                 failed => {
                     let why = match failed {
                         Ok(Err(error)) => error.to_string(),
@@ -392,8 +392,6 @@ impl Lister {
                 }
             };
             read = true;
-            let count = anchors.len();
-            let mut last = None;
             for anchor in anchors {
                 let internal::SandboxAnchor::ArchivedAnchor(anchor) = anchor else {
                     continue;
@@ -401,7 +399,6 @@ impl Lister {
                 let Some(id) = own_id(caller, &anchor.sandbox_id, &anchor.tenant_id) else {
                     continue;
                 };
-                last = Some(id);
                 if !page.wants(&id) {
                     return true;
                 }
@@ -415,9 +412,13 @@ impl Lister {
                     page.put(id, Found::Archived(Box::new(anchor)));
                 }
             }
-            match last {
-                Some(last) if count >= records => after = Some(last),
-                _ => return true,
+            match next.as_deref().map(SandboxId::parse) {
+                None => return true,
+                Some(Ok(next)) => after = Some(next),
+                Some(Err(_)) => {
+                    dropped("the store's next page starts after no sandbox ID");
+                    return false;
+                }
             }
         }
     }

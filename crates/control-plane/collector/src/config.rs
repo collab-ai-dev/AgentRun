@@ -80,7 +80,7 @@ impl Default for CollectionSettings {
             lease_ttl_secs: 60,
             min_object_age_secs: 86_400,
             max_candidates: 10_000,
-            call_timeout_secs: 10,
+            call_timeout_secs: 20,
             delete_concurrency: 16,
             node_concurrency: 16,
         }

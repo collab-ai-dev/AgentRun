@@ -23,7 +23,7 @@ fn tenant_row(id: &str, name: &str, at: i64) -> Row {
 
 fn write<T>(db: &SqliteDatabase, body: impl Fn(&mut dyn Tx) -> Result<T>) -> Result<T> {
     let mut out = None;
-    db.transaction(Access::Write, &mut |tx| {
+    db.transaction_by(Access::Write, None, &mut |tx| {
         out = Some(body(tx)?);
         Ok(())
     })?;
@@ -32,7 +32,7 @@ fn write<T>(db: &SqliteDatabase, body: impl Fn(&mut dyn Tx) -> Result<T>) -> Res
 
 fn read<T>(db: &SqliteDatabase, body: impl Fn(&mut dyn Tx) -> Result<T>) -> Result<T> {
     let mut out = None;
-    db.transaction(Access::Read, &mut |tx| {
+    db.transaction_by(Access::Read, None, &mut |tx| {
         out = Some(body(tx)?);
         Ok(())
     })?;
@@ -414,7 +414,7 @@ fn a_wrapped_database_runs_the_same_transactions() {
     assert_eq!(db.backend(), "sqlite");
     db.drop_idle();
     let mut seen = 0;
-    db.transaction(Access::Write, &mut |tx| {
+    db.transaction_by(Access::Write, None, &mut |tx| {
         assert_eq!(tx.access(), Access::Write);
         tx.insert(&tenant_row("aaaaaaaa", "one", 1))?;
         seen += 1;
@@ -449,4 +449,28 @@ fn every_declared_table_is_created_with_its_indexes() {
             assert_eq!(n, 1, "{}", index.name);
         }
     }
+}
+
+#[test]
+fn a_read_only_database_is_unavailable_and_a_value_of_another_type_is_a_defect() {
+    let db = SqliteDatabase::open_in_memory(clock()).unwrap();
+    db.conn
+        .lock()
+        .execute_batch("PRAGMA query_only=ON")
+        .unwrap();
+    // What a write meets once the file system went read-only after a disk error: it succeeds after
+    // the operator acted.
+    let error = write(&db, |tx| tx.insert(&tenant_row("aaaaaaaa", "a", 1))).unwrap_err();
+    assert!(matches!(error, StoreError::Unavailable { .. }), "{error:?}");
+    let conn = db.conn.lock();
+    conn.execute_batch(
+        "PRAGMA query_only=OFF; PRAGMA foreign_keys=OFF; DROP TABLE tenants;
+         CREATE TABLE tenants AS SELECT
+           'bbbbbbbb' AS tenant_id, x'ff' AS name, 1 AS created_at, 0 AS policy_stamp",
+    )
+    .unwrap();
+    drop(conn);
+    let error = write(&db, |tx| tx.select(&Select::from(Table::Tenants))).unwrap_err();
+    assert!(matches!(error, StoreError::Invariant { .. }), "{error:?}");
+    assert!(!error.reruns() && !error.retryable());
 }

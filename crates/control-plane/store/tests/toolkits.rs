@@ -56,7 +56,7 @@ async fn a_list_that_has_not_changed_answers_no_list() {
     let put = h.put("/internal/v1/toolkits/hosts", ADMIN, hosts).await;
     moved("the hosts", Some(revision(&put))).await;
     let id = template_artifact(TENANT, 1);
-    h.post("/internal/v1/artifacts", API, staging(1))
+    h.post("/internal/v1/artifacts", ADMIN, staging(1))
         .await
         .expect(201);
     let list = moved("a stage", None).await;
@@ -87,7 +87,7 @@ async fn a_list_that_has_not_changed_answers_no_list() {
 #[tokio::test]
 async fn the_list_reads_the_toolkits_it_answers_and_no_other_artifact() {
     let h = Harness::new();
-    h.post("/internal/v1/artifacts", API, staging(1))
+    h.post("/internal/v1/artifacts", ADMIN, staging(1))
         .await
         .expect(201);
     ready_startup(&h, TENANT, 9).await;

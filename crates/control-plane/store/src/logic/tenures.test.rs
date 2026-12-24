@@ -3,20 +3,21 @@ use std::sync::Arc;
 use super::*;
 use crate::backend::sqlite::SqliteDatabase;
 use crate::backend::{Access, Database, ManualClock};
-use crate::call::run;
+use crate::{CallBounds, Store};
 
-fn setup() -> (Database, Arc<ManualClock>) {
+fn setup() -> (Store, Arc<ManualClock>) {
     let clock = Arc::new(ManualClock::new(100_000));
     let db = Database::Sqlite(SqliteDatabase::open_in_memory(clock.clone()).unwrap());
-    (db, clock)
+    (Store::new(db, CallBounds::default()), clock)
 }
 
-fn claim_as(db: &Database, holder: &str, ttl: u64) -> ReapLease {
+fn claim_as(db: &Store, holder: &str, ttl: u64) -> ReapLease {
     let request = ReapLeaseClaim {
         holder: holder.to_owned(),
         lease_ttl_secs: ttl,
     };
-    run(db, Access::Write, &|tx| claim(tx, "cell", &request)).unwrap()
+    db.call_blocking(Access::Write, &|tx| claim(tx, "cell", &request))
+        .unwrap()
 }
 
 #[test]
@@ -64,30 +65,34 @@ fn another_holder_gets_no_lease_until_the_lease_passes() {
 fn a_fence_is_current_only_while_its_lease_lives() {
     let (db, clock) = setup();
     claim_as(&db, "w1", 15);
-    run(&db, Access::Write, &|tx| {
+    db.call_blocking(Access::Write, &|tx| {
         check_fence(tx, "cell", 1, Some("w1")).map(drop)
     })
     .unwrap();
-    let stale = run(&db, Access::Write, &|tx| {
-        check_fence(tx, "cell", 2, None).map(drop)
-    })
-    .unwrap_err();
+    let stale = db
+        .call_blocking(Access::Write, &|tx| {
+            check_fence(tx, "cell", 2, None).map(drop)
+        })
+        .unwrap_err();
     assert_eq!(stale.refusal(), Some(Refusal::LifecycleConflict));
-    let other = run(&db, Access::Write, &|tx| {
-        check_fence(tx, "cell", 1, Some("w2")).map(drop)
-    })
-    .unwrap_err();
+    let other = db
+        .call_blocking(Access::Write, &|tx| {
+            check_fence(tx, "cell", 1, Some("w2")).map(drop)
+        })
+        .unwrap_err();
     assert_eq!(other.refusal(), Some(Refusal::LifecycleConflict));
-    let none = run(&db, Access::Write, &|tx| {
-        check_fence(tx, "nothing", 1, None).map(drop)
-    })
-    .unwrap_err();
+    let none = db
+        .call_blocking(Access::Write, &|tx| {
+            check_fence(tx, "nothing", 1, None).map(drop)
+        })
+        .unwrap_err();
     assert_eq!(none.refusal(), Some(Refusal::LifecycleConflict));
     clock.advance(15_000);
-    let expired = run(&db, Access::Write, &|tx| {
-        check_fence(tx, "cell", 1, None).map(drop)
-    })
-    .unwrap_err();
+    let expired = db
+        .call_blocking(Access::Write, &|tx| {
+            check_fence(tx, "cell", 1, None).map(drop)
+        })
+        .unwrap_err();
     assert_eq!(expired.refusal(), Some(Refusal::LifecycleConflict));
 }
 
@@ -98,6 +103,8 @@ fn an_empty_holder_is_refused() {
         holder: String::new(),
         lease_ttl_secs: 15,
     };
-    let error = run(&db, Access::Write, &|tx| claim(tx, "cell", &request)).unwrap_err();
+    let error = db
+        .call_blocking(Access::Write, &|tx| claim(tx, "cell", &request))
+        .unwrap_err();
     assert_eq!(error.refusal(), Some(Refusal::InvalidRequest));
 }

@@ -218,13 +218,14 @@ pub enum StoreError {
 
     /// The database cannot serve the configured replicas.
     #[snafu(display(
-        "the database admits {available} connections, the store needs {needed} ({replicas} replicas of {threads} call threads)"
+        "the database admits {available} connections, the store needs {needed} ({replicas} replicas of {threads} call threads and one connection more, and {reserved} kept for others)"
     ))]
     TooFewConnections {
         available: i64,
         needed: i64,
         replicas: i64,
         threads: i64,
+        reserved: i64,
         #[snafu(implicit)]
         location: Location,
     },
@@ -243,6 +244,14 @@ pub enum StoreError {
         path: PathBuf,
         #[snafu(source)]
         error: std::io::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    /// A secret file is not one the store takes.
+    #[snafu(display("a secret file: {source}"))]
+    SecretFile {
+        source: agentrun_secret_file::Error,
         #[snafu(implicit)]
         location: Location,
     },
@@ -326,7 +335,7 @@ impl StoreError {
             | StoreError::CommitUnknown { .. }
             | StoreError::Overloaded { .. }
             | StoreError::Panicked { .. } => true,
-            StoreError::Refused { refusal, .. } => matches!(refusal, Refusal::QuotaExceeded),
+            // A refusal stands until something else changes, a limit of a tenant included.
             _ => false,
         }
     }

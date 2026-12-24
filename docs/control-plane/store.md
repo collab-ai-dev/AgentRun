@@ -37,7 +37,9 @@ transport is `tls` (checked against a CA file), `loopback-cleartext` (refused fo
 not loopback) or `trusted-proxy`.
 
 3. **Fit**: refuse a PostgreSQL database whose `max_connections` less
-`superuser_reserved_connections` is below `replicas × call_threads`.
+`superuser_reserved_connections` is below `replicas × (call_threads + 1) + reserve_connections`. The one more is
+the connection that asks whether the database answers; the reserve is what other users of the server need.
+`--replicas` is required, and counts the replicas of a rollout as well.
 
 4. **Layout**: take a transaction-level advisory lock keyed by the schema and read `store_layout`.
 
@@ -48,16 +50,34 @@ There is no migration chain. A change of a declared table or index fails a test 
 number moves; a number is never used twice.
 
 PostgreSQL connections run with a connect timeout of 2 s, `statement_timeout` 10 s, `lock_timeout` 5 s,
-`idle_in_transaction_session_timeout` three times the statement timeout (30 s), TCP keepalives (idle 10 s, interval 2 s, 3 retries) and a statement
+`idle_in_transaction_session_timeout` three times the statement timeout (30 s), on PostgreSQL 17 and later a `transaction_timeout` of 15 s,
+TCP keepalives (idle 10 s, interval 2 s, 3 retries), the application name `agentrun-store` and a statement
 cache of 1,024. Each replica opens at
 most one connection for each call thread. A call that finds the database unavailable drops every
 idle connection before it runs again.
 
 ## Calls and transactions
 
-- The router runs each call on a blocking thread, within its bounds: `store.call_threads` (16)
-run at once and `store.call_queue` (4096) wait, holding no thread. A call past both answers
-`503`, retryable, with `Retry-After`.
+- A request passes in this order, and what an earlier step refuses costs nothing of a later one: its **token and
+role** from the head alone (an unauthenticated body is never read), its **query** (a name the route does not know, a
+name given twice, or a `limit` outside 1 to 1,024 is `400`), its **body** within the bound of its route, then a call thread.
+
+| Body of | Bound |
+|---|---|
+| A record: a lease, a name, a verb's argument | 64 KiB |
+| A document: a policy, a node record, an operation, a page of names | 1 MiB |
+| A commit: a manifest and the names of its objects | 8 MiB |
+| A round of the collector | 32 MiB |
+
+- A longer body is `413`, by its stated length before it is read. The bodies a replica holds, those of
+the calls that wait included, take at most 256 MiB together: one past that is `503`, retryable. A body has 10 s to arrive.
+
+- Each call runs on one blocking thread, which decodes its request, runs its transactions and encodes its answer:
+`call_threads` (16) run at once and `call_queue` (4096) wait, holding no thread. A call past both answers
+`503`, retryable, with `Retry-After`. The metrics and the probes need no call thread.
+
+- A call has **10 s from its admission**. It sends no statement after that and answers `503`, so a caller that waits
+longer than 10 s learns the outcome. A caller that goes away does not stop its call.
 
 - Each call is **one transaction**:
 
@@ -101,7 +121,11 @@ A write takes its locks in this order, and never another:
 | `contended` | A deadlock, a serialization failure, or a key inserted first, after the reruns | `503`, retryable |
 | `timed_out` | A statement or a row wait past its bound; not run again inside the call | `503`, retryable |
 | `commit_unknown` | A write whose COMMIT was sent and not refused by a code that proves a rollback (a serialization failure, a deadlock, a broken constraint, a cancelled statement, a lock not granted). A server that stops can commit and then end the session with a code of its own | `503`, retryable, never run again inside the call: the caller's key, fence or expectation decides the retry |
+| `invariant` | A row the store cannot read as its schema says: a defect or a damaged database | `500`, not retryable |
 | `backend` | Any other database error | `500`, not retryable |
+
+The error of a database names the start of its statement, in the log only. A read-only database file and a full
+disk are `unavailable`: they end when the operator acts, not when the caller changes its request.
 
 **Exact replay** settles an unknown commit. Every store write is keyed so that a retry finds what
 the first attempt committed:
@@ -268,13 +292,20 @@ holds, a template that no profile names costs one read of the names written sinc
 
 The store API is served over one [transport](../security/isolation.md#transport-between-processes) (`--transport`, `loopback-cleartext`
 by default, which any other address refuses). Over `tls` a caller shows a certificate of the cell's CA before it can send a token. A
-probe has none, so `--health-listen` serves `/healthz` by itself on a port of its own. A cell moves from cleartext without a gap:
+probe has none, so `--health-listen` serves `/healthz` and `/readyz` by themselves on a port of its own. A cell moves from cleartext without a gap:
 the store is set to `permissive`, its callers to https URLs, and the store to `tls` once
 `agentrun_control_store_connections_total{transport="cleartext"}` stands still. On `SIGHUP` the store reads its certificate, key and CA
 again; open connections stay, and new ones take what it read.
 
-Each caller presents a token of its own; the store admits it to its role's routes and to no other.
-`/healthz` needs none. No two roles may share a token. The store has no tenant credential: the API
+`/healthz` answers while the process serves. `/readyz` answers `200` while the database answered within the last 5 s
+(the store asks it every 2 s, outside the call bounds) and `503` otherwise, so a replica that lost its database leaves the
+Service and is not restarted for it. Neither needs a token.
+
+Each caller presents a token of its own; the store admits it to its role's routes and to no other. A role is granted the
+routes its process calls, and nothing beside them. No two roles may share a token. **A role's file holds one token a line**,
+at most two while a token changes, and the store reads the files again on `SIGHUP`, all or none: add the new line, reload,
+give the caller the new token, wait until `agentrun_control_store_role_requests_total{token="first"}` of the role stands still,
+remove the old line, reload. A role without a file has no caller. The store has no tenant credential: the API
 server passes the reader's tenant, and the store applies the read rule. **A missing tenant is never
 any tenant**: a read of the API server role that names no reader, a delete that names no tenant, and a
 query parameter that the route does not know or that stands twice answer `400 invalid_request`.

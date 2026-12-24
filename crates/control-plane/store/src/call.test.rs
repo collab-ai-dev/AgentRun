@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::*;
 use crate::backend::sqlite::SqliteDatabase;
@@ -194,4 +194,54 @@ async fn reads_and_writes_run_as_one_transaction_each() {
     assert!(rows.is_some());
     assert_eq!(store.bounds().call_threads, 16);
     assert_eq!(store.database().backend(), "sqlite");
+}
+
+#[test]
+fn a_call_past_its_deadline_sends_nothing_and_runs_nothing_again() {
+    let store = store(CallBounds::default());
+    let running = |deadline| Running {
+        store: &store,
+        name: CallName::INTERNAL,
+        deadline: Some(deadline),
+    };
+    let late = running(Instant::now());
+    let error = late
+        .transaction(Access::Write, &|tx| tx.insert(&tenant("aaaaaaaa")))
+        .unwrap_err();
+    assert!(matches!(error, StoreError::TimedOut { .. }), "{error:?}");
+    // The time for a rerun is not there either.
+    let soon = running(Instant::now() + FIRST_RERUN * 3);
+    let attempts = AtomicUsize::new(0);
+    let error = soon
+        .transaction(Access::Write, &|_tx| -> Result<()> {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            ContendedSnafu { reason: "planted" }.fail()
+        })
+        .unwrap_err();
+    assert!(matches!(error, StoreError::Contended { .. }), "{error:?}");
+    assert!(attempts.load(Ordering::SeqCst) <= 2);
+    // The connection is free of the late transaction.
+    let n = store
+        .call_blocking(Access::Read, &|tx| tx.count(Table::Tenants, &[]))
+        .unwrap();
+    assert_eq!(n, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_caller_that_goes_away_leaves_its_place_when_its_call_ends() {
+    let store = store(CallBounds {
+        call_threads: 1,
+        call_queue: 0,
+    });
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let first = hold_a_thread(&store, &released).await;
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    // Its transaction still runs, so its place is still taken.
+    let refused = store.read(|_tx| Ok(3)).await.unwrap_err();
+    assert!(matches!(refused, StoreError::Overloaded { .. }));
+    released.store(true, Ordering::SeqCst);
+    while store.read(|_tx| Ok(())).await.is_err() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
 }

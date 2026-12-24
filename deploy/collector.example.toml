@@ -29,7 +29,7 @@ min_object_age_secs = 86400
 # 1 to 50000.
 max_candidates = 10000
 # Below lease_ttl_secs.
-call_timeout_secs = 10
+call_timeout_secs = 20
 # Each 1 to 1024.
 delete_concurrency = 16
 node_concurrency = 16

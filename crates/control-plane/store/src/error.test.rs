@@ -76,6 +76,7 @@ fn refusals_answer_their_codes() {
         assert_eq!(error.refusal(), Some(refusal));
         assert!(!error.reruns());
     }
-    assert!(refused(Refusal::QuotaExceeded).retryable());
+    // A tenant's limit does not move by asking again.
+    assert!(!refused(Refusal::QuotaExceeded).retryable());
     assert!(!refused(Refusal::Gone).retryable());
 }

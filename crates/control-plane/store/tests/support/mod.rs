@@ -64,6 +64,7 @@ fn database(clock: Arc<ManualClock>, bounds: &CallBounds) -> (Database, Option<t
             schema,
             call_threads: bounds.call_threads,
             replicas: 1,
+            reserve_connections: 0,
         };
         let db = off_runtime(|| PostgresDatabase::open(settings).unwrap()).with_clock(clock);
         return (Database::Postgres(Box::new(db)), None);

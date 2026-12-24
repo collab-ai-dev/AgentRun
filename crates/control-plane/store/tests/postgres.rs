@@ -7,8 +7,8 @@
 mod support;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agentrun_cp_store::backend::postgres::{PostgresDatabase, PostgresSettings, Transport};
 use agentrun_cp_store::backend::{Access, Database, Lock, Row, Tx, Value};
@@ -51,6 +51,7 @@ fn store_at(test: &str, url: String) -> (Store, String) {
         schema: schema.clone(),
         call_threads: 4,
         replicas: 1,
+        reserve_connections: 0,
     };
     let db = PostgresDatabase::open(settings).unwrap();
     let bounds = CallBounds {
@@ -92,6 +93,7 @@ fn the_layout_is_declared_once_and_held_on_reopen() {
         schema,
         call_threads: 4,
         replicas: 1,
+        reserve_connections: 0,
     });
     assert!(again.is_ok(), "{again:?}");
 }
@@ -361,4 +363,153 @@ fn a_commit_whose_answer_was_lost_is_unknown_and_its_body_runs_once() {
         let found = read(&store, |tx| operations::get(tx, &id));
         assert!(found.is_ok(), "{heard:?}: {found:?}");
     }
+}
+
+/// A way to the PostgreSQL server at `server` that is there while `up`; answers its port and what
+/// ends every connection over it.
+fn gate(server: String, up: Arc<AtomicBool>) -> (u16, Arc<Mutex<Vec<std::net::TcpStream>>>) {
+    use std::net::{TcpListener, TcpStream};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let open: Arc<Mutex<Vec<TcpStream>>> = Arc::default();
+    let held = Arc::clone(&open);
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let client = client.unwrap();
+            if !up.load(Ordering::SeqCst) {
+                continue;
+            }
+            let upstream = TcpStream::connect(&server).unwrap();
+            for (from, to) in [(&client, &upstream), (&upstream, &client)] {
+                held.lock().push(from.try_clone().unwrap());
+                let (mut from, mut to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut from, &mut to);
+                    let _ = to.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        }
+    });
+    (port, open)
+}
+
+/// A replica that lost its database leaves the service and comes back with it; it is alive all
+/// the time.
+#[test]
+fn a_store_without_its_database_is_not_ready() {
+    let Ok(url) = std::env::var(URL_VARIABLE) else {
+        eprintln!("readiness: not run: {URL_VARIABLE} names no PostgreSQL database");
+        return;
+    };
+    let (account, rest) = url.split_once('@').unwrap();
+    let (server, database) = rest.split_once('/').unwrap();
+    let up = Arc::new(AtomicBool::new(true));
+    let (port, open) = gate(server.to_owned(), Arc::clone(&up));
+    let through = format!("{account}@127.0.0.1:{port}/{database}");
+    let (store, _) = store_at("ready", through);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.spawn(store.clone().watch_database());
+    let becomes = |ready: bool, within: Duration| {
+        let begun = Instant::now();
+        while store.is_ready() != ready {
+            assert!(
+                begun.elapsed() < within,
+                "ready is not {ready} in {within:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    becomes(true, Duration::from_secs(4));
+    up.store(false, Ordering::SeqCst);
+    for end in open.lock().drain(..) {
+        let _ = end.shutdown(std::net::Shutdown::Both);
+    }
+    becomes(false, Duration::from_secs(7));
+    up.store(true, Ordering::SeqCst);
+    becomes(true, Duration::from_secs(4));
+    runtime.shutdown_background();
+}
+
+/// A row wait past its bound names the statement that waited, and what the driver cannot read is
+/// a defect: it is asked once, and the connections stay.
+#[test]
+fn an_error_names_its_statement_and_a_defect_is_not_run_again() {
+    let Some((store, schema)) = store("classes") else {
+        return;
+    };
+    let tenant = |id: &str| {
+        let values = vec![
+            Value::text(id),
+            Value::text(id),
+            Value::Int(1),
+            Value::Int(0),
+        ];
+        Row::new(Table::Tenants, values).unwrap()
+    };
+    write(&store, |tx| tx.insert(&tenant("aaaaaaaa"))).unwrap();
+    let held = std::sync::Barrier::new(2);
+    let waited = std::thread::scope(|scope| {
+        let holder = scope.spawn(|| {
+            write(&store, |tx| {
+                tx.get(Table::Tenants, &[Value::text("aaaaaaaa")], Lock::Update)?;
+                held.wait();
+                held.wait();
+                Ok(())
+            })
+        });
+        held.wait();
+        let waited = write(&store, |tx| {
+            tx.get(Table::Tenants, &[Value::text("aaaaaaaa")], Lock::Update)
+        });
+        held.wait();
+        holder.join().unwrap().unwrap();
+        waited
+    });
+    let error = waited.unwrap_err();
+    assert!(matches!(error, StoreError::TimedOut { .. }), "{error:?}");
+    assert!(error.to_string().contains("FROM tenants"), "{error}");
+
+    let url = std::env::var(URL_VARIABLE).unwrap();
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    client
+        .batch_execute(&format!(
+            "ALTER TABLE {schema}.tenants ALTER COLUMN created_at TYPE text"
+        ))
+        .unwrap();
+    let runs = AtomicUsize::new(0);
+    let error = read(&store, |tx| {
+        runs.fetch_add(1, Ordering::Relaxed);
+        tx.get(Table::Tenants, &[Value::text("aaaaaaaa")], Lock::None)
+    })
+    .unwrap_err();
+    assert!(!error.retryable(), "{error:?}");
+    assert_eq!(runs.load(Ordering::Relaxed), 1);
+    // The connection that met it still serves.
+    let names = read(&store, |tx| tx.count(Table::TemplateNames, &[]));
+    assert_eq!(names.unwrap(), 0);
+}
+
+/// The server ends a transaction whose client sends nothing more, and nothing of it stays.
+#[test]
+fn a_transaction_past_its_bound_is_timed_out_and_holds_nothing() {
+    let Some((store, _)) = store("bound") else {
+        return;
+    };
+    let deadline = Instant::now() + Duration::from_millis(100);
+    let ended = store
+        .database()
+        .transaction_by(Access::Write, Some(deadline), &mut |tx| {
+            tx.stamp()?;
+            std::thread::sleep(Duration::from_millis(150));
+            tx.count(Table::Tenants, &[]).map(drop)
+        });
+    let error = ended.unwrap_err();
+    assert!(matches!(error, StoreError::TimedOut { .. }), "{error:?}");
+    // Its stamp no longer holds the feeds back, and its connection runs the next transaction.
+    let stamp = write(&store, |tx| tx.stamp()).unwrap();
+    assert!(read(&store, |tx| tx.horizon()).unwrap() >= stamp);
 }

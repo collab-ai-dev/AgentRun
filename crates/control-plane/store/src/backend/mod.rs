@@ -4,8 +4,9 @@
 //! by [`sqlite`] and [`postgres`].
 
 use std::sync::Arc;
+use std::time::Instant;
 
-use crate::error::{InvariantSnafu, Result};
+use crate::error::{InvariantSnafu, Result, TimedOutSnafu};
 use crate::schema::{ColumnType, Table};
 
 pub mod postgres;
@@ -397,6 +398,27 @@ pub trait Tx {
     ) -> Result<Option<i64>>;
 }
 
+/// The start of a statement, on one line, for an error. The text holds placeholders and no value.
+fn start_of(sql: &str) -> String {
+    const SHOWN: usize = 96;
+    let line = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(SHOWN) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line,
+    }
+}
+
+/// Refuses a statement once `deadline` passed.
+fn in_time(deadline: Option<Instant>, sql: &str) -> Result<()> {
+    if deadline.is_none_or(|by| Instant::now() < by) {
+        return Ok(());
+    }
+    TimedOutSnafu {
+        reason: format!("the call's deadline passed before {}", start_of(sql)),
+    }
+    .fail()
+}
+
 /// A source of the store's time, for the backend that has no clock of its own.
 pub trait Clock: Send + Sync + std::fmt::Debug {
     /// Unix milliseconds.
@@ -462,9 +484,20 @@ impl Database {
         access: Access,
         body: &mut dyn FnMut(&mut dyn Tx) -> Result<()>,
     ) -> Result<()> {
+        self.transaction_by(access, None, body)
+    }
+
+    /// [`Database::transaction`] that sends no statement after `deadline`: its body then meets
+    /// `timed_out`, and the transaction rolls back.
+    pub fn transaction_by(
+        &self,
+        access: Access,
+        deadline: Option<Instant>,
+        body: &mut dyn FnMut(&mut dyn Tx) -> Result<()>,
+    ) -> Result<()> {
         match self {
-            Database::Sqlite(db) => db.transaction(access, body),
-            Database::Postgres(db) => db.transaction(access, body),
+            Database::Sqlite(db) => db.transaction_by(access, deadline, body),
+            Database::Postgres(db) => db.transaction_by(access, deadline, body),
         }
     }
 
@@ -507,3 +540,7 @@ fn column_type(table: Table, name: &str) -> ColumnType {
         .find(|c| c.name == name)
         .map_or(ColumnType::Text, |c| c.ty)
 }
+
+#[cfg(test)]
+#[path = "mod.test.rs"]
+mod tests;

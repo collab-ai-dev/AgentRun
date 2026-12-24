@@ -39,7 +39,8 @@ the store binds the tag at first registration.
 finds one outside these rules. `agentrun-secret-file` holds the rule; [Secret files in pods](#secret-files-in-pods) says how a pod meets it.
 
 4. A process reads every secret at its start and again on `SIGHUP`, and installs the new tables whole. **Rotation needs no restart**: add the new token, reload, move every holder to
-it, remove the old one, reload.
+it, remove the old one, reload. A role token file of the control store holds one token to a line, the oldest first, and the store counts the requests
+of each (`agentrun_control_store_role_requests_total{role,token}`): the old line goes once its count stands still.
 
 5. A credential never appears in a log, a metric, a record, a command line or an error; types that hold one print no secret. The one record
 that holds a credential holds it sealed: a running toolkit build's operation keeps its source key under the toolkit seal key (AES-256-GCM, bound to the

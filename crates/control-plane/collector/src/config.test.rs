@@ -25,7 +25,7 @@ fn the_defaults_are_the_documented_ones() {
     assert_eq!(c.lease_ttl_secs, 60);
     assert_eq!(c.min_object_age_secs, 86_400);
     assert_eq!(c.max_candidates, 10_000);
-    assert_eq!(c.call_timeout_secs, 10);
+    assert_eq!(c.call_timeout_secs, 20);
     assert_eq!(c.delete_concurrency, 16);
     assert_eq!(c.node_concurrency, 16);
     assert_eq!(config.metrics.listen.to_string(), "127.0.0.1:2673");

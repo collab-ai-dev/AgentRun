@@ -20,7 +20,7 @@ the copy rows in the control store.
 | `collector.lease_ttl_secs` | 60 | The origin tenure's lease; renewed every third of it |
 | `collector.min_object_age_secs` | 86400 | A backstop: a copy whose upload (the origin's last-modified time) is younger than this is never a candidate. The release of a record does not restart it: a copy older than this whose last record was released is a candidate in the next round |
 | `collector.max_candidates` | 10000 | Objects a round condemns at most, each with at most 256 of its copies, the oldest first |
-| `collector.call_timeout_secs` | 10 | Every store and node call |
+| `collector.call_timeout_secs` | 20 | Every store and node call. Above the 10 s after which the store sends no statement of a call, so a round that took long is answered and not guessed at |
 | `collector.delete_concurrency` | 16 | Deletes in flight |
 | `collector.node_concurrency` | 16 | Nodes asked at once |
 

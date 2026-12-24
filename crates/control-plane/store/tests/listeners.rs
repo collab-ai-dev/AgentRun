@@ -184,11 +184,16 @@ async fn cleartext(address: SocketAddr) -> std::io::Result<String> {
 }
 
 #[tokio::test]
-async fn the_probe_port_answers_health_and_nothing_of_the_store() {
+async fn the_probe_port_answers_the_probes_and_nothing_of_the_store() {
     use tower::ServiceExt;
-    for (path, status) in [("/healthz", 200), ("/internal/v1/nodes/snapshot", 404)] {
+    let h = Harness::new();
+    for (path, status) in [
+        ("/healthz", 200),
+        ("/readyz", 503),
+        ("/internal/v1/nodes/snapshot", 404),
+    ] {
         let request = Request::builder().uri(path).body(Body::empty()).unwrap();
-        let app = agentrun_cp_store::serve::health_router();
+        let app = agentrun_cp_store::http::probes(&h.store);
         assert_eq!(
             app.oneshot(request).await.unwrap().status(),
             status,

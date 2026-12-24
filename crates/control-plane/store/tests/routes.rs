@@ -1096,7 +1096,7 @@ async fn the_lost_node_reap_carries_its_evidence_into_the_tombstone_transaction(
     let states = h
         .post(
             "/internal/v1/anchors/states",
-            API,
+            ADMIN,
             json!({"sandbox_ids": [sb]}),
         )
         .await;
@@ -1501,7 +1501,7 @@ async fn notices_are_owed_once_and_forgotten_when_answered() {
     let notice = |subject: &str| json!({"kind": "cancel_fork_child", "subject": subject, "node_id": "node-a", "instance_uid": instance(1).to_string(), "tenant_id": TENANT});
     let batch = json!({"notices": [notice("s1"), notice("s2"), notice("s1")]});
     assert_eq!(
-        h.post("/internal/v1/node-notices", API, batch)
+        h.post("/internal/v1/node-notices", ADMIN, batch)
             .await
             .status
             .as_u16(),
@@ -1614,7 +1614,7 @@ async fn an_artifact_is_staged_sealed_made_ready_read_and_deleted() {
     assert_eq!(
         h.post(
             "/internal/v1/artifacts",
-            API,
+            ADMIN,
             stage(&id, operation, "snapshot")
         )
         .await
@@ -2322,7 +2322,7 @@ async fn a_pushed_toolkit_names_the_copy_its_build_stored() {
     let id = artifact_id(33);
     let mut body = stage(&id, op(33), "toolkit");
     body["toolkit"] = json!({"owner": {"uid": 0, "gid": 0}, "pushed": true});
-    h.post("/internal/v1/artifacts", API, body)
+    h.post("/internal/v1/artifacts", ADMIN, body)
         .await
         .expect(201);
     // A build stores its image as a physical copy and answers the copy's key.
@@ -2349,7 +2349,7 @@ async fn a_pushed_toolkit_names_the_copy_its_build_stored() {
     let other = artifact_id(34);
     let mut body = stage(&other, op(34), "toolkit");
     body["toolkit"] = json!({"owner": {"uid": 0, "gid": 0}, "pushed": false});
-    h.post("/internal/v1/artifacts", API, body)
+    h.post("/internal/v1/artifacts", ADMIN, body)
         .await
         .expect(201);
     h.post(
@@ -2368,7 +2368,7 @@ async fn a_toolkit_builds_settles_is_pushed_and_deleted() {
     let mut body = stage(&id, op(30), "toolkit");
     body["toolkit"] =
         json!({"owner": {"uid": 1000, "gid": 1000}, "pushed": false, "description": "tools"});
-    h.post("/internal/v1/artifacts", API, body)
+    h.post("/internal/v1/artifacts", ADMIN, body)
         .await
         .expect(201);
     let catalog = h.get("/internal/v1/toolkits", API).await;
@@ -2459,7 +2459,7 @@ async fn a_toolkit_builds_settles_is_pushed_and_deleted() {
     let failing = artifact_id(31);
     let mut body = stage(&failing, op(31), "toolkit");
     body["toolkit"] = json!({"owner": {"uid": 0, "gid": 0}, "pushed": false});
-    h.post("/internal/v1/artifacts", API, body)
+    h.post("/internal/v1/artifacts", ADMIN, body)
         .await
         .expect(201);
     let failed = h
@@ -2485,13 +2485,13 @@ async fn a_tenant_holds_at_most_five_toolkits() {
     for i in 0..5u128 {
         let mut body = stage(&artifact_id(40 + i), op(40 + i), "toolkit");
         body["toolkit"] = json!({"owner": {"uid": 0, "gid": 0}, "pushed": false});
-        h.post("/internal/v1/artifacts", API, body)
+        h.post("/internal/v1/artifacts", ADMIN, body)
             .await
             .expect(201);
     }
     let mut body = stage(&artifact_id(50), op(50), "toolkit");
     body["toolkit"] = json!({"owner": {"uid": 0, "gid": 0}, "pushed": false});
-    h.post("/internal/v1/artifacts", API, body)
+    h.post("/internal/v1/artifacts", ADMIN, body)
         .await
         .refused(429, "quota_exceeded");
 }

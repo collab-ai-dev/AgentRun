@@ -1685,7 +1685,7 @@ store_args() { # <port>
   if [[ -n "${store_postgres}" ]]; then
     args+=(--backend postgres --postgres-url-file "${store_postgres}"
       --postgres-transport loopback-cleartext --postgres-schema "acc_cell_${port_base}")
-    (( store_replicas )) && args+=(--replicas 2)
+    if (( store_replicas )); then args+=(--replicas 2); else args+=(--replicas 1); fi
   else
     args+=(--backend sqlite --sqlite-path "${mount_dir}/store/store.sqlite")
   fi

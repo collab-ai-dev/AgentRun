@@ -8,10 +8,10 @@ use agentrun_tls::{
     HopIdentity, HopListener, HopStream, IdentityFiles, ListenerMode, ListenerSettings,
     PeerCertificates,
 };
-use axum::Router;
 use axum::serve::{Listener, ListenerExt};
 use snafu::ResultExt;
 
+use crate::Store;
 use crate::error::{ConfigSnafu, Result, TransportSnafu};
 use crate::metrics::{Hop, METRICS};
 
@@ -25,8 +25,8 @@ pub struct ListenFlags {
     /// `permissive` serves mutual TLS and cleartext on one port, for a rollout.
     #[arg(long, default_value_t = ListenerMode::LoopbackCleartext)]
     pub transport: ListenerMode,
-    /// Where `/healthz` is served by itself, in cleartext and without a token, for a probe that
-    /// shows no certificate.
+    /// Where `/healthz` and `/readyz` are served by themselves, in cleartext and without a token,
+    /// for a probe that shows no certificate.
     #[arg(long)]
     pub health_listen: Option<SocketAddr>,
     /// This process's certificate chain (PEM).
@@ -99,7 +99,7 @@ impl ListenFlags {
     }
 
     /// Serves the probes' port, where there is one, until the process ends.
-    pub async fn serve_health(&self) -> Result<()> {
+    pub async fn serve_health(&self, store: &Store) -> Result<()> {
         let Some(listen) = self.health_listen else {
             return Ok(());
         };
@@ -112,16 +112,12 @@ impl ListenFlags {
                 .build()
             })?;
         tracing::info!(%listen, transport = "cleartext", "serving the health probes");
+        let probes = crate::http::probes(store);
         tokio::spawn(async move {
-            if let Err(error) = axum::serve(listener, health_router()).await {
+            if let Err(error) = axum::serve(listener, probes).await {
                 tracing::error!(%error, "the health listener ended");
             }
         });
         Ok(())
     }
-}
-
-/// The probes' routes and nothing else.
-pub fn health_router() -> Router {
-    Router::new().route("/healthz", axum::routing::get(crate::http::healthz))
 }

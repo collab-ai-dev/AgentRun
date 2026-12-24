@@ -28,10 +28,12 @@ agentrun-secret-file.workspace = true
 agentrun-telemetry.workspace = true
 agentrun-tls.workspace = true
 ahash.workspace = true
+arc-swap.workspace = true
 axum.workspace = true
 bytes.workspace = true
 clap.workspace = true
 hex.workspace = true
+http-body-util.workspace = true
 parking_lot.workspace = true
 postgres.workspace = true
 rusqlite.workspace = true
@@ -47,9 +49,10 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-http-body-util.workspace = true
+futures-util.workspace = true
 rcgen.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true
 
 [lints]

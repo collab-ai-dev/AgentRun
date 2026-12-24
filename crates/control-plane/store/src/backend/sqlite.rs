@@ -9,6 +9,7 @@ use std::fmt;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use parking_lot::Mutex;
 use rusqlite::types::{ToSql, ToSqlOutput, ValueRef};
@@ -16,10 +17,10 @@ use rusqlite::{Connection, ErrorCode, params_from_iter};
 use snafu::ResultExt;
 
 use super::sql::{Dialect, Engine, Param, create_statements, inserted};
-use super::{Access, Clock, Row, Tx, Value};
+use super::{Access, Clock, Row, Tx, Value, in_time, start_of};
 use crate::error::{
-    BackendSnafu, CommitUnknownSnafu, ContendedSnafu, FileLockedSnafu, LayoutMismatchSnafu,
-    ReadFileSnafu, Result, StoreError, UnavailableSnafu,
+    BackendSnafu, CommitUnknownSnafu, ContendedSnafu, FileLockedSnafu, InvariantSnafu,
+    LayoutMismatchSnafu, ReadFileSnafu, Result, StoreError, UnavailableSnafu,
 };
 use crate::schema::{ColumnType, LAYOUT, Table};
 
@@ -44,7 +45,27 @@ impl fmt::Debug for SqliteDatabase {
 
 fn classify(error: rusqlite::Error) -> StoreError {
     let reason = error.to_string();
-    match &error {
+    classed(&error, reason)
+}
+
+/// The error of a statement, which it names.
+fn during(sql: &str) -> impl Fn(rusqlite::Error) -> StoreError {
+    move |error| {
+        let reason = format!("{error}, in {}", start_of(sql));
+        classed(&error, reason)
+    }
+}
+
+fn classed(error: &rusqlite::Error, reason: String) -> StoreError {
+    match error {
+        rusqlite::Error::InvalidColumnType(..)
+        | rusqlite::Error::FromSqlConversionFailure(..)
+        | rusqlite::Error::IntegralValueOutOfRange(..)
+        | rusqlite::Error::Utf8Error(..) => InvariantSnafu {
+            what: "row",
+            detail: reason,
+        }
+        .build(),
         rusqlite::Error::SqliteFailure(e, _) => match e.code {
             ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => {
                 ContendedSnafu { reason }.build()
@@ -55,9 +76,11 @@ fn classify(error: rusqlite::Error) -> StoreError {
             {
                 ContendedSnafu { reason }.build()
             }
-            ErrorCode::CannotOpen | ErrorCode::SystemIoFailure | ErrorCode::DiskFull => {
-                UnavailableSnafu { reason }.build()
-            }
+            ErrorCode::CannotOpen
+            | ErrorCode::SystemIoFailure
+            | ErrorCode::DiskFull
+            | ErrorCode::ReadOnly
+            | ErrorCode::OutOfMemory => UnavailableSnafu { reason }.build(),
             _ => BackendSnafu { reason }.build(),
         },
         _ => BackendSnafu { reason }.build(),
@@ -217,6 +240,7 @@ impl SqliteDatabase {
                 clock: self.clock.as_ref(),
                 now: None,
                 stamp: None,
+                deadline: None,
                 statements: 0,
             };
             let mut loaded = 0;
@@ -245,11 +269,12 @@ impl SqliteDatabase {
         }
     }
 
-    /// Runs `body` as one transaction. A body that panics leaves no transaction open: the guard
-    /// rolls it back as the panic unwinds.
-    pub fn transaction(
+    /// Runs `body` as one transaction that sends no statement after `deadline`. A body that panics
+    /// leaves no transaction open: the guard rolls it back as the panic unwinds.
+    pub fn transaction_by(
         &self,
         access: Access,
+        deadline: Option<Instant>,
         body: &mut dyn FnMut(&mut dyn Tx) -> Result<()>,
     ) -> Result<()> {
         let conn = self.conn.lock();
@@ -272,6 +297,7 @@ impl SqliteDatabase {
                 clock: self.clock.as_ref(),
                 now: None,
                 stamp: None,
+                deadline,
                 statements: 0,
             };
             body(&mut tx)
@@ -386,7 +412,17 @@ struct SqliteTx<'c> {
     clock: &'c dyn Clock,
     now: Option<i64>,
     stamp: Option<i64>,
+    deadline: Option<Instant>,
     statements: u64,
+}
+
+impl<'c> SqliteTx<'c> {
+    /// The statement of `sql`, where the transaction may still send one.
+    fn sends(&mut self, sql: &str) -> Result<rusqlite::CachedStatement<'c>> {
+        in_time(self.deadline, sql)?;
+        self.statements += 1;
+        self.conn.prepare_cached(sql).map_err(during(sql))
+    }
 }
 
 impl Engine for SqliteTx<'_> {
@@ -431,11 +467,10 @@ impl Engine for SqliteTx<'_> {
     }
 
     fn execute(&mut self, sql: &str, params: &[Param]) -> Result<u64> {
-        self.statements += 1;
-        let mut stmt = self.conn.prepare_cached(sql).map_err(classify)?;
+        let mut stmt = self.sends(sql)?;
         let changed = stmt
             .execute(params_from_iter(params.iter()))
-            .map_err(classify)?;
+            .map_err(during(sql))?;
         Ok(changed as u64)
     }
 
@@ -445,8 +480,7 @@ impl Engine for SqliteTx<'_> {
         params: &[Param],
         types: &[ColumnType],
     ) -> Result<Vec<Vec<Value>>> {
-        self.statements += 1;
-        let mut stmt = self.conn.prepare_cached(sql).map_err(classify)?;
+        let mut stmt = self.sends(sql)?;
         let value = |row: &rusqlite::Row<'_>, i: usize, ty: ColumnType| match ty {
             ColumnType::Int | ColumnType::Serial => row
                 .get::<_, Option<i64>>(i)
@@ -460,11 +494,10 @@ impl Engine for SqliteTx<'_> {
             values.collect()
         })
         .and_then(Iterator::collect)
-        .map_err(classify)
+        .map_err(during(sql))
     }
 
     fn insert_rows(&mut self, table: Table, rows: &[Row]) -> Result<u64> {
-        self.statements += 1;
         let def = table.def();
         let (at, names): (Vec<usize>, Vec<&str>) = inserted(def).map(|(i, c)| (i, c.name)).unzip();
         let marks: Vec<String> = (1..=names.len()).map(|i| format!("?{i}")).collect();
@@ -474,11 +507,13 @@ impl Engine for SqliteTx<'_> {
             names.join(", "),
             marks.join(", ")
         );
-        let mut stmt = self.conn.prepare_cached(&sql).map_err(classify)?;
+        let mut stmt = self.sends(&sql)?;
         let mut inserted = 0;
         for row in rows {
             let values = at.iter().filter_map(|i| row.values().get(*i));
-            inserted += stmt.execute(params_from_iter(values)).map_err(classify)? as u64;
+            inserted += stmt
+                .execute(params_from_iter(values))
+                .map_err(during(&sql))? as u64;
         }
         Ok(inserted)
     }
@@ -490,16 +525,17 @@ impl Engine for SqliteTx<'_> {
         column: &'static str,
         to: &[(Value, i64)],
     ) -> Result<u64> {
-        self.statements += 1;
         let sql = format!(
             "UPDATE {} SET {column} = ?2 WHERE {key} = ?1 AND {column} < ?2",
             table.def().name,
         );
-        let mut stmt = self.conn.prepare_cached(&sql).map_err(classify)?;
+        let mut stmt = self.sends(&sql)?;
         let mut raised = 0;
         for (key, high) in to {
             let bound = [key, &Value::Int(*high)];
-            raised += stmt.execute(params_from_iter(bound)).map_err(classify)? as u64;
+            raised += stmt
+                .execute(params_from_iter(bound))
+                .map_err(during(&sql))? as u64;
         }
         Ok(raised)
     }

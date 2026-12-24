@@ -14156,6 +14156,7 @@ fn check_node_notice_kind(v: &Value, at: &At<'_>) -> R {
 fn check_node_notice_page(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "notices"), at, "missing field notices")?;
+    refuse(missing(v, "next"), at, "missing field next")?;
     for (k662, x663) in v.as_object().into_iter().flatten() {
         let at664 = &At::Key(at, k662);
         match k662.as_str() {
@@ -14165,6 +14166,14 @@ fn check_node_notice_page(v: &Value, at: &At<'_>) -> R {
                     let at666 = &At::Index(at664, i);
                     check_node_notice(x665, at666)?;
                 }
+            }
+            "next" => {
+                refuse(
+                    !(is_integer(x663) || x663.is_null()),
+                    at664,
+                    "not integer or null",
+                )?;
+                refuse(below(x663, 0), at664, "below 0")?;
             }
             _ => {
                 return at664.fail("unknown field");
@@ -19701,6 +19710,7 @@ fn check_sandbox_anchor(v: &Value, at: &At<'_>) -> R {
 fn check_sandbox_anchor_snapshot(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "anchors"), at, "missing field anchors")?;
+    refuse(missing(v, "next"), at, "missing field next")?;
     for (k1123, x1124) in v.as_object().into_iter().flatten() {
         let at1125 = &At::Key(at, k1123);
         match k1123.as_str() {
@@ -19710,6 +19720,15 @@ fn check_sandbox_anchor_snapshot(v: &Value, at: &At<'_>) -> R {
                     let at1127 = &At::Index(at1125, i);
                     check_sandbox_anchor(x1126, at1127)?;
                 }
+            }
+            "next" => {
+                let matched = usize::from(check_sandbox_id(x1124, at1125).is_ok())
+                    + usize::from(x1124.is_null());
+                refuse(
+                    matched != 1,
+                    at1125,
+                    "does not match exactly one member of oneOf",
+                )?;
             }
             _ => {
                 return at1125.fail("unknown field");

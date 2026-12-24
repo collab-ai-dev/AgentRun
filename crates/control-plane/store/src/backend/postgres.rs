@@ -7,22 +7,25 @@
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ahash::AHashMap;
 use parking_lot::Mutex;
 use postgres::config::{Host, SslMode};
 use postgres::error::SqlState;
-use postgres::types::{IsNull, ToSql, Type, to_sql_checked};
+use postgres::types::{IsNull, ToSql, Type, WasNull, WrongType, to_sql_checked};
 use postgres::{Client, Config, NoTls, Statement};
 
 use super::postgres_tls::PostgresTls;
 use super::sql::{Dialect, Engine, Param, create_statements, inserted};
-use super::{Access, Clock, Row, Tx, Value};
+use super::{Access, Clock, Row, Tx, Value, in_time, start_of};
+use crate::call::Counted;
 use crate::error::{
-    BackendSnafu, CommitUnknownSnafu, ConfigSnafu, ContendedSnafu, LayoutMismatchSnafu, Result,
-    StoreError, TimedOutSnafu, TooFewConnectionsSnafu, UnavailableSnafu,
+    BackendSnafu, CommitUnknownSnafu, ConfigSnafu, ContendedSnafu, InvariantSnafu,
+    LayoutMismatchSnafu, Refusal, Result, StoreError, TimedOutSnafu, TooFewConnectionsSnafu,
+    UnavailableSnafu, refusal,
 };
+use crate::metrics::METRICS;
 use crate::schema::{ColumnType, LAYOUT, Table};
 
 /// Statements one connection keeps prepared.
@@ -33,6 +36,15 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const STATEMENT_TIMEOUT_MS: u64 = 10_000;
 /// A row wait's bound.
 const LOCK_TIMEOUT_MS: u64 = 5_000;
+/// A transaction's bound at the server, for one whose client sends nothing more. A call ends before.
+const TRANSACTION_TIMEOUT_MS: u64 = 15_000;
+/// The first server that bounds a transaction.
+const BOUNDS_TRANSACTIONS: i64 = 170_000;
+/// The code of a transaction the server ended at its bound.
+const TRANSACTION_TIMEOUT: &str = "25P04";
+/// The connections a replica opens beside those of its call threads: the one that asks whether the
+/// database answers.
+const BESIDE_CALLS: i64 = 1;
 
 /// How the store reaches its database.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,6 +70,8 @@ pub struct PostgresSettings {
     pub call_threads: usize,
     /// The replicas that serve the database.
     pub replicas: usize,
+    /// The connections left to the server's other users.
+    pub reserve_connections: usize,
 }
 
 impl fmt::Debug for PostgresSettings {
@@ -67,6 +81,7 @@ impl fmt::Debug for PostgresSettings {
             .field("schema", &self.schema)
             .field("call_threads", &self.call_threads)
             .field("replicas", &self.replicas)
+            .field("reserve_connections", &self.reserve_connections)
             .finish_non_exhaustive()
     }
 }
@@ -74,13 +89,31 @@ impl fmt::Debug for PostgresSettings {
 struct Connection {
     client: Client,
     statements: AHashMap<String, Statement>,
+    _open: Counted,
+}
+
+/// A connection that no transaction uses.
+struct Idle {
+    conn: Connection,
+    _idle: Counted,
+}
+
+impl Idle {
+    fn new(conn: Connection) -> Self {
+        Idle {
+            conn,
+            _idle: Counted::one(METRICS.connections_idle.with(())),
+        }
+    }
 }
 
 /// An open PostgreSQL database.
 pub struct PostgresDatabase {
     config: Config,
     settings: PostgresSettings,
-    idle: Mutex<Vec<Connection>>,
+    idle: Mutex<Vec<Idle>>,
+    /// Whether the server bounds a transaction itself.
+    bounds_transactions: bool,
     /// The connector of the `tls` transport; cleartext where `None`.
     tls: Option<PostgresTls>,
     /// The clock a transaction reads its time from; the database server's where `None`.
@@ -138,10 +171,39 @@ fn rolled_back(error: &postgres::Error) -> bool {
 
 fn classify(error: postgres::Error) -> StoreError {
     let reason = describe(&error);
-    if error.is_closed() {
-        return UnavailableSnafu { reason }.build();
+    classed(&error, reason)
+}
+
+/// The error of a statement, which it names.
+fn during(sql: &str) -> impl Fn(postgres::Error) -> StoreError {
+    move |error| {
+        let reason = format!("{}, in {}", describe(&error), start_of(sql));
+        classed(&error, reason)
     }
+}
+
+/// Whether the driver could not take a value as what its column or parameter is: a defect, which
+/// another try meets again.
+fn unreadable(error: &postgres::Error) -> bool {
+    let mut cause = std::error::Error::source(error);
+    while let Some(next) = cause {
+        if next.is::<WrongType>() || next.is::<WasNull>() || next.is::<std::str::Utf8Error>() {
+            return true;
+        }
+        cause = next.source();
+    }
+    false
+}
+
+fn classed(error: &postgres::Error, reason: String) -> StoreError {
     let Some(code) = error.code() else {
+        if !error.is_closed() && unreadable(error) {
+            return InvariantSnafu {
+                what: "row",
+                detail: reason,
+            }
+            .build();
+        }
         return UnavailableSnafu { reason }.build();
     };
     if *code == SqlState::T_R_DEADLOCK_DETECTED
@@ -150,8 +212,15 @@ fn classify(error: postgres::Error) -> StoreError {
     {
         return ContendedSnafu { reason }.build();
     }
-    if *code == SqlState::QUERY_CANCELED || *code == SqlState::LOCK_NOT_AVAILABLE {
+    if *code == SqlState::QUERY_CANCELED
+        || *code == SqlState::LOCK_NOT_AVAILABLE
+        || code.code() == TRANSACTION_TIMEOUT
+    {
         return TimedOutSnafu { reason }.build();
+    }
+    // A text of the request: PostgreSQL stores none with a NUL character.
+    if *code == SqlState::CHARACTER_NOT_IN_REPERTOIRE {
+        return refusal(Refusal::InvalidRequest, "a text holds a NUL character");
     }
     let class = &code.code()[..2];
     if class == "08"
@@ -250,6 +319,23 @@ fn layout_lock_key(schema: &str) -> i64 {
     i64::from_ne_bytes(hash.to_ne_bytes())
 }
 
+/// What the server's list of sessions calls this process.
+fn application_name() -> String {
+    match std::env::var("HOSTNAME") {
+        Ok(host) if !host.is_empty() => format!("agentrun-store/{host}"),
+        _ => "agentrun-store".to_owned(),
+    }
+}
+
+/// Has the server end a transaction of this connection at its bound.
+fn bound_transactions(client: &mut Client) -> Result<()> {
+    client
+        .batch_execute(&format!(
+            "SET transaction_timeout = {TRANSACTION_TIMEOUT_MS}"
+        ))
+        .map_err(classify)
+}
+
 impl PostgresDatabase {
     /// Opens the database: reaches it over the transport, checks it fits the replicas, and holds
     /// the layout.
@@ -307,17 +393,26 @@ impl PostgresDatabase {
                 STATEMENT_TIMEOUT_MS * 3,
                 settings.schema
             ));
-        let db = PostgresDatabase {
+        if config.get_application_name().is_none() {
+            config.application_name(&application_name());
+        }
+        let mut db = PostgresDatabase {
             config,
             settings,
             idle: Mutex::new(Vec::new()),
+            bounds_transactions: false,
             tls,
             clock: None,
         };
         let mut conn = db.connect()?;
         db.fit(&mut conn)?;
         db.declare(&mut conn)?;
-        db.idle.lock().push(conn);
+        if db.bounds_transactions {
+            bound_transactions(&mut conn.client)?;
+        } else {
+            tracing::warn!("PostgreSQL before 17 does not bound a transaction by itself");
+        }
+        db.idle.lock().push(Idle::new(conn));
         Ok(db)
     }
 
@@ -327,30 +422,43 @@ impl PostgresDatabase {
             None => self.config.connect(NoTls),
         }
         .map_err(classify)?;
-        Ok(Connection {
+        let mut conn = Connection {
             client,
             statements: AHashMap::new(),
-        })
+            _open: Counted::one(METRICS.connections_open.with(())),
+        };
+        if self.bounds_transactions {
+            bound_transactions(&mut conn.client)?;
+        }
+        Ok(conn)
     }
 
-    fn fit(&self, conn: &mut Connection) -> Result<()> {
+    /// Reads what the server is, and refuses one whose connections the replicas and its other users
+    /// would run out of.
+    fn fit(&mut self, conn: &mut Connection) -> Result<()> {
         let row = conn
             .client
             .query_one(
-                "SELECT current_setting('max_connections')::bigint - current_setting('superuser_reserved_connections')::bigint",
+                "SELECT current_setting('max_connections')::bigint - current_setting('superuser_reserved_connections')::bigint, current_setting('server_version_num')::bigint",
                 &[],
             )
             .map_err(classify)?;
         let available: i64 = row.try_get(0).map_err(classify)?;
+        let version: i64 = row.try_get(1).map_err(classify)?;
+        self.bounds_transactions = version >= BOUNDS_TRANSACTIONS;
         let replicas = i64::try_from(self.settings.replicas).unwrap_or(i64::MAX);
         let threads = i64::try_from(self.settings.call_threads).unwrap_or(i64::MAX);
-        let needed = replicas.saturating_mul(threads);
+        let reserved = i64::try_from(self.settings.reserve_connections).unwrap_or(i64::MAX);
+        let needed = replicas
+            .saturating_mul(threads.saturating_add(BESIDE_CALLS))
+            .saturating_add(reserved);
         if available < needed {
             return TooFewConnectionsSnafu {
                 available,
                 needed,
                 replicas,
                 threads,
+                reserved,
             }
             .fail();
         }
@@ -422,20 +530,23 @@ impl PostgresDatabase {
         self
     }
 
-    /// Drops every idle connection.
+    /// Drops every idle connection. Each is closed with the pool open to other calls.
     pub fn drop_idle(&self) {
-        self.idle.lock().clear();
+        let idle = std::mem::take(&mut *self.idle.lock());
+        drop(idle);
     }
 
-    /// Runs `body` as one transaction on a connection of the pool.
-    pub fn transaction(
+    /// Runs `body` as one transaction on a connection of the pool. It sends no statement after
+    /// `deadline`.
+    pub fn transaction_by(
         &self,
         access: Access,
+        deadline: Option<Instant>,
         body: &mut dyn FnMut(&mut dyn Tx) -> Result<()>,
     ) -> Result<()> {
         let pooled = self.idle.lock().pop();
         let mut conn = match pooled {
-            Some(conn) if !conn.client.is_closed() => conn,
+            Some(idle) if !idle.conn.client.is_closed() => idle.conn,
             _ => self.connect()?,
         };
         let begin = match access {
@@ -450,6 +561,7 @@ impl PostgresDatabase {
                 clock: self.clock.as_deref(),
                 now: None,
                 stamp: None,
+                deadline,
                 statements: 0,
             };
             body(&mut tx)
@@ -474,7 +586,7 @@ impl PostgresDatabase {
         if !conn.client.is_closed() {
             let mut idle = self.idle.lock();
             if idle.len() < self.settings.call_threads {
-                idle.push(conn);
+                idle.push(Idle::new(conn));
             }
         }
         outcome
@@ -487,15 +599,24 @@ struct PostgresTx<'c> {
     clock: Option<&'c dyn Clock>,
     now: Option<i64>,
     stamp: Option<i64>,
+    deadline: Option<Instant>,
     statements: u64,
 }
 
 impl PostgresTx<'_> {
+    /// The statement of `sql`, where the transaction may still send one.
+    fn sends(&mut self, sql: &str) -> Result<Statement> {
+        in_time(self.deadline, sql)?;
+        let statement = self.statement(sql)?;
+        self.statements += 1;
+        Ok(statement)
+    }
+
     fn statement(&mut self, sql: &str) -> Result<Statement> {
         if let Some(statement) = self.conn.statements.get(sql) {
             return Ok(statement.clone());
         }
-        let statement = self.conn.client.prepare(sql).map_err(classify)?;
+        let statement = self.conn.client.prepare(sql).map_err(during(sql))?;
         if self.conn.statements.len() >= STATEMENT_CACHE {
             self.conn.statements.clear();
         }
@@ -560,12 +681,11 @@ impl Engine for PostgresTx<'_> {
     }
 
     fn execute(&mut self, sql: &str, params: &[Param]) -> Result<u64> {
-        let statement = self.statement(sql)?;
-        self.statements += 1;
+        let statement = self.sends(sql)?;
         self.conn
             .client
             .execute(&statement, &bound(params))
-            .map_err(classify)
+            .map_err(during(sql))
     }
 
     fn rows(
@@ -574,13 +694,12 @@ impl Engine for PostgresTx<'_> {
         params: &[Param],
         types: &[ColumnType],
     ) -> Result<Vec<Vec<Value>>> {
-        let statement = self.statement(sql)?;
-        self.statements += 1;
+        let statement = self.sends(sql)?;
         let rows = self
             .conn
             .client
             .query(&statement, &bound(params))
-            .map_err(classify)?;
+            .map_err(during(sql))?;
         let value = |row: &postgres::Row, i: usize, ty: ColumnType| match ty {
             ColumnType::Int | ColumnType::Serial => row
                 .try_get::<_, Option<i64>>(i)
@@ -594,7 +713,7 @@ impl Engine for PostgresTx<'_> {
                 let values = types.iter().enumerate().map(|(i, ty)| value(row, i, *ty));
                 values
                     .collect::<std::result::Result<_, _>>()
-                    .map_err(classify)
+                    .map_err(during(sql))
             })
             .collect()
     }

@@ -205,7 +205,7 @@ pub async fn run<P: Ports>(
             .pending_anchors(after.as_deref(), PAGE)
             .await
             .map_err(call("read pending anchors"))?;
-        let short = page.anchors.len() < PAGE as usize;
+        after = page.next;
         let actives: Vec<ActiveAnchor> = page
             .anchors
             .into_iter()
@@ -214,7 +214,6 @@ pub async fn run<P: Ports>(
                 _ => None,
             })
             .collect();
-        after = actives.last().map(|a| a.sandbox_id.clone()).or(after);
         let now = ctx.now_ms();
         let old = |a: &ActiveAnchor| {
             let pending = a.pending.as_ref();
@@ -236,7 +235,7 @@ pub async fn run<P: Ports>(
             .iter()
             .filter(|r| matches!(r, Some(Action::Confirm | Action::Revert)))
             .count();
-        if short {
+        if after.is_none() {
             break;
         }
     }

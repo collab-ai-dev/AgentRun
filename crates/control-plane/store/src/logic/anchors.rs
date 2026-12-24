@@ -371,12 +371,18 @@ pub fn get(tx: &mut dyn Tx, sandbox_id: &str) -> Result<SandboxAnchor> {
     }
 }
 
-fn snapshot_of(rows: &[Row]) -> Result<SandboxAnchorSnapshot> {
+/// The page of the anchors `rows` holds, which were read with `limit`.
+fn page_of(rows: &[Row], limit: i64) -> Result<SandboxAnchorSnapshot> {
+    let full = rows.len() as i64 >= limit;
+    let last = rows.last().filter(|_| full);
     Ok(SandboxAnchorSnapshot {
         anchors: rows
             .iter()
             .map(|r| r.text("body").and_then(|b| from_json("anchor", b)))
             .collect::<Result<_>>()?,
+        next: last
+            .map(|r| r.text("sandbox_id").map(str::to_owned))
+            .transpose()?,
     })
 }
 
@@ -389,7 +395,7 @@ pub fn pending(tx: &mut dyn Tx, after: Option<&str>, limit: i64) -> Result<Sandb
     if let Some(after) = after {
         select = select.when(Cond::Gt("sandbox_id", Value::text(after)));
     }
-    snapshot_of(&tx.select(&select)?)
+    page_of(&tx.select(&select)?, limit)
 }
 
 /// The anchors that hold a replica of one incarnation's runs.
@@ -413,7 +419,7 @@ pub fn replicated(
     if let Some(after) = after {
         select = select.when(Cond::Gt("sandbox_id", Value::text(after)));
     }
-    snapshot_of(&tx.select(&select)?)
+    page_of(&tx.select(&select)?, limit)
 }
 
 /// One tenant's archived anchors, in sandbox ID order.
@@ -431,7 +437,7 @@ pub fn archived(
     if let Some(after) = after {
         select = select.when(Cond::Gt("sandbox_id", Value::text(after)));
     }
-    snapshot_of(&tx.select(&select)?)
+    page_of(&tx.select(&select)?, limit)
 }
 
 /// Each tenant's count of archived anchors.

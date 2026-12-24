@@ -45,7 +45,6 @@ pub async fn run<P: Ports>(
                 )
                 .await
                 .map_err(call("read replicated anchors"))?;
-            let short = page.anchors.len() < PAGE as usize;
             for anchor in &page.anchors {
                 if let SandboxAnchor::ActiveAnchor(a) = anchor
                     && a.replica.is_some()
@@ -55,12 +54,8 @@ pub async fn run<P: Ports>(
                     wanted.push(a.sandbox_id.clone());
                 }
             }
-            after = page.anchors.last().map(|a| match a {
-                SandboxAnchor::ActiveAnchor(a) => a.sandbox_id.clone(),
-                SandboxAnchor::ArchivedAnchor(a) => a.sandbox_id.clone(),
-                SandboxAnchor::DeletedAnchor(a) => a.sandbox_id.clone(),
-            });
-            if short || after.is_none() {
+            after = page.next;
+            if after.is_none() {
                 break;
             }
         }

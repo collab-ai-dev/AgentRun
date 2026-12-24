@@ -8842,7 +8842,8 @@
    "type": "object",
    "additionalProperties": false,
    "required": [
-    "notices"
+    "notices",
+    "next"
    ],
    "properties": {
     "notices": {
@@ -8850,6 +8851,15 @@
      "items": {
       "$ref": "#/$defs/NodeNotice"
      }
+    },
+    "next": {
+     "description": "The `after` of the page that follows; null where this page is the last.",
+     "type": [
+      "integer",
+      "null"
+     ],
+     "format": "int64",
+     "minimum": 0
     }
    }
   },
@@ -13169,7 +13179,8 @@
    "type": "object",
    "additionalProperties": false,
    "required": [
-    "anchors"
+    "anchors",
+    "next"
    ],
    "properties": {
     "anchors": {
@@ -13177,6 +13188,17 @@
      "items": {
       "$ref": "#/$defs/SandboxAnchor"
      }
+    },
+    "next": {
+     "description": "The `after` of the page that follows; null where this page is the last.",
+     "oneOf": [
+      {
+       "$ref": "#/$defs/SandboxId"
+      },
+      {
+       "type": "null"
+      }
+     ]
     }
    }
   },

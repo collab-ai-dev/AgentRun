@@ -12,13 +12,12 @@ use std::sync::Arc;
 
 use agentrun_cp_store::backend::SystemClock;
 use agentrun_cp_store::config::{self, BackendSettings, DatabaseFlags, MetricsFlags};
-use agentrun_cp_store::http::{self, AppState, Tokens};
+use agentrun_cp_store::http::{self, AppState, RoleTokens, Tokens};
 use agentrun_cp_store::logic::Limits;
 use agentrun_cp_store::metrics::METRICS;
 use agentrun_cp_store::serve::ListenFlags;
 use agentrun_cp_store::{CallBounds, Store};
 use agentrun_metrics::{Exporter, Registry};
-use agentrun_tls::HopIdentity;
 use clap::Parser;
 
 /// The control store.
@@ -31,9 +30,10 @@ struct Flags {
     /// The database.
     #[command(flatten)]
     database: DatabaseFlags,
-    /// The replicas that serve the database.
-    #[arg(long, default_value_t = 1)]
-    replicas: usize,
+    /// The replicas that serve the PostgreSQL database, a third one that a rollout starts included:
+    /// together they may not run out of its connections.
+    #[arg(long)]
+    replicas: Option<usize>,
     /// Calls that run at once.
     #[arg(long, default_value_t = 16)]
     call_threads: usize,
@@ -44,17 +44,17 @@ struct Flags {
     /// publications, startup and toolkit builds).
     #[arg(long, default_value_t = 256, value_parser = clap::value_parser!(i64).range(1..=1024))]
     max_open_operations: i64,
-    /// The API server role's token file.
+    /// The API server role's token file: one token to a line, the oldest first.
     #[arg(long, required_unless_present = "install_secrets")]
     api_server_token_file: Option<PathBuf>,
     /// The admin worker role's token file.
     #[arg(long, required_unless_present = "install_secrets")]
     admin_worker_token_file: Option<PathBuf>,
-    /// The collector role's token file.
-    #[arg(long, required_unless_present = "install_secrets")]
+    /// The collector role's token file; a store without one admits no collector.
+    #[arg(long)]
     collector_token_file: Option<PathBuf>,
-    /// The scraper role's token file.
-    #[arg(long, required_unless_present = "install_secrets")]
+    /// The scraper role's token file; a store without one admits no scraper.
+    #[arg(long)]
     scraper_token_file: Option<PathBuf>,
     /// The files the metrics are written to.
     #[command(flatten)]
@@ -77,24 +77,38 @@ struct Flags {
 static REGISTRY: Registry = Registry::new();
 
 fn settings(flags: &Flags) -> Result<BackendSettings, String> {
-    flags
+    let settings = flags
         .database
-        .settings(flags.call_threads, flags.replicas)
-        .map_err(|e| e.to_string())
+        .settings(flags.call_threads, flags.replicas.unwrap_or(1))
+        .map_err(|e| e.to_string())?;
+    match (&settings, flags.replicas) {
+        (BackendSettings::Postgres(_), None) => {
+            Err("--replicas is required with --backend postgres".to_owned())
+        }
+        (BackendSettings::Sqlite { .. }, Some(replicas)) if replicas != 1 => {
+            Err("a SQLite file has one replica".to_owned())
+        }
+        _ => Ok(settings),
+    }
 }
 
-fn tokens(flags: &Flags) -> Result<Tokens, String> {
+fn tokens(flags: &Flags) -> Result<RoleTokens, String> {
     let read = |file: &Option<PathBuf>| match file {
-        Some(file) => config::read_secret(file).map_err(|e| e.to_string()),
-        None => Err("a role's token file is not named".to_owned()),
+        Some(file) => {
+            let text = config::read_secret_text(file).map_err(|e| e.to_string())?;
+            match http::tokens_of(&text) {
+                tokens if tokens.is_empty() => Err(format!("{} has no token", file.display())),
+                tokens => Ok(tokens),
+            }
+        }
+        None => Ok(Vec::new()),
     };
-    Tokens::new(
-        read(&flags.api_server_token_file)?,
-        read(&flags.admin_worker_token_file)?,
-        read(&flags.collector_token_file)?,
-        read(&flags.scraper_token_file)?,
-    )
-    .map_err(|e| e.to_string())
+    Ok(RoleTokens {
+        api_server: read(&flags.api_server_token_file)?,
+        admin_worker: read(&flags.admin_worker_token_file)?,
+        collector: read(&flags.collector_token_file)?,
+        scraper: read(&flags.scraper_token_file)?,
+    })
 }
 
 async fn shutdown() {
@@ -120,18 +134,17 @@ async fn shutdown() {
     }
 }
 
-/// Reads the transport identity's files again on each `SIGHUP`. New connections take what it
-/// reads and the ones already made stay; files that do not load leave the old identity.
-fn reload_on_hangup(identity: Option<HopIdentity>) -> Result<(), String> {
+/// Reads the role token files again on each `SIGHUP`. Tokens that do not check leave the old ones.
+fn reload_on_hangup(flags: Flags, tokens: Arc<Tokens>) -> Result<(), String> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut hangup =
         signal(SignalKind::hangup()).map_err(|e| format!("cannot take SIGHUP: {e}"))?;
     tokio::spawn(async move {
         while hangup.recv().await.is_some() {
-            match identity.as_ref().map(HopIdentity::reload) {
-                Some(Ok(_)) => tracing::info!("the transport identity was read again"),
-                Some(Err(error)) => tracing::warn!(%error, "the transport identity is refused"),
-                None => tracing::info!("SIGHUP: this process has no transport identity to read"),
+            let read = self::tokens(&flags);
+            match read.and_then(|read| tokens.replace(&read).map_err(|e| e.to_string())) {
+                Ok(()) => tracing::info!("the role tokens were read again"),
+                Err(error) => tracing::warn!(%error, "the role tokens stay as they were"),
             }
         }
     });
@@ -155,6 +168,7 @@ fn main() -> ExitCode {
     if flags.check {
         let checked = settings(&flags)
             .and_then(|_| tokens(&flags))
+            .and_then(|tokens| Tokens::of(&tokens).map_err(|e| e.to_string()))
             .and_then(|_| flags.listen.check().map_err(|e| e.to_string()))
             .and_then(|_| flags.metrics.export().map_err(|e| e.to_string()));
         return match checked {
@@ -200,7 +214,7 @@ fn main() -> ExitCode {
 
 async fn serve(flags: Flags) -> Result<(), String> {
     let settings = settings(&flags)?;
-    let tokens = tokens(&flags)?;
+    let tokens = Tokens::of(&tokens(&flags)?).map_err(|e| e.to_string())?;
     let identity = flags.listen.check().map_err(|e| e.to_string())?;
     let bounds = CallBounds {
         call_threads: flags.call_threads,
@@ -215,6 +229,7 @@ async fn serve(flags: Flags) -> Result<(), String> {
         .map_err(|e| format!("cannot open the database: {e:?}"))?;
     tracing::info!(backend = db.backend(), "the database is open at its layout");
     REGISTRY.register_collection(&METRICS);
+    agentrun_tls::register_metrics(&REGISTRY);
     let exporter = flags
         .metrics
         .export()
@@ -227,14 +242,16 @@ async fn serve(flags: Flags) -> Result<(), String> {
         tokens: Arc::new(tokens),
         registry: &REGISTRY,
     };
+    tokio::spawn(state.store.clone().watch_database());
     let listener = flags
         .listen
-        .bind(identity.clone())
+        .bind(identity)
         .await
         .map_err(|e| e.to_string())?;
-    let health = flags.listen.serve_health().await;
+    let health = flags.listen.serve_health(&state.store).await;
     health.map_err(|e| e.to_string())?;
-    reload_on_hangup(identity)?;
+    tokio::spawn(agentrun_tls::keep_identities(std::future::pending()));
+    reload_on_hangup(flags, Arc::clone(&state.tokens))?;
     let served = axum::serve(listener, http::router(state))
         .with_graceful_shutdown(shutdown())
         .await;

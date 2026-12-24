@@ -5699,11 +5699,16 @@ components:
     NodeNoticePage:
       type: object
       additionalProperties: false
-      required: [notices]
+      required: [notices, next]
       properties:
         notices:
           type: array
           items: {$ref: "#/components/schemas/NodeNotice"}
+        next:
+          description: The `after` of the page that follows; null where this page is the last.
+          type: [integer, "null"]
+          format: int64
+          minimum: 0
     NodeNoticeRequest:
       type: object
       additionalProperties: false
@@ -7280,11 +7285,16 @@ components:
     SandboxAnchorSnapshot:
       type: object
       additionalProperties: false
-      required: [anchors]
+      required: [anchors, next]
       properties:
         anchors:
           type: array
           items: {$ref: "#/components/schemas/SandboxAnchor"}
+        next:
+          description: The `after` of the page that follows; null where this page is the last.
+          oneOf:
+            - {$ref: "#/components/schemas/SandboxId"}
+            - {type: "null"}
     SandboxClass: {type: string, enum: [latency_sensitive, best_effort]}
     SandboxDiagnostics:
       type: object

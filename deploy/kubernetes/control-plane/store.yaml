@@ -66,7 +66,9 @@ spec:
             - --postgres-url-file=/run/agentrun-store/secrets/postgres-url
             - --postgres-transport=tls
             - --postgres-ca-file=/run/agentrun-store/secrets/postgres-ca.crt
-            - --replicas=2
+            # The database must admit the calls of this many replicas at once: one more than run,
+            # since a rollout starts the new one first.
+            - --replicas=3
             - --api-server-token-file=/run/agentrun-store/secrets/api-server.token
             - --admin-worker-token-file=/run/agentrun-store/secrets/admin-worker.token
             - --collector-token-file=/run/agentrun-store/secrets/collector.token
@@ -77,9 +79,10 @@ spec:
               containerPort: 2671
             - name: health
               containerPort: 2674
+          # Ready is a store whose database answered in the last seconds; alive, any store.
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: health
             periodSeconds: 5
           livenessProbe:

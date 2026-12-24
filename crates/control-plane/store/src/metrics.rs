@@ -1,6 +1,8 @@
 //! The control store's metric families. The binary registers [`METRICS`] with its registry.
 
-use agentrun_metrics::{Collection, Counter, Histogram, LabelSet};
+use agentrun_metrics::{Collection, Counter, Gauge, Histogram, LabelSet};
+
+use crate::http::{AccessRole, CallName};
 
 /// How a store call ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
@@ -18,6 +20,8 @@ pub enum CallOutcome {
     TimedOut,
     /// The commit's answer was lost.
     CommitUnknown,
+    /// A stored row, or an answer of the driver, that no correct store has: a defect.
+    Invariant,
     /// Any other database error.
     Backend,
     /// The call's bounds were full.
@@ -36,12 +40,20 @@ pub enum RerunCause {
     Unavailable,
 }
 
-/// Whether a call reads or writes.
+/// Which of a role's tokens a caller showed, by its line in the role's file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
-#[label(name = "access")]
-pub enum CallAccess {
-    Read,
-    Write,
+#[label(name = "token")]
+pub enum TokenSlot {
+    First,
+    Second,
+    Later,
+}
+
+/// A role and which of its tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+pub struct RoleToken {
+    pub role: AccessRole,
+    pub token: TokenSlot,
 }
 
 /// What a connection to the store API came over.
@@ -53,6 +65,9 @@ pub enum Hop {
     /// Cleartext.
     Cleartext,
 }
+
+/// Statements of one transaction: each is a round trip to a networked database.
+pub const STATEMENT_EDGES: [f64; 8] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 256.0];
 
 /// 12 edges from 100 µs to 10 s.
 pub const CALL_EDGES: [f64; 12] = [
@@ -72,9 +87,26 @@ pub struct StoreMetrics {
     /// Connections accepted, by transport: what tells an operator that no caller is left on
     /// cleartext before a permissive listener takes TLS only.
     pub connections_total: Counter<Hop, { Hop::CARDINALITY }>,
-    /// Each call's time from its admission to its answer, by access.
+    /// Requests admitted to a role, by the token shown: a rotated token goes once its line stands
+    /// still.
+    pub role_requests_total: Counter<RoleToken, { RoleToken::CARDINALITY }>,
+    /// Calls that hold a call thread.
+    pub calls_running: Gauge<(), 1>,
+    /// Calls that wait for a call thread.
+    pub calls_waiting: Gauge<(), 1>,
+    /// Open connections to the database.
+    pub connections_open: Gauge<(), 1>,
+    /// Open connections to the database that no transaction uses.
+    pub connections_idle: Gauge<(), 1>,
+    /// How long a call waited for its thread.
     #[metric(buckets = CALL_EDGES)]
-    pub call_seconds: Histogram<12, CallAccess, { CallAccess::CARDINALITY }>,
+    pub queue_seconds: Histogram<12, (), 1>,
+    /// How long a transaction was open, by the call that ran it.
+    #[metric(buckets = CALL_EDGES)]
+    pub transaction_seconds: Histogram<12, CallName, { CallName::CARDINALITY }>,
+    /// The statements of a transaction, by the call that ran it.
+    #[metric(buckets = STATEMENT_EDGES)]
+    pub transaction_statements: Histogram<8, CallName, { CallName::CARDINALITY }>,
 }
 
 /// The process's control store families.

@@ -119,18 +119,15 @@ pub async fn run<P: Ports>(ctx: &Context<P>, registry: &Registry, held: Held) ->
             .notices(after, PAGE)
             .await
             .map_err(call("read node notices"))?;
-        let short = page.notices.len() < PAGE as usize;
-        if let Some(last) = page.notices.last() {
-            after = last.notice_id;
-        }
         let mut calls = Vec::with_capacity(page.notices.len());
         for n in &page.notices {
             calls.push(deliver(ctx, registry, n));
         }
         let results = join_chunked(calls, STEP_CONCURRENCY).await;
         forgotten += results.iter().filter(|r| **r).count();
-        if short {
-            break;
+        match page.next {
+            Some(next) => after = next,
+            None => break,
         }
     }
     Ok(forgotten)
