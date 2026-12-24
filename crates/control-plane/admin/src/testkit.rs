@@ -40,6 +40,8 @@ pub const T0: i64 = 1_767_225_600_000;
 pub struct ManualClock {
     now: AtomicI64,
     mono: AtomicU64,
+    /// Where set, the clock also follows the runtime's time from here on.
+    follows: Option<tokio::time::Instant>,
 }
 
 impl ManualClock {
@@ -47,7 +49,22 @@ impl ManualClock {
         Arc::new(ManualClock {
             now: AtomicI64::new(T0),
             mono: AtomicU64::new(1_000_000),
+            follows: None,
         })
+    }
+
+    /// A clock that also follows the runtime's time, for a test whose runtime is paused.
+    pub fn following() -> Arc<Self> {
+        Arc::new(ManualClock {
+            now: AtomicI64::new(T0),
+            mono: AtomicU64::new(1_000_000),
+            follows: Some(tokio::time::Instant::now()),
+        })
+    }
+
+    fn followed_ms(&self) -> u64 {
+        self.follows
+            .map_or(0, |start| start.elapsed().as_millis() as u64)
     }
 
     pub fn advance(&self, ms: i64) {
@@ -63,11 +80,11 @@ impl ManualClock {
 
 impl Clock for ManualClock {
     fn now_ms(&self) -> i64 {
-        self.now.load(Ordering::SeqCst)
+        self.now.load(Ordering::SeqCst) + self.followed_ms() as i64
     }
 
     fn monotonic(&self) -> Duration {
-        Duration::from_millis(self.mono.load(Ordering::SeqCst))
+        Duration::from_millis(self.mono.load(Ordering::SeqCst) + self.followed_ms())
     }
 }
 
@@ -161,6 +178,10 @@ pub struct StoreState {
     /// The last contact the store holds of a node; `T0` where it is not set.
     pub last_contacts: BTreeMap<NodeIdentity, i64>,
     pub operations: BTreeMap<agentrun_identity::Uuid, InternalOperationView>,
+    /// The stamp of each operation's last write; 1 where a test set the operation itself.
+    pub stamps: BTreeMap<agentrun_identity::Uuid, i64>,
+    /// How long a write of an operation takes.
+    pub update_takes: Duration,
     pub leases: BTreeMap<agentrun_identity::Uuid, (String, u64, i64)>,
     pub failed: Vec<(agentrun_identity::Uuid, OperationFailureRequest)>,
     pub updates: Vec<OperationUpdateRequest>,
@@ -200,6 +221,14 @@ pub struct StoreState {
     pub unavailable: BTreeSet<&'static str>,
 }
 
+impl StoreState {
+    /// Gives an operation's write the next stamp.
+    fn stamp(&mut self, id: agentrun_identity::Uuid) {
+        let next = self.stamps.values().max().map_or(2, |last| last + 1);
+        self.stamps.insert(id, next);
+    }
+}
+
 /// A store with the real store's tenure, fence and lease rules.
 #[derive(Clone, Debug)]
 pub struct FakeStore {
@@ -235,7 +264,9 @@ impl FakeStore {
     }
 
     pub fn add_operation(&self, view: InternalOperationView) {
-        self.state.lock().operations.insert(view.operation_id, view);
+        let mut s = self.state.lock();
+        s.stamp(view.operation_id);
+        s.operations.insert(view.operation_id, view);
     }
 
     pub fn operation_view(&self, id: agentrun_identity::Uuid) -> InternalOperationView {
@@ -330,9 +361,11 @@ impl StoreApi for FakeStore {
     ) -> CallResult<OperationEventBatch> {
         self.gate("pending_operations")?;
         let s = self.state.lock();
-        // The kit's operations have no stamps: their place among the operations stands for one.
-        let mut events: Vec<(i64, OperationEvent)> = (1..)
-            .zip(s.operations.values())
+        let stamp = |id| s.stamps.get(id).copied().unwrap_or(1);
+        let mut events: Vec<(i64, OperationEvent)> = s
+            .operations
+            .iter()
+            .map(|(id, v)| (stamp(id), v))
             .filter(|(stamp, v)| {
                 *stamp > after
                     && !crate::reconcile::terminal(v.status)
@@ -346,11 +379,13 @@ impl StoreApi for FakeStore {
                 (stamp, event)
             })
             .collect();
+        events.sort_by_key(|(stamp, event)| (*stamp, event.operation.operation_id));
         let limit = limit as usize;
         let more = events.len() > limit;
         events.truncate(limit);
+        let horizon = s.stamps.values().max().copied().unwrap_or(1);
         Ok(OperationEventBatch {
-            current_revision: 1,
+            current_revision: horizon.unsigned_abs(),
             next: events.last().filter(|_| more).map(|(stamp, _)| *stamp),
             events: events.into_iter().map(|(_, event)| event).collect(),
         })
@@ -401,6 +436,11 @@ impl StoreApi for FakeStore {
         id: agentrun_identity::Uuid,
         update: &OperationUpdateRequest,
     ) -> CallResult<InternalOperationView> {
+        self.gate("update_operation")?;
+        let takes = self.state.lock().update_takes;
+        if !takes.is_zero() {
+            tokio::time::sleep(takes).await;
+        }
         let now = self.now();
         let mut s = self.state.lock();
         let held = s
@@ -426,6 +466,7 @@ impl StoreApi for FakeStore {
         view.revision += 1;
         let out = view.clone();
         s.updates.push(update.clone());
+        s.stamp(id);
         Ok(out)
     }
 
@@ -450,8 +491,14 @@ impl StoreApi for FakeStore {
         id: agentrun_identity::Uuid,
         request: &OperationLeaseRequest,
     ) -> CallResult<OperationLease> {
+        self.gate("lease_operation")?;
         let now = self.now();
         let mut s = self.state.lock();
+        if let Some(view) = s.operations.get(&id)
+            && crate::reconcile::terminal(view.status)
+        {
+            return Err(refused(InternalErrorCode::LifecycleConflict, 409));
+        }
         let until = now + request.ttl_secs as i64 * 1000;
         let next = match s.leases.get(&id).cloned() {
             Some((h, f, u)) if u > now && h != request.holder => (h, f, u),
@@ -792,6 +839,16 @@ pub fn id_of(a: &SandboxAnchor) -> String {
 
 #[derive(Debug, Default)]
 pub struct NodesState {
+    /// The nodes that answer nothing.
+    pub silent: BTreeSet<String>,
+    /// How long the child of a slot takes to start.
+    pub materialize_takes: BTreeMap<u32, Duration>,
+    /// How many answers of a slot are lost after the child started.
+    pub answers_lost: BTreeMap<u32, usize>,
+    /// The children that run, by their ID.
+    pub children: BTreeSet<String>,
+    /// The children being started at each node now, and the most at one time.
+    pub starting: BTreeMap<String, (usize, usize)>,
     pub pushes: Vec<(String, TemplateTargetPush)>,
     pub push_fails: BTreeSet<String>,
     pub restore_status: BTreeMap<String, NodeRestoreState>,
@@ -802,7 +859,14 @@ pub struct NodesState {
     pub cancels: Vec<(String, String)>,
     pub cancel_answer: BTreeMap<String, Option<NodeCancelCreateOutcome>>,
     pub dispositions: BTreeMap<agentrun_identity::Uuid, NodeOperationDisposition>,
+    pub disposition_reads: usize,
+    /// How many reads of a disposition panic.
+    pub disposition_panics: usize,
     pub fork_sources: Vec<String>,
+    /// How long a capture runs; none, and nobody hears of it.
+    pub captures_take: Option<Duration>,
+    /// When each capture ends.
+    pub captures: BTreeMap<agentrun_identity::Uuid, tokio::time::Instant>,
     pub prepares: Vec<NodeTemplatePrepareRequest>,
     /// What a startup build is refused with, where it is.
     pub prepare_refused: Option<(InternalErrorCode, u16)>,
@@ -822,6 +886,36 @@ pub struct NodesState {
 #[derive(Clone, Debug, Default)]
 pub struct FakeNodes {
     pub state: Arc<Mutex<NodesState>>,
+}
+
+/// What a node says of a fork source: its checkpoint and its record, or that it still captures.
+pub fn capture(sealed: bool) -> NodeOperationDisposition {
+    if !sealed {
+        return NodeOperationDisposition {
+            disposition: Disposition::Indeterminate,
+            phase: NodeOperationPhase::Checkpointing,
+            ..NodeOperationDisposition::default()
+        };
+    }
+    NodeOperationDisposition {
+        disposition: Disposition::Applied,
+        phase: NodeOperationPhase::Applied,
+        fork_source_sealed: Some(NodeForkSourceSealed {
+            sandbox_id: "parent".to_owned(),
+            ..NodeForkSourceSealed::default()
+        }),
+        sandbox: Some(NodeSandboxRecord::default()),
+        ..NodeOperationDisposition::default()
+    }
+}
+
+impl FakeNodes {
+    fn answers(&self, node: &NodeTarget) -> CallResult<()> {
+        if self.state.lock().silent.contains(&node.node_id) {
+            return Err(unanswered());
+        }
+        Ok(())
+    }
 }
 
 impl NodeApi for FakeNodes {
@@ -882,6 +976,7 @@ impl NodeApi for FakeNodes {
         artifact_id: &str,
         _r: &NodeArtifactReleaseRequest,
     ) -> CallResult<NodeArtifactReleaseResult> {
+        self.answers(node)?;
         let mut s = self.state.lock();
         if s.release_fails {
             return Err(unanswered());
@@ -900,6 +995,7 @@ impl NodeApi for FakeNodes {
         sandbox_id: &str,
         _r: &NodeCancelCreateRequest,
     ) -> CallResult<NodeCancelCreateAnswer> {
+        self.answers(node)?;
         let mut s = self.state.lock();
         s.cancels
             .push((node.node_id.clone(), sandbox_id.to_owned()));
@@ -918,11 +1014,17 @@ impl NodeApi for FakeNodes {
 
     async fn fork_source(
         &self,
-        _node: &NodeTarget,
+        node: &NodeTarget,
         sandbox_id: &str,
-        _r: &NodeForkSourceRequest,
+        request: &NodeForkSourceRequest,
     ) -> CallResult<NodeOperationAccepted> {
-        self.state.lock().fork_sources.push(sandbox_id.to_owned());
+        self.answers(node)?;
+        let mut s = self.state.lock();
+        s.fork_sources.push(sandbox_id.to_owned());
+        if let Some(takes) = s.captures_take {
+            let ends = tokio::time::Instant::now() + takes;
+            s.captures.insert(request.mutation.operation_id, ends);
+        }
         Ok(NodeOperationAccepted::default())
     }
 
@@ -954,15 +1056,23 @@ impl NodeApi for FakeNodes {
 
     async fn disposition(
         &self,
-        _node: &NodeTarget,
+        node: &NodeTarget,
         operation_id: agentrun_identity::Uuid,
     ) -> CallResult<NodeOperationDisposition> {
-        self.state
-            .lock()
-            .dispositions
-            .get(&operation_id)
-            .cloned()
-            .ok_or_else(|| refused(InternalErrorCode::NotFound, 404))
+        let panics = {
+            let mut s = self.state.lock();
+            s.disposition_reads += 1;
+            std::mem::take(&mut s.disposition_panics) > 0
+        };
+        assert!(!panics, "a pass panics where the test wants it");
+        self.answers(node)?;
+        let s = self.state.lock();
+        if let Some(ends) = s.captures.get(&operation_id) {
+            let sealed = *ends <= tokio::time::Instant::now();
+            return Ok(capture(sealed));
+        }
+        let known = s.dispositions.get(&operation_id).cloned();
+        known.ok_or_else(|| refused(InternalErrorCode::NotFound, 404))
     }
 
     async fn materialize(
@@ -970,26 +1080,50 @@ impl NodeApi for FakeNodes {
         node: &NodeTarget,
         request: &NodeMaterializeRequest,
     ) -> CallResult<NodeMaterializeResult> {
-        let mut s = self.state.lock();
-        s.materialized.push((node.node_id.clone(), request.clone()));
-        let key = (node.node_id.clone(), request.slot);
-        match s.materialize.get_mut(&key) {
-            Some(script) if !script.is_empty() => script.remove(0),
-            _ => Ok(NodeMaterializeResult {
-                outcome: NodeMaterializeOutcome::Ready,
-                slot: request.slot,
-                sandbox: None,
-                error: None,
-            }),
+        let takes = {
+            let mut s = self.state.lock();
+            s.materialized.push((node.node_id.clone(), request.clone()));
+            let (now, most) = s.starting.entry(node.node_id.clone()).or_default();
+            *now += 1;
+            *most = (*most).max(*now);
+            s.materialize_takes.get(&request.slot).copied()
+        };
+        if let Some(takes) = takes {
+            tokio::time::sleep(takes).await;
         }
+        if let Some((now, _)) = self.state.lock().starting.get_mut(&node.node_id) {
+            *now -= 1;
+        }
+        self.answers(node)?;
+        let mut s = self.state.lock();
+        let key = (node.node_id.clone(), request.slot);
+        if let Some(script) = s.materialize.get_mut(&key)
+            && !script.is_empty()
+        {
+            return script.remove(0);
+        }
+        s.children.insert(request.sandbox_id.clone());
+        if let Some(lost) = s.answers_lost.get_mut(&request.slot)
+            && *lost > 0
+        {
+            *lost -= 1;
+            return Err(unanswered());
+        }
+        Ok(NodeMaterializeResult {
+            outcome: NodeMaterializeOutcome::Ready,
+            slot: request.slot,
+            sandbox: None,
+            error: None,
+        })
     }
 
     async fn start_publication(
         &self,
-        _node: &NodeTarget,
+        node: &NodeTarget,
         artifact_id: &str,
         request: &NodePublicationRequest,
     ) -> CallResult<NodePublicationStatus> {
+        self.answers(node)?;
         let mut s = self.state.lock();
         s.publications
             .push((artifact_id.to_owned(), request.clone()));
@@ -1228,7 +1362,20 @@ impl Rig {
         settings: Settings,
         toolkit_seal: agentrun_internal_api::seal::SealKeys,
     ) -> Self {
-        let clock = ManualClock::new();
+        Rig::build(settings, toolkit_seal, ManualClock::new())
+    }
+
+    /// A rig whose clock follows the paused runtime.
+    pub fn live(settings: Settings) -> Self {
+        let seal = agentrun_internal_api::seal::SealKeys::default();
+        Rig::build(settings, seal, ManualClock::following())
+    }
+
+    fn build(
+        settings: Settings,
+        toolkit_seal: agentrun_internal_api::seal::SealKeys,
+        clock: Arc<ManualClock>,
+    ) -> Self {
         let dyn_clock: Arc<dyn Clock> = clock.clone();
         let store = FakeStore::new(clock.clone());
         let nodes = FakeNodes::default();
@@ -1320,7 +1467,7 @@ pub async fn lease(rig: &Rig, view: &InternalOperationView) -> crate::reconcile:
     .unwrap()
     {
         Acquired::Held(l) => l,
-        Acquired::Elsewhere => panic!("the lease is held elsewhere"),
+        Acquired::Elsewhere(_) => panic!("the lease is held elsewhere"),
     }
 }
 

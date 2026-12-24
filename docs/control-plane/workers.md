@@ -12,7 +12,8 @@
 | Loop | Runs on | Period | Work |
 |---|---|---|---|
 | Tenure renewal | Every replica | `lease_ttl_secs` / 3 (5 s) | Claims or renews the cell's reap lease; its only call is the claim |
-| Operation reconciliation | Every replica | `interval_secs` (5) | Starts a pass for each pending operation that has none running, 32 at a time, each under its own lease |
+| Operation reconciliation | Every replica | `interval_secs` (5) | Ends the operations past their deadline and refreshes the set of open ones |
+| Passes | Every replica | When one is due | Looks each second for operations accepted meanwhile, and runs a pass of each coordinated operation that is due, 32 at a time, each under its own lease |
 | Master round | The tenure holder only | `interval_secs` (5) | Below |
 | Warm controller | The tenure holder only | `warm_interval_secs` (10) | Plans and acts on warm stock through the API server |
 
@@ -30,10 +31,35 @@ deadline mirror, so an old holder that wakes from a pause is refused by comparis
 
 ## Operation reconciliation
 
-Each round first ends the operations past their deadline, read by their deadline (at most 4 pages of 256). It then reads what changed in the node registry since the last round (the node watch; all of it once, at the start) and goes on with
-its sweep of the open operations of the four coordinated kinds, at most 16 pages of 1,024, and starts a pass (a task of its own) for each one with no
-pass running in this process, at most 32 at once. The next round goes on where this one stopped, so neither a crowd of node-driven operations nor one of
-operations that make no progress keeps a later one from its pass.
+Each round first ends the operations past their deadline, read by their deadline (at most 4 pages of 256, 16 ended at once). It then reads what changed in the node registry since the last round (the node watch; all of it once, at the start) and goes on with
+its sweep of the open operations of the four coordinated kinds, at most 16 pages of 1,024. A part of the round that fails holds up no other part. Beside
+the rounds, each process reads the operations accepted since it last looked, once a second and only behind the horizon that the last read answered,
+which is an empty index scan where nothing was accepted.
+
+**Which operation is due is apart from how many run.** A process keeps the open operations in memory with the time of their next pass:
+
+| The last pass | The next one |
+|---|---|
+| None yet, or it moved the operation on | At once |
+| A node works on it | After 1, 2, 4, then 5 s |
+| A peer did not answer, or the pass failed | After 5 s, doubling to 60 s, and up to a quarter more |
+| Another worker holds the lease | When that lease runs out |
+
+No wait goes past the operation's deadline or its children's. At most 32 passes run at once, and a place that a pass gives back is taken at once, so an operation
+that waits for its node takes no place. The kinds take turns, one kind leaves 8 places to the others, and inside a kind the tenants take turns: neither a crowd of
+publications nor one tenant's thousand builds keeps a fork from its pass. Each process orders equal operations its own way, so two replicas start at different ends.
+
+**Every operation has a deadline**, which the API server writes at acceptance. The round ends what nobody coordinates; a pass ends what it coordinates, under its lease, and
+the round is the last resort a minute later. The end of a fork owes the cancel of each child with an unknown outcome first.
+
+| Kind | Deadline after its acceptance | Ends it | Code |
+|---|---|---|---|
+| `pause` | `pause_operation_ttl_secs` | The round | `operation_outcome_ambiguous` |
+| `migrate` | The migration's own | The round | `operation_outcome_ambiguous` |
+| `fork` | The child deadline and a publication's time | The pass | Each child's own, or `attempt_expired` |
+| `template_prepare` | The start's time and a publication's time | The pass | `attempt_expired` |
+| `template_publish` | A publication's time | The pass | `operation_outcome_ambiguous`: the node may have finished |
+| `toolkit_build` | The build's deadline and a publication's time | The pass | `attempt_expired`; the store fails the toolkit in the same write |
 
 | Kind | Driver | What a pass does |
 |---|---|---|
@@ -41,8 +67,8 @@ operations that make no progress keeps a later one from its pass.
 | `template_prepare` | Coordinator | Asks the node to build a startup checkpoint, then seals, publishes, readies and records it. A coordinator-driven publication runs so: the API server staged the artifact with the operation; the worker asks the node `PUT /internal/v1/artifacts/{id}/publication {operation_id, fence}` and reads its status until the node answers its manifest, chains, object digests and durable location; it then seals and readies the artifact on the store itself (indexing object lists over 4,096 first) |
 | `template_publish` | Coordinator | Records a published version and, if asked, its source's memory |
 | `toolkit_build` | Coordinator | Reads the build's result from the node its plan names and settles the toolkit `ready` or `failed`. A node that keeps no result of a build whose source the plan keeps sealed under a key the worker holds is sent the build again, until the build's deadline; otherwise a node that keeps no result 30 s past the start fails it |
-| `pause` | Node | Observes only; fails the operation at its deadline (`pause_operation_ttl_secs`) with `operation_outcome_ambiguous` |
-| `migrate` | Node | Observes only; the store refuses to fail one whose handoff has committed; the handoff round steps it |
+| `pause` | Node | None |
+| `migrate` | Node | None; the store refuses to fail one whose handoff has committed; the handoff round steps it |
 
 **Nothing re-sends an accepted node-driven operation.** An archived pause's operation is written before the API server forwards the pause, and
 answered `202` once the node journals it; if that API server dies before the node received it, the operation stays open until its deadline. **The
@@ -51,16 +77,29 @@ a non-terminal one forwards the pause again, which the node journals once howeve
 again while the handoff has not committed and no driver runs; after the commit only `advance` steps it. Every mutation carries a key: the E2B
 facade mints one for each native mutation it makes ([D-11](../decisions/register.md#deviations-from-sandbox-lab)). The evacuation keys each start per 60 s window and does not start again a migration still running.
 
-An **operation lease** fences every side effect of one pass: the pass renews it every third of `lease_ttl_secs` beside its work and sends nothing more once a
-renewal fails or the last renewal's TTL runs out; the store refuses a write after the lease passed. **A pass never repeats a side effect only because time
+An **operation lease** fences every side effect of one pass: the pass renews it every third of `lease_ttl_secs` beside its work, and after a renewal without an answer again
+after 0.5, 1 and 2 s. The holder counts its TTL from the send, on its monotonic clock, and compares no clock with the store's. While a renewal is unanswered, or once the TTL ran out, the pass sends
+nothing new, but it still writes down the result of what it sent: the store checks the holder and the fence, and refuses the write after the lease passed. Once the store names another holder or
+fence, the pass sends and writes nothing more. **A pass never repeats a side effect only because time
 passed**: each node call is idempotent under the operation's ID or fence.
 
 ### Fork coordinator
 
-A pass sends the children still owed at once, at most `fork_child_concurrency` (32), one per node in turn, and writes what settled whenever the dispatch waits
-on a node. A child carries the nodes the placement owner ranked for it, best first; a refusal before admission spends the head of that list, and the child takes
-another child ID ([contracts/identity.md](../contracts/identity.md#operations)) on the next node. A child whose outcome is unknown stays bound to its node until the
-fork's child deadline (`fork_child_deadline_secs`, 600, never shorter than `start_timeout_secs`); past it a pending child is rejected `attempt_expired`, and an
+The pass that asks the parent's node for the capture looks again for its seal for about two seconds. It then sends the children still owed, at most `fork_child_concurrency` (32) at once and
+at most 8 of them to one node, and the next one as soon as one ends. The first ones are named in the store in one write before any is sent; after that one write runs at a time and
+takes along what settled while the last one ran, so the writes of a fork follow its duration and not its children. A store that does not answer is asked again, and no running call is dropped for it.
+
+A child carries the nodes the placement owner ranked for it, best first; candidates that left the cell are dropped before it is sent. **The code of a refusal says what follows**, not its `retryable` flag:
+
+| The refusal | The child |
+|---|---|
+| No room, a class or format the node does not serve, a copy or a token it does not have | Spends the head of its list and takes another child ID ([contracts/identity.md](../contracts/identity.md#operations)) on the next node, or is rejected with none left |
+| `lifecycle_conflict`, `owner_unavailable`, `restoring`, an ambiguous outcome, `internal`, or no structured answer | Stays bound to its node and is asked for again there, under the same ID, after 1, 2, then 5 s: the node answers the first result |
+| The request, the tenant or the attempt is refused | Is rejected |
+
+A child that was sent before, or that failed instead of being refused, is cancelled at its node before it moves, so no slot gets two sandboxes. A child with an unknown outcome ends `owner_unavailable` once its node's
+incarnation is withdrawn, whose guests are gone with it; a node that is only silent keeps it. The deadlines are looked at first in every pass, whatever the parent's node answers: past the
+fork's child deadline (`fork_child_deadline_secs`, 600, never shorter than `start_timeout_secs`) a child that was never sent is rejected `attempt_expired`, and an
 unknown one is cancelled at its node (an ended child is rejected, a ready one counts as ready, a node that does not answer is owed the cancel as a node notice). The
 fork then completes. [lifecycle/snapshot-fork.md](../lifecycle/snapshot-fork.md#fork) holds the states.
 
@@ -172,6 +211,9 @@ The row is written when it changes, and else every 30 s as a sign of life.
 The row only goes forward: the store takes no look older than the one it holds, never lowers the count of migrations
 started, and refuses a write to a row that ended.
 
+The row only goes forward: the store takes no look older than the one it holds, never lowers the count of migrations
+started, and refuses a write to a row that ended.
+
 ## Warm controller
 
 While this process holds the tenure, each round plans every tenant with a warm profile or with stock on a live node and creates, retires or renews stock through the API server's warm-stock routes,
@@ -267,5 +309,5 @@ The collector's settings are in [artifacts/collection.md](../artifacts/collectio
 |---|---|
 | The admin worker down | No coordinated operation advances; no template push, no quota reconciliation, no reap, no warm round; nodes and creates go on |
 | The tenure lost mid-round | The next write is refused by its fence; the new holder starts its own round |
-| A node does not answer a pass | The pass asks again next round; the operation lease keeps a second pass out |
+| A node does not answer a pass | The pass asks again after 5 s, doubling to a minute; the deadlines of the operation and of its children hold all the same |
 | The API server unreachable for a migrator call | The handoff, evacuation, replica and warm rounds wait for the next round |

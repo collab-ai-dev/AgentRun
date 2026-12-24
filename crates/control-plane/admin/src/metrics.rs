@@ -153,7 +153,14 @@ pub struct AdminMetrics {
     pub tenure_held: Gauge<(), 1>,
     /// Coordinated passes started, by kind.
     pub passes_total: Counter<PassKind, { PassKind::CARDINALITY }>,
-    /// Open operations failed at their deadline.
+    /// Passes that ended without their operation's lease.
+    pub passes_lease_lost_total: Counter<(), 1>,
+    /// Open coordinated operations at the last whole sweep, by kind.
+    pub open_operations: Gauge<PassKind, { PassKind::CARDINALITY }>,
+    /// The age of the oldest open coordinated operation at the last whole sweep, by kind; 0 where
+    /// none is open.
+    pub oldest_open_operation_age_seconds: Gauge<PassKind, { PassKind::CARDINALITY }>,
+    /// Open operations that the round failed at their deadline.
     pub operations_expired_total: Counter<(), 1>,
     /// Expired tombstones the lost-node reap wrote.
     pub tombstones_total: Counter<(), 1>,

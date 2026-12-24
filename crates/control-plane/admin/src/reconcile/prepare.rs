@@ -21,7 +21,7 @@ use crate::context::{Context, Ports};
 use crate::error::{MalformedSnafu, Result};
 use crate::nodes::NodeApi;
 use crate::reconcile::publication::{self, Published, seal_request};
-use crate::reconcile::{Lease, call, fail_with, internal_error, milestone, untold_error};
+use crate::reconcile::{Lease, Outcome, call, fail_with, internal_error, milestone, untold_error};
 use crate::registry::Registry;
 use crate::store::StoreApi;
 
@@ -118,7 +118,7 @@ pub async fn pass<P: Ports>(
     registry: &Registry,
     lease: &Lease,
     view: InternalOperationView,
-) -> Result<()> {
+) -> Result<Outcome> {
     let plan = view.coordinator_plan.clone();
     let (Some(request), Some(node)) = (
         plan.as_ref()
@@ -138,7 +138,7 @@ pub async fn pass<P: Ports>(
             "the build's node is no longer admitted",
             true,
         );
-        return fail_with(&ctx.store, lease, &view, error).await.map(|_| ());
+        return end(ctx, lease, &view, error).await;
     };
     let state = view
         .artifact_progress
@@ -162,7 +162,7 @@ pub async fn pass<P: Ports>(
                                 false,
                             )
                         });
-                        return fail_with(&ctx.store, lease, &view, error).await.map(|_| ());
+                        return end(ctx, lease, &view, error).await;
                     }
                     Err(e) => return Err(call("prepare a startup checkpoint")(e)),
                 }
@@ -174,21 +174,21 @@ pub async fn pass<P: Ports>(
                     })
                     .await?;
                 }
-                return Ok(());
+                return Ok(Outcome::Waiting);
             }
-            Err(_) => return Ok(()),
+            Err(_) => return Ok(Outcome::Unanswered),
         };
         match judge(&disposition) {
-            Build::Running => return Ok(()),
+            Build::Running => return Ok(Outcome::Waiting),
             Build::Failed(error) => {
-                return fail_with(&ctx.store, lease, &view, error).await.map(|_| ());
+                return end(ctx, lease, &view, error).await;
             }
             Build::Sealed(sealed) => {
                 lease.check()?;
                 if let Some(error) =
                     publication::seal(ctx, &request.artifact_id, &seal_request(&sealed)).await?
                 {
-                    return fail_with(&ctx.store, lease, &view, error).await.map(|_| ());
+                    return end(ctx, lease, &view, error).await;
                 }
                 view = milestone(&ctx.store, lease, &view, |u| {
                     u.status = OperationStatus::Running;
@@ -208,7 +208,7 @@ pub async fn pass<P: Ports>(
                 })
                 .await?;
             }
-            Ok(())
+            Ok(Outcome::Waiting)
         }
         Published::Failed(reason) => {
             let error = untold_error(InternalErrorCode::PublicationFailed, reason.clone(), false);
@@ -224,7 +224,7 @@ pub async fn pass<P: Ports>(
                 u.error = Some(error);
             })
             .await
-            .map(|_| ())
+            .map(|_| Outcome::Done)
         }
         Published::Ready(record, _) => {
             let class = request.class.clone().or_else(|| {
@@ -241,7 +241,7 @@ pub async fn pass<P: Ports>(
                     "the build names no registered template or no node class",
                     false,
                 );
-                return fail_with(&ctx.store, lease, &view, error).await.map(|_| ());
+                return end(ctx, lease, &view, error).await;
             };
             lease.check()?;
             ctx.store
@@ -259,9 +259,20 @@ pub async fn pass<P: Ports>(
                 });
             })
             .await
-            .map(|_| ())
+            .map(|_| Outcome::Done)
         }
     }
+}
+
+/// Ends the operation as failed.
+async fn end<P: Ports>(
+    ctx: &Context<P>,
+    lease: &Lease,
+    view: &InternalOperationView,
+    error: InternalError,
+) -> Result<Outcome> {
+    let ended = fail_with(&ctx.store, lease, view, error).await;
+    ended.map(|_| Outcome::Done)
 }
 
 #[cfg(test)]

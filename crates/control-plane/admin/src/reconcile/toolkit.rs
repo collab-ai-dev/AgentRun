@@ -14,13 +14,13 @@ use agentrun_error::{PUBLIC_DETAIL_MAX, bounded};
 use agentrun_internal_api::models::{
     ArtifactProgress, ArtifactProgressState, InternalError, InternalErrorCode,
     InternalOperationView, NodeToolkitBuild, NodeToolkitBuildState, OperationPhase,
-    OperationStatus, ToolkitBuildPlan, ToolkitFailRequest, ToolkitReadyRequest,
+    OperationStatus, ToolkitBuildPlan, ToolkitReadyRequest,
 };
 
 use crate::context::{Context, Ports};
 use crate::error::{CallError, MalformedSnafu, Result};
 use crate::nodes::{NodeApi, NodeTarget};
-use crate::reconcile::{Lease, call, fail_with, milestone, untold_error};
+use crate::reconcile::{Lease, Outcome, call, fail_with, milestone, untold_error};
 use crate::registry::Registry;
 use crate::store::StoreApi;
 
@@ -156,7 +156,7 @@ pub async fn pass<P: Ports>(
     registry: &Registry,
     lease: &Lease,
     view: InternalOperationView,
-) -> Result<()> {
+) -> Result<Outcome> {
     let Some(stage) = view.artifact_stage.clone() else {
         return MalformedSnafu {
             what: "a toolkit build",
@@ -188,7 +188,11 @@ pub async fn pass<P: Ports>(
     }
     lease.check()?;
     match verdict {
-        Verdict::Wait | Verdict::Send => Ok(()),
+        // A node that answers nothing is asked less often than one that still builds.
+        Verdict::Wait | Verdict::Send => Ok(match &answer {
+            Some(Err(error)) if error.unknown() => Outcome::Unanswered,
+            _ => Outcome::Waiting,
+        }),
         Verdict::Ready {
             digest,
             size_bytes,
@@ -217,23 +221,18 @@ pub async fn pass<P: Ports>(
                 });
             })
             .await
-            .map(|_| ())
+            .map(|_| Outcome::Done)
         }
         Verdict::Failed(message) => {
-            let request = ToolkitFailRequest {
-                operation_id: view.operation_id,
-                error: message.clone(),
-            };
-            ctx.store
-                .toolkit_fail(&stage.artifact_id, &request)
-                .await
-                .map_err(call("settle a toolkit failed"))?;
+            // The store fails the toolkit in the write that fails the build.
             let code = InternalErrorCode::ArtifactUnavailable;
             let error = InternalError {
                 public_detail: Some(bounded(&message, PUBLIC_DETAIL_MAX).to_owned()),
                 ..untold_error(code, message, false)
             };
-            fail_with(&ctx.store, lease, &view, error).await.map(|_| ())
+            fail_with(&ctx.store, lease, &view, error)
+                .await
+                .map(|_| Outcome::Done)
         }
     }
 }

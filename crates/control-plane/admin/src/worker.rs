@@ -126,9 +126,10 @@ impl<P: Ports> Worker<P> {
     /// Runs every loop until `shutdown` completes.
     pub async fn run(self: Arc<Self>, shutdown: impl Future<Output = ()> + Send) {
         let (stop_tx, stop_rx) = watch::channel(false);
+        let dispatch = stop_rx.clone();
         let s = &self.ctx.settings;
         let tenure_period = (s.lease_ttl / 3).max(Duration::from_millis(100));
-        let handles = vec![
+        let mut handles = vec![
             spawn_loop(
                 Arc::clone(&self),
                 tenure_period,
@@ -162,6 +163,9 @@ impl<P: Ports> Worker<P> {
                 },
             ),
         ];
+        // The passes start when they are due, not when a round comes.
+        let passes = Arc::clone(&self.reconciler);
+        handles.push(tokio::spawn(async move { passes.dispatch(dispatch).await }));
         shutdown.await;
         let _ = stop_tx.send(true);
         for handle in handles {

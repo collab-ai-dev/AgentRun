@@ -1,6 +1,15 @@
 //! An operation lease: it fences every side effect of one pass. The pass renews it every third of
-//! its TTL beside its work and sends nothing more once a renewal fails or the last renewal's TTL
-//! runs out by this process's monotonic clock; the store refuses a write after the lease passed.
+//! its TTL beside its work.
+//!
+//! | State | A new side effect | The write of a finished result |
+//! |---|---|---|
+//! | Held: the last renewal's TTL runs | Yes | Yes |
+//! | Uncertain: a renewal got no answer, or the TTL ran out, and nobody else was seen | No | Yes: the store checks the holder and the fence |
+//! | Lost: the store named another holder or fence, or refused a write | No | No |
+//!
+//! The holder counts from the moment that it sent the request, on its monotonic clock, for the
+//! TTL that it asked for. The store adds the TTL when the request arrives, so its lease ends no
+//! earlier, and no clock of another host is compared.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,9 +22,18 @@ use crate::clock::Clock;
 use crate::error::{LeaseLostSnafu, Result};
 use crate::store::StoreApi;
 
+/// The waits before a renewal is sent again that got no answer; the last one repeats.
+const RENEW_AGAIN: [Duration; 3] = [
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+];
+
 #[derive(Debug)]
 struct State {
     until: Duration,
+    /// The last renewal got no answer.
+    unanswered: bool,
     lost: bool,
 }
 
@@ -52,14 +70,16 @@ impl Drop for Lease {
 pub enum Acquired {
     /// This pass holds the lease.
     Held(Lease),
-    /// Another pass holds it.
-    Elsewhere,
+    /// Another pass holds it, for about this long.
+    Elsewhere(Duration),
 }
 
-fn kept(clock: &dyn Clock, sent: Duration, answer: &OperationLease, ttl: Duration) -> Duration {
-    let remaining = answer.lease_until.saturating_sub(clock.now_ms()).max(0);
-    let remaining = Duration::from_millis(u64::try_from(remaining).unwrap_or(0));
-    sent + remaining.min(ttl)
+/// How long another holder's lease runs, by the wall clocks: between a second and `ttl`, so a
+/// clock that differs costs one question too early or a few seconds.
+fn elsewhere(clock: &dyn Clock, answer: &OperationLease, ttl: Duration) -> Duration {
+    let left = answer.lease_until.saturating_sub(clock.now_ms());
+    let left = Duration::from_millis(u64::try_from(left).unwrap_or(0));
+    left.min(ttl).max(Duration::from_secs(1))
 }
 
 impl Lease {
@@ -86,10 +106,11 @@ impl Lease {
                 location: snafu::location!(),
             })?;
         if !answer.granted {
-            return Ok(Acquired::Elsewhere);
+            return Ok(Acquired::Elsewhere(elsewhere(&*clock, &answer, ttl)));
         }
         let state = Arc::new(Mutex::new(State {
-            until: kept(&*clock, sent, &answer, ttl),
+            until: sent + ttl,
+            unanswered: false,
             lost: false,
         }));
         let renewer = tokio::spawn(renew(
@@ -123,7 +144,11 @@ impl Lease {
             operation_id,
             holder: holder.to_owned(),
             fence,
-            state: Arc::new(Mutex::new(State { until, lost: false })),
+            state: Arc::new(Mutex::new(State {
+                until,
+                unanswered: false,
+                lost: false,
+            })),
             clock,
             renewer: None,
         }
@@ -144,15 +169,30 @@ impl Lease {
         self.fence
     }
 
-    /// Whether the lease still fences a side effect.
+    /// Whether the lease fences a new side effect.
     pub fn valid(&self) -> bool {
         let s = self.state.lock();
-        !s.lost && s.until > self.clock.monotonic()
+        !s.lost && !s.unanswered && s.until > self.clock.monotonic()
+    }
+
+    /// Whether the store may still take the pass's results: nobody else was seen to hold the
+    /// lease. The store decides.
+    pub fn writable(&self) -> bool {
+        !self.state.lock().lost
     }
 
     /// Fails once the lease no longer fences a side effect.
     pub fn check(&self) -> Result<()> {
-        if self.valid() {
+        self.ensure(self.valid())
+    }
+
+    /// Fails once the store cannot take the pass's results any more.
+    pub fn check_write(&self) -> Result<()> {
+        self.ensure(self.writable())
+    }
+
+    fn ensure(&self, held: bool) -> Result<()> {
+        if held {
             Ok(())
         } else {
             LeaseLostSnafu {
@@ -177,25 +217,41 @@ async fn renew<S: StoreApi>(
     fence: u64,
     state: Arc<Mutex<State>>,
 ) {
-    let period = ttl / 3;
+    let mut failures = 0usize;
     loop {
-        tokio::time::sleep(period).await;
+        let wait = match failures.checked_sub(1) {
+            None => ttl / 3,
+            Some(n) => RENEW_AGAIN[n.min(RENEW_AGAIN.len() - 1)],
+        };
+        tokio::time::sleep(wait).await;
         let sent = clock.monotonic();
         match store.lease_operation(operation_id, &request).await {
             Ok(answer) if answer.granted && answer.fence == fence => {
+                failures = 0;
                 let mut s = state.lock();
-                s.until = s.until.max(kept(&*clock, sent, &answer, ttl));
+                s.until = s.until.max(sent + ttl);
+                s.unanswered = false;
             }
             Ok(_) => {
                 state.lock().lost = true;
                 return;
             }
-            Err(error) => {
-                // A failed renewal sends nothing more: the pass ends at its next check.
-                tracing::debug!(%operation_id, error = %error, "an operation lease renewal failed");
+            Err(error) if error.is_final() => {
+                tracing::debug!(%operation_id, error = %error, "an operation lease renewal was refused");
                 state.lock().lost = true;
                 return;
+            }
+            Err(error) => {
+                // Nothing new is sent, and what was sent can still be written down: the store
+                // holds the lease until its TTL runs out.
+                tracing::debug!(%operation_id, error = %error, "an operation lease renewal got no answer");
+                failures += 1;
+                state.lock().unanswered = true;
             }
         }
     }
 }
+
+#[cfg(test)]
+#[path = "lease.test.rs"]
+mod tests;

@@ -69,19 +69,20 @@ ceiling are the ones that the fork's acceptance read, never the parent's. A plan
 | Child event | Result |
 |---|---|
 | No node can take it at acceptance | The child is `rejected` and names no node. The fork is refused `capacity_unavailable` only when no child fits. |
-| Refused before admission | It moves to its next candidate under a new ID |
-| Unknown outcome | It stays bound to its node until the fork's child deadline (`fork_child_deadline_secs`, 600). Then a pending child is rejected `attempt_expired`, and an unknown one is cancelled at its instance, which is owed the cancel as a node notice when it does not answer. |
+| Refused, and another node may take it | It moves to its next candidate under a new ID; [the code decides](../control-plane/workers.md#fork-coordinator) |
+| Unknown outcome | It stays bound to its node and is asked for again there under the same ID, until the fork's child deadline (`fork_child_deadline_secs`, 600). Then a pending child is rejected `attempt_expired`, and an unknown one is cancelled at its instance, which is owed the cancel as a node notice when it does not answer. |
+| Its node leaves the cell | Before it was sent, it moves to its next candidate. After that it is `rejected` with `owner_unavailable`. |
 | Cancelled | Terminal, `attempt_cancelled` |
 
 The fork completes when every child is settled and, with `publish`, when its artifact is `ready` or its publication has
-failed. A publication that fails rejects every child not yet sent to the parent's node with `publication_failed`. Without
-`publish`, the coordinator releases the checkpoint at the parent's node once every child is settled, before it records the
-completion; a node that does not answer the release keeps the operation open, and the next pass asks again. The control store completes a fork with an unknown
+failed. When the publication fails, each child not yet sent goes to the parent's node where that is one of its candidates, since the
+sealed copy lies there, and every other one is rejected with `publication_failed`. An artifact that is not ready at the operation's deadline counts
+as a failed publication. Without `publish`, the coordinator releases the checkpoint at the parent's node once every child is settled, before it records the
+completion; where the node does not answer, the release is owed to it as a node notice, and the fork completes. The control store completes a fork with an unknown
 child only once that child's cancel is owed to its node. A retry with the same idempotency key
-replays the operation and places nothing more. A pass sends every child still owed at once, at most
-`fork_child_concurrency` (32), one for each node in turn, and checks the fork's deadline and the
-pass's lease before each child. It records each child as it settles, so a pass that loses its lease
-loses only the children it had in flight.
+replays the operation and places nothing more. A pass sends at most `fork_child_concurrency` (32) children at once, at most 8 of
+them to one node, and checks the child deadline and its lease before each. It records the children as they settle, one write at a
+time, and the pass after it finds a child whose result was not recorded by its ID.
 
 Fork idempotency has two layers: the fork operation (tenant and key) in the control store, and each
 child's attempt (derived ID) on its node.

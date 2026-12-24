@@ -125,18 +125,18 @@ async fn a_pass_settles_the_toolkit_and_completes() {
 }
 
 #[tokio::test]
-async fn a_failed_build_fails_the_toolkit_and_the_operation() {
+async fn a_failed_build_fails_the_operation_with_the_build_s_words() {
     let rig = Rig::new();
     let view = toolkit_op(&rig);
     let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
     rig.nodes.state.lock().toolkit_build = Some(Ok(build(NodeToolkitBuildState::Failed)));
     let l = lease(&rig, &view).await;
     pass(&rig.ctx, &registry, &l, view.clone()).await.unwrap();
-    assert_eq!(rig.store.state.lock().toolkit_fail[0].1.error, "boom");
-    assert_eq!(
-        rig.store.operation_view(view.operation_id).status,
-        OperationStatus::Failed
-    );
+    let failed = rig.store.operation_view(view.operation_id);
+    assert_eq!(failed.status, OperationStatus::Failed);
+    let error = failed.error.unwrap();
+    assert_eq!(error.message, "boom", "the store keeps it on the toolkit");
+    assert_eq!(error.public_detail.as_deref(), Some("boom"));
 }
 
 #[tokio::test]
@@ -242,7 +242,6 @@ async fn a_build_whose_send_failed_completes_without_a_caller_retry() {
     }
     let open = rig.store.operation_view(view.operation_id);
     assert_eq!(open.status, OperationStatus::Accepted);
-    assert!(rig.store.state.lock().toolkit_fail.is_empty());
     // The node built it: the next pass settles it, with no caller in between.
     rig.nodes.state.lock().toolkit_build = Some(Ok(build(NodeToolkitBuildState::Ready)));
     pass(&rig.ctx, &registry, &l, view.clone()).await.unwrap();
@@ -268,7 +267,6 @@ async fn a_node_still_busy_is_asked_again_next_pass() {
         rig.store.operation_view(view.operation_id).status,
         OperationStatus::Accepted
     );
-    assert!(rig.store.state.lock().toolkit_fail.is_empty());
 }
 
 #[tokio::test]
@@ -278,13 +276,9 @@ async fn a_send_the_node_refuses_for_good_fails_the_build() {
         Some(Err(refused(InternalErrorCode::InvalidRequest, 400)));
     let l = lease(&rig, &view).await;
     pass(&rig.ctx, &registry, &l, view.clone()).await.unwrap();
-    let failed = rig.store.state.lock().toolkit_fail.clone();
-    assert_eq!(failed.len(), 1);
-    assert!(!failed[0].1.error.contains("s3cr3t"));
-    assert_eq!(
-        rig.store.operation_view(view.operation_id).status,
-        OperationStatus::Failed
-    );
+    let failed = rig.store.operation_view(view.operation_id);
+    assert_eq!(failed.status, OperationStatus::Failed);
+    assert!(!failed.error.unwrap().message.contains("s3cr3t"));
 }
 
 #[tokio::test]
@@ -294,13 +288,11 @@ async fn a_build_past_its_deadline_is_not_sent_and_fails() {
     let l = lease(&rig, &view).await;
     pass(&rig.ctx, &registry, &l, view.clone()).await.unwrap();
     assert!(rig.nodes.state.lock().toolkit_sends.is_empty());
+    let failed = rig.store.operation_view(view.operation_id);
+    assert_eq!(failed.status, OperationStatus::Failed);
     assert_eq!(
-        rig.store.state.lock().toolkit_fail[0].1.error,
+        failed.error.unwrap().message,
         "the build did not end before its deadline"
-    );
-    assert_eq!(
-        rig.store.operation_view(view.operation_id).status,
-        OperationStatus::Failed
     );
 }
 

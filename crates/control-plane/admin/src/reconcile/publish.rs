@@ -15,17 +15,17 @@
 //! and retryability of the error that ended it.
 
 use agentrun_internal_api::models::{
-    ArtifactProgress, ArtifactProgressState, Disposition, InternalErrorCode, InternalOperationView,
-    NodeClass, NodeOperationDisposition, NodeOperationPhase, NodeTemplatePublished, OperationPhase,
-    OperationStatus, StartupSnapshotOf, StoreTemplateRegistration, TemplatePublishPlan,
-    TemplateStartup, TemplateStartupProducer,
+    ArtifactProgress, ArtifactProgressState, Disposition, InternalError, InternalErrorCode,
+    InternalOperationView, NodeClass, NodeOperationDisposition, NodeOperationPhase,
+    NodeTemplatePublished, OperationPhase, OperationStatus, StartupSnapshotOf,
+    StoreTemplateRegistration, TemplatePublishPlan, TemplateStartup, TemplateStartupProducer,
 };
 
 use crate::context::{Context, Ports};
 use crate::error::{MalformedSnafu, Result};
 use crate::nodes::NodeApi;
 use crate::reconcile::publication::{self, Published, seal_request};
-use crate::reconcile::{Lease, call, fail_with, internal_error, milestone, untold_error};
+use crate::reconcile::{Lease, Outcome, call, fail_with, internal_error, milestone, untold_error};
 use crate::registry::Registry;
 use crate::store::StoreApi;
 
@@ -139,7 +139,7 @@ pub async fn pass<P: Ports>(
     registry: &Registry,
     lease: &Lease,
     view: InternalOperationView,
-) -> Result<()> {
+) -> Result<Outcome> {
     let plan = view.coordinator_plan.as_ref();
     let (Some(publish), Some(source)) = (
         plan.and_then(|p| p.template_publish.clone()),
@@ -165,7 +165,7 @@ pub async fn pass<P: Ports>(
             "the publication's node is no longer admitted",
             true,
         );
-        return fail_with(&ctx.store, lease, &view, error).await.map(|_| ());
+        return end(ctx, lease, &view, error).await;
     };
     // The node knows the publication by the operation its request names, the operation's own.
     let operation = view.operation_id;
@@ -192,24 +192,24 @@ pub async fn pass<P: Ports>(
                     })
                     .await?;
                 }
-                return Ok(());
+                return Ok(Outcome::Waiting);
             }
-            Err(_) => return Ok(()),
+            Err(_) => return Ok(Outcome::Unanswered),
         };
         match judge(&disposition) {
-            Publication::Running => return Ok(()),
+            Publication::Running => return Ok(Outcome::Waiting),
             Publication::Failed(error) => {
-                return fail_with(&ctx.store, lease, &view, error).await.map(|_| ());
+                return end(ctx, lease, &view, error).await;
             }
             Publication::Applied(published) => {
                 let Some(sealed) = published.startup.as_ref() else {
-                    return Ok(());
+                    return Ok(Outcome::Waiting);
                 };
                 lease.check()?;
                 if let Some(error) =
                     publication::seal(ctx, &checkpoint, &seal_request(sealed)).await?
                 {
-                    return fail_with(&ctx.store, lease, &view, error).await.map(|_| ());
+                    return end(ctx, lease, &view, error).await;
                 }
                 view = milestone(&ctx.store, lease, &view, |u| {
                     u.status = OperationStatus::Running;
@@ -229,7 +229,7 @@ pub async fn pass<P: Ports>(
                 })
                 .await?;
             }
-            Ok(())
+            Ok(Outcome::Waiting)
         }
         Published::Failed(reason) => {
             let error = untold_error(InternalErrorCode::PublicationFailed, reason.clone(), false);
@@ -245,16 +245,16 @@ pub async fn pass<P: Ports>(
                 u.error = Some(error);
             })
             .await
-            .map(|_| ())
+            .map(|_| Outcome::Done)
         }
         Published::Ready(record, _) => {
             // The version's images, as the node's journal keeps the publication's outcome.
             let published = match ctx.nodes.disposition(&target, operation).await {
                 Ok(d) => match judge(&d) {
                     Publication::Applied(published) => published,
-                    Publication::Running => return Ok(()),
+                    Publication::Running => return Ok(Outcome::Waiting),
                     Publication::Failed(error) => {
-                        return fail_with(&ctx.store, lease, &view, error).await.map(|_| ());
+                        return end(ctx, lease, &view, error).await;
                     }
                 },
                 Err(e) if e.is(InternalErrorCode::NotFound) => {
@@ -263,9 +263,9 @@ pub async fn pass<P: Ports>(
                         "the node no longer holds the publication's outcome",
                         true,
                     );
-                    return fail_with(&ctx.store, lease, &view, error).await.map(|_| ());
+                    return end(ctx, lease, &view, error).await;
                 }
-                Err(_) => return Ok(()),
+                Err(_) => return Ok(Outcome::Unanswered),
             };
             let class = record.restore_format.clone().and_then(|restore_format| {
                 Some(NodeClass {
@@ -281,7 +281,7 @@ pub async fn pass<P: Ports>(
                     "the startup checkpoint names no node class",
                     false,
                 );
-                return fail_with(&ctx.store, lease, &view, error).await.map(|_| ());
+                return end(ctx, lease, &view, error).await;
             };
             lease.check()?;
             let version = match ctx.store.register_template(&registration).await {
@@ -294,7 +294,7 @@ pub async fn pass<P: Ports>(
                             false,
                         )
                     });
-                    return fail_with(&ctx.store, lease, &view, error).await.map(|_| ());
+                    return end(ctx, lease, &view, error).await;
                 }
                 Err(e) => return Err(call("register a template")(e)),
             };
@@ -314,9 +314,20 @@ pub async fn pass<P: Ports>(
                 });
             })
             .await
-            .map(|_| ())
+            .map(|_| Outcome::Done)
         }
     }
+}
+
+/// Ends the operation as failed.
+async fn end<P: Ports>(
+    ctx: &Context<P>,
+    lease: &Lease,
+    view: &InternalOperationView,
+    error: InternalError,
+) -> Result<Outcome> {
+    let ended = fail_with(&ctx.store, lease, view, error).await;
+    ended.map(|_| Outcome::Done)
 }
 
 #[cfg(test)]

@@ -1,14 +1,19 @@
+use std::sync::Arc;
+
 use agentrun_internal_api::models::{
-    CoordinatorPlan, Disposition, NetworkPolicyDocument, NetworkPolicyPin, NetworkPolicyReference,
-    NodeCancelCreateOutcome, NodeForkSourceRequest, NodeForkSourceSealed, NodeNetworkRequirement,
-    NodeOperationPhase, NodeSandboxRecord, OperationKind, TenantVirt,
+    ArtifactManifest, CoordinatorPlan, NetworkPolicyDocument, NetworkPolicyPin,
+    NetworkPolicyReference, NodeCancelCreateOutcome, NodeForkSourceRequest, NodeForkSourceSealed,
+    NodeNetworkRequirement, NodePublicationPhase, NodePublicationStatus, NodeSandboxRecord,
+    OperationKind, OperationUpdateRequest, RestoreFormat, TenantVirt,
 };
 
 use super::*;
 use crate::clock::Clock;
+use crate::config::Settings;
 use crate::error::CallError;
+use crate::reconcile::Reconciler;
 use crate::registry::Registry;
-use crate::testkit::{Rig, T0, lease, node_record, operation, unanswered};
+use crate::testkit::{Fake, Rig, T0, capture, lease, node_record, operation, unanswered};
 
 fn key(node: &str, i: u128) -> NodeInstanceKey {
     node_record(node, i, true).instance
@@ -23,8 +28,33 @@ fn child(slot: u32, nodes: Vec<NodeInstanceKey>) -> InternalOperationChild {
     }
 }
 
+/// The order in which children are sent whose calls never end, at most `limit`.
+fn order(
+    children: &[InternalOperationChild],
+    parent: &NodeInstanceKey,
+    source: Source,
+    limit: usize,
+) -> Vec<u32> {
+    let mut calls = BTreeMap::new();
+    let mut sent: Vec<u32> = Vec::new();
+    while sent.len() < limit {
+        let next = next_to_send(children, parent, source, &calls, |slot| {
+            sent.contains(&slot)
+        });
+        let Some(slot) = next else {
+            break;
+        };
+        let child = children.iter().find(|c| c.slot == slot).unwrap();
+        *calls
+            .entry(NodeIdentity::of_key(&child.nodes[0]))
+            .or_default() += 1;
+        sent.push(slot);
+    }
+    sent
+}
+
 #[test]
-fn dispatch_takes_one_node_in_turn_up_to_the_concurrency() {
+fn the_node_with_the_fewest_calls_takes_the_next_child() {
     let parent = key("n1", 1);
     let children = vec![
         child(0, vec![key("n1", 1)]),
@@ -33,15 +63,22 @@ fn dispatch_takes_one_node_in_turn_up_to_the_concurrency() {
         child(3, vec![key("n2", 2)]),
         child(4, vec![key("n3", 3)]),
     ];
-    assert_eq!(
-        dispatch_order(&children, &parent, Source::Everywhere, 4),
-        vec![0, 2, 4, 1]
-    );
-    assert_eq!(
-        dispatch_order(&children, &parent, Source::ParentOnly, 32),
-        vec![0, 1]
-    );
-    assert!(dispatch_order(&children, &parent, Source::Waiting, 32).is_empty());
+    let everywhere = |limit| order(&children, &parent, Source::Everywhere, limit);
+    assert_eq!(everywhere(4), vec![0, 2, 4, 1]);
+    for source in [Source::ParentOnly, Source::PublicationFailed] {
+        assert_eq!(order(&children, &parent, source, 32), vec![0, 1]);
+    }
+    assert!(order(&children, &parent, Source::Waiting, 32).is_empty());
+}
+
+#[test]
+fn one_node_starts_eight_children_of_a_fork_at_once() {
+    let parent = key("n1", 1);
+    let children: Vec<_> = (0..20)
+        .map(|slot| child(slot, vec![parent.clone()]))
+        .collect();
+    let sent = order(&children, &parent, Source::ParentOnly, 32);
+    assert_eq!(sent, (0..8).collect::<Vec<u32>>());
 }
 
 #[test]
@@ -66,6 +103,15 @@ fn result(outcome: NodeMaterializeOutcome, retryable: bool) -> CallResult<NodeMa
     })
 }
 
+fn refusal(code: InternalErrorCode) -> CallResult<NodeMaterializeResult> {
+    Ok(NodeMaterializeResult {
+        outcome: NodeMaterializeOutcome::Rejected,
+        slot: 0,
+        sandbox: None,
+        error: Some(internal_error(code, "no", false)),
+    })
+}
+
 #[test]
 fn answers_classify() {
     assert_eq!(
@@ -76,25 +122,71 @@ fn answers_classify() {
         classify(&result(NodeMaterializeOutcome::Indeterminate, false)),
         ChildOutcome::Unknown
     );
-    assert!(matches!(
-        classify(&result(NodeMaterializeOutcome::Rejected, true)),
-        ChildOutcome::Refused(_)
-    ));
-    assert!(matches!(
-        classify(&result(NodeMaterializeOutcome::Rejected, false)),
-        ChildOutcome::Rejected(_)
-    ));
     assert_eq!(classify(&Err(unanswered())), ChildOutcome::Unknown);
-    let final_refusal: CallResult<NodeMaterializeResult> = Err(CallError::refused(
-        "m",
-        400,
-        InternalErrorCode::InvalidRequest,
-        "bad",
-    ));
-    assert!(matches!(
-        classify(&final_refusal),
-        ChildOutcome::Rejected(_)
-    ));
+    // A proxy that answers for the node says nothing about the child.
+    let proxy: CallResult<NodeMaterializeResult> = Err(CallError::Decode {
+        what: "m",
+        reason: "a page that is not JSON".to_owned(),
+        location: snafu::location!(),
+    });
+    assert_eq!(classify(&proxy), ChildOutcome::Unknown);
+}
+
+#[test]
+fn the_code_of_a_refusal_says_what_follows_whatever_its_retryable_flag() {
+    use AfterRefusal::{EndChild, NextCandidate, SameNodeLater};
+    use InternalErrorCode as C;
+    let table = [
+        (C::CapacityUnavailable, NextCandidate),
+        (C::UnsupportedCombination, NextCandidate),
+        (C::ArtifactUnavailable, NextCandidate),
+        (C::PublicationFailed, NextCandidate),
+        (C::SnapshotNotReady, NextCandidate),
+        (C::SnapshotNotRestorable, NextCandidate),
+        (C::NotFound, NextCandidate),
+        (C::NotHere, NextCandidate),
+        (C::Unauthenticated, NextCandidate),
+        (C::Forbidden, NextCandidate),
+        (C::NodeRegistrationRequired, NextCandidate),
+        (C::NodeTagConflict, NextCandidate),
+        (C::NodeTagTaken, NextCandidate),
+        (C::RevisionGap, NextCandidate),
+        (C::NoWarm, NextCandidate),
+        (C::StockHeld, NextCandidate),
+        (C::WarmCeiling, NextCandidate),
+        (C::WarmNotReady, NextCandidate),
+        (C::LifecycleConflict, SameNodeLater),
+        (C::OwnerUnavailable, SameNodeLater),
+        (C::Restoring, SameNodeLater),
+        (C::CreateOutcomeAmbiguous, SameNodeLater),
+        (C::OperationOutcomeAmbiguous, SameNodeLater),
+        (C::Internal, SameNodeLater),
+        (C::InvalidRequest, EndChild),
+        (C::QuotaExceeded, EndChild),
+        (C::AuthEpochConflict, EndChild),
+        (C::AttemptCancelled, EndChild),
+        (C::AttemptExpired, EndChild),
+        (C::Gone, EndChild),
+        (C::IdempotencyConflict, EndChild),
+        (C::OperationSuperseded, EndChild),
+        (C::AnchorSuperseded, EndChild),
+        (C::NotCapturable, EndChild),
+        (C::ExplicitResumeRequired, EndChild),
+    ];
+    for (code, follows) in table {
+        assert_eq!(after_refusal(code), follows, "{code}");
+        let answered = classify(&refusal(code));
+        let failed = classify(&Err(CallError::refused("m", 503, code, "no")));
+        for outcome in [answered, failed] {
+            let found = match outcome {
+                ChildOutcome::Refused(_) => NextCandidate,
+                ChildOutcome::Unknown => SameNodeLater,
+                ChildOutcome::Rejected(_) => EndChild,
+                ChildOutcome::Ready => panic!("a refusal reads as ready"),
+            };
+            assert_eq!(found, follows, "{code}");
+        }
+    }
 }
 
 #[test]
@@ -111,49 +203,86 @@ fn a_refusal_before_admission_moves_to_the_next_candidate() {
 }
 
 #[test]
-fn the_deadline_rejects_owed_children_and_cancels_unknown_ones() {
-    let mut owed_child = child(0, vec![key("n1", 1)]);
+fn a_child_whose_cancel_is_owed_is_settled_and_an_unknown_one_is_to_cancel() {
     let mut unknown_child = child(1, vec![key("n1", 1)]);
     unknown_child.sandbox_id = Some("u".to_owned());
-    let mut done = child(2, vec![key("n1", 1)]);
-    done.state = OperationChildState::Ready;
-    let mut children = vec![owed_child.clone(), unknown_child.clone(), done];
-    assert_eq!(expire(&mut children), vec![1]);
-    assert_eq!(children[0].state, OperationChildState::Rejected);
-    assert_eq!(
-        children[0].error.as_ref().unwrap().code,
-        InternalErrorCode::AttemptExpired
-    );
-    owed_child.state = OperationChildState::Ready;
-    unknown_child.state = OperationChildState::Indeterminate;
-    unknown_child.error = Some(internal_error(
+    let mut owed_cancel = unknown_child.clone();
+    owed_cancel.slot = 2;
+    owed_cancel.state = OperationChildState::Indeterminate;
+    owed_cancel.error = Some(internal_error(
         InternalErrorCode::AttemptCancelled,
         "owed",
         false,
     ));
-    assert!(cancel_owed(&unknown_child));
-    assert!(settled(&unknown_child));
+    assert!(cancel_owed(&owed_cancel) && settled(&owed_cancel));
+    let children = [child(0, vec![key("n1", 1)]), unknown_child, owed_cancel];
+    assert_eq!(to_cancel(&children), vec![1]);
 }
 
 #[test]
-fn a_failed_publication_rejects_children_off_the_parent() {
+fn a_failed_publication_sends_to_the_parent_every_child_that_may_run_there() {
     let parent = key("n1", 1);
-    let mut children = vec![child(0, vec![key("n1", 1)]), child(1, vec![key("n2", 2)])];
-    assert!(reject_unservable(
-        &mut children,
-        &parent,
-        Source::PublicationFailed
-    ));
-    assert_eq!(children[0].state, OperationChildState::Pending);
+    let others = |n: u128| -> Vec<NodeInstanceKey> { (2..2 + n).map(|i| key("n", i)).collect() };
+    let mut children: Vec<_> = (0..6)
+        .map(|slot| {
+            // The parent's node first for three of them, last for the others.
+            let mut nodes = others(4);
+            nodes.insert(if slot < 3 { 0 } else { 4 }, parent.clone());
+            child(slot, nodes)
+        })
+        .collect();
+    children.push(child(6, others(2)));
+    assert!(settle_unpublished(&mut children, &parent));
+    for c in &children[..6] {
+        assert_eq!(c.state, OperationChildState::Pending);
+        assert_eq!(c.nodes, vec![parent.clone()]);
+    }
     assert_eq!(
-        children[1].error.as_ref().unwrap().code,
+        children[6].error.as_ref().unwrap().code,
         InternalErrorCode::PublicationFailed
     );
-    assert!(!reject_unservable(
-        &mut children,
-        &parent,
-        Source::Everywhere
-    ));
+    assert!(
+        !settle_unpublished(&mut children, &parent),
+        "nothing is left"
+    );
+}
+
+#[test]
+fn a_child_goes_past_the_candidates_that_left_the_cell_and_never_past_one_that_took_it() {
+    let registry = Registry::from_records(vec![
+        node_record("gone", 1, false),
+        node_record("live", 2, true),
+    ]);
+    let gone = key("gone", 1);
+    let live = key("live", 2);
+    let mut sent = child(2, vec![gone.clone(), live.clone()]);
+    sent.sandbox_id = Some("s".to_owned());
+    let mut silent = child(3, vec![live.clone()]);
+    silent.sandbox_id = Some("t".to_owned());
+    silent.state = OperationChildState::Indeterminate;
+    let mut children = vec![
+        child(0, vec![gone.clone(), key("never", 9), live.clone()]),
+        child(1, vec![gone.clone()]),
+        sent,
+        silent,
+    ];
+    assert!(follow_registry(&mut children, &registry));
+    assert_eq!(children[0].nodes, vec![live]);
+    for c in &children[1..3] {
+        assert_eq!(c.state, OperationChildState::Rejected);
+        let error = c.error.as_ref().unwrap();
+        assert_eq!(error.code, InternalErrorCode::OwnerUnavailable);
+    }
+    assert!(
+        children[1]
+            .error
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("all 1")
+    );
+    assert_eq!(children[3].state, OperationChildState::Indeterminate);
+    assert!(!follow_registry(&mut children, &registry));
 }
 
 #[test]
@@ -276,6 +405,13 @@ async fn a_fork_whose_plan_names_no_authority_or_no_kind_ends_before_any_node_is
 
 fn fork_rig(children: Vec<InternalOperationChild>) -> (Rig, InternalOperationView, Registry) {
     let rig = Rig::new();
+    let view = fork_view(children);
+    rig.store.add_operation(view.clone());
+    let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
+    (rig, view, registry)
+}
+
+fn fork_view(children: Vec<InternalOperationChild>) -> InternalOperationView {
     let mut view = operation(OperationKind::Fork, 11);
     view.sandbox_id = Some("parent".to_owned());
     view.request_digest = "sha256:fork".to_owned();
@@ -293,25 +429,56 @@ fn fork_rig(children: Vec<InternalOperationChild>) -> (Rig, InternalOperationVie
         accepted_at: T0 as u64,
         ..CoordinatorPlan::default()
     });
-    rig.store.add_operation(view.clone());
-    let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
-    (rig, view, registry)
+    view
+}
+
+fn id11() -> agentrun_identity::Uuid {
+    agentrun_identity::Uuid::from_bytes(OPERATION.to_be_bytes())
+}
+
+fn published() -> NodePublicationStatus {
+    NodePublicationStatus {
+        artifact_id: "fork-ck".to_owned(),
+        phase: NodePublicationPhase::Published,
+        manifest: Some(ArtifactManifest::default()),
+        manifest_digest: Some("sha256:00".to_owned()),
+        durable_location: Some("origin://o/roots/x".to_owned()),
+        copies: Some(Vec::new()),
+        object_count: Some(0),
+        ..NodePublicationStatus::default()
+    }
+}
+
+/// The published checkpoint, with all that a child on another node restores by.
+fn ready_record() -> InternalArtifactRecord {
+    let some = || Some("x".to_owned());
+    InternalArtifactRecord {
+        artifact_id: "fork-ck".to_owned(),
+        manifest_digest: some(),
+        compatibility_fingerprint: some(),
+        cpu_template: some(),
+        restore_format: Some(RestoreFormat::default()),
+        agent_wire: some(),
+        boot_fingerprint: some(),
+        ready_revision: Some(1),
+        durable_locations: vec!["origin://o/roots/x".to_owned()],
+        ..InternalArtifactRecord::default()
+    }
+}
+
+/// Lets the fork's checkpoint be published, and the node answer that it is.
+fn publish_ready(rig: &Rig) {
+    let mut view = rig.store.operation_view(id11());
+    view.requested_completion = RequestedCompletion::ChildrenTerminalAndArtifactReady;
+    rig.store.add_operation(view);
+    rig.nodes.state.lock().publication = Some(published());
+    rig.store.state.lock().ready_record = ready_record();
 }
 
 fn sealed_source(rig: &Rig) {
-    let d = NodeOperationDisposition {
-        disposition: Disposition::Applied,
-        phase: NodeOperationPhase::Applied,
-        fork_source_sealed: Some(NodeForkSourceSealed {
-            sandbox_id: "parent".to_owned(),
-            ..NodeForkSourceSealed::default()
-        }),
-        sandbox: Some(NodeSandboxRecord::default()),
-        ..NodeOperationDisposition::default()
-    };
     rig.nodes.state.lock().dispositions.insert(
         agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(500)),
-        d,
+        capture(true),
     );
 }
 
@@ -332,7 +499,7 @@ async fn a_fork_captures_its_parent_once_then_sends_its_children() {
     sealed_source(&rig);
     rig.nodes.state.lock().materialize.insert(
         ("n1".to_owned(), 1),
-        vec![result(NodeMaterializeOutcome::Rejected, false)],
+        vec![refusal(InternalErrorCode::CapacityUnavailable)],
     );
     let view = rig.store.operation_view(view.operation_id);
     pass(&rig.ctx, &registry, &l, view.clone()).await.unwrap();
@@ -422,16 +589,22 @@ async fn the_next_worker_finishes_a_fork_and_makes_no_child_twice() {
 }
 
 #[tokio::test]
-async fn an_unanswered_release_keeps_the_fork_open() {
+async fn an_unanswered_release_is_owed_as_a_notice_and_the_fork_ends() {
     let (rig, view, registry) = fork_rig(vec![child(0, vec![key("n1", 1)])]);
     sealed_source(&rig);
     rig.nodes.state.lock().release_fails = true;
     let l = lease(&rig, &view).await;
-    pass(&rig.ctx, &registry, &l, view.clone()).await.unwrap();
-    assert_ne!(
-        rig.store.operation_view(view.operation_id).status,
+    let ended = pass(&rig.ctx, &registry, &l, view.clone()).await.unwrap();
+    assert_eq!(ended, Outcome::Done);
+    let s = rig.store.state.lock();
+    assert_eq!(
+        s.operations[&view.operation_id].status,
         OperationStatus::Completed
     );
+    assert_eq!(s.owed.len(), 1);
+    assert_eq!(s.owed[0].kind, NodeNoticeKind::ReleaseKeptCopy);
+    assert_eq!(s.owed[0].subject, "fork-ck");
+    assert_eq!(s.owed[0].node_id, "n1");
 }
 
 #[tokio::test]
@@ -475,4 +648,420 @@ async fn past_the_child_deadline_an_unanswered_cancel_is_owed_as_a_notice() {
     assert_eq!(done.status, OperationStatus::Completed);
     assert_eq!(done.children[1].state, OperationChildState::Ready);
     assert!(cancel_owed(&done.children[0]));
+}
+
+// ---- whole forks over the runtime's own time
+
+const OPERATION: u128 = 11;
+
+/// A fork of `children` in a cell of `nodes`, whose parent is captured at `n1`.
+fn cell(children: Vec<InternalOperationChild>, nodes: u128) -> (Rig, InternalOperationView) {
+    let (rig, view) = open_fork(children, nodes);
+    sealed_source(&rig);
+    (rig, view)
+}
+
+fn open_fork(children: Vec<InternalOperationChild>, nodes: u128) -> (Rig, InternalOperationView) {
+    let rig = Rig::live(Settings::default());
+    let mut view = fork_view(children);
+    view.deadline = Some(T0 + 2_400_000);
+    rig.store.add_operation(view.clone());
+    rig.store.state.lock().registry = (1..=nodes)
+        .map(|n| node_record(&format!("n{n}"), n, true))
+        .collect();
+    (rig, view)
+}
+
+fn reconciler(rig: &Rig, holder: &str) -> Arc<Reconciler<Fake>> {
+    Arc::new(Reconciler::new(Arc::clone(&rig.ctx), holder.to_owned()))
+}
+
+/// Runs the worker `holder` beside the test until it is dropped.
+struct Worker {
+    stop: tokio::sync::watch::Sender<bool>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Worker {
+    fn start(rig: &Rig, holder: &str) -> Self {
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let r = reconciler(rig, holder);
+        let rounds = Arc::clone(&r);
+        let tasks = vec![
+            tokio::spawn(async move {
+                loop {
+                    let _ = rounds.round().await;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            }),
+            tokio::spawn(async move { r.dispatch(stopped).await }),
+        ];
+        Worker { stop, tasks }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.stop.send(true);
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+/// Waits until the fork ended; answers it and how many seconds after its acceptance.
+async fn ended(rig: &Rig) -> (InternalOperationView, u64) {
+    let id = agentrun_identity::Uuid::from_bytes(OPERATION.to_be_bytes());
+    loop {
+        let view = rig.store.operation_view(id);
+        if crate::reconcile::terminal(view.status) {
+            return (view, (rig.clock.now_ms() - T0).unsigned_abs() / 1_000);
+        }
+        assert!(
+            rig.clock.now_ms() < T0 + 3_600_000,
+            "the fork never ends: {view:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn ready(view: &InternalOperationView) -> usize {
+    let ready = |c: &&InternalOperationChild| c.state == OperationChildState::Ready;
+    view.children.iter().filter(ready).count()
+}
+
+fn on(node: u128) -> Vec<NodeInstanceKey> {
+    vec![key(&format!("n{node}"), node)]
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_answer_costs_a_second_and_makes_no_second_child() {
+    let (rig, _) = cell(vec![child(0, on(1)), child(1, on(1))], 1);
+    rig.nodes.state.lock().answers_lost.insert(1, 1);
+    let _worker = Worker::start(&rig, "w/1");
+    let (view, after) = ended(&rig).await;
+    assert_eq!(ready(&view), 2);
+    assert!(after <= 3, "{after} s");
+    assert_eq!(rig.nodes.state.lock().children.len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_worker_that_stops_between_a_send_and_its_answer_leaves_the_child_to_the_next() {
+    let (rig, _) = cell(vec![child(0, on(1))], 1);
+    let takes = Duration::from_secs(3);
+    rig.nodes.state.lock().materialize_takes.insert(0, takes);
+    let first = Worker::start(&rig, "w/1");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    drop(first);
+    let _next = Worker::start(&rig, "w/2");
+    let (view, after) = ended(&rig).await;
+    assert_eq!(ready(&view), 1);
+    // The next worker waits for the lease of the first one, then asks the node again.
+    assert!(after <= 25, "{after} s");
+    assert_eq!(rig.nodes.state.lock().children.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_child_in_flight_at_its_node_is_asked_for_again_there() {
+    let in_flight = || refusal(InternalErrorCode::LifecycleConflict);
+    let (rig, _) = cell(vec![child(0, vec![key("n1", 1), key("n2", 2)])], 2);
+    let script = vec![in_flight(), in_flight(), in_flight()];
+    let slot = ("n1".to_owned(), 0);
+    rig.nodes.state.lock().materialize.insert(slot, script);
+    let _worker = Worker::start(&rig, "w/1");
+    let (view, _) = ended(&rig).await;
+    assert_eq!(ready(&view), 1);
+    let nodes = rig.nodes.state.lock();
+    assert_eq!(nodes.materialized.len(), 4);
+    assert!(nodes.materialized.iter().all(|(node, _)| node == "n1"));
+    assert!(nodes.cancels.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_silent_for_a_hundred_seconds_still_gives_its_child() {
+    let (rig, _) = cell(vec![child(0, on(1))], 1);
+    rig.nodes.state.lock().silent.insert("n1".to_owned());
+    let _worker = Worker::start(&rig, "w/1");
+    tokio::time::sleep(Duration::from_secs(100)).await;
+    rig.nodes.state.lock().silent.clear();
+    let (view, after) = ended(&rig).await;
+    assert_eq!(ready(&view), 1);
+    assert!(after < 200, "{after} s");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_child_whose_node_was_replaced_ends_and_is_made_nowhere_else() {
+    let (rig, _) = cell(vec![child(0, on(1)), child(1, on(2))], 2);
+    // The second child is under way when its node's incarnation is withdrawn.
+    publish_ready(&rig);
+    rig.nodes.state.lock().answers_lost.insert(1, 1_000);
+    let _worker = Worker::start(&rig, "w/1");
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(rig.nodes.state.lock().children.len() == 2);
+    rig.store.state.lock().registry[1] = node_record("n2", 2, false);
+    let (view, after) = ended(&rig).await;
+    assert!(after < 30, "{after} s");
+    assert_eq!(view.children[1].state, OperationChildState::Rejected);
+    assert_eq!(
+        view.children[1].error.as_ref().unwrap().code,
+        InternalErrorCode::OwnerUnavailable
+    );
+    assert_eq!(rig.nodes.state.lock().children.len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_of_one_node_sends_the_child_to_the_next_and_cancels_what_may_wait_there() {
+    let to = || vec![key("n1", 1), key("n2", 2)];
+    let (rig, _) = cell(vec![child(0, to()), child(1, to())], 2);
+    publish_ready(&rig);
+    let unsupported = refusal(InternalErrorCode::UnsupportedCombination);
+    let failed = Err(CallError::refused(
+        "m",
+        503,
+        InternalErrorCode::CapacityUnavailable,
+        "the start failed",
+    ));
+    {
+        let mut nodes = rig.nodes.state.lock();
+        // Refused before anything happened, and failed after something may have.
+        let slot = |n: u32| ("n1".to_owned(), n);
+        nodes.materialize.insert(slot(0), vec![unsupported]);
+        nodes.materialize.insert(slot(1), vec![failed]);
+    }
+    let _worker = Worker::start(&rig, "w/1");
+    let (view, after) = ended(&rig).await;
+    assert_eq!(ready(&view), 2, "{view:?}");
+    assert!(after <= 1, "both moved in one pass, not after {after} s");
+    let nodes = rig.nodes.state.lock();
+    assert_eq!(nodes.cancels.len(), 1);
+    let (at, cancelled) = &nodes.cancels[0];
+    let sent = |slot: u32| nodes.materialized.iter().find(|(_, r)| r.slot == slot);
+    assert_eq!(
+        (at.as_str(), cancelled),
+        ("n1", &sent(1).unwrap().1.sandbox_id)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_parent_s_silence_before_the_seal_ends_every_child_at_its_deadline() {
+    let (rig, _) = open_fork(vec![child(0, on(1)), child(1, on(2))], 2);
+    rig.nodes.state.lock().silent.insert("n1".to_owned());
+    let _worker = Worker::start(&rig, "w/1");
+    let (view, after) = ended(&rig).await;
+    assert!((600..=606).contains(&after), "{after} s");
+    assert_eq!(view.status, OperationStatus::Failed);
+    for child in &view.children {
+        assert_eq!(child.state, OperationChildState::Rejected);
+        let error = child.error.as_ref().unwrap();
+        assert_eq!(error.code, InternalErrorCode::AttemptExpired);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_parent_that_falls_silent_keeps_what_is_ready_and_is_owed_the_release() {
+    // Two children start; two more never answer, one of them at a node that still speaks.
+    let children = vec![
+        child(0, on(1)),
+        child(1, on(1)),
+        child(2, on(1)),
+        child(3, on(1)),
+    ];
+    let (rig, _) = cell(children, 1);
+    for slot in [2, 3] {
+        rig.nodes.state.lock().answers_lost.insert(slot, 1_000);
+    }
+    let worker = Worker::start(&rig, "w/1");
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    rig.nodes.state.lock().silent.insert("n1".to_owned());
+    let (view, after) = ended(&rig).await;
+    assert!((600..=606).contains(&after), "{after} s");
+    assert_eq!(view.status, OperationStatus::Completed);
+    assert_eq!(ready(&view), 2);
+    let kinds: Vec<_> = {
+        let s = rig.store.state.lock();
+        s.owed.iter().map(|n| (n.kind, n.subject.clone())).collect()
+    };
+    assert_eq!(kinds.len(), 3, "{kinds:?}");
+    assert!(kinds.contains(&(NodeNoticeKind::ReleaseKeptCopy, "fork-ck".to_owned())));
+    let cancels = kinds
+        .iter()
+        .filter(|(k, _)| *k == NodeNoticeKind::CancelForkChild);
+    assert_eq!(cancels.count(), 2);
+    drop(worker);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hundred_children_go_in_one_pass_eight_at_a_node() {
+    let children = (0..100).map(|slot| child(slot, on(1))).collect();
+    let (rig, _) = cell(children, 1);
+    let takes = Duration::from_millis(40);
+    for slot in 0..100 {
+        rig.nodes.state.lock().materialize_takes.insert(slot, takes);
+    }
+    let _worker = Worker::start(&rig, "w/1");
+    let (view, after) = ended(&rig).await;
+    assert_eq!(ready(&view), 100);
+    assert!(after <= 1, "{after} s");
+    let nodes = rig.nodes.state.lock();
+    assert_eq!(nodes.starting["n1"].1, NODE_CONCURRENCY);
+    assert_eq!(nodes.materialized.len(), 100);
+}
+
+/// The writes of a fork follow its duration, not its children.
+#[tokio::test(start_paused = true)]
+async fn a_hundred_children_that_end_within_moments_take_a_handful_of_writes() {
+    let children: Vec<_> = (0..100)
+        .map(|slot| child(slot, on(1 + u128::from(slot % 4))))
+        .collect();
+    let (rig, _) = cell(children, 4);
+    publish_ready(&rig);
+    rig.store.state.lock().update_takes = Duration::from_millis(20);
+    for slot in 0..100 {
+        let takes = Duration::from_millis(u64::from(5 + slot % 9));
+        rig.nodes.state.lock().materialize_takes.insert(slot, takes);
+    }
+    let _worker = Worker::start(&rig, "w/1");
+    let (view, _) = ended(&rig).await;
+    assert_eq!(ready(&view), 100);
+    let s = rig.store.state.lock();
+    let of_children = |u: &&OperationUpdateRequest| {
+        u.phase == OperationPhase::Distributing && u.children.iter().any(|c| c.sandbox_id.is_some())
+    };
+    let writes = s.updates.iter().filter(of_children).count();
+    assert!(writes <= 5, "{writes} writes");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_store_that_fails_for_two_seconds_loses_no_child_and_aborts_no_call() {
+    let children = (0..6).map(|slot| child(slot, on(1))).collect();
+    let (rig, _) = cell(children, 1);
+    for slot in 0..6 {
+        let takes = Duration::from_millis(500 * u64::from(slot + 1));
+        rig.nodes.state.lock().materialize_takes.insert(slot, takes);
+    }
+    let _worker = Worker::start(&rig, "w/1");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    rig.store
+        .state
+        .lock()
+        .unavailable
+        .insert("update_operation");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    rig.store.state.lock().unavailable.clear();
+    let (view, after) = ended(&rig).await;
+    assert_eq!(ready(&view), 6);
+    assert!(after <= 5, "{after} s");
+    let sent = rig.nodes.state.lock().materialized.len();
+    assert_eq!(sent, 6, "no child was sent twice");
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_child_that_hangs_holds_up_no_other() {
+    let children = (0..40).map(|slot| child(slot, on(1))).collect();
+    let (rig, _) = cell(children, 1);
+    let hangs = Duration::from_secs(90);
+    rig.nodes.state.lock().materialize_takes.insert(0, hangs);
+    let _worker = Worker::start(&rig, "w/1");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(ready(&rig.store.operation_view(id11())), 39, "recorded too");
+    let (view, after) = ended(&rig).await;
+    assert_eq!((ready(&view), after), (40, 90));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_long_upload_past_the_child_deadline_writes_nothing() {
+    let (rig, _) = cell(vec![child(0, on(1))], 1);
+    publish_ready(&rig);
+    rig.nodes.state.lock().publication = Some(NodePublicationStatus {
+        phase: NodePublicationPhase::Uploading,
+        ..published()
+    });
+    let _worker = Worker::start(&rig, "w/1");
+    tokio::time::sleep(Duration::from_secs(700)).await;
+    let before = rig.store.state.lock().updates.len();
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    assert_eq!(rig.store.state.lock().updates.len(), before);
+    // The upload never ends: the operation does, at its own deadline, with the child it has.
+    let (view, after) = ended(&rig).await;
+    assert!((2_400..=2_406).contains(&after), "{after} s");
+    assert_eq!(view.status, OperationStatus::Completed);
+    let progress = view.artifact_progress.unwrap();
+    assert_eq!(progress.state, ArtifactProgressState::PublicationFailed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_snapshot_of_a_slow_capture_waits_for_it() {
+    let (rig, view) = open_fork(Vec::new(), 1);
+    // The node still captures.
+    let source = agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(500));
+    let still = capture(false);
+    rig.nodes.state.lock().dispositions.insert(source, still);
+    let _worker = Worker::start(&rig, "w/1");
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    let open = rig.store.operation_view(view.operation_id);
+    assert!(!crate::reconcile::terminal(open.status), "{open:?}");
+    sealed_source(&rig);
+    let (done, _) = ended(&rig).await;
+    assert_eq!(done.status, OperationStatus::Completed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fork_starts_its_children_within_moments_of_its_capture() {
+    // Accepted after the worker started, and no round is due for five seconds.
+    let (rig, view) = open_fork(vec![child(0, on(1))], 1);
+    rig.store.state.lock().operations.clear();
+    let _worker = Worker::start(&rig, "w/1");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    rig.nodes.state.lock().captures_take = Some(Duration::from_millis(200));
+    rig.store.add_operation(view);
+    let (done, _) = ended(&rig).await;
+    assert_eq!(ready(&done), 1);
+    let took = rig.clock.now_ms() - T0;
+    assert!(took < 1_600, "{took} ms");
+}
+
+/// Every tenth answer of a materialize is lost, over forks of 32 children on four nodes.
+#[tokio::test(start_paused = true)]
+async fn forks_whose_answers_are_lost_complete_long_before_their_deadline() {
+    let children: Vec<_> = (0..32)
+        .map(|slot| child(slot, on(1 + u128::from(slot % 4))))
+        .collect();
+    for seed in 0..8_u32 {
+        let (rig, _) = cell(children.clone(), 4);
+        publish_ready(&rig);
+        for slot in 0..32_u32 {
+            let lost = usize::from((slot * 7 + seed * 13) % 10 == 0);
+            rig.nodes.state.lock().answers_lost.insert(slot, lost);
+        }
+        let _worker = Worker::start(&rig, "w/1");
+        let (view, after) = ended(&rig).await;
+        assert_eq!(ready(&view), 32);
+        assert!(after < 10, "{after} s");
+        assert_eq!(rig.nodes.state.lock().children.len(), 32);
+    }
+}
+
+/// The whole process, not the test's own loops: a fork that is accepted between two rounds starts
+/// at the next look for new operations.
+#[tokio::test(start_paused = true)]
+async fn a_running_worker_starts_a_fork_between_its_rounds() {
+    let (rig, view) = cell(vec![child(0, on(1))], 1);
+    rig.store.state.lock().operations.clear();
+    let worker = crate::worker::Worker::new(
+        Arc::clone(&rig.ctx),
+        agentrun_identity::ProcessEpoch::new_v7(),
+    );
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let running = tokio::spawn(Arc::new(worker).run(async move {
+        let _ = stopped.await;
+    }));
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    rig.store.add_operation(view);
+    let accepted = rig.clock.now_ms();
+    let (view, _) = ended(&rig).await;
+    assert_eq!(ready(&view), 1);
+    let took = rig.clock.now_ms() - accepted;
+    assert!(took < 2_000, "{took} ms");
+    let _ = stop.send(());
+    running.await.unwrap();
 }
