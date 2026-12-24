@@ -12,6 +12,7 @@ use agentrun_cp_api::transport::RouterTransport;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
+use parking_lot::Mutex;
 use serde_json::json;
 use support::*;
 use tower::ServiceExt;
@@ -348,6 +349,75 @@ async fn an_older_file_takes_nothing_back() {
     assert_eq!(stored_policy(&cell).await["auth_epoch"], 2);
     cell.server.refresh_policies().await.unwrap();
     assert_eq!(list_as(&cell.router, ROTATED).await, StatusCode::OK);
+}
+
+/// The epoch of a token file that is behind the store's is refused on every route, not on the
+/// one that a test happens to call.
+#[tokio::test]
+async fn a_token_of_an_earlier_epoch_opens_no_route() {
+    let cell = Cell::new().await;
+    cell.secrets.put("/s/acme", ROTATED);
+    cell.server.reload(acme_at(&cell, 2, "")).await.unwrap();
+    assert_eq!(cell.server.push_policies().await.unwrap(), 0);
+    cell.secrets.put("/s/acme", TENANT_TOKEN);
+    let dir = tempfile::tempdir().unwrap();
+    let old = ServerConfig::parse(&config_text(dir.path(), "")).unwrap();
+    let stale = Cell::boot(old, &cell.transport, &cell.secrets, &cell.placer)
+        .await
+        .unwrap()
+        .router();
+    let tenant = cell.tenant().to_string();
+    let all = contract::operations("public");
+    assert!(all.len() > 50, "{} operations", all.len());
+    for operation in all {
+        let path = contract::filled(&operation, &tenant, None);
+        let method = operation.method.clone();
+        let reply = call_at(&stale, method, &path, Some(TENANT_TOKEN), None, &[]).await;
+        let what = format!("{}: {}", operation.id, reply.body);
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{what}");
+        assert_eq!(reply.body["code"], "forbidden", "{what}");
+    }
+}
+
+/// The bearer that each peer was last called with.
+fn overheard(cell: &Cell, origin: &str, router: axum::Router) -> Arc<Mutex<String>> {
+    let last = Arc::new(Mutex::new(String::new()));
+    let heard = Arc::clone(&last);
+    let listen = axum::middleware::map_request(move |request: axum::extract::Request| {
+        let bearer = request.headers()[header::AUTHORIZATION].to_str().unwrap();
+        *heard.lock() = bearer.to_owned();
+        std::future::ready(request)
+    });
+    cell.transport.serve(origin, router.layer(listen));
+    last
+}
+
+#[tokio::test]
+async fn a_reload_calls_every_peer_with_its_new_token() {
+    let cell = Cell::new().await;
+    let id = cell.create().await;
+    let node = &cell.nodes[0];
+    let at_node = overheard(&cell, &node.origin, node.router());
+    let at_store = overheard(&cell, STORE, cell.store.clone());
+    let ask = async || {
+        let sandbox = format!("/v1/sandboxes/{id}");
+        cell.call(Method::GET, &sandbox, Some(TENANT_TOKEN), None)
+            .await;
+        cell.call(Method::GET, "/v1/snapshots", Some(TENANT_TOKEN), None)
+            .await;
+        [at_node.lock().clone(), at_store.lock().clone()]
+    };
+    let old = [
+        format!("Bearer {}", node.control_token),
+        format!("Bearer {STORE_TOKEN}"),
+    ];
+    assert_eq!(ask().await, old);
+    let new = ["nodea-control-next-0123456789", "store-api-next-0123456789"];
+    cell.secrets.put("/s/nodea-control", new[0]);
+    cell.secrets.put("/s/store", new[1]);
+    let same = ServerConfig::parse(&config_text(cell.dir.path(), "")).unwrap();
+    cell.server.reload(same).await.unwrap();
+    assert_eq!(ask().await, new.map(|token| format!("Bearer {token}")));
 }
 
 #[tokio::test]

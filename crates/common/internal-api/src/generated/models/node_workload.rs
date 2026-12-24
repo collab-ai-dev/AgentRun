@@ -3,7 +3,7 @@
 use crate::models;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeWorkload {
     #[serde(
@@ -48,6 +48,30 @@ pub struct NodeWorkload {
     pub replica_period_secs: Option<u64>,
     #[serde(rename = "env", skip_serializing_if = "Option::is_none")]
     pub env: Option<std::collections::HashMap<String, String>>,
+}
+
+impl std::fmt::Debug for NodeWorkload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeWorkload")
+            .field("restart_application", &self.restart_application)
+            .field("tenant_id", &self.tenant_id)
+            .field("start", &self.start)
+            .field("budget_ms", &self.budget_ms)
+            .field("effective_lifecycle", &self.effective_lifecycle)
+            .field("network", &self.network)
+            .field("labels", &self.labels)
+            .field("class", &self.class)
+            .field("limits", &self.limits)
+            .field("diagnostics", &self.diagnostics)
+            .field("memory_guard", &self.memory_guard)
+            .field("remote_memory", &self.remote_memory)
+            .field("rootfs", &self.rootfs)
+            .field("archive_target", &self.archive_target)
+            .field("archive_after_secs", &self.archive_after_secs)
+            .field("replica_period_secs", &self.replica_period_secs)
+            .field("env", &self.env.as_ref().map(|_| "(secret)"))
+            .finish()
+    }
 }
 
 impl NodeWorkload {

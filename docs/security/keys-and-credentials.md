@@ -42,7 +42,8 @@ finds one outside these rules. `agentrun-secret-file` holds the rule; [Secret fi
 it, remove the old one, reload. A role token file of the control store holds one token to a line, the oldest first, and the store counts the requests
 of each (`agentrun_control_store_role_requests_total{role,token}`): the old line goes once its count stands still.
 
-5. A credential never appears in a log, a metric, a record, a command line or an error; types that hold one print no secret. The one record
+5. A credential never appears in a log, a metric, a record, a command line or an error; types that hold one print no secret, the generated
+models of a request or an answer among them ([implementation/build.md](../implementation/build.md#code-generation)). The one record
 that holds a credential holds it sealed: a running toolkit build's operation keeps its source key under the toolkit seal key (AES-256-GCM, bound to the
 operation), and the store erases it when the operation ends, so at rest only a seal key's holders read it, and only while the build
 runs ([decisions/open-questions-node.md](../decisions/open-questions-node.md#the-cells-side-of-toolkits-and-exports)).

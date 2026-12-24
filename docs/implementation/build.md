@@ -101,7 +101,7 @@ the generator scripts and the generated files, and fails with "run code generati
 
 | Input | Generator | Output |
 |---|---|---|
-| OpenAPI 3 documents (the public API, the node-control API, the E2B subset) | `@openapitools/openapi-generator-cli` 2.35.0 with generator 7.24.0, run through `npm exec --offline` (Node 20.19 or later, Java 11 or later; never a global generator or a machine path): `--generator-name rust`, models only (`models`, `modelDocs=false`, `modelTests=false`, `apis=false`, `supportingFiles=false`), `avoidBoxedModels=true`, `bestFitInt=true`, `preferUnsignedInt=true`. A post-pass adds `#[serde(deny_unknown_fields)]` where the schema says `additionalProperties: false`, adds `#![forbid(unsafe_code)]`, and runs `rustfmt --edition 2024` | `agentrun-api` (public), `agentrun-internal-api` (node control), `agentrun-cp-e2b`'s wire module |
+| OpenAPI 3 documents (the public API, the node-control API, the E2B subset) | `@openapitools/openapi-generator-cli` 2.35.0 with generator 7.24.0, run through `npm exec --offline` (Node 20.19 or later, Java 11 or later; never a global generator or a machine path): `--generator-name rust`, models only (`models`, `modelDocs=false`, `modelTests=false`, `apis=false`, `supportingFiles=false`), `avoidBoxedModels=true`, `bestFitInt=true`, `preferUnsignedInt=true`. A post-pass adds `#[serde(deny_unknown_fields)]` where the schema says `additionalProperties: false`, adds `#![forbid(unsafe_code)]`, writes a `Debug` that prints `(secret)` for each member marked `x-agentrun-secret: true`, and runs `rustfmt --edition 2024` | `agentrun-api` (public), `agentrun-internal-api` (node control), `agentrun-cp-e2b`'s wire module |
 | Protobuf schemas | `agentrun-codegen`, a Rust binary driving `prost-build` and `tonic-prost-build` with the vendored `protoc` | The wire crates of [architecture/crates.md](../architecture/crates.md) |
 | The same schemas, for clients | `@bufbuild/protoc-gen-es` 2.13.0 (TypeScript); the OpenAPI generator (Python and TypeScript models) | Generated client models; the Rust SDK is generated models plus a thin hand-written layer ([contracts/api/README.md](../contracts/api/README.md)) |
 
@@ -122,7 +122,8 @@ format gets `int64`, so the Rust widths do not depend on the generator's guess.
 **Checks that fail generation:** `info.version` is `1.0.0`; the route version (`v1`) matches `^v\d+$`, every versioned path uses
 it and at least one route does; every local reference resolves and none is external; each operation's path parameters equal the
 `{}` names of its path exactly and each is required; no model is unreachable from a path; YAML is read with unique keys, no merge
-keys and no aliases. The internal error code enumeration names a non-empty internal-only subset, and generation fails where one of
+keys and no aliases; a member whose name sounds like a secret (a token, a key, a password, a ticket, an environment) states
+`x-agentrun-secret: true` or `false`. The internal error code enumeration names a non-empty internal-only subset, and generation fails where one of
 those codes appears as a value or a key anywhere in the public document: the mechanical half of "an internal code never reaches
 the public contract".
 

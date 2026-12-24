@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 /// ConnectTicket : A renewed connect ticket. It names no endpoint.
-#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ConnectTicket {
     #[serde(rename = "sandbox_id")]
     pub sandbox_id: String,
@@ -11,6 +11,16 @@ pub struct ConnectTicket {
     pub ticket: String,
     #[serde(rename = "expires_at_ms")]
     pub expires_at_ms: u64,
+}
+
+impl std::fmt::Debug for ConnectTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectTicket")
+            .field("sandbox_id", &self.sandbox_id)
+            .field("ticket", &"(secret)")
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish()
+    }
 }
 
 impl ConnectTicket {

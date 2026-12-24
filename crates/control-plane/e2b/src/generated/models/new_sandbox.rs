@@ -3,7 +3,7 @@
 use crate::models;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewSandbox {
     /// `name`, `owner/name`, or either with `:N` (N at least 1) naming a version. A bare name is the caller's own template. Anything else is refused.
@@ -42,6 +42,25 @@ pub struct NewSandbox {
     pub mcp: Option<serde_json::Value>,
     #[serde(rename = "volumeMounts", skip_serializing_if = "Option::is_none")]
     pub volume_mounts: Option<Vec<models::SandboxVolumeMount>>,
+}
+
+impl std::fmt::Debug for NewSandbox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewSandbox")
+            .field("template_id", &self.template_id)
+            .field("timeout", &self.timeout)
+            .field("auto_pause", &self.auto_pause)
+            .field("auto_pause_memory", &self.auto_pause_memory)
+            .field("auto_resume", &self.auto_resume)
+            .field("secure", &self.secure)
+            .field("allow_internet_access", &self.allow_internet_access)
+            .field("network", &self.network)
+            .field("metadata", &self.metadata)
+            .field("env_vars", &self.env_vars.as_ref().map(|_| "(secret)"))
+            .field("mcp", &self.mcp)
+            .field("volume_mounts", &self.volume_mounts)
+            .finish()
+    }
 }
 
 impl NewSandbox {

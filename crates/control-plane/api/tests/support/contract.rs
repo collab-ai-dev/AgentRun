@@ -14,6 +14,28 @@ pub struct Operation {
     pub parameters: Vec<(String, String)>,
     /// The credential it names, where it names its own.
     pub credential: Option<String>,
+    /// The schema of the body it takes.
+    pub body: Option<String>,
+}
+
+impl Operation {
+    /// Whether `path` is one of this operation's.
+    pub fn serves(&self, path: &str) -> bool {
+        let (own, given) = (self.path.split('/'), path.split('/'));
+        own.clone().count() == given.clone().count()
+            && own
+                .zip(given)
+                .all(|(own, given)| match own.split_once('{') {
+                    None => own == given,
+                    Some((head, rest)) => {
+                        let (_, tail) = rest.split_once('}').unwrap();
+                        given
+                            .strip_prefix(head)
+                            .and_then(|given| given.strip_suffix(tail))
+                            .is_some_and(|value| !value.is_empty())
+                    }
+                })
+    }
 }
 
 /// The text after `key:` in a line of the contract, where the line holds it.
@@ -90,6 +112,8 @@ pub fn operations(contract: &str) -> Vec<Operation> {
                     .and_then(|l| l.strip_suffix(": []}"))
                 {
                     operation.credential = Some(named.to_owned());
+                } else if *line == "      requestBody:" {
+                    operation.body = reference(lines[n + 4]).map(str::to_owned);
                 } else if value_of(line, "in") == Some("path") {
                     operation.parameters.push((
                         value_of(lines[n - 1], "name").unwrap().to_owned(),
@@ -110,6 +134,7 @@ pub fn operations(contract: &str) -> Vec<Operation> {
             path: path.clone(),
             parameters: Vec::new(),
             credential: None,
+            body: None,
         });
     }
     found
@@ -139,7 +164,10 @@ pub fn filled(operation: &Operation, tenant: &str, broken: Option<(&str, &str)>)
         let suffix = broken.filter(|(at, _)| at == name).map_or("", |(_, s)| s);
         path = path.replace(
             &format!("{{{name}}}"),
-            &format!("{}{suffix}", sample(schema, tenant)),
+            &match name.as_str() {
+                "port" => format!("80{suffix}"),
+                _ => format!("{}{suffix}", sample(schema, tenant)),
+            },
         );
     }
     assert!(!path.contains('{'), "{operation:?} has an unread parameter");

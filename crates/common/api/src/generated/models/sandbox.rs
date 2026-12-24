@@ -4,7 +4,7 @@ use crate::models;
 use serde::{Deserialize, Serialize};
 
 /// Sandbox : A sandbox. `env` is never answered back.
-#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Sandbox {
     #[serde(rename = "sandbox_id")]
     pub sandbox_id: String,
@@ -82,6 +82,47 @@ pub struct Sandbox {
     /// Null while paused: the TTL bounds running time only.
     #[serde(rename = "expires_at_ms", deserialize_with = "Option::deserialize")]
     pub expires_at_ms: Option<u64>,
+}
+
+impl std::fmt::Debug for Sandbox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sandbox")
+            .field("sandbox_id", &self.sandbox_id)
+            .field("tenant_id", &self.tenant_id)
+            .field("template", &self.template)
+            .field("tools_image", &self.tools_image)
+            .field("state", &self.state)
+            .field("archived", &self.archived)
+            .field("execution_id", &self.execution_id)
+            .field("backend", &self.backend)
+            .field("cpu_template", &self.cpu_template)
+            .field("vcpus", &self.vcpus)
+            .field("mem_mib", &self.mem_mib)
+            .field("disk_mib", &self.disk_mib)
+            .field("vcpus_resize", &self.vcpus_resize)
+            .field("mem_resize", &self.mem_resize)
+            .field("class", &self.class)
+            .field("limits", &self.limits)
+            .field("labels", &self.labels)
+            .field("effective_lifecycle", &self.effective_lifecycle)
+            .field("effective_network", &self.effective_network)
+            .field("pause_kind", &self.pause_kind)
+            .field("resume_mode", &self.resume_mode)
+            .field("checkpoint_artifact_id", &self.checkpoint_artifact_id)
+            .field("survives_node_failure", &self.survives_node_failure)
+            .field("served_from", &self.served_from)
+            .field(
+                "connect_ticket",
+                &self.connect_ticket.as_ref().map(|_| "(secret)"),
+            )
+            .field("ticket_expires_at", &self.ticket_expires_at)
+            .field("application_start", &self.application_start)
+            .field("data_plane", &self.data_plane)
+            .field("created_at_ms", &self.created_at_ms)
+            .field("updated_at_ms", &self.updated_at_ms)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish()
+    }
 }
 
 impl Sandbox {

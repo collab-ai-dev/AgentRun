@@ -27,7 +27,7 @@ use tower::ServiceExt;
 use super::{Cell, FakeNode, REGISTRY, STORE_TOKEN, config_text, store_admin};
 
 /// What the call `METHOD path` asks for: a verb, the kind of thing it names, or its last word.
-fn what(path: &str) -> &str {
+pub fn what(path: &str) -> &str {
     let path = path.split('?').next().unwrap_or(path);
     let last = path.rsplit('/').next().unwrap_or_default();
     match last.rsplit_once(':') {

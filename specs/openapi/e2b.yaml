@@ -437,7 +437,7 @@ components:
         allow_internet_access: {type: boolean, description: False closes egress as a deny of `0.0.0.0/0` does.}
         network: {$ref: "#/components/schemas/SandboxNetworkConfig"}
         metadata: {$ref: "#/components/schemas/SandboxMetadata"}
-        envVars: {$ref: "#/components/schemas/EnvVars"}
+        envVars: {$ref: "#/components/schemas/EnvVars", x-agentrun-secret: true}
         mcp: {type: object, description: Not served; refused.}
         volumeMounts:
           type: array
@@ -458,7 +458,7 @@ components:
         alias: {type: string, description: The `templateID` as the create sent it.}
         clientID: {type: string, description: Always empty.}
         envdVersion: {type: string, description: The SDK daemon release.}
-        envdAccessToken: {type: string, description: A data-plane ticket for port 49983; it expires after 24 h.}
+        envdAccessToken: {type: string, description: A data-plane ticket for port 49983; it expires after 24 h., x-agentrun-secret: true}
         domain: {type: string, description: The SDK domain.}
     SandboxAutoResumeConfig:
       type: object
@@ -481,7 +481,7 @@ components:
         metadata: {$ref: "#/components/schemas/SandboxMetadata"}
         state: {$ref: "#/components/schemas/SandboxState"}
         envdVersion: {type: string}
-        envdAccessToken: {type: string, description: A fresh data-plane ticket for port 49983.}
+        envdAccessToken: {type: string, description: A fresh data-plane ticket for port 49983., x-agentrun-secret: true}
         domain: {type: string}
         lifecycle: {$ref: "#/components/schemas/SandboxLifecycle"}
     SandboxLifecycle:

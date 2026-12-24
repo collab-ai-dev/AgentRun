@@ -8,7 +8,8 @@ import test from 'node:test';
 
 import { checkDocument, checkInternalCodes } from '../lib/checks.mjs';
 import { GenerationError, readStrictYaml } from '../lib/document.mjs';
-import { hoistInlineStructs, projectTo30, structModels } from '../lib/project.mjs';
+import { postPass } from '../lib/postpass.mjs';
+import { hoistInlineStructs, projectTo30, secretMembers, structModels } from '../lib/project.mjs';
 import { emitValidator } from '../lib/validator.mjs';
 
 const TARGET = { spec: 'doc.yaml', routeVersion: 'v1', errorCodes: 'ErrorCode' };
@@ -244,4 +245,51 @@ test('the validation emitter refuses a keyword it cannot check', () => {
   const d = base();
   d.components.schemas.Thing.properties.code = { type: 'string', multipleOf: 2 };
   assert.throws(() => emitValidator({ doc: d, models: ['Thing'], specLabel: 'doc.yaml' }), /has no validation/);
+});
+
+test('a member that sounds like a secret says whether it is one', () => {
+  for (const [member, mark, holds] of [
+    ['session_token', undefined, false],
+    ['session_token', true, true],
+    ['secret_ref', false, true],
+    ['secret_ref', 'no', false],
+    ['env', undefined, false],
+    ['envd', undefined, true],
+  ]) {
+    const d = base();
+    d.components.schemas.Thing.properties[member] = { type: 'string', ...(mark === undefined ? {} : { 'x-agentrun-secret': mark }) };
+    const found = checkDocument(d, TARGET).filter((p) => p.includes(member));
+    assert.equal(found.length, holds ? 0 : 1, `${member} ${mark}: ${found}`);
+  }
+});
+
+test('a model prints none of its secrets', () => {
+  const d = base();
+  Object.assign(d.components.schemas.Thing.properties, {
+    env: { type: 'string', 'x-agentrun-secret': true },
+    session_token: { type: 'string', 'x-agentrun-secret': true },
+  });
+  const secrets = secretMembers(d);
+  assert.deepEqual([...secrets], [['Thing', new Set(['env', 'session_token'])]]);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegen-secrets-'));
+  const model = (fields) => `#[derive(Clone, Default, Debug, PartialEq, Serialize)]\npub struct Thing {\n${fields}}\n\nimpl Thing {}\n`;
+  const field = (member, name, type) => `    #[serde(rename = "${member}")]\n    pub ${name}: ${type},\n`;
+  const pass = (fields) => {
+    fs.writeFileSync(path.join(dir, 'thing.rs'), model(fields));
+    postPass({ modelsDir: dir, structs: new Map([['Thing', true]]), secrets, specLabel: 'doc.yaml' });
+    return fs.readFileSync(path.join(dir, 'thing.rs'), 'utf8');
+  };
+  try {
+    const code = field('code', 'code', 'String') + field('env', 'env', 'String');
+    const text = pass(code + field('session_token', 'session_token', 'Option<String>'));
+    assert.match(text, /^#\[derive\(Clone, Default, PartialEq, Serialize\)\]$/m);
+    assert.match(text, /\.field\("code", &self\.code\)/);
+    assert.match(text, /\.field\("env", &"\(secret\)"\)/);
+    assert.match(text, /\.field\("session_token", &self\.session_token\.as_ref\(\)\.map\(\|_\| "\(secret\)"\)\)/);
+    assert.match(text, /^impl Thing \{\}$/m);
+    // A field the generator named otherwise is not left to print itself.
+    assert.throws(() => pass(code), GenerationError);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

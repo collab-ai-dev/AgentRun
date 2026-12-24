@@ -5732,7 +5732,7 @@ components:
         mode: {type: integer, format: int64, minimum: 0, maximum: 4095}
         access: {$ref: "#/components/schemas/NodeMountAccess"}
         subpath: {type: string, minLength: 1, maxLength: 512}
-        secret_ref: {type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"}
+        secret_ref: {type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", x-agentrun-secret: false}
     NodeMountSourceKind: {type: string, enum: [host_directory, external_socket, ephemeral, in_band, provider]}
     NodeMutationRequest:
       type: object
@@ -6493,6 +6493,7 @@ components:
         restart_application: {type: boolean, default: false}
         env:
           type: object
+          x-agentrun-secret: true
           maxProperties: 128
           additionalProperties: {type: string, maxLength: 32768}
         budget_ms: {type: integer, format: int64, minimum: 1}
@@ -6657,8 +6658,8 @@ components:
         endpoint: {type: string, minLength: 8, maxLength: 1024}
         region: {type: string, minLength: 1, maxLength: 64}
         access_key_id: {type: string, minLength: 1, maxLength: 256}
-        secret_access_key: {type: string, minLength: 1, maxLength: 1024}
-        session_token: {type: string, minLength: 1, maxLength: 4096}
+        secret_access_key: {type: string, minLength: 1, maxLength: 1024, x-agentrun-secret: true}
+        session_token: {type: string, minLength: 1, maxLength: 4096, x-agentrun-secret: true}
     NodeUpdateEnvironmentRequest:
       type: object
       additionalProperties: false
@@ -6785,6 +6786,7 @@ components:
         replica_period_secs: {$ref: "#/components/schemas/ReplicaPeriodSecs"}
         env:
           type: object
+          x-agentrun-secret: true
           maxProperties: 128
           additionalProperties: {type: string, maxLength: 32768}
     ObjectCompression:
@@ -7590,6 +7592,7 @@ components:
         application: {$ref: "#/components/schemas/TemplateStart"}
         env:
           type: object
+          x-agentrun-secret: true
           maxProperties: 256
           additionalProperties: {type: string, maxLength: 32768}
         vcpus_max: {type: integer, format: int32, minimum: 1, maximum: 32}
@@ -8236,6 +8239,7 @@ components:
           items: {type: string, minLength: 1, maxLength: 4096}
         env:
           type: object
+          x-agentrun-secret: true
           maxProperties: 128
           additionalProperties: {type: string, maxLength: 32768}
         cwd:
@@ -8534,6 +8538,7 @@ components:
         mode: {$ref: "#/components/schemas/EnvironmentUpdateMode"}
         env:
           type: object
+          x-agentrun-secret: true
           maxProperties: 128
           additionalProperties: {type: string, maxLength: 32768}
         remove:

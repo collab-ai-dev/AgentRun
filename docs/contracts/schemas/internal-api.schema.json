@@ -2017,6 +2017,30 @@
     "200": "OriginCopiesAnswer"
    },
    "agentrun_extension": true
+  },
+  {
+   "path": "/internal/v1/origins/{origin_id}/present-copies",
+   "method": "POST",
+   "summary": "Answer, for each object name, its present copy on the origin, or none (the API server's read for a publishing node)",
+   "credential": [
+    "internalBearer"
+   ],
+   "request": "OriginCopiesRequest",
+   "answers": {
+    "200": "OriginCopiesAnswer"
+   }
+  },
+  {
+   "path": "/internal/v1/kept-copies:check",
+   "method": "POST",
+   "summary": "Learn whether the store still names a checkpoint a node keeps for others",
+   "credential": [
+    "nodeIdentity"
+   ],
+   "request": "KeptCopyQuery",
+   "answers": {
+    "200": "KeptCopyAnswer"
+   }
   }
  ],
  "$defs": {
@@ -3262,10 +3286,7 @@
    "type": "object",
    "additionalProperties": false,
    "required": [
-    "kind",
-    "sealed",
-    "committed",
-    "ready"
+    "kind"
    ],
    "properties": {
     "kind": {
@@ -3371,7 +3392,6 @@
     "cpu_template",
     "restore_format",
     "agent_wire",
-    "memory_base",
     "boot_fingerprint",
     "origin"
    ],
@@ -3758,6 +3778,10 @@
     "fork_network_authority": {
      "$ref": "#/$defs/NodeNetworkAuthority"
     },
+    "fork_virt": {
+     "$ref": "#/$defs/TenantVirt",
+     "description": "The kind of node that the policy of a fork's tenant requires, which each child's start names."
+    },
     "template_prepare_request": {
      "$ref": "#/$defs/NodeTemplatePrepareRequest"
     },
@@ -3766,6 +3790,9 @@
     },
     "migration_on_timeout": {
      "$ref": "#/$defs/HandoffOnTimeout"
+    },
+    "toolkit_build": {
+     "$ref": "#/$defs/ToolkitBuildPlan"
     }
    }
   },
@@ -4069,7 +4096,8 @@
     },
     "operation_id": {
      "type": "string",
-     "format": "uuid"
+     "format": "uuid",
+     "pattern": "^[0-9a-f]{32}$"
     },
     "failure": {
      "type": "string",
@@ -4100,7 +4128,8 @@
    "enum": [
     "settled",
     "pending"
-   ]
+   ],
+   "description": "`settled`: no anchor names the run any more. `pending`: a restore of the sandbox is assigned and decides first; the node asks again."
   },
   "EndedRunReport": {
    "type": "object",
@@ -4119,6 +4148,7 @@
      "$ref": "#/$defs/Tenancy"
     },
     "kill_operation_id": {
+     "description": "The kill that ended the run; null where the node ended it on its own.",
      "oneOf": [
       {
        "$ref": "#/$defs/OperationId"
@@ -4129,7 +4159,8 @@
      ]
     },
     "commit_may_land": {
-     "type": "boolean"
+     "type": "boolean",
+     "description": "A commit of the run's archive, its handoff or a replica may have been sent although the run never moved."
     }
    }
   },
@@ -4174,6 +4205,9 @@
     "deadline_at": {
      "type": "integer",
      "format": "int64"
+    },
+    "on_timeout": {
+     "$ref": "#/$defs/HandoffOnTimeout"
     },
     "updated_at": {
      "type": "integer",
@@ -4394,6 +4428,9 @@
      "format": "int64",
      "minimum": 1,
      "maximum": 604800
+    },
+    "on_timeout": {
+     "$ref": "#/$defs/HandoffOnTimeout"
     }
    }
   },
@@ -4415,6 +4452,9 @@
     "deadline_at": {
      "type": "integer",
      "format": "int64"
+    },
+    "on_timeout": {
+     "$ref": "#/$defs/HandoffOnTimeout"
     }
    }
   },
@@ -4455,7 +4495,8 @@
   },
   "ExecutionId": {
    "type": "string",
-   "format": "uuid"
+   "format": "uuid",
+   "pattern": "^[0-9a-f]{32}$"
   },
   "ExpiredOperationPage": {
    "type": "object",
@@ -5469,7 +5510,8 @@
     "archive_after_secs": {
      "type": "integer",
      "format": "int64",
-     "minimum": 0
+     "minimum": 0,
+     "description": "How long after a pause of its own the node archives the sandbox: 0 at once, absent never."
     },
     "archive_target": {
      "$ref": "#/$defs/ArchiveTarget"
@@ -5601,15 +5643,12 @@
     "cpu_template",
     "restore_format",
     "agent_wire",
-    "memory_base",
     "boot_fingerprint",
     "vcpus",
     "mem_mib",
     "disk_mib",
     "root",
-    "holders",
-    "memory_chain",
-    "rootfs_chain"
+    "holders"
    ],
    "properties": {
     "artifact_id": {
@@ -5728,7 +5767,8 @@
   },
   "InstanceUid": {
    "type": "string",
-   "format": "uuid"
+   "format": "uuid",
+   "pattern": "^[0-9a-f]{32}$"
   },
   "InternalArtifactListResponse": {
    "type": "object",
@@ -6045,7 +6085,8 @@
     },
     "request_id": {
      "type": "string",
-     "format": "uuid"
+     "format": "uuid",
+     "pattern": "^[0-9a-f]{32}$"
     }
    }
   },
@@ -6328,12 +6369,38 @@
     }
    }
   },
-  "LifecyclePolicy": {
+  "KeptCopyAnswer": {
    "type": "object",
    "additionalProperties": false,
    "required": [
-    "ttl_secs"
+    "needed"
    ],
+   "properties": {
+    "needed": {
+     "type": "boolean",
+     "description": "The sandbox's anchor names the checkpoint, so a restore may still read it."
+    }
+   }
+  },
+  "KeptCopyQuery": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "sandbox_id",
+    "artifact_id"
+   ],
+   "properties": {
+    "sandbox_id": {
+     "$ref": "#/$defs/SandboxId"
+    },
+    "artifact_id": {
+     "$ref": "#/$defs/ArtifactId"
+    }
+   }
+  },
+  "LifecyclePolicy": {
+   "type": "object",
+   "additionalProperties": false,
    "properties": {
     "ttl_secs": {
      "type": [
@@ -6712,11 +6779,13 @@
    "properties": {
     "run_id": {
      "type": "string",
-     "format": "uuid"
+     "format": "uuid",
+     "pattern": "^[0-9a-f]{32}$"
     },
     "operation_id": {
      "type": "string",
-     "format": "uuid"
+     "format": "uuid",
+     "pattern": "^[0-9a-f]{32}$"
     },
     "desired_revision": {
      "type": "integer",
@@ -6983,7 +7052,7 @@
    "x-canonical-content": {
     "format": 2,
     "hash": "sha256",
-    "header_hex": "73616e64626f782d6e6574776f726b2d706f6c6963790002",
+    "header_hex": "6167656e7472756e2d6e6574776f726b2d706f6c6963790002",
     "integers": "unsigned-big-endian",
     "counts": "uint32",
     "allow_tags": {
@@ -7543,7 +7612,8 @@
    "properties": {
     "instance_uid": {
      "type": "string",
-     "format": "uuid"
+     "format": "uuid",
+     "pattern": "^[0-9a-f]{32}$"
     }
    }
   },
@@ -7832,7 +7902,8 @@
    "properties": {
     "request_id": {
      "type": "string",
-     "format": "uuid"
+     "format": "uuid",
+     "pattern": "^[0-9a-f]{32}$"
     },
     "expected_instance": {
      "$ref": "#/$defs/NodeInstanceKey"
@@ -8022,7 +8093,8 @@
    "properties": {
     "instance_uid": {
      "type": "string",
-     "format": "uuid"
+     "format": "uuid",
+     "pattern": "^[0-9a-f]{32}$"
     },
     "tenancy": {
      "$ref": "#/$defs/Tenancy"
@@ -8111,6 +8183,11 @@
      "format": "int32",
      "minimum": 0,
      "maximum": 23
+    },
+    "copy": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{32}$",
+     "description": "The physical copy of the toolkit's image at the cell's durable origin (`objects/<digest>.<copy>`): a node that restores the sandbox and does not hold the image fetches it there before the start's admission. A sandbox record and a restore specification state it; the list of a sandbox's exports does not."
     }
    }
   },
@@ -8220,7 +8297,9 @@
   },
   "NodeId": {
    "type": "string",
-   "pattern": "^[A-Za-z0-9_]{1,64}$"
+   "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
+   "minLength": 1,
+   "maxLength": 63
   },
   "NodeImageDigest": {
    "type": "string",
@@ -8410,6 +8489,7 @@
     "sandbox_id",
     "tenant_id",
     "source",
+    "virt",
     "resources",
     "class",
     "limits",
@@ -8423,7 +8503,8 @@
    "properties": {
     "request_id": {
      "type": "string",
-     "format": "uuid"
+     "format": "uuid",
+     "pattern": "^[0-9a-f]{32}$"
     },
     "expected_instance": {
      "$ref": "#/$defs/NodeInstanceKey"
@@ -8447,6 +8528,10 @@
     },
     "source": {
      "$ref": "#/$defs/AuthorizedArtifactDescriptor"
+    },
+    "virt": {
+     "$ref": "#/$defs/TenantVirt",
+     "description": "The kind of node that the policy of the sandbox's tenant requires. A node of another kind refuses before it writes anything."
     },
     "resources": {
      "$ref": "#/$defs/ResourceRequest"
@@ -8692,7 +8777,7 @@
     },
     "provider": {
      "type": "string",
-     "minLength": 1,
+     "pattern": "^[a-z0-9][a-z0-9.-]*$",
      "maxLength": 64
     },
     "volume": {
@@ -8760,7 +8845,8 @@
    "properties": {
     "request_id": {
      "type": "string",
-     "format": "uuid"
+     "format": "uuid",
+     "pattern": "^[0-9a-f]{32}$"
     },
     "operation_id": {
      "$ref": "#/$defs/OperationId"
@@ -8942,7 +9028,8 @@
      "oneOf": [
       {
        "type": "string",
-       "format": "uuid"
+       "format": "uuid",
+       "pattern": "^[0-9a-f]{32}$"
       },
       {
        "type": "null"
@@ -9736,6 +9823,10 @@
     },
     "rootfs": {
      "$ref": "#/$defs/QualifiedRootfsRealizations"
+    },
+    "peer": {
+     "description": "The remote process's peer endpoint, where it serves its peers; left out where it serves none. A handoff's target imports the closure from the source by it, and the cell's range members name it.",
+     "$ref": "#/$defs/NodePeerEndpoint"
     }
    }
   },
@@ -9933,6 +10024,7 @@
     "resume_mode",
     "source",
     "restore_spec",
+    "virt",
     "remote_memory",
     "rootfs",
     "lease_expires_at",
@@ -9947,7 +10039,8 @@
     },
     "request_id": {
      "type": "string",
-     "format": "uuid"
+     "format": "uuid",
+     "pattern": "^[0-9a-f]{32}$"
     },
     "operation_id": {
      "$ref": "#/$defs/OperationId"
@@ -9963,7 +10056,8 @@
     },
     "instance_uid": {
      "type": "string",
-     "format": "uuid"
+     "format": "uuid",
+     "pattern": "^[0-9a-f]{32}$"
     },
     "execution_id": {
      "$ref": "#/$defs/ExecutionId"
@@ -9976,6 +10070,10 @@
     },
     "restore_spec": {
      "$ref": "#/$defs/SandboxRestoreSpec"
+    },
+    "virt": {
+     "$ref": "#/$defs/TenantVirt",
+     "description": "The kind of node that the policy of the sandbox's tenant requires. A node of another kind refuses before it writes anything."
     },
     "remote_memory": {
      "$ref": "#/$defs/RemoteMemoryBackends"
@@ -9994,7 +10092,8 @@
     "archive_after_secs": {
      "type": "integer",
      "format": "int64",
-     "minimum": 0
+     "minimum": 0,
+     "description": "How long after a pause of its own the node archives the sandbox: 0 at once, absent never."
     },
     "network_authority": {
      "$ref": "#/$defs/NodeNetworkAuthority"
@@ -10293,7 +10392,8 @@
     },
     "request_id": {
      "type": "string",
-     "format": "uuid"
+     "format": "uuid",
+     "pattern": "^[0-9a-f]{32}$"
     },
     "operation_id": {
      "$ref": "#/$defs/OperationId"
@@ -10683,7 +10783,8 @@
      "type": "boolean"
     },
     "archive_in_flight": {
-     "type": "boolean"
+     "type": "boolean",
+     "description": "The run ended, and the control store may hold an anchor of it, or may come to hold one, although its tenancy is 0: a commit of its archive, its handoff or a replica may have been sent."
     },
     "mounts": {
      "type": "array",
@@ -10713,6 +10814,9 @@
      "items": {
       "$ref": "#/$defs/NodeExport"
      }
+    },
+    "replica_period_secs": {
+     "$ref": "#/$defs/ReplicaPeriodSecs"
     },
     "created_at": {
      "type": "integer",
@@ -10813,9 +10917,11 @@
     },
     "request_id": {
      "type": "string",
-     "format": "uuid"
+     "format": "uuid",
+     "pattern": "^[0-9a-f]{32}$"
     },
     "expected_instance": {
+     "description": "The node and the incarnation asked. Required of a take on this route; absent in a take the placement channel carries, whose request names them.",
      "$ref": "#/$defs/NodeInstanceKey"
     },
     "operation_id": {
@@ -10963,7 +11069,8 @@
     "mutation",
     "sandbox_id",
     "object_compression",
-    "origin"
+    "origin",
+    "source"
    ],
    "properties": {
     "mutation": {
@@ -10979,6 +11086,9 @@
      "type": "string",
      "minLength": 1,
      "maxLength": 128
+    },
+    "source": {
+     "$ref": "#/$defs/RegisteredTemplateRef"
     },
     "startup": {
      "$ref": "#/$defs/NodePublishStartup"
@@ -10996,7 +11106,10 @@
     "manifest_digest",
     "manifest",
     "lower_manifests",
-    "images"
+    "images",
+    "copies",
+    "durable_location",
+    "virtual_size"
    ],
    "properties": {
     "manifest_digest": {
@@ -11025,6 +11138,28 @@
     "tools_drive_digest": {
      "type": "string",
      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "copies": {
+     "type": "array",
+     "maxItems": 4096,
+     "description": "The copy of each object the manifests name at the publication's origin; `new` where the publication stored it, else the source version's copy it keeps.",
+     "items": {
+      "$ref": "#/$defs/ObjectCopyRef"
+     }
+    },
+    "durable_location": {
+     "type": "string",
+     "minLength": 1,
+     "description": "The root's durable location, `origin://<origin>/objects/<name>.<copy>`: the copy of its disk chain document."
+    },
+    "virtual_size": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 0,
+     "description": "The root disk's bytes."
+    },
+    "startup": {
+     "$ref": "#/$defs/SealedArtifactDescriptor"
     }
    }
   },
@@ -11574,7 +11709,8 @@
     "archive_after_secs": {
      "type": "integer",
      "format": "int64",
-     "minimum": 0
+     "minimum": 0,
+     "description": "How long after a pause of its own the node archives the sandbox: 0 at once, absent never."
     },
     "replica_period_secs": {
      "$ref": "#/$defs/ReplicaPeriodSecs"
@@ -11840,7 +11976,8 @@
   },
   "OperationId": {
    "type": "string",
-   "format": "uuid"
+   "format": "uuid",
+   "pattern": "^[0-9a-f]{32}$"
   },
   "OperationKind": {
    "type": "string",
@@ -12046,11 +12183,11 @@
   },
   "OriginObjectKey": {
    "type": "string",
-   "pattern": "^(blobs/(sha256:[0-9a-f]{64}|uuid7:[0-9a-z]{8}-[0-9a-f]{32})|roots/sha256:[0-9a-f]{64})$"
+   "pattern": "^(blobs/(sha256:[0-9a-f]{64}|uuid7:[0-9a-z]{8}-[0-9a-f]{12}7[0-9a-f]{19})|roots/sha256:[0-9a-f]{64})$"
   },
   "OriginObjectName": {
    "type": "string",
-   "pattern": "^(sha256:[0-9a-f]{64}|uuid7:[0-9a-z]{8}-[0-9a-f]{32})$"
+   "pattern": "^(sha256:[0-9a-f]{64}|uuid7:[0-9a-z]{8}-[0-9a-f]{12}7[0-9a-f]{19})$"
   },
   "ParentContinuation": {
    "type": "string",
@@ -12437,6 +12574,14 @@
      ],
      "maxLength": 256
     },
+    "members_generation": {
+     "description": "The generation of the members that the node holds whole. While it is the cell's, the answer lists no member.",
+     "type": [
+      "string",
+      "null"
+     ],
+     "maxLength": 64
+    },
     "interests": {
      "type": "array",
      "maxItems": 64,
@@ -12452,9 +12597,23 @@
    "required": [
     "interests",
     "members",
+    "members_generation",
+    "members_expire_at_unix_seconds",
     "next_member_cursor"
    ],
    "properties": {
+    "members_generation": {
+     "description": "What names the cell's members. Every API server that holds the same members names them alike.",
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 64
+    },
+    "members_expire_at_unix_seconds": {
+     "description": "Until when the members of this generation hold, those of an earlier answer as well.",
+     "type": "integer",
+     "format": "int64",
+     "minimum": 0
+    },
     "members": {
      "type": "array",
      "maxItems": 256,
@@ -12578,16 +12737,10 @@
     "cpu_template",
     "restore_format",
     "agent_wire",
-    "memory_base",
     "boot_fingerprint",
-    "vcpus",
-    "mem_mib",
-    "disk_mib",
     "ready_revision",
     "object_url",
-    "object_access_expires_at",
-    "memory_chain",
-    "rootfs_chain"
+    "object_access_expires_at"
    ],
    "properties": {
     "artifact_id": {
@@ -12792,9 +12945,7 @@
     "mem_mib",
     "disk_mib",
     "ready_revision",
-    "object_url",
-    "memory_chain",
-    "rootfs_chain"
+    "object_url"
    ],
    "properties": {
     "artifact_id": {
@@ -13127,7 +13278,8 @@
    "properties": {
     "operation_id": {
      "type": "string",
-     "format": "uuid"
+     "format": "uuid",
+     "pattern": "^[0-9a-f]{32}$"
     },
     "expected_epoch": {
      "type": "string",
@@ -13379,7 +13531,7 @@
    "description": "The samples this node stored for the sandbox, oldest first. A sandbox that moved keeps the samples of its earlier nodes on those nodes.",
    "properties": {
     "sandbox_id": {
-     "type": "string"
+     "$ref": "#/$defs/SandboxId"
     },
     "samples": {
      "type": "array",
@@ -13480,7 +13632,8 @@
    "properties": {
     "execution_id": {
      "type": "string",
-     "format": "uuid"
+     "format": "uuid",
+     "pattern": "^[0-9a-f]{32}$"
     },
     "stored_at_ms": {
      "type": "integer",
@@ -13666,10 +13819,6 @@
   "SandboxLimits": {
    "type": "object",
    "additionalProperties": false,
-   "required": [
-    "disk",
-    "egress"
-   ],
    "properties": {
     "disk": {
      "oneOf": [
@@ -13924,7 +14073,7 @@
    ],
    "properties": {
     "sandbox_id": {
-     "type": "string"
+     "$ref": "#/$defs/SandboxId"
     },
     "sentries": {
      "type": "array",
@@ -14040,7 +14189,8 @@
    "properties": {
     "execution_id": {
      "type": "string",
-     "format": "uuid"
+     "format": "uuid",
+     "pattern": "^[0-9a-f]{32}$"
     },
     "stored_at_ms": {
      "type": "integer",
@@ -14170,7 +14320,6 @@
     "cpu_template",
     "restore_format",
     "agent_wire",
-    "memory_base",
     "boot_fingerprint",
     "origin",
     "operation_id"
@@ -14213,6 +14362,29 @@
     },
     "operation_id": {
      "$ref": "#/$defs/OperationId"
+    }
+   }
+  },
+  "SealedToolkitSource": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "key_id",
+    "sealed"
+   ],
+   "description": "A toolkit build's whole source (its URL and endpoint with their query and fragment, and its key), sealed under one of the cell's toolkit seal keys and bound to its build's operation, toolkit and tenant. Only a holder of the key opens it.",
+   "properties": {
+    "key_id": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{16}$",
+     "description": "The key that sealed it: the first 8 bytes of the key's SHA-256, in hex."
+    },
+    "sealed": {
+     "type": "string",
+     "minLength": 38,
+     "maxLength": 131072,
+     "pattern": "^[A-Za-z0-9_-]+$",
+     "description": "Unpadded base64url of the 12-byte nonce, then the AES-256-GCM ciphertext of the source's JSON with its 16-byte tag."
     }
    }
   },
@@ -14920,7 +15092,8 @@
     "budget": {
      "type": "integer",
      "format": "int64",
-     "minimum": 0
+     "minimum": 0,
+     "description": "The most the counts of all the tenant's profiles may add up to. A write that lowers a count is taken whatever the sum is."
     }
    }
   },
@@ -15514,8 +15687,6 @@
    "required": [
     "argv",
     "env",
-    "cwd",
-    "user",
     "readiness"
    ],
    "properties": {
@@ -15825,7 +15996,7 @@
   },
   "TenantName": {
    "type": "string",
-   "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+   "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
    "minLength": 1,
    "maxLength": 63
   },
@@ -15997,8 +16168,6 @@
    "type": "object",
    "additionalProperties": false,
    "required": [
-    "bytes_per_sec",
-    "operations_per_sec",
     "burst_secs"
    ],
    "properties": {
@@ -16023,6 +16192,24 @@
      "format": "int32",
      "minimum": 1,
      "maximum": 3600
+    }
+   }
+  },
+  "ToolkitBuildPlan": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "request"
+   ],
+   "description": "A toolkit build as its operation records it, so the admin worker can send it again to the node the plan names while that node keeps no result of it.",
+   "properties": {
+    "request": {
+     "description": "The build as sent, its source with no key and no query or fragment of its URL or endpoint.",
+     "$ref": "#/$defs/NodeToolkitBuildRequest"
+    },
+    "sealed_source": {
+     "description": "The whole source, sealed; absent where the API server holds no toolkit seal key. The store erases it when the operation ends.",
+     "$ref": "#/$defs/SealedToolkitSource"
     }
    }
   },
@@ -16200,6 +16387,11 @@
      "type": "integer",
      "format": "int32",
      "minimum": 1
+    },
+    "copy": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{32}$",
+     "description": "The physical copy the release's upload wrote at the cell's durable origin (`objects/<digest>.<copy>`): a node that does not hold the image fetches it there. Absent, a node boots the image only from its own pool."
     }
    }
   },
@@ -16246,6 +16438,11 @@
      "type": "integer",
      "format": "int32",
      "minimum": 1
+    },
+    "copy": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{32}$",
+     "description": "The physical copy the release's upload wrote at the cell's durable origin (`objects/<digest>.<copy>`): a node that does not hold the kernel fetches it there. Absent, a node boots the kernel only from its own pool."
     }
    }
   },
@@ -16361,7 +16558,8 @@
    "properties": {
     "operation_id": {
      "type": "string",
-     "format": "uuid"
+     "format": "uuid",
+     "pattern": "^[0-9a-f]{32}$"
     },
     "expected_epoch": {
      "type": "string",
@@ -16795,7 +16993,8 @@
     },
     "epoch": {
      "type": "string",
-     "format": "uuid"
+     "format": "uuid",
+     "pattern": "^[0-9a-f]{32}$"
     },
     "mode": {
      "$ref": "#/$defs/NetworkPolicySyncMode"
@@ -16842,7 +17041,8 @@
     },
     "catalog_epoch": {
      "type": "string",
-     "format": "uuid"
+     "format": "uuid",
+     "pattern": "^[0-9a-f]{32}$"
     }
    }
   },

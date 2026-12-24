@@ -26,11 +26,11 @@ use http::{Method, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::answer::same_shape;
+use crate::answer::{document_of, same_shape};
 use crate::clock::Clock;
 use crate::convert;
 use crate::create::{CreateBoundary, narrowed};
-use crate::error::{ApiError, Result};
+use crate::error::{ApiError, Peer, Result};
 pub use crate::list::ListQuery;
 use crate::list::Lister;
 use crate::metrics::API_METRICS;
@@ -1447,7 +1447,7 @@ impl ApiService {
         query: &[(&'static str, u64)],
     ) -> Result<P> {
         let path = document_path(caller, sandbox, document, query);
-        let (_, answer) = self
+        let (node, answer) = self
             .on_owner::<T>(
                 caller,
                 sandbox,
@@ -1459,7 +1459,7 @@ impl ApiService {
                 None,
             )
             .await?;
-        same_shape("document", &answer.body)
+        document_of(Peer::Node(node.node_id.to_string()), sandbox, &answer.body)
     }
 
     /// Reads the samples a sandbox's node stored of it, which outlive the run on that node. The
@@ -1495,7 +1495,7 @@ impl ApiService {
             .client
             .verb::<internal::SandboxDiagnostics>(&node, Method::GET, &path, None, nodes::FAST)
             .await?;
-        same_shape("document", &answer.body)
+        document_of(Peer::Node(node.node_id.to_string()), sandbox, &answer.body)
     }
 
     /// The node that last held a sandbox no node runs: the one its anchor names, whatever its

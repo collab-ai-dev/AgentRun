@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use agentrun_api::validate::Validated;
 use agentrun_error::{ErrorBody, ErrorExt, HttpStatus, OperationKind, PublicCode};
+use agentrun_identity::SandboxId;
 use axum::body::Body;
 use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -16,7 +17,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::body::Received;
-use crate::error::{ApiError, Result};
+use crate::error::{ApiError, Peer, Result, UnreachableSnafu};
 
 /// `Idempotency-Key`: a mutation's key.
 pub const IDEMPOTENCY_KEY: HeaderName = HeaderName::from_static("idempotency-key");
@@ -218,6 +219,26 @@ pub fn same_shape<A: Serialize, B: DeserializeOwned>(what: &'static str, value: 
         error,
         location: snafu::location!(),
     })
+}
+
+/// A document of a sandbox as its node `peer` answered it, as the tenant's model. One that names
+/// another sandbox than the one `asked` about may be another tenant's, and is no answer.
+pub fn document_of<A: Serialize, B: DeserializeOwned>(
+    peer: Peer,
+    asked: SandboxId,
+    body: &A,
+) -> Result<B> {
+    let read: serde_json::Value = same_shape("document", body)?;
+    let named = read.get("sandbox_id").and_then(serde_json::Value::as_str);
+    if named.is_some_and(|named| named != asked.to_string()) {
+        return UnreachableSnafu {
+            peer,
+            reason: "it answered about another sandbox",
+            sent: true,
+        }
+        .fail();
+    }
+    same_shape("document", &read)
 }
 
 #[cfg(test)]

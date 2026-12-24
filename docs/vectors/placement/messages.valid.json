@@ -32,5 +32,942 @@
       }
     },
     "bytes_hex": "0a20303139306631653264336334376135623863366437653866393061316232633322290a2030313930663165326433633437613562386336643765386639306131623263331002180138fa01"
+  },
+  {
+    "name": "a whole scheduler frame: hello",
+    "message": "agentrun.placement.v1.SchedulerFrame",
+    "value": {
+      "sequence": 1099512063373,
+      "hello": {
+        "version": {
+          "major": 366055,
+          "minor": 235243
+        },
+        "scheduler_instance_id": "0190f1e2d3c47a5b8c6d00000007e390",
+        "node_id": "node-a",
+        "instance_uid": "0190f1e2d3c47a5b8c6d0000000c013b",
+        "stream_epoch": 1099512435325,
+        "sections": [
+          "STATE_SECTION_NETWORK",
+          "STATE_SECTION_COUNTS"
+        ]
+      }
+    },
+    "bytes_hex": "088dcb9a80802012610a0808e7ab1610ebad0e122030313930663165326433633437613562386336643030303030303037653339301a066e6f64652d612220303139306631653264336334376135623863366430303030303030633031336228fda4b180802032020904"
+  },
+  {
+    "name": "a whole scheduler frame: enqueue_ticket",
+    "message": "agentrun.placement.v1.SchedulerFrame",
+    "value": {
+      "sequence": 1099512298717,
+      "enqueue_ticket": {
+        "ticket_id": "0190f1e2d3c47a5b8c6d000000066af3",
+        "operation_id": "0190f1e2d3c47a5b8c6d000000068eb6",
+        "node_id": "node-a",
+        "instance_uid": "0190f1e2d3c47a5b8c6d0000000d2bf6",
+        "scheduler_instance_id": "0190f1e2d3c47a5b8c6d000000067eb3",
+        "resource_request": {
+          "entries": [
+            {
+              "name": "name-114226",
+              "quantity": 1099511790181
+            },
+            {
+              "name": "name-931307",
+              "quantity": 1099512063872
+            }
+          ]
+        },
+        "meanings": [
+          {
+            "name": "name-219235",
+            "descriptor_digest": "00000000000000000000000000088515"
+          },
+          {
+            "name": "name-369658",
+            "descriptor_digest": "000000000000000000000000000d27f2"
+          }
+        ],
+        "constraints": {
+          "required_capabilities": [
+            "required-capabilities-906332",
+            "required-capabilities-345951"
+          ],
+          "pinned_node_id": "0190f1e2d3c47a5b8c6d000000089bb4",
+          "cpu_template": "cpu-template-361214",
+          "restore_format": {
+            "family": "family-205881",
+            "revision": 1099511780580
+          },
+          "template": "template-672709",
+          "origin": "origin-475116",
+          "memory_backends": [
+            "MEMORY_BACKEND_DEVICE",
+            "MEMORY_BACKEND_DEVICE"
+          ],
+          "root_realizations": [
+            "ROOT_REALIZATION_ASSEMBLED",
+            "ROOT_REALIZATION_SERVED"
+          ],
+          "memory_image": "memory-image-600491",
+          "agent_wire_major": "agent-wire-major-294458",
+          "virt": "virt-312098",
+          "mounts": [
+            {
+              "provider": "provider-893895",
+              "count": 408011
+            },
+            {
+              "provider": "provider-439842",
+              "count": 764755
+            }
+          ],
+          "registered_template": "registered-template-920008",
+          "memory_base": "memory-base-906539"
+        },
+        "warm_key": "warm-key-557026",
+        "generation": 1099512073918,
+        "not_after_unix_ms": 1099512231031,
+        "domain_id": "0190f1e2d3c47a5b8c6d00000008fdfa",
+        "tenant_id": "t0a1b2c3",
+        "arrival_unix_ms": 1099512380754
+      }
+    },
+    "bytes_hex": "08ddf9a88080201aa1050a203031393066316532643363343761356238633664303030303030303636616633122030313930663165326433633437613562386336643030303030303036386562361a066e6f64652d61222030313930663165326433633437613562386336643030303030303064326266362a203031393066316532643363343761356238633664303030303030303637656233322c0a140a0b6e616d652d31313432323610e5f4898080200a140a0b6e616d652d3933313330371080cf9a8080203a1f0a0b6e616d652d3231393233351210000000000000000000000000000885153a1f0a0b6e616d652d3336393635381210000000000000000000000000000d27f242cc020a1c72657175697265642d6361706162696c69746965732d3930363333320a1c72657175697265642d6361706162696c69746965732d333435393531122030313930663165326433633437613562386336643030303030303038396262341a136370752d74656d706c6174652d33363132313422160a0d66616d696c792d32303538383110e4a9898080202a0f74656d706c6174652d363732373039320d6f726967696e2d3437353131363a020101420202014a136d656d6f72792d696d6167652d36303034393152176167656e742d776972652d6d616a6f722d3239343435385a0b766972742d33313230393862150a0f70726f76696465722d38393338393510cbf31862150a0f70726f76696465722d34333938343210d3d62e6a1a726567697374657265642d74656d706c6174652d39323030303872126d656d6f72792d626173652d3930363533394a0f7761726d2d6b65792d35353730323650be9d9b80802058f7e8a4808020622030313930663165326433633437613562386336643030303030303038666466616a08743061316232633370d2faad808020"
+  },
+  {
+    "name": "a whole scheduler frame: cancel_ticket",
+    "message": "agentrun.placement.v1.SchedulerFrame",
+    "value": {
+      "sequence": 1099511663868,
+      "cancel_ticket": {
+        "operation_id": "0190f1e2d3c47a5b8c6d00000006850f",
+        "ticket_id": "0190f1e2d3c47a5b8c6d0000000da206"
+      }
+    },
+    "bytes_hex": "08fc998280802022440a20303139306631653264336334376135623863366430303030303030363835306612203031393066316532643363343761356238633664303030303030306461323036"
+  },
+  {
+    "name": "a whole scheduler frame: decline_offer",
+    "message": "agentrun.placement.v1.SchedulerFrame",
+    "value": {
+      "sequence": 1099512014194,
+      "decline_offer": {
+        "operation_id": "0190f1e2d3c47a5b8c6d0000000534a6",
+        "offer_id": "0190f1e2d3c47a5b8c6d00000000ae86"
+      }
+    },
+    "bytes_hex": "08f2ca978080202a440a20303139306631653264336334376135623863366430303030303030353334613612203031393066316532643363343761356238633664303030303030303061653836"
+  },
+  {
+    "name": "a whole scheduler frame: resync",
+    "message": "agentrun.placement.v1.SchedulerFrame",
+    "value": {
+      "sequence": 1099512088896,
+      "resync": {}
+    },
+    "bytes_hex": "08c0929c8080203200"
+  },
+  {
+    "name": "a whole node frame: hello_ack",
+    "message": "agentrun.placement.v1.NodeFrame",
+    "value": {
+      "sequence": 1099512041988,
+      "hello_ack": {
+        "version": {
+          "major": 140699,
+          "minor": 313527
+        },
+        "scheduler_instance_id": "0190f1e2d3c47a5b8c6d00000001fe59",
+        "node_id": "node-a",
+        "instance_uid": "0190f1e2d3c47a5b8c6d0000000b6e0d",
+        "stream_epoch": 1099512361611,
+        "sections": [
+          "STATE_SECTION_WARM",
+          "STATE_SECTION_HOST"
+        ]
+      }
+    },
+    "bytes_hex": "0884a49980802012610a08089bcb0810b79113122030313930663165326433633437613562386336643030303030303031666535391a066e6f64652d6122203031393066316532643363343761356238633664303030303030306236653064288be5ac80802032020703"
+  },
+  {
+    "name": "a whole node frame: ticket_ack",
+    "message": "agentrun.placement.v1.NodeFrame",
+    "value": {
+      "sequence": 1099511896302,
+      "ticket_ack": {
+        "operation_id": "0190f1e2d3c47a5b8c6d00000003e8af",
+        "ticket_id": "0190f1e2d3c47a5b8c6d000000027fcc",
+        "queue_revision": 1099511852734,
+        "arrival_unix_ms": 1099511820964,
+        "effective_deadline_unix_ms": 1099512488556
+      }
+    },
+    "bytes_hex": "08eeb1908080201a590a2030313930663165326433633437613562386336643030303030303033653861661220303139306631653264336334376135623863366430303030303030323766636318bedd8d80802020a4e58b80802028ecc4b4808020"
+  },
+  {
+    "name": "a whole node frame: ticket_rejected",
+    "message": "agentrun.placement.v1.NodeFrame",
+    "value": {
+      "sequence": 1099511748910,
+      "ticket_rejected": {
+        "operation_id": "0190f1e2d3c47a5b8c6d000000004cf6",
+        "code": "REJECTION_CODE_STALE_GENERATION",
+        "phase": "REJECTION_PHASE_DIRECT_CREATE",
+        "detail": "detail-929173",
+        "subject": {
+          "template": "template-255882"
+        },
+        "holdings_revision": 1099512313771,
+        "retry_after_ms": 1099512103828,
+        "ticket_id": "0190f1e2d3c47a5b8c6d00000009ac6f"
+      }
+    },
+    "bytes_hex": "08aeb28780802022780a20303139306631653264336334376135623863366430303030303030303463663610051801220d64657461696c2d3932393137332a110a0f74656d706c6174652d32353538383230abefa98080203894879d80802042203031393066316532643363343761356238633664303030303030303961633666"
+  },
+  {
+    "name": "a whole node frame: ticket_terminated",
+    "message": "agentrun.placement.v1.NodeFrame",
+    "value": {
+      "sequence": 1099512490163,
+      "ticket_terminated": {
+        "operation_id": "0190f1e2d3c47a5b8c6d0000000763c3",
+        "ticket_id": "0190f1e2d3c47a5b8c6d0000000bc571",
+        "reason": "TICKET_TERMINAL_REASON_TICKET_EXPIRED"
+      }
+    },
+    "bytes_hex": "08b3d1b48080202a460a203031393066316532643363343761356238633664303030303030303736336333122030313930663165326433633437613562386336643030303030303062633537311802"
+  },
+  {
+    "name": "a whole node frame: ticket_committed",
+    "message": "agentrun.placement.v1.NodeFrame",
+    "value": {
+      "sequence": 1099512555383,
+      "ticket_committed": {
+        "operation_id": "0190f1e2d3c47a5b8c6d0000000ef5d7",
+        "creating": {
+          "node_operation_id": "0190f1e2d3c47a5b8c6d0000000a2c3f",
+          "capacity_revision": 1099512276817,
+          "served_from": "SERVED_FROM_TEMPLATE",
+          "sandbox_id": "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6",
+          "record": "00000000000000000000000000096e77"
+        }
+      }
+    },
+    "bytes_hex": "08f7ceb88080203292010a203031393066316532643363343761356238633664303030303030306566356437126e0a20303139306631653264336334376135623863366430303030303030613263336610d1cea78080201803222f6172312d74306131623263332d30336336317564667936766e6c6b7874736c397a63773676372d6e397838793777362a1000000000000000000000000000096e77"
+  },
+  {
+    "name": "a whole node frame: ready_offer",
+    "message": "agentrun.placement.v1.NodeFrame",
+    "value": {
+      "sequence": 1099511758756,
+      "ready_offer": {
+        "offer_id": "0190f1e2d3c47a5b8c6d00000002e26d",
+        "offer_fence": 1099512395563,
+        "operation_id": "0190f1e2d3c47a5b8c6d000000093786",
+        "node_id": "node-a",
+        "instance_uid": "0190f1e2d3c47a5b8c6d000000084b06",
+        "resource_digest": "00000000000000000000000000048185",
+        "generation": 1099512378886,
+        "remaining_ttl_ms": 1099511692087,
+        "warm_sandbox_id": "0190f1e2d3c47a5b8c6d00000000cc34"
+      }
+    },
+    "bytes_hex": "08a4ff878080203ab7010a20303139306631653264336334376135623863366430303030303030326532366410abeeae8080201a20303139306631653264336334376135623863366430303030303030393337383622066e6f64652d612a2030313930663165326433633437613562386336643030303030303038346230363210000000000000000000000000000481853886ecad80802040b7f6838080204a203031393066316532643363343761356238633664303030303030303063633334"
+  },
+  {
+    "name": "a whole node frame: create_settled",
+    "message": "agentrun.placement.v1.NodeFrame",
+    "value": {
+      "sequence": 1099511645124,
+      "create_settled": {
+        "operation_id": "0190f1e2d3c47a5b8c6d00000005cb84",
+        "ready": {
+          "node_operation_id": "0190f1e2d3c47a5b8c6d00000003162e",
+          "capacity_revision": 1099512583040,
+          "served_from": "SERVED_FROM_TEMPLATE",
+          "sandbox_id": "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6",
+          "record": "000000000000000000000000000bc28a"
+        }
+      }
+    },
+    "bytes_hex": "08c487818080204292010a2030313930663165326433633437613562386336643030303030303035636238341a6e0a2030313930663165326433633437613562386336643030303030303033313632651080a7ba8080201803222f6172312d74306131623263332d30336336317564667936766e6c6b7874736c397a63773676372d6e397838793777362a10000000000000000000000000000bc28a"
+  },
+  {
+    "name": "a whole node frame: inventory",
+    "message": "agentrun.placement.v1.NodeFrame",
+    "value": {
+      "sequence": 1099512616499,
+      "inventory": {
+        "version": {
+          "major": 741079,
+          "minor": 293627
+        },
+        "node_id": "node-a",
+        "instance_uid": "0190f1e2d3c47a5b8c6d0000000da291",
+        "node_tag": "n9x8y7w6",
+        "domain_id": "0190f1e2d3c47a5b8c6d00000006d332",
+        "inventory_revision": 1099511885807,
+        "catalog": {
+          "revision": 1099512032975,
+          "descriptors": [
+            {
+              "name": "name-946746",
+              "unit": "RESOURCE_UNIT_BYTES",
+              "quantum": 1099512050334,
+              "capacity_family": "capacity-family-24635",
+              "allocation": "ALLOCATION_MODEL_INTEGRAL_SCALAR",
+              "accounting": "ACCOUNTING_POLICY_RESERVE_MAX"
+            },
+            {
+              "name": "name-214755",
+              "unit": "RESOURCE_UNIT_BYTES",
+              "quantum": 1099512316694,
+              "capacity_family": "capacity-family-681572",
+              "allocation": "ALLOCATION_MODEL_INTEGRAL_SCALAR",
+              "accounting": "ACCOUNTING_POLICY_RESERVE_LIMIT"
+            }
+          ]
+        },
+        "allocatable": {
+          "entries": [
+            {
+              "name": "name-605543",
+              "quantity": 1099511941725
+            },
+            {
+              "name": "name-871294",
+              "quantity": 1099511976248
+            }
+          ]
+        },
+        "capabilities": [
+          "capabilities-185026",
+          "capabilities-297921"
+        ],
+        "beat_interval_secs": 869068,
+        "cpu": {
+          "current_template": "current-template-68646",
+          "qualified_templates": [
+            "qualified-templates-968624",
+            "qualified-templates-709875"
+          ]
+        },
+        "restore_formats": [
+          {
+            "family": "family-625891",
+            "revision": 1099512056951
+          },
+          {
+            "family": "family-172484",
+            "revision": 1099512516306
+          }
+        ],
+        "origins": [
+          "origins-857596",
+          "origins-84799"
+        ],
+        "memory_backends": [
+          "MEMORY_BACKEND_DEVICE",
+          "MEMORY_BACKEND_DEVICE"
+        ],
+        "withdrawn_memory_backends": [
+          "MEMORY_BACKEND_DEVICE",
+          "MEMORY_BACKEND_DEVICE"
+        ],
+        "root_realizations": [
+          "ROOT_REALIZATION_ASSEMBLED",
+          "ROOT_REALIZATION_SERVED"
+        ],
+        "withdrawn_root_realizations": [
+          "ROOT_REALIZATION_ASSEMBLED",
+          "ROOT_REALIZATION_SERVED"
+        ],
+        "agent_wires": [
+          "agent-wires-731533",
+          "agent-wires-198350"
+        ],
+        "mount_providers": [
+          {
+            "name": "name-939649",
+            "max_mounts": 136952,
+            "withdrawn": true
+          },
+          {
+            "name": "name-169816",
+            "max_mounts": 994376,
+            "withdrawn": true
+          }
+        ],
+        "peer_endpoint_key": "0000000000000000000000000003dbf8"
+      }
+    },
+    "bytes_hex": "08b3acbc8080204acf040a0808d79d2d10fbf51112066e6f64652d611a20303139306631653264336334376135623863366430303030303030646132393122086e397838793777362a20303139306631653264336334376135623863366430303030303030366433333230efdf8f8080203a6e08cfdd9880802012310a0b6e616d652d3934363734361002189ee599808020221563617061636974792d66616d696c792d32343633352802300312320a0b6e616d652d3231343735351002189686aa808020221663617061636974792d66616d696c792d36383135373228023002422c0a140a0b6e616d652d36303535343310dd94938080200a140a0b6e616d652d38373132393410b8a2958080204a136361706162696c69746965732d3138353032364a136361706162696c69746965732d32393739323150cc85355a500a1663757272656e742d74656d706c6174652d3638363436121a7175616c69666965642d74656d706c617465732d393638363234121a7175616c69666965642d74656d706c617465732d37303938373562160a0d66616d696c792d36323538393110f7989a80802062160a0d66616d696c792d31373234383410d29db68080206a0e6f726967696e732d3835373539366a0d6f726967696e732d3834373939720201017a02010182010202018a010202019201126167656e742d77697265732d3733313533339201126167656e742d77697265732d3139383335309a01130a0b6e616d652d39333936343910f8ad0818019a01130a0b6e616d652d31363938313610c8d83c1801a201100000000000000000000000000003dbf8"
+  },
+  {
+    "name": "a whole node frame: state",
+    "message": "agentrun.placement.v1.NodeFrame",
+    "value": {
+      "sequence": 1099512145800,
+      "state": {
+        "state_seq": 1099511793231,
+        "base_seq": 1099512144416,
+        "beat_seq": 1099512504435,
+        "totals": {
+          "capacity_revision": 1099512259089,
+          "queue_revision": 1099512430890,
+          "committed": {
+            "entries": [
+              {
+                "catalog_ordinal": 589161,
+                "quantity": 1099511837279
+              },
+              {
+                "catalog_ordinal": 70662,
+                "quantity": 1099512173498
+              }
+            ]
+          },
+          "offered": {
+            "entries": [
+              {
+                "catalog_ordinal": 68116,
+                "quantity": 1099511792604
+              },
+              {
+                "catalog_ordinal": 79323,
+                "quantity": 1099511840697
+              }
+            ]
+          },
+          "queued_tickets": 93879,
+          "live_offers": 113841
+        },
+        "tenants": {
+          "upserts": [
+            {
+              "tenant_ordinal": 10152,
+              "held": {
+                "entries": [
+                  {
+                    "catalog_ordinal": 695300,
+                    "quantity": 1099511756743
+                  },
+                  {
+                    "catalog_ordinal": 648619,
+                    "quantity": 1099512097570
+                  }
+                ]
+              }
+            },
+            {
+              "tenant_ordinal": 914406,
+              "held": {
+                "entries": [
+                  {
+                    "catalog_ordinal": 394495,
+                    "quantity": 1099511841818
+                  },
+                  {
+                    "catalog_ordinal": 429360,
+                    "quantity": 1099512181759
+                  }
+                ]
+              }
+            }
+          ],
+          "removed": [
+            184171,
+            794344
+          ],
+          "digest": 1099512151902
+        },
+        "host": {
+          "pressure": "PRESSURE_CRITICAL",
+          "host_memory": {
+            "total_mib": 1099511683576,
+            "used_mib": 1099512057888
+          },
+          "traffic_degraded": true,
+          "draining": true,
+          "drain_progress": "DRAIN_PROGRESS_OPEN"
+        },
+        "counts": {
+          "running": 1099511909102,
+          "paused": 1099511736555,
+          "inflight": 432956
+        },
+        "holdings": {
+          "revision": 1099512459162,
+          "upserts": [
+            {
+              "template": "template-28702",
+              "identity_digest": "identity-digest-345831",
+              "head": true,
+              "encoded": true,
+              "realized": true,
+              "hot": true,
+              "flat_disk": true,
+              "flat_memory": true
+            },
+            {
+              "template": "template-71291",
+              "identity_digest": "identity-digest-536952",
+              "head": true,
+              "encoded": true,
+              "realized": true,
+              "hot": true,
+              "flat_disk": true,
+              "flat_memory": true
+            }
+          ],
+          "removed": [
+            "removed-555701",
+            "removed-939190"
+          ],
+          "digest": 1099511672318,
+          "cut": true
+        },
+        "images": {
+          "images": [
+            {
+              "checkpoint": "checkpoint-70796",
+              "mapped": true
+            },
+            {
+              "checkpoint": "checkpoint-310908",
+              "mapped": true
+            }
+          ]
+        },
+        "warm": {
+          "upserts": [
+            {
+              "tenant_ordinal": 838469,
+              "key_ordinal": 904290,
+              "ready": 1099512123497,
+              "creating": 1099512303202,
+              "oldest_ready_age_secs": 1099512187529
+            },
+            {
+              "tenant_ordinal": 317579,
+              "key_ordinal": 493639,
+              "ready": 1099512585121,
+              "creating": 1099512356679,
+              "oldest_ready_age_secs": 1099512422449
+            }
+          ],
+          "removed": [
+            {
+              "tenant_ordinal": 235959,
+              "key_ordinal": 189310
+            },
+            {
+              "tenant_ordinal": 281817,
+              "key_ordinal": 86491
+            }
+          ],
+          "digest": 1099512340996
+        },
+        "disk": {
+          "free_sandbox_bytes": 1099512220589,
+          "free_artifact_bytes": 1099512463877
+        },
+        "range_provider": {
+          "inventory": {
+            "endpoint_id": "0190f1e2d3c47a5b8c6d000000009d2d",
+            "node_instance": "node-instance-820943",
+            "direct_addresses": [
+              "direct-addresses-894968",
+              "direct-addresses-331835"
+            ],
+            "generation": 1099512436156,
+            "sequence": 1099512193927,
+            "manifest_digests": [
+              "000000000000000000000000000dce01",
+              "000000000000000000000000000cb8c2"
+            ],
+            "truncated": true,
+            "available_read_permits": 717548,
+            "available_buffer_bytes": 1099511679424,
+            "draining": true,
+            "sampled_at_ms": 1099511818571,
+            "valid_for_secs": 988688,
+            "artifact_bindings": {
+              "artifact-bindings-754855": "artifact-bindings-524928"
+            },
+            "root_manifests": [
+              "00000000000000000000000000036519",
+              "0000000000000000000000000003619a"
+            ],
+            "document_digests": [
+              "000000000000000000000000000b4d7b",
+              "000000000000000000000000000a3a38"
+            ]
+          }
+        },
+        "mounts": {
+          "counts": [
+            540834,
+            49761
+          ]
+        },
+        "tenant_dict": [
+          {
+            "ordinal": 344592,
+            "tenant_id": "t0a1b2c3"
+          },
+          {
+            "ordinal": 547336,
+            "tenant_id": "t0a1b2c3"
+          }
+        ],
+        "warm_keys": [
+          {
+            "ordinal": 551661,
+            "key": "key-998125"
+          },
+          {
+            "ordinal": 334965,
+            "key": "key-212225"
+          }
+        ],
+        "warm_keys_reset": true,
+        "tenants_reset": true
+      }
+    },
+    "bytes_hex": "0888cf9f80802052b00708cf8c8a80802010a0c49f80802018f3c0b5808020224e0891c4a680802010aa82b18080201a1a0a0b08e9fa2310dfe48c8080200a0b0886a80410baa7a1808020221a0a0b0894940410dc878a8080200a0b08dbeb0410b9ff8c80802028b7dd0530b1f9062a520a1f08a84f121a0a0b0884b82a10c7ef878080200a0b08abcb2710a2d69c8080200a2008e6e737121a0a0b08ff8918109a888d8080200a0b08b09a1a10ffe7a18080201206eb9e0be8bd3018defe9f80802032180804120e08f8b38380802010a0a09a8080201801200128013a1208ee959180802010ebd18680802018bcb61a429c01089adfb280802012340a0e74656d706c6174652d323837303212166964656e746974792d6469676573742d33343538333118012001280130013801400112340a0e74656d706c6174652d373132393112166964656e746974792d6469676573742d3533363935321801200128013001380140011a0e72656d6f7665642d3535353730311a0e72656d6f7665642d39333931393020fedb8280802028014a2d0a140a10636865636b706f696e742d373037393610010a150a11636865636b706f696e742d333130393038100152590a1d08c5963310e2983718e9a09e80802020e29ca9808020288995a28080200a1d088bb11310c7901e18a1b7ba80802020c7beac80802028b1c0b0808020120808b7b30e10fec60b120808d9991110dba3051884c4ab8080205a0e08ad97a4808020108584b38080206ab7020ab4020a20303139306631653264336334376135623863366430303030303030303964326412146e6f64652d696e7374616e63652d3832303934331a176469726563742d6164647265737365732d3839343936381a176469726563742d6164647265737365732d33333138333520bcabb18080202887c7a28080203210000000000000000000000000000dce013210000000000000000000000000000cb8c2380140ece52b48c09383808020500158cbd28b8080206090ac3c6a340a1861727469666163742d62696e64696e67732d373534383535121861727469666163742d62696e64696e67732d35323439323872100000000000000000000000000003651972100000000000000000000000000003619a7a10000000000000000000000000000b4d7b7a10000000000000000000000000000a3a3872080a06a28121e184037a0e08908415120874306131623263337a0e0888b4211208743061316232633382011008edd521120a6b65792d39393831323582011008f5b814120a6b65792d323132323235880101900101"
+  },
+  {
+    "name": "a whole node frame: compressed_fact",
+    "message": "agentrun.placement.v1.NodeFrame",
+    "value": {
+      "sequence": 1099512041817,
+      "compressed_fact": {
+        "kind": "FACT_KIND_ROSTER",
+        "uncompressed_bytes": 905244,
+        "data": "000000000000000000000000000f3760"
+      }
+    },
+    "bytes_hex": "08d9a2998080205a180803109ca0371a10000000000000000000000000000f3760"
+  },
+  {
+    "name": "a whole try create request",
+    "message": "agentrun.placement.v1.TryCreateRequest",
+    "value": {
+      "version": {
+        "major": 774449,
+        "minor": 350557
+      },
+      "operation_id": "0190f1e2d3c47a5b8c6d0000000c3feb",
+      "node_id": "node-a",
+      "instance_uid": "0190f1e2d3c47a5b8c6d0000000a1b2b",
+      "generation": 1099511681162,
+      "not_after_unix_ms": 1099512388147,
+      "domain_id": "0190f1e2d3c47a5b8c6d0000000ebac0",
+      "resource_request": {
+        "entries": [
+          {
+            "name": "name-340679",
+            "quantity": 1099512015783
+          },
+          {
+            "name": "name-201374",
+            "quantity": 1099512004866
+          }
+        ]
+      },
+      "workload": "0000000000000000000000000006a3b0",
+      "meanings": [
+        {
+          "name": "name-467716",
+          "descriptor_digest": "0000000000000000000000000003413e"
+        },
+        {
+          "name": "name-572701",
+          "descriptor_digest": "00000000000000000000000000049319"
+        }
+      ],
+      "constraints": {
+        "required_capabilities": [
+          "required-capabilities-73054",
+          "required-capabilities-446365"
+        ],
+        "pinned_node_id": "0190f1e2d3c47a5b8c6d00000001a6dd",
+        "cpu_template": "cpu-template-915202",
+        "restore_format": {
+          "family": "family-121440",
+          "revision": 1099511812134
+        },
+        "template": "template-243126",
+        "origin": "origin-629883",
+        "memory_backends": [
+          "MEMORY_BACKEND_DEVICE",
+          "MEMORY_BACKEND_DEVICE"
+        ],
+        "root_realizations": [
+          "ROOT_REALIZATION_SERVED",
+          "ROOT_REALIZATION_ASSEMBLED"
+        ],
+        "memory_image": "memory-image-560727",
+        "agent_wire_major": "agent-wire-major-834001",
+        "virt": "virt-743889",
+        "mounts": [
+          {
+            "provider": "provider-436106",
+            "count": 331442
+          },
+          {
+            "provider": "provider-787439",
+            "count": 522730
+          }
+        ],
+        "registered_template": "registered-template-977405",
+        "memory_base": "memory-base-896117"
+      },
+      "scheduler_instance_id": "0190f1e2d3c47a5b8c6d0000000f0952",
+      "budget_ms": 1099512208382
+    },
+    "bytes_hex": "0a0808b1a22f10ddb215122030313930663165326433633437613562386336643030303030303063336665621a066e6f64652d6122203031393066316532643363343761356238633664303030303030306131623262288aa18380802030b3b4ae8080203a203031393066316532643363343761356238633664303030303030306562616330422c0a140a0b6e616d652d33343036373910a7d7978080200a140a0b6e616d652d323031333734108282978080204a100000000000000000000000000006a3b0521f0a0b6e616d652d34363737313612100000000000000000000000000003413e521f0a0b6e616d652d3537323730311210000000000000000000000000000493195acb020a1b72657175697265642d6361706162696c69746965732d37333035340a1c72657175697265642d6361706162696c69746965732d343436333635122030313930663165326433633437613562386336643030303030303031613664641a136370752d74656d706c6174652d39313532303222160a0d66616d696c792d31323134343010a6a08b8080202a0f74656d706c6174652d323433313236320d6f726967696e2d3632393838333a020101420201024a136d656d6f72792d696d6167652d35363037323752176167656e742d776972652d6d616a6f722d3833343030315a0b766972742d37343338383962150a0f70726f76696465722d34333631303610b29d1462150a0f70726f76696465722d37383734333910eaf31f6a1a726567697374657265642d74656d706c6174652d39373734303572126d656d6f72792d626173652d3839363131376220303139306631653264336334376135623863366430303030303030663039353268feb7a3808020"
+  },
+  {
+    "name": "a whole create with offer request",
+    "message": "agentrun.placement.v1.CreateWithOfferRequest",
+    "value": {
+      "version": {
+        "major": 877221,
+        "minor": 937705
+      },
+      "offer": {
+        "offer_id": "0190f1e2d3c47a5b8c6d000000032904",
+        "offer_fence": 1099511965121,
+        "operation_id": "0190f1e2d3c47a5b8c6d00000001929e",
+        "node_id": "node-a",
+        "instance_uid": "0190f1e2d3c47a5b8c6d00000008249e",
+        "resource_digest": "0000000000000000000000000009f4bf",
+        "generation": 1099512049693,
+        "remaining_ttl_ms": 1099512455127,
+        "warm_sandbox_id": "0190f1e2d3c47a5b8c6d000000084e4e"
+      },
+      "resource_request": {
+        "entries": [
+          {
+            "name": "name-860985",
+            "quantity": 1099512055279
+          },
+          {
+            "name": "name-732704",
+            "quantity": 1099511733578
+          }
+        ]
+      },
+      "workload": "000000000000000000000000000dc213",
+      "meanings": [
+        {
+          "name": "name-448926",
+          "descriptor_digest": "000000000000000000000000000ee454"
+        },
+        {
+          "name": "name-765831",
+          "descriptor_digest": "0000000000000000000000000002ff33"
+        }
+      ],
+      "constraints": {
+        "required_capabilities": [
+          "required-capabilities-162326",
+          "required-capabilities-982677"
+        ],
+        "pinned_node_id": "0190f1e2d3c47a5b8c6d000000050f65",
+        "cpu_template": "cpu-template-179840",
+        "restore_format": {
+          "family": "family-614894",
+          "revision": 1099511840494
+        },
+        "template": "template-238193",
+        "origin": "origin-230290",
+        "memory_backends": [
+          "MEMORY_BACKEND_DEVICE",
+          "MEMORY_BACKEND_DEVICE"
+        ],
+        "root_realizations": [
+          "ROOT_REALIZATION_SERVED",
+          "ROOT_REALIZATION_ASSEMBLED"
+        ],
+        "memory_image": "memory-image-524693",
+        "agent_wire_major": "agent-wire-major-961787",
+        "virt": "virt-443727",
+        "mounts": [
+          {
+            "provider": "provider-440785",
+            "count": 746970
+          },
+          {
+            "provider": "provider-719540",
+            "count": 781282
+          }
+        ],
+        "registered_template": "registered-template-696451",
+        "memory_base": "memory-base-159290"
+      },
+      "budget_ms": 1099511900667,
+      "not_after_unix_ms": 1099512168740,
+      "scheduler_instance_id": "0190f1e2d3c47a5b8c6d00000003010a"
+    },
+    "bytes_hex": "0a0808a5c53510e99d3912b7010a20303139306631653264336334376135623863366430303030303030333239303410c1cb948080201a20303139306631653264336334376135623863366430303030303030313932396522066e6f64652d612a20303139306631653264336334376135623863366430303030303030383234396532100000000000000000000000000009f4bf389de09980802040d7bfb28080204a2030313930663165326433633437613562386336643030303030303038346534651a2c0a140a0b6e616d652d38363039383510ef8b9a8080200a140a0b6e616d652d37333237303410caba868080202210000000000000000000000000000dc2132a1f0a0b6e616d652d3434383932361210000000000000000000000000000ee4542a1f0a0b6e616d652d37363538333112100000000000000000000000000002ff3332cc020a1c72657175697265642d6361706162696c69746965732d3136323332360a1c72657175697265642d6361706162696c69746965732d393832363737122030313930663165326433633437613562386336643030303030303035306636351a136370752d74656d706c6174652d31373938343022160a0d66616d696c792d36313438393410eefd8c8080202a0f74656d706c6174652d323338313933320d6f726967696e2d3233303239303a020101420201024a136d656d6f72792d696d6167652d35323436393352176167656e742d776972652d6d616a6f722d3936313738375a0b766972742d34343337323762150a0f70726f76696465722d34343037383510dacb2d62150a0f70726f76696465722d37313935343010e2d72f6a1a726567697374657265642d74656d706c6174652d36393634353172126d656d6f72792d626173652d31353932393038fbd39080802040a482a18080204a203031393066316532643363343761356238633664303030303030303330313061"
+  },
+  {
+    "name": "a whole take warm request",
+    "message": "agentrun.placement.v1.TakeWarmRequest",
+    "value": {
+      "version": {
+        "major": 322740,
+        "minor": 21080
+      },
+      "operation_id": "0190f1e2d3c47a5b8c6d000000009b30",
+      "node_id": "node-a",
+      "instance_uid": "0190f1e2d3c47a5b8c6d000000052570",
+      "take": "000000000000000000000000000b2af7",
+      "sandbox_id": "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6",
+      "budget_ms": 1099512336932
+    },
+    "bytes_hex": "0a0808b4d91310d8a401122030313930663165326433633437613562386336643030303030303030396233301a066e6f64652d61222030313930663165326433633437613562386336643030303030303035323537302a10000000000000000000000000000b2af7322f6172312d74306131623263332d30336336317564667936766e6c6b7874736c397a63773676372d6e3978387937773638a4a4ab808020"
+  },
+  {
+    "name": "a whole query operation request",
+    "message": "agentrun.placement.v1.QueryOperationRequest",
+    "value": {
+      "version": {
+        "major": 803279,
+        "minor": 254723
+      },
+      "operation_id": "0190f1e2d3c47a5b8c6d00000007a38e"
+    },
+    "bytes_hex": "0a0808cf83311083c60f12203031393066316532643363343761356238633664303030303030303761333865"
+  },
+  {
+    "name": "a whole query operation reply",
+    "message": "agentrun.placement.v1.QueryOperationReply",
+    "value": {
+      "operation_id": "0190f1e2d3c47a5b8c6d000000060a6c",
+      "outcome": {
+        "operation_id": "0190f1e2d3c47a5b8c6d0000000735a9",
+        "creating": {
+          "node_operation_id": "0190f1e2d3c47a5b8c6d000000042627",
+          "capacity_revision": 1099512320265,
+          "served_from": "SERVED_FROM_TEMPLATE",
+          "sandbox_id": "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6",
+          "record": "000000000000000000000000000b92aa"
+        }
+      }
+    },
+    "bytes_hex": "0a2030313930663165326433633437613562386336643030303030303036306136631292010a203031393066316532643363343761356238633664303030303030303733356139126e0a2030313930663165326433633437613562386336643030303030303034323632371089a2aa8080201803222f6172312d74306131623263332d30336336317564667936766e6c6b7874736c397a63773676372d6e397838793777362a10000000000000000000000000000b92aa"
+  },
+  {
+    "name": "a whole cancel create request",
+    "message": "agentrun.placement.v1.CancelCreateRequest",
+    "value": {
+      "version": {
+        "major": 502453,
+        "minor": 211545
+      },
+      "operation_id": "0190f1e2d3c47a5b8c6d0000000760a3",
+      "node_id": "node-a",
+      "instance_uid": "0190f1e2d3c47a5b8c6d0000000dfe23",
+      "tenant_id": "t0a1b2c3"
+    },
+    "bytes_hex": "0a0808b5d51e10d9f40c122030313930663165326433633437613562386336643030303030303037363061331a066e6f64652d61222030313930663165326433633437613562386336643030303030303064666532332a087430613162326333"
+  },
+  {
+    "name": "a whole cancel create reply",
+    "message": "agentrun.placement.v1.CancelCreateReply",
+    "value": {
+      "operation_id": "0190f1e2d3c47a5b8c6d0000000b4c4c",
+      "outcome": "CANCEL_OUTCOME_ENDED"
+    },
+    "bytes_hex": "0a2030313930663165326433633437613562386336643030303030303062346334631001"
+  },
+  {
+    "name": "a whole create reply: creating",
+    "message": "agentrun.placement.v1.CreateReply",
+    "value": {
+      "operation_id": "0190f1e2d3c47a5b8c6d000000083c66",
+      "creating": {
+        "node_operation_id": "0190f1e2d3c47a5b8c6d0000000eedab",
+        "capacity_revision": 1099512313925,
+        "served_from": "SERVED_FROM_TEMPLATE",
+        "sandbox_id": "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6",
+        "record": "00000000000000000000000000061b92"
+      }
+    },
+    "bytes_hex": "0a203031393066316532643363343761356238633664303030303030303833633636126e0a20303139306631653264336334376135623863366430303030303030656564616210c5f0a98080201803222f6172312d74306131623263332d30336336317564667936766e6c6b7874736c397a63773676372d6e397838793777362a1000000000000000000000000000061b92"
+  },
+  {
+    "name": "a whole create reply: ready",
+    "message": "agentrun.placement.v1.CreateReply",
+    "value": {
+      "operation_id": "0190f1e2d3c47a5b8c6d00000006f4fd",
+      "ready": {
+        "node_operation_id": "0190f1e2d3c47a5b8c6d000000019c09",
+        "capacity_revision": 1099512029287,
+        "served_from": "SERVED_FROM_TEMPLATE",
+        "sandbox_id": "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6",
+        "record": "00000000000000000000000000087eb3"
+      }
+    },
+    "bytes_hex": "0a2030313930663165326433633437613562386336643030303030303036663466641a6e0a20303139306631653264336334376135623863366430303030303030313963303910e7c0988080201803222f6172312d74306131623263332d30336336317564667936766e6c6b7874736c397a63773676372d6e397838793777362a1000000000000000000000000000087eb3"
+  },
+  {
+    "name": "a whole create reply: rejected",
+    "message": "agentrun.placement.v1.CreateReply",
+    "value": {
+      "operation_id": "0190f1e2d3c47a5b8c6d0000000c159a",
+      "rejected": {
+        "operation_id": "0190f1e2d3c47a5b8c6d0000000778b1",
+        "code": "REJECTION_CODE_DUPLICATE_CONFLICT",
+        "phase": "REJECTION_PHASE_TICKET_ADMISSION",
+        "detail": "detail-428112",
+        "subject": {
+          "template": "template-396795"
+        },
+        "holdings_revision": 1099511676604,
+        "retry_after_ms": 1099511775849,
+        "ticket_id": "0190f1e2d3c47a5b8c6d00000006a822"
+      }
+    },
+    "bytes_hex": "0a20303139306631653264336334376135623863366430303030303030633135396122780a203031393066316532643363343761356238633664303030303030303737386231100a1802220d64657461696c2d3432383131322a110a0f74656d706c6174652d33393637393530bcfd8280802038e9848980802042203031393066316532643363343761356238633664303030303030303661383232"
+  },
+  {
+    "name": "a whole create reply: indeterminate",
+    "message": "agentrun.placement.v1.CreateReply",
+    "value": {
+      "operation_id": "0190f1e2d3c47a5b8c6d000000077452",
+      "indeterminate": {}
+    },
+    "bytes_hex": "0a2030313930663165326433633437613562386336643030303030303037373435322a00"
+  },
+  {
+    "name": "a whole create reply: failed",
+    "message": "agentrun.placement.v1.CreateReply",
+    "value": {
+      "operation_id": "0190f1e2d3c47a5b8c6d0000000ca65c",
+      "failed": {
+        "class": "FAILURE_CLASS_GUEST_FAULT",
+        "code": "NODE_ERROR_CODE_INVALID_REQUEST",
+        "phase": "REJECTION_PHASE_DIRECT_CREATE",
+        "detail": "detail-469526"
+      }
+    },
+    "bytes_hex": "0a2030313930663165326433633437613562386336643030303030303063613635633215080310011801220d64657461696c2d343639353236"
+  },
+  {
+    "name": "a whole create reply: no_warm",
+    "message": "agentrun.placement.v1.CreateReply",
+    "value": {
+      "operation_id": "0190f1e2d3c47a5b8c6d0000000905f2",
+      "no_warm": {
+        "stock_held": true
+      }
+    },
+    "bytes_hex": "0a2030313930663165326433633437613562386336643030303030303039303566323a020801"
   }
 ]

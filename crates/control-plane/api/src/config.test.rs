@@ -112,7 +112,8 @@ fn unknown_keys_are_refused() {
         "replica_id = \"api-0\"",
         "replica_id = \"api-0\"\nsurprise = 1",
     );
-    assert!(ServerConfig::parse(&text).is_err());
+    let refused = ServerConfig::parse(&text).unwrap_err().to_string();
+    assert!(refused.contains("surprise"), "{refused}");
 }
 
 #[test]
@@ -120,8 +121,8 @@ fn the_rules_of_a_start_refuse() {
     let cases: Vec<(String, &str)> = vec![
         (MINIMAL.replace("127.0.0.1:8443", "0.0.0.0:8443"), "loopback"),
         (MINIMAL.replace("loopback-cleartext", "tls"), "[tls]"),
-        (MINIMAL.replace("http://127.0.0.1:2671", "https://store:2671"), "https store"),
-        (MINIMAL.replace("http://127.0.0.1:2671", "http://store:2671"), "a token in cleartext off the host"),
+        (MINIMAL.replace("http://127.0.0.1:2671", "https://store:2671"), "https needs the process's certificate"),
+        (MINIMAL.replace("http://127.0.0.1:2671", "http://store:2671"), "a token in cleartext off this host"),
         (MINIMAL.replace("auth_epoch = 1", "auth_epoch = 0"), "auth_epoch"),
         (
             MINIMAL.replace(
@@ -152,7 +153,7 @@ fn the_rules_of_a_start_refuse() {
         ),
         (
             MINIMAL.replace("auth_epoch = 1", "auth_epoch = 1\n[tenants.rate_limits]\ncreates = { rate = 1 }"),
-            "a group that is none",
+            "unknown field `creates`",
         ),
         (
             MINIMAL.replace("auth_epoch = 1", "auth_epoch = 1\n[tenants.rate_limits]\npause_per_sandbox = { limit = 1, period_secs = 0 }"),
@@ -187,16 +188,21 @@ fn the_rules_of_a_start_refuse() {
                 "boot_snapshot_file",
                 "lost_declare_after_secs = 300\nevict_after_secs = 599\nboot_snapshot_file",
             ),
-            "sooner than a deadline's step",
+            "evict_after_secs must be at least",
         ),
         (
             MINIMAL.replace(
                 "boot_snapshot_file",
                 "lost_declare_after_secs = 700\nevict_after_secs = 699\nboot_snapshot_file",
             ),
-            "sooner than a node is lost",
+            "evict_after_secs must be at least",
         ),
         (with("[e2b]\npath_prefix = \"/v1\"\n"), "prefix"),
+        // With a limit, so Redis alone is what is missing.
+        (MINIMAL.replace("auth_epoch = 1", "auth_epoch = 1\nquota_mode = \"approx\"\nquota_limit = 5"), "[redis]"),
+        (MINIMAL.replace("auth_epoch = 1", "auth_epoch = 1\nrootfs = []"), "rootfs is empty"),
+        (MINIMAL.replace("auth_epoch = 1", "auth_epoch = 1\nrootfs = [\"served\", \"served\"]"), "a backend is named twice"),
+        (MINIMAL.replace("name = \"acme\"", "name = \"Acme\""), "tenant Acme"),
         (with("[redis]\nurl = \"redis://x\"\nkey_prefix = \"bad prefix\"\n"), "key_prefix"),
         (with("[classes.gold]\n"), "class"),
         (with("[metrics]\nexit_file = \"exit.prom\"\n"), "absolute"),
@@ -205,14 +211,46 @@ fn the_rules_of_a_start_refuse() {
             "interval",
         ),
     ];
+    let mut wrong = Vec::new();
     for (text, why) in cases {
-        assert!(ServerConfig::parse(&text).is_err(), "not refused: {why}");
+        match ServerConfig::parse(&text) {
+            Err(refused) if refused.to_string().contains(why) => {}
+            answer => wrong.push(format!(
+                "{why}: {:?}",
+                answer.map(drop).map_err(|e| e.to_string())
+            )),
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
     let soonest = MINIMAL.replace(
         "boot_snapshot_file",
         "lost_declare_after_secs = 300\nevict_after_secs = 600\nboot_snapshot_file",
     );
     ServerConfig::parse(&soonest).unwrap();
+}
+
+#[test]
+fn a_bounded_setting_takes_its_ends_and_nothing_past_them() {
+    for (key, low, high) in [
+        ("boot_store_deadline_ms", 1, 600_000),
+        ("boot_snapshot_max_age_secs", 60, 31_536_000),
+        // A question to the node of an ID's tag ends before a read of a node does.
+        ("tag_question_timeout_ms", 1, 14_999),
+        ("pause_operation_ttl_secs", 1, 86_400),
+        ("resizable_vcpus_max", 1, 32),
+    ] {
+        let parse = |value: u64| {
+            let id = "replica_id = \"api-0\"";
+            ServerConfig::parse(&MINIMAL.replace(id, &format!("{id}\n{key} = {value}")))
+        };
+        for value in [low, high] {
+            parse(value).unwrap();
+        }
+        for value in [low - 1, high + 1] {
+            let refused = parse(value).unwrap_err().to_string();
+            assert!(refused.contains(key), "{key} = {value}: {refused}");
+        }
+    }
 }
 
 #[test]

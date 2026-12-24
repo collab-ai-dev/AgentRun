@@ -92,6 +92,9 @@ export function walkSchema(schema, visit, path) {
   }
 }
 
+/** The mark of a member whose value no log may hold. */
+export const SECRET_MARK = 'x-agentrun-secret';
+
 export const METHODS = ['get', 'put', 'post', 'delete', 'options', 'head', 'patch', 'trace'];
 
 /** Every operation of a document as `{path, method, item, op}`. */

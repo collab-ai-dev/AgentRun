@@ -17,7 +17,7 @@ use axum::extract::Request;
 use axum::http::{Method, StatusCode, header};
 use axum::response::Response;
 use serde_json::{Value, json};
-use support::contract::{Operation, filled, operations};
+use support::contract::{Operation, filled, operations, sample, sample_body};
 use support::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tower::ServiceExt;
@@ -140,6 +140,99 @@ async fn an_internal_route_lets_in_its_own_caller_and_no_other() {
     }
 }
 
+/// The services, the operator, a tenant whose access was withdrawn, and a token sent wrongly: none
+/// of them is a tenant, on any route.
+#[tokio::test]
+async fn a_public_route_lets_in_a_tenant_and_nobody_else() {
+    let cell = Cell::with_secrets(
+        store_router(),
+        "revoked = true\n\n[migration]\ntoken_file = \"/s/migrator\"\n\n[warm_controller]\ntoken_file = \"/s/warm\"\n",
+        |secrets| secrets.put("/s/warm", WARM_TOKEN),
+    )
+    .await;
+    let tenant = cell.tenant().to_string();
+    let mut foreign: Vec<(&str, &str)> = SERVICES.to_vec();
+    foreign.push(("operator", OPERATOR_TOKEN));
+    foreign.push(("revoked", OTHER_TOKEN));
+    let all = operations("public");
+    assert!(all.len() > 50, "{} operations", all.len());
+    for operation in &all {
+        let path = filled(operation, &tenant, None);
+        for (name, token) in &foreign {
+            let read = Arc::new(AtomicUsize::new(0));
+            let request = counted(&operation.method, &path, Some(token), &read);
+            let (response, body) = answered(&cell, request).await;
+            let what = format!("{} as {name}: {body}", operation.id);
+            // The tenant is known and shut out; the others hold no tenant's credential.
+            let (status, code) = match *name {
+                "revoked" => (StatusCode::FORBIDDEN, "forbidden"),
+                _ => (StatusCode::UNAUTHORIZED, "unauthenticated"),
+            };
+            assert_eq!(response.status(), status, "{what}");
+            assert_eq!(body["code"], code, "{what}");
+            assert_eq!(read.load(Ordering::Relaxed), 0, "{what}");
+        }
+        let long = format!("Bearer {}", "a".repeat(4_097));
+        let spaced = format!("Bearer {TENANT_TOKEN} {TENANT_TOKEN}");
+        for wrong in [
+            &["Basic YWNtZTphY21l"][..],
+            &[long.as_str()],
+            &[spaced.as_str()],
+            &[
+                "Bearer acme-token-0123456789",
+                "Bearer acme-token-0123456789",
+            ],
+        ] {
+            let read = Arc::new(AtomicUsize::new(0));
+            let mut request = counted(&operation.method, &path, None, &read);
+            for value in wrong {
+                let value = value.parse().unwrap();
+                request.headers_mut().append(header::AUTHORIZATION, value);
+            }
+            let (response, body) = answered(&cell, request).await;
+            let what = format!("{} with {} headers: {body}", operation.id, wrong.len());
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{what}");
+            assert_eq!(read.load(Ordering::Relaxed), 0, "{what}");
+        }
+    }
+}
+
+/// What another tenant has reads as what nobody has: the same code and the same words.
+#[tokio::test]
+async fn a_foreign_id_reads_as_one_that_nobody_has() {
+    let cell = cell().await;
+    let sandbox = cell.create().await;
+    let owner = cell.tenant().to_string();
+    let headers = [("idempotency-key", "k-foreign")];
+    let mut asked = 0;
+    for operation in operations("public") {
+        if !operation.path.starts_with("/v1/sandboxes/{id}") {
+            continue;
+        }
+        asked += 1;
+        let own = filled(&operation, &owner, None);
+        let sample = sample("SandboxId", &owner);
+        let body = sample_body(&operation.id, &owner);
+        let mut answers = Vec::new();
+        for id in [sandbox.to_string(), sample.clone()] {
+            let path = own.replace(&sample, &id);
+            let method = operation.method.clone();
+            let reply = cell
+                .call_with(method, &path, Some(OTHER_TOKEN), body.clone(), &headers)
+                .await;
+            assert_eq!(
+                reply.status,
+                StatusCode::NOT_FOUND,
+                "{path}: {}",
+                reply.body
+            );
+            answers.push((reply.body["code"].clone(), reply.body["message"].clone()));
+        }
+        assert_eq!(answers[0], answers[1], "{}", operation.id);
+    }
+    assert!(asked > 20, "{asked} operations");
+}
+
 #[test]
 fn every_public_operation_has_its_row_and_no_row_is_left_over() {
     let contract: BTreeSet<(String, String, String, String)> = operations("public")
@@ -237,19 +330,69 @@ async fn a_body_past_its_routes_limit_is_refused_by_the_contract() {
 #[tokio::test]
 async fn a_known_path_answers_a_foreign_method_by_the_contract() {
     let cell = cell().await;
-    for path in ["/v1/sandboxes", "/v1/templates/a/b", "/internal/v1/metrics"] {
+    let tenant = cell.tenant().to_string();
+    let id = "0190f0e87c1a7000800000000000002a";
+    let mut all = operations("public");
+    all.extend(own_internal());
+    for operation in all {
+        let path = filled(&operation, &tenant, None);
+        let headers = [("x-agentrun-request-id", id)];
         let reply = cell
-            .call(Method::TRACE, path, Some(TENANT_TOKEN), None)
+            .call_with(Method::TRACE, &path, Some(TENANT_TOKEN), None, &headers)
             .await;
-        assert_eq!(reply.status, StatusCode::METHOD_NOT_ALLOWED, "{path}");
-        assert_eq!(reply.body["code"], "invalid_request", "{path}");
-        assert!(reply.header("allow").unwrap().contains("GET"), "{path}");
+        let what = format!("{path}: {}", reply.body);
+        assert_eq!(reply.status, StatusCode::METHOD_NOT_ALLOWED, "{what}");
+        assert_eq!(reply.body["code"], "invalid_request", "{what}");
+        assert_eq!(reply.body["request_id"], id, "{what}");
+        let allowed = reply.header("allow").unwrap();
+        assert!(
+            allowed.contains(operation.method.as_str()),
+            "{what}: {allowed}"
+        );
     }
     let reply = cell
         .call(Method::GET, "/v1/nothing", Some(TENANT_TOKEN), None)
         .await;
     assert_eq!(reply.status, StatusCode::NOT_FOUND);
     assert_eq!(reply.body["code"], "not_found");
+}
+
+/// A path whose escapes are no text is refused by the contract, and only to a caller who is let
+/// in.
+#[tokio::test]
+async fn a_path_that_is_no_text_is_refused_by_the_contract() {
+    let cell = cell().await;
+    for path in [
+        "/v1/sandboxes/%FF",
+        "/v1/sandboxes/%C3%28/environment",
+        "/v1/templates/%FF/base",
+        "/v1/operations/%FF",
+    ] {
+        let reply = cell.call(Method::GET, path, None, None).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNAUTHORIZED,
+            "{path}: {}",
+            reply.body
+        );
+        let reply = cell.call(Method::GET, path, Some(TENANT_TOKEN), None).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{path}: {}",
+            reply.body
+        );
+        assert_eq!(
+            reply.body["code"], "invalid_request",
+            "{path}: {}",
+            reply.body
+        );
+        assert!(
+            reply.body["request_id"].is_string(),
+            "{path}: {}",
+            reply.body
+        );
+    }
 }
 
 /// Over a connection: the answer comes while the body is still owed, and the connection ends.

@@ -18,6 +18,10 @@ every vector file under its own `fixtures/vectors/`, with `fixtures/vectors/MANI
 path, sorted by path. `python3 docs/tools/check_vectors.py --manifest` prints the manifest of this directory; a CI step compares the two and fails on any
 difference, so a vector changes here first and the copy follows in the same change. Tests read only the copy.
 
+The messages with every field are written from the schema files, so a changed contract changes their lines. A member of the internal
+contract that stands in no body fails a test of the code generation. **A reviewer reads that difference:** a line that
+gained a field is a minor change; a line whose field left, moved or changed its type is a breaking one ([contracts/README.md](../contracts/README.md#versioning)).
+
 ## Produced
 
 | Files | Defined by | Covers |
@@ -35,7 +39,8 @@ difference, so a vector changes here first and the copy follows in the same chan
 | `forwarded-metadata/forwarded.valid.json`, `forwarded.invalid.json` | [control-plane/ingress.md](../control-plane/ingress.md#forwarded-metadata) | The MAC over the ten fields, with and without a `Host`; a field changed after signing; times outside the bound in both directions |
 | `guest-wire/frames.valid.json`, `frames.invalid.json` | [contracts/guest-wire.md](../contracts/guest-wire.md) | Framed control frames (hello, a restore seed, hello_ack, a probe and its answer, a refusal, keepalive) checked against [schemas/agent-operations.schema.json](../contracts/schemas/agent-operations.schema.json); an unknown op, a 129-byte key, a hello with no wire, an unknown field, a zero length, a length over 1 MiB |
 | `node-control/bodies.valid.json`, `bodies.invalid.json` | [contracts/node-control.md](../contracts/node-control.md#bodies) | Bodies checked against [schemas/internal-api.schema.json](../contracts/schemas/internal-api.schema.json); another ID format, an unknown field, an unknown outcome, a long tenant, an empty list |
-| `fact-plane/`, `placement/`, `peer-transport/`, `node-channels/` `messages.valid.json`, `messages.invalid.json` | Each contract's schema in [contracts/schemas/](../contracts/schemas/) | Messages encoded with fields in field-number order (a decoder accepts any order and skips unknown fields), each value in its canonical decoded form; a truncated field, an 11-byte varint, a wrong wire type |
+| `node-control/whole-bodies.valid.json` | [schemas/internal-api.schema.json](../contracts/schemas/internal-api.schema.json) | One body a line: each request, answer and stored record of the internal routes with every field, and each form of each choice. A nested type is whole in the first body that has it |
+| `fact-plane/`, `placement/`, `peer-transport/`, `node-channels/` `messages.valid.json`, `messages.invalid.json` | Each contract's schema in [contracts/schemas/](../contracts/schemas/) | Messages encoded with fields in field-number order (a decoder accepts any order and skips unknown fields), each value in its canonical decoded form; a truncated field, an 11-byte varint, a wrong wire type. The fact plane and placement also hold each message with every field, and each arm of each frame |
 | `errors/codes.valid.json` | [contracts/errors.md](../contracts/errors.md#public-codes) | Every public code, its status and retryability; checked against the page |
 
 ## Owed at milestone M0

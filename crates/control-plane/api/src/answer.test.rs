@@ -52,6 +52,21 @@ async fn a_retryable_429_or_503_carries_retry_after() {
     assert_eq!(response.headers()[header::RETRY_AFTER], "1");
 }
 
+/// Whatever the code: the header stands where a client is told to come back, and nowhere else.
+#[test]
+fn every_code_says_when_to_come_back_or_that_it_is_of_no_use() {
+    for code in PublicCode::ALL {
+        for kind in [OperationKind::Create, OperationKind::Other] {
+            let response = error_response(&ApiError::refused(*code, "words"), kind);
+            let status = response.status();
+            assert!(status.is_client_error() || status.is_server_error());
+            let waits = matches!(status.as_u16(), 429 | 503);
+            let told = response.headers().contains_key(header::RETRY_AFTER);
+            assert_eq!(told, waits, "{code:?}: {status}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_failed_create_names_its_attempts() {
     let id = agentrun_identity::SandboxId::parse("ar1-tenant01-0000000000000000000000001-node0001")

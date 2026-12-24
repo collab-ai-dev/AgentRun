@@ -3,7 +3,7 @@
 use crate::models;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SandboxDetail {
     /// The template version's artifact ID.
     #[serde(rename = "templateID")]
@@ -39,6 +39,27 @@ pub struct SandboxDetail {
     pub domain: String,
     #[serde(rename = "lifecycle")]
     pub lifecycle: models::SandboxLifecycle,
+}
+
+impl std::fmt::Debug for SandboxDetail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SandboxDetail")
+            .field("template_id", &self.template_id)
+            .field("sandbox_id", &self.sandbox_id)
+            .field("client_id", &self.client_id)
+            .field("started_at", &self.started_at)
+            .field("end_at", &self.end_at)
+            .field("cpu_count", &self.cpu_count)
+            .field("memory_mb", &self.memory_mb)
+            .field("disk_size_mb", &self.disk_size_mb)
+            .field("metadata", &self.metadata)
+            .field("state", &self.state)
+            .field("envd_version", &self.envd_version)
+            .field("envd_access_token", &"(secret)")
+            .field("domain", &self.domain)
+            .field("lifecycle", &self.lifecycle)
+            .finish()
+    }
 }
 
 impl SandboxDetail {

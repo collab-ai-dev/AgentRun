@@ -912,6 +912,30 @@ async fn the_samples_of_a_sandbox_read_while_it_runs_and_after_it_ended() {
 }
 
 #[tokio::test]
+async fn a_list_refuses_what_it_would_not_filter_by() {
+    let cell = Cell::new().await;
+    let list = |query: &'static str| cell.call(Method::GET, query, Some(TENANT_TOKEN), None);
+    let known = list("/v1/sandboxes?state=running&state=paused&label=a%3Db").await;
+    assert_eq!(known.status, StatusCode::OK, "{}", known.body);
+    for query in [
+        "/v1/sandboxes?state=asleep",
+        "/v1/sandboxes?label=a",
+        "/v1/sandboxes?limit=many",
+        "/v1/sandboxes?consistent=yes",
+        "/v1/sandboxes?stat=running",
+    ] {
+        let refused = list(query).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::BAD_REQUEST,
+            "{query}: {}",
+            refused.body
+        );
+        assert_eq!(refused.body["code"], "invalid_request", "{query}");
+    }
+}
+
+#[tokio::test]
 async fn a_fork_is_an_operation_after_its_checks() {
     let cell = Cell::new().await;
     let id = cell.create().await;
@@ -1371,6 +1395,70 @@ async fn an_evacuation_is_accepted_only_at_a_node_its_operator_drained() {
     let held = read().await;
     assert_eq!(held.status, StatusCode::OK, "{}", held.body);
     assert_eq!(held.body["state"], "running");
+    // Called off, and again; a node without one has none to call off.
+    let cancel = async |node: &str| {
+        let path = format!("/internal/v1/evacuations/{node}:cancel");
+        cell.call(Method::POST, &path, Some(MIGRATOR_TOKEN), None)
+            .await
+    };
+    for _ in 0..2 {
+        let cancelled = cancel("nodea").await;
+        assert_eq!(cancelled.status, StatusCode::OK, "{}", cancelled.body);
+        assert_eq!(cancelled.body["state"], "cancelled");
+    }
+    assert_eq!(cancel("nodeb").await.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_cell_that_states_no_migration_settings_evacuates_no_node() {
+    let cell = Cell::new().await;
+    cell.placer.drains.lock().insert(cell.nodes[0].key(), true);
+    let reply = cell
+        .call(
+            Method::POST,
+            "/internal/v1/evacuations",
+            Some(OPERATOR_TOKEN),
+            Some(json!({"node_id": "nodea", "deadline_secs": 600})),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+    assert_eq!(reply.body["code"], "unsupported_combination");
+}
+
+/// Numbers of a node are read by the names of its catalog: one that is missing or doubled gives a
+/// number to the wrong resource.
+#[tokio::test]
+async fn a_node_sells_only_what_its_catalog_lists_once() {
+    let cell = Cell::new().await;
+    let node = &cell.nodes[0];
+    let register = async |descriptors: Value, allocatable: Value| {
+        let mut body = node.registration();
+        body["catalog"]["descriptors"] = descriptors;
+        body["allocatable"] = allocatable;
+        cell.call(
+            Method::POST,
+            "/internal/v1/nodes/register",
+            Some(&node.identity_token),
+            Some(body),
+        )
+        .await
+    };
+    let sold = json!({"vcpu": 4_000, "memory": 1_024});
+    let whole = register(json!(["vcpu", "memory", "disk"]), sold.clone()).await;
+    assert_eq!(whole.status, StatusCode::OK, "{}", whole.body);
+    for (listed, sold) in [
+        (json!(["vcpu", "memory"]), json!({"vcpu": 4_000, "gpu": 1})),
+        (json!(["vcpu", "memory", "vcpu"]), sold),
+    ] {
+        let refused = register(listed.clone(), sold).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::BAD_REQUEST,
+            "{listed}: {}",
+            refused.body
+        );
+        assert_eq!(refused.body["code"], "invalid_request", "{listed}");
+    }
 }
 
 #[tokio::test]

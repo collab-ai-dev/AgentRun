@@ -3,7 +3,7 @@
 use crate::models;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TemplateStart {
     #[serde(rename = "stop", skip_serializing_if = "Option::is_none")]
@@ -40,6 +40,28 @@ pub struct TemplateStart {
     pub dev_shm_mib: Option<u32>,
     #[serde(rename = "hooks", skip_serializing_if = "Option::is_none")]
     pub hooks: Option<models::TemplateHooks>,
+}
+
+impl std::fmt::Debug for TemplateStart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TemplateStart")
+            .field("stop", &self.stop)
+            .field("environment_reader_gid", &self.environment_reader_gid)
+            .field("argv", &self.argv)
+            .field("env", &"(secret)")
+            .field("cwd", &self.cwd)
+            .field("user", &self.user)
+            .field("readiness", &self.readiness)
+            .field("liveness", &self.liveness)
+            .field("restart", &self.restart)
+            .field("envd", &self.envd)
+            .field("sentry", &self.sentry)
+            .field("sentry_options", &self.sentry_options)
+            .field("disk_atime", &self.disk_atime)
+            .field("dev_shm_mib", &self.dev_shm_mib)
+            .field("hooks", &self.hooks)
+            .finish()
+    }
 }
 
 impl TemplateStart {

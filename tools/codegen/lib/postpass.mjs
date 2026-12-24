@@ -1,5 +1,5 @@
 // The post-pass over the generator's Rust models: `#[serde(deny_unknown_fields)]` where the schema says
-// `additionalProperties: false`, the module file with `#![forbid(unsafe_code)]`, and `rustfmt --edition 2024`.
+// `additionalProperties: false`, a `Debug` that hides what is marked secret, the module file with `#![forbid(unsafe_code)]`, and `rustfmt --edition 2024`.
 
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -25,13 +25,15 @@ const snake = (name) => name.replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/([A
 
 /**
  * Rewrites the generated model files of `modelsDir` in place and writes their `mod.rs`.
- * `structs` maps each model name the generator writes a struct for to whether it refuses unknown fields.
+ * `structs` maps each model name the generator writes a struct for to whether it refuses unknown fields;
+ * `secrets` maps a model name to the members it keeps out of its `Debug`.
  * Answers the model type names, sorted.
  */
-export function postPass({ modelsDir, structs, specLabel }) {
+export function postPass({ modelsDir, structs, secrets, specLabel }) {
   const problems = [];
   const files = fs.readdirSync(modelsDir).filter((f) => f.endsWith('.rs') && f !== 'mod.rs').sort();
   const types = [];
+  const hiding = new Set(secrets.keys());
   for (const file of files) {
     const full = path.join(modelsDir, file);
     let text = fs.readFileSync(full, 'utf8');
@@ -54,8 +56,16 @@ export function postPass({ modelsDir, structs, specLabel }) {
     });
     if (!primary) problems.push(`${file}: no type named after the file`);
     else types.push([stem, primary]);
+    for (const [name, members] of secrets) {
+      const hidden = hideSecrets(text, name, members);
+      if (hidden === undefined) continue;
+      if (hidden.missing.length) problems.push(`${file}: ${name} has no field for the secret ${hidden.missing.join(', ')}`);
+      hiding.delete(name);
+      text = hidden.text;
+    }
     fs.writeFileSync(full, header(specLabel) + '\n' + text);
   }
+  for (const name of hiding) problems.push(`the model ${name} has secret members and no struct`);
   if (problems.length) fail(problems);
 
   const lines = [
@@ -70,6 +80,38 @@ export function postPass({ modelsDir, structs, specLabel }) {
   for (const [stem, name] of types) lines.push(`pub mod ${stem};`, `pub use self::${stem}::${name};`);
   fs.writeFileSync(path.join(modelsDir, 'mod.rs'), lines.join('\n') + '\n');
   return types.map(([, name]) => name).sort();
+}
+
+/**
+ * Writes the `Debug` of the struct `name` by hand, where `text` has it: every field, and `(secret)` for the value of
+ * one of `members`. A derive would print a key or an environment into whatever line names the model.
+ */
+function hideSecrets(text, name, members) {
+  const struct = new RegExp(`^(#\\[derive\\([^\\n]*\\)\\]\\n)((?:#\\[[^\\n]*\\]\\n)*pub struct ${name} \\{\\n)([\\s\\S]*?)^\\}\\n`, 'm');
+  const found = struct.exec(text);
+  if (!found) return undefined;
+  const [whole, derive, head, body] = found;
+  const missing = new Set(members);
+  const lines = [];
+  for (const [, member, field, type] of body.matchAll(/rename = "([^"]*)"[\s\S]*?\n\s*pub ([^:\n]+): ([^\n]*),\n/g)) {
+    const label = field.replace(/^r#/, '');
+    if (!missing.delete(member)) lines.push(`.field("${label}", &self.${field})`);
+    else if (type.startsWith('Option<')) lines.push(`.field("${label}", &self.${field}.as_ref().map(|_| "(secret)"))`);
+    else lines.push(`.field("${label}", &"(secret)")`);
+  }
+  const debug = [
+    `impl std::fmt::Debug for ${name} {`,
+    `fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {`,
+    `f.debug_struct("${name}")${lines.join('')}.finish()`,
+    '}',
+    '}',
+  ].join('\n');
+  const plain = derive.replace(/\bDebug, |, Debug\b/, '');
+  const at = found.index;
+  return {
+    text: `${text.slice(0, at)}${plain}${head}${body}}\n\n${debug}\n${text.slice(at + whole.length)}`,
+    missing: [...missing],
+  };
 }
 
 /** Formats Rust files with the pinned toolchain's rustfmt, edition 2024. */

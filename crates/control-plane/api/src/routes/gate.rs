@@ -12,6 +12,7 @@ use agentrun_error::{OperationKind, PublicCode};
 use agentrun_identity::SandboxId;
 use agentrun_tls::HopPeer;
 use axum::body::Body;
+use axum::extract::rejection::RawPathParamsRejection;
 use axum::extract::{MatchedPath, RawPathParams, Request, State as Axum};
 use axum::http::Method;
 use axum::middleware::Next;
@@ -183,13 +184,17 @@ fn group_of(row: &Row, last: &str) -> Result<RateGroup, ApiError> {
 pub async fn tenant_gate(
     Axum(state): Axum<State>,
     path: MatchedPath,
-    params: RawPathParams,
+    params: Result<RawPathParams, RawPathParamsRejection>,
     request: Request,
     next: Next,
 ) -> Response {
     // The text the router decoded, as the handler reads it: a verb spelled with an escape draws
     // on the same budget.
-    let first = params.iter().next().map_or("", |(_, value)| value);
+    let first = params
+        .iter()
+        .flat_map(RawPathParams::iter)
+        .next()
+        .map_or("", |(_, value)| value);
     let last = match path.as_str() {
         SANDBOX => first,
         _ => "",
@@ -209,21 +214,41 @@ pub async fn tenant_gate(
     }
     told.audit(state.audit.as_ref(), &state.auth, &request, object);
     let row = row.map(|row| &PUBLIC[row]);
-    let response = let_through(&state, path, last, row, &mut told, request, next).await;
+    let asked = Asked {
+        path,
+        last,
+        row,
+        is_text: params.is_ok(),
+    };
+    let response = let_through(&state, asked, &mut told, request, next).await;
     told.answered(&response);
     response
+}
+
+/// What a request's path says.
+struct Asked<'a> {
+    path: MatchedPath,
+    /// The path's last segment as the handler reads it, where a verb stands in it.
+    last: &'a str,
+    row: Option<&'static Row>,
+    /// Whether the path's escapes are text.
+    is_text: bool,
 }
 
 /// The tenant's token, its policy, its budget, and the body rules.
 async fn let_through(
     state: &State,
-    path: MatchedPath,
-    last: &str,
-    row: Option<&'static Row>,
+    asked: Asked<'_>,
     told: &mut Told,
     mut request: Request,
     next: Next,
 ) -> Response {
+    let Asked {
+        path,
+        last,
+        row,
+        is_text,
+    } = asked;
     let sends = body::sends(&request);
     let kind = if request.method() == Method::POST && path.as_str() == "/v1/sandboxes" {
         OperationKind::Create
@@ -240,6 +265,12 @@ async fn let_through(
         Err(error) => return refuse(error),
     };
     told.tenant = Some(caller.tenant);
+    if !is_text {
+        return refuse(ApiError::refused(
+            PublicCode::InvalidRequest,
+            "the path is not UTF-8 text",
+        ));
+    }
     let Some(row) = row else {
         if path.as_str() == SANDBOX {
             return refuse(ApiError::refused(PublicCode::NotFound, "no such route"));

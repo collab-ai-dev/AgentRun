@@ -36,10 +36,9 @@ refuse unknown fields, and every other operation is refused. The idempotency key
 
 ### The network policy's canonical header
 
-[contracts/schemas/internal-api.schema.json](../contracts/schemas/internal-api.schema.json) spells the canonical bytes' header
+[contracts/schemas/internal-api.schema.json](../contracts/schemas/internal-api.schema.json) spelled the canonical bytes' header
 `sandbox-network-policy`; [contracts/api/network-policies.md](../contracts/api/network-policies.md#canonical-bytes) and the vectors
-spell `agentrun-network-policy`. **Meanwhile**: `agentrun-network-policy` and `specs/openapi/internal.yaml` follow the page and the
-vectors; the schema is a defect to fix in the same change as its page.
+spell `agentrun-network-policy`. **Settled**: the schema now spells it as the page, the vectors and `specs/openapi/internal.yaml` do.
 
 ### The LSMT vector's zeroed run
 
@@ -109,11 +108,11 @@ collector; a node with no token is not called.
 
 ### Identity spellings the schemas state otherwise
 
-[contracts/schemas/internal-api.schema.json](../contracts/schemas/internal-api.schema.json) spells some identities otherwise than
+[contracts/schemas/internal-api.schema.json](../contracts/schemas/internal-api.schema.json) spelled some identities otherwise than
 [contracts/identity.md](../contracts/identity.md#identity-table): a node ID as 1 to 64 of `[A-Za-z0-9_]`, a tenant name that may end
-with a hyphen, an artifact ID whose UUID must be version 7 or 8, and a UUID as `format: uuid`, which JSON Schema spells with hyphens.
-**Meanwhile**: `specs/openapi/` follows the identity page for the first three, and an assigned name in an origin object name is
-version 7 as its parser requires. Code generation maps a `format: uuid` field to the identity crate's UUID (the public models to text
+with a hyphen, and a UUID as `format: uuid`, which JSON Schema spells with hyphens. **Settled**: the schema states the patterns of
+`specs/openapi/internal.yaml`, which follow the identity page, and for an artifact ID also the version of its UUID, 7 or 8. An assigned
+name in an origin object name is version 7, as its parser requires. Code generation maps a `format: uuid` field to the identity crate's UUID (the public models to text
 under the identity page's pattern), so every UUID on the wire is the simple form.
 
 ### The guest kernel in the repository

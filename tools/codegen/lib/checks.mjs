@@ -2,6 +2,7 @@
 
 import {
   SCHEMA_PREFIX,
+  SECRET_MARK,
   operations,
   resolvePointer,
   schemaRefName,
@@ -28,6 +29,7 @@ export function checkDocument(doc, target) {
   checkPatterns(doc, at);
   checkUuids(doc, target, at);
   checkCanonical(doc, at);
+  checkSecrets(doc, at);
   return problems;
 }
 
@@ -214,6 +216,22 @@ function checkUuids(doc, target, at) {
     if (node.pattern !== UUID_PATTERN) at(`${path}: a uuid states the pattern ${UUID_PATTERN}`);
   });
   if (spelled && !target.uuidType) at('the document spells a uuid, and its target names no uuidType');
+}
+
+const SOUNDS_SECRET = /secret|token|passw|passphrase|private_?key|credential|(^|_)ticket$|(^|_)envs?$|^envVars$/i;
+
+// A member that sounds like a secret says whether it is one: what is marked `true` is left out of what its
+// model prints of itself.
+function checkSecrets(doc, at) {
+  for (const [name, root] of Object.entries(doc.components?.schemas ?? {})) {
+    walkSchema(root, (s, path) => {
+      for (const [member, schema] of Object.entries(s.properties ?? {})) {
+        const mark = schema?.[SECRET_MARK];
+        if (mark !== undefined && typeof mark !== 'boolean') at(`${path}: ${SECRET_MARK} of ${member} is true or false`);
+        if (mark === undefined && SOUNDS_SECRET.test(member)) at(`${path}: ${member} sounds like a secret; state ${SECRET_MARK}: true or false`);
+      }
+    }, `#/components/schemas/${name}`);
+  }
 }
 
 const isNull = (s) => s && typeof s === 'object' && s.type === 'null' && Object.keys(s).length === 1;

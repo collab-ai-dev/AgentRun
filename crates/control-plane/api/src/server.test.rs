@@ -120,19 +120,28 @@ fn tables_hold_every_credential_and_a_pending_tenant() {
 #[test]
 fn one_secret_held_by_two_identities_refuses_the_tables() {
     let config = ServerConfig::parse(CONFIG).unwrap();
-    for (path, token) in [
-        ("/s/globex", "acme-token-0123456789"),
-        ("/s/nodea-control", "acme-token-0123456789"),
-        ("/s/store", "data-plane-token-0123456789"),
-        ("/s/nodea-id", "nodea-control-0123456789"),
+    for (path, token, holders) in [
+        ("/s/globex", "acme-token-0123456789", ["tenant01", "globex"]),
+        (
+            "/s/nodea-control",
+            "acme-token-0123456789",
+            ["tenant01", "nodea"],
+        ),
+        ("/s/store", "data-plane-token-0123456789", ["store", "data"]),
+        (
+            "/s/nodea-id",
+            "nodea-control-0123456789",
+            ["nodea", "nodea"],
+        ),
     ] {
         let s = secrets();
         s.put(path, token);
         let read = read_secrets(&config, &s).unwrap();
-        assert!(
-            tables(&config, &read, &ids()).is_err(),
-            "{path} shares a secret"
-        );
+        let refused = tables(&config, &read, &ids()).unwrap_err().to_string();
+        for holder in holders {
+            assert!(refused.contains(holder), "{path}: {refused}");
+        }
+        assert!(!refused.contains(token), "{path}: {refused}");
     }
     let s = secrets();
     s.put("/s/acme", format!("e2b_{}", "a".repeat(64)));

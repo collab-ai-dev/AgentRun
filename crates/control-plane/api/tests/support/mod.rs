@@ -5,6 +5,7 @@
 
 #![allow(dead_code)]
 
+pub mod acts;
 pub mod contract;
 pub mod life;
 pub mod restores;

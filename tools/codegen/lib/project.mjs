@@ -1,7 +1,7 @@
 // Shaping a checked 3.1 document for the Rust generator: inline structs become named models, then the
 // document is projected to OpenAPI 3.0.
 
-import { SCHEMA_LIST_KEYS, clone, fail, schemaRefName } from './document.mjs';
+import { SCHEMA_LIST_KEYS, SECRET_MARK, clone, fail, resolvePointer, schemaRefName } from './document.mjs';
 
 const pascal = (s) => s.split(/[^A-Za-z0-9]+/).filter(Boolean).map((w) => w[0].toUpperCase() + w.slice(1)).join('');
 
@@ -169,6 +169,21 @@ export function structModels(doc) {
   const out = new Map();
   for (const [name, s] of Object.entries(doc.components?.schemas ?? {})) {
     if (makesStruct(s)) out.set(name, s.additionalProperties === false);
+  }
+  return out;
+}
+
+/** The members marked secret, by the name of the model that has them: `Map<model, Set<member>>`. */
+export function secretMembers(doc) {
+  const out = new Map();
+  const members = (s, into) => {
+    for (const [member, schema] of Object.entries(s?.properties ?? {})) if (schema?.[SECRET_MARK] === true) into.add(member);
+    for (const part of s?.allOf ?? []) members(part.$ref ? resolvePointer(doc, part.$ref) : part, into);
+    return into;
+  };
+  for (const [name, s] of Object.entries(doc.components?.schemas ?? {})) {
+    const found = members(s, new Set());
+    if (found.size) out.set(name, found);
   }
   return out;
 }

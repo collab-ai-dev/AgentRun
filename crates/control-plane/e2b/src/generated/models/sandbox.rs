@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Sandbox : A sandbox the SDK connects to. `trafficAccessToken` is never set.
-#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Sandbox {
     /// The template version's artifact ID.
     #[serde(rename = "templateID")]
@@ -25,6 +25,20 @@ pub struct Sandbox {
     /// The SDK domain.
     #[serde(rename = "domain")]
     pub domain: String,
+}
+
+impl std::fmt::Debug for Sandbox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sandbox")
+            .field("template_id", &self.template_id)
+            .field("sandbox_id", &self.sandbox_id)
+            .field("alias", &self.alias)
+            .field("client_id", &self.client_id)
+            .field("envd_version", &self.envd_version)
+            .field("envd_access_token", &"(secret)")
+            .field("domain", &self.domain)
+            .finish()
+    }
 }
 
 impl Sandbox {

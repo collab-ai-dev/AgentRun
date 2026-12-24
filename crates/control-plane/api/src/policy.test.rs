@@ -37,6 +37,24 @@ fn a_snapshot_of_another_history_replaces_a_higher_revision() {
     assert_eq!(holder.mark().unwrap().revision, 3);
 }
 
+/// A warm profile whose tenant has no policy is a row left behind: it holds back no revocation.
+#[test]
+fn a_profile_of_nobody_holds_back_no_policy() {
+    let holder = PolicyHolder::new();
+    assert!(holder.install(snapshot(3, vec![policy("tenant01", 1, false)])));
+    let mut next = snapshot(4, vec![policy("tenant01", 1, true)]);
+    next.warm_profiles = vec![
+        serde_json::from_value(serde_json::json!({
+            "tenant_id": "tenant09", "id": "left", "count": 1, "last_failure": null,
+            "source": {"kind": "boot", "template": "tenant09/base"},
+            "created_at": 1, "updated_at": 1
+        }))
+        .unwrap(),
+    ];
+    assert!(holder.install(next));
+    assert!(holder.get(tenant()).unwrap().revoked);
+}
+
 #[test]
 fn a_snapshot_is_as_old_as_the_store_s_last_word_of_it() {
     let hour = Duration::from_secs(3_600);

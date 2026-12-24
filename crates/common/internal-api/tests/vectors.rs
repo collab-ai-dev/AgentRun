@@ -37,22 +37,198 @@ fn read(file: &str) -> Vec<Body> {
         .collect()
 }
 
+/// The bodies that are written out, and those that hold every field of a type.
+fn valid() -> Vec<Body> {
+    let mut all = read("node-control/bodies.valid.json");
+    all.extend(read("node-control/whole-bodies.valid.json"));
+    all
+}
+
 fn through<T: Validated + DeserializeOwned + Serialize>(body: Value) -> Result<Value, DecodeError> {
     let model: T = boundary::from_value(body)?;
     Ok(serde_json::to_value(model).unwrap())
 }
 
-/// Decodes `body` as the model `name` through the boundary and encodes the model back.
-fn decode(name: &str, body: Value) -> Result<Value, DecodeError> {
-    match name {
-        "NodeWarmKillRequest" => through::<models::NodeWarmKillRequest>(body),
-        "NodeWarmListRequest" => through::<models::NodeWarmListRequest>(body),
-        "NodeWarmListResponse" => through::<models::NodeWarmListResponse>(body),
-        "ArchiveCommitAnswer" => through::<models::ArchiveCommitAnswer>(body),
-        "ReplicaCommitAnswer" => through::<models::ReplicaCommitAnswer>(body),
-        "OriginCopiesRequest" => through::<models::OriginCopiesRequest>(body),
-        other => panic!("no generated model is wired for the vector type {other}"),
-    }
+/// One decoder for each model that has a vector. A new model is added here.
+macro_rules! models {
+    ($($name:ident)+) => {
+        /// Decodes `body` as the model `name` through the boundary and encodes the model back.
+        fn decode(name: &str, body: Value) -> Result<Value, DecodeError> {
+            match name {
+                $(stringify!($name) => through::<models::$name>(body),)+
+                other => panic!("no generated model is wired for the vector type {other}"),
+            }
+        }
+    };
+}
+
+models! {
+    AnchorCommand
+    AnchorPruneAnswer
+    AnchorPruneRequest
+    AnchorStateQuery
+    AnchorStates
+    AnchorWrite
+    ApplicationStatus
+    ArchiveAbandonAnswer
+    ArchiveCommitAnswer
+    ArchiveFailRequest
+    ArchivedAnchorCounts
+    ArtifactQueryRequest
+    ArtifactReadyAnswer
+    ArtifactReadyRequest
+    ArtifactSealRequest
+    CondemnationDecisionRequest
+    CondemnationList
+    CondemnationPurgeRequest
+    CondemnationRecordRequest
+    DataPlaneNodeTable
+    DataPlaneOwner
+    EndedRunAnswer
+    EndedRunReport
+    EnvironmentStatus
+    EvacuationPage
+    EvacuationProgress
+    EvacuationRequest
+    EvacuationStart
+    ExpiredOperationPage
+    HandoffAssignRequest
+    HandoffConfirmRequest
+    HandoffRecoveryPage
+    HandoffRoundRequest
+    InternalArtifactListResponse
+    KeptCopyAnswer
+    KeptCopyQuery
+    MigrationFailureRequest
+    MigrationRequest
+    MigrationView
+    NetworkBindingStatus
+    NetworkPolicyContentRequest
+    NetworkPolicySyncRequest
+    NodeArtifactHoldRequest
+    NodeArtifactHoldResult
+    NodeArtifactPrefetchRequest
+    NodeArtifactPrefetchResult
+    NodeArtifactReleaseRequest
+    NodeArtifactReleaseResult
+    NodeCancelCreateAnswer
+    NodeCancelCreateRequest
+    NodeCondemnation
+    NodeCondemnationAck
+    NodeContactQuery
+    NodeContactStates
+    NodeContacts
+    NodeContactsRecorded
+    NodeCreateRequest
+    NodeCreateResponse
+    NodeDiscardRunAnswer
+    NodeDiscardRunRequest
+    NodeExportRequest
+    NodeInboundHoldRequest
+    NodeInboundHoldResult
+    NodeInboundReleaseRequest
+    NodeInboundReleaseResult
+    NodeKillRequest
+    NodeMaterializeRequest
+    NodeMaterializeResult
+    NodeNetworkPolicyPrepareRequest
+    NodeNetworkPolicySyncResponse
+    NodeNoticeBatch
+    NodeNoticePage
+    NodeObjectVerification
+    NodeObjectsVerified
+    NodeOperationAccepted
+    NodeOperationDisposition
+    NodePauseRequest
+    NodePublicationRequest
+    NodePublicationStatus
+    NodeRegistrationAccepted
+    NodeRegistrationRequest
+    NodeRegistrySnapshot
+    NodeResizeRequest
+    NodeRestartApplicationRequest
+    NodeRestoreAttempt
+    NodeRestoreFence
+    NodeRestoreFenceAnswer
+    NodeRestoreRequest
+    NodeRestoreStatus
+    NodeResumeRequest
+    NodeRollbackRequest
+    NodeRootfsCheckpointAccepted
+    NodeRootfsCheckpointRequest
+    NodeSandboxExports
+    NodeSandboxPatchRequest
+    NodeSandboxQueryRequest
+    NodeSandboxQueryResponse
+    NodeTakeRequest
+    NodeTakeResponse
+    NodeToolkitBuild
+    NodeUpdateEnvironmentRequest
+    NodeUpdateNetworkPolicyRequest
+    NodeWarmKillRequest
+    NodeWarmKillResponse
+    NodeWarmListRequest
+    NodeWarmListResponse
+    NodeWatchBatch
+    ObjectReachAnswer
+    ObjectReachQuery
+    OperationChanges
+    OperationCreateRequest
+    OperationEventBatch
+    OperationFailureRequest
+    OperationLease
+    OperationLeaseRequest
+    OperationQuery
+    OperationUpdateRequest
+    OriginCopiesAnswer
+    OriginCopiesRequest
+    PushedToolkits
+    RangeDiscoveryRequest
+    RangeDiscoveryResponse
+    ReapLease
+    ReapLeaseClaim
+    ReplicaCommitAnswer
+    ReplicaReleaseAnswer
+    SandboxAnchorSnapshot
+    SandboxDiagnostics
+    SandboxSentryDumps
+    SandboxSentryDumpsRequest
+    SandboxUsage
+    StoreArchiveAbandon
+    StoreArchiveCommit
+    StoreDistributedTemplates
+    StoreHandoffCommit
+    StoreReplicaCommit
+    StoreReplicaRelease
+    StoreTemplateDistribution
+    StoreTemplatePage
+    StoreTemplateProofs
+    StoreTemplateRegistration
+    StoreTemplateStartupRecord
+    StoreToolkitCatalog
+    StoreWarmFailureRecord
+    StoreWarmProfileSet
+    TemplateCatalogChanges
+    TemplateCatalogPage
+    TemplateTargetAck
+    TemplateTargetPush
+    TenantPolicySnapshot
+    TenantRecord
+    TenantRegistration
+    ToolkitFailRequest
+    ToolkitHosts
+    ToolkitPushRequest
+    ToolkitReadyRequest
+    ToolsReleaseStage
+    ToolsReleases
+    WarmCreateRequest
+    WarmCreated
+    WarmResolution
+    WarmResolveRequest
+    WarmStockKillRequest
+    WarmStockKilled
+    WarmStockList
+    WarmStockListRequest
 }
 
 /// Decodes `body` as the model `name` with serde alone, without the schema check.
@@ -76,7 +252,7 @@ fn decode_model_only(name: &str, body: Value) -> Result<(), serde_json::Error> {
 
 #[test]
 fn every_valid_body_decodes_and_encodes_back_unchanged() {
-    for item in read("node-control/bodies.valid.json") {
+    for item in valid() {
         let checked = validate::validate(&item.model, &item.body)
             .unwrap_or_else(|| panic!("{}: the document has no schema {}", item.name, item.model));
         assert_eq!(checked, Ok(()), "{}", item.name);
@@ -139,6 +315,7 @@ fn every_vector_type_is_a_schema_of_the_document() {
     for file in [
         "node-control/bodies.valid.json",
         "node-control/bodies.invalid.json",
+        "node-control/whole-bodies.valid.json",
     ] {
         for item in read(file) {
             assert!(
@@ -148,4 +325,66 @@ fn every_vector_type_is_a_schema_of_the_document() {
             );
         }
     }
+}
+
+/// The tests that read the vectors, by directory: each names its files, or their first words.
+const READERS: [(&str, &[&str]); 16] = [
+    (
+        "artifacts",
+        &[
+            "common/artifact-format/tests/vectors.rs",
+            "runtime/layer-codec/tests/vectors.rs",
+        ],
+    ),
+    ("disk", &["runtime/cow/tests/vectors.rs"]),
+    ("errors", &["common/error/tests/vectors.rs"]),
+    ("fact-plane", &["common/fact-wire/tests/vectors.rs"]),
+    ("forwarded-metadata", &["common/ticket/tests/vectors.rs"]),
+    ("guest-wire", &["common/guest-wire/tests/vectors.rs"]),
+    ("identity", &["common/identity/tests/vectors.rs"]),
+    ("memory", &["runtime/cow/tests/vectors.rs"]),
+    (
+        "network-policy",
+        &["common/network-policy/tests/vectors.rs"],
+    ),
+    ("node", &["vmm/ir/tests/vectors.rs"]),
+    ("node-channels", &["runtime/node-channel/tests/vectors.rs"]),
+    ("node-control", &["common/internal-api/tests/vectors.rs"]),
+    ("peer-transport", &["tools/codegen/src/protobuf_vectors.rs"]),
+    ("placement", &["common/placement-wire/tests/vectors.rs"]),
+    ("tickets", &["common/ticket/tests/vectors.rs"]),
+    ("vmm", &["runtime/cow/tests/vectors.rs"]),
+];
+
+/// A recorded message that no test reads pins nothing.
+#[test]
+fn every_vector_file_is_read_by_a_test() {
+    let crates = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut directories = Vec::new();
+    for entry in std::fs::read_dir(vectors()).unwrap() {
+        let path = entry.unwrap().path();
+        if !path.is_dir() {
+            continue;
+        }
+        let directory = path.file_name().unwrap().to_str().unwrap().to_owned();
+        let (_, readers) = READERS
+            .iter()
+            .find(|(name, _)| *name == directory)
+            .unwrap_or_else(|| panic!("no test reads the vectors of {directory}"));
+        let sources: Vec<String> = readers
+            .iter()
+            .map(|reader| std::fs::read_to_string(crates.join(reader)).unwrap())
+            .collect();
+        for file in std::fs::read_dir(&path).unwrap() {
+            let file = file.unwrap().file_name().into_string().unwrap();
+            // A reader names a file whole, or the thing it holds and adds how it is wrong.
+            let thing = file.split('.').next().unwrap();
+            assert!(
+                sources.iter().any(|source| source.contains(thing)),
+                "no test reads {directory}/{file}"
+            );
+        }
+        directories.push(directory);
+    }
+    assert_eq!(directories.len(), READERS.len(), "{directories:?}");
 }

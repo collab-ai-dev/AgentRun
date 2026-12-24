@@ -1955,7 +1955,7 @@ components:
       required: [sandbox_id, ticket, expires_at_ms]
       properties:
         sandbox_id: {$ref: "#/components/schemas/SandboxId"}
-        ticket: {type: string}
+        ticket: {type: string, x-agentrun-secret: true}
         expires_at_ms: {type: integer, format: int64, minimum: 0}
     CreateSandboxRequest:
       type: object
@@ -1978,7 +1978,7 @@ components:
           $ref: "#/components/schemas/SandboxClass"
           description: "Absent: the tenant's default class. Above the tenant's highest class the create is refused, never lowered."
         limits: {$ref: "#/components/schemas/LimitsRequest"}
-        env: {$ref: "#/components/schemas/Env", description: "With warm stock, only with `restart_application: true`."}
+        env: {$ref: "#/components/schemas/Env", description: "With warm stock, only with `restart_application: true`.", x-agentrun-secret: true}
         timeout_secs:
           type: integer
           format: int64
@@ -2334,7 +2334,7 @@ components:
       type: object
       required: [ticket, expires_at_ms, url]
       properties:
-        ticket: {type: string}
+        ticket: {type: string, x-agentrun-secret: true}
         expires_at_ms: {type: integer, format: int64, minimum: 0}
         url: {type: string, format: uri}
     IngressTicketRequest:
@@ -2350,7 +2350,7 @@ components:
       properties:
         sandbox_id: {$ref: "#/components/schemas/SandboxId"}
         port: {type: integer, format: int32, minimum: 1, maximum: 65535}
-        ticket: {type: string}
+        ticket: {type: string, x-agentrun-secret: true}
         expires_at_ms: {type: integer, format: int64, minimum: 0}
     PortTicketRequest:
       type: object
@@ -2491,7 +2491,7 @@ components:
         mode: {type: integer, format: int64, minimum: 0, maximum: 4095}
         access: {$ref: "#/components/schemas/MountAccess"}
         subpath: {type: string, minLength: 1, maxLength: 512}
-        secret_ref: {type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"}
+        secret_ref: {type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", x-agentrun-secret: false}
     MountSourceKind: {type: string, enum: [host_directory, external_socket, ephemeral, in_band, provider]}
     NetworkBindingPhase: {type: string, enum: [preparing, transferring, applied, closing, closed]}
     NetworkBindingStatus:
@@ -2939,7 +2939,7 @@ components:
           description: The checkpoint it resumes from, while paused.
         survives_node_failure: {type: boolean, description: Whether a replica or an archive protects it.}
         served_from: {$ref: "#/components/schemas/ServedFrom", description: "On a create's answer: how the create was served."}
-        connect_ticket: {type: string, description: "On a create's and a take's answer: the first connect ticket."}
+        connect_ticket: {type: string, description: "On a create's and a take's answer: the first connect ticket.", x-agentrun-secret: true}
         ticket_expires_at:
           type: integer
           format: int64
@@ -3535,6 +3535,7 @@ components:
           items: {type: string, minLength: 1, maxLength: 4096}
         env:
           type: object
+          x-agentrun-secret: true
           maxProperties: 128
           additionalProperties: {type: string, maxLength: 32768}
         cwd:
@@ -3699,8 +3700,8 @@ components:
         endpoint: {type: string, minLength: 8, maxLength: 1024}
         region: {type: string, minLength: 1, maxLength: 64}
         access_key_id: {type: string, minLength: 1, maxLength: 256}
-        secret_access_key: {type: string, minLength: 1, maxLength: 1024}
-        session_token: {type: string, minLength: 1, maxLength: 4096}
+        secret_access_key: {type: string, minLength: 1, maxLength: 1024, x-agentrun-secret: true}
+        session_token: {type: string, minLength: 1, maxLength: 4096, x-agentrun-secret: true}
     ToolkitState: {type: string, enum: [building, ready, failed]}
     ToolsReleaseName: {type: string, pattern: "^[a-z0-9][a-z0-9._-]{0,63}$"}
     UpdateEnvironmentRequest:
@@ -3712,7 +3713,7 @@ components:
         expected_epoch: {type: string, pattern: "^[0-9a-f]{32}$"}
         expected_revision: {type: integer, format: int64, minimum: 0}
         mode: {$ref: "#/components/schemas/EnvironmentUpdateMode"}
-        env: {$ref: "#/components/schemas/Env", description: "An empty string is a value, not a deletion."}
+        env: {$ref: "#/components/schemas/Env", description: "An empty string is a value, not a deletion.", x-agentrun-secret: true}
         remove:
           type: array
           maxItems: 128
