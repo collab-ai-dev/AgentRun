@@ -2404,14 +2404,21 @@ async fn a_slow_start_holds_no_other_question_of_the_channel() {
     node.host.inject(FakeFault::GuestSilent);
     let slow = operation();
     let mut request = try_create(&node, &slow, &replica);
-    request.budget_ms = 3_000;
-    let started = std::time::Instant::now();
+    // Its guest is silent until this test lets it speak, however long the rest takes.
+    request.budget_ms = 60_000;
     accepted(&create(&node, request).await);
-    let reply = query(&node, &slow).await.unwrap();
-    assert!(matches!(
-        reply.outcome,
-        Some(wire::create_reply::Outcome::Creating(_))
-    ));
+    let guest = loop {
+        if let [guest] = node.host.live()[..] {
+            break guest;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    };
+    let is_creating = async || {
+        let reply = query(&node, &slow).await.unwrap();
+        let outcome = reply.outcome;
+        matches!(outcome, Some(wire::create_reply::Outcome::Creating(_)))
+    };
+    assert!(is_creating().await);
     let waiting = operation();
     channel
         .send(wire::scheduler_frame::Payload::EnqueueTicket(ticket(
@@ -2430,7 +2437,14 @@ async fn a_slow_start_holds_no_other_question_of_the_channel() {
             break;
         }
     }
-    assert!(started.elapsed() < Duration::from_secs(2), "it held them");
+    assert!(is_creating().await);
+    node.host.set_silent(guest, false);
+    loop {
+        if let wire::node_frame::Payload::CreateSettled(settled) = channel.event().await {
+            assert_eq!(settled.operation_id, slow.to_string());
+            break;
+        }
+    }
 }
 
 /// How long the answers to 1,000 creates at once take, with few sandboxes on the node and with
