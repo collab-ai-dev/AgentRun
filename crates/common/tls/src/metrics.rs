@@ -40,6 +40,9 @@ pub struct TlsMetrics {
     pub handshakes_total: Counter<HandshakeResult, { HandshakeResult::CARDINALITY }>,
     /// Connections of the process's listeners whose handshake has not ended.
     pub waiting: Gauge,
+    /// Connections of the process's clients that reached the most a connection may live and are
+    /// given to no new request.
+    pub retired_total: Counter,
     /// Tries to take the identity's files again, by how they ended.
     pub renewals_total: Counter<RenewalResult, { RenewalResult::CARDINALITY }>,
     /// The end of the certificate in use, in Unix seconds; the soonest one of a process with more

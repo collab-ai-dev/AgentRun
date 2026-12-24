@@ -26,6 +26,8 @@ mod steps;
 const NOW: i64 = 1_800_000_000;
 const MANY: usize = 16_384;
 const FITTING: usize = 1_024;
+/// The places of the verifier's table: as many tokens fill it.
+const PLACES: usize = 4_096;
 
 /// The flags.
 #[derive(Debug, Parser)]
@@ -69,7 +71,7 @@ fn main() -> ExitCode {
             };
             let table = matches!(case, "remembered" | "one" | "forgotten");
             if table {
-                for token in set {
+                for token in set.iter().take(PLACES) {
                     let _ = verifier.verify(token, NOW);
                 }
             }
@@ -90,11 +92,5 @@ fn main() -> ExitCode {
             )
         },
     );
-    match record::print("ticket-verify", &cells) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("agentrun-bench-ticket-verify: {error}");
-            ExitCode::FAILURE
-        }
-    }
+    steps::finish("ticket-verify", &flags.cells, &cells)
 }

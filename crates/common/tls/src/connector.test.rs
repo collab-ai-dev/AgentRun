@@ -10,6 +10,7 @@ fn the_standard_bounds_hold() {
     assert_eq!(settings.connect_timeout, Duration::from_secs(1));
     assert_eq!(settings.idle_per_peer, 32);
     assert_eq!(settings.idle_timeout, Duration::from_secs(600));
+    assert_eq!(settings.max_age, Duration::from_secs(3_600));
     assert_eq!(settings.ping_interval, Duration::from_secs(20));
     assert_eq!(settings.ping_timeout, Duration::from_secs(10));
 }

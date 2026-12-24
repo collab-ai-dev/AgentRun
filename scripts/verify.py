@@ -1700,6 +1700,22 @@ def gate_deployment_configurations():
     print(f"  {passed} deployment configuration tests passed")
 
 
+# The most times longer a check of a remembered ticket may take beside 63 others than alone, once the
+# processors are shared out. Checks that wait for one another take as many times longer as the host
+# has processors, and a hosted runner has four.
+MOST_DISTURBANCE = "2.5"
+
+
+def gate_thread_scaling():
+    """Threads that check tickets do not wait for one another. The build does not matter to the ratio:
+    it is the one the tests left."""
+    cmd = ["cargo", "run", "--locked", "--quiet", "-p", "agentrun-bench", "--bin", "agentrun-bench-ticket-verify"]
+    cases = ["--cases", "remembered,one,forgotten", "--threads", "1,64", "--cell-ms", "300", "--rounds", "5"]
+    out = run([*cmd, "--", *cases, "--most-disturbance", MOST_DISTURBANCE], capture=True)
+    for case in json.loads(out[out.index("{") : out.rindex("}") + 1])["cells"]:
+        print(f"  {case['case']}, {case['threads']} threads: {min(case['ns']):,.0f} ns")
+
+
 # The operator documentation: the area of the design that says how an operator runs AgentRun.
 OPERATOR_DOCS = os.path.join(ROOT, "do" + "cs", "operations")
 BINARY_NAME = re.compile(r"agentrun(?:d|-[a-z0-9]+(?:-[a-z0-9]+)*)?")
@@ -1862,6 +1878,7 @@ GATES = [
     ("formats-differential", gate_formats_differential),
     ("persistence-boundaries", gate_persistence_boundaries),
     ("deployment-configurations", gate_deployment_configurations),
+    ("thread-scaling", gate_thread_scaling),
     ("doc-commands", gate_doc_commands),
     ("cargo-deny", gate_cargo_deny),
 ]

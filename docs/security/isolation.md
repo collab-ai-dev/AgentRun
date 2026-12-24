@@ -140,7 +140,8 @@ identity, and `http://` to an address that is not loopback is refused at the sta
 
 Every connection is TLS 1.3; a peer's certificate must chain to the CA, and the bearer token, ticket or metadata still names its role. **No request waits for a handshake**:
 clients keep HTTP/2 connections, ping them idle every 20 s, close them after 600 s unused (an API server its connections to nodes and stores after 3,600 s), and
-resume sessions from tickets. When a node answers an API server's fact stream, the server opens its kept connection to the node's control API at once
+resume sessions from tickets. A connection holds what its peer showed at its handshake, so it takes no new request once it is an hour old, give or take a tenth: a
+certificate and an authority that were replaced end with it, but for a stream that stays open. One request an hour to a peer waits for a resumed handshake. When a node answers an API server's fact stream, the server opens its kept connection to the node's control API at once
 (a `GET /livez`, 2 s at most, 32 at a time), so the first pause, kill or restore it sends waits for no handshake. Peer reads use raw Ed25519 keys instead of
 certificates ([contracts/peer-transport.md](../contracts/peer-transport.md)).
 

@@ -231,7 +231,7 @@ version that is not `active` answers `409 lifecycle_conflict`.
 waits for a read that began after it, so a toolkit another replica made a moment ago is found; such reads are at least 250 ms apart and
 one serves everybody who waits. The answer of a write this replica makes stands beside the list until a list of that revision is read.
 
-Every internal hop is mutual TLS 1.3 on kept HTTP/2 connections (pinged every 20 s idle, closed after 3,600 s unused, a node's opened as soon as its fact stream answers, resumed from a session ticket), so no
+Every internal hop is mutual TLS 1.3 on kept HTTP/2 connections (pinged every 20 s idle, closed after 3,600 s unused, given no new request after about an hour, a node's opened as soon as its fact stream answers, resumed from a session ticket), so no
 request waits for a handshake ([security/isolation.md](../security/isolation.md#transport-between-processes)). Measured (M-69, shared host): p50 with one request in flight 43 us
 on a kept mutual-TLS connection (about 18 us above cleartext), 325 us with a resumed handshake each request and 660 to 744 us with
 a full one; at 16 in flight one HTTP/2 connection carried 33,000 to 55,000 requests a second against 5,300 to 5,600 with full handshakes.

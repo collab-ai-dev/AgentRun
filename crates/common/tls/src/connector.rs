@@ -23,6 +23,7 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use tower::Service;
 
+use crate::age::{Ages, Timer};
 use crate::error::{
     ConnectSnafu, Error, HandshakeSnafu, InvalidOriginSnafu, NotHttpsSnafu, PeerNameSnafu,
     ServerNameSnafu, TimedOutSnafu,
@@ -46,6 +47,9 @@ pub struct ConnectorSettings {
     pub idle_per_peer: usize,
     /// A connection unused this long is closed.
     pub idle_timeout: Duration,
+    /// A connection this old, give or take a tenth, is given to no new request; what it carries
+    /// goes on. A certificate and an authority that are no longer in use end with it.
+    pub max_age: Duration,
     /// Every connection, idle ones too, is pinged this often.
     pub ping_interval: Duration,
     /// A ping unanswered this long closes its connection.
@@ -63,6 +67,7 @@ impl Default for ConnectorSettings {
             dial_timeout: Duration::from_secs(10),
             idle_per_peer: 32,
             idle_timeout: Duration::from_secs(600),
+            max_age: Duration::from_secs(3_600),
             ping_interval: Duration::from_secs(20),
             ping_timeout: Duration::from_secs(10),
             shared: false,
@@ -78,6 +83,7 @@ pub struct HopConnector {
     identity: HopIdentity,
     settings: ConnectorSettings,
     guard: Option<Arc<dyn PeerGuard>>,
+    ages: Option<Arc<Ages>>,
 }
 
 impl HopConnector {
@@ -87,6 +93,7 @@ impl HopConnector {
             identity,
             settings,
             guard: None,
+            ages: None,
         }
     }
 
@@ -171,7 +178,14 @@ impl HopConnector {
                 PeerNameSnafu { host, port, name }
             );
         }
-        Ok(HopClientStream { inner: tls })
+        let timer = match (&self.ages, uri.authority()) {
+            (Some(ages), Some(peer)) => Some(ages.time(peer.clone())),
+            _ => None,
+        };
+        Ok(HopClientStream {
+            inner: tls,
+            _timer: timer,
+        })
     }
 }
 
@@ -202,6 +216,8 @@ impl Service<Uri> for HopConnector {
 /// A dialed TLS stream.
 pub struct HopClientStream {
     inner: TlsStream<TcpStream>,
+    /// A pooled connection's; it stops when the connection ends.
+    _timer: Option<Timer>,
 }
 
 impl HopClientStream {
@@ -272,12 +288,14 @@ impl AsyncWrite for HopClientStream {
 
 /// A pooled HTTP/2 client of internal hops over mutual TLS: it keeps up to 32 idle connections
 /// to a peer, pings every connection (idle ones too) every 20 s with a 10 s timeout, closes one
-/// unused for 600 s, and resumes sessions from tickets. Requests to one peer share its
-/// connections, so no request waits for a handshake once a connection exists.
+/// unused for 600 s, gives one older than an hour to no new request, and resumes sessions from
+/// tickets. Requests to one peer share its connections, so no request waits for a handshake once a
+/// connection exists.
 ///
 /// Clones share the pool. `B` is the request body.
 pub struct PooledConnector<B> {
     client: Client<HopConnector, B>,
+    ages: Arc<Ages>,
     settings: ConnectorSettings,
 }
 
@@ -307,6 +325,9 @@ where
                 .http2_max_header_list_size(HOP_HEAD_BYTES)
                 .http2_max_send_buf_size(SEND_BUFFER);
         }
+        let ages = Ages::new(settings.max_age);
+        let mut connector = HopConnector::new(identity, settings).guarded(guard);
+        connector.ages = Some(Arc::clone(&ages));
         let client = client
             .timer(TokioTimer::new())
             .pool_timer(TokioTimer::new())
@@ -316,12 +337,17 @@ where
             .http2_keep_alive_interval(settings.ping_interval)
             .http2_keep_alive_timeout(settings.ping_timeout)
             .http2_keep_alive_while_idle(true)
-            .build(HopConnector::new(identity, settings).guarded(guard));
-        Self { client, settings }
+            .build(connector);
+        Self {
+            client,
+            ages,
+            settings,
+        }
     }
 
     /// Sends `request`, whose URI is `https://<peer>/<path>`.
-    pub fn request(&self, request: Request<B>) -> ResponseFuture {
+    pub fn request(&self, mut request: Request<B>) -> ResponseFuture {
+        self.ages.watch(&mut request);
         self.client.request(request)
     }
 
@@ -340,6 +366,7 @@ impl<B> Clone for PooledConnector<B> {
     fn clone(&self) -> Self {
         Self {
             client: self.client.clone(),
+            ages: Arc::clone(&self.ages),
             settings: self.settings,
         }
     }

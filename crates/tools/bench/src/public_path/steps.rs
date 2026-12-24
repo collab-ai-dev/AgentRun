@@ -1,5 +1,6 @@
 //! Threads that repeat one step for a time, by case and number of threads.
 
+use std::process::ExitCode;
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -7,6 +8,8 @@ use std::time::{Duration, Instant};
 use agentrun_bench::stats::Summary;
 use clap::Args;
 use serde::Serialize;
+
+use crate::record;
 
 /// Steps between two looks at the clock's flag.
 const BATCH: u64 = 64;
@@ -24,6 +27,13 @@ pub struct Cells {
     /// load meets each cell alike.
     #[arg(long, default_value_t = 3)]
     pub rounds: usize,
+    /// The cases to run, by name; all without it.
+    #[arg(long, value_delimiter = ',')]
+    pub cases: Vec<String>,
+    /// The most times longer a step may take with the most threads than with the fewest, once the
+    /// host's processors are shared out: above it the bench fails.
+    #[arg(long)]
+    pub most_disturbance: Option<f64>,
 }
 
 /// One cell: a case at a number of threads.
@@ -93,6 +103,7 @@ pub fn cells(
 ) -> Vec<Cell> {
     let mut cells: Vec<Cell> = cases
         .iter()
+        .filter(|case| args.cases.is_empty() || args.cases.iter().any(|named| named == *case))
         .flat_map(|case| {
             args.threads.iter().map(|threads| Cell {
                 case,
@@ -113,3 +124,56 @@ pub fn cells(
     }
     cells
 }
+
+/// How many times longer a step takes with the most threads than with the fewest, by case, beyond
+/// what sharing the host's processors explains. It is 1 where the threads do not disturb each
+/// other, and the number of processors where every step waits for the one before it. The best round
+/// counts: another program on the host only adds time.
+fn disturbance(cells: &[Cell], processors: usize) -> Vec<(&'static str, f64)> {
+    let best = |cell: &Cell| {
+        let shared = cell.threads.max(1) as f64 / cell.threads.clamp(1, processors.max(1)) as f64;
+        cell.ns.iter().copied().fold(f64::INFINITY, f64::min) / shared
+    };
+    let mut cases: Vec<&'static str> = cells.iter().map(|cell| cell.case).collect();
+    cases.dedup();
+    cases
+        .into_iter()
+        .filter_map(|case| {
+            let of = || cells.iter().filter(|cell| cell.case == case);
+            let few = of().min_by_key(|cell| cell.threads)?;
+            let many = of().max_by_key(|cell| cell.threads)?;
+            Some((case, best(many) / best(few)))
+        })
+        .collect()
+}
+
+/// Prints the record of `bench`. With a limit, it fails when the threads of a case disturb each
+/// other more.
+pub fn finish(bench: &'static str, args: &Cells, cells: &[Cell]) -> ExitCode {
+    if let Err(error) = record::print(bench, cells) {
+        eprintln!("agentrun-bench-{bench}: {error}");
+        return ExitCode::FAILURE;
+    }
+    let Some(most) = args.most_disturbance else {
+        return ExitCode::SUCCESS;
+    };
+    let processors = std::thread::available_parallelism().map_or(1, usize::from);
+    let judged = disturbance(cells, processors);
+    // A misspelt case judges nothing.
+    let mut code = match judged.len() {
+        0 => ExitCode::FAILURE,
+        _ => ExitCode::SUCCESS,
+    };
+    for (case, times) in judged {
+        eprintln!("agentrun-bench-{bench}: {case}: {times:.2} times, {most} allowed");
+        // A case that never ran has no number, and is no pass.
+        if !times.le(&most) {
+            code = ExitCode::FAILURE;
+        }
+    }
+    code
+}
+
+#[cfg(test)]
+#[path = "steps.test.rs"]
+mod tests;

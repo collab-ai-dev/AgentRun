@@ -212,6 +212,77 @@ async fn mutual_tls_carries_http2_over_one_kept_connection() {
     assert!(by_address.contains("certificate=true"));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_connection_gets_no_new_request_and_keeps_those_it_has() {
+    let pki = Pki::new("cell ca");
+    let node = pki.identity("node");
+    let listener = HopListener::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        ListenerSettings::new(ListenerMode::Tls, PeerCertificates::Required),
+        Some(node.clone()),
+    )
+    .await
+    .unwrap();
+    let port = listener.local_addr().port();
+    // Each connection numbers itself; `/held` answers when it is let go.
+    let release = Arc::new(tokio::sync::Notify::new());
+    let held = Arc::clone(&release);
+    tokio::spawn(async move {
+        let mut listener = listener;
+        let mut number = 0;
+        while let Some(connection) = listener.accept().await {
+            number += 1;
+            let held = Arc::clone(&held);
+            tokio::spawn(async move {
+                let service = service_fn(move |request: Request<Incoming>| {
+                    let held = Arc::clone(&held);
+                    async move {
+                        if request.uri().path() == "/held" {
+                            held.notified().await;
+                        }
+                        let text = Bytes::from(number.to_string());
+                        Ok::<_, Infallible>(http::Response::new(Full::new(text)))
+                    }
+                });
+                let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(connection.stream), service)
+                    .await;
+            });
+        }
+    });
+    let pool = PooledConnector::new(
+        pki.identity("api-server"),
+        ConnectorSettings {
+            max_age: Duration::from_secs(1),
+            ..ConnectorSettings::default()
+        },
+    );
+    let ask = |path: &str| get_owned(&pool, format!("https://localhost:{port}{path}"));
+    assert_eq!(ask("/x").await, "1");
+    let open = tokio::spawn(ask("/held"));
+    assert_eq!(ask("/x").await, "1");
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    // The request that finds the connection old still goes out on it and waits for no handshake.
+    assert_eq!(ask("/x").await, "1");
+    tokio::time::timeout(PATIENCE, async {
+        while ask("/x").await != "2" {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    release.notify_one();
+    assert_eq!(open.await.unwrap(), "1");
+}
+
+fn get_owned(
+    pool: &PooledConnector<Full<Bytes>>,
+    uri: String,
+) -> impl Future<Output = String> + Send + 'static {
+    let pool = pool.clone();
+    async move { get(&pool, uri).await.unwrap() }
+}
+
 /// Asks each peer for one name, at the addresses of a rule.
 #[derive(Debug)]
 struct Asks {

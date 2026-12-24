@@ -299,6 +299,7 @@ Each process with a certificate ([security/keys-and-credentials.md](../security/
 | `agentrun_tls_certificate_not_after_timestamp_seconds` | The end of the certificate in use, in Unix seconds, the soonest where a process has more than one; 0 for none. After it no peer accepts the process: alert at a quarter of the certificate's life |
 | `agentrun_tls_handshakes_total{result}` (`full`, `resumed`, `failed`, `hello_timeout`, `timeout`, `crowded`) | Connections of the process's listeners that ended their handshake or did not. `hello_timeout` sent no first message in time; `crowded` were too many of one address |
 | `agentrun_tls_waiting` | Connections accepted whose handshake has not ended |
+| `agentrun_tls_retired_total` | Connections of the process's clients that reached their hour and take no new request |
 | `agentrun_tls_renewals_total{result}` (`renewed`, `unchanged`, `refused`) | Reads of the certificate's files after a change or a `SIGHUP`. `refused` left the old certificate in use, and a log line says why |
 
 ## Memory

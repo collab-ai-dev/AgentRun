@@ -174,11 +174,5 @@ fn main() -> ExitCode {
         eprintln!("agentrun-bench-owner-lookup: an API server was asked during a cell");
         return ExitCode::FAILURE;
     }
-    match record::print("owner-lookup", &cells) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("agentrun-bench-owner-lookup: {error}");
-            ExitCode::FAILURE
-        }
-    }
+    steps::finish("owner-lookup", &flags.cells, &cells)
 }

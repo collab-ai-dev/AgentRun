@@ -77,11 +77,5 @@ fn main() -> ExitCode {
             })
         },
     );
-    match record::print("admission", &cells) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("agentrun-bench-admission: {error}");
-            ExitCode::FAILURE
-        }
-    }
+    steps::finish("admission", &flags.cells, &cells)
 }
