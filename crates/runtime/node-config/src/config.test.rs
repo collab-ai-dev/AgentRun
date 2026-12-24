@@ -542,6 +542,23 @@ fn a_class_section_without_an_age_keeps_its_class_age() {
 }
 
 #[test]
+fn a_class_s_rate_fits_its_bucket_for_the_largest_sandbox() {
+    let mut c = standalone();
+    c.classes.best_effort.limits.disk_mib_per_sec = Some(1 << 40);
+    c.classes.latency_sensitive.limits.egress_packets_per_sec = Some(u64::MAX / 30);
+    assert_eq!(
+        violations(&c),
+        [
+            "classes.latency_sensitive.limits.egress_packets_per_sec",
+            "classes.best_effort.limits.disk_mib_per_sec",
+        ]
+    );
+    c.classes.best_effort.limits.disk_mib_per_sec = Some(10_000);
+    c.classes.latency_sensitive.limits.egress_packets_per_sec = Some(10_000_000);
+    assert!(violations(&c).is_empty());
+}
+
+#[test]
 fn a_reclaim_age_is_a_millisecond_to_a_day() {
     let mut c = standalone();
     c.classes.best_effort.reclaim_min_age_ms = 0;

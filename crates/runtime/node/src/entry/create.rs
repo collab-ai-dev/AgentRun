@@ -2169,23 +2169,26 @@ pub(crate) fn capped_limits(
             .map(Some)
             .map_err(|error| format!("limits.{what}: {error}"))
     };
+    let cap = |per_vcpu: Option<u64>, unit: u64| {
+        per_vcpu
+            .map(|rate| {
+                rate.checked_mul(unit)
+                    .and_then(|rate| rate.checked_mul(per))
+            })
+            .map(|cap| cap.ok_or_else(|| format!("the class's rates overflow at {vcpus} vCPUs")))
+            .transpose()
+    };
     let disk = rate(
         "disk",
         asked.disk(),
-        ceiling
-            .disk_mib_per_sec
-            .map(|mib| mib.saturating_mul(MIB).saturating_mul(per)),
-        ceiling.disk_iops.map(|iops| iops.saturating_mul(per)),
+        cap(ceiling.disk_mib_per_sec, MIB)?,
+        cap(ceiling.disk_iops, 1)?,
     )?;
     let egress = rate(
         "egress",
         asked.egress(),
-        ceiling
-            .egress_mbit_per_sec
-            .map(|mbit| mbit.saturating_mul(MBIT).saturating_mul(per)),
-        ceiling
-            .egress_packets_per_sec
-            .map(|packets| packets.saturating_mul(per)),
+        cap(ceiling.egress_mbit_per_sec, MBIT)?,
+        cap(ceiling.egress_packets_per_sec, 1)?,
     )?;
     Ok(SandboxLimits::new(disk, egress))
 }

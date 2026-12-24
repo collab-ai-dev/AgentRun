@@ -495,6 +495,13 @@ fn a_ceiling_fills_only_the_rates_a_create_leaves_out() {
     let eleven = agentrun_domain::SandboxLimits::new(Some(rate(Some(11 << 20), None, 30)), None);
     assert!(super::capped_limits(&ceiling, 1, &eleven).is_err());
     assert!(super::capped_limits(&ceiling, 2, &eleven).is_ok());
+    // A product past 64 bits is an error, never "no limit".
+    let huge = agentrun_node_config::ClassLimits {
+        disk_iops: Some(u64::MAX / 2),
+        ..ceiling
+    };
+    let none = agentrun_domain::SandboxLimits::UNLIMITED;
+    assert!(super::capped_limits(&huge, 4, &none).is_err());
 }
 
 #[test]

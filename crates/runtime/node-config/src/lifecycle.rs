@@ -206,6 +206,9 @@ pub struct ClassLimits {
     pub burst_secs: u32,
 }
 
+/// The vCPUs a class's rates are checked for: no sandbox has more.
+const CLASS_VCPUS_MAX: u64 = 1_024;
+
 impl Default for ClassLimits {
     fn default() -> Self {
         ClassLimits::DEFAULT
@@ -252,14 +255,25 @@ impl ClassesSettings {
                 RECLAIM_MIN_AGE_MAX_MS,
             );
             let limits = &class.limits;
-            for (rate, value) in [
-                ("disk_mib_per_sec", limits.disk_mib_per_sec),
-                ("disk_iops", limits.disk_iops),
-                ("egress_mbit_per_sec", limits.egress_mbit_per_sec),
-                ("egress_packets_per_sec", limits.egress_packets_per_sec),
+            for (rate, value, unit) in [
+                ("disk_mib_per_sec", limits.disk_mib_per_sec, 1 << 20),
+                ("disk_iops", limits.disk_iops, 1),
+                ("egress_mbit_per_sec", limits.egress_mbit_per_sec, 125_000),
+                ("egress_packets_per_sec", limits.egress_packets_per_sec, 1),
             ] {
-                if value == Some(0) {
+                let Some(value) = value else { continue };
+                if value == 0 {
                     check.fail(format!("classes.{name}.limits.{rate}"), "at least 1");
+                }
+                // Saturated it would read as no limit.
+                let bucket = [unit, u64::from(limits.burst_secs), CLASS_VCPUS_MAX]
+                    .iter()
+                    .try_fold(value, |bucket, by| bucket.checked_mul(*by));
+                if bucket.is_none() {
+                    check.fail(
+                        format!("classes.{name}.limits.{rate}"),
+                        "a rate whose burst fits 64 bits for 1,024 vCPUs",
+                    );
                 }
             }
             check.range(
