@@ -47,6 +47,19 @@ fn an_identity_serves_and_dials_tls_1_3_with_its_alpn() {
 }
 
 #[test]
+fn a_file_that_is_not_there_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = files(dir.path());
+    let pki = Pki::new("test ca");
+    for missing in [&files.certificate, &files.key, &files.ca] {
+        install(&pki, "node", &files);
+        std::fs::remove_file(missing).unwrap();
+        let error = HopIdentity::load(&files).unwrap_err().to_string();
+        assert!(error.contains(missing.to_str().unwrap()), "{error}");
+    }
+}
+
+#[test]
 fn an_identity_loads_from_its_files_and_reloads_whole() {
     let dir = tempfile::tempdir().unwrap();
     let files = files(dir.path());

@@ -62,6 +62,28 @@ async fn is_closed(stream: &mut TcpStream) -> bool {
     timeout(Duration::from_millis(1), reading).await.is_ok()
 }
 
+/// A permissive mode stands beside this one: a wrong branch would open every internal port.
+#[tokio::test]
+async fn a_listener_that_requires_tls_gives_cleartext_no_answer() {
+    let pki = Pki::new("test ca");
+    for peers in [PeerCertificates::Required, PeerCertificates::WherePresented] {
+        let settings = ListenerSettings::new(ListenerMode::Tls, peers);
+        let mut listener = listen(settings, pki.identity("server")).await;
+        let mut stream = TcpStream::connect(listener.local_addr()).await.unwrap();
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nhost: node\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        let reading = stream.read_to_end(&mut answer);
+        let _ = timeout(Duration::from_secs(5), reading).await.unwrap();
+        // At most the alert of a TLS server, and no connection for the process to serve.
+        assert!(!answer.starts_with(b"HTTP"), "{answer:?}");
+        let accepted = timeout(Duration::from_millis(100), listener.accept()).await;
+        assert!(accepted.is_err());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn peers_that_send_nothing_or_half_a_message_keep_no_other_waiting() {
     let pki = Pki::new("test ca");
