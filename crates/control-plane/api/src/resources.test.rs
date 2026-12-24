@@ -57,6 +57,7 @@ fn registration(copies: Vec<public::ObjectCopy>) -> public::TemplateRegistration
         published: None,
         grants: None,
         tools_release: None,
+        runtime: None,
         virtual_size: None,
     }
 }

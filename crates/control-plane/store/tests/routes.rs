@@ -2196,7 +2196,7 @@ async fn tools_releases_are_staged_activated_and_retired() {
     assert_eq!(active["state"], "active");
     assert!(active["activated"].as_u64().unwrap() > 0);
     let all = h.get("/internal/v1/tools-releases", API).await;
-    assert_eq!(all.expect(200)["releases"].as_array().unwrap().len(), 1);
+    assert_eq!(all.expect(200)["releases"].as_array().unwrap().len(), 2);
     // A template registered now pins the active release.
     let t = tenant(&h, "acme").await;
     let mut reg = registration(&t, "base", &template_artifact(&t, 1), "o1");

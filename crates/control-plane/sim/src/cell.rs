@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use agentrun_cp_store::backend::{Access, Tx};
 use agentrun_cp_store::logic::{
     Limits, anchors, archives, artifacts, copies, network, nodes, notices, operations, templates,
-    tenants,
+    tenants, toolkits,
 };
 use agentrun_identity::{
     ArtifactId, ArtifactPurpose, CopyId, NodeTag, OperationId, SandboxId, TenantId, Uuid,
@@ -157,6 +157,18 @@ impl Cell {
             "updated_at": 0
         }))?;
         store.put_policy(&policy)?;
+        // Every registration pins the tools a guest of it boots: the release active from here.
+        let release = decode(json!({"images": [{
+            "system": "linux", "architecture": "x86_64", "flavor": "plain",
+            "digest": format!("sha256:{}", "70".repeat(32)), "size_bytes": 1024, "format": "tools-erofs",
+            "agent_wire": "1.0"
+        }]}))?;
+        store
+            .direct(Access::Write, &|tx| {
+                toolkits::stage(tx, "tools-1", &release)?;
+                toolkits::activate(tx, "tools-1").map(drop)
+            })
+            .map_err(config)?;
         let tags: Vec<String> = ["tagaaaaa", "tagbbbbb", "tagccccc"]
             .iter()
             .map(|t| (*t).to_owned())
@@ -776,7 +788,7 @@ fn registration(
 ) -> Result<StoreTemplateRegistration> {
     let layer = digest(&format!("layer-{id}"));
     decode(json!({
-        "runtime": {"system": "linux", "architecture": "x86_64"},
+        "runtime": {"platform": {"os": "linux", "architecture": "x86_64"}, "boot": {"kind": "linux_kernel"}},
         "artifact_id": id,
         "owner": owner,
         "name": name,

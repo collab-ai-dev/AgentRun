@@ -18,10 +18,11 @@ use serde::Deserialize;
 
 use super::{
     AccessRole as R, Answer, AppState, TEMPLATE_GENERATION_HEADER, TEMPLATE_MARK_HEADER,
-    TOOLKIT_REVISION_HEADER, admit, bad_request, decode, error, json, not_found, respond,
+    TOOLKIT_REVISION_HEADER, admit, bad_request, decode, error, json, marked, not_found, respond,
     respond_commit, respond_empty, respond_marked,
 };
 use crate::backend::{Access, Tx};
+use crate::error::{Refusal, StoreError, refusal};
 use crate::logic::{
     anchors, archives, artifacts, condemnations, copies, evacuations, handoffs, network, nodes,
     notices, operations, page, templates, tenants, tenures, toolkits,
@@ -1289,19 +1290,24 @@ async fn get_templates(
 
 async fn post_template(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     // The admin worker registers the version a publication made.
-    admit_or_return!(s, headers, &[A, W]);
+    let role = admit_or_return!(s, headers, &[A, W]);
     let request = decode_or_return!(models::StoreTemplateRegistration, body);
-    let (owner, name) = (request.owner.clone(), request.name.clone());
-    respond_marked(
-        &s,
-        TEMPLATE_MARK_HEADER,
-        move |tx| {
-            let r = templates::register(tx, &request)?;
-            Ok(Answer::created(r.record, r.created))
-        },
-        move |tx| templates::mark(tx, &owner, &name),
-    )
-    .await
+    if role != A && request.verified.is_some() {
+        let refused = "the API server alone states what a node verified";
+        return error(&refusal(Refusal::Forbidden, refused));
+    }
+    let register = move |tx: &mut dyn Tx| {
+        let r = templates::register(tx, &request)?;
+        let mark = templates::mark(tx, &request.owner, &request.name)?;
+        Ok((Answer::created(r.record, r.created), mark))
+    };
+    match s.store.call(Access::Write, register).await {
+        Err(StoreError::Unproven { objects, .. }) => json(
+            StatusCode::ACCEPTED,
+            &models::StoreTemplateProofs { objects },
+        ),
+        answer => marked(TEMPLATE_MARK_HEADER, answer),
+    }
 }
 
 async fn post_template_startup(

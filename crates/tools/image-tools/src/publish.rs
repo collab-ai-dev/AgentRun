@@ -59,6 +59,9 @@ pub struct Registration {
     pub copies: Vec<ObjectCopy>,
     /// The root disk's size in bytes.
     pub virtual_size: u64,
+    /// The runtime the template's disk chain document names, if it names one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<serde_json::Value>,
 }
 
 /// One image of the template: its manifest and its disk chain document.
@@ -111,6 +114,15 @@ fn manifest_json(image: &Image) -> Result<serde_json::Value> {
     serde_json::from_slice(image.manifest.bytes()).context(JsonSnafu {
         what: "a manifest".to_owned(),
     })
+}
+
+/// The runtime an image's document names, as the document writes it.
+fn runtime_json(image: &Image) -> Result<Option<serde_json::Value>> {
+    let document: serde_json::Value =
+        serde_json::from_slice(image.document.bytes()).context(JsonSnafu {
+            what: "a disk chain document".to_owned(),
+        })?;
+    Ok(document.pointer("/root/runtime").cloned())
 }
 
 /// Uploads the template's objects, bottom up and each before what names it, as new copies on
@@ -192,6 +204,7 @@ pub async fn publish(request: &PublishRequest) -> Result<Registration> {
         root,
         copies: copies.into_values().collect(),
         virtual_size: top.document.virtual_size,
+        runtime: runtime_json(top)?,
     })
 }
 

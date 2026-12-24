@@ -362,7 +362,6 @@ fn a_boot_of_a_held_template_holds_the_files_its_reference_pins() {
     let kernel = served(b"a retired kernel", &"b".repeat(32));
     let reference = |format: &str| -> agentrun_internal_api::models::RegisteredTemplateRef {
         serde_json::from_value(serde_json::json!({
-            "runtime": {},
             "artifact_id": "art1-t0a1b2c3-fedcba9876543210fedcba9876543210",
             "manifest_digest": format!("sha256:{}", "c".repeat(64)),
             "origin": ORIGIN,

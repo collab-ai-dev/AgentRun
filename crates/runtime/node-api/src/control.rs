@@ -142,6 +142,7 @@ impl ControlVerbs {
                 "/internal/v1/condemnations/{origin_id}/{condemnation_id}",
                 put(condemnation::<D>).delete(condemnation_forget::<D>),
             )
+            .route("/internal/v1/objects:verify", post(objects_verify::<D>))
             .route(
                 "/internal/v1/network-policies:prepare",
                 post(network_policies_prepare::<D>),
@@ -3012,6 +3013,30 @@ async fn condemnation_forget<D: Driver + 'static>(
             })
             .await?;
         Ok(StatusCode::NO_CONTENT.into_response())
+    }
+    .await;
+    answer(result, OperationKind::Other)
+}
+
+/// `objects:verify`: reads copies at the node's durable origin whole, and answers the names whose
+/// copy holds their bytes.
+async fn objects_verify<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    body: Bytes,
+) -> Response {
+    let result = async {
+        let request: internal::NodeObjectVerification = decode(&body)?;
+        let Some(objects) = &shared.settings.object_checks else {
+            return Err(NodeApiError::refused(
+                agentrun_error::InternalCode::ArtifactUnavailable,
+                "the node reads no durable origin",
+            ));
+        };
+        let verified = objects.verify(request).await?;
+        Ok(json(
+            StatusCode::OK,
+            &internal::NodeObjectsVerified { verified },
+        ))
     }
     .await;
     answer(result, OperationKind::Other)

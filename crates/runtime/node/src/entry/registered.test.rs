@@ -171,7 +171,7 @@ fn publish(node: &FakeNode, layers: usize) -> Published {
     );
     kernel.copy = Some(kernel_copy);
     let reference = internal::RegisteredTemplateRef {
-        runtime: Default::default(),
+        runtime: None,
         artifact_id: format!("art1-t0a1b2c3-{}", "0123456789abcdef".repeat(2)),
         manifest_digest: upper_digest(&manifest),
         origin: "origin-1".to_owned(),

@@ -4,7 +4,7 @@
 use agentrun_internal_api::models::{
     ObjectCopyRef, PushedToolkit, PushedToolkits, StoreToolkit, StoreToolkitCatalog,
     StoreToolkitState, ToolkitFailRequest, ToolkitHosts, ToolkitPushRequest, ToolkitReadyRequest,
-    ToolsRelease, ToolsReleaseStage, ToolsReleaseState, ToolsReleases,
+    ToolsImage, ToolsRelease, ToolsReleaseStage, ToolsReleaseState, ToolsReleases,
 };
 
 use super::{artifacts, copies, from_json, to_json};
@@ -374,6 +374,15 @@ fn text_of<T: serde::Serialize>(value: &T) -> String {
 /// refuses two kernels of one backend and architecture, and a kernel whose switcher revision is not
 /// the sentry revision of each sentry drive of its architecture.
 pub fn stage(tx: &mut dyn Tx, name: &str, request: &ToolsReleaseStage) -> Result<ToolsRelease> {
+    for (i, image) in request.images.iter().enumerate() {
+        let key = |o: &ToolsImage| (o.system, o.architecture, o.flavor);
+        if request.images[..i].iter().any(|o| key(o) == key(image)) {
+            return refuse(
+                Refusal::InvalidRequest,
+                "two images of one system, architecture and flavor",
+            );
+        }
+    }
     let kernels = request.kernels.clone().unwrap_or_default();
     for (i, k) in kernels.iter().enumerate() {
         if kernels[..i].iter().any(|o| {
@@ -437,29 +446,23 @@ pub fn stage(tx: &mut dyn Tx, name: &str, request: &ToolsReleaseStage) -> Result
     Ok(release)
 }
 
-/// Makes a release the latest active one.
+/// Makes a release the latest active one, also one that was active before: a rollback.
 pub fn activate(tx: &mut dyn Tx, name: &str) -> Result<ToolsRelease> {
     let Some((mut release, _)) = load_release(tx, name)? else {
         return refuse(Refusal::NotFound, format!("no tools release {name}"));
     };
-    match release.state {
-        ToolsReleaseState::Retired => {
-            return refuse(
-                Refusal::LifecycleConflict,
-                "a retired release stays retired",
-            );
-        }
-        ToolsReleaseState::Active => {
-            let now = tx.now_ms()?;
-            tx.update(&release_row(&release, Some(now))?)?;
-            return Ok(release);
-        }
-        ToolsReleaseState::Staged => {}
+    if release.state == ToolsReleaseState::Retired {
+        return refuse(
+            Refusal::LifecycleConflict,
+            "a retired release stays retired",
+        );
     }
-    let now = tx.now_ms()?;
+    // Above every other's, whatever the clock says: which release is the latest is a decision.
+    let latest = tx.max(Table::ToolsReleases, "active_since", &[])?;
+    let since = tx.now_ms()?.max(latest.map_or(1, |latest| latest + 1));
     release.state = ToolsReleaseState::Active;
-    release.activated = u64::try_from(now).ok().filter(|t| *t > 0);
-    tx.update(&release_row(&release, Some(now))?)?;
+    release.activated = u64::try_from(since).ok();
+    tx.update(&release_row(&release, Some(since))?)?;
     Ok(release)
 }
 

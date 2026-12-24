@@ -88,6 +88,9 @@ message Request {
     // Fetch whole objects one named peer holds into the hydration store.
     // Added in 11.2.
     Record fetch_peer_objects = 30;
+    // Read objects of the durable origin whole and answer which hold the bytes
+    // their digests name.
+    VerifyObjects verify_objects = 31;
   }
 }
 
@@ -235,6 +238,17 @@ message FetchDocument {
   uint64 deadline_unix_millis = 2;
 }
 
+message VerifyObjects {
+  repeated VerifyObject objects = 1;
+  uint64 deadline_unix_millis = 2;
+}
+
+message VerifyObject {
+  string key = 1;
+  string digest = 2;
+  uint64 size = 3;
+}
+
 // Uploads in the node's durable origin, by the key each is to, and its upload
 // id.
 message AbortUploads {
@@ -313,6 +327,7 @@ message Answer {
     // What fetching objects from a peer came to, as the record it answers.
     // Added in 11.2.
     Record peer_fetched = 23;
+    Verified verified = 24;
   }
 }
 
@@ -401,6 +416,11 @@ message Stored {
 
 message Fetched {
   uint64 bytes = 1;
+}
+
+// Whether each object asked for holds its bytes, in the order asked.
+message Verified {
+  repeated bool holds = 1;
 }
 
 message Document {

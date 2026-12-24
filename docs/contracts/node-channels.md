@@ -42,7 +42,7 @@ control process waits on; the connection closing is the first sign the backing e
 | `Forget` | Withdraw ranges a hot fill brought into the sparse cache |
 | `Flatten`, `CancelFlatten` | Decode one memory chain into a new file, or place the pages of later generations onto a file (`onto`), or into an empty layer the node made (`into`); `keep_writable` leaves the file writable |
 | `Publish`, `CancelPublication`, `AcknowledgePublication` | Carry out, stop or forget one publication step under the job's fence |
-| `Store`, `FetchFiles`, `FetchDocument`, `ReadRoot`, `AbortUploads` | Move bytes to or from the durable origin; the fetches carry the caller's deadline, and at it the remote process stops, removes what it began, and refuses as retryable (a deadline already past is refused without asking the origin) |
+| `Store`, `FetchFiles`, `FetchDocument`, `VerifyObjects`, `ReadRoot`, `AbortUploads` | Move bytes to or from the durable origin (`VerifyObjects` reads each object whole, keeps nothing, and answers whether it holds the bytes its digest names); the fetches carry the caller's deadline, and at it the remote process stops, removes what it began, and refuses as retryable (a deadline already past is refused without asking the origin) |
 | `HeldManifests` | State the index of manifests this node holds, for the range provider |
 | `ImportPeer`, `CancelPeerImport`, `FetchPeerDocument`, `FetchPeerObjects` | Import a closure from one named peer, fence an import, or read a document or objects from one named peer |
 | `SeedPeers` | Name the nodes that hold what a restore is about to read, until the seed expires |

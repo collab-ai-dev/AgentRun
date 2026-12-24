@@ -1249,7 +1249,6 @@ async fn a_start_of_a_published_snapshot_the_node_does_not_hold_asks_its_resolve
     body["workload"]["start"] = json!({
         "kind": "restore_snapshot_registered",
         "registered": {
-            "runtime": {},
             "artifact_id": "art1-t0a1b2c3-fedcba9876543210fedcba9876543210",
             "manifest_digest": format!("sha256:{}", "c".repeat(64)),
             "origin": "o",
@@ -1875,7 +1874,6 @@ async fn a_registered_startup_restore_with_a_warm_spec_fetches_and_builds_stock(
         json!({
             "kind": "restore_startup_registered",
             "registered": {
-                "runtime": {},
                 "artifact_id": "art1-t0a1b2c3-fedcba9876543210fedcba9876543210",
                 "manifest_digest": format!("sha256:{}", "c".repeat(64)),
                 "origin": "o",

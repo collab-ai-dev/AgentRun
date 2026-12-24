@@ -12,7 +12,7 @@ use agentrun_cp_store::backend::{
     Access, Cond, Database, Lock, ManualClock, Row, Select, Tx, Value as Cell,
 };
 use agentrun_cp_store::http::{self, AppState, Tokens};
-use agentrun_cp_store::logic::artifacts;
+use agentrun_cp_store::logic::{artifacts, toolkits};
 use agentrun_cp_store::schema::Table;
 use agentrun_cp_store::{CallBounds, Store};
 use agentrun_identity::{ArtifactId, NodeTag, OperationId, SandboxId, TenantId};
@@ -95,12 +95,23 @@ impl Harness {
             tokens: Arc::new(tokens),
             registry: &REGISTRY,
         });
-        Harness {
+        let harness = Harness {
             store,
             clock,
             app,
             _dir: dir,
-        }
+        };
+        // What an operator does first: a template version is pinned to an image of a release.
+        harness
+            .write(|tx| {
+                let stage = serde_json::from_value(json!({"images": [
+                    tools_image("x86_64", "plain", TOOLS), tools_image("x86_64", "envd", "envd")
+                ]}));
+                toolkits::stage(tx, TOOLS, &stage.unwrap())?;
+                toolkits::activate(tx, TOOLS).map(drop)
+            })
+            .unwrap();
+        harness
     }
 
     /// Runs a write transaction on the calling thread (on PostgreSQL, on a thread of its own).
@@ -657,12 +668,23 @@ pub fn policy_document(cidr: &str) -> Value {
     json!({"allow": {"mode": "rules", "rules": [{"transport": "tcp", "cidrs": [cidr], "ports": [{"first": 443, "last": 443}]}]}, "deny": []})
 }
 
+/// The tools release that is active from the start.
+pub const TOOLS: &str = "tools-1";
+
+/// A Linux image of a tools release, its content named after `seed`.
+pub fn tools_image(architecture: &str, flavor: &str, seed: &str) -> Value {
+    json!({
+        "system": "linux", "architecture": architecture, "flavor": flavor, "digest": digest(seed),
+        "size_bytes": 1024, "format": "tools-erofs", "agent_wire": "1.0"
+    })
+}
+
 /// A registration of `owner`/`name` whose one image is a manifest and a layer named after `id`.
 pub fn registration(owner: &str, name: &str, id: &str, origin: &str) -> Value {
     let root = digest(&format!("chain-{id}"));
     let objects = [root.clone(), digest(&format!("layer-{id}"))];
     json!({
-        "runtime": {"system": "linux", "architecture": "x86_64"},
+        "runtime": {"platform": {"os": "linux", "architecture": "x86_64"}, "boot": {"kind": "linux_kernel"}},
         "artifact_id": id,
         "owner": owner,
         "name": name,

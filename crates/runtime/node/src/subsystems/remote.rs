@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agentrun_error::BoxError;
-use agentrun_identity::{ArtifactId, SandboxId, TenantId};
+use agentrun_identity::{ArtifactId, ObjectDigest, SandboxId, TenantId};
 use agentrun_node_channel::remote::v1 as wire;
 use agentrun_node_channel::{ContractVersion, FRAME_HEADER_BYTES, encode_frame, frame_length};
 use ahash::AHashMap;
@@ -48,6 +48,17 @@ pub struct RemoteFile {
     pub size: u64,
     /// The file's name in the checkpoint directory.
     pub name: String,
+}
+
+/// An object of the durable origin, as whoever names it states it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatedObject {
+    /// Its key.
+    pub key: String,
+    /// The digest of its bytes.
+    pub digest: ObjectDigest,
+    /// Its size in bytes.
+    pub size: u64,
 }
 
 /// A read of a publication root through the remote process.
@@ -559,6 +570,38 @@ impl RemoteChannel {
                 format!("answered {other:?}"),
                 false,
             )),
+        }
+    }
+
+    /// Whether each of `objects` at the durable origin holds the bytes its digest names, read
+    /// whole before `deadline_unix_ms`.
+    pub fn verify_objects(
+        &self,
+        objects: &[StatedObject],
+        deadline_unix_ms: u64,
+    ) -> Result<Vec<bool>, EngineError> {
+        const WHAT: &str = "the check of stored objects";
+        let left = Duration::from_millis(deadline_unix_ms.saturating_sub(now_unix_ms()));
+        match self.exchange(
+            WHAT,
+            wire::request::Request::VerifyObjects(wire::VerifyObjects {
+                objects: objects
+                    .iter()
+                    .map(|object| wire::VerifyObject {
+                        key: object.key.clone(),
+                        digest: object.digest.to_string(),
+                        size: object.size,
+                    })
+                    .collect(),
+                deadline_unix_millis: deadline_unix_ms,
+            }),
+            left + PAST_DEADLINE,
+            left + PAST_DEADLINE,
+        )? {
+            wire::answer::Answer::Verified(verified) if verified.holds.len() == objects.len() => {
+                Ok(verified.holds)
+            }
+            other => Err(refused(WHAT, format!("answered {other:?}"), false)),
         }
     }
 

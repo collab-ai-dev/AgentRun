@@ -3,7 +3,7 @@ f9473e4fa62480c9824dcc94ca759e2197c21a9c2b382951ba08ff8f7127b8c3  ../../../../to
 ca98b6fed11671e08b5293de772c364656f2931acb11bd757b514a70a662c99e  ../../../../tools/codegen/templates/build.rs
 ca98b6fed11671e08b5293de772c364656f2931acb11bd757b514a70a662c99e  ../../build.rs
 713d1a68db71bf048679cda741ab651b4c45cbdbc1257368fe6ad95c28a8135f  ../../proto/net-channel.proto
-39186d8032b2aa884da838bdfeb162b25dc4d60d2d30be48f26c1c8fb6fbc640  ../../proto/remote-channel.proto
+bb472c03d9705dcf0c3e85583a69a6027c9970c9f07a1d23a812857552621e74  ../../proto/remote-channel.proto
 264877beac444ad907c954872ff6f7a5c1d861957000f17ed2edad143c65fd97  agentrun.net.v1.rs
-5862f1e549a3933ec879dae4ecac714fc9acb7eb8d0076d545fbeb567d66975f  agentrun.remote.v1.rs
-c73f4e6b3e44e147d37d8b1b0dbd5d426dfd355af642b54e18928558959690b8  file_descriptor_set.bin
+776d8c6b21e7684547364d97dc30bdda960f9a9979edb91bbcd17b308a00181c  agentrun.remote.v1.rs
+281866ba1dc50eab8124e9c53c36850a34bbb16ac4da356a3b8b2101e9b1dc98  file_descriptor_set.bin

@@ -8,7 +8,7 @@ fn template(
     backend: internal::NodeBackend,
 ) -> internal::RegisteredTemplateRef {
     internal::RegisteredTemplateRef {
-        runtime: Default::default(),
+        runtime: None,
         artifact_id: artifact.to_owned(),
         manifest_digest: format!("sha256:{}", "ab".repeat(32)),
         origin: origin.to_owned(),

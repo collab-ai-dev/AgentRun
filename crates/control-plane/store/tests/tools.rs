@@ -1,0 +1,307 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+//! Which image and kernel of a tools release a template version is pinned to.
+
+mod support;
+
+use serde_json::{Value, json};
+use support::*;
+
+const TEMPLATES: &str = "/internal/v1/templates";
+
+fn image(system: &str, architecture: &str, flavor: &str) -> Value {
+    let mut image = tools_image(
+        architecture,
+        flavor,
+        &format!("{system}-{architecture}-{flavor}"),
+    );
+    image["system"] = json!(system);
+    if flavor == "agent" {
+        image["format"] = json!("agent-disk-fat32");
+    }
+    image
+}
+
+fn kernel(architecture: &str, switcher: Option<u32>) -> Value {
+    let mut kernel = json!({
+        "architecture": architecture, "backend": "firecracker",
+        "digest": digest(&format!("kernel-{architecture}")), "size_bytes": 10, "release": "6.1"
+    });
+    if let Some(switcher) = switcher {
+        kernel["switcher_revision"] = json!(switcher);
+    }
+    kernel
+}
+
+async fn stage(h: &Harness, name: &str, images: &[Value], kernels: &[Value]) -> Reply {
+    let body = json!({"images": images, "kernels": kernels});
+    h.put(&format!("/internal/v1/tools-releases/{name}"), ADMIN, body)
+        .await
+}
+
+async fn active(h: &Harness, name: &str, images: &[Value], kernels: &[Value]) {
+    stage(h, name, images, kernels).await.expect(200);
+    turn(h, name, "activate").await;
+}
+
+async fn turn(h: &Harness, name: &str, verb: &str) {
+    let path = format!("/internal/v1/tools-releases/{name}:{verb}");
+    h.post(&path, ADMIN, json!(null)).await.expect(200);
+}
+
+/// A registration of the version `n` of `base` for a backend that boots a kernel.
+fn version(owner: &str, n: u128, runtime: Value) -> Value {
+    let mut body = registration(owner, "base", &template_artifact(owner, n), "o1");
+    body["backend"] = json!("firecracker");
+    body["runtime"] = runtime;
+    if body["runtime"].is_null() {
+        body.as_object_mut().unwrap().remove("runtime");
+    }
+    body
+}
+
+/// The runtime of a Linux guest.
+fn linux(architecture: &str) -> Value {
+    json!({
+        "platform": {"os": "linux", "architecture": architecture},
+        "boot": {"kind": "linux_kernel"}
+    })
+}
+
+/// The runtime of a guest that boots firmware.
+fn firmware(os: &str) -> Value {
+    json!({
+        "platform": {"os": os, "architecture": "x86_64"},
+        "boot": {
+            "kind": "uefi", "firmware": {"sha256": "ab".repeat(32), "size_bytes": 4096},
+            "firmware_state": "volatile",
+            "disk": {"logical_sector_bytes": 512, "physical_sector_bytes": 4096}
+        }
+    })
+}
+
+#[tokio::test]
+async fn a_pin_takes_the_architecture_of_the_root_and_the_flavor_of_the_start() {
+    let h = Harness::new();
+    let t = tenant(&h, "acme").await;
+    let mut images = vec![
+        image("linux", "aarch64", "envd"),
+        image("linux", "aarch64", "plain"),
+        image("linux", "x86_64", "envd"),
+        image("linux", "x86_64", "plain"),
+    ];
+    let mut n = 0;
+    for release in ["r1", "r2"] {
+        let kernels = [kernel("aarch64", None), kernel("x86_64", None)];
+        active(&h, release, &images, &kernels).await;
+        for architecture in ["x86_64", "aarch64"] {
+            for envd in [false, true] {
+                n += 1;
+                let mut body = version(&t, n, linux(architecture));
+                body["start"] = start(envd, false);
+                let made = h.post(TEMPLATES, API, body).await;
+                let pin = &made.expect(201)["tools"];
+                let flavor = if envd { "envd" } else { "plain" };
+                assert_eq!(pin["release"], release);
+                assert_eq!(pin["image"]["architecture"], architecture);
+                assert_eq!(pin["image"]["flavor"], flavor);
+                assert_eq!(pin["kernel"]["architecture"], architecture);
+            }
+        }
+        images.reverse();
+    }
+    // A root that names no architecture is not guessed at.
+    let unnamed = h.post(TEMPLATES, API, version(&t, 90, Value::Null)).await;
+    unnamed.refused(409, "lifecycle_conflict");
+    let one = [image("linux", "aarch64", "plain")];
+    active(&h, "r3", &one, &[kernel("aarch64", None)]).await;
+    let only = h.post(TEMPLATES, API, version(&t, 91, Value::Null)).await;
+    assert_eq!(
+        only.expect(201)["tools"]["image"]["architecture"],
+        "aarch64"
+    );
+}
+
+fn start(envd: bool, sentry: bool) -> Value {
+    json!({
+        "argv": ["/bin/app"], "env": {}, "envd": envd, "sentry": sentry,
+        "readiness": {"probe": {"kind": "exec", "argv": ["true"]}, "period_ms": 100, "timeout_secs": 30}
+    })
+}
+
+#[tokio::test]
+async fn a_firmware_guest_is_pinned_to_its_agent_disk_or_refused() {
+    let h = Harness::new();
+    let t = tenant(&h, "acme").await;
+    let linux_only = [image("linux", "x86_64", "plain")];
+    active(&h, "r1", &linux_only, &[kernel("x86_64", None)]).await;
+    let mut macos = version(&t, 1, firmware("macos"));
+    h.post(TEMPLATES, API, macos.clone())
+        .await
+        .refused(400, "invalid_request");
+    macos["backend"] = json!("cloud-hv");
+    h.post(TEMPLATES, API, macos.clone())
+        .await
+        .refused(409, "lifecycle_conflict");
+    let path = format!("{TEMPLATES}/{t}/base?reader={t}");
+    h.get(&path, API).await.refused(404, "not_found");
+    let artifact = format!(
+        "/internal/v1/artifacts/{}?reader={t}",
+        template_artifact(&t, 1)
+    );
+    h.get(&artifact, API).await.refused(404, "not_found");
+
+    let both = [linux_only[0].clone(), image("windows", "x86_64", "agent")];
+    active(&h, "r2", &both, &[kernel("x86_64", None)]).await;
+    let mut windows = version(&t, 2, firmware("windows"));
+    windows["backend"] = json!("cloud-hv");
+    let made = h.post(TEMPLATES, API, windows).await;
+    let pin = &made.expect(201)["tools"];
+    assert_eq!(pin["image"]["system"], "windows");
+    assert_eq!(pin["image"]["flavor"], "agent");
+    assert!(pin.get("kernel").is_none_or(Value::is_null), "{pin}");
+    h.post(TEMPLATES, API, macos)
+        .await
+        .refused(409, "lifecycle_conflict");
+    let android = json!({
+        "platform": {"os": "android", "architecture": "x86_64"}, "boot": {"kind": "linux_kernel"}
+    });
+    h.post(TEMPLATES, API, version(&t, 3, android))
+        .await
+        .refused(409, "lifecycle_conflict");
+}
+
+#[tokio::test]
+async fn a_sentry_start_takes_a_drive_with_a_sentry_and_its_kernel() {
+    let h = Harness::new();
+    let t = tenant(&h, "acme").await;
+    let plain = image("linux", "x86_64", "plain");
+    let mut sentried = plain.clone();
+    sentried["sentry_revision"] = json!(24);
+    let asked = |n| {
+        let mut body = version(&t, n, linux("x86_64"));
+        body["start"] = start(false, true);
+        body
+    };
+    active(&h, "r1", &[plain], &[kernel("x86_64", None)]).await;
+    h.post(TEMPLATES, API, asked(1))
+        .await
+        .refused(409, "lifecycle_conflict");
+    // A release whose kernel switches for another sentry is not staged at all.
+    let images = [sentried];
+    stage(&h, "r2", &images, &[kernel("x86_64", Some(23))])
+        .await
+        .refused(400, "invalid_request");
+    active(&h, "r2", &images, &[kernel("x86_64", Some(24))]).await;
+    let made = h.post(TEMPLATES, API, asked(1)).await;
+    let pin = &made.expect(201)["tools"];
+    assert_eq!(pin["image"]["sentry_revision"], 24);
+    assert_eq!(pin["kernel"]["switcher_revision"], 24);
+}
+
+#[tokio::test]
+async fn a_registration_names_a_release_in_use_or_takes_the_last_activated() {
+    let h = Harness::new();
+    let t = tenant(&h, "acme").await;
+    turn(&h, TOOLS, "retire").await;
+    let body = |n, release: Option<&str>| {
+        let mut body = version(&t, n, linux("x86_64"));
+        if let Some(release) = release {
+            body["tools_release"] = json!(release);
+        }
+        body
+    };
+    let refused = async |release: Option<&str>, code: (u16, &str)| {
+        let answer = h.post(TEMPLATES, API, body(1, release)).await;
+        answer.refused(code.0, code.1);
+    };
+    refused(None, (409, "lifecycle_conflict")).await;
+    refused(Some(TOOLS), (409, "lifecycle_conflict")).await;
+    refused(Some("r9"), (404, "not_found")).await;
+    let images = [image("linux", "x86_64", "plain")];
+    let kernels = [kernel("x86_64", None)];
+    stage(&h, "r1", &images, &kernels).await.expect(200);
+    refused(None, (409, "lifecycle_conflict")).await;
+    // An operator tries a staged release by naming it.
+    let named = h.post(TEMPLATES, API, body(1, Some("r1"))).await;
+    assert_eq!(named.expect(201)["tools"]["release"], "r1");
+    turn(&h, "r1", "activate").await;
+    active(&h, "r2", &images, &kernels).await;
+    let last = h.post(TEMPLATES, API, body(2, None)).await;
+    assert_eq!(last.expect(201)["tools"]["release"], "r2");
+    // One release holds one image for one kind of guest.
+    let twice = [images[0].clone(), images[0].clone()];
+    stage(&h, "r3", &twice, &kernels)
+        .await
+        .refused(400, "invalid_request");
+}
+
+#[tokio::test]
+async fn a_version_of_a_running_guest_keeps_the_drive_that_guest_booted() {
+    let h = Harness::new();
+    let t = tenant(&h, "acme").await;
+    let of = |seed: &str| {
+        let mut image = image("linux", "x86_64", "plain");
+        image["digest"] = json!(digest(seed));
+        [image]
+    };
+    let kernels = [kernel("x86_64", None)];
+    for release in ["older", "newer"] {
+        active(&h, release, &of(release), &kernels).await;
+    }
+    let startup = ready_startup(&h, &t, 7).await;
+    let capture = |drive: Option<&str>, release: Option<&str>| {
+        let mut body = version(&t, 1, linux("x86_64"));
+        let mut record = startup_record(&t, "base", &startup)["startup"].clone();
+        record["tools_drive_digest"] = json!(drive.map(digest));
+        if drive.is_none() {
+            record.as_object_mut().unwrap().remove("tools_drive_digest");
+        }
+        body["startup"] = record;
+        if let Some(release) = release {
+            body["tools_release"] = json!(release);
+        }
+        body
+    };
+    let refused = async |body: Value, code: (u16, &str)| {
+        h.post(TEMPLATES, API, body).await.refused(code.0, code.1);
+    };
+    refused(capture(Some("stranger"), None), (409, "lifecycle_conflict")).await;
+    refused(
+        capture(Some("older"), Some("newer")),
+        (409, "lifecycle_conflict"),
+    )
+    .await;
+    refused(capture(None, None), (400, "invalid_request")).await;
+    let made = h.post(TEMPLATES, API, capture(Some("older"), None)).await;
+    let pin = &made.expect(201)["tools"];
+    assert_eq!(pin["release"], "older");
+    assert_eq!(pin["image"]["digest"], digest("older"));
+    // A checkpoint of a guest on another drive is not the version's.
+    let other = ready_startup(&h, &t, 8).await;
+    let mut late = startup_record(&t, &template_artifact(&t, 1), &other);
+    late["startup"]["tools_drive_digest"] = json!(digest("newer"));
+    h.post("/internal/v1/templates:startup", ADMIN, late)
+        .await
+        .refused(409, "lifecycle_conflict");
+    // An older release made the latest again is the one a new version takes.
+    turn(&h, "older", "activate").await;
+    let next = h
+        .post(TEMPLATES, API, version(&t, 40, linux("x86_64")))
+        .await;
+    assert_eq!(next.expect(201)["tools"]["release"], "older");
+    turn(&h, "older", "retire").await;
+    let mut again = capture(Some("older"), None);
+    again["artifact_id"] = json!(template_artifact(&t, 30));
+    refused(again, (409, "lifecycle_conflict")).await;
+}
+
+#[tokio::test]
+async fn a_runtime_of_another_shape_is_refused() {
+    let h = Harness::new();
+    let t = tenant(&h, "acme").await;
+    let flat = json!({"system": "linux", "architecture": "x86_64"});
+    h.post(TEMPLATES, API, version(&t, 1, flat))
+        .await
+        .refused(400, "invalid_request");
+}

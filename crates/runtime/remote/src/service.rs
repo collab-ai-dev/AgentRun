@@ -266,6 +266,7 @@ impl RemoteService {
             R::SeedPeers(record) => Reply::Answer(self.seed(&record)),
             R::FetchPeerDocument(record) => Reply::Answer(self.fetch_peer_document(&record).await),
             R::FetchPeerObjects(record) => self.fetch_peer_objects(&record),
+            R::VerifyObjects(verify) => self.verify_objects(verify),
             R::ReleaseStock(_) => Reply::Answer(self.release_stock().await),
             R::Watch(_) | R::OpenMemory(_) | R::OpenRootfs(_) => {
                 Reply::Answer(refuse("a request that owns its connection", false))
@@ -513,6 +514,28 @@ impl RemoteService {
                 Ok(bytes) => answer::Answer::Fetched(wire::Fetched { bytes }),
                 Err(error) => refused(&error),
             }
+        }))
+    }
+
+    fn verify_objects(self: &Arc<Self>, verify: wire::VerifyObjects) -> Reply {
+        let Some(origin) = self.origin.clone() else {
+            return Reply::Answer(refuse("this node has no durable origin", true));
+        };
+        let Some(until) = deadline(verify.deadline_unix_millis) else {
+            return Reply::Answer(refuse("the read's deadline passed", true));
+        };
+        Reply::Background(Box::pin(async move {
+            let mut holds = Vec::with_capacity(verify.objects.len());
+            for object in &verify.objects {
+                let Ok(digest) = ObjectDigest::parse(&object.digest) else {
+                    return refuse(format!("{:?} is not a digest", object.digest), false);
+                };
+                match origin.holds(&object.key, &digest, object.size, until).await {
+                    Ok(held) => holds.push(held),
+                    Err(error) => return refused(&error),
+                }
+            }
+            answer::Answer::Verified(wire::Verified { holds })
         }))
     }
 

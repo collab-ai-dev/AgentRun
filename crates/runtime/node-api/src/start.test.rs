@@ -90,7 +90,6 @@ fn a_start_binds_its_network_and_names_its_registered_snapshot() {
         w["start"] = json!({
             "kind": "restore_snapshot_registered",
             "registered": {
-                "runtime": {},
                 "artifact_id": "art1-t0a1b2c3-fedcba9876543210fedcba9876543210",
                 "manifest_digest": format!("sha256:{}", "c".repeat(64)),
                 "origin": "o",
@@ -570,7 +569,6 @@ fn stock_build_workload(edit: impl FnOnce(&mut Value)) -> internal::NodeWorkload
         w["start"] = json!({
             "kind": "restore_startup_registered",
             "registered": {
-                "runtime": {},
                 "artifact_id": "art1-t0a1b2c3-fedcba9876543210fedcba9876543210",
                 "manifest_digest": format!("sha256:{}", "c".repeat(64)),
                 "origin": "o",

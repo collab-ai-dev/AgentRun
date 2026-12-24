@@ -183,6 +183,26 @@ async fn cell(dir: &std::path::Path, client: &HttpClient) -> (String, String) {
     .await
     .unwrap();
     assert_eq!(policy.status, 200, "{:?}", policy.body);
+    let images = json!({"images": [{
+        "system": "linux", "architecture": "x86_64", "flavor": "plain", "digest": digest(0x70),
+        "size_bytes": 1024, "format": "tools-erofs", "agent_wire": "1.0"
+    }]});
+    for (method, path, body) in [
+        (
+            Method::PUT,
+            "/internal/v1/tools-releases/tools-1",
+            Some(images),
+        ),
+        (
+            Method::POST,
+            "/internal/v1/tools-releases/tools-1:activate",
+            None,
+        ),
+    ] {
+        let answer = send(client, &base, ADMIN, method, path, body).await;
+        let answer = answer.unwrap();
+        assert!(matches!(answer.status, 200 | 201), "{:?}", answer.body);
+    }
     (base, tenant.tenant_id)
 }
 
@@ -327,7 +347,7 @@ const COPY: &str = "0190f000aaaa7bbb8ccc000000000001";
 
 fn registration(tenant: &str, startup: Option<&str>) -> Value {
     let mut registration = json!({
-        "runtime": {"system": "linux", "architecture": "x86_64"},
+        "runtime": {"platform": {"os": "linux", "architecture": "x86_64"}, "boot": {"kind": "linux_kernel"}},
         "artifact_id": artifact_id(tenant, 0x10),
         "owner": tenant,
         "name": "layered",
@@ -351,7 +371,8 @@ fn registration(tenant: &str, startup: Option<&str>) -> Value {
                 "cpu_template": "t1"
             },
             "built_at": 1,
-            "producer": "source"
+            "producer": "source",
+            "tools_drive_digest": digest(0x70)
         });
     }
     registration

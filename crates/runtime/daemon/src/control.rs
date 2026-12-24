@@ -1453,6 +1453,10 @@ impl<B: Backend> ControlProcess<B> {
         // remote process; one only peers hold, from what its hold imported into the store.
         let published =
             Arc::new(PublishedReader::new(Arc::new(remote.clone())).with_store(published_store));
+        let object_checks = agentrun_node_api::objects::ObjectChecks::new(
+            Arc::clone(&published),
+            crate::cell::origins_of(&configuration),
+        );
         parts.publication = Arc::new(RemotePublication::new(remote).with_rounds(rounds));
         if let Some(archives) = archives {
             parts.archives = archives;
@@ -1549,6 +1553,7 @@ impl<B: Backend> ControlProcess<B> {
                 }),
             ));
         }
+        api_settings.object_checks = Some(Arc::new(object_checks));
         api_settings.resolver = Some(Arc::new(
             PublishedResolver::new(published)
                 .with_node(&api_settings.agent_wires, &api_settings.cpu_template),

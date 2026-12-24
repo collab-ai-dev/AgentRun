@@ -81,6 +81,11 @@ pub struct FakeNode {
     pub toolkit_builds: Mutex<Vec<internal::NodeToolkitBuildRequest>>,
     /// The refusal a toolkit build is answered (its status, code and retryability), if any.
     pub toolkit_build_refusal: Mutex<Option<(StatusCode, &'static str, bool)>>,
+    /// What the origin the node reads holds, by `<name>.<copy>`; none is an origin that does not
+    /// answer.
+    pub origin_objects: Mutex<Option<HashMap<String, Vec<u8>>>>,
+    /// Every name of a stored object the node was asked to read.
+    pub objects_read: Mutex<Vec<String>>,
     /// Every export the node was sent.
     pub exports: Mutex<Vec<internal::NodeExportRequest>>,
     /// The migrations the node holds room for.
@@ -107,6 +112,8 @@ impl FakeNode {
             policy_updates: Mutex::new(Vec::new()),
             toolkit_builds: Mutex::new(Vec::new()),
             toolkit_build_refusal: Mutex::new(None),
+            origin_objects: Mutex::default(),
+            objects_read: Mutex::default(),
             exports: Mutex::new(Vec::new()),
             inbound: Mutex::new(BTreeSet::new()),
             inbound_asked: AtomicUsize::new(0),
@@ -260,6 +267,7 @@ impl FakeNode {
                 get(node_diagnostics),
             )
             .route("/internal/v1/toolkits:build", post(node_toolkit_build))
+            .route("/internal/v1/objects:verify", post(node_objects_verify))
             .with_state(Arc::clone(self))
     }
 
@@ -299,6 +307,34 @@ impl FakeNode {
             ),
         );
     }
+}
+
+async fn node_objects_verify(
+    State(node): State<Arc<FakeNode>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !node.authorized(&headers) {
+        return refusal(StatusCode::UNAUTHORIZED, "unauthenticated");
+    }
+    let asked: internal::NodeObjectVerification = valid("NodeObjectVerification", &body);
+    let held = node.origin_objects.lock();
+    let Some(held) = held.as_ref() else {
+        return refusal(StatusCode::SERVICE_UNAVAILABLE, "artifact_unavailable");
+    };
+    let mut verified = Vec::new();
+    for object in asked.objects {
+        node.objects_read.lock().push(object.name.clone());
+        let bytes = held.get(&format!("{}.{}", object.name, object.copy));
+        let same = bytes.is_some_and(|bytes| {
+            bytes.len() as u64 == object.size_bytes
+                && agentrun_identity::ContentDigest::of_bytes(bytes).to_string() == object.name
+        });
+        if same {
+            verified.push(object.name);
+        }
+    }
+    axum::Json(internal::NodeObjectsVerified { verified }).into_response()
 }
 
 pub fn refusal(status: StatusCode, code: &str) -> Response {

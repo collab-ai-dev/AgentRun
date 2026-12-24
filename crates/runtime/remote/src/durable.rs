@@ -14,6 +14,7 @@ use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use agentrun_artifact_format::{ObjectName, PublicationRoot, root_name};
 use agentrun_identity::{ArtifactId, ContentDigest, ObjectDigest, TenantId};
@@ -251,6 +252,12 @@ fn check_digest(key: &str, digest: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// The bytes one request of a whole object's check reads.
+const VERIFY_RANGE: u64 = 64 << 20;
+
+/// The most a check waits for one frame of a response.
+const VERIFY_FRAME_BOUND: Duration = Duration::from_secs(30);
+
 impl DurableOrigin {
     /// The client of `origin`, drawing its turns from `scheduler`, reading files through
     /// `fills`' sources.
@@ -447,6 +454,44 @@ impl DurableOrigin {
             _ => None,
         };
         self.read_through(key, kind, ask, deadline).await
+    }
+
+    /// Whether the object at `key` holds `size` bytes of `digest`, read whole from the origin:
+    /// no holder's word and no cached copy stands for it.
+    pub async fn holds(
+        &self,
+        key: &str,
+        digest: &ObjectDigest,
+        size: u64,
+        deadline: Instant,
+    ) -> Result<bool> {
+        let held = self.origin.head(key).await.context(OriginSnafu)?;
+        if held.is_none_or(|meta| meta.size != size) {
+            return Ok(false);
+        }
+        let mut hash = Sha256::new();
+        let mut offset = 0;
+        while offset < size {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(RemoteError::refused("the read's deadline passed", true));
+            }
+            let length = VERIFY_RANGE.min(size - offset);
+            let bounds = ReadBounds {
+                timeout: left.min(VERIFY_FRAME_BOUND),
+                deadline: Some(deadline),
+            };
+            let mut range = self
+                .origin
+                .read_range(key, offset, length, bounds)
+                .await
+                .context(OriginSnafu)?;
+            while let Some(frame) = range.next_frame().await.context(OriginSnafu)? {
+                hash.update(&frame);
+            }
+            offset += length;
+        }
+        Ok(hash.finalize().as_slice() == digest.as_bytes())
     }
 
     /// Fetches the root `root` names and checks it binds `artifact` and `manifest`: from a

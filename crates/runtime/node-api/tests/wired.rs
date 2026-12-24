@@ -563,7 +563,6 @@ async fn a_create_binds_its_mounts_and_a_registered_start_needs_a_resolver() {
     assert_ne!(answer.code(), "invalid_request", "{:#}", answer.body);
 
     let registered = json!({
-        "runtime": {},
         "artifact_id": agentrun_identity::ArtifactId::new_v7(false, tenant()).to_string(),
         "manifest_digest": SemanticDigest::of_bytes(b"manifest").to_string(),
         "origin": "drill",
@@ -610,7 +609,6 @@ async fn a_boot_of_a_held_template_starts_only_over_the_tools_file_it_pins() {
         let mut start = json!({
             "kind": "boot_registered",
             "registered": {
-                "runtime": {},
                 "artifact_id": artifact,
                 "manifest_digest": SemanticDigest::of_bytes(b"manifest").to_string(),
                 "origin": "drill",

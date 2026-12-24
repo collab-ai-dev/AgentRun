@@ -231,7 +231,8 @@
    "request": "StoreTemplateRegistration",
    "answers": {
     "200": "StoreTemplateRecord",
-    "201": "StoreTemplateRecord"
+    "201": "StoreTemplateRecord",
+    "202": "StoreTemplateProofs"
    }
   },
   {
@@ -1929,6 +1930,18 @@
    "request": null,
    "answers": {
     "200": null
+   }
+  },
+  {
+   "path": "/internal/v1/objects:verify",
+   "method": "POST",
+   "summary": "Read copies at the node's durable origin whole and answer which hold the bytes their names state",
+   "credential": [
+    "internalBearer"
+   ],
+   "request": "NodeObjectVerification",
+   "answers": {
+    "200": "NodeObjectsVerified"
    }
   },
   {
@@ -8712,6 +8725,72 @@
     }
    }
   },
+  "NodeObjectCopy": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "name",
+    "copy",
+    "size_bytes"
+   ],
+   "properties": {
+    "name": {
+     "$ref": "#/$defs/NodeImageDigest"
+    },
+    "copy": {
+     "$ref": "#/$defs/CopyId"
+    },
+    "size_bytes": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 1
+    }
+   }
+  },
+  "NodeObjectVerification": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "origin",
+    "objects",
+    "deadline_at"
+   ],
+   "properties": {
+    "origin": {
+     "$ref": "#/$defs/OriginId"
+    },
+    "objects": {
+     "type": "array",
+     "minItems": 1,
+     "maxItems": 64,
+     "items": {
+      "$ref": "#/$defs/NodeObjectCopy"
+     }
+    },
+    "deadline_at": {
+     "type": "integer",
+     "format": "int64",
+     "description": "When the reads are given up, in Unix milliseconds."
+    }
+   }
+  },
+  "NodeObjectsVerified": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "verified"
+   ],
+   "properties": {
+    "verified": {
+     "type": "array",
+     "maxItems": 64,
+     "description": "The names whose copy holds their bytes. A copy that is not there, or holds others, is left out.",
+     "items": {
+      "$ref": "#/$defs/NodeImageDigest"
+     }
+    }
+   }
+  },
   "NodeOperationAccepted": {
    "type": "object",
    "additionalProperties": false,
@@ -12462,13 +12541,11 @@
     "startups",
     "level",
     "flat_disk",
-    "flat_memory",
-    "runtime"
+    "flat_memory"
    ],
    "properties": {
     "runtime": {
-     "type": "object",
-     "additionalProperties": true
+     "$ref": "#/$defs/TemplateRuntime"
     },
     "artifact_id": {
      "$ref": "#/$defs/ArtifactId"
@@ -12480,6 +12557,28 @@
      "type": "string",
      "minLength": 1,
      "maxLength": 128
+    },
+    "durable_location": {
+     "type": "string",
+     "minLength": 1,
+     "description": "The template's durable location as the registration recorded it, `origin://<origin>/<key>`: the copy of its disk chain document (or of its disk image)."
+    },
+    "copies": {
+     "type": "array",
+     "maxItems": 4096,
+     "description": "The copy of each object the template's manifests name, as its registration bound it; a pulling node reads each object at that copy; the store binds each, inserting a `present` row for a new one and refusing a reused one that is not `present`. Absent binds no copy.",
+     "items": {
+      "$ref": "#/$defs/ObjectCopyRef"
+     }
+    },
+    "lower_manifests": {
+     "type": "array",
+     "maxItems": 5,
+     "description": "The manifests of the images the template's root names (its layers and its image of metadata), as its registration carried them; a node takes each by the digest its root's chain document names, and refuses a root one of whose images none of them is.",
+     "items": {
+      "type": "object",
+      "additionalProperties": true
+     }
     },
     "backend": {
      "$ref": "#/$defs/NodeBackend"
@@ -13938,6 +14037,24 @@
     }
    }
   },
+  "StoreTemplateProofs": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "objects"
+   ],
+   "properties": {
+    "objects": {
+     "type": "array",
+     "minItems": 1,
+     "maxItems": 64,
+     "description": "Objects the registration must be shown to hold.",
+     "items": {
+      "$ref": "#/$defs/OriginObjectName"
+     }
+    }
+   }
+  },
   "StoreTemplateRecord": {
    "type": "object",
    "additionalProperties": false,
@@ -13957,13 +14074,11 @@
     "created",
     "start",
     "startups",
-    "startup_artifacts",
-    "runtime"
+    "startup_artifacts"
    ],
    "properties": {
     "runtime": {
-     "type": "object",
-     "additionalProperties": true
+     "$ref": "#/$defs/TemplateRuntime"
     },
     "artifact_id": {
      "$ref": "#/$defs/ArtifactId"
@@ -13972,12 +14087,14 @@
      "$ref": "#/$defs/TenantId"
     },
     "name": {
-     "type": "string"
+     "type": "string",
+     "pattern": "^[a-z0-9][a-z0-9._-]{0,127}$"
     },
     "version": {
      "type": "integer",
      "format": "int64",
-     "minimum": 1
+     "minimum": 1,
+     "maximum": 4294967295
     },
     "backend": {
      "$ref": "#/$defs/NodeBackend"
@@ -13987,6 +14104,28 @@
     },
     "origin": {
      "type": "string"
+    },
+    "durable_location": {
+     "type": "string",
+     "minLength": 1,
+     "description": "The version's durable location as its registration recorded it: the copy of its root."
+    },
+    "copies": {
+     "type": "array",
+     "maxItems": 4096,
+     "description": "The copy of every object the version's manifests name, as its registration bound it.",
+     "items": {
+      "$ref": "#/$defs/ObjectCopyRef"
+     }
+    },
+    "lower_manifests": {
+     "type": "array",
+     "maxItems": 5,
+     "description": "The manifests of the images the template's root names (its layers and its image of metadata), as its registration carried them; handed to each node that starts the version.",
+     "items": {
+      "type": "object",
+      "additionalProperties": true
+     }
     },
     "virtual_size": {
      "type": "integer",
@@ -14066,13 +14205,11 @@
     "durable_location",
     "object_digests",
     "copies",
-    "virtual_size",
-    "runtime"
+    "virtual_size"
    ],
    "properties": {
     "runtime": {
-     "type": "object",
-     "additionalProperties": true
+     "$ref": "#/$defs/TemplateRuntime"
     },
     "artifact_id": {
      "$ref": "#/$defs/ArtifactId"
@@ -14151,6 +14288,15 @@
      "maxItems": 16,
      "items": {
       "$ref": "#/$defs/TemplateMountSlot"
+     }
+    },
+    "verified": {
+     "type": "array",
+     "maxItems": 64,
+     "uniqueItems": true,
+     "description": "The objects whose copy, new with this registration, a node read whole and found to hold the bytes the name states. The API server alone sends it.",
+     "items": {
+      "$ref": "#/$defs/OriginObjectName"
      }
     },
     "tools_release": {
@@ -14557,6 +14703,26 @@
     }
    }
   },
+  "TemplateDiskSectors": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "logical_sector_bytes",
+    "physical_sector_bytes"
+   ],
+   "properties": {
+    "logical_sector_bytes": {
+     "type": "integer",
+     "format": "int32",
+     "minimum": 1
+    },
+    "physical_sector_bytes": {
+     "type": "integer",
+     "format": "int32",
+     "minimum": 1
+    }
+   }
+  },
   "TemplateExpiryHookAbort": {
    "type": "string",
    "enum": [
@@ -14571,6 +14737,58 @@
     "erofs",
     "whole_disk"
    ]
+  },
+  "TemplateFirmware": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "sha256",
+    "size_bytes"
+   ],
+   "properties": {
+    "sha256": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{64}$"
+    },
+    "size_bytes": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 1
+    }
+   }
+  },
+  "TemplateFirmwareBoot": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "kind",
+    "firmware",
+    "firmware_state",
+    "disk"
+   ],
+   "properties": {
+    "kind": {
+     "type": "string",
+     "enum": [
+      "uefi"
+     ]
+    },
+    "firmware": {
+     "$ref": "#/$defs/TemplateFirmware"
+    },
+    "firmware_state": {
+     "type": "string",
+     "enum": [
+      "volatile"
+     ]
+    },
+    "disk": {
+     "$ref": "#/$defs/TemplateDiskSectors"
+    },
+    "vm_shape": {
+     "$ref": "#/$defs/TemplateVmShape"
+    }
+   }
   },
   "TemplateHook": {
    "type": "object",
@@ -14642,6 +14860,21 @@
     },
     "after_restore": {
      "$ref": "#/$defs/TemplateHook"
+    }
+   }
+  },
+  "TemplateKernelBoot": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "kind"
+   ],
+   "properties": {
+    "kind": {
+     "type": "string",
+     "enum": [
+      "linux_kernel"
+     ]
     }
    }
   },
@@ -14738,6 +14971,32 @@
     }
    }
   },
+  "TemplatePlatform": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "os",
+    "architecture"
+   ],
+   "properties": {
+    "os": {
+     "type": "string",
+     "enum": [
+      "linux",
+      "android",
+      "windows",
+      "macos"
+     ]
+    },
+    "architecture": {
+     "type": "string",
+     "enum": [
+      "x86_64",
+      "aarch64"
+     ]
+    }
+   }
+  },
   "TemplatePublishPlan": {
    "type": "object",
    "additionalProperties": false,
@@ -14811,6 +15070,37 @@
     "on_failure",
     "always"
    ]
+  },
+  "TemplateRuntime": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "The runtime that the root's disk chain document names, in the document's own form. Absent where it names none, which is a Linux guest of an architecture not stated.",
+   "required": [
+    "platform",
+    "boot"
+   ],
+   "properties": {
+    "platform": {
+     "$ref": "#/$defs/TemplatePlatform"
+    },
+    "boot": {
+     "oneOf": [
+      {
+       "$ref": "#/$defs/TemplateKernelBoot"
+      },
+      {
+       "$ref": "#/$defs/TemplateFirmwareBoot"
+      }
+     ],
+     "discriminator": {
+      "propertyName": "kind",
+      "mapping": {
+       "linux_kernel": "#/components/schemas/TemplateKernelBoot",
+       "uefi": "#/components/schemas/TemplateFirmwareBoot"
+      }
+     }
+    }
+   }
   },
   "TemplateSentryOptions": {
    "type": "object",
@@ -15110,6 +15400,26 @@
     },
     "kernel": {
      "$ref": "#/$defs/ToolsKernel"
+    }
+   }
+  },
+  "TemplateVmShape": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "vcpus",
+    "memory_mib"
+   ],
+   "properties": {
+    "vcpus": {
+     "type": "integer",
+     "format": "int32",
+     "minimum": 1
+    },
+    "memory_mib": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 1
     }
    }
   },

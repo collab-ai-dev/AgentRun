@@ -15,8 +15,8 @@ A part of [open-questions.md](open-questions.md). Each entry is a gap or a confl
 
 [control-plane/templates.md](../control-plane/templates.md#registration) checks "the inline manifest against `manifest_digest`" and refuses a
 backend "the guest runtime's profile does not run", but names neither the digest's bytes nor where the runtime is read. **Reading taken**:
-the digest is SHA-256 over the manifest's canonical JSON; the runtime is the manifest's `runtime` object (system, architecture, flavor), absent
-reads the store's defaults; the virtual size is the manifest's `virtual_size`, else 0. A copy is a UUIDv7 (32 hexadecimal digits) and an
+the digest is SHA-256 over the manifest's canonical JSON; the runtime is the one the root's disk chain document names, which the registration
+carries in `runtime` since the manifest names that document only by its digest; the virtual size is the manifest's `virtual_size`, else 0. A copy is a UUIDv7 (32 hexadecimal digits) and an
 object name an origin object name; the root is bound with the copies.
 
 ### Warm stock of a bare name in a cell

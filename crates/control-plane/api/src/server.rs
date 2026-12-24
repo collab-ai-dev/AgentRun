@@ -50,6 +50,7 @@ use crate::nodes::{NodeAdmissions, NodeClient, NodeTable};
 use crate::owner::OwnerResolution;
 use crate::placement::Placer;
 use crate::policy::PolicyHolder;
+use crate::proofs::ObjectProofs;
 use crate::push::{AT_ONCE, PolicyPush, Wanted, each, goes_back};
 use crate::quota::QuotaGate;
 use crate::rate::TenantRate;
@@ -671,7 +672,12 @@ impl ApiServer {
         let state = Arc::new(Shared {
             resources: Arc::new(
                 Resources::new(Arc::clone(&store), Arc::clone(&policies))
-                    .with_catalog(Arc::clone(&catalog)),
+                    .with_catalog(Arc::clone(&catalog))
+                    .with_proofs(ObjectProofs::new(
+                        Arc::clone(&nodes),
+                        Arc::clone(&client),
+                        Arc::clone(&parts.clock),
+                    )),
             ),
             service,
             auth: Arc::clone(&auth),

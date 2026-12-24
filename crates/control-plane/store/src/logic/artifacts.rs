@@ -751,15 +751,15 @@ pub fn granted(column: &'static str, reader: &str) -> Cond {
     )
 }
 
-/// The first of these names that belong only to artifacts `tenant` may not read, so that a
+/// Those of these names that belong only to artifacts `tenant` may not read, so that a
 /// tenant cannot claim another tenant's object by naming it. A name nobody holds is anyone's.
-pub fn first_unreadable(
+pub fn unreadable(
     tx: &mut dyn Tx,
     names: &BTreeSet<String>,
     tenant: &str,
-) -> Result<Option<String>> {
+) -> Result<BTreeSet<String>> {
     if names.is_empty() {
-        return Ok(None);
+        return Ok(BTreeSet::new());
     }
     let named = Cond::In("digest", names.iter().map(Value::text).collect());
     let mut held = |more: Vec<Cond>| -> Result<BTreeSet<String>> {
@@ -787,13 +787,13 @@ pub fn first_unreadable(
         vec![granted("artifact_id", tenant)],
     ] {
         if unreadable.is_empty() {
-            return Ok(None);
+            break;
         }
         for name in held(readable)? {
             unreadable.remove(&name);
         }
     }
-    Ok(unreadable.pop_first())
+    Ok(unreadable)
 }
 
 /// Refuses a closure that names a blob belonging only to artifacts `tenant` may not read.
@@ -803,10 +803,10 @@ pub fn check_blobs(tx: &mut dyn Tx, manifest: &ArtifactManifest, tenant: &str) -
         .iter()
         .map(|b| blob_name(&b.digest))
         .collect();
-    match first_unreadable(tx, &names, tenant)? {
+    match unreadable(tx, &names, tenant)?.first() {
         Some(name) => refuse(
             Refusal::Forbidden,
-            format!("blob {name} belongs only to artifacts the tenant may not read"),
+            format!("the tenant may not name the object {name}"),
         ),
         None => Ok(()),
     }

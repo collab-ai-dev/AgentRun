@@ -167,6 +167,15 @@ pub enum StoreError {
         location: Location,
     },
 
+    /// A registration names objects its owner has to be shown to hold: it wrote nothing. The API
+    /// server has the named copies read and sends the registration again.
+    #[snafu(display("the registration has to be shown to hold {}", listed(objects)))]
+    Unproven {
+        objects: Vec<String>,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     /// A request body broke its model.
     #[snafu(display("the request body is invalid"))]
     Decode {
@@ -291,6 +300,7 @@ impl StoreError {
         match self {
             StoreError::Refused { refusal, .. } => Some(*refusal),
             StoreError::StaleCopies { .. } => Some(Refusal::LifecycleConflict),
+            StoreError::Unproven { .. } => Some(Refusal::Forbidden),
             StoreError::Decode { .. } => Some(Refusal::InvalidRequest),
             _ => None,
         }
@@ -344,11 +354,7 @@ impl ErrorExt for StoreError {
 
 /// A refusal with its message.
 pub(crate) fn refuse<T>(refusal: Refusal, message: impl Into<String>) -> Result<T> {
-    RefusedSnafu {
-        refusal,
-        message: message.into(),
-    }
-    .fail()
+    Err(self::refusal(refusal, message))
 }
 
 /// A refusal as an error value.

@@ -9,19 +9,18 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use agentrun_internal_api::models::{
-    ArtifactKind, ArtifactState, DistributionLevel, InternalArtifactRecord, NodeBackend, NodeClass,
+    ArtifactKind, ArtifactState, DistributionLevel, InternalArtifactRecord, NodeClass,
     RegisteredStartupRef, RegisteredTemplateRef, StoreDistributedTemplates,
     StoreTemplateDistribution, StoreTemplatePage, StoreTemplateRecord, StoreTemplateRegistration,
     StoreTemplateStartupRecord, TemplateCatalogChanges, TemplateCatalogEntry, TemplateCatalogPage,
-    TemplateCatalogVersion, TemplateStartup, TemplateTools, ToolsRelease, ToolsReleaseState,
-    WarmTemplateKind,
+    TemplateCatalogVersion, TemplateStartup, WarmTemplateKind,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{artifacts, copies, from_json, to_json};
+use super::{artifacts, copies, from_json, to_json, tools};
 use crate::backend::{Cond, Lock, Row, Select, Tx, Value};
-use crate::error::{Refusal, Result, refuse};
+use crate::error::{Refusal, Result, UnprovenSnafu, refuse};
 use crate::schema::Table;
 
 /// Startup checkpoints one version holds at most.
@@ -416,98 +415,6 @@ fn sharing_allows(tx: &mut dyn Tx, owner: &str, published: bool, grants: &[Strin
     }
 }
 
-fn text_of<T: Serialize>(value: &T) -> String {
-    serde_json::to_value(value)
-        .ok()
-        .and_then(|j| j.as_str().map(str::to_owned))
-        .unwrap_or_default()
-}
-
-fn string_of(runtime: &HashMap<String, serde_json::Value>, key: &str) -> Option<String> {
-    runtime.get(key).and_then(|v| v.as_str()).map(str::to_owned)
-}
-
-/// The version's tools pin: the release the registration names, else the latest active release,
-/// with its image for the runtime and, for a Linux guest of a VMM that boots a kernel, its kernel.
-fn tools_pin(
-    tx: &mut dyn Tx,
-    named: Option<&str>,
-    backend: NodeBackend,
-    runtime: &HashMap<String, serde_json::Value>,
-) -> Result<Option<TemplateTools>> {
-    let release: Option<ToolsRelease> = match named {
-        Some(name) => match tx.get(Table::ToolsReleases, &[Value::text(name)], Lock::Share)? {
-            Some(row) => Some(from_json("tools release", row.text("body")?)?),
-            None => return refuse(Refusal::NotFound, format!("no tools release {name}")),
-        },
-        None => {
-            let rows = tx.select(
-                &Select::from(Table::ToolsReleases)
-                    .when(Cond::Eq("state", Value::text("active")))
-                    .desc("active_since")
-                    .limit(1)
-                    .lock(Lock::Share),
-            )?;
-            rows.first()
-                .map(|r| r.text("body").and_then(|b| from_json("tools release", b)))
-                .transpose()?
-        }
-    };
-    let Some(release) = release else {
-        return Ok(None);
-    };
-    if release.state == ToolsReleaseState::Staged && named.is_none() {
-        return Ok(None);
-    }
-    let system = string_of(runtime, "system").unwrap_or_else(|| "linux".to_owned());
-    let arch = string_of(runtime, "architecture");
-    let flavor = string_of(runtime, "flavor");
-    let image = release.images.iter().find(|i| {
-        text_of(&i.system) == system
-            && arch.as_ref().is_none_or(|a| text_of(&i.architecture) == *a)
-            && flavor.as_ref().is_none_or(|f| text_of(&i.flavor) == *f)
-    });
-    let Some(image) = image.cloned() else {
-        return refuse(
-            Refusal::LifecycleConflict,
-            format!(
-                "tools release {} has no image for the runtime",
-                release.name
-            ),
-        );
-    };
-    let boots_kernel =
-        system == "linux" && matches!(backend, NodeBackend::Firecracker | NodeBackend::CloudHv);
-    let kernel = if boots_kernel {
-        let backend_text = text_of(&backend);
-        let found = release.kernels.as_ref().and_then(|ks| {
-            ks.iter()
-                .find(|k| {
-                    text_of(&k.backend) == backend_text
-                        && text_of(&k.architecture) == text_of(&image.architecture)
-                })
-                .cloned()
-        });
-        if found.is_none() {
-            return refuse(
-                Refusal::LifecycleConflict,
-                format!(
-                    "tools release {} has no kernel for the backend",
-                    release.name
-                ),
-            );
-        }
-        found
-    } else {
-        None
-    };
-    Ok(Some(TemplateTools {
-        release: release.name.clone(),
-        image,
-        kernel,
-    }))
-}
-
 /// A registration's answer: whether it made a new version.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Registered {
@@ -534,6 +441,47 @@ fn check_objects(request: &StoreTemplateRegistration) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The most objects one registration is asked to show.
+const PROOFS_MAX: usize = 64;
+
+/// Refuses a registration that names an object the owner may not read and does not bring: who
+/// names an object reads its bytes. A copy of its own, which a node read and found to hold the
+/// bytes, is as good as a grant. No refusal says that somebody else holds the object.
+fn check_held(
+    tx: &mut dyn Tx,
+    request: &StoreTemplateRegistration,
+    names: &BTreeSet<String>,
+) -> Result<()> {
+    let unreadable = artifacts::unreadable(tx, names, &request.owner)?;
+    if unreadable.is_empty() {
+        return Ok(());
+    }
+    let brought = request
+        .copies
+        .iter()
+        .filter(|c| unreadable.contains(&c.name));
+    let own = copies::unbound(tx, &request.origin, brought)?;
+    // An assigned name states no bytes: no copy shows that the owner holds it.
+    let shown = |name: &&String| own.contains(name.as_str()) && name.starts_with("sha256:");
+    if let Some(name) = unreadable.iter().find(|name| !shown(name)) {
+        return refuse(
+            Refusal::Forbidden,
+            format!("the registration brings no copy of object {name} that shows its bytes"),
+        );
+    }
+    let verified: BTreeSet<&String> = request.verified.iter().flatten().collect();
+    let objects: Vec<String> = unreadable
+        .iter()
+        .filter(|name| !verified.contains(name))
+        .take(PROOFS_MAX)
+        .cloned()
+        .collect();
+    if objects.is_empty() {
+        return Ok(());
+    }
+    UnprovenSnafu { objects }.fail()
 }
 
 /// Registers a template's next version, or answers the version that already holds the same
@@ -564,6 +512,17 @@ pub fn register(tx: &mut dyn Tx, request: &StoreTemplateRegistration) -> Result<
             "the owner is never in its own grants",
         );
     }
+    let drive = match &request.startup {
+        Some(startup) if startup.tools_drive_digest.is_none() => {
+            return refuse(
+                Refusal::InvalidRequest,
+                "the startup checkpoint names no tools drive",
+            );
+        }
+        startup => startup
+            .as_ref()
+            .and_then(|s| s.tools_drive_digest.as_deref()),
+    };
     // The template name, then the tools release (shared).
     let held = Name::load(tx, owner, name, Lock::Update)?;
     if tx
@@ -573,11 +532,17 @@ pub fn register(tx: &mut dyn Tx, request: &StoreTemplateRegistration) -> Result<
         return refuse(Refusal::NotFound, format!("no tenant {owner}"));
     }
     sharing_allows(tx, owner, published, &grants)?;
-    let tools = tools_pin(
+    let start = request.start.as_ref();
+    let tools = tools::pin(
         tx,
-        request.tools_release.as_deref(),
-        request.backend,
-        &request.runtime,
+        &tools::Pinned {
+            release: request.tools_release.as_deref(),
+            backend: request.backend,
+            runtime: request.runtime.as_ref(),
+            envd: start.is_some_and(|s| s.envd == Some(true)),
+            sentry: start.is_some_and(|s| s.sentry == Some(true)),
+            drive,
+        },
     )?;
     let identity = serde_json::json!({
         "manifest_digest": request.manifest_digest,
@@ -588,8 +553,8 @@ pub fn register(tx: &mut dyn Tx, request: &StoreTemplateRegistration) -> Result<
         "mount_slots": request.mount_slots,
         "grants": grants,
         "published": published,
-        "tools": tools.as_ref().map(|t| (&t.release, &t.image.digest)),
-        "runtime": request.runtime.iter().collect::<std::collections::BTreeMap<_, _>>(),
+        "tools": (&tools.release, &tools.image.digest),
+        "runtime": request.runtime,
     });
     let key = content_key(&identity.to_string());
     let same = tx.select(
@@ -610,12 +575,7 @@ pub fn register(tx: &mut dyn Tx, request: &StoreTemplateRegistration) -> Result<
     }
     let names: BTreeSet<String> = request.object_digests.iter().cloned().collect();
     check_objects(request)?;
-    if let Some(name) = artifacts::first_unreadable(tx, &names, owner)? {
-        return refuse(
-            Refusal::Forbidden,
-            format!("object {name} belongs only to artifacts the owner may not read"),
-        );
-    }
+    check_held(tx, request, &names)?;
     let version = match &held {
         Some(held) => held.row.int("last_version")? + 1,
         None => 1,
@@ -709,7 +669,7 @@ pub fn register(tx: &mut dyn Tx, request: &StoreTemplateRegistration) -> Result<
         startups: Vec::new(),
         startup_artifacts: Vec::new(),
         mount_slots: request.mount_slots.clone(),
-        tools,
+        tools: Some(tools),
     };
     let body = VersionBody {
         record,
@@ -795,6 +755,17 @@ fn put_startup(
         return refuse(
             Refusal::LifecycleConflict,
             "the startup checkpoint is not ready",
+        );
+    }
+    let pinned = version.body.record.tools.as_ref().map(|t| &t.image.digest);
+    if let (Some(booted), Some(pinned)) = (&startup.tools_drive_digest, pinned)
+        && booted != pinned
+    {
+        return refuse(
+            Refusal::LifecycleConflict,
+            format!(
+                "the checkpoint's guest booted {booted}, and the version is pinned to {pinned}"
+            ),
         );
     }
     let class = class_key(&startup.class)?;

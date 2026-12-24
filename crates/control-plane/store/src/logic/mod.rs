@@ -28,6 +28,7 @@ pub mod templates;
 pub mod tenants;
 pub mod tenures;
 pub mod toolkits;
+pub mod tools;
 
 /// What one tenant may hold open in the store at once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

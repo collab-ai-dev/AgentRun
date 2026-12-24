@@ -189,7 +189,15 @@ where
     M: Fn(&mut dyn Tx) -> Result<Option<i64>> + Send + Sync + 'static,
 {
     let call = move |tx: &mut dyn Tx| Ok((body(tx)?, mark(tx)?));
-    match state.store.call(Access::Write, call).await {
+    marked(header, state.store.call(Access::Write, call).await)
+}
+
+/// The answer of one write, naming in `header` the mark it left.
+pub(crate) fn marked<T: Serialize>(
+    header: &'static str,
+    answer: Result<(Answer<T>, Option<i64>)>,
+) -> Response {
+    match answer {
         Ok((answer, mark)) => {
             let mut response = json(answer.status, &answer.body);
             if let Some(mark) = mark {

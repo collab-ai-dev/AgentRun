@@ -43,8 +43,9 @@ against `tenant_root`: the guest's agent refuses an execution of root in a tenan
 release, its one image for the runtime's system, architecture and flavor, and, for a Linux guest of Firecracker or Cloud Hypervisor,
 its kernel for that backend and architecture: a release with no such kernel answers `409`, and so does a sentry start whose
 kernel's switcher revision is not the drive's sentry revision), register the content as the name's next
-version, or answer the version that already holds the same manifest, backend, origin, start, slots, audience and pin; refuse a
-manifest that names objects the owner may not read, and an audience the owner's sharing policy does not allow. It binds the
+version, or answer the version that already holds the same manifest, backend, origin, start, slots, audience and pin; refuse an
+audience the owner's sharing policy does not allow, and a manifest that names an object which only artifacts the owner may not read
+hold, unless the owner [showed its bytes](#an-object-another-tenant-holds). It binds the
 content's copies as a ready transition does ([artifacts/publication.md](../artifacts/publication.md#readiness)): the list must name a
 copy for every blob the manifests name; it inserts a `present` row for each new copy, refuses a copy whose row is `condemned` or
 `deleted`, and records the durable location `origin://<origin>/<root key>`, which is one of the copies. An operator's tool registers within
@@ -56,6 +57,20 @@ them again under new copies.
 `201` with the version, or `200` with the version that already held the content. **A version never changes content**: a start, the
 slots and the tools pin belong to the version, so the same image with another start, other slots, or registered after another release
 became active is another version.
+
+### An object another tenant holds
+
+Two tenants that convert one public image make the same files under the same names, and neither may learn from a digest alone what
+the other holds. So who names an object shows its bytes: the registration brings a copy of its own for it. The store
+answers such a registration `202` with the names to show and writes nothing; the API server asks a node of the origin to read
+those copies whole (`POST /internal/v1/objects:verify`, at most 64 objects, two such checks at once on a node), and sends the
+registration again with the names in `verified`, which the store takes from an API server only. A copy that another artifact binds
+shows nothing. Bytes that do not hash to their name are `403`, with a message that does not say whether anybody holds the object; no
+node that answers within 120 s is `503`, and the repeat works. After it the tenant holds the object like any other of its own: its
+next version of it reads nothing, and what another tenant deletes takes none of its copies.
+
+The read costs the image's size once for each tenant that converts it. An operator who publishes common base images once, with
+an audience, saves that and the second copy.
 
 ### Mount slots
 
@@ -227,14 +242,25 @@ the holdings they last reported. **A start never waits for distribution.**
 
 ## Tools releases
 
-A **tools release** is a row of the control store: `staged` → `active` → `retired`, with one image per system, architecture and flavor (plain,
-SDK), their digests, the agent wire and the SDK daemon version, and at most one guest kernel per backend and architecture
+A **tools release** is a row of the control store: `staged` → `active` → `retired`, with one image per system, architecture and flavor (`plain`,
+`envd` for the SDK, `agent` for a guest that is not Linux), their digests, the agent wire and the SDK daemon version, and at most one guest kernel per backend and architecture
 ([guest/boot-contract.md](../guest/boot-contract.md#tools-releases-and-pins)). Staging is idempotent only when both images and kernels are equal,
-refuses two kernels of one backend and architecture, and refuses a kernel whose switcher revision is not the sentry revision of each sentry drive
+refuses two images of one key and two kernels of one backend and architecture, and refuses a kernel whose switcher revision is not the sentry revision of each sentry drive
 of its architecture. The operator stages a release, activates it once the cell's nodes boot it, and
 retires it once nothing runs it. A template version pins one image of a release for its life; every boot of the version takes it, and the
-collector's roots include every image and kernel of every release, retired ones too. A publication pins the kernel of the release whose image
-the captured guest booted. Placement keeps a boot of a pinned version to nodes of its image's
+collector's roots include every image and kernel of every release, retired ones too.
+
+The pin follows from the root and the start, and a registration no release serves is refused with `409`:
+
+| Part of the pin | Taken from |
+|---|---|
+| Release | The one the registration names, staged or active; else the one last activated. A cell with no active release registers no template |
+| Image | The system and architecture of the root's runtime; `envd` where the start runs the SDK daemon, `plain` where it does not, `agent` for a guest that is not Linux. A root that names no runtime takes the release's only architecture |
+| Kernel | The release's kernel for the backend and the image's architecture, for a guest that boots one |
+| Guest sentry | A start under the sentry needs an image that holds one; a release's kernels are checked against its sentries when it is staged |
+| A version of a running guest | The release that holds the drive the guest booted: its memory holds that drive's root. An older active release is found by the drive's digest |
+
+A startup checkpoint of a guest that booted another drive than the version's is refused. Placement keeps a boot of a pinned version to nodes of its image's
 wire major; a node that does not boot the image's layout or qualify its SDK daemon refuses the start, and placement tries another node.
 
 ## The template catalog

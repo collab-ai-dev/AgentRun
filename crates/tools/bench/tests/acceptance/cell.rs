@@ -578,12 +578,17 @@ impl Cell {
             "x86_64"
         };
         let release = format!("acceptance-{name}");
-        let mut stage = json!({"images": [{
-            "system": "linux", "architecture": architecture, "flavor": "envd",
+        // One drive under both of its flavors: a start with the SDK daemon and one without.
+        let plain = json!({
+            "system": "linux", "architecture": architecture, "flavor": "plain",
             "digest": tools.digest, "size_bytes": tools.size, "format": "tools-erofs",
             "tools_version": tools.tools_version, "agent_wire": tools.agent_wire,
-            "envd_version": tools.envd_version, "copy": tools.copy
-        }]});
+            "copy": tools.copy
+        });
+        let mut envd = plain.clone();
+        envd["flavor"] = json!("envd");
+        envd["envd_version"] = json!(tools.envd_version);
+        let mut stage = json!({"images": [plain, envd]});
         // A real backend's guest boots the release's kernel: the kit's.
         if crate::real::is_real() {
             let mut kernel = upload_kit_kernel(&objects)?;

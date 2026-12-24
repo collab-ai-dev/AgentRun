@@ -193,6 +193,9 @@ pub struct NodeApiSettings {
     pub policy_sync: Option<Arc<dyn crate::start::PolicySync>>,
     /// The node's toolkit builds; none refuses a build as not offered here.
     pub toolkit_builds: Option<Arc<crate::toolkits::ToolkitBuilds>>,
+    /// What reads whole objects of the node's durable origin; none refuses a check of stored
+    /// objects as not offered here.
+    pub object_checks: Option<Arc<crate::objects::ObjectChecks>>,
     /// The node's template publications; none refuses a publication as not offered here.
     pub publications: Option<Arc<crate::publish::Publications>>,
     /// The network a standalone create that names none runs under; none on a node with no
@@ -251,6 +254,7 @@ impl Default for NodeApiSettings {
             policies: None,
             policy_sync: None,
             toolkit_builds: None,
+            object_checks: None,
             publications: None,
             default_network: None,
         }

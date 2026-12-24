@@ -75,7 +75,7 @@ pub use published::{
 pub use remote::{
     ANSWER_BOUND, BACKGROUND_BOUND, CANCEL_BOUND, FillTarget, Forgotten, NoRemote, OPEN_BOUND,
     RELEASE_BOUND, RemoteChannel, RemoteFile, RemotePublication, RemoteStore, RemoteWatch,
-    RootRead, StoredObjects,
+    RootRead, StatedObject, StoredObjects,
 };
 pub use rounds::{ROUND_MEMORY, RoundEncoder};
 pub use runs::derive as derive_run_table;

@@ -135,6 +135,29 @@ pub fn present(
     Ok(OriginCopiesAnswer { copies })
 }
 
+/// The names of `copies` whose copy no record of `origin` has bound yet.
+pub fn unbound<'a>(
+    tx: &mut dyn Tx,
+    origin: &str,
+    copies: impl Iterator<Item = &'a ObjectCopyRef>,
+) -> Result<BTreeSet<&'a str>> {
+    let mut named: BTreeMap<String, &str> = copies
+        .filter_map(|c| Some((copy_key(&c.name, &CopyId::parse(&c.copy).ok()?), &*c.name)))
+        .collect();
+    let bound = Select::from(Table::ArtifactCopies)
+        .when(Cond::Eq("origin", Value::text(origin)))
+        .when(Cond::In(
+            "copy_key",
+            named.keys().map(Value::text).collect(),
+        ));
+    for key in tx.pluck(&bound, "copy_key")? {
+        if let Value::Text(key) = key {
+            named.remove(&key);
+        }
+    }
+    Ok(named.into_values().collect())
+}
+
 /// Binds the copies a transition names on `origin` to `artifact_id`, with `root`, the copy of the
 /// root the publication wrote (its key and its copy), where the transition has one.
 ///

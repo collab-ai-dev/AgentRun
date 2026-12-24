@@ -352,3 +352,64 @@ async fn a_checkpoint_is_recorded_or_deleted_never_both() {
         assert_eq!(from, state == "ready", "round {round}: {state}");
     }
 }
+
+/// Whoever names an object reads its bytes. A registration that names one only another tenant
+/// holds is asked to show its own copy of it, and no answer says who holds what.
+#[tokio::test]
+async fn an_object_of_another_tenant_is_named_by_who_shows_its_bytes() {
+    const TEMPLATES: &str = "/internal/v1/templates";
+    let h = Harness::new();
+    let holder = tenant(&h, "first").await;
+    let other = tenant(&h, "second").await;
+    let of = |owner: &str, n: u128| {
+        let mut body = registration(owner, "base", &template_artifact(owner, n), "o1");
+        // One conversion of one image: the same bytes for whoever runs it.
+        let names = [digest("image-chain"), digest("image-layer")];
+        let copies = names.iter().enumerate().map(|(i, name)| {
+            let copy = format!("0190f000aaaa7bbb8ccc{:012x}", n * 16 + i as u128);
+            json!({"name": name, "copy": copy, "new": true})
+        });
+        body["copies"] = copies.collect();
+        body["durable_location"] = json!(format!(
+            "origin://o1/objects/{}.{}",
+            names[0],
+            body["copies"][0]["copy"].as_str().unwrap()
+        ));
+        body["object_digests"] = json!(names);
+        body
+    };
+    let held = of(&holder, 1);
+    h.post(TEMPLATES, API, held.clone()).await.expect(201);
+    let mut asked = of(&other, 2);
+    let proofs = h.post(TEMPLATES, API, asked.clone()).await;
+    let mut names = asked["object_digests"].as_array().unwrap().clone();
+    names.sort_by_key(ToString::to_string);
+    assert_eq!(proofs.expect(202)["objects"], json!(names));
+    let path = format!("{TEMPLATES}/{other}/base?reader={other}");
+    h.get(&path, API).await.refused(404, "not_found");
+    // A part of the proofs leaves the rest to show; the admin worker states none.
+    asked["verified"] = json!([names[0]]);
+    let rest = h.post(TEMPLATES, API, asked.clone()).await;
+    assert_eq!(rest.expect(202)["objects"], json!([names[1]]));
+    asked["verified"] = json!(names);
+    h.post(TEMPLATES, ADMIN, asked.clone())
+        .await
+        .refused(403, "forbidden");
+    // The holder's own copy shows nothing, whatever is stated of it.
+    let mut borrowed = asked.clone();
+    for field in ["copies", "durable_location"] {
+        borrowed[field] = held[field].clone();
+    }
+    h.post(TEMPLATES, API, borrowed)
+        .await
+        .refused(403, "forbidden");
+    let made = h.post(TEMPLATES, API, asked).await;
+    assert_eq!(made.expect(201)["version"], 1);
+    // Now that the tenant holds the objects, its next version of them shows nothing again.
+    let mut next = of(&other, 3);
+    next["mount_slots"] = json!([]);
+    next["virtual_size"] = json!(2048);
+    next["manifest_digest"] = json!(digest("second"));
+    let made = h.post(TEMPLATES, API, next).await;
+    assert_eq!(made.expect(201)["version"], 2);
+}

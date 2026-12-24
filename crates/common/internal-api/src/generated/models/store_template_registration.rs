@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StoreTemplateRegistration {
-    #[serde(rename = "runtime")]
-    pub runtime: std::collections::HashMap<String, serde_json::Value>,
+    #[serde(rename = "runtime", skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<models::TemplateRuntime>,
     #[serde(rename = "artifact_id")]
     pub artifact_id: String,
     #[serde(rename = "owner")]
@@ -42,13 +42,15 @@ pub struct StoreTemplateRegistration {
     pub startup: Option<models::TemplateStartup>,
     #[serde(rename = "mount_slots", skip_serializing_if = "Option::is_none")]
     pub mount_slots: Option<Vec<models::TemplateMountSlot>>,
+    /// The objects whose copy, new with this registration, a node read whole and found to hold the bytes the name states. The API server alone sends it.
+    #[serde(rename = "verified", skip_serializing_if = "Option::is_none")]
+    pub verified: Option<Vec<String>>,
     #[serde(rename = "tools_release", skip_serializing_if = "Option::is_none")]
     pub tools_release: Option<String>,
 }
 
 impl StoreTemplateRegistration {
     pub fn new(
-        runtime: std::collections::HashMap<String, serde_json::Value>,
         artifact_id: String,
         owner: String,
         name: String,
@@ -62,7 +64,7 @@ impl StoreTemplateRegistration {
         virtual_size: u64,
     ) -> StoreTemplateRegistration {
         StoreTemplateRegistration {
-            runtime,
+            runtime: None,
             artifact_id,
             owner,
             name,
@@ -79,6 +81,7 @@ impl StoreTemplateRegistration {
             start: None,
             startup: None,
             mount_slots: None,
+            verified: None,
             tools_release: None,
         }
     }

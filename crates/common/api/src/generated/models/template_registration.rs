@@ -34,6 +34,8 @@ pub struct TemplateRegistration {
     pub published: Option<bool>,
     #[serde(rename = "grants", skip_serializing_if = "Option::is_none")]
     pub grants: Option<Vec<String>>,
+    #[serde(rename = "runtime", skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<models::TemplateRuntime>,
     #[serde(rename = "tools_release", skip_serializing_if = "Option::is_none")]
     pub tools_release: Option<String>,
 }
@@ -61,6 +63,7 @@ impl TemplateRegistration {
             mount_slots: None,
             published: None,
             grants: None,
+            runtime: None,
             tools_release: None,
         }
     }

@@ -113,6 +113,7 @@ pub fn registration(
             },
         }),
         mount_slots: None,
+        verified: None,
         tools_release: plan
             .request
             .startup

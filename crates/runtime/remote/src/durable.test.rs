@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use agentrun_identity::ObjectDigest;
 use agentrun_origin::{DirectoryOrigin, Origin, PhysicalCopy};
 use agentrun_remote_reads::{Engine, EngineSettings, OriginSource, RemoteSource};
 use bytes::Bytes;
@@ -178,6 +179,28 @@ async fn a_document_is_fetched_whole_and_bounded_by_its_kind() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn an_object_is_read_whole_before_it_counts_as_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let durable = durable(dir.path());
+    let bytes = Bytes::from(vec![7u8; 300_000]);
+    let digest = ObjectDigest::of_bytes(&bytes);
+    let mut other = bytes.to_vec();
+    other[299_999] = 8;
+    for (key, data) in [("objects/a.1", bytes), ("objects/a.2", Bytes::from(other))] {
+        let source = StoreSource::Bytes {
+            data,
+            digest: String::new(),
+        };
+        durable.store(vec![(key.to_owned(), source)]).await.unwrap();
+    }
+    let holds = async |key: &str, size: u64| durable.holds(key, &digest, size, soon()).await;
+    assert!(holds("objects/a.1", 300_000).await.unwrap());
+    assert!(!holds("objects/a.1", 299_999).await.unwrap());
+    assert!(!holds("objects/a.2", 300_000).await.unwrap());
+    assert!(!holds("objects/a.3", 300_000).await.unwrap());
 }
 
 #[test]

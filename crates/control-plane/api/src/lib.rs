@@ -47,6 +47,7 @@ pub mod owner;
 pub mod placement;
 pub mod policy;
 pub mod profiles;
+pub mod proofs;
 pub mod push;
 pub mod quota;
 pub mod rate;

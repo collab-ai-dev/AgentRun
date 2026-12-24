@@ -1662,7 +1662,6 @@ fn registered(node: &TestNode, operation: &OperationId, scheduler: &str) -> wire
     workload["start"] = json!({
         "kind": "boot_registered",
         "registered": {
-            "runtime": {},
             "artifact_id": "art1-t0a1b2c3-0123456789abcdef0123456789abcdef",
             "manifest_digest": format!("sha256:{}", "f".repeat(64)),
             "origin": "slow",

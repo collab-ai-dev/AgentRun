@@ -361,6 +361,11 @@ paths:
           content:
             application/json:
               schema: {$ref: "#/components/schemas/StoreTemplateRecord"}
+        "202":
+          description: Nothing was written. The API server has a node read the named objects' copies and sends the registration again with those that hold their bytes in `verified`.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/StoreTemplateProofs"}
         default: {$ref: "#/components/responses/Error"}
     get:
       operationId: getInternalTemplates
@@ -3205,6 +3210,24 @@ paths:
       responses:
         "200": {description: Success.}
         default: {$ref: "#/components/responses/Error"}
+  /internal/v1/objects:verify:
+    post:
+      operationId: postInternalObjectsVerify
+      summary: Read copies at the node's durable origin whole and answer which hold the bytes their names state
+      security:
+        - {internalBearer: []}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/NodeObjectVerification"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/NodeObjectsVerified"}
+        default: {$ref: "#/components/responses/Error"}
   /internal/v1/network-policies:prepare:
     post:
       operationId: postInternalNetworkPoliciesPrepare
@@ -5561,6 +5584,36 @@ components:
             - {type: string, format: uuid, pattern: "^[0-9a-f]{32}$"}
             - {type: "null"}
         tenant_id: {$ref: "#/components/schemas/TenantId"}
+    NodeObjectCopy:
+      type: object
+      additionalProperties: false
+      required: [name, copy, size_bytes]
+      properties:
+        name: {$ref: "#/components/schemas/NodeImageDigest"}
+        copy: {$ref: "#/components/schemas/CopyId"}
+        size_bytes: {type: integer, format: int64, minimum: 1}
+    NodeObjectVerification:
+      type: object
+      additionalProperties: false
+      required: [origin, objects, deadline_at]
+      properties:
+        origin: {$ref: "#/components/schemas/OriginId"}
+        objects:
+          type: array
+          minItems: 1
+          maxItems: 64
+          items: {$ref: "#/components/schemas/NodeObjectCopy"}
+        deadline_at: {type: integer, format: int64, description: "When the reads are given up, in Unix milliseconds."}
+    NodeObjectsVerified:
+      type: object
+      additionalProperties: false
+      required: [verified]
+      properties:
+        verified:
+          type: array
+          maxItems: 64
+          description: The names whose copy holds their bytes. A copy that is not there, or holds others, is left out.
+          items: {$ref: "#/components/schemas/NodeImageDigest"}
     NodeOperationAccepted:
       type: object
       additionalProperties: false
@@ -6906,9 +6959,9 @@ components:
     RegisteredTemplateRef:
       type: object
       additionalProperties: false
-      required: [artifact_id, manifest_digest, origin, backend, startups, level, flat_disk, flat_memory, runtime]
+      required: [artifact_id, manifest_digest, origin, backend, startups, level, flat_disk, flat_memory]
       properties:
-        runtime: {type: object, additionalProperties: true}
+        runtime: {$ref: "#/components/schemas/TemplateRuntime"}
         artifact_id: {$ref: "#/components/schemas/ArtifactId"}
         manifest_digest: {$ref: "#/components/schemas/ManifestDigest"}
         origin: {type: string, minLength: 1, maxLength: 128}
@@ -7450,12 +7503,23 @@ components:
           oneOf:
             - {type: string}
             - {type: "null"}
+    StoreTemplateProofs:
+      type: object
+      additionalProperties: false
+      required: [objects]
+      properties:
+        objects:
+          type: array
+          minItems: 1
+          maxItems: 64
+          description: Objects the registration must be shown to hold.
+          items: {$ref: "#/components/schemas/OriginObjectName"}
     StoreTemplateRecord:
       type: object
       additionalProperties: false
-      required: [artifact_id, owner, name, version, backend, manifest_digest, origin, virtual_size, distribution, flat_disk, flat_memory, created_at, created, start, startups, startup_artifacts, runtime]
+      required: [artifact_id, owner, name, version, backend, manifest_digest, origin, virtual_size, distribution, flat_disk, flat_memory, created_at, created, start, startups, startup_artifacts]
       properties:
-        runtime: {type: object, additionalProperties: true}
+        runtime: {$ref: "#/components/schemas/TemplateRuntime"}
         artifact_id: {$ref: "#/components/schemas/ArtifactId"}
         owner: {$ref: "#/components/schemas/TenantId"}
         name: {type: string, pattern: "^[a-z0-9][a-z0-9._-]{0,127}$"}
@@ -7503,9 +7567,9 @@ components:
     StoreTemplateRegistration:
       type: object
       additionalProperties: false
-      required: [artifact_id, owner, name, created_by, backend, manifest_digest, origin, durable_location, object_digests, copies, virtual_size, runtime]
+      required: [artifact_id, owner, name, created_by, backend, manifest_digest, origin, durable_location, object_digests, copies, virtual_size]
       properties:
-        runtime: {type: object, additionalProperties: true}
+        runtime: {$ref: "#/components/schemas/TemplateRuntime"}
         artifact_id: {$ref: "#/components/schemas/ArtifactId"}
         owner: {$ref: "#/components/schemas/TenantId"}
         name: {type: string, pattern: "^[a-z0-9][a-z0-9._-]{0,127}$"}
@@ -7541,6 +7605,12 @@ components:
           type: array
           maxItems: 16
           items: {$ref: "#/components/schemas/TemplateMountSlot"}
+        verified:
+          type: array
+          maxItems: 64
+          uniqueItems: true
+          description: The objects whose copy, new with this registration, a node read whole and found to hold the bytes the name states. The API server alone sends it.
+          items: {$ref: "#/components/schemas/OriginObjectName"}
         tools_release: {$ref: "#/components/schemas/ToolsReleaseName"}
     StoreTemplateStartupRecord:
       type: object
@@ -7687,8 +7757,32 @@ components:
           maxItems: 1024
           items: {$ref: "#/components/schemas/TenantId"}
         ready: {type: boolean}
+    TemplateDiskSectors:
+      type: object
+      additionalProperties: false
+      required: [logical_sector_bytes, physical_sector_bytes]
+      properties:
+        logical_sector_bytes: {type: integer, format: int32, minimum: 1}
+        physical_sector_bytes: {type: integer, format: int32, minimum: 1}
     TemplateExpiryHookAbort: {type: string, enum: [kill, filesystem_only]}
     TemplateFilesystem: {type: string, enum: [ext4, erofs, whole_disk]}
+    TemplateFirmware:
+      type: object
+      additionalProperties: false
+      required: [sha256, size_bytes]
+      properties:
+        sha256: {type: string, pattern: "^[0-9a-f]{64}$"}
+        size_bytes: {type: integer, format: int64, minimum: 1}
+    TemplateFirmwareBoot:
+      type: object
+      additionalProperties: false
+      required: [kind, firmware, firmware_state, disk]
+      properties:
+        kind: {type: string, enum: [uefi]}
+        firmware: {$ref: "#/components/schemas/TemplateFirmware"}
+        firmware_state: {type: string, enum: [volatile]}
+        disk: {$ref: "#/components/schemas/TemplateDiskSectors"}
+        vm_shape: {$ref: "#/components/schemas/TemplateVmShape"}
     TemplateHook:
       type: object
       additionalProperties: false
@@ -7714,6 +7808,12 @@ components:
       properties:
         before_checkpoint: {$ref: "#/components/schemas/TemplateHook"}
         after_restore: {$ref: "#/components/schemas/TemplateHook"}
+    TemplateKernelBoot:
+      type: object
+      additionalProperties: false
+      required: [kind]
+      properties:
+        kind: {type: string, enum: [linux_kernel]}
     TemplateLiveness:
       type: object
       additionalProperties: false
@@ -7742,6 +7842,13 @@ components:
         volume: {type: string, minLength: 1, maxLength: 256}
         access: {$ref: "#/components/schemas/SandboxMountAccess"}
         required: {type: boolean}
+    TemplatePlatform:
+      type: object
+      additionalProperties: false
+      required: [os, architecture]
+      properties:
+        os: {type: string, enum: [linux, android, windows, macos]}
+        architecture: {type: string, enum: [x86_64, aarch64]}
     TemplatePublishPlan:
       type: object
       additionalProperties: false
@@ -7767,6 +7874,22 @@ components:
         period_ms: {type: integer, format: int32, minimum: 100, maximum: 60000}
         timeout_secs: {type: integer, format: int32, minimum: 1, maximum: 1800}
     TemplateRestart: {type: string, enum: [never, on_failure, always]}
+    TemplateRuntime:
+      type: object
+      additionalProperties: false
+      description: The runtime that the root's disk chain document names, in the document's own form. Absent where it names none, which is a Linux guest of an architecture not stated.
+      required: [platform, boot]
+      properties:
+        platform: {$ref: "#/components/schemas/TemplatePlatform"}
+        boot:
+          oneOf:
+            - {$ref: "#/components/schemas/TemplateKernelBoot"}
+            - {$ref: "#/components/schemas/TemplateFirmwareBoot"}
+          discriminator:
+            propertyName: kind
+            mapping:
+              linux_kernel: "#/components/schemas/TemplateKernelBoot"
+              uefi: "#/components/schemas/TemplateFirmwareBoot"
     TemplateSentryOptions:
       type: object
       additionalProperties: false
@@ -7879,6 +8002,13 @@ components:
         release: {$ref: "#/components/schemas/ToolsReleaseName"}
         image: {$ref: "#/components/schemas/ToolsImage"}
         kernel: {$ref: "#/components/schemas/ToolsKernel"}
+    TemplateVmShape:
+      type: object
+      additionalProperties: false
+      required: [vcpus, memory_mib]
+      properties:
+        vcpus: {type: integer, format: int32, minimum: 1}
+        memory_mib: {type: integer, format: int64, minimum: 1}
     Tenancy: {type: string, pattern: "^(0|[1-9][0-9]{0,19})$"}
     TenantArchivedCount:
       type: object

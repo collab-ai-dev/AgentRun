@@ -97,6 +97,7 @@ pub fn request_kind(request: &request::Request) -> &'static str {
         R::ReleaseStock(_) => "release_stock",
         R::FetchPeerDocument(_) => "fetch_peer_document",
         R::FetchPeerObjects(_) => "fetch_peer_objects",
+        R::VerifyObjects(_) => "verify_objects",
     }
 }
 
@@ -125,6 +126,7 @@ pub fn answer_kind(answer: &answer::Answer) -> &'static str {
         A::PeerImported(_) => "peer_imported",
         A::StockReleased(_) => "stock_released",
         A::PeerFetched(_) => "peer_fetched",
+        A::Verified(_) => "verified",
     }
 }
 

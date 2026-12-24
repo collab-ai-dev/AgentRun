@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RegisteredTemplateRef {
-    #[serde(rename = "runtime")]
-    pub runtime: std::collections::HashMap<String, serde_json::Value>,
+    #[serde(rename = "runtime", skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<models::TemplateRuntime>,
     #[serde(rename = "artifact_id")]
     pub artifact_id: String,
     #[serde(rename = "manifest_digest")]
@@ -41,7 +41,6 @@ pub struct RegisteredTemplateRef {
 
 impl RegisteredTemplateRef {
     pub fn new(
-        runtime: std::collections::HashMap<String, serde_json::Value>,
         artifact_id: String,
         manifest_digest: String,
         origin: String,
@@ -52,7 +51,7 @@ impl RegisteredTemplateRef {
         flat_memory: bool,
     ) -> RegisteredTemplateRef {
         RegisteredTemplateRef {
-            runtime,
+            runtime: None,
             artifact_id,
             manifest_digest,
             origin,

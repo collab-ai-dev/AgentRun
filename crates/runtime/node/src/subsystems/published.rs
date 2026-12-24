@@ -31,7 +31,7 @@ use parking_lot::Mutex;
 use crate::entry::{CarriedFile, RemoteCheckpoint, RemoteDisk};
 use crate::error::EngineError;
 use crate::subsystems::assembly::{ServedChain, ServedClosure};
-use crate::subsystems::remote::{RemoteChannel, RemoteFile, RootRead};
+use crate::subsystems::remote::{RemoteChannel, RemoteFile, RootRead, StatedObject};
 
 /// The most bytes of roots the reader keeps.
 pub const KEPT_ROOT_BYTES: usize = 64 << 20;
@@ -43,6 +43,22 @@ pub trait PublicationReads: Send + Sync {
     /// The document at `key` of the durable origin, whole.
     fn fetch_document(&self, key: &str, deadline_unix_ms: u64) -> Result<Vec<u8>, BoxError>;
 
+    /// Whether each of `objects` holds the bytes its digest names, read whole from the durable
+    /// origin.
+    fn verify_objects(
+        &self,
+        objects: &[StatedObject],
+        deadline_unix_ms: u64,
+    ) -> Result<Vec<bool>, BoxError> {
+        let holds =
+            |object: &StatedObject| {
+                let bytes = self.fetch_document(&object.key, deadline_unix_ms)?;
+                Ok(bytes.len() as u64 == object.size
+                    && ObjectDigest::of_bytes(&bytes) == object.digest)
+            };
+        objects.iter().map(holds).collect()
+    }
+
     /// Names the peers that hold what a restore is about to read, until the seed expires.
     fn seed_peers(&self, _seed: &PeerSeed) -> Result<(), BoxError> {
         Ok(())
@@ -50,6 +66,14 @@ pub trait PublicationReads: Send + Sync {
 }
 
 impl PublicationReads for RemoteChannel {
+    fn verify_objects(
+        &self,
+        objects: &[StatedObject],
+        deadline_unix_ms: u64,
+    ) -> Result<Vec<bool>, BoxError> {
+        RemoteChannel::verify_objects(self, objects, deadline_unix_ms).map_err(BoxError::new)
+    }
+
     fn seed_peers(&self, seed: &PeerSeed) -> Result<(), BoxError> {
         RemoteChannel::seed_peers(self, seed).map_err(BoxError::new)
     }
@@ -237,6 +261,16 @@ impl PublishedReader {
         deadline_unix_ms: u64,
     ) -> Result<crate::entry::RegisteredRoot, BoxError> {
         crate::entry::read_reference(&*self.reads, reference, deadline_unix_ms)
+    }
+
+    /// Whether each of `objects` holds the bytes its digest names, read whole from the durable
+    /// origin before `deadline_unix_ms`.
+    pub fn verify_objects(
+        &self,
+        objects: &[StatedObject],
+        deadline_unix_ms: u64,
+    ) -> Result<Vec<bool>, BoxError> {
+        self.reads.verify_objects(objects, deadline_unix_ms)
     }
 
     /// The roots kept, and their bytes.

@@ -5,6 +5,7 @@
 //! Content-idempotent writes (a policy version, a template) answer the version that holds the
 //! content; every other mutation takes an idempotency key and is a replay of its state.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use agentrun_api::models as public;
@@ -20,10 +21,11 @@ use http::{Method, StatusCode};
 
 use crate::answer::{Answer, same_shape};
 use crate::create::CreateBoundary;
-use crate::error::{ApiError, Result};
+use crate::error::{ApiError, Peer, Result};
 use crate::policy::{PolicyHolder, TenantCaller};
 use crate::profiles::ResolvedProfile;
-use crate::store::{StoreClient, encode};
+use crate::proofs::ObjectProofs;
+use crate::store::{StoreClient, decode_reply, encode, refusal_of};
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
@@ -88,6 +90,28 @@ fn check_manifest(manifest: &serde_json::Value, digest: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// The store's answer to a registration.
+enum Registered {
+    Version(StatusCode, Box<internal::StoreTemplateRecord>),
+    /// Nothing was written: these objects are to be shown first.
+    Unproven(Vec<String>),
+}
+
+/// The size of each object a registration's manifests name.
+fn object_sizes(request: &public::TemplateRegistration) -> BTreeMap<String, u64> {
+    let lowers = request.lower_manifests.iter().flatten();
+    std::iter::once(&request.manifest)
+        .chain(lowers)
+        .filter_map(|manifest| agentrun_artifact_format::Manifest::from_json(manifest).ok())
+        .flat_map(|manifest| {
+            let blobs = manifest.blobs.iter();
+            blobs
+                .map(|blob| (blob.digest.to_string(), blob.size))
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 /// A registration's copies as the store binds them: one copy of each object name, each copy a
@@ -403,6 +427,8 @@ pub struct Resources {
     policies: Arc<PolicyHolder>,
     /// The reads a create keeps of templates, which a template write here forgets.
     catalog: Option<Arc<crate::catalog::Catalog>>,
+    /// What shows that a registration's own copies hold their bytes; none shows nothing.
+    proofs: Option<ObjectProofs>,
 }
 
 impl Resources {
@@ -412,7 +438,15 @@ impl Resources {
             store,
             policies,
             catalog: None,
+            proofs: None,
         }
+    }
+
+    /// The resources, whose template registrations have `proofs` read a copy of an object that
+    /// other tenants' artifacts hold.
+    pub fn with_proofs(mut self, proofs: ObjectProofs) -> Self {
+        self.proofs = Some(proofs);
+        self
     }
 
     /// The resources, whose template writes forget what `catalog` kept of the names written.
@@ -1058,17 +1092,16 @@ impl Resources {
             "origin://{}/objects/{}.{}",
             request.origin, request.root.name, request.root.copy
         );
-        let runtime = request
-            .manifest
-            .get("runtime")
-            .and_then(serde_json::Value::as_object)
-            .map(|map| map.clone().into_iter().collect())
-            .unwrap_or_default();
         let mut object_digests: Vec<String> = copies.iter().map(|c| c.name.clone()).collect();
         object_digests.sort();
         object_digests.dedup();
-        let body = internal::StoreTemplateRegistration {
-            runtime,
+        let sizes = object_sizes(&request);
+        let mut body = internal::StoreTemplateRegistration {
+            runtime: request
+                .runtime
+                .as_ref()
+                .map(|r| same_shape("runtime", r))
+                .transpose()?,
             artifact_id: agentrun_identity::ArtifactId::new_v7(published, caller.tenant)
                 .to_string(),
             owner: caller.tenant.to_string(),
@@ -1101,15 +1134,24 @@ impl Resources {
                 .map(|s| same_shape("mount slots", s))
                 .transpose()?,
             tools_release: request.tools_release.clone(),
+            verified: None,
         };
-        let (status, record): (_, internal::StoreTemplateRecord) = self
-            .store
-            .call(
-                Method::POST,
-                &InternalPath::new("/internal/v1/templates"),
-                Some(encode("template registration", &body)?),
-            )
-            .await?;
+        let (status, record) = match self.send_registration(&body).await? {
+            Registered::Version(status, record) => (status, record),
+            Registered::Unproven(names) => {
+                body.verified = Some(self.prove(&body, &names, &sizes).await?);
+                match self.send_registration(&body).await? {
+                    Registered::Version(status, record) => (status, record),
+                    // An artifact of another tenant took one more of its objects meanwhile.
+                    Registered::Unproven(_) => {
+                        return Err(ApiError::refused(
+                            PublicCode::ArtifactUnavailable,
+                            "the registration's objects changed hands: send it again",
+                        ));
+                    }
+                }
+            }
+        };
         self.forget_template(&template);
         self.read_back().await;
         let status = if record.created {
@@ -1118,6 +1160,67 @@ impl Resources {
             status
         };
         Answer::json(status, &template_version(&record)?)
+    }
+
+    async fn send_registration(
+        &self,
+        body: &internal::StoreTemplateRegistration,
+    ) -> Result<Registered> {
+        let reply = self
+            .store
+            .send(
+                Method::POST,
+                &InternalPath::new("/internal/v1/templates"),
+                Some(encode("template registration", body)?),
+            )
+            .await?;
+        if !reply.status.is_success() {
+            return Err(refusal_of(Peer::Store, &reply));
+        }
+        if reply.status == StatusCode::ACCEPTED {
+            let asked: internal::StoreTemplateProofs = decode_reply(Peer::Store, &reply)?;
+            return Ok(Registered::Unproven(asked.objects));
+        }
+        let record = Box::new(decode_reply(Peer::Store, &reply)?);
+        Ok(Registered::Version(reply.status, record))
+    }
+
+    /// Has a node read the registration's copies of `names`: each must hold its bytes.
+    async fn prove(
+        &self,
+        body: &internal::StoreTemplateRegistration,
+        names: &[String],
+        sizes: &BTreeMap<String, u64>,
+    ) -> Result<Vec<String>> {
+        let unshown = |name: &String| {
+            ApiError::refused(
+                PublicCode::Forbidden,
+                format!("the registration brings no copy of object {name} that shows its bytes"),
+            )
+        };
+        let mut objects = Vec::with_capacity(names.len());
+        for name in names {
+            let copy = body.copies.iter().find(|c| c.name == *name);
+            let (Some(copy), Some(size)) = (copy, sizes.get(name)) else {
+                return Err(unshown(name));
+            };
+            objects.push(internal::NodeObjectCopy {
+                name: name.clone(),
+                copy: copy.copy.clone(),
+                size_bytes: *size,
+            });
+        }
+        let Some(proofs) = &self.proofs else {
+            return Err(ApiError::refused(
+                PublicCode::ArtifactUnavailable,
+                "this replica asks no node",
+            ));
+        };
+        let verified = proofs.verify(&body.origin, objects).await?;
+        match names.iter().find(|name| !verified.contains(name)) {
+            Some(name) => Err(unshown(name)),
+            None => Ok(names.to_vec()),
+        }
     }
 
     /// `DELETE /v1/templates/{owner}/{name}?version=N`.

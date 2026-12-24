@@ -38,6 +38,7 @@ mod error;
 mod facts;
 pub mod metrics;
 pub mod mobility;
+pub mod objects;
 mod placement;
 mod prepare;
 mod profiles;
