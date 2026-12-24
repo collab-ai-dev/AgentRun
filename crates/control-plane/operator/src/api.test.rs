@@ -152,6 +152,76 @@ async fn a_request_carries_what_the_api_asks_of_it() {
     );
 }
 
+/// The routes that the test above does not call.
+#[tokio::test]
+async fn every_verb_goes_to_its_route_with_its_key_and_its_body() {
+    use std::pin::Pin;
+
+    type Call = for<'a> fn(
+        &'a HttpPublicApi,
+        &'a CreateSandboxRequest,
+    ) -> Pin<Box<dyn Future<Output = ApiResult<()>> + 'a>>;
+    let wanted = CreateSandboxRequest::default();
+    let create = serde_json::to_value(&wanted).unwrap();
+    let resume = serde_json::to_value(ResumeRequest::default()).unwrap();
+    // The request line, the idempotency key, the body.
+    let verbs: [(&str, Option<&str>, Option<serde_json::Value>, Call); 4] = [
+        ("POST /v1/sandboxes", None, Some(create), |api, wanted| {
+            Box::pin(async { api.create(wanted).await.map(drop) })
+        }),
+        ("GET /v1/sandboxes/s%2F1", None, None, |api, _| {
+            Box::pin(async { api.get("s/1").await.map(drop) })
+        }),
+        (
+            "POST /v1/sandboxes/s%2F1:resume",
+            Some("k:resume"),
+            Some(resume),
+            |api, _| Box::pin(api.resume("s/1", "k:resume")),
+        ),
+        (
+            "DELETE /v1/sandboxes/s%2F1",
+            Some("k:kill"),
+            None,
+            |api, _| Box::pin(api.kill("s/1", "k:kill")),
+        ),
+    ];
+    for (line, key, body, call) in verbs {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let token = Token::parse("tenant-token-0123456789").unwrap();
+        let dialer = Dialer::new(None).unwrap();
+        let api = HttpPublicApi::new(&url, token, dialer, Duration::from_secs(5));
+        let sandbox = serde_json::to_string(&Sandbox::default()).unwrap();
+        let (request, answer) = tokio::join!(one_exchange(listener, sandbox), call(&api, &wanted));
+        assert_eq!(answer, Ok(()), "{line}");
+        let (head, sent) = request.split_once("\r\n\r\n").unwrap();
+        let header = |name: &str| {
+            let mut lines = head.lines().filter_map(|l| l.split_once(": "));
+            lines.find(|(n, _)| *n == name).map(|(_, value)| value)
+        };
+        assert_eq!(head.lines().next(), Some(&*format!("{line} HTTP/1.1")));
+        let bearer = Some("Bearer tenant-token-0123456789");
+        assert_eq!(header("authorization"), bearer, "{line}");
+        assert_eq!(header("idempotency-key"), key, "{line}");
+        assert!(header(REQUEST_ID).is_some(), "{line}");
+        let sent = (!sent.is_empty()).then(|| serde_json::from_str(sent).unwrap());
+        assert_eq!(sent, body, "{line}");
+    }
+}
+
+#[tokio::test]
+async fn a_call_that_nobody_answers_is_no_refusal() {
+    let gone = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", gone.local_addr().unwrap());
+    drop(gone);
+    let token = Token::parse("tenant-token-0123456789").unwrap();
+    let dialer = Dialer::new(None).unwrap();
+    let api = HttpPublicApi::new(&url, token, dialer, Duration::from_secs(5));
+    let error = api.kill("s-1", "k:kill").await.unwrap_err();
+    assert!(matches!(error, ApiError::Transport(_)), "{error:?}");
+    assert!(!error.absent() && !error.is_final() && !error.settles_a_create());
+}
+
 #[test]
 fn escape_keeps_unreserved_bytes() {
     assert_eq!(

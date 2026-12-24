@@ -1,6 +1,6 @@
 use agentrun_internal_api::models::{
-    ArtifactManifest, NodePublicationFailure, NodePublicationPhase, NodePublicationStatus,
-    ObjectCopyRef,
+    ArtifactManifest, NodeInstanceKey, NodePublicationFailure, NodePublicationPhase,
+    NodePublicationStatus, ObjectCopyRef, RestoreFormat,
 };
 
 use super::*;
@@ -76,5 +76,42 @@ fn a_publication_in_progress_waits() {
         NodePublicationPhase::Uploading,
     ] {
         assert!(judge(&status(phase)).is_none());
+    }
+}
+
+/// The store checks a restore against what the seal says of the checkpoint, so every field is the
+/// descriptor's own.
+#[test]
+fn a_seal_says_of_a_checkpoint_what_its_node_said() {
+    let origin = NodeInstanceKey::new(
+        "n1".to_owned(),
+        agentrun_identity::Uuid::from_bytes([1; 16]),
+    );
+    let descriptor = |memory_base: Option<&str>| SealedArtifactDescriptor {
+        artifact_id: "ck1".to_owned(),
+        tenant_id: "acme".to_owned(),
+        compatibility_fingerprint: "sha256:c0".to_owned(),
+        cpu_template: "intel-v1".to_owned(),
+        restore_format: RestoreFormat {
+            family: "fc".to_owned(),
+            revision: 3,
+            ..RestoreFormat::default()
+        },
+        agent_wire: "2.0".to_owned(),
+        memory_base: memory_base.map(str::to_owned),
+        boot_fingerprint: "sha256:b0".to_owned(),
+        origin: origin.clone(),
+        operation_id: agentrun_identity::Uuid::from_bytes([9; 16]),
+    };
+    for memory_base in [None, Some("ck0")] {
+        let sealed = descriptor(memory_base);
+        // The descriptor also names the artifact and its tenant, and leaves out a base that is not
+        // there, where a seal says that there is none.
+        let mut said = serde_json::to_value(&sealed).unwrap();
+        let said = said.as_object_mut().unwrap();
+        assert!(said.remove("artifact_id").is_some() && said.remove("tenant_id").is_some());
+        said.entry("memory_base").or_insert(serde_json::Value::Null);
+        let asked = serde_json::to_value(seal_request(&sealed)).unwrap();
+        assert_eq!(asked.as_object().unwrap(), said);
     }
 }
