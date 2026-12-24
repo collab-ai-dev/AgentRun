@@ -416,7 +416,7 @@ async fn a_permissive_listener_serves_tls_and_cleartext() {
 async fn a_stalled_handshake_times_out_without_holding_up_others() {
     let pki = Pki::new("cell ca");
     let mut settings = ListenerSettings::new(ListenerMode::Tls, PeerCertificates::Required);
-    settings.handshake_timeout = Duration::from_millis(200);
+    settings.hello_timeout = Duration::from_millis(200);
     settings.handshakes = 2;
     let listener = HopListener::bind(
         "127.0.0.1:0".parse().unwrap(),

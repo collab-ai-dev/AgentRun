@@ -5,6 +5,7 @@ use http::{Method, Request, StatusCode, Version};
 use http_body_util::{BodyExt, Empty};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 use super::*;
 use crate::service::tests::{forwarded_request, harness};
@@ -15,17 +16,26 @@ async fn start() -> (
     crate::service::tests::Harness,
     CancellationToken,
 ) {
-    let h = harness();
+    start_with(ListenerTransport::cleartext(), harness()).await
+}
+
+async fn start_with(
+    transport: ListenerTransport,
+    h: crate::service::tests::Harness,
+) -> (
+    std::net::SocketAddr,
+    crate::service::tests::Harness,
+    CancellationToken,
+) {
     h.ingress
         .table
         .restate(vec![running(sandbox(1), run(1, 1))]);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let accepting = CancellationToken::new();
     tokio::spawn(serve(
         Arc::clone(&h.ingress),
-        listener,
-        ListenerTransport::cleartext(),
+        transport.listen(listener).unwrap(),
         accepting.clone(),
     ));
     (address, h, accepting)
@@ -408,4 +418,67 @@ async fn requests_given_up_before_they_were_accepted_do_not_end_the_others_conne
 #[tokio::test]
 async fn the_number_of_requests_given_up_before_they_were_accepted_is_bounded() {
     assert!(!a_tunnel_survives(2 * MAX_PENDING_RESETS).await);
+}
+
+/// Connections that sent nothing.
+async fn silent(address: std::net::SocketAddr, count: usize) -> Vec<TcpStream> {
+    let mut open = Vec::new();
+    for _ in 0..count {
+        open.push(TcpStream::connect(address).await.unwrap());
+    }
+    open
+}
+
+/// The status of a request that names no sandbox.
+async fn answered(address: std::net::SocketAddr) -> StatusCode {
+    let request = Request::builder().uri("/nothing").header("host", "owner");
+    let request = request.body(Empty::<Bytes>::new()).unwrap();
+    let mut sender = http1(address).await;
+    sender.send_request(request).await.unwrap().status()
+}
+
+#[tokio::test]
+async fn a_connection_that_never_says_what_it_speaks_is_closed() {
+    let (address, _h, _accepting) = start().await;
+    let half = b"PRI * HTTP/2";
+    for first in [&b""[..], half] {
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        stream.write_all(first).await.unwrap();
+        let mut rest = Vec::new();
+        let ended = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut rest));
+        let _ = ended.await.expect("closed after the handshake bound");
+    }
+    // One that spoke is kept past it.
+    let mut kept = http1(address).await;
+    let request = || {
+        let request = Request::builder().uri("/nothing").header("host", "owner");
+        request.body(Empty::<Bytes>::new()).unwrap()
+    };
+    let first = kept.send_request(request()).await.unwrap();
+    first.into_body().collect().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    kept.send_request(request()).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_connection_past_the_bound_waits_until_one_ends() {
+    let config = crate::IngressConfig {
+        max_node_connections: 1,
+        spare_connections: 2,
+        handshake_timeout: Duration::from_secs(60),
+        ..crate::IngressConfig::default()
+    };
+    let h = crate::service::tests::harness_with(config, Default::default());
+    let (address, _h, _accepting) = start_with(ListenerTransport::cleartext(), h).await;
+    let before = METRICS.connection_waits_total.value();
+    let mut held = silent(address, 3).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let waiting = answered(address);
+    let mut waiting = std::pin::pin!(waiting);
+    let early = tokio::time::timeout(Duration::from_millis(200), &mut waiting).await;
+    assert!(early.is_err(), "a fourth connection is not served");
+    assert!(METRICS.connection_waits_total.value() > before);
+    held.pop();
+    let late = tokio::time::timeout(Duration::from_secs(5), waiting).await;
+    late.expect("served once a place is free");
 }

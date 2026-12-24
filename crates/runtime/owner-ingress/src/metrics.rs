@@ -74,6 +74,10 @@ pub struct IngressMetrics {
     pub forwarded_total: Counter<ForwardedKey, { ForwardedKey::CARDINALITY }>,
     /// Requests that met a route on its way to running, by how the wait ended.
     pub session_route_waits_total: Counter<WaitOutcome, { WaitOutcome::CARDINALITY }>,
+    /// Data-plane connections open.
+    pub connections_open: Gauge,
+    /// Times that the listener took no connection because all its places were taken.
+    pub connection_waits_total: Counter,
     /// Sessions open.
     pub sessions_open: Gauge,
     /// Routes the process holds: the sandboxes the control process stated and has not removed.

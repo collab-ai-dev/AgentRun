@@ -1287,7 +1287,6 @@ dependencies = [
  "snafu",
  "tempfile",
  "tokio",
- "tokio-rustls",
  "tokio-util",
  "tracing",
 ]
@@ -1628,6 +1627,7 @@ dependencies = [
  "agentrun-error",
  "agentrun-metrics",
  "agentrun-secret-file",
+ "ahash",
  "arc-swap",
  "axum",
  "bytes",

@@ -23,6 +23,13 @@ pub enum IngressError {
         location: Location,
     },
 
+    #[snafu(display("cannot serve the data listener"))]
+    Listen {
+        source: agentrun_tls::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("cannot {what} on the network channel"))]
     ChannelIo {
         what: &'static str,
@@ -128,6 +135,7 @@ impl ErrorExt for IngressError {
         match self {
             IngressError::PeerRefused { .. } => StatusCode::Public(PublicCode::Forbidden.answer()),
             IngressError::ChannelFrame { source, .. } => source.status_code(),
+            IngressError::Listen { source, .. } => source.status_code(),
             IngressError::UnknownChange { .. } | IngressError::ChannelRefused { .. } => {
                 StatusCode::Internal(InternalCode::WireMismatch)
             }

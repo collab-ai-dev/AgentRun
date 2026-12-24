@@ -130,9 +130,12 @@ When a node attaches, each API server opens its pooled connection to the node's 
 the first pause, kill or restore it sends waits for no handshake. Peer reads use raw Ed25519 keys instead of
 certificates ([contracts/peer-transport.md](../contracts/peer-transport.md)).
 
-**Listener and client bounds.** A TLS listener runs each handshake in a task of its own, at most 256 at once, with 10 s to
-finish (the same 10 s bounds the first byte of a `permissive` listener), and queues at most 1,024 handshaken connections; an
-accept error backs off 50 ms. It offers ALPN `h2` then `http/1.1` and issues stateless session tickets, keeping no session
+**Listener and client bounds.** A TLS listener does the work of at most 256 handshakes at once, and a connection takes one of those
+places only when its first message is whole: a peer that sends nothing keeps no other from its handshake. Up to 4,096 connections wait for that
+message (or for the first byte at a `permissive` listener), each 5 s at most; the handshake then has 3 s. An address has at most 64
+connections that are not handshaken, 1,024 at a node's data plane, whose peers each stand for many clients; one more is closed. At most 1,024
+handshaken connections are queued, and an accept error backs off 50 ms. The certificate is chosen after the first message, so a renewed one is
+used at once. The listener offers ALPN `h2` then `http/1.1` and issues stateless session tickets, keeping no session
 state. A client bounds a dial as a whole, TCP connect and TLS handshake
 together (10 s, with at most 1 s for the connect; the public ingress takes its own connect bound for both), keeps at most 32 idle connections to a peer, pings every 20 s with a 10 s timeout (idle connections too; an API server's placement connections every 10 s with a 5 s
 timeout), and speaks TLS 1.3 only.

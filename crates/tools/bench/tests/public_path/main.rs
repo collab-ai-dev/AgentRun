@@ -93,6 +93,35 @@ async fn a_websocket_opens_through_a_cleartext_owner() {
     a_websocket_opens_and_keeps_its_order(false).await;
 }
 
+/// Connections that nobody handshakes cost a client of the node nothing: neither those that send
+/// nothing nor those that stop in the middle of their first message.
+#[tokio::test]
+async fn silent_peers_of_a_node_keep_no_client_waiting() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let path = public_path(echo_websocket, true).await;
+    let owner = path.owner.trim_start_matches("https://").to_owned();
+    let mut silent = Vec::new();
+    for place in 0..600 {
+        let mut stream = TcpStream::connect(&owner).await.unwrap();
+        if place % 2 == 0 {
+            stream.write_all(&[0x16, 0x03, 0x01, 0x02]).await.unwrap();
+        }
+        silent.push(stream);
+    }
+    let began = std::time::Instant::now();
+    let mut client = TcpStream::connect(path.address).await.unwrap();
+    let head = format!("GET {} HTTP/1.1\r\nHost: localhost\r\n\r\n", target("/"));
+    client.write_all(head.as_bytes()).await.unwrap();
+    let mut status = [0; 12];
+    client.read_exact(&mut status).await.unwrap();
+    // The guest speaks only WebSocket, and refuses in its own words.
+    assert_eq!(&status[..9], b"HTTP/1.1 ");
+    let took = began.elapsed();
+    assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+    drop(silent);
+}
+
 /// The public ingress must never cut a request before the node does: the node knows what happened
 /// to it. No message carries one hop's bounds to the other, so the files that ship are compared.
 #[test]

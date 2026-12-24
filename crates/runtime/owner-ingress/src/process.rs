@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use agentrun_node_channel::net::v1 as wire;
 use snafu::ResultExt;
-use tokio::net::{TcpListener, UnixListener};
+use tokio::net::UnixListener;
 use tokio_util::sync::CancellationToken;
 
 use crate::channel::ChannelServer;
@@ -190,18 +190,12 @@ impl<D: GuestDial> NetworkProcess<D> {
     ) -> Result<()> {
         let accepting = CancellationToken::new();
         let kept = listeners.duplicate()?;
-        listeners.data.set_nonblocking(true).context(UpgradeSnafu {
-            step: "serve the data listener",
-        })?;
         listeners
             .channel
             .set_nonblocking(true)
             .context(UpgradeSnafu {
                 step: "serve the channel listener",
             })?;
-        let data = TcpListener::from_std(listeners.data).context(UpgradeSnafu {
-            step: "serve the data listener",
-        })?;
         let channel = UnixListener::from_std(listeners.channel).context(UpgradeSnafu {
             step: "serve the channel listener",
         })?;
@@ -237,12 +231,8 @@ impl<D: GuestDial> NetworkProcess<D> {
         }
         let channel_stop = CancellationToken::new();
         tokio::spawn(Arc::clone(&self.channel).serve(channel, channel_stop.clone()));
-        let serving = tokio::spawn(serve(
-            Arc::clone(&self.ingress),
-            data,
-            self.transport.clone(),
-            accepting.clone(),
-        ));
+        let data = self.transport.listen(listeners.data)?;
+        let serving = tokio::spawn(serve(Arc::clone(&self.ingress), data, accepting.clone()));
 
         if let Some(mut stream) = handoff {
             tokio::time::timeout(CANDIDATE_DEADLINE, confirm_serving(&mut stream))

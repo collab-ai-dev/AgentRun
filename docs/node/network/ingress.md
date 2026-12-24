@@ -23,6 +23,9 @@ connection. The HTTP/2 library ends it at 21, which guards a listener that stran
 gets no processor would cut the streams of every other sandbox on the connection. Every accepted connection sets `TCP_NODELAY`
 ([security/isolation.md](../../security/isolation.md#transport-between-processes)).
 
+At most `max_node_connections` + 1,024 connections are open; the next one waits in the kernel's backlog until one ends. A connection that does
+not say within `handshake_timeout_ms` whether it speaks HTTP/1.1 or HTTP/2 is closed.
+
 **One stream stops only itself.** The streams of a connection belong to many tenants. Both ends of this hop give each stream a window of
 512 KiB and the connection the largest window there is, 2^31 - 1 bytes, which is above all stream windows together; a sender keeps at most
 128 KiB of a stream that its connection does not take. With the HTTP library's windows, two uploads that nobody read stopped every stream of the

@@ -4,7 +4,6 @@
 use std::pin::pin;
 use std::time::Duration;
 
-use agentrun_metrics::{Collection, Counter, Gauge, LabelSet, Registry};
 use agentrun_secret_file::FileMarks;
 use parking_lot::Mutex;
 use tokio::signal::unix::{SignalKind, signal};
@@ -12,6 +11,7 @@ use tokio::time::Instant;
 
 use crate::error::Error;
 use crate::identity::{HopIdentity, Reloaded, WeakIdentity, now_secs};
+use crate::metrics::{METRICS, RenewalResult};
 
 /// How often the files are looked at.
 pub const LOOK_EVERY: Duration = Duration::from_secs(60);
@@ -21,36 +21,6 @@ const LATE: f64 = 0.2;
 
 /// How often a late renewal is reported.
 const REPORT_EVERY: Duration = Duration::from_secs(3_600);
-
-/// How a try to take changed files ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
-#[label(name = "result")]
-pub enum RenewalResult {
-    /// The new certificate or CA is in use.
-    Renewed,
-    /// The files hold what is in use.
-    Unchanged,
-    /// The files were refused; what was in use still is.
-    Refused,
-}
-
-/// The families of a process that holds a transport identity.
-#[derive(Collection, Debug)]
-#[metrics(prefix = "agentrun_tls_")]
-pub struct TlsMetrics {
-    /// Tries to take the identity's files again, by how they ended.
-    pub renewals_total: Counter<RenewalResult, { RenewalResult::CARDINALITY }>,
-    /// The end of the certificate in use, in Unix seconds; the soonest one of a process with more
-    /// than one identity, and 0 for none.
-    pub certificate_not_after_timestamp_seconds: Gauge,
-}
-
-static METRICS: TlsMetrics = TlsMetrics::new();
-
-/// Registers the families in the registry of a process.
-pub fn register_metrics(registry: &Registry) {
-    registry.register_collection(&METRICS);
-}
 
 /// The identities loaded from files that no keeper has taken yet.
 static ENROLLED: Mutex<Vec<WeakIdentity>> = Mutex::new(Vec::new());

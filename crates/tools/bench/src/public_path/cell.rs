@@ -238,7 +238,7 @@ async fn owner(
     while ingress.table().is_empty() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let address = listener.local_addr()?;
     let transport = match identity {
         Some(identity) => ListenerTransport {
@@ -249,8 +249,7 @@ async fn owner(
     };
     tokio::spawn(agentrun_owner_ingress::server::serve(
         ingress,
-        listener,
-        transport,
+        transport.listen(listener)?,
         CancellationToken::new(),
     ));
     Ok((address, control))

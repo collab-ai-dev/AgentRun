@@ -11,6 +11,7 @@ publish.workspace = true
 agentrun-error.workspace = true
 agentrun-metrics.workspace = true
 agentrun-secret-file.workspace = true
+ahash.workspace = true
 arc-swap.workspace = true
 parking_lot.workspace = true
 axum.workspace = true

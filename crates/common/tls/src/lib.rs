@@ -23,11 +23,13 @@
 
 #![forbid(unsafe_code)]
 
+mod accept;
 mod connector;
 mod dial;
 mod error;
 mod identity;
 mod listener;
+mod metrics;
 mod renew;
 mod role;
 mod shared;
@@ -46,7 +48,8 @@ pub use identity::{
     read_secret_file,
 };
 pub use listener::{HopConnection, HopListener, HopStream, ListenerMode, ListenerSettings};
-pub use renew::{LOOK_EVERY, RenewalResult, TlsMetrics, keep_identities, register_metrics};
+pub use metrics::{HandshakeResult, METRICS, RenewalResult, TlsMetrics, register_metrics};
+pub use renew::{LOOK_EVERY, keep_identities};
 pub use role::{CallerRole, HopPeer, Transport};
 pub use shared::{
     CONNECTION_WINDOW, HEAD_BYTES, HEAD_HEADERS, HOP_HEAD_BYTES, HOP_HEADERS, MAX_PENDING_RESETS,

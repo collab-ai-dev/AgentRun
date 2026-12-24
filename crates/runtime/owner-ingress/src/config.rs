@@ -13,11 +13,16 @@ use crate::wake::WAKE_TIMEOUT;
 /// How long the predecessor of a hot upgrade drains, unless the node file says otherwise.
 pub const DEFAULT_STOP_DRAIN: Duration = Duration::from_secs(10);
 
+/// The connections a node serves beside those that carry a session.
+const SPARE_CONNECTIONS: u32 = 1_024;
+
 /// What the network process's checks and relays are bounded by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IngressConfig {
     /// Sessions of the node.
     pub max_node_connections: u32,
+    /// Connections beyond the sessions: those that carry none at the moment.
+    pub spare_connections: u32,
     /// Sessions of one sandbox.
     pub max_sandbox_connections: u32,
     /// The handshake bound; it also bounds a wait for a route on its way to running and a
@@ -49,6 +54,7 @@ impl IngressConfig {
     ) -> Self {
         IngressConfig {
             max_node_connections: settings.max_node_connections,
+            spare_connections: SPARE_CONNECTIONS,
             max_sandbox_connections: settings.max_sandbox_connections,
             handshake_timeout: Duration::from_millis(settings.handshake_timeout_ms),
             response_header_timeout: Duration::from_millis(settings.response_header_timeout_ms),
