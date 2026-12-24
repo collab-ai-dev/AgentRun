@@ -52,7 +52,7 @@ fn a_source_at_a_private_address_is_refused_before_a_dial() {
             url: url.to_owned(),
             ..internal::NodeToolkitSource::default()
         };
-        let refused = fetch.fetch(&source, deadline).unwrap_err();
+        let refused = fetch.fetch(&source, deadline, &mut io::sink()).unwrap_err();
         assert!(refused.contains("may be dialled"), "{url}: {refused}");
     }
 }
@@ -104,8 +104,9 @@ impl SourceFetch for Fixed {
         &self,
         _source: &internal::NodeToolkitSource,
         _deadline: Instant,
-    ) -> Result<Vec<u8>, String> {
-        Ok(self.0.clone())
+        into: &mut dyn Write,
+    ) -> Result<(), String> {
+        into.write_all(&self.0).map_err(|error| error.to_string())
     }
 }
 
@@ -285,9 +286,14 @@ fn a_listed_prefix_becomes_one_tar_stream_of_files_0644_within_its_bounds() {
         ("kit/readme".to_owned(), "readme".to_owned(), 2),
     ];
     let mut read = Vec::new();
-    let tar = directory_tar(&objects, 1 << 20, 16, |key, size| {
+    let mut tar = Vec::new();
+    directory_tar(&objects, 1 << 20, 16, &mut tar, |key| {
         read.push(key.to_owned());
-        Ok(vec![b'x'; usize::try_from(size).unwrap()])
+        Ok(if key.ends_with("readme") {
+            &b"xx"[..]
+        } else {
+            b"xxxxx"
+        })
     })
     .unwrap();
     assert_eq!(read, vec!["kit/bin/run.sh", "kit/readme"]);
@@ -309,13 +315,85 @@ fn a_listed_prefix_becomes_one_tar_stream_of_files_0644_within_its_bounds() {
         ]
     );
     // The listed sizes are checked against the bounds before any object is read.
-    let refused = directory_tar(&objects, 6, 16, |_, _| panic!("nothing is read"));
-    assert!(refused.unwrap_err().contains("past"));
-    let refused = directory_tar(&objects, 1 << 20, 1, |_, _| panic!("nothing is read"));
-    assert!(refused.unwrap_err().contains("entries"));
-    // An object that is not its listed size is refused.
-    let short = directory_tar(&objects, 1 << 20, 16, |_, _| Ok(vec![b'x'; 1]));
-    assert!(short.is_err());
+    for (max_bytes, max_entries, why) in [(6, 16, "past"), (1 << 20, 1, "entries")] {
+        let unread = |_: &str| -> Result<&[u8], String> { panic!("nothing is read") };
+        let refused = directory_tar(&objects, max_bytes, max_entries, &mut io::sink(), unread);
+        assert!(refused.unwrap_err().contains(why));
+    }
+    // An object that is not its listed size is refused, before more of it is read than that.
+    for other in [&b"x"[..], &[b'x'; 6], &[b'x'; 4_096]] {
+        let refused = directory_tar(&objects, 1 << 20, 16, &mut io::sink(), |_| Ok(other));
+        let refused = refused.unwrap_err();
+        assert!(refused.contains("not the 5 bytes"), "{refused}");
+    }
+}
+
+/// Serves each connection's one request by `answer`: the target's body.
+fn serve(answer: impl Fn(&str) -> Vec<u8> + Send + 'static) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for connection in listener.incoming() {
+            let mut connection = connection.unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0];
+            while !head.ends_with(b"\r\n\r\n") && connection.read(&mut byte).unwrap() == 1 {
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8(head).unwrap();
+            let body = answer(head.split(' ').nth(1).unwrap());
+            let length = body.len();
+            let head =
+                format!("HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {length}\r\n\r\n");
+            // A reader that had enough closes first.
+            let _ = connection.write_all(head.as_bytes());
+            let _ = connection.write_all(&body);
+        }
+    });
+    origin
+}
+
+/// A sink that notes how much it was given, and the most at once.
+#[derive(Default)]
+struct Noted {
+    bytes: usize,
+    most: usize,
+}
+
+impl Write for Noted {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.bytes += data.len();
+        self.most = self.most.max(data.len());
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The control process manages every sandbox of the node: it holds no source whole.
+#[test]
+fn a_source_is_written_as_it_arrives_and_not_past_its_bound() {
+    const MIB: usize = 1 << 20;
+    let anywhere = HttpSourceFetch {
+        reachable: AddressFilter::new(|_| true),
+    };
+    let client = anywhere.client().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let origin = serve(|_| vec![b'x'; 24 * MIB]);
+    let mut noted = Noted::default();
+    let mut body = get(&client, None, &format!("{origin}/kit"), deadline).unwrap();
+    io::copy(&mut body, &mut noted).unwrap();
+    assert_eq!(noted.bytes, 24 * MIB);
+    assert!(noted.most <= MIB, "{} bytes at once", noted.most);
+
+    // What the server sends past the bound is not taken.
+    let origin = serve(|_| vec![b'x'; 65 * MIB]);
+    let mut body = get(&client, None, &format!("{origin}/kit"), deadline).unwrap();
+    let mut noted = Noted::default();
+    assert!(io::copy(&mut body, &mut noted).is_err());
+    assert!(noted.bytes as u64 <= MAX_SOURCE_BYTES, "{}", noted.bytes);
 }
 
 #[test]

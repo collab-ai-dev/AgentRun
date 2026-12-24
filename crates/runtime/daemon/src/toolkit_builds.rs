@@ -1,5 +1,5 @@
-//! The control process's toolkit builder: the source fetched into memory (at most
-//! [`MAX_SOURCE_BYTES`]) from a host the build's allow list names, through a resolution that
+//! The control process's toolkit builder: the source written to the build's directory as it
+//! arrives (at most [`MAX_SOURCE_BYTES`], none of it held in memory) from a host the build's allow list names, through a resolution that
 //! answers no denied address and with no redirect followed, an S3 request signed with SigV4
 //! where the source carries a key; `agentrund toolkit-build` run over the bytes as they were
 //! fetched, as a confined child with no key; the image checked against its bound and its digest,
@@ -12,7 +12,7 @@
 //! its sizes checked against the bounds before any object is read, and each object written into
 //! the tar stream as a file of mode 0644 at its key below the prefix.
 
-use std::io::Read;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -37,21 +37,27 @@ pub const MAX_SOURCE_ENTRIES: usize = 65_536;
 /// The bound of one source request's head and of each frame of its body.
 const SOURCE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The most bytes of one page of a listing: a page names at most 1,000 keys of 1,024 bytes.
+const MAX_LISTING_BYTES: u64 = 8 << 20;
+
 /// Fetches a build's source.
 pub trait SourceFetch: Send + Sync {
-    /// The source's bytes, at most [`MAX_SOURCE_BYTES`], before `deadline`.
+    /// Writes the source's bytes, at most [`MAX_SOURCE_BYTES`], to `into` as they arrive, before
+    /// `deadline`.
     fn fetch(
         &self,
         source: &internal::NodeToolkitSource,
         deadline: Instant,
-    ) -> Result<Vec<u8>, String>;
+        into: &mut dyn Write,
+    ) -> Result<(), String>;
 
-    /// The tar stream of a `directory` source: its prefix listed and each object an entry.
+    /// Writes the tar stream of a `directory` source: its prefix listed and each object an entry.
     fn fetch_directory(
         &self,
         _source: &internal::NodeToolkitSource,
         _deadline: Instant,
-    ) -> Result<Vec<u8>, String> {
+        _into: &mut dyn Write,
+    ) -> Result<(), String> {
         Err("this build lists no directory source".to_owned())
     }
 }
@@ -115,38 +121,48 @@ pub fn check_listing(
     Ok(())
 }
 
-/// The tar stream of a listed prefix: each object read by `read` (its key and listed size) and
-/// written as a file of mode 0644 at its name. The listed sizes and the count are checked
-/// against `max_bytes` and `max_entries` before any object is read; an object that is not its
+/// Writes the tar stream of a listed prefix to `into`: each object opened by `open` (by its key)
+/// and copied as a file of mode 0644 at its name. The listed sizes and the count are checked
+/// against `max_bytes` and `max_entries` before any object is opened; an object that is not its
 /// listed size is refused.
-pub fn directory_tar(
+pub fn directory_tar<R: Read>(
     objects: &[(String, String, u64)],
     max_bytes: u64,
     max_entries: usize,
-    mut read: impl FnMut(&str, u64) -> Result<Vec<u8>, String>,
-) -> Result<Vec<u8>, String> {
+    into: &mut dyn Write,
+    mut open: impl FnMut(&str) -> Result<R, String>,
+) -> Result<(), String> {
     check_listing(objects, max_bytes, max_entries)?;
-    let mut builder = tar::Builder::new(Vec::new());
+    let mut builder = tar::Builder::new(into);
     for (key, name, size) in objects {
-        let bytes = read(key, *size)?;
-        if bytes.len() as u64 != *size {
-            return Err(format!(
-                "{key} is {} bytes, not the {size} its listing names",
-                bytes.len()
-            ));
-        }
+        // One byte past its size tells an object that is longer.
+        let mut bytes = Counted(open(key)?.take(size + 1), 0);
         let mut header = tar::Header::new_gnu();
         header.set_size(*size);
         header.set_mode(0o644);
         header.set_entry_type(tar::EntryType::Regular);
         header.set_cksum();
         builder
-            .append_data(&mut header, name, bytes.as_slice())
+            .append_data(&mut header, name, &mut bytes)
             .map_err(|error| format!("the source's entry {name}: {error}"))?;
+        if bytes.1 != *size {
+            return Err(format!("{key} is not the {size} bytes its listing names"));
+        }
     }
     builder
-        .into_inner()
+        .finish()
         .map_err(|error| format!("the source's stream: {error}"))
+}
+
+/// A reader, and how much was read of it.
+struct Counted<R>(R, u64);
+
+impl<R: Read> Read for Counted<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let read = self.0.read(buffer)?;
+        self.1 += read as u64;
+        Ok(read)
+    }
 }
 
 /// Whether the build's allow list names `host` (a name or an address, case aside).
@@ -333,11 +349,6 @@ impl ToolkitBuilder for DaemonToolkitBuilder {
         if !host_allowed(&server.host, &request.allowed_hosts) {
             return Err(format!("the source's host {} is not allowed", server.host));
         }
-        let bytes = if request.format == internal::NodeToolkitFormat::Directory {
-            self.fetch.fetch_directory(&request.source, deadline)?
-        } else {
-            self.fetch.fetch(&request.source, deadline)?
-        };
         let url = SourceUrl::parse(&request.source.url).map_err(|error| error.to_string())?;
         let name = url.file_name().unwrap_or("toolkit");
         let form = source_form(request, name);
@@ -348,8 +359,15 @@ impl ToolkitBuilder for DaemonToolkitBuilder {
         std::fs::create_dir_all(&work).map_err(|error| error.to_string())?;
         let cleanup = WorkDir(work.clone());
         let input = work.join("source");
-        std::fs::write(&input, &bytes).map_err(|error| format!("stage the source: {error}"))?;
-        drop(bytes);
+        let mut staged =
+            std::fs::File::create(&input).map_err(|error| format!("stage the source: {error}"))?;
+        if request.format == internal::NodeToolkitFormat::Directory {
+            self.fetch
+                .fetch_directory(&request.source, deadline, &mut staged)?;
+        } else {
+            self.fetch.fetch(&request.source, deadline, &mut staged)?;
+        }
+        drop(staged);
         let source = std::fs::File::open(&input)
             .map_err(|error| format!("open the staged source: {error}"))?;
         // The child makes its spill files in the directory it is given, and makes no directory.
@@ -461,14 +479,32 @@ fn signer_of(source: &internal::NodeToolkitSource) -> Option<agentrun_origin::Si
     })
 }
 
-/// One signed `GET` of `target`, at most `max` bytes of answer, before `deadline`.
-async fn get(
-    client: &agentrun_origin::OriginClient,
+/// The answer of a source's server, read as its frames arrive.
+struct SourceBody<'a> {
+    runtime: &'a tokio::runtime::Runtime,
+    body: agentrun_origin::ResponseBody,
+    frame: bytes::Bytes,
+}
+
+impl Read for SourceBody<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.frame.is_empty() {
+            let next = self.runtime.block_on(self.body.next_frame());
+            self.frame = next.map_err(io::Error::other)?.unwrap_or_default();
+        }
+        let read = buffer.len().min(self.frame.len());
+        buffer[..read].copy_from_slice(&self.frame.split_to(read));
+        Ok(read)
+    }
+}
+
+/// One signed `GET` of `target`, whose whole answer comes before `deadline`.
+fn get<'a>(
+    (runtime, client): &'a (tokio::runtime::Runtime, agentrun_origin::OriginClient),
     signer: Option<&agentrun_origin::SigV4Authorizer>,
     target: &str,
     deadline: Instant,
-    max: u64,
-) -> Result<Vec<u8>, String> {
+) -> Result<SourceBody<'a>, String> {
     let uri: http::Uri = target
         .parse()
         .map_err(|error| format!("the source's URI: {error}"))?;
@@ -480,23 +516,18 @@ async fn get(
     );
     request.deadline = Some(tokio::time::Instant::from_std(deadline));
     let auth = signer.map(|signer| signer as &dyn agentrun_origin::Authorize);
-    let mut response = client
-        .send(request, auth)
-        .await
+    let response = runtime
+        .block_on(client.send(request, auth))
         .map_err(|error| error.to_string())?;
     let status = response.status.as_u16();
     if !(200..300).contains(&status) {
         return Err(format!("the source answered {status}"));
     }
-    let bytes = response
-        .body
-        .collect()
-        .await
-        .map_err(|error| error.to_string())?;
-    if bytes.len() as u64 > max {
-        return Err(format!("the source is past {max} bytes"));
-    }
-    Ok(bytes.to_vec())
+    Ok(SourceBody {
+        runtime,
+        body: response.body,
+        frame: bytes::Bytes::new(),
+    })
 }
 
 impl SourceFetch for HttpSourceFetch {
@@ -504,7 +535,8 @@ impl SourceFetch for HttpSourceFetch {
         &self,
         source: &internal::NodeToolkitSource,
         deadline: Instant,
-    ) -> Result<Vec<u8>, String> {
+        into: &mut dyn Write,
+    ) -> Result<(), String> {
         server_of(source)?;
         let url = SourceUrl::parse(&source.url).map_err(|error| error.to_string())?;
         let target = match &source.endpoint {
@@ -518,21 +550,22 @@ impl SourceFetch for HttpSourceFetch {
             None => source.url.split('#').next().unwrap_or_default().to_owned(),
         };
         let signer = signer_of(source);
-        let (runtime, client) = self.client()?;
-        runtime.block_on(get(
-            &client,
-            signer.as_ref(),
-            &target,
-            deadline,
-            MAX_SOURCE_BYTES,
-        ))
+        let client = self.client()?;
+        let body = get(&client, signer.as_ref(), &target, deadline)?;
+        let copied = io::copy(&mut body.take(MAX_SOURCE_BYTES + 1), into)
+            .map_err(|error| format!("read the source: {error}"))?;
+        if copied > MAX_SOURCE_BYTES {
+            return Err(format!("the source is past {MAX_SOURCE_BYTES} bytes"));
+        }
+        Ok(())
     }
 
     fn fetch_directory(
         &self,
         source: &internal::NodeToolkitSource,
         deadline: Instant,
-    ) -> Result<Vec<u8>, String> {
+        into: &mut dyn Write,
+    ) -> Result<(), String> {
         server_of(source)?;
         let url = SourceUrl::parse(&source.url).map_err(|error| error.to_string())?;
         let Some(endpoint) = &source.endpoint else {
@@ -542,58 +575,56 @@ impl SourceFetch for HttpSourceFetch {
         let signer = signer_of(source);
         let prefix = url.path.trim_start_matches('/').to_owned();
         let bucket = agentrun_origin::sigv4::uri_encode(&url.host, true);
-        let (runtime, client) = self.client()?;
-        runtime.block_on(async {
-            let mut objects = Vec::new();
-            let mut token: Option<String> = None;
-            loop {
-                let mut query = format!(
-                    "list-type=2&prefix={}",
-                    agentrun_origin::sigv4::uri_encode(&prefix, true)
-                );
-                if let Some(token) = &token {
-                    query.push_str("&continuation-token=");
-                    query.push_str(&agentrun_origin::sigv4::uri_encode(token, true));
-                }
-                let target = format!("{endpoint}/{bucket}?{query}");
-                let answer = get(
-                    &client,
-                    signer.as_ref(),
-                    &target,
-                    deadline,
-                    MAX_SOURCE_BYTES,
-                )
-                .await?;
-                let text =
-                    String::from_utf8(answer).map_err(|_| "a listing is not UTF-8".to_owned())?;
-                let page = listing_page(&text, &prefix)?;
-                objects.extend(page.objects);
-                if objects.len() > MAX_SOURCE_ENTRIES {
-                    return Err(format!(
-                        "the source lists more than {MAX_SOURCE_ENTRIES} entries"
-                    ));
-                }
-                match page.next {
-                    Some(next) => token = Some(next),
-                    None => break,
-                }
+        let client = self.client()?;
+        let mut objects = Vec::new();
+        let mut token: Option<String> = None;
+        loop {
+            let mut query = format!(
+                "list-type=2&prefix={}",
+                agentrun_origin::sigv4::uri_encode(&prefix, true)
+            );
+            if let Some(token) = &token {
+                query.push_str("&continuation-token=");
+                query.push_str(&agentrun_origin::sigv4::uri_encode(token, true));
             }
-            check_listing(&objects, MAX_SOURCE_BYTES, MAX_SOURCE_ENTRIES)?;
-            let mut reads = Vec::with_capacity(objects.len());
-            for (key, _, size) in &objects {
-                let target = format!(
-                    "{endpoint}/{bucket}/{}",
-                    agentrun_origin::sigv4::uri_encode(key, false)
-                );
-                reads.push(get(&client, signer.as_ref(), &target, deadline, *size).await);
+            let target = format!("{endpoint}/{bucket}?{query}");
+            let page = get(&client, signer.as_ref(), &target, deadline)?;
+            let mut text = String::new();
+            page.take(MAX_LISTING_BYTES + 1)
+                .read_to_string(&mut text)
+                .map_err(|error| format!("read a listing: {error}"))?;
+            if text.len() as u64 > MAX_LISTING_BYTES {
+                return Err(format!("a listing is past {MAX_LISTING_BYTES} bytes"));
             }
-            let mut reads = reads.into_iter();
-            directory_tar(&objects, MAX_SOURCE_BYTES, MAX_SOURCE_ENTRIES, |_, _| {
-                reads
-                    .next()
-                    .unwrap_or_else(|| Err("an object went unread".to_owned()))
-            })
-        })
+            let page = listing_page(&text, &prefix)?;
+            objects.extend(page.objects);
+            if objects.len() > MAX_SOURCE_ENTRIES {
+                return Err(format!(
+                    "the source lists more than {MAX_SOURCE_ENTRIES} entries"
+                ));
+            }
+            match page.next {
+                Some(next) => token = Some(next),
+                None => break,
+            }
+        }
+        let mut into = io::BufWriter::new(into);
+        let open = |key: &str| {
+            let target = format!(
+                "{endpoint}/{bucket}/{}",
+                agentrun_origin::sigv4::uri_encode(key, false)
+            );
+            get(&client, signer.as_ref(), &target, deadline)
+        };
+        directory_tar(
+            &objects,
+            MAX_SOURCE_BYTES,
+            MAX_SOURCE_ENTRIES,
+            &mut into,
+            open,
+        )?;
+        into.flush()
+            .map_err(|error| format!("stage the source: {error}"))
     }
 }
 

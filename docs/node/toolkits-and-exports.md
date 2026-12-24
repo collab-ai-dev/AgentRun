@@ -40,11 +40,11 @@ which the store erases when the operation ends), sends the build with the key to
 the plan keeps the sealed source, a send that gets no answer or a retryable refusal is answered `202` too: the
 settlement worker sends the build again.
 
-2. The node's control process finds the source's one host by the function the API used, refuses it unless the build's allow list names it, and fetches the source into memory, at most 64 MiB, resolving the host
+2. The node's control process finds the source's one host by the function the API used, refuses it unless the build's allow list names it, and writes the source to the build's directory as it arrives, at most 64 MiB, holding none of it in memory. It resolves the host
 through a resolver that answers no denied address, refusing a denied address literal, following no redirect,
 and signing an S3 request with SigV4. Denied is what the node's guests never reach ([enforcement.md](network/enforcement.md#the-deny-set)): the node itself, the instance's
 metadata, and each private range that `network.internal_allow_file` does not open. The connector asks the resolver once, so the address that was checked is the
-address that is dialled. An S3 prefix is listed and written as a tar stream, each object mode 0644.
+address that is dialled. An S3 prefix is listed and written as a tar stream, each object mode 0644 and read once the one before it is written.
 
 3. It starts `agentrund toolkit-build` with the bytes as they were fetched as standard input and no key, in a work
 directory it gives to the account `agentrun-build`. The child confines itself as a layer's encoder does
