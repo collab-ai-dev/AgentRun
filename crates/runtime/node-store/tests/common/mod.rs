@@ -85,7 +85,6 @@ pub fn record() -> SandboxRecord {
             kind: StartKind::Boot,
             template_version: Some("base@1".to_owned()),
             checkpoint: None,
-            source_policy: None,
         },
         lifecycle: LifecycleRecord {
             ttl_secs: Some(3_600),

@@ -28,7 +28,6 @@ fn record() -> SandboxRecord {
             kind: StartKind::Boot,
             template_version: None,
             checkpoint: None,
-            source_policy: None,
         },
         lifecycle: LifecycleRecord {
             ttl_secs: None,

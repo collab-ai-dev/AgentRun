@@ -211,11 +211,6 @@ pub(crate) fn record(draw: &mut Draw, tenant: TenantId, state: NodeState) -> San
             } else {
                 None
             },
-            source_policy: if restored {
-                section(json!({"fetch": *draw.pick(&["local", "peer", "origin"])}))
-            } else {
-                None
-            },
         },
         memory_base: (restored && draw.chance(80)).then(|| artifact(draw, tenant)),
         lifecycle: LifecycleRecord {

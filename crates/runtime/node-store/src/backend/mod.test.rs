@@ -18,8 +18,8 @@ const PINNED_NODE: (u32, &str) = (
 );
 /// The shard's digest also covers the body dictionary: a new dictionary moves the number too.
 const PINNED_SHARD: (u32, &str) = (
-    4,
-    "a0b656564776a495f3117b4252ed297fbab5b5ca6d60df2ceeb4774a58b9c840",
+    5,
+    "c5ce035a7b7076fbbd9ca6271434e710980d2999c1a3b822c7ef10d5075157e5",
 );
 
 fn writer(path: &std::path::Path, kind: DatabaseKind) -> rusqlite::Connection {

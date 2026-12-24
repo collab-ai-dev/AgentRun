@@ -66,9 +66,6 @@ pub struct StartRecord {
     /// The checkpoint a restore started from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<ArtifactId>,
-    /// The source policy of a restore.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_policy: Option<Section>,
 }
 
 /// The lifecycle policy the row runs under.
