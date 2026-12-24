@@ -228,6 +228,35 @@ impl Tenure {
         }
     }
 
+    /// Runs `work` as [`Tenure::while_held`] does, and drops it `margin` before the lease ends as
+    /// it was renewed last: for work whose calls carry no fence, so none is sent that may arrive
+    /// under the next holder.
+    pub async fn while_sure<F: Future>(
+        &self,
+        fence: u64,
+        margin: Duration,
+        work: F,
+    ) -> Option<F::Output> {
+        let ends = async {
+            while let Some(held) = self.current() {
+                let left = (held.until).saturating_sub(self.clock.monotonic() + margin);
+                if held.fence != fence || left.is_zero() {
+                    return;
+                }
+                // The lease may be renewed meanwhile: it is looked at again then.
+                tokio::time::sleep(left).await;
+            }
+        };
+        let sure = async {
+            tokio::select! {
+                biased;
+                () = ends => None,
+                done = work => Some(done),
+            }
+        };
+        self.while_held(fence, sure).await.flatten()
+    }
+
     /// Does `act` if this replica holds the tenure at `fence`, with no moment in between in which
     /// the tenure could be lost: what `act` opens is there to be closed when the loss is seen.
     pub fn if_held<T>(&self, fence: u64, act: impl FnOnce() -> T) -> Option<T> {

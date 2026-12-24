@@ -2,8 +2,9 @@
 //! token) and the migrator's routes (handoff advance, migrations, replica restores), behind a
 //! trait so each job's decisions are tested against a fake ([`HttpApiServers`] in production).
 //!
-//! The worker knows at most 16 API servers; calls rotate over them, and a call that finds one
-//! unreachable tries the next before it fails.
+//! The worker knows at most 16 API servers. A call starts at the next one in turn, or, where it is
+//! pinned, at the one its pin names; one that gets no answer goes on to the next until each was
+//! asked once or its time is over. A refusal is an answer.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -31,10 +32,12 @@ pub const IDEMPOTENCY_KEY: &str = "idempotency-key";
 
 /// The warm controller's routes.
 pub trait WarmApi: Send + Sync + 'static {
-    /// Resolves a profile's source to the key its stock is built for.
+    /// Resolves a profile's source to the key its stock is built for. Questions with one `pin`
+    /// go to one API server while it answers.
     fn resolve(
         &self,
         request: &WarmResolveRequest,
+        pin: u64,
     ) -> impl Future<Output = CallResult<WarmResolution>> + Send;
 
     /// Creates one warm sandbox.
@@ -89,7 +92,7 @@ pub struct HttpApiServers {
     next: Arc<AtomicUsize>,
     token: Token,
     timeout: Duration,
-    /// The deadline of a call that waits on a VM start (a warm create).
+    /// The deadline of a call that waits on virtual machines (a warm create, a kill).
     start_timeout: Duration,
 }
 
@@ -133,10 +136,12 @@ impl HttpApiServers {
         body: Option<Bytes>,
         headers: Vec<(HeaderName, String)>,
     ) -> CallResult<Raw> {
-        self.send_within(what, method, path, body, headers, self.timeout)
+        let start = self.next.fetch_add(1, Ordering::Relaxed);
+        self.send_within(what, method, path, body, headers, self.timeout, start)
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_within(
         &self,
         what: &'static str,
@@ -145,15 +150,17 @@ impl HttpApiServers {
         body: Option<Bytes>,
         headers: Vec<(HeaderName, String)>,
         timeout: Duration,
+        start: usize,
     ) -> CallResult<Raw> {
-        if self.bases.is_empty() {
-            return Err(CallError::transport(what, "no API server is configured"));
-        }
-        let start = self.next.fetch_add(1, Ordering::Relaxed);
+        let servers = self.bases.len();
+        let until = tokio::time::Instant::now() + timeout;
         let mut last = None;
-        // One more server after an unreachable one; a refusal is an answer.
-        for i in 0..self.bases.len().min(2) {
-            let base = &self.bases[(start + i) % self.bases.len()];
+        for i in 0..servers {
+            let timeout = until.saturating_duration_since(tokio::time::Instant::now());
+            if timeout.is_zero() {
+                break;
+            }
+            let base = &self.bases[(start % servers + i) % servers];
             let call = Call {
                 what,
                 method: method.clone(),
@@ -169,73 +176,73 @@ impl HttpApiServers {
                 Err(e) => last = Some(e),
             }
         }
-        Err(last.unwrap_or_else(|| CallError::transport(what, "no API server answered")))
+        Err(last.unwrap_or_else(|| CallError::transport(what, "no API server is configured")))
     }
 
-    async fn json<T, B>(
+    async fn post<T, B>(
         &self,
         what: &'static str,
-        method: Method,
-        path: &InternalPath,
+        path: &'static str,
         body: &B,
+        timeout: Duration,
+        pin: Option<u64>,
     ) -> CallResult<T>
     where
         T: agentrun_internal_api::validate::Validated + serde::de::DeserializeOwned,
         B: serde::Serialize,
     {
         let body = encode(what, body)?;
+        let path = InternalPath::new(path);
+        let start = match pin {
+            Some(pin) => usize::try_from(pin % self.bases.len().max(1) as u64).unwrap_or(0),
+            None => self.next.fetch_add(1, Ordering::Relaxed),
+        };
+        let headers = Vec::new();
         let raw = self
-            .send(what, method, path, Some(body), Vec::new())
+            .send_within(
+                what,
+                Method::POST,
+                &path,
+                Some(body),
+                headers,
+                timeout,
+                start,
+            )
             .await?;
         decode(what, &raw)
     }
 }
 
 impl WarmApi for HttpApiServers {
-    async fn resolve(&self, request: &WarmResolveRequest) -> CallResult<WarmResolution> {
-        self.json(
+    async fn resolve(&self, request: &WarmResolveRequest, pin: u64) -> CallResult<WarmResolution> {
+        let path = "/internal/v1/warm-stock:resolve";
+        self.post(
             "resolve a warm source",
-            Method::POST,
-            &InternalPath::new("/internal/v1/warm-stock:resolve"),
+            path,
             request,
+            self.timeout,
+            Some(pin),
         )
         .await
     }
 
     async fn create(&self, request: &WarmCreateRequest) -> CallResult<WarmCreated> {
-        let what = "create warm stock";
-        let body = encode(what, request)?;
-        let raw = self
-            .send_within(
-                what,
-                Method::POST,
-                &InternalPath::new("/internal/v1/warm-stock:create"),
-                Some(body),
-                Vec::new(),
-                self.start_timeout,
-            )
-            .await?;
-        decode(what, &raw)
+        let path = "/internal/v1/warm-stock:create";
+        self.post("create warm stock", path, request, self.start_timeout, None)
+            .await
     }
 
     async fn list(&self, request: &WarmStockListRequest) -> CallResult<WarmStockList> {
-        self.json(
-            "list warm stock",
-            Method::POST,
-            &InternalPath::new("/internal/v1/warm-stock:list"),
-            request,
-        )
-        .await
+        let path = "/internal/v1/warm-stock:list";
+        self.post("list warm stock", path, request, self.timeout, None)
+            .await
     }
 
     async fn kill(&self, request: &WarmStockKillRequest) -> CallResult<WarmStockKilled> {
-        self.json(
-            "kill warm stock",
-            Method::POST,
-            &InternalPath::new("/internal/v1/warm-stock:kill"),
-            request,
-        )
-        .await
+        let path = "/internal/v1/warm-stock:kill";
+        // A kill waits until its virtual machines ended.
+        self.post("kill warm stock", path, request, self.start_timeout, None)
+            .await
     }
 }
 

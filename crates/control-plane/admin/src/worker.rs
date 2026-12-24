@@ -151,16 +151,6 @@ impl<P: Ports> Worker<P> {
         if !self.ctx.tenure.holds() {
             return;
         }
-        // A round's calls each need a call timeout of tenure left: a renewal first, so a round
-        // whose tick meets the renewal's does not find the lease a period short and do nothing.
-        if self
-            .ctx
-            .tenure
-            .remaining()
-            .is_none_or(|left| left <= self.ctx.settings.call_timeout.saturating_mul(2))
-        {
-            self.claim().await;
-        }
         let round = async {
             let report = self.warm.round().await?;
             tracing::debug!(?report, "a warm round ended");

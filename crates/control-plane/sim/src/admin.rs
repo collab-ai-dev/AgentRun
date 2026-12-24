@@ -388,7 +388,7 @@ pub struct SimWarm {
 }
 
 impl WarmApi for SimWarm {
-    async fn resolve(&self, request: &WarmResolveRequest) -> CallResult<WarmResolution> {
+    async fn resolve(&self, request: &WarmResolveRequest, _pin: u64) -> CallResult<WarmResolution> {
         let slot = Slot::new();
         self.io.push(AdminRequest::WarmResolve {
             request: request.clone(),

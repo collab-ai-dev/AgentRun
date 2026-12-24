@@ -310,6 +310,7 @@ dependencies = [
  "http-body-util",
  "hyper-util",
  "parking_lot",
+ "proptest",
  "rcgen",
  "serde",
  "serde-saphyr 2.2.0",

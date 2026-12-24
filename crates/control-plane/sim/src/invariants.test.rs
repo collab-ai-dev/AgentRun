@@ -58,6 +58,7 @@ fn kinds_have_names_of_their_own() {
         ViolationKind::Orphan,
         ViolationKind::Tenure,
         ViolationKind::Tombstone,
+        ViolationKind::WarmStock,
         ViolationKind::Engine,
     ];
     let names: BTreeSet<&str> = kinds.iter().map(|k| k.name()).collect();
@@ -70,4 +71,19 @@ fn a_fresh_run_breaks_nothing() {
     s.check_step();
     s.check_end();
     assert_eq!(s.violation_count, 0);
+}
+
+/// The list says how much may go: one more is stock its profile keeps.
+#[test]
+fn stock_a_profile_keeps_may_not_be_ended() {
+    let mut s = Simulation::new(SimConfig::of(Workload::Warm, 1)).unwrap();
+    let named = s.tenants[0].warm_key.as_ref().unwrap();
+    let (tenant, key) = (s.tenants[0].id, named.as_str().to_owned());
+    let count = u64::from(s.tenants[0].plan.warm_count);
+    s.warm_listed(tenant, &key, count + 1);
+    s.warm_ended(tenant, &key);
+    s.warm_ended(tenant, "a key nobody names");
+    assert_eq!(s.violation_count, 0);
+    s.warm_ended(tenant, &key);
+    assert_eq!(s.violations[0].kind, ViolationKind::WarmStock);
 }

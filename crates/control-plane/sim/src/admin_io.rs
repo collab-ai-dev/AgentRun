@@ -77,6 +77,7 @@ impl Simulation {
     fn admin_request(&mut self, a: usize, generation: u64, request: AdminRequest) {
         let rtt = 2 * self.latency();
         let call_timeout = millis(self.admins[a].settings().call_timeout);
+        let start_timeout = millis(self.admins[a].settings().start_timeout);
         let now = self.clock.now();
         match request {
             AdminRequest::Probe {
@@ -142,7 +143,13 @@ impl Simulation {
                             && t.warm_source.as_ref() == Some(&request.source)
                     })
                     .and_then(|t| t.warm_key.clone());
+                let is_refused = (self.q.rng()).chance(self.config.faults.source_refused_ppm);
                 let answer = match key {
+                    Some(_) if is_refused => WarmResolution {
+                        state: WarmResolutionState::SnapshotNotReady,
+                        key: None,
+                        message: "the template is not ready".to_owned(),
+                    },
                     Some(key) => WarmResolution {
                         state: WarmResolutionState::Ready,
                         key: Some(key.as_str().to_owned()),
@@ -171,17 +178,17 @@ impl Simulation {
                     OperationId::from_uuid(Uuid::from_bytes(*request.operation_id.as_bytes()));
                 match (tenant, key) {
                     (Some(tenant), Some(key)) => {
-                        // The worker's call runs out at its call timeout, whatever the API
+                        // The worker's call runs out at its start timeout, whatever the API
                         // server is still doing: the create is then in doubt.
                         self.answer_admin(
                             a,
                             generation,
-                            call_timeout,
+                            start_timeout,
                             AdminAnswer::Created(
                                 slot.clone(),
                                 Err(CallError::transport(
                                     "create warm stock",
-                                    "no answer within the call timeout",
+                                    "no answer within the start timeout",
                                 )),
                             ),
                         );
@@ -237,7 +244,11 @@ impl Simulation {
     }
 
     /// The idle stock of `(tenant, key)` on the nodes an API server reaches.
-    fn warm_list(&self, tenant: &str, key: &str) -> agentrun_cp_admin::CallResult<WarmStockList> {
+    fn warm_list(
+        &mut self,
+        tenant: &str,
+        key: &str,
+    ) -> agentrun_cp_admin::CallResult<WarmStockList> {
         let Ok(tenant) = TenantId::parse(tenant) else {
             return Err(CallError::refused(
                 "list warm stock",
@@ -258,6 +269,12 @@ impl Simulation {
                 });
             }
         }
+        let open = |stock: &&WarmStockListed| {
+            let node = self.nodes.iter().find(|n| n.node_id.as_str() == stock.node);
+            node.is_some_and(|node| !node.draining())
+        };
+        let held = u64::try_from(sandboxes.iter().filter(open).count()).unwrap_or(u64::MAX);
+        self.warm_listed(tenant, key, held);
         Ok(WarmStockList {
             sandboxes,
             truncated: false,
@@ -285,6 +302,10 @@ impl Simulation {
             let node = parsed.and_then(|s| self.node_of_tag(s.tag()));
             let outcome = match (parsed, node) {
                 (Some(sandbox), Some(n)) if self.nodes[n].reachable() => {
+                    let of = self.nodes[n].warm_key_of(&sandbox).filter(|_| {
+                        // What drains serves nobody, so it may go below the count.
+                        !self.nodes[n].draining()
+                    });
                     let before = self.nodes[n].capacity_revision();
                     let (kill, outs) = self.nodes[n].kill_idle(tenant, &sandbox, now);
                     self.node_outs(n, outs);
@@ -294,6 +315,9 @@ impl Simulation {
                     match kill {
                         WarmKill::Killed => {
                             self.stats.stock_killed += 1;
+                            if let Some(key) = of {
+                                self.warm_ended(tenant, &key);
+                            }
                             WarmStockKillOutcome::Killed
                         }
                         WarmKill::Taken => WarmStockKillOutcome::Taken,
@@ -385,7 +409,8 @@ impl Simulation {
         let watching: Vec<(usize, u64)> = self
             .admins
             .iter()
-            .filter(|a| a.up && a.facts().watched().contains(&identity))
+            .filter(|a| a.up && !self.admin_deaf(a.index))
+            .filter(|a| a.facts().watched().contains(&identity))
             .map(|a| (a.index, a.generation))
             .collect();
         if watching.is_empty() {

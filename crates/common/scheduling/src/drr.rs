@@ -37,6 +37,17 @@ pub struct DeficitRoundRobin<K> {
     last_served: Option<K>,
 }
 
+impl<K> Default for DeficitRoundRobin<K> {
+    /// A round robin with a quantum of 1: with items of cost 1, one place a turn.
+    fn default() -> Self {
+        DeficitRoundRobin {
+            quantum: 1,
+            deficits: BTreeMap::new(),
+            last_served: None,
+        }
+    }
+}
+
 impl<K: Ord + Clone> DeficitRoundRobin<K> {
     /// A round robin that adds `quantum` (at least 1) at each visit.
     pub fn new(quantum: u32) -> Result<Self> {

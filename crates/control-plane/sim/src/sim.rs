@@ -881,11 +881,17 @@ impl Simulation {
         )
     }
 
+    /// Whether admin worker `a` hears no node.
+    pub(crate) fn admin_deaf(&self, a: usize) -> bool {
+        let kind = Self::fault_kind(Fault::AdminDeaf);
+        matches!(self.faulted.get(&(kind, a)), Some((Fault::AdminDeaf, _)))
+    }
+
     fn fault_kind(fault: Fault) -> usize {
         match fault {
             Fault::Silent | Fault::Crash | Fault::Drain | Fault::Leave | Fault::NodeFails(_) => 0,
             Fault::ReplicaCrash => 1,
-            Fault::AdminCrash => 2,
+            Fault::AdminCrash | Fault::AdminDeaf => 2,
             Fault::StoreOutage => 3,
             Fault::DerivedOutage | Fault::DerivedLoss => 4,
         }
@@ -899,7 +905,7 @@ impl Simulation {
             Fault::Drain => f.drain,
             Fault::Leave => f.leave,
             // Scripted alone.
-            Fault::NodeFails(_) => Episodes::NONE,
+            Fault::NodeFails(_) | Fault::AdminDeaf => Episodes::NONE,
             Fault::ReplicaCrash => f.replica_crash,
             Fault::AdminCrash => f.admin_crash,
             Fault::StoreOutage => f.store_outage,
@@ -974,6 +980,8 @@ impl Simulation {
             }
             Fault::ReplicaCrash => self.replica_crash(target),
             Fault::AdminCrash => self.admin_crash(target),
+            // Its frames are lost while the fault lasts.
+            Fault::AdminDeaf => {}
             Fault::StoreOutage => {
                 let mut faults = self.store.faults();
                 faults.outage = true;
@@ -1000,6 +1008,7 @@ impl Simulation {
             }
             Fault::ReplicaCrash => self.replica_start(target)?,
             Fault::AdminCrash => self.admin_start(target)?,
+            Fault::AdminDeaf => {}
             Fault::StoreOutage => {
                 let mut faults = self.store.faults();
                 faults.outage = false;
@@ -1138,7 +1147,8 @@ pub fn admin_settings(workload: Workload) -> Settings {
     s.warm.replay_window = Duration::from_secs(20);
     s.warm.max_idle_age = Duration::from_secs(600);
     s.warm.resolve_ttl = Duration::from_secs(30);
-    s.warm.resolve_spread = Duration::from_secs(1);
+    // The worker's own timers do not follow the simulated time.
+    s.warm.resolve_spread = Duration::ZERO;
     if workload == Workload::Deadline {
         s.snapshot_interval = Duration::from_secs(10);
     }

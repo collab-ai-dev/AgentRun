@@ -119,6 +119,11 @@ pub fn build(
         settings.start_timeout,
     );
     let warm = match (&tokens.warm_controller, flags.api_server_url.is_empty()) {
+        // The controller judges the stock by the fact streams, and there are none without it.
+        _ if identity.is_none() => {
+            tracing::warn!("no TLS identity: no node is heard, and no warm stock is built");
+            None
+        }
         (Some(token), false) => Some(
             HttpApiServers::new(
                 client.clone(),

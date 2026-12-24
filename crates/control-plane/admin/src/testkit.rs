@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
 use agentrun_cp_derived::{DeadlineMirror, DerivedConfig, MemoryBackend, QuotaCounter};
+use agentrun_identity::{InstanceId, OperationId, SandboxId, TenantId};
 use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::*;
 use parking_lot::Mutex;
@@ -837,7 +838,13 @@ impl StoreApi for FakeStore {
             profile_id.to_owned(),
             record.clone(),
         ));
-        Ok(StoreWarmProfile::default())
+        Ok(StoreWarmProfile {
+            tenant_id: tenant_id.to_owned(),
+            id: profile_id.to_owned(),
+            last_failure: record.failure.clone(),
+            updated_at: self.clock.now_ms(),
+            ..StoreWarmProfile::default()
+        })
     }
 }
 
@@ -1237,13 +1244,28 @@ impl NodeApi for FakeNodes {
 #[derive(Debug, Default)]
 pub struct ApiState {
     pub resolutions: BTreeMap<String, WarmResolution>,
-    pub resolves: usize,
+    /// The tenants asked about, with the servers they were pinned to.
+    pub resolves: Vec<(String, u64)>,
     pub creates: Vec<WarmCreateRequest>,
+    /// The sandboxes the creates made, each with its tenant and key.
+    pub made: Vec<(String, String, String)>,
     pub create_error: Option<(InternalErrorCode, u16)>,
     pub create_unknown: bool,
+    /// The tags of the nodes that take creates, in turn.
+    pub makers: Vec<agentrun_identity::NodeTag>,
+    /// How long a create of a tenant takes, and any other warm call.
+    pub creates_take: BTreeMap<String, Duration>,
+    pub warm_calls_take: Duration,
     pub listed: BTreeMap<String, Vec<WarmStockListed>>,
+    /// A node did not answer: every list says that it is not whole.
+    pub list_truncated: bool,
     pub lists: usize,
     pub kills: Vec<WarmStockKillRequest>,
+    /// The warm calls that run now and the most that ran at once: resolves, lists, all but
+    /// resolves.
+    pub in_flight: [(usize, usize); 3],
+    /// Every warm call that was sent, with when.
+    pub warm_calls: Vec<(&'static str, String, tokio::time::Instant)>,
     pub advanced: Vec<agentrun_identity::Uuid>,
     /// The sandboxes whose restore was asked for.
     pub recovered: Vec<String>,
@@ -1279,40 +1301,97 @@ impl FakeApi {
     }
 }
 
+/// Counts a call while it runs, also where it is dropped.
+struct InFlight(Arc<Mutex<ApiState>>, &'static [usize]);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let mut s = self.0.lock();
+        for at in self.1 {
+            s.in_flight[*at].0 -= 1;
+        }
+    }
+}
+
+impl FakeApi {
+    async fn warm_call(&self, what: &'static str, tenant: &str, counts: &'static [usize]) {
+        let takes = {
+            let mut s = self.state.lock();
+            for at in counts {
+                let (now, most) = s.in_flight[*at];
+                s.in_flight[*at] = (now + 1, most.max(now + 1));
+            }
+            let now = tokio::time::Instant::now();
+            s.warm_calls.push((what, tenant.to_owned(), now));
+            match what {
+                "create" => s.creates_take.get(tenant).copied().unwrap_or_default(),
+                _ => s.warm_calls_take,
+            }
+        };
+        let _running = InFlight(Arc::clone(&self.state), counts);
+        if !takes.is_zero() {
+            tokio::time::sleep(takes).await;
+        }
+    }
+}
+
 impl WarmApi for FakeApi {
-    async fn resolve(&self, request: &WarmResolveRequest) -> CallResult<WarmResolution> {
-        let mut s = self.state.lock();
-        s.resolves += 1;
-        s.resolutions
+    async fn resolve(&self, request: &WarmResolveRequest, pin: u64) -> CallResult<WarmResolution> {
+        let tenant = request.tenant_id.clone();
+        self.state.lock().resolves.push((tenant, pin));
+        self.warm_call("resolve", &request.tenant_id, &[0]).await;
+        self.state
+            .lock()
+            .resolutions
             .get(&source_template(&request.source))
             .cloned()
             .ok_or_else(unanswered)
     }
 
     async fn create(&self, request: &WarmCreateRequest) -> CallResult<WarmCreated> {
+        let nth = {
+            let mut s = self.state.lock();
+            s.creates.push(request.clone());
+            s.creates.len()
+        };
+        self.warm_call("create", &request.tenant_id, &[2]).await;
         let mut s = self.state.lock();
-        s.creates.push(request.clone());
         if s.create_unknown {
             return Err(unanswered());
         }
         if let Some((code, status)) = s.create_error {
             return Err(refused(code, status));
         }
-        Ok(WarmCreated {
-            sandbox_id: format!("created-{}", s.creates.len()),
-        })
+        let sandbox_id = match s.makers.get(nth % s.makers.len().max(1)) {
+            None => format!("created-{nth}"),
+            Some(maker) => SandboxId::create_attempt(
+                TenantId::parse(&request.tenant_id).expect("a tenant"),
+                OperationId::from_uuid(request.operation_id),
+                InstanceId::from_uuid(agentrun_identity::Uuid::from_bytes([7; 16])),
+                *maker,
+            )
+            .to_string(),
+        };
+        s.made.push((
+            sandbox_id.clone(),
+            request.tenant_id.clone(),
+            request.key.clone(),
+        ));
+        Ok(WarmCreated { sandbox_id })
     }
 
     async fn list(&self, request: &WarmStockListRequest) -> CallResult<WarmStockList> {
+        self.warm_call("list", &request.tenant_id, &[1, 2]).await;
         let mut s = self.state.lock();
         s.lists += 1;
         Ok(WarmStockList {
             sandboxes: s.listed.get(&request.key).cloned().unwrap_or_default(),
-            truncated: false,
+            truncated: s.list_truncated,
         })
     }
 
     async fn kill(&self, request: &WarmStockKillRequest) -> CallResult<WarmStockKilled> {
+        self.warm_call("kill", &request.tenant_id, &[2]).await;
         self.state.lock().kills.push(request.clone());
         Ok(WarmStockKilled {
             results: request

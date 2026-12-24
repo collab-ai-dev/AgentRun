@@ -57,6 +57,43 @@ pub async fn join_limited<F: Future>(
     out.into_iter().map(|(_, answer)| answer).collect()
 }
 
+/// Calls that run side by side, to which more are added as they end.
+#[derive(Debug)]
+pub struct Running<F> {
+    places: Vec<Pin<Box<F>>>,
+}
+
+impl<F> Default for Running<F> {
+    fn default() -> Self {
+        Running { places: Vec::new() }
+    }
+}
+
+impl<F: Future> Running<F> {
+    /// Adds a call. It starts at the next wait.
+    pub fn push(&mut self, call: F) {
+        self.places.push(Box::pin(call));
+    }
+
+    /// The answer of the next call that ends; none where none runs.
+    pub async fn next(&mut self) -> Option<F::Output> {
+        std::future::poll_fn(|cx| {
+            for at in 0..self.places.len() {
+                if let Poll::Ready(answer) = self.places[at].as_mut().poll(cx) {
+                    drop(self.places.swap_remove(at));
+                    return Poll::Ready(Some(answer));
+                }
+            }
+            if self.places.is_empty() {
+                Poll::Ready(None)
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+    }
+}
+
 #[cfg(test)]
 #[path = "join.test.rs"]
 mod tests;

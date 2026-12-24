@@ -410,6 +410,9 @@ impl TakeBoard {
     pub fn count(&self, key: &StockKey, now: UnixMs) -> StockCount {
         let mut count = StockCount::default();
         self.each(key, now, |holder| {
+            if holder.row.view.draining {
+                return;
+            }
             let reported = holder.slot().reported;
             count.ready = count.ready.saturating_add(reported.ready);
             count.creating = count.creating.saturating_add(reported.creating);
@@ -417,7 +420,8 @@ impl TakeBoard {
         count
     }
 
-    /// The live, undrained nodes that report any stock of `key`, in the order of their keys.
+    /// The live nodes that report any stock of `key`, in the order of their keys. One that drains
+    /// is among them: nobody takes what it holds, so it has to be found to be ended.
     pub fn nodes(&self, key: &StockKey, now: UnixMs) -> Vec<NodeKey> {
         let mut nodes = Vec::new();
         self.each(key, now, |holder| nodes.push(holder.row.node.clone()));
@@ -430,7 +434,7 @@ impl TakeBoard {
         let inner = self.read();
         for holder in inner.holders.get(key).into_iter().flatten() {
             let view = &holder.row.view;
-            if !view.draining && now.since(view.pulse.at()) < view.silent_after_ms {
+            if now.since(view.pulse.at()) < view.silent_after_ms {
                 with(holder);
             }
         }

@@ -226,6 +226,9 @@ pub struct Faults {
     pub busy_ppm: u32,
     /// Parts per million of callers that stop waiting before their answer.
     pub caller_leaves_ppm: u32,
+    /// Parts per million of questions about a warm profile's source that an API server refuses:
+    /// its template is not ready.
+    pub source_refused_ppm: u32,
 }
 
 impl Faults {
@@ -248,6 +251,7 @@ impl Faults {
         guest_fault_ppm: 0,
         busy_ppm: 0,
         caller_leaves_ppm: 0,
+        source_refused_ppm: 0,
     };
 }
 
@@ -273,7 +277,7 @@ impl Scripted {
                 Some(crate::SimActor::Node(self.target))
             }
             Fault::ReplicaCrash => Some(crate::SimActor::Replica(self.target)),
-            Fault::AdminCrash => Some(crate::SimActor::Admin(self.target)),
+            Fault::AdminCrash | Fault::AdminDeaf => Some(crate::SimActor::Admin(self.target)),
             Fault::StoreOutage | Fault::DerivedOutage | Fault::DerivedLoss => None,
         }
     }
@@ -593,10 +597,16 @@ impl SimConfig {
                 settle: Duration::from_secs(150),
                 faults: Faults {
                     lost_reply_ppm: 10_000,
+                    source_refused_ppm: 100_000,
                     crash: Episodes::new(
                         Duration::from_secs(45),
                         Duration::from_secs(5),
                         Duration::from_secs(15),
+                    ),
+                    drain: Episodes::new(
+                        Duration::from_secs(60),
+                        Duration::from_secs(20),
+                        Duration::from_secs(40),
                     ),
                     ..Faults::NONE
                 },

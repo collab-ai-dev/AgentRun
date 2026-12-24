@@ -30,6 +30,11 @@ struct Followed {
 }
 
 impl RegistryFeed {
+    /// The registry as it was read last, with no call.
+    pub async fn known(&self) -> Arc<Registry> {
+        Arc::clone(&self.held.lock().await.registry)
+    }
+
     /// The registry with every change the store's horizon has passed. A read that fails changes
     /// nothing: the next one goes on from the same mark. A store whose database is of another
     /// history is read again from the beginning.

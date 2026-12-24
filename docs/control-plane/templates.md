@@ -367,7 +367,7 @@ A stock create acquires quota as any create does, is placed best effort (one dir
 [calm](scheduling.md#acquisition)), ranked so that a node at its warm ceiling comes last and the least stock of the key first (counting this replica's own picks and takes that no
 report shows yet), and a node past its ceiling refuses `warm_ceiling`. Under pressure a stock create answers `capacity_unavailable` (stock waits for a calm
 cell). The controller retires surplus by ID only, from a fresh listing (at most 1,024 a listing, 64 IDs a kill), and a node ends a sandbox only
-while it is unclaimed idle stock ([node/warm-stock.md](../node/warm-stock.md#warm-kill)).
+while it is unclaimed idle stock ([node/warm-stock.md](../node/warm-stock.md#warm-kill)). A listing asks the nodes that drain as well: no take is sent to them, so only the controller ends what they hold.
 
 **A stock create is one build per operation on one replica.** The controller asks again under the same operation when it did not get the
 answer. A repeat joins the build that runs, or for 120 s is given the end of the build that ran, so it places nothing and charges nothing;

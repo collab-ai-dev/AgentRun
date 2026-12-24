@@ -8,6 +8,7 @@
 //! | Every create resolved | a create is not answered by its timeout; a refused create leaves a running sandbox past the grace; an ambiguous answer omits a sandbox its create left |
 //! | One tenure holder | two admin workers hold the cell tenure at one fence |
 //! | Silence never ends a sandbox | a tombstone names a sandbox whose node answered within the eviction window, or whose expiry had not passed |
+//! | Warm stock a profile names is kept | the warm controller ends more of a key than the last list held above its profiles' count |
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -25,8 +26,9 @@ pub const ORPHAN_GRACE_MS: u64 = 10_000;
 /// How long after its answer a create's local charge may still be held: every report that
 /// can end it arrives well within it.
 pub const CHARGE_GRACE_MS: u64 = 20_000;
-/// The oldest operation an engine may hold.
-pub const OPERATION_LIFE_MS: u64 = 600_000;
+/// How long after a create's last moment an engine may hold its operation: it forgets one ten
+/// minutes after its end, at its next look.
+pub const OPERATION_LIFE_MS: u64 = 601_000;
 /// How far past its timeout a caller may wait for its answer.
 pub const ANSWER_SLACK_MS: u64 = 50;
 
@@ -47,6 +49,8 @@ pub enum ViolationKind {
     Tenure,
     /// A tombstone was written for a sandbox silence alone did not end.
     Tombstone,
+    /// The warm controller ended stock that a profile keeps.
+    WarmStock,
     /// A production state machine refused what it was handed.
     Engine,
 }
@@ -62,6 +66,7 @@ impl ViolationKind {
             ViolationKind::Orphan => "orphan",
             ViolationKind::Tenure => "tenure",
             ViolationKind::Tombstone => "tombstone",
+            ViolationKind::WarmStock => "warm-stock",
             ViolationKind::Engine => "engine",
         }
     }
@@ -112,9 +117,42 @@ pub struct Checks {
     pub replica_ends: BTreeMap<(usize, u64), UnixMs>,
     /// Sandboxes already reported, so a sandbox breaks an invariant once in a report.
     pub reported: BTreeSet<SandboxId>,
+    /// How much of each key a profile names may still be ended by its last list.
+    pub warm_surplus: BTreeMap<(TenantId, String), u64>,
 }
 
 impl Simulation {
+    /// What the profile of `tenant` keeps of `key`; `None` where no profile names it.
+    fn warm_count(&self, tenant: TenantId, key: &str) -> Option<u64> {
+        let of = self.tenants.iter().find(|t| {
+            t.id == tenant && (t.warm_key.as_ref()).is_some_and(|named| named.as_str() == key)
+        });
+        of.map(|t| u64::from(t.plan.warm_count))
+    }
+
+    /// A list of `key` held `held` sandboxes on nodes that admit.
+    pub(crate) fn warm_listed(&mut self, tenant: TenantId, key: &str, held: u64) {
+        if let Some(count) = self.warm_count(tenant, key) {
+            let surplus = held.saturating_sub(count);
+            (self.checks.warm_surplus).insert((tenant, key.to_owned()), surplus);
+        }
+    }
+
+    /// The warm controller ended a sandbox of `key` on a node that admits.
+    pub(crate) fn warm_ended(&mut self, tenant: TenantId, key: &str) {
+        let Some(count) = self.warm_count(tenant, key) else {
+            return;
+        };
+        let id = (tenant, key.to_owned());
+        match self.checks.warm_surplus.get_mut(&id) {
+            Some(surplus) if *surplus > 0 => *surplus -= 1,
+            _ => self.violate(
+                ViolationKind::WarmStock,
+                format!("stock of {tenant} under {key} was ended below its count of {count}"),
+            ),
+        }
+    }
+
     /// Every check of one step.
     pub(crate) fn check_step(&mut self) {
         self.check_tenure();
@@ -220,7 +258,7 @@ impl Simulation {
         for replica in self.replicas.iter().filter(|r| r.up) {
             for c in self.creates.values() {
                 if c.replica == (replica.index, replica.generation)
-                    && now.since(c.arrival) >= OPERATION_LIFE_MS
+                    && now.since(c.not_after) >= OPERATION_LIFE_MS
                     && let Some(state) = replica.engine().state(c.operation)
                 {
                     kept.push(format!(

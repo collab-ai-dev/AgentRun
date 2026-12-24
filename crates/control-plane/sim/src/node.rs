@@ -1391,6 +1391,12 @@ impl SimNode {
         }
     }
 
+    /// The key a sandbox is stock of.
+    pub fn warm_key_of(&self, sandbox: &SandboxId) -> Option<String> {
+        let key = self.sandboxes.get(sandbox)?.warm_key.as_ref()?;
+        Some(key.as_str().to_owned())
+    }
+
     /// Takes one idle sandbox of `(tenant, key)` for `operation`: it runs for its tenant from now.
     pub fn take(
         &mut self,

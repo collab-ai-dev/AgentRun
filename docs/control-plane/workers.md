@@ -243,46 +243,65 @@ started, and refuses a write to a row that ended.
 
 ## Warm controller
 
-While this process holds the tenure, each round plans every tenant with a warm profile or with stock on a live node and creates, retires or renews stock through the API server's warm-stock routes,
-at most `warm_max_in_flight` (8) calls cell-wide, shared by deficit round robin ([control-plane/templates.md](templates.md#building-and-retiring-stock)).
+While this process holds the tenure, each round plans every tenant with a warm profile or with stock on a live node, and creates, ends or renews stock through the API servers' warm-stock routes
+([control-plane/templates.md](templates.md#building-and-retiring-stock)). It is the slow path: a take refills its own stock at once in the API server that served it, and this loop catches what that
+missed (a new profile, a failed refill, a lost node, a source that moved). It reads a state and corrects it. Nothing it remembers is needed to be right.
 
-It is the slow path: a take refills its own stock at once in the API server that served it, and this loop catches what that
-missed (a new profile, a failed refill, a lost node, a source that moved). Each round reads the profiles, the idle stock live
-nodes report per tenant and key, and which key each profile's source resolves to now (asked of the API server, which owns what a
-source means), plans every tenant from memory, and acts on the difference:
+A round has four parts:
 
-- **A shortfall** is created only once two consecutive rounds saw it, so a refill under way has time to show.
+1. **Resolve.** It asks the API servers, which own what a source means, which key each profile's source names now.
 
-- **A surplus** is trimmed at once: it only ever means a duplicate.
+2. **Plan.** It plans every tenant from memory, with no call, against one table of the stock that live nodes report.
 
-- **Stock under a key no resolution names** (a removed profile, the tenant's last included, a moved source, or any profile of a revoked tenant) is retired after
-two consecutive rounds.
+3. **Act.** It lists, kills and creates. What a call answers is remembered as the answer comes, so a round that is cut off forgets nothing.
 
-- **A key at its full count whose oldest idle sandbox passed `warm_max_idle_age_secs`** is renewed make-before-break: a
-replacement first, then the surplus rule trims the oldest once it is ready. At a quota limit the renewal is skipped; stock is
-never destroyed to be renewed.
+4. **Record.** It writes the failures of the profiles that changed.
 
-- **Stock is killed by ID, only from a fresh listing**, ranked: never one an offer holds; from the node holding most of the
-key first; within a node the oldest first; one this controller just created last. The node ends each only while it is still
-unclaimed idle stock, and nothing is remembered of a kill.
+**What it asks.** A tenant is resolved whole or not at all, by one API server a round and another in the next: its keys are judged against each other, and half of them from memory could show a
+move that is none. What the sources named is remembered for `warm_resolve_ttl_secs`, and a fixed jitter per tenant of up to half as long again, while every profile is as it was, none moved at the
+last question and each key holds its count. A refusal and a silence are not remembered: such a profile names no key this round.
 
-- **A failing create** is recorded on its profile (its message at most 512 bytes) and backed off per key from 10 s, doubling to
-600 s, with one probe create a window, so a broken template costs one guest a window.
+**What it does with a key.** The target is the sum of the counts of every profile that names the key.
 
-- **Ages** are the node's own, grown by the time since its report on the controller's clock; no two clocks are compared. A node
-not heard from recently holds nothing. What the controller created counts as stock until its node reports again, for at most
-`warm_replay_window_secs`; an attempt in doubt is asked about for that long.
+- **A shortfall** is created only once two consecutive rounds found the same total, or the backoff's probe is due. A total that moves is a refill at work.
 
-- Operation IDs come from the tenure fence, the incarnation (its start time) and a counter, never from a clock.
+- **A surplus** counts ready stock alone. It asks for a list of the key, and the list says how many go. Where a list does not name all of the key's stock, the reports of two rounds say it.
 
-Calls go in stages (list, then kill, then create); a tenant's later stage waits for its earlier ones. Deficit round robin with
-quantum 1 and cost 1 shares the places among tenants with work, evenly, resuming after the tenant served last; listings take
-at most 2 places and resolutions 4. A resolution is remembered for `warm_resolve_ttl_secs` (60, plus a fixed jitter per tenant
-of up to half as long again) while its record is unchanged, its profile records no failure and its key holds its count; new,
-edited, failing, short or moved profiles are asked every round, and resolutions are spread over `warm_resolve_spread_secs`. A
-round is cut off before its tenure lapses; what it did not reach, the next plans again. Each profile reports desired, ready,
-creating and backoff, and counts creates, create failures, retires, renewals and source moves; the controller counts rounds and
-stale retires.
+- **A key at its full count whose oldest idle sandbox passed `warm_max_idle_age_secs`** is renewed make-before-break: one replacement at a time, or as many as a large stock needs to be renewed
+within its age; the surplus rule then ends the oldest. At a quota limit, and where no node has room, the renewal waits for `warm_replay_window_secs`. Stock is never ended to be renewed.
+
+- **Stock under a key no profile names** (a removed profile, the tenant's last included, a moved source, or any profile of a revoked tenant) is ended after two consecutive rounds, at most 64 of a
+key a round. While a profile of the tenant names no key, nothing of that tenant is unwanted, and no surplus of it goes below that profile's count.
+
+- **Stock on a node that drains** serves nobody. It is not counted, so it is built elsewhere first and then ended there. Where the tenant's quota is used up, it is ended first.
+
+**Which stock goes.** Stock is killed by ID, only from a fresh list: never one an offer holds; those past the renewal age first, the oldest first, over all nodes; then from the node that holds most
+of the key, counted again after each; what this controller made lately last. The node ends each only while it is still unclaimed idle stock.
+
+**What it learns from a create.** What this controller made counts as stock until its own node reports after the answer, for at most `warm_replay_window_secs`. A create in doubt is no stock: the
+next create of its profile asks about it, under its own operation.
+
+| Answer | The key's backoff | The profile's failure | The round's other creates |
+|---|---|---|---|
+| Made | Forgotten | Cleared | Go on |
+| None, or that nobody knows | As it was | As it was | Go on |
+| The source names another key now | As it was | As it was | The profile's are dropped |
+| The quota is used up, or there is no room | As it was | Written if it changed | The profile's are dropped |
+| Any other refusal | One step a round: from 10 s, doubling to 600 s, with one probe a window | Written if it changed | The key's are dropped |
+
+A failure (its message at most 512 bytes) is written only if its reason or its words changed, IDs and numbers aside, because each write makes every reader of the policies read the cell's again. A
+refused renewal writes none: the profile's stock is full.
+
+**When it does nothing.** With no node to be heard, or fewer than half of the admitted ones for less than 10 minutes, every key would look empty, and the controller neither makes nor ends stock
+(`agentrun_admin_warm_blind`). A worker with no TLS identity hears no node, so it builds no warm stock. The routes carry no fence, so no call goes out in the last 2 s of the lease as it was renewed
+last; what a round did not reach, the next plans again.
+
+**Order and shares.** At most `warm_max_in_flight` calls run, `warm_max_lists_in_flight` of them lists. A tenant's kills and creates do not wait for each other, and a tenant's slow call holds its
+own place alone. Deficit round robin with quantum 1 and cost 1 shares the places among the tenants with work, evenly, and goes on behind the tenant served last. A call that one API server does not
+answer goes to the next, within the call's own time.
+
+**Ages** are the node's own, grown by the time since its report on the controller's clock; no two clocks are compared. A node not heard from recently holds nothing. **Operation IDs** come from the
+tenure's fence, the incarnation (its start time) and a counter, never from a clock.
 
 ## Settings
 
@@ -298,7 +317,7 @@ The admin worker's flags, with their defaults (design goals, not measured):
 | `probe_failure_fraction_limit`, `probe_failure_floor` | 0.30, 4 | Above this share of probe failures, once at least the floor have failed, the cell stops judging and raises an alarm: many machines dying at once is less likely than the observer's network failing, and the floor keeps a small cell able to reap one dead node |
 | `tombstone_rate_limit` | 64 | Tombstones a round writes at most, bounding the reach of a wrong decision before a person sees it |
 | `quota_reconcile_interval_secs` | 30 | Between two absolute overwrites of the approximate quota |
-| `warm_resolve_spread_secs` | 5 | Over how long a round spreads the warm controller's resolutions; at most the interval, 0 for no pacing |
+| `warm_resolve_spread_secs` | 5 | Over how long a new holder spreads the resolutions of its first round, which asks about every source of the cell; at most the interval, 0 for no pacing |
 | `warm_interval_secs`, `warm_max_in_flight` | 10, 8 | The warm round's period and its calls in flight cell-wide |
 | `warm_max_lists_in_flight`, `warm_max_resolves_in_flight` | 2, 4 | Places listings and resolutions may take |
 | `warm_max_creates_per_profile` | 32 | Creates of one profile a round |

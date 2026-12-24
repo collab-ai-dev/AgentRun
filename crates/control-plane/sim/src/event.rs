@@ -99,6 +99,8 @@ pub enum Fault {
     ReplicaCrash,
     /// An admin worker crashes.
     AdminCrash,
+    /// An admin worker hears nothing on any fact stream: the network, or its certificate.
+    AdminDeaf,
     /// The store is out.
     StoreOutage,
     /// The derived state is out.

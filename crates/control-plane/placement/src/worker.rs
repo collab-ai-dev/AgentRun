@@ -629,7 +629,7 @@ impl<D: NodeDialer> PlacementWorker<D> {
         self.shared.takes.count(key, self.shared.clock.now())
     }
 
-    /// The live, undrained nodes that report any stock of `key`.
+    /// The live nodes that report any stock of `key`, those that drain among them.
     pub fn stock_nodes(&self, key: &StockKey) -> Vec<NodeKey> {
         self.shared.takes.nodes(key, self.shared.clock.now())
     }

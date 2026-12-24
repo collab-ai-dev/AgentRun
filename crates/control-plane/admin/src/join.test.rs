@@ -52,3 +52,25 @@ async fn no_more_than_the_limit_run_at_once() {
     each(calls, 5, |()| {}).await;
     assert_eq!((most.get(), running.get()), (5, 0));
 }
+
+#[tokio::test(start_paused = true)]
+async fn calls_are_added_as_others_end() {
+    let start = tokio::time::Instant::now();
+    let call = |ms: u64| async move {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+        ms
+    };
+    let mut running = Running::default();
+    assert_eq!(running.next().await, None);
+    running.push(call(1_000));
+    running.push(call(10));
+    let mut ended = Vec::new();
+    while let Some(ms) = running.next().await {
+        ended.push(ms);
+        if ended.len() < 5 {
+            running.push(call(10));
+        }
+    }
+    assert_eq!(ended, [10, 10, 10, 10, 10, 1_000]);
+    assert_eq!(start.elapsed(), Duration::from_secs(1));
+}
