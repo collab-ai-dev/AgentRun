@@ -332,11 +332,12 @@ fn a_sandbox_that_ends_early_gives_its_room_back() {
 #[test]
 fn a_cell_on_runtimes_of_its_own_places_everything() {
     let report = run(&CellArgs {
+        nodes: 7,
         schedulers: 2,
         requests: 80,
         rate: 200.0,
-        lifetime_ms: ms(200, 200),
-        node_batch: 2,
+        lifetime_ms: ms(50, 50),
+        node_batch: 3,
         node_workers: 1,
         scheduler_workers: 1,
         load_workers: 1,
@@ -344,6 +345,10 @@ fn a_cell_on_runtimes_of_its_own_places_everything() {
         ..cell()
     });
     assert_eq!(report.ready, 80, "{}", report.text());
+    assert_eq!(report.admitted_twice, 0);
+    let by_node = &report.admitted_by_node;
+    assert!(by_node.iter().all(|of| *of > 0), "{by_node:?}");
+    // What each node sold is free again.
     assert!(report.drained);
 }
 

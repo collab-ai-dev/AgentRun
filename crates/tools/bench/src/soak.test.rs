@@ -127,6 +127,8 @@ fn half_a_minute_says_nothing_of_memory_and_all_of_a_count() {
     assert_eq!(verdict(rule_of("agentrun_open_streams")), Verdict::Grows);
     let log = rule_of("agentrun_store_wal_bytes{shard=\"1\"}");
     assert_eq!(verdict(log), Verdict::NotJudged);
+    let peak = rule_of("agentrun_restores_held_peak");
+    assert_eq!(verdict(peak), Verdict::NotJudged);
 }
 
 #[test]

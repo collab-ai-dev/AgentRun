@@ -4066,6 +4066,9 @@ fn replica_stage(cell: &Cell, index: usize, id: &agentrun_sdk::SandboxId) -> Opt
     body["stage"].as_str().map(str::to_owned)
 }
 
+/// Where a node commits a replica's round.
+const REPLICA_COMMIT_PATH: &str = "/internal/v1/replicas:commit";
+
 fn v16() -> Outcome {
     crate::real::needs_sim("the scenario reads the node's engine in process")?;
     let cell = Cell::new(&CellSetup {
@@ -4076,6 +4079,8 @@ fn v16() -> Outcome {
         ..CellSetup::default()
     })?;
     let client = cell.client(0)?;
+    let link = &cell.links[0].to_cell;
+    link.hold(REPLICA_COMMIT_PATH);
     let created = cell.block_on(create_running(&client))?;
     ensure!(
         created.survives_node_failure,
@@ -4086,7 +4091,7 @@ fn v16() -> Outcome {
     // commit the next pass sends waits on the link. (The simulated guest reads no CPU time, so
     // only its first round is busy: that round is the one delayed.)
     let started = std::time::Instant::now();
-    while replica_stage(&cell, 0, &id).as_deref() != Some("committing") {
+    while replica_stage(&cell, 0, &id).as_deref() != Some("committing") || link.holds() == 0 {
         ensure!(
             started.elapsed() < Duration::from_secs(120),
             "no round reaches its commit"
@@ -4094,7 +4099,7 @@ fn v16() -> Outcome {
         std::thread::sleep(Duration::from_millis(10));
     }
     let delay = Duration::from_secs(45);
-    cell.links[0].to_cell.delay(delay);
+    link.delay(delay);
     let delayed_at = std::time::Instant::now();
     cell.block_on(async {
         client.delete_sandbox(&id).await.ctx("the kill")?;
